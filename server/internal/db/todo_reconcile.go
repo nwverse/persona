@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 var (
@@ -109,10 +110,13 @@ func (d *DB) ListTodoReconcileProposals(ctx context.Context, todoID, state strin
 // Supervision and acceptance rows are locked too; topology writers already take the parent before child/blocker rows.
 func (d *DB) ReadTodoReconcileProtectionTx(ctx context.Context, tx pgx.Tx, todoID string) (
 	snapshot assistantwire.ReconcileTodoSnapshot, blockers []TodoBlockerRow, err error) {
+	if err = checkProjectionWriter(ctx, tx); err != nil {
+		return snapshot, nil, err
+	}
 	if err = lockAcceptanceTx(ctx, tx); err != nil {
 		return snapshot, nil, err
 	}
-	if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM todos WHERE part_of = $1 AND done_at IS NULL)`, todoID).
+	if err = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+todosTable+` WHERE part_of = $1 AND done_at IS NULL)`, todoID).
 		Scan(&snapshot.OpenChildren); err != nil {
 		return snapshot, nil, err
 	}
@@ -138,7 +142,7 @@ func (d *DB) ReadTodoReconcileProtectionTx(ctx context.Context, tx pgx.Tx, todoI
 		})
 	}
 	var rawAsk json.RawMessage
-	err = tx.QueryRow(ctx, `SELECT value -> $2 FROM settings WHERE key = $1 FOR UPDATE`, "assistant.acceptance", todoID).Scan(&rawAsk)
+	err = settingmap.LockedEntry(ctx, tx, "assistant.acceptance", todoID, false, &rawAsk)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return snapshot, nil, err
 	}
@@ -280,7 +284,7 @@ func (d *DB) DecideTodoReconcileProposal(ctx context.Context, todoID, id, from, 
 // MarkTodoRecipientInvalid records a permanent recipient failure without closing or touching the business update
 // clock. Repeated events are no-ops. The lifecycle sweep's sticky-state rule preserves this observation on renewal.
 func (d *DB) MarkTodoRecipientInvalid(ctx context.Context, id string, at time.Time) (bool, error) {
-	tag, err := d.pool.Exec(ctx, `UPDATE todos SET lifecycle_state = $2, last_reviewed_at = $3
+	tag, err := d.pool.Exec(ctx, `UPDATE `+todosTable+` SET lifecycle_state = $2, last_reviewed_at = $3
 		WHERE id = $1 AND done_at IS NULL AND lifecycle_state <> $2`, id, ItemLifecycleRecipientInvalid, at.UTC())
 	return tag.RowsAffected() == 1, err
 }

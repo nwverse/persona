@@ -15,6 +15,7 @@
   "cmd_context_desc": "查看上下文",
   "cmd_model_desc": "切换模型",
   "cmd_loop_desc": "按计划定时重复执行任务",
+  "cmd_goal_desc": "设置完成目标（/goal <条件> 或 /goal clear）",
   "cmd_workflows_desc": "查看后台任务和 workflow",
   "cmd_clear_desc": "清空对话，从头开始",
   "cmd_clear_confirm": "确定清空此 Agent 的对话？之前的上下文将不会保留。",
@@ -51,5 +52,7 @@
   "follow_up_queue_tip": "回复时排队等待 · 点击切换为立即发送（单次 Cmd/Ctrl+Enter）",
   "follow_up_steer_tip": "回复时立即发送 · 点击切换为排队等待（单次 Cmd/Ctrl+Enter）",
   "follow_up_toggle_failed": "无法更新回复时发送方式：{error}",
-  "follow_up_toggle_unconfirmed": "服务器未能确认该更改。"
+  "follow_up_toggle_unconfirmed": "服务器未能确认该更改。",
+  "long_image_split": "（长图按顺序切成 {count} 张）",
+  "long_image_partial": "（长图按顺序切成 {total} 张，只附上了前 {count} 张）"
 }

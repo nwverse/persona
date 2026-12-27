@@ -70,7 +70,7 @@ data class Hello(
     val build: Long? = null,
     val protocol: Int? = null,
     @SerialName("min_client_protocol") val minClientProtocol: Int? = null,
-    @SerialName("min_app_build") val minAppBuild: Int? = null,
+    @SerialName("min_app_build") val minAppBuild: Long? = null,
     /** Dedicated hub-owned receipt protocol version; an extension's feature string cannot establish trust. */
     @SerialName("message_send_state") val messageSendState: Int? = null,
     /** Dedicated hub-owned to-do write receipt protocol version (`todo_send_state`, #10465 / #25289). */
@@ -320,7 +320,10 @@ data class SubscriptionEvent(val id: String, val connector: String? = null, val 
 /** The hub's update status changed (docs/operations/hub-update.md "In the app"): `update` is what GET /api/v1/hub/update answers. */
 @KeepGeneratedSerializer
 @Serializable(with = HubUpdateEventSerializer::class)
-data class HubUpdateEvent(val update: persona.core.contracts.api.HubUpdateStatus) : ServerEvent
+data class HubUpdateEvent(
+    val update: persona.core.contracts.api.HubUpdateStatus,
+    val redacted: Boolean = false,
+) : ServerEvent
 
 /** A manager's knowledge-selection document was saved; its editor reads the whole document again. */
 @KeepGeneratedSerializer
@@ -374,6 +377,12 @@ data class ExtensionAuthEvent(val extension: String, val auth: persona.core.cont
  * payload: the clients read `GET /api/v1/assistant/directions/tree` again (the default manager's alone).
  */
 data object DirectionsEvent : ServerEvent
+
+/**
+ * The personal Agents and bots changed (`agents`): some rows of `GET /api/v1/agents/sessions`, or the list itself. No row
+ * travels with it, so a page that shows them reads the list again.
+ */
+data object AgentsChangedEvent : ServerEvent
 
 /**
  * The assistant's Dashboards places changed (#15017, `assistant_pages`, payload `{}`): a page was kept, pinned,
@@ -601,10 +610,12 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             }
             "assistant_saved_prompts" -> input.json.decodeFromJsonElement<SavedPromptsEvent>(obj)
             "assistant_starred" -> input.json.decodeFromJsonElement<StarredMessagesEvent>(obj)
+            "assistant_message_reactions" -> input.json.decodeFromJsonElement<MessageReactionsEvent>(obj)
             "conversation_topics" -> input.json.decodeFromJsonElement<ConversationTopicsEvent>(obj).also {
                 require(it.conversation.isNotBlank()) { "A conversation_topics event names its conversation" }
             }
             "directions" -> DirectionsEvent
+            "agents" -> AgentsChangedEvent
             "assistant_pages" -> AssistantPagesEvent
             "assistant_settings" -> decodeAssistantSettingsEvent(obj)
             "assistant_watches" -> AssistantWatchesEvent(
@@ -699,11 +710,13 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is AssistantTrayEvent -> "assistant_tray" to output.json.encodeToJsonElement(value)
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
+            is MessageReactionsEvent -> "assistant_message_reactions" to output.json.encodeToJsonElement(value)
             is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
             is NavigationEvent -> "navigation" to NavigationWire.json(value.record)
             is WorkspaceBoardEvent -> "workspace_board" to output.json.encodeToJsonElement(value)
             is WorkspaceBoardSettingsEvent -> "workspace_board_settings" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
+            AgentsChangedEvent -> "agents" to JsonObject(emptyMap())
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is AssistantSettingsChangedEvent -> "assistant_settings" to buildJsonObject {
                 value.manager?.let { put("manager", it) }
@@ -818,3 +831,12 @@ object KnowledgeSelectionEventSerializer : WireSerializer<KnowledgeSelectionEven
 object SubscriptionEventSerializer : WireSerializer<SubscriptionEvent>(SubscriptionEvent.generatedSerializer())
 object ExtensionOperationEventSerializer : WireSerializer<ExtensionOperationEvent>(ExtensionOperationEvent.generatedSerializer())
 object ExtensionAuthEventSerializer : WireSerializer<ExtensionAuthEvent>(ExtensionAuthEvent.generatedSerializer())
+
+@Serializable
+data class MessageReactionsEvent(
+    @SerialName("machine_id") val machineId: String,
+    @SerialName("session_id") val sessionId: String,
+    val history: String,
+    val revision: Long,
+    val manager: String? = null,
+) : ServerEvent

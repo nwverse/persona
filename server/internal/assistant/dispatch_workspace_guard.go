@@ -45,7 +45,7 @@ func workdirCatalog(m Device, tracks []trackEntry) spaceprofileadapt.Catalog {
 	}
 	cat.SetDataDir(identity.NodePath(dataDir))
 	for _, e := range tracks {
-		cat.Add(e.contextProfile(""))
+		cat.Add(spaceprofileadapt.FromConfig(e.Slug, e.DirName, e.Config, ""))
 	}
 	return cat
 }
@@ -104,7 +104,7 @@ func (s *Service) checkPlanDirectory(ctx context.Context, t PlanTask) error {
 			if !d.Reachable {
 				continue
 			}
-			if _, _, err := s.machineMatchesPlacementConstraintsWith(ctx, t, d, true); err != nil {
+			if _, _, err := s.machineMatchesPlacementConstraints(ctx, t, d); err != nil {
 				continue
 			}
 			if target.ID != "" {

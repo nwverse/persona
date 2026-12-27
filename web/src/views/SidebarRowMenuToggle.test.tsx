@@ -5,6 +5,7 @@
 // no ⋯ of its own: its menu opens on a right click or the menu key.
 // an Agent's menu opens once its layout is in: load it before the first test, so a busy run does not time out on it
 import "../test/agent-menu";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +21,7 @@ import { loadPages } from "../lib/lazy-page";
 import { canInterruptAgentRow, connect, refresh, reset } from "../lib/store";
 import type { PanesResponse } from "../lib/terminals";
 import type { Session } from "../lib/types";
-import { Sidebar, SessionRow } from "./Sidebar";
+import { Sidebar, SessionRow } from "./shell/navigation/Sidebar";
 import { checkedGrouping } from "./sidebar-grouping.testkit";
 import { AgentRowMenu } from "./AgentMenus";
 import type { RowMenuFn } from "./SidebarParts";
@@ -85,6 +86,7 @@ const openIdleSpaces = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   localStorage.setItem("persona.agentGrouping", "machine");
   localStorage.setItem("sidebar.terminals", "1");
   vi.stubGlobal("fetch", vi.fn((url: string) => json(answers[new URL(url, "http://x").pathname] ?? {})));

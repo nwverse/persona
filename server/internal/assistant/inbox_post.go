@@ -87,7 +87,7 @@ func (s *Service) toolInboxPost(ctx context.Context, machine, self string, args 
 	default:
 		return "", fmt.Errorf("tier %q: use \"action\" (needs the user) or \"fyi\" (worth knowing)", a.Tier)
 	}
-	if pol := s.selfPolicy(ctx, self); s.justMeNow(machine, self) || pol.Redact || pol.HideFromExtensions {
+	if pol := s.selfPolicy(ctx, self); s.meetingHooks().JustMeNow(machine, self) || pol.Redacts() || pol.HidesFromExtensions() {
 		// Like notify_user: a meeting's side turn and a conversation of a private space put nothing where the lists
 		// (and the extensions that read them) can show it.
 		return "", errors.New("this conversation can't be put into the Inbox")
@@ -129,8 +129,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 	// A delayed tool call or scheduled completion must not copy a deleted
 	// transcript into a new or existing Inbox row. Keep the check and save
 	// together with respect to deletion, while preserving already saved rows.
-	s.conversationWrites.RLock()
-	defer s.conversationWrites.RUnlock()
+	defer s.conversationGuard.HoldRead()()
 	if err := s.conversationAvailable(ctx, machine, session); err != nil {
 		return inboxPosted{}, err
 	}
@@ -175,12 +174,17 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 		if a.folder != "" {
 			row.Folder, row.FolderBy, row.FolderOf = a.folder, FolderByUser, ""
 		}
+		if row.DoneAt != nil {
+			row.DetachTurn()
+			row.RetireTurn(false)
+		}
 		row.DoneAt, row.DoneBy, row.Read = nil, "", false
 		b.noteReceived(row, prev, said)
 		row.Summary, row.Body, row.TriagedBy, row.Urgent = summary, body, "rules", false
 		b.noteTriaged(row)
 		b.applyPolicyTier(row)
 	}
+	syncExtRuleVis(ctx, s)
 	writeCtx := context.WithValue(ctx, inboxPostConversation{}, [2]string{machine, session})
 	failed := s.saveInboxPrepared(writeCtx, []*InboxItem{it}, func(row *InboxItem) *InboxItem {
 		// Saving is serialized before selecting the target, so concurrent posts
@@ -210,8 +214,9 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			if b.items[it.ID] != nil {
 				return
 			}
-			b.items[it.ID] = it
-		} else if b.items[it.ID] == live && reflect.DeepEqual(*live, before) {
+			b.publishItem(it.ID, it)
+		} else if b.items[it.ID] == live && *live.Timing() == *before.Timing() && reflect.DeepEqual(*live, before) {
+			// The identity check above keeps reflection out of distinct live timers.
 			*live = *it // publish the exact committed snapshot when no concurrent edit needs rebasing
 		} else if b.items[it.ID] == live {
 			// Rebase the committed post on the live item: notes added while IO
@@ -225,7 +230,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			for i := range value.NumField() {
 				field := value.Type().Field(i)
 				if !field.IsExported() {
-					continue // reflect can neither read nor set it: rebaseInboxBookkeeping does, below
+					continue // reflect can neither read nor set it: RebaseRuntime does, below
 				}
 				if field.Name == "Chain" || field.Name == "ChainSeq" {
 					continue // apply appended the post to the chain that already holds the concurrent notes
@@ -234,7 +239,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 					value.Field(i).Set(current.Field(i))
 				}
 			}
-			rebaseInboxBookkeeping(live, &before, &latest)
+			live.RebaseRuntime(&before, &latest)
 		} else {
 			return // a concurrent removal/replacement owns the live row now
 		}
@@ -245,26 +250,6 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 		return inboxPosted{}, errInboxNotPersisted
 	}
 	return inboxPosted{id: it.ID, updated: updated}, nil
-}
-
-// rebaseInboxBookkeeping is postToInbox's rebase for InboxItem's unexported fields, which the reflect loop there
-// cannot read (reflect.Value.Interface panics on them): as for the exported ones, a value that changed on the live row
-// while the post's IO was pending (latest differs from before) stays the live row's; otherwise live keeps what the
-// post's apply gave it. A new unexported field of InboxItem belongs here (TestInboxPostRebaseCoversUnexportedFields).
-func rebaseInboxBookkeeping(live, before, latest *InboxItem) {
-	if !reflect.DeepEqual(latest.externalMoves, before.externalMoves) {
-		live.externalMoves = latest.externalMoves
-	}
-	if latest.externalChecking != before.externalChecking {
-		live.externalChecking = latest.externalChecking
-	}
-	// lastText and lastTextOf need nothing: a fill sets them and noteReceived drops them in one step under b.mu.
-	if latest.replyClassifySerial != before.replyClassifySerial {
-		live.replyClassifySerial = latest.replyClassifySerial
-	}
-	if latest.receivedInCollection != before.receivedInCollection {
-		live.receivedInCollection = latest.receivedInCollection
-	}
 }
 
 // inboxPostText is a post's text as the row keeps it: body, the Markdown as written (cut past inboxPostBodyMax), and

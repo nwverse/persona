@@ -15,6 +15,79 @@ unset or invalid, the manager omits it and the program reads UTC (an older manag
 The appointment's availability supplies the time zone for quiet hours. Booking identity compares instants, not the
 displayed UTC offset.
 
+## Compare saved weeks in Assistant
+
+The standalone [Weekly Review marketplace package](../../extensions/weekly-review) offers
+four optional read tools in version 1.2. The installed provider must have these tools enabled.
+The standard built-in package keeps its existing behavior. No new review, meeting, call or
+notification is needed to compare history.
+
+| Ask Assistant | What the answer covers |
+| --- | --- |
+| “Compare the last two weekly reviews.” | The latest indexed ISO week and the week immediately before it. Specify two ISO weeks to compare a different pair. |
+| “Over the last six weeks, has unfinished work been piling up?” | Weekly counts, coverage and the latest value against the median of earlier comparable weeks. |
+| “Which items keep showing up as stalled? Show the titles here.” | Recurring labels in the latest visible stalled list. On supporting clients a separate card shows the titles and projects. |
+| “Which projects took up more of my work than four weeks ago? Show me their names.” | Tasks by project for the selected weeks, each project's latest share and its change in percentage points. |
+
+Trends and recurring items default to four calendar weeks. Both comparisons default
+to two. A range can span two to twelve calendar weeks, including gaps.
+The end week stays fixed even when it is missing, still being prepared or failed.
+The report keeps a measured zero distinct from an unavailable or disabled source.
+It compares local calendar windows with matching weekdays and cutoffs, so an hour
+lost or gained through daylight saving alone need not exclude a week. Overlaps
+and different cutoffs are reported without a numerical change.
+
+**How to read the figures**
+
+- **Completed** and **created** use the original review counts. **Stalled** includes
+  open items unchanged for at least three days as of that review's cutoff, including
+  the additional items counted under the displayed list.
+- **Worked on** sums the review's project groups, including its grouped remainder.
+  A task can appear in more than one week. These numbers cannot be added to count
+  distinct tasks across a month.
+- **Days with messages** and **weekend messages** come from the saved local hourly
+  counts. The busiest three hours use the same non-wrapping interval and earliest
+  tie break as the review. Sending messages is not a measure of time worked.
+- A median needs at least two comparable earlier measurements for that metric.
+  The range, sample count and change from the median appear alongside it.
+
+Repeated titles are leads for a follow-up. The same title and project may describe
+different tasks. An ambiguous pair appearing twice in one list is excluded. The
+review exposes at most eight stalled items, so a missing title proves nothing about
+completion. A warning identifies incomplete coverage.
+
+### Compare projects
+
+The `weeklyreview_projects` tool compares the latest week with the previous one.
+Set `end_week` and `against` to compare two specific ISO weeks. For a longer history
+use `weeks` in place of `against`. The first and last weeks define the change.
+At least two comparable earlier observations give a median and range. A project
+may appear only in the middle of the chosen history. The first twelve rows are
+ranked by the latest count, then the earlier count and then the saved name.
+The movement totals include every identifiable project.
+
+The saved effort page has room for six groups. With more projects, the last bar
+combines the remainder. A project missing from such a page has an unknown count.
+A complete page can establish a zero. Repeated, malformed and reserved labels stay
+out of the named list. All their tasks still contribute to the share denominator,
+including unassigned work. Shares are rounded to one decimal place before comparing
+percentage points. A week with no tasks has no defined share. Names match exactly,
+so changes in spelling or ownership can affect comparisons. Counts measure tasks
+and cannot establish how many hours someone spent on a project.
+
+### Private results
+
+The four tools are restricted to Assistant. Their text contains numbers, saved
+periods and explanations. Task titles, project labels, messages, meeting notes
+and narration stay out of the model text. Only an explicit request for titles
+(`show_titles`) or project names (`show_projects`) on a host with `tool_views` can
+return a plain, action-free list of matching labels. Version 1.2 sets `no_cache`
+on both lists. Version 1.1 omitted that instruction on the stalled-item list.
+Upgrading protects new results and does not clear any previously cached content.
+On an older host, open the saved reviews to see the entries. The reader verifies
+the index revision after loading the requested weeks, retries one concurrent
+replacement and rejects a second change.
+
 ## What a review is
 
 A review covers seven whole calendar days in the owner's time zone: from midnight six days before its last day to the

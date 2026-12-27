@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the existing hub unit using the same resolved root as the deployed binary (Linux: systemd user service;
-# Mac: restart the launchd agent that already runs it). personad hub setup (server/internal/hub/setup_service.go)
+# Mac: restart the launchd agent that already runs it). personad hub setup (server/internal/hub/setupservice)
 # writes the same units: keep the two in step.
 #
 # The program the hub's service runs stays the one it runs (docs/server/server.md "Programs"): <root>/bin/persona-hub
@@ -59,6 +59,12 @@ if [ "${1:-}" = --unit-program ]; then
   unit_program "$2"
   exit
 fi
+ALLOW_CLIENT_INCOMPAT="${PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT:-0}"
+case "$ALLOW_CLIENT_INCOMPAT" in
+  "" | 0) ALLOW_CLIENT_INCOMPAT=0 ;;
+  1) ;;
+  *) echo "PERSONA_DEPLOY_ALLOW_CLIENT_INCOMPAT must be 0 or 1" >&2; exit 2 ;;
+esac
 if [ -z "${_PERSONA_HUB_UNIT:-}" ]; then
   _env=$(python3 "$(dirname "${BASH_SOURCE[0]}")/../persona_identity.py" --shell --service hub --prepare) || exit $?
   eval "$_env"; unset _env
@@ -102,8 +108,9 @@ switched() {
 # it exits the script when the new binary did not come up (exit 1: the hub serves on the old one, back in place, or
 # the message names each program whose old build could not be put back).
 switch_or_restart() {
-  local prev=() rc=0 name failed=()
+  local prev=() allow=() rc=0 name failed=()
   [ -x "$ROOT/bin/${BIN##*/}.prev" ] && prev=(--prev "$ROOT/bin/${BIN##*/}.prev")
+  [ "$ALLOW_CLIENT_INCOMPAT" = 1 ] && allow=(--allow-client-incompat)
   if [ "$BIN" = "$SPLIT_HUB" ] && [ ${#prev[@]} -eq 0 ]; then
     # Nothing to go back to: a failed switch would leave the old persona-hub serving beside the new personad and
     # persona-manager. A restart runs the build that is on disk.
@@ -111,11 +118,18 @@ switch_or_restart() {
     return 1
   fi
   # The program given, not hub switch's default: the deploy says which one the hub runs.
-  "$BIN" hub switch --binary "$BIN" --timeout 8m ${prev[@]+"${prev[@]}"} || rc=$?
+  "$BIN" hub switch --binary "$BIN" --timeout 8m ${prev[@]+"${prev[@]}"} ${allow[@]+"${allow[@]}"} || rc=$?
   case $rc in
     0) switched; return 0 ;;
     1) ;;
-    *) echo "hub: no edge to switch on (hub switch: exit $rc): restarting the service"; return 1 ;;
+    3) echo "hub: no edge to switch on (hub switch: exit $rc): restarting the service"; return 1 ;;
+    *)
+      if [ "$ALLOW_CLIENT_INCOMPAT" = 1 ]; then
+        echo "hub: switch failed unexpectedly with --allow-client-incompat (hub switch: exit $rc)" >&2
+      else
+        echo "hub: no edge to switch on (hub switch: exit $rc): restarting the service"
+        return 1
+      fi ;;
   esac
   if [ ${#prev[@]} -gt 0 ]; then
     put_back "$BIN" || failed+=("$BIN")
@@ -260,7 +274,7 @@ if use_socket:
         '[Unit]', "Description=Persona hub's listening sockets (docs/operations/hub-restart.md)", '', '[Socket]',
         *['ListenStream=' + stream(a) for a in listens],
         # An address-bound listener (personad hub setup binds TLS to the LAN address) comes up even while that
-        # address is gone (DHCP) instead of failing the socket and the plaintext port with it. Same as hub/setup_service.go.
+        # address is gone (DHCP) instead of failing the socket and the plaintext port with it. Same as hub/setupservice.
         'Backlog=4096', 'NoDelay=true', *(['FreeBind=true'] if any(not a.startswith(':') for a in listens) else []),
         'Service=' + unit_name + '.service', '',
         '[Install]', 'WantedBy=sockets.target', '',

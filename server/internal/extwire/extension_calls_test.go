@@ -3,6 +3,7 @@ package extwire_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -48,8 +49,26 @@ func TestExtensionCallsWire(t *testing.T) {
 		`{"contribution":"archive","locale":"en","machine":{"id":"example-machine","name":"Example computer","os":"linux","online":true},"job":"job-1"}`,
 		`{}`)
 	checkMethodWire[wire.MemoryEntriesParams, json.RawMessage](t, extwire.MemoryEntriesMethod, "memory.entries",
-		`{"contribution":"library","limit":200,"after":"example-cursor"}`,
+		`{"contribution":"library","limit":200,"caller_scene":"third_party_ext","authorized_tiers":["life"],"after":"example-cursor"}`,
 		`{"entries":[],"tagged":true,"has_more":true,"after":"next-page","standing_bytes":4096}`)
+	checkMethodWire[wire.MemoryRecallParams, wire.MemoryRecallResult](t, extwire.MemoryRecallMethod, "memory.recall",
+		`{"contribution":"library","session_id":"session-a","trigger":"turn_open","domain":"work","space":"team-alpha","is_owner_private_space":true,"caller_scene":"owner_leader","authorized_tiers":["life","health"],"projects":["proj-a"],"query":"synthetic query","task_type":"open_deliberation","tool_scopes":["cli:git"],"error_sig":"exit_status_1","kinds":["workflow_card"],"entities":["proj-a"],"exclude_ids":["item-0"],"max_bytes":1400,"budget_ms":250}`,
+		`{"items":[{"id":"item-1","text":"Verify read-only facts before concluding.","status":"active","domain":"work","speaker_verified":true,"kind":"workflow_card","sub_kind":"action_flow","triggers":{"task_types":["incident_debug"],"task_hint":"triage","tool_scopes":["cli:git"],"error_sigs":["exit_status_1"],"entities":["proj-a"]},"lineage_key":"lin-1","do_instead":"check status first","task_type":"incident_debug","steps":["inspect","verify"],"anti_patterns":["guess"],"verified":true,"score":95}],"total_bytes":128,"degraded":true,"warnings":["partial_index"],"trace_id":"trace-r1"}`)
+	checkMethodWire[wire.MemoryRecallParams, json.RawMessage](t, extwire.MemoryRecallRawMethod, "memory.recall",
+		`{"contribution":"library","trigger":"tool_error","tool_scopes":["cli:git"],"error_sig":"fatal_not_a_git_repository","max_bytes":256,"budget_ms":120}`,
+		`{"items":[],"total_bytes":0}`)
+	checkMethodWire[wire.MemoryTensionBriefParams, wire.MemoryTensionBriefResult](t, extwire.MemoryTensionBriefMethod, "memory.tension_brief",
+		`{"contribution":"library","session_id":"session-a","trigger":"topic_open","domain":"general","current_fork":"synthetic question","max_bytes":1536,"budget_ms":4500}`,
+		`{"schema_version":"1","mode":"off","status":"no_analogy","trace_id":"trace-a","bytes":128,"fork":"synthetic question","analogies":[]}`)
+	checkMethodWire[wire.MemoryTensionBriefParams, json.RawMessage](t, extwire.MemoryTensionBriefRawMethod, "memory.tension_brief",
+		`{"contribution":"library","domain":"general","current_fork":"synthetic question"}`,
+		`{"schema_version":"1","mode":"off","status":"no_analogy","trace_id":"trace-a","bytes":128,"fork":"synthetic question","analogies":[]}`)
+	checkMethodWire[wire.MemoryLedgerFeedbackParams, wire.MemoryLedgerFeedbackResult](t, extwire.MemoryLedgerFeedbackMethod, "memory.ledger_feedback",
+		`{"contribution":"library","batch_id":"batch-001","session_id":"session-a","trigger":"topic_close","emitted_at":"2026-12-20T12:00:00Z","auth":{"actor_role":"system","origin_type":"auto_compact","hub_verified":false},"events":[{"idempotency_key":"key-a","event_type":"negative_transfer","domain":"general","recorded_at":"2026-12-20T12:00:00Z"}]}`,
+		`{"batch_id":"batch-001","mode":"shadow","applied_to_live":false,"accepted":1,"deduped":0}`)
+	checkMethodWire[wire.MemoryLedgerFeedbackParams, json.RawMessage](t, extwire.MemoryLedgerFeedbackRawMethod, "memory.ledger_feedback",
+		`{"contribution":"library","batch_id":"batch-001","session_id":"session-a","trigger":"topic_close","emitted_at":"2026-12-20T12:00:00Z","auth":{"actor_role":"system","origin_type":"auto_compact","hub_verified":false},"events":[{"idempotency_key":"key-a","event_type":"negative_transfer","domain":"general","recorded_at":"2026-12-20T12:00:00Z"}]}`,
+		`{"batch_id":"batch-001","mode":"shadow","applied_to_live":false,"accepted":1,"deduped":0}`)
 	checkMethodWire[buswire.None, wire.AuthStatus](t, extwire.AuthStatusMethod, "auth.status",
 		`{}`, `{"state":"signed_in","account":"me@example.com","message":"Signed in","expires_at":"2030-01-02T03:04:05Z"}`)
 	checkMethodWire[wire.AuthStepParams, wire.AuthPrompt](t, extwire.AuthStepMethod, "auth.step",
@@ -73,6 +92,47 @@ func TestExtensionCallsWire(t *testing.T) {
 		`{"data_dir":"/tmp/example-extension","from":"1.0.0","to":"2.0.0"}`, `{"ok":false,"error":"busy"}`)
 	checkMethodWire[buswire.None, extwire.UpgradeCheckResult](t, extwire.UpgradeHealthMethod, "upgrade.health",
 		`{}`, `{"ok":true}`)
+}
+
+func TestMemoryMethodSchemaValidation(t *testing.T) {
+	valid := map[string]string{
+		"MemoryRecallParams":         `{"contribution":"library","session_id":"session-a","trigger":"turn_open","domain":"work","is_owner_private_space":false,"query":"synthetic query","task_type":"cross_party_coord","max_bytes":1400,"budget_ms":250}`,
+		"MemoryRecallResult":         `{"items":[{"id":"item-1","text":"Check workspace status first.","status":"active","kind":"workflow_card","speaker_verified":true}],"total_bytes":64,"trace_id":"trace-1"}`,
+		"MemoryTensionBriefParams":   `{"contribution":"library","session_id":"session-a","trigger":"topic_open","domain":"general","current_fork":"synthetic question","max_bytes":1536,"budget_ms":4500}`,
+		"MemoryTensionBriefResult":   `{"schema_version":"1","mode":"future-mode","status":"no_analogy","trace_id":"trace-a","bytes":128,"fork":"synthetic question","analogies":[]}`,
+		"MemoryLedgerFeedbackParams": `{"contribution":"library","batch_id":"batch-001","session_id":"session-a","trigger":"topic_close","emitted_at":"2026-12-20T12:00:00Z","auth":{"actor_role":"system","origin_type":"auto_compact","hub_verified":false},"events":[{"idempotency_key":"key-a","event_type":"negative_transfer","domain":"general","recorded_at":"2026-12-20T12:00:00Z"}]}`,
+		"MemoryLedgerFeedbackResult": `{"batch_id":"batch-001","mode":"off","applied_to_live":false,"accepted":0,"deduped":0}`,
+	}
+	for def, raw := range valid {
+		if err := wire.ValidateJSON(def, []byte(raw)); err != nil {
+			t.Errorf("%s valid payload rejected: %v", def, err)
+		}
+	}
+
+	shortBatch := []byte(`{"contribution":"library","batch_id":"batch-a","session_id":"session-a","trigger":"topic_close","emitted_at":"2026-12-20T12:00:00Z","auth":{"actor_role":"system","origin_type":"auto_compact","hub_verified":false},"events":[{"idempotency_key":"key-a","event_type":"negative_transfer","domain":"general","recorded_at":"2026-12-20T12:00:00Z"}]}`)
+	if err := wire.ValidateJSON("MemoryLedgerFeedbackParams", shortBatch); err == nil {
+		t.Error("short batch_id passed schema validation")
+	}
+
+	analogy := func(refs string) []byte {
+		return []byte(`{"schema_version":"1","mode":"on","status":"ok","trace_id":"trace-a","bytes":128,"fork":"synthetic question","analogies":[{"frame_id":"frame-a","origin_domain":"general","outcome":"unknown","shared_structure":"synthetic","mismatch_risk":"synthetic","do_not_transfer_if":"synthetic","source_refs":` + refs + `}]}`)
+	}
+	if err := wire.ValidateJSON("MemoryTensionBriefResult", analogy(`["a","b","c","d"]`)); err == nil {
+		t.Error("four source_refs passed schema validation")
+	}
+	if err := wire.ValidateJSON("MemoryTensionBriefResult", analogy(`["`+strings.Repeat("x", 129)+`"]`)); err == nil {
+		t.Error("a 129-character source_ref passed schema validation")
+	}
+
+	if err := wire.ValidateJSON("MemoryRecallParams", []byte(`{"contribution":"library","trigger":"invalid_trigger"}`)); err == nil {
+		t.Error("invalid memory.recall trigger passed schema validation")
+	}
+	if err := wire.ValidateJSON("MemoryRecallParams", []byte(`{"contribution":"library","trigger":"turn_open","max_bytes":2048}`)); err == nil {
+		t.Error("memory.recall max_bytes above 1400 passed schema validation")
+	}
+	if err := wire.ValidateJSON("MemoryRecallResult", []byte(`{"total_bytes":0}`)); err == nil {
+		t.Error("memory.recall result without items passed schema validation")
+	}
 }
 
 func TestAssistantCallsOmitEmptyContribution(t *testing.T) {

@@ -1,11 +1,15 @@
 package kb
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -40,14 +44,71 @@ func TestRecordingPortSetsAreTheStores(t *testing.T) {
 		}
 	}
 	for _, p := range []string{PartRoom, PartAsks, PartPrivate, PartFollowup, PartPhotos, PartArtifacts, PartLines, PartTopics, PartHighlights,
-		PartTranscription, PartInterim, PartSpeakers} {
+		PartTranscription, PartInterim, PartSpeakers, PartExplainer, PartExplanations, PartPrivateAsks} {
 		if !recordingwire.MeetingPart(p).Known() {
 			t.Errorf("meeting part %q is not one the port knows", p)
 		}
 	}
 	if recordingwire.MeetingPart("x").Known() || recordingwire.File("photos.json").Known() || recordingwire.Change("x").Known() ||
-		!recordingwire.ChangeMessages.Known() || !recordingwire.PurposeTitle.Known() {
+		!recordingwire.ChangeMessages.Known() || !recordingwire.ChangeLinkBackfill.Known() || !recordingwire.PurposeTitle.Known() {
 		t.Error("a closed set of the port is open, or misses a value")
+	}
+}
+
+func TestRecordingCorePutMetaChangeGranularity(t *testing.T) {
+	e := goldenEngine(t, nil)
+	var changes []Change
+	e.Changed = func(c Change) { changes = append(changes, c) }
+	e.ObserveChanges()
+	core := RecordingCore(e)
+
+	const id = "11111111-1111-4111-8111-111111111111"
+	start := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	rec := &Recording{
+		ID: id, Kind: recordingwire.RecordingMeeting, Complete: true, Chars: 80,
+		Revision: 1, MatchedRev: 1, StartedAt: start, Duration: 600, Name: "recording",
+	}
+	if err := core.PutMeta(rec); err != nil {
+		t.Fatalf("PutMeta: %v", err)
+	}
+	if len(changes) != 1 || changes[0] != (Change{Kind: KindRecording, ID: id, What: "metadata"}) {
+		t.Fatalf("PutMeta changes = %+v, want single metadata change", changes)
+	}
+
+	changes = nil
+	verBefore := e.Store.MutationVersion()
+	rec.Meeting = &recordingwire.MeetingRef{Kind: recordingwire.MeetingRefEvents, ID: "ev-1", Name: "Weekly sync"}
+	rec.Items = append(rec.Items, "events/ev-1")
+	rec.MatchVersion = recordingwire.MatchVersionSpanOverlap
+	if err := core.PutMetaChange(rec, recordingwire.ChangeLinkBackfill); err != nil {
+		t.Fatalf("PutMetaChange(link_backfill): %v", err)
+	}
+	if e.Store.MutationVersion() <= verBefore {
+		t.Fatalf("MutationVersion did not advance on link_backfill write (%d <= %d)", e.Store.MutationVersion(), verBefore)
+	}
+	if len(changes) != 1 || changes[0] != (Change{Kind: KindRecording, ID: id, What: string(recordingwire.ChangeLinkBackfill)}) {
+		t.Fatalf("PutMetaChange changes = %+v, want single link_backfill change", changes)
+	}
+
+	// Re-writing the exact same recording is an idempotent no-op with zero notifications.
+	changes = nil
+	verSame := e.Store.MutationVersion()
+	if err := core.PutMetaChange(rec, recordingwire.ChangeLinkBackfill); err != nil {
+		t.Fatalf("idempotent PutMetaChange: %v", err)
+	}
+	if len(changes) != 0 || e.Store.MutationVersion() != verSame {
+		t.Fatalf("idempotent write emitted changes=%+v or bumped version %d->%d", changes, verSame, e.Store.MutationVersion())
+	}
+
+	// Normal summary writes and explicit user edits retain their existing event semantics.
+	if err := core.PutSummary(id, "Meeting summary text"); err != nil {
+		t.Fatalf("PutSummary: %v", err)
+	}
+	if _, err := e.Apply(KindRecording, id, Update{Tags: []string{"synthetic"}}); err != nil {
+		t.Fatalf("Apply explicit user edit: %v", err)
+	}
+	if len(changes) != 2 || changes[0].What != "summary" || changes[1].What != "metadata" {
+		t.Fatalf("summary + user edit changes = %+v, want [summary, metadata]", changes)
 	}
 }
 
@@ -57,4 +118,172 @@ func TestRecordingCoreOfAnEngineWithoutAStore(t *testing.T) {
 	if _, none := RecordingCore(&Engine{}).Provider().(recordingwire.NoProvider); !none {
 		t.Fatal("an engine without a store had writers")
 	}
+}
+
+func kbdocPartBytes(t *testing.T, snap kbdoc.Snapshot, kind kbdoc.DocKind) []byte {
+	t.Helper()
+	for _, p := range snap.Parts {
+		if p.Kind == kind {
+			return p.Content
+		}
+	}
+	t.Fatalf("part %q absent from snapshot", kind)
+	return nil
+}
+
+func kbdocBookBytes(t *testing.T, snap kbdoc.Snapshot, book kbdoc.BookName) []byte {
+	t.Helper()
+	for _, b := range snap.Books {
+		if b.Book == book {
+			return b.Data
+		}
+	}
+	t.Fatalf("book %q absent from snapshot", book)
+	return nil
+}
+
+// RecordingCore.KBDoc is the thin forwarder the recording module's reads go
+// through. It must return the engine's real snapshot bytes for minutes, recap and
+// the three books, surface the missing-domain code, and never decode bytes
+// itself (corrupt JSON is the caller's parse error).
+func TestRecordingCoreKBDocReadSnapshot(t *testing.T) {
+	e := kbdocTestEngine(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	kbdocSeed(t, e, recID, now, "hello", "world")
+	core := RecordingCore(e)
+	doc := core.KBDoc()
+
+	minutesRaw := []byte(`{"version":1,"title":"Design review"}`)
+	recapRaw := []byte(`{"day":"2026-12-18","title":"Daily recap"}`)
+	photosRaw := []byte(`{"next":2,"rev":3,"photos":[{"n":1}]}`)
+	artifactsRaw := []byte(`{"next":1,"rev":1}`)
+	writeRaw := func(f recordingwire.File, raw []byte) {
+		t.Helper()
+		if err := core.WriteDurable(e.Store.Path(KindRecording, recID, string(f)), raw); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	writeRaw(recordingwire.FileMinutes, minutesRaw)
+	writeRaw(recordingwire.FileRecap, recapRaw)
+	writeRaw(recordingwire.File("photos.json"), photosRaw)
+	writeRaw(recordingwire.File("artifacts.json"), artifactsRaw)
+
+	snap, err := doc.ReadSnapshot(ctx, kbdoc.DomainID(recID), kbdoc.DocMinutes, kbdoc.DocRecap)
+	if err != nil {
+		t.Fatalf("ReadSnapshot: %v", err)
+	}
+	if got := kbdocPartBytes(t, snap, kbdoc.DocMinutes); !bytes.Equal(got, minutesRaw) {
+		t.Errorf("minutes bytes changed: %s", got)
+	}
+	if got := kbdocPartBytes(t, snap, kbdoc.DocRecap); !bytes.Equal(got, recapRaw) {
+		t.Errorf("recap bytes changed: %s", got)
+	}
+	if got := kbdocBookBytes(t, snap, kbdoc.BookPhotos); !bytes.Equal(got, photosRaw) {
+		t.Errorf("photos book bytes changed: %s", got)
+	}
+	if got := kbdocBookBytes(t, snap, kbdoc.BookArtifacts); !bytes.Equal(got, artifactsRaw) {
+		t.Errorf("artifacts book bytes changed: %s", got)
+	}
+
+	// Corrupt minutes stay raw: the forwarder does not parse.
+	corrupt := []byte(`{not json`)
+	writeRaw(recordingwire.FileMinutes, corrupt)
+	snap, err = doc.ReadSnapshot(ctx, kbdoc.DomainID(recID), kbdoc.DocMinutes)
+	if err != nil {
+		t.Fatalf("corrupt minutes must still snapshot: %v", err)
+	}
+	if got := kbdocPartBytes(t, snap, kbdoc.DocMinutes); !bytes.Equal(got, corrupt) {
+		t.Errorf("corrupt bytes were transformed: %s", got)
+	}
+
+	// A domain that never existed is not found.
+	if _, err := doc.ReadSnapshot(ctx, kbdoc.DomainID("no-such-domain")); kbdoc.ErrorCodeOf(err) != kbdoc.CodeNotFound {
+		t.Fatalf("missing domain: code %q err %v", kbdoc.ErrorCodeOf(err), err)
+	}
+
+	// A deleted (tombstoned) domain reads as not found.
+	gone := "11111111-1111-4111-8111-111111111111"
+	kbdocSeed(t, e, gone, now, "gone")
+	if ok, err := e.DeleteRecording(gone, now.Add(time.Hour)); err != nil || !ok {
+		t.Fatalf("delete %s: ok=%v err=%v", gone, ok, err)
+	}
+	if _, err := doc.ReadSnapshot(ctx, kbdoc.DomainID(gone)); kbdoc.ErrorCodeOf(err) != kbdoc.CodeNotFound {
+		t.Fatalf("tombstoned domain: code %q err %v", kbdoc.ErrorCodeOf(err), err)
+	}
+}
+
+// A nil engine fails every coarse method closed with kb_unavailable, matching
+// kbdocadapt.Adapter on an engine without a store.
+func TestRecordingCoreKBDocNilEngineUnavailable(t *testing.T) {
+	doc := RecordingCore(nil).KBDoc()
+	ctx := context.Background()
+	id := kbdoc.DomainID(recID)
+	cases := map[string]func() error{
+		"Commit": func() error { _, err := doc.Commit(ctx, kbdoc.Commit{DomainID: id}); return err },
+		"UpdateBook": func() error {
+			_, err := doc.UpdateBook(ctx, id, kbdoc.BookPatch{Book: kbdoc.BookPhotos})
+			return err
+		},
+		"PutAsset": func() error { _, err := doc.PutAsset(ctx, id, kbdoc.AssetPut{}); return err },
+		"GetAsset": func() error {
+			_, err := doc.GetAsset(ctx, id, "photo-1", 0, 10)
+			return err
+		},
+		"ReadSnapshot": func() error { _, err := doc.ReadSnapshot(ctx, id); return err },
+		"ReadPart":     func() error { _, err := doc.ReadPart(ctx, id, kbdoc.DocMinutes); return err },
+		"ReadBook":     func() error { _, err := doc.ReadBook(ctx, id, kbdoc.BookPhotos); return err },
+		"List":         func() error { _, err := doc.List(ctx, kbdoc.ListQuery{}); return err },
+	}
+	for name, call := range cases {
+		if err := call(); kbdoc.ErrorCodeOf(err) != kbdoc.CodeUnavailable {
+			t.Errorf("%s: code %q err %v", name, kbdoc.ErrorCodeOf(err), err)
+		}
+	}
+}
+
+// Concurrent snapshots and book updates exercise the read/write lock order the
+// recording reads rely on; the race detector makes a regression fail.
+func TestRecordingCoreKBDocConcurrentSnapshotRace(t *testing.T) {
+	e := kbdocTestEngine(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	kbdocSeed(t, e, recID, now, "hello", "world")
+	doc := RecordingCore(e).KBDoc()
+	empty, err := json.Marshal(photoBook{Next: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.KBDoc().UpdateBook(ctx, kbdoc.DomainID(recID), kbdoc.BookPatch{
+		Book: kbdoc.BookPhotos, Data: empty,
+	}); err != nil {
+		t.Fatalf("seed photos book: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				if _, err := doc.ReadSnapshot(ctx, kbdoc.DomainID(recID), kbdoc.DocMinutes); err != nil {
+					t.Errorf("concurrent snapshot: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	for g := range 4 {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := range 50 {
+				raw, _ := json.Marshal(photoBook{Next: i + 2, Rev: int64(g*50 + i)})
+				_, _ = e.KBDoc().UpdateBook(ctx, kbdoc.DomainID(recID), kbdoc.BookPatch{
+					Book: kbdoc.BookPhotos, Revision: int64(g*50 + i), Data: raw,
+				})
+			}
+		}(g)
+	}
+	wg.Wait()
 }

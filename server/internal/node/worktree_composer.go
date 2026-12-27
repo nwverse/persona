@@ -4,11 +4,19 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
+
+func init() {
+	nodeRPC("worktree.project_groups", func(n *Node, ctx context.Context, raw json.RawMessage) (proto.ProjectGroupsResult, error) {
+		return termhost.ProjectGroups(worktreeComposerContext(ctx, raw), n.hosts, n.sessionScope != nil, raw)
+	})
+}
 
 func worktreeComposerContext(ctx context.Context, raw json.RawMessage) context.Context {
 	var in struct {
@@ -23,16 +31,11 @@ func composerError(ctx context.Context, key string, args ...i18n.Args) error {
 }
 
 func rejectComposerFields(ctx context.Context, raw json.RawMessage) error {
-	var in map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &in); err != nil {
+	present, err := workspace.ContainsComposerFields(raw)
+	if err != nil || !present {
 		return err
 	}
-	for _, key := range []string{"name", "branch_override", "base_ref", "no_parent", "note", "sparse_preset_id", "source_id", "source_url"} {
-		if _, present := in[key]; present {
-			return composerError(worktreeComposerContext(ctx, raw), "composer_required")
-		}
-	}
-	return nil
+	return composerError(worktreeComposerContext(ctx, raw), "composer_required")
 }
 
 func (orcaLocal) ComposerRepo(ctx context.Context, path string) (proto.WorktreePrepare, error) {

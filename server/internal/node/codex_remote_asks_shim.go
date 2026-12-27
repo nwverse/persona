@@ -5,13 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,8 +27,6 @@ type codexRemoteRequest = codexask.RemoteRequest
 type codexNetworkAmendment = codexask.NetworkAmendment
 type codexApprovalAmendments = codexask.ApprovalAmendments
 
-func codexPolicyHost(host string) bool { return codexask.PolicyHost(host) }
-
 func compactJSON(raw json.RawMessage) string { return codexask.CompactJSON(raw) }
 
 func codexElicitationObject(raw json.RawMessage) bool { return codexask.ElicitationObject(raw) }
@@ -41,16 +38,14 @@ func (c *codexRemote) request(m codexMessage) {
 		return
 	}
 	r.ThreadID, r.ItemID = firstNonEmpty(r.ThreadID, r.ConversationID), firstNonEmpty(r.ItemID, r.CallID)
-	if m.Method != "item/commandExecution/requestApproval" {
-		r.AvailableDecisions = nil
-	}
+	r.NormalizeAdvertisedDecisions(m.Method)
 	key := codexRequestKey(m.ID)
 	if key == "" {
 		return
 	}
 	c.mu.Lock()
 	t, ok := c.threads[r.ThreadID]
-	if !c.ready || !ok || !t.joined || c.finished[key] || c.asks[key] != nil {
+	if !codexask.CanStartClaim(c.ready, ok, t.joined, c.finished[key], c.asks[key] != nil) {
 		c.mu.Unlock()
 		return
 	}
@@ -59,92 +54,30 @@ func (c *codexRemote) request(m codexMessage) {
 	c.n.mu.Lock()
 	machineID := c.n.machineID
 	c.n.mu.Unlock()
-	ix := proto.Interaction{ID: remoteInteractionID(machineID, c.spec.ID, c.generation, r.ThreadID, m.ID), SessionID: t.publicID, Cwd: firstNonEmpty(r.Cwd, t.cwd), SessionTitle: t.title, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolUseID: r.ItemID,
+	now := time.Now().UTC()
+	ix := proto.Interaction{ID: remoteInteractionID(machineID, c.spec.ID, c.generation, r.ThreadID, m.ID), SessionID: t.publicID, Cwd: firstNonEmpty(r.Cwd, t.cwd), SessionTitle: t.title, CreatedAt: now, ExpiresAt: now.Add(nodeclient.HookTimeout).UTC(), ToolUseID: r.ItemID,
 		Agent: "codex", Reason: strings.TrimSpace(r.Reason)}
 	if c.n.sessionBlocked(ix.SessionID, ix.Cwd) {
 		return // a blocked Agent folder (agentdirs.go): no card; an observer never answers, Codex's own client decides
 	}
-	var response func(proto.Resolution) (any, bool)
-	commandOrFileApproval := false
-	switch m.Method {
-	case "item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval", "applyPatchApproval":
-		ix.Kind = proto.IxPermission
-		commandOrFileApproval = true
-		legacy := m.Method == "execCommandApproval" || m.Method == "applyPatchApproval"
-		var amendments codexApprovalAmendments
-		if m.Method == "item/commandExecution/requestApproval" || m.Method == "execCommandApproval" {
-			var command string
-			if json.Unmarshal(r.Command, &command) != nil && len(r.Command) > 0 {
-				var argv []string
-				if json.Unmarshal(r.Command, &argv) != nil {
-					return
-				}
-				for i, arg := range argv {
-					argv[i] = shellQuote(arg)
-				}
-				command = strings.Join(argv, " ")
-			}
-			ix.ToolName, ix.Summary = "Bash", unwrapShell(command)
-			if r.OffersDecision("acceptForSession") {
-				ix.AlwaysLabel = "本会话不再问这个命令"
-			}
-			amendments = r.ApprovalAmendments(&ix, c.spec.Home, i18n.From(c.ctx))
-			ix.ToolInput, _ = json.Marshal(map[string]any{"command": ix.Summary})
-		} else {
-			paths = append(paths, slices.Sorted(maps.Keys(r.FileChanges))...)
-			if r.GrantRoot != "" {
-				paths = append(paths, r.GrantRoot)
-			}
-			ix.ToolName, ix.AlwaysLabel = "Edit", "本会话不再问这些文件"
-			ix.Summary = firstNonEmpty(strings.Join(paths, "\n"), "修改文件")
-			ix.ToolInput, _ = json.Marshal(map[string]any{"file_path": firstNonEmpty(paths...)})
-		}
-		response = func(res proto.Resolution) (any, bool) {
-			decision := amendments.Approval(res, legacy)
-			return map[string]any{"decision": decision}, decision != nil && r.OffersDecision(decision)
-		}
-	case "item/permissions/requestApproval":
-		ix.Kind, ix.ToolName, ix.Summary, ix.ToolInput = proto.IxPermission, "权限", "Codex 要更多权限："+compactJSON(r.Permissions), r.Permissions
-		ix.AlwaysLabel = "本会话都给这些权限"
-		response = func(res proto.Resolution) (any, bool) {
-			return codexask.PermissionsDecision(r.Permissions, res)
-		}
-	case "item/tool/requestUserInput":
-		if !r.UserInputCard(&ix) {
-			return
-		}
-		response = func(res proto.Resolution) (any, bool) {
-			return codexask.UserInputDecision(&r, ix.Kind, res)
-		}
-	case "mcpServer/elicitation/request":
-		if r.Meta.Kind == "mcp_tool_call" {
-			ix.Kind, ix.ToolName, ix.Summary = proto.IxPermission, "mcp__"+r.ServerName, r.Message
-			ix.ToolInput, _ = json.Marshal(r.Meta.ToolParams)
-		} else {
-			switch r.Mode {
-			case "form", "openai/form", "openaiForm":
-				if !codexElicitationObject(r.RequestedSchema) {
-					return
-				}
-				r.Mode = "form"
-			case "url":
-			default:
-				return
-			}
-			ix.Kind, ix.MCPServerName, ix.CanCancel = proto.IxElicitation, r.ServerName, true
-			ix.Elicitation = &proto.Elicitation{Mode: r.Mode, Message: firstNonEmpty(r.Message, r.Description, r.Title),
-				RequestedSchema: r.RequestedSchema, URL: r.URL, ID: r.ElicitationID}
-		}
-		response = func(res proto.Resolution) (any, bool) {
-			return codexask.ElicitationDecision(res)
-		}
-	default:
+	plan, ok := codexask.PlanRemoteAsk(codexask.NewRemoteAskInput(
+		m.Method,
+		r,
+		ix,
+		paths,
+		c.spec.Home,
+		codexask.NewRemoteAskPorts(shellQuote, unwrapShell, i18n.From(c.ctx)),
+	))
+	if !ok {
 		return
 	}
+	ix = plan.Interaction()
+	response := plan.Respond()
+	commandOrFileApproval := plan.CommandOrFileApproval()
 	ctx, cancel := context.WithCancel(c.ctx)
 	ask := &remoteAsk{cancel: cancel, thread: r.ThreadID, interaction: ix.ID}
 	c.mu.Lock()
-	if !c.ready || c.finished[key] || c.asks[key] != nil {
+	if !codexask.CanRegisterClaim(c.ready, c.finished[key], c.asks[key] != nil) {
 		c.mu.Unlock()
 		cancel()
 		return
@@ -167,7 +100,9 @@ func (c *codexRemote) request(m codexMessage) {
 		if commandOrFileApproval {
 			parentSession = c.approvalParentSession(t)
 		}
-		res, ok := c.askRemote(ctx, ix, parentSession)
+		supervisorAnswers, supervisorDecline := r.SupervisorDecisionPolicy(m.Method)
+		supervisorAnswers = commandOrFileApproval && supervisorAnswers
+		res, ok := c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline)
 		if !ok {
 			return
 		}
@@ -188,7 +123,7 @@ func (c *codexRemote) request(m codexMessage) {
 		}
 		c.mu.Lock()
 		cur := c.threads[r.ThreadID]
-		if c.asks[key] != ask || c.finished[key] || !c.ready || !cur.joined || cur.provisional || ctx.Err() != nil {
+		if !codexask.CanDeliver(c.asks[key] == ask, c.finished[key], c.ready, cur.joined, cur.provisional, ctx.Err() != nil) {
 			c.mu.Unlock()
 			return
 		}
@@ -197,9 +132,7 @@ func (c *codexRemote) request(m codexMessage) {
 		c.mu.Unlock()
 		c.wire.reply(m.ID, result)
 		// Legacy denials carry their own feedback.
-		if m.Method != "execCommandApproval" && m.Method != "applyPatchApproval" && !res.Cancel && res.Action != "cancel" &&
-			m.Method != "item/tool/requestUserInput" &&
-			ix.Kind == proto.IxPermission && res.Allow != nil && !*res.Allow && strings.TrimSpace(res.Message) != "" {
+		if codexask.RefusedFollowUp(m.Method, ix, res) {
 			sctx, stop := context.WithTimeout(c.ctx, 20*time.Second)
 			defer stop()
 			c.sendDecision(sctx, t.publicID, prompts.RenderRefused(strings.TrimSpace(res.Message)))
@@ -216,7 +149,7 @@ func (c *codexRemote) approvalParentSession(t remoteThread) string {
 	}
 	parent := t.parent
 	if !rolloutUUID(parent) {
-		if !codexAssistantRolloutIn(src.home, src.path) || rolloutThreadID(src.home, src.path) != src.thread {
+		if !codexhome.AssistantRolloutIn(src.home, src.path) || rolloutThreadID(src.home, src.path) != src.thread {
 			return ""
 		}
 		origin := readCodexOrigin(src.path)
@@ -232,7 +165,7 @@ func (c *codexRemote) approvalParentSession(t remoteThread) string {
 }
 
 // The Codex observer forwards permission and elicitation cancellations as runtime decisions.
-func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, parentSession string) (proto.Resolution, bool) {
+func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, parentSession string, supervisorAnswers, supervisorDecline bool) (proto.Resolution, bool) {
 	n := c.n
 	if n.peer == nil || ctx.Err() != nil {
 		return proto.Resolution{}, false
@@ -240,11 +173,7 @@ func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, paren
 	defer n.enterActiveAsk(ctx, ix)()
 	ctx, cancel := context.WithDeadline(ctx, ix.ExpiresAt)
 	defer cancel()
-	args := struct {
-		Interaction          proto.Interaction `json:"interaction"`
-		Origin               string            `json:"origin"`
-		CodexParentSessionID string            `json:"codex_parent_session_id,omitempty"`
-	}{ix, n.assistantOrigin(ix.SessionID), parentSession}
+	args := codexask.NewRemoteAskArgs(ix, n.assistantOrigin(ix.SessionID), parentSession, supervisorAnswers, supervisorDecline)
 	var reply struct {
 		proto.Resolution
 		SupervisorDecision bool `json:"supervisor_decision"`
@@ -258,11 +187,8 @@ func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, paren
 		_ = n.peer.Notify(method, map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
 	}
 	res := reply.Resolution
-	fromSupervisor := reply.SupervisorDecision && parentSession != "" && ix.Kind == proto.IxPermission &&
-		res.AnsweredBy == proto.AnsweredByAssistant && res.Allow != nil && !res.Always && !res.Cancel
-	validCancel := ix.Kind != proto.IxQuestion || (ix.CanCancel && res.IsQuestionCancel())
-	return res, err == nil && ctx.Err() == nil && !res.Dismiss && !res.Remembered && (res.AnsweredBy == "" || fromSupervisor) &&
-		!res.Late && (!res.Cancel || validCancel)
+	fromSupervisor := reply.SupervisorDecision && (parentSession != "" || supervisorAnswers) && ix.Kind == proto.IxPermission
+	return res, codexask.ValidRemoteResolution(err, ctx.Err(), res, fromSupervisor, ix, supervisorDecline)
 }
 
 // confirmPlan waits off the app-server read loop.
@@ -284,7 +210,7 @@ func (c *codexRemote) confirmPlan(ctx context.Context, t remoteThread, plan *rem
 	ix := proto.Interaction{ID: codexInteractionID(t.publicID, "plan", plan.item, "", ""), SessionID: t.publicID,
 		Cwd: t.cwd, SessionTitle: t.title, Kind: proto.IxPlan, Agent: "codex", ToolName: "ExitPlanMode", ToolUseID: plan.item,
 		Plan: plan.text, PlanThen: afterMode, CreatedAt: now, ExpiresAt: now.Add(nodeclient.HookTimeout)}
-	res, ok := c.askRemote(ctx, ix, "")
+	res, ok := c.askRemote(ctx, ix, "", false, false)
 	if !ok || res.Cancel || res.Approve == nil {
 		return
 	}

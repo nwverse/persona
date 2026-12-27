@@ -15,33 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestWorkState(t *testing.T) {
-	done := &proto.WorkState{Phase: proto.WorkDone}
-	wake := time.Now()
-	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: wake}
-	unwoken := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署"}
-	background := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "后台 1 个任务在跑"}
-	user := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser}
-	for _, c := range []struct {
-		state string
-		w     *proto.WorkState
-		want  string
-	}{
-		{proto.StateUnread, done, proto.StateIdle},
-		{proto.StateUnread, ext, proto.StateIdle},
-		{proto.StateUnread, user, proto.StateUnread},
-		{proto.StateUnread, unwoken, proto.StateUnread},
-		{proto.StateUnread, background, proto.StateIdle},
-		{proto.StateUnread, nil, proto.StateUnread},
-		{proto.StateNeedsYou, done, proto.StateNeedsYou},
-		{proto.StateWorking, done, proto.StateWorking},
-	} {
-		if got := workState(c.state, c.w); got != c.want {
-			t.Errorf("workState(%s, %+v) = %s, want %s", c.state, c.w, got, c.want)
-		}
-	}
-}
-
 func workReport(on bool, ws map[string]proto.WorkState) *WorkReport {
 	r := &WorkReport{On: on, Sessions: []assistantwire.SessionWork{}}
 	for sid, w := range ws {
@@ -133,15 +106,16 @@ func TestJustFinished(t *testing.T) {
 	ended := func(id string, at time.Time) proto.Session {
 		c := stopped(id, "合好了")
 		c.UpdatedAt = at
+		c.SetQuietEnd(id == "quiet", recent) // a turn with nothing to say came after the one that did the work
 		return c
 	}
 	done := func(at time.Time) proto.WorkState {
 		return proto.WorkState{Phase: proto.WorkDone, Line: "已合并", TurnAt: at}
 	}
-	ft.d.setSessions("mac", []proto.Session{ended("fresh", recent), ended("old", old), ended("seen", recent), ended("asks", recent)})
+	ft.d.setSessions("mac", []proto.Session{ended("fresh", recent), ended("old", old), ended("seen", recent), ended("asks", recent), ended("quiet", now)})
 	s.markSeen(context.Background(), "mac", "seen")
 	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"fresh": done(recent), "old": done(old),
-		"seen": done(recent), "asks": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "选哪个", TurnAt: recent}})})
+		"seen": done(recent), "quiet": done(recent), "asks": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "选哪个", TurnAt: recent}})})
 	for _, c := range []struct {
 		sid   string
 		state string
@@ -150,6 +124,7 @@ func TestJustFinished(t *testing.T) {
 		{"fresh", proto.StateIdle, true},
 		{"old", proto.StateIdle, false},
 		{"seen", proto.StateIdle, false},
+		{"quiet", proto.StateIdle, true},
 		{"asks", proto.StateUnread, false},
 	} {
 		sess := listed(t, s, "mac", c.sid)
@@ -245,22 +220,6 @@ func TestJustFinishedRunsOut(t *testing.T) {
 	s.fleet.shownMu.Unlock()
 	if !next.Equal(second.Add(time.Hour)) {
 		t.Fatalf("next due %v, want b's end and the window", next)
-	}
-}
-
-func TestFinishedDue(t *testing.T) {
-	at := func(id string, end time.Time, just bool) proto.Session {
-		return proto.Session{SessionID: id, UpdatedAt: end.Add(time.Second), Work: &proto.WorkState{Phase: proto.WorkDone, TurnAt: end, JustFinished: just}}
-	}
-	early, late := turnEnd, turnEnd.Add(time.Hour)
-	if due := finishedDue([]proto.Session{at("a", late, true), at("b", early, false), {SessionID: "c"}}, time.Hour); !due.Equal(late.Add(time.Hour)) {
-		t.Fatalf("due %v: the Just finished row's end and the window", due)
-	}
-	if due := finishedDue([]proto.Session{at("a", late, true), at("b", early, true)}, time.Hour); !due.Equal(early.Add(time.Hour)) {
-		t.Fatalf("due %v: the first to run out", due)
-	}
-	if due := finishedDue([]proto.Session{at("b", early, false)}, time.Hour); !due.IsZero() {
-		t.Fatalf("due %v with none", due)
 	}
 }
 

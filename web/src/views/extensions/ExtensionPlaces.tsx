@@ -16,6 +16,7 @@ import { Icon } from "../../ui/icons";
 import { lazyPage } from "../../lib/lazy-page";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { ExtensionUI, nameBesideTitle, pageRoute } from "./ExtensionSlots";
+import { OVERVIEW_ARRANGE_CLASS, OverviewArrangeLabel } from "../overview-atoms";
 
 // Arranging Overview (#9745, #10905) is its own chunk too: the first screen draws the cards and the sections, never
 // their editor (its heading, each card's controls and each section's bar, and the drag).
@@ -28,15 +29,19 @@ const OwnerScope = ({ extension, children }: { extension: string; children: Reac
   <ExtensionOwnerScope owner={extension}>{children}</ExtensionOwnerScope>
 );
 
-/** Overview's button that starts and ends arranging it (#9745, #10905), beside New agent: there is always something to
- *  arrange, Overview's own sections if no card. */
+/** Keep the Arrange label visible even without extension cards: Overview's own sections can be arranged. */
 export function OverviewArrangeButton({ on, onClick }: { on: boolean; onClick: () => void }) {
-  return <IconButton icon="grid" label={t("home.arrange")} pressed={on} onClick={onClick} />;
+  return (
+    <label className={OVERVIEW_ARRANGE_CLASS}>
+      <IconButton icon="grid" label={t("home.arrange")} title={null} pressed={on} onClick={onClick} />
+      <OverviewArrangeLabel title={t("home.arrange_label")} />
+    </label>
+  );
 }
 
 /** While Overview is arranged: the heading over it (`onDone`), or a section's bar (`section`), from the editor's chunk.
  *  `items`: Overview's cards and sections as arranged. */
-export function OverviewArranging(props: { items: readonly ArrangedItem<UIPlace>[]; section?: SectionId; onDone?: () => void }) {
+export function OverviewArranging(props: { items: readonly ArrangedItem<UIPlace>[]; section?: SectionId; guided: boolean; toggleExpanded?: () => void; onDone?: () => void }) {
   return (
     <Suspense fallback={null}>
       <OverviewArrange {...props} />

@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type ModelPatch struct {
@@ -30,8 +32,10 @@ type ModelPatch struct {
 	ConfigDir json.RawMessage `json:"config_dir"`
 	// Orchestrator: Planner & Executor role overrides when Model is an Antigravity Orchestrator model.
 	Orchestrator json.RawMessage `json:"orchestrator"`
-	// Candidates: an extension's purpose only (#10398): {mode, custom}, or null for the extension's own lists.
+	// Candidates is {mode, custom} for an API purpose, or null to use only its binding (an extension's own lists).
 	Candidates json.RawMessage `json:"candidates"`
+	// Fallbacks is a launcher purpose's optional ordered backup model chain; null or [] clears it.
+	Fallbacks json.RawMessage `json:"fallbacks"`
 	// Pool: optional node execution pool reference for core purposes (purpose_pools.go); null or "" clears it.
 	Pool json.RawMessage `json:"pool"`
 	// Disabled switches a purpose off (true) or back on (false or null): only one ModelPurpose.CanDisable marks
@@ -112,8 +116,9 @@ func PatchModel(b assistantwire.ModelBinding, in ModelPatch) (assistantwire.Mode
 }
 
 var (
-	errInboxAgentLauncher = i18n.Err("assistant-models.err_inbox_agent_launcher")
-	errLarkAgentLauncher  = i18n.Err("assistant-models.err_lark_agent_launcher")
+	errInboxAgentLauncher   = i18n.Err("assistant-models.err_inbox_agent_launcher")
+	errLarkAgentLauncher    = i18n.Err("assistant-models.err_lark_agent_launcher")
+	errOrchestratorOverride = i18n.Err("rpc-errors.orchestrator_override_unsupported")
 )
 
 // headlessPurpose reports whether p launches an assistant-style headless conversation (assistant, assistant.main,
@@ -122,12 +127,21 @@ func headlessPurpose(p ModelPurpose) bool {
 	return p.Kind == "launcher" && (p.LaunchForm() == "headless" || p.CategoryID == "assistant")
 }
 
+// The agy@ namespace belongs to node-managed accounts. A shell entry or a
+// configured wrapper cannot claim one by name, even if it reports a supported agent.
+func validProfileOrigin(l proto.Launcher, agent string) bool {
+	if l.Source != proto.AgyProfileSource && !strings.HasPrefix(l.Name, "agy@") {
+		return true
+	}
+	return l.IsAgyProfile() && agent == "agy" && !l.RemoteAgent && l.External == nil && l.Path == "" && l.ShellKind == ""
+}
+
 // inboxLauncherCompatible reports whether one machine's launcher entry l (running resolved agent) is allowed to
 // execute the Inbox AI twin (origin:inbox). Only non-runtime Claude Code, Codex, and TRAE CLI launchers, plus a
 // verified built-in Antigravity companion that explicitly advertises InboxPolicy, are permitted.
 func inboxLauncherCompatible(l proto.Launcher, agent string) bool {
 	src := compat.Source(l.Source)
-	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
+	if src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp || !validProfileOrigin(l, agent) {
 		return false
 	}
 	if RuntimeSource(l.Source) {
@@ -219,6 +233,9 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 	if ExternalProvider(v.ID) {
 		return false // a persisted main-chat pick is not a purpose configuration
 	}
+	if v.Kind == proto.KindFallback {
+		return c.fallbackProviderCompatibleWith(p, v, nil, stored, nil, false)
+	}
 	if src := compat.Source(v.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 		return p.ID == "agent.new" // desktop apps only open interactive new sessions, never headless or model.run
 	}
@@ -237,9 +254,9 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 		// says to choose one.
 		managed := false
 		for _, l := range stored {
-			if v.ID == "launcher."+l.Name {
+			if v.ID == "launcher."+l.Name && c.RegisteredOn(l, p.MachineID) {
 				managed = true
-				compatible = MessagesAPI(l.API) || modelRunAgentSupported(l.AgentType()) && (p.MachineID == "" || c.ScopeReason(l, p.MachineID) == "")
+				compatible = !l.Local && MessagesAPI(l.API) || modelRunAgentSupported(l.AgentType()) && (p.MachineID == "" || c.ScopeReason(l, p.MachineID) == "")
 				break
 			}
 		}
@@ -251,7 +268,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 					compatible = slices.Contains(v.modelRunMachines, p.MachineID)
 				}
 			} else {
-				compatible = modelRunSourceSupported(v.Source, v.Agent, v.builtinCompanion || v.modelRun) &&
+				compatible = v.modelRunSupported() &&
 					(p.MachineID == "" || len(v.Machines) == 0 || slices.Contains(v.Machines, p.MachineID))
 			}
 		}
@@ -270,6 +287,10 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 			// Older nodes can run TRAE for Inbox only. Require an advertised assistant backend on the target.
 			if dispatchcap.UsesChatModes(v.Agent) {
 				compatible = !RuntimeSource(v.Source) && traexChatPurpose(p.ID) && (slices.Contains(v.assistantMachines, p.MachineID) || p.MachineID == "" && len(v.assistantMachines) > 0)
+				break
+			}
+			if v.Agent == "cursor" {
+				compatible = !RuntimeSource(v.Source) && dispatchcap.CursorAssistantPurpose(p.ID) && (slices.Contains(v.assistantMachines, p.MachineID) || p.MachineID == "" && len(v.assistantMachines) > 0)
 				break
 			}
 			compatible = dispatchcap.HeadlessAgent(v.Agent)
@@ -299,7 +320,7 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 	}
 	if compatible && p.Kind == "launcher" && p.MachineID != "" {
 		for _, l := range stored {
-			if v.ID == "launcher."+l.Name {
+			if v.ID == "launcher."+l.Name && c.RegisteredOn(l, p.MachineID) {
 				compatible = c.ScopeReason(l, p.MachineID) == ""
 				break
 			}
@@ -311,10 +332,15 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 // ModelLauncherCompatible applies the shared provider rule to the current, merged launcher on one machine. Unlike
 // the global discovery table, this includes new shell launchers, hub.json wrappers and a runtime's current caps.
 func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.ConfiguredLauncher, stored []StoredLauncher) bool {
+	if !validProfileOrigin(l.Launcher, cmp.Or(l.AgentType, l.Agent)) {
+		return false
+	}
 	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource {
 		return p.ID == "assistant" && p.MachineID != "" && ExternalLauncherError(l.Launcher) == nil
 	}
-	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun}
+	// A local launcher registered on another computer says nothing of this computer's launcher of the name.
+	stored = slices.DeleteFunc(slices.Clone(stored), func(s StoredLauncher) bool { return !c.RegisteredOn(s, p.MachineID) })
+	v := ModelProvider{ID: "launcher." + l.Name, Kind: "launcher", Source: l.Source, Agent: cmp.Or(l.AgentType, l.Agent), Model: l.Model, PermissionModes: l.PermissionModes, builtinCompanion: l.BuiltinCompanion, modelRun: l.ModelRun, remoteAgent: l.RemoteAgent, driver: l.Driver}
 	for _, managed := range stored {
 		if managed.Name == l.Name {
 			v.Kind, v.API = managed.Kind, managed.API
@@ -328,6 +354,9 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 		v.Agent = viewAgent(LauncherView{Name: l.Name, Agent: v.Agent})
 	}
 	if dispatchcap.UsesChatModes(v.Agent) && dispatchcap.UsesChatModes(l.Agent) && l.Assistant && !RuntimeSource(l.Source) {
+		v.assistantMachines = []string{cmp.Or(p.MachineID, "_")}
+	}
+	if v.Agent == "cursor" && l.Agent == "cursor" && l.Assistant && !RuntimeSource(l.Source) {
 		v.assistantMachines = []string{cmp.Or(p.MachineID, "_")}
 	}
 	runtime := RuntimeSource(l.Source)
@@ -392,7 +421,8 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	}
 	var seen []proto.Launcher
 	foundMachine := false
-	for _, m := range s.ZshrcLaunchers(ctx, false) {
+	launchers, devices := s.zshrcLaunchersRead(ctx, false)
+	for _, m := range launchers {
 		if m.MachineID == machine {
 			seen = m.Launchers
 			foundMachine = true
@@ -417,7 +447,7 @@ func (s *Component) TargetMachineLauncher(ctx context.Context, machine, name str
 	cachedKnown := foundMachine && (name == "claude" || managedInScope || slices.ContainsFunc(seen, func(l proto.Launcher) bool { return l.Name == name }))
 	_, snapshot := inheritanceSnapshotFrom(ctx)
 	if cachedKnown || snapshot {
-		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false)); ok || snapshot {
+		if l, ok := find(s.pickerLaunchersSeen(ctx, machine, seen, false, devices...)); ok || snapshot {
 			return l, ok
 		}
 	}
@@ -520,6 +550,9 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 	if ExternalProvider(v.ID) {
 		return false
 	}
+	if v.Kind == proto.KindFallback {
+		return c.fallbackProviderCompatibleWith(p, v, nil, stored, nil, true)
+	}
 	if src := compat.Source(v.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 		return p.ID == "agent.new"
 	}
@@ -556,6 +589,10 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 			return traexChatPurpose(p.ID) && !RuntimeSource(v.Source) && len(v.assistantMachines) > 0 &&
 				(p.MachineID == "" || !slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantMachines, p.MachineID))
 		}
+		if v.Agent == "cursor" {
+			return dispatchcap.CursorAssistantPurpose(p.ID) && !RuntimeSource(v.Source) && len(v.assistantMachines) > 0 &&
+				(p.MachineID == "" || !slices.Contains(v.Machines, p.MachineID) || slices.Contains(v.assistantMachines, p.MachineID))
+		}
 		if !dispatchcap.HeadlessAgent(v.Agent) {
 			return false
 		}
@@ -574,6 +611,9 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 
 func (c *Component) InboxModelCheckAgentAllowed(ctx context.Context, machine, name, agent string) bool {
 	l, ok := c.TargetMachineLauncher(ctx, machine, name)
+	if strings.HasPrefix(name, "agy@") {
+		return ok && inboxLauncherCompatible(l.Launcher, agent)
+	}
 	if ok {
 		if src := compat.Source(l.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp {
 			return false
@@ -639,9 +679,46 @@ func (c *Component) ReviewCodeModelCheckAgentAllowed(ctx context.Context, machin
 	return l.BuiltinCompanion || src == proto.HostAgy || src == "persona" && c.machineHasAgyCompanion(ctx, machine)
 }
 
+// A Main chat may still run on the previous default computer, or have a later active
+// segment. Only its own session can establish which role settings that chat accepts.
+func (s *Component) mainRoleTarget(ctx context.Context, machine, provider string) (string, string) {
+	cfg := s.host.Settings(ctx)
+	if cfg.main == "" || cfg.mainRouteMachine == "" {
+		return machine, ""
+	}
+	machine, sid := cfg.mainRouteMachine, cfg.main
+	conversation, err := s.host.LogicalPickConversation(ctx, machine, sid)
+	if err != nil {
+		return machine, ""
+	}
+	if conversation != nil {
+		if active, ok := conversation.Active(); ok {
+			if active.Launcher != "" && LauncherProvider(active.Launcher) != provider {
+				return active.MachineID, ""
+			}
+			return active.MachineID, active.SessionID
+		}
+	}
+	if row, ok := s.host.Session(ctx, machine, sid); ok && row.Launcher != "" && LauncherProvider(row.Launcher) != provider {
+		return machine, ""
+	}
+	return machine, sid
+}
+
 func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assistantwire.ModelBinding, providers []ModelProvider) error {
 	if err := checkExternalPurpose(b); err != nil {
 		return err
+	}
+	var roles *proto.OrchestratorConfig
+	var sessionID string
+	if p.LaunchForm() == "headless" {
+		roles = b.Orchestrator.Ptr()
+		if roles != nil && p.ID == PurposeMain {
+			p.MachineID, sessionID = s.mainRoleTarget(ctx, p.MachineID, b.Provider)
+		}
+		if p.MachineID == "" {
+			roles = nil // an online catalog candidate cannot speak for an unbound purpose
+		}
 	}
 	var provider *ModelProvider
 	for i := range providers {
@@ -653,6 +730,8 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 	if p.ID == kb.PurposeMeetingRoom && !s.roomClaudeCode(ctx, p.MachineID, b.Provider, providers) {
 		return errMeetingRoomClaudeOnly // before anything else: Codex, a runtime, a Responses or Chat connection
 	}
+	// New Agents' default on a runtime's launcher the provider list leaves out (agentNewProvider).
+	runtimeAgentDefault := false
 	if headlessPurpose(p) && p.MachineID != "" {
 		// Model settings and the picker share the current machine's merged launchers, not the global discovery cache.
 		name, isLauncher := strings.CutPrefix(b.Provider, "launcher.")
@@ -674,6 +753,13 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			fitCtx = context.WithValue(ctx, InboxAssistantFitKey{}, true)
 		}
 		r := s.MainChatFitState(fitCtx, p.MachineID, name, false)
+		// An older node treats a roles-only check as --model "". Never send
+		// one to a shell wrapper, even if it reports an Antigravity agent.
+		if roles != nil && b.Model == "" && !slices.ContainsFunc(r.Launchers, func(l assistantwire.ConfiguredLauncher) bool {
+			return l.Name == name && l.Agent == "agy" && (l.BuiltinCompanion || compat.Source(l.Source) == proto.HostAgy)
+		}) {
+			roles = nil
+		}
 		switch r.Fit {
 		case MainChatGone:
 			return i18n.Err("assistant-models.err_provider_missing")
@@ -686,9 +772,16 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			}
 			return r.refusal
 		}
-		// A launcher the machine's list could not confirm still runs an ordinary headless purpose: an unreadable list is
-		// not proof of a miss (#6884). Only the Inbox AI twin and the Lark agent, whose launchers must be checked
-		// compatible, require the purpose's own list to name it (#19060).
+		// A task can synthesize a placeholder during a discovery outage (#6884).
+		// A managed account still needs a matching entry on this computer.
+		if !r.Verified && strings.HasPrefix(p.ID, "task.") && strings.HasPrefix(name, "agy@") {
+			check := p
+			check.Effective = b
+			if !s.purposeMachineOffers(ctx, check) {
+				return i18n.Err("assistant-models.err_provider_missing")
+			}
+		}
+		// The Inbox AI twin and the Lark agent require the purpose's own list to name the launcher (#19060).
 		if !r.Verified && (p.ID == PurposeAgent || p.ID == PurposeLarkAgent) {
 			if provider != nil {
 				if !slices.Contains(p.ProviderIDs, b.Provider) {
@@ -706,10 +799,18 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			}
 		}
 	} else {
+		// The provider list leaves out a runtime's launchers (listedRCLauncher): New Agents may default to one a
+		// computer's New Agent picker offers (#44338), as the main chat may (#11772). The picker's description of it
+		// stands in for the provider below (model probe, effort, permission mode).
+		if provider == nil && p.ID == "agent.new" {
+			if provider = s.agentNewProvider(ctx, b.Provider, p.MachineID); provider != nil {
+				runtimeAgentDefault = true
+			}
+		}
 		if provider == nil {
 			return i18n.Err("assistant-models.err_provider_missing")
 		}
-		if !slices.Contains(p.ProviderIDs, b.Provider) {
+		if !runtimeAgentDefault && !slices.Contains(p.ProviderIDs, b.Provider) {
 			return purposeUnsupportedError(p.ID)
 		}
 	}
@@ -814,7 +915,7 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 		}
 		// Claude's desktop app has no command to probe: its node checks the model id at the start, and the app takes
 		// the model through its session's settings (models_desktop.go).
-		if b.Model != "" && !s.desktopAppProvider(ctx, b.Provider) {
+		if (b.Model != "" || roles != nil) && !s.desktopAppProvider(ctx, b.Provider) && (provider == nil || provider.Kind != proto.KindFallback) {
 			machine := ""
 			if p.MachineID == "" {
 				// Like the model picker, unbound purposes use an online candidate;
@@ -822,7 +923,7 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 				machine, _ = s.pickMachine(ctx, provider.Machines, "")
 			} else if _, ok := s.host.Device(ctx, p.MachineID); ok {
 				machine = p.MachineID
-			} else if provider != nil && len(provider.Machines) > 0 {
+			} else if roles == nil && provider != nil && len(provider.Machines) > 0 {
 				if _, ok := s.host.Device(ctx, provider.Machines[0]); ok {
 					machine = provider.Machines[0]
 				}
@@ -835,9 +936,32 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 				if headlessPurpose(p) {
 					params["purpose"] = "assistant"
 				}
+				// Older nodes only check --model. A role preflight can veto the
+				// edit, never attest that a future session will accept the roles.
+				if roles != nil {
+					params["orchestrator"] = roles
+					if sessionID != "" {
+						params["session_id"] = sessionID
+					}
+				}
 				name := strings.TrimPrefix(b.Provider, "launcher.")
 				if err := s.host.Call(ctx, machine, assistantwire.DeviceLaunchersModelCheck, s.launcherParams(ctx, machine, name, params), &result); err != nil {
+					var refusal *rpc.Error
+					if roles != nil && errors.As(err, &refusal) {
+						switch refusal.Code {
+						case proto.CodeOrchestratorOverrideUnsupported:
+							return errOrchestratorOverride
+						case "invalid_orchestrator_model":
+							return i18n.Err("assistant-models.err_orchestrator_role")
+						}
+					}
+					if b.Model == "" {
+						return nil // no base model to verify, and no confirmed role refusal
+					}
 					return i18n.Err("assistant-models.err_check_model", i18n.Args{"error": i18n.Localize(err, s.RequestCtxLang(ctx))})
+				}
+				if b.Model == "" {
+					return nil // the agent field belongs to the base model probe
 				}
 				switch p.ID {
 				case PurposeAgent:
@@ -849,7 +973,9 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 						return errLarkAgentLauncher
 					}
 				case "agent.new":
-					if result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
+					// A runtime's launcher answers with its own agent (kiro, dsh…), the one its picker entry names.
+					runtimeAgent := runtimeAgentDefault && result.Agent != "" && result.Agent == provider.Agent
+					if !runtimeAgent && result.Agent != "claude" && result.Agent != "codex" && result.Agent != "agy" && result.Agent != "omp" && result.Agent != "traex" {
 						return i18n.Err("assistant-models.err_agent_launcher")
 					}
 				case kb.PurposeMeetingRoom:
@@ -942,5 +1068,127 @@ func (c *Component) ProviderModelUses(ctx context.Context, provider string) ([]s
 		}
 		uses = append(uses, p.Name)
 	}
+	for _, mp := range ModelPurposes {
+		if !launcherFallbackPurpose(mp) {
+			continue
+		}
+		rec, err := c.ModelRecord(ctx, mp.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, fb := range rec.FallbackList() {
+			if fb.Provider == provider {
+				p, err := c.ModelPurposeDef(ctx, mp.ID)
+				if err != nil {
+					return nil, err
+				}
+				if !slices.Contains(uses, p.Name) {
+					uses = append(uses, p.Name)
+				}
+				break
+			}
+		}
+	}
+	for _, ref := range fallback.DirectReferences(managedLaunchersOf(c.StoredLaunchers(ctx)), provider) {
+		if !slices.Contains(uses, ref) {
+			uses = append(uses, ref)
+		}
+	}
 	return uses, nil
+}
+
+func (c *Component) fallbackProviderCompatibleWith(p ModelPurpose, v ModelProvider, providers []ModelProvider, stored []StoredLauncher, roomHere []assistantwire.ConfiguredLauncher, typeOnly bool) bool {
+	if p.Kind == "plugin" || p.ID == PurposeReviewPlan {
+		return false
+	}
+	name, ok := strings.CutPrefix(v.ID, "launcher.")
+	if !ok || name == "" {
+		return false
+	}
+	targets := fallback.Expand(managedLaunchersOf(stored), name, "", "")
+	if len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		sub, found := lookupFallbackSubProvider(t.Provider, providers, stored)
+		if !found {
+			continue
+		}
+		if p.Kind == "api" && !fallbackDirectAPITarget(sub, stored) {
+			continue // direct-API fallback chains never silently degrade into CLI model.run
+		}
+		if p.ID == kb.PurposeMeetingRoom {
+			here, ok, isolatedRuntime := onRoomMachine(sub, stored, roomHere)
+			if !ok {
+				continue
+			}
+			if isolatedRuntime {
+				here.guestMachines = []string{cmp.Or(p.MachineID, "_")}
+				here.Agent = ""
+			}
+			sub = here
+		}
+		if typeOnly {
+			if c.purposeProviderTypeCompatible(p, sub, stored) {
+				return true
+			}
+		} else if c.ModelProviderCompatible(p, sub, stored) {
+			return true
+		}
+	}
+	return false
+}
+
+func fallbackDirectAPITarget(sub ModelProvider, stored []StoredLauncher) bool {
+	if sub.Kind == "api" {
+		if strings.HasPrefix(sub.ID, "legacy.") {
+			return fallback.IsKnownLegacyProvider(sub.ID) && sub.HasKey
+		}
+		return true
+	}
+	if sub.Kind == "launcher" {
+		if name, ok := strings.CutPrefix(sub.ID, "launcher."); ok {
+			for _, l := range stored {
+				if l.Name == name {
+					return MessagesAPI(l.API) && l.LaunchBaseURL() != "" && (sub.HasKey || l.KeySealed != "")
+				}
+			}
+		}
+	}
+	return false
+}
+
+func lookupFallbackSubProvider(id string, providers []ModelProvider, stored []StoredLauncher) (ModelProvider, bool) {
+	for _, p := range providers {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	if strings.HasPrefix(id, "legacy.") {
+		if len(providers) > 0 || !fallback.IsKnownLegacyProvider(id) {
+			return ModelProvider{}, false
+		}
+		return ModelProvider{ID: id, Kind: "api", API: "messages", HasKey: true}, true
+	}
+	name, ok := strings.CutPrefix(id, "launcher.")
+	if !ok || name == "" || proto.IsExternalLauncher(name) {
+		return ModelProvider{}, false
+	}
+	for _, l := range stored {
+		if l.Name == name {
+			if l.Kind == proto.KindFallback {
+				return ModelProvider{}, false
+			}
+			kind := cmp.Or(l.Kind, "launcher")
+			apiName := l.API
+			if kind == "api" && apiName == "" {
+				apiName = "messages"
+			}
+			return ModelProvider{ID: id, Name: cmp.Or(l.DisplayName, l.Name), Kind: kind, Source: "persona", Agent: l.AgentType(), API: apiName, Model: l.Model, HasKey: l.KeySealed != ""}, true
+		}
+	}
+	if len(providers) == 0 && name == "claude" {
+		return ModelProvider{ID: id, Name: name, Kind: "launcher", Source: "builtin", Agent: "claude"}, true
+	}
+	return ModelProvider{}, false
 }

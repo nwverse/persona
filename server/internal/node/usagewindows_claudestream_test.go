@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -7,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 )
 
 // claudeRateLimitLine is a rate_limit_event as Claude Code 2.1.330 printed it after a reply (stream-json, a
@@ -21,52 +26,6 @@ func claudeRateLimitLine(now time.Time, fiveHour, week float64) []byte {
 		r5, fiveHour, r5, week, r7)
 }
 
-func TestParseClaudeRateLimitEventReadsBothWindows(t *testing.T) {
-	now := time.Date(2026, 11, 22, 4, 0, 0, 0, time.UTC)
-	a, ok := parseClaudeRateLimitEvent(claudeRateLimitLine(now, 0.12, 0.29), now)
-	if !ok {
-		t.Fatal("a rate_limit_event with unifiedWindows read as nothing")
-	}
-	if a.Provider != "claude" || a.Name != "Claude" || !a.SampledAt.Equal(now) || len(a.Windows) != 2 {
-		t.Fatalf("account: %+v", a)
-	}
-	want := []struct {
-		label   string
-		minutes int
-		used    float64
-		resets  time.Time
-	}{{"5h", 300, 12, now.Add(2 * time.Hour)}, {"7d", 10080, 29, now.Add(4 * 24 * time.Hour)}}
-	for i, w := range want {
-		got := a.Windows[i]
-		// 0.29 * 100 is 28.999999999999996 in floating point: the reading is rounded, as a gateway's used_ratio is.
-		if got.Label != w.label || got.WindowMinutes != w.minutes || got.UsedPercent != w.used ||
-			got.ResetsAt == nil || !got.ResetsAt.Equal(w.resets) {
-			t.Errorf("window %d: %+v, want %+v", i, got, w)
-		}
-	}
-}
-
-func TestParseClaudeRateLimitEventIgnoresWhatIsNotAWindow(t *testing.T) {
-	now := time.Date(2026, 11, 22, 4, 0, 0, 0, time.UTC)
-	future, past := now.Add(time.Hour).Unix(), now.Add(-time.Minute).Unix()
-	for name, line := range map[string]string{
-		"another event":                 `{"type":"result","subtype":"success"}`,
-		"not JSON":                      `{"type":"rate_limit_event"`,
-		"no unified windows (API key)":  `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour"}}`,
-		"no utilization":                fmt.Sprintf(`{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"resetsAt":%d}}}}`, future),
-		"only a window it does not map": fmt.Sprintf(`{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day_opus":{"utilization":0.5,"resetsAt":%d}}}}`, future),
-		"every window already reset":    fmt.Sprintf(`{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":%d}}}}`, past),
-	} {
-		if a, ok := parseClaudeRateLimitEvent([]byte(line), now); ok {
-			t.Errorf("%s: read as %+v", name, a)
-		}
-	}
-	over := fmt.Sprintf(`{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":1.4,"resetsAt":%d}}}}`, future)
-	if a, ok := parseClaudeRateLimitEvent([]byte(over), now); !ok || a.Windows[0].UsedPercent != 100 {
-		t.Errorf("a window past its limit: %+v %v, want 100%%", a, ok)
-	}
-}
-
 func TestClaudeStreamUsageKeepsTheNewestSamplePerLauncher(t *testing.T) {
 	n := &Node{home: t.TempDir(), dir: t.TempDir()}
 	now := time.Now().Truncate(time.Second)
@@ -79,7 +38,7 @@ func TestClaudeStreamUsageKeepsTheNewestSamplePerLauncher(t *testing.T) {
 		t.Helper()
 		n.usageWin.mu.Lock()
 		defer n.usageWin.mu.Unlock()
-		a, ok := n.usageWin.accounts[claudeStreamUsageKey(launcher, configDir)]
+		a, ok := n.usageWin.accounts[usagequota.ClaudeStreamUsageKey(launcher, configDir)]
 		if !ok {
 			t.Fatalf("no source for %q / %q", launcher, configDir)
 		}
@@ -91,7 +50,7 @@ func TestClaudeStreamUsageKeepsTheNewestSamplePerLauncher(t *testing.T) {
 	if got, other := used("claude-work", ""), used("claude", "private"); got != 50 || other != 70 {
 		t.Errorf("other sources: %v%% and %v%%, want 50%% and 70%%", got, other)
 	}
-	if claudeStreamUsageKey("", "") != claudeStreamUsageKey("claude", "") {
+	if usagequota.ClaudeStreamUsageKey("", "") != usagequota.ClaudeStreamUsageKey("claude", "") {
 		t.Error("a conversation without a launcher name is not the built-in claude's source")
 	}
 	if snap := n.usageSnapshot(); !snap.Enabled || len(snap.Accounts) != 3 {
@@ -145,7 +104,7 @@ func TestReadAssistantFeedsClaudeStreamUsage(t *testing.T) {
 		`{"type":"result","subtype":"success"}`,
 	}, "\n")+"\n"))
 	n.usageWin.mu.Lock()
-	a, ok := n.usageWin.accounts[claudeStreamUsageKey("claude-work", "private")]
+	a, ok := n.usageWin.accounts[usagequota.ClaudeStreamUsageKey("claude-work", "private")]
 	n.usageWin.mu.Unlock()
 	if !ok || len(a.Windows) != 2 || a.Windows[0].UsedPercent != 42 || a.Windows[1].UsedPercent != 7 {
 		t.Fatalf("the stream's rate_limit_event did not reach the usage windows: %+v %v", a, ok)
@@ -190,7 +149,7 @@ func TestClaudeStreamUsagePopulatesLocalPlan(t *testing.T) {
 	defer n.usageWin.mu.Unlock()
 	check := func(launcher, cfg, wantPlan, wantName string) {
 		t.Helper()
-		a, ok := n.usageWin.accounts[claudeStreamUsageKey(launcher, cfg)]
+		a, ok := n.usageWin.accounts[usagequota.ClaudeStreamUsageKey(launcher, cfg)]
 		if !ok {
 			t.Fatalf("missing account for (%q, %q)", launcher, cfg)
 		}
@@ -224,8 +183,8 @@ func TestClaudeStreamUsageDoesNotLeakPlanAcrossDefaultAndPrivateProfiles(t *test
 	n.claudeStreamUsage("claude", "default", claudeRateLimitLine(now, 0.30, 0.15), now)
 
 	n.usageWin.mu.Lock()
-	privateAcct := n.usageWin.accounts[claudeStreamUsageKey("claude", "")]
-	defaultAcct := n.usageWin.accounts[claudeStreamUsageKey("claude", "default")]
+	privateAcct := n.usageWin.accounts[usagequota.ClaudeStreamUsageKey("claude", "")]
+	defaultAcct := n.usageWin.accounts[usagequota.ClaudeStreamUsageKey("claude", "default")]
 	n.usageWin.mu.Unlock()
 
 	if privateAcct.Plan != "" || privateAcct.Name != "Claude" {
@@ -245,8 +204,8 @@ func TestClaudeStreamUsageDoesNotLeakPlanAcrossDefaultAndPrivateProfiles(t *test
 	n.claudeStreamUsage("claude", "default", claudeRateLimitLine(later, 0.35, 0.18), later)
 
 	n.usageWin.mu.Lock()
-	privateAcct = n.usageWin.accounts[claudeStreamUsageKey("claude", "")]
-	defaultAcct = n.usageWin.accounts[claudeStreamUsageKey("claude", "default")]
+	privateAcct = n.usageWin.accounts[usagequota.ClaudeStreamUsageKey("claude", "")]
+	defaultAcct = n.usageWin.accounts[usagequota.ClaudeStreamUsageKey("claude", "default")]
 	n.usageWin.mu.Unlock()
 
 	if privateAcct.Plan != "pro" || privateAcct.Name != "Claude Pro" {
@@ -269,14 +228,14 @@ func TestClaudeStreamAndCLIShareHashedAccountKey(t *testing.T) {
 	n.claudeStreamUsage("claude", "default", claudeRateLimitLine(now, 0.25, 0.12), now)
 
 	n.usageWin.mu.Lock()
-	streamAcct := n.usageWin.accounts[claudeStreamUsageKey("claude", "default")]
+	streamAcct := n.usageWin.accounts[usagequota.ClaudeStreamUsageKey("claude", "default")]
 	n.usageWin.mu.Unlock()
 
-	local := readClaudeLocalPlan(claudeGlobalConfigPath(home, ""))
-	if streamAcct.AccountKey == "" || streamAcct.AccountKey != local.accountKey {
-		t.Fatalf("stream AccountKey = %q, want %q", streamAcct.AccountKey, local.accountKey)
+	local := orchestrator.ReadClaudeLocalPlan(usagequota.ClaudeGlobalConfigPath(home, ""))
+	if streamAcct.AccountKey == "" || streamAcct.AccountKey != local.AccountKey() {
+		t.Fatalf("stream AccountKey = %q, want %q", streamAcct.AccountKey, local.AccountKey())
 	}
-	if streamAcct.SourceKey != claudeStreamUsageKey("claude", "default") {
+	if streamAcct.SourceKey != usagequota.ClaudeStreamUsageKey("claude", "default") {
 		t.Fatalf("stream SourceKey = %q", streamAcct.SourceKey)
 	}
 	if strings.Contains(streamAcct.AccountKey, "acct-uuid-1") || strings.Contains(streamAcct.AccountKey, "alice") {

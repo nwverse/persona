@@ -3,17 +3,14 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,7 +40,7 @@ func (s *Service) dispatchTasks(ctx context.Context, ref a2aRef) ([]dispatchTask
 		if task.Launch == nil {
 			continue
 		}
-		if task.target() == ref {
+		if task.Target() == ref {
 			child = true
 		}
 		if task.Owner == caller.Owner && s.a2aTaskVisible(ctx, cfg, caller, task) {
@@ -54,44 +51,12 @@ func (s *Service) dispatchTasks(ctx context.Context, ref a2aRef) ([]dispatchTask
 	return tasks, child, nil
 }
 
-type dispatchA2AStart struct {
-	store a2aStore
-	task  *a2aTask
-}
+type dispatchA2AStart = a2ahop.DispatchStart
 
-// admitDispatchA2A answers a retry by requestID with its task, or admits a new dispatch and records it: one within the
-// caller's limits, to a computer that is online, which dispatchStartRefusal did not refuse (refused, worked out before
-// the lock so that no launcher list is read under it).
+// admitDispatchA2A delegates dispatch_start deduplication, capacity/stop-loss/budget admission,
+// and atomic A2A task creation to the single a2ahop engine admission boundary.
 func (s *Service) admitDispatchA2A(ctx context.Context, from a2aRef, target, requestID, prompt string, launch a2aLaunch, now time.Time, refused error, surface string) (*dispatchA2AStart, bool, error) {
-	s.dispatch.admit.Lock()
-	defer s.dispatch.admit.Unlock()
-	digest := sha256.Sum256([]byte(prompt))
-	launch.PromptHash = hex.EncodeToString(digest[:])
-	if requestID != "" {
-		if st, err := s.a2aStore(); err == nil {
-			caller := a2aSessionCaller(from)
-			row, err := decodeA2A(st.A2ARequest(ctx, caller.Owner, requestID))
-			if row != nil || err != nil {
-				cfg := s.a2aConfig(ctx)
-				if !s.a2aToolAllowed(ctx, cfg, from) || row != nil && !s.a2aTaskEndpointAllowed(ctx, cfg, row.target(), row) {
-					return nil, false, errA2AUnavailable
-				}
-				launch.Dispatch, launch.Subagent = true, true
-				row, err := a2aCheckRetry(row, err, a2aRef{Machine: target}, "", prompt, true, &launch)
-				return &dispatchA2AStart{store: st, task: row}, true, err
-			}
-		}
-	}
-	if err := s.checkDispatchCapacity(ctx, from, now, surface); err != nil {
-		return nil, false, err
-	}
-	if dev, ok := s.machineByName(ctx, target); !ok || !dev.Online && !dev.Reachable {
-		return nil, false, fmt.Errorf("%s is offline; nothing was started", target)
-	}
-	if refused != nil {
-		return nil, false, refused
-	}
-	return s.prepareDispatchA2A(ctx, from, target, requestID, prompt, launch)
+	return s.a2aHop.AdmitDispatch(ctx, from, target, requestID, prompt, launch, now, refused, surface)
 }
 
 func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now time.Time, surface string) error {
@@ -130,114 +95,30 @@ func (s *Service) dispatchLimit(ctx context.Context) (int, string) {
 	}
 	free := 0
 	for _, c := range s.rankedAdmissionCandidates(ctx, "", func(d Device) bool {
-		return !s.isHubDevice(ctx, d) && len(admissionline.DedicatedCapabilitiesFor(cfg, d.ID, s.canonical)) == 0
+		return len(admissionline.DedicatedCapabilitiesFor(cfg, d.ID, s.canonical)) == 0
 	}) {
 		free += c.score.FreeSlots()
 	}
 	return dispatchlimit.AdvertisedHeadroom(configured, free)
 }
 
-func (s *Service) prepareDispatchA2A(ctx context.Context, from a2aRef, target, requestID, prompt string, launch a2aLaunch) (*dispatchA2AStart, bool, error) {
-	st, err := s.a2aStore()
-	if err != nil {
-		// Managers without the A2A store retain the legacy dispatch path.
-		return nil, false, nil
-	}
-	caller := a2aSessionCaller(from)
-	to := a2aRef{target, newStartSessionID()}
-	cfg := s.a2aConfig(ctx)
-	if !s.a2aToolAllowed(ctx, cfg, from) || !s.a2aEndpointAllowed(ctx, cfg, to, true) {
-		return nil, false, errA2AUnavailable
-	}
-	if requestID == "" {
-		requestID = randomHex(16)
-	}
-	if !relaypriority.ValidA2AID(requestID) {
-		return nil, false, errA2AInvalid
-	}
-	launch.Dispatch, launch.Pending, launch.Subagent = true, true, true
-	now := time.Now().UTC()
-	task := &a2aTask{
-		A2ARow: db.A2ARow{ID: randomHex(16), Owner: caller.Owner, Request: requestID, Context: randomHex(16),
-			TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: from.Machine, SourceSession: from.Session},
-		a2aBody: a2aBody{Wake: true, Launch: &launch},
-	}
-	task.append(a2aEvent{ID: requestID, Kind: "message", Text: relaypriority.CleanText(prompt), State: a2aSubmitted, Delivery: a2aSending, Attempted: now})
-	task.Body, err = json.Marshal(task.a2aBody)
-	if err != nil {
-		return nil, false, err
-	}
-	row, err := decodeA2A(st.A2ACreate(ctx, task.A2ARow))
-	row, err = a2aCheckRetry(row, err, to, "", prompt, true, &launch)
-	if err != nil {
-		return nil, false, err
-	}
-	s.recordA2ASubagent(row)
-	return &dispatchA2AStart{store: st, task: row}, row.ID != task.ID, nil
-}
-
 func (s *Service) finishDispatchA2A(ctx context.Context, start *dispatchA2AStart, session proto.Session, attempted bool, launchErr error) {
-	if start == nil {
-		return
-	}
-	defer s.a2aSignal()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if attempted && (startResultUnknown(launchErr) || sendUnknown(launchErr) || launchErr == nil && session.SessionID == "") {
-		if err := s.a2aReceipt(ctx, start.store, start.task.ID, 1, a2aUncertain); err != nil {
-			s.logf("dispatch A2A %s: %v", start.task.ID, err)
-		}
-		return
-	}
-	why := session.StartError // a definite failure's reason, on the A2A task as the caller was told it
-	if launchErr != nil {
-		why = launchErr.Error()
-	}
-	for range 5 {
-		task, err := decodeA2A(start.store.A2AGet(ctx, start.task.ID))
-		if err == nil && task != nil && task.Launch.Pending {
-			err = s.a2aLaunched(ctx, start.store, task, session, launchErr != nil || session.StartError != "", why)
-		}
-		if errors.Is(err, errA2AConflict) {
-			continue
-		}
-		if err != nil {
-			s.logf("dispatch A2A %s: %v", start.task.ID, err)
-		}
-		return
-	}
+	s.a2aHop.FinishDispatch(ctx, start, session, attempted, launchErr)
 }
 
 func dispatchA2AStatus(t *a2aTask) string {
-	if t.Disconnected && !relaypriority.A2ATerminal(t.State) {
-		return "computer offline"
-	}
-	switch t.State {
-	case a2aSubmitted, a2aWorking:
-		return "working"
-	case a2aInput:
-		return "waiting for your input"
-	case a2aAuth:
-		return "waiting for the user"
-	case a2aComplete:
-		return "stopped"
-	default:
-		return t.State
-	}
+	return dispatchlimit.A2AStatus(t.State, t.Disconnected, relaypriority.A2ATerminal(t.State))
 }
 
 func dispatchA2AResult(task *a2aTask, head string) string {
-	if task.State == a2aSubmitted && task.Events[0].Delivery == a2aUncertain {
-		head += " The start or first message is awaiting confirmation."
-	}
+	latest := ""
 	for i := len(task.Events) - 1; i >= 0; i-- {
-		e := task.Events[i]
-		if e.Kind == "status" && e.State == task.State && e.Text != "" {
-			head += "\n\n" + e.Text
+		if e := task.Events[i]; e.Kind == "status" && e.State == task.State && e.Text != "" {
+			latest = e.Text
 			break
 		}
 	}
-	return fmt.Sprintf("%s\n\nA2A task %s.", head, task.ID)
+	return dispatchlimit.A2AResult(task.ID, task.State, task.Events[0].Delivery, latest, head)
 }
 
 func (s *Service) readDispatchA2A(ctx context.Context, from a2aRef, task *a2aTask, wait time.Duration) (string, error) {

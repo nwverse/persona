@@ -10,7 +10,7 @@ import {
   type ConversationBinding,
 } from "../../lib/extension-conversation";
 import { closePanel, openPanel, useSidePanelHost } from "../../lib/panel";
-import { SidePanel } from "../SidePanel";
+import { SidePanel } from "../shell/overlays/SidePanel";
 import ExtensionConversationPanel from "./ExtensionConversationPanel";
 
 const chatSpies = vi.hoisted(() => ({
@@ -18,7 +18,7 @@ const chatSpies = vi.hoisted(() => ({
   lastProps: null as Record<string, unknown> | null,
 }));
 
-vi.mock("./ChatView", () => ({
+vi.mock("../shell/chat/ChatView", () => ({
   ChatView: (props: Record<string, unknown>) => {
     useEffect(() => {
       chatSpies.mounts += 1;
@@ -401,4 +401,30 @@ describe("ExtensionConversationPanel C18 everyday-user states & context scope", 
       }
     },
   );
+
+  it("ignores IME keyCode 229 and Safari/WKWebView post-compositionend Ctrl/Cmd+Enter in unbound draft", async () => {
+    const sendDraft = vi.fn().mockResolvedValue(undefined);
+    const conversation = new ExtensionConversation(origin, intent, undefined, {
+      binding: { status: "unbound" },
+      context: { title: "Weekly plan" },
+    });
+    conversation.setActions({ sendDraft });
+    conversation.setDraft("继续整理周报");
+    renderPanel(conversation);
+
+    const textarea = host.querySelector<HTMLTextAreaElement>("textarea.ext-collab-textarea")!;
+    expect(textarea).not.toBeNull();
+
+    const k229 = new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+    Object.defineProperty(k229, "keyCode", { value: 229 });
+    await act(async () => { textarea.dispatchEvent(k229); });
+    expect(sendDraft).not.toHaveBeenCalled();
+
+    await act(async () => {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "继续整理周报" }));
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(sendDraft).not.toHaveBeenCalled();
+  });
 });

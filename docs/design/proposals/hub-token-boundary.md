@@ -22,7 +22,7 @@ It worked because of four facts, each true on its own:
 | The master token is treated as the owner. It maps to a full principal with no device, and `auth` refuses it only from the internet: loopback and the LAN pass. Over loopback it counts as "the owner at this machine" and may install extensions | `lookupToken` in `server/internal/hub/devicetokens.go`; `auth` in `server/internal/hub/http.go`; `fromThisMachine` in `server/internal/hub/extensions_link.go` |
 | Everything on the hub machine runs as one account: the hub, the built-in manager, the node, the assistant's Claude, the Agents in herdr and the extensions. `hub.json` is `0600`, which keeps other accounts out and nothing else (#813) | `docs/server/agent-sandbox.md`; `scripts/deploy/hub-systemd.sh` (user units, no `User=`) |
 | The assistant starts in `bypassPermissions` with Bash, so a shell command that reads the file and calls the API asks nothing. The command gate classifies calls proxied for extensions, not a request to the hub | `docs/assistant/assistant.md`, "Assistant permission defaults" |
-| The managers cannot tell the master token from the owner's phone. The hub relays `X-Persona-Role: full` and no caller, and the assistant and devices managers check only the role | `relayHTTP` in `server/internal/hub/bus_forward.go`; `fullRole` in `server/internal/assistant/service.go` |
+| The managers cannot tell the master token from the owner's phone. The hub relays `X-Persona-Role: full` and no caller, and the assistant and devices managers check only the role | `relayHTTP` in `server/internal/hub/bus_broadcast.go`; `fullRole` in `server/internal/assistant/service.go` |
 
 The checks that do refuse the master token can be bypassed:
 
@@ -31,7 +31,7 @@ The checks that do refuse the master token can be bypassed:
   `byOwnDevice`. The only trace is a "new device paired" notification, or a log line when push is not set up.
 - **Cards** can be answered with the master token: permission, plan and question cards, "Always" included. Only
   hand-off cards refuse it (`fleetRoutesRelayed` in `server/internal/hub/fleet_link.go`, `serveChoose` in
-  `server/internal/hub/choose.go`). So an Agent with the token can approve the card its own action raised.
+  `server/internal/hub/fleet_link.go`). So an Agent with the token can approve the card its own action raised.
 - **The admin UI** needs a password session, but `personad hub admin reset-password` writes a new password straight
   into Postgres with `database_url` from `hub.json`, reading it from standard input when there is no terminal
   (`adminResetPassword` in `server/internal/hub/admin_cli.go`).

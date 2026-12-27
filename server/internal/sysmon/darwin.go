@@ -47,10 +47,23 @@ func readSystem(ctx context.Context, models *modelLookup) proto.System {
 	if n, err := unix.SysctlUint64("hw.memsize"); err == nil {
 		s.Memory = int64(n)
 	}
-	if tv, err := unix.SysctlTimeval("kern.boottime"); err == nil {
-		s.BootTime = tv.Sec
-	}
+	s.BootTime = bootTimeUnix()
 	return s
+}
+
+// BootTime returns the operating system boot time in UTC, or the zero Time when unavailable.
+func BootTime() time.Time {
+	if sec := bootTimeUnix(); sec > 0 {
+		return time.Unix(sec, 0).UTC()
+	}
+	return time.Time{}
+}
+
+func bootTimeUnix() int64 {
+	if tv, err := unix.SysctlTimeval("kern.boottime"); err == nil && tv.Sec > 0 {
+		return tv.Sec
+	}
+	return 0
 }
 
 // macModel is this process's model name lookup: a resident node makes a new Node, and so reads the system again, for
@@ -257,6 +270,7 @@ func (c *darwinCollector) Sample(now time.Time) proto.MetricSample {
 		s.DiskUsed, s.DiskTotal = v[0].Used, v[0].Total
 	}
 	s.BatteryPercent, s.BatteryCharging = c.readBattery(now)
+	attachExternal(&s, now)
 	return s
 }
 

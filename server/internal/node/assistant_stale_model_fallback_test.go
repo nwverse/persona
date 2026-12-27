@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -12,17 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-func writeFakeClaudeTranscript(t *testing.T, n *Node, id string) {
-	t.Helper()
-	dir := filepath.Join(n.home, ".claude", "projects", "-assistant")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestAssistantCrossEngineResumeKeepsCompatibleSettingFollowingModel(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
@@ -450,9 +441,9 @@ while IFS= read -r line; do
         count=$(cat "$CLI_FAKE_DIR/primary-calls" 2>/dev/null || echo 0)
         count=$((count+1))
         echo "$count" > "$CLI_FAKE_DIR/primary-calls"
-        if [ "$count" -eq 1 ]; then
+        if [ "$count" -le 2 ]; then
           echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-          echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: safeguards flagged this message"}'
+          echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model (primary-model). It may not exist or you may not have access to it."}'
         else
           echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
           echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"recovered ok"}},"parent_tool_use_id":null}'
@@ -462,9 +453,7 @@ while IFS= read -r line; do
   esac
 done
 `
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, script)
 
 	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first turn", nil, "", "", modelExecution{Fingerprint: "fp-default"})
 	if err != nil {
@@ -557,9 +546,7 @@ while IFS= read -r line; do
   esac
 done
 `
-			if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			replaceFakeClaude(t, script)
 
 			writeFakeClaudeTranscript(t, f.n, claudeConversation)
 			f.n.state.put(claudeConversation, sessionState{
@@ -736,9 +723,7 @@ while IFS= read -r line; do
   esac
 done
 `
-		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		replaceFakeClaude(t, script)
 
 		id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "explicit pick", nil, "", "",
 			modelExecution{Model: "explicit-missing", Fingerprint: "fp-pick"})

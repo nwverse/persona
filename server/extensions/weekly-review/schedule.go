@@ -51,7 +51,7 @@ func (svc *service) schedule(ctx context.Context) error {
 	now := svc.now().In(svc.loc)
 	due := dueIn(now, svc.loc, settings.Weekday, minutes)
 	if now.Before(due) {
-		due = dueIn(now.AddDate(0, 0, -7), svc.loc, settings.Weekday, minutes)
+		due = dueIn(dayStart(now.Year(), now.Month(), now.Day()-7, svc.loc), svc.loc, settings.Weekday, minutes)
 	}
 	if now.Before(due) || now.Sub(due) > scheduledLate {
 		return nil
@@ -203,7 +203,9 @@ func (svc *service) gather(ctx context.Context, sources reviewSettingsSources, f
 func messageCount(hours []wire.ActivityHour) int {
 	total := 0
 	for _, hour := range hours {
-		total += hour.Count
+		if hour.Hour >= 0 && hour.Hour < 24 && hour.Count > 0 {
+			total += hour.Count
+		}
 	}
 	return total
 }
@@ -217,19 +219,23 @@ type todo struct {
 
 var errHTTPUnavailable = errors.New("no scoped hub HTTP client")
 
+// todos reads the owner's complete ledger through the two strict domains
+// (#34745 W2-S4): Core Tasks with include=owner_rows (so standalone concerns
+// and ask questions are included) plus the personal-todos checklist items,
+// merged by ID. An N-1 hub or manager that does not honor the owner_rows marker
+// is strictly below the contract and falls back to the legacy /todos ledger; a
+// personal-todos module that is absent (pre-handler 404/405) degrades to tasks
+// only. The legacy completeness guard is retained on the fallback path.
 func (svc *service) todos(ctx context.Context) ([]todo, error) {
 	if svc.client == nil {
 		return nil, errHTTPUnavailable
 	}
-	result, err := svc.client.ListTodos(ctx, ext.ListTodosOptions{})
+	ledger, err := svc.ownerLedger(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if result.Partial || result.HasMore || result.ClosedHasMore || result.Oversized {
-		return nil, errors.New("incomplete to-do list")
-	}
-	items := make([]todo, 0, len(result.Todos))
-	for _, row := range result.Todos {
+	items := make([]todo, 0, len(ledger))
+	for _, row := range ledger {
 		item := todo{ID: row.ID, Title: row.Title, Project: row.Project, Created: row.CreatedAt, Updated: row.UpdatedAt}
 		if row.DoneAt != nil {
 			item.Closed = *row.DoneAt
@@ -240,4 +246,55 @@ func (svc *service) todos(ctx context.Context) ([]todo, error) {
 		items = append(items, item)
 	}
 	return items, nil
+}
+
+func (svc *service) ownerLedger(ctx context.Context) ([]ext.OwnerLedgerRow, error) {
+	read, err := ext.ReadOwnerLedger(ctx, ext.OwnerLedgerSource{
+		Tasks: func(ctx context.Context, o ext.ListTasksOptions) (ext.TaskListResult, error) {
+			return svc.client.ListTasks(ctx, o)
+		},
+		Personal: func(ctx context.Context) (ext.PersonalTodoListResult, error) {
+			return svc.client.ListPersonalTodoItems(ctx)
+		},
+		Todos: func(ctx context.Context, o ext.ListTodosOptions) (ext.TodoListResult, error) {
+			o.Limit = 200
+			var rows []ext.Todo
+			seen := map[string]bool{}
+			for {
+				page, err := svc.client.ListTodos(ctx, o)
+				if err != nil {
+					var e *ext.HubHTTPError
+					if o.Cursor == "" && errors.As(err, &e) && ((e.StatusCode == 501 && e.Code == "todos_pagination_unsupported") || (e.StatusCode == 400 && e.Code == "todos_pagination_manager_required")) {
+						return svc.client.ListTodos(ctx, ext.ListTodosOptions{})
+					}
+					return ext.TodoListResult{}, err
+				}
+				if page.Partial || page.ClosedHasMore || page.Oversized {
+					return ext.TodoListResult{}, errors.New("incomplete to-do list")
+				}
+				rows = append(rows, page.Todos...)
+				if page.NextCursor == "" && !page.HasMore {
+					page.Todos = rows
+					return page, nil
+				}
+				if page.NextCursor == "" || seen[page.NextCursor] || len(page.Todos) == 0 {
+					return ext.TodoListResult{}, errors.New("incomplete to-do list")
+				}
+				seen[page.NextCursor] = true
+				o.Cursor = page.NextCursor
+			}
+		},
+	}, ext.OwnerLedgerOptions{LegacyFallback: true})
+	if err != nil {
+		return nil, err
+	}
+	// The fallback must be the complete legacy ledger, as the weekly digest
+	// summarises the whole week; a truncated page is an error, not a partial
+	// report. The dual path pages Tasks to exhaustion itself.
+	if !read.Dual && read.Legacy != nil {
+		if read.Legacy.Partial || read.Legacy.HasMore || read.Legacy.ClosedHasMore || read.Legacy.Oversized {
+			return nil, errors.New("incomplete to-do list")
+		}
+	}
+	return read.Rows, nil
 }

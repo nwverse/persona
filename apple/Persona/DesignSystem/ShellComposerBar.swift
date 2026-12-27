@@ -27,6 +27,8 @@ enum ComposerPresentation: Equatable {
 /// The callers keep their own state (drafts, uploads, SendSafety in `Composer`; the starter's text in StarterComposer).
 struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View {
     var placeholder: String
+    /// Preserves a contextual prompt, such as a queued note, instead of the idle gesture hint.
+    var showsFieldHoldPrompt = true
     @Binding var text: String
     @Binding var selection: TextSelection?
     #if os(iOS)
@@ -107,6 +109,8 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     @State private var enlargeWidth: CGFloat = Theme.Size.tapTarget
     /// The full-page editor is up (`ComposerPageEditor`), on the same draft.
     @State private var enlarged = false
+    /// Opt-in gesture setting (#32910): touch and hold anywhere on the unfocused input field to dictate.
+    @StoredValue(ComposerFieldHold.enabledKey) private var holdFieldToTranscribe = ComposerFieldHold.enabledByDefault
     /// It went down because its Send sent: the keyboard does not come back to the emptied field.
     @State private var sentFromPage = false
     /// What the box's field is bound to while the page is up, so it cannot move the caller's `selection` under the
@@ -245,21 +249,16 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 }
                 #if os(iOS)
                 .clipped() // the quotes slide in from under the box's top edge (Telegram's reply bar)
+                .animation(reduceMotion ? nil : Theme.Motion.composerAccessory, value: quotes?.wrappedValue.isEmpty == false)
                 #endif
                 field
                     #if os(iOS)
                     // Prefer the native, line-limited text region over surrounding content without forcing UIKit's size.
                     .layoutPriority(1)
+                    .animation(Theme.Motion.state, value: offersEnlarge)
                     #endif
             }
-            HStack(spacing: Theme.Space.xs) {
-                plus
-                #if os(iOS)
-                if expanded, focused.wrappedValue {
-                    dismissKeyboardButton
-                }
-                #endif
-            }
+            plus
             HStack(spacing: Theme.Space.xs) {
                 if expanded, showsModel, let modesTitle {
                     ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, modes: modes)
@@ -324,8 +323,8 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                     .contentShape(.rect(cornerRadius: Theme.Shell.composerRadius))
                     .onTapGesture {
                         #if os(iOS)
-                        // A held mic ends as the finger lifts: that lift is not a tap that raises the keyboard.
-                        guard !hold.holding else { return }
+                        // A held mic or field hold ends as the finger lifts (or settles on the hub): not a keyboard tap.
+                        guard !hold.holding, !hold.transcribing else { return }
                         #endif
                         if !barOn { focused.wrappedValue = true }
                     }
@@ -341,6 +340,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 )
             input
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(ComposerSurface(glass: true, flat: flat))
         #if os(iOS)
         .overlay { ComposerHoldOverlay(hold: hold, meter: dictation.meter) }
@@ -349,16 +349,9 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         .composerGlow(glows)
         .shellScaled()
         .animation(reduceMotion ? nil : openMotion, value: expanded)
-        .animation(Theme.Motion.state, value: canSend)
-        .animation(reduceMotion ? nil : focusMotion, value: focused.wrappedValue)
         #if os(iOS)
-        .animation(reduceMotion ? nil : Theme.Motion.composerAccessory, value: quotes?.wrappedValue.isEmpty == false)
         // A line more or less in the draft: the box follows at once, briefly eased (Telegram's 0.1 s).
         .animation(reduceMotion ? nil : Theme.Motion.composerGrow, value: editorHeight)
-        .onChange(of: text) {
-            // Only a changed draft requests post-layout caret following; UIKit handles a moved cursor itself.
-            if focused.wrappedValue, !enlarged { TextViewScroll.settleFocused(revealCaret: true) }
-        }
         #if DEBUG
         .background {
             if ScreenProbe.enabled {
@@ -373,7 +366,6 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             }
         }
         #endif
-        .animation(Theme.Motion.state, value: offersEnlarge)
         .onChange(of: focused.wrappedValue) { _, wants in
             // The box asked for while the page is up: the page takes it, the hidden box under the sheet does not.
             guard enlarged, wants else { return }
@@ -388,6 +380,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             ComposerPageEditor(placeholder: placeholder, text: $text, selection: $selection, focusRequest: pageFocusRequest,
                                canSend: canSend, stop: stop.map { stop in { endDictation(then: stop) } }, quotes: quotes,
                                collapse: { enlarged = false }, send: sendFromPage)
+                .presentationContentInteraction(.scrolls)
                 .presentationSizing(.page) // the iPad's too: a page's height, not the small form
         }
         #endif
@@ -434,11 +427,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     /// The draft's field: one view in both shapes, so focus and the IME's marked text survive the change.
     private var field: some View {
         #if os(iOS)
-        BoundedComposerEditor(
+        let prompt = fieldPrompt
+        return BoundedComposerEditor(
             text: $text,
             selection: fieldSelection.fitting($text),
             focused: focused,
-            placeholder: placeholder,
+            placeholder: prompt,
             accessibilityIdentifier: "shell-composer-field",
             maximumLines: expanded ? maximumLines : 1,
             reservedTrailingWidth: offersEnlarge ? enlargeWidth : 0,
@@ -454,6 +448,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                 if editorHeight != metrics.committedHeight { editorHeight = metrics.committedHeight }
             }
         )
+        .accessibilityAction(named: Text("Hide Keyboard")) { Keyboard.dismiss() }
         .readingContent() // what is typed grows past the interface's cap, as in Messages
         .overlay(alignment: .leading) {
             // The placeholder stays at the leading edge (unobscured by the insertion caret), capped as interface
@@ -462,7 +457,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             // clear of the top-trailing expand button.
             if text.isEmpty {
                 ComposerPastePlaceholder(
-                    placeholder: placeholder,
+                    placeholder: prompt,
                     focused: focused.wrappedValue && !barOn,
                     pasteText: { pasted in
                         text = text.isEmpty ? pasted : text + pasted
@@ -477,6 +472,11 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         .padding(.trailing, fieldRightInset)
         .padding(.top, expanded ? Theme.Space.l : 0)
         .scaledFrame(minHeight: fieldMinimumHeight)
+        .overlay {
+            if holdFieldToTranscribe {
+                fieldHoldCatcher
+            }
+        }
         // A long draft's expand button in the field's corner.
         .overlay(alignment: .topTrailing) {
             if offersEnlarge {
@@ -580,6 +580,35 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         .transition(.opacity)
     }
 
+    /// True while the unfocused composer field accepts press-and-hold dictation (`ComposerFieldHoldCatcher`, #32910):
+    /// only when opted in, unfocused, and neither covered by the dictation bar nor open in the full-page editor.
+    private var holdCatches: Bool {
+        holdFieldToTranscribe && !focused.wrappedValue && !barOn && !enlarged
+    }
+
+    /// Use the old wording in the ordinary placeholder, not a second mic or centered hold surface.
+    private var fieldPrompt: String {
+        guard showsFieldHoldPrompt, holdCatches, !expanded, text.isEmpty,
+              !hold.holding, !hold.transcribing else { return placeholder }
+        return String(localized: "Hold to transcribe")
+    }
+
+    @inline(never) private var fieldHoldCatcher: AnyView {
+        ComposerFieldHoldCatcher(
+            enabled: holdCatches,
+            hold: hold,
+            dictation: dictation,
+            text: $text,
+            hints: dictationHints,
+            tap: {
+                guard !hold.holding, !hold.transcribing else { return }
+                focused.wrappedValue = true
+            }
+        )
+        .padding(.vertical, presentation == .line ? -Theme.Space.xxs : 0)
+        .stackSegment()
+    }
+
     private func enlarge() {
         // A held mic is still down (#27743): it ends here with what it heard in the draft, so the finger
         // lifting later can't write the pre-hold draft back over the page's edits.
@@ -601,28 +630,6 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         sentFromPage = true
         enlarged = false
         send()
-    }
-
-    private var dismissKeyboardButton: some View {
-        Button(action: dismissKeyboard) {
-            ThemedIcon(Theme.Icon.dismissKeyboard)
-                .font(Theme.Font.heading)
-                .fontWeight(.medium)
-                .foregroundStyle(ink)
-                .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Hide Keyboard")
-        .accessibilityIdentifier("shell-composer-dismiss-keyboard")
-        .transition(.opacity)
-    }
-
-    private func dismissKeyboard() {
-        Haptics.tap()
-        if focused.wrappedValue { TypedText.commitFocused(into: $text) }
-        focused.wrappedValue = false
-        Keyboard.dismiss()
     }
     #endif
 
@@ -726,14 +733,6 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         #endif
     }
 
-    private var focusMotion: Animation {
-        #if os(iOS)
-        Theme.Motion.keyboard
-        #else
-        Theme.Motion.standard
-        #endif
-    }
-
     /// Telegram's motion (send growing in, the quote bar sliding) is the iPhone's and iPad's; the Mac's card keeps its own.
     private var telegramMotion: Bool {
         #if os(iOS)
@@ -818,7 +817,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
 
 extension ShellComposerBar where Top == EmptyView {
     #if os(iOS)
-    init(placeholder: String, text: Binding<String>, selection: Binding<TextSelection?>,
+    init(placeholder: String, showsFieldHoldPrompt: Bool = true, text: Binding<String>, selection: Binding<TextSelection?>,
          focused: Binding<Bool>, canSend: Bool, hasAttachments: Bool = false,
          stop: (() -> Void)? = nil, voice: (() -> Void)? = nil, voiceLabel: String? = nil,
          modesTitle: SessionModes.ComposerTitle? = nil, modesDisclosure: Bool = false,
@@ -830,7 +829,8 @@ extension ShellComposerBar where Top == EmptyView {
          send: @escaping () -> Void,
          @ViewBuilder attach: @escaping () -> Attach,
          modes: @escaping () -> Modes) {
-        self.init(placeholder: placeholder, text: text, selection: selection, focused: focused, canSend: canSend,
+        self.init(placeholder: placeholder, showsFieldHoldPrompt: showsFieldHoldPrompt, text: text,
+                  selection: selection, focused: focused, canSend: canSend,
                   hasAttachments: hasAttachments, stop: stop, voice: voice, voiceLabel: voiceLabel,
                   modesTitle: modesTitle, modesDisclosure: modesDisclosure, quotes: quotes, gate: gate,
                   openAttach: openAttach, glows: glows, dictationHints: dictationHints,
@@ -838,7 +838,7 @@ extension ShellComposerBar where Top == EmptyView {
                   attach: attach, modes: modes, top: { EmptyView() })
     }
     #else
-    init(placeholder: String, text: Binding<String>, selection: Binding<TextSelection?>,
+    init(placeholder: String, showsFieldHoldPrompt: Bool = true, text: Binding<String>, selection: Binding<TextSelection?>,
          focused: FocusState<Bool>.Binding, canSend: Bool, hasAttachments: Bool = false,
          stop: (() -> Void)? = nil, voice: (() -> Void)? = nil, voiceLabel: String? = nil,
          modesTitle: SessionModes.ComposerTitle? = nil, modesDisclosure: Bool = false,
@@ -850,7 +850,8 @@ extension ShellComposerBar where Top == EmptyView {
          send: @escaping () -> Void,
          @ViewBuilder attach: @escaping () -> Attach,
          modes: @escaping () -> Modes) {
-        self.init(placeholder: placeholder, text: text, selection: selection, focused: focused, canSend: canSend,
+        self.init(placeholder: placeholder, showsFieldHoldPrompt: showsFieldHoldPrompt, text: text,
+                  selection: selection, focused: focused, canSend: canSend,
                   hasAttachments: hasAttachments, stop: stop, voice: voice, voiceLabel: voiceLabel,
                   modesTitle: modesTitle, modesDisclosure: modesDisclosure, quotes: quotes, gate: gate,
                   openAttach: openAttach, glows: glows, dictationHints: dictationHints,
@@ -932,14 +933,13 @@ struct ComposerModelLabel: View {
     }
 
     /// The model button's face, ChatGPT's: the model in the text's ink, a little bold, then the effort in the quieter
-    /// ink, a space apart, on one line; a long model name is cut at its end, the effort stays. Its trailing room is the
-    /// round button's, so the gap to the mic matches the mic's to send / stop (#1117).
+    /// ink, a space apart, on one line; when the full model name overflows available horizontal space and a shorter
+    /// compact name exists (`title.compactModel`, #42572), switches automatically to the compact name before falling
+    /// back to trailing ellipsis. The effort, chevron, and marks always stay intact. Its trailing room is the round
+    /// button's, so the gap to the mic matches the mic's to send / stop (#1117).
     private var label: some View {
         HStack(spacing: Theme.Space.xs) {
-            Text(title.model)
-                .font(Theme.Font.secondaryStrong)
-                .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
-                .truncationMode(.tail)
+            modelNameView
             if let effort = title.effort {
                 Text(effort)
                     .font(Theme.Font.secondary)
@@ -957,11 +957,14 @@ struct ComposerModelLabel: View {
                 ThemedIcon(change.symbol)
                     .font(Theme.Font.label)
                     .foregroundStyle(.secondary)
+                    .fixedSize()
                     .accessibilityHidden(true)
             }
             // Claude Code's ultracode on, or a Codex thread at "ultra" (#1307): read out with the title (`spoken`).
             if title.mark != nil {
-                UltracodeMark(font: Theme.Font.labelStrong, spoken: nil).transition(.opacity)
+                UltracodeMark(font: Theme.Font.labelStrong, spoken: nil)
+                    .fixedSize()
+                    .transition(.opacity)
             }
         }
         .animation(UltracodeMark.motion, value: title.mark)
@@ -970,6 +973,29 @@ struct ComposerModelLabel: View {
         .padding(.trailing, Theme.Space.xs)
         .scaledFrame(minHeight: Theme.Size.tapTarget)
         .contentShape(.capsule)
+    }
+
+    @ViewBuilder private var modelNameView: some View {
+        let color = AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary
+        if let short = title.compactModel, !short.isEmpty, short != title.model {
+            FirstFitting {
+                Text(title.model)
+                    .font(Theme.Font.secondaryStrong)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                Text(short)
+                    .font(Theme.Font.secondaryStrong)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .firstFittingText(title.model)
+        } else {
+            Text(title.model)
+                .font(Theme.Font.secondaryStrong)
+                .foregroundStyle(color)
+                .truncationMode(.tail)
+        }
     }
 }
 
@@ -1297,18 +1323,9 @@ private struct ComposerPageEditor: View {
             .accessibilityLabel("Collapse the message box")
             .accessibilityIdentifier("composer-page-collapse")
             Spacer(minLength: Theme.Space.s)
-            if focused {
-                Button(action: dismissPageKeyboard) {
-                    ThemedIcon(Theme.Icon.dismissKeyboard)
-                        .font(Theme.Font.secondary)
-                        .foregroundStyle(ink)
-                        .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Hide Keyboard")
-                .accessibilityIdentifier("composer-page-dismiss-keyboard")
-            }
+                .scaledFrame(height: Theme.Size.tapTarget)
+                .contentShape(.rect)
+                .dismissesKeyboardOnTap()
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, Theme.Space.l)
@@ -1328,6 +1345,8 @@ private struct ComposerPageEditor: View {
                     .readingContent()
                     .font(Theme.Font.body)
                     .focused($focused)
+                    .scrollDismissesKeyboard(.interactively)
+                    .accessibilityAction(named: Text("Hide Keyboard")) { Keyboard.dismiss() }
                     .scrollContentBackground(.hidden)
                     .accessibilityIdentifier("composer-page-field") // on the editor, not over its placeholder (#7632)
                     .overlay(alignment: .topLeading) {
@@ -1415,13 +1434,6 @@ private struct ComposerPageEditor: View {
         if let fitted = cursor?.fitting(text) {
             selection = fitted
         }
-    }
-
-    private func dismissPageKeyboard() {
-        Haptics.tap()
-        commitTyped()
-        focused = false
-        Keyboard.dismiss()
     }
 }
 #endif

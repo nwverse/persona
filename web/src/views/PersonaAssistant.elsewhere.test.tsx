@@ -8,10 +8,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setToken } from "../lib/api";
 import { chooseManager, chosenManager, resetManagerChoice, setRosterDefault } from "../lib/manager-choice";
 import { setRoster } from "../lib/managers";
-import { adoptConversation } from "../lib/outbox";
+import { adoptConversation } from "../lib/outbox-ask";
 import { getState, reset } from "../lib/store";
 import type { Session } from "../lib/types";
-import { PersonaAssistant, conversationHome } from "./PersonaAssistant";
+import { PersonaAssistant, conversationHome } from "./shell/overlays/PersonaAssistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 vi.hoisted(() => {
@@ -21,7 +21,7 @@ vi.hoisted(() => {
     IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } },
   });
 });
-vi.mock("./chat/ChatView", () => ({
+vi.mock("./shell/chat/ChatView", () => ({
   ChatView: (p: { mid: string; sid: string; offline?: string }) => <div data-chat={`${p.mid}/${p.sid}`} data-offline={p.offline ?? ""} />,
 }));
 vi.mock("./assistant/Readiness", () => ({

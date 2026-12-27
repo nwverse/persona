@@ -1,8 +1,9 @@
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { nonDaemonShell } from "./background.js";
+import { nonDaemonShell, toolName, toolString } from "./background.js";
+import { normalizeStepStatus, normalizeStepType } from "./errors.js";
 import { completedReply } from "./map.js";
-import { explicitInput, lastRelevantStep, selectForegroundCompletion } from "./turn-lifecycle.js";
+import { explicitInput, lastRelevantStep, liveToolStep, selectForegroundCompletion } from "./turn-lifecycle.js";
 
 interface Worker {
   proc: object | null;
@@ -16,7 +17,7 @@ interface Task {
   kind: string;
   started_at?: string;
   command?: string;
-  [nonDaemonShell]?: true;
+  [nonDaemonShell]?: boolean;
 }
 
 interface Inventory {
@@ -36,6 +37,11 @@ export const PROBE_MS = 8 * 60_000;
 export const FOREGROUND_LIMIT_MS = 16 * 60_000;
 export const CONVERSATION_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 export const STALE_WORKING = ".persona-stale-working";
+/**
+ * Beside STALE_WORKING: that step count too when the turn did not end there but its process did. Empty once it is known that
+ * it waited for no background command.
+ */
+export const CUT_TURN = ".persona-cut-turn";
 
 export type StaleWorkingRecord =
   | { kind: "step"; mark: number }
@@ -110,6 +116,9 @@ interface Foreground {
   exportBranch: string;
   inputCount: number;
   foregroundAt: number;
+  /** Stable hard-cap anchor; steers restart foregroundAt but never this. */
+  hardLimitAt?: number;
+  foregroundWorkAt?: number;
   wakeCheckedMax: number;
   bgSettledIndex?: number;
   exportProgressIndex?: number;
@@ -119,7 +128,7 @@ interface Foreground {
 export function exportProgress(turn: Foreground, exported: Export, now: number, epoch: number): number | undefined {
   if (exported.branch !== turn.exportBranch || turn.wakeScan?.exportedInputs !== turn.inputCount) return;
   const last = lastRelevantStep(exported.steps, turn.exportProgressIndex ?? turn.exportedBaseMax);
-  if (last?.type !== "PLANNER_RESPONSE" || last.step_index === undefined) return;
+  if (normalizeStepType(last?.type) !== "PLANNER_RESPONSE" || last?.step_index === undefined) return;
   turn.exportProgressIndex = last.step_index;
   const woke = turn.bgSettledIndex !== undefined && turn.wakeCheckedMax > turn.bgSettledIndex;
   if (completedReply(last) && !woke) return;
@@ -130,13 +139,15 @@ export function exportProgress(turn: Foreground, exported: Export, now: number, 
 function waitsForSwarm(steps: readonly Step[], after: number) {
   const last = lastRelevantStep(steps, after);
   if (last?.step_index === undefined) return false;
-  if (last.type === "PLANNER_RESPONSE") return last.tool_calls?.some(isSwarmWait);
-  const status = typeof last.status === "string" ? last.status.trim().toUpperCase().replace(/^CORTEX_STEP_STATUS_/, "") : "";
-  if (last.type !== "GENERIC" || (status !== "PENDING" && status !== "RUNNING")) return false;
+  const lastType = normalizeStepType(last.type);
+  if (lastType === "PLANNER_RESPONSE") return last.tool_calls?.some(isSwarmWait);
+  const status = normalizeStepStatus(last.status);
+  // agy closes the swarm_wait result at once (DONE) and then stays silent until a board message wakes it (#40640).
+  if (lastType !== "GENERIC" || (status !== "PENDING" && status !== "RUNNING" && status !== "DONE")) return false;
   for (let i = steps.length - 1; i >= 0; i--) {
     const step = steps[i]!;
     if ((step.step_index ?? i) <= after || explicitInput(step)) break;
-    if (step.type === "PLANNER_RESPONSE") return isSwarmWait(step.tool_calls?.[last.step_index - (step.step_index ?? i) - 1]);
+    if (normalizeStepType(step.type) === "PLANNER_RESPONSE") return isSwarmWait(step.tool_calls?.[last.step_index - (step.step_index ?? i) - 1]);
   }
   return false;
 }
@@ -157,9 +168,13 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
   const resolveConvDir = (id: string) => convDirOf(id) || dir;
 
   function phase(turn: ForegroundTurn, now: number) {
-    const elapsed = now - turn.foregroundAt;
-    if (elapsed >= timing.limit) return "expired";
-    if (timing.probe > 0 && elapsed >= timing.probe && !turn.workProbed) return "probe";
+    // The hard cap is anchored to the episode's genuine activity timeline. A steer
+    // restarts the quiet anchor (foregroundAt) for the new reply but must not extend
+    // this deadline, so prefer the steer-stable hardLimitAt when present.
+    const limitElapsed = now - (turn.hardLimitAt ?? turn.foregroundAt);
+    if (limitElapsed >= timing.limit) return "expired";
+    const activityElapsed = now - turn.foregroundAt;
+    if (timing.probe > 0 && activityElapsed >= timing.probe && !turn.workProbed) return "probe";
     return "";
   }
 
@@ -178,26 +193,35 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     return latest;
   }
 
+  /** Newest background task log of a conversation: 0 without one, -1 when they cannot be read. */
+  function taskLogsAt(id: string) {
+    const tasksDir = generated(id, "tasks");
+    let latest = 0;
+    try {
+      for (const name of readdirSync(tasksDir)) {
+        if (!name.endsWith(".log")) continue;
+        try {
+          latest = Math.max(latest, statSync(join(tasksDir, name)).mtimeMs);
+        } catch (error) {
+          const { code } = error as NodeJS.ErrnoException;
+          if (code !== "ENOENT" && code !== "ENOTDIR") return -1;
+        }
+      }
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return -1;
+    }
+    return latest;
+  }
+
   function activityAt(id: string, nativeModifiedMs: number, convDir = resolveConvDir(id), quietAfterMs = 0, now = Date.now()) {
     const filesAt = writtenAt(id, false, convDir);
     if (filesAt < 0) return 0;
     let latest = Math.max(nativeModifiedMs > 0 ? nativeModifiedMs : 0, filesAt);
     if (quietAfterMs > 0 && latest > 0 && now - latest >= quietAfterMs) {
-      const tasksDir = generated(id, "tasks");
-      try {
-        for (const name of readdirSync(tasksDir)) {
-          if (!name.endsWith(".log")) continue;
-          try {
-            latest = Math.max(latest, statSync(join(tasksDir, name)).mtimeMs);
-          } catch (error) {
-            const { code } = error as NodeJS.ErrnoException;
-            if (code !== "ENOENT" && code !== "ENOTDIR") return 0;
-          }
-        }
-      } catch (error) {
-        const { code } = error as NodeJS.ErrnoException;
-        if (code !== "ENOENT" && code !== "ENOTDIR") return 0;
-      }
+      const tasksAt = taskLogsAt(id);
+      if (tasksAt < 0) return 0;
+      latest = Math.max(latest, tasksAt);
     }
     return latest;
   }
@@ -208,7 +232,7 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     return swarmWorkers(generated(id, "swarm", "members.json"), id.toLowerCase()).some(child => {
       if (!nativeWorking(states.get(child))) return false;
       const childDir = resolveConvDir(child);
-      return writtenAt(child, true, childDir !== dir ? childDir : coordDir) >= since;
+      return writtenAt(child, true, childDir !== dir ? childDir : coordDir) >= since || taskLogsAt(child) >= since;
     });
   }
 
@@ -225,15 +249,25 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
 
   function shellSample(worker: Worker, id: string, inventory: Inventory) {
     const floor = workFloor(worker, id);
-    const task = ownedTasks(worker, id, inventory).find(task =>
+    const shells = ownedTasks(worker, id, inventory).filter(task =>
       task[nonDaemonShell] && Date.parse(task.started_at ?? "") >= floor);
-    if (!task) return;
+    if (!shells.length) return;
+    let latest = shells[0]!;
+    let latestMs = Date.parse(latest.started_at ?? "");
+    for (let i = 1; i < shells.length; i++) {
+      const candidate = shells[i]!;
+      const ms = Date.parse(candidate.started_at ?? "");
+      if (ms >= latestMs) {
+        latest = candidate;
+        latestMs = ms;
+      }
+    }
     let bytes;
     try {
-      const stat = lstatSync(generated(id, "tasks", task.id.slice(id.length + 1) + ".log"));
+      const stat = lstatSync(generated(id, "tasks", latest.id.slice(id.length + 1) + ".log"));
       if (stat.isFile()) bytes = stat.size;
     } catch {}
-    return { task: task.id, bytes };
+    return [{ task: latest.id, bytes, ...(shells.length > 1 ? { shell_count: shells.length } : {}) }, latest.command] as const;
   }
 
   function foreground(worker: Worker, id: string, turn: ForegroundTurn, exported: Export, now: number,
@@ -241,6 +275,8 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
     const stage = phase(turn, now);
     let cachedStates: ReadonlyMap<string, NativeState> | undefined;
     const readStates = () => cachedStates ??= states();
+    let rejectReason: string | undefined;
+    let rejectDetail: Record<string, unknown> | undefined;
     const reply = selectForegroundCompletion(turn, exported, {
       now, graceMs: timing.grace, quietMs: timing.quiet, since: workFloor(worker, id), tasks,
       nativeIdle: stepIndex => {
@@ -248,16 +284,37 @@ export function createWorkProgress(dir: string, nativeWorking: (state?: NativeSt
         return !!native && !native.killed && native.status === "CASCADE_RUN_STATUS_IDLE" &&
           !native.not_fully_idle && Number.isInteger(native.step_count) && native.step_count! > stepIndex;
       },
-      forceAfter: stage === "expired" ? timing.epoch + turn.foregroundAt : undefined,
+      forceAfter: stage === "expired" ? timing.epoch + (turn.foregroundWorkAt ?? turn.foregroundAt) : undefined,
+      onReject: (reason, detail) => {
+        rejectReason = reason;
+        rejectDetail = detail;
+      },
     });
     if (reply) return { kind: "done", reply } as const;
     if (!stage || turn.yielded) return;
     const waiting = exported.branch === turn.exportBranch && turn.wakeScan?.exportedInputs === turn.inputCount &&
       (waitsForSwarm(turn.liveSteps, turn.baseMaxIndex) || waitsForSwarm(exported.steps, turn.exportedBaseMax));
     const background = waiting && swarmProgress(worker, id, readStates());
-    if (stage === "expired") return { kind: background ? "background" : "unknown" } as const;
+    const [shell, shellCmd] = shellSample(worker, id, tasks()) ?? [];
+    if (stage === "expired") {
+      // Release as background only when unclosed live run_command work owns the sampled shell and thinking is idle (#39600).
+      const shellRelease = !!shell && rejectReason === "foreground_work_active" && !turn.activeThoughtStep && !turn.pendingThought.trim() &&
+        turn.liveSteps.some(s => liveToolStep(s) && ((s.tool_calls ?? []) as { name?: unknown; args?: { CommandLine?: unknown; command?: unknown } }[])
+          .some(c => toolName(c?.name) === "run_command" && toolString(c?.args?.CommandLine ?? c?.args?.command).trim() === shellCmd?.trim()));
+      const outcome = background || shellRelease ? "background" : "unknown";
+      log(JSON.stringify({
+        event: "agy_foreground_deadline",
+        session: id,
+        outcome,
+        reason: rejectReason ?? "unconfirmed",
+        elapsed_ms: now - (turn.hardLimitAt ?? turn.foregroundAt),
+        ...(rejectDetail ?? {}),
+        ...(shell ?? {}),
+        swarm: background,
+      }));
+      return { kind: outcome } as const;
+    }
     turn.workProbed = true;
-    const shell = shellSample(worker, id, tasks());
     if (shell || background) log(JSON.stringify({ event: "agy_prompt_wait", session: id, ...shell, swarm: background }));
     return undefined;
   }

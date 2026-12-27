@@ -482,6 +482,23 @@ func (c *Cache) Seed(key Key, raw json.RawMessage, at, connectedAt time.Time) {
 	c.entries[key] = entry{raw: raw, at: at, connectedAt: connectedAt}
 }
 
+// RecentFailure returns the last read failure remembered for (machine, host) within FailureTTL, if any, without
+// fetching from the node or serving a cached answer. Callers use it to detect a catalog refresh failure that a fresh or
+// stale cached list can otherwise hide from MachineLaunchers.
+func (c *Cache) RecentFailure(machine, host string, connAt time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failureLocked(KeyOf(machine, host), connAt)
+}
+
+// Peek decodes a cached (including stale) entry for (machine, host) into out without fetching from the node.
+func (c *Cache) Peek(machine, host string, connAt time.Time, out any) bool {
+	c.mu.Lock()
+	raw, _ := c.getLocked(Key{machine: machine, host: host}, connAt)
+	c.mu.Unlock()
+	return len(raw) > 0 && unmarshal(raw, out) == nil
+}
+
 // Len is how many answers the cache holds (tests).
 func (c *Cache) Len() int {
 	c.mu.Lock()

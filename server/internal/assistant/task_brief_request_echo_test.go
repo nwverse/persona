@@ -11,13 +11,19 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestRequestEchoIsNotAnExtraAcceptanceCriterion(t *testing.T) {
 	request := "Use the research agent; wait for my approval before closing."
 	original := Todo{Supervision: &Supervision{DoneWhen: []string{"Report opens", request}, Reviews: []TaskReview{{Checks: []ReviewCheck{{Criterion: request}, {Criterion: "Report opens", Met: true}}}}}}
+	original.Supervision.Criteria = db.AlignTodoCriteria(original.Supervision.DoneWhen, nil)
 	before, _ := json.Marshal(original)
 	brief := TaskBrief{briefRecord: briefRecord{Request: &BriefRequest{Text: request}}, Criteria: []string{"Report opens"}}
+	view := formatOwnedTodo(copyTodoLocked(&original))
+	view.Supervision.State = reviewPending
+	view.Supervision.Criteria[0].State = "met"
+	view.Supervision.Reviews[0].Checks[0].Met = true // a read owns its copy of the review history
 	got := withoutRequestEcho(original, brief)
 	if len(got.Supervision.DoneWhen) != 1 || len(got.Supervision.Reviews[0].Checks) != 1 {
 		t.Fatalf("request rendered as criterion: %+v", got.Supervision)
@@ -130,7 +136,7 @@ func TestZeroCriteriaGoalKeepsObservedReferenceProducts(t *testing.T) {
 	if got.GoalReview == nil || got.GoalReview.Artifacts[0].ObservedState != "merged" || got.GoalReview.Artifacts[0].HeadOid != "checked" {
 		t.Fatalf("lost goal product observation or proof: %+v", got.GoalReview)
 	}
-	if !slices.Equal(observedPRsExcept(task, nil), polledPRs(task)) || slices.Contains(polledPRs(task), reference) {
+	if !slices.Equal(observedPRsExcept(task, nil, 1), polledPRs(task)) || slices.Contains(polledPRs(task), reference) {
 		t.Fatal("goal reference acquired a delivery role or scheduled poll")
 	}
 	if task.Supervision.Reviews[0].Checks[0].Artifacts[0].ObservedState != "" {

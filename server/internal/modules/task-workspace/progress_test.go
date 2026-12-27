@@ -30,6 +30,9 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 	}
 	var names []string
 	for _, tool := range h.tools {
+		if strings.HasPrefix(tool.Name, "workspace_okr_") {
+			continue // The OKR tools are registered independently of the progress port.
+		}
 		names = append(names, tool.Name)
 		if !slices.Contains(info.MCPTools, tool.Name) {
 			t.Errorf("tool %s is not in the manifest", tool.Name)
@@ -51,7 +54,7 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 
 	call := func(name, args string) string {
 		t.Helper()
-		i := slices.Index(names, name)
+		i := slices.IndexFunc(h.tools, func(tool modapi.MCPTool) bool { return tool.Name == name })
 		res, err := h.tools[i].Run(t.Context(), modapi.ToolCall{Machine: "mac-hub", Session: "progress-1", Args: modapi.ToolArgs(args)})
 		if err != nil {
 			t.Fatal(err)
@@ -133,6 +136,25 @@ func TestProgressAwaySetting(t *testing.T) {
 	}
 	if got := s.Describe(json.RawMessage("1.5"), "ja"); got != "ja:assistant-settings_tool.progress_away_on{hours=1.5}" {
 		t.Errorf("describe 1.5 = %q", got)
+	}
+}
+
+func TestProgressAwaySettingNullUsesDefault(t *testing.T) {
+	s := progressAwaySetting(testPrompts{})
+	for _, raw := range []string{"null", " null "} {
+		msg := json.RawMessage(raw)
+		if _, err := parseProgressAway(msg); err == nil {
+			t.Errorf("parseProgressAway(%s) succeeded; want error", raw)
+		}
+		if got := progressAwayAfter(msg); got != 2*time.Hour {
+			t.Errorf("progressAwayAfter(%s) = %v; want 2h", raw, got)
+		}
+		if got := string(s.Value(msg)); got != "2" {
+			t.Errorf("Value(%s) = %q; want %q", raw, got, "2")
+		}
+		if got, want := s.Describe(msg, "en"), "en:assistant-settings_tool.progress_away_on{hours=2}"; got != want {
+			t.Errorf("Describe(%s) = %q; want %q", raw, got, want)
+		}
 	}
 }
 

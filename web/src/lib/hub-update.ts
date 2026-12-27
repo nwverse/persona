@@ -53,6 +53,9 @@ export interface HubUpdateStatus {
     why?: string;
     branch: string;
     current_commit?: string;
+    /** Git committer time of current_commit; absent on older hubs and builds without injected metadata. */
+    current_commit_at?: string;
+    /** When this installation confirmed the update; not the commit time. */
     current_updated_at?: string;
     /** The snapshot folder in effect, the recommended one, and how many are kept. */
     backup_directory?: string;
@@ -82,6 +85,9 @@ export interface HubUpdateStatus {
     updated_at?: string;
     branch?: string;
     backup_id?: string;
+    /** The built-in features this release still carries; absent when it does not say, and from pushed statuses
+     *  (lib/update-pauses.ts). */
+    builtin_extensions?: string[];
   };
   state: string;
   progress?: string;
@@ -92,6 +98,8 @@ export interface HubUpdateStatus {
   auto_update_nodes?: boolean;
   auto_notice: boolean;
   hide_update_notice?: boolean;
+  /** Effective background check interval in minutes. Absent from an older hub. */
+  check_interval_minutes?: number;
   last_check?: string;
   confirmed: boolean;
   image?: { name: string; tag: string; pinned: boolean };
@@ -120,9 +128,11 @@ export function mergeRedactedHubUpdate(previous: HubUpdateStatus | undefined, up
   const sameSource = (previous.source ?? "release") === (update.source ?? "release");
   const previousLatest = previous.latest;
   const latest = update.latest;
-  const sameCandidate = sameSource && previousLatest && latest && previousLatest.version === latest.version &&
-    previousLatest.build === latest.build && previousLatest.commit === latest.commit && previousLatest.backup_id === latest.backup_id &&
-    previous.upgrade?.candidate_id === update.upgrade?.candidate_id;
+  const sameRelease = sameSource && previousLatest && latest && previousLatest.version === latest.version &&
+    previousLatest.build === latest.build && previousLatest.commit === latest.commit && previousLatest.backup_id === latest.backup_id;
+  const before = previous.upgrade?.candidate_id;
+  const after = update.upgrade?.candidate_id;
+  const sameCandidate = sameRelease && before === after;
   const sameClientWarning = Boolean(
     sameCandidate
     && previous.upgrade?.risk === "client_compat_warning"
@@ -140,7 +150,8 @@ export function mergeRedactedHubUpdate(previous: HubUpdateStatus | undefined, up
     hide_update_notice: update.hide_update_notice ?? previous.hide_update_notice,
     upgrade: mergedUpgrade,
     confirm_client_compat: update.confirm_client_compat ?? (sameClientWarning ? previous.confirm_client_compat : undefined),
-    latest: sameCandidate ? { ...latest, notes: previousLatest.notes } : latest,
+    // The ID comes with the first finding, after the release is announced: a missing one is not another candidate.
+    latest: sameRelease && (!before || !after || before === after) ? { ...latest, notes: previousLatest.notes, builtin_extensions: previousLatest.builtin_extensions } : latest,
     update_url: sameSource ? previous.update_url : undefined,
     update_url_from: sameSource ? previous.update_url_from : undefined,
     development: development && previousDevelopment ? {
@@ -247,6 +258,7 @@ export const setHubUpdateSettings = (s: {
   auto_notice_seen?: boolean;
   auto_update_nodes?: boolean;
   hide_update_notice?: boolean;
+  check_interval_minutes?: number;
   source?: "release" | "beta" | "web-dev";
   /** Declarative snapshot settings; "" restores the recommended folder. */
   development_backup_directory?: string;
@@ -330,10 +342,18 @@ export function workingUpdateTitle(s: HubUpdateStatus): string | undefined {
 export type HubNotice =
   | { kind: "updating"; what: string }
   | { kind: "rolled_back"; why: string; build: number }
+  | { kind: "upgrade_blocked"; version: string; build: number; candidateId?: string }
   | { kind: "client_compat_paused"; version: string; build: number; count: number; candidateId?: string }
+  | { kind: "client_compat_warning"; version: string; build: number; count: number; candidateId?: string }
   | { kind: "auto_on" }
   | { kind: "available"; version: string; build: number }
   | { kind: "new_image"; version: string };
+
+function clientCompatAffectedCount(upgrade?: HubUpgradeStatus): number {
+  const newly = upgrade?.newly_incompatible_count ?? 0;
+  if (newly > 0) return newly;
+  return upgrade?.affected_clients?.length ?? 0;
+}
 
 function localCalendarDay(now: Date): string {
   const year = String(now.getFullYear()).padStart(4, "0");
@@ -348,8 +368,12 @@ export function hubNoticeKey(n: HubNotice, now: Date = new Date()): string | nul
   switch (n.kind) {
     case "rolled_back":
       return `rolledBack:${n.build}`;
+    case "upgrade_blocked":
+      return `upgradeBlocked:${n.candidateId || n.build}`;
     case "client_compat_paused":
       return `compatPaused:${n.candidateId || n.build}:${n.count}`;
+    case "client_compat_warning":
+      return `compatWarn:${n.candidateId || n.build}:${n.count}`;
     case "available":
       return isWebDevVersion(n.version) ? `webdev-day:${localCalendarDay(now)}` : `build:${n.build}`;
     case "new_image":
@@ -371,9 +395,14 @@ export function hubNoticeCandidates(s: HubUpdateStatus | null | undefined): HubN
   const l = s.latest;
   if (l?.newer) {
     if (s.channel === "docker") out.push({ kind: "new_image", version: l.version });
-    else if (isAutoUpdatePausedForClients(s)) {
-      const count = s.upgrade?.newly_incompatible_count ?? s.upgrade?.affected_clients?.length ?? 0;
+    else if (!l.bad && isHardBlockedUpgrade(s.upgrade)) {
+      out.push({ kind: "upgrade_blocked", version: l.version, build: l.build, candidateId: s.upgrade?.candidate_id });
+    } else if (isAutoUpdatePausedForClients(s)) {
+      const count = clientCompatAffectedCount(s.upgrade);
       out.push({ kind: "client_compat_paused", version: l.version, build: l.build, count, candidateId: s.upgrade?.candidate_id });
+    } else if (s.can_update && !l.bad && isClientCompatWarning(s.upgrade)) {
+      const count = clientCompatAffectedCount(s.upgrade);
+      out.push({ kind: "client_compat_warning", version: l.version, build: l.build, count, candidateId: s.upgrade?.candidate_id });
     }
     // held: auto-update will not install it by itself either
     else if (s.can_update && (!s.auto || l.held) && !l.bad) out.push({ kind: "available", version: l.version, build: l.build });

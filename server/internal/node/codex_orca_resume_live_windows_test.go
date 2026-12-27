@@ -1,4 +1,4 @@
-//go:build orcacodexlive && windows
+//go:build orcacodexlive && windows && (!node_shard || node_codex)
 
 package node
 
@@ -385,9 +385,7 @@ func probeLiveResume(ctx context.Context, t *testing.T, n *Node, h *orcaHost, id
 			t.Logf("probe: pid %d pane %q: Orca host: %v", p.pid, p.orcaPane, err)
 			continue
 		}
-		n.mu.Lock()
-		bound := n.panes[pane.String()]
-		n.mu.Unlock()
+		bound := boundTo(n, pane.String())
 		live, ok := n.agent(id)
 		look, lookOK := n.codexPaneIdentity(*a, bound, false, map[string]host.Agent{}, time.Now().Add(2*time.Second))
 		src, srcOK := n.codexSource(id)

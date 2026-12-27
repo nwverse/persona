@@ -57,11 +57,12 @@ func (t *fakeTrack) Override() []byte                      { return t.override }
 
 // fakeKind is a kind as the fake registry holds it.
 type fakeKind struct {
-	slug, title        string
-	config             assistantwire.TrackKindConfig
-	builtin, extension bool
-	revision           int64
-	disabled           string
+	slug, title                       string
+	config                            assistantwire.TrackKindConfig
+	boundExtension, boundInstallation string
+	builtin, extension                bool
+	revision                          int64
+	disabled                          string
 }
 
 func (k *fakeKind) Slug() string                          { return k.slug }
@@ -71,6 +72,12 @@ func (k *fakeKind) Builtin() bool                         { return k.builtin }
 func (k *fakeKind) Extension() bool                       { return k.extension }
 func (k *fakeKind) Revision() int64                       { return k.revision }
 func (k *fakeKind) Disabled() string                      { return k.disabled }
+func (k *fakeKind) SpaceBinding() (string, string, bool) {
+	if k.boundExtension == "" || k.boundInstallation == "" {
+		return "", "", false
+	}
+	return k.boundExtension, k.boundInstallation, true
+}
 
 // write is one write the fake store took, with everything it was given.
 type write struct {
@@ -80,32 +87,35 @@ type write struct {
 	revision int64
 }
 
-// kept is everything the fake Host records: the store's writes, the registry's invalidations, the tracks prepared,
-// how many times the supervision directory was asked for, and the log. The directory has no database, so the change
-// it is handed (its slug, lead and row) is not recorded: trackdispatch/integration's TestSupervisorRoutes holds that.
+// kept is everything the fake Host records: the store's writes, the registry's invalidations, the commits, the tracks
+// prepared, how many times the supervision directory was asked for, its rollbacks, and the log. The full supervisor
+// transaction with a database is covered by trackdispatch/integration's TestSupervisorRoutes.
 // Its lookups (the tracks, the kinds, the rules, the default directory, the writer check, the location) answer from
 // the fake's rows and are not recorded. Every test compares all of it, and all of each log line but one: the line of
 // rhythms that could not be made is compared up to the schedule's error, which follows it.
 type kept struct {
 	writes      []write
 	changed     int
+	commits     []string
 	prepared    []string
 	supervisors int
+	rollbacks   int
 	logs        []string
 }
 
 // fakeHost is the tracks API's Host over a fake registry that a write changes at once, as the root's does once the
 // write invalidated what it read.
 type fakeHost struct {
-	mu     sync.Mutex
-	store  platform.Store
-	tracks []*fakeTrack
-	kinds  []*fakeKind
-	reader bool // SpacesWriter refuses (403)
-	mux    *http.ServeMux
-	routes []string
-	sched  *schedule.Component
-	kept   kept
+	mu       sync.Mutex
+	store    platform.Store
+	tracks   []*fakeTrack
+	fallback *fakeTrack // simulate a registry returning a different track on a miss
+	kinds    []*fakeKind
+	reader   bool // SpacesWriter refuses (403)
+	mux      *http.ServeMux
+	routes   []string
+	sched    *schedule.Component
+	kept     kept
 }
 
 var _ Host = (*fakeHost)(nil)
@@ -155,6 +165,9 @@ func (h *fakeHost) Track(_ context.Context, slug string) (Track, bool) {
 	if t := h.track(slug); t != nil {
 		return t, true
 	}
+	if h.fallback != nil {
+		return h.fallback, true
+	}
 	return nil, false
 }
 
@@ -195,10 +208,16 @@ func (h *fakeHost) kind(slug string) *fakeKind {
 	return nil
 }
 
-func (h *fakeHost) TracksChanged() {
+func (h *fakeHost) TracksChanged(slug, kind string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.kept.changed++
+	if kind != "" {
+		h.kept.commits = append(h.kept.commits, "kind:"+kind)
+	}
+	if slug != "" {
+		h.kept.commits = append(h.kept.commits, slug)
+	}
 }
 
 func (h *fakeHost) DefaultTrackDir(slug string) string { return "tracks/" + slug }
@@ -257,12 +276,12 @@ func (h *fakeHost) SpacesWriter(w http.ResponseWriter, _ *http.Request) bool {
 	return true
 }
 
-// Supervisors is a directory over no store: every change it is asked for fails as unavailable (503).
+// Supervisors is a directory over the fake's store. Only persistentStore reaches a transaction.
 func (h *fakeHost) Supervisors(context.Context) supervisionstore.Directory {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.kept.supervisors++
-	return supervisionstore.Open(nil, "main", "background", nil)
+	return supervisionstore.Open(h.store, "main", "background", nil)
 }
 
 func (h *fakeHost) Schedule() *schedule.Component { return h.sched }
@@ -349,11 +368,14 @@ func (s *writeStore) UpdateTrackKind(_ context.Context, k db.TrackKind, revision
 }
 
 // persistentStore is a writeStore supervisionstore takes for a database (Persistent): an archive then clears the
-// space's supervisor through the supervisors. Neither of its own methods is reached here.
+// space's supervisor through the supervisors. Simulate a rollback at the transaction boundary.
 type persistentStore struct{ writeStore }
 
 func (s *persistentStore) Transaction(context.Context, func(pgx.Tx) error) error {
-	return errors.New("not reached")
+	s.h.mu.Lock()
+	defer s.h.mu.Unlock()
+	s.h.kept.rollbacks++
+	return pgx.ErrTxCommitRollback
 }
 func (s *persistentStore) Tracks(context.Context) ([]db.Track, error) {
 	return nil, errors.New("not reached")
@@ -424,6 +446,9 @@ func TestRoutesBindTheTracksTheKindsAndASpacesSupervisor(t *testing.T) {
 		"GET /api/v1/assistant/track-kinds",
 		"POST /api/v1/assistant/track-kinds",
 		"PUT /api/v1/assistant/track-kinds/{slug}",
+		"GET /api/v1/assistant/tracks/{slug}/anchors",
+		"PUT /api/v1/assistant/tracks/{slug}/anchors/{id}",
+		"DELETE /api/v1/assistant/tracks/{slug}/anchors/{id}",
 	}
 	if !slices.Equal(h.routes, want) {
 		t.Fatalf("routes %q, want %q", h.routes, want)
@@ -677,6 +702,25 @@ func TestCreateRefusesWhatItCannotTake(t *testing.T) {
 	}
 }
 
+func TestCreatePinsVerifiedExtensionInstallation(t *testing.T) {
+	h, _ := newFakeHost(t)
+	h.kinds = append(h.kinds, &fakeKind{
+		slug: "healthx", title: "Health X", extension: true, revision: 1,
+		config:            assistantwire.TrackKindConfig{Schema: 1, Template: "space"},
+		boundExtension:    "healthx",
+		boundInstallation: "healthx@1700000000000000",
+	})
+	w := serve(h, http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"qa-health","kind":"healthx","title":"QA health"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	got := h.take()
+	if len(got.writes) != 1 || got.writes[0].track.BoundExtension != "healthx" ||
+		got.writes[0].track.BoundInstallation != "healthx@1700000000000000" {
+		t.Fatalf("the new track did not pin the verified installation: %+v", got.writes)
+	}
+}
+
 // trip is a user's track of kind trip with no categories of its own.
 func trip() *fakeTrack {
 	return &fakeTrack{slug: "lisbon", kind: "trip", title: "Lisbon", icon: "airplane", description: "May", template: "space", revision: 3,
@@ -697,6 +741,7 @@ func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
 		writes: []write{{op: "update-track", revision: 3, track: db.Track{Slug: "lisbon", Title: "Porto", Icon: "airplane", Description: "May",
 			Template: "space", ConfigOverride: []byte(`{"rhythms":[{"title":"Daily"}]}`)}}},
 		changed: 1,
+		commits: []string{"lisbon"},
 	}
 	if !reflect.DeepEqual(got, wantKept) {
 		t.Fatalf("the Host recorded\n%#v\nwant\n%#v", got, wantKept)
@@ -719,6 +764,7 @@ func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
 		writes: []write{{op: "update-track", revision: 4, track: db.Track{Slug: "lisbon", Title: "Porto", Icon: "airplane", Description: "May",
 			DefaultCategories: []string{"finance"}, Template: "space", ConfigOverride: []byte(`{"rhythms":[{"title":"Daily"}]}`), ArchivedAt: at}}},
 		changed: 1,
+		commits: []string{"lisbon"},
 	}
 	if !reflect.DeepEqual(got, wantKept) {
 		t.Fatalf("the Host recorded\n%#v\nwant\n%#v", got, wantKept)
@@ -731,8 +777,37 @@ func TestChangeWritesTheTrackAsTheRegistryHasIt(t *testing.T) {
 		writes: []write{{op: "update-track", revision: 5, track: db.Track{Slug: "lisbon", Title: "Porto", Icon: "sun", Description: "May",
 			DefaultCategories: []string{"finance"}, Template: "space", ConfigOverride: []byte(`{"rhythms":[{"title":"Daily"}]}`), ArchivedAt: at}}},
 		changed: 1,
+		commits: []string{"lisbon"},
 	}
 	h.sameKept(t, wantKept)
+	w = serve(h, http.MethodPut, "/api/v1/assistant/tracks/lisbon", `{"revision":6,"archived":false}`)
+	if w.Code != http.StatusOK || decode[assistantwire.Track](t, w).Archived {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	wantKept.writes[0].revision = 6
+	wantKept.writes[0].track.ArchivedAt = nil
+	h.sameKept(t, wantKept)
+}
+
+func TestChangeRefusesUnboundTrackBeforeWritingOrNotifying(t *testing.T) {
+	for _, c := range []struct{ requested, registered string }{
+		{"porto", "lisbon"},
+		{"porto", ""},
+		{"main", "main"},
+		{"Lisbon", "Lisbon"},
+	} {
+		t.Run(c.requested+"-to-"+c.registered, func(t *testing.T) {
+			h, _ := newFakeHost(t)
+			h.fallback = trip()
+			h.fallback.slug = c.registered
+			h.tracks = append(h.tracks, h.fallback)
+			w := serve(h, http.MethodPut, "/api/v1/assistant/tracks/"+c.requested, `{"revision":3,"title":"Renamed"}`)
+			if w.Code != http.StatusNotFound || errorOf(t, w) != db.ErrTrackNotFound.Error() {
+				t.Fatalf("%d %s", w.Code, w.Body)
+			}
+			h.sameKept(t, kept{})
+		})
+	}
 }
 
 func TestChangeSetsASpacesSupervisorThroughTheSupervisors(t *testing.T) {
@@ -743,15 +818,17 @@ func TestChangeSetsASpacesSupervisorThroughTheSupervisors(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h, _ := newFakeHost(t)
 			h.tracks = append(h.tracks, trip())
+			want := kept{supervisors: 1, changed: 1}
 			if c.name == "archived in a database" {
 				h.store = &persistentStore{writeStore{h: h}}
+				want.rollbacks = 1
 			}
 			w := serve(h, http.MethodPut, "/api/v1/assistant/tracks/lisbon", c.body)
-			// The fake's directory has no database, so the change it is handed fails as unavailable.
+			// An unavailable directory and a rolled back transaction both invalidate the registry only.
 			if w.Code != http.StatusServiceUnavailable || errorOf(t, w) != i18n.Err("http-status.unavailable").Error() {
 				t.Fatalf("%d %s", w.Code, w.Body)
 			}
-			h.sameKept(t, kept{supervisors: 1, changed: 1})
+			h.sameKept(t, want)
 		})
 	}
 }
@@ -823,14 +900,14 @@ func TestKindCreateAndChange(t *testing.T) {
 		t.Fatalf("%d\n%#v\nwant\n%#v", w.Code, got, want)
 	}
 	raw, _ = json.Marshal(assistantwire.TrackKindConfig{Schema: 1, Template: "assistant"})
-	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 1, kind: db.TrackKind{Slug: "hike", Title: "Long hike", Config: raw}}}, changed: 1})
+	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 1, kind: db.TrackKind{Slug: "hike", Title: "Long hike", Config: raw}}}, changed: 1, commits: []string{"kind:hike"}})
 
 	// A title alone keeps the kind's config.
 	w = serve(h, http.MethodPut, "/api/v1/assistant/track-kinds/hike", `{"revision":2,"title":"Hike"}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 2, kind: db.TrackKind{Slug: "hike", Title: "Hike", Config: raw}}}, changed: 1})
+	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 2, kind: db.TrackKind{Slug: "hike", Title: "Hike", Config: raw}}}, changed: 1, commits: []string{"kind:hike"}})
 }
 
 func TestKindCreateRefusesWhatItCannotTake(t *testing.T) {
@@ -1011,7 +1088,7 @@ func TestKindChangeAnswersAFailedWrite(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("%d %s: a kind still registered answers as it is", w.Code, w.Body)
 	}
-	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 2, kind: db.TrackKind{Slug: "trip", Title: "Trips", Config: raw}}}, changed: 1})
+	h.sameKept(t, kept{writes: []write{{op: "update-kind", revision: 2, kind: db.TrackKind{Slug: "trip", Title: "Trips", Config: raw}}}, changed: 1, commits: []string{"kind:trip"}})
 }
 
 func TestRhythmsAreNotMadeWhenTheScheduleCannotBeReadOrSaved(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Host is what the tracks API takes from the rest of the assistant (docs/server/architecture.md "The assistant root
@@ -43,7 +44,9 @@ type Host interface {
 	// Kind is kind slug among Kinds; false when there is none.
 	Kind(ctx context.Context, slug string) (Kind, bool)
 	// TracksChanged drops what the assistant read of the registry, so the next lookup reads it again.
-	TracksChanged()
+	// Pass the committed track slug or kind slug to wake affected readers.
+	// Failed writes and cache-only invalidations pass two empty strings.
+	TracksChanged(slug, kind string)
 	// DefaultTrackDir is a new track's directory, relative to the state directory.
 	DefaultTrackDir(slug string) string
 	// PrepareTrackSoon prepares track slug's directory on the assistant's computer, in the background.
@@ -109,10 +112,40 @@ type Kind interface {
 	Disabled() string
 }
 
-// Component is the tracks API on a Host. It keeps no state of its own: the root makes one when it binds the routes.
-type Component struct {
-	host Host
+// spaceBindingKind is implemented by verified extension kinds. The installation generation is copied onto the new
+// track once; request JSON cannot supply or change it.
+type spaceBindingKind interface {
+	SpaceBinding() (extension, installation string, ok bool)
 }
 
-// New is the tracks API on h.
-func New(h Host) *Component { return &Component{host: h} }
+// MessageHost is the explicit collaborator contract for reading and sending space conversation messages.
+type MessageHost interface {
+	TrackConversation(r *http.Request) (proto.Session, bool)
+	TrackMessageItems(ctx context.Context, c proto.Session, limit int) ([]proto.Item, error)
+	SendTrackMessage(ctx context.Context, c proto.Session, text, op string) error
+}
+
+// Option configures explicit collaborator ports on a Component.
+type Option func(*Component)
+
+// WithMessages wires the space conversation message collaborator port.
+func WithMessages(messages MessageHost) Option {
+	return func(c *Component) { c.messages = messages }
+}
+
+// Component is the tracks API on a Host. It keeps no state of its own: the root makes one when it binds the routes.
+type Component struct {
+	host     Host
+	messages MessageHost
+}
+
+// New is the tracks API on h with any explicit collaborator options.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}

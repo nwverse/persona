@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -109,6 +110,28 @@ func (a StartAgent) SupportsPermissionMode(mode string) bool {
 	return PermissionModeSupported(a.Agent, a.PermissionModes, mode)
 }
 
+func (a StartAgent) TakesModes() bool {
+	return StartTakesModesFor(a.Agent, a.PermissionModes)
+}
+
+// StartMode returns only modes the selected launcher can take at session start.
+func (a StartAgent) StartMode(mode string) string {
+	if a.TakesModes() && a.SupportsPermissionMode(mode) {
+		return mode
+	}
+	return ""
+}
+
+// StartAgentForResolved restores launcher facts for a replay or failover without an OutAgent.
+func (c *Component) StartAgentForResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire) StartAgent {
+	machine, launcher := string(r.Machine), cmp.Or(r.LegacyLauncher, r.Runtime)
+	agent := cmp.Or(r.Agent, r.Runtime)
+	if l, ok := c.TargetMachineLauncher(ctx, machine, launcher); ok && cmp.Or(l.AgentType, l.Agent) == agent {
+		return LauncherStartAgent(l)
+	}
+	return StartAgent{Agent: agent}
+}
+
 // launcherKindSnapshot is the kind the launcher metadata actually names, before sessionLaunchers applies its Claude
 // compatibility default to an arbitrary wrapper. Explicit hub configuration wins over the node's answer, as it does
 // for the start itself. Recognized built-in names are evidence; a guessed wrapper type is not.
@@ -126,9 +149,10 @@ func launcherKindSnapshot(discovered, overrides []assistantwire.ConfiguredLaunch
 		}
 	}
 	if kind == "" {
-		switch name {
-		case "claude", "codex", "traex", "agy":
-			kind = name
+		// The descriptor table is the single source of recognized built-in
+		// names (canonical names and aliases); an unknown wrapper stays unproven.
+		if d, ok := agentdesc.DescriptorForFamily(name); ok {
+			kind = string(d.Identity.Family)
 		}
 	}
 	return kind
@@ -191,7 +215,7 @@ func (c *Component) FitLauncher(ctx context.Context, m assistantwire.Device, own
 	if err != nil {
 		return "", StartAgent{}, err
 	}
-	c.ApplyResolvedToParams(ctx, resolved, params)
+	c.ApplyResolvedToParams(ctx, resolved, params, agent)
 	return FormatLaunchNotices(resolved, c.host.Lang(ctx)), agent, nil
 }
 
@@ -291,7 +315,7 @@ func (c *Component) LauncherWithoutInventory(ctx context.Context, machine, name 
 	if proto.IsExternalLauncher(name) {
 		return StartAgent{}, nil
 	}
-	l, ok := c.ManagedNamed(ctx, name)
+	l, ok := c.ManagedOn(ctx, machine, name)
 	if !ok {
 		return StartAgent{}, nil
 	}
@@ -321,7 +345,7 @@ func (c *Component) preferredReplacementKind(ctx context.Context, machine, name 
 	if name == ClaudeDesktopLauncher {
 		return "claude"
 	}
-	if managed, ok := c.ManagedNamed(ctx, name); ok {
+	if managed, ok := c.ManagedOn(ctx, machine, name); ok {
 		return ReplacementAgentKind(name, managed.AgentType())
 	}
 	for _, l := range c.host.Hello(ctx).Models.Launchers[machine] {

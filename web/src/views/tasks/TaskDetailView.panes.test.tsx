@@ -5,7 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PanelChrome } from "../chat/ChatView";
+import type { PanelChrome } from "../shell/chat/ChatView";
 
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({
@@ -22,8 +22,8 @@ vi.mock("../../features/tasks/lazy-task-dialog", () => ({
 }));
 // the session pane's chat: the real one is the session page's ChatView (its own tests cover what it draws and that it
 // counts as seen); here it shows what the pane hands it
-vi.mock("../chat/ChatView", async (original) => ({
-  ...(await original<typeof import("../chat/ChatView")>()),
+vi.mock("../shell/chat/ChatView", async (original) => ({
+  ...(await original<typeof import("../shell/chat/ChatView")>()),
   ChatView: ({ mid, sid, panel }: { mid: string; sid: string; panel: PanelChrome }) => (
     <div data-testid="pane-chat" data-session={`${mid}/${sid}`}>
       <div data-testid="pane-chat-lead">{panel.lead}</div>
@@ -45,6 +45,7 @@ import {
   resolveTaskPanes,
   TASKS_DETAIL_FOLDED_KEY,
   TASKS_DETAIL_MIN,
+  TASKS_SESSION_FOLDED_KEY,
   TASKS_SESSION_MIN,
   useTaskPanePrefs,
 } from "./tasks-session-layout";
@@ -64,6 +65,9 @@ let railToggles: number;
 
 beforeEach(() => {
   localStorage.clear();
+  // The interaction suites below start from an explicitly open session ("0"), as an owner who opened it would.
+  // The fresh-browser default (session collapsed, #40321) is covered by its own tests.
+  localStorage.setItem(TASKS_SESSION_FOLDED_KEY, "0");
   resetTaskPanesForTest();
   clearTaskCache();
   settleRosterDefault();
@@ -249,6 +253,50 @@ describe("the session pane", () => {
     expect(q("tasks-toggle-session")).toBeNull();
     expect(q("task-open-active-agent")).not.toBeNull();
     expect(q("task-agent-show-here")).toBeNull();
+  });
+
+  it("starts collapsed for a fresh browser: detail alone, then the toggle opens and persists it", async () => {
+    // undo the suite's explicit "0" seed to model a brand-new browser
+    localStorage.removeItem(TASKS_SESSION_FOLDED_KEY);
+    resetTaskPanesForTest();
+    await render(twoAgents);
+
+    expect(q("tasks-panes")?.getAttribute("data-detail")).toBe("open");
+    expect(q("tasks-panes")?.getAttribute("data-session")).toBe("folded");
+    expect(q("tasks-session-pane")).toBeNull();
+    expect(q("pane-chat")).toBeNull();
+    expect(detailPane().hidden).toBe(false);
+    // the session toggle reads as folded and carries the Agent's state dot
+    const toggle = q<HTMLButtonElement>("tasks-toggle-session")!;
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(q("tasks-toggle-session-dot")?.getAttribute("data-state")).toBe("needs_you");
+
+    act(() => toggle.click());
+    expect(q("tasks-session-pane")).not.toBeNull();
+    expect(shownSession()).toBe("m1/s2");
+    expect(localStorage.getItem(TASKS_SESSION_FOLDED_KEY)).toBe("0");
+
+    // a reload re-reads the explicit open and keeps the pane
+    await act(async () => { resetTaskPanesForTest(); });
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(<Page room={1400} />));
+    await flush();
+    expect(q("tasks-panes")?.getAttribute("data-session")).toBe("open");
+    expect(shownSession()).toBe("m1/s2");
+  });
+
+  it("opens the session from an Agent row's Show here when it starts collapsed and records the open choice", async () => {
+    localStorage.removeItem(TASKS_SESSION_FOLDED_KEY);
+    resetTaskPanesForTest();
+    await render(twoAgents);
+    expect(q("tasks-session-pane")).toBeNull();
+
+    const first = host.querySelectorAll<HTMLElement>('[data-testid="task-agent-row"]')[0];
+    act(() => first.querySelector<HTMLButtonElement>('[data-testid="task-agent-show-here"]')!.click());
+    expect(q("tasks-session-pane")).not.toBeNull();
+    expect(shownSession()).toBe("m1/s1");
+    expect(localStorage.getItem(TASKS_SESSION_FOLDED_KEY)).toBe("0");
   });
 });
 

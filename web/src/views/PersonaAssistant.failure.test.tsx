@@ -4,7 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getState, reset } from "../lib/store";
-import { PersonaAssistant } from "./PersonaAssistant";
+import { PersonaAssistant } from "./shell/overlays/PersonaAssistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -15,7 +15,7 @@ vi.hoisted(() => {
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 });
 
-vi.mock("./chat/ChatView", () => ({
+vi.mock("./shell/chat/ChatView", () => ({
   ChatView: () => <div data-testid="chat-view">ChatView</div>,
 }));
 
@@ -26,10 +26,10 @@ vi.mock("../lib/readiness", async (importOriginal) => {
     useReadiness: () => ({ readiness: null, probing: false }),
     useReadinessGate: () => ({ step: null, blocked: false, readiness: null, help: () => {}, confirm: () => {} }),
     refreshReadiness: () => Promise.resolve(),
-    passesBySelf: () => false,
     codedFailure: () => null,
   };
 });
+vi.mock("../lib/readiness-claude", async (importOriginal) => ({ ...(await importOriginal<typeof import("../lib/readiness-claude")>()), passesBySelf: () => false }));
 
 let host: HTMLDivElement;
 let root: Root;

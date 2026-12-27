@@ -196,7 +196,8 @@ func activeRuns(f *Facts, now time.Time) []run {
 			// Every pending card on this run (direct or folded) went to its supervising conversation (or Persona
 			// decides whether to answer it): Persona's work until that conversation passes it up, not the owner's.
 			r.kind = runPersona
-		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && string(r.s.Work.InteractionID) == parkInteractionID(f, a) {
+		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && r.s.Work.InteractionID != "" &&
+			string(r.s.Work.InteractionID) == parkInteractionID(f, a) {
 			// The exact linked card is gone; this is its stale session state, not a new owner question.
 			r.kind = runIdle
 		}
@@ -604,6 +605,40 @@ func canWaitSLADuration(f *Facts) (time.Duration, bool) {
 	return canWaitEscalateAfter, true
 }
 
+// BriefingHolds answers, for each to-do id, whether its decision held for a briefing still stands at clock() under an
+// SLA of hours (0: aging disabled) and when that hold ends. It copies what it needs from asks when called (held gives
+// an ask's asked-at time and whether it is held for a briefing), under the caller's lock on the acceptance book, so
+// answering later takes no lock (#39237). loaded false, a book that could not be read, holds nothing.
+func BriefingHolds[A any](loaded bool, asks map[string]A, held func(A) (time.Time, bool), hours int, clock func() time.Time) func(string) (bool, time.Time) {
+	asked := map[string]time.Time{}
+	for id, a := range asks {
+		if at, ok := held(a); loaded && ok {
+			asked[id] = at
+		}
+	}
+	return func(id string) (bool, time.Time) {
+		at, ok := asked[id]
+		if !ok {
+			return false, time.Time{}
+		}
+		return CanWaitHeld(at, clock(), hours, hours == 0)
+	}
+}
+
+// CanWaitHeld reports whether a can_wait decision asked at askedAt retains its deferred urgency at now, and the
+// finite SLA deadline that ends it. The projection and conversation work share this rule.
+func CanWaitHeld(askedAt, now time.Time, hours int, disabled bool) (bool, time.Time) {
+	if disabled {
+		return true, time.Time{}
+	}
+	duration := canWaitEscalateAfter
+	if hours > 0 {
+		duration = time.Duration(hours) * time.Hour
+	}
+	until := askedAt.Add(duration)
+	return now.Before(until), until
+}
+
 // openAsk is the to-do's own ask when a whole one waits.
 func openAsk(f *Facts) *Ask {
 	if a := f.Ask; a != nil && a.Verdict != "" && !a.AskedAt.IsZero() {
@@ -641,40 +676,68 @@ func openPRs(f *Facts, now time.Time) []PRStatus {
 	return out
 }
 
+// dueDate reads f's due date as the calendar day it names in f's zone (UTC when unknown); false without a readable
+// one.
+func dueDate(f *Facts) (year int, month time.Month, day int, loc *time.Location, ok bool) {
+	if f.DueDate == "" { // most to-dos have no date: a failed parse would allocate its error on every read
+		return 0, 0, 0, nil, false
+	}
+	date, err := time.Parse("2006-01-02", f.DueDate)
+	if err != nil {
+		return 0, 0, 0, nil, false
+	}
+	loc = f.Loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	year, month, day = date.Date()
+	return year, month, day, loc, true
+}
+
+// dayStart is the first instant of calendar date year-month-day in loc. Where the clocks jump forward at midnight
+// (America/Havana, America/Santiago), Go normalizes the nonexistent midnight back to 23:00 the evening before;
+// ZoneBounds resolves the transition instant that begins the day.
+func dayStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	y, m, d := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if t.Year() != y || t.Month() != m || t.Day() != d {
+		_, end := t.ZoneBounds()
+		if !end.IsZero() {
+			return end.In(loc)
+		}
+	}
+	return t
+}
+
 // dueEnd is the moment the to-do stops being due ahead: its due_at, or the midnight that ends its due day in loc;
 // false without either.
 func dueEnd(f *Facts) (time.Time, bool) {
 	if f.DueAt != nil {
 		return *f.DueAt, true
 	}
-	if f.DueDate == "" { // most to-dos have no date: a failed parse would allocate its error on every read
+	year, month, day, loc, ok := dueDate(f)
+	if !ok {
 		return time.Time{}, false
 	}
-	loc := f.Loc
-	if loc == nil {
-		loc = time.UTC
-	}
-	day, err := time.ParseInLocation("2006-01-02", f.DueDate, loc)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return day.AddDate(0, 0, 1), true
+	return dayStart(year, month, day+1, loc), true
 }
 
 // DueMoments is when f falls due (at: dueEnd, its due_at or the midnight that ends its due day) and the midnight in
 // f's zone that starts the day at falls in for the owner (day: a due day's own start); allDay says f is due on a day
 // rather than at a moment. ok is false without a due. The board's due buckets read it (assistant/todo/duegroups).
 func DueMoments(f *Facts) (at, day time.Time, allDay, ok bool) {
-	if at, ok = dueEnd(f); !ok {
+	if f.DueAt != nil {
+		loc := f.Loc
+		if loc == nil {
+			loc = time.UTC
+		}
+		at = *f.DueAt
+		y, m, d := at.In(loc).Date()
+		return at, dayStart(y, m, d, loc), false, true
+	}
+	year, month, date, loc, ok := dueDate(f)
+	if !ok {
 		return time.Time{}, time.Time{}, false, false
 	}
-	if f.DueAt == nil {
-		return at, at.AddDate(0, 0, -1), true, true
-	}
-	loc := f.Loc
-	if loc == nil {
-		loc = time.UTC
-	}
-	y, m, d := at.In(loc).Date()
-	return at, time.Date(y, m, d, 0, 0, 0, 0, loc), false, true
+	return dayStart(year, month, date+1, loc), dayStart(year, month, date, loc), true, true
 }

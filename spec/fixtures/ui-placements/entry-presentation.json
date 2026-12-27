@@ -26,7 +26,7 @@
           "entry_choices": [
             {
               "scope": "web:regular", "region_id": "core/composer.actions", "id": "core/composer.meter",
-              "slots": ["in-composer", "bottom-bar"], "variants": ["bar", "ring"], "visibilities": ["pinned", "more", "hidden"]
+              "slots": ["in-composer-left", "in-composer-right", "bottom-bar"], "variants": ["bar", "ring"], "visibilities": ["pinned", "more", "hidden"]
             },
             {"scope": "web:regular", "region_id": "core/composer.actions", "id": "core/composer.tools", "variants": []}
           ]
@@ -38,7 +38,7 @@
             {
               "op": "set_slot",
               "target": {"scope": "web:regular", "region_id": "core/composer.actions", "id": "core/composer.meter"},
-              "slot": "in-composer"
+              "slot": "in-composer-right"
             },
             {
               "op": "set_entry_variant",
@@ -65,6 +65,19 @@
               "target": {"scope": "web:regular", "region_id": "core/navigation.sidebar-conversations"},
               "leaf": "indent"
             }
+          ]
+        }
+      }
+    },
+    {
+      "name": "protected_undo_operation",
+      "input": {
+        "recommendation": {"digest": "protected-undo", "baseline": []},
+        "patch": {
+          "owner": {"kind": "hub_public", "hub_scope": "example-hub", "manager_id": "layout-manager"},
+          "revision": "layout-b",
+          "operations": [
+            {"op": "undo_grouped_adoption", "revision": "layout-b"}
           ]
         }
       }

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_cursoracp
+
 package node
 
 import (
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -90,6 +93,7 @@ func TestCursorACPInjectsPersonaMCPServersAndPublishesSessionPIDs(t *testing.T) 
 	}
 	traceFile := filepath.Join(t.TempDir(), "trace.jsonl")
 	useFakeCursorACP(t, cursorHome, "normal", "aaaaaaaa-1111-4222-8333-444444444444", traceFile)
+	t.Cleanup(cursor.ESetCursorACPExternalOpen(func(string, int) (int, bool) { return 0, false }))
 
 	n, _, _, _ := setupCursorACPTestNode(t, home, nil)
 	n.bin = "/usr/local/bin/personad-test"
@@ -377,7 +381,7 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 	})
 
 	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
-		return n.runtimes.connected(cursorACPRuntimeID)
+		return n.runtimes.connected(cursor.ACPRuntimeID)
 	})
 
 	liveCall := func(method string, params any) (json.RawMessage, error) {
@@ -416,10 +420,10 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 	if sid == "" {
 		t.Fatalf("empty session_id from session.start: %s", string(rawRes))
 	}
-	if uuid, ok := cursorACPUUIDFromID(sid); ok {
+	if uuid, ok := cursor.ECursorACPUUIDFromID(sid); ok {
 		t.Cleanup(func() {
 			_, _ = liveCall("session.close", map[string]any{"session_id": sid})
-			_ = os.RemoveAll(filepath.Join(cursorACPSessionsRoot(realHome), uuid))
+			_ = os.RemoveAll(filepath.Join(cursor.ECursorACPSessionsRoot(realHome), uuid))
 		})
 	} else {
 		defer func() { _, _ = liveCall("session.close", map[string]any{"session_id": sid}) }()

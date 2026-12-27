@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/inboxdelta"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -49,7 +51,7 @@ type listAnswer struct {
 	// localize: a 2xx inbox list as its manager gave it, localized as it is merged (inbox_forms.go); nil when the body
 	// is as the app reads it.
 	localize *inboxLocalize
-	// scanned: the merge's scan of body, when mergeList took it first to read the todos' ids; nil when not yet scanned.
+	// scanned: the merge's scan of body, shared with the to-do owner and Inbox metadata readers.
 	scanned *scannedAnswer
 }
 
@@ -248,7 +250,10 @@ func (h *Hub) mergeList(w http.ResponseWriter, r *http.Request, key string, ask 
 		return
 	}
 	if key == "source_options" {
-		writeInboxSourceOptions(w, answers)
+		sourceOK, sourceBodies := sourceAnswerBodies(answers)
+		inboxdelta.WriteSourceOptions(w, sourceOK, sourceBodies, func() {
+			writeMerged(w, "source_options", answers)
+		})
 		return
 	}
 	writeMerged(w, key, answers)
@@ -301,11 +306,7 @@ func writeTaggedList(w http.ResponseWriter, r *http.Request, key string, answers
 // noteTodoOwners notes a's manager as the owner of each todo in a, a 2xx answer to a todos list. It reads the ids from
 // the scan the merge then writes a from, where that scan alone says what decodedTodoIDs reads, else by decoding.
 func (h *Hub) noteTodoOwners(a *listAnswer) {
-	if a.scanned == nil {
-		s, use := scanAnswer(a.body, "todos")
-		a.scanned = &scannedAnswer{s: s, use: use}
-	}
-	if ids, ok := scannedTodoIDs(a.scanned.s, a.scanned.use); ok {
+	if ids, ok := scannedTodoIDs(a.rawScan("todos")); ok {
 		for _, id := range ids {
 			if len(id) > 0 {
 				h.noteTodoOwner(string(id), a.id)
@@ -407,7 +408,7 @@ func (h *Hub) pagedTodoList(w http.ResponseWriter, r *http.Request, key string, 
 // reads as InboxJSON on its whole body would have made it. Nobody answered that way: the default's answer as it is.
 //
 // Its bytes are those of decoding each answer and encoding it again (writeDecoded), written from one scan of each
-// (writeScanned, merged_scan.go): 400 inbox items took 13 ms and 6.9 MB that way, about 3.5 ms and 0.5 MB this way.
+// (mergeScanned, merged_scan.go): 400 inbox items took 13 ms and 6.9 MB that way, about 3.5 ms and 0.5 MB this way.
 func writeMerged(w http.ResponseWriter, key string, answers []listAnswer) {
 	writeMergedSet(w, key, answers, inboxStoredSourceMerge(key, answers))
 }
@@ -416,18 +417,20 @@ func writeMerged(w http.ResponseWriter, key string, answers []listAnswer) {
 // instead of the default's, or beside them when it has none: what the hub adds up over the managers (the to-dos'
 // counts). Nobody answered: the default's answer as it is, without them.
 func writeMergedSet(w http.ResponseWriter, key string, answers []listAnswer, set map[string]json.RawMessage) {
-	if writeScanned(w, key, answers, set) {
+	if base, out := mergeScanned(key, answers, set, nil); base != nil {
+		copyHeader(w.Header(), base.header)
+		w.Header().Del("Content-Length")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(base.status)
+		_, _ = w.Write(out)
 		return
-	}
-	for i := range answers {
-		answers[i].localizeWhole()
 	}
 	writeDecoded(w, key, answers, set)
 }
 
-// writeScanned is writeMergedSet from a scan of each answer; false, having written nothing, when an answer is one only
-// decoding reads right (scanDecode) or nobody answered.
-func writeScanned(w http.ResponseWriter, key string, answers []listAnswer, set map[string]json.RawMessage) bool {
+// mergeScanned builds the reply without committing headers. A nil base asks for
+// the decoded fallback. finish, when present, edits only the localized metadata.
+func mergeScanned(key string, answers []listAnswer, set map[string]json.RawMessage, finish func([]jsonMember) []jsonMember) (*listAnswer, []byte) {
 	type part struct {
 		id    string
 		items []scannedItem
@@ -446,10 +449,15 @@ func writeScanned(w http.ResponseWriter, key string, answers []listAnswer, set m
 		case scanSkip:
 			continue
 		case scanDecode:
-			return false
+			return nil, nil
 		}
 		if base == nil {
 			base, top = a, withMembers(s.members, set)
+			if finish != nil {
+				if top = finish(top); top == nil {
+					return nil, nil
+				}
+			}
 			for _, m := range top {
 				size += len(m.key) + len(m.val) + len(`"":,`)
 			}
@@ -460,7 +468,7 @@ func writeScanned(w http.ResponseWriter, key string, answers []listAnswer, set m
 		}
 	}
 	if base == nil {
-		return false
+		return nil, nil
 	}
 	out := make([]byte, 0, size+len(key)+8)
 	out = append(out, '{')
@@ -476,7 +484,7 @@ func writeScanned(w http.ResponseWriter, key string, answers []listAnswer, set m
 			first := true
 			for _, p := range parts {
 				var quoted [64]byte
-				idJSON := appendJSONID(quoted[:0], p.id)
+				idJSON := sessioncache.AppendJSONID(quoted[:0], p.id)
 				for _, it := range p.items {
 					if !first {
 						out = append(out, ',')
@@ -484,7 +492,7 @@ func writeScanned(w http.ResponseWriter, key string, answers []listAnswer, set m
 					first = false
 					var ok bool
 					if out, ok = appendStamped(out, it, p.id, idJSON); !ok {
-						return false
+						return nil, nil
 					}
 				}
 			}
@@ -508,17 +516,12 @@ func writeScanned(w http.ResponseWriter, key string, answers []listAnswer, set m
 		enc := json.NewEncoder(&b)
 		enc.SetEscapeHTML(false)
 		if enc.Encode(json.RawMessage(m.val)) != nil {
-			return false
+			return nil, nil
 		}
 		out = append(out, bytes.TrimSuffix(b.Bytes(), []byte{'\n'})...)
 	}
 	out = append(out, '}', '\n')
-	copyHeader(w.Header(), base.header)
-	w.Header().Del("Content-Length")
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(base.status)
-	_, _ = w.Write(out)
-	return true
+	return base, out
 }
 
 // withMembers is members (sorted by key, as an answerScan has them) with set's written instead of the ones of the same
@@ -539,19 +542,6 @@ func withMembers(members []jsonMember, set map[string]json.RawMessage) []jsonMem
 		}
 	}
 	return out
-}
-
-// appendJSONID appends id as json.Marshal writes it, quoting it by hand when nothing in it is escaped.
-func appendJSONID(out []byte, id string) []byte {
-	for i := 0; i < len(id); i++ {
-		if c := id[i]; c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
-			b, _ := json.Marshal(id)
-			return append(out, b...)
-		}
-	}
-	out = append(out, '"')
-	out = append(out, id...)
-	return append(out, '"')
 }
 
 // appendStamped appends item with "manager": id as json.Marshal writes stampManager's item in a list.
@@ -583,6 +573,7 @@ func writeDecoded(w http.ResponseWriter, key string, answers []listAnswer, set m
 		if !a.ok() {
 			continue
 		}
+		a.localizeWhole()
 		var t map[string]json.RawMessage
 		if json.Unmarshal(a.body, &t) != nil || t == nil {
 			continue

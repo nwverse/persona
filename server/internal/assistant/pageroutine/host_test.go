@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,7 +63,7 @@ func (h *fakeHost) SessionOrigin(_ context.Context, _ string, session string) (o
 	return o.origin, o.machine, o.ref, ok, nil
 }
 
-func (h *fakeHost) Views() *views.Component { return nil }
+func (h *fakeHost) Pages() Pages { return nil }
 
 func newFake(t *testing.T) (*Component, *fakeHost) {
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), origins: map[string]recordedOrigin{}, same: map[[2]string]bool{}}

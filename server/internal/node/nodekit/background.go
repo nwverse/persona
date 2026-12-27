@@ -1,105 +1,76 @@
 package nodekit
 
 import (
-	"slices"
-	"strings"
-
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/proto"
+	"context"
+	"sync"
+	"time"
 )
 
-var agyDoneErrorPrefixRe = lazyre.New(`(?i)^(?:error:|failed to\b)`)
+// backgroundStopWait bounds how long the end of a connection waits for its background work.
+const backgroundStopWait = 5 * time.Second
 
-// AgyToolName strips Antigravity's optional default_api: prefix from a tool call name.
-func AgyToolName(raw string) string {
-	return strings.TrimPrefix(strings.TrimSpace(raw), "default_api:")
-}
-
-// AgyStepStatus normalizes Antigravity step statuses, stripping CORTEX_STEP_STATUS_.
-func AgyStepStatus(raw string) string {
-	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(raw)), "CORTEX_STEP_STATUS_")
-}
-
-// AgyStepIsDone reports whether an Antigravity step status is DONE (short or prefixed).
-func AgyStepIsDone(raw string) bool {
-	return AgyStepStatus(raw) == "DONE"
-}
-
-// AgyTerminalStatus maps a terminal Antigravity step or task status to BackgroundTaskStatus.
-func AgyTerminalStatus(raw string) (proto.BackgroundTaskStatus, bool) {
-	switch AgyStepStatus(raw) {
-	case "DONE", "COMPLETED", "FINISHED":
-		return proto.BackgroundTaskStatusCompleted, true
-	case "ERROR", "FAILED":
-		return proto.BackgroundTaskStatusFailed, true
-	case "CANCELED", "CANCELLED", "KILLED", "STOPPED":
-		return proto.BackgroundTaskStatusKilled, true
-	default:
-		return "", false
-	}
-}
-
-// AgyStepTerminalStatus maps a terminal Antigravity step status and error text to BackgroundTaskStatus.
-// A DONE/COMPLETED/FINISHED step carrying a non-empty error is recorded as failed, matching background.js.
-func AgyStepTerminalStatus(status, errText string) (proto.BackgroundTaskStatus, bool) {
-	st, ok := AgyTerminalStatus(status)
-	if ok && st == proto.BackgroundTaskStatusCompleted && strings.TrimSpace(errText) != "" {
-		return proto.BackgroundTaskStatusFailed, true
-	}
-	return st, ok
-}
-
-// AgyLiveStatus reports whether an Antigravity step or task status is still active.
-func AgyLiveStatus(raw string) bool {
-	switch AgyStepStatus(raw) {
-	case "RUNNING", "PENDING", "IN_PROGRESS", "QUEUED":
-		return true
-	default:
-		return false
-	}
-}
-
-// AgyPlannerFailed reports whether a PLANNER_RESPONSE step failed or was cancelled.
-func AgyPlannerFailed(status, errText string) bool {
-	if strings.TrimSpace(errText) != "" {
-		return true
-	}
-	st, ok := AgyTerminalStatus(status)
-	return ok && st != proto.BackgroundTaskStatusCompleted
-}
-
-// AgyDoneErrorOutput reports whether a DONE tool output begins with a standard error prefix.
-func AgyDoneErrorOutput(out string) bool {
-	return agyDoneErrorPrefixRe.MatchString(strings.TrimSpace(out))
-}
-
-// AttachBackgroundMetadata joins locally verified log paths and daemon flags by ID.
-// The companion owns the inventory after a rewind. Keep its rows and leave its cached slices untouched.
-func AttachBackgroundMetadata(s *proto.Session, running, ended []proto.BackgroundTask) {
-	type metadata struct {
-		log    string
-		daemon bool
-	}
-	local := make(map[proto.BackgroundTaskID]metadata)
-	for _, tasks := range [][]proto.BackgroundTask{running, ended} {
-		for _, task := range tasks {
-			if task.OutputFile != "" || task.Daemon {
-				local[task.ID] = metadata{task.OutputFile, task.Daemon}
-			}
+// PollAt calls done at each offset from now until it returns true or ctx ends.
+func PollAt(ctx context.Context, offsets []time.Duration, done func() bool) {
+	start := time.Now()
+	for _, at := range offsets {
+		timer := time.NewTimer(time.Until(start.Add(at)))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if done() {
+			return
 		}
 	}
-	if len(local) == 0 {
+}
+
+// Background tracks goroutines that end with the connection that started them.
+// The zero value is ready; before Open, work runs under context.Background.
+type Background struct {
+	mu  sync.Mutex
+	ctx context.Context
+	wg  sync.WaitGroup
+}
+
+// Open binds later work to ctx and returns the wait for it, to call after ctx is canceled.
+func (b *Background) Open(ctx context.Context) (wait func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ctx = ctx
+	return b.wait
+}
+
+// Go runs f unless the bound context has ended. f must return when its context does.
+func (b *Background) Go(f func(context.Context)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ctx := b.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return
 	}
-	attach := func(tasks []proto.BackgroundTask) []proto.BackgroundTask {
-		tasks = slices.Clone(tasks)
-		for i := range tasks {
-			info := local[tasks[i].ID]
-			tasks[i].OutputFile = info.log
-			tasks[i].Daemon = tasks[i].Daemon || info.daemon
-		}
-		return tasks
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		f(ctx)
+	}()
+}
+
+func (b *Background) wait() {
+	// A Go that saw the context live has added to wg by the time the lock is free.
+	b.mu.Lock()
+	b.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(backgroundStopWait):
 	}
-	s.Background = attach(s.Background)
-	s.SetBackgroundEnded(attach(s.BackgroundEnded()))
 }

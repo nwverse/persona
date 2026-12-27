@@ -12,6 +12,25 @@ vi.mock("../lib/session-view", async (importOriginal) => ({
   terminalWaits: () => waits.on,
 }));
 
+// the New tab's placement (#35847, core/shell.side-workspace-new-tab) as the owner's layout has it
+const layout = vi.hoisted(() => ({ newTab: "pinned" as "pinned" | "hidden" | undefined }));
+vi.mock("../lib/ui-placements-client", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../lib/ui-placements-client")>();
+  const wire = await import("../lib/ui-placements-wire");
+  return {
+    ...real,
+    usePublicUIPlacements: (): import("../lib/ui-placements-client").PublicPlacements => ({
+      layout: { owner: { kind: "hub_public", hub_scope: "test", manager_id: wire.uIPlacementManagerID("owner") },
+        revision: wire.uIPlacementRevision("one"), baseline: [], overrides: [] },
+      recommendation: { digest: "test", baseline: [] },
+      effective: (["web:regular", "web:compact"] as const).map((scope) => ({
+        scope: wire.uIPlacementScope(scope), region_id: wire.uIPlacementRegionID("core/shell.side-workspace"),
+        entries: layout.newTab ? [{ id: wire.uIPlacementID("core/shell.side-workspace-new-tab"), visibility: layout.newTab, binding: { hosts: ["web"] } }] : [],
+      })),
+    }),
+  };
+});
+
 vi.mock("../core/module-host", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../core/module-host")>()),
   standaloneOn: () => true,
@@ -28,7 +47,7 @@ import { PanelHeader } from "../ui/PanelHeader";
 import { parseAnsiRows } from "../lib/terminal-cells";
 import { TerminalPanel } from "./session/TerminalPanel";
 import { TerminalFeed } from "./session/terminal/feed";
-import { SidePanel } from "./SidePanel";
+import { SidePanel } from "./shell/overlays/SidePanel";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,6 +77,7 @@ beforeEach(() => {
 
 afterEach(() => {
   waits.on = false;
+  layout.newTab = "pinned";
   act(() => root.unmount());
   host.remove();
   act(() => closePanel());
@@ -118,6 +138,163 @@ it("shows no tabs beside a page that is not an Agent chat", async () => {
   act(() => openPanel(files));
   await render();
   expect(host.querySelector('[role="tablist"]')).toBeNull();
+});
+
+// the New tab (#35847): + after the tabs, and what the workspace shows with nothing in it
+const addButton = () => host.querySelector<HTMLButtonElement>('[data-testid="workspace-new-tab"]')!;
+const cards = () => [...host.querySelectorAll<HTMLButtonElement>("[data-workspace-page]")];
+const card = (id: string) => cards().find((b) => b.dataset.workspacePage === id)!;
+
+it("opens a New tab from + after the tabs, listing what the Agent chat can open, one of each (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  Object.assign(getState(), { features: ["git_review", "preview"] });
+  try {
+    act(() => openPanel(files));
+    await render();
+    // named, right after the tabs and outside them, on its placement
+    expect(addButton().getAttribute("aria-label")).toBe(t("sidepanel.new_tab_open"));
+    const placed = addButton().closest("[data-ui-placement]")!;
+    expect(placed.getAttribute("data-ui-placement")).toBe("core/shell.side-workspace-new-tab");
+    expect(placed.previousElementSibling?.getAttribute("role")).toBe("tablist");
+    await act(async () => addButton().click());
+    expect(getPanel()).toEqual({ kind: "new-tab", mid: "m1", sid: "s1" });
+    expect(tab("temp").textContent).toBe(t("sidepanel.new_tab"));
+    expect(tab("temp").getAttribute("aria-selected")).toBe("true");
+    const page = host.querySelector("[data-workspace-new-tab]")!;
+    expect(document.getElementById(page.getAttribute("aria-labelledby")!)!.textContent).toBe(t("sidepanel.new_tab_heading"));
+    // the Agent's tabs in the row's order (no screen shared here), then its folder's review and preview
+    expect(cards().map((b) => b.dataset.workspacePage)).toEqual(["overview", "files", "terminal", "review", "preview"]);
+    expect(card("files").textContent).toBe(t("sidepanel.files"));
+    // an Agent chat names no Agent; five pages go three to a row (#36746)
+    expect(host.querySelector("[data-workspace-agent]")).toBeNull();
+    expect(card("files").parentElement!.classList.contains("max-w-96")).toBe(true);
+    // the keyboard goes on from the + into the page
+    expect(document.activeElement).toBe(cards()[0]);
+    // a page with a tab of its own: that tab as it was, and the New tab goes
+    act(() => card("files").click());
+    expect(getPanel()).toEqual(files);
+    expect(tab("files").getAttribute("aria-selected")).toBe("true");
+    expect(tab("temp")).toBeUndefined();
+    // any other page takes the New tab's place
+    await act(async () => addButton().click());
+    act(() => card("review").click());
+    expect(getPanel()).toEqual({ kind: "review", mid: "m1", sid: "s1", cwd: "/code" });
+    expect(tab("temp").getAttribute("aria-selected")).toBe("true");
+    expect(tab("temp").textContent).toBe(t("sidepanel.review"));
+  } finally {
+    Object.assign(getState(), { features: [] });
+  }
+});
+
+it("keeps the workspace open on a New tab when its last tab closes, and closes with that one (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  act(() => openPanel({ kind: "link", url: "https://example.com/notes" }));
+  await render();
+  const closeTab = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("side-question.close_tab")}"]`)!;
+  await act(async () => closeTab().click());
+  expect(getPanel()).toEqual({ kind: "new-tab", mid: "m1", sid: "s1" });
+  expect(host.querySelector("[data-workspace-new-tab]")).not.toBeNull();
+  expect(document.activeElement).toBe(cards()[0]);
+  act(() => closeTab().click());
+  expect(getPanel()).toBeNull();
+});
+
+it("closes a New tab when the trial is switched off (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  act(() => openPanel(files));
+  await render();
+  await act(async () => addButton().click());
+  expect(getPanel()?.kind).toBe("new-tab");
+  act(() => {
+    localStorage.removeItem(WORKSPACE_LAB_KEY);
+    window.dispatchEvent(new StorageEvent("storage", { key: WORKSPACE_LAB_KEY }));
+  });
+  expect(getPanel()).toBeNull();
+});
+
+it("shows the + by default, where the layout does not name the New tab's placement (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  layout.newTab = undefined;
+  act(() => openPanel(files));
+  await render();
+  expect(addButton()).not.toBeNull();
+});
+
+it("has no +, no New tab and closes as before while the New tab's placement is hidden (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  layout.newTab = "hidden";
+  act(() => openPanel({ kind: "link", url: "https://example.com/notes" }));
+  await render();
+  expect(host.querySelector('[data-testid="workspace-new-tab"]')).toBeNull();
+  act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("side-question.close_tab")}"]`)!.click());
+  expect(getPanel()).toBeNull();
+  // a New tab brought back while hidden (⌘B) shows no page and goes
+  await act(async () => openPanel({ kind: "new-tab", mid: "m1", sid: "s1" }));
+  expect(cards()).toHaveLength(0);
+  expect(getPanel()).toBeNull();
+});
+
+it("names the followed Agent once, over a Persona chat's pages of it (#35847, #36746)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const todo = { id: "t1", title: "Kyoto plan", origin: "main", manager: "home", created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T10:00:00Z", agents: [{ machine_id: "m2", session_id: "a1", title: "a1" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [todo],
+      sessions: { m2: [{ machine_id: "m2", session_id: "a1", title: "a1", cwd: "/trip/a1", status: "working" } as Session] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "t1", manager: "home", agent: { mid: "m2", sid: "a1" } }));
+    await render();
+    await act(async () => addButton().click());
+    expect(cards().map((b) => b.dataset.workspacePage)).toEqual(["tasks", "chat", "files", "terminal"]);
+    expect(card("tasks").textContent).toBe(t("sidepanel.tab_tasks"));
+    expect(card("chat").textContent).toBe(t("sidepanel.agent"));
+    expect(card("files").textContent).toBe(t("sidepanel.files"));
+    // once, after the chat's own Tasks and before the Agent's pages, not a cut-off line on each card
+    const named = [...host.querySelectorAll("[data-workspace-agent]")];
+    expect(named.map((el) => el.textContent)).toEqual(["Kyoto plan"]);
+    expect(named[0]!.compareDocumentPosition(card("tasks")) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(named[0]!.compareDocumentPosition(card("chat")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("puts + between the segments and × where the panel covers the page (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  act(() => openPanel(files));
+  await render(true);
+  const row = host.querySelector("[data-workspace-segments]")!;
+  const kids = [...row.children];
+  const group = kids.findIndex((el) => el.matches('[role="radiogroup"]') || el.querySelector('[role="radiogroup"]'));
+  expect(kids.indexOf(addButton().closest("[data-ui-placement]")!)).toBe(group + 1);
+  expect(kids[group + 2]!.getAttribute("aria-label")).toBe(t("sidepanel.close"));
+  await act(async () => addButton().click());
+  const seg = host.querySelector<HTMLButtonElement>('[data-workspace-segment="temp"]')!;
+  expect(seg.textContent).toBe(t("sidepanel.new_tab"));
+  expect(seg.getAttribute("aria-checked")).toBe("true");
+  expect(cards().map((b) => b.dataset.workspacePage)).toEqual(["overview", "files", "terminal"]);
+});
+
+it("lists a Persona chat's Tasks on its New tab, saying where the Agent's pages come from (#35847)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const tasks = { kind: "conversation-tasks", mid: "hub", sid: "main", manager: "home" } as const;
+  try {
+    Object.assign(getState(), { assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] }, todos: [] });
+    act(() => openPanel(tasks));
+    await render();
+    await act(async () => addButton().click());
+    expect(cards().map((b) => b.dataset.workspacePage)).toEqual(["tasks"]);
+    expect(host.querySelector("[data-workspace-new-tab]")!.textContent).toContain(t("sidepanel.new_tab_no_agent"));
+    act(() => card("tasks").click());
+    expect(getPanel()).toEqual(tasks);
+    expect(tab("temp")).toBeUndefined();
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
 });
 
 it("keeps the Terminal tab's terminal mounted, out of sight and reach, while another tab is shown", async () => {
@@ -333,6 +510,262 @@ it("beside a Persona chat: Files follows the picker and Terminal appears on dema
     expect(tab("terminal")).toBeUndefined();
     act(() => tab("files").click());
     expect(getPanel()).toEqual({ kind: "files", mid: "m2", sid: "a1", cwd: "/trip/a1" });
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("renames the Persona chat workspace tab and New-tab card to Agent (#40267)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const todo = { id: "t1", title: "Kyoto plan", origin: "main", manager: "home", created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T10:00:00Z", agents: [{ machine_id: "m2", session_id: "a1", title: "a1" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [todo],
+      sessions: { m2: [{ machine_id: "m2", session_id: "a1", title: "a1", cwd: "/trip/a1", status: "working" } as Session] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "t1", manager: "home", agent: { mid: "m2", sid: "a1" } }));
+    await render();
+    expect(tab("chat").textContent).toContain(t("sidepanel.agent"));
+    expect(tab("chat").textContent).not.toContain(t("chat-chatview.chat"));
+    await act(async () => addButton().click());
+    expect(card("chat").textContent).toContain(t("sidepanel.agent"));
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("groups the SubjectPicker: open Agents first, capped Done history with a divider, cancelled hidden (#40267)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const task = (id: string, title: string, at: string, patch: Record<string, unknown> = {}) => ({
+    id, title, origin: "main", manager: "home", created_at: at, updated_at: at,
+    agents: [{ machine_id: "m2", session_id: id, title }], ...patch,
+  });
+  const todos = [
+    task("live", "Live worker", "2026-12-12T11:00:00Z"),
+    ...Array.from({ length: 7 }, (_, i) => task(`done${i}`, `Done ${i}`, `2026-12-12T${String(8 + i).padStart(2, "0")}:00:00Z`, {
+      done_at: `2026-12-12T${String(9 + i).padStart(2, "0")}:00:00Z`, done_by: "auto",
+    })),
+    task("cancelled", "Cancelled worker", "2026-12-12T12:00:00Z", { cancelled_at: "2026-12-12T12:05:00Z" }),
+  ];
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos,
+      sessions: { m2: [{ machine_id: "m2", session_id: "live", title: "Live worker", status: "working", state: "working" } as Session] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "live", manager: "home", agent: { mid: "m2", sid: "live" } }));
+    await render();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().dataset.workspaceSubject).toBe("m2/live");
+    act(() => picker().click());
+    const rows = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+    const labels = () => rows().map((r) => r.textContent ?? "");
+    // the open worker is the first row; the seven done tasks are capped to the five newest
+    expect(labels()[0]).toContain("Live worker");
+    expect(labels().filter((l) => l.includes("Done "))).toHaveLength(5);
+    expect(labels()).not.toContainEqual(expect.stringContaining("Cancelled worker"));
+    expect(labels().some((l) => l.includes("Done 6"))).toBe(true);
+    expect(labels().some((l) => l.includes("Done 0"))).toBe(false);
+    // a divider separates the open section from the first finished row
+    const menu = rows()[0].closest('[role="menu"]')!;
+    const separator = menu.querySelector('[role="separator"]');
+    expect(separator).not.toBeNull();
+    const firstDoneRow = rows().find((r) => r.textContent?.includes("Done 6"))!;
+    expect(separator!.compareDocumentPosition(firstDoneRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(separator!.compareDocumentPosition(rows()[0]) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();    // finished rows carry the Done state mark even though their sessions are archived/absent
+    const doneRow = rows().find((r) => r.textContent?.includes("Done 6"))!;
+    expect(doneRow.querySelector("[data-state-pill]")?.textContent).toContain(t("lib-state-labels.done"));
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("keeps an explicitly opened finished task as the picker subject even past the history cap (#40267)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const done = { id: "old-done", title: "Old finished", origin: "main", manager: "home", created_at: "2026-12-10T10:00:00Z", updated_at: "2026-12-10T10:00:00Z", done_at: "2026-12-10T11:00:00Z", done_by: "auto", agents: [{ machine_id: "m2", session_id: "old-done", title: "Old finished" }] };
+  const live = { id: "live", title: "Live", origin: "main", manager: "home", created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T10:00:00Z", agents: [{ machine_id: "m2", session_id: "live", title: "Live" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [live, done],
+      sessions: { m2: [{ machine_id: "m2", session_id: "live", status: "working", state: "working" } as Session] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "old-done", manager: "home", agent: { mid: "m2", sid: "old-done" } }));
+    await render();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().dataset.workspaceSubject).toBe("m2/old-done");
+    expect(picker().textContent).toContain("Old finished");
+    act(() => picker().click());
+    const rows = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+    expect(rows().some((r) => r.textContent?.includes("Old finished"))).toBe(true);
+    const oldRow = rows().find((r) => r.textContent?.includes("Old finished"))!;
+    expect(oldRow.getAttribute("aria-checked")).toBe("true");
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("keeps an explicitly opened cancelled task as the picker subject with a Cancelled tag (#40267)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const cancelled = { id: "old-cancel", title: "Old cancelled", origin: "main", manager: "home", created_at: "2026-12-10T12:00:00Z", updated_at: "2026-12-10T12:00:00Z", cancelled_at: "2026-12-10T12:05:00Z", agents: [{ machine_id: "m2", session_id: "old-cancel", title: "Old cancelled" }] };
+  const live = { id: "live", title: "Live", origin: "main", manager: "home", created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T10:00:00Z", agents: [{ machine_id: "m2", session_id: "live", title: "Live" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [live, cancelled],
+      sessions: { m2: [{ machine_id: "m2", session_id: "live", status: "working", state: "working" } as Session] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "old-cancel", manager: "home", agent: { mid: "m2", sid: "old-cancel" } }));
+    await render();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().dataset.workspaceSubject).toBe("m2/old-cancel");
+    expect(picker().textContent).toContain("Old cancelled");
+    act(() => picker().click());
+    const rows = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+    const cancelRow = rows().find((r) => r.textContent?.includes("Old cancelled"))!;
+    expect(cancelRow).toBeDefined();
+    expect(cancelRow.textContent).toContain(t("sidepanel.agent_cancelled"));
+    expect(cancelRow.getAttribute("aria-checked")).toBe("true");
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("shows the offline mark and pill for an open Worker without a live session, keeping live states (#40305)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const at = "2026-12-12T10:00:00Z";
+  const task = (id: string, title: string, sid: string) => ({
+    id, title, origin: "main", manager: "home", created_at: at, updated_at: at,
+    agents: [{ machine_id: "m2", session_id: sid, title }],
+  });
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [task("parked", "Parked worker", "parked1"), task("live", "Live worker", "live1"), task("waiting", "Waiting worker", "wait1")],
+      sessions: {
+        m2: [
+          { machine_id: "m2", session_id: "live1", title: "Live worker", status: "working", state: "working" } as Session,
+          { machine_id: "m2", session_id: "wait1", title: "Waiting worker", status: "blocked", state: "needs_you" } as Session,
+        ],
+      },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "parked", manager: "home", agent: { mid: "m2", sid: "parked1" } }));
+    await render();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().dataset.workspaceSubject).toBe("m2/parked1");
+    // the trigger falls back to the hollow offline ring even though no session is live
+    expect(picker().querySelector('.status-mark[data-state="offline"]')).not.toBeNull();
+    act(() => picker().click());
+    const rows = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+    const row = (label: string) => rows().find((r) => r.textContent?.includes(label))!;
+    const parkedRow = row("Parked worker");
+    expect(parkedRow.querySelector('.status-mark[data-state="offline"]')).not.toBeNull();
+    expect(parkedRow.querySelector("[data-state-pill]")?.textContent).toContain(t("lib-state-labels.offline"));
+    // live sessions keep their real states instead of being flattened to offline
+    expect(row("Live worker").querySelector('.status-mark[data-state="working"]')).not.toBeNull();
+    expect(row("Live worker").querySelector("[data-state-pill]")?.textContent).toContain(t("lib-state-labels.working"));
+    expect(row("Waiting worker").querySelector('.status-mark[data-state="needs_you"]')).not.toBeNull();
+    expect(row("Waiting worker").querySelector("[data-state-pill]")?.textContent).toContain(t("lib-state-labels.needs_you"));
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("keeps an explicitly opened cancelled task aligned with a neutral leading mark and its Cancelled tag (#40305)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const cancelled = { id: "old-cancel", title: "Old cancelled", origin: "main", manager: "home", created_at: "2026-12-10T12:00:00Z", updated_at: "2026-12-10T12:00:00Z", cancelled_at: "2026-12-10T12:05:00Z", agents: [{ machine_id: "m2", session_id: "old-cancel", title: "Old cancelled" }] };
+  const live = { id: "live", title: "Live", origin: "main", manager: "home", created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T10:00:00Z", agents: [{ machine_id: "m2", session_id: "live", title: "Live" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [live, cancelled],
+      sessions: { m2: [{ machine_id: "m2", session_id: "live", status: "working", state: "working" } as Session] },
+      machines: [{ id: "m2", name: "Studio", online: true }],
+    });
+    act(() => openPanel({ kind: "task", todo: "old-cancel", manager: "home", agent: { mid: "m2", sid: "old-cancel" } }));
+    await render();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().querySelector('.status-mark[data-state="offline"]')).not.toBeNull();
+    act(() => picker().click());
+    const rows = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+    const cancelRow = rows().find((r) => r.textContent?.includes("Old cancelled"))!;
+    expect(cancelRow.textContent).toContain(t("sidepanel.agent_cancelled"));
+    // the neutral ring is the row's first element, exactly where a state mark sits on other rows
+    expect(cancelRow.firstElementChild?.classList.contains("status-mark")).toBe(true);
+    expect(cancelRow.firstElementChild?.getAttribute("data-state")).toBe("offline");
+    // the cancelled tag replaces the state pill; the row is never painted as working
+    expect(cancelRow.querySelector("[data-state-pill]")).toBeNull();
+    expect(cancelRow.querySelector('.status-mark[data-state="working"]')).toBeNull();
+    expect(cancelRow.getAttribute("aria-checked")).toBe("true");
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("shows a fallback title, state mark and machine for a spawned Agent the roster does not list (#40305)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const at = "2026-12-12T10:00:00Z";
+  const lead = { id: "lead", title: "Lead task", origin: "main", manager: "home", created_at: at, updated_at: at, agents: [{ machine_id: "m2", session_id: "lead1", title: "Lead task" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [lead],
+      sessions: {
+        m2: [{ machine_id: "m2", session_id: "lead1", title: "Lead task", status: "working", state: "working" } as Session],
+        m3: [{ machine_id: "m3", session_id: "spawn1", title: "Spawned helper", status: "idle", state: "idle", is_subagent: true } as Session],
+      },
+      machines: [{ id: "m2", name: "Studio", online: true }, { id: "m3", name: "Spawnee", online: true }],
+    });
+    act(() => openPanel({ kind: "agent", mid: "m3", sid: "spawn1" }));
+    await render();
+    const picker = () => host.querySelector<HTMLButtonElement>("[data-workspace-subject]")!;
+    expect(picker().dataset.workspaceSubject).toBe("m3/spawn1");
+    expect(picker().textContent).toContain("Spawned helper");
+    expect(picker().textContent).toContain("Spawnee");
+    expect(picker().querySelector(".status-mark")).not.toBeNull();
+    // an archived/unlisted session without a live record falls back to the generic name and offline ring
+    act(() => openPanel({ kind: "agent", mid: "m4", sid: "ghost1" }));
+    await render();
+    expect(picker().dataset.workspaceSubject).toBe("m4/ghost1");
+    expect(picker().textContent).toContain(t("sidepanel.agent"));
+    expect(picker().textContent).toContain("m4");
+    expect(picker().querySelector('.status-mark[data-state="offline"]')).not.toBeNull();
+  } finally {
+    Object.assign(getState(), { assistant: null, todos: [] });
+  }
+});
+
+it("opens the ChatView workspace entry on the active Agent even when history is newer (#40267)", async () => {
+  localStorage.setItem(WORKSPACE_LAB_KEY, "1");
+  history.replaceState(null, "", "/persona");
+  const tasks = { kind: "conversation-tasks", mid: "hub", sid: "main", manager: "home" } as const;
+  const start = { ...tasks, workspaceDefault: true };
+  const active = { id: "live", title: "Live task", origin: "main", manager: "home", created_at: "2026-12-10T10:00:00Z", updated_at: "2026-12-10T10:00:00Z", agents: [{ machine_id: "m2", session_id: "live" }] };
+  const newerDone = { id: "done", title: "Recent done", origin: "main", manager: "home", created_at: "2026-12-12T10:00:00Z", updated_at: "2026-12-12T12:00:00Z", done_at: "2026-12-12T12:05:00Z", done_by: "auto", agents: [{ machine_id: "m2", session_id: "done" }] };
+  const newerCancel = { id: "cancel", title: "Recent cancel", origin: "main", manager: "home", created_at: "2026-12-12T13:00:00Z", updated_at: "2026-12-12T13:00:00Z", cancelled_at: "2026-12-12T13:05:00Z", agents: [{ machine_id: "m2", session_id: "cancel" }] };
+  try {
+    Object.assign(getState(), {
+      assistant: { machine_id: "hub", main: "main", manager: "home", conversations: [] },
+      todos: [active, newerDone, newerCancel],
+      sessions: { m2: [{ machine_id: "m2", session_id: "live", status: "working", state: "working", cwd: "/live" } as Session] },
+    });
+    act(() => openPanel(start));
+    await render();
+    expect(getPanel()).toMatchObject({ kind: "task", todo: "live", agent: { mid: "m2", sid: "live" } });
+    expect(host.querySelector<HTMLButtonElement>("[data-workspace-subject]")?.dataset.workspaceSubject).toBe("m2/live");
   } finally {
     Object.assign(getState(), { assistant: null, todos: [] });
   }

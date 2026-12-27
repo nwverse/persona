@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -76,7 +77,7 @@ func (n *Node) convertFile(ctx context.Context, p proto.FileConvertRequest) (*pr
 	if err != nil {
 		return nil, fmt.Errorf("conversion cache: %w", err)
 	}
-	sum := sha256.Sum256([]byte(path + "\x00" + fileRevision(st)))
+	sum := sha256.Sum256([]byte(path + "\x00" + workspace.FileRevision(st)))
 	out := filepath.Join(dir, hex.EncodeToString(sum[:12])+".pdf")
 	cached := func() *proto.FileConverted {
 		info, err := os.Stat(out)

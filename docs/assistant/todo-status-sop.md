@@ -88,7 +88,9 @@ Apple (`apple/Shared/TodoTriage.swift`) and Android (`TodoTriage.kt` in `android
 parked rule and naming alignment; #5929 records the parity gap. This web fix does not claim native-client delivery.
 
 **A failed start** stays open with execution state `start_failed`. Rule 1 keeps it in Waiting for you so the owner can
-retry or remove it. The v1 API gives the failure time through `done_at` alongside `start_error`. When the
+retry or remove it. The v1 API gives the failure time through `done_at` alongside `start_error`. A start fails from
+every open execution state: a to-do that was parked, asked something or went to review while its Agent was starting still
+records the failure and tells its supervisor. Only a to-do closed or cancelled meanwhile, or one a newer start has, does not. When the
 same piece of work finished in a related to-do (the same plan, PR, issue or title: its row), there is nothing left to
 retry: rule 1a files it with that work and it counts as closed, on the page, the sidebar's badge and the assistant's
 entries alike (`supersededFailedStarts` in each copy). A failed start that still waits on the owner reads as one on every
@@ -382,7 +384,7 @@ Every client follows this document with its own copy of the rules, each with the
 | :--- | :--- | :--- | :--- |
 | Web | `web/src/lib/todo-triage.ts` | `web/src/lib/todo-triage.test.ts`, `web/src/lib/todo-triage-fixture.test.ts` | Former To-dos page (`Todos.tsx`, removed in #27863) |
 | iOS / Mac | `apple/Shared/TodoTriage.swift` (`TodoTriageLogic`) | `apple/PersonaTests/TodoTriageTests.swift`, `apple/PersonaTests/TodoTriageFixtureTests.swift` | `apple/Persona/Views/Todos/TodosView.swift` |
-| Android | `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TodoTriage.kt` | `android/core/domain/src/test/kotlin/persona/core/domain/tasks/TodoTriageTest.kt`, `TodoTriageFixtureTest.kt` | `android/feature/agents/src/main/kotlin/persona/feature/agents/TodosScreen.kt` |
+| Android | `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TodoTriage.kt` | `android/core/domain/src/test/kotlin/persona/core/domain/tasks/TodoTriageTest.kt`, `TodoTriageFixtureTest.kt` | `android/feature/agents/src/main/kotlin/persona/feature/agents/taskskernel/PersonalTodosScreen.kt` (the legacy `TodosScreen.kt` page was removed in #34278 PR-4) |
 | Hub | `server/internal/assistant/todo_triage.go` | `server/internal/assistant/todo_triage_test.go` | none: it tells when a leader's task is stuck (#3483) |
 
 The shared cases in `spec/fixtures/triage` are read by all four implementations: the web app, Apple and Android fixture

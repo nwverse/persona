@@ -46,7 +46,7 @@ vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<
 vi.mock("../../lib/router", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/router")>(), useRoute: () => ({ name: "session", mid: "hub", id: "c1" }) }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-const { ChatView } = await import("./ChatView");
+const { ChatView } = await import("../shell/chat/ChatView");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
@@ -546,7 +546,7 @@ describe("the Persona conversation says its foreground turn exactly once (#6230)
   });
 
   it("shows Processing feedback on a brand-new working Persona conversation before its first transcript item arrives", async () => {
-    const { noteSent } = await import("../../lib/outbox");
+    const { noteSent } = await import("../../lib/outbox-ask");
     transcript.items = [];
     noteSent("hub", "c1", { text: "Inspect the current workspace" });
     captured.session = { machine_id: "hub", session_id: "c1", title: "", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" } as Session;

@@ -2,8 +2,11 @@ package loadadmit
 
 import (
 	"math"
+	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func ptr64(v int64) *int64 { return &v }
@@ -115,6 +118,85 @@ func TestReservationWindowAndLedger(t *testing.T) {
 		t.Fatalf("expired ledger a = %d, want 0", got)
 	}
 	r.Reset()
+}
+
+func TestSessionBudgetOverrideAndHeavyFloor(t *testing.T) {
+	override := int64(3 * GiB)
+	for _, workload := range []string{WorkloadLight, WorkloadStandard, ""} {
+		if got := SessionBudget(workload, &override); got != override {
+			t.Fatalf("SessionBudget(%q) = %d, want %d", workload, got, override)
+		}
+	}
+	if got := SessionBudget(WorkloadHeavy, &override); got != MemoryHeavyBytes {
+		t.Fatalf("heavy override below floor = %d, want %d", got, MemoryHeavyBytes)
+	}
+	larger := int64(8 * GiB)
+	if got := SessionBudget(WorkloadHeavy, &larger); got != larger {
+		t.Fatalf("heavy override above floor = %d, want %d", got, larger)
+	}
+	if got := SessionBudget(WorkloadLight, nil); got != MemoryLightBytes {
+		t.Fatalf("nil light override = %d, want %d", got, MemoryLightBytes)
+	}
+	if got := SessionBudget(WorkloadHeavy, ptr64(0)); got != MemoryHeavyBytes {
+		t.Fatalf("invalid zero override should preserve default, got %d", got)
+	}
+}
+
+func TestEvaluateUsesSessionOverrideAndReservations(t *testing.T) {
+	override := int64(4 * GiB)
+	in := baseInput(WorkloadStandard).WithMemory(14*GiB, 32*GiB).WithMemoryFloor(2 * GiB).WithSessionMemory(&override)
+	if got := Evaluate(in).MemorySlots(); got != 3 {
+		t.Fatalf("override memory slots = %d, want 3", got)
+	}
+	in = in.WithReservedMemory(4 * GiB)
+	if got := Evaluate(in).MemorySlots(); got != 2 {
+		t.Fatalf("reserved override memory slots = %d, want 2", got)
+	}
+	heavy := baseInput(WorkloadHeavy).WithMemory(14*GiB, 32*GiB).WithMemoryFloor(2 * GiB).WithSessionMemory(&override)
+	if got := Evaluate(heavy).MemorySlots(); got != 2 {
+		t.Fatalf("heavy floor memory slots = %d, want 2", got)
+	}
+}
+
+func TestMemoryPolicyReserveViolation(t *testing.T) {
+	override := int64(4 * GiB)
+	policy := NewMemoryPolicy(2*GiB, WorkloadStandard, &override, 0, 0)
+	if v := policy.reserveViolation(6 * GiB); v != nil {
+		t.Fatalf("exactly floor plus one session should pass: %+v", v)
+	}
+	v := policy.reserveViolation(6*GiB - 1)
+	if v == nil || v.Key() != MemoryReserveKey {
+		t.Fatalf("below one protected session = %+v, want %s", v, MemoryReserveKey)
+	}
+	if got := v.Args()["budget"]; got == nil {
+		t.Fatalf("reserve refusal is missing budget args: %+v", v.Args())
+	}
+	legacy := NewMemoryPolicy(2*GiB, WorkloadStandard, nil, 100*GiB, 100)
+	if v := legacy.reserveViolation(1); v != nil {
+		t.Fatalf("nil override must not add the hard reserve refusal: %+v", v)
+	}
+	if got := ReservedMemory(8*GiB, 4, 4*GiB); got != 16*GiB {
+		t.Fatalf("ReservedMemory = %d, want max of ledger and claims", got)
+	}
+}
+
+func TestNoteBytesConcurrentLedger(t *testing.T) {
+	var ledger Reservations
+	now := time.Unix(1_800_000_000, 0)
+	const notes = 32
+	var wg sync.WaitGroup
+	for i := 0; i < notes; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ledger.NoteBytes("a", 3*GiB, now)
+		}()
+	}
+	wg.Wait()
+	if got := ledger.Memory("a", now); got != notes*3*GiB {
+		t.Fatalf("ledger bytes = %d, want %d", got, notes*3*GiB)
+	}
+	ledger.Reset()
 }
 
 func TestSwapPressureFactor(t *testing.T) {
@@ -287,6 +369,94 @@ func TestRepoPathMapping(t *testing.T) {
 	}
 }
 
+func TestNormalizeRemotePortsAndAtInPath(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"ssh://git@" + "github.com:22/example/app.git", "github.com/example/app"},
+		{"https://github.com:443/example/app.git", "github.com/example/app"},
+		{"http://github.com:80/example/app.git", "github.com/example/app"},
+		{"https://git.example.test:8443/example/app.git", "git.example.test:8443/example/app"},
+		{"ssh://git@" + "git.example.test:2222/example/app.git", "git.example.test:2222/example/app"},
+		{"ssh://git@" + "[2001:db8::1]:22/example/app.git", "[2001:db8::1]/example/app"},
+		{"ssh://git@" + "[2001:db8::1]:2222/example/app.git", "[2001:db8::1]:2222/example/app"},
+		{"https://github.com/org/@team/repo.git", "github.com/org/@team/repo"},
+		{"https://user:p@ss@" + "github.com/org/@team/repo.git", "github.com/org/@team/repo"},
+		{"github.com/org/@team/repo.git", "github.com/org/@team/repo"},
+		{"git@" + "github.com:org/@team/repo.git", "github.com/org/@team/repo"},
+		{"git@" + "github.com:@team/repo.git", "github.com/@team/repo"},
+		{"github.com:@team/repo.git", "github.com/@team/repo"},
+		{"git@" + "[2001:db8::1]:@team/repo.git", "[2001:db8::1]/@team/repo"},
+		{"[2001:db8::1]:@team/repo.git", "[2001:db8::1]/@team/repo"},
+		{"org/@team/repo", "org/@team/repo"},
+	}
+	for _, tc := range cases {
+		got := NormalizeRemote(tc.raw)
+		if got != tc.want {
+			t.Errorf("NormalizeRemote(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if again := NormalizeRemote(got); again != got {
+			t.Errorf("NormalizeRemote(%q) not idempotent: %q -> %q", tc.raw, got, again)
+		}
+	}
+	paths := RepoPaths{
+		"https://github.com/example/app.git":            {"gpu-box": "/srv/repos/app"},
+		"https://git.example.test:8443/example/app.git": {"gpu-box": "/srv/repos/port-app"},
+		"https://github.com/org/@team/repo.git":         {"gpu-box": "/srv/repos/at-app"},
+	}
+	if got, ok := RepoPath(paths, "ssh://git@"+"github.com:22/example/app.git", "gpu-box"); !ok || got != "/srv/repos/app" {
+		t.Fatalf("ssh default-port remote RepoPath = %q,%v, want /srv/repos/app", got, ok)
+	}
+	if got, ok := RepoPath(paths, "ssh://git@"+"git.example.test:8443/example/app.git", "gpu-box"); !ok || got != "/srv/repos/port-app" {
+		t.Fatalf("explicit-port remote RepoPath = %q,%v, want /srv/repos/port-app", got, ok)
+	}
+	if got, ok := RepoPath(paths, "org/@team/repo", "gpu-box"); !ok || got != "/srv/repos/at-app" {
+		t.Fatalf("path-only @ remote RepoPath = %q,%v, want /srv/repos/at-app", got, ok)
+	}
+}
+
+func TestNormalizeRemoteCanonicalAccountPortAndNumericSCPPath(t *testing.T) {
+	const principal = "account-0123456789abcdef0123456789abcdef"
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		// CanonicalGitOrigin output for custom SSH account on a non-default port preserves the port.
+		{principal + "@" + "git.example.test:2222/org/repo", "git.example.test:2222/org/repo"},
+		{principal + "@" + "[2001:db8::1]:2222/org/repo", "[2001:db8::1]:2222/org/repo"},
+		{principal + "@" + "git.example.test/org/repo", "git.example.test/org/repo"},
+		// Ordinary SCP remotes with numeric first path segment rewrite ':' to '/'.
+		{"git@" + "git.example.test:2222/org/repo.git", "git.example.test/2222/org/repo"},
+		{"alice@" + "git.example.test:2222/org/repo.git", "git.example.test/2222/org/repo"},
+		{"git@" + "[2001:db8::1]:2222/org/repo.git", "[2001:db8::1]/2222/org/repo"},
+		// Numeric segments outside valid TCP port range (leading zero or >65535) are paths, not ports.
+		{"git.example.test:0022/org/repo.git", "git.example.test/0022/org/repo"},
+		{"git.example.test:99999/org/repo.git", "git.example.test/99999/org/repo"},
+		{"[2001:db8::1]:99999/org/repo.git", "[2001:db8::1]/99999/org/repo"},
+	}
+	for _, tc := range cases {
+		got := NormalizeRemote(tc.raw)
+		if got != tc.want {
+			t.Errorf("NormalizeRemote(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+		if again := NormalizeRemote(got); again != got {
+			t.Errorf("NormalizeRemote(%q) not idempotent: %q -> %q", tc.raw, got, again)
+		}
+	}
+
+	paths := RepoPaths{
+		"https://git.example.test:2222/org/repo.git": {"gpu-box": "/srv/repos/custom-port"},
+		"https://[2001:db8::1]:2222/org/repo.git":    {"gpu-box": "/srv/repos/ipv6-port"},
+	}
+	if got, ok := RepoPath(paths, principal+"@"+"git.example.test:2222/org/repo", "gpu-box"); !ok || got != "/srv/repos/custom-port" {
+		t.Fatalf("RepoPath canonical account host:port = %q,%v, want /srv/repos/custom-port", got, ok)
+	}
+	if got, ok := RepoPath(paths, principal+"@"+"[2001:db8::1]:2222/org/repo", "gpu-box"); !ok || got != "/srv/repos/ipv6-port" {
+		t.Fatalf("RepoPath canonical account ipv6:port = %q,%v, want /srv/repos/ipv6-port", got, ok)
+	}
+}
+
 func TestLoadHistoryRejectsOutOfOrderSamples(t *testing.T) {
 	var history LoadHistory
 	history.Observe("box", 100, 1)
@@ -299,4 +469,108 @@ func TestLoadHistoryRejectsOutOfOrderSamples(t *testing.T) {
 	if len(got) != 2 || got[1] != 3 {
 		t.Fatalf("samples after a duplicate timestamp = %v, want [1 3]", got)
 	}
+}
+
+func TestSmoothedLoadFallsBackWhenSamplesAreInvalid(t *testing.T) {
+	highLoad := 7.5
+	in := baseInput(WorkloadStandard).
+		WithCores(8).
+		WithLoad1(&highLoad).
+		WithLoadSamples([]float64{math.NaN(), math.Inf(1), math.Inf(-1), -2.0})
+	res := Evaluate(in)
+	if res.Load1() != highLoad || res.CPUSlots() != 0 {
+		t.Fatalf("invalid loadSamples with valid load1: got load1=%v cpuSlots=%d, want load1=%v cpuSlots=0",
+			res.Load1(), res.CPUSlots(), highLoad)
+	}
+
+	// Without a fallback load1, invalid-only samples behave as unreported load (unlimited CPU slots).
+	inNoFallback := baseInput(WorkloadStandard).
+		WithCores(8).
+		WithLoadSamples([]float64{math.NaN(), -1.0})
+	resNoFallback := Evaluate(inNoFallback)
+	if resNoFallback.CPUSlots() != UnlimitedSlots {
+		t.Fatalf("invalid loadSamples without load1: got cpuSlots=%d, want UnlimitedSlots (%d)",
+			resNoFallback.CPUSlots(), UnlimitedSlots)
+	}
+}
+
+func TestCPUSlotsAndSwapPressureFactorGuardNonFiniteFloats(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		target, load, perSlot float64
+	}{
+		{"nan load", 1.0, math.NaN(), 1.0},
+		{"nan target", math.NaN(), 0.5, 1.0},
+		{"nan perSlot", 1.0, 0.5, math.NaN()},
+		{"inf target", math.Inf(1), 0.5, 1.0},
+		{"neg inf load", 1.0, math.Inf(-1), 1.0},
+		{"inf perSlot", 1.0, 0.5, math.Inf(1)},
+	} {
+		if got := CPUSlots(8, tc.target, tc.load, tc.perSlot); got != 0 {
+			t.Errorf("CPUSlots(%s) = %d, want 0", tc.name, got)
+		}
+	}
+
+	if f := SwapPressureFactor("linux", 1*GiB, 16*GiB, 0, 0, 65, math.NaN()); math.IsNaN(f) || f < 0 || f > 1 {
+		t.Fatalf("SwapPressureFactor with NaN maxSwap = %v, want finite in [0, 1]", f)
+	}
+	if f := SwapPressureFactor("linux", 1*GiB, 16*GiB, 0, 0, math.NaN(), 80); math.IsNaN(f) || f < 0 || f > 1 {
+		t.Fatalf("SwapPressureFactor with NaN swapUsedPercent = %v, want finite in [0, 1]", f)
+	}
+
+	in := baseInput(WorkloadStandard).
+		WithMemory(2*GiB+MemoryStandardBytes, 32*GiB).
+		WithMemoryFloor(2 * GiB).
+		WithSwapUsedPercent(math.NaN()).
+		WithMaxSwapPercent(math.NaN())
+	res := Evaluate(in)
+	if math.IsNaN(res.SwapFactor()) || res.SwapFactor() < 0 || res.SwapFactor() > 1 || res.Total() < 0 {
+		t.Fatalf("Evaluate with NaN swap params = %+v, want finite swapFactor in [0,1] and non-negative total", res)
+	}
+}
+
+func TestRapidLoadAdmitFiniteInvariants(t *testing.T) {
+	drawFloat := func(rt *rapid.T, label string) float64 {
+		switch rapid.IntRange(0, 6).Draw(rt, label+"_kind") {
+		case 0:
+			return math.NaN()
+		case 1:
+			return math.Inf(1)
+		case 2:
+			return math.Inf(-1)
+		case 3:
+			return -rapid.Float64Range(0.1, 100).Draw(rt, label+"_neg")
+		default:
+			return rapid.Float64Range(0, 200).Draw(rt, label+"_val")
+		}
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		cores := rapid.IntRange(-2, 64).Draw(rt, "cores")
+		load1 := drawFloat(rt, "load1")
+		nSamples := rapid.IntRange(0, 5).Draw(rt, "nsamples")
+		samples := make([]float64, nSamples)
+		for i := range samples {
+			samples[i] = drawFloat(rt, "sample")
+		}
+		swapPct := drawFloat(rt, "swap_pct")
+		maxSwap := drawFloat(rt, "max_swap")
+
+		in := baseInput(WorkloadStandard).
+			WithCores(cores).
+			WithMemory(16*GiB, 128*GiB).
+			WithLoad1(&load1).
+			WithLoadSamples(samples).
+			WithSwapUsedPercent(swapPct).
+			WithMaxSwapPercent(maxSwap)
+		res := Evaluate(in)
+		if math.IsNaN(res.SwapFactor()) || math.IsInf(res.SwapFactor(), 0) || res.SwapFactor() < 0 || res.SwapFactor() > 1 {
+			rt.Fatalf("non-finite or out-of-range SwapFactor: %v", res.SwapFactor())
+		}
+		if math.IsNaN(res.Load1()) || math.IsInf(res.Load1(), 0) || res.Load1() < 0 {
+			rt.Fatalf("invalid Load1: %v", res.Load1())
+		}
+		if res.Total() < 0 || res.CPUSlots() < 0 || res.MemorySlots() < 0 || res.DiskSlots() < 0 {
+			rt.Fatalf("negative slot count in %+v", res)
+		}
+	})
 }

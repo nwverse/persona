@@ -5,7 +5,15 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.contracts.BuiltinDrivers
+import persona.core.contracts.DriverDescriptorWire
+import persona.core.contracts.DriverDispatchWire
+import persona.core.contracts.DriverEffortLevel
+import persona.core.contracts.DriverFamily
+import persona.core.contracts.DriverPermissionMode
 import persona.core.contracts.Session
+import persona.core.domain.sort.canSwitchListedModes
+import persona.core.domain.sort.listedModes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -26,7 +34,7 @@ class SessionModesTest {
         assertEquals("完全访问", SessionModes.switchable(claude("bypassPermissions")).last().title(res))
         // A newer Claude Code's mode is listed by its raw name, so the current one still shows as picked.
         assertEquals("future", SessionModes.switchable(claude("future")).last().title(res))
-        assertEquals("默认权限", SessionModes.modeLabel("default", res))
+        assertEquals("逐项确认", SessionModes.modeLabel("default", res))
         assertEquals("很高", SessionModes.effortLabel("xhigh", res))
         assertEquals("future", SessionModes.modeLabel("future", res))
         assertNull(SessionModes.modeLabel(null, res))
@@ -178,7 +186,7 @@ class SessionModesTest {
         for (s in listOf(degradedAgent, degradedAssistant)) {
             val options = SessionModes.switchable(s)
             assertEquals(noAuto, options.map { it.id })
-            assertEquals("默认权限", options.first().title(res))
+            assertEquals("逐项确认", options.first().title(res))
             assertTrue(SessionModes.autoModeDegraded(s))
             assertEquals(R.string.chat_modes_auto_degraded_bypass, SessionModes.autoDegradedNote(s))
             // Native or explicitly chosen bypassPermissions must not trigger the chat banner on its own.
@@ -229,5 +237,104 @@ class SessionModesTest {
         assertNull(chatModeHint(codex.copy(serviceTier = "default"), res))
         assertEquals("Fast", chatModeHint(codex.copy(serviceTier = "priority"), res))
         assertEquals("超快", chatModeHint(codex.copy(serviceTier = "ultrafast"), res))
+    }
+
+    @Test fun driverDescriptorControlsEffortsModesAndCompanionConfirmation() {
+        val futureDriver = DriverDescriptorWire(
+            family = DriverFamily.Unknown("future-driver"),
+            displayName = "Future Agent",
+            permissionModes = listOf(
+                DriverPermissionMode.Default,
+                DriverPermissionMode.Plan,
+                DriverPermissionMode.Unknown("future-mode"),
+            ),
+            effortLevels = listOf(
+                DriverEffortLevel.Low,
+                DriverEffortLevel.High,
+                DriverEffortLevel.Unknown("quantum"),
+            ),
+            dispatch = DriverDispatchWire(companion = true),
+        )
+        val futureSession = Session(
+            sessionId = "s-future",
+            agent = "future-driver",
+            status = "idle",
+            permissionMode = "default",
+            driver = futureDriver,
+            capabilities = persona.core.contracts.SessionCapabilities(read = true, send = true, modes = true),
+        )
+        // Unknown permission and effort tokens are filtered safely.
+        assertEquals(listOf("default", "plan"), SessionModes.switchable(futureSession).map { it.id })
+        assertEquals(listOf("low", "high"), SessionModes.effortOptions(futureSession).map { it.id })
+        // Companion descriptor suppresses bypass confirmation just like AGY.
+        assertNull(SessionModes.confirmation(futureSession, SessionModes.BYPASS))
+
+        // Unknown driver without advertised effort levels degrades to empty instead of Claude defaults.
+        val sparseUnknown = futureSession.copy(driver = DriverDescriptorWire(family = DriverFamily.Unknown("empty-driver")))
+        assertTrue(SessionModes.effortOptions(sparseUnknown).isEmpty())
+
+        // Built-in TraeX descriptor exposes Codex's 7 effort levels when session.efforts is empty.
+        val traexSession = Session(sessionId = "s-traex", agent = "traex", driver = BuiltinDrivers.Traex)
+        assertEquals(DriverEffortLevel.CODEX_DEFAULTS.map { it.raw }, SessionModes.effortOptions(traexSession).map { it.id })
+    }
+
+    @Test fun narrowedPermissionModesOfferOnlyListedModesWithoutFalseDegradedOrBypassUnavailable() {
+        val orcaClaude = Session(
+            machineId = "box",
+            sessionId = "s-orca-claude",
+            agent = "claude",
+            sourceKind = "runtime",
+            sourceInstanceId = "orca",
+            status = "idle",
+            state = "idle",
+            permissionMode = "default",
+            bypassAvailable = false,
+            capabilities = persona.core.contracts.SessionCapabilities(
+                read = true,
+                send = true,
+                modes = true,
+                permissionModes = listOf("default", "plan"),
+            ),
+        )
+        assertEquals(listOf("default", "plan"), SessionModes.switchable(orcaClaude).map { it.id })
+        assertNull(SessionModes.bypassUnavailable(orcaClaude))
+        assertFalse(SessionModes.bypassRestarts(orcaClaude))
+        assertFalse(SessionModes.autoModeDegraded(orcaClaude))
+        assertNull(SessionModes.autoDegradedNote(orcaClaude))
+
+        val orcaBypass = orcaClaude.copy(
+            permissionMode = SessionModes.BYPASS,
+            bypassAvailable = true,
+            capabilities = orcaClaude.capabilities?.copy(permissionModes = listOf(SessionModes.BYPASS, "plan")),
+        )
+        assertEquals(listOf("plan", SessionModes.BYPASS), SessionModes.switchable(orcaBypass).map { it.id })
+        assertFalse(SessionModes.autoModeDegraded(orcaBypass))
+        assertNull(SessionModes.autoDegradedNote(orcaBypass))
+
+        val orcaCodex = Session(
+            machineId = "box",
+            sessionId = "s-orca-codex",
+            agent = "codex",
+            sourceKind = "runtime",
+            sourceInstanceId = "orca",
+            status = "idle",
+            state = "idle",
+            permissionMode = "default",
+            capabilities = persona.core.contracts.SessionCapabilities(
+                read = true,
+                send = true,
+                modes = false,
+                permissionModes = listOf("default", "plan"),
+            ),
+        )
+        assertEquals(listOf("default", "plan"), SessionModes.switchable(orcaCodex).map { it.id })
+        assertNull(SessionModes.bypassUnavailable(orcaCodex))
+        assertFalse(SessionModes.autoModeDegraded(orcaCodex))
+
+        val singleMode = orcaCodex.copy(
+            capabilities = orcaCodex.capabilities?.copy(permissionModes = listOf("default")),
+        )
+        assertNull(singleMode.listedModes)
+        assertFalse(singleMode.canSwitchListedModes)
     }
 }

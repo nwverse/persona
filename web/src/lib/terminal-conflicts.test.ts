@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { HERDR_DIRECT_KEYS, herdrOwnsKey, inFullSurface, isCtrlV, linkOpens, rightClickRoute } from "./terminal-conflicts";
+import { HERDR_DIRECT_KEYS, herdrOwnsKey, inFullSurface } from "./terminal-conflicts";
+import { isCtrlV, linkOpens, rightClickRoute } from "./terminal-clicks";
 import { SHORTCUTS, eventChord, matchShortcut, parseChord } from "./shortcuts";
 
 const key = (k: string, mods: Partial<{ ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }> = {}) => ({
@@ -62,15 +63,16 @@ describe("herdr's own keys", () => {
   });
   it("is, off the Mac, exactly one chord of Persona's registry: Mod+B (右侧面板)", () => {
     // for every default chord of the registry: the Ctrl keypress it is off the Mac — does herdr own it?
+    // (not the computers' digits, nor a command with no default: theirs in a browser tab, #23189)
     const clashes = SHORTCUTS.flatMap((s) => {
-      const c = parseChord(s.chord)!;
-      return c.key === "1-9" ? [] : [{ id: s.id, ev: key(c.key.length === 1 ? c.key.toLowerCase() : c.key, { ctrlKey: true, altKey: c.alt, shiftKey: c.shift }) }];
+      const c = parseChord(s.chord);
+      return !c || c.key === "1-9" ? [] : [{ id: s.id, ev: key(c.key.length === 1 ? c.key.toLowerCase() : c.key, { ctrlKey: true, altKey: c.alt, shiftKey: c.shift }) }];
     }).filter(({ ev }) => herdrOwnsKey(ev));
     expect(clashes.map((c) => c.id)).toEqual(["right-panel"]);
     // on a Mac Mod is ⌘ and herdr's keys are Ctrl: nothing is shared
     for (const s of SHORTCUTS) {
-      const c = parseChord(s.chord)!;
-      if (c.key === "1-9") continue;
+      const c = parseChord(s.chord);
+      if (!c || c.key === "1-9") continue;
       const ev = { ...key(c.key.length === 1 ? c.key.toLowerCase() : c.key, { metaKey: true, altKey: c.alt, shiftKey: c.shift }), code: c.key.length === 1 ? `Key${c.key}` : undefined };
       expect(herdrOwnsKey(ev)).toBe(false);
       expect(eventChord(ev, "mac")?.mod ?? false).toBe(true);

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -92,8 +93,8 @@ func TestInboxVisibilityHistoricalMixedMergeBlocksSuggestionLifecycle(t *testing
 		if _, err := suggestTool(t, h, `{"kind":"reply","text":"Synthetic reply through a mixed merge"}`); err == nil {
 			t.Fatal("a survivor containing a quarantined member accepted a new suggestion")
 		}
-		if currentSuggestion(it) != nil || len(lark.got) != 0 {
-			t.Fatalf("denied creation changed suggestion or sender state: %+v, sends=%d", currentSuggestion(it), len(lark.got))
+		if record.CurrentSuggestion(it) != nil || len(lark.got) != 0 {
+			t.Fatalf("denied creation changed suggestion or sender state: %+v, sends=%d", record.CurrentSuggestion(it), len(lark.got))
 		}
 	})
 
@@ -316,31 +317,6 @@ func TestInboxVisibilityTriagePreviewFailsBeforeModel(t *testing.T) {
 	}
 }
 
-func TestInboxVisibilityMailTranslationReadsNoBody(t *testing.T) {
-	for _, persistent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "current configuration", true: "persistent marker"}[persistent], func(t *testing.T) {
-			h, en, _, translated := translateHub(t)
-			en.VisibilityExcluded = persistent
-			if !persistent {
-				h.setConfig(func(c *assistantwire.InboxConfig) {
-					c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"mail"}, Chats: []string{"synthetic-private"}}
-				})
-			}
-			h.Service.translateInbox(t.Context())
-			h.passOver()
-			h.in.mu.Lock()
-			reads := h.in.mail.reads
-			h.in.mu.Unlock()
-			if reads != 0 || translated() != 0 {
-				t.Fatalf("excluded mail translation read %d bodies and made %d model calls", reads, translated())
-			}
-			if en.Translations != nil {
-				t.Fatalf("excluded mail acquired a translation: %+v", en.Translations)
-			}
-		})
-	}
-}
-
 func TestInboxVisibilityFolderPathsAndCountsExcludeMergedMembers(t *testing.T) {
 	h := newInboxHub(t)
 	model, calls := captureModel(t, `{"folders":{}}`)
@@ -429,10 +405,10 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	if !loadedSent.VisibilityExcluded || !loadedUnsent.VisibilityExcluded || loadedSent.Context != sent.Context || loadedUnsent.Context != unsent.Context {
 		t.Fatalf("reload lost quarantine or source bodies: sent=%+v unsent=%+v", loadedSent, loadedUnsent)
 	}
-	if currentSuggestion(loadedUnsent) == nil || currentSuggestion(loadedUnsent).Text != unsent.Suggestion.Text {
+	if record.CurrentSuggestion(loadedUnsent) == nil || record.CurrentSuggestion(loadedUnsent).Text != unsent.Suggestion.Text {
 		t.Fatalf("reload lost the unsent suggestion: %+v", loadedUnsent.Suggestion)
 	}
-	attempt := suggestionAttempt(loadedSent, 1)
+	attempt := record.SuggestionAttempt(loadedSent, 1)
 	if attempt == nil || attempt.Status != suggestionSent || attempt.Text != "Synthetic sent reply retained for audit" {
 		t.Fatalf("reload lost the sent-attempt audit: %+v", loadedSent.SuggestionAttempts)
 	}

@@ -11,13 +11,18 @@ import persona.core.contracts.generated.UIPlacementAdoptRecommendation
 import persona.core.contracts.generated.UIPlacementBucket
 import persona.core.contracts.generated.UIPlacementClearOverride
 import persona.core.contracts.generated.UIPlacementConfirmation
+import persona.core.contracts.generated.UIPlacementCountRule
 import persona.core.contracts.generated.UIPlacementEntry
 import persona.core.contracts.generated.UIPlacementEntryChoices
 import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementID
+import persona.core.contracts.generated.UIPlacementIndent
 import persona.core.contracts.generated.UIPlacementLeaf
+import persona.core.contracts.generated.UIPlacementMountID
 import persona.core.contracts.generated.UIPlacementMoveBefore
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementResolvedBucket
+import persona.core.contracts.generated.UIPlacementResolvedSource
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetVisibility
@@ -32,13 +37,15 @@ data class UIPlacementRegion(
     val variants: Set<UIPlacementVariantID> = emptySet(),
     val entryVariants: Map<UIPlacementID, Set<UIPlacementEntryVariantID>> = emptyMap(),
     val nativeVisibility: Map<UIPlacementID, UIPlacementVisibility> = emptyMap(),
+    val mount: UIPlacementMountID? = null,
 )
 
 enum class UIPlacementFormFactor(form: String) {
     Compact("compact"),
     Regular("regular");
 
-    internal val clientScope = UIPlacementScope("$AndroidHost:$form")
+    /** The narrowest client scope this form factor writes to (`android:compact` / `android:regular`). */
+    val clientScope = UIPlacementScope("$AndroidHost:$form")
     internal val layers = listOf(UIPlacementScope("global"), UIPlacementScope(form), clientScope)
 }
 
@@ -48,7 +55,12 @@ data class UIPlacementProjection(
     val variant: UIPlacementVariantID?,
     private val orders: List<List<UIPlacementID>>,
     val entryChoices: Map<UIPlacementID, UIPlacementEntryChoices>,
+    val countRule: UIPlacementCountRule = UIPlacementCountRule.Overflow,
+    val indent: UIPlacementIndent? = null,
+    private val entrySources: Map<UIPlacementID, UIPlacementResolvedSource> = emptyMap(),
 ) {
+    fun sourceOf(id: UIPlacementID): UIPlacementResolvedSource? = entrySources[id]
+
     fun orders(id: UIPlacementID): Boolean = orders.any { id in it }
 
     /** Reorder ranked actions in their native slots. Unranked actions keep their positions. */
@@ -58,6 +70,26 @@ data class UIPlacementProjection(
             val sorted = actions.filter { id(it) in rank }.sortedBy { rank[id(it)] }.iterator()
             actions.map { if (id(it) in rank) sorted.next() else it }
         }
+
+    /**
+     * Apply the server-declared [countRule] and [limit] to a host's visible pinned controls within [room].
+     * `none` and `content` never remove controls; `overflow` and `truncate` cap to `minOf(limit, room)`;
+     * `protected_total` treats `0` as unlimited.
+     */
+    fun <T> applyLimit(pinned: List<T>, room: Int): List<T> {
+        val safeRoom = room.coerceAtLeast(0)
+        return when (countRule) {
+            UIPlacementCountRule.None, UIPlacementCountRule.Content -> pinned.take(safeRoom)
+            UIPlacementCountRule.ProtectedTotal -> {
+                val cap = limit?.takeIf { it > 0 }?.let { minOf(it, safeRoom) } ?: safeRoom
+                pinned.take(cap)
+            }
+            UIPlacementCountRule.Overflow, UIPlacementCountRule.Truncate, is UIPlacementCountRule.Unknown -> {
+                val cap = limit?.coerceAtLeast(0)?.let { minOf(it, safeRoom) } ?: safeRoom
+                pinned.take(cap)
+            }
+        }
+    }
 }
 
 /** The chat's own Hub pairing supplies this state. Standalone hosts start with their bundled defaults. */
@@ -67,9 +99,74 @@ fun UIPlacementSnapshot.project(
     region: UIPlacementRegion,
     form: UIPlacementFormFactor,
 ): UIPlacementProjection {
-    val accepted = layout.baseline.layers(region, form) + layout.overrides.layers(region, form)
+    val serverResolved = resolved?.firstOrNull {
+        it.scope == form.clientScope && it.regionId == region.id && it.mount == region.mount
+    }
+    if (serverResolved != null) {
+        return projectFromResolved(serverResolved, region, form)
+    }
+    return mergeReleasedWithEffective(region, form)
+}
+
+private fun UIPlacementSnapshot.projectFromResolved(
+    bucket: UIPlacementResolvedBucket,
+    region: UIPlacementRegion,
+    form: UIPlacementFormFactor,
+): UIPlacementProjection {
+    val entrySources = linkedMapOf<UIPlacementID, UIPlacementResolvedSource>()
+    val entries = bucket.entries.mapNotNull { entry ->
+        if (entry.id !in region.entries || entry.visibility !in UIPlacementVisibility.ALL) return@mapNotNull null
+        entrySources[entry.id] = entry.source
+        UIPlacementEntry(
+            id = entry.id,
+            visibility = entry.visibility,
+            slot = entry.slot,
+            variant = entry.variant,
+        )
+    }
+    val explicitOrderIds = entrySources.filterValues { it != UIPlacementResolvedSource.Released }.keys
+    val orders = explicitOrderLayers(region, form, explicitOrderIds)
+    return UIPlacementProjection(
+        entries = entries,
+        limit = bucket.limit,
+        variant = bucket.variant?.takeIf(region.variants::contains),
+        orders = orders,
+        entryChoices = entryChoices(region, form),
+        countRule = bucket.countRule,
+        indent = bucket.indent,
+        entrySources = entrySources,
+    )
+}
+
+private fun UIPlacementSnapshot.explicitOrderLayers(
+    region: UIPlacementRegion,
+    form: UIPlacementFormFactor,
+    supported: Set<UIPlacementID>,
+): List<List<UIPlacementID>> {
+    if (supported.size < 2) return emptyList()
+    val layoutLayers = layout.baseline.layers(region, form) + layout.overrides.layers(region, form)
+    return layoutLayers.mapNotNull { bucket ->
+        bucket.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
+    }
+}
+
+/**
+ * Bounded fallback used only when server `resolved` is absent (older Hub, offline cache, or immediate post-write
+ * preview before the authoritative GET returns). Overlays accepted `effective` (or legacy `layout` layers) onto the
+ * region's shipped released defaults without activating unbound dormant choices.
+ */
+internal fun UIPlacementSnapshot.mergeReleasedWithEffective(
+    region: UIPlacementRegion,
+    form: UIPlacementFormFactor,
+): UIPlacementProjection {
     val available = recommendation.baseline.layers(region, form).flatMap { it.entries.orEmpty() }
         .mapNotNull { entry -> entry.binding?.let { entry.id to it } }.toMap()
+    val effectiveBucket = effective?.firstOrNull { it.scope == form.clientScope && it.regionId == region.id }
+    val accepted = if (effectiveBucket != null) {
+        listOf(effectiveBucket)
+    } else {
+        layout.baseline.layers(region, form) + layout.overrides.layers(region, form)
+    }
 
     val entries = linkedMapOf<UIPlacementID, UIPlacementEntry>()
     for (bucket in accepted) {
@@ -85,23 +182,58 @@ fun UIPlacementSnapshot.project(
     }
     // Apply order after membership so a broad scope can order items supplied by a narrower one.
     for (id in accepted.flatMap { it.order.orEmpty() }) entries.putIfAbsent(id, UIPlacementEntry(id))
-    val visible = entries.values.filter {
+    val adoptedVisible = entries.values.filter {
         it.id in region.entries && it.visibility in UIPlacementVisibility.ALL &&
-            AndroidHost in it.binding?.hosts.orEmpty() && AndroidHost in available[it.id]?.hosts.orEmpty()
+            AndroidHost in it.binding?.hosts.orEmpty() &&
+            (effectiveBucket != null || AndroidHost in available[it.id]?.hosts.orEmpty())
     }
-    val supported = visible.mapTo(hashSetOf()) { it.id }
-    val orders = accepted.mapNotNull { bucket ->
-        bucket.order?.distinct()?.filter(supported::contains)?.takeIf { it.size > 1 }
+    val adoptedById = adoptedVisible.associateBy { it.id }
+    val overrideIds = layout.overrides.layers(region, form)
+        .flatMap { it.entries.orEmpty() }
+        .filter { it.visibility in UIPlacementVisibility.ALL || it.slot != null || it.variant != null }
+        .mapTo(mutableSetOf()) { it.id }
+    val entrySources = linkedMapOf<UIPlacementID, UIPlacementResolvedSource>()
+    val merged = if (region.nativeVisibility.isEmpty()) {
+        adoptedVisible.onEach { entry ->
+            entrySources[entry.id] = if (entry.id in overrideIds) UIPlacementResolvedSource.Override else UIPlacementResolvedSource.Adopted
+        }
+    } else {
+        // Released order is the base: adopted entries permute only within their own positions while unadopted
+        // shipped controls retain their released visibility and position.
+        val adoptedIds = adoptedById.keys
+        val orderedAdopted = accepted.fold(adoptedVisible) { current, bucket ->
+            val order = bucket.order?.distinct()?.filter(adoptedIds::contains)?.takeIf { it.size > 1 }
+                ?: return@fold current
+            val rank = order.withIndex().associate { it.value to it.index }
+            val sorted = current.filter { it.id in rank }.sortedBy { rank[it.id] }.iterator()
+            current.map { if (it.id in rank) sorted.next() else it }
+        }.iterator()
+        val releasedBase = region.entries.mapNotNull { id ->
+            when {
+                id in adoptedById -> orderedAdopted.next().also { entry ->
+                    entrySources[entry.id] = if (entry.id in overrideIds) UIPlacementResolvedSource.Override else UIPlacementResolvedSource.Adopted
+                }
+                id in region.nativeVisibility -> {
+                    entrySources[id] = UIPlacementResolvedSource.Released
+                    UIPlacementEntry(id = id, visibility = region.nativeVisibility.getValue(id))
+                }
+                else -> null
+            }
+        }
+        releasedBase
     }
+    val supported = adoptedById.keys
+    val orders = explicitOrderLayers(region, form, supported)
     val narrowest = accepted.asReversed()
     val projection = UIPlacementProjection(
-        entries = visible,
+        entries = merged,
         limit = narrowest.firstNotNullOfOrNull { it.limit },
         variant = narrowest.firstNotNullOfOrNull { it.variant?.takeIf(region.variants::contains) },
         orders = orders,
         entryChoices = entryChoices(region, form),
+        entrySources = entrySources,
     )
-    return projection.copy(entries = projection.order(visible) { it.id })
+    return if (region.nativeVisibility.isEmpty()) projection.copy(entries = projection.order(merged) { it.id }) else projection
 }
 
 private fun UIPlacementSnapshot.entryChoices(region: UIPlacementRegion, form: UIPlacementFormFactor): Map<UIPlacementID, UIPlacementEntryChoices> {
@@ -143,13 +275,31 @@ class UIPlacementVisibilityTarget internal constructor(
     private val adoptBinding: Boolean,
     private val adoptVisibility: Boolean,
     val hasOverride: Boolean,
+    /**
+     * Global-scope override presence, distinct from [hasOverride] which also counts legacy narrower shadows. The
+     * global reset clears the global leaf only when this is true; legacy leaves are listed in [legacyClearTargets].
+     */
+    internal val globalHasOverride: Boolean = hasOverride,
+    /**
+     * Older narrower-scope visibility overrides (`compact`/`regular`/`android:compact`/`android:regular`) that would
+     * keep shadowing a global write. They are cleared atomically in the same PATCH so the receipt projects the new
+     * global value immediately (#36137 round 2).
+     */
+    internal val legacyClearTargets: List<UIPlacementTarget> = emptyList(),
 ) {
     internal fun confirmations(): List<UIPlacementConfirmation> = buildList {
         if (adoptBinding) add(UIPlacementConfirmation(target, UIPlacementLeaf.Binding))
         if (adoptVisibility) add(UIPlacementConfirmation(target, UIPlacementLeaf.Visibility))
     }
 
-    fun change(visibility: UIPlacementVisibility?) = UIPlacementVisibilityEdit(target, visibility, adoptBinding, adoptVisibility)
+    fun change(visibility: UIPlacementVisibility?): UIPlacementVisibilityEdit =
+        UIPlacementVisibilityEdit(
+            target = target,
+            visibility = visibility,
+            adoptBinding = adoptBinding,
+            adoptVisibility = adoptVisibility,
+            additionalVisibilityClears = legacyClearTargets,
+        )
 }
 
 /** Move one native action before another, adopting only the bindings needed by this move. */
@@ -228,7 +378,103 @@ fun UIPlacementSnapshot.visibilityTarget(
 }
 
 private fun List<UIPlacementBucket>.layers(region: UIPlacementRegion, form: UIPlacementFormFactor) =
-    form.layers.mapNotNull { scope -> firstOrNull { it.scope == scope && it.regionId == region.id } }
+    layers(region, form.layers)
+
+private fun List<UIPlacementBucket>.layers(region: UIPlacementRegion, scopes: List<UIPlacementScope>) =
+    scopes.mapNotNull { scope -> firstOrNull { it.scope == scope && it.regionId == region.id } }
+
+/** The one global scope the product-wide background-activity fold decision is written at (#36137). */
+private val globalPlacementScope = UIPlacementScope("global")
+
+/**
+ * Every non-global scope the form-factor layers may carry for an Android leaf: the shared `compact`/`regular`
+ * buckets and the Android client `android:compact`/`android:regular` buckets. Older builds wrote the fold
+ * toggle into the client scope; those buckets keep shadowing a global-only write until explicitly cleared (#36137 r2).
+ */
+private val legacyNarrowScopes: List<UIPlacementScope> =
+    UIPlacementFormFactor.entries.flatMap { it.layers }
+        .filter { it != globalPlacementScope }
+        .distinct()
+
+/** Narrow-scope visibility overrides for [id] that currently shadow the global decision in [this] snapshot. */
+private fun UIPlacementSnapshot.legacyNarrowVisibilityTargets(
+    region: UIPlacementRegion,
+    id: UIPlacementID,
+): List<UIPlacementTarget> = legacyNarrowScopes.mapNotNull { scope ->
+    val entry = layout.overrides
+        .firstOrNull { it.regionId == region.id && it.scope == scope }
+        ?.entries?.firstOrNull { it.id == id }
+    if (entry?.visibility in UIPlacementVisibility.ALL) {
+        UIPlacementTarget(scope, region.id, id)
+    } else {
+        null
+    }
+}
+
+/**
+ * Visibility target bound to the single [globalPlacementScope] for a product-wide leaf such as
+ * `core/message.background-activity`. That fold toggle is one global decision bridged to the canonical
+ * `assistant.main_background_folded` setting (server `ReconcileBackgroundActivityState`; the Web workbench writes
+ * `scope: "global"` too). Its edit must NOT use the form-factor client scope (`android:compact`/`android:regular`),
+ * which the hub reconciles against the global truth on read and would make the toggle bounce. The generic
+ * [visibilityTarget] stays form-scoped for every other action.
+ *
+ * A pre-existing narrow override is still part of the effective value, so [UIPlacementVisibilityTarget.hasOverride]
+ * reports it and [UIPlacementVisibilityTarget.change] clears it atomically with the global write; otherwise the
+ * narrower layer would keep winning in `project()` until an unrelated reread (#36137 round 2, P1).
+ */
+fun UIPlacementSnapshot.globalVisibilityTarget(
+    region: UIPlacementRegion,
+    id: UIPlacementID,
+): UIPlacementVisibilityTarget? {
+    val scopes = listOf(globalPlacementScope)
+    val recommended = recommendation.baseline.layers(region, scopes)
+    if (id !in region.entries || AndroidHost !in recommended.bindingHosts(id)) return null
+    val overrides = layout.overrides.layers(region, scopes)
+    val accepted = layout.baseline.layers(region, scopes) + overrides
+    val adoptBinding = AndroidHost !in accepted.bindingHosts(id)
+    if (adoptBinding && recommendation.digest.isBlank()) return null
+    val ownEntry = overrides.firstOrNull { it.scope == globalPlacementScope }?.entries?.firstOrNull { it.id == id }
+    val globalHasOverride = ownEntry?.visibility in UIPlacementVisibility.ALL
+    val legacyClearTargets = legacyNarrowVisibilityTargets(region, id)
+    return UIPlacementVisibilityTarget(
+        UIPlacementTarget(globalPlacementScope, region.id, id),
+        adoptBinding,
+        // A newly bound Android action can inherit a different default from a saved Web baseline.
+        adoptVisibility = adoptBinding && layout.baseline.layers(region, scopes).visibilityOf(id)?.let {
+            it != recommended.visibilityOf(id)
+        } == true,
+        hasOverride = globalHasOverride || legacyClearTargets.isNotEmpty(),
+        globalHasOverride = globalHasOverride,
+        legacyClearTargets = legacyClearTargets,
+    )
+}
+
+/**
+ * Clear this region's global-scope visibility/order overrides for the actions it implements, together with any
+ * legacy narrow-scope visibility shadows (`compact`/`regular`/`android:compact`/`android:regular`) in one atomic
+ * batch. The global counterpart of [restoreRegion], used by the product-wide background-activity leaf whose reset
+ * must land in `global` (#36137). It is non-null even when no global bucket exists but a legacy narrow override does,
+ * so the section reset can converge a historical window-scope row back to the global truth.
+ */
+fun UIPlacementSnapshot.restoreGlobalRegion(region: UIPlacementRegion): UIPlacementEdit? {
+    val own = layout.overrides.firstOrNull { it.regionId == region.id && it.scope == globalPlacementScope }
+    val operations = buildList {
+        for (id in region.entries) {
+            val entry = globalVisibilityTarget(region, id) ?: continue
+            if (entry.globalHasOverride) {
+                add(UIPlacementClearOverride(target = entry.target, leaf = UIPlacementLeaf.Visibility))
+            }
+            if (id in own?.order.orEmpty()) {
+                add(UIPlacementClearOverride(target = entry.target, leaf = UIPlacementLeaf.Order))
+            }
+            for (legacyTarget in entry.legacyClearTargets) {
+                add(UIPlacementClearOverride(target = legacyTarget, leaf = UIPlacementLeaf.Visibility))
+            }
+        }
+    }
+    return operations.takeIf { it.isNotEmpty() }?.let(::UIPlacementBatchEdit)
+}
 
 private fun List<UIPlacementBucket>.bindingHosts(id: UIPlacementID): List<String> =
     asReversed().firstNotNullOfOrNull { bucket -> bucket.entries?.firstOrNull { it.id == id }?.binding }?.hosts.orEmpty()

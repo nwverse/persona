@@ -16,11 +16,21 @@ import (
 
 type readonlyFollowupHub struct {
 	*cleanupTestHub
-	itemsMu sync.Mutex
-	items   map[string][]proto.Item
+	itemsMu     sync.Mutex
+	items       map[string][]proto.Item
+	fullItems   map[string]proto.Item
+	itemErr     error
+	itemsErr    error
+	beforeStop  func()
+	beforeItems func()
 }
 
 func newReadonlyFollowupService(t *testing.T) (*assistant.Service, *readonlyFollowupHub) {
+	t.Helper()
+	return newReadonlyFollowupServiceStore(t, nil)
+}
+
+func newReadonlyFollowupServiceStore(t *testing.T, store assistant.Store) (*assistant.Service, *readonlyFollowupHub) {
 	t.Helper()
 	h := &readonlyFollowupHub{
 		cleanupTestHub: &cleanupTestHub{workspaceStartHub: newWorkspaceStartHub("/example/home", "/code/app")},
@@ -29,7 +39,11 @@ func newReadonlyFollowupService(t *testing.T) (*assistant.Service, *readonlyFoll
 	h.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant"},
 	)
-	s := assistant.New(assistant.Options{Hub: h, Logf: func(string, ...any) {}})
+	opts := assistant.Options{Hub: h, Logf: func(string, ...any) {}}
+	if store != nil {
+		opts.Store = func() assistant.Store { return store }
+	}
+	s := newService(opts)
 	requireCleanupHTTP(t, s, http.MethodPut, "/api/v1/assistant", map[string]string{"machine_id": "server", "main": "conv1"})
 	return s, h
 }
@@ -41,6 +55,9 @@ func (h *readonlyFollowupHub) setConvItems(sessionID string, items ...proto.Item
 }
 
 func (h *readonlyFollowupHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == "session.stop" && h.beforeStop != nil {
+		h.beforeStop()
+	}
 	if p.Method == assistantwire.DeviceSessionItems {
 		var in struct {
 			SessionID string `json:"session_id"`
@@ -49,8 +66,35 @@ func (h *readonlyFollowupHub) DeviceCall(ctx context.Context, p assistant.Device
 		_ = json.Unmarshal(b, &in)
 		h.itemsMu.Lock()
 		items := append([]proto.Item(nil), h.items[in.SessionID]...)
+		itemsErr := h.itemsErr
+		hook := h.beforeItems
+		h.beforeItems = nil
 		h.itemsMu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		if itemsErr != nil {
+			return nil, itemsErr
+		}
 		return json.Marshal(map[string]any{"items": items})
+	}
+	if p.Method == "session.item" {
+		var in struct {
+			ItemID string `json:"item_id"`
+		}
+		b, _ := json.Marshal(p.Params)
+		_ = json.Unmarshal(b, &in)
+		h.itemsMu.Lock()
+		full, found := h.fullItems[in.ItemID]
+		err := h.itemErr
+		h.itemsMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			return json.Marshal(full)
+		}
+		return json.RawMessage(`{}`), nil
 	}
 	return h.cleanupTestHub.DeviceCall(ctx, p)
 }

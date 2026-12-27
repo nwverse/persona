@@ -23,15 +23,24 @@ nonisolated struct ChatQuestionReadTarget: Hashable, Sendable {
     }
 }
 
+nonisolated struct ChatQuestionReadSpan: Hashable, Sendable {
+    var firstID: String
+    var lastID: String
+}
+
 #if os(iOS)
 extension ChatLine {
     var questionReadPart: ChatQuestionReadLayout.Part? {
         guard let questionRead else { return nil }
         switch content {
-        case .row(.assistant):
-            return .init(target: questionRead, firstID: id, lastID: id)
+        case .row(let row) where row.isAnswer:
+            let firstID = questionReadSpan?.firstID ?? id
+            let lastID = questionReadSpan?.lastID ?? id
+            return .init(target: questionRead, firstID: firstID, lastID: lastID)
         case .answerPart(let item, _, _, let count):
-            return .init(target: questionRead, firstID: item.id, lastID: Self.answerPartID(item.id, index: count - 1))
+            let firstID = questionReadSpan?.firstID ?? item.id
+            let lastID = questionReadSpan?.lastID ?? Self.answerPartID(item.id, index: count - 1)
+            return .init(target: questionRead, firstID: firstID, lastID: lastID)
         default:
             return nil
         }

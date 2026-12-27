@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // Recorded from the unlocalized upstream tool inventory, including task_plan
@@ -26,26 +27,31 @@ func TestMCPLegacyBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These tools were introduced after the legacy inventory was frozen.
-	newTools := []string{"bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read"}
+	newTools := []string{"direction_get", "bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "health_devices_query", "health_tell_list", "health_tell_receive", "health_workout_receipt", "health_workout_report", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read", "kb_graph", "kb_relations"}
+	newTools = append(newTools, "mail_mailboxes")
 	newTools = append(newTools, personalTodoTools...)
 	newTools = append(newTools, taskKernelTools...)
 	newTools = append(newTools, workspaceConfigTools...)
 	newTools = append(newTools, workspaceOrchestrationTools...)
 	newTools = append(newTools, workspaceGovernanceTools...)
 	newTools = append(newTools, workspaceProgressTools...)
+	newTools = append(newTools, workspaceOKRTools...)
 	newTools = append(newTools, "resource_lane", "resource_lane_control")
-	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile", "wait_until")
+	newTools = append(newTools, "expand_event", "agent_communication", "inbox_reconcile", "inbox_list", "inbox_get", "wait_until")
 	newTools = append(newTools, "extension_discover", "propose_external_actions")
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
+	// Local Code Mode orchestrator: synthesized by personad mcp, definition under mcp/code/.
+	newTools = append(newTools, "code_exec")
 	// The voice model's quick read-only tools and the bound conversation's controls (#33179).
 	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
 	// The listen-only session's one tool (hybrid listening, #33626).
 	newTools = append(newTools, "avatar_motion")
+	newTools = append(newTools, "message_react")
 	// The assistant's meeting bookings from the chat (#34156).
 	newTools = append(newTools, meetingBookingTools...)
-	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork")
+	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork", "outbound_doc_prepare")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -67,6 +73,10 @@ func TestMCPLegacyBytes(t *testing.T) {
 
 func TestMCPWorkspaceForkGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_workspace_fork.json", "workspace_fork")
+}
+
+func TestMCPOutboundDocPrepareGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_outbound_doc_prepare.json", "outbound_doc_prepare")
 }
 
 func TestMCPScheduleRunQuietGoldens(t *testing.T) {
@@ -168,6 +178,32 @@ func TestMCPMeetingBookingGoldens(t *testing.T) {
 
 func TestMCPWorkspaceProgressGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_workspace_progress.json", workspaceProgressTools...)
+}
+
+var workspaceOKRTools = []string{
+	"workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_observation_record", "workspace_okr_artifact_ingest", "workspace_okr_controls_set",
+	"workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
+}
+
+func TestMCPWorkspaceOKRGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_workspace_okr.json", workspaceOKRTools...)
+}
+
+func TestWorkspaceOKRArtifactIngestPromptIsEnglishOnly(t *testing.T) {
+	raw, err := os.ReadFile("mcp/task-workspace/workspace_okr_artifact_ingest.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := string(raw)
+	if strings.Contains(template, "if eq .Lang") || strings.Contains(template, "if .Language") {
+		t.Fatal("new MCP prompt must not carry language-specific instruction branches")
+	}
+	for _, r := range template {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
+			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			t.Fatal("new MCP prompt must contain English instructions only")
+		}
+	}
 }
 
 func checkMCPLanguageGolden(t *testing.T, path string, names ...string) {
@@ -390,7 +426,18 @@ func TestRoleDispatchToolLocalization(t *testing.T) {
 				tool := RoleDispatchTool(canonical, src)
 				legacy := Tool(canonical, src)
 				tool.Name = name
-				for _, omitted := range []string{`"launcher":`, `"runtime":`, `"channel":`} {
+				var schema struct {
+					Properties map[string]struct {
+						Items struct{ Properties map[string]json.RawMessage }
+					}
+				}
+				if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := schema.Properties["tasks"].Items.Properties["runtime"]; ok != (name == "task_plan") {
+					t.Errorf("unexpected runtime override surface for %s (%s)", canonical, src)
+				}
+				for _, omitted := range []string{`"launcher":`, `"channel":`} {
 					if strings.Contains(string(tool.InputSchema), omitted) || !strings.Contains(string(legacy.InputSchema), omitted) {
 						t.Errorf("%s should appear only in the legacy schema (%s)", omitted, src)
 					}
@@ -478,7 +525,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "545d85680e94c65e0d7b2670f3c502ff6799f376d1ea22248bbdb3f26c21d076"
+	const want = "8239fe9a7481f9948b2d09a0e69d735b573b8dd6cedd5c761105900972890917"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {
@@ -545,4 +592,21 @@ func TestTaskReviewSchemaContract(t *testing.T) {
 
 func TestMCPDelegatedReadGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_delegated_reads.json", "agent_start", "task_plan", "leader_task_plan", "a2a_send", "task_spawn")
+}
+
+// Discovery can remove the shared rule only when it is the entire suffix.
+func TestMCPLanguageGuidanceSuffix(t *testing.T) {
+	for _, lang := range []string{"en", "ja"} {
+		guidance := MCPLanguageGuidance(lang)
+		for _, tool := range []MCPTool{
+			Tool("agent_start", lang),
+			RoleDispatchTool("agent_start", lang),
+			Tool("report_to_supervisor", lang),
+		} {
+			body, ok := strings.CutSuffix(tool.Description, guidance)
+			if !ok || strings.Contains(body, guidance) {
+				t.Errorf("%s/%s: expected shared guidance exactly once at the end", tool.Name, lang)
+			}
+		}
+	}
 }

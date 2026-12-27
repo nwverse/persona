@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -10,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -98,10 +101,8 @@ func TestReleaseJournalsAllProgramsBeforeReplacingThem(t *testing.T) {
 	}
 	u := h.upd
 	r, err := u.check(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.installCandidate(t.Context(), false, r, nil)
+	requireNoError(t, err)
+	updateprogram.Install(t.Context(), u.installDeps(), r, false, nil)
 	if u.view().State != "failed" || len(execs()) != 0 {
 		t.Fatal("partial replacement was restarted")
 	}
@@ -132,7 +133,7 @@ func TestReleaseRetryPreservesPendingProgramRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			u.installCandidate(t.Context(), false, r, nil)
+			updateprogram.Install(t.Context(), u.installDeps(), r, false, nil)
 			path := update.PendingPath(u.dir)
 			if suffix != "" {
 				if err := os.Rename(path, path+suffix); err != nil {
@@ -144,7 +145,7 @@ func TestReleaseRetryPreservesPendingProgramRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			u.installCandidate(t.Context(), false, r, nil)
+			updateprogram.Install(t.Context(), u.installDeps(), r, false, nil)
 			if len(execs()) != 1 {
 				t.Fatal("retried an unresolved installation")
 			}
@@ -157,42 +158,6 @@ func TestReleaseRetryPreservesPendingProgramRecovery(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestPreviousBuildFinishesCompleteProgramRollback(t *testing.T) {
-	u := newTestHub(t).upd
-	dir := t.TempDir()
-	target, companion := filepath.Join(dir, "personad"), filepath.Join(dir, "persona-hub")
-	p := update.Pending{FromBuild: u.h.build.Number, ToBuild: u.h.build.Number + 1,
-		Target: target, Prev: target + ".prev", Programs: []update.Swapped{{Target: companion, Prev: companion + ".prev"}},
-		RecoveryReady: true, InstallComplete: true}
-	for path, body := range map[string]string{target: "old hub", p.Prev: "old hub", companion: "new companion"} {
-		if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	path := update.PendingPath(u.dir)
-	if err := update.Save(path, p); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := u.boot(); err == nil {
-		t.Fatal("boot accepted a partial restore")
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("lost pending recovery: %v", err)
-	}
-	if err := os.WriteFile(companion+".prev", []byte("old companion"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if pending, err := u.boot(); err != nil || pending {
-		t.Fatalf("boot after repairing recovery: pending=%t, err=%v", pending, err)
-	}
-	if b, err := os.ReadFile(companion); err != nil || string(b) != "old companion" {
-		t.Fatalf("companion after recovery = %q, %v", b, err)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("complete restore did not close pending: %v", err)
 	}
 }
 

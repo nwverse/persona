@@ -1,8 +1,10 @@
+import type { ModelQueueState, PendingModel } from '../core/QueuedModelChange';
 import type { ReplySource } from '../core/ReplyModels';
 import type { SupervisionActivity } from '../core/SupervisionActivity';
 import type { TurnChangeSet } from '../core/WorkPresentation';
 import type { NextStepProposal, ToolTurnProjection, TranscriptItem } from '../core/Domain';
 import type { CollaborationCall } from '../core/CollaborationTranscript';
+import type { DriverDescriptorWire } from '../core/DriverDescriptor';
 
 // Decode untrusted JSON at the transport boundary. Unknown keys never become executable actions.
 import type { BranchGroupMeta } from '../core/RewindEdit';
@@ -57,6 +59,15 @@ export class Wire {
     const result = value[key];
     if (!Array.isArray(result)) return [];
     return (result as Object[]).filter((item: Object) => typeof item === 'string').map((item: Object) => item as string);
+  }
+  static stringMap(value: Record<string, Object>, key: string): Record<string, string> {
+    const obj = Wire.object(value, key);
+    const out: Record<string, string> = {};
+    for (const k of Object.keys(obj)) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) out[k] = v.trim();
+    }
+    return out;
   }
 }
 
@@ -149,19 +160,37 @@ export class SessionLauncher {
   readonly agent: string;
   readonly label: string;
   readonly promptOptional: boolean;
-  constructor(name: string, agent: string, label: string, promptOptional: boolean) { this.promptOptional = promptOptional; this.name = name; this.agent = agent; this.label = label; }
+  readonly driver?: DriverDescriptorWire;
+  constructor(name: string, agent: string, label: string, promptOptional: boolean, driver?: DriverDescriptorWire) {
+    this.promptOptional = promptOptional;
+    this.name = name;
+    this.agent = agent;
+    this.label = label;
+    this.driver = driver;
+  }
   static choices(records: Record<string, Object>[]): SessionLauncher[] {
     const found = new Set<string>(), choices: SessionLauncher[] = [];
     for (const record of records) {
       const name = Wire.text(record, 'name').trim();
       if (!name || found.has(name)) continue;
       found.add(name);
-      const agent = Wire.text(record, 'agent_type', Wire.text(record, 'agent')) ||
+      const rawDriver = Wire.object(record, 'driver');
+      const hasDriver = Object.keys(rawDriver).length > 0;
+      const driver: DriverDescriptorWire | undefined = hasDriver ? (rawDriver as Object as DriverDescriptorWire) : undefined;
+      const driverFamily = hasDriver ? Wire.text(rawDriver, 'family') : '';
+      const driverDisplay = hasDriver ? Wire.text(rawDriver, 'display_name') : '';
+      const driverBehaviors = hasDriver ? Wire.object(rawDriver, 'behaviors') : Wire.payload([], []);
+      const explicitAgent = Wire.text(record, 'agent_type', Wire.text(record, 'agent'));
+      const agent = explicitAgent || driverFamily ||
         (name === 'codex' || name === 'codex-app' ? 'codex' : 'claude');
-      const family = agent === 'claude' ? 'Claude Code' : agent === 'codex' ? 'Codex' : agent;
+      const family = driverDisplay ||
+        (agent === 'claude' ? 'Claude Code' : agent === 'codex' ? 'Codex' : agent === 'agy' ? 'Antigravity' : agent === 'traex' ? 'TRAE CLI' : agent);
       const title = Wire.text(record, 'display_name') || name;
-      const label = title.toLowerCase() === agent || title.toLowerCase() === family.toLowerCase() ? family : family + ' · ' + title;
-      choices.push(new SessionLauncher(name, agent, label, agent !== 'codex' || Wire.bool(record, 'prompt_optional')));
+      const label = title.toLowerCase() === agent.toLowerCase() || title.toLowerCase() === family.toLowerCase() ? family : family + ' · ' + title;
+      const promptOptional = Wire.bool(record, 'prompt_optional') ||
+        Wire.bool(driverBehaviors, 'first_message_direct_start') ||
+        (driverFamily !== 'codex' && agent !== 'codex');
+      choices.push(new SessionLauncher(name, agent, label, promptOptional, driver));
     }
     return choices;
   }
@@ -204,7 +233,8 @@ export class ResourceRow {
   private cachedData(): Record<string, Object> {
     const cached = parsedRowCache.get(this);
     if (cached && cached.raw === this.raw) return cached.parsed;
-    const parsed = Wire.parse(this.raw);
+    const trimmed = this.raw.trim();
+    const parsed: Record<string, Object> = trimmed ? Wire.record(JSON.parse(trimmed) as Object) : Wire.payload([], []);
     parsedRowCache.set(this, new ParsedRowCache(this.raw, parsed));
     return parsed;
   }
@@ -212,6 +242,16 @@ export class ResourceRow {
   readData(): Record<string, Object> { return this.cachedData(); }
   /** Memoized parse returning an isolated clone so in-place caller mutations cannot corrupt the cache. */
   data(): Record<string, Object> { return cloneJsonRecord(this.cachedData()); }
+  /** Read the latest roster row, never carry a dropped pick over to the next snapshot. */
+  modelQueue(): ModelQueueState {
+    const data = this.cachedData(), raw = Wire.object(data, 'pending_model');
+    const id = Wire.text(raw, 'model').trim();
+    const pending: PendingModel | undefined = id ? {
+      model: id, effort: Wire.text(raw, 'effort').trim(), error: Wire.text(raw, 'error').trim()
+    } : undefined;
+    return { enabled: Wire.bool(Wire.object(data, 'capabilities'), 'model_queue'),
+      busy: this.state === 'working' || this.state === 'needs_you', pending };
+  }
   // A per-manager roster may omit its own Hub or manager on each row.
   static ownedMachine(rows: ResourceRow[], id: string, group: string, manager: string): ResourceRow | undefined {
     return rows.find((row: ResourceRow) => row.id === id && row.kind === 'machine' &&
@@ -312,10 +352,10 @@ export class ResourceRow {
     row.machine = Wire.text(data, 'machine_id', Wire.text(data, 'machine'));
     row.session = Wire.text(data, 'session_id', kind === 'session' ? row.id : '');
     row.path = Wire.text(data, 'cwd', Wire.text(data, 'path'));
-    row.raw = JSON.stringify(data);
-    const snapshot = cloneJsonRecord(data);
-    parsedRowCache.set(row, new ParsedRowCache(row.raw, snapshot));
-    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, snapshot));
+    const raw = JSON.stringify(data);
+    row.raw = raw;
+    const parsed = cloneJsonRecord(Wire.record(data));
+    parsedRowCache.set(row, new ParsedRowCache(raw, parsed));
     return row;
   }
   isInstallingManager(): boolean {
@@ -333,6 +373,7 @@ export class HeldAgentMessage implements HeldMessageStatusInput {
   line: string = '';
   state: string = '';
   queued: boolean = false;
+  reason: string = '';
   images: number = 0;
   at: string = '';
   deleteOnly: boolean = false;
@@ -340,11 +381,16 @@ export class HeldAgentMessage implements HeldMessageStatusInput {
   backgroundTasks: UndeliveredBackgroundTask[] = [];
   backgroundTasksCount: number = 0;
 
+  waitsForWork(): boolean {
+    return this.state === 'waiting' && this.queued && !this.reason && !this.computer && !this.blocker && !this.deleteOnly;
+  }
+
   static from(data: Record<string, Object>): HeldAgentMessage | undefined {
     const id = Wire.text(data, 'id'), computer = Wire.text(data, 'computer'), state = Wire.text(data, 'state');
     if (!id || (state !== 'waiting' && state !== 'failed')) return undefined;
     const held = new HeldAgentMessage();
     held.id = id; held.computer = computer; held.state = state;
+    held.reason = Wire.text(data, 'reason');
     held.queued = Wire.bool(data, 'queued') && state !== 'failed';
     held.text = Wire.text(data, 'text'); held.line = Wire.text(data, 'error'); held.images = Wire.number(data, 'images');
     held.at = Wire.text(data, 'at'); held.deleteOnly = Wire.bool(data, 'delete_only');
@@ -523,14 +569,34 @@ export class DecisionField {
 }
 
 export class HubProfile {
+  debugMock: boolean = false;
   id: string = '';
   name: string = '';
   baseUrl: string = '';
   addresses: string[] = [];
   manualAddressOrder: boolean = false;
   viaAddresses: string[] = [];
+  viaPins: Record<string, string> = {};
   hubId: string = '';
   pin: string = '';
+  tlsPort: number = 0;
   manager: string = '';
   constructor(id: string = '', name: string = '', baseUrl: string = '') { this.id = id; this.name = name; this.baseUrl = baseUrl; }
+  clone(manager?: string): HubProfile {
+    const copy = new HubProfile(this.id, this.name, this.baseUrl);
+    copy.debugMock = this.debugMock;
+    copy.addresses = this.addresses.slice();
+    copy.manualAddressOrder = this.manualAddressOrder;
+    copy.viaAddresses = (this.viaAddresses || []).slice();
+    const clonedPins: Record<string, string> = {};
+    if (this.viaPins) {
+      for (const key of Object.keys(this.viaPins)) clonedPins[key] = this.viaPins[key];
+    }
+    copy.viaPins = clonedPins;
+    copy.hubId = this.hubId;
+    copy.pin = this.pin;
+    copy.tlsPort = this.tlsPort || 0;
+    copy.manager = manager !== undefined ? manager : this.manager;
+    return copy;
+  }
 }

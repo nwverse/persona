@@ -354,9 +354,8 @@ func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, 
 	if meshLogs {
 		logger = log.New(os.Stderr, "["+name+"] ", log.Lmicroseconds)
 	}
-	h := &Hub{cfg: cfg, version: "test", logger: logger, byID: map[string]*Machine{}, clients: map[*client]struct{}{},
-		calls: map[string]chan proto.ToolResult{}, push: newPusher(cfg.dir, nil, func(string, ...any) {})}
-	h.live = newLiveActivities(h)
+	h := withLive(&Hub{cfg: cfg, version: "test", logger: logger, byID: map[string]*Machine{}, clients: map[*client]struct{}{},
+		calls: map[string]chan proto.ToolResult{}, push: newPusher(cfg.dir, nil, func(string, ...any) {})})
 	h.push.hubID = h.hubID
 	h.store = st
 	h.public.id = id
@@ -386,9 +385,7 @@ func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, 
 	ctx, cancel := context.WithCancel(context.Background())
 	h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
 	h.initMesh(ctx)
-	h.mesh.mu.Lock()
-	h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 	h.startMesh(ctx)
 	mh.srv, mh.cancel = srv, cancel
 	mh.mgr = startTestManager(t, h, srv, dials)
@@ -626,7 +623,7 @@ func TestMeshDuplicateLink(t *testing.T) {
 	b := startTestHub(t, hubB, "Office", nil, nil)
 	pairHubs(t, a, b)
 	kept := a.h.peerLinkTo(hubB)
-	meshEqual(t, "preferred dialer", kept.dialer, hubA)
+	meshEqual(t, "preferred dialer", kept.Dialer, hubA)
 	row, _ := b.h.pairedWith(hubA)
 	token, err := b.h.openKey(row.Token)
 	meshNoError(t, err)
@@ -639,7 +636,7 @@ func TestMeshDuplicateLink(t *testing.T) {
 		t.Fatal("the second link was served")
 	}
 	time.Sleep(200 * time.Millisecond)
-	if a.h.peerLinkTo(hubB) != kept || b.h.peerLinkTo(hubA) == nil || b.h.peerLinkTo(hubA).dialer != hubA {
+	if a.h.peerLinkTo(hubB) != kept || b.h.peerLinkTo(hubA) == nil || b.h.peerLinkTo(hubA).Dialer != hubA {
 		t.Fatal("the link the smaller hub_id dialed did not stay")
 	}
 }

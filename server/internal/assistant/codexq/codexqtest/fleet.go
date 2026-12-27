@@ -9,8 +9,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
@@ -39,18 +42,47 @@ func SkippedCall(ix proto.Interaction, records []db.InteractionRecord) bool {
 	return false
 }
 
-// FinishError injects a store failure, or lets the fixture use its ordinary store method.
-func FinishError(err error) func(context.Context, proto.Interaction, string, *proto.Resolution) (bool, bool, error) {
-	if err == nil {
+// SaveIntent is the in-memory interaction store's counterpart to the durable intent write: one intent per pending
+// occurrence, cleared with nil, and only an interrupt authorization may replace the answer it already keeps.
+func SaveIntent(mu sync.Locker, records []db.InteractionRecord, status map[string]string, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
+	mu.Lock()
+	defer mu.Unlock()
+	for i := range records {
+		row := &records[i]
+		if row.Interaction.ID != ix.ID || status[ix.ID] != "pending" || !codexq.SameNativeCall(row.Interaction, ix) {
+			continue
+		}
+		kept := row.CodexIntent
+		authorizes := intent != nil && intent.InterruptAuthorized && kept != nil && !kept.InterruptAuthorized &&
+			kept.By == intent.By && kept.At.Equal(intent.At) && reflect.DeepEqual(kept.Resolution, intent.Resolution)
+		if intent != nil && !authorizes && (kept != nil || intent.InterruptAuthorized) {
+			break
+		}
+		row.CodexIntent = intent
 		return nil
 	}
-	return func(context.Context, proto.Interaction, string, *proto.Resolution) (bool, bool, error) {
-		return false, false, err
-	}
+	return errors.New("native question submission was already taken or replaced")
 }
 
-// CheckSkipLifecycle drives the real fleet HTTP handler and a restarted manager through a skip.
-func CheckSkipLifecycle(t *testing.T, fleet, restarted Fleet, setWriteError func(error), outcome func(context.Context, string) (string, *proto.Resolution, error), answerCalls func() int) {
+// FinishFunc is the store method that ends a card, which a fixture overrides to fail the write.
+type FinishFunc = func(context.Context, proto.Interaction, string, *proto.Resolution) (bool, bool, error)
+
+// CheckSkipLifecycle drives the real fleet HTTP handler and a restarted manager through a skip. boot is as in
+// CheckQueuedSkip.
+func CheckSkipLifecycle(t *testing.T, boot func(*testing.T) func(*Node) SkipFleet) {
+	synctest.Test(t, func(t *testing.T) {
+		start, node, other := boot(t), NewNode(), NewNode()
+		defer node.Close()
+		defer other.Close()
+		first := start(node)
+		checkSkipLifecycle(t, first.Fleet, start(other).Fleet, first.FailWrites, first.Outcome, func() int {
+			seen, _ := node.Attempts()
+			return len(seen)
+		})
+	})
+}
+
+func checkSkipLifecycle(t *testing.T, fleet, restarted Fleet, setWriteError func(error), outcome func(context.Context, string) (string, *proto.Resolution, error), answerCalls func() int) {
 	t.Helper()
 	ix := proto.Interaction{
 		ID: "cxq_skip", SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex", CanQueueAnswer: true,
@@ -130,6 +162,27 @@ func CheckSkipLifecycle(t *testing.T, fleet, restarted Fleet, setWriteError func
 	}
 }
 
+// QueuedQuestion is the asynchronous card used by the fleet queue tests. The
+// native delivery tests also supply the call ID and native question indices.
+func QueuedQuestion(id string) proto.Interaction {
+	return proto.Interaction{
+		ID: id, SessionID: "s1", Kind: proto.IxQuestion, Agent: "codex",
+		CanQueueAnswer: true, CanAnswerWorking: true, CanInterruptAnswer: true,
+		ToolName: "request_user_input_async", Questions: []proto.Question{{Question: "Color?"}},
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Minute),
+	}
+}
+
+// CheckRepeatedSubmissions checks the receipt for each tap, including a changed selection.
+func CheckRepeatedSubmissions(t *testing.T, h http.Handler, id string) {
+	t.Helper()
+	for _, answer := range []string{"Green", "Red", "Green"} {
+		if body := PostQueuedAnswer(t, h, id, answer, "", http.StatusAccepted); !strings.Contains(body, `"status":"queued"`) {
+			t.Fatalf("expected queued: %s", body)
+		}
+	}
+}
+
 // PostQueuedAnswer sends an answer through the fleet HTTP handler.
 func PostQueuedAnswer(t *testing.T, h http.Handler, id, answer, action string, want int) string {
 	t.Helper()
@@ -142,6 +195,19 @@ func PostQueuedAnswer(t *testing.T, h http.Handler, id, answer, action string, w
 		t.Fatalf("%s %s: %d %s", action, answer, out.Code, out.Body.String())
 	}
 	return out.Body.String()
+}
+
+// CheckQueueAttemptCount checks the worker lifecycle and returns the expected
+// number of explicit interrupts for the recorded requests.
+func CheckQueueAttemptCount(t *testing.T, attempts int, finish string) int {
+	t.Helper()
+	if attempts != 3 {
+		t.Fatalf("expected a busy probe, recheck and delivery attempt, got %d", attempts)
+	}
+	if finish == "interrupt" {
+		return 1
+	}
+	return 0
 }
 
 // CheckQueuedAnswers verifies recorded deliveries and counts the authorized interrupts.

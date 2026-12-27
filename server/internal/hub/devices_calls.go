@@ -5,32 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ---- calls through the manager ----
 
-// deviceBusMethod keeps cancellation scoped to guarded retirement, long file operations, and
-// side-effect-free read-only queries (devices.read_call, #18578).
 func deviceBusMethod(method string) buswire.Method[devicewire.NodeCall, json.RawMessage] {
-	if method == nodeproto.StopIfIdle {
-		return devicewire.RetireCallMethod
-	}
-	if method == "file.copy" || method == "file.zip" {
-		return devicewire.FileCallMethod
-	}
-	if devicewire.IsReadCallMethod(method) {
-		return devicewire.ReadCallMethod
-	}
-	return devicewire.CallMethod
+	return devicewire.BusMethod(method)
 }
 
 // busNode is a machine's node as the hub reaches it: through the manager.
@@ -41,12 +33,18 @@ type busNode struct {
 }
 
 func (b *busNode) Call(ctx context.Context, method string, params, out any) error {
+	if b.h.isRevokedID(b.id) {
+		return rpc.NotSent(&rpc.Error{Code: "machine_revoked", Message: "machine is revoked"})
+	}
 	owner := b.h.machineOwner(b.id)
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == "session.send" && route.owner != owner {
+		return rpc.NotSent(b.h.sendOwnerChanged(ctx))
+	}
 	if caller, ok := callerOf(ctx); ok && caller != owner { // a manager's device.call, the machine moved since its check
-		return b.h.otherManagersMachine(b.id, fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64)))
+		return rpc.NotSent(b.h.otherManagersMachine(b.id, fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64))))
 	}
 	if err := b.h.waitDevicesFor(ctx, owner); err != nil {
-		return fmt.Errorf("%s: %w", b.id, err)
+		return rpc.NotSent(fmt.Errorf("%s: %w", b.id, err))
 	}
 	var streamVersion int
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok {
@@ -56,9 +54,9 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
-		return err
+		return rpc.NotSent(err)
 	}
-	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion}
+	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion, ContentTaintAttested: contentTaintAttested(ctx)}
 	if method == "session.interrupt" {
 		attachNodeCaller(ctx, &p)
 	}
@@ -72,7 +70,7 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 		attachNodeCaller(ctx, &p)
 		if p.Authority == nil && p.Caller != nil && p.Caller.OwnerSubject != "" {
 			if store := b.h.shareRoutingStore(); store != nil {
-				if route, err := store.ShareRouting(ctx, b.h.hubID(), b.id, owner); err == nil {
+				if route, err := store.ShareRouting(db.Send(ctx), b.h.hubID(), b.id, owner); err == nil {
 					p.Authority = &route.Authority
 				}
 			}
@@ -92,9 +90,8 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 	}
 	res, err := buswire.Call(ctx, caller, busMethod, p)
 	var rpcErr *rpc.Error
-	if (busMethod == devicewire.FileCallMethod || busMethod == devicewire.ReadCallMethod) && errors.As(err, &rpcErr) && rpcErr.Code == bus.CodeUnknownMethod {
-		// An older manager rejects file_call / read_call before reaching the node. Preserve legacy
-		// behavior by falling back to devices.call only on this explicit unknown-method refusal.
+	if errors.As(err, &rpcErr) && (((busMethod == devicewire.FileCallMethod || busMethod == devicewire.ReadCallMethod) && rpcErr.Code == bus.CodeUnknownMethod) ||
+		(busMethod == devicewire.RetireCallMethod && nodeproto.FallsBackToLegacyCall(method) && rpcErr.Code == bus.CodeInvalidParams && strings.Contains(rpcErr.Message, "devices.retire_call requires"))) {
 		res, err = buswire.Call(ctx, caller, devicewire.CallMethod, p)
 	}
 	if err != nil {
@@ -158,17 +155,25 @@ func deviceError(id string, err error) error {
 	case errors.Is(err, errBusDropped):
 		return managerDroppedError{id: id}
 	case errors.Is(err, errBusOffline):
-		return fmt.Errorf("%s: %w", id, errManagerOffline)
+		return rpc.NotSent(fmt.Errorf("%s: %w", id, errManagerOffline))
 	}
 	var re *rpc.Error
 	if !errors.As(err, &re) {
 		return err
 	}
+	if buswire.DeliveredUnknown(err) {
+		return err
+	}
 	switch re.Code {
 	case devicewire.CodeMachineOffline, devicewire.CodeNoDevice:
-		return &nodeError{msg: re.Message, kind: errOffline}
+		return rpc.NotSent(&nodeError{msg: re.Message, kind: errOffline})
 	case devicewire.CodeNodeReconnecting:
-		return &nodeError{msg: re.Message, kind: apierr.ErrReconnecting}
+		return rpc.NotSent(&nodeError{msg: re.Message, kind: apierr.ErrReconnecting})
+	}
+	if buswire.NotDispatched(err) {
+		return rpc.NotSent(err)
+	}
+	switch re.Code {
 	case devicewire.CodeNodeClosed:
 		return &nodeError{msg: re.Message, kind: rpc.ErrDropped}
 	case devicewire.CodeDeadline:
@@ -192,9 +197,9 @@ func modesActor(ctx context.Context) *devicewire.Actor {
 	pr := principalOf(ctx)
 	switch {
 	case pr.Role == roleExtension:
-		return &devicewire.Actor{Kind: "extension", Extension: rowText(pr.Extension, 128)}
+		return &devicewire.Actor{Kind: "extension", Extension: proto.BoundedListText(pr.Extension, 128)}
 	case pr.ID == "":
 		return &devicewire.Actor{Kind: "hub"}
 	}
-	return &devicewire.Actor{Kind: "device", DeviceID: rowText(pr.ID, 128), DeviceName: rowText(pr.Name, 128)}
+	return &devicewire.Actor{Kind: "device", DeviceID: proto.BoundedListText(pr.ID, 128), DeviceName: proto.BoundedListText(pr.Name, 128)}
 }

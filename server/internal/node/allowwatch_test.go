@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +52,6 @@ func TestAnAllowClaudeDoesNotTakeListsItsDialog(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n) // its answer: allow
 	n.hosts = herdrHosts(f.serve(t))
-	n.panes = map[string]string{}
 	n.agents = map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking}}
 
 	raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", SessionID: id, ToolName: "Bash",

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -11,22 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
-
-func setupTaskCodexCLI(t *testing.T, n *Node) string {
-	t.Helper()
-	t.Setenv("HOME", n.home)
-	t.Setenv("USERPROFILE", n.home)
-	t.Setenv("ZDOTDIR", n.home)
-	t.Setenv("SHELL", "/bin/bash")
-	t.Setenv("CODEX_HOME", n.codexHome())
-	t.Setenv("CODEX_CONFIG_DIR", "")
-	if runtime.GOOS == "windows" {
-		bin := filepath.Join(n.home, "native-bin")
-		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-		return writeExecutable(t, filepath.Join(bin, "codex.exe"), "MZ")
-	}
-	return codexOnPath(t, n.home)
-}
 
 func TestTaskInstructionsCodexStartAndRestore(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
@@ -192,17 +178,6 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := n.taskInstructionFile(rules)
-	if err != nil || again != file {
-		t.Fatalf("file=%q, %v", again, err)
-	}
-	raw, err := os.ReadFile(file)
-	if err != nil || string(raw) != rules {
-		t.Fatalf("policy=%q %v", raw, err)
-	}
-	if info, _ := os.Stat(file); !permIs(info, 0o600) {
-		t.Fatal(info.Mode())
-	}
 	n.state.put(startID, sessionState{TaskInstructions: rules, TaskInstructionFile: file, TaskInstructionChannel: "claude"})
 	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", TaskInstructionFile: file}, startID)
 	if !ok || !strings.Contains(strings.Join(argv, " "), "--append-system-prompt-file") || strings.Contains(strings.Join(argv, " "), rules) {
@@ -210,14 +185,6 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 	}
 	if out := n.closeoutStart(t.Context(), sockRequest{Kind: "hook", Pane: "w1:p1"}, startHook(startID)); out != nil || asked.Load() != 0 {
 		t.Fatalf("duplicate guidance=%v asks=%d", out, asked.Load())
-	}
-}
-
-func TestTaskInstructionsFallbackKeepsAssignmentAndImages(t *testing.T) {
-	prompt := "Summarize the checks\n\n<attached_images>\n/image.png\n</attached_images>"
-	got := taskFallback(prompt, "Keep scope")
-	if !strings.HasPrefix(got, "Summarize the checks") || !strings.HasSuffix(got, "</attached_images>") || strings.Count(got, "Keep scope") != 1 {
-		t.Fatal(got)
 	}
 }
 

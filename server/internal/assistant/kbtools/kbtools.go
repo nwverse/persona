@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbgraph"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -22,6 +22,10 @@ import (
 // The tools on the knowledge base, which is the assistant's own (kb_*, internal/assistant/knowledge): kb_search,
 // kb_list, kb_get and kb_update. The arguments, the rules and what the model reads are here.
 
+// kbSearchBudget is the per-call search ceiling; a variable so focused tests can expire admission without holding a
+// real search slot for 30 seconds.
+var kbSearchBudget = kb.ForegroundSearchBudget
+
 // ---- kb_* (prompts/mcp/kb) ----
 
 // Tool runs the kb tool name (kb_search, kb_list, kb_get or kb_update) with args, and is what the model reads of it.
@@ -30,7 +34,15 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 	if err != nil {
 		return "", err
 	}
+	scope, scoped := ScopeOf(ctx)
 	switch name {
+	case "kb_graph":
+		if scoped {
+			return "", fmt.Errorf("unknown tool %s", name)
+		}
+		outward := c.host.OutwardReader(ctx)
+		allowEntity := meetingtools.KBEntityAllow(ctx, e, kb.KindProject, outward, knowledge.DocSensitive)
+		return kbgraph.Run(ctx, e, args, outward, allowEntity)
 	case "kb_search":
 		a := struct {
 			Query    string `json:"query"`
@@ -44,34 +56,77 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
 		var skipPath func(rel string) bool
-		if c.host.OutwardReader(ctx) {
-			skipPath = knowledge.DocSkipPath(e, knowledge.DocSensitive)
-		}
-		if meetingtools.IsRoomScope(ctx) {
-			skipPath = meetingtools.SkipKBPath(e, skipPath)
-		}
-		if a.Kind != "" && !knowledge.RPCKind(a.Kind) {
-			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
-		}
-		out, total, ids, truncated, aliasExpanded := e.SearchCoverage(a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
-		if out == "" {
-			l := c.host.Lang(ctx)
-			if strings.TrimSpace(a.Query) == "" {
-				out = i18n.T(l, "assistant-kb_tools.search_empty_no_query")
-			} else {
-				out = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query})
+		var scrubText func(rel, raw string) string
+		if scoped {
+			messages = false
+			a.Kind = strings.TrimSpace(a.Kind)
+			if !scope.Active() || (a.Kind != "" && !AllowsKind(a.Kind)) {
+				l := c.host.Lang(ctx)
+				empty := i18n.T(l, "assistant-kb_tools.search_empty_no_query")
+				if strings.TrimSpace(a.Query) != "" {
+					empty = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query})
+				}
+				header, err := json.Marshal(map[string]any{
+					"total_candidates": 0, "matched_bodyless": []string{}, "truncated_by_limit": false,
+					"stop_reason": kbwire.SearchStopComplete, "stop_cause": kbwire.SearchCauseNone,
+					"index_ready": kb.SearchIndexed && e.Store.SearchIndexReadyCached(), "sync_warnings": []map[string]any{},
+				})
+				if err != nil {
+					return "", fmt.Errorf("encode search coverage: %w", err)
+				}
+				return string(header) + "\n" + empty, nil
+			}
+			skipPath = scope.SkipPath(e)
+			scrubText = func(rel, raw string) string {
+				return kb.ScrubSearchText(rel, raw, func(k, id string) bool { return scope.Allows(e, k, id) })
+			}
+		} else {
+			if c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
+				skipPath = kb.DocSkipPath(e, knowledge.DocSensitive)
+			}
+			if meetingtools.IsRoomScope(ctx) {
+				skipPath = meetingtools.SkipKBPath(e, skipPath)
+			}
+			if a.Kind != "" && !knowledge.RPCKind(a.Kind) {
+				return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 			}
 		}
-		headerFields := map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReady(), "sync_warnings": c.warnings(ctx)}
-		if aliasExpanded {
-			headerFields["alias_expanded"] = true
+		skips := c.profileSkip(ctx)
+		if scoped && len(skips) == 0 {
+			skips = []func(string) bool{kb.PrivateProfileLine}
 		}
-		header, err := json.Marshal(headerFields)
-		if err != nil {
-			return "", fmt.Errorf("encode search coverage: %w", err)
+		searchCtx := kb.WithSearchBudget(ctx, kbSearchBudget)
+		var (
+			out           string
+			total         int
+			hitCount      int
+			ids           []string
+			truncated     bool
+			aliasExpanded bool
+			partial       bool
+			stopReason    string
+			stopCause     string
+		)
+		switch {
+		case scoped:
+			out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageScopedContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, scrubText, skips...)
+		case len(skips) != 0: // profileSkip: the fixed outward policy
+			out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchOutwardCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath)
+		default:
+			out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, skips...)
 		}
-		out = string(header) + "\n" + out
-		return out, nil
+		parentErr := ctx.Err()
+		if err != nil { // ended while waiting for a scan slot
+			if parentErr == nil && errors.Is(err, context.DeadlineExceeded) {
+				return "", errors.New(i18n.T(c.host.Lang(ctx), "assistant-kb_tools.search_queue_timeout"))
+			}
+			return "", err
+		}
+		if parentErr != nil {
+			return "", parentErr
+		}
+		return c.formatSearchToolOutput(ctx, a.Query, out, total, hitCount, ids, truncated, aliasExpanded, partial,
+			kb.SearchIndexed && e.Store.SearchIndexReadyCached(), stopReason, stopCause)
 	case "kb_list":
 		var a struct {
 			Kind, Tag         string
@@ -87,18 +142,37 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if a.Limit <= 0 {
 			a.Limit = 30
 		}
+		if scoped {
+			a.Kind = strings.TrimSpace(a.Kind)
+			if !scope.Active() || !AllowsKind(a.Kind) {
+				return i18n.T(c.host.Lang(ctx), "assistant-kb_tools.list_empty"), nil
+			}
+			a.IncludeProvenance = false
+			a.IncludeUntitled = false
+			a.Group = ""
+		}
 		items := e.ListForTool(a.Kind, a.Tag, a.IncludeUntitled, a.BodyState, a.IncludeProvenance)
-		if a.Kind == kb.KindDoc && c.host.OutwardReader(ctx) {
+		if scoped {
 			filtered := items[:0]
 			for _, it := range items {
-				if !knowledge.DocSensitive(it.Sensitive, it.Category) {
+				if scope.Allows(e, a.Kind, it.ID) {
 					filtered = append(filtered, it)
 				}
 			}
 			items = filtered
-		}
-		if meetingtools.IsRoomScope(ctx) {
-			items = meetingtools.FilterRoomKBItems(e, a.Kind, items)
+		} else {
+			if c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx) {
+				filtered := items[:0]
+				for _, it := range items {
+					if !knowledge.DocSensitive(it.Sensitive, it.Category) {
+						filtered = append(filtered, it)
+					}
+				}
+				items = filtered
+			}
+			if meetingtools.IsRoomScope(ctx) {
+				items = meetingtools.FilterRoomKBItems(e, a.Kind, items)
+			}
 		}
 		var recordingInfo map[string]string
 		if a.Kind == kb.KindRecording {
@@ -152,7 +226,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		var a struct {
 			Kind        string `json:"kind"`
 			ID          string `json:"id"`
+			Path        string `json:"path"` // not in the schema: a kb_search path the model sent (#36517)
 			Section     string `json:"section"`
+			Day         string `json:"day"`
 			From        string `json:"from"`
 			To          string `json:"to"`
 			RecentChars *int   `json:"recent_chars"`
@@ -160,17 +236,56 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			MaxBytes    int    `json:"max_bytes"`
 			Offset      int    `json:"offset"`
 		}
-		_ = json.Unmarshal(args, &a)
+		const params = "kind*, id*, section, day, from, to, recent_chars, limit, max_bytes, offset"
+		if err := knowledge.DecodeParams(name, args, &a); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if scoped {
+			if hasUnsafePathRef(a.ID) || hasUnsafePathRef(a.Path) {
+				ref := strings.TrimSpace(a.ID)
+				if ref == "" {
+					ref = strings.TrimSpace(a.Path)
+				}
+				return "", fmt.Errorf("%s/%s: %w", strings.TrimSpace(a.Kind), ref, kb.ErrNotFound)
+			}
+			if a.Kind, a.ID, a.Section, a.Day, err = kbGetRef(a.Kind, a.ID, a.Path, a.Section, a.Day); err != nil || a.ID == "" {
+				return "", fmt.Errorf("%s/%s: %w", strings.TrimSpace(a.Kind), strings.TrimSpace(a.ID), kb.ErrNotFound)
+			}
+			if !scope.Active() || !AllowsKind(a.Kind) || a.Day != "" {
+				return "", fmt.Errorf("%s/%s: %w", a.Kind, a.ID, kb.ErrNotFound)
+			}
+			return knowledge.RenderScopedKBGetTool(
+				e, a.Kind, a.ID, a.Section, a.Limit, a.MaxBytes, a.Offset,
+				func(k, id string) bool { return scope.Allows(e, k, id) },
+				c.host.Location(ctx), c.host.Lang(ctx),
+			)
+		}
+		if a.Kind, a.ID, a.Section, a.Day, err = kbGetRef(a.Kind, a.ID, a.Path, a.Section, a.Day); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if a.ID == "" {
+			return "", fmt.Errorf("kb_get requires id\nparams: %s", params)
+		}
 		outward := c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
+		keyPeople, selfPeople := relationGetPeople(ctx, e, a.Kind, a.ID, outward, allowEntity)
 		return knowledge.RenderKBGetTool(
-			e, a.Kind, a.ID, a.Section, a.From, a.To, a.RecentChars,
+			e, a.Kind, a.ID, a.Section, a.Day, a.From, a.To, a.RecentChars,
 			a.Limit, a.MaxBytes, a.Offset, outward, allowEntity, c.host.Location(ctx), c.host.Lang(ctx),
 			func(id string, m *kb.Minutes) string { return c.host.MinutesActionLines(ctx, id, m) },
 			func(id string, rc *kb.DayRecap) string { return c.host.RecapActionLines(ctx, id, rc) },
 			func(kind, id string) string { return c.recordingsAt(ctx, e, kind, id) },
+			keyPeople, selfPeople,
 		)
+	case "kb_relations":
+		if scoped {
+			return "", fmt.Errorf("unknown tool %s", name)
+		}
+		return c.relationTool(ctx, e, args)
 	case "kb_update":
+		if scoped {
+			return "", fmt.Errorf("unknown tool %s", name)
+		}
 		if e.Store.ReadOnly() {
 			return "", kb.ErrReadOnly
 		}
@@ -191,6 +306,15 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if err := c.host.CheckWrite(ctx, args); err != nil {
 			return "", err
 		}
+		if inspect := WriteInspectOf(ctx); inspect != nil {
+			if text := UpdateWriteText(args); text != "" {
+				cats, err := inspect(text)
+				if err != nil {
+					return "", err
+				}
+				a.SensitiveCategories = cats
+			}
+		}
 		// A conversation that writes to other people may be steered by what they wrote, and one the root marked is not
 		// the owner's at all (requestrole.NotOwner): neither can ask for a rewrite now, and their merges wait for the rewrite
 		// cooldown (kb.UserUpdate.NotOwner).
@@ -205,6 +329,12 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		}
 		a.RetireMemory = nil // the tombstones are written above; ApplyUser handles entity fields only
 		if retireRequested && !kbUpdateHasOtherFields(args) {
+			if len(a.SensitiveCategories) > 0 {
+				if _, err := e.ApplyUser(a.Kind, a.ID, kb.UserUpdate{SensitiveCategories: a.SensitiveCategories, NotOwner: a.NotOwner}); err != nil {
+					return retireReport, &mixedRetireFieldError{retireReport: retireReport, fieldErr: err}
+				}
+				retireReport += "\nMarked sensitive categories: " + strings.Join(a.SensitiveCategories, ", ") + "."
+			}
 			return retireReport, nil
 		}
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
@@ -226,6 +356,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			return "Unmerged " + a.Kind + "/" + id + ".", nil
 		}
 		out := "Saved " + a.Kind + "/" + id + "."
+		if len(a.SensitiveCategories) > 0 {
+			out += "\nMarked sensitive categories: " + strings.Join(a.SensitiveCategories, ", ") + "."
+		}
 		if retireReport != "" {
 			out = retireReport + "\n" + out
 		}
@@ -238,6 +371,59 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		return out, nil
 	}
 	return "", fmt.Errorf("unknown tool %s", name)
+}
+
+// formatSearchToolOutput renders the coverage header and the text the model reads. Only a completed search may use
+// the ordinary no-match wording; every other stop with no rendered hits says that coverage is incomplete.
+func (c *Component) formatSearchToolOutput(ctx context.Context, query, out string, total, hitCount int, ids []string,
+	truncated, aliasExpanded, partial, indexReady bool, stopReason, stopCause string,
+) (string, error) {
+	stopReason = kbwire.NormalizeSearchStop(stopReason)
+	if stopCause == "" {
+		if stopReason == kbwire.SearchStopComplete {
+			stopCause = kbwire.SearchCauseNone
+		} else {
+			stopCause = kbwire.SearchCauseUnknown
+		}
+	} else {
+		stopCause = kbwire.NormalizeSearchCause(stopCause)
+	}
+	incomplete := kbwire.SearchStopIsIncomplete(stopReason)
+	zeroIncomplete := hitCount == 0 && stopReason != kbwire.SearchStopComplete
+	partial = partial || incomplete || zeroIncomplete
+	if zeroIncomplete {
+		// Notices such as [skipped] extra-directory warnings must not mask the fact that no complete empty answer
+		// was obtained. With no displayed hit there is nothing for the general partial-results sentence to describe.
+		out = i18n.T(c.host.Lang(ctx), "assistant-kb_tools.search_incomplete_empty")
+	} else if out == "" {
+		l := c.host.Lang(ctx)
+		if stopReason == kbwire.SearchStopComplete && strings.TrimSpace(query) == "" {
+			out = i18n.T(l, "assistant-kb_tools.search_empty_no_query")
+		} else if stopReason == kbwire.SearchStopComplete {
+			out = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": query})
+		} else {
+			out = i18n.T(l, "assistant-kb_tools.search_incomplete_empty")
+		}
+	}
+	if partial && hitCount > 0 {
+		out += "\n" + i18n.T(c.host.Lang(ctx), "assistant-kb_tools.search_partial")
+	}
+	headerFields := map[string]any{
+		"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated,
+		"stop_reason": stopReason, "stop_cause": stopCause,
+		"index_ready": indexReady, "sync_warnings": c.warnings(ctx),
+	}
+	if partial {
+		headerFields["partial"] = true
+	}
+	if aliasExpanded {
+		headerFields["alias_expanded"] = true
+	}
+	header, err := json.Marshal(headerFields)
+	if err != nil {
+		return "", fmt.Errorf("encode search coverage: %w", err)
+	}
+	return string(header) + "\n" + out, nil
 }
 
 // kbUpdateHasOtherFields reports whether the kb_update payload carries any field besides kind, id and
@@ -270,11 +456,10 @@ func (c *Component) retireMemory(ctx context.Context, e *kb.Engine, kind, id str
 	if project == nil {
 		return "", fmt.Errorf("%s: %w", id, kb.ErrNotFound)
 	}
-	authority, ok := c.host.(CallerAuthority)
-	if !ok {
+	if c.callerAuthority == nil {
 		return "", ErrRetireForbidden
 	}
-	facts, err := authority.RetireCallerFacts(ctx)
+	facts, err := c.callerAuthority.RetireCallerFacts(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -413,7 +598,7 @@ func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb
 		if !ok {
 			continue
 		}
-		extra := r.StartedAt.In(loc).Format("2006-01-02 15:04") + " " + strconv.Itoa(int(r.Duration/60)) + "min " + r.Device
+		extra := r.ListTime(loc) + " " + r.Device
 		switch r.MinutesState {
 		case kb.MinutesReady:
 			extra += " minutes"

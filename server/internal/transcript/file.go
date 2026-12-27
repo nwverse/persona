@@ -10,7 +10,9 @@ import (
 	"maps"
 	"os"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,6 +36,10 @@ type File struct {
 	readMtime time.Time // modification time corresponding to the bytes read
 	// tree: the transcript's branches (branch.go): lines on an abandoned one are not kept as items.
 	tree *branchTree
+	// treeWhole: tree has the records of the lines before the window too, not parsed here (branch_record.go), up to
+	// branchesEnd in the record kept on disk (0: none known).
+	treeWhole   bool
+	branchesEnd int64
 	// Raw offsets for cut items and positional sources. Full reads the original bytes even if a same-size rewrite
 	// left the cached page looking current.
 	refs map[int]lineRef
@@ -51,6 +57,12 @@ type File struct {
 	idx *itemIndex
 	// Whether the persisted cold projection was already looked up for this version (cold_scan.go).
 	coldDiskChecked bool
+	// The transcript this one was started in place of (beforeReset), and whether there is one, once asked.
+	reset   *bool
+	old     *File
+	oldRoot string
+	// parsed is ParsedBytes, readable while a read holds mu.
+	parsed atomic.Int64
 }
 
 type lineRef struct {
@@ -66,9 +78,39 @@ type lineRef struct {
 type Span struct {
 	History  string
 	From, To int
+	// NextBefore is an exclusive before_seq for an empty bounded turn page with older lines; 0 when not needed.
+	NextBefore int
+}
+
+// WritePosition adds the session.items position fields for this span. from_seq is for continuation batches
+// (catch-up, live pushes and after_seq), not ordinary pages counted back from the end.
+func (sp Span) WritePosition(m map[string]any, continues bool) {
+	if sp.History != "" {
+		m["history"] = sp.History
+	}
+	m["to_seq"] = sp.To
+	if sp.NextBefore > 0 {
+		m["next_before_seq"] = sp.NextBefore
+	}
+	if continues {
+		m["from_seq"] = sp.From
+	}
 }
 
 func NewFile(path string) *File { return &File{Path: path} }
+
+// ParsedBytes is how much of the file is kept parsed: a big file's end, and what was read back before it. It does not
+// wait for a read under way.
+func (f *File) ParsedBytes() int64 { return f.parsed.Load() }
+
+// noteParsed brings ParsedBytes up to date. Callers hold f.mu.
+func (f *File) noteParsed() {
+	from := int64(0)
+	if f.base > 0 && f.win != nil {
+		from = f.win.lineStart(f.base+1, f.win.end)
+	}
+	f.parsed.Store(max(f.offset-from, 0))
+}
 
 // Where is the path the file is read from now.
 func (f *File) Where() string {
@@ -93,9 +135,10 @@ func (f *File) history() string {
 	if f.lines == 0 {
 		return "" // nothing read yet: no identity to compare
 	}
-	version := ".items2" // Re-read Codex pages whose user replies omitted the quoted question.
+	// Refresh cached Codex pages that still contain internal citation markers.
+	version := ".items5"
 	if !f.meta.Codex {
-		version = ".items6" // Reload Claude folds whose latest command description was omitted.
+		version = ".items8" // Orca context, runs and mail (orca.go).
 	}
 	return fmt.Sprintf("%x.%08x.%d", f.ino, f.firstHash, f.gen) + version + f.branchToken()
 }
@@ -136,12 +179,15 @@ func (f *File) refreshSpan(strict bool) ([]proto.Item, Span, error) {
 	}
 	f.offset, f.lines, f.partial, f.items, f.refs, f.meta = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}
 	f.base, f.win, f.partialMeta, f.firstHash = 0, nil, false, 0
+	f.treeWhole, f.branchesEnd = false, 0
 	f.coldInputs = nil
 	f.coldHighlights = nil
 	f.dropColdScans()
 	f.idx = nil
 	f.coldDiskChecked = false
-	f.tree = &branchTree{manual: manual, marked: f.tree.marked}
+	cuts := maps.Clone(f.tree.cuts)
+	maps.DeleteFunc(cuts, func(from, _ string) bool { return !manual[from] })
+	f.tree = &branchTree{manual: manual, marked: f.tree.marked, told: maps.Clone(f.tree.told), cuts: cuts}
 	f.gen++
 	return f.refresh(strict)
 }
@@ -190,7 +236,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 			return nil, Span{}, errors.New("transcript source is not a regular file")
 		}
 	} else if err == nil && unchanged(st, f.offset, f.ino) {
-		return nil, Span{f.history(), f.lines, f.lines}, nil
+		return nil, Span{History: f.history(), From: f.lines, To: f.lines}, nil
 	}
 	fh, err := openTranscript(f.Path)
 	if err != nil {
@@ -209,6 +255,8 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	if edited || st.Size() < f.offset || (f.ino != 0 && ino != 0 && ino != f.ino) { // rewritten or replaced: start over
 		f.offset, f.lines, f.partial, f.items, f.refs, f.meta, f.tree = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}, nil
 		f.base, f.win, f.partialMeta = 0, nil, false
+		f.reset, f.old, f.oldRoot = nil, nil, ""
+		f.treeWhole, f.branchesEnd = false, 0
 		f.coldInputs = nil
 		f.coldHighlights = nil
 		f.dropColdScans()
@@ -222,7 +270,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	from := f.lines
 	if st.Size() == f.offset {
 		f.readMtime = st.ModTime()
-		return nil, Span{f.history(), from, from}, nil
+		return nil, Span{History: f.history(), From: from, To: from}, nil
 	}
 	if f.offset == 0 && st.Size() > 2*windowBytes {
 		// A big file read cold: its end only (the batch continues from the lines not parsed).
@@ -232,7 +280,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 		}
 		if ok {
 			f.readMtime = st.ModTime()
-			return fresh, Span{f.history(), f.base, f.lines}, nil
+			return fresh, Span{History: f.history(), From: f.base, To: f.lines}, nil
 		}
 	}
 	if _, err := fh.Seek(f.offset, io.SeekStart); err != nil {
@@ -295,11 +343,13 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 			st = latest
 		}
 	}
+	f.noteParsed()
+	f.saveBranches(fh, st)
 	f.persistItemIndex(fh, st)
 	if st.Size() == f.offset {
 		f.readMtime = st.ModTime()
 	}
-	return fresh, Span{f.history(), from, f.lines}, nil
+	return fresh, Span{History: f.history(), From: from, To: f.lines}, nil
 }
 
 // before returns the index of the first item with seq >= beforeSeq (0 = len, the end). Callers hold f.mu.
@@ -342,7 +392,13 @@ func (f *File) Page(beforeSeq, limit int) ([]proto.Item, bool, Span) {
 func (f *File) PageTurns(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Span) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ensureTurns(beforeSeq, turns, maxItems)
+	if beforeSeq > 0 && f.win != nil && beforeSeq <= f.base {
+		// The cursor is inside the unparsed prefix, usually after next_before_seq skipped a line larger than the
+		// page budget. Read that range without committing it over the contiguous cached tail: f.base and f.items
+		// must still let a later explicit Page/Full/After read the skipped line.
+		return f.pageTurnsDetached(beforeSeq, turns, maxItems)
+	}
+	nextBefore := f.ensureTurns(beforeSeq, turns, maxItems)
 	end := f.before(beforeSeq)
 	start, seen := end, 0
 	for start > 0 && seen < turns && end-start < maxItems {
@@ -355,7 +411,49 @@ func (f *File) PageTurns(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Sp
 		start--
 	}
 	out := append([]proto.Item(nil), f.items[start:end]...)
-	return out, start > 0 || f.base > 0, f.pageSpan(start, beforeSeq)
+	more := start > 0 || f.base > 0
+	sp := f.pageSpan(start, beforeSeq)
+	if len(out) == 0 && more {
+		sp.NextBefore = nextBefore
+	}
+	return out, more, sp
+}
+
+// pageTurnsDetached serves a cursor inside the unparsed prefix from one bounded block. It does not advance f.base.
+// The returned next_before_seq is always lower than the request cursor, so repeated empty pages cannot cycle.
+// Callers hold f.mu.
+func (f *File) pageTurnsDetached(beforeSeq, turns, maxItems int) ([]proto.Item, bool, Span) {
+	sp := Span{History: f.history(), To: max(beforeSeq-1, 0)}
+	hi := min(f.base, beforeSeq-1)
+	if hi <= 0 {
+		return nil, false, sp
+	}
+	block, ok := f.readOlderBlock(hi, pageBudget(), false)
+	if !ok {
+		if block.tooLarge && hi > 1 {
+			sp.NextBefore = hi
+			return nil, true, sp
+		}
+		return nil, false, sp
+	}
+	items := block.items
+	end := len(items)
+	start, seen := end, 0
+	for start > 0 && seen < turns && end-start < maxItems {
+		start--
+		if pagePrompt(items[start]) {
+			seen++
+		}
+	}
+	for start > 0 && start < len(items) && items[start].Seq == items[start-1].Seq { // never split one transcript line across pages
+		start--
+	}
+	out := append([]proto.Item(nil), items[start:end]...)
+	more := start > 0 || block.firstLine > 1
+	if len(out) == 0 && more && block.firstLine > 1 {
+		sp.NextBefore = block.firstLine
+	}
+	return out, more, sp
 }
 
 // rememberLine keeps a raw source location while the caller holds f.mu.
@@ -374,9 +472,10 @@ var ErrSourceChanged = errors.New("original transcript item no longer present")
 // rather than pass the cut copy off as whole.
 func (f *File) Full(id string) (proto.Item, error) {
 	f.mu.Lock()
-	it, found := f.item(id)
+	it, found := f.itemForFull(id)
 	var err error
 	if found {
+		id = it.ID
 		if full, ok := f.fullFromBlobLocked(id, it); ok {
 			f.mu.Unlock()
 			return full, nil
@@ -388,11 +487,13 @@ func (f *File) Full(id string) (proto.Item, error) {
 			return full, ferr
 		}
 		it, found, err = f.findOlder(id)
+		if found {
+			id = it.ID
+		}
 	}
 	path := f.Path
 	ref, reread := f.refs[it.Seq]
-	scratch := Meta{Sidechain: f.meta.Sidechain, Codex: f.meta.Codex,
-		agentCalls: maps.Clone(f.meta.agentCalls), taskCalls: maps.Clone(f.meta.taskCalls)}
+	scratch := f.scratchMeta()
 	f.mu.Unlock()
 	if !found {
 		if proto.PositionalItemID(id) {
@@ -431,6 +532,17 @@ func (f *File) item(id string) (proto.Item, bool) {
 		if f.items[i].ID == id {
 			return f.items[i], true
 		}
+	}
+	return proto.Item{}, false
+}
+
+// itemForFull also accepts a Codex native id without the parser's "#0" suffix for its first item.
+func (f *File) itemForFull(id string) (proto.Item, bool) {
+	if it, ok := f.item(id); ok {
+		return it, true
+	}
+	if !strings.Contains(id, "#") {
+		return f.item(id + "#0")
 	}
 	return proto.Item{}, false
 }

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -91,7 +93,7 @@ func (n *Node) sessionOfPIDIn(pane string, pid int, liveByPID map[int]claudeProc
 		n.mu.Unlock()
 		return ""
 	}
-	if st != nil && st.Size() <= claudeFileMaxBytes {
+	if st != nil && st.Size() <= claude.FileMaxBytes {
 		if p, decoded := n.cfiles.parse(f, st); decoded {
 			return p.SessionID
 		}
@@ -174,23 +176,11 @@ func (n *Node) processSession(pane string) string {
 
 // bindPane records which session runs in a pane (from start() and from hook events).
 func (n *Node) bindPane(pane, id string) {
-	if pane == "" || (!validID(id) && !isCursorSessionID(id)) {
+	if pane == "" || (!validID(id) && !cursor.EIsCursorSessionID(id)) {
 		return
 	}
 	n.mu.Lock()
-	if n.panes == nil {
-		n.panes = map[string]string{}
-	}
-	previous := n.panes[pane]
-	if previous != id {
-		n.revokePaneReportsLocked(pane)
-	}
-	for oldPane, oldID := range n.panes {
-		if oldPane != pane && oldID == id {
-			delete(n.panes, oldPane)
-		}
-	}
-	n.panes[pane] = id
+	previous := n.panes.Bind(n.paneGrantsLocked(), pane, id)
 	if mark := n.agentTerms[pane]; previous != "" && previous != id && mark == previous && host.ParsePane(pane).Kind == host.Orca {
 		delete(n.agentTerms, pane)
 	}
@@ -214,18 +204,15 @@ func (n *Node) bindPane(pane, id string) {
 	n.state.setPane(id, pane)
 }
 
-// forgetPane drops every binding of pane: the node's, and the pane an older session's record keeps, which the hub hands
-// back on every connection (stateFile.panes). pane is a tab the engine just made, so nothing that ran in a pane of that
-// id before runs in it. herdr numbers its workspaces again after its server restarts: without this, a Codex started in
-// such a tab was listed as that older session until its thread was known, which then stayed as an extra offline Codex
-// row in the new folder (#14682).
+// forgetPane drops every binding of pane, a tab the engine just made: the node's, with a row that waited there, and the
+// pane an older session's record keeps, which the hub hands back on every connection (stateFile.panes). herdr numbers its
+// workspaces again after a restart: a Codex started there was listed as the older session, left as an extra row (#14682).
 func (n *Node) forgetPane(pane string) {
 	if pane == "" {
 		return
 	}
 	n.mu.Lock()
-	delete(n.panes, pane)
-	n.revokePaneReportsLocked(pane)
+	n.panes.Evict(n.paneGrantsLocked(), pane) // the row's record is among those below
 	n.mu.Unlock()
 	if n.state != nil {
 		n.state.forgetPane(pane)

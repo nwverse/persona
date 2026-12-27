@@ -3,6 +3,7 @@ package upgrade
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -129,14 +130,21 @@ func TestReleaseBridgeRoles(t *testing.T) {
 			t.Errorf("accepted %q without an anchor", role)
 		}
 	}
+	// A self-bridge is a non-tightening waypoint relative to the release it
+	// follows. Raising the format, either client floor or a database minimum /
+	// cutover is unsafe; widening a maximum generation window is exactly the
+	// forward-compatible move a bridge may carry (the old hardcoded fingerprint
+	// wrongly rejected those two widenings).
 	for _, change := range []func(*releasePolicy){
 		func(p *releasePolicy) { p.format = 2 },
 		func(p *releasePolicy) { p.MinClientProtocol = 2 },
 		func(p *releasePolicy) { p.MinAppBuild++ },
 		func(p *releasePolicy) { p.Hub.From = 1 },
 		func(p *releasePolicy) { p.Manager.From = 1 },
-		func(p *releasePolicy) { p.Manager.Write[1]++ },
-		func(p *releasePolicy) { p.Hub.Read[1]++ },
+		func(p *releasePolicy) { p.Hub.Read[0] = 2 },
+		// Shrinking a maximum generation window drops support the anchor must keep.
+		func(p *releasePolicy) { p.Hub.Read[1] = 1 },
+		func(p *releasePolicy) { p.Hub.Write[1] = 1 },
 	} {
 		p := base
 		change(&p)
@@ -144,6 +152,45 @@ func TestReleaseBridgeRoles(t *testing.T) {
 		plan.Bridge = "self"
 		if _, err := ValidateReleaseTransition(&base, p, plan); err == nil {
 			t.Errorf("accepted unsafe bridge %+v", p)
+		}
+	}
+	// Retaining an active cutover that the source already carried is still an
+	// unsafe self-bridge: the anchor itself must have both cutovers off.
+	retainedCutover := base
+	retainedCutover.Hub.From = 1
+	selfPlan := ordinary
+	selfPlan.Bridge = "self"
+	if _, err := ValidateReleaseTransition(&retainedCutover, retainedCutover, selfPlan); err == nil {
+		t.Fatal("accepted a self-bridge retaining an active cutover")
+	}
+	// The generalized relation must still admit the future 2 -> 3 bridge: the
+	// source stable already sits at client floor 2, the bridge keeps that floor
+	// and only widens the database maxima with cutovers off.
+	futureSource := compiledReleasePolicy(t)
+	futureBridge := futureSource
+	futureBridge.Hub.Read[1], futureBridge.Hub.Write[1] = 3, 3
+	futureBridge.Manager.Read[1], futureBridge.Manager.Write[1] = 2, 2
+	if intent, err := ValidateReleaseTransition(&futureSource, futureBridge, selfPlan); err != nil {
+		t.Fatalf("floor-2 multi-generation bridge rejected: %v", err)
+	} else if intent.bridgeTag != "v0.10.0" {
+		t.Fatalf("future bridge tag = %q, want v0.10.0", intent.bridgeTag)
+	}
+	for _, change := range []func(*releasePolicy){
+		func(p *releasePolicy) { p.Manager.Write[1]++ },
+		func(p *releasePolicy) { p.Hub.Read[1]++ },
+		func(p *releasePolicy) { p.Manager.Read[1] = 2 },
+	} {
+		p := base
+		change(&p)
+		plan := ordinary
+		plan.Bridge = "self"
+		intent, err := ValidateReleaseTransition(&base, p, plan)
+		if err != nil {
+			t.Errorf("rejected non-tightening window widening %+v: %v", p, err)
+			continue
+		}
+		if intent.bridgeTag != "v0.10.0" {
+			t.Errorf("bridge tag = %q, want v0.10.0", intent.bridgeTag)
 		}
 	}
 	unsafe := base
@@ -261,5 +308,58 @@ func TestReleaseNotesExample(t *testing.T) {
 	plain := strings.NewReplacer(" <!-- i18n-ignore -->", "", "**", "", "\x60", "", "vX.Y.Z", "v1.2.3").Replace(strings.TrimSpace(example))
 	if plain != bridgeOpening("v1.2.3") {
 		t.Fatalf("hub-update.md bridge example differs from the generated opening:\n%s", plain)
+	}
+}
+
+func TestLoadReleasePlanSupersedesUsesCallerCommitWhenPlanOmitsCommit(t *testing.T) {
+	dir := t.TempDir()
+	cur := compiledReleasePolicy(t)
+	rawPolicy := cur.snapshot()
+	policyPath := filepath.Join(dir, "previous.json")
+	if err := os.WriteFile(policyPath, rawPolicy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pinCommit := strings.Repeat("a", 40)
+	candidateCommit := strings.Repeat("b", 40)
+	plan := releasePlan{
+		Schema:  1,
+		Version: "0.99.0",
+		Channel: "release",
+		Bridge:  "required",
+		PreviousStable: &stableBaseline{
+			Tag:    "v0.98.0",
+			Commit: pinCommit,
+			Policy: "previous.json",
+			SHA256: fmt.Sprintf("%x", sha256.Sum256(rawPolicy)),
+		},
+		Supersedes: []string{"0.98.0=" + pinCommit},
+	}
+	planBytes, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(dir, "plan.json")
+	if err := os.WriteFile(planPath, planBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := LoadReleasePlan(planPath, candidateCommit, 202612270000)
+	if err != nil {
+		t.Fatalf("LoadReleasePlan with omitted plan.Commit and valid supersedes failed: %v", err)
+	}
+	if len(intent.Supersedes) != 1 || intent.Supersedes[0] != "0.98.0="+pinCommit {
+		t.Fatalf("intent.Supersedes = %v", intent.Supersedes)
+	}
+
+	// Self-commit pin must still be rejected using the caller's commit when plan.Commit is omitted.
+	plan.Supersedes = []string{"0.98.0=" + candidateCommit}
+	badBytes, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planPath, badBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadReleasePlan(planPath, candidateCommit, 202612270000); err == nil {
+		t.Fatal("LoadReleasePlan accepted a supersedes pin equal to the caller's candidate commit")
 	}
 }

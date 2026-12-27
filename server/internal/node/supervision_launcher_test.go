@@ -37,15 +37,10 @@ func TestRuntimeLauncherReportsVerifiedSupervisionChannel(t *testing.T) {
 }
 
 func TestSupervisionRefusalListsSnapshotWithoutStartingDiscovery(t *testing.T) {
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
 	launcherCache.at, launcherCache.list = time.Time{}, []proto.Launcher{{Name: "local-cc", Source: "zshrc"}, {Name: "grok", Source: "grok", Assistant: true}}
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
 	n := &Node{}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		err := n.supervisionRuntimeRefusal(i18n.With(context.Background(), lang)).(*rpc.Error)
@@ -128,7 +123,7 @@ func TestRuntimeLauncherInboxPolicyGating(t *testing.T) {
 	}
 }
 
-func TestNodeAssistantInboxRuntimeAndTraexReturnLauncherIncompatible(t *testing.T) {
+func TestNodeAssistantInboxRuntimeReturnsLauncherIncompatible(t *testing.T) {
 	n, hub := runtimeNode(t)
 	assistantHub(hub)
 	host := dialRuntime(t, n, assistantRuntimeHello())
@@ -151,17 +146,5 @@ func TestNodeAssistantInboxRuntimeAndTraexReturnLauncherIncompatible(t *testing.
 	}
 	if called {
 		t.Fatal("refused runtime inbox start unexpectedly invoked runtime")
-	}
-
-	var traexErr *rpc.Error
-	if !errors.As(errTraexAssistantOrigin, &traexErr) || traexErr.Code != proto.CodeLauncherIncompatible {
-		t.Fatalf("errTraexAssistantOrigin = %v, want CodeLauncherIncompatible", errTraexAssistantOrigin)
-	}
-	data = nil
-	if err := json.Unmarshal(traexErr.Data, &data); err != nil {
-		t.Fatalf("traex refusal data %s: %v", traexErr.Data, err)
-	}
-	if data["delivered"] != deliveredNone || data["retryable"] != false || data["reason"] != "traex_assistant_origin" {
-		t.Fatalf("unexpected traex refusal data: %+v", data)
 	}
 }

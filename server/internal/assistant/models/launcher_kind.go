@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -105,7 +106,7 @@ func (c *Component) readLauncherAgent(ctx context.Context, machine, name string)
 	if AssistantKind(name) != "" {
 		return name
 	}
-	if m, managed := c.ManagedNamed(ctx, name); managed {
+	if m, managed := c.ManagedOn(ctx, machine, name); managed {
 		return m.AgentType()
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -128,7 +129,7 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 	if name == "" || proto.IsExternalLauncher(name) {
 		return ""
 	}
-	if _, managed := c.ManagedNamed(ctx, name); managed {
+	if _, managed := c.ManagedOn(ctx, machine, name); managed {
 		return ""
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -146,4 +147,133 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 		}
 	}
 	return ""
+}
+
+type visitorStartKey struct{}
+
+// WithVisitorStart notes for VisitorStartLauncher which setting of the owner's a visitor's start is under: the launcher of
+// visitors' conversations (PurposeLarkxGuest) or of the Agents those start (PurposeLarkxGuestAgent).
+func WithVisitorStart(ctx context.Context, purpose string) context.Context {
+	return context.WithValue(ctx, visitorStartKey{}, purpose)
+}
+
+// visitorsLauncher says whether launcher is one the owner's setting of purpose, which visitors' starts are under, runs on
+// machine: its first one or a fallback, of its own or of the setting it follows while it is empty.
+func (c *Component) visitorsLauncher(ctx context.Context, purpose, machine, launcher string) bool {
+	if !visitorsPurpose(purpose) {
+		return false
+	}
+	p, err := c.ModelPurposeDef(ctx, purpose)
+	if err != nil {
+		return false
+	}
+	p.MachineID = machine
+	ctx = c.withVisitorsHidden(ctx, purpose)
+	is := func(provider string) bool { return provider == LauncherProvider(launcher) }
+	first, record, err := c.resolveModelRecord(ctx, purpose, nil)
+	if err != nil {
+		return false
+	}
+	if is(first.Provider) || slices.ContainsFunc(c.launcherFallbackChain(ctx, p, record), func(b assistantwire.PurposeFallbackBinding) bool { return is(b.Provider) }) {
+		return true
+	}
+	now, _, _, err := c.purposeBinding(ctx, purpose, p, true, false, "") // what stands for its first one: a pool's, a composite's
+	return err == nil && is(now.Provider)
+}
+
+// visitorsPurpose: purpose is a setting that visitors' starts alone are under.
+func visitorsPurpose(purpose string) bool {
+	return purpose == PurposeLarkxGuest || purpose == PurposeLarkxGuestAgent
+}
+
+// withVisitorsHidden has a setting of visitors' (visitorsPurpose) find the launchers it names, hidden ones too: hiding takes
+// one out of the pickers, not out of a setting. For any other purpose ctx is as it was.
+func (c *Component) withVisitorsHidden(ctx context.Context, purpose string) context.Context {
+	if hidden, err := c.hiddenNames(ctx); visitorsPurpose(purpose) && err == nil && len(hidden) > 0 {
+		return WithUnhidden(ctx, hidden...)
+	}
+	return ctx
+}
+
+// hiddenNames are the launchers the owner hid, whatever ctx lets through (WithUnhidden).
+func (c *Component) hiddenNames(ctx context.Context) (list []string, err error) {
+	if st := c.host.Store(); st != nil {
+		_, err = MemoSetting(ctx, st, LaunchersHiddenKey, &list)
+	}
+	return list, err
+}
+
+type scheduledDefaultKey struct{}
+
+// WithScheduledDefault notes that the start is a scheduled task's that names no launcher, model, effort or tier of its own:
+// it runs on what the owner's setting of purpose (TaskDefaultPurpose) says.
+func WithScheduledDefault(ctx context.Context, purpose string) context.Context {
+	return context.WithValue(ctx, scheduledDefaultKey{}, purpose)
+}
+
+// scheduledDefault says whether launcher is the one of the setting WithScheduledDefault noted, and not a substitute.
+func (c *Component) scheduledDefault(ctx context.Context, launcher string) bool {
+	purpose, _ := ctx.Value(scheduledDefaultKey{}).(string)
+	if purpose == "" {
+		return false
+	}
+	b, err := c.ResolveModel(ctx, purpose)
+	return err == nil && b.Provider == LauncherProvider(launcher)
+}
+
+// UnreadLauncher is the agent VisitorStartLauncher answers for a launcher that only the computer's list tells what it is,
+// while that list cannot be read. The start may be asked again.
+const UnreadLauncher = "unread"
+
+// VisitorStartLauncher resolves the route and the node capabilities needed to keep a visitor start. For a runtime that
+// takes the id it is given it answers that runtime as the agent. A launcher the owner hid is refused, whoever names it,
+// unless the setting the start is under (WithVisitorStart, WithScheduledDefault) runs on it.
+func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, engine string, old, piStart, binding bool, announced func(capability string) bool) (string, string, bool) {
+	purpose, _ := ctx.Value(visitorStartKey{}).(string)
+	shown := cmp.Or(name, "claude")
+	if hidden, err := c.hiddenNames(ctx); err != nil || slices.Contains(hidden, shown) && !c.visitorsLauncher(ctx, purpose, machine, shown) && !c.scheduledDefault(ctx, shown) {
+		return "", engine, true
+	}
+	ctx = WithUnhidden(ctx, name) // what follows is told by what the launcher is, which hiding it does not change
+	if name == "pi" || name == "pi-web" {
+		if piStart && !old {
+			picker, known, err := c.PickerLaunchersKnown(ctx, machine, "")
+			if err == nil && known {
+				for _, l := range picker {
+					if l.Name == name && !l.RemoteAgent && cmp.Or(l.AgentType, l.Agent) == "pi" &&
+						(name == "pi" && MachineSource(l.Source) || name == "pi-web" && l.Source == "pi-files" && l.Assistant) {
+						return "pi", engine, true
+					}
+				}
+			}
+		}
+		return "", engine, true
+	}
+	agent := c.LauncherAgent(ctx, machine, name)
+	if agent != "agy" {
+		source := c.LauncherRuntimeSource(ctx, machine, name)
+		if capability := proto.VisitorRuntimeCapability(source); capability != "" {
+			return source, engine, old || !announced(capability)
+		}
+		if proto.RuntimeTakesSessionID(agent) {
+			// Only that agent's own runtime takes the id. This is another one of it (a user's own server), or what it is
+			// cannot be told.
+			if _, known, err := c.PickerLaunchersKnown(ctx, machine, ""); err != nil || !known {
+				return UnreadLauncher, engine, true
+			}
+			return "", engine, true
+		}
+		return agent, engine, old || name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) || source != ""
+	}
+	if !old && binding && !proto.IsExternalLauncher(name) {
+		list, _, known, err := c.MachineLaunchersOn(ctx, machine, "")
+		if err == nil && known {
+			for _, l := range list {
+				if l.Name == name {
+					return agent, engine, l.Agent != "agy" || !l.BuiltinCompanion || !l.Assistant || !l.GuestIsolation || l.RemoteAgent
+				}
+			}
+		}
+	}
+	return agent, engine, true
 }

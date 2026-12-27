@@ -27,10 +27,16 @@ func (s *Service) tagEditor() convtags.Editor[storedSettings] {
 	return convtags.NewEditor[storedSettings](tagsHost{s, s}, &s.prefs.change, &s.tags)
 }
 
-// Organize chats (convorganize, #32854) reads the assistant as the apps get it, leaves the registry's supervisors
-// out and runs on Sorting's model.
+// Organize chats (convorganize, #32854) reads the assistant as GET /api/v1/assistant answers it, group membership
+// included (#33538), leaves the registry's supervisors out and runs on Sorting's model.
 func (h tagsHost) Snapshot(ctx context.Context) ([]byte, []string, error) {
-	raw, err := json.Marshal(h.s.view(ctx, false))
+	cfg, members, ok := h.s.settingsAndMembership(ctx)
+	if !ok {
+		return nil, nil, errors.New("read conversation groups and members")
+	}
+	v := h.s.viewWithSettings(ctx, h.s.effective(ctx, cfg), false)
+	members.Apply(v.Conversations, v.Manager, h.s.sameMachine)
+	raw, err := json.Marshal(v)
 	return raw, h.s.supervisors(ctx).ActiveIDs(ctx), err
 }
 func (h tagsHost) Model(ctx context.Context) (*ai.Client, error) {
@@ -174,7 +180,7 @@ func (s *Service) toolConversationTagsSet(ctx context.Context, self string, args
 		return "", err
 	}
 	if a.Project != nil {
-		line, err := s.archived.projects.Tool(ctx, convProjectHost{s}, c.MachineID, c.SessionID, a.Project, func(p string) error {
+		line, err := s.directions.projects.Tool(ctx, convProjectHost{s}, c.MachineID, c.SessionID, a.Project, func(p string) error {
 			return s.confirmCrossSpaceMutation(ctx, self, c, "conversation_tags_set", p, "project of "+conversationName(c, s.settings(ctx).Main), args, "nothing changed")
 		})
 		if err != nil || a.Tags == nil {
@@ -225,7 +231,7 @@ func (h convProjectHost) Conversation(ctx context.Context, id string) (string, [
 // A stale default must not prevent an otherwise valid task from being created.
 func (s *Service) inheritedProject(ctx context.Context, id, given string) string {
 	h := convProjectHost{s}
-	if v := s.archived.projects.Inherited(ctx, h, id, given); v != "" {
+	if v := s.directions.projects.Inherited(ctx, h, id, given); v != "" {
 		return v
 	}
 	slug, known := s.conversationSpace(ctx, id)

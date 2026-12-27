@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -108,6 +109,9 @@ func hubReason(err error) string {
 	if errors.As(err, &he) {
 		return he.Message
 	}
+	if httpErr := (*ext.HubHTTPError)(nil); errors.As(err, &httpErr) {
+		return httpErr.Message
+	}
 	return ""
 }
 
@@ -151,6 +155,12 @@ func localizeVoiceHubCodeOrError(l i18n.Lang, code, msg string) (string, bool) {
 
 func (h *hubClient) call(ctx context.Context, method, path string, body, out any) error {
 	return h.callWithHeaders(ctx, method, path, body, out, nil)
+}
+
+// read is what a GET of path answers.
+func read[T any](ctx context.Context, h *hubClient, path string) (out T, err error) {
+	err = h.call(ctx, "GET", path, nil, &out)
+	return out, err
 }
 
 func (h *hubClient) callWithHeaders(ctx context.Context, method, path string, body, out any, headers http.Header) error {
@@ -241,9 +251,7 @@ func (h *hubClient) searchKnowledge(ctx context.Context, query, kind string) ([]
 	err := h.call(ctx, "GET", "/api/v1/kb-search?"+q.Encode(), nil, &out)
 	if err == nil && out.Results == nil {
 		for _, hit := range out.Hits {
-			var r kbResult
-			r.Hits = []kbHit{hit}
-			out.Results = append(out.Results, r)
+			out.Results = append(out.Results, kbResult{Hits: []kbHit{hit}})
 		}
 	}
 	return out.Results, err
@@ -260,21 +268,14 @@ type kbEntry struct {
 
 // kbGet reads one knowledge base entry (GET /api/v1/kb/{kind}/{id}, #33179).
 func (h *hubClient) kbGet(ctx context.Context, kind, id string) (kbEntry, error) {
-	var out struct {
-		Detail kbEntry `json:"detail"`
-	}
-	err := h.call(ctx, "GET", "/api/v1/kb/"+url.PathEscape(kind)+"/"+url.PathEscape(id), nil, &out)
+	out, err := read[struct{ Detail kbEntry }](ctx, h, "/api/v1/kb/"+url.PathEscape(kind)+"/"+url.PathEscape(id))
 	return out.Detail, err
 }
 
 // kbTopics are the knowledge base's topics as GET /api/v1/kb/topics lists them: their names.
 func (h *hubClient) kbTopics(ctx context.Context) ([]string, error) {
-	var out struct {
-		Items []struct {
-			Name string `json:"name"`
-		} `json:"items"`
-	}
-	if err := h.call(ctx, "GET", "/api/v1/kb/topics", nil, &out); err != nil {
+	out, err := read[struct{ Items []struct{ Name string } }](ctx, h, "/api/v1/kb/topics")
+	if err != nil {
 		return nil, err
 	}
 	names := make([]string, 0, len(out.Items))
@@ -286,30 +287,30 @@ func (h *hubClient) kbTopics(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-// todoRow is one to-do as GET /api/v1/todos lists it: what the voice model is told of it.
-type todoRow struct {
-	ID     string     `json:"id"`
-	Title  string     `json:"title"`
-	DoneAt *time.Time `json:"done_at"`
-	DueAt  *time.Time `json:"due_at"`
-	Ask    *struct{}  `json:"ask"` // it waits on the user's decision (todo_ask.go)
-}
+// todoRow is the narrow open-to-do shape the voice model is told of; the shared merge/projection lives in the SDK (#34745).
+type todoRow = ext.OwnerOpenTodo
 
-// openTodos are the user's to-dos not done yet, newest first (GET /api/v1/todos with the fewest closed ones, #33179).
+// openTodos reads the two strict domains (#34745) with the bounded /todos fallback for an N-1 peer; a missing personal-todos module degrades to Tasks only.
 func (h *hubClient) openTodos(ctx context.Context) ([]todoRow, error) {
-	var out struct {
-		Todos []todoRow `json:"todos"`
-	}
-	if err := h.call(ctx, "GET", "/api/v1/todos?closed_limit=1", nil, &out); err != nil {
+	client, err := ext.NewHubHTTPClient(h.url, h.token)
+	if err != nil {
 		return nil, err
 	}
-	open := out.Todos[:0]
-	for _, t := range out.Todos {
-		if t.DoneAt == nil && strings.TrimSpace(t.Title) != "" {
-			open = append(open, t)
-		}
+	read, err := ext.ReadOwnerLedger(ctx, ext.OwnerLedgerSource{
+		Tasks: func(ctx context.Context, o ext.ListTasksOptions) (ext.TaskListResult, error) {
+			return client.ListTasks(ctx, o)
+		},
+		Personal: func(ctx context.Context) (ext.PersonalTodoListResult, error) {
+			return client.ListPersonalTodoItems(ctx)
+		},
+		Todos: func(ctx context.Context, o ext.ListTodosOptions) (ext.TodoListResult, error) {
+			return client.ListTodos(ctx, o)
+		},
+	}, ext.OwnerLedgerOptions{LegacyFallback: true, LegacyClosedLimit: 1})
+	if err != nil {
+		return nil, err
 	}
-	return open, nil
+	return ext.OpenOwnerTodos(read.Rows), nil
 }
 
 // followup is something Persona has scheduled as GET /api/v1/assistant/followups lists it.
@@ -320,36 +321,20 @@ type followup struct {
 
 // followups are the follow-ups and reminders Persona has scheduled, soonest first (#33179).
 func (h *hubClient) followups(ctx context.Context) ([]followup, error) {
-	var out struct {
-		Followups []followup `json:"followups"`
-	}
-	err := h.call(ctx, "GET", "/api/v1/assistant/followups", nil, &out)
+	out, err := read[struct{ Followups []followup }](ctx, h, "/api/v1/assistant/followups")
 	return out.Followups, err
 }
 
 // agents: the coding agents on every machine, without the Persona tab's own conversations.
 func (h *hubClient) agents(ctx context.Context) ([]proto.Session, error) {
-	var out struct {
-		Sessions []proto.Session `json:"sessions"`
-	}
-	if err := h.call(ctx, "GET", "/api/v1/sessions", nil, &out); err != nil {
-		return nil, err
-	}
-	agents := out.Sessions[:0]
-	for _, s := range out.Sessions {
-		if !s.Assistant {
-			agents = append(agents, s)
-		}
-	}
-	return agents, nil
+	out, err := read[struct{ Sessions []proto.Session }](ctx, h, "/api/v1/sessions")
+	return slices.DeleteFunc(out.Sessions, func(s proto.Session) bool { return s.Assistant }), err
 }
 
 // session is one session as the hub lists it; nil when it is not there.
 func (h *hubClient) session(ctx context.Context, machine, id string) (*proto.Session, error) {
-	var out struct {
-		Sessions []proto.Session `json:"sessions"`
-	}
-	if err := h.call(ctx, "GET", "/api/v1/sessions?machine_id="+url.QueryEscape(machine), nil, &out); err != nil {
+	out, err := read[struct{ Sessions []proto.Session }](ctx, h, "/api/v1/sessions?machine_id="+url.QueryEscape(machine))
+	if err != nil {
 		return nil, err
 	}
 	for i := range out.Sessions {
@@ -372,10 +357,7 @@ type liveRoom struct {
 // meetingRoom is recording id's room (GET …/live?parts=room, full credentials: the hub's own token takes it); nil when
 // the recording has none (not a room meeting, or a manager from before rooms).
 func (h *hubClient) meetingRoom(ctx context.Context, id string) (*liveRoom, error) {
-	var out struct {
-		Room *liveRoom `json:"room"`
-	}
-	err := h.call(ctx, "GET", "/api/v1/recordings/"+url.PathEscape(id)+"/live?parts=room", nil, &out)
+	out, err := read[struct{ Room *liveRoom }](ctx, h, "/api/v1/recordings/"+url.PathEscape(id)+"/live?parts=room")
 	return out.Room, err
 }
 
@@ -425,10 +407,8 @@ func (h *hubClient) machineOnline(ctx context.Context, id string) (bool, error) 
 
 // machine is machine id as the hub lists it; nil when it does not know it.
 func (h *hubClient) machine(ctx context.Context, id string) (*proto.Machine, error) {
-	var out struct {
-		Machines []proto.Machine `json:"machines"`
-	}
-	if err := h.call(ctx, "GET", "/api/v1/machines", nil, &out); err != nil {
+	out, err := read[struct{ Machines []proto.Machine }](ctx, h, "/api/v1/machines")
+	if err != nil {
 		return nil, err
 	}
 	for i := range out.Machines {
@@ -441,10 +421,7 @@ func (h *hubClient) machine(ctx context.Context, id string) (*proto.Machine, err
 
 // interactions are the cards waiting on the user, on every machine.
 func (h *hubClient) interactions(ctx context.Context) ([]proto.Interaction, error) {
-	var out struct {
-		Interactions []proto.Interaction `json:"interactions"`
-	}
-	err := h.call(ctx, "GET", "/api/v1/interactions", nil, &out)
+	out, err := read[struct{ Interactions []proto.Interaction }](ctx, h, "/api/v1/interactions")
 	return out.Interactions, err
 }
 
@@ -460,10 +437,7 @@ func (h *hubClient) resolve(ctx context.Context, id string, r proto.Resolution) 
 
 // channels are the hub's channels (docs/extensions/channels.md), their names in the language ctx carries (i18n.With).
 func (h *hubClient) channels(ctx context.Context) ([]channel.View, error) {
-	var out struct {
-		Channels []channel.View `json:"channels"`
-	}
-	err := h.call(ctx, "GET", "/api/v1/channels", nil, &out)
+	out, err := read[struct{ Channels []channel.View }](ctx, h, "/api/v1/channels")
 	return out.Channels, err
 }
 
@@ -486,9 +460,7 @@ func triageOff() triageSwitches {
 func (sw triageSwitches) transientOn() bool { return sw.TransientRetry == nil || *sw.TransientRetry }
 
 func (h *hubClient) triage(ctx context.Context) (triageSwitches, error) {
-	var out triageSwitches
-	err := h.call(ctx, "GET", "/api/v1/agents/triage", nil, &out)
-	return out, err
+	return read[triageSwitches](ctx, h, "/api/v1/agents/triage")
 }
 
 // interrupt stops the conversation's turn (the app's "Stop" button).
@@ -606,9 +578,7 @@ type assistantInfo struct {
 }
 
 func (h *hubClient) assistantInfo(ctx context.Context) (assistantInfo, error) {
-	var out assistantInfo
-	err := h.call(ctx, "GET", "/api/v1/assistant", nil, &out)
-	return out, err
+	return read[assistantInfo](ctx, h, "/api/v1/assistant")
 }
 
 // assistant: where the Persona tab's assistant runs and its main conversation (empty until there is one).

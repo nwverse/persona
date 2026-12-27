@@ -12,9 +12,11 @@ vi.hoisted(() => {
   window.matchMedia = ((query: string) => ({ matches: query === "(any-pointer: fine)", media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { setSidebarCollapsed } from "../lib/layout";
-import { getSidebarPrefs, resetSidebarPrefs, setPageOrder } from "../lib/sidebar-pages";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
+import { getSidebarPrefs, resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
+import { setPageOrder } from "../lib/sidebar-page-more";
 import { reset } from "../lib/store";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -49,6 +51,10 @@ async function render() {
 
 beforeEach(() => {
   localStorage.clear();
+  restoreLocalEnabledNavPages(["home", "inbox", "todos", "routines", "kb", "machines", "settings"]);
+  setPageShown("home", true);
+  setPageShown("inbox", true);
+  setPageShown("todos", true);
   localStorage.setItem("fold:pages:more", "0"); // More open, its rows drawn
   setSidebarCollapsed(false);
   fetchMock = vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } })));
@@ -64,6 +70,7 @@ afterEach(() => {
   host.remove();
   reset();
   resetSidebarPrefs();
+  resetLocalEnabledNavPages();
   vi.unstubAllGlobals();
 });
 
@@ -95,7 +102,7 @@ describe("dragging a page in the sidebar", () => {
     await flush();
     expect(topKeys()).toEqual(["inbox", "todos", "home"]);
     // a reorder keeps the page's own choices: nothing switched on or off
-    expect(getSidebarPrefs().shown).toEqual([]);
+    expect(getSidebarPrefs().shown).toEqual(["home", "inbox", "todos"]);
     expect(getSidebarPrefs().hidden).toEqual([]);
   });
 
@@ -146,6 +153,7 @@ describe("the page's menu", () => {
   });
 
   it("offers Reset only once the pages are arranged, and Reset brings the default back", async () => {
+    resetSidebarPrefs();
     await render();
     await openMenu("inbox");
     expect(menuItem("恢复默认排列")).toBeUndefined();
@@ -154,10 +162,10 @@ describe("the page's menu", () => {
 
     act(() => setPageOrder(["todos", "home", "inbox"]));
     await flush();
-    expect(topKeys()).toEqual(["todos", "home", "inbox"]);
+    expect(moreKeys().slice(0, 3)).toEqual(["todos", "home", "inbox"]);
     await openMenu("inbox");
     act(() => menuItem("恢复默认排列")!.click());
     await flush();
-    expect(topKeys()).toEqual(["home", "inbox", "todos"]);
+    expect(moreKeys().slice(0, 3)).toEqual(["home", "inbox", "todos"]);
   });
 });

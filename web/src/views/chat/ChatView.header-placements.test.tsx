@@ -6,8 +6,9 @@
 import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveSidebarConversationMenuPlacements } from "../sidebar-conversation-menu-placements";
 import { groupAssistantMenu } from "../agent-menu-layout";
-import { ChatHeaderContribution } from "./ChatHeaderActions";
+import { ChatHeaderContribution } from "../shell/chat/ChatHeaderActions";
 import { openAgentMore } from "../../test/agent-menu";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../../lib/compaction";
@@ -48,6 +49,7 @@ import {
   CONVERSATION_PIN,
   CONVERSATION_RENAME,
   CONVERSATION_REVIEW_CHANGES,
+  CONVERSATION_REWIND_LIST,
   CONVERSATION_SESSION_OVERVIEW,
   CONVERSATION_SHARE,
   CONVERSATION_TASKS,
@@ -98,12 +100,13 @@ vi.mock("../../lib/ui-placements-client", async (original) => ({
   usePublicUIPlacements: () => useSyncExternalStore(managed.subscribe, () => managed.value, () => managed.value),
 }));
 
-const { ChatView, Header } = await import("./ChatView");
+const { ChatView, Header } = await import("../shell/chat/ChatView");
 const { chooseManager } = await import("../../lib/manager-choice");
 const { applyCompleteSessions, reset, upsertSession } = await import("../../lib/store");
 const { closePanel, getPanel, openPanel } = await import("../../lib/panel");
 const { clearSidebarLocate, getPendingSidebarLocate } = await import("../../lib/sidebar-api");
 const { initI18n, t } = await import("../../i18n");
+const { installPlacementCounter } = await import("../../lib/ui-placement-activation");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const REGION = uIPlacementRegionID(CONVERSATION_HEADER_REGION);
@@ -809,6 +812,27 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(onView).toHaveBeenCalledWith("term");
   });
 
+  it.each(["pinned", "more", "hidden"] as const)("honors the %s Files placement in Main Chat", async (visibility) => {
+    managed.value = makeSnapshot([{
+      scope: uIPlacementScope("web:regular"), region_id: REGION,
+      entries: [{ id: uIPlacementID(CONVERSATION_FILES), visibility }],
+    }]);
+    act(() => root.render(
+      <Header session={{ ...assistantSession, cwd: "/work" }} title="Persona" machineName="Hub" siblings={[]}
+        assistant main onInterrupt={() => {}} />,
+    ));
+    await flush();
+    const label = t("chat-chatview.files");
+    expect(Boolean(toolbarButtonByLabel(label))).toBe(visibility === "pinned");
+    await openMoreMenu();
+    const row = menuRows().find((item) => item.textContent?.includes(label));
+    expect(Boolean(row)).toBe(visibility === "more");
+    if (row) {
+      act(() => row.click());
+      expect(getPanel()).toEqual({ kind: "files", mid: "hub", sid: "c2", cwd: "/work" });
+    }
+  });
+
   it.each([390, 1024])("keeps the same right-hand search and More controls for main and direction chats at %i px", async (width) => {
     media.headerWidth = width;
     media.phone = width < 640;
@@ -842,7 +866,22 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     }
   });
 
-  it.each([500, 900])("shows New segment after Compact by default and respects a hidden override at width %i", (width) => {
+  it.each([true, false])("offers one fresh session action in the context menu (direction %s)", async (direction) => {
+    applyCompleteSessions([assistantSession], [], {
+      assistant: { main: "main", machine_id: "hub", conversations: [assistantSession], leaders: direction ? [assistantSession.session_id] : [] },
+      features: [COMPACT_FEATURE, "assistant_direction_clear", "assistant_new_segment"],
+    });
+    managed.value = makeSnapshot();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ enabled: true, epoch: 2, direction_clear: true })));
+    act(() => root.render(<ChatView mid="hub" sid={assistantSession.session_id} assistant inPage />));
+    await flush();
+    await openMoreMenu();
+    act(() => menuRows().find((row) => row.textContent === t("assistant-assistantchat.context_menu"))!.click());
+    expect(allMenuLabels().filter((label) => label === t("assistant-assistantchat.segment_menu"))).toHaveLength(1);
+    expect(allMenuLabels()).not.toContain(t("assistant-assistantchat.clear"));
+  });
+
+  it.each([500, 900])("shows Start fresh session after Compact by default and respects a hidden override at width %i", (width) => {
     const offered = [
       { id: CONVERSATION_COMPACT, menuKey: "compact", onSelect: vi.fn() },
       { id: CONVERSATION_NEW_SEGMENT, menuKey: "new-segment", onSelect: vi.fn() },
@@ -860,6 +899,29 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     }]);
     const customized = projectConversationHeaderPlacements(snapshot.layout, snapshot.recommendation);
     expect(resolveConversationHeaderPlacements(width, offered, customized).hiddenIds.has(CONVERSATION_NEW_SEGMENT)).toBe(true);
+  });
+
+  it("respects hidden project and segment commands in the corresponding sidebar layout", () => {
+    const snapshot = makeSnapshot();
+    const effective: UIPlacementBucket[] = [
+      { scope: uIPlacementScope("web:regular"), region_id: REGION,
+        entries: [{ id: uIPlacementID(CONVERSATION_NEW_SEGMENT), visibility: "hidden", binding: { hosts: ["web"] } }] },
+      { scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID("core/conversation.header-overflow"),
+        entries: [{ id: uIPlacementID("core/conversation.project"), visibility: "hidden", binding: { hosts: ["web"] } }] },
+    ];
+    const layout = { ...snapshot, effective };
+    expect(resolveSidebarConversationMenuPlacements(layout, "regular")).toMatchObject({ showProject: false, showNewSegment: false });
+    expect(resolveSidebarConversationMenuPlacements(layout, "compact")).toMatchObject({ showProject: true, showNewSegment: true });
+  });
+
+  it("reserves compose for a standalone chat and distinguishes replacement from clearing", () => {
+    const offered = ([CONVERSATION_NEW_CHAT, CONVERSATION_NEW_MAIN, CONVERSATION_CLEAR] as const).map((id) => ({ id, onSelect: vi.fn() }));
+    const { toolbar, overflow } = resolveConversationHeaderPlacements(900, offered);
+    expect(toolbar.find((item) => item.key === CONVERSATION_NEW_CHAT)?.icon).toBe("compose");
+    expect(overflow.find((item) => item.key === CONVERSATION_NEW_MAIN)).toMatchObject({
+      label: t("assistant-assistantchat.new_main_ellipsis"), icon: "repeat",
+    });
+    expect(overflow.find((item) => item.key === CONVERSATION_CLEAR)?.icon).not.toBe("repeat");
   });
 
   it("controls Assistant main chat context actions (compact, clear, new-main) in real time", async () => {
@@ -927,6 +989,38 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(menuLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
   });
 
+  it("lists an Assistant conversation's background tasks from the top bar only while it has some", async () => {
+    const button = () => toolbarButtonByLabel(t("sidepanel.background"));
+    applyCompleteSessions([assistantSession], []);
+    act(() => root.render(<ChatView mid="hub" sid="c2" assistant inPage />));
+    await flush();
+    expect(button()).toBeUndefined();
+
+    const background = ["Build", "Watch the deployment", "Integration suite"].map((description, i) => ({ id: `b${i}`, kind: "shell", description }));
+    act(() => upsertSession({ ...assistantSession, background }));
+    await flush();
+    expect(button()!.querySelector("[data-background-count]")?.textContent).toBe("3");
+    expect(button()!.getAttribute("aria-description")).toBe(t("chat-chatview.background_running", { count: 3 }));
+    act(() => button()!.click());
+    expect(getPanel()).toMatchObject({ kind: "background", mid: "hub", sid: "c2" });
+    expect(button()!.getAttribute("aria-pressed")).toBe("true");
+    act(() => button()!.click());
+    expect(getPanel()).toBeNull();
+  });
+
+  it("keeps a button that comes and goes outside the toolbar's limit", () => {
+    const [files, overview, newChat] = ["core/conversation.files", "core/conversation.session-overview", "core/conversation.new-chat"] as const;
+    const resolve = (limit: number, transient: boolean) => {
+      const bucket = { limit, entries: [files, overview, newChat].map((id) => ({ id, visibility: "pinned" as const })) };
+      const offered = [files, overview, newChat].map((id) => ({ id, transient: transient && id === overview, onSelect: () => {} }));
+      const { toolbar, overflow } = resolveConversationHeaderPlacements(900, offered, { compact: bucket, regular: bucket });
+      return [toolbar, overflow].map((list) => list.map((action) => action.key));
+    };
+    expect(resolve(2, false)).toEqual([[files, overview], [newChat]]);
+    expect(resolve(2, true)).toEqual([[files, overview, newChat], []]);
+    expect(resolve(0, true)).toEqual([[], [files, overview, newChat]]);
+  });
+
   it("places move-direction and background-activity in More by default and supports promoting/hiding (#28869 Phase 8-2)", async () => {
     const offered = [
       { id: "core/conversation.move-direction" as const, menuKey: "move-to-direction", onSelect: () => {} },
@@ -971,6 +1065,30 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(resolved.toolbar.map((a) => a.key)).toEqual(["core/conversation.move-direction"]);
     expect(resolved.overflow).toHaveLength(0);
     expect(resolved.hiddenIds.has("core/conversation.background-activity")).toBe(true);
+  });
+
+  it.each([["pinned", "direct"], ["more", "overflow"]] as const)("counts one use of the rewind list placed as %s", async (visibility, surface) => {
+    const counter = vi.fn();
+    installPlacementCounter(counter);
+    try {
+      const id = uIPlacementID(CONVERSATION_REWIND_LIST);
+      const [shared, ...scoped] = makeServerRecommendationBaseline();
+      const baseline = [{ ...shared, limit: 6, entries: [...(shared.entries ?? []), { id, visibility: "hidden" as const, binding: { hosts: ["web" as const] } }] }, ...scoped];
+      const snapshot = makeSnapshot([{ scope: uIPlacementScope("web:regular"), region_id: REGION, entries: [{ id, visibility }] }], baseline);
+      managed.value = { ...snapshot, recommendation: { ...snapshot.recommendation, baseline } };
+      const onRewind = vi.fn();
+      act(() => root.render(<Header session={assistantSession} title="Project planning" machineName="Hub" assistant siblings={[]} onInterrupt={() => {}} onRewind={onRewind} />));
+      await flush();
+      const label = t("chat-rewind-list.menu");
+      if (visibility === "more") await openMoreMenu();
+      const target = visibility === "pinned" ? toolbarButtonByLabel(label) : menuRows().find((row) => row.textContent?.includes(label));
+      expect(target, label).toBeTruthy();
+      act(() => target!.click());
+      expect(onRewind).toHaveBeenCalledTimes(1);
+      expect(counter.mock.calls.map(([, , id, where]) => [id, where])).toEqual([[CONVERSATION_REWIND_LIST, surface]]);
+    } finally {
+      installPlacementCounter(undefined);
+    }
   });
 
   it("keeps Auto Rename out of the header until it is chosen in Interface Layout (#32843)", () => {

@@ -14,22 +14,22 @@ func TestEvolveProjectRoleIsColdStartOnlyWithOwnerSpeech(t *testing.T) {
 	now := time.Now().UTC()
 	chat := &Chat{ID: "synthetic-group", Name: "Synthetic group", Kind: "group"}
 
-	if id := e.evolveProject("Alpha", "short", nil, "Model role", chat, true, "Progress", now); id != "alpha" {
+	if id := e.evolveProject("Alpha", "short", nil, "Model role", chat, true, "Progress", now, now); id != "alpha" {
 		t.Fatalf("project id = %q", id)
 	}
 	p, _ := e.Store.Project("alpha")
 	if p.MyRole != "" {
 		t.Fatalf("role written without owner speech: %q", p.MyRole)
 	}
-	e.evolveProject("Alpha", "short", nil, "Second role", chat, true, "More progress", now.Add(time.Minute))
+	e.evolveProject("Alpha", "short", nil, "Second role", chat, true, "More progress", now.Add(time.Minute), now.Add(time.Minute))
 	p, _ = e.Store.Project("alpha")
 	if p.MyRole != "" {
 		t.Fatalf("second role replaced an empty value without owner speech: %q", p.MyRole)
 	}
 
 	chat.Mine = true
-	e.evolveProject("Alpha", "short", nil, "Owner role", chat, true, "Owner spoke", now.Add(2*time.Minute))
-	e.evolveProject("Alpha", "short", nil, "Later role", chat, true, "Owner spoke again", now.Add(3*time.Minute))
+	e.evolveProject("Alpha", "short", nil, "Owner role", chat, true, "Owner spoke", now.Add(2*time.Minute), now.Add(2*time.Minute))
+	e.evolveProject("Alpha", "short", nil, "Later role", chat, true, "Owner spoke again", now.Add(3*time.Minute), now.Add(3*time.Minute))
 	p, _ = e.Store.Project("alpha")
 	if p.MyRole != "Owner role" {
 		t.Fatalf("cold-start role = %q, want first owner-speech value", p.MyRole)
@@ -39,7 +39,7 @@ func TestEvolveProjectRoleIsColdStartOnlyWithOwnerSpeech(t *testing.T) {
 		t.Fatal(err)
 	}
 	selfChat := &Chat{ID: "self-chat", Name: "Self chat", Kind: "group", People: []string{"person-self"}}
-	e.evolveProject("Beta", "short", nil, "Self role", selfChat, true, "Progress", now)
+	e.evolveProject("Beta", "short", nil, "Self role", selfChat, true, "Progress", now, now)
 	beta, _ := e.Store.Project("beta")
 	if beta.MyRole != "Self role" {
 		t.Fatalf("self-person speech did not seed role: %q", beta.MyRole)
@@ -50,7 +50,7 @@ func TestEvolveProjectRoleIsColdStartOnlyWithOwnerSpeech(t *testing.T) {
 	if err := e.Store.PutProject(locked); err != nil {
 		t.Fatal(err)
 	}
-	e.evolveProject("Locked", "short", nil, "Must not write", chat, true, "Progress", now)
+	e.evolveProject("Locked", "short", nil, "Must not write", chat, true, "Progress", now, now)
 	got, _ := e.Store.Project("locked")
 	if got.MyRole != "" {
 		t.Fatalf("locked empty role was written: %q", got.MyRole)
@@ -116,13 +116,22 @@ func TestPersonSummaryUsesOwnerNamedLocalization(t *testing.T) {
 		t.Fatal(err)
 	}
 	person := &Person{ID: "person-1", Name: "Synthetic Person", Chats: []string{dm.ID},
+		Pinned: "Confirmed synthetic fact", Projects: []string{"synthetic-project"},
 		Importance: "P2", Relevance: 42, Tags: []string{"synthetic"}}
+	if err := e.Store.PutProject(&Project{Slug: "synthetic-project", Name: "Synthetic Project", Status: "active"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.Store.PutPerson(person); err != nil {
 		t.Fatal(err)
 	}
 	e.WritePersonSummary(person.ID)
 	summary := e.Store.Summary(KindPerson, person.ID)
-	for _, want := range []string{"Relevance to Synthetic Owner 42", "## Private chats with Synthetic Owner", "Private synthetic context"} {
+	for _, want := range []string{
+		"## Confirmed facts\nConfirmed synthetic fact",
+		"## Projects\n- Synthetic Project（projects/synthetic-project）",
+		"## Chats\n- Synthetic DM（chats/synthetic-dm，dm）",
+		"Relevance to Synthetic Owner 42", "## Private chats with Synthetic Owner", "Private synthetic context",
+	} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("person summary missing %q:\n%s", want, summary)
 		}

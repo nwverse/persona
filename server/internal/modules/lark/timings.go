@@ -1,8 +1,12 @@
 package lark
 
-import "time"
+import (
+	"time"
 
-// The module's times, by name: the defaults, which Host.Timings overrides (a test and tuning knob of the core's,
+	"github.com/nwverse/persona/server/internal/botcard"
+)
+
+// The module's times, by name: the defaults, which Start.Timings overrides (a test and tuning knob of the core's,
 // assistant.Options.LarkTimings; never a user setting).
 var (
 	defaultTimings = map[string]time.Duration{
@@ -15,14 +19,16 @@ var (
 		// time moves every few seconds, new steps or not: a long turn must not look stuck.
 		"progress_after": time.Second,
 		"progress_idle":  3 * time.Second,
-		// cot_unified_grace is how long, of the turn's took, unified mode holds the progress card back while no agent
-		// message is open yet (#16847): a text-only turn past it gets its card and stays a card turn.
+		// cot_unified_grace is how long, of the turn's took, native-CoT turns hold the progress card back while no agent
+		// message is open yet (#16847, #39071): a text-only or waiting turn past it gets its progress card and keeps it.
 		"cot_unified_grace": 10 * time.Second,
 		// cot_answer_wait is how long the answer waits for the worker's terminal result in unified mode before sending
 		// cards (#16847).
 		"cot_answer_wait": 25 * time.Second,
 		// turn_wait is how long a message of the chat waits for the one before it (feishuTurnWait).
 		"turn_wait": feishuTurnWait,
+		// bus_ready_wait is the shared total hub-bus reconnect wait budget across gate queueing, resolve_target, and start_run.
+		"bus_ready_wait": botcard.DefaultInboundBusWait,
 		// forward_note_wait is how long a private merged forward waits for the note Feishu sends separately.
 		"forward_note_wait": 3 * time.Second,
 		// topic_lookup_wait is how long the topic of a message just sent waits between two reads of it
@@ -52,6 +58,8 @@ var (
 		// cot_end_tries are the waits between tries of cotEnd (a rate limit that hit the end likely hits the first
 		// try too).
 		"cot_end_tries": {0, time.Second, 3 * time.Second},
+		// inbound_retry_delays is the bounded short backoff for transient inbound target/delivery retries.
+		"inbound_retry_delays": botcard.DefaultInboundRetryDelays,
 	}
 )
 

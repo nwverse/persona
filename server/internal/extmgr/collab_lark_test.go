@@ -269,6 +269,93 @@ func TestCollabLarkOwnerOpensARoundtableInTheTopicsGroup(t *testing.T) {
 	}
 }
 
+// The topic hears that the speakers have finished once per round, also when the round was opened in Persona. The chair's
+// suggestion between rounds stays in Persona: it is no summary to share.
+func TestCollabLarkTellsTheTopicEachRoundEnded(t *testing.T) {
+	lw := newLarkWorld(t, true)
+	lw.send(t, roundtableEvent(larkTopicRoot, "ou_me", "@_user_1 /圆桌 下季度的发布节奏", atBot))
+	lw.approve(t)
+	lw.settle(t)
+	b := lw.bound(t)
+	run := "/api/v1/collab/groups/" + string(b.GroupID) + "/runs/" + string(b.RunID)
+	path := "/open-apis/im/v1/messages/" + larkTopicRoot + "/reply"
+	if got := lw.api.count("成员已发言"); got != 1 {
+		t.Fatalf("round 1 was announced %d times", got)
+	}
+	if code, out := call(t, lw.mux, http.MethodPost, run+"/advice", lw.tok, `{}`); code != http.StatusAccepted {
+		t.Fatalf("advice: %d %v", code, out)
+	}
+	lw.settle(t)
+	if c := lw.bound(t); c.Candidate != "" || lw.api.count(path) != 2 {
+		t.Fatalf("the suggestion reached the topic, or can be shared: %+v, %d replies", c, lw.api.count(path))
+	}
+	if code, out := call(t, lw.mux, http.MethodPost, run+"/next-round", lw.tok, `{}`); code != http.StatusOK {
+		t.Fatalf("next round: %d %v", code, out)
+	}
+	lw.settle(t)
+	if got := lw.api.count("成员已发言"); got != 2 || lw.bound(t).Round != 2 {
+		t.Fatalf("after round 2 the topic was told %d times, binding %+v", got, lw.bound(t))
+	}
+	// Reading the same state again, as a restart does, repeats nothing.
+	eng, _, _, err := lw.h.collabEngine(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lw.h.collabLarkReconcile(eng, []collabLarkBinding{lw.bound(t)})
+	lw.settle(t)
+	if got := lw.api.count("成员已发言"); got != 2 {
+		t.Fatalf("a restart repeated the notice: %d", got)
+	}
+}
+
+// A notice posted late is still about the round it is for: opening round 2 before round 1 was announced loses neither,
+// also when it is a restart that catches up on round 1.
+func TestCollabLarkAnnouncesARoundTheOwnerAlreadyLeft(t *testing.T) {
+	for name, restarted := range map[string]bool{"slow delivery": false, "after a restart": true} {
+		t.Run(name, func(t *testing.T) {
+			lw := newLarkWorld(t, true)
+			// Queue the receipts without a worker, as if Feishu were slow, until both rounds are over.
+			l := &lw.h.collabLark
+			queue := make(chan collabLarkOut, collabLarkQueue)
+			hold := func() {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				l.queue, l.busy = queue, 1
+			}
+			hold()
+			lw.send(t, roundtableEvent(larkTopicRoot, "ou_me", "@_user_1 /圆桌 下季度的发布节奏", atBot))
+			lw.approve(t)
+			lw.h.collab.executor.Wait()
+			b := lw.bound(t)
+			if restarted { // what was queued is gone; the run and the binding are read again
+				for len(queue) > 0 {
+					<-queue
+				}
+				hold()
+				eng, _, _, err := lw.h.collabEngine(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				lw.h.collabLarkReconcile(eng, []collabLarkBinding{b})
+			}
+			run := "/api/v1/collab/groups/" + string(b.GroupID) + "/runs/" + string(b.RunID)
+			if code, out := call(t, lw.mux, http.MethodPost, run+"/next-round", lw.tok, `{}`); code != http.StatusOK {
+				t.Fatalf("next round: %d %v", code, out)
+			}
+			lw.h.collab.executor.Wait()
+			if got := lw.api.count("成员已发言"); got != 0 {
+				t.Fatalf("announced %d rounds while nothing was sent", got)
+			}
+			queue <- collabLarkOut{} // takes back the place held above
+			go lw.h.collabLarkWorker(queue)
+			lw.settle(t)
+			if got := lw.api.count("成员已发言"); got != 2 || lw.bound(t).Round != 2 {
+				t.Fatalf("two rounds were announced %d times, binding %+v", got, lw.bound(t))
+			}
+		})
+	}
+}
+
 // Chatter never opens one: no @ of the bot, an @ without the command, the command without the @, someone else's
 // message, a forward-looking word that only starts like the command, and the liaison turned off.
 func TestCollabLarkChatterDoesNotTrigger(t *testing.T) {
@@ -576,41 +663,9 @@ func TestCollabLarkNamedMembers(t *testing.T) {
 	}
 }
 
-func TestCollabLarkParsesCommands(t *testing.T) {
-	for _, c := range []struct {
-		in, topic string
-		names     []string
-		ok        bool
-	}{
-		{"/圆桌 发布节奏", "发布节奏", nil, true},
-		{"/圆桌 发布节奏 成员：Fable、Carbon", "发布节奏", []string{"Fable", "Carbon"}, true},
-		{"/roundtable release members: Fable, Carbon", "release", []string{"Fable", "Carbon"}, true},
-		{"/roundtable release 成员:Fable，Carbon", "release", []string{"Fable", "Carbon"}, true},
-		{"/圆桌 成员：Fable", "", nil, false},
-		{"/roundtables x", "", nil, false},
-	} {
-		topic, names, ok := collabLarkCommand(c.in)
-		if ok != c.ok || topic != c.topic || !slices.Equal(names, c.names) {
-			t.Errorf("%q → %q %q %v, want %q %q %v", c.in, topic, names, ok, c.topic, c.names, c.ok)
-		}
-	}
-	for _, c := range []struct{ in, kind, name, extra string }{
-		{"停", collabLarkStop, "", ""},
-		{"/stop", collabLarkStop, "", ""},
-		{"总结。", collabLarkSummary, "", ""},
-		{"/summary", collabLarkSummary, "", ""},
-		{"/ask Fable 看看回滚", collabLarkAsk, "Fable", "看看回滚"},
-		{"让 Carbon 再看一下", collabLarkAsk, "Carbon", ""},
-		{"让Carbon再看一下，重点是性能", collabLarkAsk, "Carbon", "重点是性能"},
-		{"停一下我想想", collabLarkTakeover, "", "停一下我想想"},
-		{"/asking x", collabLarkTakeover, "", "/asking x"},
-	} {
-		kind, name, extra := collabLarkInterjection(c.in)
-		if kind != c.kind || name != c.name || extra != c.extra {
-			t.Errorf("%q → %s %q %q, want %s %q %q", c.in, kind, name, extra, c.kind, c.name, c.extra)
-		}
-	}
-}
+// The pure command/interjection table tests moved with the rules to
+// internal/collabport/lark_rules_test.go; the route-level coverage below keeps
+// exercising the same parsing through the bot and the settings API.
 
 // plainEvent is the owner's message in an ordinary group chat's main stream (no topic, no thread).
 func plainEvent(id, chat, text string, mentions []map[string]any) []byte {

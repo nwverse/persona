@@ -146,6 +146,83 @@ func TestOutboundPermissionNudgeIncludesContextAndActionCard(t *testing.T) {
 	}
 }
 
+func TestOutboundPermissionNudgeParsesCleanlyWithPreSendWarningsHint(t *testing.T) {
+	cases := []struct {
+		name         string
+		summary      string
+		editableText string
+		wantTarget   string
+		wantPreview  string
+	}{
+		{
+			name:         "en with pre-send warning notice and editable text",
+			summary:      "Send this message?\nChannel: larkcli\nChat: Release Sync (oc_rel)\nSender: Me (lark-cli)\nNote before sending: No link available for job 305108658\n\nMessage text:\nCan we rerun job 305108658 after the config check?",
+			editableText: "Can we rerun job 305108658 after the config check?",
+			wantTarget:   "Release Sync (oc_rel)",
+			wantPreview:  "Can we rerun job 305108658 after the config check?",
+		},
+		{
+			name:         "zh-Hans summary-only body extraction ignores pre-send warning notice",
+			summary:      "发送这条消息吗？\n渠道：larkcli\n会话：发布同步群（oc_rel_zh）\n发送身份：本人（lark-cli）\n发送前提示：缺少任务 305108658 的链接\n\n正文：\n确认下是否现在重跑任务 305108658？",
+			editableText: "",
+			wantTarget:   "发布同步群（oc_rel_zh）",
+			wantPreview:  "确认下是否现在重跑任务 305108658？",
+		},
+		{
+			name:         "ja summary-only body extraction ignores pre-send warning notice",
+			summary:      "このメッセージを送信しますか？\nチャネル：larkcli\n会話：リリース同期（oc_rel_ja）\n送信者：本人（lark-cli）\n送信前メモ：ジョブ 305108658 のリンクがありません\n\n本文：\nジョブ 305108658 を再実行してもよいですか？",
+			editableText: "",
+			wantTarget:   "リリース同期（oc_rel_ja）",
+			wantPreview:  "ジョブ 305108658 を再実行してもよいですか？",
+		},
+		{
+			name:         "en stacked hints (pre-send warning + stale doc + coordination) keep target and preview intact",
+			summary:      "Send this message?\nChannel: larkcli\nChat: Release Sync (oc_rel_stack)\nSender: Me (lark-cli)\nNote before sending: No link available for job 305108658\nReferenced agent-drafted doc was last updated over 7 days ago; verify it is still current\nCoordination note: 1 recent send(s) to this chat (main)\n\nMessage text:\nCan we rerun job 305108658 after the config check?",
+			editableText: "",
+			wantTarget:   "Release Sync (oc_rel_stack)",
+			wantPreview:  "Can we rerun job 305108658 after the config check?",
+		},
+		{
+			name:         "zh-Hans stacked hints (pre-send warning + stale doc + coordination) keep target and preview intact",
+			summary:      "发送这条消息吗？\n渠道：larkcli\n会话：发布同步群（oc_rel_stack_zh）\n发送身份：本人（lark-cli）\n发送前提示：缺少任务 305108658 的链接\n引用的文档已超过 7 天未更新，请确认内容是否仍有效\n协作提示：近 2 小时该会话已有 1 条外发（主对话）\n\n正文：\n确认下是否现在重跑任务 305108658？",
+			editableText: "",
+			wantTarget:   "发布同步群（oc_rel_stack_zh）",
+			wantPreview:  "确认下是否现在重跑任务 305108658？",
+		},
+		{
+			name:         "ja stacked hints (pre-send warning + stale doc + coordination) keep target and preview intact",
+			summary:      "このメッセージを送信しますか？\nチャネル：larkcli\n会話：リリース同期（oc_rel_stack_ja）\n送信者：本人（lark-cli）\n送信前メモ：ジョブ 305108658 のリンクがありません\n参照先のドキュメントは7日以上更新されていません。最新内容か確認してください\n連携メモ：過去2時間にこのチャットへ 1 件送信済み（メイン会話）\n\n本文：\nジョブ 305108658 を再実行してもよいですか？",
+			editableText: "",
+			wantTarget:   "リリース同期（oc_rel_stack_ja）",
+			wantPreview:  "ジョブ 305108658 を再実行してもよいですか？",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := proto.Interaction{
+				ID:            "ix_warn_nudge",
+				Kind:          proto.IxPermission,
+				ToolName:      "message_send",
+				OutwardWrite:  true,
+				Summary:       tc.summary,
+				EditableText:  tc.editableText,
+				SenderOptions: []proto.SenderOption{{Key: "larkcli:user", Label: "Me"}},
+				DefaultSender: "larkcli:user",
+			}
+			gotTarget, gotPreview := outboundNudgeContext(ix)
+			if gotTarget != tc.wantTarget {
+				t.Fatalf("target = %q, want %q", gotTarget, tc.wantTarget)
+			}
+			if gotPreview != tc.wantPreview {
+				t.Fatalf("preview = %q, want %q", gotPreview, tc.wantPreview)
+			}
+			if _, ok := canOneClickAllowNudge(ix); !ok {
+				t.Fatal("read-only pre-send warning notice must not block one-click allow")
+			}
+		})
+	}
+}
+
 func TestOutboundPermissionNudgeVoiceLintHardBlockOmitsAllow(t *testing.T) {
 	created := time.Date(2027, time.January, 2, 10, 0, 0, 0, time.UTC)
 	ix := proto.Interaction{
@@ -621,4 +698,153 @@ func TestOutboundPermissionOrdinaryAndDeadlineNudgesAllSettle(t *testing.T) {
 			t.Errorf("card %s was not settled when interaction ended; updates=%v", want, *updates)
 		}
 	}
+}
+
+func TestNudgeCardSkipsMismatchedOccurrence(t *testing.T) {
+	created := time.Date(2027, time.January, 2, 10, 0, 0, 0, time.UTC)
+
+	t.Run("outbound_permission_different_created_at", func(t *testing.T) {
+		oldIx := proto.Interaction{
+			ID:           "ix_reused_perm",
+			MachineID:    "server",
+			SessionID:    "conv-old",
+			Kind:         proto.IxPermission,
+			ToolName:     "message_send",
+			OutwardWrite: true,
+			Summary:      "Send this message?\nChannel: feishu\nChat: Old Group (oc_old)\nSender: Bot\n\nMessage text:\nOld draft.",
+			EditableText: "Old draft.",
+			CreatedAt:    created,
+		}
+		newIx := oldIx
+		newIx.SessionID = "conv-new"
+		newIx.CreatedAt = created.Add(5 * time.Minute)
+		newIx.Summary = "Send this message?\nChannel: feishu\nChat: Executive (oc_exec)\nSender: Bot\n\nMessage text:\nNew occurrence draft."
+		newIx.EditableText = "New occurrence draft."
+
+		view := assistantwire.AskView{
+			Task:      "New session patrol",
+			Tool:      "Send message",
+			OpenLabel: "Open Persona",
+			OpenURL:   "https://hub.example/persona/conv-new",
+		}
+		s, _, now, posts, _ := setupOutboundNudgeTest(t, newIx, view)
+		ctx := context.Background()
+		s.chat().book(ctx, func(b chatBook) {
+			b.KeepCard(oldIx.ID, &botCard{
+				MessageID: "om_old_perm",
+				ChatID:    "oc_old_group",
+				Ix:        oldIx,
+				At:        *now,
+			})
+		})
+
+		*now = now.Add(61 * time.Minute)
+		s.layer.NudgeTick(ctx)
+
+		if len(*posts) != 0 {
+			t.Fatalf("posted %d nudge cards for mismatched occurrence, want 0; posts=%v", len(*posts), *posts)
+		}
+		var kept botCard
+		s.chat().book(ctx, func(b chatBook) {
+			kept, _ = b.Card(oldIx.ID)
+		})
+		if !kept.NudgedAt.IsZero() || kept.Tries != 0 || kept.NudgeMessageID != "" {
+			t.Errorf("stale ledger entry was mutated by newer occurrence: %+v", kept)
+		}
+	})
+
+	t.Run("question_ordinary_and_deadline_different_created_at", func(t *testing.T) {
+		oldIx := proto.Interaction{
+			ID:        "ix_reused_q",
+			MachineID: "server",
+			SessionID: "conv-old",
+			Kind:      proto.IxQuestion,
+			Questions: []proto.Question{{Question: "Old question?"}},
+			CreatedAt: created,
+			ExpiresAt: created.Add(15 * time.Minute),
+		}
+		newIx := proto.Interaction{
+			ID:        "ix_reused_q",
+			MachineID: "server",
+			SessionID: "conv-new",
+			Kind:      proto.IxQuestion,
+			Questions: []proto.Question{{Question: "New occurrence question?"}},
+			CreatedAt: created.Add(5 * time.Minute),
+			ExpiresAt: created.Add(90 * time.Minute),
+		}
+
+		s, f, now, posts, _ := setupOutboundNudgeTest(t, newIx, assistantwire.AskView{Task: "New session"})
+		ctx := context.Background()
+		var texts []map[string]any
+		f.answerApp(AppFeishu, FeishuText, func(raw json.RawMessage) (any, error) {
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			texts = append(texts, m)
+			return map[string]any{}, nil
+		})
+		s.chat().book(ctx, func(b chatBook) {
+			b.KeepCard(oldIx.ID, &botCard{
+				MessageID: "om_old_q",
+				ChatID:    "oc_old_group",
+				Ix:        oldIx,
+				At:        *now,
+			})
+		})
+
+		*now = now.Add(61 * time.Minute)
+		s.layer.NudgeTick(ctx)
+
+		if len(texts) != 0 || len(*posts) != 0 {
+			t.Fatalf("sent %d text nudges and %d card nudges for mismatched occurrence, want 0; texts=%v", len(texts), len(*posts), texts)
+		}
+		var kept botCard
+		s.chat().book(ctx, func(b chatBook) {
+			kept, _ = b.Card(oldIx.ID)
+		})
+		if !kept.NudgedAt.IsZero() || !kept.DeadlineNudge.NudgedAt.IsZero() || kept.Tries != 0 || kept.DeadlineNudge.Tries != 0 {
+			t.Errorf("stale ledger entry was mutated by newer occurrence: %+v", kept)
+		}
+	})
+
+	t.Run("same_created_at_different_session", func(t *testing.T) {
+		oldIx := proto.Interaction{
+			ID:           "ix_reused_sess",
+			MachineID:    "server",
+			SessionID:    "conv-old",
+			Kind:         proto.IxPermission,
+			ToolName:     "message_send",
+			OutwardWrite: true,
+			Summary:      "Send this message?\nChannel: feishu\nChat: Old (oc_old)\nSender: Bot\n\nMessage text:\nOld.",
+			EditableText: "Old.",
+			CreatedAt:    created,
+		}
+		newIx := oldIx
+		newIx.SessionID = "conv-new"
+		newIx.EditableText = "Different session."
+
+		s, _, now, posts, _ := setupOutboundNudgeTest(t, newIx, assistantwire.AskView{Task: "Different session", Tool: "Send message"})
+		ctx := context.Background()
+		s.chat().book(ctx, func(b chatBook) {
+			b.KeepCard(oldIx.ID, &botCard{
+				MessageID: "om_old_sess",
+				ChatID:    "oc_old_group",
+				Ix:        oldIx,
+				At:        *now,
+			})
+		})
+
+		*now = now.Add(61 * time.Minute)
+		s.layer.NudgeTick(ctx)
+
+		if len(*posts) != 0 {
+			t.Fatalf("posted %d nudge cards across sessions with same ID, want 0; posts=%v", len(*posts), *posts)
+		}
+		var kept botCard
+		s.chat().book(ctx, func(b chatBook) {
+			kept, _ = b.Card(oldIx.ID)
+		})
+		if !kept.NudgedAt.IsZero() || kept.Tries != 0 || kept.NudgeMessageID != "" {
+			t.Errorf("stale ledger entry was mutated by different session occurrence: %+v", kept)
+		}
+	})
 }

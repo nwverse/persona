@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 )
 
 // The refusals on the Orca paths carry a code and the data the hub words them by in the reader's language (apierr,
@@ -55,7 +56,7 @@ func TestOrcaPathRefusalsCarryTheirReason(t *testing.T) {
 		words        string
 	}{
 		{noEngineRefusal(), engineMissing, engineNone, i18n.T(i18n.Default, "rpc-errors.engine_none")},
-		{terminalChangedRefusal(), "agent_busy", "terminal_changed", i18n.T(i18n.En, "rpc-errors.agent_busy_terminal_changed")},
+		{orca.TerminalChangedRefusal(), "agent_busy", "terminal_changed", i18n.T(i18n.En, "rpc-errors.agent_busy_terminal_changed")},
 		{shellOnlyRefusal(), notRunning, notRunningAgentExited, i18n.T(i18n.Default, "rpc-errors.not_running_agent_exited")},
 		{unreadBoxRefusal(), notDelivered, "screen_unreadable", i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable")},
 		{launchPreferencesRefusal("quoting"), "codex_launch_preferences", "quoting", i18n.T(i18n.En, "rpc-errors.codex_launch_preferences_quoting")},

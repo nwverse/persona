@@ -3,9 +3,9 @@ package assistant
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/buswire"
 )
 
 // agentRequest answers the hub's calls of the Agents business (assistantwire/agents.go) with s.
@@ -44,8 +44,11 @@ func (b *BusHub) agentRequest(ctx context.Context, s *Service, method string, de
 			return assistantwire.AgentManualTitleResult{Title: s.agentNaming().ManualTitle(ctx, p)}, nil
 		})
 	case assistantwire.MethodAgentExternalOrigin:
-		return handleBusRequest(ctx, assistantwire.AgentExternalOriginMethod, decode, func(ctx context.Context, p assistantwire.AgentExternalOriginParams) (buswire.None, error) {
-			return buswire.None{}, s.recordExternalAgentOrigin(ctx, p)
+		return handleBusRequest(ctx, assistantwire.AgentExternalOriginMethod, decode, s.recordExternalAgentOrigin)
+	case assistantwire.MethodAgentForks: // a new session carrying a visitor's session's conversation is none of theirs (session_checkpoints.go)
+		return handleBusRequest(ctx, assistantwire.AgentForksMethod, decode, func(ctx context.Context, p assistantwire.AgentForksParams) (assistantwire.AgentForksResult, error) {
+			root := s.visitor(ctx, p.MachineID, p.SessionID)
+			return assistantwire.AgentForksResult{Forks: larkxComponent(s).OwnerForks(p, root == ""), Unsure: root == larkxdm.Unsure}, nil // one it starts: under way (larkxdm/visitor_starts.go)
 		})
 	default: // MethodAgentTabName
 		return handleBusRequest(ctx, assistantwire.AgentTabNameMethod, decode, func(ctx context.Context, p assistantwire.AgentTabNameParams) (assistantwire.AgentTabNameResult, error) {

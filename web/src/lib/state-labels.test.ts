@@ -5,7 +5,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
-import { markAllSeenLabel, STATE_LABEL, stateCount, stateName, waitName, waitSummary, type StateName, type WaitReason, type LegacyWaitReason } from "./state-labels";
+import { markAllSeenLabel, STATE_LABEL, stateCount, stateName, waitName, type StateName, type WaitReason, type LegacyWaitReason } from "./state-labels";
+import { waitSummary } from "./state-label-more";
 
 const ZH = join(__dirname, "../i18n/locales/zh-Hans");
 
@@ -42,7 +43,7 @@ describe("state names", () => {
     expect(STATE_LABEL).toEqual({ error: "出错", done: "已完成", needs_you: "需要你", working: "进行中", unread: "完成未看", idle: "已看", offline: "未运行", unknown: "未知" });
     const names: Record<StateName, string> = {
       error: "出错", needs_you: "需要你", working: "进行中", unread: "完成未看", idle: "已看", offline: "未运行", unknown: "未知",
-      waiting: "待唤醒", bg_waiting: "后台等待中", awaits_reply: "待你回复", just_finished: "刚做完待看", done: "已完成", interrupted: "已中断", follow_up: "待跟进", not_started: "未开始", queued: "排队中", failed: "启动失败",
+      waiting: "待唤醒", bg_waiting: "后台等待中", awaits_reply: "待你回复", just_finished: "刚做完待看", paused: "已暂停", done: "已完成", interrupted: "已中断", follow_up: "待跟进", not_started: "未开始", queued: "排队中", failed: "启动失败",
     };
     for (const [s, name] of Object.entries(names)) expect(stateName(s as StateName)).toBe(name);
     const waits: Record<LegacyWaitReason, string> = {

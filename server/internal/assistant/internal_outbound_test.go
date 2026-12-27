@@ -36,7 +36,7 @@ func TestSensitiveOwnedAgentDelegationAsksOwnerOutsideCustody(t *testing.T) {
 	defer cancel()
 	done := make(chan bool, 1)
 	go func() {
-		ok, _, err := e.s.confirmOutbound(ctx, "server", "side-chat", "agent_send", "synthetic sensitive identity text",
+		ok, _, err := e.s.outboundGate().Confirm(ctx, "server", "side-chat", "agent_send", "synthetic sensitive identity text",
 			"Delegate verification", json.RawMessage(`{"session_id":"owned-agent","text":"synthetic sensitive identity text"}`))
 		done <- ok && err == nil
 	}()
@@ -214,32 +214,6 @@ func TestGoldenRoutedCardRelay(t *testing.T) {
 	}
 }
 
-func TestInternalOutboundResolutionCannotReplaceOwnerConsent(t *testing.T) {
-	allow := true
-	ix := proto.Interaction{ToolName: "agent_send", ExpiresAt: time.Now().Add(time.Minute)}
-	for _, tc := range []struct {
-		name string
-		r    proto.Resolution
-		want bool
-	}{
-		{"owner", proto.Resolution{Allow: &allow}, true},
-		{"supervisor", proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}, true},
-		{"default", proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByDefault}, false},
-		{"late", proto.Resolution{Allow: &allow, Late: true}, false},
-		{"cancelled", proto.Resolution{Allow: &allow, Cancel: true}, false},
-		{"remembered", proto.Resolution{Allow: &allow, Remembered: true}, false},
-		{"expired", proto.Resolution{Allow: &allow, Dismiss: true, Reason: proto.DismissedExpired}, false},
-	} {
-		if got := validInternalAnswer(ix, tc.r); got != tc.want {
-			t.Fatalf("%s = %t, want %t", tc.name, got, tc.want)
-		}
-	}
-	ix.OwnerProposal = true
-	if validInternalAnswer(ix, proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant}) {
-		t.Fatal("supervisor replaced consent for an isolated data boundary")
-	}
-}
-
 func TestInternalOutboundApprovalIsScopedToCurrentBoundary(t *testing.T) {
 	for _, mode := range []string{"target", "track_after", "track_waiting", "source_lost"} {
 		t.Run(mode, func(t *testing.T) {
@@ -258,7 +232,7 @@ func TestInternalOutboundApprovalIsScopedToCurrentBoundary(t *testing.T) {
 					t.Fatal(err)
 				}
 				go func() {
-					ok, outcome, err := e.s.confirmOutbound(callCtx, "server", "side-chat", "agent_send",
+					ok, outcome, err := e.s.outboundGate().Confirm(callCtx, "server", "side-chat", "agent_send",
 						"synthetic sensitive identity text", "Same display label", input)
 					done <- gateResult{ok, outcome, err}
 				}()

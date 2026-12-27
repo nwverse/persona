@@ -1,6 +1,7 @@
 package closeoutgate
 
 import (
+	"cmp"
 	"strings"
 	"time"
 
@@ -12,20 +13,24 @@ import (
 // finding coverage rules. Fields are unexported and built through NewFollowUp
 // so the package adds no exported-field record.
 type FollowUp struct {
-	id         string
-	parentID   string
-	partOf     string
-	title      string
-	notes      string
-	doneBy     string
-	doneWhen   []string
-	criteria   []db.TodoCriterion
-	after      []string
-	doneAt     *time.Time
-	cancelled  bool
-	concern    bool
-	startError string
-	supervised bool
+	id           string
+	parentID     string
+	parentPartOf string
+	partOf       string
+	hasChildren  bool
+	title        string
+	notes        string
+	doneBy       string
+	doneWhen     []string
+	criteria     []db.TodoCriterion
+	after        []string
+	doneAt       *time.Time
+	reopenedAt   *time.Time
+	resumedAt    *time.Time
+	cancelled    bool
+	concern      bool
+	startError   string
+	supervised   bool
 }
 
 // NewFollowUp builds the follow-up fact set.
@@ -34,6 +39,33 @@ func NewFollowUp(id, parentID, partOf, title, notes, doneBy, startError string, 
 	return FollowUp{id: id, parentID: parentID, partOf: partOf, title: title, notes: notes, doneBy: doneBy,
 		doneWhen: doneWhen, criteria: criteria, after: after, doneAt: doneAt, cancelled: cancelled, concern: concern,
 		startError: startError, supervised: supervised}
+}
+
+// WithBindRoot sets the request root to which piece follow-ups must bind when
+// parent is itself a piece.
+func (f FollowUp) WithBindRoot(parentPartOf string) FollowUp {
+	f.parentPartOf = parentPartOf
+	return f
+}
+
+// WithCycleTimes binds the follow-up's current reopen and resume timestamps so
+// previous-round supervisor criteria cannot satisfy the reopened cycle.
+func (f FollowUp) WithCycleTimes(reopenedAt, resumedAt *time.Time) FollowUp {
+	f.reopenedAt, f.resumedAt = reopenedAt, resumedAt
+	return f
+}
+
+// WithHasChildren records whether the follow-up to-do already has child pieces
+// (another to-do with part_of equal to this to-do's ID). To-do nesting is
+// single-level, so a root with children must stay independent rather than
+// receiving part_of.
+func (f FollowUp) WithHasChildren(hasChildren bool) FollowUp {
+	f.hasChildren = hasChildren
+	return f
+}
+
+func (f FollowUp) bindRoot() string {
+	return cmp.Or(f.parentPartOf, f.parentID)
 }
 
 func (f FollowUp) usable() bool {
@@ -46,8 +78,20 @@ func (f FollowUp) HandoffBound(next string) bool {
 	if !f.usable() {
 		return false
 	}
-	return f.partOf == f.parentID || taskapp.FindingDoneWhenHas(f.doneWhen, next) ||
+	return f.partOf == f.bindRoot() || taskapp.FindingDoneWhenHas(f.doneWhen, next) ||
 		taskapp.FindingTextBinding(f.title, next) || taskapp.FindingTextBinding(f.notes, next)
+}
+
+// CriteriaSatisfy reports whether a bound follow-up already holds
+// supervisor-verified criteria covering next (even before DoneAt is set).
+func (f FollowUp) CriteriaSatisfy(next string) bool {
+	if !f.usable() || !f.HandoffBound(next) {
+		return false
+	}
+	if taskapp.FindingDoneWhenHas(f.doneWhen, next) {
+		return taskapp.FindingActionMetSince(f.criteria, next, f.reopenedAt, f.resumedAt)
+	}
+	return taskapp.FindingCriteriaSupervisorMetSince(f.criteria, f.reopenedAt, f.resumedAt)
 }
 
 // CompletedMet reports whether a finished follow-up proves the exact next
@@ -57,22 +101,21 @@ func (f FollowUp) CompletedMet(next string) bool {
 		return false
 	}
 	if taskapp.FindingDoneWhenHas(f.doneWhen, next) {
-		return taskapp.FindingActionMet(f.criteria, next)
+		return taskapp.FindingActionMetSince(f.criteria, next, f.reopenedAt, f.resumedAt)
 	}
-	return f.doneBy == db.DoneByReview && taskapp.FindingCriteriaSupervisorMet(f.criteria)
+	return f.doneBy != db.DoneByAuto && taskapp.FindingCriteriaSupervisorMetSince(f.criteria, f.reopenedAt, f.resumedAt)
 }
 
-// OpenCovered reports whether an open follow-up may satisfy a finding, with
-// the park-strand guard: a child listed in After strands the parent unless the
-// parent is already done.
-func (f FollowUp) OpenCovered(parentDone bool, next string) bool {
+// OpenCovered counts a successor waiting on the parent only when the
+// transition releases that dependency. Parking leaves the parent open.
+func (f FollowUp) OpenCovered(parentReleased bool, next string) bool {
 	if !f.usable() || !f.HandoffBound(next) {
 		return false
 	}
 	if f.doneAt != nil {
 		return f.CompletedMet(next)
 	}
-	return !containsString(f.after, f.parentID) || parentDone
+	return !containsString(f.after, f.parentID) || parentReleased
 }
 
 // StaleResolved reports whether a follow-up resolves a stale confirmed finding:

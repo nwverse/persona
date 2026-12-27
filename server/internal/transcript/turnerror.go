@@ -29,13 +29,14 @@ func (m *Meta) ClaudeTurnStarted(wake bool) {
 	resumes := m.TurnErrorResumes && wake
 	m.clearTurnError()
 	m.TurnErrorResumes, m.turnWorked, m.turnProgress, m.turnSucceeded, m.turnErrorCounted = resumes, false, false, false, false
-	m.turnParts = nil
+	m.turnParts, m.QuietEnd = nil, false
 	m.resumesSaid = m.resumesSaid || !wake
 }
 
 // continuesUpstreamStreak reports whether a user line is the manager's automatic continuation rather than a new human
 // instruction. Older managers sent the same bare Continue text without a source block, so the fixed wording remains
-// evidence too; a genuinely new instruction resets the streak.
+// evidence too; a human typing exactly that wording is indistinguishable unless the send carried and persisted source.
+// New automatic continuation requests carry that source. A genuinely new instruction resets the streak.
 func continuesUpstreamStreak(it proto.Item) bool {
 	if source := prompts.ItemSource(it); source != nil && source.Kind == proto.SourceAutoContinue {
 		return true
@@ -45,13 +46,83 @@ func continuesUpstreamStreak(it proto.Item) bool {
 }
 
 // ClaudeTurnStartedFromLine is ClaudeTurnStarted for a large prompt line skipped before full JSON decoding. Such a
-// line cannot be a bare continuation, so only an explicit auto-continue provenance block preserves the streak.
+// line cannot be a bare continuation, so only an explicit leading auto-continue provenance block preserves the streak.
 func (m *Meta) ClaudeTurnStartedFromLine(wake bool, line []byte) {
 	m.ClaudeTurnStarted(wake)
-	if !wake && !bytes.Contains(line, []byte(proto.SourceAutoContinue)) {
+	if !wake && !largeLineStartsAutoContinue(line) {
 		m.resetUpstreamStreak()
 	}
 }
+
+// largeLineProbeLimit bounds the prefix inspected for provenance. The source block is always first in the message
+// content and small, while the rest of a pasted prompt can be arbitrarily large.
+const largeLineProbeLimit = 4 << 10
+
+// largeLineStartsAutoContinue recognizes an automatic continuation only from the first context block in the message
+// content. Looking for the bare kind anywhere would let a person's long pasted text preserve the failure streak.
+// Decoding just the first block also honors the author=user sentinel ProtectUserMessage adds around pasted metadata.
+func largeLineStartsAutoContinue(line []byte) bool {
+	if len(line) > largeLineProbeLimit {
+		line = line[:largeLineProbeLimit]
+	}
+	message := bytes.Index(line, []byte(`"message"`))
+	if message < 0 {
+		return false
+	}
+	start := jsonStringFieldStart(line[message:], "content")
+	if start < 0 {
+		return false
+	}
+	rest := line[message+start:]
+	closeStart := bytes.Index(rest, []byte("/persona-context"))
+	if closeStart < 0 {
+		return false
+	}
+	end := closeStart + len("/persona-context")
+	switch {
+	case end < len(rest) && rest[end] == '>':
+		end++
+	case end+6 <= len(rest) && rest[end] == '\\':
+		end += 6 // the closing '>' escaped as a JSON unicode escape
+	default:
+		return false
+	}
+	encoded := make([]byte, 0, end+2)
+	encoded = append(encoded, '"')
+	encoded = append(encoded, rest[:end]...)
+	encoded = append(encoded, '"')
+	var text string
+	if json.Unmarshal(encoded, &text) != nil {
+		return false
+	}
+	source := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
+	return source != nil && source.Kind == proto.SourceAutoContinue
+}
+
+// jsonStringFieldStart returns the offset just after the opening quote of key's string value.
+func jsonStringFieldStart(raw []byte, key string) int {
+	i := bytes.Index(raw, []byte(`"`+key+`"`))
+	if i < 0 {
+		return -1
+	}
+	j := i + len(key) + 2
+	for j < len(raw) && isJSONSpace(raw[j]) {
+		j++
+	}
+	if j >= len(raw) || raw[j] != ':' {
+		return -1
+	}
+	j++
+	for j < len(raw) && isJSONSpace(raw[j]) {
+		j++
+	}
+	if j >= len(raw) || raw[j] != '"' {
+		return -1
+	}
+	return j + 1
+}
+
+func isJSONSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
 
 // TurnErrorResumesSaid: a line read said whether Claude Code goes on by itself after its limit (its notices, a
 // message typed, a reply, another error). False when none did: the lines read start after its notice (a tail of the
@@ -64,6 +135,35 @@ func (m *Meta) TurnErrorResumesSaid() bool { return m.resumesSaid }
 // evidence of success. The reply itself stays in the transcript; this is only the latest turn's outcome.
 func (m *Meta) TurnSucceeded() bool {
 	return !m.Codex && m.TurnClosed && m.turnSucceeded && m.TurnError == ""
+}
+
+// ClaudeTurnHasProgress requires a visible reply or tool call to the current
+// input. The retry counters alone can include an abandoned branch, a previous
+// command or a proxy's thinking displayed as text. Use the parsed items after
+// branch filtering and check the file again before authorizing Escape.
+func (f *File) ClaudeTurnHasProgress() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tree == nil || len(f.partial) != 0 || f.meta.Codex || !f.meta.TurnOpen || !f.meta.turnProgress || f.meta.TurnError != "" {
+		return false
+	}
+	reply := ""
+	for i := len(f.items) - 1; i >= 0; i-- {
+		it := &f.items[i]
+		if it.Wake || it.Role == "user" && !it.Queued && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
+			// Older transcripts without parent links still have the visible item order.
+			return reply != "" && !it.Withdrawn && (f.tree.up[reply] == "" || f.tree.under(reply, uuidOf(it.ID))) && f.currentOnDisk()
+		}
+		if reply != "" || it.Role != "assistant" || it.Model == "<synthetic>" {
+			continue
+		}
+		if it.Kind == proto.KindToolUse || it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "" && !assistantwire.CutOff(it.Text) {
+			if line := uuidOf(it.ID); f.tree.replies[line] {
+				reply = line
+			}
+		}
+	}
+	return false
 }
 
 func (m *Meta) clearTurnError() {

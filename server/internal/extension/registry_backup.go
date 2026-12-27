@@ -174,6 +174,9 @@ func writeTarGz(w io.Writer, root string) (files int, err error) {
 		if err != nil || rel == "." {
 			return err
 		}
+		if !d.IsDir() && d.Name() == "stage1-snapshot.json.gz" {
+			return nil
+		}
 		if rel == DataCacheDir {
 			if d.IsDir() {
 				return fs.SkipDir

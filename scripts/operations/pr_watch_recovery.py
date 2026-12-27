@@ -45,18 +45,22 @@ def reclaim_worktrees(checkout, state_file, protected=(), older_than=86400, stat
         keep = {Path(path).resolve(strict=False) for path in protected}
         candidates = []
         for name, lease in leases.items():
-            if name.endswith("-base-check"):
+            is_orphan_companion = name.endswith("-base-check")
+            if is_orphan_companion and name[:-len("-base-check")] in leases:
                 continue
             try:
                 path = owned_path(state_file, name)
-                companion = Path(str(path) + "-base-check")
-                companion_lease = leases.get(str(companion))
+                companion = None if is_orphan_companion else Path(str(path) + "-base-check")
+                companion_lease = None if companion is None else leases.get(str(companion))
+                parent_worktree = Path(str(path)[:-len("-base-check")]) if is_orphan_companion else None
                 age_leases = (lease,) if companion_lease is None else (lease, companion_lease)
                 expired = all(time.time() - float(item.get("heartbeat", 0)) >= older_than
                               for item in age_leases)
             except (WatchError, TypeError, ValueError, OSError):
                 continue
-            if (path in keep or companion in keep or lease.get("active")
+            if (path in keep or (companion is not None and companion in keep)
+                    or (parent_worktree is not None and parent_worktree in keep)
+                    or lease.get("active")
                     or companion_lease is not None and companion_lease.get("active")
                     or repo is not None and (lease.get("repository") != repo or companion_lease is not None and companion_lease.get("repository") not in (None, repo))
                     or not expired):
@@ -66,39 +70,43 @@ def reclaim_worktrees(checkout, state_file, protected=(), older_than=86400, stat
             return 0
         removed = 0
         for path in candidates:
-            companion = Path(str(path) + "-base-check")
+            is_orphan_companion = path.name.endswith("-base-check")
+            companion = None if is_orphan_companion else Path(str(path) + "-base-check")
+            parent_worktree = Path(str(path)[:-len("-base-check")]) if is_orphan_companion else None
             lease = leases.get(str(path), {})
-            companion_lease = leases.get(str(companion))
+            companion_lease = None if companion is None else leases.get(str(companion))
             try:
                 age_leases = (lease,) if companion_lease is None else (lease, companion_lease)
                 expired = all(time.time() - float(item.get("heartbeat", 0)) >= older_than
                               for item in age_leases)
             except (TypeError, ValueError, OSError):
                 continue
-            if (path in keep or companion in keep or lease.get("active")
+            if (path in keep or (companion is not None and companion in keep)
+                    or (parent_worktree is not None and parent_worktree in keep)
+                    or lease.get("active")
                     or companion_lease is not None and companion_lease.get("active")
                     or repo is not None and (lease.get("repository") != repo or companion_lease is not None and companion_lease.get("repository") not in (None, repo))
                     or not expired):
                 continue
             try:
-                existed = path.exists() or companion.exists()
-                if companion.exists():
+                existed = path.exists() or (companion is not None and companion.exists())
+                if companion is not None and companion.exists():
                     remove_worktree(checkout, state_file, companion)
                 if path.exists():
                     remove_worktree(checkout, state_file, path)
-                if not path.exists() and not companion.exists():
+                if not path.exists() and (companion is None or not companion.exists()):
                     leases.pop(str(path), None)
-                    leases.pop(str(companion), None)
+                    if companion is not None:
+                        leases.pop(str(companion), None)
                     if existed:
                         removed += 1
-                    if state is not None:
-                        try:
-                            atomic_leases(state_file, current)
-                        except OSError:
-                            # The confirmed removal still freed storage. Keep
-                            # the in-memory lease cleanup for the next write;
-                            # a metadata outage must not undo that recovery.
-                            pass
+                    try:
+                        atomic_leases(state_file, current)
+                    except OSError:
+                        # The confirmed removal still freed storage. Keep
+                        # the in-memory lease cleanup for the next write;
+                        # a metadata outage must not undo that recovery.
+                        pass
             except (WatchError, OSError):
                 continue
         run(["git", "worktree", "prune", "--expire", "now"], cwd=checkout, timeout=90)
@@ -108,22 +116,68 @@ def reclaim_worktrees(checkout, state_file, protected=(), older_than=86400, stat
             state.lock.release()
 
 
+def _gitdir_target(admin_dir):
+    pointer = admin_dir / "gitdir"
+    if not pointer.is_file() or pointer.is_symlink():
+        return None
+    try:
+        raw = pointer.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not raw:
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        target = admin_dir / target
+    return target.resolve(strict=False)
+
+
 def registration_path(checkout, candidate):
-    """Resolve only this checkout's own administrative worktree file."""
+    """Resolve only this checkout's own administrative worktree directory."""
     common_text = checked(["git", "rev-parse", "--git-common-dir"], cwd=checkout).strip()
     common = (Path(checkout).resolve() / common_text).resolve() if not Path(common_text).is_absolute() else Path(common_text).resolve()
-    destination = common / "worktrees" / candidate.name
-    if not destination.exists():
-        return None
+    worktrees_dir = (common / "worktrees").resolve(strict=False)
+    expected_marker = (candidate / ".git").resolve(strict=False)
+
     marker = candidate / ".git"
-    if marker.is_file() and not marker.is_symlink():
-        text = marker.read_text(encoding="utf-8").strip()
-        if text.startswith("gitdir: "):
-            referenced = Path(text[len("gitdir: "):])
+    if marker.is_symlink():
+        raise WatchError("worktree registration does not match the owned checkout")
+    if marker.is_file():
+        try:
+            lines = marker.read_text(encoding="utf-8").splitlines()
+        except UnicodeDecodeError as exc:
+            raise WatchError("worktree registration does not match the owned checkout") from exc
+        first = lines[0].strip() if lines else ""
+        if first.startswith("gitdir: "):
+            raw_ref = first[len("gitdir: "):].strip()
+            if not raw_ref:
+                raise WatchError("worktree registration does not match the owned checkout")
+            referenced = Path(raw_ref)
             if not referenced.is_absolute():
                 referenced = candidate / referenced
-            if referenced.resolve(strict=False) != destination.resolve(strict=False):
+            resolved_ref = referenced.resolve(strict=False)
+            if resolved_ref.parent != worktrees_dir:
                 raise WatchError("worktree registration does not match the owned checkout")
+            if not resolved_ref.exists():
+                return None
+            target = _gitdir_target(resolved_ref)
+            if target is not None and target != expected_marker:
+                raise WatchError("worktree registration does not match the owned checkout")
+            return resolved_ref
+
+    if worktrees_dir.is_dir() and not worktrees_dir.is_symlink():
+        for entry in sorted(worktrees_dir.iterdir()):
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if _gitdir_target(entry) == expected_marker:
+                return entry.resolve(strict=False)
+
+    destination = worktrees_dir / candidate.name
+    if not destination.exists():
+        return None
+    target = _gitdir_target(destination)
+    if target is not None and target != expected_marker:
+        return None
     return destination
 
 
@@ -141,6 +195,7 @@ def remove_worktree(checkout, state_file, path):
             # A missing registration is the only case where a directory can be
             # residual debris. Prune stale metadata, then verify once more.
             run(["git", "worktree", "prune", "--expire", "now"], cwd=checkout, timeout=90)
+            registration = registration_path(checkout, candidate)
             if registration is not None and registration.exists():
                 raise WatchError("worktree registration remains after pruning: " + bounded(result.stderr, 800))
             if candidate.exists():

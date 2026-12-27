@@ -237,8 +237,10 @@ type backgroundLostOpts struct { // requeue writes the durable outbox before cle
 
 func mergePendingSignalNewer(pending map[string]superviseSignal, g superviseSignal) {
 	if cur, ok := pending[g.id()]; !ok || g.At.After(cur.At) {
-		pending[g.id()] = g
-	} // older/equal never wins
+		pending[g.id()] = g.over(cur)
+	} else { // older/equal never wins
+		pending[g.id()] = cur.over(g)
+	}
 }
 func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web string, opts backgroundLostOpts) []superviseSignal {
 	if old == "" || old == to {
@@ -260,7 +262,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 	}
 	b.mu.Unlock()
 	moved := 0
-	title := "" // the name of to, for a hand-over of the owner's words that moves there (relay_handover.go)
+	title := "" // the name of to, for a hand-over of the owner's words that moves there (relayfold/handover.go)
 	if to != "" {
 		title = short(to)
 		if cfg := s.settings(ctx); cfg.MachineID != "" {
@@ -291,11 +293,10 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			head := r.st.Queue[old][0]
 			deferOcc = goneCardOccurrence{sampled: true, card: head.Card, at: head.At, routed: head.CardRouted, createdAt: head.CardCreatedAt}
 			if head.Card != "" && head.CardCreatedAt.IsZero() {
-				s.fleet.mu.Lock() // r.mu -> fleet.mu, the order drainHeldRelays already uses
-				if p := s.fleet.interactions[head.Card]; p != nil {
-					deferOcc.createdAt = p.ix.CreatedAt
+				// r.mu -> fleet.mu, the order drainHeldRelays already uses
+				if v, ok := s.fleet.cardView(head.Card); ok {
+					deferOcc.createdAt = v.Ix().CreatedAt
 				}
-				s.fleet.mu.Unlock()
 			}
 		}
 	}
@@ -337,14 +338,14 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			if goneDestResolvedHook != nil {
 				goneDestResolvedHook()
 			}
-			h.mu.Lock() // before the relay lock (handoverBook): hand-overs change before the queue saves
+			h.Mu.Lock() // before the relay lock (handoverBook): hand-overs change before the queue saves
 			r.mu.Lock()
 			s.fleet.mu.Lock()
 			curGen := s.fleet.cardOwnershipGen.Load()
 			s.fleet.mu.Unlock()
 			if curGen != gen && attempt < bgLostMigrateAttempts-1 {
 				r.mu.Unlock()
-				h.mu.Unlock()
+				h.Mu.Unlock()
 				continue
 			}
 			if curGen != gen { // bounded retries exhausted: never trust the stale resolution, force Main
@@ -395,7 +396,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 						retained = append(retained, msg)
 					}
 				}
-				s.handoversMovedLocked(handovers, to, title)
+				s.handovers.MovedLocked(handovers, to, title)
 				if to != "" {
 					var keptOld []relayMsg // messages whose atomic route move failed: stay on the old queue (no split)
 					for idx, msg := range oldQ {
@@ -482,7 +483,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 				delete(r.replacing, old)
 			}
 			r.mu.Unlock()
-			h.mu.Unlock()
+			h.Mu.Unlock()
 			// A card whose only independent reviewer is its own session is fail-closed: close it unanswered rather than
 			// self-approve. Done off the relay/handover locks. Pin the close to the blocked occurrence: a same-ID
 			// newer occurrence must survive.
@@ -563,9 +564,10 @@ func (s *Service) requeueBackgroundLostSignals(lost []superviseSignal) {
 		if b.sent[g.id()] == g.Key {
 			delete(b.sent, g.id())
 		}
-		if _, newer := b.pending[g.id()]; !newer {
-			b.pending[g.id()] = g
+		if cur, newer := b.pending[g.id()]; newer {
+			g = cur.over(g)
 		}
+		b.pending[g.id()] = g
 	}
 	// The closure reads b.pending under b.mu; retryDigestLocked also mutates b.timer under this same lock. This is the
 	// exact boundary backgroundStranded used (b.mu held across the durable outbox update and timer re-arm).
@@ -611,7 +613,7 @@ func (s *Service) backgroundThere(ctx context.Context, cfg Settings, id string) 
 	return !listed
 }
 func (s *Service) isPlaceholderBackground(machine string, c proto.Session) bool {
-	if c.LogicalPlaceholder || (c.Status == proto.StatusOffline && s.isLogicalOfflineRow(c)) {
+	if c.LogicalPlaceholder || (c.Status == proto.StatusOffline && s.logicalHistory().IsLogicalOfflineRow(c)) {
 		return true
 	}
 	if ns, ok := s.nodeSession(machine, c.SessionID); ok && ns.LogicalPlaceholder {
@@ -632,7 +634,10 @@ func (s *Service) backgroundReviewerAvailable(ctx context.Context, cfg Settings,
 	if ownershipReviewProbeHook != nil {
 		ownershipReviewProbeHook()
 	}
-	if id == "" || id == cfg.Main || s.isArchived(id) {
+	if id == "" || id == cfg.Main || s.archive().Has(id) {
+		return false
+	}
+	if !s.backgroundOn(cfg) || slices.Contains(s.background.backgroundRetiredIDs(), id) {
 		return false
 	}
 	home := s.canonical(cfg.MachineID)

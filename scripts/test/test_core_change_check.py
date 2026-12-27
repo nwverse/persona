@@ -30,7 +30,7 @@ class RuleTests(unittest.TestCase):
                       [CORE.replace(".go", "_test.go")], ["server/internal/hub/testdata/a.json"],
                       ["web/src/views/chat/Chat.test.tsx"], [],
                       # the default panel (tier panel) is not Core
-                      ["web/src/views/chat/ChatView.tsx", "web/src/App.tsx"], ["android/feature/agents/src/main/kotlin/A.kt"],
+                      ["web/src/views/shell/chat/ChatView.tsx", "web/src/App.tsx"], ["android/feature/agents/src/main/kotlin/A.kt"],
                       ["android/app/src/main/kotlin/A.kt", "apple/Persona/Views/Chat/ChatView.swift"],
                       # web/src/lib files that serve one page, menu or popover (the review of #14928)
                       ["web/src/lib/model-panel.ts", "web/src/lib/session-panel.ts", "web/src/lib/node-palette.ts",
@@ -43,6 +43,32 @@ class RuleTests(unittest.TestCase):
                        "web/src/lib/node-actions.ts"]):
             ok, message = self.ok(files)
             self.assertTrue(ok, (files, message))
+
+    def test_colocated_review_standard_alone_is_not_a_core_change(self):
+        # #39657: changing only a REVIEW.md (root or any depth) touches no tier-core path.
+        for f in ("REVIEW.md", "server/REVIEW.md", "native/app-core/REVIEW.md",
+                  "server/internal/assistant/rolepipeline/REVIEW.md", "web/REVIEW.md"):
+            ok, message = self.ok([f])
+            self.assertTrue(ok, (f, message))
+            self.assertIn("no tier-core path changed", message)
+            self.assertNotIn("tier-core file", message)
+            self.assertNotIn("`core-change`", message)
+            self.assertNotIn("## Why this must change the core", message)
+
+    def test_review_standard_with_a_core_file_still_counts(self):
+        ok, message = self.ok(["server/REVIEW.md", "server/main.go"])
+        self.assertTrue(ok)
+        self.assertIn("1 tier-core file changed", message)
+        self.assertIn("server/main.go", message)
+        self.assertNotIn("server/REVIEW.md", message)
+        self.assertIn("`core-change`", message)
+        self.assertIn("## Why this must change the core", message)
+        # Near-miss names are not exempt: each is a core change on its own.
+        for near in ("server/REVIEW.md.bak", "server/myREVIEW.md", "server/REVIEW.md.go", "server/REVIEW.md/foo.go"):
+            ok, message = self.ok([near])
+            self.assertIn("1 tier-core file changed", message, near)
+            self.assertIn(near, message)
+            self.assertIn("`core-change`", message)
 
     def test_core_change_no_longer_blocked_without_label(self):
         # #17195: a core change merges without the label; evaluate is advisory and always returns True.
@@ -70,6 +96,7 @@ class RuleTests(unittest.TestCase):
             ok, message = self.ok([CORE], labels, body)
             self.assertTrue(ok)
             self.assertTrue(message.splitlines()[0].startswith(first_prefix), message.splitlines()[0])
+            self.assertIn("extensions/<id>/", message)
             self.assertIn("nwverse/persona-extensions", message)
             self.assertIn("experimental", message)
             self.assertIn("builtin_standard", message)
@@ -82,7 +109,7 @@ class RuleTests(unittest.TestCase):
         self.assertIn("Extension-first triage (#34326)", message)
 
     def test_core_paths_named_even_without_label(self):
-        ok, message = self.ok(["web/src/views/chat/ChatView.tsx", "web/src/lib/model-config.ts"])
+        ok, message = self.ok(["web/src/views/shell/chat/ChatView.tsx", "web/src/lib/model-config.ts"])
         self.assertTrue(ok)
         self.assertIn("tier core", message)
         self.assertIn("web/src/lib/model-config.ts", message)

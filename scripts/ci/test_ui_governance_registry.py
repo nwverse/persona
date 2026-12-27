@@ -1,4 +1,5 @@
 """Core registry contracts and negative drift cases for #28869."""
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -14,6 +15,45 @@ ROOT = registry.ROOT
 class RegistryTests(unittest.TestCase):
     def test_live_registry(self):
         registry.check()
+
+    def test_generated_catalog_matches_and_detects_stale_projections(self):
+        gen = {
+            "schema_version": 1,
+            "regions": [
+                {
+                    "region_id": "core/composer.actions",
+                    "domain": "chat",
+                    "count_rule": "overflow",
+                    "entries": [
+                        {
+                            "id": "core/composer.example",
+                            "scopes": {
+                                "web:regular": {
+                                    "released": {"visibility": "hidden"},
+                                    "recommended": {"visibility": "hidden"},
+                                }
+                            },
+                        },
+                        {
+                            "id": "module/voice/dictation",
+                            "scopes": {
+                                "web:regular": {
+                                    "released": {"visibility": "pinned"},
+                                    "recommended": {"visibility": "pinned"},
+                                }
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+        row = "web:regular core/composer.actions core/composer.example=hidden module/voice/dictation=pinned"
+        for proj_path in (registry.PROJECTIONS, registry.NEW_PROJECTIONS):
+            files = {registry.parity.CATALOG_GEN: json.dumps(gen), proj_path: row}
+            policies = registry.placements(files)
+            self.assertEqual(policies["core/composer.actions", "module/voice/dictation"], {"web:regular": "pinned"})
+            with self.assertRaisesRegex(ValueError, "scoped Core defaults"):
+                registry.placements({**files, proj_path: row.replace("=hidden", "=more")})
 
     def test_navigation_owns_the_sidebar_and_overview(self):
         source = (ROOT / registry.parity.WEB).read_text(encoding="utf-8")

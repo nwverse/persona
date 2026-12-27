@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -12,36 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type emptyStartInput struct {
-	Type    string `json:"type"`
-	Message struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	} `json:"message"`
-}
-
-func emptyStartUserInputs(t *testing.T, stdin string) []emptyStartInput {
-	t.Helper()
-	var inputs []emptyStartInput
-	for line := range strings.SplitSeq(strings.TrimSpace(stdin), "\n") {
-		if line == "" {
-			continue
-		}
-		var input emptyStartInput
-		if err := json.Unmarshal([]byte(line), &input); err != nil {
-			t.Fatal(err)
-		}
-		if input.Type == "user" {
-			inputs = append(inputs, input)
-		}
-	}
-	return inputs
-}
 
 // Android allocates a conversation before draining its outbox. Allocation must not
 // consume a snapshot, acknowledge view errors, or send a context-only model turn.
@@ -270,7 +245,7 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 			const remainder = "The generic runtime must retain this split instruction section.\n"
 			// The remainder in both loaders' rule files, as assistant.prepare writes it: a non-Claude runtime such as dsh
 			// reads the .agents copy (#24135).
-			for runtimeDir, header := range map[string]string{".claude": "", ".agents": antigravityInstructionHeader} {
+			for runtimeDir, header := range map[string]string{".claude": "", ".agents": nodeassistant.AntigravityInstructionHeader} {
 				rules := filepath.Join(cwd, runtimeDir, "rules")
 				if err := os.MkdirAll(rules, 0o700); err != nil {
 					t.Fatal(err)

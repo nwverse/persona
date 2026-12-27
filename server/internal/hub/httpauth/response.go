@@ -8,12 +8,37 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
+// HeaderHubAuth marks a 401 written by the Hub's own credential-auth layer. An upstream proxy, WAF or SSO layer can
+// answer with the same status and a similar body; only this header tells web clients to forget a paired credential.
+const HeaderHubAuth = "X-Persona-Auth"
+const HubAuthRejected = "rejected"
+
+// NoteHubAuthStatus adds the marker to a securityError 401 and removes it from every other response, so a manager's
+// relayed response or an intermediary cannot forge it. The request logger calls this before writing the final status.
+func NoteHubAuthStatus(h http.Header, status int, securityFailure bool) {
+	if status == http.StatusUnauthorized && securityFailure {
+		h.Set(HeaderHubAuth, HubAuthRejected)
+		return
+	}
+	h.Del(HeaderHubAuth)
+}
+
+// SecurityLogPath keeps auth-failure logs to fixed protocol paths: arbitrary request paths can contain secrets supplied
+// by the caller. The WebSocket handshake path is useful operationally and contains no caller-supplied segment.
+func SecurityLogPath(requestPath string) string {
+	if requestPath == "/api/v1/ws" {
+		return requestPath
+	}
+	return "/api/"
+}
+
 // AuthMarks removes forged auth-refusal headers when the final headers actually leave gzip.
 func AuthMarks(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mark := &authRefusal{}
-		next.ServeHTTP(&markedWriter{ResponseWriter: w, mark: mark},
-			r.WithContext(context.WithValue(r.Context(), authRefusalKey{}, mark)))
+		mw := &markedWriter{ResponseWriter: w, mark: mark}
+		defer mw.head(true)
+		next.ServeHTTP(mw, r.WithContext(context.WithValue(r.Context(), authRefusalKey{}, mark)))
 	})
 }
 
@@ -34,7 +59,7 @@ func (m *markedWriter) head(final bool) {
 }
 
 func (m *markedWriter) WriteHeader(code int) {
-	m.head(code >= 200) // (an informational answer goes, and the final head is still to come)
+	m.head(code >= 200 || code == http.StatusSwitchingProtocols) // (an informational answer goes, and the final head is still to come)
 	m.ResponseWriter.WriteHeader(code)
 }
 
@@ -103,9 +128,15 @@ func (w *signedNoStoreWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// Flush delegates through ResponseController so streaming handlers that type-assert http.Flusher continue working.
+// Flush delegates through FlushError so streaming handlers that type-assert http.Flusher continue working.
 func (w *signedNoStoreWriter) Flush() {
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	_ = w.FlushError()
+}
+
+// FlushError enforces private, no-store before flushing and preserves underlying flush errors.
+func (w *signedNoStoreWriter) FlushError() error {
+	w.enforce()
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // Unwrap lets ResponseController and middleware reach the underlying Hijacker, Flusher, and NoteError.

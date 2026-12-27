@@ -6,11 +6,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { requestDirectWaiting, takeDirectWaitingRequest } from "../lib/direct-waiting";
-import { needsYouAutoOpen, setNeedsYouAutoOpen } from "../lib/needs-you-auto-open";
+import { needsYouAutoOpen } from "../lib/needs-you-auto-open";
+import { setNeedsYouAutoOpen } from "../lib/needs-you-auto-open-choice";
 import { refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
-import { PersonaRow } from "./SidebarRows";
-import { SidebarRail } from "./SidebarRail";
+import { PersonaRow } from "./shell/navigation/SidebarRows";
+import { SidebarRail } from "./shell/navigation/SidebarRail";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;

@@ -1,0 +1,9 @@
+{
+  "title": "任务汇报未送达主管",
+  "body": "{cause}未通过校验，已停止自动重试。请让 Agent 修正后重新发送汇报。",
+  "task_suffix": " 任务：{todo}。",
+  "report_suffix": " 报告 ID：{report}。",
+  "cause_delivery_pr": "交付的拉取请求",
+  "cause_pr_artifact": "作为验收依据的拉取请求",
+  "cause_arguments": "汇报内容"
+}

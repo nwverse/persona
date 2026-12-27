@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -84,8 +85,8 @@ func TestRuntimeAssistantEnvironmentCapable(t *testing.T) {
 	}
 	bin := n.assistantBin(cwd)
 	wantPath := bin + string(os.PathListSeparator) + os.Getenv("PATH")
-	if opGuardActive(n.dir) {
-		wantPath = bin + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), opGuardBinDir(n.dir))
+	if secgate.OpGuardActive(n.dir) {
+		wantPath = bin + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
 	}
 	if path := env["PATH"]; path != wantPath {
 		t.Fatalf("PATH %q does not match expected %q", path, wantPath)
@@ -800,9 +801,9 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	}
 
 	// 5. Overlapping different-instance preemption (external agy taking over from built-in agy) revokes the preempted instance's URLs.
-	n.runtimeHost.agy.mu.Lock()
-	n.runtimeHost.agy.instance = "agy-inst-2"
-	n.runtimeHost.agy.mu.Unlock()
+	n.runtimeHost.agy().mu.Lock()
+	n.runtimeHost.agy().instance = "agy-inst-2"
+	n.runtimeHost.agy().mu.Unlock()
 	workerMu.Lock()
 	workerEnv = nil
 	workerMu.Unlock()
@@ -857,7 +858,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 	}
 
 	n, hub := runtimeNodeOn(t, shared)
-	n.keeper = keeper
+	n.keeperState = keeper
 	t.Cleanup(func() { n.gates().close() })
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, true)

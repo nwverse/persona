@@ -1,5 +1,36 @@
 # Lessons: testing and validation
 
+- A local check's time limit must cover a cold start on a busy machine, or its timeouts say nothing about the change
+  (#42752). With three changed files, check-fast timed out in the privacy scan, `go vet ./...` and the hub's tests, so
+  Agents stopped using it. The scan read 66,000 files one at a time from a disk: a new worktree is never in the page
+  cache. Reading them first from several threads fixed most of that. Time a check in a new worktree, not only in a warm one.
+
+- A test that runs a deploy, switch or service-install script builds that script's environment from an allow list
+  (#42438): `environment()` in `scripts/test/test_persona_script_identity.py`, or `hub_environment()` in
+  `test_hub_switch_deploy.py` for `hub-systemd.sh`. Starting from `os.environ` and removing names misses some:
+  `PERSONA_HOME`, its former spelling, `_PERSONA_HUB_UNIT` and `XDG_CONFIG_HOME` each choose the program or the unit
+  directory the script uses, and the CI runner clears most of them, so only a developer's shell shows the leak.
+  Test the isolation with a decoy root whose program records that it was called.
+
+- When an upgrade drill goes back to an older release, compare the owner's settings, not the whole assistant profile
+  (#42316). Each Manager rewrites `feature_seen_stage` and `feature_kept_previous` for its own version when it starts,
+  so a whole-row comparison fails between releases even though nothing was lost. A recovery route can also answer 409
+  for a business reason. Check for the `app_too_old` code before calling it an admission refusal.
+
+- When a fixture writer moves packages, check the regeneration command as well as the file link (#42222).
+  A Go test filter can match no tests in the old package and still exit successfully. Check the test name
+  against the fixture's recorded source and the package that declares it.
+
+- In a `rapid` state machine (`t.Repeat`), make every action total: one that cannot be done does nothing (#41280). With
+  `t.Skip` in the actions a seed failed every time, but the shrunk case passed when it was replayed, and its output ended
+  before the failure. Give the model's types a `GoString`, or a case prints addresses. A property that states what the
+  code cannot know (here which workspace really is which) found six faults that fixed cases had missed, one of them only
+  after 15,000 rounds: search once with `-rapid.checks=100000`, then keep what it finds as named cases.
+- `t.Repeat` draws the actions whose names sort first more often: there "close" came three times as often as "rename",
+  so a default run of 100 rounds saw about ten renames and could miss that the pins do not follow. With the renames
+  first it sees 35, and the sixth fault turned up. Count once how often a default run gets to what the property is about,
+  and give those actions the first names (#41280).
+
 - In AGY functional tests, allow for the fake ACP process to start before asserting the contents of a native
   error page (#34392). Keep short waits explicit in latency tests and check that a late result reaches watchers.
   A Swarm progress log can precede delivery of the first session snapshot. Wait for the working row before
@@ -158,8 +189,6 @@
 
 - Run standalone release-worker tests on the oldest supported Python, including receipt verification and verified-artifact retries (#1077). Python 3.9 has no `hashlib.file_digest`; bounded reads into `hashlib.sha256` keep hashing portable without loading an APK into memory. Cover empty files and binary inputs spanning multiple chunks.
 
-Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
-
 - Fixed `time.Sleep` calls in `_test.go` files under `server/` and `sdk/go/` are ratcheted by `scripts/ci/sleep_ratchet.py` (baseline `scripts/ci/sleep_baseline.json`): a file's count may stay or fall, never rise, a new file starts at zero (a file git sees as moved keeps its entry under the new path), and `// sleep-ok: <reason>` on the call's line is the only escape. Prefer `testing/synctest`, a polling helper or a channel. Taking a sleep out does not need the baseline lowered in the same change: only a rise fails, and with a base a changed file may not rise above its count at the merge base either (`docs/operations/testing.md`, "Count ratchets"). When the strict direction failed a fall too, a forgotten lowering broke `main` again and again (#2761, #5635), and baseline edits were the commonest conflict between parallel PRs.
 
 - To keep a fake hub answer out (a press past `cardAnswerWait`), block it on a channel the test closes, not a fixed sleep (2026-11-11, #4274). The assistant's `fakeHub` runs app answers under its lock, so a held answer blocks every other fake call: close the channel before the test touches the hub again, and register the close with `t.Cleanup` so a failed assertion cannot leave it blocked (`heldAnswer` in `server/internal/assistant/feishu_answer_ended_test.go`). Then wait for the last effect of the late path (its note), not for a fixed time.
@@ -294,7 +323,6 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 
 - Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/ports.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
 - JVM loopback mocks have the same port-discovery exposure (#6181): an independent listener received a resident probe while unrelated MockWebServer tests timed out or counted an extra request. Run offline JVM-only suites in a private user/network namespace with its own loopback; keep test servers and clients together, without filtering requests or changing the resident node. Set `GRADLE_USER_HOME` and Java's `user.home` explicitly to the existing development directories: mapping the namespace UID to root otherwise makes the JVM choose an inaccessible root home even when the shell's `HOME` is unchanged. Database-backed native UI fixtures still need their real routed connectivity and are verified separately.
-- Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
 
 - Queued HTTP mocks need a private network when resident port discovery is active (2026-11-07, #5837). A probe can consume a MockWebServer response before the test's request, causing different tests to wait until their original read timeout. On Linux, run the same tests under `unshare -rn`, bring loopback up, and retain their assertions and deadlines; separate JVMs or lower worker counts do not isolate sockets. A mapped-root namespace also changes Java's default home, so set `-Duser.home` and `ANDROID_USER_HOME` to private temporary directories. Give it a private `GRADLE_USER_HOME` seeded with dependency caches but without lock files or daemon configuration: shared cache-lock coordination sockets are outside its network namespace. Inspect the current Gradle failure stage before reading test XML, which may be left over from a previous run. For offline Robolectric tests, provide cached public runtime jars through `robolectric.offline` and `robolectric.dependency.dir`; Gradle's `--offline` does not configure Robolectric's own resolver. Do not change production timeouts, filter away probe requests, or stop someone else's resident node.
 - Security acceptance covers only the source actually tested (2026-11-06, #2025). The normal Mac matrix verified #2778's exact sandbox. A candidate adding only `loaded != nil` duplicate protection in the content-process-exit callback still cannot inherit that matrix as tested evidence for its branch. Record source hash and diff; untested platforms retain fallback. A normal matrix is not infinite-loop or real OS-termination acceptance.
@@ -664,7 +692,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
   `kbEnd` closes for good, and test fixtures register `t.Cleanup(s.kbEnd)`, not `kbClose` (which stays reopenable,
   for the disconnected case and restart tests). A timer that already holds the engine still writes: the meeting
   fixture runs the attending feed on real timers, so its cleanup waits for the looks already running and lets none
-  start after (`trackAttendFeed` in `server/internal/modules/recording/fixtures_test.go`).
+  start after (`trackAttendFeed` in `server/internal/assistant/recording_fixture_test.go`).
 - It shows only under load (one in four shuffled package runs on a busy Mac; six processes of `-run '^TestMeeting'
   -count=20 -cpu=1` reproduce it every time). To find such a writer, give the fixture a directory whose cleanup, when
   `os.RemoveAll` fails, lists what is left (with modification times against the cleanup's start) and dumps every
@@ -1782,6 +1810,12 @@ that comparison lie:
   `run` without `pass`/`fail`/`skip`, and a goroutine leaked by an earlier test panics inside the next test. Check
   unfinished tests (and a `panic:` printed outside any test, as by `TestMain`) as well as failed ones; a `-skip` of
   the base-red test that started it hides all of these.
+- **A test that really execs a program that exits 0 ends its package as `ok`, with no unfinished test.** The program's
+  exit status becomes the test binary's, and test2json gives the final `pass` to the test that was running. The only
+  sign is that the package has no result of its own. One such test in `internal/hub` stopped the package at 319 of
+  3,121 tests and hid an earlier failure. `h.slot, h.upd = slot, newUpdater(h)` caused it: `newUpdater` runs before `h.slot` is set,
+  so it kept the real exec. `scripts/ci/server-shards.py` now fails such a run. Go itself panics on `os.Exit(0)` inside
+  a test, but has no guard for an exec.
 - **A `go` command can leave a process behind that recreates its `HOME`.** With telemetry in its default local mode,
   every `go` command starts a detached telemetry child (output to `/dev/null`, so it does not hold the caller's pipe)
   that nothing waits for; if it runs after the caller removed a temporary `HOME`, its `os.MkdirAll` creates
@@ -1795,3 +1829,41 @@ Adding a click handler in a test only proves that action discovery works. A mark
 without a handler, and a row can switch its existing icon based on membership without adding a view.
 Exercise both changes on the shipped row builders. Keep a style-only edit in the same test so that a
 broader detector cannot pass by flagging every icon change.
+
+## A subpackage test that imports the root compiles the root once more (#34675)
+
+Go builds the assistant root once for its own tests and once more for every subpackage whose external tests import
+it, because those tests are linked with the subpackage's test variant. At about a million lines each extra variant
+is a full compile in every test build of `server/internal`. Keep those tests in `<subpackage>/integration`, a
+test-only package next to the subpackage; the compiler then resolves the root once for all of them. `briefingadapt`
+still needs its in-package test scaffolding (`NewInstalledTestRunner` and the fakes behind it) extracted before its
+tests can move.
+
+## A guard that reads the whole server: measure before sharing its syntax trees (2026-12-27, #44270)
+
+`internal/archguard` took four and a half minutes, and type checking was not the main reason. More than half was one test
+running the nested extensions' own tests one after another, and most of that was one extension waiting for its files to reach
+the disk: the same test binary took 58 s on disk and 12 s in memory. A CPU profile shows none of this, since a
+process that waits uses no CPU; compare each test's elapsed time with the CPU time the run used first.
+
+- The server is 6.5 million lines, so keeping every file's syntax tree for all guards costs gigabytes. `sourceScan`
+  (`source_scan_test.go`) instead reads and parses a few files at a time and hands them over in the walk's order, so
+  findings keep their order.
+- Give `sourceScan` a text filter (`mentions`) only when the guard looks for identifiers, which Go writes one way only. A
+  string can be joined from several literals, so the to-do table's guard parses every file.
+- A regular expression over the whole tree can cost more than parsing it. Look for its fixed text first.
+- Ask `go list` once (`serverImportGraph`) and follow the imports in the process; one run per package adds up.
+- `TestDomainLayers` stays serial: it and `TestDomainTyped` hold the most memory, and side by side they took the package
+  from 2.9 GB to 5.3 GB.
+- A panic ends the run early and makes it look fast. Compare the list of tests that ran, not only the time.
+
+## An exit report is not the end of the runner (#44195)
+
+A runner reports its CLI's exit first, then writes its exit evidence and removes its files. Since #43165 the node passes
+that report on at once, and a stop that returned on it left the runner writing under `run/runners` while the test
+removed its home: `shortTempDir cleanup: … directory not empty`. How often depends on the disk, since the evidence is
+synced: none in 150 runs with `/tmp` in memory, one in ten on ext4. A stop that promises the process is gone therefore
+waits for two signals, `exited` and then `cleaned` (`ReportExit`, `W123StopAndWait`), and a process stays in
+`liveAssistants` until the second. To hold a real runner between the two in a test, connect to its control socket and
+say nothing: it waits for that controller before it cleans up (`end_runner_test.go` in
+`server/internal/node/integration/sessionops`). A longer run on a fast disk proves nothing.

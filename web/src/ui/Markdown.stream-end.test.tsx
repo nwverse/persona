@@ -2,15 +2,15 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { linkHref } from "../lib/links";
+import { linkHref } from "../lib/link-more";
 import { Markdown, MermaidDiagram } from "./Markdown";
 import { loadReplyImages } from "./reply-images-lazy";
 
 vi.mock("./Mermaid", () => ({ MermaidBlock: ({ code }: { code: string }) => <figure>{code}</figure> }));
 
 const motion = vi.hoisted(() => ({ on: true }));
-vi.mock("./stream/motion", async (orig) => ({
-  ...(await orig<typeof import("./stream/motion")>()),
+vi.mock("./stream/reply-motion", async (orig) => ({
+  ...(await orig<typeof import("./stream/reply-motion")>()),
   useReplyMotion: () => motion.on,
 }));
 

@@ -30,7 +30,7 @@ func larkItem(h *inboxHub, feed string) *InboxItem {
 	h.Service.inbox.mu.Lock()
 	defer h.Service.inbox.mu.Unlock()
 	for _, it := range h.Service.inbox.items {
-		if it.Lark != nil && it.Lark.FeedID == feed && it.open() {
+		if it.Lark != nil && it.Lark.FeedID == feed && it.Open() {
 			return it
 		}
 	}
@@ -52,7 +52,7 @@ func TestInboxChainFromArrivalToReply(t *testing.T) {
 		t.Fatal("no item")
 	}
 	h.Service.inbox.mu.Lock()
-	got := it.listed()
+	got := it.Listed()
 	h.Service.inbox.mu.Unlock()
 	if len(got.Chain) != 2 || got.Chain[0].Kind != ChainReceived || got.Chain[1].Kind != ChainTriaged {
 		t.Fatalf("chain: %+v", got.Chain)
@@ -138,7 +138,7 @@ func TestInboxChainSynthesizedForOldItems(t *testing.T) {
 	at := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
 	old := &InboxItem{ID: "mail:a:t:7", Source: "mail", Kind: KindMail, Title: "合同", Sender: "法务", Count: 2, Last: "8",
 		StartedAt: at, UpdatedAt: at.Add(time.Hour), Tier: TierAction, Reason: "要你确认", Mail: &InboxMail{AccountID: "a", UIDs: []uint32{7, 8}}}
-	c := old.listed()
+	c := old.Listed()
 	if len(c.Chain) != 2 || c.Chain[0].Text != "收到 2 封邮件 · 法务" || c.Chain[0].Link.UID != 7 || c.Chain[1].Detail != "需要你 · 要你确认" ||
 		c.Status != StatusAction {
 		t.Fatalf("synthesized: %+v status %q", c.Chain, c.Status)
@@ -177,32 +177,6 @@ func TestInboxChainMail(t *testing.T) {
 	if e.Count != 1 || e.Link.UID != 5 || len(e.Messages) != 1 || e.Messages[0].Sender != "wang@example.com" || e.Messages[0].Text != "补充" ||
 		e.Text != "收到 1 封邮件 · wang@example.com" {
 		t.Fatalf("second batch: %+v", e)
-	}
-}
-
-func TestInboxStatus(t *testing.T) {
-	done := time.Now()
-	cases := []struct {
-		name string
-		it   InboxItem
-		want string
-	}{
-		{"untriaged", InboxItem{}, StatusAction},
-		{"fyi", InboxItem{Tier: TierFYI}, StatusFYI},
-		{"noise", InboxItem{Tier: TierNoise, Handling: &InboxHandling{State: HandlingLooking}}, StatusNoise},
-		{"looking", InboxItem{Tier: TierAction, Handling: &InboxHandling{State: HandlingLooking}}, StatusWorking},
-		{"urgent looking", InboxItem{Tier: TierAction, Urgent: true, Handling: &InboxHandling{State: HandlingLooking}}, StatusAction},
-		{"agent", InboxItem{Tier: TierAction, Handling: &InboxHandling{State: HandlingAgent}}, StatusWorking},
-		{"waiting", InboxItem{Tier: TierAction, Urgent: true, Handling: &InboxHandling{State: HandlingWaiting}}, StatusWorking},
-		{"failed", InboxItem{Tier: TierAction, Handling: &InboxHandling{State: HandlingFailed}}, StatusAction},
-		{"suggestion", InboxItem{Tier: TierAction, Handling: &InboxHandling{State: HandlingDone}, Suggestion: &InboxSuggestion{Kind: SuggestReply}}, StatusAction},
-		{"conclusion", InboxItem{Tier: TierFYI, Handling: &InboxHandling{State: HandlingDone}, Suggestion: &InboxSuggestion{Kind: SuggestConclusion}}, StatusFYI},
-		{"done", InboxItem{Tier: TierAction, DoneAt: &done}, ""},
-	}
-	for _, c := range cases {
-		if got := c.it.status(); got != c.want {
-			t.Errorf("%s: %q, want %q", c.name, got, c.want)
-		}
 	}
 }
 

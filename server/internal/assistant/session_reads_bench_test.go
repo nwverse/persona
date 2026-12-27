@@ -165,8 +165,10 @@ func readsGoldenFleet(t *testing.T) *Service {
 			UpdatedAt: at, LastText: "Finished."},
 		{SessionID: "plain", Agent: "claude", Cwd: "/code/other", Status: proto.StatusDone, Title: "Other", UpdatedAt: at},
 	}
+	list[1].SetAgentIntroduced(true) // only a worker an Agent started folds under its tab's lead (#42305)
 	s.devs.(*fleetDevs).setSessions("mac", list)
 	ctx := context.Background()
+	s.agentPrefs().LoadPromoted(ctx) // as at startup: an unread worker read before it starts a background pass
 	b := &s.agentArchives
 	if err := b.lock(ctx); err != nil {
 		t.Fatal(err)

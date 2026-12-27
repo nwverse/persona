@@ -1,0 +1,12 @@
+@media (width >= 64rem) {
+  [data-side-panel][data-panel-expanded] {
+    width: calc(var(--panel-room) + var(--panel-gap, 0px));
+    /* Grow over the chat and the gap while the panel takes the same room in the shell's flex layout. */
+    margin-left: calc(var(--panel-w) - var(--panel-room));
+  }
+
+  /* SidePanel.tsx sets it on the shell: a :has() there would make a change anywhere restyle the page (#38721). */
+  [data-app-shell][data-main-covered] > main {
+    visibility: hidden;
+  }
+}

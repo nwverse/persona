@@ -17,13 +17,21 @@ const (
 	extensionStorageDocumentMost  = 12 << 20
 	extensionStorageAggregateMost = 128 << 20
 	extensionStorageSpacesMost    = 512
+	// extensionLockTimeoutSQL bounds lock waits inside extension storage and managed secrets
+	// transactions below extmgr's 5s Go RPC context deadline so Postgres returns 55P03 and
+	// keeps the pooled connection reusable instead of triggering pgconn.asyncClose().
+	extensionLockTimeoutSQL = `SET LOCAL lock_timeout = '2000ms'`
+	// builtinStopShellPrefix records in the same transaction that the owner removed the active installation of a
+	// built-in slot (including a verified market successor). The next bootstrap recreates the disabled stop shell
+	// instead of treating the empty slot as a fresh install: no default row for a new user, no legacy reimport.
+	builtinStopShellPrefix = "migrations.builtin_stop_shell."
 )
 
 // One fixed transaction lock protects aggregate quotas across manager processes.
 // Live callers first hold their installation's plugins row. A purge of a
-// detached space takes only this lock and never locks a live installation. ExtensionStorage then
-// locks its own active space and takes this lock only right before its first
-// write, so read-only calls never wait for it. Restore and uninstall take it
+// detached space takes only this lock and never locks a live installation. ExtensionStorage
+// writes its own active space first and takes this lock only for the quota check and
+// commit, so a large document never holds up other installations. Restore and uninstall take it
 // before their space rows, but those are retained rows or the same installation's
 // active row, which another installation's ExtensionStorage never locks.
 func storageBudget(ctx context.Context, tx pgx.Tx) error {
@@ -35,7 +43,12 @@ func storageBudget(ctx context.Context, tx pgx.Tx) error {
 // under the global lock never turns the stored documents back into text.
 const storageBudgetSQL = `SELECT coalesce(sum(state_bytes),0),count(*) FROM extension_storage_spaces`
 
+// checkStorageBudget locks before it sums: the sum's snapshot then holds every write checked earlier, so the last
+// of several concurrent writers sees them all.
 func checkStorageBudget(ctx context.Context, tx pgx.Tx) error {
+	if err := storageBudget(ctx, tx); err != nil {
+		return err
+	}
 	var bytes, count int64
 	if err := tx.QueryRow(ctx, storageBudgetSQL).Scan(&bytes, &count); err != nil {
 		return err
@@ -46,17 +59,22 @@ func checkStorageBudget(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
-func (database *DB) BootstrapBuiltin(ctx context.Context, row extension.Record, marker string, build func(pgx.Tx) (bool, json.RawMessage, error), retire func(context.Context, pgx.Tx) error) error {
-	return database.bootstrapBuiltin(ctx, row, marker, build, retire, nil)
+// buildBuiltin imports a one-time migration. enabled is the switch the row or memory registration keeps;
+// persist says the slot has an explicit owner choice or legacy data worth a row; data is the imported storage
+// document (nil when there is none). Fresh defaults return persist false and write no row.
+type buildBuiltin func(tx pgx.Tx) (enabled, persist bool, data json.RawMessage, err error)
+
+func (database *DB) BootstrapBuiltin(ctx context.Context, row extension.Record, marker string, build buildBuiltin, retire func(context.Context, pgx.Tx) error) (inserted, enabled bool, err error) {
+	return database.bootstrapBuiltin(ctx, row, marker, false, build, retire, nil)
 }
 
-func (database *DB) bootstrapBuiltin(ctx context.Context, row extension.Record, marker string, build func(pgx.Tx) (bool, json.RawMessage, error), retire func(context.Context, pgx.Tx) error, adopt func(pgx.Tx) error) error {
+func (database *DB) bootstrapBuiltin(ctx context.Context, row extension.Record, marker string, defaultEnabled bool, build buildBuiltin, retire func(context.Context, pgx.Tx) error, adopt func(pgx.Tx) error) (inserted, enabled bool, err error) {
 	lease := database.WriterLease()
 	if lease == nil || database.sets == HubSet {
-		return ErrWriterLeaseLost
+		return false, false, ErrWriterLeaseLost
 	}
 	if !row.TrustedBuiltin() || row.Source != extension.SourceBuiltin || !row.NewInstallation || marker == "" {
-		return extension.ErrIdentity
+		return false, false, extension.ErrIdentity
 	}
 	nameTaken := errors.New("built-in name held by another installation")
 	finish := func(tx pgx.Tx) error {
@@ -65,7 +83,8 @@ func (database *DB) bootstrapBuiltin(ctx context.Context, row extension.Record, 
 		}
 		return database.checkWriterLeaseTx(ctx, tx, lease)
 	}
-	err := database.Transaction(ctx, func(tx pgx.Tx) error {
+	enabled = defaultEnabled
+	err = database.Transaction(ctx, func(tx pgx.Tx) error {
 		if err := database.checkWriterLeaseTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -74,9 +93,10 @@ func (database *DB) bootstrapBuiltin(ctx context.Context, row extension.Record, 
 			return err
 		}
 		owner := row
-		err = tx.QueryRow(ctx, `SELECT id, COALESCE(NULLIF(public_id,''),id), source, installed_at, origin, market_key, builtin_predecessor
+		var rowEnabled bool
+		err = tx.QueryRow(ctx, `SELECT id, COALESCE(NULLIF(public_id,''),id), source, installed_at, origin, market_key, builtin_predecessor, enabled
 			FROM plugins WHERE id=$1 OR public_id=$1 OR id=(SELECT plugin FROM plugin_identities WHERE name=$1) FOR UPDATE`, row.ID).
-			Scan(&owner.StorageID, &owner.ID, &owner.Source, &owner.InstalledAt, &owner.Origin, &owner.MarketKey, &owner.BuiltinPredecessor)
+			Scan(&owner.StorageID, &owner.ID, &owner.Source, &owner.InstalledAt, &owner.Origin, &owner.MarketKey, &owner.BuiltinPredecessor, &rowEnabled)
 		if err == nil {
 			if owner.ID != row.ID || !owner.TrustedBuiltin() {
 				return nameTaken
@@ -86,45 +106,71 @@ func (database *DB) bootstrapBuiltin(ctx context.Context, row extension.Record, 
 					return err
 				}
 			}
+			enabled = rowEnabled
 			return finish(tx)
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		var data json.RawMessage
-		row.Enabled = false
-		if first.RowsAffected() != 0 {
-			row.Enabled, data, err = build(tx)
+		var purged bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM settings WHERE key=$1)`, builtinStopShellPrefix+row.ID).Scan(&purged); err != nil {
+			return err
+		}
+		if purged {
+			// The owner explicitly removed this built-in's active installation. Recreate the disabled persisted
+			// row: no legacy import, no memory-only resurrection. Its normal nonzero revision lets a later verified
+			// handoff update the shell with compare-and-swap like any other existing installation.
+			row.Enabled = false
+			if err := putExtension(ctx, tx, row); err != nil {
+				return err
+			}
+			inserted, enabled = true, false
+			return finish(tx)
+		}
+		firstClaim := first.RowsAffected() != 0
+		if firstClaim {
+			var persist bool
+			var data json.RawMessage
+			enabled, persist, data, err = build(tx)
 			if err != nil {
 				return err
 			}
-		}
-		if err := putExtension(ctx, tx, row); err != nil {
-			return err
-		}
-		if data != nil {
-			if err := storageBudget(ctx, tx); err != nil {
-				return err
+			// A fresh default has no owner choice and no legacy data: the compiled built-in stays in memory and
+			// its first owner edit inserts the row. An explicit old choice or an import still migrates once.
+			if persist || data != nil {
+				row.Enabled = enabled
+				if err := putExtension(ctx, tx, row); err != nil {
+					return err
+				}
+				inserted = true
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO extension_storage_spaces(id,plugin,extension_key,installed_at,state)
-				VALUES($1,$2,$2,$3,$4)`, rand.Text(), row.ID, row.InstalledAt, []byte(data)); err != nil {
-				return err
-			}
-			if err := checkStorageBudget(ctx, tx); err != nil {
-				return err
+			if data != nil {
+				if _, err := tx.Exec(ctx, `INSERT INTO extension_storage_spaces(id,plugin,extension_key,installed_at,state)
+					VALUES($1,$2,$2,$3,$4)`, rand.Text(), row.ID, row.InstalledAt, data); err != nil {
+					return err
+				}
+				if err := checkStorageBudget(ctx, tx); err != nil {
+					return err
+				}
 			}
 		}
 		return finish(tx)
 	})
 	if errors.Is(err, nameTaken) {
-		return nil
+		// The conflicting package keeps its slot; Load reads and isolates it. No default row was written and the
+		// migration claim rolled back, so a later start retries after the owner removes the conflict.
+		return false, false, nil
 	}
-	return err
+	if err != nil {
+		return false, false, err
+	}
+	return inserted, enabled, nil
 }
 
 // VisitExtensionArchives is for host-owned read routes only. Never attach
 // a retired space to a runtime or infer its origin from the public ID.
 func (d *DB) VisitExtensionArchives(ctx context.Context, id, key string, generation *time.Time, visit func(json.RawMessage, *extension.StoragePermission) error) error {
+	ctx = WithRole(ctx, PoolExtension) // it reads whole documents
 	// The retained fingerprint covers the exact market origin and signing
 	// key. Include earlier official keys so rotation preserves old links.
 	markets, err := d.pool.Query(ctx, `SELECT id,spec FROM plugin_markets WHERE EXISTS
@@ -179,7 +225,7 @@ func (database *DB) DormantBuiltinStorage(ctx context.Context, row extension.Rec
 		return nil, extension.ErrStorageDenied
 	}
 	var raw json.RawMessage
-	err := database.QueryRow(ctx, `SELECT s.state FROM plugins p LEFT JOIN extension_storage_spaces s
+	err := database.QueryRow(WithRole(ctx, PoolExtension), `SELECT s.state FROM plugins p LEFT JOIN extension_storage_spaces s
 		ON s.plugin=p.id AND s.installed_at=p.installed_at AND NOT s.retained
 		WHERE p.id=$1 AND COALESCE(NULLIF(p.public_id,''),p.id)=$1 AND p.installed_at=$2 AND p.updated_at=$3
 		AND NOT p.enabled AND p.source=$4 AND p.granted_digest=$5`, row.ID, row.InstalledAt, row.UpdatedAt, row.Source, row.GrantedDigest).Scan(&raw)
@@ -198,12 +244,37 @@ func storageRollback(tx pgx.Tx) {
 	_ = tx.Rollback(ctx)
 }
 
-func storageOwner(ctx context.Context, tx pgx.Tx, scope extension.StorageScope) error {
+// beginStorage opens a storage transaction on the extension pool. Its lock waits end before a caller's 5s deadline
+// whichever pool serves it, restore and purge included.
+func (d *DB) beginStorage(ctx context.Context) (pgx.Tx, error) {
+	tx, err := d.pool.Begin(WithRole(ctx, PoolExtension))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
+		storageRollback(tx)
+		return nil, err
+	}
+	return tx, nil
+}
+
+const storageOwnerSQL = `SELECT COALESCE(NULLIF(p.public_id,''),p.id), p.installed_at, p.updated_at, p.enabled, p.granted`
+
+func storageOwner(ctx context.Context, tx pgx.Tx, scope extension.StorageScope, forUpdate bool) error {
+	lockClause := ` FOR SHARE`
+	if forUpdate {
+		lockClause = ` FOR UPDATE`
+	}
+	return scanStorageOwner(tx.QueryRow(ctx, storageOwnerSQL+` FROM plugins p WHERE p.id=$1`+lockClause, scope.Plugin), scope)
+}
+
+// scanStorageOwner checks a storageOwnerSQL row against scope; more receives the columns selected after it.
+func scanStorageOwner(row pgx.Row, scope extension.StorageScope, more ...any) error {
 	var publicID string
 	var installed, updated time.Time
 	var enabled bool
 	var granted json.RawMessage
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(public_id,''),id), installed_at, updated_at, enabled, granted FROM plugins WHERE id=$1 FOR UPDATE`, scope.Plugin).Scan(&publicID, &installed, &updated, &enabled, &granted); err != nil {
+	if err := row.Scan(append([]any{&publicID, &installed, &updated, &enabled, &granted}, more...)...); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return extension.ErrStorageScope
 		}
@@ -240,12 +311,15 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 	if scope.Plugin == "" || scope.PublicID == "" || scope.Run == "" || scope.InstalledAt.IsZero() || scope.Granted == nil && !scope.Start || !json.Valid(initial) {
 		return nil, extension.ErrStorageDenied
 	}
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.beginStorage(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer storageRollback(tx)
-	if err := storageOwner(ctx, tx, scope); err != nil {
+	// Start (initial space creation and run-epoch replacement) takes FOR UPDATE on
+	// plugins so concurrent initialization cannot collide on unique space creation
+	// or race against OpenManagedSecrets of an old run; steady-state calls take FOR SHARE.
+	if err := storageOwner(ctx, tx, scope, scope.Start); err != nil {
 		return nil, err
 	}
 	var id, previousRun string
@@ -254,15 +328,21 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 	err = tx.QueryRow(ctx, `SELECT id, runtime, state FROM extension_storage_spaces WHERE plugin=$1 AND installed_at=$2 AND NOT retained FOR UPDATE`, scope.Plugin, scope.InstalledAt).Scan(&id, &previousRun, &data)
 	if errors.Is(err, pgx.ErrNoRows) {
 		id, data, wrote = rand.Text(), initial, true
-		if err = storageBudget(ctx, tx); err == nil {
-			_, err = tx.Exec(ctx, `INSERT INTO extension_storage_spaces(id,plugin,extension_key,installed_at,state) VALUES($1,$2,$3,$4,$5)`, id, scope.Plugin, scope.PublicID, scope.InstalledAt, []byte(data))
-		}
+		_, err = tx.Exec(ctx, `INSERT INTO extension_storage_spaces(id,plugin,extension_key,installed_at,state) VALUES($1,$2,$3,$4,$5)`, id, scope.Plugin, scope.PublicID, scope.InstalledAt, []byte(data))
 	}
 	if err != nil {
 		return nil, err
 	}
+	if err := checkHealthMigrationWriteFenceTx(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	if !scope.Start && previousRun != scope.Run {
 		return nil, extension.ErrStorageScope
+	}
+	if scope.Start && previousRun != scope.Run {
+		if err := discardExtensionRecordStagingTx(ctx, tx, id); err != nil {
+			return nil, err
+		}
 	}
 	next, result, changed, err := update(data, previousRun)
 	if err != nil {
@@ -272,12 +352,7 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 		if len(next) > extensionStorageDocumentMost || !json.Valid(next) {
 			return nil, extension.ErrStorageQuota
 		}
-		if !wrote {
-			if err := storageBudget(ctx, tx); err != nil {
-				return nil, err
-			}
-			wrote = true
-		}
+		wrote = true
 		if _, err := tx.Exec(ctx, `UPDATE extension_storage_spaces SET state=$1,runtime=$2,revision=revision+1 WHERE id=$3`, []byte(next), scope.Run, id); err != nil {
 			return nil, err
 		}
@@ -292,6 +367,63 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 		return nil, err
 	}
 	return result, nil
+}
+
+// readStorage reads column of scope's active space in one lock-free statement: one snapshot holds the installation, its
+// grants, the bound run and the document, so a read is wholly before or wholly after a disable, uninstall, grant or run
+// change. It neither waits for such a change nor holds one up, and writes no WAL.
+func (d *DB) readStorage(ctx context.Context, scope extension.StorageScope, column string) (run string, data json.RawMessage, err error) {
+	if scope.Plugin == "" || scope.PublicID == "" || scope.Run == "" || scope.InstalledAt.IsZero() || scope.Granted == nil || scope.Start {
+		return "", nil, extension.ErrStorageDenied
+	}
+	err = scanStorageOwner(d.pool.QueryRow(WithRole(ctx, PoolExtension), storageOwnerSQL+`, s.runtime, `+column+` FROM plugins p
+		JOIN extension_storage_spaces s ON s.plugin=p.id AND s.installed_at=p.installed_at AND NOT s.retained WHERE p.id=$1`, scope.Plugin), scope, &run, &data)
+	if err == nil && run != scope.Run {
+		err = extension.ErrStorageScope
+	}
+	return run, data, err
+}
+
+// ExtensionStorageRead runs a read-only storage operation on the stored document, after its connection went back.
+func (d *DB) ExtensionStorageRead(ctx context.Context, scope extension.StorageScope, read StorageUpdate) (any, error) {
+	run, data, err := d.readStorage(ctx, scope, `s.state`)
+	if err != nil {
+		return nil, err
+	}
+	_, result, changed, err := read(data, run)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		return nil, extension.ErrStorageDenied
+	}
+	return result, nil
+}
+
+// ExtensionStorageSpaceID returns the stable active space id for one exact installation generation. It is host
+// metadata for ownership checks, not an extension capability. A missing active space reports false; database errors
+// remain errors so a claimed provider fails closed instead of guessing a space.
+func (d *DB) ExtensionStorageSpaceID(ctx context.Context, plugin string, installedAt time.Time) (string, bool, error) {
+	if plugin == "" || installedAt.IsZero() {
+		return "", false, extension.ErrStorageDenied
+	}
+	var id string
+	err := d.pool.QueryRow(ctx, `SELECT id FROM extension_storage_spaces
+		WHERE plugin=$1 AND installed_at=$2 AND NOT retained`, plugin, installedAt).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return id, id != "", nil
+}
+
+// ExtensionStorageCheckScope verifies the active installation, grants and bound runtime
+// without reading or detoasting the stored JSONB state document.
+func (d *DB) ExtensionStorageCheckScope(ctx context.Context, scope extension.StorageScope) error {
+	_, _, err := d.readStorage(ctx, scope, `NULL::jsonb`)
+	return err
 }
 
 type ExtensionStorageRetained struct {
@@ -310,8 +442,10 @@ func (d *DB) RetainedExtensionStorage(ctx context.Context, scope extension.Stora
 	// Metadata belongs to the owner even when there is no running or installed
 	// provider. A detached space from an older manager has only its retirement
 	// timestamp. Never guess which installation owned it from the public ID.
-	rows, err := d.pool.Query(ctx, `SELECT id,retired_at,state_bytes,coalesce(retained_installed_at,retired_at)
-		FROM extension_storage_spaces WHERE retained AND plugin IS NULL AND retired_at IS NOT NULL AND extension_key=$1
+	rows, err := d.pool.Query(WithRole(ctx, PoolExtension), `SELECT s.id,s.retired_at,
+		(s.state_bytes+coalesce((SELECT sum(h.used_bytes) FROM extension_record_heads h WHERE h.space_id=s.id),0))::int,
+		coalesce(s.retained_installed_at,s.retired_at)
+		FROM extension_storage_spaces s WHERE s.retained AND s.plugin IS NULL AND s.retired_at IS NOT NULL AND s.extension_key=$1
 		UNION ALL
 		SELECT 'settings',NULL,0,installed_at FROM extension_retained_settings r WHERE extension_key=$1
 			AND NOT EXISTS (SELECT FROM extension_storage_spaces WHERE retained AND extension_key=$1 AND retained_installed_at=r.installed_at)
@@ -343,12 +477,15 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 	if !scope.Owner || source == "" || len(source) > 80 || requestID == "" || len(requestID) > 80 || fingerprint == "" || len(fingerprint) > 128 {
 		return extension.ErrStorageDenied
 	}
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.beginStorage(ctx)
 	if err != nil {
 		return err
 	}
 	defer storageRollback(tx)
-	if err = storageOwner(ctx, tx, scope); err != nil {
+	// Restore takes FOR UPDATE on plugins before storageBudget so it stays strictly
+	// ordered with ExtensionStorage/OpenManagedSecrets and fences concurrent secret
+	// writes before the pristine check and empty-space replacement.
+	if err = storageOwner(ctx, tx, scope, true); err != nil {
 		return err
 	}
 	if err = storageBudget(ctx, tx); err != nil {
@@ -389,7 +526,10 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1),
 		NOT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1 AND state <> $2::jsonb)
 		AND NOT EXISTS(SELECT 1 FROM extension_secrets WHERE plugin=$1)
-		AND NOT EXISTS(SELECT 1 FROM extension_retained_secrets WHERE space_id=$3 AND plugin<>$1)`, scope.Plugin, []byte(initial), source).Scan(&occupied, &pristine); err != nil {
+		AND NOT EXISTS(SELECT 1 FROM extension_retained_secrets WHERE space_id=$3 AND plugin<>$1)
+		AND NOT EXISTS(SELECT 1 FROM extension_record_heads h JOIN extension_storage_spaces s ON s.id=h.space_id WHERE s.plugin=$1)
+		AND NOT EXISTS(SELECT 1 FROM extension_record_batches b JOIN extension_storage_spaces s ON s.id=b.space_id
+			WHERE s.plugin=$1 AND b.state='staging' AND b.expires_at > $4)`, scope.Plugin, []byte(initial), source, d.recordNow()).Scan(&occupied, &pristine); err != nil {
 		return err
 	}
 	if !pristine {
@@ -415,6 +555,9 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 	if err != nil {
 		return err
 	}
+	if err = discardExtensionRecordBatchesTx(ctx, tx, source); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `WITH restored AS (
 		DELETE FROM extension_retained_secrets WHERE space_id=$1 RETURNING plugin,key_name,space_id,sealed,updated_at
 	) INSERT INTO extension_secrets(plugin,key_name,space_id,sealed,updated_at) SELECT * FROM restored`, source); err != nil {
@@ -434,7 +577,7 @@ func (d *DB) PurgeRetainedSpace(ctx context.Context, scope extension.StorageScop
 	if !scope.Owner || !extension.ValidID(id) || generation.IsZero() || source == "" || len(source) > 80 {
 		return false, extension.ErrStorageDenied
 	}
-	tx, err := d.pool.Begin(ctx)
+	tx, err := d.beginStorage(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -447,9 +590,10 @@ func (d *DB) PurgeRetainedSpace(ctx context.Context, scope extension.StorageScop
 	// addresses an installation that has no associated business space.
 	if source != "settings" {
 		var installed *time.Time
-		err = tx.QueryRow(ctx, `DELETE FROM extension_storage_spaces WHERE id=$1 AND extension_key=$2
+		var spaceID string
+		err = tx.QueryRow(ctx, `SELECT id,retained_installed_at FROM extension_storage_spaces WHERE id=$1 AND extension_key=$2
 			AND retained AND plugin IS NULL AND installed_at IS NULL AND coalesce(retained_installed_at,retired_at)=$3
-			RETURNING retained_installed_at`, source, id, generation).Scan(&installed)
+			FOR UPDATE`, source, id, generation).Scan(&spaceID, &installed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			var exists bool
 			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM extension_storage_spaces WHERE id=$1)`, source).Scan(&exists); err != nil {
@@ -463,11 +607,30 @@ func (d *DB) PurgeRetainedSpace(ctx context.Context, scope extension.StorageScop
 		if err != nil {
 			return false, err
 		}
+		if err = clearExtensionRecordsTx(ctx, tx, spaceID); err != nil {
+			return false, err
+		}
+		if err = detachFinishedHealthMigrationRunsTx(ctx, tx, []string{spaceID}); err != nil {
+			return false, err
+		}
+		if _, err = tx.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE id=$1`, spaceID); err != nil {
+			return false, err
+		}
 		if installed == nil {
 			// An older writer recorded no installation. Its settings are
 			// independently addressable, never inferred from the public ID.
 			return true, extensionCommitResult(tx.Commit(ctx))
 		}
+	}
+
+	// Resolve the stable storage key while this generation's settings row still exists. Mail scopes are derived
+	// from it, not from the public ID, so a renamed installation is purged in the right slot.
+	mailStorageKey := id
+	var retainedStorageID string
+	if err = tx.QueryRow(ctx, `SELECT storage_id FROM extension_retained_settings WHERE extension_key=$1 AND installed_at=$2`, id, generation).Scan(&retainedStorageID); err == nil {
+		mailStorageKey = retainedStorageID
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
 	}
 
 	var slot string
@@ -498,6 +661,9 @@ func (d *DB) PurgeRetainedSpace(ctx context.Context, scope extension.StorageScop
 	if _, err = tx.Exec(ctx, `DELETE FROM extension_import_sources WHERE extension_key=$1 AND retained_installed_at=$2`, id, generation); err != nil {
 		return false, err
 	}
+	if err := deleteMailScopedScopes(ctx, tx, []string{ExtensionInstallationScope(mailStorageKey, generation)}); err != nil {
+		return false, err
+	}
 	return true, extensionCommitResult(tx.Commit(ctx))
 }
 
@@ -518,6 +684,23 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 		return false, err
 	}
 	defer storageRollback(tx)
+	storageKeys := []string{id}
+	keys, err := tx.Query(ctx, `SELECT storage_id FROM extension_retained_settings WHERE extension_key=$1`, id)
+	if err != nil {
+		return false, err
+	}
+	for keys.Next() {
+		var key string
+		if err := keys.Scan(&key); err != nil {
+			keys.Close()
+			return false, err
+		}
+		storageKeys = append(storageKeys, key)
+	}
+	keys.Close()
+	if err := keys.Err(); err != nil {
+		return false, err
+	}
 	var slot string
 	err = tx.QueryRow(ctx, `DELETE FROM extension_retained_settings WHERE extension_key=$1 RETURNING storage_id`, id).Scan(&slot)
 	found := err == nil
@@ -535,12 +718,38 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 	if occupied {
 		return false, extension.ErrIdentity
 	}
+	recordSpaces, err := tx.Query(ctx, `SELECT id FROM extension_storage_spaces WHERE retained AND extension_key=$1 FOR UPDATE`, id)
+	if err != nil {
+		return false, err
+	}
+	var spaceIDs []string
+	for recordSpaces.Next() {
+		var spaceID string
+		if err := recordSpaces.Scan(&spaceID); err != nil {
+			recordSpaces.Close()
+			return false, err
+		}
+		spaceIDs = append(spaceIDs, spaceID)
+	}
+	recordSpaces.Close()
+	if err := recordSpaces.Err(); err != nil {
+		return false, err
+	}
+	if err := clearExtensionRecordSpacesTx(ctx, tx, spaceIDs); err != nil {
+		return false, err
+	}
+	if err := detachFinishedHealthMigrationRunsTx(ctx, tx, spaceIDs); err != nil {
+		return false, err
+	}
 	removed, err := tx.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE retained AND extension_key=$1`, id)
 	if err != nil {
 		return false, err
 	}
 	sources, err := tx.Exec(ctx, `DELETE FROM extension_import_sources WHERE extension_key=$1`, id)
 	if err != nil {
+		return false, err
+	}
+	if err := deleteMailScopedStorageKeys(ctx, tx, storageKeys); err != nil {
 		return false, err
 	}
 	if err := move(slot); err != nil {
@@ -554,6 +763,14 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 		}
 	}
 	return found || removed.RowsAffected() != 0 || sources.RowsAffected() != 0, extensionCommitResult(tx.Commit(ctx))
+}
+
+// RetainedSlotExists reports whether extension_retained_settings still holds an
+// uninstalled generation for storage slot id.
+func (d *DB) RetainedSlotExists(ctx context.Context, id string) (bool, error) {
+	var exists bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM extension_retained_settings WHERE storage_id=$1 OR extension_key=$1)`, id).Scan(&exists)
+	return exists, err
 }
 
 func (d *DB) PrepareExtensionReinstall(ctx context.Context, candidate *extension.Record) error {
@@ -643,13 +860,50 @@ func (d *DB) uninstallExtension(ctx context.Context, row extension.Record, keepD
 			return err
 		}
 	} else {
+		keys, err := mailUninstallStorageKeys(ctx, tx, row)
+		if err != nil {
+			return err
+		}
+		if err := deleteMailScopedStorageKeys(ctx, tx, keys); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `DELETE FROM extension_retained_settings WHERE storage_id=$1 AND extension_key=$2`, row.StorageKey(), row.ID); err != nil {
+			return err
+		}
+		recordSpaces, err := tx.Query(ctx, `SELECT id FROM extension_storage_spaces
+			WHERE plugin=$1 OR retained AND extension_key=$2 FOR UPDATE`, row.StorageKey(), row.ID)
+		if err != nil {
+			return err
+		}
+		var spaceIDs []string
+		for recordSpaces.Next() {
+			var spaceID string
+			if err := recordSpaces.Scan(&spaceID); err != nil {
+				recordSpaces.Close()
+				return err
+			}
+			spaceIDs = append(spaceIDs, spaceID)
+		}
+		recordSpaces.Close()
+		if err := recordSpaces.Err(); err != nil {
+			return err
+		}
+		if err := clearExtensionRecordSpacesTx(ctx, tx, spaceIDs); err != nil {
+			return err
+		}
+		if err := detachFinishedHealthMigrationRunsTx(ctx, tx, spaceIDs); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE plugin=$1 OR retained AND extension_key=$2`, row.StorageKey(), row.ID); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `DELETE FROM extension_import_sources WHERE extension_key=$1`, row.ID); err != nil {
+			return err
+		}
+	}
+	if row.Source == extension.SourceBuiltin || row.VerifiedBuiltinPredecessor() {
+		if _, err = tx.Exec(ctx, `INSERT INTO settings(key,value,updated_at) VALUES($1,'true',now())
+			ON CONFLICT (key) DO UPDATE SET value='true', updated_at=now()`, builtinStopShellPrefix+row.ID); err != nil {
 			return err
 		}
 	}

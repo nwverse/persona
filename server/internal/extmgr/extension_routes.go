@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/extension"
@@ -424,6 +425,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	h.eventGrantRoutes(api, full)
 	h.assistantDataRoutes(api, full)
 	h.workspaceRoutes(api, full)
+	h.writeApprovalRoutes(api, full)
+	h.healthClaimRoutes(api, full)
 	// Installing, upgrading and removing run or delete code on this machine: the master token over loopback only.
 	owner := func(f http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -438,6 +441,39 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			f(w, r)
 		}
 	}
+	drain := owner(func(w http.ResponseWriter, r *http.Request) {
+		var req ExtensionDrainRequest
+		if !readExtensionJSON(w, r, &req) {
+			return
+		}
+		if req.Action != "" && !req.Action.Valid() || req.TimeoutMS < 0 || req.TimeoutMS > int(maxDrainTimeout.Milliseconds()) {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
+			return
+		}
+		if req.RecordingWriter != "" {
+			manager := r.URL.Query().Get("manager")
+			if manager == "" || manager != h.opts.ManagerID || len(req.ExtensionIDs) != 1 ||
+				string(req.ExtensionIDs[0]) != recordingExtensionID || req.Action == extension.DrainActionResume {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid recording writer trial request"))
+				return
+			}
+		}
+		req.Reason = "manager_roll"
+		writeJSON(w, h.DrainExtensions(r.Context(), req))
+	})
+	drainStatus := owner(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		req := ExtensionDrainRequest{Action: extension.DrainActionStatus, ExtensionIDs: drainIDs(q["id"])}
+		if q.Has("timeout_ms") {
+			ms, err := strconv.Atoi(q.Get("timeout_ms"))
+			if err != nil || ms <= 0 || ms > int(maxDrainTimeout.Milliseconds()) {
+				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid status timeout"))
+				return
+			}
+			req.TimeoutMS = ms
+		}
+		writeJSON(w, h.DrainExtensions(r.Context(), req))
+	})
 	// marketOr is owner for installing, upgrading, rolling back and removing, or a device with full rights when it is a
 	// plugin of a registered market (its package pinned by the market's index; docs/extensions/extensions.md "Extension marketplace").
 	marketOr := func(w http.ResponseWriter, r *http.Request, ofMarket func() bool) bool {
@@ -528,6 +564,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		preserveEntries := r.URL.Query().Get("preserve_entries") == "1"
 		preserveLists := r.URL.Query().Get("entry_lists") != "1" || preserveEntries
 		preserveObjects := r.URL.Query().Get("object_lists") != "1" || preserveEntries
+		before := reg.Snapshot(p.Record.ID)
 		cleared, err := reg.SaveConfigPreserving(r.Context(), p.Record.ID, in.Config, actor(r), preserveLists, preserveObjects, revision)
 		if err != nil {
 			var fe *extension.FieldError
@@ -575,6 +612,9 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		d := ps().detail(r.Context(), p)
 		if len(cleared) > 0 {
 			d.SecretsCleared = cleared
+		}
+		if before != nil && before.Record.Enabled && !p.Record.Enabled { // only another repository address does that
+			d.Warnings = append(slices.Clone(d.Warnings), i18n.T(h.contextLang(r.Context()), "extension-status.repository_address_moved"))
 		}
 		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
@@ -720,15 +760,32 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			plugins, id := ps(), r.PathValue("id")
 			plugins.packageMu.Lock()
 			defer plugins.packageMu.Unlock()
+			var guard *packageSwapDrain
+			canonical := plugins.reg.CanonicalID(id)
+			if current := plugins.reg.SnapshotExact(canonical); current != nil && current.PendingBuiltin != nil &&
+				in.Digest == extension.Digest(current.PendingBuiltin) {
+				var err error
+				guard, err = plugins.preparePackageSwap(r.Context(), []packageSwapTarget{{id: canonical, installed: current}})
+				if err != nil {
+					writeExtensionChangeError(w, r, http.StatusConflict, "upgrade_failed", err)
+					return
+				}
+			}
 			if err := plugins.reg.ApproveBuiltinUpgrade(r.Context(), id, in.Digest, actor(r)); err != nil {
+				guard.Abort()
 				writeExtensionChangeError(w, r, http.StatusConflict, "upgrade_failed", err)
 				return
 			}
+			guard.Complete()
 			writeExtensionJSON(w, r, detailOut(r, plugins.detail(r.Context(), plugins.reg.Snapshot(id))))
 			return
 		}
 		r = h.installConsent(w, r, in.PreviewID, in.Digest, in.DiscardRetained)
 		if r != nil {
+			if err := h.saveConfirmedBuiltin(r.Context(), r.PathValue("id"), in.PreviewID, in.Digest, actorOr(r, "personad extension")); err != nil {
+				writeExtensionChangeError(w, r, http.StatusConflict, "upgrade_failed", err)
+				return
+			}
 			h.installRequest(w, r, r.PathValue("id"), in.PreviewID, in.Digest, in.Bundle, in.Async, "upgrade_failed")
 		}
 	})
@@ -782,7 +839,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), p)))
 	}))
 	api.HandleFunc("DELETE /api/v1/extensions/{id}/-/{$}", func(w http.ResponseWriter, r *http.Request) {
-		if !marketOr(w, r, fromMarket(r)) {
+		if !marketOr(w, r, func() bool { return deviceCanUninstall(ps().reg.Snapshot(r.PathValue("id"))) }) {
 			return
 		}
 		id, q, who := r.PathValue("id"), r.URL.Query(), actorOr(r, "personad extension")
@@ -802,6 +859,27 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	// A plugin's program on a computer: the app's requests to it (extension_nodes.go).
 	api.HandleFunc("/api/v1/extensions/{id}/-/machines/{mid}/", h.serveNodeExtensionHTTP)
 	api.HandleFunc("/api/v1/extensions/{id}/", func(w http.ResponseWriter, r *http.Request) {
+		// Resolve the reserved owner controls before looking up a program or forwarding any bytes.
+		if r.PathValue("id") == "-" {
+			switch r.URL.Path {
+			case "/api/v1/extensions/-/drain":
+				if r.Method != http.MethodPost {
+					w.Header().Set("Allow", http.MethodPost)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				drain(w, r)
+				return
+			case "/api/v1/extensions/-/drain-status":
+				if r.Method != http.MethodGet {
+					w.Header().Set("Allow", http.MethodGet)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				drainStatus(w, r)
+				return
+			}
+		}
 		// A plugin can do anything the hub can (it may hold its token): not for an answer-only device. An extension
 		// gets here with the scope to call this one (extensions.call:<id>).
 		if answerOnly(r) {

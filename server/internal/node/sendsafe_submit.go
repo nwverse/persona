@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -55,7 +57,7 @@ var (
 // box showing anything else is logged and counts as sent, as before. It returns the screen it read last ("" when
 // none), for afterPrompt. A finished pane is reported so afterPrompt can check for a transcript echo.
 func (n *Node) ensureSubmitted(ctx context.Context, pane, text string, typedAt time.Time, watch *promptWatch) (string, error) {
-	if !waitGrace(ctx, watch) {
+	if !waitGrace(ctx, watch, submitGrace) {
 		return "", nil
 	}
 	end := typedAt.Add(submitWindow)
@@ -118,27 +120,26 @@ func (n *Node) ensureSubmitted(ctx context.Context, pane, text string, typedAt t
 			}
 			return last, nil
 		}
-		select {
-		case <-ctx.Done():
+		// the next look at the box: after submitPoll, or as soon as the transcript has the prompt (#36087)
+		if !waitGrace(ctx, watch, submitPoll) {
 			return last, nil
-		case <-time.After(submitPoll):
 		}
 	}
 }
 
-// waitGrace waits out submitGrace, or less once watch shows the transcript took the prompt (#1707): Claude usually
-// writes it well within a second, and the rest of the grace only guards prompts the transcript never gets (one stuck in
-// the box, one a guide took), which still wait all of it. The one screen read after it still looks for a guide. No
-// watch, or no confirming (submitWindow 0): the whole grace, as before. False when ctx ended.
-func waitGrace(ctx context.Context, watch *promptWatch) bool {
-	end := time.Now().Add(submitGrace)
-	look := submitGrace
+// waitGrace waits out d (submitGrace, or submitPoll between looks at the box), or less once watch shows the transcript
+// took the prompt (#1707, #36087): Claude usually writes it well within a second, and the rest only guards prompts the
+// transcript never gets (one stuck in the box, one a guide took), which still wait all of it. The screen read after it
+// still looks for a guide. No watch, or no confirming (submitWindow 0): all of d, as before. False when ctx ended.
+func waitGrace(ctx context.Context, watch *promptWatch, d time.Duration) bool {
+	end := time.Now().Add(d)
+	look := d
 	if submitWindow > 0 && watch.usable() {
 		look = graceLook
 	}
 	for {
 		left := time.Until(end)
-		if left <= 0 || look < submitGrace && watch.took() {
+		if left <= 0 || look < d && watch.took() {
 			return true
 		}
 		select {
@@ -155,22 +156,6 @@ func later(a, b time.Time) time.Time {
 		return b
 	}
 	return a
-}
-
-// claudeMessageText keeps a message from activating Claude Code's local shell
-// mode. A leading space preserves the model-facing words, as in tuiMessageText.
-func claudeMessageText(text string) string {
-	if strings.HasPrefix(text, "!") {
-		return " " + text
-	}
-	return text
-}
-
-// localInput: a line Claude Code runs itself instead of sending it to the model (a slash command, an unescaped `!`
-// shell line), which the transcript never takes as a prompt. claudeMessageText's leading space makes ! model input.
-func localInput(text string) bool {
-	t := strings.TrimLeft(text, " \t")
-	return strings.HasPrefix(t, "/") || strings.HasPrefix(text, "!")
 }
 
 // stuckPromptMessage: the prompt stayed in Claude's input box, Enter pressed (ensureSubmitted).
@@ -192,9 +177,22 @@ const guideTries = 2
 // the final watch, including a guide retry's, saw the prompt. A missing pane requires an echo, as do routes that
 // require proof of user input (#5965).
 func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt time.Time, watch *promptWatch) (bool, error) {
+	// A partial echo can confirm delivery. Only a new, exact enqueue that still
+	// waits in this transcript earns a queue receipt, even on an outside tmux pane.
+	confirmed := func(w *promptWatch) bool {
+		if !w.took() {
+			return false
+		}
+		if w.enqueued != "" && w.enqueued == transcript.StripAutomaticPromptContext(strings.TrimSpace(text)) && n.transcriptPath(id) == w.path {
+			if st, err := os.Stat(w.path); err == nil && slices.Contains(n.metaNow(w.path, st).queue, w.enqueued) {
+				markSendQueued(ctx)
+			}
+		}
+		return true
+	}
 	finished := func(err error) (bool, error) {
 		n.refreshFinishedHerdrPane(pane)
-		if watch.took() {
+		if confirmed(watch) {
 			return true, nil
 		}
 		return false, uncertain(err)
@@ -210,7 +208,7 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 		plain := screen.Plain(s) // no screen: as before, nothing says it was lost
 		guide := screen.Guide(plain)
 		if guide == "" {
-			return watch.took(), nil
+			return confirmed(watch), nil
 		}
 		head := screen.DialogHead(plain)
 		if n.logger != nil {
@@ -222,7 +220,7 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 			}
 			return false, uncertain(fmt.Errorf(guideStuckMessage, clipDialog(head, 120)))
 		}
-		if watch.took() {
+		if confirmed(watch) {
 			return true, nil // it went in before the guide opened
 		}
 		if n.transcriptPath(id) == "" || try == guideTries {
@@ -245,14 +243,12 @@ func (n *Node) afterPrompt(ctx context.Context, id, pane, text string, typedAt t
 		watch = n.watchPrompt(id, text)
 		typedAt = time.Now()
 		if err := n.promptClaude(ctx, pane, text); err != nil {
-			if errors.Is(err, errTerminalFinished) {
-				n.refreshFinishedHerdrPane(pane)
-			}
+			n.reconcilePromptFailure(pane, err)
 			// Attempt 1 was already typed into the pane, so never return delivered=none on a retry failure. Only when
 			// the retry is proven to have typed nothing (deliveryRefusal) can a late transcript record on the original
 			// watch confirm delivery without hiding a possible duplicate paste from the retry.
 			if r := deliveryRefusal(err); r != nil {
-				if priorWatch.took() {
+				if confirmed(priorWatch) {
 					return true, nil
 				}
 				dialog := clipDialog(head, 120)
@@ -284,11 +280,12 @@ const (
 // the typing, so nothing written earlier counts (the previous message, a notification), and with no tail limit (a
 // prompt with images is megabytes of base64 on one line: the tail a quick read takes never holds it whole, #6428).
 type promptWatch struct {
-	path string
-	off  int64
-	rest []byte // the start of a line not written whole yet
-	want []rune // the prompt's words (echoWords)
-	seen bool
+	path     string
+	off      int64
+	rest     []byte // the start of a line not written whole yet
+	want     []rune // the prompt's words (echoWords)
+	seen     bool
+	enqueued string // projected text of the matching enqueue, empty for a user line
 	// after filters rows when startup must attach after the transcript file appears; older matching prompts are not delivery.
 	after time.Time
 	lost  bool // the file shrank: written anew, its lines are no longer what came after the typing
@@ -299,7 +296,7 @@ func (w *promptWatch) usable() bool { return w != nil && !w.lost }
 
 // watchPrompt starts watching id's transcript for text, nil when there is none to watch or the text is local input.
 func (n *Node) watchPrompt(id, text string) *promptWatch {
-	if localInput(text) {
+	if claude.IsLocalInput(text) {
 		return nil
 	}
 	p := n.transcriptPath(id)
@@ -395,11 +392,16 @@ func (w *promptWatch) isPrompt(line []byte) bool {
 	default:
 		return false
 	}
-	if len(w.want) == 0 {
-		return image
-	}
 	k := min(len(w.want), promptWords)
-	return len(words) >= k && string(words[:k]) == string(w.want[:k])
+	match := k == 0 && image || k > 0 && len(words) >= k && string(words[:k]) == string(w.want[:k])
+	if match && e.Type == "queue-operation" {
+		var meta transcript.Meta
+		transcript.ParseLine(0, line, &meta)
+		if len(meta.Queue) == 1 {
+			w.enqueued = meta.Queue[0]
+		}
+	}
+	return match
 }
 
 // declineGuide presses Esc once on the guide at the bottom of pane and waits up to noticeSettle for it to go; an

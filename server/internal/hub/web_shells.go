@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/webasset"
 )
 
 const (
@@ -186,14 +187,14 @@ func readWebShellCookie(r *http.Request) (ext, id string, ok bool) {
 		raw = unescaped
 	}
 	if id, local := strings.CutPrefix(raw, "local/"); local {
-		return "local", id, localWebShellID.MatchString(id)
+		return "local", id, webasset.LocalShellID.MatchString(id)
 	}
 	ext, id, ok = extension.ParseWebShellKey(raw)
 	return ext, id, ok && ext != "local"
 }
 
 func webShellCookiePath(r *http.Request) string {
-	if p := forwardedPrefix(r); p != "" {
+	if p := webasset.ForwardedPrefix(r); p != "" {
 		return p + "/"
 	}
 	return "/"
@@ -208,7 +209,7 @@ func cleanShellRedirect(r *http.Request) string {
 		ep = "/"
 	}
 	ep = "/" + strings.TrimLeft(ep, "/")
-	if prefix := forwardedPrefix(r); prefix != "" {
+	if prefix := webasset.ForwardedPrefix(r); prefix != "" {
 		ep = prefix + ep
 	}
 	q := r.URL.Query()
@@ -367,7 +368,8 @@ func webShellCacheKey(managerID string, ref extwire.WebShellRef, shellID string)
 
 func (h *Hub) findWebShell(ctx context.Context, ext, id string) (*cachedWebShell, bool) {
 	if ext == "local" {
-		if shell := h.openLocalWebShell(id); shell != nil {
+		if fsys, closeFS, ok := webasset.OpenLocalShell(h.cfg.dir, id); ok {
+			shell := &cachedWebShell{selector: "local/" + id, fs: fsys, tags: &rootTags{}, close: closeFS}
 			return shell, true
 		}
 		// An existing extension called "local" can still serve its shells.

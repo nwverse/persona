@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -20,7 +21,7 @@ import (
 // answerQuestion answers as an assistant; self is the trusted conversation ("" for an automatic delegate).
 func (s *Service) answerQuestion(ctx context.Context, machine, session, id string, answers map[string]string, reason, self string) (bool, bool, error) {
 	if strings.HasPrefix(id, "orcaitem_") {
-		return false, false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
+		return false, false, fmt.Errorf("interaction %s is an Orca bot's question, which only the owner can answer", id)
 	}
 	ix, ok := s.pendingIx(id)
 	if !ok {
@@ -53,26 +54,35 @@ func (s *Service) answerQuestion(ctx context.Context, machine, session, id strin
 	return true, sent, nil
 }
 
-// endedStatus maps a no-longer-pending answer to its outcome: another answer wins only when it just happened.
-func (s *Service) endedStatus(ctx context.Context, id string, err error) string {
+// endedReceipt maps a no-longer-pending answer to its channel receipt, keeping any non-applied reason.
+func endedReceipt(s *Service, ctx context.Context, id string, err error) assistantwire.InteractionResolveReceipt {
 	if just := (*answeredJustNow)(nil); errors.As(err, &just) {
-		return just.status
+		return assistantwire.InteractionResolveReceipt{Status: assistantwire.InteractionResolveStatus(just.status), Reason: assistantwire.InteractionResolveReason(just.reason)}
 	}
-	return s.interactionOutcome(ctx, id)
+	return interactionEndedReceipt(s, ctx, id)
+}
+
+func interactionEndedReceipt(s *Service, ctx context.Context, id string) assistantwire.InteractionResolveReceipt {
+	st := s.fleetStore()
+	if st == nil {
+		return assistantwire.InteractionResolveReceipt{}
+	}
+	status, kept, err := st.InteractionOutcome(ctx, id)
+	if err != nil {
+		return assistantwire.InteractionResolveReceipt{}
+	}
+	_, reason, _ := fleetview.EndedReasonMeta(status, kept)
+	return assistantwire.InteractionResolveReceipt{Status: assistantwire.InteractionResolveStatus(status), Reason: assistantwire.InteractionResolveReason(reason)}
+}
+
+func (s *Service) endedStatus(ctx context.Context, id string, err error) string {
+	return endedReceipt(s, ctx, id, err).ToolStatus()
 }
 
 // interactionOutcome is how an interaction that is no longer pending ended, from the history: resolved, dismissed,
-// expired, cancelled; "" when the history has none.
+// expired, cancelled, unreadable; "" when the history has none.
 func (s *Service) interactionOutcome(ctx context.Context, id string) string {
-	st := s.fleetStore()
-	if st == nil {
-		return ""
-	}
-	status, _, err := st.InteractionOutcome(ctx, id)
-	if err != nil {
-		return ""
-	}
-	return status
+	return interactionEndedReceipt(s, ctx, id).ToolStatus()
 }
 
 // ---- the assistant's own questions and cards ----
@@ -100,11 +110,11 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 		now[ix.ID] = true
 		f.mu.Lock()
 		p := f.interactions[ix.ID]
-		prepared := p != nil && p.prepared != nil && !p.prepared.terminal
+		prepared := p != nil && p.prepared != nil && !p.prepared.Terminal
 		// A snapshot taken before the owner answered a prepared approval still lists its card: it was answered, not
 		// asked again, so no waiter puts it back on the phone, whether its pending is finishing or gone (#21671).
 		ended, wasPrepared := f.preparedEnded[ix.ID]
-		answered := p != nil && p.prepared != nil && p.prepared.terminal ||
+		answered := p != nil && p.prepared != nil && p.prepared.Terminal ||
 			p == nil && wasPrepared && time.Since(ended) < askAgainAfter
 		f.mu.Unlock()
 		if answered {
@@ -288,23 +298,4 @@ func (s *Service) deliverAnswers() {
 			s.logf("assistant: answer %s: %v", a.act.InteractionID, err)
 		}
 	}
-}
-
-// notePreparedEndedLocked records that prepared approval p's card left the pending map (s.fleet.mu held), and forgets
-// records older than askAgainAfter.
-func (s *Service) notePreparedEndedLocked(p *pending) {
-	if p == nil || p.prepared == nil {
-		return
-	}
-	now := time.Now()
-	f := &s.fleet
-	if f.preparedEnded == nil {
-		f.preparedEnded = map[string]time.Time{}
-	}
-	for id, at := range f.preparedEnded {
-		if now.Sub(at) >= askAgainAfter {
-			delete(f.preparedEnded, id)
-		}
-	}
-	f.preparedEnded[p.ix.ID] = now
 }

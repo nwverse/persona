@@ -118,6 +118,65 @@ describe("the sections of a view", () => {
     expect(s.rows.map((r) => r.starredUid)).toEqual(["f9", undefined]);
   });
 
+  it("model rows carry starredUid across aliases, effort overrides, and legacy AGY machineId", () => {
+    const favorites: PanelFavorite[] = [
+      { uid: "f-alias", provider: "claude", model: "claude-opus-5-5", effort: "xhigh" },
+      { uid: "f-sonnet", provider: "claude", model: "sonnet", effort: "low" },
+    ];
+    const sections = panelSections(input({
+      view: { kind: "provider", provider: "claude" },
+      favorites,
+      overrides: { [overrideKey("claude", "sonnet")]: { effort: "low" } },
+    }));
+    const providerRows = sections.find((s) => s.kind === "provider")!.rows;
+    expect(providerRows.find((r) => r.model.id === "opus")?.starredUid).toBe("f-alias");
+    expect(providerRows.find((r) => r.model.id === "sonnet")?.starredUid).toBe("f-sonnet");
+    expect(providerRows.find((r) => r.model.id === "haiku")?.starredUid).toBeUndefined();
+
+    // Changing the override effort no longer matches the favorite with a different effort
+    const changed = panelSections(input({
+      view: { kind: "provider", provider: "claude" },
+      favorites,
+      overrides: { [overrideKey("claude", "sonnet")]: { effort: "max" } },
+    })).find((s) => s.kind === "provider")!.rows;
+    expect(changed.find((r) => r.model.id === "sonnet")?.starredUid).toBeUndefined();
+
+    // Legacy AGY favorite without machineId and machine-scoped AGY favorite both match the model row
+    const agyWork: PanelProvider = {
+      id: "agy@work",
+      name: "agy@work",
+      engine: "agy",
+      models: [
+        { id: "gemini-low", name: "Gemini (Low)", efforts: ["low", "high"], defaultEffort: "low" },
+        { id: "gemini-high", name: "Gemini (High)", efforts: ["low", "high"], defaultEffort: "high" },
+      ],
+    };
+    const legacy = panelSections(input({
+      providers: [agyWork],
+      state: { current: { provider: "agy@work", model: "gemini-high" }, recommended: [] },
+      view: { kind: "provider", provider: "agy@work" },
+      favorites: [{ uid: "f-legacy", provider: "agy@work", model: "gemini-high" }],
+    })).find((s) => s.kind === "provider")!.rows;
+    expect(legacy[0].starredUid).toBe("f-legacy");
+
+    const scoped = panelSections(input({
+      providers: [agyWork],
+      state: { current: { provider: "agy@work", model: "gemini-high" }, recommended: [] },
+      view: { kind: "provider", provider: "agy@work" },
+      favorites: [{ uid: "f-scoped", provider: "agy@work", model: "gemini-high", machineId: "studio" }],
+    })).find((s) => s.kind === "provider")!.rows;
+    expect(scoped[0].starredUid).toBe("f-scoped");
+
+    // A different folded variant level does not match
+    const otherLevel = panelSections(input({
+      providers: [agyWork],
+      state: { current: { provider: "agy@work", model: "gemini-low" }, recommended: [] },
+      view: { kind: "provider", provider: "agy@work" },
+      favorites: [{ uid: "f-scoped", provider: "agy@work", model: "gemini-high", machineId: "studio" }],
+    })).find((s) => s.kind === "provider")!.rows;
+    expect(otherLevel[0].starredUid).toBeUndefined();
+  });
+
   it("a provider whose list is being read shows its header and a spinner; one that failed or can't be used shows its header", () => {
     const providers = [claude(), gateway({ models: null, loading: true }), codex({ models: null, error: "offline" }), { ...codex(), id: "cx2", models: null, unavailable: "Needs a new conversation" }];
     expect(shape({ providers })).toEqual([

@@ -6,7 +6,8 @@ import { bindInboxEntityToTask, linkInboxItemsToTask, listTasks, rebindInboxItem
 import { parseCoreTaskPhase, type TaskSummary } from "../../features/tasks/types";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
-import { refreshInboxItem, type InboxItem, type InboxLinkedTask } from "../../lib/inbox";
+import { type InboxItem, type InboxLinkedTask } from "../../lib/inbox";
+import { refreshInboxItem } from "../../lib/inbox-more";
 import { useInboxWorkScope } from "../../lib/inbox-work";
 import { Button, cx, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -83,15 +84,20 @@ export function InboxLinkTaskDialog({
     submitSessionRef.current += 1;
     busyRef.current = false;
     setBusy(false);
-    if (!open) return;
-    const def = defaultEntityFor(items.length === 1 ? items[0] : undefined);
-    setQuery("");
-    setSelectedTaskId("");
-    setMode(!isRebind && items.length === 1 && def?.default_bind ? "entity" : "static");
-    setSelectedEntityKey(def ? entityKey(def) : "");
-    setMarkDone(hasOpenInboxItems(items));
-    setForwardOnce(false);
-    setSubmitError("");
+    if (open) {
+      const def = defaultEntityFor(items.length === 1 ? items[0] : undefined);
+      setQuery("");
+      setSelectedTaskId("");
+      setMode(!isRebind && items.length === 1 && def?.default_bind ? "entity" : "static");
+      setSelectedEntityKey(def ? entityKey(def) : "");
+      setMarkDone(hasOpenInboxItems(items));
+      setForwardOnce(false);
+      setSubmitError("");
+    }
+    return () => {
+      submitSessionRef.current += 1;
+      busyRef.current = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, selectionSignature]);
 

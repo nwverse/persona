@@ -3,6 +3,7 @@ package codexqueue
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,10 +18,12 @@ type nativeItem struct {
 
 type nativeCacheEntry struct {
 	sync.Mutex
-	at    time.Time
-	stamp string
-	rows  map[string][]nativeItem
-	err   error
+	loaded bool
+	db     string
+	at     time.Time
+	stamp  string
+	rows   map[string][]nativeItem
+	err    error
 }
 
 // NativeCache caches parsed queue_*.sqlite contents per Codex home, keyed by DB+WAL file stamp.
@@ -39,17 +42,44 @@ func (c *NativeCache) Delete(homes ...string) {
 	c.mu.Unlock()
 }
 
-// LatestDB returns the highest-numbered queue_*.sqlite path inside home.
-func LatestDB(home string) string {
-	paths, _ := filepath.Glob(filepath.Join(home, "queue_*.sqlite"))
+// Has reports whether a cached entry exists for home.
+func (c *NativeCache) Has(home string) bool {
+	c.mu.Lock()
+	_, ok := c.byHome[home]
+	c.mu.Unlock()
+	return ok
+}
+
+// PickLatestCodexQueueDB returns the highest-numbered queue_<N>.sqlite path inside home from directory entry names.
+func PickLatestCodexQueueDB(home string, names []string) string {
 	db, version := "", -1
-	for _, path := range paths {
-		v, perr := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "queue_"), ".sqlite"))
-		if perr == nil && v > version {
-			db, version = path, v
+	for _, name := range names {
+		if !strings.HasPrefix(name, "queue_") || !strings.HasSuffix(name, ".sqlite") {
+			continue
+		}
+		v, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, "queue_"), ".sqlite"))
+		if err == nil && v > version {
+			db, version = filepath.Join(home, name), v
 		}
 	}
 	return db
+}
+
+// LatestDB returns the highest-numbered queue_*.sqlite path inside home.
+func LatestDB(home string) string {
+	dir := home
+	if dir == "" {
+		dir = "." // filepath.Glob read "" as the working directory; keep that
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	names := make([]string, len(entries))
+	for i, entry := range entries {
+		names[i] = entry.Name()
+	}
+	return PickLatestCodexQueueDB(home, names)
 }
 
 // Read returns per-thread queued display texts and client_msg_ids from the newest queue_*.sqlite
@@ -91,15 +121,19 @@ func (c *NativeCache) ReadDB(
 	defer entry.Unlock()
 
 	stamp := stampFor(db)
-	if stamp == entry.stamp && (entry.err == nil || time.Since(entry.at) < errRetry) {
+	if entry.loaded && entry.db == db && stamp == entry.stamp {
 		if entry.err != nil {
-			return nil, nil, true, entry.err
+			elapsed := time.Since(entry.at)
+			if elapsed >= 0 && elapsed < errRetry {
+				return nil, nil, true, entry.err
+			}
+		} else if stamp != "" {
+			tx, cids := projectNativeItems(entry.rows)
+			return tx, cids, true, nil
 		}
-		tx, cids := projectNativeItems(entry.rows)
-		return tx, cids, true, nil
 	}
 
-	entry.at, entry.stamp = time.Now(), stamp
+	entry.loaded, entry.db, entry.at, entry.stamp = true, db, time.Now(), stamp
 	out, qerr := readNativeSQLite(db, query)
 	entry.err = qerr
 	if qerr != nil {

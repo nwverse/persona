@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -377,6 +378,23 @@ func (d *DB) searchIndexRowsAfter(ctx context.Context, table, machine, session s
 	return out, rows.Err()
 }
 
+// SearchLastRowThrough is a conversation's last indexed row at or before seq, of the staged rebuild generation when
+// staging; false when it has none.
+func (d *DB) SearchLastRowThrough(ctx context.Context, staging bool, machine, session string, seq int) (SearchItemRow, bool, error) {
+	table := "assistant_search_items"
+	if staging {
+		table = "assistant_search_stage_items"
+	}
+	var r SearchItemRow
+	err := d.pool.QueryRow(ctx, `SELECT seq, item_id, prefix_hash FROM `+table+`
+		WHERE machine_id = $1 AND session_id = $2 AND role IN ('user', 'assistant') AND seq <= $3
+		ORDER BY seq DESC, item_id DESC LIMIT 1`, machine, session, seq).Scan(&r.Seq, &r.ItemID, &r.PrefixHash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SearchItemRow{}, false, nil
+	}
+	return r, err == nil, err
+}
+
 // SearchRebuildState returns the requested or in-progress staged rebuild, false when there is none.
 func (d *DB) SearchRebuildState(ctx context.Context) (SearchRebuildRow, bool, error) {
 	var r SearchRebuildRow
@@ -606,7 +624,97 @@ func (d *DB) SearchAssistantItems(ctx context.Context, machines, sessions, words
 			FROM assistant_search_items
 			WHERE role IN ('user', 'assistant')
 			  AND (machine_id, session_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))`+match+`
+			  AND NOT EXISTS (
+				-- A generation switch replaces the durable history token while the derived index is still at the old
+				-- generation until the indexer prunes/rebuilds. The cursor records the generation the rows belong to;
+				-- hide stale-generation rows in the same query so a replaced transcript is not searchable in the gap.
+				-- Sessions without a durable history row or cursor keep the legacy behavior (indexed live).
+				-- A logical (switched) conversation's generation is its logical history, which the index reads and
+				-- records in the cursor; its root's durable row only holds the first segment's history.
+				SELECT 1 FROM conversation_histories ch
+				JOIN assistant_search_cursors sc
+				  ON sc.machine_id = ch.machine_id AND sc.session_id = ch.session_id
+				LEFT JOIN logical_conversations lc
+				  ON lc.machine_id = ch.machine_id AND lc.session_id = ch.session_id
+				WHERE ch.machine_id = assistant_search_items.machine_id
+				  AND ch.session_id = assistant_search_items.session_id
+				  AND coalesce(lc.history, ch.history) <> '' AND sc.history <> ''
+				  AND coalesce(lc.history, ch.history) <> sc.history
+			  )
 		) m WHERE n <= $3 ORDER BY ts DESC NULLS LAST, seq DESC, item_id DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SearchHitRow
+	for rows.Next() {
+		var r SearchHitRow
+		var ts *time.Time
+		if err := rows.Scan(&r.MachineID, &r.SessionID, &r.Seq, &r.ItemID, &r.Role, &ts, &r.Body, &r.Hits); err != nil {
+			return nil, err
+		}
+		if ts != nil {
+			r.TS = *ts
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+const maxSearchAnyTerms = 8
+
+// SearchAssistantItemsAny returns messages of the given conversations whose folded text matches at least one
+// of terms (already folded, deduplicated and capped at maxSearchAnyTerms). Within each conversation, messages
+// matching more distinct terms rank first (newest first on ties), returning at most perConversation rows per
+// conversation. Used as a bounded OR-recall fallback by semantic/BM25F session search when strict-AND yields
+// too few transcript hits.
+func (d *DB) SearchAssistantItemsAny(ctx context.Context, machines, sessions, terms []string, perConversation int) ([]SearchHitRow, error) {
+	if len(machines) == 0 || len(machines) != len(sessions) || len(terms) == 0 || perConversation <= 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(terms))
+	clean := make([]string, 0, min(len(terms), maxSearchAnyTerms))
+	for _, t := range terms {
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		clean = append(clean, t)
+		if len(clean) >= maxSearchAnyTerms {
+			break
+		}
+	}
+	if len(clean) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, 3+len(clean))
+	args = append(args, machines, sessions, perConversation)
+	var conds []string
+	var scoreTerms []string
+	for _, t := range clean {
+		args = append(args, t)
+		p := fmt.Sprintf("strpos(folded, $%d) > 0", len(args))
+		conds = append(conds, p)
+		scoreTerms = append(scoreTerms, "CASE WHEN "+p+" THEN 1 ELSE 0 END")
+	}
+	query := `WITH matched AS (
+			SELECT machine_id, session_id, seq, item_id, role, ts, body,
+				(` + strings.Join(scoreTerms, " + ") + `) AS match_count
+			FROM assistant_search_items
+			WHERE role IN ('user', 'assistant')
+			  AND (machine_id, session_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+			  AND (` + strings.Join(conds, " OR ") + `)
+		), ranked AS (
+			SELECT machine_id, session_id, seq, item_id, role, ts, body, match_count,
+				row_number() OVER (PARTITION BY machine_id, session_id ORDER BY match_count DESC, ts DESC NULLS LAST, seq DESC, item_id DESC) AS n,
+				count(*) OVER (PARTITION BY machine_id, session_id) AS hits
+			FROM matched
+		)
+		SELECT machine_id, session_id, seq, item_id, role, ts, body, hits
+		FROM ranked
+		WHERE n <= $3
+		ORDER BY match_count DESC, ts DESC NULLS LAST, seq DESC, item_id DESC`
+	rows, err := d.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

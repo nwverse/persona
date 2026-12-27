@@ -116,6 +116,18 @@ func (c *Component) Submit(ctx context.Context, state *ConversationSwitchState, 
 		if !unchanged(*current) {
 			return false, db.ErrConversationSwitchBusy
 		}
+		if batch.MachineFallback != nil {
+			limit, window := c.conversationSwitches.machineFallbackRate.limits()
+			recent := countRecentMachineFallbacks(*current, batch.CreatedAt, window)
+			if recent >= limit {
+				if machineFallbackRateObserve() {
+					c.host.Logf("machine fallback rate limit (observe/commit): %d/%d in %s; allowing batch %s", recent, limit, window, batch.ID)
+				} else {
+					c.host.Logf("machine fallback rate limit (enforce/commit): %d/%d in %s; rejecting batch %s", recent, limit, window, batch.ID)
+					return false, ErrMachineFallbackRateLimited
+				}
+			}
+		}
 		current.Batches = append(current.Batches, batch)
 		return true, nil
 	})
@@ -328,7 +340,7 @@ func (c *Component) SummaryTarget(ctx context.Context, machine, id, operation st
 	if err == nil && operation != "" {
 		for _, b := range state.Batches {
 			for _, item := range b.Items {
-				if !item.Cancel && item.Machine == machine && item.ConversationID == id && item.OperationID == operation && item.pending() {
+				if !item.Cancel && item.ConversationID == id && item.OperationID == operation && item.pending() && c.sameMachine(item.Machine, machine) {
 					return item.step(b.ID)
 				}
 			}

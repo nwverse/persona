@@ -2,6 +2,7 @@ package todohandoff
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -101,6 +102,66 @@ func TestRenderSnapshotPreservesShortMediumAndLongInitialPrompt(t *testing.T) {
 				t.Fatalf("unexpected truncation marker in non-truncated handoff")
 			}
 		})
+	}
+}
+
+func TestSnapshotDropsOnlyCoveredPrompts(t *testing.T) {
+	const context = "<persona-context kind=\"context\">Keep the logs.</persona-context>\n"
+	request := strings.Repeat("Check every record. ", 50) + "Wait for approval."
+	for _, tc := range []struct {
+		name, request, initial string
+		duplicate              bool
+	}{
+		{"whitespace", request, "  " + strings.ReplaceAll(request, ". ", ".  \r\n\t"), true},
+		{"retained context", context + request, request, true},
+		{"sentence ending", "核对记录", "核对记录。", true},
+		{"extra context", request, context + request, false},
+		{"additional instruction", request, request + "\nKeep the logs.", false},
+		{"changed request", request + " Do not proceed.", request, false},
+		{"negation", "Ship after review.", "Do not ship after review.", false},
+		{"number", "Check 10 records.", "Check 100 records.", false},
+		{"literal", "Print \"a  b\"", "Print \"a b\"", false},
+		{"indentation", "if ready:\n    run()", "if ready:\nrun()", false},
+		{"clipped request", request + request, request + request + "\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := baseHandoffData()
+			data.Request, data.InitialPrompt = tc.request, tc.initial
+			for _, options := range []SnapshotOptions{LegacySnapshotOptions(), {}} {
+				got := RenderSnapshot(data, "", "", false, options).Text()
+				owner, _ := ClipTurn(tc.request, 2000)
+				if !strings.Contains(got, "Owner request: "+prompts.ContextBody(owner)) {
+					t.Fatal("owner request changed")
+				}
+				if !tc.duplicate {
+					if !strings.Contains(got, "Initial task prompt:\n"+prompts.ContextBody(tc.initial)) {
+						t.Fatal("lost distinct initial prompt or the full version of a clipped request")
+					}
+					continue
+				}
+				both := data
+				both.InitialPrompt += "!"
+				size := len(RenderSnapshot(both, "", "", false, options).Text())
+				if strings.Contains(got, "Initial task prompt:") || size-len(got) < len(tc.initial) {
+					t.Fatalf("duplicate retained: %d bytes vs %d with both prompts", len(got), size)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveInitialPromptNormalizesOnlyDuplicateOpening(t *testing.T) {
+	const notes = "Check every record."
+	for _, extra := range []string{"", " Keep the logs."} {
+		turn := prompts.TodoContextTurn{Speaker: "user", Text: "/boost Check\n every  record." + extra}
+		initial, _, remaining, preserve := ResolveInitialPrompt(notes, "", "", "", []prompts.TodoContextTurn{turn}, false)
+		var want []prompts.TodoContextTurn
+		if extra != "" {
+			want = []prompts.TodoContextTurn{turn}
+		}
+		if initial != notes || preserve != (extra != "") || !slices.Equal(remaining, want) {
+			t.Fatalf("opening %q: initial=%q preserve=%v turns=%v", turn.Text, initial, preserve, remaining)
+		}
 	}
 }
 
@@ -233,6 +294,16 @@ func TestResolveInitialPromptFallbackAndDistinctOpeningTurn(t *testing.T) {
 		}
 	})
 
+	t.Run("out_of_bounds_after_the_prompt_deduplicates", func(t *testing.T) {
+		notes := "Fix the race condition in auth refresh."
+		opening := notes + "\n\n" + prompts.RenderTaskOutOfBounds([]string{"Do not change the wire schema."})
+		turns := []prompts.TodoContextTurn{{Speaker: "user", Text: opening}}
+		initial, _, remaining, preserveOpening := ResolveInitialPrompt(notes, "todo_4", "box", "sess_4", turns, false)
+		if initial != notes || preserveOpening || len(remaining) != 0 {
+			t.Fatalf("the dispatched prompt was repeated: initial=%q preserve=%v remaining=%+v", initial, preserveOpening, remaining)
+		}
+	})
+
 	t.Run("runtime_trailer_and_agy_mode_prefix_deduplicate_without_dropping_user_text", func(t *testing.T) {
 		notes := "Fix the race condition in auth refresh."
 		withTrailer := "/boost " + notes + "\n\n" + prompts.RenderWorkspaceRepositories("[]", "English")
@@ -357,6 +428,19 @@ func TestClipWithNoticeExactUTF8Boundaries(t *testing.T) {
 	}
 }
 
+// A predecessor's tool output can carry NUL bytes (/proc/*/environ, printf 'a\0b'): U+0000 is valid UTF-8, but the
+// summary's PostgreSQL TEXT column refuses it with SQLSTATE 22021 (#34869).
+func TestCleanTextStripsNULKeepingUTF8AndLines(t *testing.T) {
+	got := CleanText("\x00PATH=/usr/bin\x00HOME=/root\x00\n第二行 🚀\x00  \n\tindented\x00 tail\x00")
+	want := "PATH=/usr/binHOME=/root\n第二行 🚀\n\tindented tail"
+	if got != want {
+		t.Fatalf("CleanText = %q, want %q", got, want)
+	}
+	if got := CleanText("plain line\n  kept indent"); got != "plain line\n  kept indent" {
+		t.Fatalf("CleanText changed NUL-free text: %q", got)
+	}
+}
+
 func buildPromptOfRunes(targetRunes int, chunk, suffix string) string {
 	suffixRunes := utf8.RuneCountInString(suffix)
 	if targetRunes <= suffixRunes {
@@ -396,6 +480,7 @@ func TestExtractTranscriptAttributesMessageSourceToPersona(t *testing.T) {
 		{Role: "user", Kind: proto.KindText, Text: persistedRelay},
 		{Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(persistedSupervision)},
 		{Role: "user", Kind: proto.KindText, From: "reviewer", Text: "Peer review comment"},
+		{Role: "assistant", Kind: proto.KindText, Text: "Nothing to report.", CodexHeartbeatQuiet: true}, // said nothing: no turn
 	}
 
 	_, _, _, turns := ExtractTranscript(items)

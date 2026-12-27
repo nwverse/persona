@@ -21,7 +21,7 @@ It also rules out writing a second indexer inside Persona. This plan answers how
 
 | Entry | What it matches | Where it runs | Why it cannot answer the question |
 | --- | --- | --- | --- |
-| `GET /api/v1/sessions?search=` (#7624) | Title, project, computer, launcher, model, state, latest text (`sessionsearch.Document` in `server/internal/sessionsearch/document.go`; operators `machine:`, `project:`, `harness:`, `since:` in `parseSearch`, `server/internal/sessionlist/search.go`) | The hub's in-memory list index (`runtimeSearchContext`, `server/internal/hub/sessions_search.go`) | Never opens a transcript (`SearchDocument` is "not a transcript"), so an earlier message is never matched |
+| `GET /api/v1/sessions?search=` (#7624) | Title, project, computer, launcher, model, state, latest text (`sessionsearch.Document` in `server/internal/sessionsearch/document.go`; operators `machine:`, `project:`, `harness:`, `since:` in `parseSearch`, `server/internal/sessionlist/search.go`) | The hub's in-memory list index (`runtimeSearchContext`, `server/internal/hub/sessions_list.go`) | Never opens a transcript (`SearchDocument` is "not a transcript"), so an earlier message is never matched |
 | Search in chat (#2977) | Every loaded item of one open chat (`web/src/lib/chat-search.ts`, Android `ChatSearchScreen.kt`) | The client | One session the user already found |
 | `GET /api/v1/assistant/search` (#6282) | The user's words and the replies in assistant chats (`server/internal/chatsearch/searchtext/index.go`, `server/internal/db/assistant_search.go`) | The manager's Postgres, filled through `session.items` | Assistant chats only: its design (`docs/design/proposals/assistant-search.md`) leaves Agents' own history to #757, and it is an app endpoint, not a model tool |
 | `kb_search` | Knowledge-base files | The manager (`server/internal/kb/`) | Agent transcripts are not knowledge-base files |
@@ -38,7 +38,7 @@ It also rules out writing a second indexer inside Persona. This plan answers how
 - **Codex App**: the App deletes rollouts once a chat's history moves into its SQLite database (#3305). The node reads
   that database with the system `sqlite3`, read-only (`codexAppThreads`, `server/internal/node/codex_appdb.go`), and
   writes the history back as rollout lines in its own state directory (`codexAppHistoryPath`,
-  `server/internal/node/codex_apphistory.go`), so one reader serves both.
+  `server/internal/node/codex_apphistory_shim.go`), so one reader serves both.
 - **Other programs** answer `session.items` through their own APIs (`server/internal/node/opencode.go`,
   `server/internal/node/ompcalls.go`, `server/internal/node/daemons.go`). This plan does not cover them in its first
   version (see "Coverage" below).
@@ -164,7 +164,7 @@ never in the answer.
 
 Codex App chats need a step first. The node's history file for a chat (`codexAppHistoryPath`) is written or brought
 up to date only when the chat is opened or watched (`refreshCodexAppHistory`,
-`server/internal/node/codex_apphistory.go`), so a chat never opened in Persona has none, and an old one may lack the
+`server/internal/node/codex_apphistory_shim.go`), so a chat never opened in Persona has none, and an old one may lack the
 latest turns. Before matching, the node lists
 the eligible App threads from the App's database (`codexAppThreads`), newest first, and brings each history up to date
 with a form of `refreshCodexAppHistory` that takes the search's context and deadline (PR 2 adds it; today's callers

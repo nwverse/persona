@@ -72,7 +72,7 @@ func TestTaskOutcomeRecorded(t *testing.T) {
 
 	// This fixture records an outcome without closing the todo. On handoff, it is an earlier phase's record,
 	// not a current completion or a decision the user made.
-	if res, _ := s.TodoHandoff(context.Background(), TodoHandoff{TodoID: todo.ID, Text: "再看看"}); !strings.Contains(res.Text, "前一阶段的记录，不代表待办当前已完成，也不是用户定的") {
+	if res, _ := s.TodoHandoff(context.Background(), TodoHandoff{TodoID: todo.ID, Text: "Review"}); !strings.Contains(res.Text, "recorded in an earlier phase; this neither marks the current to-do complete nor represents a user decision") {
 		t.Fatalf("decisions handed on = %q", res.Text)
 	}
 
@@ -349,7 +349,7 @@ func TestProjectContextSummaryUsesLongProjectBudget(t *testing.T) {
 	if start < 0 || end < 0 || end <= start {
 		t.Fatalf("summary section = %q", got)
 	}
-	summary := strings.TrimSpace(got[start+len("Project summary:\n") : end])
+	_, summary, _ := strings.Cut(strings.TrimSpace(got[start+len("Project summary:\n"):end]), "\n")
 	if len([]rune(summary)) != projectSummaryLongRunes || !strings.HasSuffix(summary, "…") {
 		t.Fatalf("summary has %d runes, want %d with an ellipsis", len([]rune(summary)), projectSummaryLongRunes)
 	}

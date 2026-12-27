@@ -14,17 +14,21 @@ import { PageBoundary } from "../PageBoundary";
 import { LocalApprovalSettings } from "../settings/LocalApprovalSettings";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { SafetyApprovalsSettings } from "../settings/SafetyApprovalsSettings";
-import { Group, Row, settingsFieldClass, Switch } from "../settings/SettingsParts";
+import { Group, Pill, Row, settingsFieldClass, Switch } from "../settings/SettingsParts";
+import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
+import { AgentApprovalRouting, type AgentRoutingProfile } from "./AgentApprovalRouting";
 
 const OutboundMessages = lazyPage(() => import("../settings/OutboundMessages").then((m) => m.OutboundMessages));
 const StandingAuthorizations = lazyPage(() => import("../settings/StandingAuthorizations").then((m) => m.StandingAuthorizations));
 
-interface PermissionsProfile {
+interface PermissionsProfile extends AgentRoutingProfile {
   manager?: string;
   readonly_mode?: "sandbox" | "prompt";
   approval_mirror_main?: boolean;
   approval_inline_preview?: boolean;
   approval_inline_preview_max_chars?: number;
+  /** Cards may suggest a standing rule; absent from older managers (row hidden). */
+  rule_suggestions_enabled?: boolean;
   owner_reply_approval?: boolean;
   persistent_owner_action_cards?: boolean;
   owner_reply_approval_phrases?: string[];
@@ -32,6 +36,12 @@ interface PermissionsProfile {
 
 export interface PermissionsPageProps {
   manager?: string;
+}
+
+function revealOwnerApprovalGroup() {
+  // An event also reopens an already-enabled group after a manual fold or consecutive failed writes.
+  document.querySelector<HTMLElement>('[data-settings-group="owner-reply-approval"]')
+    ?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
 }
 
 export function PermissionsPage({ manager }: PermissionsPageProps) {
@@ -52,6 +62,7 @@ function PermissionsPageInner({ manager }: { manager: string }) {
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [mirrorBusy, setMirrorBusy] = useState(false);
   const [inlinePreviewBusy, setInlinePreviewBusy] = useState(false);
+  const [ruleSuggestionsBusy, setRuleSuggestionsBusy] = useState(false);
   const [inlinePreviewMaxCharsDraft, setInlinePreviewMaxCharsDraft] = useState("");
   const [inlinePreviewMaxCharsError, setInlinePreviewMaxCharsError] = useState("");
   const [ownerApprovalBusy, setOwnerApprovalBusy] = useState(false);
@@ -127,6 +138,21 @@ function PermissionsPageInner({ manager }: { manager: string }) {
     }
   };
 
+  const setRuleSuggestions = async (on: boolean) => {
+    if (ruleSuggestionsBusy) return;
+    setRuleSuggestionsBusy(true);
+    setInfo((cur) => (cur ? { ...cur, rule_suggestions_enabled: on } : cur));
+    try {
+      const r = await scopedApi<PermissionsProfile>("/assistant", { method: "PUT", json: { rule_suggestions_enabled: on } });
+      setInfo((cur) => (cur ? { ...cur, rule_suggestions_enabled: r.rule_suggestions_enabled ?? on } : cur));
+    } catch (e) {
+      setInfo((cur) => (cur ? { ...cur, rule_suggestions_enabled: !on } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setRuleSuggestionsBusy(false);
+    }
+  };
+
   const saveApprovalInlinePreviewMaxChars = async () => {
     if (inlinePreviewBusy || !info) return;
     const raw = inlinePreviewMaxCharsDraft.trim();
@@ -166,6 +192,7 @@ function PermissionsPageInner({ manager }: { manager: string }) {
       setInfo((cur) => (cur ? { ...cur, [field]: r[field] } : cur));
     } catch (e) {
       setInfo((cur) => (cur && before ? { ...cur, [field]: before[field] } : cur));
+      revealOwnerApprovalGroup();
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
       setOwnerApprovalBusy(false);
@@ -184,6 +211,7 @@ function PermissionsPageInner({ manager }: { manager: string }) {
       }
       setInfo((cur) => (cur ? { ...cur, owner_reply_approval_phrases: r.owner_reply_approval_phrases } : cur));
     } catch (e) {
+      revealOwnerApprovalGroup();
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
       throw e;
     } finally {
@@ -197,7 +225,14 @@ function PermissionsPageInner({ manager }: { manager: string }) {
     <>
       {/* 1. Default permissions, plain-language explanations & per-purpose overrides */}
       <div id="default-permissions">
-        <SafetyApprovalsSettings manager={manager} />
+        <SafetyApprovalsSettings manager={manager} approvalRouting={info && (
+          <AgentApprovalRouting
+            info={info}
+            manager={manager}
+            scopedApi={scopedApi}
+            onSaved={(patch) => setInfo((cur) => cur && { ...cur, ...patch })}
+          />
+        )} />
       </div>
 
       {/* 2. Read-only protection & approval routing */}
@@ -308,6 +343,21 @@ function PermissionsPageInner({ manager }: { manager: string }) {
                 )}
               </>
             )}
+            {typeof info.rule_suggestions_enabled === "boolean" && (
+              <Row
+                anchor="rule-suggestions"
+                label={t("settings-assistantsettings.rule_suggestions")}
+                hint={t("settings-assistantsettings.rule_suggestions_hint")}
+                wrapHint
+              >
+                <Switch
+                  on={info.rule_suggestions_enabled}
+                  disabled={ruleSuggestionsBusy || readOnly}
+                  onChange={(on) => void setRuleSuggestions(on)}
+                  label={t("settings-assistantsettings.rule_suggestions")}
+                />
+              </Row>
+            )}
           </>
         )}
       </Group>
@@ -323,6 +373,16 @@ function PermissionsPageInner({ manager }: { manager: string }) {
             anchor="owner-reply-approval"
             title={t("settings-assistantsettings.owner_approval_title")}
             footer={t("settings-assistantsettings.owner_approval_footer")}
+            collapsible
+            reveal={info.owner_reply_approval || info.persistent_owner_action_cards}
+            right={
+              <Pill
+                tone={info.owner_reply_approval ? "accent" : undefined}
+                data-owner-approval-summary={info.owner_reply_approval ? "on" : "off"}
+              >
+                {t(info.owner_reply_approval ? "settings-v2.copy_value_on" : "settings-v2.copy_value_off")}
+              </Pill>
+            }
           >
             <Row
               label={t("settings-assistantsettings.owner_approval_switch")}

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,7 +46,7 @@ func (e *routeEnv) feishuCards() func() int {
 func (e *routeEnv) announced(id string) bool {
 	e.s.chans.mu.Lock()
 	defer e.s.chans.mu.Unlock()
-	return e.s.chans.announced[id]
+	return e.s.chans.mem.Announced(id)
 }
 
 // With the switch on, a tool permission card of a supervised task stays off the owner's phone: it climbs leader → main
@@ -56,7 +55,6 @@ func (e *routeEnv) announced(id string) bool {
 // so a failure names the step.
 func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	step := func(name string, f func(t *testing.T)) bool {
 		return t.Run(name, func(st *testing.T) {
@@ -149,19 +147,18 @@ func TestQuietPermissionCardStaysWithItsSupervisor(t *testing.T) {
 // and long after, even with its supervisor busy, without an owner notification.
 func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
 	start := time.Now()
 
-	e.s.askTick(start.Add(2 * askHoldFor)) // leader → main conversation
-	e.s.askTick(start.Add(4 * askHoldFor)) // main conversation → back to the leader, parked
-	e.s.askTick(start.Add(6 * askHoldFor)) // the hold expires again: the leader is reminded again
-	waitFor(t, "the internal reminder", func() bool { return len(workEventsOf(e.s, "ask_quiet_reminded")) > 0 })
+	e.s.askTick(start.Add(askHoldFor))     // leader → main conversation
+	e.s.askTick(start.Add(2 * askHoldFor)) // main conversation → back to the leader, parked
 	e.supervisorState(proto.StatusIdle, proto.StatusWorking)
 	e.s.askTick(start.Add(15 * time.Minute))
 	e.supervisorState(proto.StatusIdle, proto.StatusIdle)
+	e.s.askTick(start.Add(15*time.Minute + askHoldFor)) // the leader is reminded after the busy turn
+	waitFor(t, "the internal reminder", func() bool { return len(workEventsOf(e.s, "ask_quiet_reminded")) > 0 })
 	e.s.askTick(start.Add(time.Hour))
 	e.s.askTick(start.Add(2 * time.Hour))
 	e.settle()
@@ -183,15 +180,14 @@ func TestQuietOwnerOnlyCardHasNoDeadline(t *testing.T) {
 // elapsed time, with internal reminders and no owner push.
 func TestQuietQuestionHasNoAbsoluteDeadline(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, true)
 	e.raise(askQuestion("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
 	start := time.Now()
 
+	e.s.askTick(start.Add(askHoldFor))
 	e.s.askTick(start.Add(2 * askHoldFor))
-	e.s.askTick(start.Add(4 * askHoldFor))
-	e.s.askTick(start.Add(6 * askHoldFor))
+	e.s.askTick(start.Add(3 * askHoldFor))
 	e.s.askTick(start.Add(30 * time.Minute))
 	e.settle()
 	if got := e.cardPushes("ix1"); len(got) != 0 {
@@ -240,7 +236,6 @@ func TestQuietOwnerOnlyNeedsYouReleaseStopsAtTheLastRung(t *testing.T) {
 // A parked card stays with its supervisor when the switch goes off: no timeout hands it to the owner either way.
 func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, time.Minute)
 	on := true
 	e.s.setQuietForTest(&on)
 	t.Cleanup(func() { e.s.setQuietForTest(nil) })
@@ -270,7 +265,6 @@ func TestParkedCardStaysWhenTheSwitchIsOff(t *testing.T) {
 // leader, not to the owner; and nothing goes to the owner's held list either (a P1 would push with the switch off).
 func TestQuietOffPermissionCardGoesBackToItsSupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	shorten(t, &askHoldFor, 2*time.Minute)
 	pushQuietFor(t, e.s, false)
 	e.raise(askPermission("ix1", "worker-1"))
 	e.noticeWith("lead1", "interaction_id=ix1")
@@ -358,34 +352,6 @@ func TestEscalateRejectsAnUnknownWhyOwner(t *testing.T) {
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "x",
 		"why_owner": "urgent"}); err == nil || !strings.Contains(err.Error(), "why_owner") {
 		t.Fatalf("err %v", err)
-	}
-}
-
-func TestEscalateLevel(t *testing.T) {
-	for why, want := range map[string]string{"irreversible": "P0", "visible_to_others": "P0", "only_owner_knows": "P0",
-		"priority": "P1", "acceptance": "P1", "": "P1"} {
-		if got := escalateLevel(why, false); got != want {
-			t.Errorf("%q: %s, want %s", why, got, want)
-		}
-		if got := escalateLevel(why, true); got != "P0" {
-			t.Errorf("%q with p0: %s", why, got)
-		}
-	}
-}
-
-// The supervision message says what the switch changes: never to the user on a timeout, why_owner on escalations.
-func TestSuperviseMessageUnderTheSwitch(t *testing.T) {
-	on := prompts.RenderSupervise(prompts.Supervise{Leader: true, Background: true, Asked: true, AskMinutes: 5, PushGrading: true,
-		Entries: []prompts.SuperviseEntry{{Kind: sigAsk, ID: "todo_1", Title: "修登录崩溃",
-			Asks: []prompts.SuperviseAsk{{ID: "ix1", Kind: "permission", Session: "w1", Text: "Bash", Reminded: true}}}}})
-	for _, want := range []string{"signal=ask", "Question routing: timeout_minutes=5", "low_distraction=true", "session_id=w1"} {
-		if !strings.Contains(on, want) {
-			t.Errorf("lacks %q:\n%s", want, on)
-		}
-	}
-	off := prompts.RenderSupervise(prompts.Supervise{Leader: true, Background: true, Asked: true, AskMinutes: 5})
-	if strings.Contains(off, "low_distraction=true") || !strings.Contains(off, "low_distraction=false") {
-		t.Fatalf("the message changed with the switch off:\n%s", off)
 	}
 }
 
@@ -566,21 +532,5 @@ func TestQuietModeFollowsTheHubsHello(t *testing.T) {
 	f.mu.Unlock()
 	if !s.quietModeOn(ctx) {
 		t.Fatal("off with the hub's switch on")
-	}
-}
-
-// A reply reminder is keyed by the question it waits on: the same stop of the same agent is one key, a new question
-// (a later stop) another, so the hub never takes an agent's second question for a repeat of its first.
-func TestReplyReminderKeyedByQuestion(t *testing.T) {
-	at := time.Date(2026, 11, 14, 23, 0, 0, 0, time.UTC)
-	a := replyRelatedKey(proto.Session{SessionID: "s1", UpdatedAt: at})
-	if a != replyRelatedKey(proto.Session{SessionID: "s1", UpdatedAt: at}) {
-		t.Fatal("one question, two keys")
-	}
-	if a == replyRelatedKey(proto.Session{SessionID: "s1", UpdatedAt: at.Add(time.Minute)}) {
-		t.Fatal("two questions of one agent share a key")
-	}
-	if a == replyRelatedKey(proto.Session{SessionID: "s2", UpdatedAt: at}) {
-		t.Fatal("two agents share a key")
 	}
 }

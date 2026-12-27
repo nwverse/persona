@@ -12,7 +12,7 @@ import { getState, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
 import { registerModule, resetModulesForTest } from "../core/module-host";
 import { setModuleSwitchedOff } from "../core/module-switch";
-import { PersonaAssistant } from "./PersonaAssistant";
+import { PersonaAssistant } from "./shell/overlays/PersonaAssistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 vi.hoisted(() => {
@@ -22,7 +22,7 @@ vi.hoisted(() => {
     IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } },
   });
 });
-vi.mock("./chat/ChatView", () => ({
+vi.mock("./shell/chat/ChatView", () => ({
   ChatView: (p: { mid: string; sid: string; landAt?: string }) => <div data-chat={`${p.mid}/${p.sid}`} data-at={p.landAt ?? ""} />,
 }));
 vi.mock("./assistant/Readiness", () => ({
@@ -77,6 +77,20 @@ const open = async (sid: string, at?: string) => {
 const chat = () => host.querySelector<HTMLElement>("[data-chat]");
 
 describe("a Health conversation's /persona link with the module off", () => {
+  it("waits through a cold start without any Health module descriptor registered (permanent archive mode)", async () => {
+    resetModulesForTest();
+    await open("health-c1", "u1#0");
+    expect(getState().loaded).toBe(false);
+    expect(chat()).toBeNull();
+    expect(location.pathname).toBe("/persona/health-c1");
+    act(() => upsertSession(healthRow));
+    act(() => Object.assign(getState(), { loaded: true }));
+    await flush();
+    expect(location.pathname).toBe("/tracks/health/health-c1");
+    expect(location.search).toBe("?at=u1%230");
+    expect(chat()).toBeNull();
+  });
+
   it("waits through a cold start without the writer chat, then moves to the archive keeping ?at=", async () => {
     setModuleSwitchedOff("health", true);
     await open("health-c1", "u1#0");

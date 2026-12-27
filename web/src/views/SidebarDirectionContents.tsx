@@ -1,5 +1,6 @@
 // Content below a direction’s disclosure, loaded only when opened.
 import { memo, useMemo } from "react";
+import { sessionRowKey } from "../lib/child-sessions";
 import { t } from "../i18n";
 import {
   filedSessionRoute,
@@ -17,7 +18,7 @@ import { cx } from "../ui/atoms";
 import { useRpgRoleIcons } from "../ui/RpgRoleIcon";
 import { StatusMark } from "../ui/StatusMark";
 import type { GoFn, RegFn } from "./SidebarParts";
-import { SidebarFooterLink } from "./SidebarRows";
+import { SidebarFooterLink } from "./shell/navigation/SidebarRows";
 import { NAV_CONVERSATION_DIRECTION_DETAILS } from "./sidebar-placements";
 import { ConversationAgentRow, TreeTodoRows } from "./SidebarTree";
 
@@ -82,10 +83,22 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
                 onMouseEnter={() => hover(rowK)}
                 data-direction-filed={key}
                 aria-label={word ? `${title}, ${word}` : title}
-                className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-2 rounded-control py-1 sidebar-branch-start sidebar-direction-end text-tree-row text-ink transition-colors focus-visible:outline-2 focus-visible:outline-accent"
+                className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-2 rounded-control py-1 pl-6 sidebar-direction-end text-tree-row text-ink transition-colors focus-visible:outline-2 focus-visible:outline-accent"
               >
-                {rpgIcons && <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(live)} size={18} />}
-                <StatusMark state={standing.dot} size="sm" label={false} />
+                <span className="relative inline-flex size-5 shrink-0 items-center justify-center">
+                  {rpgIcons ? (
+                    <>
+                      <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(live)} size={20} />
+                      {standing.dot !== "idle" && (
+                        <span className="absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px">
+                          <StatusMark state={standing.dot} size="sm" label={false} />
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <StatusMark state={standing.dot} size="sm" label={false} />
+                  )}
+                </span>
                 <span className="min-w-0 flex-1 truncate">{title}</span>
                 {word && (
                   <span className={cx("shrink-0 text-submeta font-medium whitespace-nowrap", tone)}>
@@ -119,7 +132,7 @@ export default function SidebarDirectionContents({ node, mode, agentSessions, sh
     return isHiddenFiledSession ? list.filter((s) => !isHiddenFiledSession(s)) : list;
   }, [node.sessions, isHiddenFiledSession]);
   const { todos, direct } = useMemo(() => {
-    const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
+    const sessions = new Map(agentSessions.map((s) => [sessionRowKey(s.machine_id, s.session_id, ""), s]));
     const placed = new Set<string>();
     const todos = (node.tasks ?? []).map((td) => directionTaskNode(td, sessions, placed, { keyPrefix: "direction:task:", folded: true, standIns: true }));
     const direct = mode === "pinned" ? [] : directionAgentNodes(orderFiledSessions(visibleSessions), sessions, placed, true);
@@ -128,9 +141,9 @@ export default function SidebarDirectionContents({ node, mode, agentSessions, sh
   const row = { keyPrefix: `d:${node.id}:`, reg, hover, go };
   return <>
     {todos.map((td) => mode === "conversation" && td.sessions.length === 1 && td.todoId ? (
-      <ConversationAgentRow key={td.key} session={td.sessions[0]} todo={{ id: td.todoId, title: td.name }} needsYou={td.taskState === "needs_you"} {...row} />
+      <ConversationAgentRow key={td.key} session={td.sessions[0]} todo={{ id: td.todoId, title: td.name }} needsYou={td.taskState === "needs_you"} standaloneTodo {...row} />
     ) : (
-      <TreeTodoRows key={td.key} td={td} alignDirectionEnd={mode === "pinned"} activeKey="" onNavigate={onNavigate} {...row} />
+      <TreeTodoRows key={td.key} td={td} alignDirectionEnd={mode === "pinned"} standaloneTodo activeKey="" onNavigate={onNavigate} {...row} />
     ))}
     {direct.map(({ key, session }) => <ConversationAgentRow key={key} session={session} {...row} />)}
     {showDetailLink && <SidebarDirectionFiled directionId={node.id} hasTasks={todos.length > 0} showDirectionDetails={showDirectionDetails} sessions={visibleSessions} agentSessions={agentSessions} reg={reg} hover={hover} go={go} />}

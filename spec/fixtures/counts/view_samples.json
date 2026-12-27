@@ -72,7 +72,7 @@
     },
     {
       "name": "cards_on_no_session",
-      "description": "A card on no session is a row of its own, keyed by the card, with that one card.",
+      "description": "A card on no session is a row of its own on the Agents badge and, being an owner decision, is also homed to the main Persona conversation's persona_cards count (D18), keyed by the card.",
       "input": {
         "needs_you": "a_card_with_no_session_is_its_own_row"
       },
@@ -101,12 +101,26 @@
               ]
             },
             "persona_cards": {
-              "n": 0
+              "n": 2,
+              "keys": [
+                {
+                  "id": "card:ix-a",
+                  "cards": [
+                    "ix-a"
+                  ]
+                },
+                {
+                  "id": "card:ix-b",
+                  "cards": [
+                    "ix-b"
+                  ]
+                }
+              ]
             }
           },
           "totals": {
             "agents_needs_you": 2,
-            "persona_cards": 0
+            "persona_cards": 2
           }
         }
       }
@@ -328,7 +342,7 @@
     },
     {
       "name": "persona_counts_cards_one_at_a_time",
-      "description": "Persona lists its cards and the quiet task's card one at a time. Agents lists the worker and the sessionless card.",
+      "description": "Persona lists its cards, the quiet task's card and the sessionless owner card one at a time. Agents lists the worker and the sessionless card.",
       "input": {
         "persona_cards": "persona_conversations_and_quiet_tasks"
       },
@@ -357,7 +371,7 @@
               ]
             },
             "persona_cards": {
-              "n": 3,
+              "n": 4,
               "keys": [
                 {
                   "id": "card:ix-permission",
@@ -376,13 +390,19 @@
                   "cards": [
                     "ix-quiet"
                   ]
+                },
+                {
+                  "id": "card:ix-sessionless",
+                  "cards": [
+                    "ix-sessionless"
+                  ]
                 }
               ]
             }
           },
           "totals": {
             "agents_needs_you": 2,
-            "persona_cards": 3
+            "persona_cards": 4
           }
         }
       }
@@ -431,6 +451,55 @@
           "as_of": 1795593601000,
           "build": "1.0.0",
           "counts": {}
+        }
+      }
+    },
+    {
+      "name": "waiting_bot_home_chat_is_counted_in_bot_homes",
+      "description": "A waiting bot Home Chat (including cards from a side chat folded under it) stays in n for installed apps and is also reported in bot_homes; standalone non-home bot chats and ordinary agents are not in bot_homes.",
+      "input": {
+        "needs_you": "waiting_bot_home_chat_counts_beside_ordinary_agents"
+      },
+      "expected": {
+        "view": {
+          "epoch": "b7e1c2a9",
+          "rev": 11,
+          "as_of": 1795593611000,
+          "build": "1.0.0",
+          "counts": {
+            "agents_needs_you": {
+              "n": 3,
+              "bot_homes": 1,
+              "keys": [
+                {
+                  "id": "agent:studio/bot-home",
+                  "cards": [
+                    "ix-bot-home",
+                    "ix-bot-side"
+                  ]
+                },
+                {
+                  "id": "agent:studio/bot-run",
+                  "cards": [
+                    "ix-bot-run"
+                  ]
+                },
+                {
+                  "id": "agent:studio/work-1",
+                  "cards": [
+                    "ix-work"
+                  ]
+                }
+              ]
+            },
+            "persona_cards": {
+              "n": 0
+            }
+          },
+          "totals": {
+            "agents_needs_you": 3,
+            "persona_cards": 0
+          }
         }
       }
     }

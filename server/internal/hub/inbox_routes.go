@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,8 +64,7 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 					return
 				}
 				r = withManager(r, id)
-				if h.busConnOf(id) == nil {
-					writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+				if !h.requireBusConn(w, r, id) {
 					return
 				}
 				receipt(w, r)
@@ -84,11 +84,18 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 				if !ok {
 					return
 				}
-				if h.busConnOf(id) == nil {
-					writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+				if !h.requireBusConn(w, r, id) {
 					return
 				}
 				h.forwardSend(w, r, id)
+			})
+			continue
+		}
+		if pattern == assistantwire.RouteQueueInboxHandoff {
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+				if id, ok := h.owner(w, r, h.byRequest); ok && h.handoffImagesAllowed(w, r, id) {
+					h.forwardHTTP(w, r, id)
+				}
 			})
 			continue
 		}
@@ -104,8 +111,10 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 					return
 				}
 				r = withManager(r, id)
-				if h.busConnOf(id) == nil {
-					writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+				if !h.requireBusConn(w, r, id) {
+					return
+				}
+				if !h.handoffImagesAllowed(w, r, id) {
 					return
 				}
 				receipt(w, r)
@@ -184,4 +193,8 @@ func nonDeviceMayUseSelectedSender(w http.ResponseWriter, r *http.Request) bool 
 		return false
 	}
 	return true
+}
+
+func (h *Hub) handoffImagesAllowed(w http.ResponseWriter, r *http.Request, id string) bool {
+	return httpauth.GuardHandoffImages(w, r, h.busConnOf(id) == nil || h.managerCan(id, assistantwire.CapabilityHandoffImages))
 }

@@ -1,3 +1,5 @@
+import { useProjectWorkspace } from "../../lib/project-workspace";
+import { useConversationProjectBinding } from "../../lib/conversation-project";
 // What a Persona conversation adds to the chat page (the app's AssistantTopBar): the persona's dot in the header,
 // moving with the conversation's state; the header menu's "Details" / "Knowledge" / "Back to main chat" / "Copy info"; the
 // conversation's "Compact context", the main conversation's "New main chat", and the strip while it compacts (#1727). Its
@@ -5,7 +7,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { assistantInfoText, conversationKey, effectiveLauncher, shortModel, usePickedLauncher } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
-import { COMPACT_FEATURE, COMPACT_REQUESTED_EVENT, DONE_RECENT_MS, FAILED_RECENT_MS, NEW_MAIN_FEATURE } from "../../lib/compaction";
+import { canStartFreshSession, COMPACT_FEATURE, COMPACT_REQUESTED_EVENT, DONE_RECENT_MS, FAILED_RECENT_MS, NEW_MAIN_FEATURE } from "../../lib/compaction";
 import { runtimeFallbackText } from "../../lib/runtime-fallback";
 import { personaState } from "../../lib/persona";
 import { conversationPage } from "../../lib/conversation-page";
@@ -55,7 +57,12 @@ const NewSegmentDialog = lazyDialog(() => import("./NewSegmentDialog").then((m) 
 const NewMainDialog = lazyDialog(() => import("./NewMainDialog").then((m) => m.NewMainDialog));
 const ConversationProjectDialog = lazyDialog(() => import("./ConversationProjectDialog").then((m) => m.ConversationProjectDialog));
 
-export function useAssistantMenu(session: Session | undefined): { items: MenuItem[]; dialogs: React.ReactNode; newSegment?: { disabled: boolean; open: () => void } } {
+export function useAssistantMenu(session: Session | undefined, row?: { scope: number; onClose: () => void }, direction = false): {
+  items: MenuItem[];
+  dialogs: React.ReactNode;
+  dialogOpen?: boolean;
+  newSegment?: { disabled: boolean; open: () => void };
+} {
   const assistant = useStore((s) => s.assistant);
   const runningMachineId = session ? executionMachineId(session) : "";
   const machine = useStore((s) => (runningMachineId ? s.machines.find((m) => m.id === runningMachineId)?.name ?? "" : ""));
@@ -66,10 +73,9 @@ export function useAssistantMenu(session: Session | undefined): { items: MenuIte
   const picked = usePickedLauncher(session ? conversationKey(session.machine_id, session.session_id) : "");
   const isMain = Boolean(session && assistant?.main === session.session_id);
   const supportsSegments = useStore((s) => hubHas(s.features, "assistant_new_segment"));
-  const canRotate = Boolean(supportsSegments && assistant && session?.assistant && !isMain &&
-    !isBackgroundSupervisor(assistant, session.session_id) && !session.archived && !session.guest && !session.pane_id);
+  const canRotate = supportsSegments && canStartFreshSession(assistant, session);
   const segmentBusy = Boolean(session?.starting || session?.status === "working" || session?.status === "blocked" || session?.compaction?.state === "running");
-  const mainScope = session ? JSON.stringify([session.machine_id, session.session_id, session.manager ?? "", isMain, canNewMain, canRotate]) : "";
+  const mainScope = session ? JSON.stringify([session.machine_id, session.session_id, session.manager ?? "", isMain, canNewMain, canRotate, row?.scope]) : "";
   const [mainScopeState, setMainScopeState] = useState<{ scope: string; epoch: number }>(() => ({ scope: mainScope, epoch: 1 }));
   const mainEpoch = mainScopeState.scope === mainScope ? mainScopeState.epoch : mainScopeState.epoch + 1;
   if (mainScopeState.scope !== mainScope) {
@@ -79,14 +85,18 @@ export function useAssistantMenu(session: Session | undefined): { items: MenuIte
   const newMain = newMainState.epoch === mainEpoch && newMainState.open;
   const setNewMain = (open: boolean) => setNewMainState({ epoch: mainEpoch, open });
   const [segmentEpoch, setSegmentEpoch] = useState<number | null>(null);
-  const [projectOpen, setProjectOpen] = useState(false);
+  const [projectEpoch, setProjectEpoch] = useState<number | null>(null);
+  const projectOpen = projectEpoch === mainEpoch;
+  const setProjectOpen = (open: boolean) => setProjectEpoch(open ? mainEpoch : null);
+  const trial = useProjectWorkspace();
+  const binding = useConversationProjectBinding(session?.session_id, trial && direction);
   if (!session) return { items: [], dialogs: null };
   const launcher = effectiveLauncher({ isMain, picked: session.model_pick?.launcher || picked, session: session.launcher, config: assistant?.launcher });
   const cwd = session.cwd || assistant?.cwd || "~/.persona/assistant";
   const title = !isMain && session.title && session.title !== "Claude Code" ? session.title : undefined;
   const items: MenuItem[] = [
     { key: "profile", label: t("assistant-assistantchat.details"), icon: "person", onSelect: () => navigate({ name: "profile" }) } satisfies HeaderMenuItem<"profile">,
-    { key: "kb", label: t("assistant-assistantchat.knowledge"), icon: "book", onSelect: () => navigate({ name: "kb" }) },
+    { key: "kb", label: t("assistant-assistantchat.knowledge"), icon: "book", onSelect: () => navigate(binding?.project ? { name: "kb", kind: "projects", id: binding.project } : { name: "kb" }) },
     ...(assistant?.main && !isMain ? [{ key: "main", label: t("assistant-assistantchat.back_to_main"), icon: "home" as const, onSelect: () => navigate(conversationPage(assistant.main!, assistant.machine_id, shownManager())) } satisfies HeaderMenuItem<"main">] : []),
     ...(!isMain && !isBackgroundSupervisor(assistant, session.session_id) ? [conversationArchiveItem(session)] : []),
     // The knowledge-base project its new tasks go into (#31854); the main chat hands out every kind of work, so it has none.
@@ -107,16 +117,16 @@ export function useAssistantMenu(session: Session | undefined): { items: MenuIte
       {isMain && canNewMain && <NewMainDialog open={newMain} onClose={() => setNewMain(false)} session={session} scopeKey={`${mainEpoch}:${mainScope}`} />}
       {canRotate && segmentEpoch === mainEpoch && (
         <NewSegmentDialog key={mainEpoch} open session={session} blocked={segmentBusy}
-          onClose={() => setSegmentEpoch(null)} />
+          onClose={() => { setSegmentEpoch(null); row?.onClose(); }} />
       )}
-      <ConversationProjectDialog open={projectOpen} conversationId={session.session_id} onClose={() => setProjectOpen(false)} />
+      <ConversationProjectDialog open={projectOpen} conversationId={session.session_id} onClose={() => { setProjectOpen(false); row?.onClose(); }} />
     </>
   );
   const newSegment = canRotate ? {
     disabled: segmentBusy,
     open: () => { if (!segmentBusy) setSegmentEpoch(mainEpoch); },
   } : undefined;
-  return { items, dialogs, newSegment };
+  return { items, dialogs, newSegment, dialogOpen: projectOpen || segmentEpoch === mainEpoch };
 }
 
 // ── Compact context ─────────────────────────────────────
@@ -127,14 +137,20 @@ const CompactionOutcome = lazyPage(() => import("./CompactionOutcome").then((m) 
 
 const MainChatAgentNotice = lazyPage(() => import("./MainChatAgentNotice").then((m) => m.MainChatAgentNotice));
 
-/** Only the main conversation loads the mismatch check; the existing New-main dialog is shared with the header menu. */
-function MainChatAgentNoticeHost({ session }: { session: Session }) {
+/** Only persistent chats follow a default here. Replacing a chat is exclusive to the main one. */
+function PersistentAgentNoticeHost({ session }: { session: Session }) {
   const isMain = useStore((s) => s.assistant?.main === session.session_id);
+  const direction = useStore((s) => !session.archived && !session.read_only_reason && !s.readOnlySession &&
+    s.assistant?.leaders?.includes(session.session_id) &&
+    (!session.manager || !s.assistant.manager || session.manager === s.assistant.manager));
   const canNewMain = useStore((s) => hubHas(s.features, NEW_MAIN_FEATURE));
   const [open, setOpen] = useState(false);
+  if (!isMain && !direction) return null;
   return (
     <>
-      {isMain && <Suspense fallback={null}><MainChatAgentNotice session={session} isMain onNewMain={canNewMain ? () => setOpen(true) : undefined} /></Suspense>}
+      <Suspense fallback={null}>
+        <MainChatAgentNotice session={session} isMain={isMain} onNewMain={isMain && canNewMain ? () => setOpen(true) : undefined} />
+      </Suspense>
       {isMain && canNewMain && <NewMainDialog open={open} onClose={() => setOpen(false)} session={session} />}
     </>
   );
@@ -145,9 +161,9 @@ export function CompactionStrip({ session, showAssistantNotices = true }: { sess
   return (
     <>
       {showAssistantNotices && <>
-        <MainChatAgentNoticeHost session={session} />
+        {!session.unlisted && <PersistentAgentNoticeHost key={session.session_id} session={session} />}
         {session.runtime_fallback && <RuntimeFallbackNote reason={session.runtime_fallback} />}
-        {session.model_fallback && <AssistantModelFallback session={session} />}
+        {!session.unlisted && session.model_fallback && <AssistantModelFallback session={session} />}
       </>}
       <Compaction session={session} />
     </>

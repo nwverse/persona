@@ -1,0 +1,148 @@
+package federation
+
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/wireids"
+)
+
+// record is the immutable mesh topology record one hub publishes. It is the
+// same wire shape as the root hub's hubRecord; the exported Record alias lets
+// the root share the type while the domain ratchet sees no new exported
+// defined record. Cfg is opaque to federation: the root stores its
+// MachineConfig value (local records directly, remote records decoded through
+// the injected MachineCfgDecoder) and only JSON-marshals it at the handover
+// boundary, so unknown fields are filtered and zero fields normalized.
+type record struct {
+	HubID                  string                        `json:"hub_id"`
+	Name                   string                        `json:"name"`
+	Version                string                        `json:"version,omitempty"`
+	Epoch                  int64                         `json:"epoch"`
+	Rev                    int64                         `json:"rev"`
+	TLSPort                int                           `json:"tls_port,omitempty"`
+	FP                     string                        `json:"fp,omitempty"`
+	FPNext                 string                        `json:"fp_next,omitempty"`
+	Endpoints              []string                      `json:"endpoints,omitempty"`
+	PlainEndpoints         []string                      `json:"plain_endpoints,omitempty"`
+	Neighbors              []neighbor                    `json:"neighbors,omitempty"`
+	Center                 string                        `json:"center,omitempty"`
+	Term                   int64                         `json:"term,omitempty"`
+	Instance               string                        `json:"instance,omitempty"`
+	CenterInstance         string                        `json:"center_instance,omitempty"`
+	Machines               []recMachine                  `json:"machines,omitempty"`
+	AppOrigins             []string                      `json:"app_origins,omitempty"`
+	ShareOrigins           []string                      `json:"share_origins,omitempty"`
+	SharingOrigin          string                        `json:"sharing_origin,omitempty"`
+	SharingDedicated       bool                          `json:"sharing_dedicated,omitempty"`
+	ArtifactsOrigin        string                        `json:"artifacts_origin,omitempty"`
+	ArtifactsAliasOrigins  []string                      `json:"artifacts_alias_origins,omitempty"`
+	ArtifactsAllowIndexing bool                          `json:"artifacts_allow_indexing,omitempty"`
+	SignIn                 *signInIdentity               `json:"sign_in,omitempty"`
+	RevokedSync            bool                          `json:"revoked_sync,omitempty"`
+	RevokedMachines        []wireids.MachineID           `json:"revoked_machines,omitempty"`
+	RevokedNodeUIDs        []devicewire.NodeUID          `json:"revoked_node_uids,omitempty"`
+	RevokedEntries         []devicewire.RevokedNodeEntry `json:"revoked_entries,omitempty"`
+}
+
+// Record is the exported alias used across the hub/federation seam.
+type Record = record
+
+// neighbor is one live link in a published record.
+type neighbor struct {
+	HubID string `json:"hub_id"`
+	RTTMS int    `json:"rtt_ms,omitempty"`
+}
+
+// Neighbor is the exported alias.
+type Neighbor = neighbor
+
+// recMachine is one computer reachable through a hub's record.
+type recMachine struct {
+	ID    string `json:"id"`
+	Cfg   any    `json:"cfg"`
+	Kind  string `json:"kind"`
+	Avail bool   `json:"avail,omitempty"`
+	RTTMS int    `json:"rtt_ms,omitempty"`
+}
+
+// RecMachine is the exported alias.
+type RecMachine = recMachine
+
+// Newer reports whether r's (epoch, rev) replaces than's. A nil than is always
+// older, matching the root hubRecord.newer semantics.
+func (r *record) Newer(than *record) bool {
+	if than == nil {
+		return true
+	}
+	if r.Epoch != than.Epoch {
+		return r.Epoch > than.Epoch
+	}
+	return r.Rev > than.Rev
+}
+
+// group is the center/term election value crossing the boundary.
+type group struct {
+	Center string `json:"center"`
+	Term   int64  `json:"term"`
+}
+
+// Group is the exported alias.
+type Group = group
+
+// principal is the identity the peer HTTP admission derives from a token.
+type principal struct {
+	ID       string
+	Name     string
+	Role     string
+	Kind     string
+	PairHash string
+	Machine  string
+}
+
+// Principal is the exported alias.
+type Principal = principal
+
+// keptRecord is one persisted remote topology record with its last-seen time.
+type keptRecord struct {
+	Record *record   `json:"record"`
+	Seen   time.Time `json:"seen"`
+}
+
+// KeptRecord is the exported alias used for mesh.records settings persistence.
+type KeptRecord = keptRecord
+
+// routeHub is one hub row of the admin routing picture. RTT is the measured round trip in milliseconds, or -1
+// when no link's RTT is known; Self marks this hub and Reachable whether it can be reached now.
+type routeHub struct {
+	HubID     string
+	Name      string
+	Reachable bool
+	Hops      int
+	RTT       int
+	Next      string
+	Self      bool
+}
+
+// RouteHub is the exported alias TopologyView.RouteHubs returns.
+type RouteHub = routeHub
+
+// routeMachine is one local computer with its reported paths for the admin routing picture.
+type routeMachine struct {
+	ID    string
+	UID   string
+	Name  string
+	Paths []devicewire.PathInfo
+}
+
+// RouteMachine is the exported alias the root's machine adapter returns.
+type RouteMachine = routeMachine
+
+// endpointInfo is the scheme/URL projection of a hub endpoint.
+type endpointInfo struct {
+	Scheme string
+	URL    string
+}
+
+// EndpointInfo is the exported alias.
+type EndpointInfo = endpointInfo

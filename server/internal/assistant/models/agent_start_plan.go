@@ -2,13 +2,17 @@ package models
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -35,6 +39,56 @@ func ApplyStartIntent(p assistantwire.AgentStartParams) {
 	if in.Orchestrator != nil {
 		p.Params["orchestrator"] = in.Orchestrator
 	}
+}
+
+// Check only explicit local launchers. Desktop starts can create the final
+// directory, a remote companion owns its filesystem, and a preset or default
+// may still select either. Leave ambiguous cases to the node at dispatch.
+func (c *Component) checkLocalStartFolder(ctx context.Context, machine, launcher string) bool {
+	switch launcher {
+	case "", ClaudeDesktopLauncher, "codex-app":
+		return false
+	}
+	if proto.IsExternalLauncher(launcher) {
+		return false
+	}
+	if l, ok := c.ConfiguredLauncher(ctx, machine, launcher); ok {
+		return !l.RemoteAgent && (MachineSource(l.Source) || l.Source == "")
+	}
+	seen, _ := c.ZshrcLaunchersLastSeen(ctx, assistantwire.Device{ID: machine})
+	for _, row := range seen {
+		if row.MachineID != machine {
+			continue
+		}
+		for _, l := range row.Launchers {
+			if l.Name == launcher {
+				return !l.RemoteAgent && (MachineSource(l.Source) || l.Source == "builtin" || l.BuiltinCompanion || l.ModelRun)
+			}
+		}
+	}
+	if _, ok := c.ManagedOn(ctx, machine, launcher); ok {
+		return true
+	}
+	return launcher == "claude" || launcher == "codex" || launcher == "agy"
+}
+
+// CheckStartDirectory can refuse a confirmed invalid directory before model discovery.
+func (c *Component) CheckStartDirectory(ctx context.Context, p assistantwire.AgentStartParams, statusOf func(context.Context, string, string) string) error {
+	params := p.Params
+	launcher, _ := params["launcher"].(string)
+	// A cold model catalog can require several slow network probes. Check the
+	// requested directory on its owner first. Only a confirmed negative is
+	// conclusive. The node still checks at dispatch, including after a race.
+	if cwd, _ := params["cwd"].(string); proto.NodeAbs(cwd) && p.MachineID != "" && c.checkLocalStartFolder(ctx, p.MachineID, strings.TrimSpace(launcher)) {
+		probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		status := statusOf(probe, p.MachineID, cwd)
+		cancel()
+		if status == proto.CodeDirectoryMissing {
+			data, _ := json.Marshal(map[string]any{"directory": cwd, "delivered": "none", "retryable": false})
+			return &rpc.Error{Code: proto.CodeDirectoryMissing, Message: fmt.Sprintf("directory %s does not exist", cwd), Data: data}
+		}
+	}
+	return nil
 }
 
 // ResolveHTTPStart uses the same launch catalog and caller policy for both hub versions.
@@ -77,7 +131,7 @@ func StartPlan(p assistantwire.AgentStartParams, note string) assistantwire.Agen
 			PermissionMode: str("permission_mode"), Host: str("host"), Speed: str("speed"),
 			TabName: str("tab_name"), Async: assistantwire.CanStartAsync(in.Async, string(in.ResumeSessionID), launcher, agent),
 		},
-		PlanThen: str("plan_then"), EnforceReadonly: p.Params["enforce_readonly"] == true,
+		PlanThen: str("plan_then"), EnforceReadonly: p.Params["enforce_readonly"] == true, Visitor: p.Params["visitor"] == true,
 		ModelFingerprint: str("model_fingerprint"), ProcFingerprint: str("proc_fingerprint"),
 		ExplicitModel: str("explicit_model"),
 	}
@@ -107,4 +161,33 @@ func StartPlan(p assistantwire.AgentStartParams, note string) assistantwire.Agen
 		}
 	}
 	return plan
+}
+
+// ApplyResumeDefault supplies an unrecorded launcher's defaults when the
+// destination can run them. An unavailable default leaves the resume alone.
+func (c *Component) ApplyResumeDefault(ctx context.Context, machine, session string, params map[string]any) {
+	q := map[string]any{}
+	if err := c.ApplyModel(ctx, AgentDefaultPurpose(ctx), q); err != nil {
+		c.host.Logf("resume %s: the New Agent launcher not applied: %v", session, err)
+		return
+	}
+	// One the computer lacks gives way to one it has (#2640; a default is never refused).
+	if m, ok := c.host.Device(ctx, machine); ok {
+		savedLauncher, savedEffort := q["launcher"], q["effort"]
+		if _, _, err := c.FitLauncher(ctx, m, StartPick{}, q); err != nil {
+			c.host.Logf("resume %s: the New Agent launcher not applied: %v", session, err)
+			return
+		}
+		if q["launcher"] == savedLauncher && savedEffort != nil && q["effort"] == nil {
+			q["effort"] = savedEffort
+		}
+	}
+	if name, _ := q["launcher"].(string); c.LauncherScopeErr(ctx, machine, name) != nil {
+		return // out of this computer's scope: the message goes as it was
+	}
+	for _, k := range []string{"launcher", "model", "effort", "orchestrator", "model_fingerprint", "proc_fingerprint"} {
+		if v, ok := q[k]; ok {
+			params[k] = v
+		}
+	}
 }

@@ -11,7 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -31,7 +34,7 @@ const inboxTodoTitleMax = 200 // characters of a to-do's title taken from a row
 
 // fileTodo files an item as turned into todoID and records it on the chain. Under b.mu.
 func (b *inboxBook) fileTodo(it *InboxItem, at time.Time, todoID string) {
-	it.done(at, doneByTodo)
+	it.Done(at, doneByTodo)
 	e := InboxChainEntry{Kind: ChainDone, At: at.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain.done_todo"), By: doneByTodo}
 	if todoID != "" {
 		e.Link = &InboxChainLink{Type: LinkTodo, ID: todoID}
@@ -100,7 +103,7 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 		var title, notes string
 		var promise *connectorwire.OwnerPromise
 		var message string
-		if ok && it.open() {
+		if ok && it.Open() {
 			title, notes = todoFromItem(it, t.Title)
 			if it.Connector != nil {
 				promise, message = it.Connector.OwnerPromise, it.Last
@@ -142,7 +145,7 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 
 func (s *Service) rollbackTodos(ctx context.Context, made map[string]Todo) {
 	for _, td := range made {
-		if err := s.deleteTodo(context.WithoutCancel(ctx), td.ID); err != nil {
+		if err := s.deleteTodoIn(context.WithoutCancel(ctx), s.personalStore(), td.ID, nil); err != nil {
 			s.logf("inbox: to-do %s made for a row not kept, not deleted: %v", td.ID, err)
 		}
 	}
@@ -201,7 +204,7 @@ func (s *Service) inboxTodoRoutes() {
 		}
 		var plan db.TodoEdit
 		in.Priority = nil
-		if err := in.todoPlanIn.edit(&plan); err != nil {
+		if err := tododir.EditPlanInput(in.todoPlanIn, &plan); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -210,12 +213,13 @@ func (s *Service) inboxTodoRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		out, err := s.addInboxTodos(r.Context(), in.Items, plan, fields, time.Now())
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
-			return
-		}
-		apierr.WriteJSON(w, out)
+		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, in.Items,
+			func(t inboxTodoTarget) string { return t.ID },
+			func(ctx context.Context, kept []inboxTodoTarget) (inboxTodoReply, error) {
+				return s.addInboxTodos(ctx, kept, plan, fields, time.Now())
+			}, func(out *inboxTodoReply, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	})
 	s.handle("POST /api/v1/inbox/todo/undo", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -237,7 +241,13 @@ func (s *Service) inboxTodoRoutes() {
 			apierr.Write(w, http.StatusRequestEntityTooLarge, errBulkTooMany)
 			return
 		}
-		apierr.WriteJSON(w, s.undoInboxTodos(r.Context(), in.Items, time.Now()))
+		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, in.Items,
+			func(t inboxTodoUndoItem) string { return t.ID },
+			func(ctx context.Context, kept []inboxTodoUndoItem) (inboxBulkResult, error) {
+				return s.undoInboxTodos(ctx, kept, time.Now()), nil
+			}, func(out *inboxBulkResult, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	})
 }
 
@@ -298,13 +308,7 @@ func (s *Service) createTodoForInbox(ctx context.Context, inboxID, title, notes 
 			return Todo{}, false, i18n.Err("assistant-owner_promise.covered")
 		}
 	}
-	var td Todo
-	var err error
-	if store, ok := s.store().(personalTodoCreator); ok {
-		td, err = s.putPersonalTodo(ctx, store, row, fields)
-	} else {
-		td, err = s.putNewTodo(ctx, row)
-	}
+	td, err := s.putPersonalTodo(ctx, s.personalStore(), row, &fields)
 	s.todos.writing.Unlock()
 	if err == nil {
 		s.categoryAfterTodoWrite(ctx, td.ID)
@@ -319,7 +323,7 @@ var (
 )
 
 func inboxTodoFields(section *string) (db.PersonalTodoFieldsEdit, error) {
-	fields, err := personalTodoDetailsEdit(modapi.PersonalTodoPlan{Section: section})
+	fields, err := taskapp.PersonalTodoDetailsEdit(modapi.PersonalTodoPlan{Section: section})
 	if err != nil {
 		return fields, errInboxTodoSection
 	}

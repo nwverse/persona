@@ -156,6 +156,72 @@ func TestAfterSeqStoreMergesAndTracksEnd(t *testing.T) {
 	}
 }
 
+// A catch-up can bring a line from far before it again (a call that has ended now). The cache does not hold what lies
+// between, so no page it serves has the line right before the ones after it.
+func TestAfterSeqLinesWrittenAgainLeaveNoHole(t *testing.T) {
+	k := keyOf("m", "s")
+	s := Session{listed: true, rev: 2}
+	again := Page{items: []proto.Item{assistantItem(40, "built"), userItem(101, "q"), assistantItem(102, "a")}, committedToSeq: ptr(102),
+		span: Span{history: "h", fromSeq: ptr(100), toSeq: ptr(102)}}
+	page := func(c *Cache, q Query) string {
+		got, ok := c.Lookup(k, s, q)
+		if !ok {
+			return "asks the computer"
+		}
+		var seqs []int
+		for _, it := range got.Items() {
+			seqs = append(seqs, it.Seq)
+		}
+		return fmt.Sprint(seqs, got.HasMore())
+	}
+	var c Cache
+	c.Store(k, s, Query{after: true, afterSeq: 100}, again)
+	for _, tc := range []struct {
+		q    Query
+		want string
+	}{
+		{Query{turns: 1}, "[101 102] true"},
+		{Query{limit: 2}, "[101 102] true"},
+		{Query{limit: 3}, "asks the computer"},
+		{Query{limit: 1, beforeSeq: 101}, "asks the computer"},
+	} {
+		if got := page(&c, tc.q); got != tc.want {
+			t.Errorf("read alone, %+v: %s, want %s", tc.q, got, tc.want)
+		}
+	}
+	// Joined to a page the cache has: a line inside it is renewed, one before it is not taken.
+	for _, tc := range []struct {
+		first int
+		want  string
+	}{{40, "[40 100 101 102] true"}, {91, "[91 100 101 102] true"}} {
+		var c Cache
+		c.Store(k, s, Query{turns: 2}, Page{items: []proto.Item{assistantItem(tc.first, "building"), assistantItem(100, "b")}, hasMore: true,
+			committedToSeq: ptr(100), span: Span{history: "h", toSeq: ptr(100)}})
+		c.Store(k, s, Query{after: true, afterSeq: 100}, again)
+		if got := page(&c, Query{limit: 4}); got != tc.want {
+			t.Errorf("after a page from %d: %s, want %s", tc.first, got, tc.want)
+		}
+		if got, _ := c.Lookup(k, s, Query{limit: 4}); tc.first == 40 && got.Items()[0].Text != "built" {
+			t.Errorf("the line written again is %q", got.Items()[0].Text)
+		}
+	}
+}
+
+// The same of a pushed frame.
+func TestPushedLinesWrittenAgainLeaveNoHole(t *testing.T) {
+	var c Cache
+	k, s := keyOf("m", "s"), Session{listed: true, rev: 2}
+	c.Store(k, s, Query{limit: 2}, Page{items: []proto.Item{assistantItem(99, "a"), assistantItem(100, "building")}, hasMore: true, span: Span{history: "h", toSeq: ptr(100)}})
+	c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(100), toSeq: ptr(103)}, false, []proto.Item{assistantItem(40, "far"), assistantItem(100, "built"), assistantItem(103, "b")})
+	got, ok := c.Lookup(k, s, Query{limit: 3})
+	if !ok || len(got.Items()) != 3 || got.Items()[0].Seq != 99 || got.Items()[1].Text != "built" || got.Items()[2].Seq != 103 {
+		t.Fatalf("served %v: %+v", ok, got.Items())
+	}
+	if _, ok := c.Lookup(k, s, Query{limit: 4}); ok {
+		t.Fatal("a page that goes back past what the cache has came from it")
+	}
+}
+
 func TestPushWriteThroughAndRewriteInvalidation(t *testing.T) {
 	var c Cache
 	k := keyOf("m", "s")
@@ -367,6 +433,147 @@ func TestFoldEntryDoesNotServeUnfoldedOrOtherRequests(t *testing.T) {
 	}
 }
 
+func TestFoldBackgroundEntryIsolatedFromOtherShapes(t *testing.T) {
+	var c Cache
+	k := keyOf("m", "s")
+	s := Session{rev: 1}
+	bg := []proto.Item{
+		userItem(1, "q1"),
+		assistantItem(2, "a1"),
+		{ID: "fold:u10", Seq: 10, Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{Scope: proto.FoldScopeBackground, Rounds: 29, ThroughSeq: 120}},
+		userItem(121, "q2"),
+		assistantItem(122, "a2"),
+	}
+	bgQuery := Query{turns: 2, foldBackground: true}
+	c.Store(k, s, bgQuery, latestPage("h", false, bg...))
+	if got, ok := c.Lookup(k, s, bgQuery); !ok || !reflect.DeepEqual(got.Items(), bg) {
+		t.Fatalf("background fold query = %+v ok=%v", got.Items(), ok)
+	}
+	// Other turns counts and fold_work/raw shapes must not reuse it.
+	if _, ok := c.Lookup(k, s, Query{turns: 1, foldBackground: true}); ok {
+		t.Fatal("background entry served a different turns query")
+	}
+	if _, ok := c.Lookup(k, s, Query{turns: 2, foldWork: true}); ok {
+		t.Fatal("background entry served fold_work query")
+	}
+	if _, ok := c.Lookup(k, s, Query{turns: 2}); ok {
+		t.Fatal("background entry served raw query")
+	}
+	if _, ok := c.Stale(k, s, bgQuery); !ok {
+		t.Fatal("exact background query should serve stale")
+	}
+	if _, ok := c.Stale(k, s, Query{turns: 2, foldWork: true}); ok {
+		t.Fatal("stale background entry must not serve fold_work")
+	}
+}
+
+func TestFoldBackgroundFoldWorkIdentityIsolation(t *testing.T) {
+	// Review #9 (P3): a fold_background=1 page is cached with one exact fold_work identity. The nested work fold is
+	// present only when fold_work=1, so the two must never cross-hit or pollute each other's pages.
+	bgItems := []proto.Item{
+		userItem(1, "q1"),
+		assistantItem(2, "a1"),
+		{ID: "fold:u10", Seq: 10, Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{Scope: proto.FoldScopeBackground, Rounds: 2, ThroughSeq: 12}},
+		userItem(121, "q2"),
+		assistantItem(122, "a2"),
+	}
+	page := latestPage("h", false, bgItems...)
+
+	t.Run("fold_work=0 entry does not serve fold_work=1", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		noWork := Query{turns: 2, foldBackground: true}
+		withWork := Query{turns: 2, foldBackground: true, foldWork: true}
+		c.Store(k, s, noWork, page)
+		if _, ok := c.Lookup(k, s, noWork); !ok {
+			t.Fatal("exact fold_work=0 background query must hit")
+		}
+		if _, ok := c.Lookup(k, s, withWork); ok {
+			t.Fatal("fold_work=1 must not reuse a fold_work=0 background entry (missing nested work folds)")
+		}
+	})
+
+	t.Run("fold_work=1 entry does not serve fold_work=0", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		noWork := Query{turns: 2, foldBackground: true}
+		withWork := Query{turns: 2, foldBackground: true, foldWork: true}
+		c.Store(k, s, withWork, page)
+		if _, ok := c.Lookup(k, s, withWork); !ok {
+			t.Fatal("exact fold_work=1 background query must hit")
+		}
+		if _, ok := c.Lookup(k, s, noWork); ok {
+			t.Fatal("fold_work=0 must not reuse a fold_work=1 background entry (unexpected nested work folds)")
+		}
+	})
+
+	t.Run("fold_background=1&fold_work=1 entry does not serve fold_work=1 without fold_background", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		bgWithWork := Query{turns: 2, foldBackground: true, foldWork: true}
+		workOnly := Query{turns: 2, foldWork: true}
+		c.Store(k, s, bgWithWork, page)
+		if _, ok := c.Lookup(k, s, bgWithWork); !ok {
+			t.Fatal("exact fold_background=1&fold_work=1 query must hit")
+		}
+		if got, ok := c.Lookup(k, s, workOnly); ok {
+			t.Fatalf("fold_work=1 without fold_background must not reuse a fold_background=1&fold_work=1 entry: %+v", got.Items())
+		}
+		if got, ok := c.Stale(k, s, workOnly); ok {
+			t.Fatalf("stale fold_work=1 without fold_background must not reuse a fold_background=1&fold_work=1 entry: %+v", got.Items())
+		}
+	})
+
+	t.Run("non-latest or non-turns fold_background=1 does not hit or overwrite raw entry", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		rawItems := []proto.Item{
+			userItem(1, "q1"),
+			assistantItem(2, "a1"),
+			userItem(3, "q2"),
+			assistantItem(4, "a2"),
+		}
+		rawQuery := Query{turns: 2}
+		c.Store(k, s, rawQuery, latestPage("h", false, rawItems...))
+
+		// Scrolling up with fold_background=1 (before_seq > 0) must miss to the node so the node can fold background rounds.
+		if got, ok := c.Lookup(k, s, Query{turns: 2, beforeSeq: 4, foldBackground: true}); ok {
+			t.Fatalf("before_seq fold_background=1 query must not reuse raw entry: %+v", got.Items())
+		}
+		// A limit-based fold_background=1 query is not a supported backgroundFoldQuery and must neither hit raw nor clobber it.
+		if got, ok := c.Lookup(k, s, Query{limit: 80, foldBackground: true}); ok {
+			t.Fatalf("limit fold_background=1 query must not reuse raw entry: %+v", got.Items())
+		}
+		c.Store(k, s, Query{limit: 80, foldBackground: true, foldWork: true}, page)
+		if _, ok := c.Lookup(k, s, rawQuery); !ok {
+			t.Fatal("storing an unsupported non-turns fold_background=1 page must not evict an existing raw entry")
+		}
+	})
+}
+
+func TestQueryFromFoldBackground(t *testing.T) {
+	q := QueryFrom(url.Values{"fold_background": {"1"}, "turns": {"2"}})
+	if !q.foldBackground || q.turns != 2 || !q.backgroundFoldQuery() {
+		t.Fatalf("QueryFrom = %+v", q)
+	}
+	// Cursor/range/strict shapes are not the supported latest-turn background fold.
+	for _, bad := range []Query{
+		{foldBackground: true, turns: 2, after: true},
+		{foldBackground: true, turns: 2, beforeSeq: 3},
+		{foldBackground: true, turns: 2, foldRange: true},
+		{foldBackground: true, turns: 2, strict: true},
+		{foldBackground: true, turns: 0},
+	} {
+		if bad.backgroundFoldQuery() {
+			t.Fatalf("unsupported shape accepted: %+v", bad)
+		}
+	}
+}
+
 func TestFoldItemWithoutLatestThinkingCountsAndCaches(t *testing.T) {
 	var c Cache
 	k := keyOf("m", "s")
@@ -486,6 +693,98 @@ func TestAfterSeqReplacesFoldedEntryInsteadOfMixingRawRows(t *testing.T) {
 	}
 }
 
+// A folded page after a seq (a reader of the whole transcript) and the raw one a chat continues from share a cursor,
+// never an entry.
+func TestFoldedAfterSeqStaysOutOfTheCache(t *testing.T) {
+	var c Cache
+	k := keyOf("m", "s")
+	s := Session{listed: true, rev: 1}
+	rawQuery := QueryFrom(url.Values{"after_seq": {"1"}})
+	foldedQuery := QueryFrom(url.Values{"after_seq": {"1"}, "fold_work": {"1"}})
+	if !rawQuery.cacheable() || foldedQuery.cacheable() || !(Query{turns: 1, foldWork: true}).cacheable() {
+		t.Fatal("only the folded after_seq read must be noncacheable")
+	}
+	folded := Page{
+		items: []proto.Item{{ID: "fold:t1#0", Seq: 2, Role: "assistant", Kind: proto.KindFold,
+			Fold: &proto.Fold{Items: 2, Tools: 1, ThroughSeq: 3, ThroughID: "t2#0"}}, assistantItem(4, "done")},
+		span: Span{history: "h", fromSeq: ptr(1), toSeq: ptr(4)},
+	}
+	if c.StoreRead(k, c.BeginRead(k), s, foldedQuery, folded) {
+		t.Fatal("a folded after_seq page was stored")
+	}
+	if _, got := c.Answer(k, s, rawQuery, false); got != AnswerAbsent {
+		t.Fatalf("raw after_seq from an empty cache = %v, want absent", got)
+	}
+
+	c.Store(k, s, Query{turns: 1}, latestPage("h", false,
+		userItem(1, "q"),
+		proto.Item{ID: "t1#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "t1", ToolName: "Read"},
+		proto.Item{ID: "t2#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: "contents"},
+		assistantItem(4, "done"),
+	))
+	want, ok := c.Lookup(k, s, rawQuery)
+	if !ok || len(want.Items()) != 3 {
+		t.Fatalf("raw after_seq = %+v, ok=%v", want.Items(), ok)
+	}
+	if p, got := c.Answer(k, s, foldedQuery, false); got != AnswerNotCacheable || len(p.Items()) != 0 {
+		t.Fatalf("folded after_seq answered %v with %d raw items", got, len(p.Items()))
+	}
+	if p, got := c.Answer(k, s, foldedQuery, true); got.Served() || len(p.Items()) != 0 {
+		t.Fatalf("offline, folded after_seq answered %v with %d raw items", got, len(p.Items()))
+	}
+	read, err := c.Read(context.Background(), k, s, foldedQuery, func(context.Context) (Page, error) { return folded, nil })
+	if err != nil || !reflect.DeepEqual(read.Items(), folded.items) {
+		t.Fatalf("folded after_seq read = %+v, %v", read.Items(), err)
+	}
+	if got, ok := c.Lookup(k, s, rawQuery); !ok || !reflect.DeepEqual(got.Items(), want.Items()) {
+		t.Fatalf("raw after_seq after a folded read = %+v, ok=%v", got.Items(), ok)
+	}
+}
+
+func TestApplyItemsRPCParamsGatesFoldAfter(t *testing.T) {
+	tests := []struct {
+		name  string
+		query url.Values
+		want  map[string]any
+	}{
+		{
+			name:  "after_seq with fold_work=1 sets fold_after",
+			query: url.Values{"after_seq": {"0"}, "fold_work": {"1"}, "lazy_images": {"1"}},
+			want:  map[string]any{"session_id": "s1", "after_seq": 0, "lazy_images": true, "fold_work": true, "fold_after": true},
+		},
+		{
+			name:  "nonzero after_seq with fold_work=1 sets fold_after",
+			query: url.Values{"after_seq": {"42"}, "fold_work": {"1"}},
+			want:  map[string]any{"session_id": "s1", "after_seq": 42, "fold_work": true, "fold_after": true},
+		},
+		{
+			name:  "after_seq without fold_work omits fold_after",
+			query: url.Values{"after_seq": {"0"}},
+			want:  map[string]any{"session_id": "s1", "after_seq": 0},
+		},
+		{
+			name:  "after_seq with fold_work=0 omits fold_after",
+			query: url.Values{"after_seq": {"0"}, "fold_work": {"0"}},
+			want:  map[string]any{"session_id": "s1", "after_seq": 0},
+		},
+		{
+			name:  "turns with fold_work=1 omits fold_after",
+			query: url.Values{"turns": {"2"}, "fold_work": {"1"}, "fold_background": {"1"}, "timeline_meta": {"1"}},
+			want:  map[string]any{"session_id": "s1", "fold_work": true, "fold_background": true, "timeline_meta": true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"session_id": "s1"}
+			ApplyItemsRPCParams(params, tc.query)
+			if !reflect.DeepEqual(params, tc.want) {
+				t.Fatalf("ApplyItemsRPCParams(%v) = %#v, want %#v", tc.query, params, tc.want)
+			}
+		})
+	}
+	ApplyItemsRPCParams(nil, url.Values{"after_seq": {"0"}, "fold_work": {"1"}})
+}
+
 func TestLazyImagesEntryIsNotServedToNonLazyRequests(t *testing.T) {
 	var c Cache
 	k := keyOf("m", "s")
@@ -572,6 +871,17 @@ func TestPageMarshalJSONPreservesHTML(t *testing.T) {
 	raw, err := Page{items: []proto.Item{{ID: "t1#0", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "<b>&amp;</b>"}}}.MarshalJSON()
 	if err != nil || !strings.Contains(string(raw), `<b>&amp;</b>`) || strings.Contains(string(raw), `\u003c`) {
 		t.Fatalf("encoded page = %s, err=%v", raw, err)
+	}
+}
+
+func TestPageNextBeforeSeqRoundTrip(t *testing.T) {
+	raw, err := Page{nextBeforeSeq: 9}.MarshalJSON()
+	if err != nil || !strings.Contains(string(raw), `"next_before_seq":9`) {
+		t.Fatalf("encoded page = %s, err=%v", raw, err)
+	}
+	var p Page
+	if err := json.Unmarshal(raw, &p); err != nil || p.NextBeforeSeq() != 9 {
+		t.Fatalf("decoded cursor = %d, err=%v", p.nextBeforeSeq, err)
 	}
 }
 
@@ -1184,8 +1494,8 @@ func TestInPlaceGrowthMaintainsTotalBytesAndEvictsOverMaxBytes(t *testing.T) {
 		t.Helper()
 		want := 0
 		for _, e := range c.entries {
-			if e.bytes != sumItems(e.items)+256 {
-				t.Fatalf("%s: entry %+v bytes=%d, want %d", label, e.key, e.bytes, sumItems(e.items)+256)
+			if e.bytes != entryBytes(e) {
+				t.Fatalf("%s: entry %+v bytes=%d, want %d", label, e.key, e.bytes, entryBytes(e))
 			}
 			want += e.bytes
 		}
@@ -1288,4 +1598,280 @@ func TestAfterSeqMissesWhenFoldSpansCursor(t *testing.T) {
 	if p, ok := c.Lookup(k2, s, Query{after: true, afterSeq: 1}); ok {
 		t.Fatalf("after_seq=1 before nil-Fold KindFold hit cache with items=%+v", p.Items())
 	}
+}
+
+func TestMergeItemsRespectsReplaceThroughDirection(t *testing.T) {
+	s := Session{listed: true, rev: 1}
+
+	t.Run("push advancing same ID past coveredTo replaces older item", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "push-advance")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 8, "assistant", proto.KindText, "partial"),
+			assistantItem(10, "tail"),
+		))
+		c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(10), toSeq: ptr(12)}, false, []proto.Item{
+			item("a1", 12, "assistant", proto.KindText, "complete"),
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after push")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 12 || found.Text != "complete" {
+			t.Fatalf("a1 after push = %+v, want Seq=12 Text=complete (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("overlapping after_seq starting before coveredFrom replaces item moved past coveredTo", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "after-before-overlap")
+		c.Store(k, s, Query{limit: 10}, Page{
+			items:   []proto.Item{userItem(6, "q"), item("a1", 8, "assistant", proto.KindText, "old"), assistantItem(10, "t")},
+			hasMore: true,
+			span:    Span{history: "h", toSeq: ptr(10)},
+		})
+		c.Store(k, s, Query{after: true, afterSeq: 1}, Page{
+			items: []proto.Item{
+				userItem(2, "earlier"),
+				userItem(6, "q"),
+				assistantItem(10, "t"),
+				item("a1", 12, "assistant", proto.KindText, "new"),
+			},
+			span: Span{history: "h", fromSeq: ptr(1), toSeq: ptr(15)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 4})
+		if !ok {
+			t.Fatal("expected cache hit after overlapping after_seq store")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 12 || found.Text != "new" {
+			t.Fatalf("a1 after overlapping after_seq = %+v, want Seq=12 Text=new (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("slower in-flight latest read preserves newer item beyond replaceThrough", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "stale-latest")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "final"),
+			assistantItem(20, "end"),
+		))
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 10, "assistant", proto.KindText, "draft"),
+			assistantItem(15, "mid"),
+		))
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after older latest store")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 18 || found.Text != "final" {
+			t.Fatalf("a1 after slower latest read = %+v, want Seq=18 Text=final (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("delayed after_seq read preserves newer item beyond incoming toSeq", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "delayed-after")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "final"),
+			assistantItem(20, "end"),
+		))
+		c.Store(k, s, Query{after: true, afterSeq: 5}, Page{
+			items: []proto.Item{item("a1", 10, "assistant", proto.KindText, "draft")},
+			span:  Span{history: "h", fromSeq: ptr(5), toSeq: ptr(12)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after delayed after_seq")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 18 || found.Text != "final" {
+			t.Fatalf("a1 after delayed after_seq = %+v, want Seq=18 Text=final (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("delayed push frame preserves newer item beyond incoming toSeq", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "delayed-push")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "final"),
+			assistantItem(20, "end"),
+		))
+		c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(5), toSeq: ptr(12)}, false, []proto.Item{
+			item("a1", 10, "assistant", proto.KindText, "draft"),
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after delayed push")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 18 || found.Text != "final" {
+			t.Fatalf("a1 after delayed push = %+v, want Seq=18 Text=final (all=%+v)", found, got.Items())
+		}
+	})
+
+	t.Run("authoritative after_seq covering existing seq still replaces re-indexed item", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "reindex-within-range")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q"),
+			item("a1", 18, "assistant", proto.KindText, "old"),
+			assistantItem(20, "end"),
+		))
+		c.Store(k, s, Query{after: true, afterSeq: 0}, Page{
+			items: []proto.Item{
+				userItem(1, "q"),
+				item("a1", 10, "assistant", proto.KindText, "reindexed"),
+				assistantItem(20, "end"),
+			},
+			span: Span{history: "h", fromSeq: ptr(0), toSeq: ptr(20)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok {
+			t.Fatal("expected cache hit after authoritative after_seq")
+		}
+		var found *proto.Item
+		for i := range got.Items() {
+			if got.Items()[i].ID == "a1" {
+				it := got.Items()[i]
+				found = &it
+			}
+		}
+		if found == nil || found.Seq != 10 || found.Text != "reindexed" {
+			t.Fatalf("a1 after authoritative after_seq = %+v, want Seq=10 Text=reindexed (all=%+v)", found, got.Items())
+		}
+	})
+}
+
+func TestStoreLatestAndAfterCoverageBounds(t *testing.T) {
+	s := Session{listed: true, rev: 1}
+
+	t.Run("disjoint older latest read does not splice gap into newer pushed tail", func(t *testing.T) {
+		for _, hasMore := range []bool{false, true} {
+			var c Cache
+			k := keyOf("m", fmt.Sprintf("gap-%v", hasMore))
+			// Seed a high tail via push: covers (100, 102].
+			c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(100), toSeq: ptr(102)}, false, []proto.Item{
+				userItem(101, "q101"),
+				assistantItem(102, "a102"),
+			})
+			// Older in-flight latest read finishes covering only [0, 10] (or (4, 10]): disjoint from (100, 102].
+			c.Store(k, s, Query{limit: 10}, Page{
+				items:   []proto.Item{userItem(5, "q5"), assistantItem(10, "a10")},
+				hasMore: hasMore,
+				span:    Span{history: "h", toSeq: ptr(10)},
+			})
+			// Limit 3 must miss because only 2 contiguous tail items (101, 102) exist; must never serve [5, 10, 101, 102].
+			if got, ok := c.Lookup(k, s, Query{limit: 3}); ok {
+				t.Fatalf("hasMore=%v: disjoint older latest read spliced a gap and served %+v", hasMore, got.Items())
+			}
+			got, ok := c.Lookup(k, s, Query{limit: 2})
+			if !ok || len(got.Items()) != 2 || got.Items()[0].Seq != 101 || got.Items()[1].Seq != 102 || !got.HasMore() {
+				t.Fatalf("hasMore=%v: tail after disjoint read = %+v (ok=%v, hasMore=%v), want [101, 102] hasMore=true",
+					hasMore, got.Items(), ok, got.HasMore())
+			}
+		}
+	})
+
+	t.Run("overlapping older complete latest read lowers coveredFrom to 0 and clears older", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "overlap-complete-latest")
+		c.ApplyPush(k, s, Span{history: "h", fromSeq: ptr(50), toSeq: ptr(52)}, false, []proto.Item{
+			userItem(51, "q51"),
+			assistantItem(52, "a52"),
+		})
+		// Overlapping complete latest read covering [0, 50] with hasMore=false joins contiguously with (50, 52].
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q1"),
+			assistantItem(50, "a50"),
+		))
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok || len(got.Items()) != 4 || got.HasMore() {
+			t.Fatalf("after overlapping complete latest read: ok=%v len=%d hasMore=%v items=%+v; want hit with 4 items and hasMore=false",
+				ok, len(got.Items()), got.HasMore(), got.Items())
+		}
+	})
+
+	t.Run("narrower truncated older latest read does not poison older flag on complete entry", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "narrow-older-latest")
+		c.Store(k, s, Query{limit: 10}, latestPage("h", false,
+			userItem(1, "q1"),
+			assistantItem(2, "a2"),
+			userItem(10, "q10"),
+			assistantItem(20, "a20"),
+		))
+		// Slower truncated latest read covering (1, 10] with hasMore=true must not poison e.older=true.
+		c.Store(k, s, Query{limit: 2}, Page{
+			items:   []proto.Item{assistantItem(2, "a2"), userItem(10, "q10")},
+			hasMore: true,
+			span:    Span{history: "h", toSeq: ptr(10)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok || len(got.Items()) != 4 || got.HasMore() {
+			t.Fatalf("after narrower truncated older latest read: ok=%v len=%d hasMore=%v; want hit with 4 items and hasMore=false",
+				ok, len(got.Items()), got.HasMore())
+		}
+	})
+
+	t.Run("overlapping after_seq=0 starting before coveredFrom clears older", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "after-zero-clears-older")
+		c.Store(k, s, Query{limit: 10}, Page{
+			items:   []proto.Item{userItem(6, "q6"), assistantItem(10, "a10")},
+			hasMore: true,
+			span:    Span{history: "h", toSeq: ptr(10)},
+		})
+		c.Store(k, s, Query{after: true, afterSeq: 0}, Page{
+			items: []proto.Item{
+				userItem(1, "q1"),
+				userItem(6, "q6"),
+				assistantItem(10, "a10"),
+				assistantItem(12, "a12"),
+			},
+			span: Span{history: "h", fromSeq: ptr(0), toSeq: ptr(12)},
+		})
+		got, ok := c.Lookup(k, s, Query{limit: 10})
+		if !ok || len(got.Items()) != 4 || got.HasMore() {
+			t.Fatalf("after overlapping after_seq=0: ok=%v len=%d hasMore=%v; want hit with 4 items and hasMore=false",
+				ok, len(got.Items()), got.HasMore())
+		}
+	})
 }

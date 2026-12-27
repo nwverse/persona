@@ -3,7 +3,8 @@ import { todoWithDetail, useTodoDetail } from "../../features/tasks/todo-reads";
 import { askRow } from "../../lib/brief-rows";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { latestReview } from "../../lib/supervision";
-import { openAsk, personalVerificationAsk, type Todo } from "../../lib/todos";
+import { openAsk, type Todo } from "../../lib/todos";
+import { personalVerificationAsk } from "../../lib/todos-ask";
 import { AcceptRow } from "./Brief";
 import { ReviewChecklist } from "./ReviewChecklist";
 import TaskDeliverables from "./TaskDeliverables";
@@ -24,7 +25,7 @@ function reviewSummary(todo: Todo, fallback?: string): string[] {
 }
 
 export function VerifyDrawer({ todo: row, conversation }: { todo: Todo; conversation: string }) {
-  const detail = useTodoDetail(row.id, row.manager);
+  const detail = useTodoDetail(row.id, row.manager, row.card_version);
   const todo = todoWithDetail(row, detail);
   const listed = openAsk(todo);
   const ask = personalVerificationAsk(todo) ?? (listed?.outcome === "done" ? listed : undefined);

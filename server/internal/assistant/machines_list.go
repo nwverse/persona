@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -23,9 +20,8 @@ type (
 	machineFacts = placementrank.MachineFacts
 )
 
-func known(v any) machineFact                    { return placementrank.KnownFact(v) }
-func unknown(reason string) machineFact          { return placementrank.UnknownFact(reason) }
-func explained(v any, reason string) machineFact { return placementrank.ExplainedFact(v, reason) }
+func known(v any) machineFact           { return placementrank.KnownFact(v) }
+func unknown(reason string) machineFact { return placementrank.UnknownFact(reason) }
 
 func (s *Service) silentNode(d Device, sample *proto.MetricSample, now time.Time) (bool, time.Duration) {
 	if !d.Reachable || sample == nil {
@@ -149,24 +145,14 @@ func (s *Service) collectMachineSnapshots(ctx context.Context, excludeSpaceSessi
 				sum.WorkingAgents = &count
 			}
 		}
-		recs := s.models().HealthRecords(ctx, "", d.ID)
-		loaded := s.models().HealthLoaded()
-		if loaded {
-			failed := make([]models.LauncherHealth, 0)
-			names := make([]string, 0)
-			for _, r := range recs {
-				if r.Failing() {
-					failed = append(failed, r)
-					if name := strings.TrimSpace(r.Launcher); name != "" && !slices.Contains(names, name) {
-						names = append(names, name)
-					}
-				}
-			}
-			slices.Sort(names)
+		if failed, names, notLoggedIn, loaded := s.models().MachineHealthSummary(ctx, d.ID); loaded {
 			row.SetFailingLaunchers(known(failed))
 			sum.FailingLaunchers = names
+			sum.NotLoggedInLaunchers = notLoggedIn
 		}
-		snaps = append(snaps, placementrank.NewResourceSnapshot(row, sum, d, m).WithDedicatedCapabilities(admissionline.DedicatedCapabilitiesFor(admCfg, d.ID, s.canonical)))
+		snaps = append(snaps, placementrank.NewResourceSnapshot(row, sum, d, m).
+			WithDedicatedCapabilities(admissionline.DedicatedCapabilitiesFor(admCfg, d.ID, s.canonical)).
+			WithCapabilityManifest(placementrank.CachedManifest(s.devs, d.ID)))
 	}
 	return snaps, listed.Complete, len(listed.Others), nil
 }
@@ -209,10 +195,10 @@ func (s *Service) machinePlacementReviewer(ctx context.Context, workload ...stri
 		}
 		lim := s.limitsForAt(ctx, now, id, "", "", cfg)
 		if len(workload) > 0 {
-			lim.workload = workload[0]
+			lim.Workload = workload[0]
 		}
-		if !lim.minMemoryExplicit && lim.minMemory < recommendMinMemoryBytes {
-			lim.minMemory = recommendMinMemoryBytes
+		if !lim.MinMemoryExplicit {
+			lim.RaiseMinMemory(recommendMinMemoryBytes)
 		}
 		pl := newPlacement("auto", "report")
 		s.machineViolationWith(pl, id, lim, h.InFlightClaims)
@@ -250,7 +236,9 @@ func (s *Service) dispatchPlacementRecommendations(ctx context.Context, snaps []
 		assistantWorkspace,
 		func(ctx context.Context, machine, dir string) string {
 			return s.taskDirectoryStatus(context.WithValue(ctx, placementKey{}, probe), machine, dir)
-		})
+		}).WithManifestObserve(func(machineID string, hits []placementrank.Hit) {
+		s.logf("placement manifest_would_exclude machine=%s reasons=%s", machineID, placementrank.FormatHits(hits))
+	})
 	if req.CheckCwd {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, placementrank.DispatchCwdProbeTimeout)
@@ -264,6 +252,9 @@ func (s *Service) MachineResources(ctx context.Context, query assistantwire.Mach
 	snaps, complete, excluded, err := s.collectMachineSnapshots(ctx, query.ExcludeSpaces)
 	if err != nil {
 		return assistantwire.MachineResourcesResult{}, err
+	}
+	if query.Capabilities {
+		return assistantwire.MachineResourcesResult{Capabilities: placementrank.BuildMachineCapabilitiesResponse(snaps, s.devs, s.machineNowTime())}, nil
 	}
 	if query.Recommendation != nil {
 		response := s.dispatchPlacementRecommendations(ctx, snaps, query.ExcludeSpaces, *query.Recommendation)

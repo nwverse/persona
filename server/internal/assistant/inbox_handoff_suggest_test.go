@@ -30,7 +30,7 @@ func seedHandoffTargets(t *testing.T, s *Service, f *fakeHub, includeProcessing 
 	}
 	s.directions.mu.Unlock()
 	sess := []proto.Session{
-		{SessionID: "m1", Assistant: true, Title: "Main", Status: proto.StatusIdle},
+		{SessionID: "m1", Assistant: true, Title: "stale physical auto title", Status: proto.StatusIdle},
 		{SessionID: "lead-1", Assistant: true, Title: "Release Ops", Status: proto.StatusIdle},
 		{SessionID: "lead-arch", Assistant: true, Title: "Old Direction", Status: proto.StatusIdle},
 		{SessionID: "task-chat-1", Assistant: true, Title: "Login fix chat", Status: proto.StatusIdle},
@@ -41,7 +41,7 @@ func seedHandoffTargets(t *testing.T, s *Service, f *fakeHub, includeProcessing 
 		sess = append([]proto.Session{{SessionID: "s1", Assistant: true, Origin: OriginInbox, Status: proto.StatusWorking}}, sess...)
 	}
 	f.setSessions("server", sess...)
-	if _, err := s.setArchived(context.Background(), "server", "lead-arch", true, titleByUser); err != nil {
+	if _, err := s.archive().Set(context.Background(), "server", "lead-arch", true, titleByUser); err != nil {
 		t.Fatalf("archive lead-arch: %v", err)
 	}
 	putTodo(s, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1"})
@@ -69,7 +69,7 @@ func chainKindCount(it *InboxItem, kind string) int {
 
 func TestInboxSuggestHandoffEligibleTargetsWaitForConfirmation(t *testing.T) {
 	for _, tc := range []struct{ name, session, wantTitle, wantChain string }{
-		{"main", "m1", "Main", "助手建议交给 Persona 主对话"},
+		{"main", "m1", "主对话", "助手建议交给 Persona 主对话"},
 		{"leader", "lead-1", "Release Ops", "助手建议交给「Release Ops」"},
 		{"linked_task", "task-chat-1", "Login fix chat", "助手建议交给「Login fix chat」"},
 	} {
@@ -80,7 +80,7 @@ func TestInboxSuggestHandoffEligibleTargetsWaitForConfirmation(t *testing.T) {
 				t.Fatalf("suggest %s: out=%q err=%v sent=%d", tc.session, out, err, len(sendOnces(h.f)))
 			}
 			h.Service.inbox.mu.Lock()
-			l, handoffs, last := it.listed(), len(it.Handoffs), it.Chain[len(it.Chain)-1]
+			l, handoffs, last := it.Listed(), len(it.Handoffs), it.Chain[len(it.Chain)-1]
 			h.Service.inbox.mu.Unlock()
 			if handoffs != 0 || l.Suggestion == nil || l.Suggestion.Kind != SuggestHandoff || l.Suggestion.MachineID != "server" ||
 				l.Suggestion.SessionID != tc.session || l.Suggestion.TargetTitle != tc.wantTitle || l.Suggestion.Text != "Follow up with the customer" ||
@@ -245,7 +245,7 @@ func TestInboxSuggestHandoffConfirmFailsIfTargetArchivedOrSendFails(t *testing.T
 		if _, err := suggestTool(t, h, `{"kind":"handoff","machine":"server","session":"lead-1","text":"Please take this"}`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.Service.setArchived(context.Background(), "server", "lead-1", true, titleByUser); err != nil {
+		if _, err := h.Service.archive().Set(context.Background(), "server", "lead-1", true, titleByUser); err != nil {
 			t.Fatal(err)
 		}
 		if code, out := suggestionCall(t, h, it.ID, `{"version":1,"action":"confirm"}`); code != 409 || out["code"] != "handoff_target_unavailable" || len(sendOnces(h.f)) != 0 {
@@ -435,7 +435,7 @@ func TestInboxProcessingPromptListsEligibleHandoffTargets(t *testing.T) {
 	h.Service.inbox.items[it.ID] = it
 	h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
 	promptText, _ := h.f.lastSend(t)["text"].(string)
-	for _, want := range []string{"Eligible existing conversations for kind handoff", "[main] Main (machine: server, session: m1)", "[leader] Release Ops (machine: server, session: lead-1)", "[task] Login fix chat (machine: server, session: task-chat-1)", "kind handoff:"} {
+	for _, want := range []string{"Eligible existing conversations for kind handoff", "[main] Main chat (machine: server, session: m1)", "[leader] Release Ops (machine: server, session: lead-1)", "[task] Login fix chat (machine: server, session: task-chat-1)", "kind handoff:"} {
 		if !strings.Contains(promptText, want) {
 			t.Errorf("processing prompt missing %q:\n%s", want, promptText)
 		}

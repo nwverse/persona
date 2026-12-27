@@ -7,14 +7,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // stallCloseAfter is how long a stalled terminal Agent may go with no supervisor action or real progress before the
@@ -33,13 +31,11 @@ func timeoutOwnedTerminal(c proto.Session) bool {
 // not progress: its no-progress stretch, not its latest sleep or poll, supplies the activity side of the clock.
 func (s *Service) stalledSince(t Todo, c proto.Session, spinning bool) time.Time {
 	at := time.Time{}
-	if t.Supervision != nil {
+	if t.Supervision != nil && t.Supervision.State != reviewClosing {
 		at = t.Supervision.UpdatedAt
 	}
 	if !spinning {
-		if moved := taskprojection.LastSessionProgress(c); moved.After(at) {
-			at = moved
-		}
+		at = stallpolicy.Later(at, taskprojection.LastSessionProgress(c))
 	}
 	b := &s.supervise.progress
 	b.mu.Lock()
@@ -58,7 +54,7 @@ func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, 
 		return time.Time{}, false
 	}
 	s.observeProgressForTask(t, c, now)
-	if taskprojection.AliveBackgroundWork(c, now) {
+	if stallpolicy.Active(t.Supervision.QuietUntil, now) || taskprojection.AliveBackgroundWork(c, now) {
 		return time.Time{}, false
 	}
 	npSig, spinning := s.noProgressSignal(t, c, now)
@@ -80,20 +76,12 @@ func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, 
 	return since, !since.IsZero() && now.Sub(since) >= stallCloseAfter(t.Supervision.ExpectMinutes)
 }
 
-func (s *Service) progressAfter(machine, session string, at time.Time) bool {
-	b := &s.supervise.progress
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	w := b.m[[2]string{machine, session}]
-	return w != nil && w.Latest(at, false).After(at)
-}
-
 // timeoutActivityAfter reports activity or supervisor handling that should cancel a recovered close. Polling during
 // no_progress is still not progress and must not restart the wait after a transient stop failure; live background work,
 // supervisor-handled stalls, silent-stall activity and real progress count.
 func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Session, intent, now time.Time) bool {
 	s.observeProgressForTask(t, c, now)
-	if taskprojection.AliveBackgroundWork(c, now) || s.progressAfter(c.MachineID, c.SessionID, intent) {
+	if taskprojection.AliveBackgroundWork(c, now) || s.lastProgressAt(c.MachineID, c.SessionID).After(intent) {
 		return true
 	}
 	npSig, spinning := s.noProgressSignal(t, c, now)
@@ -193,7 +181,8 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 	}
 	if !recovering {
 		updated, changed, ev, err := s.updateSupervisionGuardedLockedAtEvent(ctx, task.ID, now, nil, func(v *Supervision) bool {
-			if v.State != task.Supervision.State || !v.UpdatedAt.Equal(task.Supervision.UpdatedAt) {
+			if v.State != task.Supervision.State || !v.UpdatedAt.Equal(task.Supervision.UpdatedAt) ||
+				stallpolicy.Active(v.QuietUntil, now) {
 				return false
 			}
 			v.State = reviewClosing
@@ -219,12 +208,20 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 		if stoppedAgent(live) {
 			continue
 		}
+		closing, ok := s.todoNow(task.ID)
+		if !ok || closing.DoneAt != nil || closing.Supervision == nil || closing.Supervision.State != reviewClosing ||
+			!closing.Supervision.UpdatedAt.Equal(task.Supervision.UpdatedAt) {
+			return
+		}
 		if !timeoutOwnedTerminal(live) || live.PaneID == "" || live.State != proto.StateWorking || live.PendingInteractions > 0 ||
+			stallpolicy.Active(closing.Supervision.QuietUntil, now) ||
 			recovering && s.timeoutActivityAfter(ctx, current, live, task.Supervision.UpdatedAt, now) {
 			cancelClosing()
 			return
 		}
-		if !recovering {
+		// An intent recorded during quiet needs a fresh timeout check even if the window expired
+		// during downtime. The intent's timestamp is not supervisor action.
+		if !recovering || stallpolicy.Active(current.Supervision.QuietUntil, current.Supervision.UpdatedAt) {
 			if _, due := s.stalledCloseDue(ctx, current, live, now); !due {
 				cancelClosing()
 				return
@@ -303,16 +300,11 @@ func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMess
 			d := prev.DefaultsInput()
 			prevDefs = &d
 		}
-		resolved, _, err := s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-			Draft:              assistantwire.LaunchDraftInput{Machine: a.MachineID, Todo: task.ID},
-			DraftFn:            launchadapt.DraftFromTimeoutContinue,
-			SpaceDefaults:      prevDefs,
-			KeepLegacyDefaults: true,
-			Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
-		})
+		// Original session resumes on its node even if no fresh launcher defaults are configured.
+		resolved, err := s.models().ResolveTimeoutContinue(sctx, a.MachineID, task.ID, byID[[2]string{a.MachineID, a.SessionID}], prevDefs)
 		if err != nil {
-			// Original session resumes on its node even if no fresh launcher defaults are configured.
-			resolved = assistantwire.ResolvedLaunchWire{Machine: wireids.MachineID(a.MachineID)}
+			cancel()
+			return nil, err
 		}
 		_, err = s.startResolved(sctx, resolved, map[string]any{
 			"resume_session_id": a.SessionID,

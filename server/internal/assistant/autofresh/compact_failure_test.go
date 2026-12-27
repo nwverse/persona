@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,11 +52,21 @@ func TestFailedCompactionRefusal(t *testing.T) {
 type recoveryStore struct {
 	*platformtest.MemStore
 	ports.LogicalSwitchStore
+	durablehistory.PageStore
 	pending      bool
 	unresolved   *db.ConversationInput
 	conversation *db.LogicalConversation
+	history      *db.ConversationHistory
+	items        []logwire.Item
 	// beforeSubmit runs at the last read a rotation makes before it submits its intent.
 	beforeSubmit func()
+}
+
+func (s *recoveryStore) ConversationHistory(context.Context, string, string) (*db.ConversationHistory, error) {
+	return s.history, nil
+}
+func (s *recoveryStore) ConversationItems(_ context.Context, _, _, _ string, _, _, _ int, _ bool) ([]logwire.Item, error) {
+	return s.items, nil
 }
 
 func (s *recoveryStore) LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error) {
@@ -89,6 +101,13 @@ func (recoveryModels) AdmissionLauncherGroups(context.Context) ([]models.Launche
 }
 func (recoveryModels) SavedLauncher(context.Context) (string, bool)      { return "", false }
 func (recoveryModels) DeviceList(context.Context) []assistantwire.Device { return nil }
+func (recoveryModels) Lang(context.Context) i18n.Lang                    { return i18n.Lang("en") }
+func (recoveryModels) Settings(context.Context) models.SettingsView      { return models.SettingsView{} }
+func (recoveryModels) Logf(string, ...any)                               {}
+func (recoveryModels) SameConversationMachine(_, a, b string) bool       { return a == b }
+func (m recoveryModels) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
+	return m.store.conversation, nil
+}
 
 func (h *fakeHost) Convswitch() *convswitch.Component                         { return h.switches }
 func (h *fakeHost) Models() *models.Component                                 { return h.models }

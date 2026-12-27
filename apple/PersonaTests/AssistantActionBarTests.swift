@@ -15,6 +15,10 @@ struct AssistantActionBarTests {
         try! JSON.decoder.decode(T.self, from: JSONSerialization.data(withJSONObject: json))
     }
 
+    private func decodeJSON<T: Decodable>(_ text: String) throws -> T {
+        try JSON.decoder.decode(T.self, from: Data(text.utf8))
+    }
+
     /// A task of the main conversation with one agent (`agent`), as the hub sends it.
     private func todo(_ id: String, agent: String? = nil, origin: String = "main", done: Bool = false, supervision: String? = nil,
                       ask: [String: Any]? = nil, at: Double = 30) -> TodoItem {
@@ -57,9 +61,11 @@ struct AssistantActionBarTests {
 
     private func split(_ todos: [TodoItem], _ sessions: [Session] = [], asks: [Interaction] = [], plans: [TaskPlan] = [],
                        feed: [FeedItem] = [], conversation: String = "main", waits: ((FeedItem) -> Bool)? = nil,
-                       direct: Bool = false, hidden: ((TodoItem) -> Bool)? = nil) -> AssistantEntries.Result {
+                       direct: Bool = false, hidden: ((TodoItem) -> Bool)? = nil,
+                       views: [String: TodoSummary] = [:]) -> AssistantEntries.Result {
         AssistantEntries.split(conversation: conversation, main: "main", todos: todos, sessions: sessions, interactions: asks,
                                plans: Dictionary(uniqueKeysWithValues: plans.map { ($0.id, $0) }), feed: feed, now: now,
+                               views: views,
                                messageWaits: waits ?? AssistantEntries.messageWaits,
                                decisionHidden: hidden ?? { _ in false }, directUserOnly: direct)
     }
@@ -474,6 +480,107 @@ struct AssistantActionBarTests {
         #expect(ids(side.needsYou) == ["task:review"])
     }
 
+    /// #42750: the Core list summary already says `needs_you` / `ask_pending` even when the rich detail (`ask`,
+    /// `supervision`) has not been fetched yet, or its `updated_at` is frozen. The task must stay in Needs You in the
+    /// main conversation and in the task's owning/supervising conversation.
+    @Test func coreWaitingSummaryKeepsTaskInNeedsYouBeforeDetailLoads() throws {
+        let main = try coreWaitingTodo("core-main", origin: "main")
+        let mainResult = split([main], direct: true)
+        #expect(ids(mainResult.needsYou) == ["task:core-main"])
+
+        let owning = try coreWaitingTodo("core-origin", origin: "side")
+        let sideResult = split([owning], conversation: "side")
+        #expect(ids(sideResult.needsYou) == ["task:core-origin"])
+
+        // The supervisor identity (not origin) routes the task into the supervising conversation; its stale review
+        // state must not be required for the tray to hold it.
+        let supervised: TodoItem = try decodeJSON(#"""
+        {"id":"core-sup","title":"Supervised","origin":"main",
+         "phase":"needs_you","ask_pending":true,
+         "needs":{"kind":"decision","since":"\#(iso(2))"},
+         "updated_at":"\#(iso(30))",
+         "supervision":{"supervisor":"side","state":"ongoing","round":1}}
+        """#)
+        let supervisorResult = split([supervised], conversation: "side")
+        #expect(ids(supervisorResult.needsYou) == ["task:core-sup"])
+    }
+
+    /// A later decision round with a new `needs.since` but unchanged `updated_at` and no loaded ask still stays.
+    @Test func nextDecisionRoundStaysInNeedsYouWithFrozenUpdatedAt() throws {
+        let secondRound = try coreWaitingTodo("core-round", sinceMinutesAgo: 2)
+        let result = split([secondRound], direct: true)
+        #expect(ids(result.needsYou) == ["task:core-round"])
+    }
+
+    /// The derived Needs-You view backs the legacy tray rule when the narrow row omits the Core scalars; the direct
+    /// main-conversation rule relies on the authoritative scalars rather than a runtime-card view.
+    @Test func awaitsDecisionHonorsCoreScalarsAndDerivedView() throws {
+        let scalars = try coreWaitingTodo("core-scalars")
+        #expect(AssistantEntries.awaitsDecision(scalars, now: now))
+        #expect(AssistantEntries.directUserDecision(scalars))
+
+        var viewOnly = todo("view-only")
+        viewOnly.corePhase = nil
+        viewOnly.askPending = nil
+        let needsYou = TodoSummary(phase: .needsYou, section: .needsYou, reason: .agentAsks)
+        let viewResult = split([viewOnly], views: ["view-only": needsYou])
+        #expect(ids(viewResult.needsYou) == ["task:view-only"])
+
+        // A calm user_check that the hub did not mark urgent stays in To Verify, out of Needs You.
+        var calm = todo("calm", supervision: "user_check")
+        calm.corePhase = "pending_review"
+        calm.askPending = false
+        #expect(!AssistantEntries.awaitsDecision(calm, now: now))
+        #expect(!AssistantEntries.directUserDecision(calm))
+        let result = split([calm], direct: true)
+        #expect(ids(result.needsYou).isEmpty)
+        #expect(ids(result.verify) == ["task:calm"])
+    }
+
+    /// #43128 follow-up P2: a cold Core summary, or a failed detail read, can carry `phase: pending_review` and
+    /// `ask_pending: true` before its supervision/ask detail loads. With no loaded review state or ask the row is the
+    /// calm To Verify bucket, never Needs You: the narrow pending scalar must not outrank the verify placement.
+    @Test func coldPendingReviewUserCheckStaysInVerifyBeforeDetail() throws {
+        let cold: TodoItem = try decodeJSON(#"""
+        {"id":"cold-check","title":"Cold check","origin":"main",
+         "created_at":"\#(iso(30))","updated_at":"\#(iso(30))",
+         "phase":"pending_review","ask_pending":true,
+         "needs":{"kind":"decision","since":"\#(iso(2))"}}
+        """#)
+        #expect(cold.supervision == nil)
+        #expect(cold.ask == nil)
+        #expect(cold.reviewState == nil)
+
+        #expect(!AssistantEntries.coreAwaitsDecision(cold))
+        #expect(!AssistantEntries.awaitsDecision(cold, now: now))
+        #expect(AssistantEntries.isCalmUserCheck(cold))
+
+        for direct in [false, true] {
+            let result = split([cold], direct: direct)
+            #expect(ids(result.needsYou).isEmpty, "direct=\(direct) must not promote a cold verify row")
+            #expect(ids(result.verify) == ["task:cold-check"], "direct=\(direct)")
+        }
+
+        // The Core-derived view files this phase in To Verify as well; feeding it back keeps the same placement.
+        let derived = CoreTaskViewBuilder.view(for: cold)
+        #expect(derived.reason == .verify)
+        let viewed = split([cold], views: ["cold-check": derived])
+        #expect(ids(viewed.needsYou).isEmpty)
+        #expect(ids(viewed.verify) == ["task:cold-check"])
+    }
+
+    private func coreWaitingTodo(_ id: String, origin: String = "main",
+                                 sinceMinutesAgo: Double = 2) throws -> TodoItem {
+        var item: TodoItem = try decodeJSON(#"""
+        {"id":"\#(id)","title":"\#(id)","origin":"\#(origin)","updated_at":"\#(iso(30))",
+         "phase":"needs_you","ask_pending":true,
+         "needs":{"kind":"decision","since":"\#(iso(sinceMinutesAgo))"}}
+        """#)
+        item.ask = nil
+        item.supervision = nil
+        return item
+    }
+
     @Test func emptyConversationCountsNothing() {
         let content = ActionTrayContent(split([]))
         #expect(content.finished.isEmpty)
@@ -538,6 +645,11 @@ struct AssistantActionBarTests {
         serverSuperseded.title = "Rebuild search index"
         serverSuperseded.startError = "computer offline"
 
+        var scalarSuperseded = todo("f-scalar", at: 15)
+        scalarSuperseded.title = "Refresh project index"
+        scalarSuperseded.startError = "computer offline"
+        scalarSuperseded.failedStartSuperseded = true
+
         let views: [String: TodoSummary] = [
             "f-server": TodoSummary(
                 phase: .done,
@@ -551,7 +663,7 @@ struct AssistantActionBarTests {
         let result = AssistantEntries.split(
             conversation: "main",
             main: "main",
-            todos: [failedSameWork, activeReplacement, failedSibling, serverSuperseded],
+            todos: [failedSameWork, activeReplacement, failedSibling, serverSuperseded, scalarSuperseded],
             sessions: [session("w1", "working", todo: "a-same")],
             interactions: [],
             plans: [:],
@@ -566,6 +678,7 @@ struct AssistantActionBarTests {
         #expect(result.finished.isEmpty)
         #expect(!result.starting.contains("f-same"))
         #expect(!result.starting.contains("f-server"))
+        #expect(!result.starting.contains("f-scalar"))
 
         // Covered/skipped plan tasks are never reported as startInFlight or failed.
         let coveredTask = PlanTask(
@@ -583,5 +696,141 @@ struct AssistantActionBarTests {
         skippedTodo.planID = "plan-skip"
         #expect(!AssistantEntries.startInFlight(skippedTodo, plans: [skippedPlan.id: skippedPlan]))
         #expect(AssistantEntries.status(skippedTodo, lookup: nil, plans: [skippedPlan.id: skippedPlan]) == .notStarted)
+    }
+
+    @Test func directionTrayAttributionMatchesEffectiveAndExplicitDirection() {
+        let needsUser: TodoItem = decode([
+            "id": "t-needs",
+            "title": "Approve rollout",
+            "origin": "main",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(20),
+            "updated_at": iso(5),
+            "supervision": ["supervisor": "main", "state": "needs_user"],
+            "ask": ["outcome": "decide", "verdict": "Choose rollout option", "asked_at": iso(5)],
+        ])
+        let userCheck: TodoItem = decode([
+            "id": "t-verify",
+            "title": "Verify release",
+            "origin": "other-chat",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(25),
+            "updated_at": iso(3),
+            "supervision": ["supervisor": "main", "state": "user_check"],
+            "ask": ["verdict": "Please verify", "asked_at": iso(3)],
+        ])
+        let explicitDir: TodoItem = decode([
+            "id": "t-explicit",
+            "title": "Explicit direction work",
+            "origin": "main",
+            "direction_id": "dir-2",
+            "created_at": iso(15),
+            "updated_at": iso(2),
+            "agents": [["machine_id": "mac", "session_id": "w1", "linked_at": iso(15)]],
+        ])
+
+        #expect(AssistantEntries.belongsToConversation(needsUser, conversation: "dir-1"))
+        #expect(AssistantEntries.belongsToConversation(userCheck, conversation: "dir-1"))
+        #expect(!AssistantEntries.belongsToConversation(needsUser, conversation: "dir-2"))
+        #expect(AssistantEntries.belongsToConversation(explicitDir, conversation: "dir-2"))
+        #expect(!AssistantEntries.belongsToConversation(explicitDir, conversation: ""))
+
+        let dir1 = split([needsUser, userCheck, explicitDir], [session("w1", "working", todo: "t-explicit")], conversation: "dir-1")
+        #expect(ids(dir1.needsYou) == ["task:t-needs"])
+        #expect(ids(dir1.verify) == ["task:t-verify"])
+        #expect(dir1.running.isEmpty)
+
+        let dir2 = split([needsUser, userCheck, explicitDir], [session("w1", "working", todo: "t-explicit")], conversation: "dir-2")
+        #expect(dir2.needsYou.isEmpty)
+        #expect(dir2.verify.isEmpty)
+        #expect(ids(dir2.running) == ["task:t-explicit"])
+    }
+
+    @Test func tasksOfConversationMatchesDirectionAndSupervisorWithoutWideningMain() {
+        let byOrigin: TodoItem = decode([
+            "id": "t-origin",
+            "title": "Origin task",
+            "origin": "dir-1",
+            "created_at": iso(40),
+            "updated_at": iso(40),
+        ])
+        let bySupervisor: TodoItem = decode([
+            "id": "t-sup",
+            "title": "Supervised task",
+            "origin": "other",
+            "supervision": ["supervisor": "dir-1", "state": "accepted"],
+            "created_at": iso(30),
+            "updated_at": iso(30),
+        ])
+        let byEffectiveDir: TodoItem = decode([
+            "id": "t-eff",
+            "title": "Effective direction task",
+            "origin": "main",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(20),
+            "updated_at": iso(20),
+        ])
+        let byExplicitDir: TodoItem = decode([
+            "id": "t-exp",
+            "title": "Explicit direction task",
+            "origin": "other",
+            "direction_id": "dir-1",
+            "created_at": iso(10),
+            "updated_at": iso(10),
+        ])
+        let otherDir: TodoItem = decode([
+            "id": "t-other",
+            "title": "Other direction task",
+            "origin": "dir-2",
+            "effective_direction_id": "dir-2",
+            "created_at": iso(5),
+            "updated_at": iso(5),
+        ])
+        let todoStore = TodoStore(
+            cachedTodos: [byOrigin, bySupervisor, byEffectiveDir, byExplicitDir, otherDir],
+            cacheWriter: nil,
+            hubListChanged: {}
+        )
+        let store = TasksStore(todoStore: todoStore, toast: { _ in })
+
+        // Newest first, covering origin, supervisor, effective_direction_id, and direction_id.
+        #expect(store.tasks(of: "dir-1").map(\.id) == ["t-exp", "t-eff", "t-sup", "t-origin"])
+        // Main keeps everyTodo = false: unrelated tasks in dir-2 do not leak into main.
+        #expect(store.tasks(of: "main").map(\.id) == ["t-eff"])
+        #expect(store.tasks(of: "").isEmpty)
+
+        // QuestionDock.cards includes direction/supervisor tasks' answerable cards, filters supervisor-held cards,
+        // and keeps ID deduplication intact.
+        let ownCard = DockCard(interaction: ask("ix-shared", session: "dir-1", at: 4))
+        let ownHeld = DockCard(interaction: card("ix-own-held", "permission", session: "dir-1", delegating: true))
+        let effAsk = ask("ix-eff", session: "w-eff", at: 3)
+        let supHeld = card("ix-sup-held", "permission", session: "w-sup", delegating: true)
+        let dupAsk = ask("ix-shared", session: "w-exp", at: 2)
+        let otherAsk = ask("ix-other", session: "w-other", at: 1)
+        let byTodo: [String: [Interaction]] = [
+            "t-eff": [effAsk],
+            "t-sup": [supHeld],
+            "t-exp": [dupAsk],
+            "t-other": [otherAsk],
+        ]
+
+        let dirCards = QuestionDock.cards(
+            own: [ownCard, ownHeld],
+            conversation: "dir-1",
+            store: store,
+            interactionsOf: { byTodo[$0.id] ?? [] }
+        )
+        #expect(dirCards.map(\.id) == ["ix-shared", "ix-eff"])
+        #expect(dirCards.first?.task == false)
+        #expect(dirCards.last?.from == "Effective direction task")
+        #expect(dirCards.last?.task == true)
+
+        let mainCards = QuestionDock.cards(
+            own: [],
+            conversation: "main",
+            store: store,
+            interactionsOf: { byTodo[$0.id] ?? [] }
+        )
+        #expect(mainCards.map(\.id) == ["ix-eff"])
     }
 }

@@ -31,6 +31,11 @@ func TestUpgradeImportsStayAtInstallationEntryPoints(t *testing.T) {
 		if file.pkg == "internal/hub" && (strings.HasPrefix(file.name, "selfupdate_") || file.name == "selfupdate.go" || file.name == "hub_edge.go") {
 			continue
 		}
+		// Hub Stage 2 U1 converged the self-update installation/upgrade-check rules into the existing
+		// hub/updateprogram package; it is the same installation entry-point cluster, not a new importer.
+		if file.pkg == "internal/hub/updateprogram" {
+			continue
+		}
 		for _, imp := range file.imports {
 			if rel, ok := strings.CutPrefix(imp, modulePath); ok && under(rel, upgrade) {
 				t.Errorf("%s/%s imports %s: register upgrade checks and migrations at an installation entry point", file.pkg, file.name, rel)
@@ -40,9 +45,10 @@ func TestUpgradeImportsStayAtInstallationEntryPoints(t *testing.T) {
 }
 
 func TestControlledMigrationMayOnlyBeInvokedByUpgrade(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join("..", "..")
 	for _, file := range serverGoFiles(t) {
-		if file.pkg != "internal/db" && !slices.Contains(file.imports, modulePath+"internal/db") {
+		if !file.mentionsApply || file.pkg != "internal/db" && !slices.Contains(file.imports, modulePath+"internal/db") {
 			continue
 		}
 		fset := token.NewFileSet()
@@ -56,12 +62,15 @@ func TestControlledMigrationMayOnlyBeInvokedByUpgrade(t *testing.T) {
 	}
 }
 
+// controlledMigrationName is the function of internal/db that only the upgrade runner may name.
+const controlledMigrationName = "ApplyControlledMigration"
+
 // A function value can be invoked indirectly, so guard references as well as calls.
 func controlledMigrationReferences(file goFile, tree *ast.File) []token.Pos {
 	if file.pkg == "internal/upgrade" || (file.pkg == "internal/db" && file.test) {
 		return nil
 	}
-	const name = "ApplyControlledMigration"
+	const name = controlledMigrationName
 	alias := ""
 	if file.pkg == "internal/db" {
 		alias = "."

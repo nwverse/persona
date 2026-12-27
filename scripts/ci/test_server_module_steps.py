@@ -64,9 +64,9 @@ ci_run_step() {
             hosted = (*normal, "core-node", "core-managers", "core-other")
             for expanded in (False, True):
                 if expanded:
-                    for module in ("office", "screen-share", "phone-extra", "recording", "lark"):
+                    for module in ("office", "screen-share", "phone-extra", "lark"):
                         (modules / module).mkdir()
-                    for extension in ("github", "imessage", "mail"):
+                    for extension in ("github", "imessage", "mail", "recording"):
                         (root / "server/extensions" / extension).mkdir()
                 with self.subTest(expanded=expanded):
                     together = actual_checks(trace("server.sh", "all"))
@@ -96,7 +96,8 @@ ci_run_step() {
                     self.assertEqual(where.get(node_step), "node")
                     command, = [cmd for _, label, _, _, cmd in remote if label == node_step]
                     for tag in ("persona_core_only", "persona_without_office", "persona_without_screen_share",
-                                "persona_without_phone_extra", "persona_without_engines_extra"):
+                                "persona_without_phone_extra", "persona_without_engines_extra",
+                                "persona_without_computer_use"):
                         self.assertRegex(command, rf"\b{tag}\b")
                     for label, lane in (("Builds without the recording module", "node"),
                                         ("Builds without the Lark module", "core-node"),

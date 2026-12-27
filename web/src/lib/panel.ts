@@ -3,7 +3,7 @@
 // One panel at a time: opening from outside replaces it and clears the back stack; drilling in from inside the active
 // side panel pushes the previous panel onto a bounded back stack. Session panels close when the page moves to another
 // conversation; a link, a task, an Agent and an extension's side panel stay until closed (they are not tied to the
-// conversation they came from).
+// conversation they came from), a link also until a conversation with a panel of its own (lib/panel-memory-session.ts).
 import { createContext, useContext, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import type { DiffScope, MarkdownAnchor } from "./comments";
 import type { MessagePinRole } from "./message-pins";
@@ -110,8 +110,11 @@ export type Panel =
   | { kind: "agent"; mid: string; sid: string }
   | { kind: "terminal"; mid: string; sid: string }
   /** An Agent chat's session overview as the first tab of the right-hand workspace (#30419, the owner's D3, Settings › Labs):
-   *  the chat draws its overview into the panel (views/SidePanel.tsx OverviewSlot), not beside itself. */
+   *  the chat draws its overview into the panel (views/shell/overlays/SidePanel.tsx OverviewSlot), not beside itself. */
   | { kind: "overview"; mid: string; sid: string }
+  /** The right-hand workspace's New tab (#35847, Settings › Labs): what the conversation `mid` / `sid` (a Persona chat's:
+   *  mid "") can open there, to choose one (views/WorkspaceRow.tsx NewTabPage; lib/workspace.ts openNewTab). */
+  | { kind: "new-tab"; mid: string; sid: string }
   /** A lead's Team (#5180, lib/team.ts): its workers' strip and the conversation of `worker` (else the one lib/team.ts
    *  shownWorker picks). `sid` is the lead's: the panel stays while the page shows the lead. */
   | { kind: "team"; mid: string; sid: string; worker?: string; at?: string }
@@ -220,6 +223,7 @@ function panelTargetKey(p: Panel): string {
     case "agent":
     case "terminal":
     case "overview":
+    case "new-tab":
     case "team":
     case "sides":
     case "background":
@@ -371,6 +375,12 @@ export function getPanelHistory(): readonly Panel[] {
 /** What had the focus when the open panel was opened (see openPanel). */
 export function panelOpener(): Element | null {
   return opener;
+}
+
+/** Hands an already-open panel the page control that opened the narrow overlay it replaced (the sidebar drawer), so
+ *  closing the panel gives focus back to that page control instead of the overlay that is closing. */
+export function adoptPanelOpener(el: Element | null): void {
+  if (el) opener = el;
 }
 
 /** Toggle a side panel from a trigger button: the same kind (and session, for session panels) closes it; another replaces it. */

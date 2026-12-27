@@ -1,31 +1,36 @@
-import { refreshAgentsDisplay, resetAgentsDisplay } from "./agents-display";
+import { onQuietSettingsSaved, refreshAgentsDisplay, resetAgentsDisplay } from "./agents-display";
+import { isMainFirstScreenPending, startupSidebarRead } from "./first-screen-gate";
 import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
 import { availableConversation, clearConversationDeletions, conversationDeleted, conversationKeyDeleted, deletedConversation, hasDeletedConversations, rememberConversationDeleted } from "./conversation-deleted";
 import { compatibleEnvelope, setCompatibilityFeatures } from "./compatibility";
+import { noteSignInRecovered } from "./sign-in-preservation";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
-import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager } from "./manager-choice";
+import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
+import { forgetScopedTaskMembership } from "./task-conversation-memberships";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
 import { clearAssistantSnapshot, filterOrdinaryPins, normalizeConversationPins, readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
 import { trackDefaultAssistantRead } from "./dictation-config";
 import { useRef, useSyncExternalStore } from "react";
 import { AGENTS_PAGE_COUNTS_FEATURE, agentsChanged, refreshAgentPrefs, refreshAgentSessionsOnHello, resetAgents, setAgentListMode, setPersonalPageCounts } from "./agents";
-import { onRuntimeChanges, runtimeAgents, runtimeIdentity, runtimeRemoval, runtimeSessions, SESSIONS_LOOKUP_FEATURE, SESSIONS_PAGE_COUNTS_FEATURE, setRuntimePageCounts, supportsPagedAgents } from "./runtime-list";
+import { onRuntimeAgentChanges, onRuntimeChanges, runtimeAgents, runtimeIdentity, runtimeRemoval, runtimeSessions, SESSIONS_LOOKUP_FEATURE, SESSIONS_PAGE_COUNTS_FEATURE, setRuntimePageCounts, supportsPagedAgents } from "./runtime-list";
 import { isHeldLevel } from "./attention-reads";
 import { sameValue } from "./stable-lines";
-import { withRuntimeConversations } from "./conversation-groups";
+import { carryGroupPreview, withRuntimeConversations, withSidebarCount } from "./conversation-groups";
 import { SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
-import { SESSIONS_CROSS_MACHINE_HIERARCHY_FEATURE, SESSIONS_HIERARCHY_FEATURE } from "./child-sessions";
+import { requestHome, requestHomeMachine, SESSIONS_CROSS_MACHINE_HIERARCHY_FEATURE, SESSIONS_HIERARCHY_FEATURE } from "./child-sessions";
 import { SESSIONS_SIDE_FOLD_FEATURE, setSideFold } from "./side-fold";
-import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
+import { applySessionDelta, assistantSessionLookup, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
+import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
@@ -36,25 +41,58 @@ import { timeMs, timeNs } from "./times";
 import { agentKey, NO_PINS, pinsOf, type AgentPins } from "./pins";
 import { holdNotedSeen, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
 import type { TodoBoardProjection, TodoBoardRead, TodoClosedCursor, TodoReadMetadata, TodoWriteDelta } from "./todo-board-wire";
-import type { AssistantInfo, Interaction, Item, Machine, MeshHub, Session } from "./types";
+import { isBlockingBackground, type AssistantInfo, type ConversationPin, type Interaction, type Item, type Machine, type MeshHub, type Session } from "./types";
 import type { Resolution } from "./answered";
 import type { DelegatedAnswer, Reanswer } from "./delegate";
 import { answersIn } from "./delegate-reads";
 import { nextLaunchExpiry, registerLaunchRowObserver, settledLaunches } from "./launch-handoff";
 import type { AgentLaunch } from "./new-agent";
 import { isClosedForHistory, isSpacesSupported, makeSessionLookup, TODO_LIST_CLOSED_LIMIT, type SessionLookup, type Todo } from "./todos";
+import {
+  waitingCardRows,
+  enrichDomainTaskRows,
+  mergeDomainTodoRows,
+  moduleFeatureEnabled,
+  personalItemToTodo,
+  strictClosedManagerIds,
+  TASK_CARDS_WAITING,
+  taskDetailEnrichmentNeeded,
+  taskDetailToTodoRow,
+  taskDomainBackboneEnabled,
+  taskSummaryToTodo,
+  withLinkedAgents,
+  type WaitingCard,
+  TASK_INCLUDE_OWNER_ROWS,
+  TASK_OWNER_ROWS_HEADER,
+  TASK_CLOSE_GUARD_HEADER,
+  PERSONAL_TODOS_MODULE_FEATURE,
+  TASK_WORKSPACE_MODULE_FEATURE,
+} from "./todo-domain-wire";
+import { apiTaskTwin, isPreHandlerRouteAbsent, taskOwnerHeaders } from "./task-twin";
+import type { TaskDetailsResponse } from "../features/tasks/types";
+import {
+  domainDetailGeneration,
+  domainDetailGenerationCurrent,
+  domainDetailOwnerCache,
+  invalidateDomainDetailCache,
+  resetDomainDetailCache,
+} from "./domain-detail-cache";
+export { invalidateDomainDetailCache } from "./domain-detail-cache";
+// currentRoster/initialRosterRead are read at call time only; the managers module already imports store, and the cycle
+// is safe because neither side reads the other's binding during module evaluation.
+import { currentRoster, initialRosterRead } from "./managers";
 import { HANDOFF_TODO_LEGACY_GRACE_MS } from "./handoff-todo-sync";
-import { releaseAttachments } from "./attachments";
+import { releaseAttachments } from "./attachment-reads";
 import { dropElicitationDraft } from "./elicitation-drafts";
 import type { OutboxEntry } from "./outbox";
 import { NO_LINK, RESTARTING_MS, type ConnLink } from "./connection";
 import { unreachable } from "./shell";
 import { setOfflineProbe } from "./feedback";
 import { isExternalDirection, readDirectionTree } from "./direction-names";
-import { heldChatCount, rowBelongsToAssistant, unlistedConversations } from "./conversation-origins";
+import { heldChatCount, rowBelongsToAssistant, unlistedConversations } from "./conversation-origin-reads";
 import { directionTreeAwaitsHello } from "./direction-tree";
 import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
-import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, refusedDelay, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
+import { afterEvent, afterHello, graceUntil, helloResumes, isResumed, NO_CURSOR, refusedDelay, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
 import { wsAuthProtocols } from "./ws-auth";
 import { currentCountsHub, parseCountsView, readCountsViews, reduceCountsViews, writeCountsViews, type CountsViewEvent, type KeptCountsViews } from "./counts-view";
 import { forgetNodeVersions, noteNodeVersions } from "./thumb-epoch";
@@ -105,6 +143,8 @@ export interface State {
   sessions: Record<string, Session[]>;
   /** Compact list rows never overwrite a chat's complete details in sessions. */
   sessionSummaries: Session[];
+  /** Scoped Agents-only list rows (`runtimeAgents`), included in task agent linking and lookup. */
+  agentSummaries: Session[];
   sessionCounts: ListCounts | null;
   /** The last accepted counts view of each hub and manager (lib/counts-view.ts). */
   countsViews: KeptCountsViews;
@@ -130,6 +170,8 @@ export interface State {
   /** Pinned spaces / agents (GET /pins): the top of the Agents list. */
   pins: AgentPins;
   loaded: boolean;
+  /** Monotonic account reset generation (reset()); clears login-scoped observations. */
+  rev: number;
   launches: Record<string, AgentLaunch>;
   /** Messages other pages sent for a conversation (`mid/sid`), shown there until the transcript has them (lib/outbox.ts). */
   outbox: Record<string, OutboxEntry[]>;
@@ -163,6 +205,8 @@ export interface State {
   todoGone: Record<string, true>;
   todosError: string | null;
   spacesSupported: boolean;
+  /** Revision of card-only session hints that are not part of the immutable state snapshots. */
+  cardRowVersion: number;
 }
 
 function currentAssistantSnapshot(page: string) {
@@ -201,6 +245,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoGone: {},
     todosError: null,
     spacesSupported: supported,
+  cardRowVersion: 0,
   };
 }
 
@@ -222,6 +267,7 @@ let state: State = {
   machines: [],
   sessions: {},
   sessionSummaries: [],
+  agentSummaries: [],
   sessionCounts: null,
   countsViews: readCountsViews(),
   taskRows: {},
@@ -236,6 +282,7 @@ let state: State = {
   mutes: { spaces: [], sessions: [], allowed: [] },
   pins: NO_PINS,
   loaded: false,
+  rev: 0,
   launches: {},
   outbox: {},
   ...emptyTodoRead(),
@@ -279,16 +326,32 @@ function set(patch: Partial<State>) {
       if (!list.every(availableConversation)) next.sessions = { ...next.sessions, [mid]: list.filter(availableConversation) };
     }
     if (patch.sessionSummaries?.every(availableConversation) === false) next.sessionSummaries = next.sessionSummaries.filter(availableConversation);
+    if (patch.agentSummaries?.every(availableConversation) === false) next.agentSummaries = next.agentSummaries.filter(availableConversation);
     if (patch.assistant?.conversations.every(availableConversation) === false) next.assistant = { ...patch.assistant, conversations: patch.assistant.conversations.filter(availableConversation) };
   }
   state = holdSeen(next, patch);
   state = settleLaunchState(state, patch);
+  if ("todos" in patch || "sessions" in patch || "sessionSummaries" in patch || "agentSummaries" in patch || "taskRows" in patch) state = linkTaskAgents(state);
   if (viewed.size && ("sessions" in patch || "sessionSummaries" in patch || "assistant" in patch)) seeViewed(false);
   if ("sessions" in patch || "sessionSummaries" in patch) {
     holdNotedSeen(changedSessionRows(state, patch));
   }
   if (pushing) notifySoon();
   else notify();
+}
+
+function* linkSessions(next: State) {
+  for (const rows of Object.values(next.sessions)) yield* rows;
+  yield* next.sessionSummaries;
+  yield* next.agentSummaries;
+  yield* Object.values(next.taskRows);
+}
+
+/** Core summary rows get their Agents from the sessions' own task links (withLinkedAgents): the same rows while the
+ *  links stay the same. */
+function linkTaskAgents(next: State): State {
+  const todos = withLinkedAgents(next.todos, linkSessions(next));
+  return todos === next.todos ? next : { ...next, todos };
 }
 
 let handoffTimer: ReturnType<typeof setTimeout> | undefined;
@@ -327,11 +390,12 @@ registerLaunchRowObserver((rows) => {
  *  sidebar's own list may not have read since); one whose agent moved on (a new turn, work, a question) goes
  *  (lib/seen-outbox.ts). */
 function holdSeen(next: State, patch: Partial<State>): State {
-  if (!Object.keys(next.seen).length || !("sessions" in patch || "sessionSummaries" in patch || "assistant" in patch || "seen" in patch)) return next;
+  if (!Object.keys(next.seen).length || !("sessions" in patch || "sessionSummaries" in patch || "agentSummaries" in patch || "assistant" in patch || "seen" in patch)) return next;
   const now = Date.now();
   let marks = liveMarks(next.seen, now);
   for (const rows of Object.values(next.sessions)) marks = settleMarks(rows, marks, now);
   marks = settleMarks(next.sessionSummaries, marks, now);
+  marks = settleMarks(next.agentSummaries, marks, now);
   const sessions: Record<string, Session[]> = {};
   let changed = false;
   for (const [mid, rows] of Object.entries(next.sessions)) {
@@ -339,6 +403,7 @@ function holdSeen(next: State, patch: Partial<State>): State {
     changed ||= sessions[mid] !== rows;
   }
   const summaries = heldRows(next.sessionSummaries, marks, now);
+  const agentSummaries = heldRows(next.agentSummaries, marks, now);
   const assistant = next.assistant;
   const conversations = assistant ? heldRows(assistant.conversations, marks, now) : undefined;
   return {
@@ -346,6 +411,7 @@ function holdSeen(next: State, patch: Partial<State>): State {
     seen: marks,
     ...(changed ? { sessions } : {}),
     ...(summaries !== next.sessionSummaries ? { sessionSummaries: summaries } : {}),
+    ...(agentSummaries !== next.agentSummaries ? { agentSummaries } : {}),
     ...(assistant && conversations && conversations !== assistant.conversations ? { assistant: { ...assistant, conversations } } : {}),
   };
 }
@@ -355,25 +421,57 @@ const rowHints = new Map<string, Session>();
 const ROW_HINT_LIMIT = 100;
 runtimeSessions.subscribe(() => {
   const { rows, counts } = runtimeSessions.getSnapshot();
-  if (rows !== state.sessionSummaries && !runtimeSessions.isSummary()) {
+  const rowsChanged = rows !== state.sessionSummaries;
+  if (rowsChanged && !runtimeSessions.isSummary()) {
     const next = new Map(rows.map((row) => [runtimeIdentity(row), row]));
     applyCompleteSessions(rows.filter((row) => listedFull.get(runtimeIdentity(row)) !== row));
     listedFull = next;
   }
-  if (rows !== state.sessionSummaries || counts !== state.sessionCounts) set({ sessionSummaries: rows, sessionCounts: counts });
+  const sessions = rowsChanged ? evictUnlistedSessions(rows) : undefined;
+  if (rowsChanged || counts !== state.sessionCounts || sessions) set({ sessionSummaries: rows, sessionCounts: counts, ...(sessions && { sessions }) });
 });
+function evictUnlistedSessions(rows: Session[]): Record<string, Session[]> | undefined {
+  if (!runtimeSessions.isSummary() || !rows.length) return undefined;
+  const live = new Set<string>();
+  for (const row of rows) if (!row.unlisted) live.add(runtimeIdentity(row));
+  if (!live.size) return undefined;
+  let next: Record<string, Session[]> | undefined;
+  for (const [mid, list] of Object.entries(state.sessions)) {
+    const kept = list.filter((s) => !(s.unlisted && live.has(runtimeIdentity(s))));
+    if (kept.length !== list.length) (next ??= { ...state.sessions })[mid] = kept;
+  }
+  return next;
+}
+
 // readFirst / rebaseline rows never reach onDelta; follow them too so a conversation the held /assistant answer does
-// not list is read again (same-manager machines included), instead of waiting for a reload (#31841).
-runtimeSessions.setBaselineListener((rows) => followConversations(rows));
+// not list is read again (same-manager machines included), instead of waiting for a reload (#31841), and open task
+// rows refresh their cached session state on rebaseline as well.
+runtimeSessions.setBaselineListener((rows) => {
+  followConversations(rows);
+  keepTaskRows(rows);
+  void lookUpTaskAgents();
+});
 runtimeAgents.subscribe(() => {
   const { rows } = runtimeAgents.getSnapshot();
   if (rows.length) holdNotedSeen(rows);
+  if (rows !== state.agentSummaries) set({ agentSummaries: rows });
+});
+runtimeAgents.setBaselineListener((rows) => {
+  keepTaskRows(rows);
+  void lookUpTaskAgents();
+});
+onRuntimeAgentChanges((upsert) => {
+  for (const row of upsert) if (rowHints.has(runtimeIdentity(row))) rowHints.set(runtimeIdentity(row), row);
+  // A scoped agents_only removal can mean the row left the Agents filter while staying in /sessions, so only upsert.
+  keepTaskRows(upsert);
 });
 onRuntimeChanges((upsert, remove) => {
   for (const row of upsert) if (rowHints.has(runtimeIdentity(row))) rowHints.set(runtimeIdentity(row), row);
   // Older paged hubs return complete rows. Update only details already retained; never materialize the delta backlog.
   const known = new Set(Object.values(state.sessions).flat().map(runtimeIdentity));
   const updates = runtimeSessions.isSummary() ? [] : upsert.filter((row) => known.has(runtimeIdentity(row)));
+  const sessions = evictUnlistedSessions(upsert);
+  if (sessions) set({ sessions });
   applyCompleteSessions(updates, remove);
   followConversations(upsert);
   keepTaskRows(upsert, remove.map(runtimeRemoval));
@@ -381,15 +479,52 @@ onRuntimeChanges((upsert, remove) => {
 });
 
 /** What a summary row (`waiting` present) says by leaving a field out: none (docs/protocol/protocol.md "Summary rows"). */
-const SUMMARY_FLAGS = ["unseen_result", "view", "locallySeen", "quiet", "awaits_reply", "starting", "awaiting_first_message", "start_error", "start_error_code",
-  "turn_error", "turn_error_kind", "turn_error_code", "turn_error_resets_at", "turn_error_resumes"] as const;
+const SUMMARY_FLAGS = [
+  "unseen_result", "view", "locallySeen", "quiet", "awaits_reply", "starting", "awaiting_first_message", "start_error", "start_error_code",
+  "turn_error", "turn_error_kind", "turn_error_code", "turn_error_resets_at", "turn_error_resumes",
+  "background_working", "background_waiting", "background_stalled_since",
+  "background_count", "running_subagents", "running_workflows", "background_tasks_count", "workflow_progress",
+] as const;
+
+/** Drops stale blocking entries from a retained `background` detail array when a summary row reports zero active
+ *  background tasks (#33727), keeping non-blocking daemons and preserving entries whose kind is still counted. */
+function pruneSummaryBackground(background: Session["background"], summary: Session): Session["background"] {
+  if (!background?.length) return background;
+  const noBlockingTasks = (summary.background_count ?? 0) === 0 && !summary.background_working && !summary.background_waiting;
+  if (summary.background_tasks_count === 0 && noBlockingTasks) {
+    const next = background.filter((b) => !isBlockingBackground(b));
+    return next.length ? next : undefined;
+  }
+  if (summary.background_tasks_count === 0) {
+    const next = background.filter((b) => !isBlockingBackground(b) || b.kind === "workflow" || b.kind === "agent");
+    return next.length ? next : undefined;
+  }
+  if (summary.background_count === 0 && noBlockingTasks) {
+    const next = background.filter((b) => !isBlockingBackground(b));
+    return next.length ? next : undefined;
+  }
+  return background;
+}
+
+function clearUnlistedFallback(next: Session, src: Session, incoming: Session) {
+  if (!src.unlisted || incoming.unlisted) return;
+  delete next.unlisted;
+  for (const k of ["capabilities", "can_fork", "read_only_reason"] as const) {
+    if (incoming[k] === undefined) delete next[k];
+  }
+}
 
 /** `row` as a changed list row says it is now: a complete row is the row; a summary row goes over the fields it
- *  carries (state, last words, markers), and the details it never carries (items' arrays, queued) stay. */
-function listedOver(row: Session, listed: Session): Session {
+ *  carries (state, last words, markers) and drops stale blocking background tasks when its counts say none remain,
+ *  while details it never carries (queued) stay. */
+export function listedOver(row: Session, listed: Session): Session {
   if (typeof listed.waiting !== "boolean") return sameValue(listed, row) ? row : listed;
-  const next: Session = { ...row, ...listed, background_working: listed.background_working, background_waiting: listed.background_waiting, background_stalled_since: listed.background_stalled_since };
-  for (const key of SUMMARY_FLAGS) if (!(key in listed)) delete next[key];
+  const next: Session = { ...row, ...listed };
+  clearUnlistedFallback(next, row, listed);
+  for (const key of SUMMARY_FLAGS) if (listed[key] === undefined) delete next[key];
+  const background = pruneSummaryBackground(next.background, listed);
+  if (background === undefined) delete next.background;
+  else next.background = background;
   return sameValue(next, row) ? row : next;
 }
 
@@ -465,20 +600,40 @@ export function withTaskRows(base: SessionLookup, rows: Record<string, Session>)
   return (mid, sid) => base(mid, sid) ?? rows[runtimeIdentity({ machine_id: mid, session_id: sid } as Session)];
 }
 
-/** How a task's agents are now, for its status, card and pill (#3274): the newest of the list's row (the Agents window or
- *  `taskRows`, which the list's deltas keep current) and the chat's complete row, which stops being refreshed once its
- *  chat closes. The complete row stands while it says the same about the agent's state, for its subagents and steps. */
-export function taskSessionLookup(s: Pick<State, "sessions" | "sessionSummaries" | "taskRows">): SessionLookup {
+/** The newest of two list rows for the same session, comparing rev and then full-precision updated_at. */
+function newerListRow(a: Session | undefined, b: Session | undefined): Session | undefined {
+  if (!a || !b || a === b) return a ?? b;
+  const aRev = a.rev ?? 0, bRev = b.rev ?? 0;
+  if (bRev !== aRev) return bRev > aRev ? b : a;
+  const aAt = timeNs(a.updated_at) ?? 0n, bAt = timeNs(b.updated_at) ?? 0n;
+  if (bAt !== aAt) return bAt > aAt ? b : a;
+  return a;
+}
+
+/** How a task's agents are now, for its status, card and pill (#3274): the newest of the list's row (the unfiltered
+ *  window, the Agents-only window, or `taskRows`, which the list's deltas keep current) and the chat's complete row,
+ *  which stops being refreshed once its chat closes. The complete row stands while it says the same about the agent's
+ *  state, for its subagents and steps. */
+export function taskSessionLookup(s: Pick<State, "sessions" | "sessionSummaries" | "taskRows"> & { agentSummaries?: Session[] }): SessionLookup {
   const full = makeSessionLookup(s.sessions);
-  const listed = withTaskRows(s.sessionSummaries.length ? makeSessionLookup(s.sessionSummaries) : () => undefined, s.taskRows);
+  const summaries = s.sessionSummaries.length ? makeSessionLookup(s.sessionSummaries) : undefined;
+  const agents = s.agentSummaries?.length ? makeSessionLookup(s.agentSummaries) : undefined;
+  const listed: SessionLookup = (mid, sid) => {
+    const id = runtimeIdentity({ machine_id: mid, session_id: sid } as Session);
+    return newerListRow(newerListRow(summaries?.(mid, sid), agents?.(mid, sid)), s.taskRows[id]);
+  };
   return (mid, sid) => {
     const detail = full(mid, sid);
     const row = listed(mid, sid);
     if (!row || !detail || row === detail) return row ?? detail;
-    if ((detail.rev ?? 0) > (row.rev ?? 0)) return detail;
+    const detailRev = detail.rev ?? 0, rowRev = row.rev ?? 0;
+    if (detailRev > rowRev) return detail;
+    if (rowRev > detailRev) return row;
     // New summaries carry all the tray's live work metadata. A same-state update can change counts/phase/progress
     // without changing work or pending cards; never let an older open-chat snapshot hide it.
     if (row.background_tasks_count !== undefined) return row;
+    const detailAt = timeNs(detail.updated_at) ?? 0n, rowAt = timeNs(row.updated_at) ?? 0n;
+    if (rowAt > detailAt) return row;
     const same = row.state === detail.state && !!row.background_working === !!detail.background_working
       && (row.pending_interactions ?? 0) === (detail.pending_interactions ?? 0) && sameValue(row.work, detail.work);
     return same ? detail : row;
@@ -491,7 +646,7 @@ const TASK_LOOKUPS_AT_ONCE = 4;
  *  exact lookups (`sessions_lookup`), bounded in concurrency and applied as a single batch, then list deltas keep them (#3274). */
 async function lookUpTaskAgents() {
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE)) return;
-  const listed = new Set(state.sessionSummaries.map(runtimeIdentity));
+  const listed = new Set([...state.sessionSummaries, ...state.agentSummaries].map(runtimeIdentity));
   const missing = [...openTaskAgents()].filter((id) => !taskRowsAsked.has(id) && !listed.has(id) && !(id in state.taskRows)
     && !(state.sessions[JSON.parse(id)[0]] ?? []).some((s) => runtimeIdentity(s) === id)).slice(0, 20);
   if (!missing.length) return;
@@ -507,6 +662,7 @@ async function lookUpTaskAgents() {
         const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
         const row = page?.sessions?.[0];
         if (row && runtimeIdentity(row) === id) found.push(row);
+        else taskRowsAsked.delete(id); // newly started or temporarily unlisted: retry on next todos or reconnect
       } catch {
         taskRowsAsked.delete(id); // asked again with the next todos or connection
       }
@@ -569,7 +725,10 @@ function cardRowsChanged(upsert: Session[], remove: string[]) {
     if (known?.fresh) cardRows.set(id, { ...known, fresh: false });
     if (known?.fresh || cardInFlight.has(id)) moved(id);
   }
-  if (changed) lookUpCardSessions(true);
+  if (changed) {
+    set({ cardRowVersion: state.cardRowVersion + 1 });
+    lookUpCardSessions(true);
+  }
 }
 
 function forgetCardRows(stale: boolean) {
@@ -595,7 +754,15 @@ function lookUpCardSessions(force = false) {
   const bounded = state.features.includes(SESSIONS_LIST_FEATURE);
   const listed = listedRows();
   const cards = new Map<string, [string, string]>();
-  for (const ix of state.interactions) if (ix.session_id) cards.set(cardIdentity(ix.machine_id, ix.session_id), [ix.machine_id, ix.session_id]);
+  for (const ix of state.interactions) {
+    if (!ix.session_id) continue;
+    cards.set(cardIdentity(ix.machine_id, ix.session_id), [ix.machine_id, ix.session_id]);
+    // The issuer controls privacy and capabilities. Its fold home independently controls routing.
+    if (bounded && ix.folded_under) {
+      const mid = requestHomeMachine(ix), sid = requestHome(ix);
+      cards.set(cardIdentity(mid, sid), [mid, sid]);
+    }
+  }
   // the answers for cards that are gone go with them
   for (const id of cardRows.keys()) if (!cards.has(id)) cardRows.delete(id);
   for (const id of cardRetries.keys()) if (!cards.has(id)) cardRetries.delete(id);
@@ -630,7 +797,6 @@ async function lookUpCardSession(id: string, mid: string, sid: string) {
     cardRetries.delete(id);
     if (row) {
       rememberSessionRow(row);
-      notify(); // what reads the card's row (can it be answered, is its folder hidden) reads it again
     }
   } catch {
     if (!current()) return;
@@ -657,6 +823,9 @@ export function rememberSessionRow(row: Session) {
   if (!availableConversation(row)) return;
   const id = runtimeIdentity(row);
   rememberLatest(rowHints, id, row, ROW_HINT_LIMIT);
+  // rowHints is mutable and may not change any State snapshot. Revise the selector so Overview
+  // privacy resolution can observe metadata that arrived through an exact or off-page lookup.
+  set({ cardRowVersion: state.cardRowVersion + 1 });
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE) && typeof row.waiting !== "boolean") applyCompleteSessions([row]);
 }
 
@@ -675,13 +844,46 @@ export function getSession(mid: string, sid: string): Session | undefined {
   return deletedConversation(mid, sid) ?? (state.sessions[mid] ?? []).find((s) => s.session_id === sid)
     ?? state.assistant?.conversations.find((s) => s.machine_id === mid && s.session_id === sid)
     ?? state.sessionSummaries.find((s) => s.machine_id === mid && s.session_id === sid)
+    ?? state.agentSummaries.find((s) => s.machine_id === mid && s.session_id === sid)
     ?? rowHints.get(runtimeIdentity({ machine_id: mid, session_id: sid } as Session));
+}
+
+export function routeSessionStatus(
+  s: Pick<State, "assistant" | "sessions" | "sessionSummaries" | "machines">,
+  at: { mid?: string; sid?: string; persona?: boolean; manager?: string },
+): -1 | 0 | 1 {
+  const sid = at.sid || (at.persona ? s.assistant?.main || "" : "");
+  if (!sid) return 0;
+  if (at.mid) {
+    const row = getSession(at.mid, sid);
+    return row ? (row.unlisted || row.deleted ? -1 : 1) : 0;
+  }
+  if (!at.persona) return 0;
+  const preferMid = at.manager ? "" : s.assistant?.main === sid ? mainConversationMachine(s.assistant) : s.assistant?.machine_id;
+  let status: -1 | 0 | 1 = 0;
+  for (const list of [s.assistant?.conversations, ...Object.values(s.sessions), s.sessionSummaries]) {
+    for (const x of list ?? []) {
+      if (x.session_id !== sid) continue;
+      if (at.manager) {
+        const xMgr = x.manager ?? s.machines.find((m) => m.id === x.machine_id)?.manager ?? (list === s.assistant?.conversations ? s.assistant?.manager : undefined);
+        if (!sameManager(xMgr, at.manager)) continue;
+      }
+      if (x.deleted || conversationDeleted(x.machine_id, sid)) return -1;
+      if (!x.unlisted) status = 1;
+      else if (!status) status = -1;
+    }
+  }
+  if (status) return status;
+  return (preferMid && conversationDeleted(preferMid, sid)) || s.machines.some((m) => (!at.manager || sameManager(m.manager, at.manager)) && conversationDeleted(m.id, sid)) ? -1 : 0;
 }
 
 /** Complete snapshots replace optional fields as well: omitted task arrays must not survive from an older snapshot.
  *  `also` goes in the same update (one render for both). */
 export function applyCompleteSessions(rows: Session[], remove: string[] = [], also: Partial<State> = {}) {
-  for (const row of rows) if (row.deleted) markConversationDeleted(row.machine_id, row.session_id);
+  for (const row of rows) {
+    if (row.deleted) markConversationDeleted(row.machine_id, row.session_id);
+    markCompleteSessionRow(row);
+  }
   rows = rows.filter(availableConversation);
   if (!rows.length && !remove.length) return;
   const by = { ...state.sessions };
@@ -692,24 +894,34 @@ export function applyCompleteSessions(rows: Session[], remove: string[] = [], al
   };
   let changed = false;
   remove = remove.map(runtimeRemoval);
+  const gone = new Set(remove);
   for (const id of remove) {
     changed = rowHints.delete(id) || changed;
     const [mid, sid] = JSON.parse(id) as [string, string];
     changed = machine(mid).delete(sid) || changed;
     if (state.assistant?.conversations.some((row) => runtimeIdentity(row) === id)) changed = true;
   }
+  const assistant = state.assistant;
+  let listed: Set<string> | undefined;
+  if (rows.some((row) => row.unlisted)) {
+    listed = new Set();
+    for (const list of [assistant?.conversations, state.sessionSummaries]) {
+      if (!list) continue;
+      for (const row of list) if (!row.unlisted && !gone.has(runtimeIdentity(row))) listed.add(runtimeIdentity(row));
+    }
+  }
   for (const row of rows) {
     const records = machine(row.machine_id);
-    if (!sameValue(records.get(row.session_id), row)) { records.set(row.session_id, row); changed = true; }
+    const existing = records.get(row.session_id);
+    if (row.unlisted && ((existing && !existing.unlisted) || listed?.has(runtimeIdentity(row)))) continue;
+    if (!isCompleteSessionRow(existing) || !sameValue(existing, row)) { records.set(row.session_id, row); changed = true; }
   }
   if (!changed) {
     if (Object.keys(also).length) set(also);
     return;
   }
   for (const [mid, records] of updates) by[mid] = [...records.values()];
-  const assistant = state.assistant;
-  const full = new Map(rows.map((row) => [runtimeIdentity(row), row]));
-  const gone = new Set(remove);
+  const full = new Map(rows.filter((row) => !row.unlisted).map((row) => [runtimeIdentity(row), row]));
   const conversations = assistant?.conversations.filter((row) => !gone.has(runtimeIdentity(row))).map((row) => full.get(runtimeIdentity(row)) ?? row);
   set({ ...also, sessions: by, ...(assistant && conversations ? { assistant: withRuntimeConversations(assistant, conversations) } : {}) });
 }
@@ -832,6 +1044,10 @@ export interface ItemsEvent {
   committed_to_seq?: number;
   backlog?: boolean;
   more_after?: boolean;
+  /** More frames of the same catch-up follow this one: only a frame without it (and without more_after) ends at the tail. */
+  batch_more?: boolean;
+  /** The hub's saved copy, served while the computer could not be read. */
+  stale?: boolean;
   /** Only on a replay counted back from the end (a subscribe without since_seq): whether older items exist. */
   has_more?: boolean;
   /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh backlogs can be partial. */
@@ -877,24 +1093,26 @@ const hubListeners = new Map<string, Set<HubListener>>();
 // Private UI trees retain their original JSON for strict numeric/schema validation.
 const privateStreamListeners = new Set<(raw: string) => void>();
 const uiPlacementListeners = new Set<HubListener>();
-const socketListeners = new Set<(connected: boolean) => void>();
+const socketListeners = new Set<(connected: boolean, code: number | undefined, heardAt: number) => void>();
 export function onPrivateUIStream(listener: (raw: string) => void) {
   privateStreamListeners.add(listener);
   return () => { privateStreamListeners.delete(listener); };
 }
-/** Public placement hello and invalidation frames belong to the authenticated socket's owner. */
+/** Public placement hello, features_changed and invalidation frames belong to the authenticated socket's owner. */
 export function onUIPlacementMessage(listener: HubListener) {
   uiPlacementListeners.add(listener);
   return () => { uiPlacementListeners.delete(listener); };
 }
-export function onAppSocket(listener: (connected: boolean) => void) {
+/** Called at each hello (true) and when the socket goes down (false, with its close event's code when it closed), and when the
+ *  hub was last heard on it (Date.now(); 0: never). */
+export function onAppSocket(listener: (connected: boolean, code: number | undefined, heardAt: number) => void) {
   socketListeners.add(listener);
   return () => { socketListeners.delete(listener); };
 }
 let receiptOwner: string | undefined;
-function socketChanged(connected: boolean) {
+function socketChanged(connected: boolean, code?: number) {
   if (!connected) { authenticatedSocket = null; receiptOwner = undefined; }
-  socketListeners.forEach((listener) => listener(connected));
+  socketListeners.forEach((listener) => listener(connected, code, lastMessage));
 }
 /** A WebSocket open event or cached features cannot substitute for this connection's authenticated hello. */
 export function appSocketReady() { return authenticatedSocket !== null && authenticatedSocket === ws && socketToken === getToken() && isOpen(); }
@@ -952,6 +1170,10 @@ function cancelLinkProbe() {
 
 function nonNegativeInt(value: unknown): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function stringField(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
 function helloProtocols(msg: Record<string, unknown>) {
@@ -1012,6 +1234,10 @@ export function sayHello() {
   if (ws?.readyState === WebSocket.OPEN) sendHello(ws);
 }
 
+/** The event that replaces the hello's features when a manager connects, leaves or changes what it offers. Only the
+ *  socket declares it: a REST answer has no use for it. */
+const FEATURES_CHANGED = "features_changed";
+
 export function connect() {
   if (state.compatIssue) return;
   setCompatibilityFeatures([]);
@@ -1026,7 +1252,7 @@ export function connect() {
   if (probeAbort && probeOwner !== sockOwner) cancelLinkProbe();
   let refreshOnHello = refresh;
   directionTreeAwaitsHello(true); // its hello reads the direction tree: the screens wait for that read
-  const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, ...CLIENT_FEATURES.slice(4, 7)]);
+  const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, FEATURES_CHANGED, ...CLIENT_FEATURES.slice(4, 7)]);
   const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${query}`, wsAuthProtocols(socketToken));
   ws = sock;
   restartNotice = false;
@@ -1063,6 +1289,7 @@ export function connect() {
       return;
     }
     const refreshAfterHello = refreshOnHello;
+    let effectiveMsg = msg;
     if (msg.type === "hello") {
       const compat = evaluateHubCompat(msg);
       const diagnostic = !("hub_id" in msg) && !("features" in msg) && "server_version" in msg && "build" in msg
@@ -1072,6 +1299,11 @@ export function connect() {
         if (compat) noteClientCompatRefusal(compat);
         return;
       }
+      // A resumed hello is real only on the same non-empty stream the cursor already holds (lib/reconnect.ts
+      // helloResumes). Normalize before onMessage moves the cursor or any listener sees this hello.
+      const prevCursor = cursor;
+      const effectiveResumed = helloResumes(prevCursor, msg);
+      if (msg.resumed === true && !effectiveResumed) effectiveMsg = { ...msg, resumed: false };
       refreshOnHello = refresh;
       authenticatedSocket = sock;
       retry = 0;
@@ -1082,14 +1314,16 @@ export function connect() {
     }
     pushing = true;
     try {
-      onMessage(msg, refreshAfterHello);
-      if (msg.type === "hello") {
-        socketChanged(true);
-        if (appSocketReady() && sockOwner === credentialOwner()) uiPlacementListeners.forEach((listener) => listener(msg));
+      onMessage(effectiveMsg, refreshAfterHello);
+      if (effectiveMsg.type === "hello") socketChanged(true);
+      if ((effectiveMsg.type === "hello" || effectiveMsg.type === FEATURES_CHANGED) && appSocketReady() && sockOwner === credentialOwner()) {
+        uiPlacementListeners.forEach((listener) => listener(effectiveMsg));
       }
     } finally {
       pushing = false;
     }
+    // "*" reaches observers that must see each committed message before view notifications coalesce per frame.
+    hubListeners.get("*")?.forEach((listener) => listener(effectiveMsg));
   };
   sock.onclose = (ev) => {
     if (ws === sock) directionTreeAwaitsHello(false); // no hello: whoever waited for the tree reads it now
@@ -1097,7 +1331,7 @@ export function connect() {
     const wasLive = authenticatedSocket === sock;
     ws = null;
     setCompatibilityFeatures([]);
-    socketChanged(false);
+    socketChanged(false, ev.code);
     if (ev.code === 1008 && isCompatCode(ev.reason)) {
       noteClientCompatRefusal(ev.reason);
       return;
@@ -1160,11 +1394,15 @@ export function connect() {
   };
   if (cold && socketToken) {
     // A tunnel hello takes several round trips and arrives too late for a 250 ms head start to help.
-    // Start both reads now. Even an early hello adds at most one read per list.
+    // Start the assistant immediately. On the main screen, avoid a speculative legacy list before hello.
     // That read uses the ETag saved by a successful startup read when available and fetches the full list otherwise.
     const current = () => ws === sock && sockOwner === credentialOwner();
+    const main = isMainFirstScreenPending();
+    if (main) beginTaskDiscovery();
     const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
-    const readTodos = afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
+    const readTodos = main
+      ? startupSidebarRead(current, () => refreshTodos({ coalesce: true }))
+      : afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
     refreshOnHello = () => current() ? refreshState(readAssistant, readTodos) : refresh();
   }
 }
@@ -1238,6 +1476,7 @@ function networkUp(): boolean {
 setOfflineProbe(() => (!networkUp() ? "network" : state.conn !== "online" || drop ? "hub" : null));
 
 export function disconnect() {
+  finishTaskDiscovery?.(false);
   setCompatibilityFeatures([]);
   stopped = true;
   cancelLinkProbe();
@@ -1282,7 +1521,7 @@ if (typeof document !== "undefined") {
     // A card may have ended while this tab was hidden (another device answered it, a review superseded it). The
     // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner
     // presses a button that can no longer work.
-    void refreshTodos({ coalesce: true });
+    if (!stopped) void refreshTodos({ coalesce: true });
     if (!pageInFront()) return;
     if (pushedHidden) todosPushed();
     if (!stopped && (!ws || Date.now() - lastMessage > 40_000)) connect();
@@ -1321,7 +1560,7 @@ async function followDirections(changed = false) {
   }
   const known = new Set(a.conversations.map((c) => c.session_id));
   for (const s of state.sessions[a.machine_id] ?? []) {
-    if (s.assistant && !s.space && !s.archived && sameManager(s.manager, a.manager) && availableConversation(s)) known.add(s.session_id);
+    if (s.assistant && !s.space && !s.archived && !s.unlisted && sameManager(s.manager, a.manager) && availableConversation(s)) known.add(s.session_id);
   }
   if (differs) {
     const pinned_conversations = filterOrdinaryPins(a.pinned_conversations, { ...a, leaders: ids });
@@ -1350,7 +1589,7 @@ export function onHello(f: () => void): () => void {
 }
 
 // The assistant's live updates about the page itself rather than one conversation: only the shown manager's count.
-const PAGE_EVENTS = new Set(["assistant_schedule", "assistant_saved_prompts", "assistant_starred"]);
+const PAGE_EVENTS = new Set(["assistant_schedule", "assistant_notifications", "assistant_saved_prompts", "assistant_starred"]);
 
 function applyCountsView(event: CountsViewEvent) {
   const countsViews = reduceCountsViews(state.countsViews, event);
@@ -1388,31 +1627,37 @@ export function syncCountsRoster(roster: { managers: readonly { id: string; onli
   }
 }
 
+/** The feature list of a hello, or of the features_changed that replaces it, for the readers outside the state. */
+function readFeatures(msg: Record<string, unknown>): string[] {
+  const features = Array.isArray(msg.features) ? msg.features as string[] : [];
+  setCompatibilityFeatures(features);
+  // a hub that folds side sessions into their parent's chat (#7944): set before the features, which redraw the lists
+  setSideFold(features.includes(SESSIONS_SIDE_FOLD_FEATURE));
+  return features;
+}
+
 function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<void>) {
   cursor = msg.type === "hello" ? afterHello(cursor, msg) : afterEvent(cursor, msg);
   switch (msg.type) {
     case "hello": {
+      noteSignInRecovered();
       receiptOwner = msg.message_send_state === 1 ? credentialOwner() : undefined;
       setPublishedImageLimits(msg.image_limits);
       // Manual mark as read (#7356): read the hub's switch again (another hub, or one that came back, may say otherwise)
       void import("./read-setting").then((m) => m.refreshReadSetting(), () => {});
-      setCompatibilityFeatures(Array.isArray(msg.features) ? msg.features as string[] : []);
+      const features = readFeatures(msg);
       const mesh = (msg.mesh as { hubs?: MeshHub[] } | undefined)?.hubs;
-      // a hub that folds side sessions into their parent's chat (#7944): set before the features, which redraw the lists
-      setSideFold(Array.isArray(msg.features) && (msg.features as unknown[]).includes(SESSIONS_SIDE_FOLD_FEATURE));
       set({
         conn: "online",
         link: { ...state.link, nextTry: 0, restarting: false, networkUp: true, lastError: undefined },
         version: String(msg.server_version ?? ""),
-        hubProtocol: nonNegativeInt(msg.protocol),
-        minClientProtocol: nonNegativeInt(msg.min_client_protocol),
-        minAppBuild: nonNegativeInt(msg.min_app_build),
-        features: Array.isArray(msg.features) ? (msg.features as string[]) : [],
+        ...helloProtocols(msg),
+        features,
         pushGrading: msg.push_grading === true,
         readOnlySession: msg.read_only === true || isTemporaryViewSession(),
-        readOnlyExpiresAt: typeof msg.expires_at === "string" ? msg.expires_at : "",
-        sandboxOrigin: typeof msg.sandbox_origin === "string" ? msg.sandbox_origin : "",
-        hubName: typeof msg.hub_name === "string" ? msg.hub_name : "",
+        readOnlyExpiresAt: stringField(msg.expires_at),
+        sandboxOrigin: stringField(msg.sandbox_origin),
+        hubName: stringField(msg.hub_name),
         mesh: Array.isArray(mesh) ? mesh : [],
       });
       if (!state.features.includes("counts_view")) applyCountsView({ event: "unsupported", hub: currentCountsHub() });
@@ -1420,6 +1665,8 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       // took an empty list for a hub without desktop_unregister and closed this socket, so a desktop app with system
       // notifications off never got a live update after loading. Also: a hub that came back may serve a new web build
       // (lib/new-version.ts).
+      // A restarting manager can send hello before its task contract is advertised.
+      if (taskDomainBackboneEnabled(features, state.assistant?.tasks_kernel)) finishTaskDiscovery?.(true);
       helloHooks.forEach((f) => f());
       void refreshAgentsDisplay();
       back();
@@ -1467,6 +1714,10 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       directionTreeAwaitsHello(false); // after followDirections started its read: those waiting share it
       break;
     }
+    case FEATURES_CHANGED:
+      // a manager connected, left or changed what it offers since this connection's hello
+      if (appSocketReady()) set({ features: readFeatures(msg) });
+      break;
     case "directions":
       // the direction tree changed (#4352): a leader made or ended anywhere, a name, a task's state. The sidebar's 常驻
       // follow at once (#4331: a sixth leader stayed hidden until a reload); a read already out may predate the change
@@ -1479,7 +1730,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
           const sidebar = { unarchived_chat_count: count };
           sidebarUpdates.set(msg.manager, { revision: ++sidebarRevision, sidebar });
           if (fromShownManager(msg) && state.assistant) {
-            set({ assistant: { ...state.assistant, sidebar } });
+            set({ assistant: withSidebarCount(state.assistant, sidebar) });
             readMissingConversations(count);
           }
         }
@@ -1548,6 +1799,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     case "session": {
       const s = msg.session as Session;
       sessionsChanged(s.machine_id);
+      markCompleteSessionRow(s); // the full `session` event carries all task arrays
       upsertSession(s, { undelivered: true }); // the hub's whole row
       break;
     }
@@ -1839,7 +2091,7 @@ export function markConversationDeleted(mid: string, sid: string) {
     ? { ...state.assistant, pinned_conversations: state.assistant.pinned_conversations.filter((pin) => pin.conversation_id !== sid) }
     : state.assistant;
   if (nextAssistant !== state.assistant) assistantRoleRev++;
-  set({ outbox, taskRows, sessions: state.sessions, sessionSummaries: state.sessionSummaries, assistant: nextAssistant });
+  set({ outbox, taskRows, sessions: state.sessions, sessionSummaries: state.sessionSummaries, agentSummaries: state.agentSummaries, assistant: nextAssistant });
 }
 
 // A deleted conversation leaves the list right away; the hub's next sessions push agrees (docs/protocol/protocol.md DELETE /sessions).
@@ -1861,9 +2113,19 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
   const next = i < 0 ? [...list, s] : list.map((x, j) => {
     if (j !== i) return x;
     const merged = { ...x, ...s };
+    clearUnlistedFallback(merged, x, s);
     // A Persona chat's row leaves the kept messages out once none is left (#10194): not kept from the old row then.
     if (s.assistant) merged.undelivered = s.undelivered;
     else if (!x.assistant) merged.undelivered = opts.undelivered ? s.undelivered : x.undelivered; // an Agent's (#10661)
+    // A completed or cancelled change disappears from the next snapshot (omitempty).
+    // Local writes spread the current row, so unrelated edits keep the other pending fields.
+    merged.pending_permission_mode = s.pending_permission_mode;
+    merged.permission_change_failed = s.permission_change_failed;
+    merged.bypass_pending = s.bypass_pending;
+    merged.pending_effort = s.pending_effort;
+    merged.effort_change_failed = s.effort_change_failed;
+    merged.pending_model = s.pending_model;
+    if (s.agent === "codex") merged.permission_mode = s.permission_mode;
     merged.background_working = s.background_working;
     merged.background_waiting = s.background_waiting;
     merged.background_stalled_since = s.background_stalled_since;
@@ -1876,17 +2138,15 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       delete merged.running_workflows;
       delete merged.background_tasks_count;
       delete merged.workflow_progress;
+      if (isCompleteSessionRow(s)) markCompleteSessionRow(merged);
       merged.background = s.background;
       merged.background_ended = s.background_ended;
       merged.subagents = s.subagents;
       merged.workflows = s.workflows;
-      if (s.queued === undefined) delete merged.queued;
-      else merged.queued = s.queued;
-      if (s.queued_unconfirmed === undefined) delete merged.queued_unconfirmed;
-      if (s.withdrawn_queued_ids === undefined) delete merged.withdrawn_queued_ids;
-      else merged.withdrawn_queued_ids = s.withdrawn_queued_ids;
-      if (s.queued_relayed === undefined) delete merged.queued_relayed;
-      else merged.queued_relayed = s.queued_relayed;
+      // Left out once nothing is paused after a refusal. Only a complete row says so: a summary never carries them.
+      merged.updates_paused = s.updates_paused;
+      merged.updates_paused_count = s.updates_paused_count;
+      syncQueuedFields(merged, s);
     } else {
       // A summary is a complete projection: omitted zero counts and a disappeared run clear the previous one.
       merged.background_count = s.background_count ?? 0;
@@ -1894,6 +2154,9 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       merged.running_workflows = s.running_workflows ?? 0;
       merged.background_tasks_count = s.background_tasks_count;
       merged.workflow_progress = s.workflow_progress;
+      const background = pruneSummaryBackground(merged.background, s);
+      if (background === undefined) delete merged.background;
+      else merged.background = background;
     }
     return merged;
   });
@@ -1990,27 +2253,61 @@ function syncAssistant(mid: string, list: Session[]): Partial<State> {
     .filter((s) => rowBelongsToAssistant(a, s));
   if (!sameHost && !admitted.length) return {};
   askAboutUnlisted(admitted);
+  if (!a.conversations.length) return {};
+  const lookup = assistantSessionLookup(admitted);
   let changed = false;
   const convs = a.conversations.map((c) => {
-    const s = admitted.find((x) => x.session_id === c.session_id && (!x.machine_id || !c.machine_id || x.machine_id === c.machine_id));
+    const s = lookup(c);
     if (!s) return c;
     // a push carries its machine's whole list, parsed anew in a full snapshot: a conversation it leaves as it was keeps
     // its object (the sidebar's memoized rows compare by identity)
-    const next = { ...c, ...s };
-    if (typeof s.waiting !== "boolean") {
-      if (s.queued === undefined) delete next.queued;
-      else next.queued = s.queued;
-      if (s.queued_unconfirmed === undefined) delete next.queued_unconfirmed;
-      if (s.withdrawn_queued_ids === undefined) delete next.withdrawn_queued_ids;
-      else next.withdrawn_queued_ids = s.withdrawn_queued_ids;
-      if (s.queued_relayed === undefined) delete next.queued_relayed;
-      else next.queued_relayed = s.queued_relayed;
+    let next: Session;
+    if (typeof s.waiting === "boolean") {
+      next = listedOver(c, s);
+      if (next === c) return c;
+      changed = true;
+      return next;
     }
+    next = { ...c, ...s };
+    if (s.background_working === undefined) delete next.background_working;
+    if (s.background_waiting === undefined) delete next.background_waiting;
+    if (s.background_stalled_since === undefined) delete next.background_stalled_since;
+    if (s.updates_paused === undefined) delete next.updates_paused;
+    if (s.updates_paused_count === undefined) delete next.updates_paused_count;
+    delete next.waiting;
+    delete next.background_count;
+    delete next.running_subagents;
+    delete next.running_workflows;
+    delete next.background_tasks_count;
+    delete next.workflow_progress;
+    if (s.background === undefined) delete next.background;
+    else next.background = s.background;
+    if (s.background_ended === undefined) delete next.background_ended;
+    else next.background_ended = s.background_ended;
+    if (s.subagents === undefined) delete next.subagents;
+    else next.subagents = s.subagents;
+    if (s.workflows === undefined) delete next.workflows;
+    else next.workflows = s.workflows;
+    syncQueuedFields(next, s);
     if (sameValue(next, c)) return c;
     changed = true;
     return next;
   });
   return changed ? { assistant: withRuntimeConversations(a, convs) } : {};
+}
+
+/** Synchronizes queue metadata on a fresh shallow copy of a complete session row, never keeping orphan
+ *  queued_unconfirmed or queued_relayed markers when queued itself is empty or omitted. */
+function syncQueuedFields(dst: Session, src: Session) {
+  const hasQueued = Boolean(src.queued?.length);
+  if (src.queued === undefined) delete dst.queued;
+  else dst.queued = src.queued;
+  if (!hasQueued || src.queued_unconfirmed === undefined) delete dst.queued_unconfirmed;
+  else dst.queued_unconfirmed = src.queued_unconfirmed;
+  if (src.withdrawn_queued_ids === undefined) delete dst.withdrawn_queued_ids;
+  else dst.withdrawn_queued_ids = src.withdrawn_queued_ids;
+  if (!hasQueued || src.queued_relayed === undefined) delete dst.queued_relayed;
+  else dst.queued_relayed = src.queued_relayed;
 }
 
 // ── pending interactions ───────────────
@@ -2197,6 +2494,7 @@ function numbered(path: string) {
   let asked = 0;
   let applied = 0;
   return {
+    get revision() { return applied; },
     ask<T>(read: () => Promise<T>) {
       const n = ++asked;
       const owner = credentialOwner();
@@ -2229,9 +2527,22 @@ type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[]; todo_
 let todoBoardReads: typeof import("../features/tasks/board-reads") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
 
-async function readTodos(dedupe = false) {
-  const owner = credentialOwner();
-  const kept = keptTodos?.owner === owner ? keptTodos : null;
+/** The normalized result every backbone reader returns; applyTodos consumes exactly this shape. */
+interface TodosRead {
+  answer: TodosListAnswer;
+  owner: string;
+  etag: string;
+  revision: string;
+  writeSeq: number;
+  notModified: boolean;
+  boardReady: boolean;
+  /** Legacy list rows carry every direct conversation field, so an omitted `conversation_id`/supervisor is an
+   *  authoritative clear. Narrow Core summaries omit them and must never invalidate overlay-only memberships. */
+  completeConversationFields?: boolean;
+}
+
+/** The legacy merged `/todos` backbone read, unchanged for N-1 hubs and as the single strict fallback. */
+async function readTodosLegacy(dedupe: boolean, kept: { etag: string } | null, owner: string): Promise<TodosRead> {
   let etag = "", revision = "", writeSeq = 0, notModified = false;
   const answer = await api<TodosListAnswer>("/todos", {
     query: { closed_limit: TODO_LIST_CLOSED_LIMIT, fields: "list" },
@@ -2248,16 +2559,325 @@ async function readTodos(dedupe = false) {
   // A failed chunk load leaves the rows usable and lets another read try the board again.
   const boardReady = !(answer?.board || answer?.boards_by_manager)
     || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
-  return { answer, owner, etag, revision, writeSeq, notModified, boardReady };
+  return { answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields: true };
+}
+
+interface DomainTasksPage {
+  tasks?: Parameters<typeof taskSummaryToTodo>[0][];
+  cards?: WaitingCard[];
+  next_cursor?: string;
+  counts?: { open: number; closed: number };
+}
+interface DomainPersonalPage {
+  items?: Parameters<typeof personalItemToTodo>[0][];
+}
+
+/**
+ * Maximum number of waiting rows whose rich detail is fetched per backbone read. The candidate set is the small
+ * "needs the owner / owner verification" slice of the active list, so the cap only bounds a pathological hub; the
+ * remaining rows keep the conservative fallback projection instead of fanning out an unbounded N+1.
+ */
+const DOMAIN_DETAIL_ENRICH_MAX = 30;
+/** Detail reads out at once, matching the cold lookup batch's concurrency. */
+const DOMAIN_DETAIL_ENRICH_CONCURRENCY = 4;
+/** A detail is reused across backbone refreshes while the summary row is unchanged and this long is fresh. */
+const DOMAIN_DETAIL_REMEMBER_MS = 60_000;
+/** Total budget for the bounded enrichment batch; rows still pending keep the classification floor this read. */
+const DOMAIN_DETAIL_BUDGET_MS = 8_000;
+
+/**
+ * The rich rows of the waiting tasks a narrow summary cannot classify or render: from the cards the list brought, and
+ * where a hub sent none (#39368), from a `GET /tasks/{id}` detail for each of the first few. Each
+ * read uses the strict canonical-first twin with the same pre-handler N-1 fallback as the cold lookup and the owning
+ * manager header. Auth/login fences are captured per read so an answer from a previous credential is discarded.
+ * Failures are swallowed per id and never thrown: the caller applies the conservative classification floor, and the
+ * next list/push read retries. Returns only the details that arrived; rows absent from the map get the floor.
+ */
+async function enrichDomainWaitingRows(
+  summaries: NonNullable<DomainTasksPage["tasks"]>,
+  cards: readonly WaitingCard[],
+  owner: string,
+): Promise<Map<string, Todo>> {
+  const details = waitingCardRows(summaries, cards);
+  const candidates = summaries.filter((s) => taskDetailEnrichmentNeeded(s) && !details.has(s.id)).slice(0, DOMAIN_DETAIL_ENRICH_MAX);
+  if (!candidates.length) return details;
+  const cache = domainDetailOwnerCache(owner);
+  const now = Date.now();
+  const pending: NonNullable<DomainTasksPage["tasks"]> = [];
+  for (const summary of candidates) {
+    const kept = cache.get(summary.id);
+    // A clock boundary can change the decision group without a task edit.
+    if (kept && kept.updatedAt === summary.updated_at && kept.todo.freshness === summary.freshness &&
+        kept.todo.freshness_reason === summary.freshness_reason && kept.todo.freshness_checked_at === summary.freshness_checked_at &&
+        now - kept.at < DOMAIN_DETAIL_REMEMBER_MS) {
+      details.set(summary.id, kept.todo);
+    } else {
+      cache.delete(summary.id);
+      pending.push(summary);
+    }
+  }
+  const startedAt = Date.now();
+  const budgetLeft = () => Date.now() - startedAt < DOMAIN_DETAIL_BUDGET_MS;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < pending.length && budgetLeft()) {
+      const summary = pending[cursor++];
+      const id = summary.id;
+      const current = () => owner === credentialOwner();
+      // Capture the invalidation generation before the request: a decision write landing while this read is in
+      // flight must not let the stale answer repopulate the cache (#38691 P2).
+      const generation = domainDetailGeneration(id);
+      const encodedId = enc(id);
+      const ownerHeaders = taskOwnerHeaders(encodedId, summary.manager);
+      try {
+        const body = await apiTaskTwin<{ todo?: Todo } | TaskDetailsResponse>(
+          `/tasks/${encodedId}`,
+          `/todos/${encodedId}`,
+          // A slow detail must not hold the whole backbone paint: the classification floor keeps the row visible, and
+          // the next read retries. Shorter than the default 45s list timeout.
+          { timeout: 8_000, isAuthContextCurrent: current, ...(ownerHeaders ? { headers: ownerHeaders } : {}) },
+        );
+        if (!current()) return;
+        const todo = "task" in body ? taskDetailToTodoRow(body.task) : body.todo;
+        if (todo && todo.id === id) {
+          details.set(id, todo);
+          // Only cache when no write/change invalidated this id during the read. The returned map may still paint
+          // this read; the next read refetches the post-write detail.
+          if (domainDetailGenerationCurrent(id, generation)) {
+            cache.set(id, { updatedAt: summary.updated_at, at: Date.now(), todo });
+          }
+        }
+      } catch {
+        // A failed/missing detail is not fatal: enrichDomainTaskRows applies the conservative classification floor.
+      }
+    }
+  };
+  const pool = Promise.all(Array.from({ length: Math.min(DOMAIN_DETAIL_ENRICH_CONCURRENCY, pending.length) }, worker));
+  // A total budget keeps a slow/overloaded hub from delaying the whole list paint. The pool keeps settling in the
+  // background and fills the cache for the next read; rows it has not returned use the classification floor now.
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<void>((resolve) => { budgetTimer = setTimeout(resolve, DOMAIN_DETAIL_BUDGET_MS); });
+  await Promise.race([pool.finally(() => clearTimeout(budgetTimer)), budget]);
+  clearTimeout(budgetTimer);
+  return details;
+}
+
+interface ClosedWindow {
+  manager: string;
+  tasks: Todo[];
+  cursor: TodoClosedCursor;
+  counts: DomainTasksPage["counts"];
+}
+
+// The managers whose closed windows fitted the open list in the last read, and the roster at the time. While that roster
+// stands, the next read asks for them together with the open list instead of after it. null: they did not, or there was
+// no read yet.
+let lastClosedWindows: { owner: string; roster: string; managers: string[] } | null = null;
+const rosterManagers = () => currentRoster() ? strictClosedManagerIds(currentRoster(), [], defaultManager()).join() : "";
+
+/**
+ * The closed window of each manager. It mirrors legacy `closed_limit=20`. The merged `/tasks` cursor is a cross-manager
+ * keyset that a manager-stamped `loadOlderClosed(manager)` replay cannot use, so each owner's closed window is read
+ * directly and its own cursor seeded into `closed_cursors` (the same per-manager shape the merged `/todos` answer
+ * carries). A manager whose read failed is left out: it must not lose the open backbone or the other managers'
+ * history, and a cursor already held in state survives the answer merge.
+ */
+async function readClosedWindows(managers: readonly string[], dedupe: boolean): Promise<Map<string, ClosedWindow>> {
+  const windows = new Map<string, ClosedWindow>();
+  await Promise.all(managers.map(async (manager) => {
+    try {
+      let closeGuard = false;
+      const page = await api<DomainTasksPage>("/tasks", {
+        // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
+        // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
+        query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
+        dedupe,
+        headers: stampedHeaders(manager),
+        onResponse: (headers) => {
+          closeGuard = headers?.get(TASK_CLOSE_GUARD_HEADER) === "1";
+        },
+      });
+      const tasks = (Array.isArray(page.tasks) ? page.tasks : []).map((summary) => {
+        const row = taskSummaryToTodo(summary);
+        return closeGuard ? { ...row, close_guard_known: true } : row;
+      });
+      windows.set(manager, { manager, tasks, cursor: { next_cursor: page.next_cursor ?? "", has_more: !!page.next_cursor }, counts: page.counts });
+    } catch {
+      // Left out, as above.
+    }
+  }));
+  return windows;
+}
+
+/**
+ * Strict domain backbone (#34745 / #34278, PR-W1): read the Core task domain, the Personal To-dos module and the
+ * Task Workspace board separately and fold them into the same whole-list answer `applyTodos` consumes.
+ *
+ * Module sources degrade independently: a switched-off/absent module (a non-JSON 404 or any module-route absence)
+ * simply contributes no rows/board. The Core `/tasks` read is the one load-bearing route: when it is provably absent
+ * *before a handler ran* (an N-1 hub), this makes exactly one legacy `/todos` request and returns its full envelope
+ * (board + metadata included). Any handler-level refusal or transport error is rethrown without a replay.
+ */
+async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | null, owner: string): Promise<TodosRead> {
+  let tasksRevision = "";
+  let tasksEtag = "";
+  // The Core `/tasks` validator lives in its own `tr-task-v1` ETag namespace; a legacy `t1-` tag from the merged
+  // `/todos` route must never be sent to it. Push-driven revision checks carry the current tasks revision instead.
+  const tasksHeaders: Record<string, string> = {};
+
+  const activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
+  const cards: WaitingCard[] = [];
+  let counts: DomainTasksPage["counts"];
+  const last = lastClosedWindows;
+  lastClosedWindows = null; // until this read has gone well too
+  const early = last?.owner === owner && last.roster && last.roster === rosterManagers() ? readClosedWindows(last.managers, dedupe) : undefined;
+  let cursor: string | undefined;
+  // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
+  // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
+  // The include opt-in repeats on every cursor page: the cursor binds to the owner_rows projection.
+  let activeCloseGuardHonored = true;
+  for (let page = 0; page < 10; page += 1) {
+    let pageBody: DomainTasksPage;
+    let pageHonored = false;
+    try {
+      pageBody = await api<DomainTasksPage>("/tasks", {
+        query: { filter: "active", limit: "200", include: TASK_INCLUDE_OWNER_ROWS, cards: TASK_CARDS_WAITING, ...(cursor ? { cursor } : {}) },
+        dedupe: page === 0 ? dedupe : false,
+        headers: tasksHeaders,
+        onResponse: (headers) => {
+          pageHonored = headers?.get(TASK_OWNER_ROWS_HEADER) === "1";
+          if (headers?.get(TASK_CLOSE_GUARD_HEADER) !== "1") activeCloseGuardHonored = false;
+          if (page === 0) {
+            tasksEtag = headers?.get("ETag") ?? "";
+            tasksRevision = headers?.get("X-Persona-Tasks-Revision") ?? "";
+          }
+        },
+      });
+    } catch (error) {
+      // Only the first request may trigger the single N-1 legacy fallback; a later page failure keeps the rows read.
+      if (page === 0 && isPreHandlerRouteAbsent(error)) return readTodosLegacy(dedupe, null, owner);
+      if (page === 0) throw error;
+      break;
+    }
+    // A marker-less 200 is an N-1 peer that ignored include=owner_rows: the strict projection omits standalone
+    // concerns and expired asks, so the complete legacy /todos ledger is the authoritative whole list.
+    if (!pageHonored) return readTodosLegacy(dedupe, null, owner);
+    if (Array.isArray(pageBody.tasks)) activeTasks.push(...pageBody.tasks);
+    if (Array.isArray(pageBody.cards)) cards.push(...pageBody.cards);
+    counts = pageBody.counts; // of the whole list, as of the page read last
+    cursor = pageBody.next_cursor;
+    if (!cursor) break;
+  }
+
+  // The narrow active summaries lack the rich projections the Needs-you / To-verify trays and their decision cards
+  // consume (`ask`/`supervision`/`view`/`agents`/`origin`/`delivery`). The list's cards bring them; an older hub sends
+  // none, and then details are fetched for the small waiting slice (bounded concurrency/cap) and folded over the
+  // summaries; failed reads keep a conservative classification floor.
+  // This runs alongside the per-manager closed window and the module reads so the enrichment never serializes the
+  // first paint behind up to 30 detail requests.
+  const detailsPromise = enrichDomainWaitingRows(activeTasks, cards, owner);
+
+  // Wait for the roster when a cold read started before it landed; row managers and the local default cover gaps.
+  const closedWindowPromise = (async () => {
+    if (!currentRoster()) await initialRosterRead()?.catch(() => undefined);
+    const managers = strictClosedManagerIds(currentRoster(), activeTasks.map((task) => task?.manager), defaultManager());
+    // Closed windows fit the open list when they are of its managers and count the same tasks. Those that were read
+    // along with it and do not are read again, after it: a task that closed in between could be in neither answer.
+    const fit = (read: Map<string, ClosedWindow>) => (["open", "closed"] as const).every((of) =>
+      managers.reduce((sum, id) => sum + (read.get(id)?.counts?.[of] ?? NaN), 0) === counts?.[of]);
+    let windows = await early;
+    if (!windows || !fit(windows)) windows = await readClosedWindows(managers, dedupe);
+    lastClosedWindows = fit(windows) ? { owner, roster: rosterManagers(), managers } : null;
+    const read = managers.flatMap((id) => windows.get(id) ?? []);
+    return { closedTasks: read.flatMap((w) => w.tasks), closedCursors: Object.fromEntries(read.map((w) => [w.manager, w.cursor])) };
+  })();
+
+  // Personal domain: only when the module is advertised. An absent module degrades to no personal rows.
+  const personalPromise: Promise<Todo[]> = moduleFeatureEnabled(state.features, PERSONAL_TODOS_MODULE_FEATURE)
+    ? api<DomainPersonalPage>("/modules/personal-todos/items", { dedupe })
+        .then((personal) => (Array.isArray(personal.items) ? personal.items : [])
+          // schedule_only items are represented by their delegated Core task row; never double-count them.
+          .filter((item) => item?.schedule_only !== true)
+          .map((item) => personalItemToTodo(item)))
+        .catch((error) => {
+          if (isPreHandlerRouteAbsent(error)) return [];
+          throw error;
+        })
+    : Promise.resolve([]);
+
+  // Workspace board projection is the exact TodoBoardProjection shape the legacy list carried.
+  const boardPromise: Promise<TodoBoardProjection | undefined> = moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)
+    ? api<TodoBoardProjection>("/modules/task-workspace/board", { dedupe })
+        .catch((error) => {
+          if (isPreHandlerRouteAbsent(error)) return undefined;
+          throw error;
+        })
+    : Promise.resolve(undefined);
+
+  const [details, closedWindow, personalRows, board] = await Promise.all([detailsPromise, closedWindowPromise, personalPromise, boardPromise]);
+  const { closedTasks, closedCursors } = closedWindow;
+  const activeRows = enrichDomainTaskRows(activeTasks, details);
+  const coreRows = [
+    ...(activeCloseGuardHonored ? activeRows.map((row) => ({ ...row, close_guard_known: true })) : activeRows),
+    ...closedTasks,
+  ];
+
+  const todos = mergeDomainTodoRows(coreRows, personalRows);
+  const answer: TodosListAnswer = {
+    todos,
+    ...(Object.keys(closedCursors).length ? { closed_cursors: closedCursors } : {}),
+    ...(board ? { board } : {}),
+  };
+  // The lazy board-read chunk still powers scoped per-manager board refresh.
+  const boardReady = !board
+    || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
+  return {
+    answer,
+    owner,
+    etag: tasksEtag,
+    revision: tasksRevision,
+    writeSeq: 0,
+    notModified: false,
+    boardReady,
+  };
+}
+
+// Messages can paint before both hello and the assistant profile. Sidebar reconciliation,
+// foreground events and push invalidations all need the same transport decision (#44608).
+let taskDiscovery: Promise<boolean> | undefined;
+let finishTaskDiscovery: ((current: boolean) => void) | undefined;
+function beginTaskDiscovery() {
+  taskDiscovery = new Promise((resolve) => {
+    // An older hub without a working socket must still get its HTTP fallback.
+    const timer = setTimeout(() => finishTaskDiscovery?.(true), 4_000);
+    finishTaskDiscovery = (current) => {
+      clearTimeout(timer);
+      taskDiscovery = finishTaskDiscovery = undefined;
+      resolve(current);
+    };
+  });
+}
+
+async function readTodos(dedupe = false) {
+  const owner = credentialOwner();
+  const kept = keptTodos?.owner === owner ? keptTodos : null;
+  // Capability-gated strict domain cutover: hubs that advertise the Core Task contract (or the kernel profile) read
+  // the split domains; an unadvertised/N-1 hub keeps the merged legacy transport. The domain reader itself performs
+  // the one strict pre-handler fallback when the `/tasks` route is missing despite the advertisement.
+  if (taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel)) {
+    return readTodosByDomains(dedupe, kept, owner);
+  }
+  return readTodosLegacy(dedupe, kept, owner);
 }
 
 export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedTodoBoard"]>, source: TodoBoardProjection) {
   if (!state.boardsByManager && state.todoBoard === source) publishTodoCache({ scopedTodoBoard });
 }
 
-type TodosRead = Awaited<ReturnType<typeof readTodos>>;
 const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
+export const assistantReadRevision = () => assistantAsked.revision;
+const readBackoff = new ListBackoff();
 
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
@@ -2267,6 +2887,16 @@ let sidebarRevision = 0;
 const sidebarUpdates = new Map<string, { revision: number; sidebar: NonNullable<AssistantInfo["sidebar"]> }>();
 // The pushed total a read was last sent for because the held answer fell short of it (#31841).
 let missingReadFor: number | undefined;
+let missingReadTimer: ReturnType<typeof setTimeout> | undefined;
+let missingReadPendingTotal: number | undefined;
+
+function clearMissingReadTimer() {
+  if (missingReadTimer !== undefined) {
+    clearTimeout(missingReadTimer);
+    missingReadTimer = undefined;
+  }
+  missingReadPendingTotal = undefined;
+}
 
 /** The hub's sidebar total counts a conversation the held answer does not list: one the assistant opened with
  *  conversation_new, whose list rows never brought it in (#31841; their way in, askAboutUnlisted, stops after three
@@ -2278,15 +2908,36 @@ function readMissingConversations(total: number) {
   if (!a) return;
   if (total <= heldChatCount(a)) {
     missingReadFor = undefined;
+    clearMissingReadTimer();
     return;
   }
   if (missingReadFor === total) return;
+  const wait = readBackoff.remainingMs("/assistant");
+  if (wait > 0) {
+    missingReadPendingTotal = Math.max(missingReadPendingTotal ?? 0, total);
+    if (missingReadTimer === undefined) {
+      missingReadTimer = setTimeout(() => {
+        missingReadTimer = undefined;
+        const pending = missingReadPendingTotal;
+        missingReadPendingTotal = undefined;
+        if (pending !== undefined) readMissingConversations(pending);
+      }, wait);
+    }
+    return;
+  }
+  clearMissingReadTimer();
   missingReadFor = total;
-  void refreshAssistant().catch(() => {});
+  void refreshAssistant().then((ok) => {
+    if (!ok && missingReadFor === total) missingReadFor = undefined;
+  }).catch(() => {
+    if (missingReadFor === total) missingReadFor = undefined;
+  });
 }
 
 function clearAssistantReads() {
   missingReadFor = undefined;
+  clearMissingReadTimer();
+  readBackoff.reset("/assistant");
   keptAssistants.clear();
   sidebarUpdates.clear();
   shownAssistantRead = undefined;
@@ -2371,9 +3022,9 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
   await Promise.all([todosDone, assistantDone]);
 }
 
-function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady }: TodosRead) {
+function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields }: TodosRead) {
   if (notModified) {
-    if (revision && keptTodos?.etag === etag) keptTodos.revision = revision;
+    if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
     set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
@@ -2384,9 +3035,16 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   const { olderClosedTodos, scopedTodoBoard } = state;
   const { settings_revision, settings_revisions_by_manager, todo_contract, count_revision, count_revisions_by_manager } = answer;
   const listed = new Set<string>();
+  const previousById = completeConversationFields
+    ? new Map(state.todos.map((todo) => [todo.id, todo]))
+    : undefined;
   for (const t of list) {
     listed.add(t.id);
     if (t.manager) noteItemManager(`/todos/${encodeURIComponent(t.id)}`, t.manager);
+    const previous = previousById?.get(t.id);
+    // Only a relation-complete legacy refresh can disprove an old direct conversation. A narrow Core summary keeps
+    // the overlay: its missing conversation_id is not a clear, and a global refresh must not drop scoped proofs.
+    if (previous) invalidateRemovedDirectConversations(previous, t);
   }
   const firstSeen = { ...state.todoFirstSeen };
   const refetchDone = { ...state.todoRefetchDone };
@@ -2444,6 +3102,28 @@ function publishTodoCache(patch: Partial<State>) {
   set({ ...patch, todos });
 }
 
+function directConversationIds(todo: Todo): Set<string> {
+  const ids = new Set<string>();
+  for (const value of [
+    todo.origin,
+    todo.conversation_id,
+    todo.supervision?.supervisor,
+    todo.effective_direction_id,
+    todo.direction_id,
+  ]) {
+    const id = value?.trim();
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+/** Forget only the old direct conversations an explicit row update no longer names; other overlays stay independent. */
+function invalidateRemovedDirectConversations(before: Todo, next: Todo): void {
+  const nextIds = directConversationIds(next);
+  const removed = [...directConversationIds(before)].filter((id) => !nextIds.has(id));
+  if (removed.length) forgetScopedTaskMembership(before.id, removed);
+}
+
 function replaceTodo(cache: TodoCache, before: Todo | undefined, next: Todo): Partial<TodoCache> {
   const { todos, olderClosedTodos } = cache;
   const update = (t: Todo) => t === before ? next : t;
@@ -2488,7 +3168,11 @@ export function previewTodoSeen(todo: Todo, at: string | null) {
 export function putTodo(todo: Todo, insert = false) {
   const cache = confirmedTodoCache();
   const before = cache.todos.find((t) => t.id === todo.id && (!todo.manager || sameManager(t.manager, todo.manager)));
+  if (before) invalidateRemovedDirectConversations(before, { ...before, ...todo });
   todoReadsChanged({ id: todo.id, manager: todo.manager ?? before?.manager });
+  // A confirmed local write may have changed projections that do not move `updated_at` (decision_later,
+  // decision_review); drop the enriched detail so the next backbone refresh refetches it (#38691 P2).
+  invalidateDomainDetailCache(todo.id);
   if (!before && !insert) return;
   todosAsked.forget();
   if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(todo.id)}`, todo.manager);
@@ -2542,44 +3226,67 @@ export function todosPushed() {
     if (epoch !== pushedEpoch) return;
     pushedHidden = false;
     if (!m) {
-      if (pageInFront()) void refreshTodos();
+      if (pageInFront()) void refreshTodos({ invalidateDetails: true });
       else pushedHidden = true;
       return;
     }
     resetPushedTodos = m.reset;
     // Positional hooks keep their property names out of the first-screen chunk; the lazy module names the tuple.
+    // The revision token and endpoint follow the active backbone domain: the strict `/tasks` domain reuses only the
+    // Core snapshot (`X-Persona-Tasks-Revision`), while personal-side changes keep the coarse full-list refresh.
+    const domainBackbone = taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel);
     m.push([
-      () => hubHas(state.features, "todo_revision") && keptTodos?.owner === credentialOwner() ? keptTodos.revision : "",
-      refreshTodos,
+      () => {
+        if (!keptTodos || keptTodos.owner !== credentialOwner()) return "";
+        if (domainBackbone) return keptTodos.revision;
+        return hubHas(state.features, "todo_revision") ? keptTodos.revision : "";
+      },
+      // A push-triggered full read follows an external change (e.g. another device deferred/resumed or dismissed a
+      // decision). Those projections live outside the task row and do not move `updated_at`, so drop the enriched
+      // detail cache before reading; the push loop's 200ms settle + 2s gap still bounds the fan-out (#38691 P2).
+      () => refreshTodos({ invalidateDetails: true }),
       pageInFront,
       api,
       () => todoReadsChanged("detail"),
+      () => domainBackbone ? "/tasks/revision" : "/todos/revision",
+      () => !domainBackbone,
+      () => readBackoff.remainingMs("/todos"),
     ]);
   });
 }
 
-export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<void> {
+export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<void> {
   return refreshTodosApplied(opts).then(() => undefined);
 }
 
 /** The read result is for ensureTodo; the public refresh keeps its historical void result. */
-async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<boolean> {
+async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<boolean> {
+  if (taskDiscovery) {
+    const owner = credentialOwner();
+    if (!await taskDiscovery || owner !== credentialOwner()) return false;
+  }
   if (opts?.invalidate) {
+    readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
   }
+  // Push-triggered or explicit invalidating reads may follow writes to projections that do not move `updated_at`
+  // (decision_later/decision_review); drop the enriched detail cache so the read refetches them (#38691 P2).
+  if (opts?.invalidateDetails || opts?.invalidate) invalidateDomainDetailCache();
   todoRefreshCalls++;
   if (todoRefreshCalls === 1) set({ todoRefreshing: true });
   let applied = false;
   const asked = todosAsked.ask(() => readTodos(opts?.coalesce === true));
   try {
     const read = await asked.answer;
+    readBackoff.recordSuccess("/todos");
     if (asked.fresh()) {
       applyTodos(read);
       todoReadsChanged();
       applied = true;
     }
   } catch (reason) {
+    readBackoff.recordFailure("/todos", reason);
     if (!asked.fresh()) return false;
     if (reason instanceof ApiError && reason.status === 404) {
       keptTodos = null;
@@ -2658,22 +3365,97 @@ function clearTodoEnsureTimers() {
 export function patchAssistant(patch: Partial<Omit<AssistantInfo, "conversations">>) {
   const a = state.assistant;
   if (!a) return;
-  if (patch.settings_revision && patch.settings_revision !== a.settings_revision) assistantAsked.forget();
+  // These preferences can change without a new settings_revision.
+  if ("sidebar_derived_nav" in patch || "timezone" in patch || "timezone_picked" in patch ||
+      (patch.settings_revision && patch.settings_revision !== a.settings_revision)) {
+    assistantAsked.forget();
+  }
   if ("leaders" in patch || "pinned_conversations" in patch || "main" in patch || "background_supervisor" in patch) {
     assistantRoleRev++;
   }
   // A Labs receipt can be newer than the last profile response.
   const merged = { ...a, ...(state.labsSeen && { labs_seen: state.labsSeen }), ...patch };
+  const bgSeen = mergeBgSeen(merged.manager || shownManager(), merged.background_seen);
   const pinned_conversations = filterOrdinaryPins(normalizeConversationPins(merged.pinned_conversations), merged);
   const assistant = {
     ...merged,
+    ...(bgSeen ? { background_seen: bgSeen } : {}),
     ...(pinned_conversations !== undefined ? { pinned_conversations } : {}),
   };
   cacheAssistant(assistant.manager || cacheKey(), assistant);
+  carryGroupPreview(a, assistant);
   set({ assistant });
 }
 
+/** Optimistically updates `listed_in_agents` across assistant and session rows (#37843). */
+export function patchConversationPlacement(
+  machineId: string,
+  sessionId: string,
+  listedInAgents: boolean,
+  restorePin?: { pin: ConversationPin; index: number },
+) {
+  const patchRow = (row: Session): Session =>
+    row.session_id === sessionId && (!machineId || !row.machine_id || row.machine_id === machineId)
+      ? { ...row, listed_in_agents: listedInAgents || undefined }
+      : row;
+  const next: Parameters<typeof set>[0] = {};
+  const a = state.assistant;
+  if (a) {
+    const convs = a.conversations.map(patchRow);
+    let pins = listedInAgents && a.pinned_conversations
+      ? a.pinned_conversations.filter((p) => p.conversation_id !== sessionId)
+      : a.pinned_conversations;
+    if (!listedInAgents && restorePin) {
+      const cur = pins ?? [];
+      if (!cur.some((p) => p.conversation_id === restorePin.pin.conversation_id)) {
+        const idx = Math.max(0, Math.min(restorePin.index, cur.length));
+        pins = [...cur.slice(0, idx), restorePin.pin, ...cur.slice(idx)];
+      }
+    }
+    const assistant = { ...a, conversations: convs, ...(pins !== undefined ? { pinned_conversations: pins } : {}) };
+    cacheAssistant(assistant.manager || cacheKey(), assistant);
+    next.assistant = assistant;
+  }
+  const sessions = { ...state.sessions };
+  let sessionsChanged = false;
+  for (const [mid, rows] of Object.entries(sessions)) {
+    if (machineId && mid !== machineId) continue;
+    if (rows.some((r) => r.session_id === sessionId)) {
+      sessions[mid] = rows.map(patchRow);
+      sessionsChanged = true;
+    }
+  }
+  if (sessionsChanged) next.sessions = sessions;
+  if (state.sessionSummaries.some((r) => r.session_id === sessionId)) {
+    next.sessionSummaries = state.sessionSummaries.map(patchRow);
+  }
+  if (Object.keys(next).length > 0) set(next);
+}
+
 const labsSeenByManager = new Map<string, string[]>();
+type BgSeen = AssistantInfo["background_seen"];
+let bgSeenMerge: ((manager: string, next?: BgSeen) => BgSeen) | undefined;
+let bgSeenReset: (() => void) | undefined;
+const mergeBgSeen = (manager: string, next?: BgSeen): BgSeen => bgSeenMerge?.(manager, next) ?? next;
+
+export function setBackgroundSeenMerger(merge: (manager: string, next?: BgSeen) => BgSeen, clear: () => void) {
+  bgSeenMerge = merge;
+  bgSeenReset = clear;
+  for (const [k, info] of assistantByManager) if (info.background_seen) merge(info.manager || k, info.background_seen);
+  if (state.assistant?.background_seen) merge(state.assistant.manager || shownManager(), state.assistant.background_seen);
+}
+
+export function applyBackgroundSeen(manager: string, update: (current?: BgSeen) => BgSeen) {
+  const a = state.assistant, activeMgr = a?.manager || shownManager(), active = Boolean(a && (!manager || activeMgr === manager));
+  const key = manager || activeMgr, cached = assistantByManager.get(key);
+  const next = update(active ? a?.background_seen : cached?.background_seen);
+  if (!next) return;
+  if (cached && cached.background_seen !== next) assistantByManager.set(key, { ...cached, background_seen: next });
+  if (!active || !a || a.background_seen === next) return;
+  const assistant = { ...a, background_seen: next };
+  cacheAssistant(assistant.manager || cacheKey(), assistant);
+  set({ assistant });
+}
 
 // A GET started before a receipt or a replayed event can carry a smaller set.
 function keepLabsSeen(manager: string, ids: string[]): string[] {
@@ -2705,10 +3487,14 @@ function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: 
   if (shownAssistantRead && shownAssistantRead !== read) shownAssistantRead.view = state.assistant ?? undefined;
   if (read) read.view = undefined;
   shownAssistantRead = read;
-  const labsSeen = assistant?.labs_seen
-    ? keepLabsSeen(assistant.manager || shownManager(), assistant.labs_seen)
+  const mgr = assistant?.manager || shownManager();
+  const bgSeen = assistant ? mergeBgSeen(mgr, assistant.background_seen) : undefined;
+  const shown = assistant && bgSeen && assistant.background_seen !== bgSeen ? { ...assistant, background_seen: bgSeen } : assistant;
+  const labsSeen = shown?.labs_seen
+    ? keepLabsSeen(mgr, shown.labs_seen)
     : fetched ? null : undefined;
-  set({ assistant, assistantError: null, labsSeen });
+  carryGroupPreview(state.assistant, shown);
+  set({ assistant: shown, assistantError: null, labsSeen });
 }
 
 /** A different default owns every no-header answer still on its way. Retire those reads and ask once for the new one. */
@@ -2733,6 +3519,7 @@ export async function refreshAssistant(opts?: { coalesce?: boolean; reconcile?: 
   const from = pageOf();
   const reconcile = opts?.reconcile;
   if (reconcile && (!reconcile.current() || shownManager() !== reconcile.manager)) return false;
+  if (reconcile) readBackoff.reset("/assistant");
   if (!state.assistant) {
     const kept = currentAssistantSnapshot(from);
     restoredAssistant = kept ? { page: from, manager: kept.manager } : null;
@@ -2818,6 +3605,8 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
     // Older profiles can omit the owner. The response still belongs to the manager we requested.
     if (!assistant.manager && manager) assistant.manager = manager;
     if (assistant.labs_seen) assistant.labs_seen = keepLabsSeen(manager || shownManager(), assistant.labs_seen);
+    const bgSeen = mergeBgSeen(manager || shownManager(), assistant.background_seen);
+    if (bgSeen) assistant.background_seen = bgSeen;
     defaultAssistantRetry = "";
     const scope = feedCacheScope();
     const cached = readFeedCache(scope);
@@ -2830,9 +3619,12 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
     if (assistant.main) noteConversation(assistant.main, route || undefined);
     acceptDictation?.(assistant);
     showAssistant(assistant, true, accepted, owner);
+    if (assistant.tasks_kernel) finishTaskDiscovery?.(true);
     reconcile?.accept(assistant);
+    readBackoff.recordSuccess("/assistant");
     return true;
   } catch (err) {
+    readBackoff.recordFailure("/assistant", err);
     if (fresh()) {
       set({ assistantError: errorText(err) });
     }
@@ -2868,6 +3660,8 @@ onManagerChoice(() => {
   const same = page === drawnPage.page && (drawnPage.manager === null || manager === null || manager === drawnPage.manager);
   drawnPage = { page, manager };
   if (same) return;
+  clearMissingReadTimer();
+  readBackoff.reset("/assistant");
   resetSeenVisit();
   assistantAsked.forget();
   restoredAssistant = null;
@@ -2911,7 +3705,9 @@ export function markSeenLocally(mid: string, sid: string, manual = false) {
   // Manual mark as read (#7356): looking is not reading, only markRead is
   if (!manual && manualRead()) return;
   const s = getSession(mid, sid);
-  if (!s || !markSingleSeen(s, undefined, manual)) send({ type: "seen", machine_id: mid, session_id: sid, ...(manual ? { manual: true } : {}) });
+  if (s?.unlisted || s?.deleted || (s && markSingleSeen(s, undefined, manual))) return;
+  if (!s && !manual) return;
+  send({ type: "seen", machine_id: mid, session_id: sid, ...(manual ? { manual: true } : {}), ...(s?.updated_at ? { observed_at: s.updated_at } : {}) });
 }
 
 /** `manual`: the user's own Mark as read, which counts while Manual mark as read is on (#7356). */
@@ -2936,6 +3732,8 @@ function markSingleSeen(s: Session, updatedDetail?: Session, manual = false): bo
 export function markRead(mid: string, sid: string) {
   markSeenLocally(mid, sid, true);
 }
+
+onQuietSettingsSaved(() => { void refresh(); if (supportsPagedAgents(state.features)) runtimeAgents.invalidate(); });
 
 // The switch turned on: what this page marked by looking, and the hub may not have recorded yet, no longer holds its
 // rows seen (the hub ignores such a mark now). Turned off: the chats on screen are seen, as opening them would.
@@ -3015,15 +3813,24 @@ if (typeof document !== "undefined") {
 /** Over the socket while it is open, else over HTTP, which answers. Returns the mark as it was sent. */
 function deliverSeen(mid: string, sid: string, mark: SeenMark, overHTTP = false): SeenMark {
   const at = Date.now();
+  const payload = { ...(mark.manual ? { manual: true } : {}), ...(mark.observedAt ? { observed_at: mark.observedAt } : {}) };
   if (!overHTTP && isOpen()) {
-    send({ type: "seen", machine_id: mid, session_id: sid, ...(mark.manual ? { manual: true } : {}) });
+    send({ type: "seen", machine_id: mid, session_id: sid, ...payload });
     return { ...mark, sentAt: at, route: "socket", answered: false };
   }
   const id = runtimeIdentity({ machine_id: mid, session_id: sid } as Session);
-  void api(`${sessionPath(mid, sid)}/seen`, { method: "POST", ...(mark.manual ? { json: { manual: true } } : {}) }).then(
-    () => {
+  void api<{ ok?: boolean; recorded?: boolean }>(`${sessionPath(mid, sid)}/seen`, { method: "POST", ...(Object.keys(payload).length ? { json: payload } : {}) }).then(
+    (res) => {
       const m = state.seen[id];
-      if (m && m.sentAt === at) set({ seen: { ...state.seen, [id]: { ...m, answered: true } } });
+      if (!m || m.sentAt !== at) return;
+      if (res?.recorded === false) {
+        const seen = { ...state.seen };
+        delete seen[id];
+        set({ seen });
+        void refresh();
+        return;
+      }
+      set({ seen: { ...state.seen, [id]: { ...m, answered: true } } });
     },
     () => {}, // waits for the socket to come back (hello)
   );
@@ -3066,6 +3873,8 @@ function resendSeen() {
 
 export function reset() {
   invalidateInFlightGets();
+  clearMissingReadTimer();
+  readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();
   resetSeenVisit();
@@ -3079,7 +3888,8 @@ export function reset() {
   endedHere.clear();
   // a /todos or /assistant answer still on its way belongs to the old login
   todosAsked.forget();
-  keptTodos = null; // and its list's validators
+  keptTodos = lastClosedWindows = null; // and its list's validators
+  resetDomainDetailCache(); // and the waiting-row detail cache of the old login
   clearTodoEnsureTimers();
   todoReadsChanged("reset");
   pendingTodoSeen.clear();
@@ -3093,6 +3903,7 @@ export function reset() {
   shownProfileOwner = undefined;
   assistantByManager.clear();
   labsSeenByManager.clear();
+  bgSeenReset?.();
   restoredAssistant = null;
   defaultAssistantRetry = "";
   // and so do the pins and mutes of a refresh() or a failed save still on its way
@@ -3121,6 +3932,7 @@ export function reset() {
     machines: [],
     sessions: {},
   sessionSummaries: [],
+  agentSummaries: [],
   sessionCounts: null,
     countsViews: {},
     taskRows: {},
@@ -3138,6 +3950,7 @@ export function reset() {
     pins: NO_PINS,
     ...emptyTodoRead(),
     loaded: false,
+    rev: state.rev + 1,
     hubProtocol: 0,
     minClientProtocol: 0,
     minAppBuild: 0,
@@ -3147,6 +3960,7 @@ export function reset() {
     readOnlySession: isTemporaryViewSession(),
     readOnlyExpiresAt: "",
     sandboxOrigin: "",
+    cardRowVersion: 0,
     conn: "connecting",
     link: { ...NO_LINK, networkUp: networkUp() },
   });

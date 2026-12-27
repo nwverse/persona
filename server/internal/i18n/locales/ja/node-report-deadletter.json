@@ -1,0 +1,9 @@
+{
+  "title": "タスクの報告が監督者に届きませんでした",
+  "body": "{cause}を確認できなかったため、自動再送を停止しました。エージェントに報告の修正と再送を依頼してください。",
+  "task_suffix": " タスク: {todo}。",
+  "report_suffix": " レポート ID: {report}。",
+  "cause_delivery_pr": "成果物として提出されたプルリクエスト",
+  "cause_pr_artifact": "確認用に添付されたプルリクエスト",
+  "cause_arguments": "報告内容"
+}

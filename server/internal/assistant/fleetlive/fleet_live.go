@@ -47,9 +47,10 @@ const (
 // liveBook is what was told the hub last, and the needs-you arrays LinkCovers and the root's tests reuse (Loop
 // keeps its own). Whether the hub has the counts view is the root's (counts_view.go).
 type liveBook struct {
-	mu     sync.Mutex
-	sent   string
-	signal chan struct{}
+	mu       sync.Mutex
+	sent     string
+	forceGen uint64
+	signal   chan struct{}
 
 	roundMu sync.Mutex
 	round   fleetRound
@@ -73,6 +74,7 @@ func (c *Component) LiveChanged(force bool) {
 	if force {
 		c.book.mu.Lock()
 		c.book.sent = ""
+		c.book.forceGen++
 		c.book.mu.Unlock()
 		c.host.ForgetCountsTold()
 	}
@@ -88,11 +90,12 @@ func (c *Component) Loop(ctx context.Context) {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	sig := c.book.ch()
-	// Each machine's list as the last round decorated it. While the fleet keeps changing, the next round copies the
-	// rows over them instead of into new arrays: a copy of every machine's list up to ten times a second was half of
-	// what the manager allocated under churn (#3197). The 15 s look takes new arrays and gives these back, so a
-	// fleet gone quiet holds no second copy of its lists.
-	var lists map[string][]proto.Session
+	// Each machine's list as the last round decorated it. Every round copies the rows over them instead of into new
+	// arrays, the signal rounds while the fleet changes and the 15 s look while it is quiet: a copy of every machine's
+	// list up to ten times a second was half of what the manager allocated under churn (#3197), and a new copy on
+	// every look was most of what the loop of a quiet fleet allocated (#39826). keepList gives back an array its
+	// list shrank well below, so a quiet fleet holds one copy of its lists, never one sized for an earlier, larger fleet.
+	lists := map[string][]proto.Session{}
 	var quiet []Input
 	round := fleetRound{logf: c.host.Logf}
 	for {
@@ -100,12 +103,14 @@ func (c *Component) Loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-sig:
-			time.Sleep(100 * time.Millisecond)
-			if lists == nil {
-				lists = map[string][]proto.Session{}
+			debounce := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				debounce.Stop()
+				return
+			case <-debounce.C:
 			}
 		case <-tick.C:
-			lists = nil
 		}
 		l := c.host.Lang(context.Background())
 		agents, ixs, told := c.fleetInputsForRound(lists, &quiet)
@@ -126,13 +131,16 @@ func (c *Component) tellLive(st assistantwire.FleetState) {
 	l := &c.book
 	l.mu.Lock()
 	same := l.sent == string(b)
+	gen := l.forceGen
 	l.mu.Unlock()
 	if same {
 		return
 	}
 	if c.host.Hub().Tell(assistantwire.EventFleetLive, rpc.Marshaled(b)) == nil { // json.Marshal's bytes: into the line as they are
 		l.mu.Lock()
-		l.sent = string(b)
+		if l.forceGen == gen {
+			l.sent = string(b)
+		}
 		l.mu.Unlock()
 	}
 }
@@ -158,14 +166,15 @@ func (c *Component) fleetInputsInto(kept map[string][]proto.Session) ([]Input, [
 // outside agents preserves the Live Activity's side folds and the Agents badge's keys and held rows.
 func (c *Component) fleetInputsForRound(kept map[string][]proto.Session, quiet *[]Input) ([]Input, []proto.Interaction, map[string]bool) {
 	machines := c.host.FleetMachines()
+	read := c.host.ReadRound()
 	lists := make([][]proto.Session, len(machines))
 	n := 0
 	for i, m := range machines {
 		// A machine listed twice would decorate into the same array twice: only its first list is kept.
 		if kept == nil || slices.ContainsFunc(machines[:i], func(o Machine) bool { return o.id == m.id }) {
-			lists[i] = c.host.DecoratedInto(m.id, nil)
+			lists[i] = read.DecoratedInto(m.id, nil)
 		} else {
-			lists[i] = c.host.DecoratedInto(m.id, kept[m.id])
+			lists[i] = read.DecoratedInto(m.id, kept[m.id])
 			keepList(kept, m.id, lists[i])
 		}
 		n += len(lists[i])
@@ -196,7 +205,7 @@ func (c *Component) fleetInputsForRound(kept map[string][]proto.Session, quiet *
 			})
 		}
 	}
-	ixs, told := c.host.VisiblePendingCards()
+	ixs, told := read.VisiblePendingCards()
 	return agents, ixs, told
 }
 
@@ -207,13 +216,22 @@ type Machine struct{ id, name string }
 func NewMachine(id, name string) Machine { return Machine{id, name} }
 
 // keepList keeps list as the machine's for the next round. A list shorter than the last one is in the same array
-// (it did not outgrow it): the rows it left behind are cleared, so they hold nothing of the node's older lists.
+// (it did not outgrow it): the rows it left behind are cleared, so they hold nothing of the node's older lists. An
+// array more than twice its list's length (plus keepSlack rows) is given back instead: the next round takes one the
+// list's size, so the arrays kept across quiet looks stay bounded by the fleet as it is now.
 func keepList(kept map[string][]proto.Session, machine string, list []proto.Session) {
 	if old := kept[machine]; len(list) < len(old) {
 		clear(old[len(list):])
 	}
+	if cap(list) > 2*len(list)+keepSlack {
+		delete(kept, machine)
+		return
+	}
 	kept[machine] = list
 }
+
+// keepSlack is how many unused rows beyond twice its list a kept array may have: append's growth stays under it.
+const keepSlack = 8
 
 // round2 keeps two significant digits: 12345 → 12000, 987 → 990. The island shows "12k", so finer changes would
 // only spend the push budget.

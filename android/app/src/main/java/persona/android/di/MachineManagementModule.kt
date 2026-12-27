@@ -204,6 +204,9 @@ object MachineManagementModule {
         override val launcherImportParse: Flow<Boolean> = (application as PersonaApp).hub
             .flatMapLatest { hub -> hub?.connection?.serverFeatures ?: flowOf(emptySet()) }
             .map { LauncherImportParseFeature in it }.distinctUntilChanged()
+        override val launcherRemoteBaseUrls: Flow<Boolean> = (application as PersonaApp).hub
+            .flatMapLatest { hub -> hub?.connection?.serverFeatures ?: flowOf(emptySet()) }
+            .map { LauncherRemoteBaseUrlsFeature in it }.distinctUntilChanged()
         private val providerChanges = extensions.changes.map { }.onStart { emit(Unit) }
         override val secretReferencesAvailable: Flow<Boolean> = (application as PersonaApp).hub
             .flatMapLatest { hub -> hub?.connection?.serverFeatures ?: flowOf(emptySet()) }
@@ -468,8 +471,10 @@ object MachineManagementModule {
     // Settings › Hub version (docs/operations/hub-update.md "In the app"): the selected group's hub, following its `hub_update` pushes.
     @OptIn(ExperimentalCoroutinesApi::class)
     @Provides @Singleton fun hubUpdates(runtime: ConnectionRuntime, application: Application): HubUpdates = object : HubUpdates {
-        override val events: Flow<HubUpdateStatus> = (application as PersonaApp).hub
-            .flatMapLatest { hub -> hub?.connection?.events ?: emptyFlow() }.filterIsInstance<HubUpdateEvent>().map { it.update }
+        private val rawEvents: Flow<HubUpdateEvent> = (application as PersonaApp).hub
+            .flatMapLatest { hub -> hub?.connection?.events ?: emptyFlow() }.filterIsInstance<HubUpdateEvent>()
+        override val events: Flow<HubUpdateStatus> = rawEvents.map { it.update }
+        override val pushes: Flow<HubUpdatePush> = rawEvents.map { HubUpdatePush(it.update, it.redacted) }
         private fun api() = HttpHubUpdates(runtime.connection())
         override suspend fun status() = api().status()
         override suspend fun check() = api().check()

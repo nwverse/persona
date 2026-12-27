@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,11 +27,7 @@ import (
 
 func a2aFixture(t *testing.T) (*Service, *a2aTestHub, *db.DB, assistantwire.A2AConfig, a2aCaller, a2aRef) {
 	t.Helper()
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	f := newFakeHub()
 	h := &a2aTestHub{fakeHub: f}
 	cfg := assistantwire.A2AConfig{Machines: []string{"mac", "box"}, PublicURL: "https://persona.example.com"}
@@ -99,7 +96,7 @@ func TestA2ACrossHarnessTaskAndWakeAfterRestart(t *testing.T) {
 	h.setItems(append(items, proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Integration target passed."})...)
 	setStatus(h.fakeHub, child.Machine, child.Session, proto.StatusDone)
 	tk = a2aProcessOne(t, restarted, st, cfg, tk.ID)
-	if tk.State != a2aComplete || len(tk.wire(nil, true).Artifacts) != 1 {
+	if tk.State != a2aComplete || len(a2aTaskWire(tk, nil, true).Artifacts) != 1 {
 		t.Fatalf("outcome: state=%s events=%+v", tk.State, tk.Events)
 	}
 	setStatus(h.fakeHub, parent.Ref.Machine, parent.Ref.Session, proto.StatusDone)
@@ -256,7 +253,7 @@ func TestA2ALaunchesShareTheDispatchLimitAndDepth(t *testing.T) {
 	if _, err := start(parent, "box", "second-launch"); err == nil || !strings.Contains(err.Error(), "the limit is 1") {
 		t.Fatalf("a second launch exceeded the dispatch limit: %v", err)
 	}
-	if _, err := start(a2aSessionCaller(task.target()), "mac", "child-launch"); err == nil || !strings.Contains(err.Error(), "does not dispatch") {
+	if _, err := start(a2aSessionCaller(task.Target()), "mac", "child-launch"); err == nil || !strings.Contains(err.Error(), "does not dispatch") {
 		t.Fatalf("a child could dispatch another child: %v", err)
 	}
 }
@@ -1217,7 +1214,7 @@ func TestA2ASubagentPersistenceAndVisibilityDecoupling(t *testing.T) {
 
 	// Simulate manager restart: fresh Service reading Postgres a2a_tasks must restore subagent provenance.
 	restarted := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	subRef := tk.target()
+	subRef := tk.Target()
 	subRow := proto.Session{
 		MachineID: subRef.Machine, SessionID: subRef.Session, Status: proto.StatusIdle, Agent: "codex",
 		Capabilities: &proto.SessionCapabilities{Send: true, Read: true},
@@ -1350,7 +1347,7 @@ func TestA2AReceiptOutOfRangeDoesNotPanic(t *testing.T) {
 	}
 	for _, state := range []string{a2aInput, a2aComplete} {
 		updated.Events = []a2aEvent{{Seq: 1, Kind: "status", State: a2aAuth, Delivery: a2aSending, DeliveryReason: "old"}}
-		updated.append(a2aEvent{Kind: "status", State: state})
+		updated.Append(a2aEvent{Kind: "status", State: state})
 		if err := s.a2aSave(ctx, st, updated); err != nil {
 			t.Fatal(err)
 		}
@@ -1511,5 +1508,41 @@ func TestDelegatedA2ARotatesCursorAfterRebinding(t *testing.T) {
 	}
 	if after, _ := s.mcpChanges.Snapshot(); after == before {
 		t.Fatal("reassigned read tools did not refresh")
+	}
+}
+
+func (s *Service) a2aResolve(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) a2aRef {
+	if ref.Session == "" || !s.a2aMachineAllowed(ctx, cfg, ref.Machine) {
+		return ref
+	}
+	_, listed, err := s.readNodeSession(ref.Machine, ref.Session)
+	if err != nil {
+		return ref
+	}
+	target := relaypriority.A2AAliasTarget(ref.Session, listed, func() []proto.Session { return s.a2aSessionsOn(ctx, ref.Machine) })
+	if target != ref.Session {
+		s.logf("a2a: %s on %s is listed as %s now", ref.Session, ref.Machine, target)
+	}
+	return a2aRef{Machine: ref.Machine, Session: target}
+}
+
+// A request waits outside a conversation whose latest turn was refused, past the ten minutes another wait may take.
+func TestA2AWaitsOutsideRefusedConversation(t *testing.T) {
+	s, h, st, cfg, caller, parent := a2aAssistantWakeFixture(t)
+	refuse := func(turnError string) {
+		h.mu.Lock()
+		h.sessions[parent.Machine][0].TurnError = turnError
+		h.mu.Unlock()
+	}
+	refuse("The model's safeguards flagged this request.")
+	task := startWake(t, s, st, cfg, caller, parent, wakeHubOn(t, s, h, false, nil, nil), "refused", "Automatic message.")
+	a2aProcessOne(t, s, st, cfg, task.ID)
+	if v, err := decodeA2A(st.A2AGet(t.Context(), task.ID)); err != nil || v.Events[0].Delivery != a2aQueued || !v.Events[0].WaitingSince.IsZero() || len(h.sentCalls()) != 0 {
+		t.Fatalf("%+v %v, %d sent", v, err, len(h.sentCalls()))
+	}
+	refuse("")
+	a2aProcessOne(t, s, st, cfg, task.ID)
+	if a2aDeliveryNow(st, task.ID, 0) == a2aQueued {
+		t.Fatal("still waits after the conversation recovered")
 	}
 }

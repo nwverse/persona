@@ -14,6 +14,7 @@ import {
 } from "./sidebar-time-sort";
 import { timeMs } from "./times";
 import type { Session } from "./types";
+import { sessionRowKey } from "./child-sessions";
 
 export const DIRECTIONS_FOLD_KEY = "directions";
 const PINNED_ORDER_PREFIX = "persona.sidebar-pinned-order:";
@@ -128,7 +129,7 @@ export function directionRowKey(entry: SidebarDirectionEntry): string {
   if (entry.conversation) return `j:${entry.conversation.session_id}`;
   const mid = entry.external?.machine_id;
   const sid = entry.external?.session_id;
-  return mid && sid ? `s:${mid}/${sid}` : `j:${entry.id}`;
+  return mid && sid ? sessionRowKey(mid, sid) : `j:${entry.id}`;
 }
 
 /** Returns the direction ID matching the currently active/located sidebar key, if any. */
@@ -172,7 +173,7 @@ export function partitionVisibleDirections<T extends { id: string }>(
 /** Compact folded state tally across a set of directions, matching the sidebar's priority order. */
 export function directionFoldedCounts(
   entries: readonly SidebarDirectionEntry[],
-  counts: ReadonlyMap<string, Pick<LeaderCounts, "needs_you" | "running">>,
+  counts: ReadonlyMap<string, Pick<LeaderCounts, "needs_you" | "running" | "starting">>,
   isUnread: (s: Session) => boolean,
 ): FoldedCounts {
   const result: FoldedCounts = { needs_you: 0, working: 0, bg_waiting: 0, unread: 0 };
@@ -182,7 +183,7 @@ export function directionFoldedCounts(
     const st = conv ? activityOf(conv) : undefined;
     if (st === "needs_you" || (dc?.needs_you ?? 0) > 0) result.needs_you++;
     else if (conv && backgroundWaiting(conv)) result.bg_waiting++;
-    else if (st === "working" || dc?.running) result.working++;
+    else if (st === "working" || dc?.running || dc?.starting) result.working++;
     else if (conv && isUnread(conv)) result.unread++;
   }
   return result;

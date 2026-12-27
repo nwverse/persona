@@ -7,20 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// The name→family table (including "only exact omp") is golden-tested in
-// agentexec; here the node wrapper and typedLaunchers projection stay.
-func TestLauncherAgentTypeOmp(t *testing.T) {
-	if got := launcherAgentType(ompAgent); got != ompAgent {
-		t.Fatalf("launcherAgentType(%q) = %q, want %q", ompAgent, got, ompAgent)
-	}
-	list := typedLaunchers([]proto.Launcher{{Name: "omp"}, {Name: "claude"}})
-	if list[0].AgentType != ompAgent || list[1].AgentType != "claude" {
-		t.Fatalf("typed launchers %+v", list)
-	}
-}
 
 // omp starts with its own command, never with Claude Code's flags, and its first message is one literal argument.
 func TestOmpStartCommand(t *testing.T) {

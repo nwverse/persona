@@ -231,7 +231,7 @@ func TestPageKeysFill(t *testing.T) {
 			t.Fatalf("grant %s lacks %s", grant, key)
 		}
 	}
-	page := &db.AssistantPageRow{View: view}
+	page := &db.AssistantPageRow{OwnerKind: db.AssistantPageOwnerMain, View: view}
 	if slots, err := EffectivePageSlots(page, grant); err != nil || !maps.Equal(slots.Items, rewritten.Items) {
 		t.Fatalf("the rewritten grant: %+v, %v", slots, err)
 	}
@@ -258,12 +258,12 @@ func TestPageKeysFill(t *testing.T) {
 	if view, grant, err := FillPageKeys(json.RawMessage(withText), empty); view == nil || grant != nil || err != nil {
 		t.Fatalf("keyed page with a keyless text: %s %s %v", view, grant, err)
 	}
-	if _, err := EffectivePageSlots(&db.AssistantPageRow{View: json.RawMessage(keyed)}, empty); err == nil {
+	if _, err := EffectivePageSlots(&db.AssistantPageRow{OwnerKind: db.AssistantPageOwnerMain, View: json.RawMessage(keyed)}, empty); err == nil {
 		t.Fatal("an empty grant reaches the keyed chart page")
 	}
 
 	// An empty grant on a page whose watch came after Keep names the keyed fields, not the readings.
-	page = &db.AssistantPageRow{Watch: json.RawMessage(`{"display":"number","question":"Spent"}`)}
+	page = &db.AssistantPageRow{OwnerKind: db.AssistantPageOwnerMain, Watch: json.RawMessage(`{"display":"number","question":"Spent"}`)}
 	page.View, grant, _ = FillPageKeys(json.RawMessage(keylessPageView), empty)
 	slots, err := EffectivePageSlots(page, grant)
 	if err != nil || slots.Reading || len(slots.Items) != len(keylessKinds) {
@@ -575,7 +575,11 @@ func TestPageKeysUpdateBeforeFill(t *testing.T) {
 // createHost is the pages host with no routine to describe on a draft's preview and nobody to tell of its card.
 type createHost struct{ *pagesHost }
 
-func (createHost) PageRoutineRule(context.Context, string, i18n.Lang) string { return "" }
+type createPageRoutines struct{ pagesHostRoutines }
+
+func (createPageRoutines) Rule(context.Context, string, i18n.Lang) string { return "" }
+
+func (createHost) PageRoutines() PageRoutines { return createPageRoutines{} }
 
 func (createHost) BroadcastFeedItem(context.Context, string, assistantwire.FeedItem) {}
 

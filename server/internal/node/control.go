@@ -16,10 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 func newUUID() string {
@@ -82,9 +87,6 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	// The effort is checked against the agent this start actually dispatches: an explicit agentType wins over the
 	// launcher's name, so a Claude start refuses ultra even on a launcher named codex.
 	kind := n.startAgentType(launcher, agentType)
-	if kind == traexAgent && effort == "" {
-		effort = execution.Effort
-	}
 	if err := execution.check(kind); err != nil {
 		return nil, err
 	}
@@ -94,7 +96,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if explicitSpeed {
 		argv, codex = n.codexLauncher(ctx, launcher)
 		if execution.ServiceTier != "" {
-			if !codex || kind == traexAgent {
+			if !codex {
 				return nil, unsupportedStartSpeed(launcher, execution.ServiceTier)
 			}
 		} else {
@@ -116,9 +118,26 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if execution.SecretTicket != "" && resume != "" { // a hand-off goes only to a new start (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
-	if resume != "" || newID != "" {
+	if resume != "" || newID != "" || execution.Visitor {
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return nil, err
+		}
+	}
+	if execution.Visitor && resume != "" && !n.isVisitorSession(resume) {
+		return nil, nodekit.ErrVisitorMismatch
+	}
+	visitor := (resume == "" && execution.Visitor) || n.isVisitorSession(resume) || n.isVisitorSession(newID)
+	before := n.sessionsBefore(visitor)
+	if visitor {
+		if execution.SecretTicket != "" {
+			return nil, nodekit.ErrVisitorSecret
+		}
+		execution.PlanThen = ""
+		if kind == "codex" {
+			mode, execution.Visitor = proto.ModePlan, true
+			ctx = withNewID(ctx, newID)
+		} else if kind == "claude" {
+			mode = proto.ModeDefault
 		}
 	}
 	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(resume, cwd); isGuest {
@@ -137,7 +156,11 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
 		if _, live := n.agent(resume); !live { // a Codex thread nothing runs (codex_resume.go)
-			return n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
+			s, err := n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
+			if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "codex"); err != nil {
+				return nil, err
+			}
+			return s, nil
 		} else if codexModeIsReadOnly(mode) {
 			return nil, readonlyStartUnsupported() // CLI flags cannot constrain a process that is already running.
 		}
@@ -149,6 +172,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if err != nil {
 		return nil, err
 	}
+	// Main-repo TRAE active launch is retired: active TRAE runs through the runtime/remote-driver extension, which
+	// intercepts earlier in node.go. traex stays exempted from this generic unknown-family gate so the read-only/plan
+	// block below keeps its structured readonly refusal; the writable retirement refusal follows that block.
 	if kind != "claude" && kind != "codex" && kind != traexAgent && kind != ompAgent && workAgentKind(launcher, kind) == "" {
 		return nil, unsupportedAgentTypeError(kind)
 	}
@@ -242,22 +268,22 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
-	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !codexModeIsReadOnly(mode) {
-		for _, repo := range backend.Repositories() {
-			argv = append(argv, "--add-dir", repo.CommonDir)
-		}
+	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !execution.EnforceReadonly {
+		argv = codexcli.WorktreeArgs(argv, mode, backend.Repositories(), codexValueFlags)
 	}
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
 	}
 	if mode == "plan" || execution.EnforceReadonly || (codex && codexModeIsReadOnly(mode)) {
-		if codex && kind != traexAgent {
+		if codex {
 			if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
 				return nil, err
 			}
-		} else if kind != "claude" && !(mode == proto.ModePlan && resume == "" && workAgentKind(launcher, kind) == cursorAgent) {
-			// This launcher path has no verified read-only argument mapping. A new Cursor start has one: --mode plan
-			// (cursorModeFlags).
+		} else if kind != "claude" && !(mode == proto.ModePlan && resume == "" && !execution.EnforceReadonly &&
+			(workAgentKind(launcher, kind) == cursorAgent || (workAgentKind(launcher, kind) == agyAgent && n.agyPlanStartAllowed(ctx, launcher, argv)))) {
+			// This launcher path has no verified read-only argument mapping. New Cursor and Antigravity starts have
+			// --mode plan (cursorModeFlags / agyModeFlags), unless OS-sandboxed EnforceReadonly is requested or the
+			// Antigravity launcher carries conflicting permission flags.
 			return nil, readonlyStartUnsupported()
 		}
 	}
@@ -269,11 +295,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if err != nil {
 			return nil, err
 		}
-		if kind == traexAgent {
-			if agent != traexAgent || resume != "" {
-				return nil, errors.New("TRAE CLI model overrides require a new session on a TRAE CLI launcher")
-			}
-		} else if agent != "claude" && agent != "codex" {
+		if agent != "claude" && agent != "codex" {
 			return nil, errors.New("普通 Agent 的启动只支持 Claude Code 或 Codex 启动器")
 		}
 	}
@@ -319,6 +341,13 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			execution.TaskInstructions = st.TaskInstructions
 		}
 	}
+	// Main-repo TRAE active launch is retired. A live TRAE pane attached above and a runtime/remote-driver-owned
+	// session returned earlier; plan/read-only requests returned the structured readonly refusal. What remains is a new
+	// TRAE start or a resume of a stopped local thread, which has no in-tree launcher and is refused with the generic
+	// unsupported-family error. Read-only history and pane identity stay available independently of this gate.
+	if kind == traexAgent {
+		return nil, unsupportedAgentTypeError(traexAgent)
+	}
 
 	// New sessions start in the host the start named, else the default host.
 	if launch == nil {
@@ -330,7 +359,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	var instructionFile, instructionChannel string
 	if execution.TaskInstructions != "" {
 		switch {
-		case codex && kind != traexAgent && len(codexTaskConfig(execution.TaskInstructions)) < maxResumeArgv-2048 &&
+		case codex && len(codexTaskConfig(execution.TaskInstructions)) < maxResumeArgv-2048 &&
 			n.taskCodexChannel(ctx, launcher, cwd, argv, codexPaneEnv(launch)):
 			instructionChannel = "codex"
 			argv = codexTaskArgs(argv, execution.TaskInstructions)
@@ -350,13 +379,13 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			}
 		}
 	}
-	prompt = taskFallback(prompt, execution.TaskAttachments)
+	prompt = nodekit.TaskFallback(prompt, execution.TaskAttachments)
 
 	ws, err := n.tabSpace(ctx, launch, cwd, workspaceID)
 	if err != nil {
 		return nil, err
 	}
-	if codex && kind != traexAgent { // codex_start.go
+	if codex { // codex_start.go
 		if resume != "" { // a Codex thread is resumed above: this id is not one
 			return nil, refusal(codexResumeRefused, "找不到这个 Codex 会话的记录，没法接着它：请在电脑上恢复（codex resume）。", nil)
 		}
@@ -364,23 +393,37 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if err == nil && strings.TrimSpace(prompt) != "" {
 			n.codexGoalAfterStart(s.SessionID, s.PaneID, execution.Goal) // its first message is in (codex_start_goal.go)
 		}
-		return s, err
+		if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "codex"); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	if work := workAgentKind(launcher, kind); work != "" { // workagent.go
 		if resume != "" {
 			// Every engine alike: pi comes back through its runtime (pi.go), agy through its companion (agystopped.go).
 			return nil, refusal("work_agent_resume", i18n.T(i18n.From(ctx), "rpc-errors.work_agent_resume"), nil)
 		}
-		return n.startWorkAgentWithConfig(ctx, launch, cwd, launcher, work, execution.Model, effort, mode, prompt, ws, tabName, "", execution.Orchestrator)
+		if visitor && work == piAgent {
+			if prompt != "" {
+				return nil, nodekit.ErrVisitorMismatch
+			}
+			ctx = nodekit.WithVisitor(ctx)
+		}
+		s, err := n.startWorkAgentWithConfig(withAgyModelSource(ctx, execution.Source), launch, cwd, launcher, work, execution.Model, effort, mode, prompt, ws, tabName, "", execution.Orchestrator)
+		if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, work); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	if kind != "claude" { // start_agent.go
-		if mode != "" || (effort != "" && (kind != traexAgent || resume != "")) {
+		if mode != "" || effort != "" {
 			return nil, fmt.Errorf("permission mode and effort are only supported for Claude starts")
 		}
-		if kind == traexAgent && resume == "" {
-			execution.Effort = effort
+		s, err := n.startOtherAgent(ctx, launch, cwd, launcher, kind, prompt, resume, ws, tabName, execution)
+		if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, kind); err != nil {
+			return nil, err
 		}
-		return n.startOtherAgent(ctx, launch, cwd, launcher, kind, prompt, resume, ws, tabName, execution)
+		return s, nil
 	}
 	if err := n.codexFunctionLauncher(ctx, launcher, true); err != nil {
 		return nil, err
@@ -421,13 +464,22 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		execution.Source.Role = "task_agent"
 	}
 	execution.Source = sourceSession(execution.Source, id)
-	settings, err = n.sourceClaudeSettings(ctx, launcher, cwd, settings, execution.ConfigDir, execution.Source)
+	if visitor {
+		settings, err = n.visitorSettingsFile(id, cwd, execution.ConfigDir, settings, hooks == "")
+		if err != nil {
+			return nil, err
+		}
+		settings, err = n.sourceClaudeSettingsFor(ctx, launcher, cwd, settings, execution.ConfigDir, execution.Source, true)
+	} else {
+		settings, err = n.sourceClaudeSettings(ctx, launcher, cwd, settings, execution.ConfigDir, execution.Source)
+	}
 	if err != nil {
 		return nil, err
 	}
 	modelArg := n.claudeModelArg(launcher, execution.Model)
 	managed, managedHere := n.managedLauncher(launcher)
-	if resume == "" && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
+	// A local launcher's program maps model aliases itself.
+	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
 		var aliases proto.ModelAliases
 		if execution.ModelAliases != nil {
 			aliases = *execution.ModelAliases
@@ -438,20 +490,27 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 	// No tier alias on the command line for a gateway provider (#10365): its model for that tier, else its default.
-	mcpPolicy := n.agentMCPolicyForStart(id, resume, launcher, cwd)
-	mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
-	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Model: modelArg, Effort: effort, managed: managedRestart,
-		Plugins: n.claudeLoadsPlugins(ctx), TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
+	var mcpPolicy *agentMCPPolicy
+	if visitor {
+		mcpPolicy = &agentMCPPolicy{Mode: agentMCPPersonaOnly}
+	} else {
+		mcpPolicy = n.agentMCPolicyForStart(id, resume, launcher, cwd)
+		mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
+	}
+	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks), Model: modelArg, Effort: effort, Managed: managedRestart,
+		Plugins: n.claudeLoadsPlugins(ctx) && !visitor, Visitor: visitor, TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
 	// A managed Space task runs in a sibling isolation directory: authorize its Space data root and exclude the
 	// Space assistant instructions and control tree. Ordinary cwds return unchanged.
-	var spaceSettingsErr error
-	spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.applySpaceClaudeLaunch(ctx, launcher, cwd, spec.Settings, spec.AdditionalDirs)
-	if spaceSettingsErr != nil {
-		return nil, spaceSettingsErr
-	}
-	if backend := localws.LaunchFrom(ctx); backend != nil && mode != "plan" {
-		for _, repo := range backend.Repositories() {
-			spec.AdditionalDirs = append(spec.AdditionalDirs, repo.CommonDir)
+	if !visitor {
+		var spaceSettingsErr error
+		spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.applySpaceClaudeLaunch(ctx, launcher, cwd, spec.Settings, spec.AdditionalDirs)
+		if spaceSettingsErr != nil {
+			return nil, spaceSettingsErr
+		}
+		if backend := localws.LaunchFrom(ctx); backend != nil && mode != "plan" {
+			for _, repo := range backend.Repositories() {
+				spec.AdditionalDirs = append(spec.AdditionalDirs, repo.CommonDir)
+			}
 		}
 	}
 	lineSpec := spec
@@ -473,16 +532,31 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resumeWithTranscript {
 		args = "--resume " + id
 	}
-	effectiveMode := mode
-	if resume == "" && effectiveMode == "" {
-		effectiveMode = n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
+	prev, hasPrev := n.state.get(id)
+	visitor = visitor || (hasPrev && prev.Visitor)
+	enforceReadonly := execution.EnforceReadonly || (resume != "" && hasPrev && prev.DispatchReadonly)
+	effectiveMode, storedMode, planThen, resumeMode, explicitMode, acceptBypass := secgate.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
+		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
+	}, proto.PermissionModes)
+	if visitor {
+		effectiveMode, storedMode, planThen, resumeMode, explicitMode, acceptBypass = proto.ModeDefault, proto.ModeDefault, "", proto.ModeDefault, false, false
 	}
-	planThen := planThenOf(effectiveMode, execution.PlanThen)
-	lineSpec.Mode = effectiveMode
-	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
+	if enforceReadonly && lineSpec.Hooks == "" {
+		if spec.Settings, err = n.claudeReadonlyStartSettings(spec.Settings); err != nil {
+			return nil, err
+		}
+		if !execution.FastMode {
+			lineSpec.Settings = spec.Settings
+		} else if lineSpec.Settings, err = n.claudeReadonlyStartSettings(lineSpec.Settings); err != nil {
+			return nil, err
+		}
+	}
+	lineSpec.Mode, lineSpec.DispatchReadonly, lineSpec.Visitor = effectiveMode, enforceReadonly, visitor
+	line := n.claudeCommandLine(lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
+	line = withVisitorEnv(withDispatchReadonlyEnv(line, enforceReadonly), visitor)
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)
 	if err != nil {
 		return nil, err
@@ -499,17 +573,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
 	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, ConfigDir: execution.ConfigDir, Cwd: cwd, MCPPolicy: cloneAgentMCPPolicy(mcpPolicy), StartedAt: time.Now().UTC(), Model: execution.Model, ModelEffort: effort, ModelFingerprint: execution.Fingerprint,
-		PlanThen: planThen, DispatchReadonly: execution.EnforceReadonly, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
+		PlanThen: planThen, DispatchReadonly: enforceReadonly, Visitor: visitor, AppMode: storedMode, AppModeExplicit: explicitMode, TaskInstructions: execution.TaskInstructions, TaskInstructionFile: instructionFile, TaskInstructionChannel: instructionChannel}
 	st.ExternalResume = resume != "" && !n.state.ownsLaunch(id)
-	if mode != "" {
-		// The mode Persona started it in, for herdr's restore after a node restart (backfillMode, #18250). A start without
-		// one records none: it resumes in its profile's default, as it started.
-		st.AppMode, st.AppModeExplicit = mode, true
-	} else if effectiveMode != "" {
-		st.AppMode = effectiveMode
-	}
-	if prev, ok := n.state.get(id); ok && resume != "" {
-		st.DispatchReadonly = st.DispatchReadonly || prev.DispatchReadonly
+	if hasPrev && resume != "" {
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
 			st.StartedAt = prev.StartedAt
 		}
@@ -525,8 +591,16 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from the other engine starts this one (engine_switch.go)
 		st.EngineHistory = legs
 	}
+	if resume != "" {
+		if old := n.queuedModelOf(id); old != nil {
+			st.PendingModel = old.Failed(errQueuedModelGone.Error())
+		}
+	}
 	n.putAgentState(ctx, launch, id, st)
-	n.noteModes(id, effectiveMode, effort) // shown before the first prompt writes them down
+	if st.PendingModel != nil {
+		n.clearQueuedModelMemory(id)
+	}
+	n.noteModes(id, storedMode, effort) // shown before the first prompt writes them down
 	// The fresh shell at rest first: a question its startup files ask would eat the typed line's head (#2570).
 	if err := n.settleShell(ctx, pane); err != nil {
 		return nil, n.startTabFailed(ctx, launch, created, ws, id, err)
@@ -546,7 +620,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	probe := n.probeFor(ctx, id, launcher, shells)
 	probe.typed(typed)
-	probe.acceptBypass = mode == proto.ModeBypass || planThen == proto.ModeBypass
+	probe.acceptBypass = acceptBypass
 	probe.declineExternalImports = n.pluginWorktreeCwd(cwd)
 	a, err := n.waitReady(ctx, pane, probe)
 	if rejected := (*startLineRejected)(nil); errors.As(err, &rejected) {
@@ -571,10 +645,11 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return nil, b.CwdMismatch()
 	}
 	n.bindPane(pane, id)
+	n.state.confirmPaneRun(id, pane, n.boot.node)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])
-	spec.Mode, spec.PlanThen = mode, planThen // it resumes in the mode it started in (claudeResumeArgv, #18250)
-	n.holdResume(ctx, launch, pane, id, spec) // herdr's restore resumes it through the launcher (herdrresume.go)
+	spec.Mode, spec.PlanThen, spec.DispatchReadonly, spec.Visitor = resumeMode, planThen, enforceReadonly, visitor // it resumes in the mode it started in (claudeResumeArgv, #18250)
+	n.holdResume(ctx, launch, pane, id, spec)                                                                      // herdr's restore resumes it through the launcher (herdrresume.go)
 	// The goal goes after the first prompt is in (startgoal.go): only a new Claude's here; a Codex's in startCodex's
 	// caller above.
 	goal := ""
@@ -707,7 +782,7 @@ func (n *Node) retypeStart(ctx context.Context, pane string, typed *typedStart) 
 	if err := n.settleShell(ctx, pane); err != nil {
 		return err
 	}
-	if shown, err := n.readPane(ctx, pane, "visible", 60); err == nil && shellContinuation.MatchString(lastLine(shown)) {
+	if shown, err := n.readPane(ctx, pane, "visible", 60); err == nil && nodekit.ShellContinuation(lastLine(shown)) {
 		_ = n.sendKeys(ctx, pane, "ctrl+c")
 		if err := n.settleShell(ctx, pane); err != nil {
 			return err
@@ -732,7 +807,7 @@ func (n *Node) startTabFailed(ctx context.Context, launch host.Launcher, created
 		}
 		return withKeptTab(e, pane, n.keepStartTab(launch, created, ws, id))
 	}
-	var stalled *claudeStalled
+	var stalled *claude.Stalled
 	var rejected *startLineRejected
 	switch {
 	case rpcCode(err) == proto.CodeShellWaiting:
@@ -797,7 +872,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if !validNodeLauncherName(launcher) {
+	if !validNodeLauncherName(launcher) && n.runtimeOf(launcher) == nil {
 		return "", "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if resume != "" && !validID(resume) {
@@ -818,9 +893,18 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 		cwd = n.home
 	}
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
-		return "", "", fmt.Errorf("directory %s does not exist", cwd)
+		return "", "", startDirectoryRefusal(cwd, err)
 	}
 	return cwd, launcher, nil
+}
+
+// A nil stat error here means the path exists but is not a directory.
+func startDirectoryRefusal(cwd string, err error) error {
+	data := map[string]any{"directory": cwd, "retryable": false}
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errWorkspaceNotDirectory) {
+		return refusal(proto.CodeDirectoryUnavailable, "cannot access start directory", data)
+	}
+	return refusal(proto.CodeDirectoryMissing, fmt.Sprintf("directory %s does not exist", cwd), data)
 }
 
 // tabLabels are the names of the workspace's tabs.
@@ -884,7 +968,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 	}
 	base := filepath.Base(cwd)
 	for _, w := range wss {
-		if w.Label == base {
+		if orcahost.StandsForFolder(w, base) {
 			return w.ID, nil
 		}
 	}
@@ -895,7 +979,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 // engines.changed), other than missing: what an engine_missing refusal offers to switch to. Nothing is probed here.
 func (n *Node) otherAvailableEngines(missing string) []string {
 	var others []string
-	for _, id := range proto.AvailableEngineHosts(n.engRep.found()) {
+	for _, id := range proto.AvailableEngineHosts(n.engRep.Found()) {
 		if id != missing {
 			others = append(others, id)
 		}
@@ -984,8 +1068,16 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		}()
 	}
 	if !live {
+		if before == nil {
+			if handled, err := n.closeOutsideClaudeCLI(ctx, id); handled {
+				return err
+			}
+		}
 		if mine {
 			_, err := n.closeAfterExit(ctx, id, st, before)
+			if err == nil {
+				n.readonlyRegistry().RevokeSession(id)
+			}
 			return err
 		}
 		return failure("close_not_in_terminal", i18n.T(i18n.From(ctx), "rpc-errors.close_not_in_terminal"), nil)
@@ -996,7 +1088,11 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	}
 	confirmGone := func() error {
 		paneGone = true
-		return n.confirmHerdrPaneGone(ctx, id, a.PaneID)
+		if err := n.confirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
+			return err
+		}
+		n.readonlyRegistry().RevokeSession(id)
+		return nil
 	}
 	if before != nil {
 		if err := before(); err != nil {
@@ -1004,7 +1100,7 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		}
 	}
 	if ref.Kind == host.Herdr {
-		if err := n.saveFinishedTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id); err != nil {
+		if err := nodekit.SaveTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id, n.dir, writeFileAtomic); err != nil {
 			if herdr.IsPaneNotFound(err) {
 				return confirmGone()
 			}
@@ -1038,6 +1134,9 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	if herdr.IsPaneNotFound(err) {
 		return confirmGone()
 	}
+	if err == nil {
+		n.readonlyRegistry().RevokeSession(id)
+	}
 	return err
 }
 
@@ -1062,8 +1161,12 @@ func (n *Node) exitAgent(ctx context.Context, id string) error {
 	defer n.state.stopped(id, proto.StopExit)
 	a, ok := n.agent(id)
 	if !ok {
+		n.readonlyRegistry().RevokeSession(id)
 		return nil
 	}
 	_, err := n.quitAgent(ctx, id, a.PaneID)
+	if err == nil {
+		n.readonlyRegistry().RevokeSession(id)
+	}
 	return err
 }

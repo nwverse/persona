@@ -47,7 +47,7 @@ Give `worktree.branch` when the work needs a branch and checkout of its own on t
     "capability": {
       "type": "string",
       "enum": ["readonly", "plan", "workspace", "full"],
-      "description": "capability ceiling (capped at your own level)"
+      "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit your/global permission tier; workspace explicitly narrows to acceptEdits"
     },
     "tier": {
       "type": "string",
@@ -61,7 +61,11 @@ Give `worktree.branch` when the work needs a branch and checkout of its own on t
         "capabilities": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
         "require_hub": {"type": "boolean"},
         "workload": {"type": "string", "enum": ["light", "standard", "heavy"]},
-        "candidate_machines": {"type": "array", "maxItems": 32, "items": {"type": "string"}}
+        "candidate_machines": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
+        "required_clis": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+        "required_repo_origin": {"type": "string"},
+        "required_egress_class": {"type": "string"},
+        "required_skill_fingerprint": {"type": "string"}
       }
     },
     "message_id": {

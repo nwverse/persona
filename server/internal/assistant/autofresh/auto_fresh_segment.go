@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -90,7 +91,7 @@ func (s *Component) ProbeMetrics(ctx context.Context, seg segmentrotate.ActiveSe
 			if policy.MinCompactions() <= 0 || itemCount == 0 {
 				return 0, itemCount, true
 			}
-			readCtx, cancel := context.WithTimeout(ctx, s.host.HistoryTimeout())
+			readCtx, cancel := context.WithTimeout(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceAutofresh()), s.host.HistoryTimeout())
 			rows, readErr := hs.ConversationItems(readCtx, phys.Machine(), phys.Session(), hist.History, 0, *hist.TailSeq, segmentrotate.ProbeItemsLimit, true)
 			cancel()
 			if readErr == nil {
@@ -329,6 +330,46 @@ func autoFreshPersistedCoolingDown(state convswitch.ConversationSwitchState, mac
 		}
 	}
 	return segmentrotate.PersistedCooldownActive(settled, now, policy.Cooldown(), policy.FailureCooldown())
+}
+
+type sessionBoundaryStore interface {
+	FreshSessionBoundaries(context.Context, string, string, int, int) ([]db.FreshSessionBoundary, error)
+}
+
+// AddSessionBoundaries includes manual and automatic rotations, even with the idle policy off.
+// Keep the last automatic receipt for older clients and pre-marker batches.
+func (s *Component) AddSessionBoundaries(ctx context.Context, c *db.LogicalConversation, view map[string]any) error {
+	return s.addSessionBoundaries(ctx, c, view, false)
+}
+
+// AddSessionBoundariesNegotiated also attaches timeline_entries when the client explicitly negotiated timeline
+// metadata. The fresh_sessions rows and legacy receipt fields are identical in both modes.
+func (s *Component) AddSessionBoundariesNegotiated(ctx context.Context, c *db.LogicalConversation, view map[string]any, timelineMeta bool) error {
+	return s.addSessionBoundaries(ctx, c, view, timelineMeta)
+}
+
+func (s *Component) addSessionBoundaries(ctx context.Context, c *db.LogicalConversation, view map[string]any, timelineMeta bool) error {
+	active, ok := c.Active()
+	if !ok || active.Ordinal <= max(1, c.ClearFloorOrdinal) {
+		return nil
+	}
+	var boundaries []db.FreshSessionBoundary
+	if history, ok := s.host.Store().(sessionBoundaryStore); ok {
+		var err error
+		boundaries, err = history.FreshSessionBoundaries(ctx, c.MachineID, c.SessionID, c.ClearFloorOrdinal, active.Ordinal)
+		if err != nil {
+			return err
+		}
+		view["fresh_sessions"] = boundaries
+	}
+	if timelineMeta {
+		view["timeline_entries"] = timelineEntries(boundaries)
+	}
+	if segment, ok := s.LastSegment(ctx, c); ok {
+		view["last_auto_fresh_segment"] = segment.Ordinal
+		view["last_auto_fresh_segment_after_seq"] = segment.Offset
+	}
+	return nil
 }
 
 type autoFreshSegmentReceiptStore interface {

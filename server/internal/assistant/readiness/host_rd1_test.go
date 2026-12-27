@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelretry"
@@ -40,7 +41,7 @@ import (
 // and the models behind it; they run on hostRD1 instead, so a change to the readiness runs them without compiling the
 // root.
 //
-// Each Host method answers what the root's (readiness_wire.go's readinessHost, models_wire.go's modelsHost) answers
+// Each Host method answers what the root's assembly readiness Host and kernel/assembly/models.go's modelsHost answer
 // for that Service, and the hub keeps the fake hub's field names, so the moved tests set and read them as they did.
 // Both Hosts are embedded nil, deeper than the hub's FakeBase, and only what these tests reach is answered: a method
 // that neither these types nor the FakeBase answer panics instead of answering a guess (SendModel, the send path's
@@ -57,6 +58,8 @@ type hubRD1 struct {
 	*platformtest.FakeBase
 
 	mu sync.Mutex
+	// devLayer is the physical device layer; nil for none.
+	devLayer models.DeviceLayer
 	// hello is the hub's manager.hello answer; settings are the root Settings a Service made on the hub starts with
 	// (withSettings).
 	hello    assistantwire.Hello
@@ -67,6 +70,9 @@ type hubRD1 struct {
 	sessions map[string][]proto.Session
 	// The nodes: launchers.list's answer (nil: the list fails), a machine's own list over it, and every call made.
 	launcherList []proto.Launcher
+	launcherErr  error
+	launcherRaw  json.RawMessage
+	launcherGate chan struct{}
 	zshrc        map[string][]proto.Launcher
 	calls        []assistantwire.DeviceCall
 	// checked are the launchers.check calls asked for, by "machine/launcher".
@@ -215,6 +221,22 @@ func (f *hubRD1) deviceCall(ctx context.Context, p assistantwire.DeviceCall) (js
 		turn := a["assistant_turn"] == true && launcherAgentRD1(name) == "claude"
 		return json.Marshal(proto.LauncherCheck{OK: true, Agent: launcherAgentRD1(name), Model: "m", Answer: "ok", AssistantTurn: turn})
 	case assistantwire.DeviceLaunchersList:
+		if gate := f.launcherGate; gate != nil {
+			f.mu.Unlock()
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				f.mu.Lock()
+				return nil, ctx.Err()
+			}
+			f.mu.Lock()
+		}
+		if f.launcherErr != nil {
+			return nil, f.launcherErr
+		}
+		if f.launcherRaw != nil {
+			return f.launcherRaw, nil
+		}
 		if l, ok := f.zshrc[p.Device]; ok {
 			return json.Marshal(map[string]any{"launchers": l})
 		}
@@ -414,7 +436,7 @@ func (h *hostRD1) profileChanged(context.Context) {
 	h.models.InvalidateLauncherListCache("")
 }
 
-// The readiness's Host, as readiness_wire.go's readinessHost answers it.
+// The readiness's Host, as the assembly readiness Host answers it.
 
 // HistoryTimeout is the root's historyTimeout (fleet_ix.go), which no moved test shortens.
 func (h *hostRD1) HistoryTimeout() time.Duration { return 5 * time.Second }
@@ -437,7 +459,7 @@ func (h *hostRD1) MainLauncherNow(ctx context.Context) string {
 	return strings.TrimPrefix(binding.Provider, "launcher.")
 }
 
-// MainSession is the root's readinessMain (readiness_wire.go) for a Service with no fleet: the main conversation as
+// MainSession is the root's readinessMain (fleet_machines.go) for a Service with no fleet: the main conversation as
 // its machine's sessions.list has it, its turn error read off its last words and coded. With no fleet there are no
 // upstream marks, so putUpstreamTurn changes nothing.
 func (h *hostRD1) MainSession(ctx context.Context, machine, main string) (proto.Session, bool) {
@@ -465,11 +487,20 @@ func (h *hostRD1) SessionTurnErrorCode(sess proto.Session) string {
 
 func (h *hostRD1) TurnErrorCode(text string) string { return turnErrorCodeRD1(text) }
 
-// modelsHostRD1 is the models' Host of one Service (models_wire.go's modelsHost), sharing its settings.
+// modelsHostRD1 is the models' Host of one Service (kernel/assembly/models.go's modelsHost), sharing its settings.
 type modelsHostRD1 struct {
 	nilModelsHostRD1
 	*hostRD1
 }
+
+// oldNodeRD1 is a device layer whose computers are connected and announce no capability.
+type oldNodeRD1 struct{ models.DeviceLayer }
+
+func (oldNodeRD1) Summary(id string) (devices.Summary, bool) {
+	return devices.Summary{ID: id, Kind: "link", Reachable: true}, true
+}
+func (oldNodeRD1) Canonical(id string) string   { return id }
+func (oldNodeRD1) ConnectedAt(string) time.Time { return time.Time{} }
 
 // nilModelsHostRD1 holds the models' nil Host deeper than everything hostRD1 answers, its FakeBase's included.
 type nilModelsHostRD1 struct{ nilModelsMidRD1 }
@@ -486,7 +517,7 @@ func (h *modelsHostRD1) HistoryTimeout() time.Duration { return 5 * time.Second 
 // DeviceLayer and PhysicalDeviceLayer are Service.devs: none.
 func (h *modelsHostRD1) DeviceLayer() models.DeviceLayer { return nil }
 
-func (h *modelsHostRD1) PhysicalDeviceLayer() models.DeviceLayer { return nil }
+func (h *modelsHostRD1) PhysicalDeviceLayer() models.DeviceLayer { return h.devLayer }
 
 // Canonical is the root's canonical with no device layer: every machine is its own name.
 func (h *modelsHostRD1) Canonical(machine string) string { return machine }
@@ -806,6 +837,10 @@ func sessionTurnErrorCodeRD1(c proto.Session) string {
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && runtimeStepDesyncRD1(c) {
 		return proto.TurnErrorRuntimeStepDesync
+	}
+	// Preserve the runtime's own foreground_unconfirmed (#39600): an unknown outcome is not a model failure.
+	if c.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed && c.TurnErrorKind == proto.TurnErrorUser {
+		return proto.TurnErrorForegroundUnconfirmed
 	}
 	// turn_error_desync.go's upstreamInvalidArgument: the runtime's bare 400 keeps its code over a 400's words.
 	if c.TurnErrorCode == proto.TurnErrorUpstreamInvalidArgument && c.TurnErrorKind == proto.TurnErrorTransient &&

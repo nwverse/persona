@@ -75,12 +75,7 @@ func decodeTodoRepositories(id string, revision int64, raw []byte) (repository.T
 }
 
 func (d *Store) TodoRepositories(ctx context.Context, id string) (repository.TaskSet, error) {
-	var revision int64
-	var raw []byte
-	err := d.QueryRow(ctx, `SELECT COALESCE(r.revision,0), r.repositories FROM todos t LEFT JOIN todo_repository_sets r ON r.todo_id=t.id WHERE t.id=$1`, id).Scan(&revision, &raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return repository.TaskSet{}, db.ErrTodoNotFound
-	}
+	revision, raw, err := d.TodoRepositorySet(ctx, id)
 	if err != nil {
 		return repository.TaskSet{}, err
 	}
@@ -124,11 +119,7 @@ func (d *Store) ListTodoRepositories(ctx context.Context, ids []string) (map[str
 // Transactions needing both locks take the Todo before the catalog; ordinary EditTodo
 // takes only the Todo lock, and catalog CAS updates never lock a Todo.
 func ReadTodoRepositoriesTx(ctx context.Context, tx pgx.Tx, id string, expected *int64) (repository.TaskSet, error) {
-	var todo string
-	if err := tx.QueryRow(ctx, `SELECT id FROM todos WHERE id=$1 FOR UPDATE`, id).Scan(&todo); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return repository.TaskSet{}, db.ErrTodoNotFound
-		}
+	if _, err := db.LockTodoDoneAtTx(ctx, tx, id); err != nil {
 		return repository.TaskSet{}, err
 	}
 	var revision int64
@@ -214,9 +205,21 @@ func WithSupervisedLinkEdit(ctx context.Context) context.Context {
 	return context.WithValue(ctx, supervisedLinkEdit{}, true)
 }
 
+type deliveryReleaseKeysKey struct{}
+
+// WithDeliveryReleaseKeys attaches live-host canonical URL keys authorizing the
+// narrow closed-superseded-PR/issue demotion. The keys are built outside the
+// write transaction by the assistant layer; the store only applies the pure rule.
+func WithDeliveryReleaseKeys(ctx context.Context, keys map[string]bool) context.Context {
+	return context.WithValue(ctx, deliveryReleaseKeysKey{}, keys)
+}
+
 func checkLinkEdit(ctx context.Context, before, after []repository.TaskRepository) error {
 	if ctx.Value(supervisedLinkEdit{}) == nil {
 		return nil
+	}
+	if keys, ok := ctx.Value(deliveryReleaseKeysKey{}).(map[string]bool); ok && len(keys) > 0 {
+		return repository.PreserveDeliveryWithProof(before, after, keys)
 	}
 	return repository.PreserveDelivery(before, after)
 }
@@ -346,6 +349,21 @@ func (d *Store) updateTodoRepositoryLink(ctx context.Context, id, canonicalURL s
 	return out, err
 }
 
+// DeliveryReleaseKeys reads the task's current delivery links and asks read for
+// each one's live host state, returning the canonical keys the release rule
+// authorizes. It runs no write.
+func (d *Store) DeliveryReleaseKeys(ctx context.Context, id string, read func(context.Context, string) (repository.ReviewStatus, error)) (map[string]bool, error) {
+	set, err := d.TodoRepositories(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	links := make([]repository.TaskLink, 0, 8)
+	for _, row := range set.Repositories {
+		links = append(links, row.Links...)
+	}
+	return repository.BuildDeliveryReleaseKeys(ctx, links, read), nil
+}
+
 func repositoryURLs(rows []repository.TaskRepository) []string {
 	urls := []string{}
 	for _, row := range rows {
@@ -365,6 +383,32 @@ func (d *Store) TodoRepositoryLinkReceipts(ctx context.Context, id string) ([]st
 		return nil, nil
 	}
 	return urls, err
+}
+
+// ListTodoRepositoryLinkReceipts is TodoRepositoryLinkReceipts for the named to-dos in one query. A to-do without a
+// receipt row has no entry.
+func (d *Store) ListTodoRepositoryLinkReceipts(ctx context.Context, ids []string) (map[string][]string, error) {
+	out := make(map[string][]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT todo_id, seen_urls FROM todo_repository_link_receipts WHERE todo_id = ANY($1)`, ids)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var urls []string
+			if err := rows.Scan(&id, &urls); err != nil {
+				return err
+			}
+			out[id] = urls
+		}
+		return rows.Err()
+	})
+	return out, err
 }
 
 func rememberTodoRepositoryLinksTx(ctx context.Context, tx pgx.Tx, id string, urls []string, legacy bool) error {
@@ -429,9 +473,8 @@ func ImportTodoRepositoryLinkDetailsTx(ctx context.Context, tx pgx.Tx, id string
 	}
 	out = cur
 	if report {
-		var open bool
-		if err := tx.QueryRow(ctx, `SELECT done_at IS NULL AND done_by <> $2 FROM todos WHERE id=$1`,
-			id, db.DoneByCancelled).Scan(&open); err != nil {
+		open, err := db.TodoOpenTx(ctx, tx, id)
+		if err != nil {
 			return out, false, err
 		}
 		if !open {
@@ -540,18 +583,5 @@ func reportedDeliveryPRClaimed(ctx context.Context, tx pgx.Tx, id, canonicalURL 
 	if err != nil {
 		return false, err
 	}
-	var claimed bool
-	// Use the GIN index for URL candidates, then require the delivery role on the same link.
-	// Old records omit role for delivery. Older empty repository rows can have null links.
-	err = tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM todo_repository_sets r JOIN todos t ON t.id=r.todo_id
-		WHERE r.todo_id<>$1 AND t.done_at IS NULL AND t.done_by<>$3 AND r.repositories @> $2::jsonb
-		AND EXISTS (
-			SELECT 1 FROM jsonb_array_elements(r.repositories) AS repo
-			CROSS JOIN LATERAL jsonb_array_elements(NULLIF(repo->'links', 'null'::jsonb)) AS link
-			WHERE link->>'canonical_url'=$4 AND link->>'kind'='pull_request'
-			AND COALESCE(link->>'role', '') IN ('', 'delivery')
-		)
-	)`, id, match, db.DoneByCancelled, canonicalURL).Scan(&claimed)
-	return claimed, err
+	return db.OtherOpenTodoDeliversPRTx(ctx, tx, id, match, canonicalURL)
 }

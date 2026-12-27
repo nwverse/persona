@@ -8,10 +8,12 @@ import persona.core.contracts.ExtensionUiEvent
 import persona.core.contracts.InteractionReansweredEvent
 import persona.core.contracts.MessageSendStateEvent
 import persona.core.contracts.PersonaSessionFilterEvent
+import persona.core.contracts.SavedPromptsEvent
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionsListEvent
+import persona.core.contracts.StarredMessagesEvent
 import persona.core.contracts.SubscriptionEvent
 import persona.core.contracts.TodoSendStateEvent
 
@@ -20,6 +22,8 @@ internal enum class ServerEventRefreshSignal {
     None,
     LiveSnapshot,
     HubParity,
+    SavedPrompts,
+    StarredMessages,
 }
 
 /**
@@ -49,10 +53,16 @@ internal object SpatialServerEventProjection {
         val idx = existing.indexOfFirst { it.clientMessageId == event.clientMessageId }
         if (idx < 0) return optimisticMessages
         val current = existing[idx]
-        val updated = when (event.state.trim().lowercase()) {
-            "delivered", "kept" -> current.copy(status = OptimisticStatus.Delivered, error = null)
+        // Delivered is strictly monotonic/terminal: a delayed "processing" or "failed" event must never downgrade it.
+        val receipt = event.state.trim().lowercase()
+        if (current.status.acceptedByServer && receipt != "delivered") return optimisticMessages
+        val terminalFailure = current.status == OptimisticStatus.Failed && current.error != "no_receipt"
+        if (receipt == "processing" && (current.status == OptimisticStatus.Held || terminalFailure)) return optimisticMessages
+        val updated = when (receipt) {
+            "delivered" -> current.copy(status = OptimisticStatus.Delivered, error = null, refusedByServer = false)
+            "kept" -> current.copy(status = OptimisticStatus.Kept, error = null, refusedByServer = false)
             "processing" -> current.copy(status = OptimisticStatus.Processing, error = null)
-            "failed" -> current.copy(status = OptimisticStatus.Failed, error = current.error ?: "not_sent")
+            "failed" -> current.copy(status = OptimisticStatus.Failed, error = "not_sent", refusedByServer = true)
             "unknown" -> current
             else -> current
         }
@@ -108,6 +118,22 @@ internal object SpatialServerEventProjection {
 
         is ExtensionUiEvent -> if (event.invalidate) ServerEventRefreshSignal.HubParity else ServerEventRefreshSignal.None
         is AssistantSettingsChangedEvent -> if (!event.isSidebarUpdate) ServerEventRefreshSignal.HubParity else ServerEventRefreshSignal.None
+        is SavedPromptsEvent -> ServerEventRefreshSignal.SavedPrompts
+        is StarredMessagesEvent -> ServerEventRefreshSignal.StarredMessages
         else -> ServerEventRefreshSignal.None
+    }
+
+    /** Normalizes optional assistant manager names while preserving explicit manager IDs (including `"assistant"`). */
+    fun normalizeManager(manager: String?): String? = manager?.trim()?.takeIf(String::isNotEmpty)
+
+    /**
+     * Returns true when a manager-scoped [ServerEvent] applies to [activeManager].
+     * Managerless broadcasts (`null`) match the default/built-in assistant (`null` or `"assistant"`).
+     */
+    fun matchesActiveManager(eventManager: String?, activeManager: String?): Boolean {
+        val ev = normalizeManager(eventManager)
+        val active = normalizeManager(activeManager)
+        val builtIn = persona.core.contracts.api.ManagerRoster.ASSISTANT_MANAGER
+        return ev == active || (ev == null && active == builtIn) || (active == null && ev == builtIn)
     }
 }

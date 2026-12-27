@@ -37,7 +37,8 @@ import { t } from "../i18n";
 import type { PickerTier } from "../lib/launcher-models";
 import { resetModelListsForTests } from "../lib/session-models";
 import { MANAGER_HEADER } from "../lib/manager-choice";
-import { refreshWorkspaceCatalog, type HostWorkspace } from "../lib/workspace-catalog";
+import { type HostWorkspace } from "../lib/workspace-catalog";
+import { refreshWorkspaceCatalog } from "../lib/workspace-catalog-more";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -938,12 +939,13 @@ describe("Codex start speed", () => {
     }
   });
 
-  it("sends default service_tier when a fast-capable Codex model is picked at Standard speed (#32546)", async () => {
+  it("omits service_tier when starting a fast-capable Codex model at Standard speed (#34318)", async () => {
     offerSpeed(true, true);
     await open();
     await pick("model:codex\ngpt-5.5");
     start();
-    expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-5.5", serviceTier: "default" });
+    expect(launched[0]).toMatchObject({ launcher: "codex", model: "gpt-5.5" });
+    expect(launched[0].serviceTier).toBeUndefined();
   });
 
   it("clears a tier when the user switches to a model with no tiers", async () => {

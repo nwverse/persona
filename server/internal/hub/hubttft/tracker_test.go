@@ -1,9 +1,19 @@
 package hubttft
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"log"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -153,4 +163,111 @@ func TestHubTTFTDisarmClearsBoundFallbackAndNativeOverwritesFallback(t *testing.
 			t.Fatalf("expected native ttft_ms 185 to overwrite fallback and survive disarm, got %+v", reread[0].TTFTMS)
 		}
 	})
+}
+
+// Dispatch marks the send's dispatch and arms the session; Returned marks the node's return; a delta with text is the
+// first token, marked on the send (first_token) and measured once; a disarmed turn, one with no session and an empty
+// delta mark and measure nothing.
+func TestDispatchFollowsTheTurnToItsFirstToken(t *testing.T) {
+	var out bytes.Buffer
+	send := NewTiming(log.New(&out, "", 0), "a1b2", time.Now())
+	ctx := WithTiming(context.Background(), send)
+	var tr Tracker
+	turn := tr.Dispatch(ctx, "m1", "s1")
+	turn.Returned(true)
+	tr.Delta("m1", "s1", "", time.Now())
+	tr.Delta("m1", "s1", "Hello", time.Now())
+	tr.Delta("m1", "s1", " world", time.Now())
+	tr.Dispatch(ctx, "m1", "s2").Disarm()
+	tr.Delta("m1", "s2", "Hello", time.Now())
+	tr.Dispatch(ctx, "m1", "").Disarm()
+	var phases []string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		phases = append(phases, strings.TrimPrefix(strings.Fields(line)[2], "phase="))
+	}
+	want := []string{"dispatch_started", "node_returned", "first_token", "dispatch_started", "first_token_missing", "dispatch_started"}
+	if !slices.Equal(phases, want) {
+		t.Errorf("marked %v, want %v", phases, want)
+	}
+	if _, ok := tr.FirstToken("m1", "s2", time.Now()); ok {
+		t.Error("a disarmed turn measured its first token")
+	}
+}
+
+func TestSendTimingOutcomes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		var tr Tracker
+		ctx, end := causaltrace.StartSpan(t.Context(), causaltrace.NewRing(1), causaltrace.ProcessHub, "hub", "http", "send", "", "")
+		defer end(nil, "")
+		_, req := Received(httptest.NewRequestWithContext(ctx, "POST", "/", nil), log.New(&out, "", 0), "client-id", time.Now())
+		dispatch := func() Turn { return tr.Dispatch(req.Context(), "m", "s") }
+		dispatch().Queued()
+		dispatch().Disarm()
+		dispatch()
+		tr.Completed("m", "s")
+		dispatch()
+		tr.Delta("m", "s", "private body", time.Now())
+		dispatch()
+		tr.Annotate("m", "s", []proto.Item{{Role: "assistant", Kind: proto.KindText, TTFTMS: proto.Int64(42)}}, true)
+		dispatch()
+		<-time.After(time.Millisecond) // the bubble's clock
+		dispatch()
+		<-time.After(10 * time.Minute) // the bubble's clock
+		synctest.Wait()
+		dispatch()
+		for i := range MaxSessions {
+			tr.Arm("m", fmt.Sprint(i), time.Now().Add(time.Second))
+		}
+		logs := out.String()
+		for _, detail := range []string{"reason=queued", "reason=canceled", "reason=completed_without_stream", "reason=superseded", "reason=timeout", "reason=evicted", "source=native", "source=streaming"} {
+			if strings.Count(logs, detail) != 1 {
+				t.Errorf("expected one %s in %s", detail, logs)
+			}
+		}
+		for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+			if !strings.Contains(line, "trace="+proto.SendTraceID("client-id")+" ") || !strings.Contains(line, "trace_id="+causaltrace.TraceIDOf(ctx)) || strings.Contains(line, "private body") {
+				t.Errorf("unexpected line %q", line)
+			}
+		}
+	})
+}
+
+func TestConcurrentFirstTokenOutcome(t *testing.T) {
+	var tr Tracker
+	var out bytes.Buffer
+	ctx := WithTiming(t.Context(), NewTiming(log.New(&out, "", 0), "key", time.Now()))
+	for range 64 {
+		turn := tr.Dispatch(ctx, "m", "s")
+		var wg sync.WaitGroup
+		wg.Go(turn.Disarm)
+		wg.Go(func() { tr.Completed("m", "s") })
+		wg.Go(func() { tr.Delta("m", "s", "text", time.Now()) })
+		wg.Wait()
+	}
+	if n := strings.Count(out.String(), "phase=first_token"); n != 64 {
+		t.Fatalf("got %d outcomes", n)
+	}
+}
+
+func TestTrackerNilReceiverCompletedAndDeterministicEviction(t *testing.T) {
+	var nilTracker *Tracker
+	nilTracker.Completed("m1", "s1")
+
+	t0 := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	for iter := range 16 {
+		var tr Tracker
+		for i := range MaxSessions {
+			tr.Arm("m1", fmt.Sprintf("s-%03d", i), t0)
+		}
+		// All MaxSessions entries share identical touchedAt=t0; inserting one more must
+		// deterministically evict the lexicographically smallest key ("m1", "s-000").
+		tr.Arm("m1", "s-extra", t0)
+		if _, ok := tr.FirstToken("m1", "s-000", t0.Add(time.Millisecond)); ok {
+			t.Fatalf("iter %d: expected lexicographically smallest tied session s-000 to be evicted", iter)
+		}
+		if _, ok := tr.FirstToken("m1", "s-001", t0.Add(time.Millisecond)); !ok {
+			t.Fatalf("iter %d: expected non-smallest tied session s-001 to remain armed", iter)
+		}
+	}
 }

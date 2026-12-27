@@ -32,10 +32,7 @@ const (
 	messagesLimitMost      = 500
 	// messagesScanPages bounds the node pages (500 items each) one call reads before returning next_seq.
 	messagesScanPages = 8
-	messagesNodePage  = 500
 )
-
-var slashCommandRe = conversationhistory.SlashCommandRe // a slash-only instruction, not the user's words
 
 // conversationsRequest answers assistant.conversations and assistant.messages; false for any other method.
 func (s *Service) conversationsRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
@@ -47,6 +44,8 @@ func (s *Service) conversationsRequest(ctx context.Context, method string, param
 		})
 	case assistantwire.MethodAssistantExtensionRead: // one of them for an extension the extension manager names
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantExtensionReadMethod, decode, s.extensionRead)
+	case assistantwire.MethodExtensionText: // whether the extensions are told the words of an event of the hub
+		return models.HandleAssistantRequest(ctx, assistantwire.ExtensionTextMethod, decode, feedOf(s).TextTold(s.todosSaid))
 	case assistantwire.MethodAssistantConversations:
 		return models.HandleAssistantRequest(ctx, assistantwire.AssistantConversationsMethod, decode, s.extensionConversations)
 	case assistantwire.MethodAssistantMessages:
@@ -196,22 +195,17 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 	here := s.settings(ctx)
 	machines := s.assistantMachines(ctx, here)
 	origins, _ := s.conversationOrigins()
-	_, logicalIndex, logicalErr := s.readLogicalIndex(false)
+	_, logicalIndex, logicalErr := s.logicalHistory().ReadLogicalIndex(false)
 	logical := func(machine, id string) (*db.LogicalConversation, error) {
 		if logicalErr != nil {
 			return nil, logicalErr
 		}
 		return s.physicalLogicalIndex(logicalIndex, machine, id)
 	}
-	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(
-		func(ctx context.Context, machine, id string) bool { return s.isGuest(ctx, machine, id) },
-		func(ctx context.Context, c proto.Session) bool { return s.extensionHidesConversation(ctx, c) },
-		s.isArchived,
-		func(ctx context.Context, machine, id string) bool {
-			_, ok, err := s.deletedConversation(ctx, machine, id)
-			return err == nil && ok
-		},
-	).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
+	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(s.isGuest, s.extensionHidesConversation, s.archive().Has, func(ctx context.Context, machine, id string) bool {
+		_, ok, err := s.deletedConversation(ctx, machine, id)
+		return err == nil && ok
+	}).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
 		func(id string) (string, bool) { o, ok := origins[id]; return o.origin, ok },
 		func(id string) (time.Time, bool) { _, t := s.titleOf(id); return t, !t.IsZero() },
 	).Places(func(ctx context.Context, ids []string) (map[string]string, map[string]string) {
@@ -229,6 +223,9 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 			}
 		}
 		return spaces, leaders
+	}).SpaceDomain(func(ctx context.Context, sp string) string {
+		e, _ := s.trackEntryOf(ctx, sp)
+		return conversationhistory.ExplicitSpaceDomain(sp, e.Config.Domain)
 	}).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 

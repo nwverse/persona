@@ -19,7 +19,7 @@ import { setSidebarCollapsed } from "../../lib/layout";
 import { setMessagesHome } from "../../lib/messages-home";
 import { href, parse } from "../../lib/router";
 import { getState, reset, subscribe } from "../../lib/store";
-import { Sidebar } from "../../views/Sidebar";
+import { Sidebar } from "../../views/shell/navigation/Sidebar";
 import { IntegrationDetail } from "../../test/legacy-integration-detail";
 import { lark } from "./module";
 
@@ -75,6 +75,7 @@ afterEach(() => {
 
 describe("first-class Messages and the optional lark module", () => {
   it("shows Messages first under More (it follows Inbox in the pages' order) when enabled in Settings › Messages, independent of module.lark", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["messages"]));
     registerModule(counted());
     await sidebar();
     expect(links()).not.toContain(MESSAGES());
@@ -112,6 +113,7 @@ describe("first-class Messages and the optional lark module", () => {
   });
 
   it("hides only the Lark connector shortcut when switched off, while first-class Messages remains available", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["messages"]));
     setModuleSwitchedOff("lark", true);
     setMessagesHome(true);
     registerModule(counted());
@@ -126,6 +128,7 @@ describe("first-class Messages and the optional lark module", () => {
   });
 
   it("gates the Lark connector shortcut on hub flag module.lark without gating /messages", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["messages"]));
     setMessagesHome(true);
     registerModule(counted());
     expect(lark.feature).toBe("module.lark");

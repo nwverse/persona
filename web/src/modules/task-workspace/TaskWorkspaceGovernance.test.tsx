@@ -193,13 +193,13 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
         if (url.pathname === "/api/v1/modules/task-workspace/decisions/groups") {
           groupsCalls++;
           return json({
-            total_pending: 2,
+            total_pending: 3,
             groups: [
               {
                 key: "shared_cause:release",
                 cause_kind: "shared_cause",
                 label: "When should we ship?",
-                count: 2,
+                count: 3,
                 items: [
                   {
                     task_id: "todo_a",
@@ -222,6 +222,19 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
                       question: "When should we ship?",
                       asked_at: "2026-12-01T10:05:00Z",
                       options: [{ label: "Ship now" }, { label: "Wait" }],
+                    },
+                  },
+                  {
+                    task_id: "todo_c",
+                    ask_id: "todo:decision@2026-12-01T10:06:00Z",
+                    asked_at: "2026-12-01T10:06:00Z",
+                    ask: {
+                      verdict: "Begin fixes?",
+                      asked_at: "2026-12-01T10:06:00Z",
+                      options: [
+                        { label: "Start fixes", execution_permission: { mode: "auto", source: "agent", allowed_modes: ["auto"] } },
+                        { label: "Wait" },
+                      ],
                     },
                   },
                 ],
@@ -277,8 +290,11 @@ describe("TaskWorkspaceBoard governance cockpit (P4-7)", () => {
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-tab-decisions"]')!.click());
     await flush();
 
-    expect(host.querySelectorAll('[data-testid="tw-decision-item"]').length).toBe(2);
-    // Select entire group
+    expect(host.querySelectorAll('[data-testid="tw-decision-item"]').length).toBe(3);
+    const repair = host.querySelector('[data-testid="tw-decision-item"][data-task-id="todo_c"]')!;
+    expect(repair.querySelector("input[type=checkbox]")).toBeNull();
+    expect(repair.textContent).not.toContain("Start fixes");
+    // Select the group. The repair must stay outside the batch even though it also has a Wait option.
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-decision-select-group-shared_cause:release"]')!.click());
     await flush();
 
@@ -1045,5 +1061,146 @@ describe("useTaskTitleHydration batched cold reads", () => {
     expect(host.querySelector('[data-testid="title-todo_5"]')?.textContent).toBe("Title todo_5");
     expect(host.querySelector('[data-testid="title-todo_6"]')?.textContent).toBe("Title todo_6");
     expect(requested).toHaveLength(6);
+  });
+
+  it("keeps in-flight reads alive across unrelated knownTasks churn and additive taskIds updates, and drains newly queued IDs", async () => {
+    const requested: string[] = [];
+    const signals = new Map<string, AbortSignal[]>();
+    const resolvers = new Map<string, (res: Response) => void>();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const id = url.pathname.split("/").pop() ?? "";
+        requested.push(id);
+        const list = signals.get(id) ?? [];
+        if (init?.signal) list.push(init.signal);
+        signals.set(id, list);
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+          resolvers.set(id, resolve);
+        });
+      }),
+    );
+
+    const makeSummary = (id: string, title: string): TaskSummary => ({
+      id: taskID(id),
+      manager: taskManagerID("team-mgr"),
+      title: title as never,
+      phase: "working",
+      updated_at: "2026-12-01T11:00:00Z",
+    });
+
+    function Harness({
+      ids,
+      knownTasks,
+      manager = "team-mgr",
+    }: {
+      ids: string[];
+      knownTasks?: ReadonlyMap<string, TaskSummary>;
+      manager?: string;
+    }) {
+      const { resolveTaskTitle } = useTaskTitleHydration({
+        taskIds: ids,
+        manager,
+        owner: credentialOwner(),
+        knownTasks,
+        maxBatch: 2,
+      });
+      return (
+        <div>
+          {ids.map((id) => (
+            <span key={id} data-testid={`live-${id}`}>
+              {resolveTaskTitle(id)}
+            </span>
+          ))}
+        </div>
+      );
+    }
+
+    const knownA = new Map([["todo_other", makeSummary("todo_other", "Other A")]]);
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2"]} knownTasks={knownA} />));
+    await flush();
+    expect(requested).toEqual(["todo_a1", "todo_a2"]);
+    expect(signals.get("todo_a1")?.[0]?.aborted).toBe(false);
+    expect(signals.get("todo_a2")?.[0]?.aborted).toBe(false);
+
+    // Unrelated knownTasks map rebuild must NOT abort in-flight cold reads or duplicate fetches.
+    const knownB = new Map([["todo_other", makeSummary("todo_other", "Other B")]]);
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2"]} knownTasks={knownB} />));
+    await flush();
+    expect(signals.get("todo_a1")?.[0]?.aborted).toBe(false);
+    expect(signals.get("todo_a2")?.[0]?.aborted).toBe(false);
+    expect(requested).toEqual(["todo_a1", "todo_a2"]);
+
+    // Appending a new ID while batch 1 is full must NOT abort todo_a1/todo_a2, and must queue todo_a3 for follow-up.
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2", "todo_a3"]} knownTasks={knownB} />));
+    await flush();
+    expect(signals.get("todo_a1")?.[0]?.aborted).toBe(false);
+    expect(signals.get("todo_a2")?.[0]?.aborted).toBe(false);
+    expect(requested).toEqual(["todo_a1", "todo_a2"]);
+
+    // Resolving batch 1 automatically starts todo_a3 without re-requesting todo_a1/todo_a2.
+    for (const id of ["todo_a1", "todo_a2"]) {
+      resolvers.get(id)?.(
+        new Response(
+          JSON.stringify({
+            task: { ...BASE_DETAIL.task, id, title: `Title ${id}` },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    }
+    await flush();
+    expect(requested).toEqual(["todo_a1", "todo_a2", "todo_a3"]);
+
+    // Removing an in-flight ID aborts only that removed ID.
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2"]} knownTasks={knownB} />));
+    await flush();
+    expect(signals.get("todo_a3")?.[0]?.aborted).toBe(true);
+    expect(host.querySelector('[data-testid="live-todo_a1"]')?.textContent).toBe("Title todo_a1");
+    expect(host.querySelector('[data-testid="live-todo_a2"]')?.textContent).toBe("Title todo_a2");
+
+    // Switching manager scope aborts in-flight reads for the previous scope.
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2", "todo_a4"]} knownTasks={knownB} manager="team-mgr" />));
+    await flush();
+    expect(signals.get("todo_a4")?.[0]?.aborted).toBe(false);
+    act(() => root.render(<Harness ids={["todo_a1", "todo_a2", "todo_a4"]} knownTasks={knownB} manager="other-mgr" />));
+    await flush();
+    expect(signals.get("todo_a4")?.[0]?.aborted).toBe(true);
+  });
+
+  it("clamps non-finite maxBatch to the default cap instead of issuing unbounded reads", async () => {
+    const requested: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        requested.push(url.pathname.split("/").pop() ?? "");
+        return new Promise<Response>(() => {});
+      }),
+    );
+
+    const ids = Array.from({ length: 20 }, (_, i) => `todo_cap_${i + 1}`);
+    function Harness() {
+      useTaskTitleHydration({
+        taskIds: ids,
+        manager: "cap-mgr",
+        owner: credentialOwner(),
+        maxBatch: Number.NaN,
+      });
+      return <div />;
+    }
+
+    act(() => root.render(<Harness />));
+    await flush();
+    expect(requested).toHaveLength(16);
   });
 });

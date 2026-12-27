@@ -10,6 +10,9 @@ nonisolated struct AgyAccountChoice: Hashable, Sendable {
         name == "agy" || (name.hasPrefix("agy@") && name.count > 4)
     }
 
+    /// An account Persona signed in: its conversations stay with that sign-in.
+    static func isManaged(_ name: String?) -> Bool { name?.hasPrefix("agy@") == true }
+
     static func products(_ launchers: [Launcher]) -> [Launcher] {
         var included = false
         return launchers.filter { launcher in
@@ -57,7 +60,7 @@ nonisolated struct AgyAccounts: Sendable {
 
         var usage: String {
             func reading(_ percent: Double?) -> String {
-                percent.map { "\($0.formatted())%" } ?? String(localized: "Unknown [State Names]")
+                percent.map { "\($0.formatted())%" } ?? StateName.unknown.text
             }
             return "Gemini \(reading(profile?.gemini5h)) · Claude/GPT \(reading(profile?.claudeGPT5h))"
         }

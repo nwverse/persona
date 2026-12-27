@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -104,17 +105,15 @@ func TestPreparedHubLostHandleReportsOriginalConversationExactlyOnce(t *testing.
 				done <- preparedTestResult{out: out, err: err}
 			}()
 			ft.waitPending(1)
-			if err := ft.s.clarify(context.Background(), id, "Why?", "owner-"+id, nil); err != nil {
+			if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			awaitPreparedTest(t, done)
 
-			// The hub-side unit tests drive the real TTL and restart boundaries. At
-			// this integration boundary both mean that the retained closure is gone.
 			handleValid.Store(0)
 			allow := true
-			if err := ft.s.resolve(id, proto.Resolution{Allow: &allow}); err != nil {
-				t.Fatal(err)
+			if err := ft.s.resolve(id, proto.Resolution{Allow: &allow}); !errors.Is(err, errNotPending) {
+				t.Fatalf("stale hub resolve err = %v, want errNotPending", err)
 			}
 			result := waitApprovalResult(t, ft, id)
 			for _, want := range []string{id, "Change the example setting", "stale and cancelled", "Nothing was applied", "fresh approval"} {
@@ -142,7 +141,7 @@ func TestPreparedHubLostHandleReportsOriginalConversationExactlyOnce(t *testing.
 			// manufacture a second result. waitApprovalResult fails on either zero
 			// or two messages to the originating conversation.
 			_ = ft.s.resolve(id, proto.Resolution{Allow: &allow}) // a late repeat is rejected
-			ft.s.deliverApprovalResults()
+			ft.s.approvals.DeliverResults(journalPort(ft.s))
 			waitApprovalResult(t, ft, id)
 			if applyRequests.Load() != 1 || executions.Load() != 0 {
 				t.Fatalf("after duplicate answer: apply requests=%d executions=%d", applyRequests.Load(), executions.Load())

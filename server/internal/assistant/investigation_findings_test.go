@@ -53,7 +53,7 @@ func optIntoFindingReports(t *testing.T, s *Service, id string) {
 		if v.Investigation != nil {
 			return false
 		}
-		v.Investigation = &investigationFindings{}
+		v.Investigation = &investigationFindings{Required: true}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -135,6 +135,11 @@ func TestInvestigationGuardSupervisorMessages(t *testing.T) {
 				text := i18n.Localize(err, tc.lang)
 				if tc.label != "" && !strings.Contains(text, tc.label) {
 					t.Errorf("%s message = %q, want supervisor %q", guard.key, text, tc.label)
+				}
+				for _, want := range []string{"task_get", "task_review", "findings_review", "version", "IDs"} {
+					if !strings.Contains(text, want) {
+						t.Errorf("%s message = %q, missing actionable review hint %q", guard.key, text, want)
+					}
 				}
 				if tc.label == "" && tc.supervisor != "" && strings.Contains(text, tc.supervisor) {
 					t.Errorf("unnamed message exposed supervisor reference: %q", text)
@@ -237,8 +242,12 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil {
-		t.Fatal("unrelated follow-up was accepted")
+	after := []string{todo.ID}
+	if _, err := s.editTodo(ctx, follow.ID, db.TodoEdit{After: &after}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil || !strings.Contains(err.Error(), `verdict="findings"`) || strings.Contains(err.Error(), `verdict="accepted"`) {
+		t.Fatalf("expected a findings retry for an unsupervised successor: %v", err)
 	}
 	if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 		t.Fatal(err)
@@ -1863,7 +1872,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 			s, f, parent, child, reassigned := setup(t, "dir1", mode != "missing_side_session")
 			switch mode {
 			case "archived_direction":
-				_, err := s.setArchived(ctx, "server", "dir1", true, titleByUser)
+				_, err := s.archive().Set(ctx, "server", "dir1", true, titleByUser)
 				must(t, err)
 			case "deleted_direction":
 				s.refreshDurableConversationDeletion(ctx, "server", "dir1", deletedConversation{Machine: "server", ID: "dir1", At: time.Now().UTC()})
@@ -1912,7 +1921,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 		physical := newFleetDevs()
 		physical.add("server", "Computer")
 		physical.setSessions("server", physicalSessions)
-		s.devs = &logicalDevices{Devices: physical, s: s}
+		s.devs = logicalTestDevices(physical, s)
 		s.logicalChanged()
 		parent, child, reassigned := createParentChild(t, s, "dir1")
 		return s, st, physical, parent, child, reassigned
@@ -1985,7 +1994,7 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 				}
 			case "zero_turn":
 				must(t, st.PutSetting(ctx, "node_model.server.seg-gone", map[string]any{"awaiting_first_message": true}))
-				if !s.isZeroTurnPlaceholderConversation(ctx, "server", "dir1") {
+				if !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, "server", "dir1") {
 					t.Fatal("precondition failed: expected zero-turn placeholder")
 				}
 			case "switching":
@@ -2004,5 +2013,212 @@ func TestMainFindingsTakeoverForUnavailableParentSupervisor(t *testing.T) {
 			_, err := reviewFindingsAs(t, s, "conv1", parent.ID, findingDisposition{ID: investigateLogs.ID, FollowUp: reassigned.ID})
 			assertNotHandedOut(t, err, "mode "+mode)
 		})
+	}
+}
+
+func TestPieceFindingAutoBindTargetsRequestRoot(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newQuietServiceOn(t, &memStore{})
+
+	root, err := s.newTodo(ctx, "Request root", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	piece, err := s.newTodo(ctx, "Audit piece", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.editTodo(ctx, piece.ID, db.TodoEdit{PartOf: &root.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, piece.ID, "conv1", nil, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	optIntoFindingReports(t, s, piece.ID)
+
+	followUp, err := s.newTodo(ctx, "Generic follow-up", "generic notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, followUp.ID, "conv1", []string{"Fix issue"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+
+	next := "Inspect missing logs"
+	_, _, err = s.updateSupervision(ctx, piece.ID, func(v *Supervision) bool {
+		v.Investigation = &investigationFindings{
+			Version:    1,
+			Confirmed:  1,
+			ReportedAt: time.Now().UTC(),
+			Items: []recordedFinding{{
+				investigationFinding: investigationFinding{ID: "f_piece", Summary: "Log gap", Next: next},
+				ReportedAt:           time.Now().UTC(),
+			}},
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
+		"todo_id": piece.ID,
+		"verdict": reviewFindings,
+		"findings_review": findingReview{
+			Version:      1,
+			Dispositions: []findingDisposition{{ID: "f_piece", FollowUp: followUp.ID}},
+		},
+	}); err != nil {
+		t.Fatalf("review findings failed: %v", err)
+	}
+
+	updatedFollowUp := todoNow(s, followUp.ID)
+	if updatedFollowUp.PartOf != root.ID {
+		t.Fatalf("follow-up PartOf = %q, want request root %q", updatedFollowUp.PartOf, root.ID)
+	}
+	if !strings.Contains(updatedFollowUp.Notes, next) {
+		t.Fatalf("follow-up Notes = %q, want exact next action %q written after PartOf bind", updatedFollowUp.Notes, next)
+	}
+
+	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
+		"todo_id":           piece.ID,
+		"verdict":           reviewAccepted,
+		"note":              "Handled by follow-up",
+		"deferred_scope":    "Follow-up investigation",
+		"follow_up_todo_id": followUp.ID,
+	}); err != nil {
+		t.Fatalf("piece closeout after sibling root bind failed: %v", err)
+	}
+}
+
+func TestReviewInvestigationFindingsCoalescesBoundCriteriaFeed(t *testing.T) {
+	ctx := t.Context()
+	s, todo := findingTask(t, nil)
+	report := reportFindings(t, s, todo, []investigationFinding{
+		{ID: "f1", Summary: "Log 1", Next: "Check log 1", Source: "report#f1"},
+		{ID: "f2", Summary: "Log 2", Next: "Check log 2", Source: "report#f2"},
+		{ID: "f3", Summary: "Log 3", Next: "Check log 3", Source: "report#f3"},
+	})
+	if _, err := confirmTestFindings(s, todo.ID, report.Version,
+		findingDisposition{ID: "f1", Done: "Checked 1"},
+		findingDisposition{ID: "f2", Done: "Checked 2"},
+		findingDisposition{ID: "f3", Done: "Checked 3"},
+	); err != nil {
+		t.Fatalf("confirm findings: %v", err)
+	}
+	items, _, err := s.feed(ctx, todo.Origin, time.Time{})
+	if err != nil {
+		t.Fatalf("feed: %v", err)
+	}
+	var closeoutRouted []FeedItem
+	for _, it := range items {
+		if it.Ref == todo.ID && it.Kind == feedRouted {
+			closeoutRouted = append(closeoutRouted, it)
+		}
+	}
+	if len(closeoutRouted) != 1 {
+		t.Fatalf("expected 1 coalesced feedRouted item for 3 bound criteria, got %d: %+v", len(closeoutRouted), closeoutRouted)
+	}
+	body := string(closeoutRouted[0].Body)
+	for _, want := range []string{"Check log 1", "Check log 2", "Check log 3"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("coalesced feedRouted body %q missing %q", body, want)
+		}
+	}
+}
+
+func TestCloseoutAutoBindRootWithChildrenSkipsPartOfAndBindsNote(t *testing.T) {
+	ctx := t.Context()
+	s, parent := findingTask(t, nil)
+	next := "Inspect missing logs"
+	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_root", Summary: "Log gap", Next: next, Source: "report#f_root"}})
+
+	rootTarget, err := s.newTodo(ctx, "Existing root task", "generic notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, rootTarget.ID, "conv1", []string{"Finish root work"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	child, err := s.newTodo(ctx, "Child piece", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.editTodo(ctx, child.ID, db.TodoEdit{PartOf: &rootTarget.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_root", FollowUp: rootTarget.ID}); err != nil {
+		t.Fatalf("review findings targeting root with children failed: %v", err)
+	}
+	updatedRoot := todoNow(s, rootTarget.ID)
+	if updatedRoot.PartOf != "" {
+		t.Fatalf("root target PartOf = %q, want empty (must remain independent root)", updatedRoot.PartOf)
+	}
+	if !strings.Contains(updatedRoot.Notes, "Finding: "+next) {
+		t.Fatalf("root target Notes = %q, want fallback finding note %q", updatedRoot.Notes, next)
+	}
+	if !followUpFact(s, todoNow(s, parent.ID), updatedRoot).HandoffBound(next) {
+		t.Fatal("root target with fallback note must satisfy HandoffBound")
+	}
+	if _, err := reviewErr(s, parent.ID, map[string]any{
+		"verdict": reviewAccepted,
+		"note":    "Handed off to existing root task",
+	}); err != nil {
+		t.Fatalf("parent closeout with root-with-children follow-up failed: %v", err)
+	}
+}
+
+func TestCloseoutAutoBindConcurrentChildFallbackWritesNote(t *testing.T) {
+	ctx := t.Context()
+	s, parent := findingTask(t, nil)
+	next := "Audit retry backoff"
+	report := reportFindings(t, s, parent, []investigationFinding{{ID: "f_race", Summary: "Retry gap", Next: next, Source: "report#f_race"}})
+
+	target, err := s.newTodo(ctx, "Initially childless root", "initial notes", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.superviseTodo(ctx, target.ID, "conv1", []string{"Fix retries"}, 0, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	concurrentChild, err := s.newTodo(ctx, "Concurrently attached child", "", "conv1", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hookFired := false
+	s.pieceWriteHook = func(id string) {
+		if id != target.ID {
+			return
+		}
+		hookFired = true
+		s.pieceWriteHook = nil
+		if _, err := s.editTodo(ctx, concurrentChild.ID, db.TodoEdit{PartOf: &target.ID}); err != nil {
+			t.Errorf("attach concurrent child: %v", err)
+		}
+	}
+
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: "f_race", FollowUp: target.ID}); err != nil {
+		t.Fatalf("review findings should fall back to note bind after concurrent part_of rejection: %v", err)
+	}
+	if !hookFired {
+		t.Fatal("expected pieceWriteHook to fire on auto-bind PartOf attempt")
+	}
+	updatedTarget := todoNow(s, target.ID)
+	if updatedTarget.PartOf != "" {
+		t.Fatalf("target PartOf = %q, want empty after concurrent child rejection", updatedTarget.PartOf)
+	}
+	if !strings.Contains(updatedTarget.Notes, "Finding: "+next) {
+		t.Fatalf("target Notes = %q, want fallback finding note %q after PartOf rejection", updatedTarget.Notes, next)
+	}
+	if !followUpFact(s, todoNow(s, parent.ID), updatedTarget).HandoffBound(next) {
+		t.Fatal("target must satisfy HandoffBound via fallback note after concurrent PartOf rejection")
+	}
+	if _, err := reviewErr(s, parent.ID, map[string]any{
+		"verdict": reviewAccepted,
+		"note":    "Handed off via fallback note",
+	}); err != nil {
+		t.Fatalf("parent closeout after concurrent PartOf rejection fallback failed: %v", err)
 	}
 }

@@ -233,6 +233,36 @@ class ModelsTest {
         assertEquals("pi", unknownAgentName("pi", null, "my-pi"))
     }
 
+    // #33387 review P2: a Paseo row's provider identity (custom label or launcher id) must beat the descriptor's
+    // global display name; the descriptor brand is only the fallback when no provider is named.
+    @Test fun paseoProviderLabelBeatsDescriptorDisplayName() {
+        val grokDescriptor = DriverDescriptorWire(
+            family = DriverFamily.Unknown("grok"),
+            runtimeId = "paseo",
+            displayName = "Paseo Brand",
+        )
+        fun label(agentLabel: String?, launcher: String?, driver: DriverDescriptorWire? = grokDescriptor) =
+            Session(
+                machineId = "m1", sessionId = "p1", agent = PaseoAgent,
+                agentLabelHint = agentLabel, launcher = launcher, driver = driver,
+            ).agentLabel
+
+        assertEquals("My Grok", label("My Grok", "grok"))
+        // The engine-ish label is still filtered in favor of the launcher id.
+        assertEquals("grok", label("Paseo", "grok"))
+        assertEquals("grok", label(null, "grok"))
+        // A TRAE provider keeps its own display name rather than the descriptor brand.
+        val trae = DriverDescriptorWire(family = DriverFamily.Traex, displayName = "TRAE Brand")
+        assertEquals("TRAE CLI", label("TRAEX", "traex", trae))
+
+        // With no provider identity, the descriptor brand may name the row.
+        assertEquals("Paseo Brand", label(null, null))
+        // The engine-only label is still the legacy answer when no descriptor brand exists.
+        assertEquals("Paseo", label("Paseo", null, driver = null))
+        // A blank descriptor display name falls back to the engine id.
+        assertEquals("paseo", label(null, null, grokDescriptor.copy(displayName = " ")))
+    }
+
     @Test fun aPaseoCardNamesItsProviderOrSaysOnlyWhatItWants() {
         // A node that labels the card with the row's label (#8142): the provider's name.
         val named = JsonCodec.decodeFromString<Interaction>("""{"id":"p","kind":"question","agent":"paseo","agent_label":"Grok"}""")
@@ -496,5 +526,54 @@ class ModelsTest {
         assertEquals(listOf(ServiceTier("default", "Standard"), ServiceTier("priority", "Fast")), model.serviceTiers)
         val legacy = JsonCodec.decodeFromString<persona.core.contracts.api.AgentModel>("""{"id":"claude-opus-5-5","name":"Opus 5.5"}""")
         assertTrue(legacy.serviceTiers.isEmpty())
+    }
+
+    @Test fun sessionBotDecodesRoundTripsAndTreatsUnknownOrMalformedAsNone() {
+        val homeChat = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-home","title":"Review Bot","state":"working","bot":{"id":"bot-1","name":"Review Bot","home":true,"future":42}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = true), homeChat.bot)
+        val homeWire = JsonCodec.encodeToString(homeChat)
+        assertTrue(homeWire, homeWire.contains(""""bot":{"id":"bot-1","name":"Review Bot","home":true}"""))
+        assertEquals(homeChat, JsonCodec.decodeFromString<Session>(homeWire))
+
+        val sideChat = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-side","title":"Follow-up","bot":{"id":" bot-1 ","name":" Review Bot ","home":false}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), sideChat.bot)
+        assertEquals(sideChat, JsonCodec.decodeFromString<Session>(JsonCodec.encodeToString(sideChat)))
+
+        val omittedHome = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-no-home","bot":{"id":"bot-1","name":"Review Bot"}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), omittedHome.bot)
+
+        // Malformed home drops only home (D5), preserving bot identity and sibling session fields.
+        val badHome = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-bad-home","title":"Kept","bot":{"id":"bot-1","name":"Review Bot","home":"yes"}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), badHome.bot)
+        assertEquals("Kept", badHome.title)
+
+        // Absent, null, non-object, empty, unknown-only, home-only or blank bot payloads decode to none without dropping the session.
+        for (rawBot in listOf(
+            null,
+            "null",
+            """"bot-1"""",
+            "123",
+            "[]",
+            "{}",
+            """{"unknown":1}""",
+            """{"home":true}""",
+            """{"id":"   ","name":""}""",
+        )) {
+            val suffix = if (rawBot == null) "" else ""","bot":$rawBot"""
+            val decoded = JsonCodec.decodeFromString<Session>("""{"machine_id":"laptop","session_id":"s","title":"Ordinary","state":"idle"$suffix}""")
+            assertNull("raw=$rawBot", decoded.bot)
+            assertEquals("Ordinary", decoded.title)
+            assertEquals("idle", decoded.state)
+        }
+        val plainWire = JsonCodec.encodeToString(Session("laptop", "s-plain", title = "Ordinary"))
+        assertFalse(plainWire, plainWire.contains(""""bot""""))
     }
 }

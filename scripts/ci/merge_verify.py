@@ -94,6 +94,7 @@ BUILD_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_BUILD_TIMEOUT"
 TEST_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_TEST_TIMEOUT"
 WEB_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_WEB_TIMEOUT"
 TOTAL_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_TIMEOUT"
+BASE_COMPARE_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_BASE_COMPARE_TIMEOUT"
 MAX_IMPORTERS_ENV = "PERSONA_MERGE_VERIFY_MAX_IMPORTERS"
 MAX_TOTAL_IMPORTERS_ENV = "PERSONA_MERGE_VERIFY_MAX_TOTAL_IMPORTERS"
 GOCACHE_ENV = "PERSONA_MERGE_VERIFY_GOCACHE"
@@ -101,6 +102,11 @@ WEB_CACHE_ENV = "PERSONA_MERGE_VERIFY_WEB_CACHE"
 EPHEMERAL_CACHE_ENV = "PERSONA_MERGE_VERIFY_EPHEMERAL_CACHE"
 GOFLAGS_ENV = "PERSONA_MERGE_VERIFY_GOFLAGS"
 GOTOOLCHAIN_ENV = "PERSONA_MERGE_VERIFY_GOTOOLCHAIN"
+CI_HOST_ENV = "PERSONA_CI_HOST"
+CI_HOST_MARKER_ENV = "PERSONA_CI_HOST_MARKER"
+CI_SLOT_ENV = "PERSONA_CI_SLOT"
+ALLOW_CI_HOST_ENV = "PERSONA_MERGE_VERIFY_ALLOW_CI_HOST"
+DEFAULT_CI_HOST_MARKER = "/etc/persona-ci-host"
 DATABASE_FILE_ENV = "PERSONA_MERGE_VERIFY_DATABASE_FILE"
 TMPDIR_ENV = "PERSONA_MERGE_VERIFY_TMPDIR"
 
@@ -114,6 +120,7 @@ DEFAULT_BASE_COMPARE_TIMEOUT = 90
 CLEANUP_RESERVE_SECONDS = 30
 DEFAULT_MAX_REVERSE_IMPORTERS = 15
 DEFAULT_MAX_TOTAL_IMPORTERS = 25
+MAX_GO_PARALLEL = 2
 MAX_BASE_COMPARE_TESTS = 20
 MAX_BASE_COMPARE_PACKAGES = 3
 MAX_WEB_CACHE_ENTRIES = 2
@@ -360,6 +367,11 @@ def env_positive_float(name, default):
     if value <= 0:
         raise VerifyError(f"{name} must be a positive number of seconds, got {raw!r}")
     return value
+
+
+def base_compare_deadline(deadline, now):
+    """The shared comparison budget, with its own optional timeout but never beyond the overall deadline."""
+    return min(deadline, now + env_positive_float(BASE_COMPARE_TIMEOUT_ENV, DEFAULT_BASE_COMPARE_TIMEOUT))
 
 
 def env_nonneg_int(name, default):
@@ -785,13 +797,13 @@ def resolve_web_cache_root(root, base_env):
 
 
 def resolve_host_go_paths(base_env, timeout=30):
-    """Resolve GOMODCACHE and GOPATH from the host environment or `go env` BEFORE isolating HOME."""
+    """Resolve Go paths and the host GOFLAGS before isolating HOME."""
     values = {}
-    for key in ("GOMODCACHE", "GOPATH", "GOROOT"):
+    for key in ("GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"):
         val = (base_env.get(key) or "").strip()
         if val:
             values[key] = val
-    if "GOMODCACHE" in values and "GOPATH" in values:
+    if all(key in values for key in ("GOMODCACHE", "GOPATH", "GOFLAGS")):
         return values
     if shutil.which("go", path=base_env.get("PATH")) is None:
         return values
@@ -799,7 +811,7 @@ def resolve_host_go_paths(base_env, timeout=30):
     lookup_env["GOWORK"] = "off"
     try:
         code, stdout, _ = run_bounded(
-            ["go", "env", "-json", "GOMODCACHE", "GOPATH", "GOROOT"],
+            ["go", "env", "-json", "GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"],
             cwd=Path.cwd(),
             timeout=timeout,
             env=lookup_env,
@@ -814,7 +826,7 @@ def resolve_host_go_paths(base_env, timeout=30):
         except ValueError:
             parsed = {}
         if isinstance(parsed, dict):
-            for key in ("GOMODCACHE", "GOPATH", "GOROOT"):
+            for key in ("GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"):
                 if key not in values and isinstance(parsed.get(key), str) and parsed[key].strip():
                     values[key] = parsed[key].strip()
     return values
@@ -838,10 +850,69 @@ def resolve_host_npm_cache(root, base_env):
     return None
 
 
-def _controlled_goflags(base_env):
-    """Use controlled GOFLAGS with -trimpath (via server_test_env.with_trimpath when available)."""
+def _goflags_tokens(goflags):
+    """Split GOFLAGS like Go's quoted.Split; malformed quotes fall back to whitespace."""
+    try:
+        return shlex.split(goflags or "", posix=True)
+    except ValueError:
+        return (goflags or "").split()
+
+
+def _go_parallel_value(token, next_token=None):
+    match = re.fullmatch(r"-{1,2}p(?:=(.*))?", token)
+    if not match:
+        return None, False
+    raw = match.group(1)
+    separate = raw is None
+    if separate:
+        raw = next_token
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, separate
+    return (value if value > 0 else None), separate
+
+
+def _go_parallel_values(*flag_sets):
+    values = []
+    for flags in flag_sets:
+        tokens = _goflags_tokens(flags)
+        for i, token in enumerate(tokens):
+            value, _ = _go_parallel_value(token, tokens[i + 1] if i + 1 < len(tokens) else None)
+            if value is not None:
+                values.append(value)
+    return values
+
+
+def _with_go_parallel(goflags, limit):
+    """Replace every -p form, including a separate value, with one bounded token."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for i, token in enumerate(tokens):
+        if skip_next:
+            skip_next = False
+            continue
+        if re.fullmatch(r"-{1,2}p(?:=.*)?", token):
+            if "=" not in token and i + 1 < len(tokens):
+                skip_next = True
+            continue
+        kept.append(token)
+    kept.append(f"-p={limit}")
+    return shlex.join(kept)
+
+
+def _controlled_goflags(base_env, host_goflags=""):
+    """Use controlled GOFLAGS with -trimpath and a bounded package parallelism.
+
+    The explicit merge-verify value, the process GOFLAGS and `go env GOFLAGS` may all carry -p. The smallest
+    positive value wins and no source can raise it above MAX_GO_PARALLEL, so a host's low-memory limit is never
+    silently discarded.
+    """
     explicit = (base_env.get(GOFLAGS_ENV) or "").strip()
     raw = explicit if explicit else "-gcflags=all=-dwarf=false -ldflags=-w"
+    limit = min([MAX_GO_PARALLEL] + _go_parallel_values(explicit, base_env.get("GOFLAGS"), host_goflags))
+    raw = _with_go_parallel(raw, limit)
     ste = _load_server_test_env()
     if ste is not None and hasattr(ste, "with_trimpath"):
         return ste.with_trimpath(raw)
@@ -852,10 +923,56 @@ def _controlled_goflags(base_env):
 
 
 def _goflags_for_vet(goflags):
-    """Strip -ldflags entries for `go vet` (which does not accept -ldflags in GOFLAGS)."""
-    kept = [tok for tok in goflags.split()
-            if tok.lstrip("-").split("=", 1)[0] != "ldflags"]
-    return " ".join(kept)
+    """Strip -ldflags entries for `go vet` while preserving quoted values and -p."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        key = token.lstrip("-").split("=", 1)[0]
+        if key == "ldflags":
+            if "=" not in token:
+                skip_next = True
+            continue
+        kept.append(token)
+    return shlex.join(kept)
+
+
+def _truthy_env(value):
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def controlled_ci_host_reason(base_env):
+    """Return why this process is on a controlled CI host, or None outside one.
+
+    A scheduled gate ticket already supplies its own resource admission and is allowed through. The marker is
+    configurable and defaults to a generic system file; no machine-specific path belongs in this repository.
+    """
+    if (base_env.get(CI_SLOT_ENV) or "").strip() or (base_env.get("PERSONA_CI_TICKET") or "").strip():
+        return None
+    host = (base_env.get(CI_HOST_ENV) or "").strip()
+    if host and host.lower() not in {"0", "false", "no", "off"}:
+        return CI_HOST_ENV
+    marker = (base_env.get(CI_HOST_MARKER_ENV) or DEFAULT_CI_HOST_MARKER).strip()
+    if marker and os.path.isfile(marker):
+        return CI_HOST_MARKER_ENV
+    return None
+
+
+def enforce_controlled_ci_host(base_env):
+    """Refuse an unadmitted build/vet on a host that requires scheduled gate tickets."""
+    if _truthy_env(base_env.get(ALLOW_CI_HOST_ENV)):
+        return
+    reason = controlled_ci_host_reason(base_env)
+    if reason:
+        raise VerifyError(
+            "merge verify: refusing an uncontrolled Go/web build or typecheck on a controlled CI host "
+            f"({reason}); submit the work through the scheduled gate queue so memory admission and package "
+            "parallelism are enforced. For an attended recovery with the queue idle, set "
+            f"{ALLOW_CI_HOST_ENV}=1 for this invocation only."
+        )
 
 
 def _load_test_database_url(base_env):
@@ -920,7 +1037,7 @@ def build_sandbox_env(base_env, temp_dir, gocache_dir, go_paths, *, allow_proxy=
         "GOCACHE": str(gocache_dir),
         "GOTMPDIR": str(gotmp),
         "GOWORK": "off",
-        "GOFLAGS": _controlled_goflags(base_env),
+        "GOFLAGS": _controlled_goflags(base_env, go_paths.get("GOFLAGS", "")),
         "GOTOOLCHAIN": (base_env.get(GOTOOLCHAIN_ENV) or "local").strip() or "local",
     }
     if WINDOWS:
@@ -1979,7 +2096,7 @@ def _compare_light_failures_on_base(
     if len(grouped) > MAX_BASE_COMPARE_PACKAGES or total_tests > MAX_BASE_COMPARE_TESTS:
         return BaseComparison()
 
-    compare_deadline = min(deadline, time.monotonic() + DEFAULT_BASE_COMPARE_TIMEOUT)
+    compare_deadline = base_compare_deadline(deadline, time.monotonic())
     mod_root = Path(tree) if mod_dir == "." else Path(tree) / mod_dir
 
     cache_dir = state_root_dir(root) / "base-failures"
@@ -1997,7 +2114,7 @@ def _compare_light_failures_on_base(
         if remaining <= 0:
             raise VerifyError(
                 f"merge verify: base comparison in {mod_dir} timed out before worktree add; merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             )
         bt = Path(temp_dir) / "base-tree"
         git(root, "worktree", "add", "-q", "--detach", str(bt), base_sha,
@@ -2012,7 +2129,7 @@ def _compare_light_failures_on_base(
         if budget <= 0:
             raise VerifyError(
                 f"merge verify: {label} timed out (base comparison budget exhausted); merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             )
         go_timeout_s = max(1, int(budget) - 5) if budget > 10 else max(1, int(budget))
         cmd = ["go", "test", "-count=1", f"-timeout={go_timeout_s}s"]
@@ -2029,14 +2146,14 @@ def _compare_light_failures_on_base(
         except TimeoutError:
             raise VerifyError(
                 f"merge verify: {label} timed out after {budget:.0f}s; merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             ) from None
         parsed = gfc.GoTestJSONRun(raw_out) if json_output else None
         text = parsed.text if parsed is not None else raw_out
         if code != 0 and gfc.is_timeout_panic(parsed.failure_text() if parsed is not None else raw_out):
             raise VerifyError(
                 f"merge verify: {label} hit internal -timeout panic; merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             )
         return code, text, parsed
 
@@ -3260,6 +3377,8 @@ def check(root, base, head, out=print):
     test_timeout = env_positive_float(TEST_TIMEOUT_ENV, DEFAULT_TEST_TIMEOUT)
     web_timeout = env_positive_float(WEB_TIMEOUT_ENV, DEFAULT_WEB_TIMEOUT)
     total_timeout = env_positive_float(TOTAL_TIMEOUT_ENV, DEFAULT_TOTAL_TIMEOUT)
+    # Validate the comparison budget at startup too, before builds or test work begin.
+    env_positive_float(BASE_COMPARE_TIMEOUT_ENV, DEFAULT_BASE_COMPARE_TIMEOUT)
     max_per_pkg = env_nonneg_int(MAX_IMPORTERS_ENV, DEFAULT_MAX_REVERSE_IMPORTERS)
     max_total = env_nonneg_int(MAX_TOTAL_IMPORTERS_ENV, DEFAULT_MAX_TOTAL_IMPORTERS)
 
@@ -3289,6 +3408,9 @@ def check(root, base, head, out=print):
     if not go_paths and not web_paths:
         out("merge verify: the PR changes no Go or web files; skipped")
         return
+    # Documentation-only changes never build. Gate this only after deciding verification is needed, so a controlled
+    # host does not refuse a PR that has nothing to compile or typecheck.
+    enforce_controlled_ci_host(base_env)
 
     temp_dir = None
     worktrees_to_clean = []

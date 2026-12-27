@@ -2,8 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
 import { t } from "../../i18n";
-import { MessageActions } from "./MessageActions";
-import { moreActions, rewindActions, savePromptActions } from "./ReplyBar";
+import { MessageActions } from "../shell/chat/MessageActions";
+import { moreActions, rewindActions, savePromptActions } from "../shell/chat/ReplyBar";
 import { takeCheckpointTurn } from "../../lib/rewind-checkpoints";
 import { LatestReplyId } from "./latest-message-time";
 
@@ -122,10 +122,33 @@ describe("rewindActions", () => {
     expect(got).toEqual([["u2#0", "继续", "code_and_conversation"]]);
     expect(takeCheckpointTurn("m/s")).toBe(1);
   });
+  it("opens the checkpoint preview dialog when checkpointPreview is provided", () => {
+    const previewed: unknown[] = [];
+    const [rewind] = rewindActions("u2#0", "继续", {
+      block: "",
+      checkpoint: { turn: 1, changed: 2 },
+      checkpointKey: "m/s",
+      checkpointPreview: (...args) => previewed.push(args),
+      run,
+    });
+    const [, choice] = rewind.children as { key: string; confirm?: string; inline?: boolean; onSelect: () => void }[];
+    expect(choice.key).toBe("rewind-code");
+    expect(choice.confirm).toBeUndefined();
+    expect(choice.inline).toBeUndefined();
+    choice.onSelect();
+    expect(previewed).toEqual([["u2#0", "继续", { turn: 1, changed: 2 }]]);
+  });
   it("keeps the legacy code choice when the node has no checkpoint for the message", () => {
     const [rewind] = rewindActions("u1#0", "继续", { block: "", checkpoint: null, run });
     const [, choice] = rewind.children as { key: string; label: string }[];
     expect([choice.key, choice.label]).toEqual(["rewind-code", "回退代码和对话"]);
+  });
+  it("says the checkpoints could not be read on the legacy code choice (#36558)", () => {
+    const [rewind] = rewindActions("u1#0", "继续", { block: "", checkpoint: null, checkpointsUnreadable: true, run });
+    const [, choice] = rewind.children as { key: string; label: string; detail?: string }[];
+    expect([choice.key, choice.label, choice.detail]).toEqual(["rewind-code", "回退代码和对话", "读不到检查点"]);
+    const [readable] = rewindActions("u1#0", "继续", { block: "", checkpoint: null, run });
+    expect((readable.children as { detail?: string }[])[1].detail).toBeUndefined();
   });
   it("offers the checkpoint fork choice only when the Labs fork callback is available", () => {
     const forked: number[] = [];

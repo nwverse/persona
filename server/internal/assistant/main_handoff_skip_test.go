@@ -5,20 +5,24 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"strings"
+	"reflect"
 	"testing"
+	"time"
 
-	"github.com/nwverse/persona/server/internal/conversationlog/logread"
-	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// assistant.main_handoff_skips_background asks the handoff a new main conversation reads (New main chat, the idle
-// rotation) to leave the background rounds out; off (the default) it asks as before, and a node that does not know
-// the flag hands over every round.
-func TestMainHandoffAsksToSkipTheBackgroundRounds(t *testing.T) {
+func mainHandoffCheck(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
+	}
+}
+
+// assistant.main_handoff_skips_background leaves background rounds out; off by default, old nodes return every round.
+func TestDirectionHandoffAsksToSkipTheBackgroundRounds(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
 	var asked []map[string]any
@@ -30,80 +34,65 @@ func TestMainHandoffAsksToSkipTheBackgroundRounds(t *testing.T) {
 		asked = append(asked, p)
 		return mainHandoff{Summary: "the plan so far"}, nil
 	})
-	if h, err := s.prepareMainHandoff(t.Context(), "server", "conv1"); err != nil || h.Summary != "the plan so far" {
-		t.Fatalf("default handoff: %+v %v", h, err)
-	}
+	h, _, err := directionHandoffHost{s}.ReadContext(t.Context(), "server", "conv1")
+	mainHandoffCheck(t, err == nil && h == "the plan so far", "default handoff: %q %v", h, err)
 	setSettings(t, s, func(v *Settings) { v.MainHandoffSkipsBackground = true })
-	if h, err := s.prepareMainHandoff(t.Context(), "server", "conv1"); err != nil || h.Summary != "the plan so far" {
-		t.Fatalf("skipping handoff: %+v %v", h, err)
-	}
-	if len(asked) != 2 {
-		t.Fatalf("handoff reads: %+v", asked)
-	}
-	if _, set := asked[0]["skip_background"]; set {
-		t.Fatalf("off by default, the handoff is asked as before: %+v", asked[0])
-	}
-	if asked[1]["skip_background"] != true || asked[1]["session_id"] != "conv1" {
-		t.Fatalf("on, the handoff is asked to skip the background rounds: %+v", asked[1])
-	}
+	h, _, err = directionHandoffHost{s}.ReadContext(t.Context(), "server", "conv1")
+	mainHandoffCheck(t, err == nil && h == "the plan so far", "skipping handoff: %q %v", h, err)
+	mainHandoffCheck(t, len(asked) == 2, "handoff reads: %+v", asked)
+	_, set := asked[0]["skip_background"]
+	mainHandoffCheck(t, !set, "off by default, the handoff is asked as before: %+v", asked[0])
+	mainHandoffCheck(t, asked[1]["skip_background"] == true && asked[1]["session_id"] == "conv1", "on, the handoff is asked to skip the background rounds: %+v", asked[1])
 }
 
-// handoffItemsStore is a conversationHistoryStore with only stored items, for durable history Handoff.
-type handoffItemsStore struct {
-	conversationHistoryStore
-	rows []logwire.Item
+const mainHandoffKey = "assistant.main_handoff"
+
+func leaveMainHandoff(ctx context.Context, s *Service, h mainHandoff) error {
+	return s.store().PutSetting(ctx, mainHandoffKey, h)
 }
 
-func (h handoffItemsStore) ConversationItems(context.Context, string, string, string, int, int, int, bool) ([]logwire.Item, error) {
-	return h.rows, nil
+// leftMainHandoff is what is stored for the next main conversation.
+func leftMainHandoff(t *testing.T, s *Service) mainHandoff {
+	return grouptest.Read[mainHandoff](t, s.store(), mainHandoffKey)
 }
 
-// The handoff read from the hub's stored history leaves the background rounds out the same way the node does.
-func TestStoredHandoffCanLeaveTheBackgroundRoundsOut(t *testing.T) {
+// mainchat keeps its own record of a handoff; a segment switch and a direction's replacement read the root's. Both are
+// stored and answered by nodes under the same fields: one that only the other has would be dropped on the way through.
+func TestMainHandoffRecordsShareTheirFields(t *testing.T) {
+	at := time.Date(2026, 12, 1, 2, 3, 4, 0, time.UTC)
+	h := mainHandoff{From: "old", MachineID: "server", Until: at, For: "f", FromEngine: "codex", NativeSessionID: "n", TranscriptPath: "/t",
+		FromLauncher: "l", FromModel: "m", Summary: "s", SummarySource: "x", SummaryFallback: "b", OpenTodos: "o", WorkflowProtocols: "w", Partial: true,
+		Older: []prompts.EngineHandoffTranscript{{Engine: "claude", Session: "e", Path: "/e"}},
+		Pick:  &models.ModelPick{MachineID: "server", Launcher: "claude", Model: "p", At: at}}
+	mustDo(t, json.Unmarshal([]byte(`{"recent":[{"role":"user","text":"hi"}]}`), &h))
+	for i, v := 0, reflect.ValueOf(h); i < v.NumField(); i++ {
+		mainHandoffCheck(t, !v.Field(i).IsZero(), "fill %s here and in mainchat's record", v.Type().Field(i).Name)
+	}
 	s := newTestService(t, newFakeHub().withMachine())
-	var rows []logwire.Item
-	for i, it := range []proto.Item{
-		{Role: "user", Kind: proto.KindText, Text: "plan the trip", ClientMsgID: "m1"},
-		{Role: "assistant", Kind: proto.KindText, Text: "Here is a plan."},
-		{Role: "user", Kind: proto.KindText, Text: "check the build task", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
-		{Role: "assistant", Kind: proto.KindToolUse, Text: "tool"},
-		{Role: "assistant", Kind: proto.KindText, Text: "The build task is on track."},
-		{Role: "user", Kind: proto.KindText, Text: "hello from the side", Source: &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "side"}},
-		{Role: "assistant", Kind: proto.KindText, Text: "Answered the side conversation."},
-		{Role: "user", Kind: proto.KindText, Text: "book the hotel", ClientMsgID: "m2"},
-		{Role: "assistant", Kind: proto.KindText, Text: "Booked."},
-	} {
-		it.ID, it.Seq = fmt.Sprintf("i%d", i+1), i+1
-		row, err := logread.Bound(it)
-		if err != nil || !row.Complete {
-			t.Fatalf("item %d: %+v %v", i, row, err)
-		}
-		rows = append(rows, row)
-	}
-	tail := len(rows)
-	// no coverage recorded, so the handoff is read as partial (allowPartial), as it is while the source is offline
-	h := &db.ConversationHistory{MachineID: "server", SessionID: "conv1", History: "h1", TailSeq: &tail, SummaryKnown: true,
-		Summary: "the plan so far"}
-	recent := func(skip bool) string {
-		out, ok := s.durableHistory().Handoff(t.Context(), handoffItemsStore{rows: rows}, h, true, skip)
-		if !ok {
-			t.Fatalf("no handoff (skip %v)", skip)
-		}
-		var got mainHandoff
-		if err := json.Unmarshal(out, &got); err != nil || got.Summary != "the plan so far" || !got.Partial {
-			t.Fatalf("handoff (skip %v): %s %v", skip, out, err)
-		}
-		var texts []string
-		for _, r := range got.Recent {
-			texts = append(texts, r.Text)
-		}
-		return strings.Join(texts, "|")
-	}
-	if got, want := recent(false), "plan the trip|Here is a plan.|check the build task|The build task is on track.|hello from the side|"+
-		"Answered the side conversation.|book the hotel|Booked."; got != want {
-		t.Fatalf("every round:\n got %s\nwant %s", got, want)
-	}
-	if got, want := recent(true), "plan the trip|Here is a plan.|book the hotel|Booked."; got != want {
-		t.Fatalf("the owner's own:\n got %s\nwant %s", got, want)
-	}
+	mustDo(t, leaveMainHandoff(t.Context(), s, h))
+	sess, err := s.mainConversation().Start(t.Context(), StartParams{Launcher: "claude"}) // empty: the handoff waits in it
+	mustDo(t, err)
+	h.For, h.Pick = sess.SessionID, nil
+	var raw json.RawMessage
+	_, err = s.store().Setting(t.Context(), mainHandoffKey, &raw)
+	mainHandoffCheck(t, err == nil && string(raw) == string(mustJSON(h)), "stored %s (%v)\nwant   %s", raw, err, mustJSON(h))
+}
+
+func TestSupersededMainStartKeepsTheNewerSelection(t *testing.T) {
+	ctx, f := t.Context(), newFakeHub().withMachine()
+	s := newTestService(t, f)
+	idleRotationFixture(t, s, f, time.Now().UTC())
+	task, err := s.newTodo(ctx, "Review the draft", "", "conv1", "", true)
+	mustDo(t, err)
+	_, _, err = s.mainConversation().Renew(ctx, true, "conv1")
+	mustDo(t, err)
+	before := leftMainHandoff(t, s)
+	f.mu.Lock()
+	f.beforeAssistantSend = func() { setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID = "chosen", "server" }) }
+	f.mu.Unlock()
+	_, err = s.mainConversation().Start(ctx, StartParams{Text: "Continue"})
+	mustDo(t, err)
+	mainHandoffCheck(t, s.settings(ctx).Main == "chosen", "the start overwrote the selection: %q", s.settings(ctx).Main)
+	mainHandoffCheck(t, before.From == "conv1" && reflect.DeepEqual(leftMainHandoff(t, s), before), "the start consumed the handoff: %+v", leftMainHandoff(t, s))
+	mainHandoffCheck(t, todoNow(s, task.ID).Origin == "conv1", "the start took the task: %q", todoNow(s, task.ID).Origin)
 }

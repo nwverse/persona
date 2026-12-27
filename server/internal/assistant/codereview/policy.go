@@ -68,6 +68,10 @@ func ResolveAutoReviewTarget(reviewCode assistantwire.ModelBinding, explicitRevi
 	return out
 }
 
+// WhyReviewNotConfigured is the fail-open degradation reason when a policy asks for automatic review but no
+// reviewer model is configured; it is an explicit not-configured state, not a failed review attempt.
+const WhyReviewNotConfigured = "方向策略要求自动评审（before_leader），但未配置 review.code 评审模型（已降级交主管验收）" // i18n-ignore: supervisor prompt
+
 // EvaluatePolicy decides whether automated code review should run for a supervised task under a direction policy.
 // When policy is before_leader and no reviewer is configured, EvaluatePolicy fails open with unavailable=true so
 // the task proceeds to pending_review (awaiting_leader) with an explicit unavailable reason instead of stalling.
@@ -79,7 +83,7 @@ func EvaluatePolicy(policy assistantwire.AutoReviewPolicy, configured bool) (sho
 		if configured {
 			return true, false, ""
 		}
-		return false, true, "方向策略要求自动评审（before_leader），但未配置 review.code 评审模型（已降级交主管验收）" // i18n-ignore: supervisor prompt
+		return false, true, WhyReviewNotConfigured
 	default:
 		return configured, false, ""
 	}
@@ -216,10 +220,14 @@ func FormatTodoLineSuffix(in assistantwire.AutoReviewViewInput, fallbackTimeout 
 			deadline := effectiveReviewDeadline(in.StartedAt, in.DeadlineAt, fallbackTimeout)
 			parts = append(parts, fmt.Sprintf("elapsed %s, deadline %s", elapsed, deadline.UTC().Format(time.RFC3339)))
 		}
+		out := " · auto_review_running"
 		if len(parts) > 0 {
-			return " · auto_review_running (" + strings.Join(parts, ", ") + ")"
+			out += " (" + strings.Join(parts, ", ") + ")"
 		}
-		return " · auto_review_running"
+		if in.SameModelWarning {
+			out += " [same_model_review]"
+		}
+		return out
 	}
 	outcome := string(in.Outcome)
 	if outcome == "" {
@@ -233,7 +241,14 @@ func FormatTodoLineSuffix(in assistantwire.AutoReviewViewInput, fallbackTimeout 
 	if in.ReworkRound > 0 {
 		parts = append(parts, fmt.Sprintf("rework_round %d", in.ReworkRound))
 	}
-	return " · auto_review " + strings.Join(parts, ", ")
+	out := " · auto_review " + strings.Join(parts, ", ")
+	if in.RunState == assistantwire.AutoReviewRunStateFailed {
+		out += " [review_failed]"
+	}
+	if in.SameModelWarning {
+		out += " [same_model_review]"
+	}
+	return out
 }
 
 // FormatTodoGetSection formats multi-line auto-review details for todo_get output.
@@ -268,6 +283,9 @@ func FormatTodoGetSection(in assistantwire.AutoReviewViewInput, loc *time.Locati
 		if in.DedupJoined {
 			b.WriteString(" [dedup]")
 		}
+		if in.SameModelWarning {
+			fmt.Fprintf(&b, " same_model_warning=true (reviewer=%s matches worker=%s)", cmp.Or(reviewer, "same launcher"), cmp.Or(reviewerLabel(in.WorkerLauncher, in.WorkerModel), "worker"))
+		}
 		b.WriteString("\n")
 		return b.String()
 	}
@@ -287,6 +305,12 @@ func FormatTodoGetSection(in assistantwire.AutoReviewViewInput, loc *time.Locati
 	}
 	if in.FailureText != "" {
 		fmt.Fprintf(&b, " error=%s", in.FailureText)
+	}
+	if in.SameModelWarning {
+		fmt.Fprintf(&b, " same_model_warning=true (reviewer=%s matches worker=%s)", cmp.Or(reviewer, "same launcher"), cmp.Or(reviewerLabel(in.WorkerLauncher, in.WorkerModel), "worker"))
+	}
+	if in.RunState == assistantwire.AutoReviewRunStateFailed {
+		b.WriteString(` warning="independent automatic review failed; do NOT treat as passed or self-merge"`)
 	}
 	b.WriteString("\n")
 	return b.String()

@@ -1,10 +1,17 @@
 package startfailure
 
 import (
+	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestDedicatedWorkspaceDir(t *testing.T) {
@@ -158,5 +165,188 @@ func TestFreshSince(t *testing.T) {
 	}
 	if FreshForDedicatedReconcile(proto.Session{Status: proto.StatusWorking, UpdatedAt: now.Add(-time.Minute)}, now) {
 		t.Error("stale working session must not be adopted")
+	}
+}
+
+func TestAutoRetryClearsRecordedAttempt(t *testing.T) {
+	cases := []struct {
+		name       string
+		hasAttempt bool
+		recorded   bool
+		unknown    bool
+		want       bool
+	}{
+		{"definite recorded failure clears", true, true, false, true},
+		{"uncertain recorded outcome keeps key", true, true, true, false},
+		{"unrecorded failure keeps key", true, false, false, false},
+		{"no saved attempt has nothing to clear", false, true, false, false},
+	}
+	for _, tc := range cases {
+		if got := AutoRetryClearsRecordedAttempt(tc.hasAttempt, tc.recorded, tc.unknown); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAttemptUnconfirmedAndRecordedStartFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		err           error
+		resultUnknown bool
+		delivered     string
+		wantRecorded  bool
+		wantUnconf    bool
+	}{
+		{
+			name:         "definite recorded timeout failure",
+			err:          &rpc.Error{Message: "timed out", Data: json.RawMessage(`{"idempotency_recorded":true}`)},
+			wantRecorded: true,
+			wantUnconf:   false,
+		},
+		{
+			name:         "definite recorded permission refusal",
+			err:          &rpc.Error{Code: "permission_denied", Message: "denied", Data: json.RawMessage(`{"idempotency_recorded":true}`)},
+			wantRecorded: true,
+			wantUnconf:   false,
+		},
+		{
+			name:         "recorded receipt with delivered unknown stays unconfirmed",
+			err:          &rpc.Error{Message: "timed out", Data: json.RawMessage(`{"idempotency_recorded":true,"delivered":"unknown"}`)},
+			delivered:    "unknown",
+			wantRecorded: true,
+			wantUnconf:   true,
+		},
+		{
+			name:         "recorded start_outcome_unknown stays unconfirmed",
+			err:          &rpc.Error{Code: proto.CodeStartOutcomeUnknown, Message: "unknown", Data: json.RawMessage(`{"idempotency_recorded":true}`)},
+			wantRecorded: true,
+			wantUnconf:   true,
+		},
+		{
+			name:         "recorded deadline without delivered none stays unconfirmed",
+			err:          &rpc.Error{Code: devicewire.CodeDeadline, Message: "deadline", Data: json.RawMessage(`{"idempotency_recorded":true}`)},
+			wantRecorded: true,
+			wantUnconf:   true,
+		},
+		{
+			name:         "recorded deadline with delivered none is confirmed",
+			err:          &rpc.Error{Code: devicewire.CodeDeadline, Message: "deadline", Data: json.RawMessage(`{"idempotency_recorded":true,"delivered":"none"}`)},
+			delivered:    "none",
+			wantRecorded: true,
+			wantUnconf:   false,
+		},
+		{
+			name:         "recorded agy_start_timeout stays unconfirmed",
+			err:          &rpc.Error{Code: proto.CodeAgyStartTimeout, Message: "timeout", Data: json.RawMessage(`{"idempotency_recorded":true}`)},
+			wantRecorded: true,
+			wantUnconf:   true,
+		},
+		{
+			name:         "recorded delivery_unknown stays unconfirmed",
+			err:          &rpc.Error{Code: "delivery_unknown", Message: "uncertain", Data: json.RawMessage(`{"idempotency_recorded":true}`)},
+			wantRecorded: true,
+			wantUnconf:   true,
+		},
+		{
+			name:         "offline error is unconfirmed and unrecorded",
+			err:          apierr.ErrOffline,
+			wantRecorded: false,
+			wantUnconf:   true,
+		},
+		{
+			name:          "resultUnknown flag forces unconfirmed",
+			err:           errors.New("wrapped"),
+			resultUnknown: true,
+			wantRecorded:  false,
+			wantUnconf:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RecordedStartFailure(tc.err); got != tc.wantRecorded {
+				t.Errorf("RecordedStartFailure = %v, want %v", got, tc.wantRecorded)
+			}
+			if got := AttemptUnconfirmed(tc.err, tc.resultUnknown, tc.delivered); got != tc.wantUnconf {
+				t.Errorf("AttemptUnconfirmed = %v, want %v", got, tc.wantUnconf)
+			}
+		})
+	}
+}
+
+func TestSameStartSettlement(t *testing.T) {
+	run1 := &assistantwire.TodoRun{ReopenEpoch: 1, RunEpoch: 1}
+	run2 := &assistantwire.TodoRun{ReopenEpoch: 1, RunEpoch: 2}
+	for _, tc := range []struct {
+		name          string
+		ptTodo, tTodo string
+		ptRun, tRun   *assistantwire.TodoRun
+		ptKey, tKey   string
+		want          bool
+	}{
+		{"matching task run and key", "t1", "t1", run1, run1, "k1", "k1", true},
+		{"matching without keys", "t1", "t1", run1, run1, "", "", true},
+		{"different todo id", "t2", "t1", run1, run1, "k1", "k1", false},
+		{"different run epoch", "t1", "t1", run2, run1, "k1", "k1", false},
+		{"persisted run rejected when caller has nil run", "t1", "t1", run1, nil, "k1", "k1", false},
+		{"different attempt key", "t1", "t1", run1, run1, "k2", "k1", false},
+		{"persisted key cleared while goroutine holds old key", "t1", "t1", run1, run1, "", "k1", false},
+		{"persisted key added while goroutine has none", "t1", "t1", run1, run1, "k2", "", false},
+	} {
+		if got := SameStartSettlement(tc.ptTodo, tc.tTodo, tc.ptRun, tc.tRun, tc.ptKey, tc.tKey); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Every combination of what a retry can learn about the earlier start: only a session no other to-do owns is adopted,
+// refused or, once it has stopped, replaced.
+func TestUnkeyedStartOutcome(t *testing.T) {
+	const pending = "a previous start for this task is still running on Mac; wait for it to settle instead of starting a duplicate"
+	const switching = "a previous start already created session s1 on Mac; inspect or stop it before starting on claude"
+	for _, state := range []proto.StartStatusState{proto.StartStatusPending, proto.StartStatusStarted, proto.StartStatusUnknown} {
+		for _, sid := range []string{"", "s1"} {
+			for _, owner := range []string{"nobody", "this to-do", "another to-do", "a linked to-do", "unreadable"} {
+				for _, stopped := range []bool{false, true} {
+					for _, launcher := range []string{"", "claude"} {
+						wantRow, wantStopped, wantErr := "", false, ""
+						if state == proto.StartStatusPending {
+							wantErr = pending
+						}
+						if state == proto.StartStatusStarted && sid != "" && (owner == "nobody" || owner == "this to-do") {
+							switch {
+							case stopped:
+								wantStopped = true
+							case launcher != "":
+								wantErr = switching
+							default:
+								wantRow = "s1"
+							}
+						}
+						known := func() (map[string]bool, bool) {
+							return map[string]bool{"s1": owner == "a linked to-do"}, owner != "unreadable"
+						}
+						lookup := func(string) proto.Session { // not listed: the row has no id of its own
+							var row proto.Session
+							switch owner {
+							case "this to-do":
+								row.SetCreationID("todo_a")
+							case "another to-do":
+								row.SetCreationID("todo_b")
+							}
+							return row
+						}
+						row, gotStopped, err := UnkeyedStartOutcome(proto.StartStatus{State: state, SessionID: wireids.SessionID(sid)},
+							"todo_a", "Mac", launcher, known, lookup, func(id string) bool { return id == "s1" && stopped })
+						gotErr := ""
+						if err != nil {
+							gotErr = err.Error()
+						}
+						if row.SessionID != wantRow || gotStopped != wantStopped || gotErr != wantErr {
+							t.Errorf("%s %q owned by %s, stopped=%t, launcher=%q: got row %q stopped=%t err=%q, want %q %t %q", state, sid, owner, stopped,
+								launcher, row.SessionID, gotStopped, gotErr, wantRow, wantStopped, wantErr)
+						}
+					}
+				}
+			}
+		}
 	}
 }

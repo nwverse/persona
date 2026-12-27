@@ -614,7 +614,7 @@ func (h *Manager) botMessage(ev botcard.MessageEvent, raw json.RawMessage, since
 	// for server-owned permission proposals. It never broadens legacy typed
 	// answers to plans, permissions or terminal dialogs.
 	content := botcard.ParseContent(msg.MessageType, msg.Content, msg.Mentions)
-	action := h.issueOwnerReplyAction(channel.Feishu, assistantwire.OwnerApprovalProof{
+	action := h.chans.in.actions.Reply(channel.Feishu, assistantwire.OwnerApprovalProof{
 		MessageID: msg.MessageID, ParentID: msg.ParentID, ChatID: msg.ChatID, Text: content.Text,
 	})
 	h.handToAssistant(api, ev, raw, action, "", since, pass, false)
@@ -640,9 +640,9 @@ func (h *Manager) handToAssistant(api botport.Client, ev botcard.MessageEvent, r
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	text := i18n.T(h.userLang(), "hub-bots_chat.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)})
-	if from != "" {
-		// Under the owner's "/ai" message, and only there: were it gone, the note is lost rather than written into a
-		// group that is not the bot's to write in (replyOrSendOpt, no_detour).
+	if from == assistantwire.FeishuFromElsewhere || from == assistantwire.FeishuFromRead {
+		// Under the owner's "/ai" or "/read" message, and only there: were it gone, the note is lost rather than
+		// written into a group that is not the bot's to write in (replyOrSendOpt, no_detour).
 		content := botcard.TextContent(text)
 		if _, _, err := h.replyOrSendOpt(ctx, api, msg.ChatID, msg.MessageID, botcard.TypeText, content, feishuReplyUUIDIn(msg.MessageID, "n", text, false), false, true); err != nil {
 			h.logf("bots: note: %v", err)
@@ -711,13 +711,23 @@ func (h *Manager) botCardAction(ctx context.Context, source botport.Client, appI
 	// The owner pressed it (checked here): the assistant answers the card with this, once (interactions.resolve).
 	action := ""
 	if a.Str("a") == "ix" && a.Str("id") != "" {
-		action = h.issueOwnerAction(channel.Feishu, a.Str("id"))
+		action = h.chans.in.actions.Press(channel.Feishu, a.Str("id"))
 	}
 	var out json.RawMessage
-	// Feishu waits 3 s: share one callbackDeadline across cardChat and the assistant call.
-	press := assistantwire.FeishuAction{Event: raw, Action: action,
-		VerifiedOwnerButton: a.Str("a") == "accept" && a.Str("asked_at") == "" && a.Context.MessageID != "" &&
-			appID != "" && appID == api.AppID() && ctx.Err() == nil && botcard.FromOfficialConnection(ctx)}
+	// Feishu waits 3 s: share one callbackDeadline across cardChat and the assistant call. Only the actions that need
+	// the high-trust owner-button proof carry it; every other action keeps the owner-only/chat checks above.
+	ownerProofBase := a.Context.MessageID != "" && appID != "" && appID == api.AppID() &&
+		ctx.Err() == nil && botcard.FromOfficialConnection(ctx)
+	verifiedOwnerButton := false
+	switch a.Str("a") {
+	case "accept":
+		verifiedOwnerButton = ownerProofBase && a.Str("asked_at") == ""
+	case "pvact":
+		// Persona-view reply buttons are owner-DM only in this slice: require the callback chat to be the owner's
+		// private chat with the bot (groups/topics are refused, never routed without chat/thread ext).
+		verifiedOwnerButton = ownerProofBase && chat == set.Owner.ChatID
+	}
+	press := assistantwire.FeishuAction{Event: raw, Action: action, VerifiedOwnerButton: verifiedOwnerButton}
 	err := h.callAssistantWaitingCtx(ctx, assistantwire.MethodFeishuAction, press, &out, callbackDeadline, feishuCardCallPer)
 	switch {
 	case errors.Is(err, errAssistantOffline):
@@ -1040,7 +1050,12 @@ const feishuPlainTextFallbackMaxBytes = 30000
 //  1. strip img elements and retry as a card (if any img elements were present),
 //  2. strip open_url link buttons and retry as a card (if any link buttons were present),
 //  3. fall back to PostMarkdown rich text,
-//  4. if rich text is also refused for content/parameter validation (PostRejected), fall back to plain text.
+//  4. if rich text is also refused for content/parameter validation (PostRejected), fall back to plain text
+//     with `<at>` mention tags neutralized so prose cannot trigger `@all` or unintended mentions.
+//
+// If delivery hits a gateway empty HTTP 403 (GatewayEmpty403) and QuoteInlineCode(fallback) rewrites inline
+// backtick spans without altering `<at>` tags, it retries once via rich text (falling back to neutralized
+// plain text only if PostRejected) under an independent derived idempotency key.
 func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, chatID, replyTo, card, fallback, key string, inThread, noDetour bool) (string, error) {
 	key = cutUTF8(key, feishuMaxUUID-4)
 	uuidFor := func(kind, content string) string {
@@ -1072,22 +1087,75 @@ func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, c
 		}
 		return id, err
 	}
+	sendPlainText := func(text, kind string) (string, error) {
+		plain := botcard.NeutralizeLarkAtTags(text)
+		if len(plain) > feishuPlainTextFallbackMaxBytes {
+			plain = cutUTF8(plain, feishuPlainTextFallbackMaxBytes) + "…"
+		}
+		return send(botcard.TypeText, botcard.TextContent(plain), uuidFor(kind, plain))
+	}
+	recoverEmpty403 := func(origErr error, plainOnly bool) (string, error) {
+		quoted, ok := botcard.QuoteInlineCode(fallback)
+		if !ok {
+			return "", origErr
+		}
+		h.logf("bots: delivery refused with empty HTTP 403 (%v); retrying once with quoted inline code", origErr)
+		if plainOnly {
+			id, plainErr := sendPlainText(quoted, "q")
+			if plainErr != nil {
+				h.logf("bots: quoted plain text recovery failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
+			}
+			return id, plainErr
+		}
+		id, postErr := send(botcard.TypePost, botcard.PostMarkdown(quoted), uuidFor("q", quoted))
+		if postErr == nil {
+			return id, nil
+		}
+		if botcard.PostRejected(postErr) {
+			h.logf("bots: quoted rich text recovery refused (code=%d: %v); sending it as plain text", botcard.ErrorCode(postErr), postErr)
+			id, plainErr := sendPlainText(quoted, "p")
+			if plainErr != nil {
+				h.logf("bots: quoted plain text recovery failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
+			}
+			return id, plainErr
+		}
+		h.logf("bots: quoted rich text recovery failed (code=%d: %v)", botcard.ErrorCode(postErr), postErr)
+		return id, postErr
+	}
 	id, err := send(botcard.TypeInteractive, card, uuidFor("c", card))
-	if err == nil || !botcard.CardRejected(err) {
+	if err == nil {
+		return id, nil
+	}
+	if !botcard.CardRejected(err) {
+		if botcard.GatewayEmpty403(err) {
+			return recoverEmpty403(err, false)
+		}
 		return id, err
 	}
 	if strippedImg, ok := botcard.StripImages(card); ok {
 		h.logf("bots: card refused (code=%d: %v); retrying without images", botcard.ErrorCode(err), err)
 		card = strippedImg
 		id, err = send(botcard.TypeInteractive, card, uuidFor("i", card))
-		if err == nil || !botcard.CardRejected(err) {
+		if err == nil {
+			return id, nil
+		}
+		if !botcard.CardRejected(err) {
+			if botcard.GatewayEmpty403(err) {
+				return recoverEmpty403(err, false)
+			}
 			return id, err
 		}
 	}
 	if stripped, ok := botcard.StripLinkButtons(card); ok {
 		h.logf("bots: card refused (code=%d: %v); retrying without link buttons", botcard.ErrorCode(err), err)
 		id, err = send(botcard.TypeInteractive, stripped, uuidFor("s", stripped))
-		if err == nil || !botcard.CardRejected(err) {
+		if err == nil {
+			return id, nil
+		}
+		if !botcard.CardRejected(err) {
+			if botcard.GatewayEmpty403(err) {
+				return recoverEmpty403(err, false)
+			}
 			return id, err
 		}
 	}
@@ -1101,15 +1169,18 @@ func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, c
 	}
 	if botcard.PostRejected(err) {
 		h.logf("bots: rich text fallback refused (code=%d: %v); sending it as plain text", botcard.ErrorCode(err), err)
-		plain := fallback
-		if len(plain) > feishuPlainTextFallbackMaxBytes {
-			plain = cutUTF8(plain, feishuPlainTextFallbackMaxBytes) + "…"
+		id, plainErr := sendPlainText(fallback, "t")
+		if plainErr == nil {
+			return id, nil
 		}
-		id, plainErr := send(botcard.TypeText, botcard.TextContent(plain), uuidFor("t", plain))
-		if plainErr != nil {
-			h.logf("bots: plain text fallback failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
+		if botcard.GatewayEmpty403(plainErr) {
+			return recoverEmpty403(plainErr, true)
 		}
+		h.logf("bots: plain text fallback failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
 		return id, plainErr
+	}
+	if botcard.GatewayEmpty403(err) {
+		return recoverEmpty403(err, false)
 	}
 	h.logf("bots: rich text fallback failed (code=%d: %v)", botcard.ErrorCode(err), err)
 	return id, err

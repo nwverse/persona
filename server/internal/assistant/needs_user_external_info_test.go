@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -330,7 +331,6 @@ func TestInboxAndThreadAndPrereqSignalsWakeDuringNeedsUser(t *testing.T) {
 	t.Run("linked inbox item wakes supervisor without bypassing to agent", func(t *testing.T) {
 		ctx := context.Background()
 		s, f, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
-		f.inbox = newFakeInbox()
 		turnInboxSignalsOn(t, s)
 		beforeNotices := len(f.notices())
 		beforeAgentSent := len(sentToAgent(f))
@@ -351,6 +351,20 @@ func TestInboxAndThreadAndPrereqSignalsWakeDuringNeedsUser(t *testing.T) {
 		}
 		if got := askOf(s, todo.ID); got == nil || !got.AcceptedAt.IsZero() || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
 			t.Fatalf("inbox wake mutated needs_user state or card: %+v", got)
+		}
+	})
+
+	t.Run("a linked thread of a PR the task does not deliver stays quiet", func(t *testing.T) {
+		s, _, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
+		turnInboxSignalsOn(t, s)
+		holdDigest(s)
+		it := linkedItem(s, "github:pr12", todo.ID, "c1", "Please rebase onto main.", 1)
+		s.inbox.mu.Lock()
+		it.Source, it.Connector = "github", &InboxConnector{Thread: "example/app#12", URL: "https://github.com/example/app/pull/12"}
+		s.inbox.mu.Unlock()
+		s.superviseInbox(context.Background(), []*InboxItem{it}, map[*InboxItem]bool{it: true})
+		if got := pendingKinds(s, todo.ID); slices.ContainsFunc(got, func(k string) bool { return strings.HasPrefix(k, sigNeedsUserExternalInfo) }) {
+			t.Fatalf("a comment on another task's PR woke the needs_user supervisor: %v", got)
 		}
 	})
 

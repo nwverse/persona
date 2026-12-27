@@ -1,7 +1,8 @@
 // Package compactbeforeinput owns the managed-assistant pre-input compaction gate. When a send asks for
 // compact_if_full and the conversation is demonstrably nearly full, it starts the runtime's own compaction and waits
 // for that generation to settle before the caller writes the user's text. It also holds the unattended idle
-// compaction decision and its bounded wait.
+// compaction decision and its bounded wait. Antigravity pre-input, idle and manager-triggered
+// compactions share the same account cooldown and recovery probe.
 //
 // The package is deliberately free of node internals: the root node adapts *Node and *assistantProc to Gate, so the
 // decision, waiting and retry classification can be tested with fakes and moved without touching the runtime.
@@ -17,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,7 +35,7 @@ const (
 // transientFailureMarkers are provider/runtime errors worth one later retry. The match is case-insensitive against
 // the recorded compaction error.
 var transientFailureMarkers = []string{
-	"summarization produced empty response", "502", "503", "504", "529", "upstream", "timeout", "deadline exceeded",
+	"summarization produced empty response", "upstream", "timeout", "deadline exceeded",
 	"overloaded", "connection reset", "eof", "bad gateway",
 }
 
@@ -161,6 +163,9 @@ func RetryEligible(retried bool, attemptStartedAt time.Time, run *proto.Compacti
 		return false
 	}
 	failure := strings.ToLower(run.Error)
+	if httpstatus.Has(failure, "502", "503", "504", "529") {
+		return true
+	}
 	for _, marker := range transientFailureMarkers {
 		if strings.Contains(failure, marker) {
 			return true

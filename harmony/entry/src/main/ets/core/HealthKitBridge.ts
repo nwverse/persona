@@ -2,6 +2,8 @@
  * Pure-TS bridge models, payload converters, and localization key helpers for Huawei Health Service Kit sync.
  */
 
+import { sha256Hex } from './DraftSha256.ts';
+
 export type HealthKitSyncState = 'unavailable' | 'unauthorized' | 'ready' | 'syncing' | 'error';
 
 export interface HealthKitDailySummaryInput {
@@ -46,13 +48,245 @@ export interface HealthKitWorkoutPayload {
   endedAt: string;
 }
 
-function clampNonNegative(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0;
-  return value;
+export const MAX_DAILY_STEPS: number = 250_000;
+export const MAX_DAILY_CALORIES_KCAL: number = 25_000;
+export const MAX_DAILY_ACTIVE_MINUTES: number = 1_440;
+export const MAX_DAILY_WORKOUT_COUNT: number = 50;
+export const MAX_DAILY_WATER_ML: number = 20_000;
+export const MAX_DAILY_PROTEIN_GRAMS: number = 1_000;
+export const MAX_DAILY_DISTANCE_METERS: number = 250_000;
+export const MAX_WORKOUT_DURATION_MS: number = 24 * 60 * 60 * 1000;
+export const MAX_WATCHED_SAMPLES_PER_TYPE: number = 512;
+
+export interface HealthDailyActivitySampleDelta {
+  steps: number;
+  distanceMeters: number;
+  caloriesKcal: number;
+  hasValidMetric: boolean;
 }
 
-function clampNonNegativeInt(value: number | undefined): number {
-  return Math.floor(clampNonNegative(value));
+export interface HealthSyncCursor {
+  id: string;
+  endMs: number;
+}
+
+export interface HealthWatchedSampleLike extends HealthSyncCursor {
+  json: Record<string, Object>;
+}
+
+export function compareHealthCursor(a: HealthSyncCursor, b: HealthSyncCursor): number {
+  if (a.endMs !== b.endMs) return a.endMs - b.endMs;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** Select an oldest-first page without moving the committed cursor. The ID breaks ties
+ * when a page boundary splits multiple samples at the same millisecond. A caller
+ * reconciling a retention window can also supply its known IDs for late arrivals. */
+export function nextHealthSyncBatch<T extends HealthSyncCursor>(
+  samples: readonly T[],
+  cursor: HealthSyncCursor,
+  throughMs: number,
+  limit: number = MAX_WATCHED_SAMPLES_PER_TYPE,
+  retainedIds?: Set<string>
+): T[] {
+  if (!Number.isSafeInteger(throughMs) || !Number.isSafeInteger(cursor.endMs) || cursor.endMs < 0 ||
+    typeof cursor.id !== 'string' || throughMs < cursor.endMs || !Number.isSafeInteger(limit) || limit < 1) return [];
+  const byId = new Map<string, T>();
+  for (const sample of samples) {
+    if (!sample || !Number.isSafeInteger(sample.endMs) || sample.endMs <= 0 || sample.endMs > throughMs ||
+      typeof sample.id !== 'string' || !sample.id || sample.id.trim() !== sample.id ||
+      sample.id === cursor.id || (retainedIds ? retainedIds.has(sample.id) : compareHealthCursor(sample, cursor) <= 0)) continue;
+    const prior = byId.get(sample.id);
+    if (!prior || prior.endMs < sample.endMs) byId.set(sample.id, sample);
+  }
+  const ordered = Array.from(byId.values());
+  ordered.sort((a: T, b: T): number => {
+    // A replay of an over-capacity window must not starve forward progress.
+    const aLate = compareHealthCursor(a, cursor) <= 0;
+    const bLate = compareHealthCursor(b, cursor) <= 0;
+    if (aLate !== bLate) return aLate ? 1 : -1;
+    return aLate ? compareHealthCursor(b, a) : compareHealthCursor(a, b);
+  });
+  return ordered.slice(0, Math.min(limit, MAX_WATCHED_SAMPLES_PER_TYPE));
+}
+
+function clampNonNegative(value: number | undefined, max: number = Number.MAX_SAFE_INTEGER): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 0;
+  return Math.min(max, value);
+}
+
+function clampNonNegativeInt(value: number | undefined, max: number = Number.MAX_SAFE_INTEGER): number {
+  return Math.floor(clampNonNegative(value, max));
+}
+
+export function isValidHealthCalendarDate(dateStr: string | undefined | null): boolean {
+  if (typeof dateStr !== 'string') return false;
+  const trimmed = dateStr.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || year < 1970 || year > 2200) return false;
+  if (!Number.isInteger(month) || month < 1 || month > 12) return false;
+  if (!Number.isInteger(day) || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return check.getUTCFullYear() === year &&
+    (check.getUTCMonth() + 1) === month &&
+    check.getUTCDate() === day;
+}
+
+export function isDemoHealthScope(scope: string | undefined | null): boolean {
+  const clean = typeof scope === 'string' ? scope.trim().toLowerCase() : '';
+  return clean === 'demo' || clean.startsWith('demo:') || clean.startsWith('demo/');
+}
+
+export function sanitizeHealthScopeKey(scope: string | undefined | null): string {
+  if (typeof scope !== 'string') return 'default';
+  const cleaned = scope.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  // RDB keys and in-memory queues must keep the complete, canonical scope.
+  return cleaned || 'default';
+}
+
+export const LEGACY_CONSENT_LIMIT: number = 128;
+const OPT_IN_PREFIX: string = 'opt_in:';
+const AUTO_WORKOUT_REPORTS_PREFIX: string = 'auto_workout_reports:';
+
+function compactHealthOwner(hubId: string): string {
+  return 'v2:' + sha256Hex(hubId).slice(0, 32) + ':';
+}
+
+/** Keep existing unambiguous keys. For overflow, index by owner and hash the full tuple
+ * separately so Forget can find inactive managers without conflating their consent. */
+export function healthConsentKey(scope: string, workoutReports: boolean): string {
+  const prefix = workoutReports ? AUTO_WORKOUT_REPORTS_PREFIX : OPT_IN_PREFIX;
+  const clean = sanitizeHealthScopeKey(scope);
+  if (clean.length <= LEGACY_CONSENT_LIMIT) return prefix + clean;
+  const fields = JSON.parse(clean) as string[];
+  if (!Array.isArray(fields) || fields.length !== 2 || typeof fields[0] !== 'string' || typeof fields[1] !== 'string') {
+    throw new Error('invalid_health_scope');
+  }
+  return prefix + compactHealthOwner(fields[0]) + sha256Hex(clean).slice(0, 32);
+}
+
+export function matchesHealthConsentKey(key: string, hubId: string): boolean {
+  let scope: string;
+  if (key.startsWith(OPT_IN_PREFIX)) scope = key.slice(OPT_IN_PREFIX.length);
+  else if (key.startsWith(AUTO_WORKOUT_REPORTS_PREFIX)) scope = key.slice(AUTO_WORKOUT_REPORTS_PREFIX.length);
+  else return false;
+  if (scope.startsWith('v2:')) return scope.startsWith(compactHealthOwner(hubId));
+  const owner = '[' + JSON.stringify(hubId) + ',';
+  // Legacy truncation can even lose the owner delimiter. Never read that ambiguous
+  // consent for a new tuple; discard it on Forget of any possible owner.
+  return scope.startsWith(owner) || (owner.length > LEGACY_CONSENT_LIMIT && scope === owner.slice(0, LEGACY_CONSENT_LIMIT));
+}
+
+/**
+ * Clock-skew safe refresh staleness check: recovers cleanly if `nowMs < lastRefreshMs`.
+ */
+export function utf8HealthByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+export function isHealthSnapshotRefreshDue(
+  lastRefreshMs: number,
+  nowMs: number,
+  refreshIntervalMs: number
+): boolean {
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
+  const safeLast = Number.isFinite(lastRefreshMs) && lastRefreshMs > 0 ? lastRefreshMs : 0;
+  const safeInterval = Number.isFinite(refreshIntervalMs) && refreshIntervalMs > 0 ? refreshIntervalMs : 0;
+  if (safeLast <= 0) return true;
+  if (safeNow < safeLast) return true;
+  return (safeNow - safeLast) >= safeInterval;
+}
+
+/**
+ * Normalizes a single Huawei Health `dailyActivities` sample point, rejecting negative/NaN
+ * fields and converting small calories (`cal`) to `kcal`.
+ */
+export function normalizeDailyActivitySample(fields: Record<string, Object> | undefined | null): HealthDailyActivitySampleDelta {
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+    return { steps: 0, distanceMeters: 0, caloriesKcal: 0, hasValidMetric: false };
+  }
+  const stepRaw = fields['step'];
+  const distRaw = fields['distance'];
+  const calRaw = fields['calorie'];
+  let steps = 0;
+  let distanceMeters = 0;
+  let caloriesKcal = 0;
+  let hasValidMetric = false;
+  if (typeof stepRaw === 'number' && Number.isFinite(stepRaw) && stepRaw >= 0) {
+    steps = Math.round(Math.min(MAX_DAILY_STEPS, stepRaw));
+    hasValidMetric = true;
+  }
+  if (typeof distRaw === 'number' && Number.isFinite(distRaw) && distRaw >= 0) {
+    distanceMeters = Math.round(Math.min(MAX_DAILY_DISTANCE_METERS, distRaw) * 10) / 10;
+    hasValidMetric = true;
+  }
+  if (typeof calRaw === 'number' && Number.isFinite(calRaw) && calRaw >= 0) {
+    caloriesKcal = Math.round(Math.min(MAX_DAILY_CALORIES_KCAL, calRaw / 1000) * 10) / 10;
+    hasValidMetric = true;
+  }
+  return {
+    steps: steps,
+    distanceMeters: distanceMeters,
+    caloriesKcal: caloriesKcal,
+    hasValidMetric: hasValidMetric
+  };
+}
+
+/**
+ * Deduplicates watched wearable samples by non-empty `id` (keeping the latest `endMs`),
+ * sorts chronologically by `endMs`, and retains the newest `maxCount` records.
+ */
+export function dedupeAndSortWatchedSamples<T extends HealthWatchedSampleLike>(
+  samples: readonly T[],
+  maxCount: number = MAX_WATCHED_SAMPLES_PER_TYPE
+): T[] {
+  const cap = Math.max(1, Math.floor(maxCount));
+  const byId = new Map<string, T>();
+  const anonymous: T[] = [];
+  for (let i = 0; i < samples.length; i++) {
+    const item = samples[i];
+    if (!item || !Number.isFinite(item.endMs)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id) {
+      anonymous.push(item);
+      continue;
+    }
+    const prev = byId.get(id);
+    if (!prev || item.endMs >= prev.endMs) {
+      byId.set(id, item);
+    }
+  }
+  const merged: T[] = Array.from(byId.values()).concat(anonymous);
+  merged.sort((a: T, b: T): number => {
+    if (a.endMs !== b.endMs) return a.endMs - b.endMs;
+    const aId = typeof a.id === 'string' ? a.id : '';
+    const bId = typeof b.id === 'string' ? b.id : '';
+    return aId < bId ? -1 : aId > bId ? 1 : 0;
+  });
+  return merged.length > cap ? merged.slice(merged.length - cap) : merged;
 }
 
 export function formatHealthKitDate(timestampMs: number): string {
@@ -66,17 +300,17 @@ export function formatHealthKitDate(timestampMs: number): string {
 
 export function buildHealthKitDailySummary(input: HealthKitDailySummaryInput): HealthKitDailySummary {
   const updatedAt = clampNonNegativeInt(input.updatedAt);
-  const dateRaw = typeof input.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.date.trim())
-    ? input.date.trim()
+  const dateRaw = isValidHealthCalendarDate(input.date)
+    ? (input.date as string).trim()
     : formatHealthKitDate(updatedAt || Date.now());
   return {
     date: dateRaw,
-    steps: clampNonNegativeInt(input.steps),
-    calories: Math.round(clampNonNegative(input.calories)),
-    activeMinutes: clampNonNegativeInt(input.activeMinutes),
-    workoutCount: clampNonNegativeInt(input.workoutCount),
-    waterMl: Math.round(clampNonNegative(input.waterMl)),
-    proteinGrams: Math.round(clampNonNegative(input.proteinGrams) * 10) / 10,
+    steps: clampNonNegativeInt(input.steps, MAX_DAILY_STEPS),
+    calories: Math.round(clampNonNegative(input.calories, MAX_DAILY_CALORIES_KCAL)),
+    activeMinutes: clampNonNegativeInt(input.activeMinutes, MAX_DAILY_ACTIVE_MINUTES),
+    workoutCount: clampNonNegativeInt(input.workoutCount, MAX_DAILY_WORKOUT_COUNT),
+    waterMl: Math.round(clampNonNegative(input.waterMl, MAX_DAILY_WATER_ML)),
+    proteinGrams: Math.round(clampNonNegative(input.proteinGrams, MAX_DAILY_PROTEIN_GRAMS) * 10) / 10,
     updatedAt: updatedAt
   };
 }
@@ -116,11 +350,16 @@ export function toHealthKitWorkoutPayload(
   if (!Number.isFinite(startedMs) || startedMs <= 0 || !Number.isFinite(endedMs) || endedMs < startedMs) {
     return undefined;
   }
-  const effectiveDurationMs = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : (endedMs - startedMs);
+  const hasExplicitDuration = Number.isFinite(durationMs) && durationMs > 0;
+  const rawSpanMs = endedMs - startedMs;
+  if (!hasExplicitDuration && rawSpanMs > MAX_WORKOUT_DURATION_MS) {
+    return undefined;
+  }
+  const effectiveDurationMs = Math.min(MAX_WORKOUT_DURATION_MS, hasExplicitDuration ? durationMs : rawSpanMs);
   return {
     sportType: Math.floor(sportType),
-    durationMin: Math.max(1, Math.round(effectiveDurationMs / 60000)),
-    calories: Math.round(clampNonNegative(calories)),
+    durationMin: Math.min(MAX_DAILY_ACTIVE_MINUTES, Math.max(1, Math.round(effectiveDurationMs / 60000))),
+    calories: Math.round(clampNonNegative(calories, MAX_DAILY_CALORIES_KCAL)),
     startedAt: new Date(startedMs).toISOString(),
     endedAt: new Date(endedMs).toISOString()
   };

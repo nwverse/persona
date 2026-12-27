@@ -14,9 +14,9 @@ vi.hoisted(() => {
 });
 import { setSidebarCollapsed } from "../lib/layout";
 import { reset } from "../lib/store";
-import { clearBinding, resetAllBindings, setBinding, setShortcutEnabled } from "../lib/shortcuts";
+import { clearBinding, resetAllBindings, setBinding, setShortcutEnabled } from "../lib/shortcuts-edit";
 import { useShortcuts } from "../lib/use-shortcuts";
-import { Sidebar, SidebarRail } from "./Sidebar";
+import { Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -49,6 +49,8 @@ afterEach(() => {
 
 describe("the main chat in the sidebar's head", () => {
   it("sits in the head above the scrolling list, beside the assistant's menu and search, before the pages", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home"]));
+    localStorage.setItem("sidebar.pages", JSON.stringify({ order: [], shown: ["home"], hidden: [] }));
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const list = host.querySelector<HTMLElement>("[data-sidebar-rows]")!;

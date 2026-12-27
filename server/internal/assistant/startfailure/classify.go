@@ -62,7 +62,12 @@ func Classify(o Observation) Fact {
 	}
 	if p, ok := workspaceProblem(o.err); ok && p != "" {
 		// A workspace diagnostic can quote any underlying launcher error.
-		if p == "operation_unknown" {
+		switch p {
+		case "invalid_input", "not_ready", "unsupported", "identity_mismatch", "result_mismatch",
+			"invalid_path", "path_symlink", "path_conflict", "local_objects_missing",
+			"workspace_drift", "git_layout_mismatch":
+			return Fact{kind: KindRequestRejected(), evidence: EvidenceStructured()}
+		case "operation_unknown":
 			return Fact{kind: KindWorkspaceUnknown(), evidence: EvidenceStructured()}
 		}
 		return Fact{evidence: EvidenceStructured()}
@@ -170,12 +175,15 @@ func codedFact(code, where, problem string) Fact {
 				f.problem = ProblemPermissionDenied()
 			}
 		}
-	case proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.TurnErrorNotLoggedIn:
+	case proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn, proto.TurnErrorNotLoggedIn:
 		f.kind = KindSignedOut()
-		if code == proto.CodeClaudeNotLoggedIn {
+		switch code {
+		case proto.CodeClaudeNotLoggedIn:
 			f.command = CommandClaude()
-		} else if code == proto.CodeCodexNotLoggedIn {
+		case proto.CodeCodexNotLoggedIn:
 			f.command = CommandCodex()
+		case proto.CodeAgyNotLoggedIn:
+			f.command = CommandAgy()
 		}
 	case proto.TurnErrorAuthFailed:
 		f.kind = KindAuth()
@@ -189,9 +197,11 @@ func codedFact(code, where, problem string) Fact {
 		f.kind = KindUpstreamUnavailable()
 	case "bad_request", "codex_needs_prompt", "codex_resume", "codex_read_only", "orca_resume", "open_elsewhere",
 		"runtime_session", "native_archive_failed", "native_archive_busy", "native_archive_live", proto.CodeResumeUnknown,
-		"identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable,
+		"identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryUnavailable,
 		proto.CodeCodexInvalidConfigModel, proto.CodeNodeOutdated, proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeModelNotOffered,
-		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive:
+		"visitor_ownership_unavailable", "visitor_unsupported", "visitor_system_unsupported", "visitor_session_mismatch", "visitor_start_unconfirmed",
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive, "task_workspace_busy",
+		"backend_workspace_unsupported", "backend_workspace_start_refused", "codex_writable_symlink", proto.CodeCodexEffortTerminal:
 		f.kind = KindRequestRejected()
 	default:
 		if strings.HasPrefix(code, "codex_takeover_") {

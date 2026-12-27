@@ -2,7 +2,8 @@
 // Aligns strictly with server/internal/assistant/uiplacements/uiplacementshttp/recommendation.go.
 // Keeps core reply delivery (`core/inbox.reply-delivery`), Done / Move back, and the overflow `⋯` trigger host-protected.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { resolveRegionPlacements, type ReleasedRegionSpec } from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -14,6 +15,7 @@ export const INBOX_OPEN_SOURCE = "core/inbox.open-source" satisfies WebUIPlaceme
 export const INBOX_HAND_OFF = "core/inbox.hand-off" satisfies WebUIPlacementEntryID;
 export const INBOX_DETAIL_STATUS = "core/inbox.detail-status" satisfies WebUIPlacementEntryID;
 export const INBOX_REPLY_QUOTE = "core/inbox.reply-quote" satisfies WebUIPlacementEntryID;
+export const INBOX_HANDOFF_IMAGES = "core/inbox.handoff-images" satisfies WebUIPlacementEntryID;
 
 export const INBOX_DETAIL_TOOLBAR_ENTRY_IDS = [
   INBOX_LINK_TASK,
@@ -22,6 +24,7 @@ export const INBOX_DETAIL_TOOLBAR_ENTRY_IDS = [
   INBOX_HAND_OFF,
   INBOX_DETAIL_STATUS,
   INBOX_REPLY_QUOTE,
+  INBOX_HANDOFF_IMAGES,
 ] as const satisfies readonly WebUIPlacementEntryID[];
 
 export type InboxDetailToolbarEntryID = (typeof INBOX_DETAIL_TOOLBAR_ENTRY_IDS)[number];
@@ -48,6 +51,7 @@ export const inboxDetailToolbarPlacementBinding = {
     [INBOX_HAND_OFF]: { defaultVisibility: "more" as UIPlacementVisibility },
     [INBOX_DETAIL_STATUS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [INBOX_REPLY_QUOTE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [INBOX_HANDOFF_IMAGES]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -72,6 +76,8 @@ export interface ProjectedInboxDetailToolbar {
   showDetailStatus: boolean;
   /** Whether message quote-reply triggers (`onReply` / quote chip) are visible. */
   showReplyQuote: boolean;
+  /** Whether the hand-off composer's image attachment and image-only send buttons are visible. */
+  showHandoffImages: boolean;
   limit?: number;
 }
 
@@ -93,6 +99,20 @@ function bundledFallback(formFactor: UIPlacementFormFactor): ProjectedInboxDetai
     visibility,
     showDetailStatus: visibility[INBOX_DETAIL_STATUS] !== "hidden",
     showReplyQuote: visibility[INBOX_REPLY_QUOTE] !== "hidden",
+    showHandoffImages: visibility[INBOX_HANDOFF_IMAGES] !== "hidden",
+  };
+}
+
+export function releasedInboxDetailToolbarSpec(
+  formFactor: UIPlacementFormFactor,
+): ReleasedRegionSpec<InboxDetailToolbarEntryID> {
+  return {
+    regionId: INBOX_DETAIL_TOOLBAR_REGION,
+    countRule: "overflow",
+    entries: INBOX_DETAIL_TOOLBAR_ENTRY_IDS.map((id) => ({
+      id,
+      visibility: defaultVisibilityFor(id, formFactor),
+    })),
   };
 }
 
@@ -102,17 +122,13 @@ export function projectInboxDetailToolbar(
   formFactor: UIPlacementFormFactor,
 ): ProjectedInboxDetailToolbar {
   if (!placements) return bundledFallback(formFactor);
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === INBOX_DETAIL_TOOLBAR_REGION);
-  if (!bucket?.entries?.length) return bundledFallback(formFactor);
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedInboxDetailToolbarSpec(formFactor));
+  if (!resolved.fromServerResolved && !resolved.live) return bundledFallback(formFactor);
 
   const liveById = new Map<InboxDetailToolbarEntryID, UIPlacementVisibility>();
   const liveOrder: InboxDetailToolbarEntryID[] = [];
-  for (const entry of bucket.entries) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility || !KNOWN_IDS.has(entry.id)) continue;
+  for (const entry of resolved.entries) {
+    if (!KNOWN_IDS.has(entry.id)) continue;
     const id = entry.id as InboxDetailToolbarEntryID;
     if (!liveById.has(id)) liveOrder.push(id);
     liveById.set(id, entry.visibility);
@@ -145,11 +161,14 @@ export function projectInboxDetailToolbar(
   }
 
   const visibility = {} as Record<InboxDetailToolbarEntryID, UIPlacementVisibility>;
+  const visibilityById = new Map<InboxDetailToolbarEntryID, UIPlacementVisibility>();
   for (const id of INBOX_DETAIL_TOOLBAR_ENTRY_IDS) {
-    visibility[id] = liveById.get(id) ?? defaultVisibilityFor(id, formFactor);
+    const resolvedVis = liveById.get(id) ?? defaultVisibilityFor(id, formFactor);
+    visibility[id] = resolvedVis;
+    visibilityById.set(id, resolvedVis);
   }
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
+  const cap = resolved.limit !== undefined && resolved.limit >= 0 ? resolved.limit : undefined;
   const pinnedHeader: InboxDetailHeaderEntryID[] = [];
   const spilledHeader: InboxDetailHeaderEntryID[] = [];
   const explicitMoreHeader: InboxDetailHeaderEntryID[] = [];
@@ -174,8 +193,9 @@ export function projectInboxDetailToolbar(
     pinnedHeader,
     moreHeader: [...spilledHeader, ...explicitMoreHeader],
     visibility,
-    showDetailStatus: visibility[INBOX_DETAIL_STATUS] !== "hidden",
-    showReplyQuote: visibility[INBOX_REPLY_QUOTE] !== "hidden",
-    limit: bucket.limit,
+    showDetailStatus: visibilityById.get(INBOX_DETAIL_STATUS) !== "hidden",
+    showReplyQuote: visibilityById.get(INBOX_REPLY_QUOTE) !== "hidden",
+    showHandoffImages: visibilityById.get(INBOX_HANDOFF_IMAGES) !== "hidden",
+    limit: resolved.limit,
   };
 }

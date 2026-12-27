@@ -1,28 +1,19 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func confirmedMissingFlag(err error) bool {
-	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != codeNotFound || len(re.Data) == 0 {
-		return false
-	}
-	var data struct {
-		ConfirmedMissing bool `json:"confirmed_missing"`
-	}
-	return json.Unmarshal(re.Data, &data) == nil && data.ConfirmedMissing
-}
 
 func TestSessionInfoReturnsStructuredNotFoundReasons(t *testing.T) {
 	n, home := testNode(t)
@@ -134,11 +125,11 @@ func TestRuntimeForMarksConfirmedMissingAndVetoesLocalAgyHold(t *testing.T) {
 	n.mu.Lock()
 	n.agents["agy-w1-p1"] = host.Agent{
 		Agent: agyAgent, PaneID: "w1:p1", AgentStatus: proto.StatusWorking,
-		AgentSession: &host.AgentSession{Source: agyPresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
+		AgentSession: &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
 	}
 	n.agents["agy-w2-p2"] = host.Agent{
 		Agent: agyAgent, PaneID: "w2:p2", AgentStatus: proto.StatusWorking,
-		AgentSession: &host.AgentSession{Source: agyPresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
+		AgentSession: &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: paneUUID},
 	}
 	n.mu.Unlock()
 

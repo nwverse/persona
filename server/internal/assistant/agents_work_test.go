@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -443,6 +444,16 @@ func TestTriageOff(t *testing.T) {
 	}
 }
 
+func waitForTriage(t *testing.T, s *Service, sid string) {
+	t.Helper()
+	key := [2]string{"box", sid}
+	waitFor(t, "triage of "+sid, func() bool {
+		s.work.mu.Lock()
+		defer s.work.mu.Unlock()
+		return !s.work.triaging[key] && s.work.entries[key] != nil
+	})
+}
+
 // Turns that ended while the manager could not hear of them are triaged when it looks.
 func TestBackfillTriagesUnread(t *testing.T) {
 	s, f := workService(t)
@@ -454,14 +465,7 @@ func TestBackfillTriagesUnread(t *testing.T) {
 	seen.UpdatedAt, seen.State = time.Now().Add(-time.Hour), proto.StateIdle
 	f.setSessions("box", c, old, seen)
 	s.workTick(context.Background(), time.Now())
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, ok := s.workEntry([2]string{"box", "s1"}); ok {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatal("recent unread turn not triaged")
-		}
-	}
+	waitForTriage(t, s, "s1")
 	for _, sid := range []string{"s2", "s3"} {
 		if _, ok := s.workEntry([2]string{"box", sid}); ok {
 			t.Fatalf("%s was triaged", sid)
@@ -482,14 +486,7 @@ func TestBackfillTriagesUnread(t *testing.T) {
 	}
 	s.workReconnected()
 	s.workTick(context.Background(), time.Now().Add(2*time.Second))
-	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatal("a turn that ended while it was away was not caught up after it connected")
-		}
-	}
+	waitForTriage(t, s, "s6")
 }
 
 // Off until the user turns it on; turning a part off stops what it had going.
@@ -1334,8 +1331,8 @@ func TestStoppedAgentWorkCardDismissClearsNeedsYou(t *testing.T) {
 		t.Fatalf("work-card actions were not explicit: %+v", ix.Questions[0].Options)
 	}
 	before := listed(t, s, "mac", row.SessionID)
-	if before.State != proto.StateNeedsYou || before.PendingInteractions != 1 || !agentArchiveBusy(before) {
-		t.Fatalf("pending stopped session: state %s, pending %d, busy %v", before.State, before.PendingInteractions, agentArchiveBusy(before))
+	if before.State != proto.StateNeedsYou || before.PendingInteractions != 1 || !archiveread.ArchiveBusy(before) {
+		t.Fatalf("pending stopped session: state %s, pending %d, busy %v", before.State, before.PendingInteractions, archiveread.ArchiveBusy(before))
 	}
 	if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{question: answerLabel("en", answerHandled)}}); err == nil {
 		t.Fatal("Continue was accepted for a stopped Agent")
@@ -1356,8 +1353,8 @@ func TestStoppedAgentWorkCardDismissClearsNeedsYou(t *testing.T) {
 		t.Fatalf("dismiss stopped Agent's work card: %v", err)
 	}
 	after := listed(t, s, "mac", row.SessionID)
-	if after.State != proto.StateOffline || after.PendingInteractions != 0 || agentArchiveBusy(after) {
-		t.Fatalf("after dismiss: state %s, pending %d, busy %v", after.State, after.PendingInteractions, agentArchiveBusy(after))
+	if after.State != proto.StateOffline || after.PendingInteractions != 0 || archiveread.ArchiveBusy(after) {
+		t.Fatalf("after dismiss: state %s, pending %d, busy %v", after.State, after.PendingInteractions, archiveread.ArchiveBusy(after))
 	}
 	stored, ok := s.workEntry([2]string{"mac", row.SessionID})
 	if len(s.workCards()) != 0 || !ok || !stored.Work.Deferred {

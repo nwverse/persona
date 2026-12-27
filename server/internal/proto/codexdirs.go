@@ -1,6 +1,9 @@
 package proto
 
-import "slices"
+import (
+	"path/filepath"
+	"slices"
+)
 
 // Blocked Codex home directories (#24650): per machine, patterns of CODEX_HOME directories kept out of Persona —
 // the node neither discovers, remembers, hooks, scans nor lists sessions from a matching directory, and the hub
@@ -49,4 +52,77 @@ type CodexDir struct {
 	Source   string `json:"source"`
 	Running  int    `json:"running"`            // codex processes observed in this home now (0 when unknown)
 	Sessions int    `json:"sessions,omitempty"` // rollouts in it (0 for blocked homes: never scanned)
+}
+
+// CodexPathIsDefault reports whether dir is the machine's unblocked default Codex home.
+func CodexPathIsDefault(dir, legacyHome, nodeHome string) bool {
+	if dir == "" {
+		return false
+	}
+	clean := filepath.Clean(ExpandHome(dir, nodeHome))
+	if legacyHome != "" && clean == filepath.Clean(ExpandHome(legacyHome, nodeHome)) {
+		return true
+	}
+	if nodeHome != "" && clean == filepath.Clean(filepath.Join(nodeHome, ".codex")) {
+		return true
+	}
+	return clean == filepath.Clean("~/.codex")
+}
+
+// WithConfigured adds the homes and servers the machine's configuration names to the remembered inventory. A home named
+// there is the user's, so it no longer counts as discovered.
+func (c CodexConfig) WithConfigured(homes []string, servers []CodexServer) CodexConfig {
+	c.AutoHomes = slices.DeleteFunc(slices.Clone(c.AutoHomes), func(h string) bool {
+		return slices.Contains(homes, h) || slices.ContainsFunc(servers, func(s CodexServer) bool { return s.Home == h })
+	})
+	for _, h := range homes {
+		if !slices.Contains(c.Homes, h) {
+			c.Homes = append(c.Homes, h)
+		}
+	}
+	for _, s := range servers {
+		if i := slices.IndexFunc(c.Servers, func(v CodexServer) bool { return v.ID == s.ID }); i >= 0 {
+			c.Servers[i] = s
+		} else {
+			c.Servers = append(c.Servers, s)
+		}
+	}
+	return c
+}
+
+// PruneCodexConfigForBlocked removes blocked Codex homes, servers and their joined entries.
+func PruneCodexConfigForBlocked(cfg CodexConfig, nodeHome string, blocked []string) CodexConfig {
+	if len(blocked) == 0 {
+		return cfg
+	}
+	isBlocked := func(dir string) bool {
+		if dir == "" || CodexPathIsDefault(dir, cfg.LegacyHome, nodeHome) {
+			return false
+		}
+		return CodexDirBlocked(dir, nodeHome, blocked)
+	}
+	if len(cfg.Homes) > 0 {
+		cfg.Homes = slices.DeleteFunc(slices.Clone(cfg.Homes), isBlocked)
+		cfg.AutoHomes = slices.DeleteFunc(slices.Clone(cfg.AutoHomes), isBlocked)
+	}
+	if len(cfg.Servers) > 0 {
+		prunedServers := map[string]bool{}
+		cfg.Servers = slices.DeleteFunc(slices.Clone(cfg.Servers), func(s CodexServer) bool {
+			if isBlocked(s.Home) {
+				prunedServers[s.ID] = true
+				return true
+			}
+			return false
+		})
+		if len(prunedServers) > 0 && len(cfg.Joined) > 0 {
+			joined := make(map[string]string, len(cfg.Joined))
+			for sid, inst := range cfg.Joined {
+				if !prunedServers[inst] {
+					joined[sid] = inst
+				}
+			}
+			cfg.Joined = joined
+		}
+	}
+	return cfg
 }

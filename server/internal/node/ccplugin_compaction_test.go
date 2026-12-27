@@ -1,12 +1,15 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
 	"encoding/json"
 	"io"
 	"os"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 )
 
 // compactionPushes filters a node's hub pushes down to session.live.
@@ -47,8 +50,8 @@ func TestCCPluginCompactionAuthenticatesLifecycleAndClearsLive(t *testing.T) {
 	if live := nextLive(t, pushes); live == nil || live.Verb != "Compacting conversation" || live.ElapsedS != 1 || live.At == "" {
 		t.Fatalf("start live: %+v", live)
 	}
-	report, ok := n.ccPlugins.compaction(sidA)
-	if !ok || report.pid != os.Getpid() || report.trigger != "auto" {
+	report, ok := n.ccPlugins.Compaction(sidA)
+	if !ok || report.Pid != os.Getpid() || report.Trigger != "auto" {
 		t.Fatalf("report: %+v %v", report, ok)
 	}
 
@@ -61,7 +64,7 @@ func TestCCPluginCompactionAuthenticatesLifecycleAndClearsLive(t *testing.T) {
 	if live := nextLive(t, pushes); live != nil {
 		t.Fatalf("end live: %+v, want null", live)
 	}
-	if _, ok := n.ccPlugins.compaction(sidA); ok {
+	if _, ok := n.ccPlugins.Compaction(sidA); ok {
 		t.Fatal("end left the report behind")
 	}
 
@@ -90,12 +93,12 @@ func TestCCPluginCompactionLiveRefreshesAndEndsOnProcessOrTimeout(t *testing.T) 
 	noPaneEnv(t)
 	writeOutsideClaude(t, home, sidA, "claude-desktop", "busy", nil, nil)
 	now := time.Now()
-	n.ccPlugins.beginCompaction(sidA, ccPluginCompaction{pid: os.Getpid(), started: now}, now)
+	n.ccPlugins.BeginCompaction(sidA, peer.PluginCompaction{Pid: os.Getpid(), Started: now}, now)
 	if first := n.pluginCompactionLive(sidA, now.Add(100*time.Millisecond)); first == nil || first.ElapsedS != 1 {
 		t.Fatalf("first live: %+v", first)
 	}
-	n.ccPlugins.beginCompaction(sidA, ccPluginCompaction{
-		pid: os.Getpid(), trigger: "auto", started: now.Add(-7 * time.Second),
+	n.ccPlugins.BeginCompaction(sidA, peer.PluginCompaction{
+		Pid: os.Getpid(), Trigger: "auto", Started: now.Add(-7 * time.Second),
 	}, now)
 	live := n.pluginCompactionLive(sidA, now)
 	if live == nil || live.Verb != "Compacting conversation" || live.ElapsedS != 6 || live.At == "" {
@@ -113,44 +116,16 @@ func TestCCPluginCompactionLiveRefreshesAndEndsOnProcessOrTimeout(t *testing.T) 
 	if live := n.pluginCompactionLive(sidA, now.Add(time.Second)); live != nil {
 		t.Fatalf("dead process: %+v", live)
 	}
-	if _, ok := n.ccPlugins.compaction(sidA); ok {
+	if _, ok := n.ccPlugins.Compaction(sidA); ok {
 		t.Fatal("dead process left the report behind")
 	}
 	restore()
 
-	oldTTL := ccPluginCompactionTTL
-	ccPluginCompactionTTL = time.Second
-	t.Cleanup(func() { ccPluginCompactionTTL = oldTTL })
-	n.ccPlugins.beginCompaction(sidA, ccPluginCompaction{pid: os.Getpid(), started: now}, now)
-	if live := n.pluginCompactionLive(sidA, now.Add(2*time.Second)); live != nil {
+	n.ccPlugins.BeginCompaction(sidA, peer.PluginCompaction{Pid: os.Getpid(), Started: now}, now)
+	if live := n.pluginCompactionLive(sidA, now.Add(ccPluginCompactionTTL+time.Second)); live != nil {
 		t.Fatalf("expired: %+v", live)
 	}
-	if _, ok := n.ccPlugins.compaction(sidA); ok {
+	if _, ok := n.ccPlugins.Compaction(sidA); ok {
 		t.Fatal("expired report stayed")
 	}
-}
-
-func TestCCPluginCompactionRegistryRacesCleanly(t *testing.T) {
-	var r ccPluginRegistry
-	r.beginCompaction(sidA, ccPluginCompaction{pid: 10, started: time.Now()}, time.Now())
-	r.endCompaction(sidA, 11)
-	if _, ok := r.compaction(sidA); !ok {
-		t.Fatal("a different process ended the report")
-	}
-	r.endCompaction(sidA, 10)
-	var wg sync.WaitGroup
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			id := sidA
-			if i%2 == 0 {
-				id = sidB
-			}
-			r.beginCompaction(id, ccPluginCompaction{pid: os.Getpid(), started: time.Now()}, time.Now())
-			_, _ = r.compaction(id)
-			r.endCompaction(id, os.Getpid())
-		}(i)
-	}
-	wg.Wait()
 }

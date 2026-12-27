@@ -205,6 +205,52 @@ export type OwnerAskLockscreen = string;
 export const OWNER_ASK_LOCKSCREENS: readonly string[] = ["answer", "open_only"];
 
 /**
+ * Why a decision card's offer whose reason is unverified could not be verified, so the card can say what to do:
+ * agent_unknown, computer_offline and target_unresolved as on a plan's row (PlanUnverifiedCause); agent_settings, the
+ * agent's own settings decide its permission, so there is no mode Persona could grant; card_outdated, the task's
+ * conversation or folder is no longer the one the card was raised for. Closed: a client decodes a value a newer hub
+ * sends as unknown and shows its generic sentence.
+ */
+export type OfferUnverifiedCause = "agent_unknown" | "agent_settings" | "computer_offline" | "target_unresolved" | "card_outdated";
+export const OFFER_UNVERIFIED_CAUSES: readonly OfferUnverifiedCause[] = ["agent_unknown", "agent_settings", "computer_offline", "target_unresolved", "card_outdated"];
+
+/** A OfferUnverifiedCause this app does not know, kept as it came. */
+export interface UnknownOfferUnverifiedCause {
+  unknown: string;
+}
+
+/** A raw OfferUnverifiedCause: one this app knows, or UnknownOfferUnverifiedCause with the raw value. */
+export function parseOfferUnverifiedCause(raw: string): OfferUnverifiedCause | UnknownOfferUnverifiedCause {
+  const known = OFFER_UNVERIFIED_CAUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownOfferUnverifiedCause = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The manager's permission offer for a writable continuation of this specific read-only assignment. An empty
+ * allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
+ */
+export interface TodoExecutionPermission {
+  revision?: string;
+  role_handle?: string;
+  machine?: string;
+  agent?: string;
+  launcher?: string;
+  host?: string;
+  mode: string;
+  source: string;
+  allowed_modes: string[];
+  reason?: string;
+  /** Why an offer whose reason is unverified could not be verified; omitted for any other reason. */
+  unverified_cause?: OfferUnverifiedCause;
+  workspace?: string;
+  role_label?: string;
+}
+
+/**
  * One option of a decision, as its card lists it.
  */
 export interface OwnerAskOption {
@@ -212,6 +258,19 @@ export interface OwnerAskOption {
   label: string;
   /** What choosing it leads to, in one line; absent when the ask did not say. */
   leads_to?: string;
+  execution_permission?: TodoExecutionPermission;
+}
+
+/**
+ * One validated external http(s) link attached to an owner ask.
+ */
+export interface OwnerAskLink {
+  /** Human-readable label for the link. */
+  label: string;
+  /** Validated http(s) URL. */
+  url: string;
+  /** Optional link kind (preview, recording, report, dashboard, diff). */
+  kind?: string;
 }
 
 /**
@@ -250,6 +309,10 @@ export interface OwnerAsk {
   chosen?: string;
   /** A decision's options, the recommended one first; absent when the ask has none. */
   options?: OwnerAskOption[];
+  /** Validated external http(s) link for this ask, excluding self to-do links; absent when none. */
+  link?: string;
+  /** Validated external http(s) links for this ask; absent when none. */
+  links?: OwnerAskLink[];
   /** It can wait for the briefing: listed under Can wait, not counted. Written only when true. */
   can_wait?: boolean;
   /** When Persona takes the recommendation unless the owner answers first; absent when it never does. */
@@ -266,6 +329,20 @@ export interface OwnerAsk {
    * holds no card for the run (its kind is then question).
    */
   interaction?: InteractionID;
+}
+
+/**
+ * Server guard blocking completion of an open to-do. Open: a newer hub may send other values.
+ */
+export type TodoCloseGuardCode = string;
+export const TODO_CLOSE_GUARD_CODES: readonly string[] = ["outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open"];
+
+/**
+ * A server guard blocking completion of an open to-do; absent when completion is allowed or closed.
+ */
+export interface TodoCloseGuard {
+  /** Machine-readable reason code matching the server close guard. */
+  code: TodoCloseGuardCode;
 }
 
 /**
@@ -305,6 +382,8 @@ export interface TodoSummary {
   asks?: OwnerAsk[];
   /** Its steps; absent when it has none. */
   steps?: TodoStepCount;
+  /** Server close blocker; absent when completion is allowed or the to-do is closed. */
+  close_guard?: TodoCloseGuard;
 }
 
 /**
@@ -629,6 +708,8 @@ export interface TodoDecidePush {
    * cut the alert under 500 characters when the push would not fit otherwise, never the category, lockscreen or ask.
    */
   options?: string[];
+  /** Validated external http(s) link for the decision, excluding self to-do links; absent when none or redacted. */
+  link?: string;
 }
 
 /**
@@ -659,6 +740,10 @@ export const TODO_ASK_ANSWER_OUTCOMES: readonly string[] = ["later", "decline", 
 export interface TodoAskAnswer {
   /** The label of one of a decision's options, as its ask lists it; the recommended one takes the recommendation. */
   option?: string;
+  /** With an option offering execution permission, the mode the owner chose for this continuation. */
+  execution_mode?: string;
+  /** The displayed execution permission revision, to reject a stale offer before recording any decision. */
+  execution_revision?: string;
   /**
    * A fixed answer to a decision that says the owner cannot answer it as asked: nothing is taken, and the to-do's
    * supervisor is told.
@@ -669,6 +754,11 @@ export interface TodoAskAnswer {
    * they are, and kept with its decisions.
    */
   text?: string;
+  /**
+   * With a text answer and collaboration roles enabled, the runtime explicitly requested for a new worker if the
+   * existing session cannot continue. Does not switch a live or resumed session.
+   */
+  successor_runtime?: string;
   outcome?: TodoAskAnswerOutcome;
   /** With outcome undo: the receipt the decline answered. */
   receipt?: string;

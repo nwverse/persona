@@ -450,6 +450,17 @@ func TestReadTurnFollowsManagerContinuationsAndBoundsNewRequests(t *testing.T) {
 			want: "First answer.",
 		},
 		{
+			name: "restart turn-resume continuation stays in the channel run",
+			run:  Run{MsgIDs: []string{"larkx-1"}},
+			items: numbered(
+				userSays("larkx-1", "原表下线进展"),
+				agentSays("我先核对数据。"),
+				userSays("turn-resume:tok123", "<persona-answer-again />\n继续并给出最终答复"),
+				agentSays("这是续跑后的最终结论。"),
+			),
+			want: "这是续跑后的最终结论。",
+		},
+		{
 			name: "folded run keeps auto-continue answer in first part",
 			run:  Run{MsgIDs: []string{"wechat-1", "wechat-2"}},
 			items: numbered(
@@ -1285,12 +1296,9 @@ func TestReadTurnInFlightTurnIsNotAnswered(t *testing.T) {
 	if res := r.Decide(rd, Look{Now: now, Exists: true}); res != nil {
 		t.Fatalf("an in-flight turn was answered: %+v", res)
 	}
-	// A failed or offline conversation still ends the run as before, and a stopped turn is not held either.
+	// A failed conversation can still end the run immediately.
 	if res := r.Decide(rd, Look{Now: now, Exists: true, Failed: true}); res == nil || res.End != EndError {
 		t.Fatalf("a failed turn: %+v", res)
-	}
-	if res := r.Decide(rd, Look{Now: now, Exists: true, Offline: true}); res == nil {
-		t.Fatal("an offline turn was held")
 	}
 	// Silence past InFlightMost, or a transcript without timestamps, falls back to the usual settle rule.
 	stale := rd
@@ -1316,6 +1324,38 @@ func TestReadTurnInFlightTurnIsNotAnswered(t *testing.T) {
 	res := r.Decide(rd, Look{Now: now, Exists: true})
 	if res == nil || res.Answer != "**结论：5 台正常，2 台负载异常。**" {
 		t.Fatalf("the real answer: %+v", res)
+	}
+}
+
+func TestReadTurnOfflineFirstTurnWaitsForRestartContinuation(t *testing.T) {
+	now := time.Now()
+	result := toolResult
+	result.TS = now.Add(-20 * time.Second)
+	src := &pagedSource{page: 50, items: numbered(userSays("", "check the build"), toolUse, result)}
+	r := &Run{Head: true, Seen: true, Started: now.Add(-2 * OfflineGrace)}
+	offline := Look{Now: now, Exists: true, Offline: true}
+	if step := r.Check(offline); step.Do != Read {
+		t.Fatalf("offline channel run must inspect the transcript: %+v", step)
+	}
+	rd, err := ReadTurn(t.Context(), src, r)
+	if err != nil || !rd.Found || !rd.InFlight {
+		t.Fatalf("interrupted first turn = %+v, %v", rd, err)
+	}
+	if res := r.Decide(rd, offline); res != nil {
+		t.Fatalf("the channel run ended before restart recovery: %+v", res)
+	}
+	if res := r.Decide(rd, Look{Now: now.Add(InFlightMost), Exists: true, Offline: true}); res == nil || res.End != EndOffline {
+		t.Fatalf("the offline turn must still end after the grace period: %+v", res)
+	}
+	src.items = numbered(userSays("", "check the build"), toolUse, result,
+		userSays(AutoResumeClientIDPrefix+"token", "continue"), agentSays("The build passed."),
+		proto.Item{Role: "system", Kind: "turn_duration", TS: now})
+	rd, err = ReadTurn(t.Context(), src, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := r.Decide(rd, Look{Now: now, Exists: true}); res == nil || res.End != EndDone || res.Answer != "The build passed." {
+		t.Fatalf("the channel run missed the continued answer: %+v", res)
 	}
 }
 
@@ -1578,6 +1618,42 @@ func TestReadTurnCompletedMultipartAndCoalescedInputs(t *testing.T) {
 		}
 		if !lastTurnCompleted(append(slices.Clone(base), durFor(12, "u1#1"))) {
 			t.Fatal("relay-2 should complete on its own UserItemID")
+		}
+	})
+
+	t.Run("mid_turn_queued_user_input_closes_turn_on_matching_duration", func(t *testing.T) {
+		base := []proto.Item{
+			{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: "initial request"},
+			{ID: "a1#0", Seq: 11, Role: "assistant", Kind: proto.KindText, Text: "working on it"},
+			{ID: "u2#0", Seq: 12, Role: "user", Kind: proto.KindText, Text: "also check foo", Queued: true},
+			{ID: "a2#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "done with both"},
+		}
+		if !lastTurnCompleted(append(slices.Clone(base), durFor(14, "u2#0"))) {
+			t.Fatal("turn_duration referencing mid-turn queued user input should mark turn completed")
+		}
+		if lastTurnCompleted(append(slices.Clone(base), durFor(14, "u0#0"))) {
+			t.Fatal("stale duration from earlier turn must still be rejected")
+		}
+		// Duration appearing before the queued input must not match out of order.
+		outOfOrder := []proto.Item{
+			{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: "initial request"},
+			durFor(11, "u2#0"),
+			{ID: "u2#0", Seq: 12, Role: "user", Kind: proto.KindText, Text: "also check foo", Queued: true},
+			{ID: "a2#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "still streaming"},
+		}
+		if lastTurnCompleted(outOfOrder) {
+			t.Fatal("turn_duration preceding queued user input must not complete the turn")
+		}
+		// Queued supervision input must not complete a user turn.
+		sup := &proto.MessageSource{Kind: proto.SourceSupervision}
+		supQueued := []proto.Item{
+			{ID: "u1#0", Seq: 10, Role: "user", Kind: proto.KindText, Text: "initial request"},
+			{ID: "u2#0", Seq: 11, Role: "user", Kind: proto.KindText, Text: "supervision ping", Queued: true, Source: sup},
+			{ID: "a2#0", Seq: 12, Role: "assistant", Kind: proto.KindText, Text: "reply"},
+			durFor(13, "u2#0"),
+		}
+		if lastTurnCompleted(supQueued) {
+			t.Fatal("queued supervision input must not satisfy turn_duration match")
 		}
 	})
 }

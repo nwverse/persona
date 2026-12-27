@@ -4,12 +4,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -24,10 +22,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -39,16 +40,16 @@ import com.pico.spatial.ui.design.Text
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import persona.core.contracts.api.ConnectionState
 import persona.spacepro.R
-import persona.spacepro.state.GlanceComputer
 import persona.spacepro.state.GlanceDue
 import persona.spacepro.state.GlanceFollow
-import persona.spacepro.state.GlanceLoad
+import persona.spacepro.state.GlanceReview
 import persona.spacepro.state.OverviewGlance
 import persona.spacepro.state.SpatialAppController
-import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.toOverviewWindowSlice
 import java.time.Instant
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
@@ -62,53 +63,90 @@ private const val OVERVIEW_REFRESH_MS = 60_000L
 fun OverviewGlanceWindow(
     controller: SpatialAppController,
     modifier: Modifier = Modifier,
+    bundleFocusEpoch: Long? = null,
 ) {
-    val initialSlice = remember(controller) { controller.state.value.toOverviewWindowSlice() }
-    val sliceFlow = remember(controller) {
-        controller.state.map(SpatialUiState::toOverviewWindowSlice).distinctUntilChanged()
+    val initialSlice = remember(controller, bundleFocusEpoch) {
+        controller.state.value.toOverviewWindowSlice(bundleFocusEpoch)
+    }
+    val sliceFlow = remember(controller, bundleFocusEpoch) {
+        controller.state.map { it.toOverviewWindowSlice(bundleFocusEpoch) }.distinctUntilChanged()
     }
     val slice by sliceFlow.collectAsState(initial = initialSlice)
     val palette = LocalSpatialPalette.current
+    val hostContext = LocalContext.current
     var now by remember { mutableStateOf(Instant.now()) }
-
-    DisposableEffect(controller) {
-        controller.setOverviewWindowOpen(true)
-        onDispose { controller.setOverviewWindowOpen(false) }
+    val boundFocusEpoch = remember(controller, bundleFocusEpoch) {
+        bundleFocusEpoch ?: if (!initialSlice.focusExcluded) initialSlice.overviewFocusEpoch else null
     }
-    LaunchedEffect(controller) {
+    val focusExcluded = slice.focusExcluded ||
+        (boundFocusEpoch != null && boundFocusEpoch < slice.overviewFocusEpoch)
+
+    DisposableEffect(controller, focusExcluded, boundFocusEpoch) {
+        val attachmentId = if (!focusExcluded) {
+            controller.attachOverviewWindow(
+                launchFocusEpoch = boundFocusEpoch,
+                context = hostContext,
+            )
+        } else {
+            null
+        }
+        onDispose {
+            if (attachmentId != null) {
+                controller.detachOverviewWindow(attachmentId)
+            }
+        }
+    }
+    val available = slice.connected && !focusExcluded &&
+        (slice.connectionState == null || slice.connectionState == ConnectionState.Online)
+    LaunchedEffect(controller, focusExcluded, available, slice.hubGeneration) {
+        if (focusExcluded) {
+            controller.closeExcludedOverviewWindowIfStale(hostContext)
+            return@LaunchedEffect
+        }
         while (true) {
             now = Instant.now()
-            controller.refreshHubParity()
+            if (available) controller.refreshHubParity(automatic = true, expectedHubGen = slice.hubGeneration)
             delay(OVERVIEW_REFRESH_MS)
         }
     }
 
-    val glance = remember(slice, now) { OverviewGlance.from(slice, now) }
+    val effectiveSlice = remember(slice, focusExcluded) {
+        if (focusExcluded) slice.copy(connected = false, focusExcluded = true) else slice
+    }
+    val glance = remember(effectiveSlice, now) { OverviewGlance.from(effectiveSlice, now) }
 
     Column(
         modifier = modifier.fillMaxSize()
             .adaptiveGlassSurface(fill = palette.windowGlass, rim = palette.rimLight, radius = SpatialTokens.WindowRadius)
             .padding(SpatialTokens.CardInset),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
     ) {
+        val connection = effectiveSlice.connectionState?.spatialPresentation()
         OverviewHeader(
+            now = now,
             glance = glance,
-            loading = slice.loading,
-            onRefresh = controller::refreshHubParity,
+            connection = connection,
+            loading = available && effectiveSlice.loading,
+            refreshEnabled = available,
+            onRefresh = { controller.refreshHubParity(expectedHubGen = effectiveSlice.hubGeneration) },
         )
         if (!glance.connected) {
             Text(
                 text = stringResource(R.string.spacepro_overview_unpaired),
                 style = spatialBodyStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
-                modifier = Modifier.fillMaxWidth().readingSurface(fill = palette.cardSurface).padding(16.dp),
+                modifier = Modifier.fillMaxWidth().readingSurface(fill = palette.cardSurface).padding(SpatialTokens.GapMin),
             )
             return
         }
-        NeedsYouCard(count = glance.needsYouCount, onReview = controller::reviewNextNeedsYou)
+        if (connection?.recoveryAction == SpatialConnectionRecoveryAction.RepairConnection) {
+            SpatialConnectionWarningBanner(connection)
+            return
+        }
+        NeedsYouCard(count = glance.needsYouCount, review = glance.review, onReview = controller::reviewFromOverview)
         Column(
             modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
         ) {
             FollowUpCard(glance)
             DoneYesterdayCard(glance)
@@ -119,24 +157,71 @@ fun OverviewGlanceWindow(
 }
 
 @Composable
-private fun OverviewHeader(glance: OverviewGlance, loading: Boolean, onRefresh: () -> Unit) {
+private fun OverviewHeader(
+    now: Instant,
+    glance: OverviewGlance,
+    connection: SpatialConnectionPresentation?,
+    loading: Boolean,
+    refreshEnabled: Boolean,
+    onRefresh: () -> Unit,
+) {
+    val palette = LocalSpatialPalette.current
+    val locale = LocalConfiguration.current.locales[0]
+    val date = remember(now, locale) {
+        DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
+            .format(now.atZone(ZoneId.systemDefault()))
+    }
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = SpatialTokens.ComposerInset),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        Text(
-            text = stringResource(R.string.spacepro_overview_title),
-            style = spatialTitleStyle(),
-            color = PicoTheme.colorScheme.labelPrimary,
-            maxLines = 1,
-            modifier = Modifier.weight(1f).semantics { heading() },
-        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(SpatialTokens.TightGap)) {
+            Text(
+                text = stringResource(R.string.spacepro_overview_title),
+                style = spatialTitleStyle(),
+                color = palette.primaryInk,
+                maxLines = 1,
+                modifier = Modifier.semantics { heading() },
+            )
+            if (glance.connected) {
+                val status = when {
+                    loading -> R.string.spacepro_overview_refreshing
+                    connection != null -> connection.badgeRes
+                    else -> R.string.spacepro_demo_badge
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpatialTokens.CompactGap),
+                ) {
+                    StatusDot(if (loading) palette.accent else connection?.tone?.dotColor(palette) ?: palette.accent)
+                    Text(
+                        text = stringResource(status),
+                        style = spatialMetaStyle(),
+                        color = palette.secondaryInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = date,
+                        style = spatialMetaStyle(),
+                        color = palette.secondaryInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
         if (glance.connected) {
-            SpatialSecondaryIconButton(onClick = { if (!loading) onRefresh() }, modifier = Modifier.spatialIconTarget()) {
+            SpatialSecondaryIconButton(
+                onClick = onRefresh,
+                enabled = refreshEnabled && !loading,
+                modifier = Modifier.spatialIconTarget(),
+            ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_spacepro_refresh),
                     contentDescription = stringResource(R.string.spacepro_overview_refresh),
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(SpatialTokens.GapRelaxed),
                 )
             }
         }
@@ -147,8 +232,9 @@ private fun OverviewHeader(glance: OverviewGlance, loading: Boolean, onRefresh: 
 private fun GlanceCard(title: String, count: String? = null, content: @Composable () -> Unit) {
     val palette = LocalSpatialPalette.current
     Column(
-        modifier = Modifier.fillMaxWidth().readingSurface(fill = palette.cardSurface).padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth().readingSurface(fill = palette.cardSurface)
+            .padding(horizontal = SpatialTokens.GapMin, vertical = SpatialTokens.CardInset),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.CompactGap),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -158,7 +244,7 @@ private fun GlanceCard(title: String, count: String? = null, content: @Composabl
                 maxLines = 1,
                 modifier = Modifier.weight(1f).semantics { heading() },
             )
-            if (count != null) Text(text = count, style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelTertiary, maxLines = 1)
+            if (count != null) Text(text = count, style = spatialMetaStyle(), color = palette.secondaryInk, maxLines = 1)
         }
         content()
     }
@@ -166,48 +252,77 @@ private fun GlanceCard(title: String, count: String? = null, content: @Composabl
 
 @Composable
 private fun QuietLine(text: String) {
-    Text(text = text, style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelTertiary, maxLines = 1)
+    Text(text = text, style = spatialMetaStyle(), color = LocalSpatialPalette.current.secondaryInk, maxLines = 2)
 }
 
 @Composable
-private fun NeedsYouCard(count: Int, onReview: () -> Unit) {
+private fun NeedsYouCard(count: Int, review: GlanceReview?, onReview: (GlanceReview) -> Unit) {
     val palette = LocalSpatialPalette.current
-    val accent = if (count > 0) palette.needsYouText else palette.unreadDot
     Row(
         modifier = Modifier.fillMaxWidth()
-            .adaptiveGlassSurface(fill = palette.floatingGlass, rim = palette.rimLight, elevation = 3.dp)
-            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            .readingSurface(fill = palette.floatingGlass)
+            .padding(horizontal = SpatialTokens.GapMin, vertical = SpatialTokens.CardInset),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_spacepro_bell),
-            contentDescription = null,
-            modifier = Modifier.size(20.dp),
-            tint = accent,
-        )
-        Text(
-            text = stringResource(if (count > 0) R.string.spacepro_overview_needs_you else R.string.spacepro_overview_needs_you_none),
-            style = spatialSubtitleStyle(),
-            color = PicoTheme.colorScheme.labelPrimary,
-            maxLines = 1,
-            modifier = Modifier.weight(1f),
-        )
-        if (count > 0) {
-            Text(text = count.toString(), style = spatialTitleStyle(), color = accent, maxLines = 1)
+        Column(
+            modifier = Modifier.weight(1f).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            verticalArrangement = Arrangement.spacedBy(SpatialTokens.TightGap),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.ComposerInset),
+            ) {
+                SpatialLeadingIcon(
+                    if (count > 0) R.drawable.ic_spacepro_bell else R.drawable.ic_spacepro_check,
+                    tint = if (count > 0) palette.needsYouText else palette.positiveText,
+                )
+                Text(
+                    text = stringResource(if (count > 0) R.string.spacepro_overview_needs_you else R.string.spacepro_overview_needs_you_none),
+                    style = spatialSubtitleStyle(),
+                    color = palette.primaryInk,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (count > 0) CountPill(count = count, accent = palette.strongAccentInk)
+            }
+            if (review != null) {
+                review.title?.let {
+                    Text(
+                        text = it,
+                        style = spatialBodyStyle(),
+                        color = palette.primaryInk,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val kind = interactionKindLabel(review.kind)
+                Text(
+                    text = review.computerName?.let { stringResource(R.string.spacepro_overview_review_source, kind, it) } ?: kind,
+                    style = spatialMetaStyle(),
+                    color = palette.secondaryInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (review != null) {
             Button(
-                onClick = onReview,
+                onClick = { onReview(review) },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialCompactHitTarget(),
+                modifier = Modifier.spatialHitTarget().spatialControlFocus(SpatialTokens.PillRadius),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = palette.accent,
-                    contentColor = Color.White,
+                    containerColor = palette.accentFill,
+                    contentColor = palette.onAccent,
                 ),
             ) {
-                Text(text = stringResource(R.string.spacepro_overview_review), style = spatialBodyStyle(), maxLines = 1)
+                Text(
+                    text = stringResource(if (review.advances) R.string.spacepro_overview_review_next else R.string.spacepro_overview_review),
+                    style = spatialBodyStyle(),
+                    maxLines = 1,
+                )
             }
-        } else {
-            Spacer(Modifier.size(SpatialTokens.CompactHitMin))
         }
     }
 }
@@ -234,11 +349,12 @@ private fun FollowUpCard(glance: OverviewGlance) {
 @Composable
 private fun FollowLine(row: GlanceFollow) {
     val palette = LocalSpatialPalette.current
+    val locale = LocalConfiguration.current.locales[0]
     val dueText = when (row.due) {
         GlanceDue.Overdue -> stringResource(R.string.spacepro_overview_overdue)
         GlanceDue.Today -> stringResource(R.string.spacepro_overview_due_today)
         GlanceDue.Soon, GlanceDue.Later -> row.dueDay?.let { day ->
-            stringResource(R.string.spacepro_overview_due_soon, day.format(DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT)))
+            stringResource(R.string.spacepro_overview_due_soon, day.format(DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).withLocale(locale)))
         }
         null -> if (row.waiting) stringResource(R.string.spacepro_overview_waiting) else null
     }
@@ -312,47 +428,8 @@ private fun ComputersCard(glance: OverviewGlance) {
         },
     ) {
         if (glance.computers.isEmpty()) QuietLine(stringResource(R.string.spacepro_overview_computers_none))
-        glance.computers.take(OverviewGlance.MAX_COMPUTER_ROWS).forEach { ComputerLine(it) }
+        glance.computers.take(OverviewGlance.MAX_COMPUTER_ROWS).forEach { OverviewComputerTelemetryRow(it) }
     }
-}
-
-@Composable
-private fun ComputerLine(computer: GlanceComputer) {
-    val palette = LocalSpatialPalette.current
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        StatusDot(color = if (computer.online) palette.unreadDot else palette.tertiaryInk, size = 8.dp)
-        Text(
-            text = computer.name,
-            style = spatialBodyStyle(),
-            color = if (computer.online) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelTertiary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (computer.online) {
-            LoadValue(R.string.spacepro_overview_cpu, computer.cpuPercent)
-            Spacer(Modifier.width(2.dp))
-            LoadValue(R.string.spacepro_overview_memory, computer.memoryPercent)
-        } else {
-            QuietLine(stringResource(R.string.spacepro_overview_offline))
-        }
-    }
-}
-
-@Composable
-private fun LoadValue(label: Int, percent: Int?) {
-    val palette = LocalSpatialPalette.current
-    val color: Color = when (GlanceLoad.of(percent)) {
-        GlanceLoad.High -> palette.dangerAccent
-        GlanceLoad.Raised -> palette.cautionText
-        GlanceLoad.Normal -> PicoTheme.colorScheme.labelSecondary
-    }
-    Text(
-        text = stringResource(label, percent?.let { "$it%" } ?: "–"),
-        style = spatialMetaStyle(),
-        color = color,
-        maxLines = 1,
-    )
 }
 
 @Composable
@@ -366,9 +443,13 @@ private fun TokensCard(glance: OverviewGlance) {
 }
 
 @Composable
-private fun TokenFigure(label: String, tokens: Long, modifier: Modifier) {
+private fun TokenFigure(label: String, tokens: Long?, modifier: Modifier) {
     Column(modifier = modifier) {
         Text(text = label, style = spatialMetaStyle(), color = PicoTheme.colorScheme.labelTertiary, maxLines = 1)
-        Text(text = formatCompactTokens(tokens), style = spatialTitleStyle(), color = PicoTheme.colorScheme.labelPrimary, maxLines = 1)
+        Text(
+            text = tokens?.let(::formatCompactTokens) ?: stringResource(R.string.spacepro_overview_no_data),
+            style = if (tokens == null) spatialMetaStyle() else spatialTitleStyle(),
+            color = PicoTheme.colorScheme.labelPrimary, maxLines = 2,
+        )
     }
 }

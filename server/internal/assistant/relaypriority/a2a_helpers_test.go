@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestWakeBookConcurrentSafety(t *testing.T) {
@@ -106,6 +108,53 @@ func TestValidateA2ALaunchParams(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, _, err := ValidateA2ALaunchParams(tc.caller, tc.machine, tc.session, tc.ctxID, tc.cwd, "", tc.resolved, "/home/me", tc.allowed, errInv, errUnavail); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("ValidateA2ALaunchParams(%s) err = %v, want %v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestA2AIdleRejectsRunningCompaction(t *testing.T) {
+	base := proto.Session{SessionID: "s1", Status: proto.StatusIdle}
+	if !A2AIdle(base) {
+		t.Fatal("plain idle session should be A2AIdle")
+	}
+	compacting := base
+	compacting.Compaction = &proto.Compaction{State: proto.CompactionRunning}
+	if A2AIdle(compacting) {
+		t.Fatal("session with CompactionRunning must not be A2AIdle")
+	}
+	done := base
+	done.Status = proto.StatusDone
+	done.Compaction = &proto.Compaction{State: proto.CompactionDone}
+	if !A2AIdle(done) {
+		t.Fatal("settled session after compaction should be A2AIdle")
+	}
+}
+
+// A message whose delivery is unconfirmed holds no other Agent's message back, awake or asleep (#41339).
+func TestA2APassesAnUnconfirmedMessage(t *testing.T) {
+	doubt := &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}
+	for _, tc := range []struct {
+		name    string
+		queued  []string
+		relayed uint16
+		h       *proto.SessionHierarchy
+		want    bool
+	}{
+		{name: "empty", want: true},
+		{name: "unconfirmed", queued: []string{"a"}, h: doubt, want: true},
+		{name: "waiting", queued: []string{"a"}},
+		{name: "one unconfirmed, one waiting", queued: []string{"a", "b"}, h: doubt},
+		{name: "relayed", queued: []string{"a", "relayed"}, relayed: 1, h: doubt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := proto.Session{Assistant: true, Status: proto.StatusIdle, Queued: tc.queued, QueuedRelayed: tc.relayed, Hierarchy: tc.h}
+			if got := A2AIdle(c); got != tc.want {
+				t.Errorf("A2AIdle = %t, want %t", got, tc.want)
+			}
+			c.Status = proto.StatusOffline
+			if got := A2AAssistantWakeAllowed(c, true); got != tc.want {
+				t.Errorf("A2AAssistantWakeAllowed = %t, want %t", got, tc.want)
 			}
 		})
 	}

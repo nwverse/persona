@@ -34,26 +34,24 @@ func newPeerLinkTestHub(remoteID, credID string) *Hub {
 		clients:       map[*client]struct{}{},
 	}
 	h.public.id = "hub-local"
-	h.mesh.epoch = 1
+	h.peerComponent().SetEpoch(1)
 	initPeerLinkFixture(h, remoteID, credID)
 	return h
 }
 
 func initPeerLinkFixture(h *Hub, remoteID, credID string) {
-	ms := &h.mesh
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
-	ms.running = true
-	ms.links = map[string]*peerLink{}
-	ms.peers = map[string]db.Peer{remoteID: {HubID: remoteID, Name: "Remote", CredentialID: credID}}
-	ms.records = map[string]*hubRecord{"hub-other": {HubID: "hub-other", Name: "Other", Epoch: 1, Rev: 1}}
-	ms.seenAt = map[string]time.Time{"hub-other": time.Now()}
-	if ms.changed == nil {
-		ms.changed = make(chan struct{})
+	h.peerComponent().ResetFixture(
+		true,
+		meshGroup{},
+		map[string]db.Peer{remoteID: {HubID: remoteID, Name: "Remote", CredentialID: credID}},
+		map[string]*hubRecord{"hub-other": {HubID: "hub-other", Name: "Other", Epoch: 1, Rev: 1}},
+		map[string]time.Time{"hub-other": time.Now()},
+	)
+	h.mesh.mu.Lock()
+	if h.mesh.kick == nil {
+		h.mesh.kick = make(chan struct{}, 1)
 	}
-	if ms.kick == nil {
-		ms.kick = make(chan struct{}, 1)
-	}
+	h.mesh.mu.Unlock()
 }
 
 // wsFrameRW adapts a *websocket.Conn to io.ReadWriter without swallowing 1001 GoingAway into io.EOF
@@ -90,7 +88,7 @@ func TestPeerLinkReplacesAConnectionWithAPongPending(t *testing.T) {
 		const credID = "tok-peer-1"
 		const every, timeout = time.Second, 500 * time.Millisecond
 		h := newPeerLinkTestHub(remoteID, credID)
-		h.mesh.ping = [2]time.Duration{every, timeout}
+		h.peerComponent().SetPing(every, timeout)
 		ctx := t.Context()
 		connect := func(onPing func(context.Context, []byte) bool) (*websocket.Conn, <-chan struct{}, <-chan error) {
 			ended := make(chan struct{})
@@ -240,16 +238,12 @@ func TestRunPeerLinkRejectsRevokedUnpairedAndStoppingDuringHello(t *testing.T) {
 		{"revoked_during_hello", remote, credential, revoke, peerCloseUnpaired},
 		{"outbound_revoked_during_async_unpair", "hub-local", "", revoke, peerCloseUnpaired},
 		{"unpaired_during_hello", remote, credential, func(h *Hub) {
-			h.mesh.mu.Lock()
-			delete(h.mesh.peers, remote)
-			h.mesh.mu.Unlock()
+			h.peerComponent().DeletePeer(remote)
 		}, peerCloseUnpaired},
 		{"credential_rotated_during_hello", remote, credential, func(h *Hub) {
-			h.mesh.mu.Lock()
-			row := h.mesh.peers[remote]
+			row, _ := h.pairedWith(remote)
 			row.CredentialID = "tok-peer-2"
-			h.mesh.peers[remote] = row
-			h.mesh.mu.Unlock()
+			h.peerComponent().SetPeer(row)
 		}, peerCloseUnpaired},
 		{"stopping_during_hello", remote, credential, (*Hub).stopPeerLinks, websocket.StatusGoingAway},
 	} {
@@ -365,7 +359,7 @@ func TestRegisterLinkLookupTokenMeshPersistNoDeadlock(t *testing.T) {
 		wg.Go(func() {
 			for range iters {
 				lctx, cancel := context.WithCancelCause(ctx)
-				l := &peerLink{hubID: remoteID, dialer: remoteID, tokenID: credID, ctx: lctx, cancel: cancel}
+				l := &peerLink{HubID: remoteID, Dialer: remoteID, TokenID: credID, Ctx: lctx, Cancel: cancel}
 				_ = h.registerLink(l)
 				h.unregisterLink(l)
 			}
@@ -408,18 +402,18 @@ func TestPeerRotationRetiresOutboundBeforeReadback(t *testing.T) {
 		defer synctest.Sleep(time.Second) // Finish the election's deferred manager update.
 		s := &peerReadGate{newMeshStore(), make(chan struct{}), make(chan struct{})}
 		h := historyHub("self", s)
-		h.mesh.seenWake = make(chan struct{}, 1)
-		h.mesh.committedPeers = map[string]string{"other": "current"}
+		h.peerComponent().EnableSeenWake()
+		h.peerComponent().SetCommittedPeers(map[string]string{"other": "current"})
 		l := historyLink(h, "other", "self", "current")
-		l.tokenID = "" // outbound links present the remote credential
-		l.mux = streams.New(nil)
-		requireNoError(t, l.mux.Open("existing-stream"))
+		l.TokenID = "" // outbound links present the remote credential
+		l.Mux = streams.New(nil)
+		requireNoError(t, l.Mux.Open("existing-stream"))
 		requireNoError(t, h.registerLink(l))
 		go h.peerSeenLoop(t.Context())
 		next := db.Peer{HubID: "other", CredentialID: "next", Token: "replacement"}
 		requireNoError(t, h.savePeer(t.Context(), next, h.group()))
 		<-s.entered
-		requireThat(t, l.ctx.Err() != nil && l.mux.Len() == 0 && h.peerLinkTo("other") == nil, "retired outbound link remained selectable")
+		requireThat(t, l.Ctx.Err() != nil && l.Mux.Len() == 0 && h.peerLinkTo("other") == nil, "retired outbound link remained selectable")
 		close(s.release)
 		synctest.Wait()
 		requireThat(t, !h.activePeer(l), "failed readback restored the old link")
@@ -429,7 +423,7 @@ func TestPeerRotationRetiresOutboundBeforeReadback(t *testing.T) {
 func TestPeerUnpairAcknowledgesDurableGeneration(t *testing.T) {
 	s := &historyUnpairGate{meshStore: newMeshStore(), entered: make(chan struct{}), proceed: make(chan struct{})}
 	h := historyHub("self", s)
-	p := h.mesh.peers["other"]
+	p, _ := h.pairedWith("other")
 	requireNoError(t, s.SavePeer(t.Context(), p))
 	requireNoError(t, s.CreateDeviceToken(t.Context(), db.DeviceToken{ID: p.CredentialID, Kind: rolePeer}, "fixture-hash"))
 	old := historyLink(h, p.HubID, "self", p.CredentialID)
@@ -448,7 +442,7 @@ func TestPeerUnpairAcknowledgesDurableGeneration(t *testing.T) {
 	requireNoError(t, <-done)
 	rows, err := s.Peers(t.Context())
 	requireNoError(t, err)
-	if _, paired := h.pairedWith(p.HubID); paired || len(rows) != 0 || !s.revoked[p.CredentialID] || next.ctx.Err() == nil {
+	if _, paired := h.pairedWith(p.HubID); paired || len(rows) != 0 || !s.revoked[p.CredentialID] || next.Ctx.Err() == nil {
 		t.Fatal("reconnect kept the removed generation")
 	}
 }
@@ -478,11 +472,12 @@ func TestPeerEarlyRequestWhileHelloIsPending(t *testing.T) {
 
 		local := historyHub("other", newMeshStore())
 		row := db.Peer{HubID: "self", CredentialID: "outbound"}
-		local.mesh.peers[row.HubID] = row
+		local.peerComponent().SetPeer(row)
 		requireNoError(t, local.peerStore().SavePeer(t.Context(), row))
-		requireNoError(t, h.peerStore().SavePeer(t.Context(), h.mesh.peers["other"]))
+		otherPeer, _ := h.pairedWith("other")
+		requireNoError(t, h.peerStore().SavePeer(t.Context(), otherPeer))
 		l := historyLink(local, "self", "other", row.CredentialID)
-		l.rpc = peer
+		l.RPC = peer
 		requireNoError(t, local.registerLink(l))
 		removed, err := local.unpairPeer(t.Context(), "self", true)
 		requireThat(t, !removed && errors.As(err, &coded) && coded.Code == "handshake_pending", "early unpair: %v, %v", removed, err)
@@ -519,8 +514,8 @@ func TestPeerGenerationStorageAtomicity(t *testing.T) {
 	// A delayed metadata write from a retired generation must miss the replacement.
 	old := p
 	old.CredentialID, old.Name = "retired", "stale"
-	h.mesh.peers[p.HubID] = old
-	h.mesh.seenPending = map[string]db.Peer{p.HubID: old}
+	h.peerComponent().SetPeer(old)
+	h.peerComponent().QueueSeenPending(old)
 	h.flushPeerSeen(ctx)
 	row, _, err := h.storedPeer(ctx, p.HubID)
 	requireNoError(t, err)

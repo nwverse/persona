@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/organization"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,40 +19,19 @@ import (
 const organizationSnapshotRoute = assistantwire.OrganizationSnapshotPath
 
 type orgAvailability = organization.Availability
-type orgField[T any] = organization.Field[T]
-type orgLink = organization.Link
-type orgReviewSummary = organization.ReviewSummary
-type orgConcurrency = organization.Concurrency
 type orgNode = organization.Node
 type orgOpenTodo = organization.OpenTodo
-type orgMachine = organization.Machine
-type orgModelObservation = organization.ModelObservation
-type orgModelDay = organization.ModelDay
-type orgP0Item = organization.P0Item
-type orgP0Snapshot = organization.P0Snapshot
 type orgSnapshot = organization.Snapshot
 
 const (
-	orgAvailable     = organization.Available
-	orgUnknown       = organization.Unknown
-	orgOffline       = organization.Offline
-	orgStale         = organization.Stale
-	orgNotApplicable = organization.NotApplicable
+	orgAvailable = organization.Available
+	orgUnknown   = organization.Unknown
+	orgOffline   = organization.Offline
 )
 
 var (
 	orgObserved = organization.Observed
-	orgTime     = organization.Time
-	orgString   = organization.String
 )
-
-func orgValue[T any](v T, source string, at *time.Time) orgField[T] {
-	return organization.FieldValue(v, source, at)
-}
-
-func orgNoValue[T any](status, reason, source string) orgField[T] {
-	return organization.NoFieldValue[T](status, reason, source)
-}
 
 // Compatibility wrappers for the package-private helpers used by snapshot tests.
 func orgMainNodeID(cfg Settings) string {
@@ -66,7 +46,7 @@ func orgRuntimeState(session *proto.Session, sub *proto.Subagent, task *listedTo
 	if task != nil {
 		input = orgTask{task}
 	}
-	return organization.RuntimeState(session, sub, input, key, fresh, acceptLoaded, triageStateOf)
+	return organization.RuntimeState(session, sub, input, key, fresh, acceptLoaded, todoruntime.ShownState)
 }
 
 func (s *Service) organizationSnapshotRoutes() {
@@ -422,7 +402,7 @@ func (h *orgHost) DirectionCap(direction, project string, cfg AdmissionSettings)
 }
 func (h *orgHost) WorkingSessions(machine string) (int, bool) { return h.s.workingSessions(machine) }
 func (h *orgHost) MachineLimit(machine string, cfg AdmissionSettings) int {
-	return h.s.limitsFor(h.ctx, machine, "", "", cfg).maxProcs
+	return h.s.limitsFor(h.ctx, machine, "", "", cfg).MaxProcs()
 }
 func (h *orgHost) RemoteSessionListComplete() bool { return h.s.devs == nil }
 func (h *orgHost) BriefCriteria(id string) ([]string, bool) {
@@ -472,11 +452,7 @@ func (h *orgHost) Transcript(ctx context.Context, machine, session string, befor
 	}
 	return page.Items, page.Partial, page.More, page.HasMore, err
 }
-func (h *orgHost) SessionFacts(session proto.Session) (string, bool) {
-	return triageStateOf(session), treeGoing(session)
-}
-func (h *orgHost) SessionState(session proto.Session) string        { return triageStateOf(session) }
-func (h *orgHost) SessionGoing(session proto.Session) bool          { return treeGoing(session) }
+func (h *orgHost) SessionState(session proto.Session) string        { return todoruntime.ShownState(session) }
 func (h *orgHost) ParseLeaderRef(ref string) (string, string, bool) { return parseLeaderRef(ref) }
 func (h *orgHost) DayStart(at time.Time) time.Time                  { return dayStart(at) }
 func (h *orgHost) AwaitingAcceptance(ctx context.Context) []organization.Acceptance {

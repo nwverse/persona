@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -48,7 +49,7 @@ func (h recordsHost) ToolTask(ctx context.Context, id assistantwire.TaskID) (tas
 }
 
 func (h recordsHost) ConfirmToolWrite(ctx context.Context, machine, self, tool, title string, args json.RawMessage) (string, bool, error) {
-	if ok, outcome, err := h.s.confirmOutbound(ctx, machine, self, tool, string(args), title, args); err != nil || !ok {
+	if ok, outcome, err := h.s.outboundGate().Confirm(ctx, machine, self, tool, string(args), title, args); err != nil || !ok {
 		refusal, err := todoNotAllowed(outcome, err)
 		return refusal, false, err
 	}
@@ -69,7 +70,7 @@ func (h recordsHost) AddTaskGate(ctx context.Context, id string, in assistantwir
 	if row == nil {
 		return assistantwire.TaskGateRecord{}, errTodosUnavailable
 	}
-	return taskGateRecord(*row), nil
+	return gates.Record(*row), nil
 }
 
 func (h recordsHost) FinishTaskGate(ctx context.Context, id, blocker string, satisfied bool) error {

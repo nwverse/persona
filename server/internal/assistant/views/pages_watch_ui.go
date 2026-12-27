@@ -70,9 +70,9 @@ type pageRoutine struct {
 	lastRun, nextRun, failedAt time.Time
 }
 
-// pageRoutineView is page routine id as the page shows it (PageRoutineTimes), nil when the schedule has no such task.
+// pageRoutineView is page routine id as the page shows it (PageRoutines().Times), nil when the schedule has no such task.
 func (c *Component) pageRoutineView(ctx context.Context, id string) *pageRoutine {
-	lastRun, nextRun, failedAt, ok := c.host.PageRoutineTimes(ctx, id)
+	lastRun, nextRun, failedAt, ok := c.host.PageRoutines().Times(ctx, id)
 	if !ok {
 		return nil
 	}
@@ -954,9 +954,7 @@ func (r *pageRequest) pageWatchAction(ctx context.Context, p *db.AssistantPageRo
 			r.s.PageChanged(p.ID, PageContent)
 			r.s.PageChanged(PagesIndex, PageContent)
 			if p.RoutineID != "" {
-				if host, ok := r.s.host.(interface{ PageRoutineAccessChanged(context.Context) }); ok {
-					host.PageRoutineAccessChanged(ctx)
-				}
+				r.s.host.PageRoutines().AccessChanged(ctx)
 			}
 		}
 		p, err = r.st.AssistantPage(ctx, updated.ID)
@@ -1149,7 +1147,7 @@ func (s *Component) runPageRefresh(watchCtx context.Context, pageID, routineID s
 	cancelRun()
 	startAt := time.Now()
 	if err != nil {
-		if run, ok := s.host.BusyTaskRun(watchCtx, routineID, err); ok {
+		if run, ok := s.host.PageRoutines().BusyRun(watchCtx, routineID, err); ok {
 			sess, err = run, nil
 		}
 	}

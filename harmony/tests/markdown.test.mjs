@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownImagePaths, markdownMediaRuns, chatFilePath, markdownFilePath, structuredBubble, markdownInlineText, markdownTableWidths, markdownVisibleText, parseMarkdown, agentReplyBodySize, markdownProseRuns, recapGlyphSize } from '../entry/src/main/ets/core/Markdown.ts';
-import { chatCodeRuns } from '../entry/src/main/ets/core/ChatCode.ts';
+import { markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownImagePaths, markdownMediaRuns, chatFilePath, markdownFilePath, structuredBubble, markdownInlineText, markdownTableWidths, markdownVisibleText, parseMarkdown, parseMarkdownEntityRoute, resolveReplyMarkdownLinks, agentReplyBodySize, markdownProseRuns, recapGlyphSize } from '../entry/src/main/ets/core/Markdown.ts';
+import { chatCodeLanguageLabel, chatCodeRuns } from '../entry/src/main/ets/core/ChatCode.ts';
 import { readFileSync } from 'node:fs';
 
 test('Agent reply prose follows the reading metric at each Dynamic Type category and between categories', () => {
@@ -153,6 +153,24 @@ test('native fence styling preserves every character and keeps comment markers i
   const js = chatCodeRuns('const url = "https://site/#item"; // end', 'ts');
   assert.equal(js.find(r => r.ink === 'string').text, '"https://site/#item"');
   assert.equal(js.find(r => r.ink === 'comment').text, '// end');
+
+  // Fence info-string metadata/whitespace and svg label parity with chatCodeRuns.
+  assert.equal(chatCodeLanguageLabel(' ts title="app.ts" '), 'TypeScript');
+  assert.equal(chatCodeLanguageLabel('python linenos'), 'Python');
+  assert.equal(chatCodeLanguageLabel('svg'), 'SVG');
+  assert.equal(chatCodeLanguageLabel('  custom-lang opt=1  '), 'custom-lang');
+  assert.equal(chatCodeLanguageLabel('   '), '');
+
+  // Unified diff file headers (--- / +++ ) are keyword headers while +++x / ---x code lines stay added/removed.
+  const diffRuns = chatCodeRuns('--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n---count\n+++count\n', 'diff');
+  assert.deepEqual(
+    diffRuns.map(r => [r.ink, r.text]),
+    [
+      ['keyword', '--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n'],
+      ['removed', '---count\n'],
+      ['added', '+++count\n'],
+    ],
+  );
 });
 
 test('all table rows keep the header columns, inline literals, explicit breaks and alignment', () => {
@@ -354,4 +372,113 @@ test('slash commands stay together in prose and selections keep the original tex
   const at=rendered.indexOf('/');
   assert.equal(markdownCodeSelection(nodes,at,at+4,true),'/ai');
   assert.equal(markdownCodeSelection(nodes,at+1,at+2,true),'');
+});
+
+test('Markdown preserves CommonMark fences, code spans, table boundaries, and titled links', () => {
+  const todos = [{ id: 'todo_1', title: 'Ship parser fix', manager: 'mgr1' }];
+
+  // 1. resolveReplyMarkdownLinks respects CommonMark fence length/char, blockquotes, and inline code spans
+  const reply = [
+    '````md',
+    '```',
+    '[todo_1](/todos/todo_1)',
+    '```',
+    '````',
+    '```ts',
+    '~~~',
+    '[todo_1](/todos/todo_1)',
+    '```',
+    '> ```',
+    '> [todo_1](/todos/todo_1)',
+    '> ```',
+    '```code``` [todo_1](/todos/todo_1)',
+    'Run `[todo_1](/todos/todo_1)` or open [todo_1](/todos/todo_1).'
+  ].join('\n');
+  const resolved = resolveReplyMarkdownLinks(reply, todos, 'mgr1');
+  assert.ok(resolved.includes('````md\n```\n[todo_1](/todos/todo_1)\n```\n````'), '4-backtick fence must protect inner link');
+  assert.ok(resolved.includes('```ts\n~~~\n[todo_1](/todos/todo_1)\n```'), 'mismatched ~~~ must not close ``` fence');
+  assert.ok(resolved.includes('> ```\n> [todo_1](/todos/todo_1)\n> ```'), 'blockquote fence must protect inner link');
+  assert.ok(resolved.includes('```code``` [Ship parser fix](/todos/todo_1)'), 'inline triple-backtick span must not toggle fence state');
+  assert.ok(resolved.includes('Run `[todo_1](/todos/todo_1)` or open [Ship parser fix](/todos/todo_1).'), 'inline code span must stay literal while real link resolves');
+
+  // 2. Unclosed multi-backtick run must not split into a spurious shorter code span
+  const unclosedTicks = parseMarkdown('``foo`bar');
+  assert.deepEqual(unclosedTicks[0].inlines.map((n) => n.kind), ['text']);
+  assert.equal(markdownVisibleText(unclosedTicks), '``foo`bar');
+
+  // 3. Unmatched backtick inside a GFM table cell must not swallow remaining columns
+  const tickTable = parseMarkdown('| Label | Status |\n| --- | --- |\n| literal ` tick | active |');
+  assert.equal(tickTable.length, 1);
+  assert.equal(tickTable[0].kind, 'table');
+  assert.deepEqual(
+    tickTable[0].rows[1].cells.map((c) => markdownInlineText(c)),
+    ['literal ` tick', 'active']
+  );
+
+  // 4. Tables must stop before block-starting lines even when those lines contain pipes
+  const tableThenBlocks = parseMarkdown('| A | B |\n| --- | --- |\n| 1 | 2 |\n> quote a | b\n## head c | d');
+  assert.deepEqual(tableThenBlocks.map((b) => b.kind), ['table', 'quote', 'heading']);
+  assert.equal(tableThenBlocks[0].rows.length, 2);
+
+  // 5. Standard Markdown links with quoted titles parse as clickable links, while unquoted HTML stays inert
+  const titled = parseMarkdown('[Docs](https://example.com/guide "API Guide") and [Ref](<https://example.com/a)b> \'Title\') and [bad](https://example.com <script>x()</script>)');
+  assert.deepEqual(linkUrls(titled), ['https://example.com/guide', 'https://example.com/a)b']);
+  assert.ok(markdownVisibleText(titled).includes('[bad](https://example.com <script>x()</script>)'));
+});
+
+test('bare URLs inside parentheses or brackets strip inner trailing punctuation while keeping balanced parens', () => {
+  const blocks = parseMarkdown(
+    '(See https://example.com/docs.) [https://example.com/a!] {https://example.com/b,} (https://en.wikipedia.org/wiki/Foo_(bar).)',
+  );
+  assert.deepEqual(linkUrls(blocks), [
+    'https://example.com/docs',
+    'https://example.com/a',
+    'https://example.com/b',
+    'https://en.wikipedia.org/wiki/Foo_(bar)',
+  ]);
+});
+
+test('intraword underscore delimiters stay literal while standalone underscore emphasis still parses', () => {
+  const literal = parseMarkdown('use _foo_bar and my__init__val and foo_bar_baz');
+  assert.deepEqual(literal[0].inlines.map((n) => n.kind), ['text']);
+  assert.equal(markdownVisibleText(literal), 'use _foo_bar and my__init__val and foo_bar_baz');
+
+  const valid = parseMarkdown('(_italic_) and __bold__ and foo**bold**bar');
+  assert.deepEqual(valid[0].inlines.filter((n) => n.kind !== 'text').map((n) => n.kind), ['italic', 'bold', 'bold']);
+});
+
+test('parseMarkdownEntityRoute rejects empty or traversal segments and accepts uppercase persona scheme', () => {
+  assert.equal(parseMarkdownEntityRoute('persona://task/%20'), undefined);
+  assert.equal(parseMarkdownEntityRoute('persona://session/%20/s1'), undefined);
+  assert.equal(parseMarkdownEntityRoute('persona://kb/docs/../../secret'), undefined);
+  assert.equal(parseMarkdownEntityRoute('persona://task/a%2Fb'), undefined);
+  assert.equal(parseMarkdownEntityRoute('/todos/%20'), undefined);
+  assert.equal(parseMarkdownEntityRoute('/todos?id=..'), undefined);
+  assert.equal(parseMarkdownEntityRoute('/kb/docs/..'), undefined);
+
+  const upperTask = parseMarkdownEntityRoute('PERSONA://task/todo_1');
+  assert.equal(upperTask?.kind, 'task');
+  assert.equal(upperTask?.id, 'todo_1');
+  assert.equal(upperTask?.openAddress, 'persona://task/todo_1');
+
+  const upperKb = parseMarkdownEntityRoute('PERSONA://kb/docs/guide/intro');
+  assert.equal(upperKb?.kind, 'doc');
+  assert.equal(upperKb?.docKind, 'docs');
+  assert.equal(upperKb?.id, 'guide/intro');
+  assert.equal(upperKb?.openAddress, 'persona://kb/docs/guide/intro');
+});
+
+test('resolveReplyMarkdownLinks guards empty sanitized titles and collapses multiline titles', () => {
+  const todos = [
+    { id: 'todo_blank', title: '[]' },
+    { id: 'todo_multi', title: 'Fix\nheader\r\nlayout' },
+  ];
+  assert.equal(
+    resolveReplyMarkdownLinks('[todo_blank](/todos/todo_blank)', todos),
+    '[todo_blank](/todos/todo_blank)',
+  );
+  assert.equal(
+    resolveReplyMarkdownLinks('[todo_multi](/todos/todo_multi)', todos),
+    '[Fix header layout](/todos/todo_multi)',
+  );
 });

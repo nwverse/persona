@@ -4,6 +4,21 @@ The history of the rules in `docs/design/DESIGN_SYSTEM.md`: what was decided, wh
 
 ## 2026-12
 
+- **12-26 Only an Agent that an Agent or Persona started is a herdr tab's worker** (#42305, narrows the 11-12 entry of
+  #5180). The pane's position alone made every Agent outside a tab's first pane a worker, so conversations the user had
+  opened side by side in splits were in no list and no count. A tab's worker now also has to be `agent_introduced`
+  (#19545); an Agent opened by hand stays a row of its own. The Team panel, its timing and the lead's rollup are
+  unchanged for the workers that remain. Rejected: a setting to turn the fold off, which leaves the default hiding them.
+  Limit: an Agent started through herdr without that mark is listed too. Where: 3.3, 3.4, 4.8.
+- **12-18 An Agent's plan is a chip in its work summary's header, not a card among the steps** (#35032, option A of
+  the mockup review, with its recommended counting, narrow-width and stopped-turn rules): the exchange's plan shows as a
+  ring, step / total and the current step after the outermost header's chevron, rides the sticky header while the
+  summary is open, and opens the pill's list on a click; every plan update is a row among the steps. It shows while the
+  turn runs, and afterwards only on a turn cut short with steps left. Replaces the inline plan card of #5156, which sat
+  among the steps where the latest update was written and opened in full again at each update. Rejected: a progress
+  strip of its own between the summary and the latest words (it needs super rule 2's exception, #5162 item 4); only the
+  pill above the composer. Web only. Where: 4.7.
+
 - **12-13 Pinning a chat no longer makes it a direction** (#31269, supersedes #4331). People can keep a chat
   handy across devices without changing task supervision. Existing directions stay directions. Pin actions use
   the selected manager's `conversation_pins_supported` capability, with no Labs switch.

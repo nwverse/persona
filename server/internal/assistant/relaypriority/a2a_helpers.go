@@ -155,9 +155,10 @@ func A2AStopped(sess proto.Session) bool {
 	return false
 }
 
-// A2AIdle reports whether sess is live, not starting, has no queued input, and is idle/done.
+// A2AIdle reports whether sess is live, not starting, not compacting, has no input waiting in a queue, and is idle/done.
 func A2AIdle(sess proto.Session) bool {
-	return !sess.Starting && len(sess.Queued) == 0 && (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone)
+	return !sess.Starting && !sess.Compaction.Running() && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
+		(sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone)
 }
 
 // A2ACannotDeliverReason returns a truthful waiting reason when sess cannot accept or be woken right now.
@@ -469,7 +470,8 @@ func A2AResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 
 // A2AAssistantWakeAllowed reports whether an offline assistant conversation may be woken on send.
 func A2AAssistantWakeAllowed(sess proto.Session, sendable bool) bool {
-	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && len(sess.Queued) == 0 && sendable && !A2AStopped(sess)
+	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
+		sendable && !A2AStopped(sess)
 }
 
 // A2ABusyEligible evaluates whether an urgent A2A message may proceed against a non-idle target session
@@ -588,6 +590,30 @@ func ValidateA2ALaunchParams(callerSession, targetMachine, targetSession, contex
 		return "", "", errUnavailable
 	}
 	return proto.ExpandHome(rawCWD, machineHome), strings.TrimSpace(rawPermissionMode), nil
+}
+
+// A2AAliasTarget returns the currently listed id for a session reference. A direct listing returns
+// session without calling rows. A unique alias owner supplies the current id; no match or two
+// claimants return the original session unchanged.
+func A2AAliasTarget(session string, listed bool, rows func() []proto.Session) string {
+	if listed {
+		return session
+	}
+	found := ""
+	ambiguous := false
+	for _, row := range rows() {
+		if row.SessionID == session {
+			return session
+		}
+		if slices.Contains(row.Aliases(), session) {
+			ambiguous = ambiguous || found != "" && found != row.SessionID
+			found = row.SessionID
+		}
+	}
+	if ambiguous || found == "" {
+		return session
+	}
+	return found
 }
 
 // ParseA2AListParams validates ListTasks paging and status filter parameters.

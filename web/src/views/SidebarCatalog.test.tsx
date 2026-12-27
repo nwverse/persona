@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -19,9 +20,10 @@ vi.mock("../lib/drafts", async (load) => {
 });
 import { getState, refresh, reset, upsertSession } from "../lib/store";
 import { credentialOwner, setToken } from "../lib/api";
-import { refreshWorkspaceCatalog, workspaceTarget, type HostWorkspace } from "../lib/workspace-catalog";
+import { type HostWorkspace } from "../lib/workspace-catalog";
+import { refreshWorkspaceCatalog, workspaceTarget } from "../lib/workspace-catalog-more";
 import type { Machine, Session } from "../lib/types";
-import { Sidebar, AgentsList } from "./Sidebar";
+import { Sidebar, AgentsList } from "./shell/navigation/Sidebar";
 import { t } from "../i18n";
 import type { WorkspaceTreeActions } from "./SidebarTree";
 import { defaultManager } from "../lib/manager-choice";
@@ -48,7 +50,7 @@ const disclosure = (name: string) => host.querySelector<HTMLButtonElement>(`butt
 const click = (el: HTMLElement) => act(() => el.click());
 
 beforeEach(() => {
-  draftReads.clear(); localStorage.clear(); reset(); setToken("catalog-fixture");
+  draftReads.clear(); localStorage.clear(); writeSidebarDerivedNav(false); reset(); setToken("catalog-fixture");
   localStorage.setItem("persona.agentGrouping", "repo");
   inventory = [workspace("root", { is_main: true }), workspace("middle", { parent_source_id: "root" }), workspace("leaf", { parent_source_id: "middle", project_id: "project-b", project_name: "Project B" }), workspace("empty")];
   sessions = [agent("Leaf Agent", "leaf")]; pinned = [];

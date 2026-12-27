@@ -62,6 +62,123 @@ describe("reply blocks (#2984)", () => {
     expect(copiedHtml).not.toHaveBeenCalled();
   });
 
+  it("starts poetry and poem blocks wrapped and lets Wrap toggle them; ordinary code stays unwrapped", async () => {
+    await draw("```poetry\n床前明月光，疑是地上霜。\n```\n\n```poem\nLine one\nLine two\n```\n\n```ts\nconst x = 1\n```");
+    const blocks = [...host.querySelectorAll<HTMLElement>("[data-code-block]")];
+    expect(blocks).toHaveLength(3);
+
+    for (const block of blocks.slice(0, 2)) {
+      const wrap = () => block.querySelector<HTMLButtonElement>("[data-code-wrap]")!;
+      expect(block.getAttribute("data-wrap")).toBe("true");
+      expect(wrap().getAttribute("aria-pressed")).toBe("true");
+
+      act(() => wrap().click());
+      expect(block.getAttribute("data-wrap")).toBeNull();
+      expect(wrap().getAttribute("aria-pressed")).toBe("false");
+
+      act(() => wrap().click());
+      expect(block.getAttribute("data-wrap")).toBe("true");
+      expect(wrap().getAttribute("aria-pressed")).toBe("true");
+    }
+
+    const ordinary = blocks[2];
+    expect(ordinary.getAttribute("data-wrap")).toBeNull();
+    expect(ordinary.querySelector<HTMLButtonElement>("[data-code-wrap]")!.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("adopts the verse default when a block's language changes after it mounted", async () => {
+    await draw("```\n床前明月光\n```", true);
+    const block = () => host.querySelector<HTMLElement>("[data-code-block]")!;
+    const wrap = () => block().querySelector<HTMLButtonElement>("[data-code-wrap]")!;
+    const mounted = block();
+    expect(block().getAttribute("data-wrap")).toBeNull();
+    expect(wrap().getAttribute("aria-pressed")).toBe("false");
+
+    await draw("```poetry\n床前明月光\n```");
+    expect(block()).toBe(mounted); // the same CodeBlock instance receives the late language
+    expect(block().querySelector("[data-code-bar]")?.textContent).toContain("poetry");
+    expect(block().getAttribute("data-wrap")).toBe("true");
+    expect(wrap().getAttribute("aria-pressed")).toBe("true");
+  });
+
+  // A click or tap on a fenced block's body copies it as its Copy does (#34241); a drag, a selection, a long press, a
+  // sideways scroll, a link and the bar's own controls keep what they do.
+  describe("a click on a code block copies it (#34241)", () => {
+    const at = (el: Element, type: string, x = 20, y = 20) => {
+      const init = { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y };
+      el.dispatchEvent(type === "click" ? new MouseEvent(type, init) : new PointerEvent(type, { ...init, pointerType: "mouse" }));
+    };
+    const tap = (el: Element, x = 20, y = 20) => act(() => {
+      at(el, "pointerdown", x, y);
+      at(el, "pointerup", x, y);
+      at(el, "click", x, y);
+    });
+    const copyButton = () => host.querySelector<HTMLButtonElement>("[data-code-copy]")!;
+    afterEach(() => window.getSelection()?.removeAllRanges());
+
+    it("copies the same text as Copy and shows the same Copied state", async () => {
+      const { t } = await import("../i18n");
+      await draw("```ts\nconst a = 1\nreturn a\n```");
+      expect(copyButton().textContent).toBe(t("ui-markdown.copy"));
+      tap(host.querySelector("pre code")!);
+      expect(copied).toHaveBeenCalledExactlyOnceWith("const a = 1\nreturn a");
+      expect(copyButton().textContent).toBe(t("ui-atoms.copied"));
+    });
+
+    it("does not copy a drag or a click that leaves a selection", async () => {
+      await draw("```ts\nconst a = 1\nreturn a\n```");
+      const code = host.querySelector("pre code")!;
+      act(() => {
+        at(code, "pointerdown", 20, 20);
+        at(code, "pointerup", 80, 20);
+        at(code, "click", 80, 20);
+      });
+      expect(copied).not.toHaveBeenCalled();
+      window.getSelection()!.selectAllChildren(code);
+      tap(code);
+      expect(copied).not.toHaveBeenCalled();
+    });
+
+    it("does not copy a long press or a touch the page took to scroll", async () => {
+      await draw("```ts\nconst a = 1\nreturn a\n```");
+      const code = host.querySelector("pre code")!;
+      act(() => {
+        at(code, "pointerdown");
+        code.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+        at(code, "click");
+      });
+      act(() => {
+        at(code, "pointerdown");
+        at(code, "pointercancel");
+        at(code, "click");
+      });
+      expect(copied).not.toHaveBeenCalled();
+    });
+
+    it("leaves a link in the block and the bar's controls to themselves", async () => {
+      await draw("```ts\nconst a = 1\nreturn a\n```");
+      const link = document.createElement("a");
+      link.href = "https://example.com/";
+      link.textContent = "example";
+      link.addEventListener("click", (e) => e.preventDefault());
+      host.querySelector("pre code")!.append(link);
+      tap(link);
+      expect(copied).not.toHaveBeenCalled();
+      const wrap = host.querySelector<HTMLButtonElement>("[data-code-wrap]")!;
+      tap(wrap);
+      expect(wrap.getAttribute("aria-pressed")).toBe("true");
+      expect(copied).not.toHaveBeenCalled();
+      tap(copyButton());
+      expect(copied).toHaveBeenCalledExactlyOnceWith("const a = 1\nreturn a");
+    });
+
+    it("copies a block still being written", async () => {
+      await draw("```sh\necho one\necho two", true);
+      tap(host.querySelector("pre code")!);
+      expect(copied).toHaveBeenCalledExactlyOnceWith("echo one\necho two");
+    });
+  });
+
   it("a click on inline code copies it; in a link it is the link's", async () => {
     await draw("先跑 `npm run build`，见 [`文档`](https://example.com/docs)。");
     const code = host.querySelector("[data-copy-code]") as HTMLElement;

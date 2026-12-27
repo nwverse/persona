@@ -2,9 +2,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../../lib/api";
 import { modelPurpose, type ModelPurpose } from "../../lib/model-config";
+import { isLauncherNotLoggedIn, isUnavailableNotLoggedIn } from "../../lib/launcher-health";
 import { launcherBindingState, useCanonicalLauncherBinding } from "../../lib/launcher-model-binding";
 import { machineLaunchers, providerModels, takesEffort, type MachineLaunchers } from "../../lib/launcher-models";
-import { launcherTitle } from "../../lib/provider-names";
+import { providerTitle } from "../../lib/provider-names";
+import { launcherTitle } from "../../lib/provider-titles";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { taskExecutionNeedsOwnChat, taskSettingsSummary, taskSourceSummary, type Task, type TaskLauncherName } from "../../lib/routines";
 import { useStore } from "../../lib/store";
@@ -16,10 +18,11 @@ import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { Field, inputClass } from "./parts";
 import { t } from "../../i18n";
 
-export function TaskExecutionFields({ draft, sourceLaunchers, saved, disabled, onChange }: {
+export function TaskExecutionFields({ draft, sourceLaunchers, saved, manager: propManager, disabled, onChange }: {
   draft: Task;
   sourceLaunchers?: readonly TaskLauncherName[];
   saved?: Task | null;
+  manager?: string;
   disabled: boolean;
   onChange: (patch: Partial<Task>) => void;
 }) {
@@ -30,7 +33,7 @@ export function TaskExecutionFields({ draft, sourceLaunchers, saved, disabled, o
   const incompatibleOrigin = taskExecutionNeedsOwnChat(draft, saved);
   // Keep existing conflicts editable so the user can clear them and return to inheritance.
   const readOnly = !!source && !incompatibleOrigin;
-  const manager = picked ?? knownDefault;
+  const manager = propManager ?? (picked ?? knownDefault);
   const execution = draft.execution?.source_title == null ? draft.execution : undefined;
   const availableMachines = machines.filter((m) => !m.manager || m.manager === manager);
   const [expanded, setExpanded] = useState(false);
@@ -85,7 +88,28 @@ export function TaskExecutionFields({ draft, sourceLaunchers, saved, disabled, o
     return () => controller.abort();
   }, [readOnly, expanded, manager, machine, launcher, reload, modelKey]);
   const known = launchers?.launchers ?? [];
-  const axisSources = useMemo(() => known.map((l) => ({ id: l.name, name: launcherTitle(l.name, known), engine: l.agent_type || l.agent })), [known]);
+  const axisSources = useMemo(() => {
+    const out = known.map((l) => {
+      const signedOut = isLauncherNotLoggedIn(l);
+      return {
+        id: l.name,
+        name: launcherTitle(l.name, known),
+        engine: l.agent_type || l.agent,
+        ...(signedOut ? { unavailable: t("lib-launcher-health.not_logged_in"), notLoggedIn: true } : {}),
+      };
+    });
+    for (const u of launchers?.unavailable ?? []) {
+      if (!isUnavailableNotLoggedIn(u) || out.some((s) => s.id === u.name)) continue;
+      out.push({
+        id: u.name,
+        name: providerTitle(u),
+        engine: u.agent || "claude",
+        unavailable: u.reason || t("lib-launcher-health.not_logged_in"),
+        notLoggedIn: true,
+      });
+    }
+    return out;
+  }, [known, launchers?.unavailable]);
   const knownLauncher = known.find((l) => l.name === launcher);
   const agent = knownLauncher?.agent_type || knownLauncher?.agent || models.list?.agent || (execution?.launcher === launcher ? execution.agent : "");
   const binding = launcherBindingState(models.list, draft, inherited, {

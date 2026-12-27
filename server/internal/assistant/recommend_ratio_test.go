@@ -177,7 +177,7 @@ func TestRecommendMachineCountsClaimsAndBalancesBatchWithinTwoX(t *testing.T) {
 			t.Fatalf("task %d: expected recommendation", i)
 		}
 		lim := s.limitsFor(ctx, got.ID, "dir-batch", "", s.admissionSettings(ctx))
-		lim.directionCap = 20
+		lim.DirectionCap = 20
 		rel, violation := s.claimIfAllowed(ctx, got.ID, "dir-batch", lim)
 		if violation != nil {
 			t.Fatalf("task %d on %s: unexpected violation %v", i, got.ID, violation)
@@ -228,7 +228,7 @@ func TestPlacementFallbackUsesLowestSlotRatio(t *testing.T) {
 			"goal":"Verify fallback picks lowest slot ratio",
 			"user_requested":true,
 			"why":"Ratio placement check",
-			"placement_constraints":{"os":"linux"}
+			"placement_constraints":{"os":"linux","candidate_machines":["linux-idle","linux-heavy"]}
 		}]
 	}`))
 	if err != nil {

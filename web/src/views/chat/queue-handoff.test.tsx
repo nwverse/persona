@@ -12,6 +12,7 @@ import {
   partitionPendingForRender,
   promoteDequeuedToHandoff,
   removeWithdrawnQueuedIds,
+  withWaitingInputs,
   setQueuedRemoving,
   type HandoffTrackable,
 } from "./queue-handoff";
@@ -32,8 +33,8 @@ const captured = vi.hoisted(() => ({
   interrupt: undefined as undefined | (() => Promise<void> | void),
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], firstRead: true, loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
-vi.mock("./Composer", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./Composer")>(),
+vi.mock("../shell/chat/Composer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../shell/chat/Composer")>(),
   Composer: ({ onSend, onStop, top }: { onSend: NonNullable<typeof captured.send>; onStop?: () => Promise<void> | void; top?: ReactNode }) => {
     captured.send = onSend;
     captured.interrupt = onStop;
@@ -54,11 +55,12 @@ vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<
 vi.mock("../../lib/router", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/router")>(), useRoute: () => ({ name: "session", mid: "hub", id: "c1" }) }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-const { ChatView } = await import("./ChatView");
-const { QueuePanel } = await import("./QueuePanel");
-const { preloadQueuePanel } = await import("./QueueStrip");
+const { ChatView } = await import("../shell/chat/ChatView");
+const { QueuePanel } = await import("../shell/chat/QueuePanel");
+const { preloadQueuePanel } = await import("../shell/chat/QueueStrip");
 const { configureMessageFeedback, resetMessageFeedback } = await import("../../lib/message-send");
-const { resetOutboxClaimsForTests, SENT_GRACE_MS } = await import("../../lib/outbox");
+const { outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS } = await import("../../lib/outbox");
+const { setOutbox } = await import("../../lib/store");
 await preloadQueuePanel();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -132,6 +134,8 @@ describe("ChatView queue-to-turn handoff continuity", () => {
     captured.send = undefined;
     captured.interrupt = undefined;
     resetOutboxClaimsForTests();
+    resetRestoredForTests();
+    setOutbox(outboxKey("hub", "c1"), []);
     resetMessageFeedback();
     localStorage.clear();
     host = document.createElement("div");
@@ -170,7 +174,8 @@ describe("ChatView queue-to-turn handoff continuity", () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(host.querySelector("[data-queue-panel]")).toBeNull();
-    expect(host.querySelector("[data-user-bubble]")).toBeNull();
+    expect(host.querySelector("[data-outbox] [data-in-doubt='unknown']")).not.toBeNull();
+    expect(host.querySelector("[data-user-bubble]")?.textContent).toContain(text);
   });
 
   it("promotes dequeued queued sends back to UserBubble with Processing before late transcript echo", async () => {
@@ -261,7 +266,7 @@ describe("ChatView queue-to-turn handoff continuity", () => {
       capabilities: { send: true, queue_edit: true },
       queued: ["First"],
     } as Session;
-    const edit = vi.fn(async () => ({ queue: [] }));
+    const edit = vi.fn(async () => ({ queue: ["First"] }));
     await act(async () => root.render(
       <QueuePanel
         session={s}
@@ -461,5 +466,21 @@ describe("ChatView queue-to-turn handoff continuity", () => {
     expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
     expect(host.querySelector("[data-message-feedback]")).toBeNull();
+  });
+});
+
+describe("withWaitingInputs", () => {
+  const waiting = [{ client_msg_id: "here", text: "A" }, { client_msg_id: "elsewhere", text: "B" }];
+  const here = { id: "here", raw: "A", posting: false }, typed = { id: "typed", raw: "T", posting: false }, next = { id: "next", raw: "N", posting: true };
+
+  it("lists what waits from another device, between what was typed and what is being sent", () => {
+    expect(withWaitingInputs([typed, here, next], waiting, new Set(["typed", "here", "next"])).map((p) => [p.id, p.raw]))
+      .toEqual([["typed", "T"], ["here", "A"], ["elsewhere", "B"], ["next", "N"]]);
+  });
+
+  it("adds nothing already drawn or taken back, and leaves other conversations alone", () => {
+    const own = [typed, here];
+    expect(withWaitingInputs(own, waiting, new Set(["here", "elsewhere"]))).toBe(own);
+    expect(withWaitingInputs(own, undefined, new Set())).toBe(own);
   });
 });

@@ -200,7 +200,7 @@ func (h *Hub) loadEventLog(ctx context.Context) {
 				err := json.Unmarshal(e.Body, &envelope)
 				if err == nil && envelope.Type == string(proto.HubUpdateEventType) {
 					var redacted []byte
-					redacted, err = envelope.redacted(h.userLang())
+					redacted, err = redactUpdateEnvelope(envelope, h.userLang())
 					if err == nil {
 						e.Body = stampEvent(redacted, e.Seq)
 					}
@@ -239,13 +239,15 @@ func (h *Hub) registerAndReplay(r *http.Request, c *client, hello wsHello) bool 
 	}
 	audience := h.audienceLocked()
 	h.clients[c] = struct{}{}
+	c.told.Update(hello.Features, hello.UIPlacementsOwner)
+	h.featuresChanged() // since the hello was written
 	audience.add(c)
-	if c.role == roleScoped {
+	if c.role == roleScoped || c.role == roleExtension {
 		c.sendJSON(hello)
 	} else {
 		h.helloLocked(c, hello, stream, after, resuming)
 	}
-	c.bootstrap.publish(c.out, false)
+	c.bootstrap.Publish(c.out, false)
 	return true
 }
 

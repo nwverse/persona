@@ -427,7 +427,7 @@ func (c StoredChannel) providerModelsFor(protocol proto.WireProtocol) []proto.Pr
 				continue
 			}
 		}
-		pm := proto.ProviderModel{ID: m.Canonical, Name: m.Name, ContextWindow: m.ContextWindow,
+		pm := proto.ProviderModel{ID: m.Canonical, Name: m.Name, OwnedBy: m.OwnedBy, ContextWindow: m.ContextWindow,
 			MaxOutputTokens: m.MaxOutputTokens}
 		if m.EffortWire != nil && m.EffortWire.Via == proto.EffortNone {
 			pm.NoEffort = true
@@ -441,7 +441,7 @@ func (c StoredChannel) providerModelsFor(protocol proto.WireProtocol) []proto.Pr
 		out = append(out, pm)
 		if w, ok := suffixWire(m, matched); ok {
 			for _, e := range m.Efforts {
-				out = append(out, proto.ProviderModel{ID: w.WireModel(m.Canonical, e), ContextWindow: m.ContextWindow,
+				out = append(out, proto.ProviderModel{ID: w.WireModel(m.Canonical, e), OwnedBy: m.OwnedBy, ContextWindow: m.ContextWindow,
 					MaxOutputTokens: m.MaxOutputTokens, NoEffort: true})
 			}
 		}
@@ -495,19 +495,32 @@ func WithChannelAliases(owned []StoredLauncher, channels []StoredChannel, caps m
 // RuntimeCaps are the runtime declarations: the built-in adapters' with assistant.execution's over them, kept as long
 // as the channel catalog is (every launcher read needs them to make the channels' aliases).
 func (c *Component) RuntimeCaps(ctx context.Context) map[string]proto.RuntimeCapability {
+	caps, _ := c.runtimeCapsKnown(ctx)
+	return caps
+}
+
+// runtimeCapsKnown is RuntimeCaps with whether assistant.execution was read. A failed read returns the built-ins but
+// is not cached: treating the custom runtimes as absent could remove their channels' aliases, and the next read tries
+// again at once.
+func (c *Component) runtimeCapsKnown(ctx context.Context) (map[string]proto.RuntimeCapability, bool) {
 	b := &c.execChannels
 	b.Mu.Lock()
 	if b.caps != nil && time.Since(b.capsAt) < execChannelFresh {
 		caps := b.caps
 		b.Mu.Unlock()
-		return caps
+		return caps, true
 	}
 	b.Mu.Unlock()
-	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), c.executionSettings(ctx).Runtimes)
+	settings, ok := c.executionSettingsKnown(ctx)
+	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), settings.Runtimes)
+	if !ok {
+		return caps, false
+	}
 	b.Mu.Lock()
 	b.caps, b.capsAt = caps, time.Now()
+	b.gen++
 	b.Mu.Unlock()
-	return caps
+	return caps, true
 }
 
 // persistedLaunchers is list without the channels' aliases: what launchers.managed keeps.
@@ -537,12 +550,51 @@ type execChannelBook struct {
 	// caps are the runtime declarations read at capsAt (runtimeCaps); never written to by a reader.
 	caps   map[string]proto.RuntimeCapability
 	capsAt time.Time
+	gen    uint64
+	// listGen counts explicit channel mutations, not a read filling the cache, so a view being assembled can tell
+	// its own catalog load from a concurrent change.
+	listGen uint64
 }
 
 func (b *execChannelBook) Set(list []StoredChannel) {
+	b.set(list, true)
+}
+
+func (b *execChannelBook) cache(list []StoredChannel) {
+	b.set(list, false)
+}
+
+func (b *execChannelBook) set(list []StoredChannel, mutation bool) {
 	b.Mu.Lock()
 	b.List, b.At = slices.Clone(list), time.Now()
+	b.gen++
+	if mutation {
+		b.listGen++
+	}
 	b.Mu.Unlock()
+}
+
+func (b *execChannelBook) invalidate() {
+	b.Mu.Lock()
+	b.At = time.Time{}
+	b.List = nil
+	b.gen++
+	b.listGen++
+	b.Mu.Unlock()
+}
+
+func (b *execChannelBook) mutationGen() uint64 {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	return b.listGen
+}
+
+func (b *execChannelBook) freshGen() (uint64, bool) {
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	fresh := !b.At.IsZero() && time.Since(b.At) < execChannelFresh &&
+		b.caps != nil && time.Since(b.capsAt) < execChannelFresh
+	return b.gen, fresh
 }
 
 // channelCatalog is the managed channels for a read; false when they could not be read.
@@ -560,7 +612,7 @@ func (c *Component) channelCatalog(ctx context.Context) ([]StoredChannel, bool) 
 		c.host.Logf("execution: read %s: %v", ExecChannelsKey, err)
 		return nil, false
 	}
-	b.Set(list)
+	b.cache(list)
 	return list, true
 }
 
@@ -623,6 +675,7 @@ type execChannelRecords struct {
 	state    execChannelState
 	ledger   []ledgerChannel
 	launched []ledgerLauncher
+	removed  []removedLauncher // nil: unchanged
 }
 
 // readChannelRecords reads them all from the store, s.models.mu held; any failed read fails the change.
@@ -729,6 +782,9 @@ func (c *Component) storeChannelRecords(ctx context.Context, r execChannelRecord
 	}
 	more := map[string]any{ExecChannelsKey: catalog, execChannelStateKey: r.state, execChannelLedgerKey: ledger,
 		execChannelLedgerLaunchersKey: launched}
+	if r.removed != nil {
+		more[launchersRemovedKey] = r.removed
+	}
 	if err := c.storeManagedAnd(ctx, WithChannelAliases(r.owned, catalog, c.RuntimeCaps(ctx)), more); err != nil {
 		return err
 	}
@@ -795,7 +851,7 @@ func checkChannel(in proto.ChannelConfig) error {
 	case len(in.Models) > maxChannelModels:
 		return bad("models")
 	case in.ModelPolicy != nil && (!in.ModelPolicy.Mode.Valid() ||
-		in.ModelPolicy.Mode == proto.ModelPolicyFixed && len(in.Models) == 0 && (in.ModelPolicy.Discover == nil || in.ModelPolicy.Discover.Refresh != "save") ||
+		in.ModelPolicy.Mode == proto.ModelPolicyFixed && len(in.Models) == 0 && !discoverOnSave(in.ModelPolicy) ||
 		!validModelDiscover(in.ModelPolicy.Discover, in.Endpoints)):
 		return bad("model_policy")
 	}
@@ -870,7 +926,8 @@ func checkChannelRuns(c StoredChannel, r execChannelRecords, caps map[string]pro
 func (c *StoredChannel) foldLauncher(l StoredLauncher, slot proto.ChannelReplaceSlot, caps map[string]proto.RuntimeCapability, folded []ChannelAliasName) error {
 	slot.Runtime = strings.TrimSpace(slot.Runtime)
 	slot.API = strings.TrimSpace(slot.API)
-	if slot.Runtime != "" && slot.API != "" {
+	// A channel is a gateway: folding the computer's own CLI into one would drop that it is one.
+	if l.Local || slot.Runtime != "" && slot.API != "" {
 		return i18n.Err("assistant-execution.err_replace", i18n.Args{"launcher": l.Name, "channel": c.Name})
 	}
 	n := ChannelAliasName{Name: l.Name, Model: l.Model, Effort: l.Effort, SmallModel: l.SmallModel,
@@ -949,6 +1006,15 @@ func (s *Component) SaveChannel(ctx context.Context, in proto.ChannelConfig, rev
 	var storedModels []proto.ChannelModel
 	if i >= 0 {
 		storedModels = r.catalog[i].Models
+	}
+	// Reported ownership belongs to discovery, even when an older editor omits it.
+	owners := make(map[string]string, len(storedModels))
+	for _, m := range storedModels {
+		owners[m.Canonical] = m.OwnedBy
+	}
+	in.Models = slices.Clone(in.Models)
+	for i, m := range in.Models {
+		in.Models[i].OwnedBy = owners[m.Canonical]
 	}
 	if err := checkModelEdits(in.Name, in.Models, storedModels); err != nil {
 		return err
@@ -1051,7 +1117,10 @@ func (s *Component) SaveChannel(ctx context.Context, in proto.ChannelConfig, rev
 		}
 	}
 	c.Share, c.Delivery = cmp.Or(c.Share, ShareAll), cmp.Or(c.Delivery, proto.DeliveryOnDemand)
-	if c.ModelPolicy != nil && c.ModelPolicy.Discover != nil && c.ModelPolicy.Discover.Refresh == "save" {
+	if c.hourlyDiscovery() && c.Extension != nil && c.Extension.Mode == proto.ChannelExtensionLive {
+		return i18n.Err("assistant-execution.err_channel_field", i18n.Args{"channel": c.Name, "field": "model_policy"})
+	}
+	if discoverOnSave(c.ModelPolicy) {
 		// Slow upstream IO must not hold up conversation picks or unrelated catalog readers. Recheck both
 		// channels and launchers after reacquiring the lock; a concurrent edit wins over this stale save.
 		s.models.Mu.Unlock()
@@ -1122,21 +1191,51 @@ func trimChannelConfig(in proto.ChannelConfig) proto.ChannelConfig {
 // deleteChannel removes the channel called name, and with it its aliases, as a change at revision (nil: any).
 func (s *Component) deleteChannel(ctx context.Context, name string, revision *int64) error {
 	s.models.Mu.Lock()
-	defer s.models.Mu.Unlock()
 	r, err := s.readChannelRecords(ctx)
 	if err != nil {
+		s.models.Mu.Unlock()
 		return err
 	}
 	if revision != nil && *revision != r.state.Revision {
+		s.models.Mu.Unlock()
 		return ErrChannelRevision
 	}
 	i := slices.IndexFunc(r.catalog, func(c StoredChannel) bool { return c.Name == name })
 	if i < 0 {
+		s.models.Mu.Unlock()
 		return errChannelNotFound
+	}
+	caps := s.RuntimeCaps(ctx)
+	deleted := r.catalog[i].upgradeLegacy(caps)
+	removedAliases := map[string]bool{}
+	for _, run := range deleted.Runs(caps) {
+		if alias := strings.TrimSpace(run.Name); alias != "" {
+			removedAliases[alias] = true
+		}
+	}
+	for _, alias := range deleted.AliasNames {
+		if aliasName := strings.TrimSpace(alias.Name); aliasName != "" {
+			removedAliases[aliasName] = true
+		}
 	}
 	r.point(time.Now().UTC(), "delete", name, nil, nil)
 	r.catalog = slices.Delete(slices.Clone(r.catalog), i, i+1)
-	return s.storeChannelRecords(ctx, r)
+	for _, other := range r.catalog {
+		for _, run := range other.Runs(caps) {
+			delete(removedAliases, run.Name)
+		}
+	}
+	for _, owned := range r.owned {
+		delete(removedAliases, owned.Name)
+	}
+	if r.removed, err = s.recordRemoved(ctx, WithChannelAliases(nil, []StoredChannel{deleted}, caps), slices.Sorted(maps.Keys(removedAliases))); err == nil {
+		err = s.storeChannelRecords(ctx, r)
+	}
+	s.models.Mu.Unlock()
+	if err == nil && len(removedAliases) > 0 {
+		s.pruneRemovedLauncherPicks(ctx, func(_, launcher string) bool { return removedAliases[launcher] })
+	}
+	return err
 }
 
 // rollbackChannels restores the rollback point of revision (nil: the newest). What it replaces becomes a point of its

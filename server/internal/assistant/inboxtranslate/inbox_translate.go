@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -35,7 +36,7 @@ import (
 // items whose text is in another script than a target some device asked for (Settings › Translation sent to the hub with the
 // device's prefs, InboxConfig.Translate) get the translation stored on the item. The list shows the translated subject
 // and preview; opening the mail finds the whole translation there (Host.StoredMailTranslation). That pass and the
-// translations the items keep are the inbox's, so they stay in the root package (inboxtranslate_wire.go).
+// translations the items keep are the inbox's, so they stay in the root package (inbox_collect.go).
 
 const (
 	translateBatch    = 30    // texts in one request
@@ -71,9 +72,24 @@ func translateKey(parts ...string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Fingerprint names the translation model now (the models component's models_resolve.go): a changed model does not
-// answer from the cache.
+// off says whether the owner switched translation off (docs/assistant/model-config.md "Switching off"). Every model
+// call is refused by the purpose's own gate then; what was translated before still answers.
+func (c *Component) off(ctx context.Context) bool {
+	return c.host.Models().PurposeDisabled(ctx, models.PurposeTranslate)
+}
+
+// Fingerprint names the translation model a new translation would use; models.ErrPurposeDisabled while translation is
+// off, so the Inbox's background pass does not start.
 func (c *Component) Fingerprint(ctx context.Context) (string, error) {
+	if c.off(ctx) {
+		return "", models.ErrPurposeDisabled
+	}
+	return c.fingerprint(ctx)
+}
+
+// fingerprint names the translation model now (the models component's models_resolve.go), also while translation is
+// off: a changed model does not answer from the cache.
+func (c *Component) fingerprint(ctx context.Context) (string, error) {
 	return c.host.Models().ModelFingerprint(ctx, models.PurposeTranslate)
 }
 
@@ -87,10 +103,15 @@ func (c *Component) translateTextsLimit(ctx context.Context, texts []string, tar
 	if !ok {
 		return nil, i18n.ErrEnglish("inbox-errors.translation_target", i18n.Args{"target": strconv.Quote(target)})
 	}
-	fingerprint, err := c.Fingerprint(ctx)
+	fingerprint, err := c.fingerprint(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return c.translateTextsForModel(ctx, texts, target, lang, limit, fingerprint)
+}
+
+// translateTextsForModel translates with the caller-resolved target language and model fingerprint.
+func (c *Component) translateTextsForModel(ctx context.Context, texts []string, target, lang string, limit int, fingerprint string) ([]string, error) {
 	out := make([]string, len(texts))
 	source := make([]string, len(texts))
 	var todo []int
@@ -158,11 +179,15 @@ func (c *Component) Mail(ctx context.Context, ref assistantwire.InboxMailRef, ta
 	if _, ok := assistantwire.TranslateLanguages[target]; !ok {
 		return MailTranslation{}, i18n.ErrEnglish("inbox-errors.translation_target", i18n.Args{"target": strconv.Quote(target)})
 	}
-	fingerprint, err := c.Fingerprint(ctx)
+	fingerprint, err := c.fingerprint(ctx)
 	if err != nil {
 		return MailTranslation{}, err
 	}
-	if t, ok := c.host.StoredMailTranslation(ctx, ref, target, fingerprint); ok { // translated when it came in
+	kept := fingerprint
+	if c.off(ctx) {
+		kept = "" // no newer one can be made: the one kept is the one to read, whichever model made it
+	}
+	if t, ok := c.host.StoredMailTranslation(ctx, ref, target, kept); ok { // translated when it came in
 		return t, nil
 	}
 	return c.MailFresh(ctx, ref, target, fingerprint)
@@ -182,6 +207,9 @@ func (c *Component) MailFresh(ctx context.Context, ref assistantwire.InboxMailRe
 		if json.Unmarshal([]byte(v), &t) == nil {
 			return t, nil
 		}
+	}
+	if c.off(ctx) { // before the mail server is asked for a message nothing would translate
+		return MailTranslation{}, models.ErrPurposeDisabled
 	}
 	ref.Readable = true
 	m, err := c.host.MailBody(ctx, ref)
@@ -217,6 +245,10 @@ const CodeModelQuota = "model_quota"
 // CodeModelBusy: the translation model's connection is held for a busy answer (its account at its concurrency limit,
 // the upstream overloaded; ai.ReasonBusy): HTTP 429 with Retry-After, the seconds left of the pause.
 const CodeModelBusy = "model_busy"
+
+// CodeModelSwitchedOff: the owner switched translation off (HTTP 409), the answer Agent session naming gives too. The
+// answer carries its sentence as user_message as well, which apps from before the switch show as it is.
+const CodeModelSwitchedOff = "model_switched_off"
 
 // translateBusyWait is the longest busy pause a translation someone is waiting for sits out in its request
 // (translateWaitingOut).
@@ -284,12 +316,19 @@ func (c *Component) writeTranslateError(w http.ResponseWriter, route string, err
 	if f.retryAfter > 0 { // still busy after translateWaitingOut: when to ask again, not a gateway error
 		w.Header().Set("Retry-After", strconv.Itoa(f.retryAfter))
 	}
-	apierr.WriteCode(w, f.status, f.code, f.words)
+	body := apierr.CodeBody(w, f.status, f.code, f.words)
+	if f.code == CodeModelSwitchedOff {
+		body["user_message"] = body["error"]
+	}
+	apierr.WriteBody(w, f.status, body)
 }
 
-// Routes are the translation's routes (the root's inboxRoutes serves them).
-func (c *Component) Routes() {
-	c.host.Handle("POST /api/v1/translate/message", func(w http.ResponseWriter, r *http.Request) {
+// Routes are the translation's routes on its Host.
+func (c *Component) Routes() { c.RoutesOn(c.host) }
+
+// RoutesOn registers the translation routes through r.
+func (c *Component) RoutesOn(r platform.Routes) {
+	r.Handle("POST /api/v1/translate/message", func(w http.ResponseWriter, r *http.Request) {
 		var in translateRequest
 		err := json.NewDecoder(r.Body).Decode(&in)
 		if err == nil && c.serveTranslateStream(w, r, in) { // block by block (inbox_translate_stream.go)
@@ -312,7 +351,7 @@ func (c *Component) Routes() {
 		}
 		apierr.WriteJSON(w, map[string]string{"text": out[0]})
 	})
-	c.host.Handle("POST /api/v1/translate", func(w http.ResponseWriter, r *http.Request) {
+	r.Handle("POST /api/v1/translate", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Texts  []string `json:"texts"`
 			Target string   `json:"target"`
@@ -330,7 +369,7 @@ func (c *Component) Routes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"texts": out})
 	})
-	c.host.Handle("POST /api/v1/translate/mail", func(w http.ResponseWriter, r *http.Request) {
+	r.Handle("POST /api/v1/translate/mail", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			AccountID string `json:"account_id"`
 			UID       uint32 `json:"uid"`

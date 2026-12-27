@@ -192,7 +192,7 @@ func TestLogicalHandoffIncludesToolOutcomesAndPreviousExecution(t *testing.T) {
 }
 
 func TestForwardLogicalHandoffAcrossMachines(t *testing.T) {
-	prev := json.RawMessage(`{"summary":"Earlier work","transcript_path":"/example/session.jsonl","prepared_supervision":"keep"}`)
+	prev := json.RawMessage(`{"summary":"Earlier work","transcript_path":"/example/session.jsonl","older":[{"native_session_id":"prior","transcript_path":"/example/prior.jsonl"},{"native_session_id":"old","transcript_path":"/example/old.jsonl"}],"prepared_supervision":"keep"}`)
 	for _, target := range []string{"local", "other"} {
 		raw, err := ForwardHandoff(prev, "local", target)
 		var got struct {
@@ -200,8 +200,33 @@ func TestForwardLogicalHandoffAcrossMachines(t *testing.T) {
 			TranscriptPath      string `json:"transcript_path"`
 			PreparedSupervision string `json:"prepared_supervision"`
 		}
-		if err != nil || json.Unmarshal(raw, &got) != nil || got.Summary != "Earlier work" || got.PreparedSupervision != "keep" || (got.TranscriptPath != "") != (target == "local") {
+		if err != nil || json.Unmarshal(raw, &got) != nil || got.Summary != "Earlier work" || got.PreparedSupervision != "keep" || (got.TranscriptPath != "") != (target == "local") ||
+			!strings.Contains(string(raw), "prior") || !strings.Contains(string(raw), "old") ||
+			strings.Count(string(raw), "transcript_path") != map[string]int{"local": 3, "other": 0}[target] {
 			t.Fatalf("forward to %s: %s, %v", target, raw, err)
 		}
+	}
+}
+
+// A reply cut off at max_tokens before any answer text says why, so the log and the switch show that the model ran
+// out of output room rather than that it wrote nothing. The previous summary is kept either way.
+func TestLogicalHandoffSummaryReportsMaxTokensTruncation(t *testing.T) {
+	out := summaryDraft()
+	source, fallback, err := Summarize(t.Context(), &out, time.Minute, "fake earlier summary", func(context.Context) (assistantwire.ModelCompleteResult, error) {
+		return assistantwire.ModelCompleteResult{Text: "", StopReason: "max_tokens", Usage: assistantwire.ModelUsage{OutputTokens: 2048, Requests: 1}}, nil
+	})
+	if err != nil || !strings.Contains(fallback, "max_tokens") {
+		t.Fatalf("truncated summary fallback = %q, err=%v", fallback, err)
+	}
+	if source != proto.HandoffSummaryPrevious || out.Summary != "fake earlier summary" || !out.Partial {
+		t.Fatalf("truncated summary did not keep the previous summary: %+v source=%s", out, source)
+	}
+	// A cut-off reply that still carried text is a summary: the truncation only matters when no text came.
+	out = summaryDraft()
+	source, fallback, err = Summarize(t.Context(), &out, time.Minute, "fake earlier summary", func(context.Context) (assistantwire.ModelCompleteResult, error) {
+		return assistantwire.ModelCompleteResult{Text: "partial summary", StopReason: "max_tokens"}, nil
+	})
+	if err != nil || fallback != "" || source != proto.HandoffSummaryModel || out.Summary != "partial summary" {
+		t.Fatalf("truncated but non-empty summary was dropped: %+v %q %v", out, fallback, err)
 	}
 }

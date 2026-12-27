@@ -45,7 +45,7 @@ func TestInboxMutedChain(t *testing.T) {
 						}
 					case "sortBatch":
 						batch := newInboxBatch()
-						batch.items[it.ID] = it
+						batch.stage(it)
 						b.mu.Lock()
 						kept, todo := b.sortBatch(batch, nil, now)
 						b.mu.Unlock()
@@ -65,7 +65,7 @@ func TestInboxMutedChain(t *testing.T) {
 						b.file(it, now, "read")
 						b.mu.Unlock()
 					}
-					if it.open() || it.DoneBy != "read" {
+					if it.Open() || it.DoneBy != "read" {
 						t.Fatalf("filing: done_at=%v done_by=%q", it.DoneAt, it.DoneBy)
 					}
 					if path != "read" && it.Reason != b.mutedReason(mute.Name) {

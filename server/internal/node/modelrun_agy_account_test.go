@@ -1,36 +1,48 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The warm model.run worker follows a new agy sign-in kept in the macOS login keychain, and is not reused after agy
 // answered with an account error (#17860). agy's hourly refresh of the same account's token is not a new sign-in
 // (#20670). The pure sign-in identity and keychain resolution tests live with the extracted
-// server/internal/agentexec/agy package; these tests cover the warm-worker integration through the node shim.
+// server/internal/node/agentexec/agy package; these tests cover the warm-worker integration through the node shim.
 
-func warmWorkerPID(t *testing.T, fx *fakeAgyWarmFixture) int {
-	t.Helper()
-	pool := fx.node.agyPool()
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	if pool.soleWorkerLocked() == nil {
-		return 0
+func TestAgyWarmKeyRequiresConfirmedKeychain(t *testing.T) {
+	fx := setupFakeAgyWarm(t, nil)
+	if err := os.Remove(filepath.Join(fx.realAgy, agy.LegacyTokenFile)); err != nil {
+		t.Fatal(err)
 	}
-	return pool.soleWorkerLocked().pid
+	prevOS := agyRuntimeGOOS
+	t.Cleanup(func() { agyRuntimeGOOS = prevOS })
+	agyRuntimeGOOS = "darwin"
+	lookups := 0
+	agyWarmKeychain = func(context.Context) string { lookups++; return "" }
+	p := proto.ModelRunParams{Launcher: "agy"}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, _, ok, _ := fx.node.agyWarmKeyFor(ctx, p, false); ok || lookups != 0 {
+		t.Errorf("cancelled request eligible = %v, keychain lookups = %d", ok, lookups)
+	}
+	if _, _, _, ok, _ := fx.node.agyWarmKeyFor(t.Context(), p, false); ok {
+		t.Error("unconfirmed keychain identity allowed warm reuse")
+	}
 }
 
 func TestModelRunAgyWarmFollowsKeychainSignIn(t *testing.T) {
 	fx := setupFakeAgyWarm(t, nil)
 	stamp := "keychain:account:aaaa:bbbb"
-	prev := agyKeychainStampFn
-	agyKeychainStampFn = func() string { return stamp }
-	t.Cleanup(func() { agyKeychainStampFn = prev })
+	agyWarmKeychain = func(context.Context) string { return stamp }
 
 	if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "before"}); err != nil {
 		t.Fatal(err)
@@ -82,19 +94,17 @@ func TestModelRunAgyWarmReuseAcrossStorageMoves(t *testing.T) {
 	tokenJSON := func(email, refresh, access string) string {
 		return `{"token":{"access_token":"` + access + `","refresh_token":"` + refresh + `","expires_in":3599},"id_token_email":"` + email + `"}`
 	}
-	acctA := agySignInIdentity(tokenJSON("alpha@example.com", "rt-a", "at-1"))
-	acctB := agySignInIdentity(tokenJSON("beta@example.com", "rt-b", "at-1"))
+	acctA := agy.SignInIdentity(tokenJSON("alpha@example.com", "rt-a", "at-1"))
+	acctB := agy.SignInIdentity(tokenJSON("beta@example.com", "rt-b", "at-1"))
 
-	prevKC := agyKeychainStampFn
-	t.Cleanup(func() { agyKeychainStampFn = prevKC })
 	kc := "keychain:" + acctA
-	agyKeychainStampFn = func() string { return kc }
-	t.Setenv(agyFileSignInEnv, "")
-	if err := os.Unsetenv(agyFileSignInEnv); err != nil {
+	t.Setenv(agy.FileSignInEnv, "")
+	if err := os.Unsetenv(agy.FileSignInEnv); err != nil {
 		t.Fatal(err)
 	}
 
 	fx := setupFakeAgyWarm(t, nil)
+	agyWarmKeychain = func(context.Context) string { return kc }
 	fxToken := filepath.Join(fx.realAgy, "antigravity-oauth-token")
 	if err := os.WriteFile(fxToken, []byte(tokenJSON("alpha@example.com", "rt-a", "at-1")), 0o600); err != nil {
 		t.Fatal(err)

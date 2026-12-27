@@ -13,13 +13,13 @@ import (
 func TestSceneCoreListsPinned(t *testing.T) {
 	want := map[Scene][]string{
 		SceneMain: {
-			"agent_read", "agent_send", "agents_list", "ask_user", "conversation_read", "conversation_send",
+			"agent_read", "agent_send", "agents_list", "ask_escalate", "ask_user", "conversation_read", "conversation_send",
 			"conversations_list", "interaction_answer", "kb_get", "kb_search", "list_followups",
 			"notify_user", "schedule_followup", "supervision_finish", "task_plan", "task_review",
 			"todo_get", "todo_list", "todo_update",
 		},
 		SceneLeader: {
-			"agent_read", "agent_send", "agent_start", "agents_list", "ask_user", "conversation_read", "conversation_send",
+			"agent_read", "agent_send", "agent_start", "agents_list", "ask_escalate", "ask_user", "conversation_read", "conversation_send",
 			"conversations_list", "interaction_answer", "kb_get", "kb_search", "leader_progress",
 			"list_followups", "notify_user", "schedule_followup", "supervision_finish", "task_plan",
 			"task_review", "todo_create", "todo_get", "todo_list", "todo_update",
@@ -82,7 +82,7 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 		budget  int
 		wantMax int // reviewed measurement bound in bytes, independent of the runtime cap
 	}{
-		{SceneMain, MainCoreBudget, 43_424},
+		{SceneMain, MainCoreBudget, 44_946},
 		{SceneLeader, LeaderCoreBudget, 58_000},
 		{SceneOrdinary, OrdinaryCoreBudget, 30_054},
 		{SceneSpace, SpaceCoreBudget, 31_292},
@@ -156,5 +156,33 @@ func TestAgentCoreEqualsCardFreeSet(t *testing.T) {
 	slices.Sort(wantAgent)
 	if got := Core(SceneAgent); !slices.Equal(got, wantAgent) {
 		t.Errorf("Agent core %v != AgentOwnTools minus leader tools %v", got, wantAgent)
+	}
+}
+
+// TestSupervisionToolsStayFoldCallable pins the #41245 static-list contract: Ordinary and Space fixed cores never
+// carry the supervision supplement (the advertised list must not change when a conversation gains or loses an open
+// task), while every supervision operation remains reachable through persona_tool_call and real-time authorization.
+func TestSupervisionToolsStayFoldCallable(t *testing.T) {
+	supervisionTools := []string{
+		"agent_read", "agent_send", "agents_list", "ask_escalate", "interaction_answer", "supervision_finish",
+	}
+	for _, scene := range []Scene{SceneOrdinary, SceneSpace} {
+		core := Core(scene)
+		for _, name := range supervisionTools {
+			if slices.Contains(core, name) {
+				t.Errorf("%s core must not advertise %s (tools/list is static across task lifecycle)", scene.Name(), name)
+			}
+		}
+	}
+	for _, name := range supervisionTools {
+		if !FoldCallableCore(name) {
+			t.Errorf("%s must stay dispatchable through persona_tool_call", name)
+		}
+	}
+	if !FoldCallableCore("report_to_supervisor") {
+		t.Error("report_to_supervisor must stay fold-callable")
+	}
+	if FoldCallableCore("task_plan") {
+		t.Error("ordinary core tools are not fold-callable through the core bypass")
 	}
 }

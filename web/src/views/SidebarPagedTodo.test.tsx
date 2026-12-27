@@ -3,6 +3,7 @@
 // `todo=<id>`, open, then "Not on a to-do" folded; no complete list is read. A hub without `sessions_todo` gets the
 // complete list for By to-do, and the same bar.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -14,7 +15,7 @@ import { chooseAgentSort, saveAgentsDisplay, refreshAgentsDisplay } from "../lib
 import { connect, reset } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 import { checkedGrouping, chooseGroupingFromMenu, closeListMenu, groupingRadios, openGroupingMenu, sortRadios } from "./sidebar-grouping.testkit";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -101,6 +102,7 @@ beforeEach(() => {
   rowsNow = ROWS;
   showBotmux = true;
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);

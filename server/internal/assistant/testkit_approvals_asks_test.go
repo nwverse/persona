@@ -40,6 +40,13 @@ func answerOutboundSettingsCard(s *Service, id string, owner bool, answer string
 	return w
 }
 
+// answerEnded reports whether err answers an owner answer as want: no error for "", else the 410 code (#35410) of
+// an approval that ended without applying (approval_stale, approval_not_applied, approval_cancelled).
+func answerEnded(err error, want string) bool {
+	var ended *answeredJustNow
+	return want == "" && err == nil || want != "" && errors.As(err, &ended) && ended.code == want
+}
+
 type preparedTestResult struct {
 	out approvalops.Outcome
 	err error
@@ -76,7 +83,7 @@ func startPreparedTest(t *testing.T, ft *fleetTest, id, replacement string, appl
 		p := ft.s.fleet.interactions[id]
 		ft.s.fleet.mu.Unlock()
 		if p != nil {
-			ft.s.endPrepared(p, "cancelled", "test cleanup")
+			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
 		}
 	})
 	return done
@@ -228,7 +235,7 @@ func startPreparedInteraction(t *testing.T, ft *fleetTest, ix proto.Interaction,
 		p := ft.s.fleet.interactions[ix.ID]
 		ft.s.fleet.mu.Unlock()
 		if p != nil {
-			ft.s.endPrepared(p, "cancelled", "test cleanup")
+			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
 		}
 	})
 	return done
@@ -292,9 +299,9 @@ func (e *askTodoEnv) mustEnd(id, answer string) {
 }
 
 // askLater has s1 ask without waiting on s and waits until its card is on the queue.
-func (a *askRig) askLater(t *testing.T, s *Service) proto.Interaction {
+func (a *askRig) askLater(t *testing.T, s *Service, input string) proto.Interaction {
 	t.Helper()
-	args := strings.Replace(askUserArgs, `{"why_owner"`, `{"wait":false,"why_owner"`, 1)
+	args := strings.Replace(input, `{"why_owner"`, `{"wait":false,"why_owner"`, 1)
 	if _, err := s.toolAskUser(context.Background(), "mac", "s1", json.RawMessage(args)); err != nil {
 		t.Fatal(err)
 	}
@@ -397,8 +404,6 @@ func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []p
 
 func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []proto.Session), agentDirs *memAgentDirs) *routeEnv {
 	t.Helper()
-	old := askHoldFor
-	t.Cleanup(func() { askHoldFor = old }) // after the fleet drains below (Cleanup is LIFO), never beside a late digest
 	var ft *fleetTest
 	if st == nil {
 		ft = newFleetTest(t)
@@ -419,7 +424,6 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 	shortSupervise(t, s)
 	stopHolds(t, s)
 	noDirectionsTimers(s)
-	askHoldFor = time.Hour // tests move cards up by hand (askTick)
 	ctx := context.Background()
 	f.hello.Assistant.MachineID = "server"
 	f.known["conv1"], f.known["lead1"] = true, true
@@ -622,7 +626,7 @@ func newAskRig(t *testing.T) *askRig {
 	mem := newFleetMem()
 	s := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: testLogf(t), Devices: hookDevs(r.d, r)}))
 	s.fleet.interactions = map[string]*pending{}
-	s.setLarkNow(func() time.Time { return r.now })
+	s.setLarkNow(func() time.Time { return *r.now.Load() })
 	var mu sync.Mutex
 	updates := []string{}
 	r.f.answerApp(AppFeishu, FeishuUpdateCard, func(p json.RawMessage) (any, error) {
@@ -657,7 +661,7 @@ func (a *askRig) ask(t *testing.T) (ix proto.Interaction, done chan string) {
 		if qs := a.s.pendingQuestions(); len(qs) == 1 {
 			ix = qs[0]
 			if _, up := a.s.pendingIx(ix.ID); up {
-				keepChatCard(a.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: "om_run", Ix: ix, At: a.now})
+				keepChatCard(a.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: "om_run", Ix: ix, At: *a.now.Load()})
 				return ix, done
 			}
 		}
@@ -801,9 +805,9 @@ func (st *outboundMemoryStore) SetSentAsUserSettlement(_ context.Context, id int
 	if st.failOutcome {
 		return errors.New("outcome write failed")
 	}
-	var through map[string]string
+	through := map[string]any{}
 	_ = json.Unmarshal(st.audit[id-1].LetThrough, &through)
-	wasPending := through["outcome"] == "" || through["outcome"] == "pending"
+	wasPending := through["outcome"] == nil || through["outcome"] == "" || through["outcome"] == "pending"
 	through["outcome"] = outcome
 	st.audit[id-1].LetThrough, _ = json.Marshal(through)
 	if ref := proto.CleanMessageRef(messageRef); ref != "" && st.audit[id-1].MessageRef == "" {

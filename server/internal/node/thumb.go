@@ -25,6 +25,7 @@ import (
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -81,9 +82,9 @@ func (n *Node) fileThumb(ctx context.Context, p proto.FileThumbRequest) (*proto.
 	if err != nil {
 		return nil, err
 	}
-	head := readHead(f)
+	head := workspace.ReadHead(f)
 	f.Close()
-	etag := fmt.Sprintf("%s-%s-%d", thumbProcessingVersion, fileRevision(st), size)
+	etag := fmt.Sprintf("%s-%s-%d", thumbProcessingVersion, workspace.FileRevision(st), size)
 	if p.ETag == etag {
 		return &proto.FileThumb{ETag: etag, NotModified: true}, nil
 	}
@@ -93,7 +94,7 @@ func (n *Node) fileThumb(ctx context.Context, p proto.FileThumbRequest) (*proto.
 	}
 	ctx, cancel := context.WithTimeout(ctx, thumbTimeout)
 	defer cancel()
-	m := fileMime(path, head)
+	m := workspace.FileMime(path, head)
 	var t *proto.FileThumb
 	switch {
 	case m == "image/svg+xml" && st.Size() <= thumbMaxSVG:

@@ -1,7 +1,6 @@
 package models
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -17,6 +16,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
+	"github.com/nwverse/persona/server/internal/assistant/models/probeutil"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,13 +36,15 @@ var ProbeTimeout = 30 * time.Second
 // ProbeInput is the provider to talk to: a stored one by name, what the request gives overriding it. Auth is one of
 // the probeAuth* methods; "" leaves the choice to probeTarget.
 type ProbeInput struct {
-	Name    string  `json:"name"`
-	API     string  `json:"api"`
-	BaseURL string  `json:"base_url"`
-	Auth    string  `json:"auth"`
-	APIKey  string  `json:"api_key"`
-	Headers *string `json:"headers"`
-	Model   string  `json:"model"`
+	Kind      string                 `json:"kind,omitempty"`
+	Fallbacks []proto.FallbackTarget `json:"fallbacks,omitempty"`
+	Name      string                 `json:"name"`
+	API       string                 `json:"api"`
+	BaseURL   string                 `json:"base_url"`
+	Auth      string                 `json:"auth"`
+	APIKey    string                 `json:"api_key"`
+	Headers   *string                `json:"headers"`
+	Model     string                 `json:"model"`
 	// Nil follows the saved default; an explicit empty string tests clearing it.
 	Effort *string `json:"effort"`
 	// Preset fills in the address and the model left empty (GET /api/v1/launchers/presets), so a key alone is tested.
@@ -86,58 +89,14 @@ type probeTarget struct {
 	through http.RoundTripper
 	// auth is the credential header(s) the requests send (probeAuth*); send settles auto on the first request.
 	auth string
+	// purpose identifies this background probe for X-Persona-Purpose ("models.probe" or "models.discover").
+	purpose string
+	// acceptEventStream requests text/event-stream on POST requests (connection tests that stream SSE).
+	acceptEventStream bool
 }
 
-// canonicalProbeURL reports whether raw is an http(s) URL with no duplicate internal slashes in its path.
-func canonicalProbeURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.Opaque != "" {
-		return false
-	}
-	authority := strings.Index(raw, "//")
-	if authority < 0 {
-		return false
-	}
-	authority += len("//")
-	slash := strings.IndexByte(raw[authority:], '/')
-	if slash < 0 {
-		return true
-	}
-	return !strings.Contains(raw[authority+slash:], "//")
-}
-
-// sameProbeGateway reports whether a probe's base_url override still points to stored's canonical gateway so stored
-// credentials may be sent. Overrides are compared only against the normalized LaunchBaseURL (never an unnormalized
-// legacy stored.BaseURL), must have a canonical path without internal "//" or endpoint suffixes (/v1/messages,
-// /chat/completions, /v1/responses), and allow the single-/v1 counterpart on the same canonical base (including across
-// a protocol switch between Messages and OpenAI-compatible protocols, #4886).
 func sameProbeGateway(stored proto.ManagedLauncher, override, reqAPI string, reqAgent *string) bool {
-	b := strings.TrimRight(strings.TrimSpace(override), "/")
-	if !canonicalProbeURL(b) {
-		return false
-	}
-	launch := strings.TrimRight(strings.TrimSpace(stored.LaunchBaseURL()), "/")
-	if b == launch {
-		return true
-	}
-	eff := stored
-	if reqAPI != "" {
-		eff.API = reqAPI
-	}
-	if reqAgent != nil {
-		eff.Agent = strings.TrimSpace(*reqAgent)
-	}
-	u, err := url.Parse(launch)
-	if err != nil || u.Host == "" || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-	if !strings.HasSuffix(launch, "/v1") && (stored.MessagesBase() || eff.MessagesBase()) {
-		return b == launch+"/v1"
-	}
-	if eff.MessagesBase() && strings.HasSuffix(launch, "/v1") {
-		return b == strings.TrimSuffix(launch, "/v1")
-	}
-	return false
+	return probeutil.SameProbeGateway(stored, override, reqAPI, reqAgent)
 }
 
 func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget, error) {
@@ -156,6 +115,9 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 			return t, i18n.Err("assistant-models_probe.err_no_provider", i18n.Args{"name": in.Name})
 		}
 		l := list[i]
+		if l.Local { // nothing to reach directly: its program answers for its gateway (launchers.check tests it)
+			return t, i18n.Err("assistant-models_probe.err_local", i18n.Args{"name": in.Name})
+		}
 		stored = &l.ManagedLauncher
 		via := l.ViaMachine
 		if in.ViaMachine != nil {
@@ -318,21 +280,7 @@ func (t probeTarget) modelsEndpoint() string {
 	return t.endpoint("models")
 }
 
-// officialDeepSeekURL parses base when it is one of the official DeepSeek API bases: HTTPS, the provider's own host
-// (with no user info, query or fragment) and a path Persona accepts for it. Only these bases may be read at the
-// provider's own routes (/models, /user/balance); a gateway or a lookalike host is never sent the launcher's key there.
-func officialDeepSeekURL(base string) (*url.URL, bool) {
-	u, err := url.Parse(strings.TrimSpace(base))
-	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
-		(!strings.EqualFold(u.Host, "api.deepseek.com") && !strings.EqualFold(u.Host, "api.deepseek.com:443")) {
-		return nil, false
-	}
-	switch u.EscapedPath() {
-	case "", "/v1", "/anthropic", "/anthropic/v1":
-		return u, true
-	}
-	return nil, false
-}
+func officialDeepSeekURL(base string) (*url.URL, bool) { return probeutil.OfficialDeepSeekURL(base) }
 
 // send sends one request under t.auth. Under auto it goes with Bearer and, when the gateway refuses the key, once
 // more with x-api-key (the body is bytes so it can go twice); t then keeps the header of the request answered, so
@@ -378,8 +326,22 @@ func (t probeTarget) keyRefused(res *http.Response) bool {
 	return credentialRefused(res.StatusCode, raw, t.atAnthropic())
 }
 
-// do sends one request with the custom headers first, then the version and the credential header(s) t.auth names
-// (send resolves auto before calling it).
+// sendsAnthropicVersion reports whether a probe request speaks the Anthropic Messages protocol and should carry the
+// default anthropic-version header. OpenAI Responses and Chat Completions probes (and Codex launcher discovery, whose
+// draft form may still carry api="messages") omit it so multi-protocol gateways do not filter /v1/models to
+// Anthropic-only models.
+func (t probeTarget) sendsAnthropicVersion(method string) bool {
+	if !MessagesAPI(t.Api) {
+		return false
+	}
+	if method == http.MethodGet && t.CapabilityProtocol() != "messages" {
+		return false
+	}
+	return true
+}
+
+// do sends one request with the custom headers first, then the Anthropic version (for Messages requests) and the
+// credential header(s) t.auth names (send resolves auto before calling it).
 func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
@@ -393,14 +355,14 @@ func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byt
 		req.Header.Set(hd[0], hd[1])
 	}
 	modelhttp.SetDefaultUserAgent(req.Header)
-	modelhttp.Source{Role: "background"}.ApplyForURL(req.Header, endpoint) // a provider test or model list, no Agent's
+	modelhttp.Source{Role: "background", Purpose: cmp.Or(t.purpose, "models.probe")}.ApplyForURL(req.Header, endpoint) // a provider test or model list, no Agent's
 	modelhttp.SetOpenCodeSession(req.Header, endpoint, t.sessionID)
-	if req.Header.Get("anthropic-version") == "" {
+	if t.sendsAnthropicVersion(method) && req.Header.Get("anthropic-version") == "" {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
 	if body != nil {
 		req.Header.Set("content-type", "application/json")
-		if t.Api == "responses" || t.Api == "chat" {
+		if t.Api == "responses" || t.Api == "chat" || t.acceptEventStream {
 			req.Header.Set("accept", "text/event-stream")
 		}
 	}
@@ -550,47 +512,18 @@ func regionOpenVendors(l i18n.Lang) string {
 	return strings.Join(names, pt(l, "list_sep"))
 }
 
-// gatewayMessage is the error message in a gateway's answer ({"error":{"message"}}, {"error":{"error":{"message"}}},
-// {"error":{"error":"…"}}, {"error":"…"}, {"message"}), or the start of the body. Like the classifier, it reads at most
-// error.error.
-func gatewayMessage(raw []byte) string {
-	var body struct {
-		Error   json.RawMessage `json:"error"`
-		Message string          `json:"message"`
-	}
-	if json.Unmarshal(raw, &body) == nil {
-		var e struct {
-			Message string          `json:"message"`
-			Error   json.RawMessage `json:"error"`
-		}
-		if json.Unmarshal(body.Error, &e) == nil {
-			var deeper struct {
-				Message string `json:"message"`
-			}
-			if json.Unmarshal(e.Error, &deeper) == nil && deeper.Message != "" {
-				return deeper.Message
-			}
-			var deeperText string
-			if json.Unmarshal(e.Error, &deeperText) == nil && deeperText != "" {
-				return deeperText
-			}
-			if e.Message != "" {
-				return e.Message
-			}
-		}
-		var s string
-		switch {
-		case json.Unmarshal(body.Error, &s) == nil && s != "":
-			return s
-		case body.Message != "":
-			return body.Message
-		}
-	}
-	return textfmt.Clip(textfmt.OneLine(string(raw)), 160)
-}
+func gatewayMessage(raw []byte) string { return probeutil.GatewayMessage(raw) }
 
 // ProviderTest sends a short request using the configured protocol.
 func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]any {
+	if in.Kind == proto.KindFallback {
+		return c.testFallbackProvider(ctx, in, nil)
+	}
+	if in.Name != "" {
+		if l, ok := c.ManagedNamed(ctx, in.Name); ok && l.Kind == proto.KindFallback {
+			return c.testFallbackProvider(ctx, in, &l)
+		}
+	}
 	out := map[string]any{"ok": false, "ms": 0, "model": in.Model}
 	t, err := c.ProbeTarget(ctx, in)
 	if err != nil {
@@ -621,8 +554,9 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
 	defer cancel()
 	path := "messages"
-	payload := map[string]any{"model": t.model, "max_tokens": 1,
+	payload := map[string]any{"model": t.model, "max_tokens": 1, "stream": true,
 		"messages": []any{map[string]any{"role": "user", "content": "ping"}}}
+	t.acceptEventStream = MessagesAPI(t.Api)
 	if t.Api == "responses" {
 		path = "responses"
 		// The same shape as the real calls (ai.respond: the system prompt as a developer message), so a key that
@@ -646,7 +580,7 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	started := time.Now()
 	auto := t.auth == ProbeAuthAuto
 	var res *http.Response
-	renamedTokens, droppedEffort := false, false
+	renamedTokens, droppedEffort, droppedStream := false, false, false
 	// A compatibility attempt changes the rejected request; X-Should-Retry: false only suppresses resending it unchanged.
 	for {
 		body, _ := json.Marshal(payload)
@@ -682,6 +616,13 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 					continue
 				}
 			}
+			if readErr == nil && !droppedStream && payload["stream"] != nil && messagesRejectsStream(raw) {
+				droppedStream = true
+				delete(payload, "stream")
+				t.acceptEventStream = false
+				c.host.Logf("assistant: messages connection test: gateway rejected stream; retrying once without it")
+				continue
+			}
 			res.Body = io.NopCloser(bytes.NewReader(raw))
 			break
 		}
@@ -704,6 +645,7 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 		res.Body = io.NopCloser(bytes.NewReader(raw))
 		break
 	}
+	var reportedModel string
 	if err != nil || res.StatusCode/100 != 2 {
 		msg, code := t.failure(ctx, res, err)
 		out["error"] = msg
@@ -711,12 +653,14 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 			out["code"] = code
 		}
 	} else if t.Api == "responses" || t.Api == "chat" {
+		var ok bool
 		if t.Api == "chat" {
-			out["ok"] = chatProbeCompleted(res.Body)
+			ok, reportedModel = chatProbeResult(res.Body)
 		} else {
-			out["ok"] = ResponsesProbeCompleted(res.Body)
+			ok, reportedModel = responsesProbeResult(res.Body)
 		}
-		if out["ok"] == false {
+		out["ok"] = ok
+		if !ok {
 			if ctx.Err() != nil {
 				out["error"], _ = t.failure(ctx, nil, ctx.Err())
 			} else {
@@ -724,8 +668,19 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 			}
 		}
 	} else {
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
-		out["ok"] = true
+		ok, reported, errRaw := messagesProbeResult(res.Body)
+		if ok {
+			reportedModel = reported
+			out["ok"] = true
+		} else if ctx.Err() != nil {
+			out["error"], _ = t.failure(ctx, nil, ctx.Err())
+		} else {
+			msg, code := t.messagesStreamFailure(ctx, errRaw)
+			out["error"] = msg
+			if code != "" {
+				out["code"] = code
+			}
+		}
 	}
 	if res != nil {
 		res.Body.Close()
@@ -735,6 +690,9 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	}
 	if out["ok"] == true {
 		out["effort"] = t.effort
+		if reportedModel != "" {
+			out["reported_model"] = reportedModel
+		}
 	}
 	out["ms"] = int(time.Since(started).Milliseconds())
 	return out
@@ -743,87 +701,14 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 // ResponsesProbeCompleted requires the same terminal event as the runtime, within the response budget, reading the
 // stream's events the way the runtime does (ai.SSEEvents).
 func ResponsesProbeCompleted(body io.Reader) bool {
-	completed := false
-	err := ai.SSEEvents(io.LimitReader(body, 8<<20), func(data string) bool {
-		var event struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal([]byte(data), &event) != nil {
-			return false
-		}
-		switch event.Type {
-		case "response.completed":
-			completed = true
-			return true
-		case "response.failed", "response.incomplete", "error":
-			return true
-		}
-		return false
-	})
-	return err == nil && completed
+	ok, _ := responsesProbeResult(body)
+	return ok
 }
 
 // chatProbeCompleted follows the first choice to a terminal event, including errors after its finish reason.
 func chatProbeCompleted(body io.Reader) bool {
-	sc := bufio.NewScanner(io.LimitReader(body, 8<<20))
-	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	finished, hasText := false, false
-	var lines []string
-	// An SSE event can span several data lines. A terminal result returns stop=true.
-	consume := func() (stop, success bool) {
-		if len(lines) == 0 {
-			return false, false
-		}
-		data := strings.Join(lines, "\n")
-		lines = nil
-		if strings.TrimSpace(data) == "[DONE]" {
-			return true, hasText
-		}
-		var event struct {
-			Error   json.RawMessage `json:"error"`
-			Choices []struct {
-				Index        int    `json:"index"`
-				FinishReason string `json:"finish_reason"`
-				Delta        struct {
-					Content string `json:"content"`
-					Refusal string `json:"refusal"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal([]byte(data), &event) != nil || len(event.Error) > 0 && string(event.Error) != "null" {
-			return true, false
-		}
-		for _, choice := range event.Choices {
-			if choice.Index != 0 {
-				continue
-			}
-			if choice.FinishReason == "content_filter" || choice.Delta.Refusal != "" {
-				return true, false
-			}
-			hasText = hasText || strings.TrimSpace(choice.Delta.Content) != ""
-			finished = finished || choice.FinishReason != ""
-		}
-		return false, false
-	}
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" {
-			if stop, success := consume(); stop {
-				return success
-			}
-			continue
-		}
-		if data, ok := strings.CutPrefix(line, "data:"); ok {
-			lines = append(lines, strings.TrimPrefix(data, " "))
-		}
-	}
-	if sc.Err() != nil {
-		return false
-	}
-	if stop, success := consume(); stop {
-		return success
-	}
-	return hasText && finished
+	ok, _ := chatProbeResult(body)
+	return ok
 }
 
 // ProviderDiscover reads the provider's model-list endpoint and, when the gateway has one, its capability report
@@ -847,6 +732,7 @@ func (c *Component) ProviderDiscover(ctx context.Context, in ProbeInput) map[str
 // The wizard also asks for protocol capabilities. Catalog sync uses the model endpoint itself as evidence that an
 // ID is listed, regardless of whether the optional capability endpoint advertises it for this protocol.
 func discoverProviderModels(ctx context.Context, t probeTarget, capabilities bool) map[string]any {
+	t.purpose = "models.discover"
 	models := []proto.ProviderModel{}
 	guessed := map[string]bool{} // models whose "no thinking level" is only a guess (guessNoEffort)
 	enriched := func() []proto.ProviderModel {
@@ -918,87 +804,18 @@ func discoverProviderModels(ctx context.Context, t probeTarget, capabilities boo
 				models = append(models, m)
 			}
 		}
-		var meta struct {
-			HasMore            bool            `json:"has_more"`
-			LastID             string          `json:"last_id"`
-			Next               json.RawMessage `json:"next"`
-			NextCursor         string          `json:"next_cursor"`
-			NextPage           json.RawMessage `json:"next_page"`
-			NextPageToken      string          `json:"next_page_token"`
-			NextPageTokenCamel string          `json:"nextPageToken"`
-			Links              json.RawMessage `json:"links"`
-			Error              json.RawMessage `json:"error"`
+		nextQuery, errKey, hasMore := probeutil.NextModelsPageQuery(modelsEndpoint, raw)
+		if errKey != "" {
+			return fail(pt(i18n.From(ctx), errKey))
 		}
-		if len(bytes.TrimSpace(raw)) > 0 && bytes.TrimSpace(raw)[0] == '{' {
-			if err := json.Unmarshal(raw, &meta); err != nil {
-				return fail(pt(i18n.From(ctx), "models_pagination"))
-			}
-			if e := string(meta.Error); e != "" && e != "null" && e != `""` && e != "false" {
-				return fail(pt(i18n.From(ctx), "models_unreadable"))
-			}
-		}
-		query = url.Values{}
-		var nextPage string
-		if len(meta.NextPage) > 0 && string(meta.NextPage) != "null" {
-			if json.Unmarshal(meta.NextPage, &nextPage) != nil {
-				var n json.Number
-				if json.Unmarshal(meta.NextPage, &n) != nil {
-					return fail(pt(i18n.From(ctx), "models_pagination"))
-				}
-				nextPage = n.String()
-			}
-		}
-		var next string
-		if len(meta.Next) > 0 && string(meta.Next) != "null" {
-			if json.Unmarshal(meta.Next, &next) != nil {
-				var n json.Number
-				if json.Unmarshal(meta.Next, &n) != nil {
-					return fail(pt(i18n.From(ctx), "models_pagination"))
-				}
-				if nextPage == "" {
-					nextPage = n.String()
-				}
-			}
-		}
-		if next == "" && len(meta.Links) > 0 {
-			var links struct {
-				Next string `json:"next"`
-			}
-			if json.Unmarshal(meta.Links, &links) == nil {
-				next = links.Next
-			}
-		}
-		switch {
-		case meta.NextCursor != "":
-			query.Set("cursor", meta.NextCursor)
-		case meta.NextPageToken != "":
-			query.Set("page_token", meta.NextPageToken)
-		case meta.NextPageTokenCamel != "":
-			query.Set("pageToken", meta.NextPageTokenCamel)
-		case nextPage != "":
-			query.Set("page", nextPage)
-		case next != "":
-			base, _ := url.Parse(modelsEndpoint)
-			ref, err := url.Parse(next)
-			if err != nil {
-				return fail(pt(i18n.From(ctx), "models_pagination"))
-			}
-			resolved := base.ResolveReference(ref)
-			if resolved.User != nil || resolved.Scheme != base.Scheme || resolved.Host != base.Host || resolved.Path != base.Path || resolved.Fragment != "" || resolved.RawQuery == "" {
-				return fail(pt(i18n.From(ctx), "models_pagination"))
-			}
-			query = resolved.Query()
-		case meta.HasMore && meta.LastID != "":
-			query.Set("after_id", meta.LastID)
-		case meta.HasMore:
-			return fail(pt(i18n.From(ctx), "models_pagination"))
-		default:
+		if !hasMore {
 			if capabilities {
 				models = t.applyCapabilities(ctx, models, guessed)
 			}
 			// no auth: a model list may answer without looking at the key, so only the test says what a launch needs
 			return map[string]any{"models": enriched()}
 		}
+		query = nextQuery
 		cursor := query.Encode()
 		if seenCursors[cursor] {
 			return fail(pt(i18n.From(ctx), "models_pagination"))
@@ -1010,6 +827,9 @@ func discoverProviderModels(ctx context.Context, t probeTarget, capabilities boo
 
 // mergeDiscoveredMetadata keeps the first value and fills gaps from a repeated model.
 func mergeDiscoveredMetadata(first, next proto.ProviderModel) proto.ProviderModel {
+	if first.OwnedBy == "" {
+		first.OwnedBy = next.OwnedBy
+	}
 	if first.Name == "" {
 		first.Name = next.Name
 	}
@@ -1071,6 +891,7 @@ func parseModelsList(raw []byte) (models []proto.ProviderModel, guessed map[stri
 			if m.Name = cmp.Or(rawString(fields["display_name"]), rawString(fields["name"])); m.Name == id {
 				m.Name = ""
 			}
+			m.OwnedBy = discoveredOwner(fields["owned_by"])
 			m.ContextWindow = firstTokens(fields["max_model_len"], fields["context_length"], fields["context_window"],
 				fields["max_context_length"], fields["max_input_tokens"])
 			chat, guess := readModelMeta(fields, &m)
@@ -1103,6 +924,45 @@ func (c *Component) ProviderProbeRoutes() {
 	c.host.Handle("POST /api/v1/launchers/api-risk", c.apiRiskRoute())
 	c.host.Handle("POST /api/v1/launchers/test", c.probeRoute(c.ProviderTest))
 	c.host.Handle("POST /api/v1/launchers/discover", c.probeRoute(c.ProviderDiscover))
+}
+
+func (c *Component) testFallbackProvider(ctx context.Context, in ProbeInput, saved *StoredLauncher) map[string]any {
+	savedName := ""
+	if saved != nil {
+		savedName = saved.Name
+	}
+	targets, err := fallback.ResolveDraftTargets(managedLaunchersOf(c.StoredLaunchers(ctx)), in.Name, in.Model, derefString(in.Effort), in.Fallbacks, savedName)
+	if err != nil {
+		return map[string]any{"ok": false, "ms": 0, "kind": proto.KindFallback, "error": i18n.Localize(err, i18n.From(ctx))}
+	}
+	return fallback.TestChain(ctx, targets, func(t proto.FallbackTarget) map[string]any {
+		if name, isLauncher := strings.CutPrefix(t.Provider, "launcher."); isLauncher {
+			if sl, ok := c.ManagedNamed(ctx, name); ok && (sl.Kind == "api" || (MessagesAPI(sl.API) && sl.LaunchBaseURL() != "")) {
+				var eff *string
+				if t.Effort != "" {
+					e := t.Effort
+					eff = &e
+				}
+				return c.ProviderTest(ctx, ProbeInput{Name: name, Model: t.Model, Effort: eff})
+			}
+		}
+		subKind := "launcher"
+		if strings.HasPrefix(t.Provider, "legacy.") {
+			subKind = "api"
+		}
+		_, chk, cerr := c.CheckModelProvider(ctx, ModelProvider{ID: t.Provider, Kind: subKind, Model: t.Model, Effort: t.Effort}, "", "")
+		if cerr != nil {
+			return map[string]any{"ok": false, "ms": 0, "error": i18n.Localize(cerr, i18n.From(ctx))}
+		}
+		return map[string]any{"ok": chk.OK, "ms": chk.Millis, "model": cmp.Or(chk.Model, t.Model), "error": chk.Error}
+	})
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 // probeRoute is a test / discover handler: the request is a probeInput, the answer always 200 with ok / error inside.

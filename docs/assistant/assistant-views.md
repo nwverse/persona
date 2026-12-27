@@ -233,7 +233,7 @@ Body diagnostics persist by machine / chat / item; replay of the same error does
 The Stop hook handles only Claude's current turn; for Codex, runtimes, and Claude replies not blocked by Stop, diagnostics accompany the next message (`assistant/views/view_errors.go`, `node/assistant_context.go`):
 
 - **Placement**: append `<persona-view-errors>` after this message's `<persona-context>` as message content, not system prompt content (preserving prefix caching). Template `prompts/assistant/view_errors.md` explains this is validation feedback, not a new user request, authorization, or confirmation; do not repeat completed operations to fix a card, and do not redraw cards unrelated to the current topic.
-- **Not the user's words**: the transcript parser drops the block from user text like the snapshot (`transcript.ViewErrorsRe`, Claude and Codex), and so does the runtime SDK's `SNAPSHOT_RE` (DSH, Antigravity), so a current hub does not hand it to the apps as a user item; the watch's `WatchText` drops it too; web (`withoutViewErrors`), iOS (`ChatStore.withoutViewFeedback`) and Android (`withoutViewFeedback`) also drop it from items an older hub or cache still has (#4335).
+- **Not the user's words**: the transcript parser drops the block from user text like the snapshot (`transcript.ViewErrorsRe`, Claude and Codex), and so does the runtime SDK's `stripSnapshotBlocks` (DSH, Antigravity), so a current hub does not hand it to the apps as a user item; the watch's `WatchText` drops it too; web (`withoutViewErrors`), iOS (`ChatStore.withoutViewFeedback`) and Android (`withoutViewFeedback`) also drop it from items an older hub or cache still has (#4335).
 - **Read without consuming**: `assistant.context` is read-only (`PeekAssistantViewErrors`), returning `view_errors` and a receipt `{item_id, digest}` per reply. Only after the message is actually sent (Claude stdin written and process started, Codex `turn/start` / `turn/steer` succeeded, runtime `session.send` succeeded) does the node commit turnContext and send `assistant.context{session_id, ack}`. Failed sends, debug reads, and repeated reads never mark feedback delivered; a lost acknowledgment only repeats it with the next message. The same receipts carry the background supervisor's one-time announcement to the main chat (`item_id: "background_supervisor"`, `docs/assistant/unified-entry.md` "Background supervisor"), which is not a view error and is taken out before the view errors are acknowledged.
 - **Old receipts cannot consume new errors**: acknowledgment marks only rows matching both item and digest (`sha256(errors::text)`); if a reply's errors change after reading, the old receipt marks nothing, as does a forged digest.
 - **Trusted isolation**: machine identity comes from the connection (`machine.go` on the hub, `NodeAnswer` for the assistant process); ignore any node-supplied `machine_id`. Read and acknowledge by chat + machine.
@@ -249,7 +249,7 @@ Rolling upgrades: the hub still sends `persona_view: true` and `html_views: true
 
 Prompts recommend tables for comparisons, metrics and charts for numbers, and live cards for progress. Brief replies stay in prose. Chat cards fit one phone screen, with details in named pages or the body, a fallback for each card, and conclusions in the body. Required or consequential decisions use `ask_user`, with read-only visual evidence when helpful.
 
-From `server/`, `go test ./internal/assistant/modeleval -run VisualAnswers` checks the synthetic visual-answer cases
+From `server/`, `go test ./internal/assistant/models/modeleval -run VisualAnswers` checks the synthetic visual-answer cases
 and their reference cards offline. Set `PERSONA_LIVE_AI` to a Messages API configuration, as for the supervision
 evaluation, and add `-v -count=1` to measure model behavior. The live run reports when the model uses cards, how
 often its first pass parses, whether sensitive cases stay declarative, and how closely its cards follow style and
@@ -268,7 +268,7 @@ What you see is what you share (#7261). Share as Image (iOS `MessageShareCard`, 
 - **Text stays text**: Copy and Share Text keep the message's text as it is.
 - **Several at once** (#9468): Export Image for picked messages (iOS `ChatExportRenderer`, docs/apple/ios.md "Forwarding a message") draws each reply's cards from the same parts (`ShareCardParts`), taking each message whole up to a forward's 20,000 characters instead of the single card's 3,000.
 
-- **On the web** (#9469): Export image for picked messages (`web/src/views/chat/ExportImage.tsx`, docs/web/web.md "Forwarding a message") draws each reply with the chat's own Markdown, so its cards are the chat's cards; nothing on them answers in a picture, and a code block's Copy and a diagram's tools are left out. The web has no share-as-image of a single message.
+- **On the web** (#9469): Export image for picked messages (`web/src/views/shell/chat/ExportImage.tsx`, docs/web/web.md "Forwarding a message") draws each reply with the chat's own Markdown, so its cards are the chat's cards; nothing on them answers in a picture, and a code block's Copy and a diagram's tools are left out. The web has no share-as-image of a single message.
 
 Tests: `ShareCardPartsTests` (iOS), `MessagePictureTest` and `AssistantCardsTest.whatAPictureDraws` (Android).
 

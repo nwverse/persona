@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -84,7 +85,7 @@ func (s *meshStore) CleanupClientOps(context.Context, time.Time) error          
 func (s *meshStore) ReplacePhoneTools(context.Context, db.PhoneToolRegistration) error { return nil }
 func (s *meshStore) PhoneTools(context.Context) ([]db.PhoneToolRegistration, error)    { return nil, nil }
 func (s *meshStore) ClaimSend(context.Context, string, string, string) (string, error) {
-	return "new", nil
+	return "", nil
 }
 func (s *meshStore) SettleSend(context.Context, string, string) error { return nil }
 
@@ -638,7 +639,7 @@ func (s *meshStore) ClientPassword(context.Context) (*db.ClientPassword, error) 
 func (s *meshStore) SaveClientPassword(_ context.Context, p db.ClientPassword, previous string, revoke bool) (bool, []string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if passwordRevision(s.password) != previous {
+	if httpauth.PasswordRevision(s.password) != previous {
 		return false, nil, nil
 	}
 	s.password = &p

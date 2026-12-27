@@ -1,0 +1,1 @@
+{"scenario":"bridge_user_slot_preserved","seq":0,"actions":["BridgeMark"],"state":{"component":"bridge","composeMode":"enforce","docMode":"off","composeSentinel":"present","docSentinel":"absent","composeSlot":"user","docSlot":"unset","composeUserSlot":true,"docUserSlot":false,"composeStage":"done","docStage":"idle","composeCompleted":true,"docCompleted":false,"legacyPin":true}}

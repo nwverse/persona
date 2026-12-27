@@ -1,8 +1,10 @@
-// A trackpad pinch (or ctrl + wheel) on an image in the file panel zooms the picture, not the page (#23169), with the
-// chat viewer's zoom model (lib/image-zoom.ts: 1–6× at the pointer, never pulled off an edge). A plain wheel still
-// scrolls the panel. Once zoomed a drag moves the picture, and a double click or 0 goes back to fit.
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
-import { clampView, IDENTITY, isZoomed, panView, wheelFactor, zoomAt, type Point, type Rect, type Size, type View } from "../../../lib/image-zoom";
+// A trackpad pinch (or ⌘ / Ctrl + wheel) on an image in the file panel zooms the picture, not the page (#23169), with the
+// chat viewer's zoom model (lib/image-zoom.ts: 1–6× at the pointer, never pulled off an edge) and its gestures
+// (lib/zoom-gestures.ts). At fit a scroll is the panel's. Once zoomed a scroll or a drag moves the picture, and a double
+// click or 0 goes back to fit.
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
+import { clampView, IDENTITY, isZoomed, panView, zoomAt, type Point, type Rect, type Size, type View } from "../../../lib/image-zoom";
+import { listenZoomGestures } from "../../../lib/zoom-gestures";
 
 /** Where the picture sits at 1× in the canvas, from its on-screen box drawn under `v`, and the canvas's size. */
 export function fittedIn(picture: DOMRect, canvas: DOMRect, v: View): { fit: Rect; area: Size } {
@@ -12,15 +14,10 @@ export function fittedIn(picture: DOMRect, canvas: DOMRect, v: View): { fit: Rec
   };
 }
 
-/** The pinch's next view, or null when the wheel is not a pinch (a plain wheel scrolls the panel). */
-export function pinchView(v: View, e: { deltaY: number; deltaMode: number; ctrlKey: boolean }, p: Point, fit: Rect, area: Size): View | null {
-  if (!e.ctrlKey || fit.width <= 0 || fit.height <= 0) return null;
-  return zoomAt(v, wheelFactor(e), p, fit, area);
-}
-
-/** The CSS that draws `v` on the picture (its origin is the fitted top-left, as lib/image-zoom.ts counts). */
-export function viewTransform(v: View): string | undefined {
-  return isZoomed(v) ? `translate(${v.x}px, ${v.y}px) scale(${v.scale})` : undefined;
+/** The CSS that draws `v` on the picture (its origin is the fitted top-left, as lib/image-zoom.ts counts). Without a
+ *  transition: Reduce Motion gives every element a 1 ms one, and the box read for the next step would be a step behind. */
+export function viewStyle(v: View): CSSProperties {
+  return { transform: isZoomed(v) ? `translate(${v.x}px, ${v.y}px) scale(${v.scale})` : undefined, transition: "none" };
 }
 
 export function useImagePinch(canvas: RefObject<HTMLElement | null>, picture: RefObject<HTMLElement | null>, key: string) {
@@ -42,17 +39,22 @@ export function useImagePinch(canvas: RefObject<HTMLElement | null>, picture: Re
   useEffect(() => {
     const el = canvas.current;
     if (!el) return;
-    const wheel = (e: WheelEvent) => {
+    /** A change from the latest view (several events can land before a render). */
+    const update = (f: (v: View, fit: Rect, area: Size) => View) => {
       const g = geometry();
-      if (!g || !e.ctrlKey) return;
-      const r = el.getBoundingClientRect();
-      const next = pinchView(viewRef.current, e, { x: e.clientX - r.left, y: e.clientY - r.top }, g.fit, g.area);
-      if (!next) return;
-      e.preventDefault();
-      setView(next);
+      if (g && g.fit.width > 0 && g.fit.height > 0) setView((v) => f(clampView(v, g.fit, g.area), g.fit, g.area));
     };
-    el.addEventListener("wheel", wheel, { passive: false });
-    return () => el.removeEventListener("wheel", wheel);
+    return listenZoomGestures(el, {
+      pan: (dx, dy) => {
+        if (!isZoomed(viewRef.current)) return false;
+        update((v, fit, area) => panView(v, dx, dy, fit, area));
+      },
+      zoom: (factor, at) => {
+        const r = el.getBoundingClientRect();
+        const p = { x: at.clientX - r.left, y: at.clientY - r.top };
+        update((v, fit, area) => zoomAt(v, factor, p, fit, area));
+      },
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 )
 
 // orcaProc is an agent process in front in one of Orca's terminals. The canonical value lives in the execution
@@ -79,19 +79,6 @@ func agentOfCmd(argv []string) string {
 	return ""
 }
 
-// orcaAgentOfCmd is agentOfCmd for Orca's scans on Linux and macOS, which also take the Antigravity CLI. The
-// execution package keeps its own copy for the moved scanner; the node-side close inspection keeps using this one so
-// the Windows program normalization is unchanged.
-func orcaAgentOfCmd(argv []string) string {
-	if k := agentOfCmd(argv); k != "" {
-		return k
-	}
-	if len(argv) > 0 && progName(argv[0]) == agyAgent {
-		return agyAgent
-	}
-	return ""
-}
-
 // scanOrcaProcs lists this user's supported agent processes in front in Orca's terminals. Linux and the macOS/ps path
 // are implemented in the orca execution package; Windows reads the process table through scanOrcaProcsOS here.
 func scanOrcaProcs() (map[string][]orcaProc, error) {
@@ -101,13 +88,6 @@ func scanOrcaProcs() (map[string][]orcaProc, error) {
 	procs, err := orca.Scan()
 	return orcaProcsFromDomain(procs), err
 }
-
-// psNode is the node-visible process tree node; it is the execution package's PSNode.
-type psNode = orca.PSNode
-
-func parsePSTree(s string) map[int]psNode { return orca.ParsePSTree(s) }
-
-func ptyOwner(tree map[int]psNode, pid int) int { return orca.PtyOwner(tree, pid) }
 
 func parseOrcaPSArgs(s string, now time.Time) map[int]orcaProc {
 	parsed := orca.ParsePSArgs(s, now)

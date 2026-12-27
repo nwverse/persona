@@ -2,8 +2,9 @@ package assistant
 
 import (
 	"context"
-	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,86 +19,27 @@ func (s *Service) ixView(ctx context.Context, ix proto.Interaction) assistantwir
 	v.OpenLabel, v.OpenURL = s.openLink(ctx, ix.MachineID, ix.SessionID)
 	v.OpenInline = boardLinkOK(v.OpenURL)
 	v.Tool = ixToolName(ix)
-	if v.Terminal = terminalQuestion(ix); v.Terminal {
-		v.TerminalText = terminalQuestionText(ix)
+	if v.Terminal = ownercard.TerminalQuestion(ix); v.Terminal {
+		v.TerminalText = ownercard.TerminalQuestionText(ix)
 	}
 	v.ExactProposal = ownerActionProposal(ix)
 	return v
 }
 
-// ixRoute is where ix's card goes (assistantwire.AskRoute): whether a run of the chat is on its conversation, the
-// runs it answers to (interactionRuns), and whether its conversation is the main one.
+// ixRoute is where ix's card goes (assistantwire.AskRoute).
 func (s *Service) ixRoute(ctx context.Context, ix proto.Interaction) assistantwire.AskRoute {
-	var out assistantwire.AskRoute
-	for _, r := range s.channelRuns(channel.Feishu) {
-		if r.ReceiptPending {
-			continue
-		}
-		if r.MachineID == ix.MachineID && r.SessionID == ix.SessionID {
-			out.Driven = true
-			break
-		}
-		// The hub's own approvals (mail_send) do not name the conversation: one on the assistant's machine while a
-		// Persona run goes on is most likely that run's.
-		if ix.SessionID == "" && r.TargetKind != targetAgent && r.MachineID == ix.MachineID {
-			out.Driven = true
-			break
-		}
-	}
-	private, topic := s.interactionRuns(ix)
-	if private != nil {
-		out.Private = &assistantwire.AskRun{ReplyTo: private.ReplyTo}
-	}
-	if topic != nil {
-		out.Topic = &assistantwire.AskRun{ReplyTo: topic.ReplyTo}
-		if ext := s.runExts(topic, "chat", "thread"); ext["chat"] != "" && ext["thread"] != "" {
-			out.Topic.To = assistantwire.ChannelTarget{ChatID: ext["chat"], InThread: true}
-		}
-	}
-	out.Main = ix.SessionID != "" && s.isMainOn(ctx, ix.MachineID, ix.SessionID)
-	return out
+	isMain := ix.SessionID != "" && s.isMainOn(ctx, ix.MachineID, ix.SessionID)
+	return channelpace.BuildAskRoute(s.channelRuns(channel.Feishu), ix, targetAgent, isMain, s.runExt, s.runExts)
 }
 
 // ixSensitive protects automatic broadcasts when a card is sensitive or its supporting content cannot be tagged in full.
 func (s *Service) ixSensitive(ctx context.Context, ix proto.Interaction) bool {
 	text := interactionText(ix)
-	return ((len(ix.ContextView) > 0 || ix.HasQuestionBody()) && infoTagClip(text) != text) || s.exitPolicy(ctx, text, ix.SessionID, s.ixSpace(ctx, ix)).Redact
+	return ((len(ix.ContextView) > 0 || ix.HasQuestionBody()) && infoTagClip(text) != text) || s.exitPolicy(ctx, text, ix.SessionID, s.ixSpace(ctx, ix)).Redacts()
 }
 
-// ixState is the core's live record of interaction id: ended (interaction.ended came, maybe while its card was
-// being sent) and pending (it is up now).
-func (s *Service) ixState(id string) (ended, pending bool) {
-	_, pending = s.pendingIx(id)
-	return s.interactionEnded(id), pending
-}
-
-// interactionRuns are the runs that decide where ix's card goes: the latest asked in the owner's DM and the latest
-// asked in a topic, of the conversation it belongs to (either may be nil). While a /read of the conversation goes on,
-// the card may be that run's, and a /read's group gets its answer and nothing else: the card goes to the owner's DM,
-// so no topic is returned either (another topic's run of the same conversation would take the /read's question into
-// its group, and a line in that topic would point at a card it has nothing to do with).
 func (s *Service) interactionRuns(ix proto.Interaction) (private, topic *channel.Run) {
-	read := false
-	for _, r := range s.channelRuns(channel.Feishu) {
-		if r.ReceiptPending || r.MachineID != ix.MachineID || r.SessionID != ix.SessionID {
-			continue
-		}
-		if s.runExt(&r, assistantwire.FeishuReadChatKey) != "" {
-			read = true
-			continue
-		}
-		if ext := s.runExts(&r, "chat", "thread"); ext["chat"] == "" || ext["thread"] == "" {
-			if private == nil || !r.Started.Before(private.Started) {
-				private = &r
-			}
-		} else if topic == nil || !r.Started.Before(topic.Started) {
-			topic = &r
-		}
-	}
-	if read {
-		topic = nil
-	}
-	return private, topic
+	return channelpace.InteractionRuns(s.channelRuns(channel.Feishu), ix, s.runExt, s.runExts)
 }
 
 // ixTask is the task ix's agent works on as the cards name it: its direction and title; "" when it works on none. same:
@@ -123,15 +65,6 @@ func (s *Service) ixTask(ctx context.Context, ix proto.Interaction) (label strin
 	return direction + task, false
 }
 
-// pendingQuestion is one line saying what a pending interaction waits for; "" when it says nothing.
 func pendingQuestion(ix proto.Interaction) string {
-	switch ix.Kind {
-	case proto.IxQuestion:
-		return strings.TrimSpace(questionSummary(ix))
-	case proto.IxPlan:
-		return strings.TrimSpace(planTitle(ix.Plan))
-	case proto.IxPermission:
-		return strings.TrimSpace(ixToolName(ix) + " " + oneLine(ix.Summary))
-	}
-	return strings.TrimSpace(oneLine(ix.Summary))
+	return channelpace.PendingQuestion(ix, questionSummary, planTitle, ixToolName, oneLine)
 }

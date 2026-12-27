@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
@@ -37,6 +39,27 @@ func (p *Pusher) sendLocalizedQuiet(build localized, collapseID string, wants fu
 // sendLocalizedQuietTo is sendLocalizedQuiet that tells sent each device the push goes to (nil: nobody).
 func (p *Pusher) sendLocalizedQuietTo(build localized, collapseID string, wants func(NotifyPrefs) bool, rule quietRule, sent func(Device)) {
 	p.sendFromPolicy("", pushPolicy{level: assistantwire.LevelP0, system: true}, build, collapseID, wants, rule, nil, sent)
+}
+
+// sendOwnerAlert pushes an alert about the server itself (hubhealth.OwnerWatch) to the owner's phones and tablets: the
+// hub's own P0, which no push grading or mute holds back, silent in a device's quiet hours. It needs nothing of the
+// database, which may be what is down. false: there is no such device to push to now.
+func (p *Pusher) sendOwnerAlert(a hubhealth.OwnerAlert) bool {
+	if p == nil || p.drQuarantined != nil && p.drQuarantined() {
+		return false
+	}
+	phone := func(d Device) bool { return d.Kind != kindMac && d.Kind != "watch" }
+	p.mu.Lock()
+	devices := slices.Collect(maps.Values(p.devices))
+	p.mu.Unlock()
+	if !slices.ContainsFunc(devices, func(d Device) bool { return phone(d) && p.reachable(d) }) {
+		return false
+	}
+	policy := pushPolicy{level: assistantwire.LevelP0, relatedKey: a.Key()}
+	meta := pushTrackMeta{pushID: p.recordSent(policy, policy.level, p.now()), relatedKey: policy.relatedKey, level: policy.level}
+	selected, _, _ := p.sendFromToTracked("", meta, a.Payload, a.Topic(), nil, p.hushRule(quietHush), phone, nil)
+	p.logf("push: %s goes to %d devices", a.Key(), selected)
+	return true
 }
 
 // sendFrom is sendLocalizedQuietTo for a push manager asked for (notify.request, its extensions' pushes, a computer's
@@ -79,7 +102,7 @@ func (p *Pusher) sendFromPolicy(manager string, policy pushPolicy, build localiz
 // sendFromPolicyTracked is sendFromPolicy returning the asynchronous delivery tracker for its hub_push_sent row
 // and its burst-cap reservation. Callers must call p.burst.Settle(burstRes, heldReason == "" && totalSelected > 0).
 func (p *Pusher) sendFromPolicyTracked(manager string, policy pushPolicy, build localized, collapseID string, wants func(NotifyPrefs) bool, rule quietRule, only func(Device) bool, sent func(Device), waitLive bool, onZero func(string, assistantwire.PushDeliveryFailed)) (selected, reachable int, heldReason string, tracker *pushDeliveryTracker, burstRes pushburst.Reservation) {
-	if p == nil {
+	if p == nil || (p.drQuarantined != nil && p.drQuarantined()) {
 		return 0, 0, "", nil, pushburst.Reservation{}
 	}
 	var (
@@ -217,7 +240,7 @@ func (p *Pusher) sendLiveActivityThen(d Device, token string, payload map[string
 		}
 	}
 	// Office network mode sends no Live Activity: iOS reads its content-state in the clear (private_network.go).
-	if p == nil || token == "" || !p.reachable(d) || p.privateOnly {
+	if p == nil || token == "" || !p.reachable(d) || p.privateOnly || (p.drQuarantined != nil && p.drQuarantined()) {
 		tell(pushRefused)
 		close(done)
 		return done
@@ -287,7 +310,7 @@ func sendFailure(err error) pushResult {
 // pending phone_* call. Best effort: the system throttles these and never delivers them to a force-quit app. Phones
 // only: the phone_* tools run on the iPhone (a Mac registers as a desktop, docs/apple/mac.md).
 func (p *Pusher) wakeDevices(reason string, ids map[string]bool) {
-	if p == nil {
+	if p == nil || (p.drQuarantined != nil && p.drQuarantined()) {
 		return
 	}
 	p.mu.Lock()
@@ -338,7 +361,7 @@ func (p *Pusher) sendBuiltWith(build localized, collapseID, pushType, priority s
 // sendBuiltWithTracked is sendBuiltWith that aggregates asynchronous APNs/relay delivery results for meta.pushID once
 // all targeted devices finish.
 func (p *Pusher) sendBuiltWithTracked(meta pushTrackMeta, build localized, collapseID, pushType, priority string, to func(Device) bool, hush func(Device) bool) (selected, candidates int, tracker *pushDeliveryTracker) {
-	if p == nil {
+	if p == nil || (p.drQuarantined != nil && p.drQuarantined()) {
 		return 0, 0, nil
 	}
 	p.mu.Lock()

@@ -18,7 +18,7 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 	}
 	n.mu.Lock()
 	p := n.processes.Session(id)
-	recovery := n.recoveries[id]
+	recovery := n.recoveryReg().Lookup(id)
 	restarting := recovery != nil && recovery.running
 	n.mu.Unlock()
 	if p != nil && p.alive() {
@@ -46,13 +46,16 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 		return runtimeAssistantExecution(ctx, id, row, h)
 	}
 	if n.isAssistantSession(id) {
-		if _, _, known := n.runtimes.belongs(id); known || runtimeSessionID(id) {
+		if h, _, known := n.runtimes.belongs(id); known || runtimeSessionID(id) {
 			out.Source = "runtime"
-			if h, _, _ := n.runtimes.belongs(id); h == nil {
+			if h == nil {
 				out.State = proto.ExecutionOffline
 			}
 		} else {
-			out.State = proto.ExecutionStopped
+			if n.state.isLoading() {
+				return out
+			}
+			out.State, out.StopCause = proto.ExecutionStopped, n.stopCause(id)
 		}
 	}
 	return out
@@ -60,13 +63,8 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 
 func runtimeAssistantExecution(ctx context.Context, id string, row proto.Session, h *runtimeConn) proto.AssistantExecution {
 	out := proto.AssistantExecution{
-		State: proto.ExecutionUnknown, Source: "runtime", Harness: row.Agent, HarnessLabel: row.AgentLabel,
-	}
-	switch row.Status {
-	case proto.StatusWorking, proto.StatusBlocked:
-		out.State = proto.ExecutionRunning
-	case proto.StatusOffline:
-		out.State = proto.ExecutionOffline
+		State: proto.ExecutionStateForSessionStatus(row.Status), Source: "runtime", RuntimeConnected: true,
+		Harness: row.Agent, HarnessLabel: row.AgentLabel,
 	}
 	if row.Starting {
 		out.State = proto.ExecutionStarting

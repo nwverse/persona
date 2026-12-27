@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
@@ -82,6 +83,17 @@ def _json_run_of_text(text, package="example.com/m/pkg"):
 
 class SelectionRuleTests(unittest.TestCase):
     """Reverse-importer selection, heavy-package exclusion, formatting, and guard rules."""
+
+    def test_base_compare_timeout_env_controls_deadline(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(mv.base_compare_deadline(2000, 1000), 1090)
+            os.environ[mv.BASE_COMPARE_TIMEOUT_ENV] = "300"
+            self.assertEqual(mv.base_compare_deadline(2000, 1000), 1300)
+            self.assertEqual(mv.base_compare_deadline(1200, 1000), 1200)
+            for raw in ("0", "-1", "bad"):
+                os.environ[mv.BASE_COMPARE_TIMEOUT_ENV] = raw
+                with self.subTest(raw=raw), self.assertRaises(mv.VerifyError):
+                    mv.base_compare_deadline(2000, 1000)
 
     def test_test_only_edit_does_not_pull_in_reverse_importers(self):
         dir_to_import = {"./pkg/a": "example.com/m/pkg/a", "./pkg/b": "example.com/m/pkg/b"}
@@ -233,7 +245,7 @@ class SelectionRuleTests(unittest.TestCase):
                                  f"RUNTIME_PREFIXES key {key} leaked")
             for secret in ("GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY"):
                 self.assertNotIn(secret, built)
-            self.assertEqual(built["GOFLAGS"], ste.with_trimpath("-gcflags=all=-dwarf=false -ldflags=-w"))
+            self.assertEqual(built["GOFLAGS"], ste.with_trimpath("-gcflags=all=-dwarf=false -ldflags=-w -p=2"))
             self.assertEqual(built["GOWORK"], "off")
             self.assertEqual(built["LANG"], "C.UTF-8")
 
@@ -500,6 +512,45 @@ class SelectionRuleTests(unittest.TestCase):
             }), encoding="utf-8")
             self.assertEqual(gfc.load_base_failures_cache(tmp, "e" * 40), {})
 
+    def test_go_failure_compare_detects_fatal_errors_multiline_panics_and_uses_unique_cache_temp_files(self):
+        with self.subTest("has_test_panic_fatal_error"):
+            self.assertTrue(gfc.has_test_panic("fatal error: concurrent map writes\n"))
+
+        with self.subTest("panicked_outside_tests_fatal_and_multiline"):
+            for output in (
+                "fatal error: all goroutines are asleep - deadlock!\n",
+                "setup log\npanic: TestMain boom\n",
+                "setup log\nfatal error: runtime: out of memory\n",
+            ):
+                payload = "\n".join([
+                    json.dumps({"Action": "output", "Package": "ex/p", "Output": output}),
+                    json.dumps({"Action": "fail", "Package": "ex/p"}),
+                ]) + "\n"
+                self.assertTrue(gfc.GoTestJSONRun(payload).panicked_outside_tests(), output)
+            benign = "\n".join([
+                json.dumps({"Action": "output", "Package": "ex/p", "Output": "note: not a panic: ok\n"}),
+                json.dumps({"Action": "fail", "Package": "ex/p"}),
+            ]) + "\n"
+            self.assertFalse(gfc.GoTestJSONRun(benign).panicked_outside_tests())
+
+        with self.subTest("unique_temp_file_per_cache_save"), tempfile.TemporaryDirectory() as tmp:
+            from unittest.mock import patch
+            entry = {"sig": "abc", "full": ["TestRed"], "lines": {"k1": 1}}
+            seen_temps = []
+            orig_replace = Path.replace
+
+            def record_replace(self_path, target):
+                seen_temps.append(self_path.name)
+                return orig_replace(self_path, target)
+
+            with patch.object(Path, "replace", record_replace):
+                gfc.save_base_failures_cache(tmp, "f" * 40, {"server:./a": {"TestRed": entry}})
+                gfc.save_base_failures_cache(tmp, "f" * 40, {"server:./a": {"TestRed": entry}})
+            self.assertEqual(len(seen_temps), 2)
+            self.assertNotEqual(seen_temps[0], seen_temps[1])
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["f" * 40 + ".json"])
+            self.assertEqual(gfc.load_base_failures_cache(tmp, "f" * 40)["server:./a"]["TestRed"]["sig"], "abc")
+
 
 class MergeVerifyRepoTests(unittest.TestCase):
     """End-to-end tests of scripts/ci/merge_verify.py on temporary Git repositories."""
@@ -538,6 +589,10 @@ class MergeVerifyRepoTests(unittest.TestCase):
             "GIT_AUTHOR_EMAIL": "test@example.com",
             "GIT_COMMITTER_NAME": "Test User",
             "GIT_COMMITTER_EMAIL": "test@example.com",
+            "PERSONA_CI_HOST": "",
+            "PERSONA_CI_HOST_MARKER": str(self.root_tmp / "absent-ci-host-marker"),
+            "PERSONA_CI_SLOT": "",
+            "PERSONA_CI_TICKET": "",
         })
         self.git("init", "-q", "-b", "main")
         self.git("config", "commit.gpgSign", "false")
@@ -656,6 +711,35 @@ class MergeVerifyRepoTests(unittest.TestCase):
         self.assertEqual(res_bad.returncode, 1, res_bad.stdout + res_bad.stderr)
         self.assertIn("undefinedSymbol", res_bad.stderr)
         self.assertIn("full log:", res_bad.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_base_compare_timeout_env_is_used_and_validated_at_startup(self):
+        self.write_files({
+            "server/pkg/budget/budget.go": "package budget\n\nfunc Value() int { return 1 }\n",
+            "server/pkg/budget/budget_test.go": (
+                "package budget\n\nimport \"testing\"\n\n"
+                "func TestBaseRed(t *testing.T) { t.Fatal(\"base failure\") }\n"
+            ),
+        })
+        base = self.commit("Add a base-red package for comparison-budget coverage")
+        self.git("checkout", "-q", "-b", "pr-base-budget", base)
+        self.write_files({"server/pkg/budget/budget.go": "// touched\npackage budget\n\nfunc Value() int { return 1 }\n"})
+        head = self.commit("Touch the package without changing its test")
+        bad = self.run_verify(base, head, extra_env={mv.BASE_COMPARE_TIMEOUT_ENV: "bad"})
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertNotIn("passed", bad.stdout)
+        self.assertIn("positive number of seconds", bad.stderr)
+        self.assertIn(mv.BASE_COMPARE_TIMEOUT_ENV, bad.stderr)
+        tiny = self.run_verify(base, head, extra_env={
+            mv.BASE_COMPARE_TIMEOUT_ENV: "0.000001",
+            mv.TOTAL_TIMEOUT_ENV: "120",
+            mv.BUILD_TIMEOUT_ENV: "120",
+            mv.TEST_TIMEOUT_ENV: "120",
+        })
+        self.assertEqual(tiny.returncode, 2, tiny.stdout + tiny.stderr)
+        self.assertIn("base comparison", tiny.stderr.lower())
+        self.assertIn(mv.BASE_COMPARE_TIMEOUT_ENV, tiny.stderr)
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")

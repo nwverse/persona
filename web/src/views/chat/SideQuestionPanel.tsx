@@ -2,9 +2,8 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { currentLanguage, t } from "../../i18n";
 import { credentialOwner, errorText } from "../../lib/api";
-import { sendDraft } from "../../lib/drafts";
 import { sessionTitle } from "../../lib/format";
-import { askOnTheSide, canAskOnTheSide, isAside, openSideQuestion } from "../../lib/side-chat";
+import { askOnTheSide, canAskOnTheSide, canAskOnTheSideWithImages, isAside, openSideQuestion, restoreSideDraft } from "../../lib/side-chat";
 import { sidesAmong } from "../../lib/side-fold";
 import { showSide } from "../../lib/side-panel";
 import { closeSideQuestion, rememberSideQuestion, replaceSideQuestion, sideDraftKey, sideQuestionDrafts, useSideQuestionTabs } from "../../lib/side-question-tabs";
@@ -15,8 +14,8 @@ import { Button, Loading, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { PanelHeader } from "../../ui/PanelHeader";
 import { TabPanel, Tabs, type TabItem } from "../../ui/Tabs";
-import { ChatView } from "./ChatView";
-import { Composer, type Outgoing } from "./Composer";
+import { ChatView } from "../shell/chat/ChatView";
+import { Composer, type Outgoing } from "../shell/chat/Composer";
 
 export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: string; side?: string; at?: string; onClose: () => void }) {
   const parent = useStore(() => getSession(mid, sid));
@@ -66,7 +65,10 @@ export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: 
     {selected ? <TabPanel idBase={body} id={selected} className="flex min-h-0 flex-1 flex-col">
       {draft && parent ? <SideQuestionDraft key={draft.id} parent={getSession(mid, draft.source ?? sid) ?? parent} root={sid} id={draft.id} /> : shown ? <>
         {isAside(shown) && <div className="px-3 py-1.5" title={t("chat-teampanel.read_only_hint")}><Pill size="sm">{t("chat-teampanel.read_only")}</Pill></div>}
-        <ChatView key={`${mid}/${shown.session_id}`} mid={mid} sid={shown.session_id} embedded embeddedPanel="sides" assistant={shown.assistant || undefined} landAt={shown.session_id === side ? at : undefined} />
+        {/* a box of its own under the read-only note, so the chat fits the height left and keeps its composer in view (#32531) */}
+        <div className="flex min-h-0 flex-1 flex-col">
+          <ChatView key={`${mid}/${shown.session_id}`} mid={mid} sid={shown.session_id} embedded embeddedPanel="sides" assistant={shown.assistant || undefined} landAt={shown.session_id === side ? at : undefined} />
+        </div>
       </> : <div className="flex flex-1 items-center justify-center"><Loading /></div>}
     </TabPanel> : <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-meta text-ink-3">
       <p>{t("side-question.empty")}</p>{canCreate && <Button tone="quiet" onClick={() => parent && void openSideQuestion(parent)}>{t("side-question.new")}</Button>}
@@ -76,19 +78,24 @@ export function SidesPanel({ mid, sid, side, at, onClose }: { mid: string; sid: 
 
 function SideQuestionDraft({ parent, root, id }: { parent: Session; root: string; id: string }) {
   const [busy, setBusy] = useState(false);
+  const features = useStore((s) => s.features);
   const key = sideDraftKey(parent.machine_id, root, id);
   const send = async (out: Outgoing): Promise<boolean> => {
-    if (busy || !out.text.trim()) return false;
-    if (out.images.length) { toast(t("side-question.text_only"), "error"); return false; }
+    const trimmed = out.text.trim();
+    if (busy || (!trimmed && !out.images.length)) return false;
+    if (out.images.length && !canAskOnTheSideWithImages(parent, features)) {
+      toast(t("side-question.text_only"), "error");
+      return false;
+    }
     const owner = credentialOwner();
     setBusy(true);
     try {
-      const result = await askOnTheSide(parent, out.text, currentLanguage(), id);
+      const result = await askOnTheSide(parent, out.text, currentLanguage(), id, out.images);
       if (credentialOwner() !== owner) return false;
       replaceSideQuestion(parent.machine_id, root, id, result.session_id);
       showSide(parent.machine_id, root, result.session_id);
       if (result.send_error) {
-        sendDraft(`${parent.machine_id}/${result.session_id}`, { type: "replace", text: out.text });
+        restoreSideDraft(`${parent.machine_id}/${result.session_id}`, out.text, out.images);
         toast(t("chat-sessiondialogs.side_not_sent", { error: result.send_error }), "error");
       }
       return true;
@@ -99,6 +106,6 @@ function SideQuestionDraft({ parent, root, id }: { parent: Session; root: string
   };
   return <div className="flex min-h-0 flex-1 flex-col" data-side-question-draft>
     <div className="flex flex-1 items-center justify-center p-6 text-center text-meta text-ink-3">{t("side-question.hint")}</div>
-    <div className="p-3"><Composer draftKey={key} autoFocus placeholder={t("chat-sessiondialogs.side_placeholder")} disabled={busy} commands={[]} onSend={send} /></div>
+    <div className="p-3"><Composer draftKey={key} agent={parent.agent} autoFocus placeholder={t("chat-sessiondialogs.side_placeholder")} disabled={busy} commands={[]} onSend={send} /></div>
   </div>;
 }

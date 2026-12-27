@@ -21,6 +21,7 @@ import { Icon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import { TabPanel, Tabs } from "../../ui/Tabs";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
+import { useInstalledExtensionsForManager, type OpenIntegrationHandler } from "../settings/extension-detail-jump";
 import { SavedPrompts } from "../settings/SavedPrompts";
 import { Group, Pill, Row, RowFailed, SettingsHint } from "../settings/SettingsParts";
 import { SkillsGroup } from "../settings/Skills";
@@ -167,18 +168,34 @@ function configStatusLabel(status: CLIConfigStatus): string {
 export interface SkillsPageProps {
   manager?: string;
   onOpenWriteBoundary: () => void;
+  onOpenIntegration?: OpenIntegrationHandler;
 }
 
-export function SkillsPage({ manager, onOpenWriteBoundary }: SkillsPageProps) {
+export function SkillsPage({ manager, onOpenWriteBoundary, onOpenIntegration }: SkillsPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   return (
     <ConfigurationManager manager={manager}>
-      {(target) => <SkillsPageInner key={JSON.stringify([target, owner])} manager={target} onOpenWriteBoundary={onOpenWriteBoundary} />}
+      {(target) => (
+        <SkillsPageInner
+          key={JSON.stringify([target, owner])}
+          manager={target}
+          onOpenWriteBoundary={onOpenWriteBoundary}
+          onOpenIntegration={onOpenIntegration}
+        />
+      )}
     </ConfigurationManager>
   );
 }
 
-function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; onOpenWriteBoundary: () => void }) {
+function SkillsPageInner({
+  manager,
+  onOpenWriteBoundary,
+  onOpenIntegration,
+}: {
+  manager: string;
+  onOpenWriteBoundary: () => void;
+  onOpenIntegration?: OpenIntegrationHandler;
+}) {
   const [windowRange, setWindowRange] = useState<CapabilityWindow>("7d");
   const [scene, setScene] = useState<CapabilityScene>("main");
 
@@ -271,6 +288,18 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
 
     return () => ac.abort();
   }, [manager, mcpTick]);
+
+  const hasEnabledExtensionMcp = useMemo(
+    () =>
+      Boolean(
+        onOpenIntegration &&
+          mcpState?.mcp_servers.some(
+            (srv) => srv.source === "extension" && srv.enabled && Boolean(srv.extension_id?.trim()),
+          ),
+      ),
+    [mcpState, onOpenIntegration],
+  );
+  const installedExtensions = useInstalledExtensionsForManager(manager, hasEnabledExtensionMcp, mcpTick);
 
   const toolEntries = useMemo(
     () => (usage?.items ?? []).filter((it) => it.kind === "tool"),
@@ -469,6 +498,7 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
       />
 
       <PersonaToolsMcpSection
+        manager={manager}
         scene={scene}
         usageLoading={usageLoading}
         usageError={usageError}
@@ -479,10 +509,12 @@ function SkillsPageInner({ manager, onOpenWriteBoundary }: { manager: string; on
         mcpLoading={mcpLoading}
         mcpError={mcpError}
         mcpUnsupported={mcpUnsupported}
+        installedExtensions={installedExtensions}
         busyKey={busyKey}
         onSetToolPin={handleSetToolPin}
         onToggleToolVisibility={handleToggleToolVisibility}
         onSaveMCPServer={handleSaveMCPServer}
+        onOpenIntegration={onOpenIntegration}
         onInspectTool={handleInspectTool}
         onRetryUsage={() => setUsageTick((n) => n + 1)}
         onRetryMcp={() => setMcpTick((n) => n + 1)}
@@ -566,6 +598,7 @@ function CliCapabilitiesCard({
   const [cliCapsLoading, setCliCapsLoading] = useState(false);
   const [cliCapsError, setCliCapsError] = useState("");
   const [cliCapsUnsupported, setCliCapsUnsupported] = useState(false);
+  const [hasCustomWriteBoundary, setHasCustomWriteBoundary] = useState(false);
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [launcherReloadTick, setLauncherReloadTick] = useState(0);
@@ -575,6 +608,7 @@ function CliCapabilitiesCard({
   const launchersAbort = useRef<AbortController | null>(null);
   const skillsAbort = useRef<AbortController | null>(null);
   const cliCapsAbort = useRef<AbortController | null>(null);
+  const handledWriteBoundaryHash = useRef("");
 
   const scopedApi: typeof api = useCallback(
     (path, init) =>
@@ -584,6 +618,19 @@ function CliCapabilitiesCard({
       }),
     [manager],
   );
+
+  // The write-boundary row lives in the Tools sub-view. Handle each deep link once so Group can find
+  // its child anchor without preventing a later manual sub-view switch.
+  useEffect(() => {
+    const target = window.location.hash.slice(1);
+    if (target !== "cli-write-boundary") {
+      handledWriteBoundaryHash.current = "";
+      return;
+    }
+    if (handledWriteBoundaryHash.current === target) return;
+    handledWriteBoundaryHash.current = target;
+    setSubView("tools");
+  });
 
   // 1. Load assistant execution metadata (machine_id, default launcher, cwd).
   const loadInfo = useCallback(() => {
@@ -743,6 +790,9 @@ function CliCapabilitiesCard({
       (res) => {
         if (ac.signal.aborted) return;
         setCliCaps(res);
+        // Keep the last confirmed value while a refresh is in flight: a manual fold must not reopen
+        // merely because the same customized policy disappeared temporarily and then returned.
+        setHasCustomWriteBoundary(Boolean(res.write_boundary && (res.write_boundary.mode !== "off" || res.write_boundary.os_sandbox)));
         onPinnedSummariesChange(res.pinned_skill_summaries ?? null);
         setCliCapsLoading(false);
       },
@@ -833,6 +883,8 @@ function CliCapabilitiesCard({
     <Group
       anchor="cli-skills"
       tocTitle={t("settings-v2.skills_cli_title")}
+      collapsible
+      reveal={hasCustomWriteBoundary}
       title={
         <span className="flex items-center gap-2">
           {t("settings-v2.skills_cli_title")}

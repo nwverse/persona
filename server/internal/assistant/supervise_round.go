@@ -67,6 +67,7 @@ type superviseRoundReply struct {
 	holdLease       supervisionHoldLease
 	SessionID       string `json:"session_id"`
 	Queued          bool   `json:"queued"`
+	QueuedDurable   bool   `json:"queued_durable,omitempty"`
 	Context         string `json:"context"`
 	Why             string `json:"why"`
 	TranscriptBytes int64  `json:"transcript_bytes"`
@@ -128,18 +129,10 @@ func (s *Service) backgroundForksLocked(ctx context.Context) bool {
 	return true
 }
 func (s *Service) saveBackgroundForks(ctx context.Context, forks map[string]backgroundRoundFork) {
-	st := s.store()
-	if st == nil {
-		return
-	}
 	if forks == nil {
 		forks = map[string]backgroundRoundFork{}
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := st.PutSetting(sctx, backgroundRoundForksKey, forks); err != nil {
-		s.logf("supervise: save background round forks: %v", err)
-	}
+	s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, s.store(), backgroundRoundForksKey, forks), s.logf, "supervise: save background round forks: %v")
 }
 
 // registerBackgroundRoundFork records a manager-attested forkID returned for baseID (the background supervisor) on
@@ -269,18 +262,19 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
-	if base == "" {
+	if base != "" && bgMachine == "" && cfgMachine == "" { // the assistant's computer can come from the manager's defaults alone
+		cfg := s.settings(ctx)
+		bgMachine, cfgMachine, mainID = cfg.BackgroundSupervisorMachineID, cfg.MachineID, cmp.Or(mainID, cfg.Main)
+	}
+	return s.backgroundMatchOf(ctx, machine, base, cmp.Or(bgMachine, cfgMachine), mainID)
+}
+
+// backgroundMatchOf is backgroundMatcher for the background base, route machine and main conversation the caller read.
+func (s *Service) backgroundMatchOf(ctx context.Context, machine, base, routeMachine, mainID string) backgroundMatch {
+	if machine == "" || base == "" {
 		return backgroundMatch{}
 	}
-	if cfgMachine == "" && bgMachine == "" {
-		cfg := s.settings(ctx)
-		bgMachine = cfg.BackgroundSupervisorMachineID
-		cfgMachine = cfg.MachineID
-		if mainID == "" {
-			mainID = cfg.Main
-		}
-	}
-	authorized := s.sameMachine(machine, cmp.Or(bgMachine, cfgMachine))
+	authorized := s.sameMachine(machine, routeMachine)
 	if !authorized {
 		s.origins.mu.Lock()
 		if s.originsLocked(ctx) {

@@ -5,6 +5,7 @@ package kb
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -85,19 +86,27 @@ func pastRetention(start, now time.Time, days int) bool {
 }
 
 func (s *Store) Recording(id string) (*Recording, bool) {
-	var r Recording
-	raw, err := s.recordingRead(id, "meta.json")
-	if err != nil || raw == nil || json.Unmarshal(raw, &r) != nil {
+	if s.recordingReadWait != nil {
+		s.recordingReadWait()
+	}
+	s.recFilesMu.RLock()
+	raw, err := s.recordingReadLocked(id, "meta.json")
+	if err != nil || raw == nil {
+		s.recFilesMu.RUnlock()
 		return nil, false
 	}
+	var r Recording
+	if json.Unmarshal(raw, &r) != nil {
+		s.recFilesMu.RUnlock()
+		return nil, false
+	}
+	m, merr := s.readMeetingViewLocked(id)
+	s.recFilesMu.RUnlock()
 	if r.Kind == RecordingDay && r.Chars > 0 && r.TextRev == 0 {
 		r.TextRev = 1 // a day recording's text stored without its count: what no recap or note read yet
 	}
 	r.Persisted = true
-	s.recFilesMu.RLock()
-	m, err := s.readMeeting(id)
-	s.recFilesMu.RUnlock()
-	if err != nil {
+	if merr != nil {
 		// Unreadable: as a room meeting whose role is off (it feeds nothing, takes no question), and private.
 		m = &Meeting{Room: &MeetingRoom{State: RoomNone}}
 	}
@@ -107,8 +116,24 @@ func (s *Store) Recording(id string) (*Recording, bool) {
 
 // Recordings lists them all (the tombstones file is not one).
 func (s *Store) Recordings() []*Recording {
+	out, _ := s.RecordingsContext(context.Background())
+	return out
+}
+
+// RecordingsContext lists recordings, stopping before the next one when ctx is canceled.
+func (s *Store) RecordingsContext(ctx context.Context) ([]*Recording, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ids, _ := s.entityIDs(KindRecording)
 	var out []*Recording
-	for _, id := range s.IDs(KindRecording) {
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		if strings.HasPrefix(id, ".") {
 			continue
 		}
@@ -116,7 +141,133 @@ func (s *Store) Recordings() []*Recording {
 			out = append(out, r)
 		}
 	}
+	return out, nil
+}
+
+// RecordingMetasContext reads every recording's meta.json strictly for Manager-owned active views. Unlike
+// RecordingsContext it propagates enumeration, tombstone, read and JSON errors instead of treating an unreadable
+// recording as absent: the caller must not turn an authority failure into an empty active list.
+func (s *Store) RecordingMetasContext(ctx context.Context) ([]*Recording, error) {
+	return s.recordingsForRecovery(ctx, false)
+}
+
+// ActiveCaptureRecordings reads recording metadata plus meeting.json strictly and returns recordings whose persisted
+// Capture is still active. The Assistant maps these to the host projection during candidate recovery.
+func (s *Store) ActiveCaptureRecordings(ctx context.Context) ([]*Recording, error) {
+	return s.recordingsForRecovery(ctx, true)
+}
+
+func (s *Store) recordingsForRecovery(ctx context.Context, withMeeting bool) ([]*Recording, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
+	var deleted map[string]time.Time
+	if _, err := readJSON(s.tombstonesPath(), &deleted); err != nil {
+		return nil, err
+	}
+	ids, err := s.entityIDs(KindRecording)
+	if err != nil {
+		return nil, err
+	}
+	out := []*Recording{}
+	s.recFilesMu.RLock()
+	defer s.recFilesMu.RUnlock()
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, ok := RecordingID(id); !ok {
+			continue
+		}
+		if _, gone := deleted[id]; gone {
+			continue
+		}
+		raw, err := s.recordingReadLocked(id, "meta.json")
+		if err != nil {
+			return nil, err
+		}
+		if raw == nil {
+			continue
+		}
+		var r Recording
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, fmt.Errorf("recording %s meta: %w", id, err)
+		}
+		r.Persisted = true
+		if r.Kind == RecordingDay && r.Chars > 0 && r.TextRev == 0 {
+			r.TextRev = 1
+		}
+		if withMeeting {
+			m, err := s.readMeetingViewLocked(id)
+			if err != nil {
+				return nil, fmt.Errorf("recording %s meeting: %w", id, err)
+			}
+			if m == nil || m.Capture == nil || r.Complete || r.EndedAt != nil || r.Stopped() || r.Trimmed() {
+				continue
+			}
+			r.Conv = m
+		}
+		out = append(out, &r)
+	}
+	return out, nil
+}
+
+// recordingNowQuiet and recordingNowFeedStale preserve the phone's active-meeting semantics: an open audio/Capture
+// connection or a recent upload keeps an unended meeting visible; stale starts disappear even without an end marker.
+const (
+	recordingNowQuiet     = 10 * time.Minute
+	recordingNowFeedStale = 12 * time.Hour
+)
+
+// RecordingNowRows filters strictly read metas for GET /api/v1/recordings?now=1 and returns newest first. openIDs is
+// the selected writer's real connection set, never a guess from process memory alone.
+func RecordingNowRows(rows []*Recording, openIDs map[string]bool, now time.Time) []*Recording {
+	out := []*Recording{}
+	for _, r := range rows {
+		if r == nil || r.Complete || r.Trimmed() || now.Sub(r.StartedAt) > recordingNowFeedStale {
+			continue
+		}
+		if r.Kind != RecordingMeeting || r.EndedAt != nil {
+			continue
+		}
+		if !openIDs[string(r.ID)] && now.Sub(r.Updated) >= recordingNowQuiet {
+			continue
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt.After(out[j].StartedAt) })
 	return out
+}
+
+// RecordingStates is the complete phone reconcile projection: every recording
+// kept (trimmed ones too), newest StartedAt first, and every tombstone sorted
+// by id. Both result slices are non-nil when there is nothing to report.
+func (e *Engine) RecordingSyncStates() (kept []recordingwire.RecordingState, deleted []recordingwire.ID) {
+	kept, deleted = []recordingwire.RecordingState{}, []recordingwire.ID{}
+	for _, r := range e.Store.Recordings() {
+		s := recordingwire.RecordingState{ID: r.ID, Revision: r.Revision, Complete: r.Complete, StartedAt: r.StartedAt,
+			MinutesState: r.MinutesState, TrimmedAt: r.TrimmedAt}
+		if s.NameSource = r.NameSource(); s.NameSource != "" {
+			s.Name = r.Name
+		}
+		if r.Kind == RecordingDay {
+			next, base := r.Next, r.Base
+			s.Kind, s.Day, s.Part, s.Next, s.Base = r.Kind, r.Day, r.Part, &next, &base
+			s.RecapState, s.RecapFinal, s.RecapFinalAt = r.RecapState, r.RecapFinal, r.RecapFinalAt
+		}
+		kept = append(kept, s)
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].StartedAt.After(kept[j].StartedAt) })
+	for id := range e.Store.tombstones() {
+		deleted = append(deleted, recordingwire.ID(id))
+	}
+	sort.Slice(deleted, func(i, j int) bool { return deleted[i] < deleted[j] })
+	return kept, deleted
 }
 
 // RecordingSegments reads a recording's transcript of record (TranscriptOfRecord): its upload's segments, in hub mode
@@ -146,6 +297,9 @@ func (s *Store) recordingName(r *Recording) string {
 			return "全天录音 " + r.Day // Engine.recordingName has it in the owner's language
 		}
 	}
+	if date := r.DateOnly(); date != "" {
+		return date
+	}
 	return "录音 " + r.StartedAt.In(s.Zone()).Format("2006-01-02 15:04")
 }
 
@@ -169,6 +323,9 @@ func nonNilSegments(s []RecordingSegment) []RecordingSegment {
 func (s *Store) renderTranscript(r *Recording, segs []RecordingSegment) string {
 	zone := s.RecordingZone(r)
 	at := func(sec float64) string {
+		if r.DateOnly() != "" {
+			return ""
+		}
 		return r.StartedAt.Add(time.Duration(sec * float64(time.Second))).In(zone).Format("15:04:05")
 	}
 	type line struct {
@@ -192,7 +349,7 @@ func (s *Store) renderTranscript(r *Recording, segs []RecordingSegment) string {
 	if t := cmp.Or(r.Title, r.AITitle); t != "" {
 		b.WriteString(t + " · ")
 	}
-	fmt.Fprintf(&b, "%s · %s\n\n", r.StartedAt.In(zone).Format("2006-01-02 15:04"), zone)
+	fmt.Fprintf(&b, "%s · %s\n\n", r.StartLabel(zone), zone)
 	for _, l := range lines {
 		b.WriteString(strings.TrimRight(l.text, " "))
 		b.WriteByte('\n')

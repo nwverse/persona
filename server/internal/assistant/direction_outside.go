@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -82,7 +83,7 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 		var fenceWait chan struct{}
 		_, err = s.updateSettingsSave(ctx, func(v *Settings) error {
 			if len(v.Leaders) >= leadersMost {
-				return fmt.Errorf("%w: at most %d directions: end one first", errDirectionConflict, leadersMost)
+				return convpins.WrapLocalized(errDirectionConflict, convpins.DirectionLimitError(leadersMost))
 			}
 			if slices.Contains(v.Leaders, id) {
 				return fmt.Errorf("%w: direction id already exists", errDirectionConflict)
@@ -96,7 +97,7 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 			if ref.MachineID != "" && ref.SessionID != "" {
 				if ch := s.idleCloseFenceFor(ref.MachineID, ref.SessionID); ch != nil {
 					fenceWait = ch
-					return errIdleCloseFenceActive
+					return idleclose.ErrCloseFenceActive
 				}
 			}
 			if !s.directionsLocked(ctx) {
@@ -116,7 +117,8 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 			d := &direction{Outside: &directionOutside{MachineID: ref.MachineID, SessionID: ref.SessionID}, Project: project,
 				By: directionByUser, At: now, Name: name, NameBy: directionByUser}
 			next[id] = d
-			if err := createOutsideDirection(ctx, w, id, ref, map[string]any{settingsKey: profile, directionsKey: next}); err != nil {
+			values := convpins.OutsideDirectionWriteValues(profile, next, func(d *direction) bool { return d.ConversationOnly })
+			if err := createOutsideDirection(ctx, w, id, ref, values); err != nil {
 				return err
 			}
 			b.m = next
@@ -124,7 +126,7 @@ func (s *Service) createOutsideDirection(ctx context.Context, in directionCreate
 			view.ID, view.Title, view.Name, view.Project = id, name, name, project
 			return nil
 		})
-		if errors.Is(err, errIdleCloseFenceActive) && fenceWait != nil {
+		if errors.Is(err, idleclose.ErrCloseFenceActive) && fenceWait != nil {
 			select {
 			case <-fenceWait:
 				continue
@@ -192,7 +194,7 @@ func (s *Service) writeDirectionProgress(ctx context.Context, id string, in dire
 	}
 	titles, _ := s.conversationTitles()
 	pnames, pok := s.projectNames(ctx, d.Project)
-	view := directionLeaderView(id, d, titles[id].title, pnames, pok)
+	view := directionLeaderView(id, d, titles[id].title, pnames, pok, "", "")
 	s.directionsSoon()
 	return &view, nil
 }

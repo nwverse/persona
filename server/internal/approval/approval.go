@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,6 +37,17 @@ type Operation struct {
 		Commit(context.Context) (string, error)
 	} `json:"-"`
 
+	// SettingKey is the setting the operation changes, for a card of a tool that does not name it. Never serialized.
+	SettingKey string `json:"-"`
+
+	// NarrowsStanding says that the operation, as its setter checked it, changes the standing authorizations, if at all,
+	// only by taking some away (settings.NarrowsStandingAuthorizations). Never serialized.
+	NarrowsStanding bool `json:"-"`
+
+	// KeepsTier says that the operation, a change of the orchestration policy, leaves the overall permission tier as it is
+	// (settings.KeepsPermissionTier). Never serialized.
+	KeepsTier bool `json:"-"`
+
 	// OwnerOnly disables autonomous cardless approval for this prepared operation
 	// (e.g. when the caller already determined autonomous execution is ineligible
 	// and skipped autonomous-only privacy screening). Never serialized.
@@ -49,10 +61,21 @@ type Operation struct {
 	// Denied and Unanswered preserve each tool's existing non-approval result.
 	Denied     string
 	Unanswered string
+	// InitialWait, when positive, caps a clarifiable card's initial blocking window
+	// before detaching into waiting state without shortening ix.ExpiresAt for one-shot fallback.
+	InitialWait time.Duration
 	// Durable is an optional versioned, credential-free operation descriptor that
 	// lets a manager-owned prepared card survive restarts via a deterministic
 	// family executor. Closures above are never serialized.
 	Durable *Durable
+}
+
+// InitialWaitOr returns InitialWait when positive and smaller than def, else def.
+func (o Operation) InitialWaitOr(def time.Duration) time.Duration {
+	if o.InitialWait > 0 && o.InitialWait < def {
+		return o.InitialWait
+	}
+	return def
 }
 
 // Outcome is what the original tool call returns. Clarifying is non-final: the

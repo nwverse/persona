@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,6 +16,15 @@ import (
 // INVALID_ARGUMENT, an input context overflow, an image the API rejects, or an account that needs a sign-in. Replaying
 // it changes nothing, so its caller stops instead of retrying (#32334).
 var ErrWakeRefused = errors.New("the agent refused the wake for a reason the same request cannot get past")
+
+// WrapAgentWaitWakeError preserves a permanent ErrWakeRefused so wait_until stops retrying, while wrapping other send
+// failures with transient so the caller keeps its normal retry schedule (#42881).
+func WrapAgentWaitWakeError(err, transient error) error {
+	if err == nil || errors.Is(err, ErrWakeRefused) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", transient, err)
+}
 
 const (
 	// wakeSendWait bounds an ordinary wake send.
@@ -29,10 +39,13 @@ const (
 func SendAgentWaitWake(ctx context.Context, host platform.Base, target proto.Session, id, text string, retry bool) error {
 	wait := wakeSendWait
 	params := map[string]any{"session_id": target.SessionID, "text": text, "client_msg_id": id}
-	if proto.ContextNearlyFull(int(target.ContextTokens), int(target.ContextWindow)) {
+	// Older companions and busy task sessions still receive ordinary wakes.
+	agyTask := target.Agent == "agy" && !target.Assistant
+	canAsk := !agyTask || (target.Capabilities != nil && target.Capabilities.IdleCompactIfFull)
+	if canAsk && proto.ContextNearlyFull(int(target.ContextTokens), int(target.ContextWindow)) {
 		// A runtime Persona can compact compacts before this text goes in; one it cannot sends it as before, and a
 		// refusal that names an overflow is classified below instead of replayed.
-		params["compact_if_full"] = true
+		assistantwire.RequestCompactIfFull(params, agyTask)
 		wait = wakeCompactWait
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
@@ -80,6 +93,11 @@ func wakeRefusalPermanent(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A session whose agent/terminal has exited will not become sendable by replaying the wake; without this it kept
+	// being classified as an unclassified transient and retried every minute (#42881).
+	if assistantwire.DeadTerminalRefusal(err) {
+		return true
+	}
 	text := err.Error()
 	if proto.UnrecoverableTurnErrorCode(text) != "" ||
 		assistantwire.InlineMediaBudgetErrorText(text) ||
@@ -88,5 +106,5 @@ func wakeRefusalPermanent(err error) bool {
 		assistantwire.ToolSearchRefused(text) {
 		return true
 	}
-	return hasBoundedHTTPStatus(text, transientPermanentStatusCodes) || containsAnyFold(text, transientPermanentMarkers)
+	return scheduledrun.HasPermanentTransientMarker(text)
 }

@@ -31,12 +31,25 @@ struct MeetingSettingsView: View {
             if let transcription, transcription.offered, let values = transcription.values {
                 MeetingTranscriptionSettingsSections(settings: transcription, values: values)
             }
+            RecordingDayAudioSettingsSection(recording: RecordingModule.allowance)
             if offered { limitsSection }
             if MeetingAttendees.conversation(model) {
                 // Off until a phone has measured how long the microphone stops and how far-off voices sound with it.
                 Section {
-                    Toggle(isOn: $echoWithSpeaker) { Text("Echo Cancellation with the Speaker") }
-                        .accessibilityIdentifier("settings-meeting-echo-speaker")
+                    // This phone's own choice wins; without one, the assistant's feature channel decides, with its stage.
+                    let key = MeetingRecorder.echoWithSpeakerKey, feature = DeviceFeatureChannel.echoWithSpeaker
+                    let echoOn = DeviceFeatureChannel.chosen(key) ? echoWithSpeaker : DeviceFeatureChannel.channelOn(feature)
+                    let stage = model.hubFeatures.contains(FeatureChannelText.capability)
+                        ? FeatureChannelText.stage(model.assistantConfig?.featureDecision(feature)) : nil
+                    Toggle(isOn: Binding(get: { echoOn }, set: { echoWithSpeaker = $0 })) {
+                        HStack(spacing: Theme.Space.s) {
+                            Text("Echo Cancellation with the Speaker")
+                            if let stage {
+                                Chip(text: stage.text, look: stage.inDevelopment ? .tint(Theme.caution.opacity(0.14), text: Theme.cautionText) : .tint(Theme.accent))
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("settings-meeting-echo-speaker")
                 } header: {
                     Text("Experimental [Meeting Settings]")
                 } footer: {
@@ -55,13 +68,41 @@ struct MeetingSettingsView: View {
         }
     }
 
+    /// Whether the single "Invite Persona Automatically" switch reads as on for the hub's stored default role.
+    static func inviteSwitchIsOn(for role: MeetingAttendance?) -> Bool {
+        role?.answers ?? false
+    }
+
+    /// The hub role written when toggling "Invite Persona Automatically": on stores `listener`, off stores `off`.
+    static func roleAfterInviteToggle(_ isOn: Bool) -> MeetingAttendance {
+        isOn ? .listener : .off
+    }
+
+    /// Decodes the hub's `meeting_attendance_default` raw value into a `MeetingAttendance` role.
+    static func storedRole(from rawValue: String?) -> MeetingAttendance {
+        rawValue.flatMap(MeetingAttendance.init(rawValue:)) ?? .off
+    }
+
+    /// Footer for the conversation-mode "Invite Persona Automatically" switch (#28676): distinguishes a stored
+    /// `participant` default (answers out loud) from `listener` (answers on screen only) and `off`.
+    static func inviteFooter(for role: MeetingAttendance?) -> LocalizedStringResource {
+        switch role {
+        case .participant:
+            "Every meeting starts with Persona in it, answering out loud. Turn this off and on again to switch to answering on screen only, or remove it from a meeting on the Meetings page."
+        case .listener:
+            "Every meeting starts with Persona in it, answering on screen. Remove it from a meeting on the Meetings page."
+        case .off, .notes, nil:
+            "A meeting starts with only you. Invite Persona on the Meetings page when you need it; the minutes and highlights come either way."
+        }
+    }
+
     /// The role every meeting starts with: with the meeting conversation, one switch; without, the role list.
     @ViewBuilder private var personaSection: some View {
         if MeetingAttendees.conversation(model) {
             // Persona is someone a meeting invites (#8731, D3): one switch, off by default, the same hub field
             // (off, or listener; a participant default stays one and reads as on).
             Section {
-                Toggle(isOn: Binding(get: { role?.answers ?? false }, set: { on in Task { await save(on ? .listener : .off) } })) {
+                Toggle(isOn: Binding(get: { Self.inviteSwitchIsOn(for: role) }, set: { on in Task { await save(Self.roleAfterInviteToggle(on)) } })) {
                     Text("Invite Persona Automatically")
                 }
                 .accessibilityIdentifier("settings-meeting-invite")
@@ -69,9 +110,8 @@ struct MeetingSettingsView: View {
             } header: {
                 Text("Persona in Meetings")
             } footer: {
-                Text(role?.answers == true
-                     ? String(localized: "Every meeting starts with Persona in it, answering on screen. Remove it from a meeting on the Meetings page.")
-                     : String(localized: "A meeting starts with only you. Invite Persona on the Meetings page when you need it; the minutes and highlights come either way."))
+                Text(Self.inviteFooter(for: role))
+                    .accessibilityIdentifier("settings-meeting-invite-footer")
             }
         } else {
             Section {
@@ -151,7 +191,7 @@ struct MeetingSettingsView: View {
         guard let api = capturedAPI else { return }
         do {
             let settings = try await api.assistant()
-            role = settings.meetingAttendanceDefault.flatMap(MeetingAttendance.init(rawValue:)) ?? .off
+            role = Self.storedRole(from: settings.meetingAttendanceDefault)
         } catch { model.show(error) }
     }
 
@@ -164,6 +204,55 @@ struct MeetingSettingsView: View {
             role = next
             if api.sameSettingsScope(as: model.api) { await model.refreshAssistant() }
         } catch { model.show(error) }
+    }
+}
+
+/// Opt-in all-day audio staging controls in Settings › Meetings, shown only when the connected hub advertises
+/// `day_audio_staging: true`.
+struct RecordingDayAudioSettingsSection: View {
+    var recording: RecordingAllowance = .on
+    @State private var audioSync = RecordingDayAudioSync.shared
+
+    var body: some View {
+        if audioSync.stagingSupported, recording.offersWrites {
+            Section {
+                SettingsSwitchRow(
+                    title: String(localized: "Upload All-Day Audio to Hub"),
+                    symbol: Theme.Icon.allDay,
+                    tint: Theme.Hue.blue,
+                    accessibilityID: "allday-audio-upload-switch",
+                    isOn: Binding(
+                        get: { audioSync.uploadEnabled },
+                        set: { enabled in Task { _ = await audioSync.setUploadEnabled(enabled) } }
+                    )
+                )
+                .disabled(audioSync.savingUploadSetting)
+                if audioSync.uploadEnabled {
+                    SettingsSwitchRow(
+                        title: String(localized: "Upload All-Day Audio on Wi-Fi Only"),
+                        symbol: Theme.Icon.wifiOnly,
+                        tint: Theme.Hue.blue,
+                        accessibilityID: "allday-audio-wifi-only-switch",
+                        isOn: Binding(
+                            get: { audioSync.wifiOnly },
+                            set: { audioSync.setWiFiOnly($0) }
+                        )
+                    )
+                }
+            } header: {
+                Text("All-Day Recording")
+            } footer: {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Text("Temporarily stages all-day audio on your own Persona hub for up to 36 hours (removed earlier once processed). Never sent to external services.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let failure = audioSync.settingFailure {
+                        Text(failure)
+                            .foregroundStyle(Theme.danger)
+                            .accessibilityIdentifier("allday-audio-upload-error")
+                    }
+                }
+            }
+        }
     }
 }
 #endif

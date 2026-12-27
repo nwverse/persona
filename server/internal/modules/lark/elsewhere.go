@@ -61,7 +61,7 @@ const (
 // other error's text is fit to show.
 func (s core) openFromElsewhere(ctx context.Context, src Source) (string, error) {
 	l := s.botLang(ctx)
-	if !slices.Contains(s.h.SourceChannels(), src.Channel) || src.ChatID == "" || src.MessageID == "" {
+	if src.Channel != channel.Feishu || src.ChatID == "" || src.MessageID == "" {
 		return "", errors.New(i18n.T(l, "assistant-feishu.elsewhere_channel", i18n.Args{"channel": src.Channel}))
 	}
 	text := strings.TrimSpace(src.Text)
@@ -209,7 +209,7 @@ func (s core) topicOfMessage(ctx context.Context, id string) (string, error) {
 // sees it was taken; what keeps it from opening is answered under the message, in that group, and nowhere else. Anything
 // that is not the owner's "/ai" is dropped.
 func (s core) feishuElsewhere(ev botcard.MessageEvent, st FeishuStatus) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := s.inboundCtx(ev.Message.MessageID)
 	defer cancel()
 	msg := ev.Message
 	if ev.Sender.SenderType != "user" || st.Owner == "" || ev.Sender.SenderID.OpenID != st.Owner {

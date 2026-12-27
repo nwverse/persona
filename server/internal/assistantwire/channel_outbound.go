@@ -50,8 +50,10 @@ const (
 	InteractionResolveStatusNone      InteractionResolveStatus = ""
 	InteractionResolveStatusQueued    InteractionResolveStatus = "queued"
 	InteractionResolveStatusResolved  InteractionResolveStatus = "resolved"
+	InteractionResolveStatusDismissed InteractionResolveStatus = "dismissed"
 	InteractionResolveStatusCancelled InteractionResolveStatus = "cancelled"
 	InteractionResolveStatusExpired   InteractionResolveStatus = "expired"
+	InteractionResolveStatusStale     InteractionResolveStatus = "stale"
 	InteractionResolveStatusFailed    InteractionResolveStatus = "failed"
 )
 
@@ -59,8 +61,32 @@ const (
 func (s InteractionResolveStatus) Valid() bool {
 	switch s {
 	case InteractionResolveStatusNone, InteractionResolveStatusQueued,
-		InteractionResolveStatusResolved, InteractionResolveStatusCancelled,
-		InteractionResolveStatusExpired, InteractionResolveStatusFailed:
+		InteractionResolveStatusResolved, InteractionResolveStatusDismissed,
+		InteractionResolveStatusCancelled, InteractionResolveStatusExpired,
+		InteractionResolveStatusStale, InteractionResolveStatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// InteractionResolveReason is the closed set of non-applied terminal reasons returned for a channel answer.
+type InteractionResolveReason string
+
+const (
+	InteractionResolveReasonNone       InteractionResolveReason = ""
+	InteractionResolveReasonStale      InteractionResolveReason = "stale"
+	InteractionResolveReasonNotApplied InteractionResolveReason = "not_applied"
+	InteractionResolveReasonCallerGone InteractionResolveReason = "caller_gone"
+	// InteractionResolveReasonUnreadable: a terminal's card, put away while that terminal cannot be read.
+	InteractionResolveReasonUnreadable InteractionResolveReason = "unreadable"
+)
+
+// Valid reports whether r is a defined InteractionResolveReason.
+func (r InteractionResolveReason) Valid() bool {
+	switch r {
+	case InteractionResolveReasonNone, InteractionResolveReasonStale,
+		InteractionResolveReasonNotApplied, InteractionResolveReasonCallerGone, InteractionResolveReasonUnreadable:
 		return true
 	default:
 		return false
@@ -70,4 +96,22 @@ func (s InteractionResolveStatus) Valid() bool {
 type InteractionResolveReceipt struct {
 	OK     bool                     `json:"ok"`
 	Status InteractionResolveStatus `json:"status,omitempty"`
+	Reason InteractionResolveReason `json:"reason,omitempty"`
+}
+
+// ToolStatus is Status as the assistant's tools say it, and "unreadable" for a card put away for that reason: the status
+// kept for it, cancelled, would read as though somebody had ended it.
+func (r InteractionResolveReceipt) ToolStatus() string {
+	if r.Reason == InteractionResolveReasonUnreadable {
+		return string(r.Reason)
+	}
+	return string(r.Status)
+}
+
+// EndedKey returns the most specific terminal reason or status token for user-facing ended copy.
+func (r InteractionResolveReceipt) EndedKey() string {
+	if r.Reason != "" {
+		return string(r.Reason)
+	}
+	return string(r.Status)
 }

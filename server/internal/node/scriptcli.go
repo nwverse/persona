@@ -42,7 +42,7 @@ const (
 func (n *Node) scriptSession(pane, cwd string) (id, title string) {
 	if pane != "" {
 		n.mu.Lock()
-		id = n.panes[pane]
+		id = n.panes.Session(pane)
 		n.mu.Unlock()
 	}
 	if id != "" {
@@ -188,17 +188,19 @@ func cutRunes(s string, n int) string {
 }
 
 // handleNotify has the hub alert the user's devices (hub "notify" request, the path POST /api/v1/notify takes).
+// A resident node's outlives the command and the connection (hooks/notices.go).
 func (n *Node) handleNotify(ctx context.Context, req sockRequest) nodeclient.NotifyReply {
-	return n.sendNotify(ctx, req, "")
-}
-
-// sendNotify is handleNotify; spoolID marks one standby kept (spool.go), for the manager to drop a repeat.
-func (n *Node) sendNotify(ctx context.Context, req sockRequest, spoolID string) nodeclient.NotifyReply {
-	rep, _ := n.notifyCall(ctx, req, spoolID)
+	if n.spool != nil {
+		return n.hookOut.Notify(ctx, n.peer, n.spool, req, n.replay())
+	}
+	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
+	defer cancel()
+	rep, _ := n.notifyCall(ctx, req, "")
 	return rep
 }
 
-// notifyCall is sendNotify, with the error of the manager's call (nil when it answered, or when nothing was asked).
+// notifyCall sends one, with the error of the manager's call (nil when it answered, or when nothing was asked).
+// spoolID marks one a resident node may send again, for the manager to drop a repeat.
 func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) (nodeclient.NotifyReply, error) {
 	var nr nodeclient.NotifyRequest
 	if err := json.Unmarshal(req.Input, &nr); err != nil {
@@ -217,26 +219,9 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 	if n.peer == nil {
 		return nodeclient.NotifyReply{Error: "this node is not connected to a hub"}, nil
 	}
-	pushLevel := strings.TrimSpace(nr.PushLevel)
-	switch pushLevel {
-	case "", assistantwire.LevelP0, assistantwire.LevelP1, assistantwire.LevelP2:
-	default:
-		return nodeclient.NotifyReply{Error: "push_level must be P0, P1 or P2"}, nil
-	}
-	level := "active"
-	if nr.Error {
-		level = "time-sensitive"
-		nr.Title = "⚠️ " + nr.Title
-		if pushLevel == "" {
-			pushLevel = assistantwire.LevelP0
-		}
-	}
-	params := map[string]any{
-		"title": cutRunes(strings.TrimSpace(nr.Title), notifyTitleMost), "body": cutRunes(nr.Body, notifyBodyMost),
-		"level": level, "silent": nr.Silent,
-	}
-	if pushLevel != "" {
-		params["push_level"] = pushLevel
+	params, err := nodeclient.BuildNotifyRPCParams(nr, cutRunes, notifyTitleMost, notifyBodyMost)
+	if err != nil {
+		return nodeclient.NotifyReply{Error: err.Error()}, nil
 	}
 	if sid, _ := n.scriptSession(req.Pane, ""); sid != "" {
 		if n.sessionBlocked(sid, n.sessionCwd(sid)) {
@@ -244,11 +229,9 @@ func (n *Node) notifyCall(ctx context.Context, req sockRequest, spoolID string) 
 		}
 		params["session_id"] = sid // a tap opens that session; a muted session gets nothing
 	}
-	if spoolID != "" {
-		params["spool_id"] = spoolID
+	if id, live := n.hookOut.Try(ctx, spoolID); id != "" {
+		params["spool_id"], params["spool_live"] = id, live
 	}
-	ctx, cancel := context.WithTimeout(ctx, notifyTimeout)
-	defer cancel()
 	var wake struct {
 		Status string `json:"status"`
 	}

@@ -76,17 +76,15 @@ export struct AgentFamilyLine {
 
   build() {
     if (this.expandable && this.summary) {
-      Row() {
-        Column() { this.content(true) }.layoutWeight(1)
-        Column() {
+      Column({ space: 0 }) {
+        this.content(false)
+        Row() {
           FamilyDisclosureButton({label:tr(!this.sides ? 'relation_task' : this.sides === this.children.length ? 'relation_side' : 'relation_related'),
             count:this.children.length,summary:this.summary,expanded:this.workspace.familyExpanded(this.row),
             identity:this.row.key(),owner:this.title(this.row),
             toggle:() => { Haptics.tap(); this.workspace.toggleFamily(this.row); }})
-          if (this.accessoryTime) Text(this.accessoryTime).fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
-            .maxLines(1).margin({right:Tokens.inset})
-        }.constraintSize({maxWidth:'36%'}).alignItems(HorizontalAlign.End)
-      }.width('100%').alignItems(VerticalAlign.Top)
+        }.width('100%').padding({ left: this.inset, right: Tokens.page, bottom: Tokens.spaceXs }).alignItems(VerticalAlign.Center)
+      }.width('100%').alignItems(HorizontalAlign.Start)
     } else if (this.ownerCaption || this.activityNote) {
       Column() {
         if (this.ownerCaption) {

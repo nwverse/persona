@@ -123,6 +123,7 @@ type CodeReviewResult struct {
 	Outcome     AutoReviewOutcome
 	Turns       int
 	ToolCalls   int
+	Model       string `json:"model,omitempty"`
 }
 
 // CodeReviewBudgetLimits bounds one independent reviewer execution.
@@ -151,21 +152,57 @@ type DirectionAutoReviewPolicyResponse struct {
 
 // AutoReviewViewInput carries read-only observability facts into codereview text formatters.
 type AutoReviewViewInput struct {
-	TodoID      wireids.TodoID
-	RunState    AutoReviewRunState
-	Outcome     AutoReviewOutcome
-	Launcher    string
-	Model       string
-	StartedAt   time.Time
-	DeadlineAt  time.Time
-	Now         time.Time
-	Count       int
-	Blocking    int
-	ReworkRound int
-	Turns       int
-	ToolCalls   int
-	FailureText string
-	DedupJoined bool
+	TodoID           wireids.TodoID
+	RunState         AutoReviewRunState
+	Outcome          AutoReviewOutcome
+	Launcher         string
+	Model            string
+	WorkerLauncher   string
+	WorkerModel      string
+	SameModelWarning bool
+	StartedAt        time.Time
+	DeadlineAt       time.Time
+	Now              time.Time
+	Count            int
+	Blocking         int
+	ReworkRound      int
+	Turns            int
+	ToolCalls        int
+	FailureText      string
+	Findings         string
+	// FindingsTruncated reports that the persisted findings lost middle content to bounded clipping, so
+	// text coverage can only prove head/tail binding, never coverage of every finding.
+	FindingsTruncated bool
+	DedupJoined       bool
+	// ReworkStartedAt is when the worker actually began a new work round after this review's rework.
+	ReworkStartedAt time.Time
+	ReviewID        AutoReviewID
+}
+
+// AutoReviewID identifies one independent auto-review run.
+type AutoReviewID string
+
+// OwnerDecisionID identifies an owner's recorded decision.
+type OwnerDecisionID string
+
+// AutoReviewDisposition is the persisted audit of an accepted review's structured auto-review disposition.
+type AutoReviewDisposition struct {
+	Kind            string          `json:"kind"`
+	Reason          string          `json:"reason,omitempty"`
+	OwnerDecisionID OwnerDecisionID `json:"owner_decision_id,omitempty"`
+	FollowUpTodoID  wireids.TodoID  `json:"follow_up_todo_id,omitempty"`
+	CoveredByTodoID wireids.TodoID  `json:"covered_by_todo_id,omitempty"`
+	ReviewID        AutoReviewID    `json:"review_id,omitempty"`
+	ReviewState     string          `json:"review_state,omitempty"`
+	ReviewOutcome   string          `json:"review_outcome,omitempty"`
+	ReviewRound     int             `json:"review_round,omitempty"`
+	TaskRound       int             `json:"task_round,omitempty"`
+}
+
+// AutoReviewWaiver is a task_review argument: an explicit, review-targeted structured rationale
+// for accepting past a blocking or failed independent auto-review, distinct from the conclusion reason.
+type AutoReviewWaiver struct {
+	Reason string `json:"reason"`
 }
 
 // SessionReviewRequest is POST /api/v1/sessions/{mid}/{sid}/review's optional request body.

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -464,8 +466,8 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 		n.mu.Lock()
 		shown := n.agyShown[agyTestRow]
 		n.mu.Unlock()
-		if shown.conversation != "" {
-			t.Fatalf("rememberAgyPanes resurrected cleared agyShown = %q, want empty", shown.conversation)
+		if shown.Conversation() != "" {
+			t.Fatalf("rememberAgyPanes resurrected cleared agyShown = %q, want empty", shown.Conversation())
 		}
 	})
 

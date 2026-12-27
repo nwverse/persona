@@ -10,9 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,7 +74,7 @@ func (l keptPaneLook) same(id string) bool {
 // session in it that the engine does not show, a restore that failed, no tab or workspace, an unknown folder, a pane
 // marked as another session's) is the plain terminal_changed refusal.
 func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st sessionState) (keptPaneLook, error) {
-	busy := terminalChangedRefusal
+	busy := orca.TerminalChangedRefusal
 	// Host.Snapshot can reuse a disconnected named session's cached layout. Read the selected server directly,
 	// including when proving absence.
 	snap, err := target.Client().Snapshot(ctx)
@@ -98,7 +100,7 @@ func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herd
 	}
 	n.mu.Lock()
 	_, running := n.agents[id]
-	bound := n.panes[pane] != "" && n.panes[pane] != id
+	bound := n.panes.Session(pane) != "" && n.panes.Session(pane) != id
 	for _, a := range n.agents {
 		bound = bound || a.PaneID == pane
 	}
@@ -227,18 +229,13 @@ func (n *Node) describeOccupant(ctx context.Context, hh *herdrHost, target herdr
 // processMark is pid with its start, so a reused pid is a different process.
 func processMark(pid int) string { return strconv.Itoa(pid) + "@" + procStartMark(pid) }
 
-// agentProductName is an agent kind as people know it; product names are not translated.
+// agentProductName is an agent kind as people know it; product names are not translated. The four built-in drivers take
+// their branded display name from the DriverDescriptor table; external runtimes without one keep their own label.
 func agentProductName(kind string) string {
-	switch kind {
-	case "claude":
-		return "Claude Code"
-	case "codex":
-		return "Codex"
-	case traexAgent:
-		return "TRAE CLI"
-	case agyAgent:
-		return "Antigravity"
-	case "opencode":
+	if d, ok := agentdesc.DescriptorForFamily(kind); ok {
+		return d.Presentation.DisplayName
+	}
+	if kind == "opencode" {
 		return "OpenCode"
 	}
 	return kind
@@ -285,7 +282,7 @@ func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, targ
 		return false, false, err
 	}
 	if !ok {
-		return false, false, terminalChangedRefusal()
+		return false, false, orca.TerminalChangedRefusal()
 	}
 	token := o.token(id)
 	if closeTerminalToken(ctx) != token {
@@ -300,14 +297,14 @@ func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, targ
 		return false, true, nil
 	}
 	if again.same(id) {
-		return false, false, terminalChangedRefusal() // this conversation came back: the ordinary close, on the next try
+		return false, false, orca.TerminalChangedRefusal() // this conversation came back: the ordinary close, on the next try
 	}
 	now, ok, err := n.describeOccupant(ctx, hh, target, id, again)
 	if err != nil {
 		return false, false, err
 	}
 	if !ok {
-		return false, false, terminalChangedRefusal()
+		return false, false, orca.TerminalChangedRefusal()
 	}
 	if !again.foreign && now.kind == occupantShell {
 		return false, false, nil // the program ended: the Agent's own idle shell, which its close closes anyway

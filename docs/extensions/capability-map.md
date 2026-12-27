@@ -3,7 +3,7 @@
 A single-page, source-verified lookup for humans and Agents: **which extension point
 already covers this feature**, how it runs, and how to build and mount it. The full
 contracts, field tables and examples live in [`extensions.md`](extensions.md); this page
-is the index. It is checked against the manifest schema and the Go registry (48
+is the index. It is checked against the manifest schema and the Go registry (49
 contribution points today).
 
 > **Marketplace first.** A new vertical feature is an extension in the official
@@ -12,8 +12,9 @@ contribution points today).
 > Persona. Writing `server/extensions/<id>` in this repository is the **exception** for a
 > hard requirement an external package cannot meet (offline first use, startup before
 > install, migration of an existing install); it needs Core approval and a
-> `builtin_standard` allowlist entry. Adding code under `server/internal/` is the last
-> resort and goes through the Core change gate. See
+> `builtin_standard` allowlist entry. A built-in module must meet the three conditions in
+> [How to add a module](../architecture/core-and-modules.md#how-to-add-a-module). Adding any
+> other code under `server/internal/` is the last resort. Both go through the Core change gate. See
 > [Extension admission](extensions.md#extension-admission).
 
 ## 30-second decision
@@ -38,7 +39,7 @@ unix socket.
 
 | Point | Use it when… | Runtime |
 | --- | --- | --- |
-| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity. Methods `mcp_tools.*` | RPC |
+| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity; a `human_external` write takes the owner's own answer, and an `external_data` read taints its turn. Methods `mcp_tools.*` | RPC |
 | `mcp_servers` | Ship a declarative MCP server command installed on the assistant computer; tools appear as `mcp__<id>__*` | D |
 | `assistant` | Add skills directories (`SKILL.md`), an instructions `.md`, or one command gate | D / RPC for credentials |
 | `skills` | Deliver `SKILL.md` folders, optionally `programs` per OS and `agents: true` to reach every computer's Agents | D |
@@ -67,6 +68,12 @@ unix socket.
 | `channel` | Transport an IM/mention channel into the shared chat pipeline (`channel.*`) | RPC + `on_startup` |
 | `messaging` | Add a native Messages entry with conversations and sending under `/api/v1/messaging/<id>/…` | HTTP + `on_startup` |
 
+## Outbound writing and delivery
+
+| Point | Use it when… | Runtime |
+| --- | --- | --- |
+| `outbound` | Prepare neutral, domain-neutral candidate text or annotations for an outbound `message` or `document` before adoption, and observe `sent` / `doc_write` events (`outbound.prepare`, `outbound.observe`). Slots carry metadata only, never raw values; results are candidates, never sends | RPC |
+
 ## Events, notifications, jobs and shortcuts
 
 | Point | Use it when… | Runtime |
@@ -81,7 +88,7 @@ unix socket.
 
 | Point | Use it when… | Runtime |
 | --- | --- | --- |
-| `ui` | Pages, cards, sections, widgets and watch faces. Placements: `extension_page`, `nav_page`, `launcher_section`, `overview_card`, `capsule_card`, `machine_section`, `inbox_item`, `widget`, `side_panel` (UI v18) | RPC (or static web bundle) |
+| `ui` | Pages, cards, sections, widgets and watch faces. Placements: `extension_page`, `nav_page`, `launcher_section`, `overview_card`, `capsule_card`, `machine_section`, `inbox_item`, `widget`, `side_panel`, `meetings_section` (UI v18) | RPC (or static web bundle) |
 | `themes` | Ship light/dark role colors and optional Settings v2 tokens | D |
 | `looks` | Add a Persona avatar/identity package (images, colors, dot, app icon) | D |
 | `web_shells` | Provide a custom full web/desktop shell as a bounded static `index.html` bundle | D |

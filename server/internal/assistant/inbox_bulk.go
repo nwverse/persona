@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -53,8 +53,6 @@ type inboxBulkResult struct {
 	Failed []string `json:"failed"`
 }
 
-func inboxVersion(it *InboxItem) string { return inboxreconcile.ItemVersion(it.ID, it.Last) }
-
 // Bulk actions (POST /api/v1/inbox/bulk).
 const (
 	bulkDone    = "done"
@@ -73,7 +71,7 @@ func (b *inboxBook) matchesBulkFilter(it *InboxItem, f *inboxBulkFilter) bool {
 	if !f.MatchItem(true, it.Connector != nil, it.Source, it.Account, it.Tier, it.Kind) {
 		return false
 	}
-	if it.open() {
+	if it.Open() {
 		return true
 	}
 	latest := b.filing[it.ID]
@@ -86,7 +84,7 @@ func (b *inboxBook) matchesBulkFilter(it *InboxItem, f *inboxBulkFilter) bool {
 		}
 	}
 	committed, _ := b.filingSnapshot(it, nil)
-	return committed.open()
+	return committed.Open()
 }
 
 // setInboxDoneBulk files (done) or brings back (!done) the targets in one go: setInboxBulk without a filter.
@@ -126,10 +124,14 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 	b := &s.inbox
 	b.mu.Lock()
 	if filter != nil {
+		visCfg, allowed, extVis := inboxcontext.BulkVisibility(ctx)
 		targets = nil
 		for _, it := range b.items {
+			if extVis && !inboxVisibilityAllowedLocked(b, it, visCfg, allowed) {
+				continue
+			}
 			if b.matchesBulkFilter(it, filter) {
-				if it.arrivedAfter(asOf) {
+				if it.ArrivedAfter(asOf) {
 					res.Skipped = append(res.Skipped, inboxBulkSkip{it.ID, bulkSkipChanged})
 				} else {
 					targets = append(targets, inboxBulkTarget{ID: it.ID})
@@ -152,11 +154,11 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 		case pending != nil && b.holdsFiling(pending):
 			// Its optimistic marker may still roll back. Only a committed state can be acknowledged unchanged.
 			res.Failed = append(res.Failed, t.ID)
-		case len(undoArchive) > 0 && (t.Version != inboxVersion(it) || undoArchive[0][t.ID] != taskInboxArchive(it, todoOf[t.ID])):
+		case len(undoArchive) > 0 && (t.Version != record.VersionOf(it) || undoArchive[0][t.ID] != taskInboxArchive(it, todoOf[t.ID])):
 			res.Skipped = append(res.Skipped, inboxBulkSkip{t.ID, bulkSkipChanged})
-		case done && !it.open(), !done && it.open():
+		case done && !it.Open(), !done && it.Open():
 			res.Unchanged = append(res.Unchanged, t.ID)
-		case done && t.Version != "" && t.Version != inboxVersion(it):
+		case done && t.Version != "" && t.Version != record.VersionOf(it):
 			res.Skipped = append(res.Skipped, inboxBulkSkip{t.ID, bulkSkipChanged})
 		default:
 			w := b.beginFiling(it, now, doneByAction(action))
@@ -165,7 +167,7 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 				case bulkTodo:
 					b.fileTodo(it, now, todoOf[it.ID])
 				case bulkTask:
-					it.done(now, bulkTask)
+					it.Done(now, bulkTask)
 					b.chainAdd(it, InboxChainEntry{Kind: ChainDone, At: now.UTC(), By: bulkTask,
 						Text: i18n.T(b.userLang(), "assistant-inbox_chain.linked_task_done"),
 						Link: &InboxChainLink{Type: LinkTodo, ID: todoOf[it.ID]}})
@@ -174,7 +176,7 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 				}
 				w.close = true
 			} else {
-				it.reopen()
+				it.DoneAt, it.DoneBy = nil, ""
 			}
 			b.settleFiling(w)
 			writes = append(writes, w)
@@ -188,7 +190,7 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 		if failed[w.it.ID] {
 			res.Failed = append(res.Failed, w.it.ID)
 		} else {
-			res.Changed = append(res.Changed, w.it.listed())
+			res.Changed = append(res.Changed, w.it.Listed())
 			if done && (action == bulkDone || action == bulkDismiss) {
 				settledIDs = append(settledIDs, w.it.ID)
 			}
@@ -217,20 +219,42 @@ type inboxBulkUndo struct {
 	IDs    []string `json:"ids"`
 }
 
+func appendMissingSkips(dst *[]inboxBulkSkip, ids []string, order map[string]int) {
+	for _, id := range ids {
+		*dst = append(*dst, inboxBulkSkip{ID: id, Reason: bulkSkipMissing})
+	}
+	inboxcontext.OrderSkips(*dst, func(s inboxBulkSkip) string { return s.ID }, order)
+}
+
 func (s *Service) inboxBulkRoutes() {
-	s.handle("POST /api/v1/inbox/done", inboxreconcile.DoneHandler(s.inboxUp, func(w http.ResponseWriter, r *http.Request, raw []inboxreconcile.BulkTarget, done bool, now time.Time) {
-		apierr.WriteJSON(w, s.setInboxDoneBulk(r.Context(), toBulkTargets(raw), done, now))
+	s.handle("POST /api/v1/inbox/done", inboxreconcile.DoneHandler(s.inboxUp, func(
+		w http.ResponseWriter, r *http.Request, raw []inboxreconcile.BulkTarget, done bool, now time.Time,
+	) {
+		inboxcontext.ServeBulk(inboxVisGate(s), w, r, false, toBulkTargets(raw),
+			func(t inboxBulkTarget) string { return t.ID },
+			func(ctx context.Context, kept []inboxBulkTarget) (inboxBulkResult, error) {
+				return s.setInboxDoneBulk(ctx, kept, done, now), nil
+			}, func(out *inboxBulkResult, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	}))
-	s.handle("POST /api/v1/inbox/bulk", inboxreconcile.BulkHandler(s.inboxUp, func(w http.ResponseWriter, r *http.Request, action string, raw []inboxreconcile.BulkTarget, rf *inboxreconcile.BulkFilter, asOf, now time.Time) {
-		res := s.setInboxBulk(r.Context(), action, toBulkTargets(raw), rf, asOf, now)
-		out := inboxBulkReply{Action: action, inboxBulkResult: res, IDs: make([]string, 0, len(res.Changed))}
-		for _, it := range res.Changed {
-			out.IDs = append(out.IDs, it.ID)
-		}
-		if action != bulkReopen && len(out.IDs) > 0 {
-			out.Undo = &inboxBulkUndo{Action: bulkReopen, IDs: out.IDs}
-		}
-		apierr.WriteJSON(w, out)
+	s.handle("POST /api/v1/inbox/bulk", inboxreconcile.BulkHandler(s.inboxUp, func(
+		w http.ResponseWriter, r *http.Request, action string, raw []inboxreconcile.BulkTarget,
+		rf *inboxreconcile.BulkFilter, asOf, now time.Time,
+	) {
+		inboxcontext.ServeBulk(inboxVisGate(s), w, r, rf != nil, toBulkTargets(raw),
+			func(t inboxBulkTarget) string { return t.ID },
+			func(ctx context.Context, kept []inboxBulkTarget) (inboxBulkReply, error) {
+				res := s.setInboxBulk(ctx, action, kept, rf, asOf, now)
+				ids, undoAction, undoIDs := inboxcontext.BuildBulkReply(action, bulkReopen, res.Changed, func(it InboxItem) string { return it.ID })
+				out := inboxBulkReply{Action: action, inboxBulkResult: res, IDs: ids}
+				if undoAction != "" {
+					out.Undo = &inboxBulkUndo{Action: undoAction, IDs: undoIDs}
+				}
+				return out, nil
+			}, func(out *inboxBulkReply, hidden []string, ord map[string]int) {
+				appendMissingSkips(&out.Skipped, hidden, ord)
+			})
 	}))
 }
 
@@ -260,8 +284,8 @@ func (s *Service) InboxTaskSources(ctx context.Context, ids []assistantwire.Exte
 			event.Title = clipRunesTo(strings.TrimSpace(it.Title), 200)
 			event.Summary = strings.TrimSpace(firstNonEmpty(it.Summary, it.Preview))
 			event.Path = slices.Clone(event.Path)
-			version := assistantwire.TaskInboxVersion(inboxVersion(it))
-			items = append(items, taskapp.NewInboxSource(event, version, it.Source, it.entityContext()))
+			version := assistantwire.TaskInboxVersion(record.VersionOf(it))
+			items = append(items, taskapp.NewInboxSource(event, version, it.Source, it.EntityContext()))
 		}
 	}
 	return items, nil
@@ -296,7 +320,7 @@ func (s *Service) FileTaskInbox(ctx context.Context, task assistantwire.TaskID, 
 		b := &s.inbox
 		b.mu.Lock()
 		for _, t := range targets {
-			if it := b.items[t.ID]; it != nil && t.Version == inboxVersion(it) && !slices.Contains(res.Failed, t.ID) {
+			if it := b.items[t.ID]; it != nil && t.Version == record.VersionOf(it) && !slices.Contains(res.Failed, t.ID) {
 				if id := taskInboxArchive(it, string(task)); id != "" && b.filing[t.ID] == nil {
 					u.Items = append(u.Items, assistantwire.TaskInboxArchive{
 						TaskInboxSelection: assistantwire.TaskInboxSelection{ID: assistantwire.ExternalInboxItemID(t.ID), Version: assistantwire.TaskInboxVersion(t.Version)},
@@ -322,7 +346,7 @@ func (s *Service) SyncInboxTaskLink(ctx context.Context, item assistantwire.Exte
 	var notify []assistantwire.InboxChangedItem
 	b.mu.Lock()
 	if it := b.items[string(item)]; it != nil {
-		delete(b.listMemo.kept, it.ID)
+		b.listMemo.forget(it.ID)
 		changed := false
 		if clearTask != "" {
 			if it.Agent != nil && it.Agent.TodoID == string(clearTask) {
@@ -394,10 +418,120 @@ func taskInboxArchive(it *InboxItem, task string) string {
 }
 
 func (s *Service) inboxReconcileTools(ctx context.Context, machine, session string) []proto.Tool {
-	if machine == "" || session == "" || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.isInboxModelCall(ctx, machine, session, "") {
+	start, identified, pending := s.startingToolCatalog(ctx, machine, session)
+	if machine == "" || session == "" || pending && (!identified || start.Origin() == OriginInbox) || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.isInboxModelCall(ctx, machine, session, "") {
 		return nil
 	}
 	return localizedMCPTools(toolsNamed([]string{inboxreconcile.ToolName}), s.toolLanguage(ctx))
+}
+
+func (s *Service) inboxReadAllowed(ctx context.Context, machine, session string, assistant bool) bool {
+	if machine == "" || s.isGuest(ctx, machine, session) || s.isPageRoutineConversation(ctx, machine, session) {
+		return false
+	}
+	if assistant {
+		return session != ""
+	}
+	return !slices.ContainsFunc(s.hello(ctx).Assistant.WorkMachines, func(work string) bool { return s.sameMachine(machine, work) })
+}
+
+func (s *Service) inboxReadTools(ctx context.Context, machine, session string, assistant bool) []proto.Tool {
+	if !s.inboxReadAllowed(ctx, machine, session, assistant) {
+		return nil
+	}
+	return localizedMCPTools(toolsNamed(inboxreconcile.ReadToolNames), s.toolLanguage(ctx))
+}
+
+func inboxReadItemLocked(b *inboxBook, it *InboxItem) inboxreconcile.ReadItem {
+	body := it.Body
+	if body == "" {
+		body = inboxReadContextLocked(b, it)
+	}
+	r := inboxreconcile.NewReadItem(it.ID, it.Source, b.sourceName(it.Source), it.Kind, it.Title, it.Sender, it.Where, it.Folder, it.Tier, it.Status, it.Now, inboxreconcile.ItemVersion(it.ID, it.Last)).
+		WithFlags(it.Open(), it.Urgent, it.Mentioned, it.Read, it.Count).
+		WithLifecycle(it.DoneBy, it.DoneAt, it.StartedAt, it.UpdatedAt).
+		WithText(it.Summary, it.Recap, it.Preview, body, it.Reason).
+		WithMailText(it.SourcePreviewFromMail()).
+		WithMailBody(false)
+	if it.Handling != nil {
+		r = r.WithHandling(it.Handling.State, it.Handling.Error)
+	}
+	if it.Suggestion != nil {
+		r = r.WithSuggestion(it.Suggestion.Kind, it.Suggestion.Note, it.Suggestion.Text)
+	}
+	followNext, parentKind, parentID := "", "", ""
+	if it.Follow != nil {
+		followNext = it.Follow.Next
+	}
+	if it.Parent != nil {
+		parentKind, parentID = it.Parent.Kind, it.Parent.ID
+	}
+	return r.WithLinks(followNext, parentKind, parentID)
+}
+
+func inboxReadContextLocked(b *inboxBook, it *InboxItem) string {
+	segments := make([]inboxreconcile.MailContextSegment, 0, len(it.MergedFrom))
+	for _, ref := range it.MergedFrom {
+		member := b.items[ref.ID]
+		if member == nil || member.Context == "" {
+			continue
+		}
+		segments = append(segments, inboxreconcile.NewMailContextSegment(member.Context, member.SourcePreviewFromMail()))
+	}
+	return inboxreconcile.CleanMailContext(it.Context, segments, it.SourcePreviewFromMail())
+}
+
+func (s *Service) inboxVisibleReadItemsLocked(vis *assistantwire.InboxVisibilityConfig, skipMerged bool) []inboxreconcile.ReadItem {
+	b, cutoff := &s.inbox, time.Now().Add(-inboxKeepDone)
+	items := make([]inboxreconcile.ReadItem, 0, len(b.items))
+	for _, it := range b.items {
+		if it != nil && (!skipMerged || it.MergedInto == "") && !inboxVisibilityWithMembersExcludedLocked(b, it, vis) && (it.DoneAt == nil || !it.DoneAt.Before(cutoff)) {
+			items = append(items, inboxReadItemLocked(b, it))
+		}
+	}
+	return items
+}
+
+func (s *Service) toolInboxList(ctx context.Context, args json.RawMessage) (string, error) {
+	return inboxreconcile.RunList(args, func() ([]inboxreconcile.ReadItem, error) {
+		cfg, err := s.inboxConfigFresh(ctx)
+		if err == nil {
+			err = s.inboxReady(ctx)
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.inbox.mu.Lock()
+		defer s.inbox.mu.Unlock()
+		return s.inboxVisibleReadItemsLocked(cfg.Visibility, true), nil
+	})
+}
+
+func (s *Service) toolInboxGet(ctx context.Context, args json.RawMessage) (string, error) {
+	return inboxreconcile.RunGet(args, func(id string) (inboxreconcile.ReadItem, bool, error) {
+		cfg, err := s.inboxConfigFresh(ctx)
+		if err == nil {
+			err = s.inboxReady(ctx)
+		}
+		if err != nil {
+			return inboxreconcile.ReadItem{}, false, err
+		}
+		b := &s.inbox
+		b.mu.Lock()
+		if it := b.items[id]; it != nil && !inboxVisibilityWithMembersExcludedLocked(b, it, cfg.Visibility) {
+			view := inboxReadItemLocked(b, it)
+			b.mu.Unlock()
+			return view, true, nil
+		}
+		b.mu.Unlock()
+		stored, ok, err := s.storedInboxItem(ctx, id)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if err != nil || !ok || inboxVisibilityWithMembersExcludedLocked(b, &stored, cfg.Visibility) {
+			return inboxreconcile.ReadItem{}, false, err
+		}
+		return inboxReadItemLocked(b, &stored), true, nil
+	})
 }
 
 func (s *Service) toolInboxReconcile(ctx context.Context, args json.RawMessage) (string, error) {
@@ -427,10 +561,10 @@ func (h inboxReconcileHost) snapshotLocked(b *inboxBook, it *InboxItem, vis *ass
 	if it.Follow != nil {
 		followNext, explicitTask = it.Follow.Next, it.Follow.TargetKind == assistantwire.FollowTargetTask
 	}
-	snap := inboxreconcile.NewItemSnapshot(it.open(), inboxVisibilityWithMembersExcludedLocked(b, it, vis), it.MergedInto != "",
-		it.externallyRouted(), b.filing[it.ID] != nil && b.holdsFiling(b.filing[it.ID]), inboxVersion(it), it.UpdatedAt, it.DoneBy).
-		WithWorkflow(inFlight, currentSuggestion(it) != nil, it.OwnerResponse != nil && it.OwnerResponse.Position != "").
-		WithReply(itemOffers(it).CanReply == assistantwire.InboxOfferedTrue, it.Kind, it.Source, it.Tier,
+	snap := inboxreconcile.NewItemSnapshot(it.Open(), inboxVisibilityWithMembersExcludedLocked(b, it, vis), it.MergedInto != "",
+		it.ExternallyRouted(), b.filing[it.ID] != nil && b.holdsFiling(b.filing[it.ID]), record.VersionOf(it), it.UpdatedAt, it.DoneBy).
+		WithWorkflow(inFlight, record.CurrentSuggestion(it) != nil, it.OwnerResponse != nil && it.OwnerResponse.Position != "").
+		WithReply(record.ItemOffers(it).CanReply == assistantwire.InboxOfferedTrue, it.Kind, it.Source, it.Tier,
 			it.Lark != nil && it.Lark.AtMe, it.RepliedOf != "" && it.RepliedOf == it.Last || ownSend(it, ""),
 			it.Agent != nil && it.Agent.SessionID != "", explicitTask, followNext)
 	for _, e := range slices.Backward(it.Chain) {
@@ -456,18 +590,18 @@ func (h inboxReconcileHost) Apply(ctx context.Context, req inboxreconcile.Parsed
 		var res assistantwire.InboxReconcileResult
 		switch {
 		case errors.Is(err, inboxreconcile.ErrAlreadyDone):
-			res, err = inboxreconcile.DoneResult(req, false, it.DoneBy, inboxVersion(it), ""), nil
+			res, err = inboxreconcile.DoneResult(req, false, it.DoneBy, record.VersionOf(it), ""), nil
 		case errors.Is(err, inboxreconcile.ErrAlreadyOpen):
-			res, err = inboxreconcile.UndoResult(req, false, inboxVersion(it)), nil
+			res, err = inboxreconcile.UndoResult(req, false, record.VersionOf(it)), nil
 		}
 		b.mu.Unlock()
 		return res, err
 	}
 	w, recID, tell := beginWrite(it), "", false
 	if undo {
-		it.reopen()
+		it.Reopen()
 	} else {
-		it.done(now, doneByManager)
+		it.Done(now, doneByManager)
 		tell = b.closeHandling(it, doneByManager, now)
 		it.Suggestion = nil
 		if it.Follow != nil {
@@ -476,7 +610,7 @@ func (h inboxReconcileHost) Apply(ctx context.Context, req inboxreconcile.Parsed
 		b.chainAdd(it, InboxChainEntry{Kind: ChainDone, At: now.UTC(), By: doneByManager, Text: i18n.T(b.userLang(), "assistant-inbox_chain.done_manager"), Detail: detail})
 		recID = it.Chain[len(it.Chain)-1].ID
 	}
-	ver := inboxVersion(it)
+	ver := record.VersionOf(it)
 	b.settle(w)
 	b.mu.Unlock()
 	if h.s.saveWrites(ctx, []*inboxWrite{w}, "its inbox reconciliation")[id] {

@@ -14,15 +14,32 @@ import (
 // Fold is what folding says of one machine's list: the session each folded row folds under (its topmost
 // listed ancestor, with underMachine set when that ancestor lives on another computer), why for a row that is no child
 // (as: proto.FoldedAsWorker or proto.FoldedAsSide), the side session a row folded through one belongs to (side, not
-// set on that side itself), and the rollup each such ancestor carries of all the rows folded under it (including
-// cross-machine children).
+// set on that side itself), the listed rows of a folded row's machine between it and that ancestor (via, nearest
+// first), and the rollup each such ancestor carries of all the rows folded under it (including cross-machine children).
 type Fold struct {
 	under        map[string]string
 	underMachine map[string]string
 	as           map[string]string
 	side         map[string]string
+	via          map[string][]string
 	children     map[string]*proto.SessionChildren
 	todoLinked   map[string]proto.SessionChildren
+}
+
+// Via is the listed rows on session id's own machine that it passes on its way up to the row it folds under, nearest
+// first (its parent, that parent's parent…), the row it folds under not among them; nil when it folds straight under
+// it, or under nothing. Rows show it nowhere (Apply): only the task views file its cards under them (FileCards).
+func (f Fold) Via(id string) []string { return slices.Clone(f.via[id]) }
+
+// addVia records the rows of path, the walk from a folded row up to the row it folds under, between the two.
+func addVia(f *Fold, id string, between []string) {
+	if len(between) == 0 {
+		return
+	}
+	if f.via == nil {
+		f.via = map[string][]string{}
+	}
+	f.via[id] = between
 }
 
 // TodoLinked returns the subset of each root's folded children already represented by an origin todo of that root.
@@ -56,6 +73,7 @@ type Entry struct {
 	sessionID             string
 	state                 string
 	isSubagent            bool
+	agentIntroduced       bool
 	parentMachineID       string
 	parentSessionID       string
 	askingParentSessionID string
@@ -100,6 +118,7 @@ func EntriesWithTodos(list []proto.Session, hidden map[string]bool, todoOrigins 
 			sessionID:             s.SessionID,
 			state:                 s.State,
 			isSubagent:            s.IsSubagent,
+			agentIntroduced:       s.IsAgentIntroduced(),
 			parentMachineID:       s.ParentMachineID(),
 			parentSessionID:       s.ParentSessionID,
 			askingParentSessionID: s.AskingParentSessionID(),
@@ -214,6 +233,11 @@ func foldSessions(list []proto.Session, hidden map[string]bool, todoOrigins map[
 		}
 		id, root := list[i].SessionID, list[top].SessionID
 		f.under[id] = root
+		var between []string
+		for _, p := range path[1 : len(path)-1] {
+			between = append(between, list[p].SessionID)
+		}
+		addVia(&f, id, between)
 		c := f.children[root]
 		if c == nil {
 			c = &proto.SessionChildren{}
@@ -374,6 +398,13 @@ func FoldFleetEntries(machines map[string][]Entry) map[string]Fold {
 				mf.under = map[string]string{}
 			}
 			mf.under[id] = rootID
+			var between []string
+			for _, p := range path[1 : len(path)-1] {
+				if p.machine == m {
+					between = append(between, machines[m][p.idx].sessionID)
+				}
+			}
+			addVia(mf, id, between)
 			if top.machine != m {
 				if mf.underMachine == nil {
 					mf.underMachine = map[string]string{}
@@ -487,7 +518,7 @@ func tabLeadsEntries(list []Entry, counted func(int) bool) map[int]int {
 	var out map[int]int
 	for i := range list {
 		k, ok := member(i)
-		if !ok {
+		if !ok || !list[i].agentIntroduced {
 			continue
 		}
 		if j, has := leads[k]; has && j >= 0 && j != i {
@@ -501,10 +532,11 @@ func tabLeadsEntries(list []Entry, counted func(int) bool) map[int]int {
 }
 
 // mayFold: a row of list may fold, so FoldSessions has to walk it: a listed row is a child, a listed row may be a side
-// (sideSeat), or listed rows that can be of a tab's team (tabSeat) sit in a first pane (a lead) and in another pane (a
-// worker; a second row in its tab's first pane would leave it without a lead). None of these, and no row has a parent,
-// so nothing folds. Each test asks less than FoldSessions does (a side's parent_agent_id need name no listed row here),
-// and rows listed twice count each time: that can only say a fold is possible where FoldSessions finds none.
+// (sideSeat), or listed rows that can be of a tab's team (tabSeat) sit in a first pane (a lead) and, introduced by an
+// Agent or Persona, in another pane (a worker; a second row in its tab's first pane would leave it without a lead). None
+// of these, and no row has a parent, so nothing folds. Each test asks less than FoldSessions does (a side's
+// parent_agent_id need name no listed row here), and rows listed twice count each time: that can only say a fold is
+// possible where FoldSessions finds none.
 func mayFold(list []proto.Session, listed func(*proto.Session) bool) bool {
 	var first, other bool
 	for i := range list {
@@ -516,7 +548,7 @@ func mayFold(list []proto.Session, listed func(*proto.Session) bool) bool {
 		case tabSeat(s):
 			if p := s.PaneIndex; p != nil && *p == 0 {
 				first = true
-			} else {
+			} else if s.IsAgentIntroduced() {
 				other = true
 			}
 			if first && other {
@@ -571,8 +603,10 @@ func sideParents(list []proto.Session, at map[string]int, counted func(int) bool
 // tabLeads finds the tab teams of a machine's list (#5180): for each worker, by its index, its lead's index. A tab is
 // the rows of one space kind, space and slot, both named; a row of the assistant's is in none. Its lead is the one row
 // counted (the listed rows, each id once) in its first pane (pane_index 0) that is no child and not offline; a tab with
-// none or more than one such row has no lead, its Agents peers. Every other counted row of a tab with a lead that is
-// no child (a child folds by its own parent) and not offline (a stopped pane has left the team) is its worker.
+// none or more than one such row has no lead, its Agents peers. Every other counted row of a tab with a lead that an
+// Agent or Persona introduced (proto.Session.IsAgentIntroduced), is no child (a child folds by its own parent) and is
+// not offline (a stopped pane has left the team) is its worker. An Agent the user opened in a split pane is no one's
+// worker: it stays a row of its own (#42305).
 func tabLeads(list []proto.Session, counted func(int) bool) map[int]int {
 	member := func(i int) (tabKey, bool) {
 		s := &list[i]
@@ -600,7 +634,7 @@ func tabLeads(list []proto.Session, counted func(int) bool) map[int]int {
 	var out map[int]int
 	for i := range list {
 		k, ok := member(i)
-		if !ok {
+		if !ok || !list[i].IsAgentIntroduced() {
 			continue
 		}
 		if j, has := leads[k]; has && j >= 0 && j != i {

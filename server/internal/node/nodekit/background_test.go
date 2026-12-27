@@ -1,69 +1,68 @@
 package nodekit
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/proto"
+	"time"
 )
 
-func TestAttachBackgroundMetadataKeepsCompanionInventory(t *testing.T) {
-	rows := []proto.BackgroundTask{{ID: "build"}, {ID: "preview"}}
-	s := proto.Session{Background: rows}
-	AttachBackgroundMetadata(&s, []proto.BackgroundTask{{ID: "preview", Daemon: true}, {ID: "rewound", Daemon: true}}, nil)
-	if len(s.Background) != 2 || s.Background[0].Daemon || !s.Background[1].Daemon || rows[1].Daemon {
-		t.Fatalf("joined rows %+v, cached rows %+v", s.Background, rows)
+func TestBackgroundWaitsForStartedWork(t *testing.T) {
+	var b Background
+	ctx, cancel := context.WithCancel(context.Background())
+	wait := b.Open(ctx)
+	release := make(chan struct{})
+	var finished atomic.Bool
+	b.Go(func(ctx context.Context) {
+		<-ctx.Done()
+		<-release
+		finished.Store(true)
+	})
+	cancel()
+	waited := make(chan bool)
+	go func() {
+		wait()
+		waited <- finished.Load()
+	}()
+	close(release)
+	if !<-waited {
+		t.Fatal("wait returned before the work it started had finished")
 	}
 }
 
-func TestAgyBackgroundHelpers(t *testing.T) {
-	if got := AgyToolName(" default_api:manage_task "); got != "manage_task" {
-		t.Fatalf("AgyToolName = %q, want manage_task", got)
+func TestBackgroundStartsNothingAfterItsContextEnds(t *testing.T) {
+	var b Background
+	ctx, cancel := context.WithCancel(context.Background())
+	wait := b.Open(ctx)
+	cancel()
+	var ran atomic.Bool
+	b.Go(func(context.Context) { ran.Store(true) })
+	wait()
+	if ran.Load() {
+		t.Fatal("work started after the context ended")
 	}
-	if !AgyStepIsDone("DONE") || !AgyStepIsDone("CORTEX_STEP_STATUS_DONE") || AgyStepIsDone("CORTEX_STEP_STATUS_ERROR") {
-		t.Fatal("AgyStepIsDone mismatch")
+}
+
+func TestBackgroundRunsBeforeOpen(t *testing.T) {
+	var b Background
+	done := make(chan error)
+	b.Go(func(ctx context.Context) { done <- ctx.Err() })
+	if err := <-done; err != nil {
+		t.Fatalf("context before Open = %v, want a live one", err)
 	}
-	if !AgyLiveStatus("RUNNING") || !AgyLiveStatus("CORTEX_STEP_STATUS_RUNNING") || !AgyLiveStatus("CORTEX_STEP_STATUS_PENDING") || AgyLiveStatus("DONE") {
-		t.Fatal("AgyLiveStatus mismatch")
+}
+
+func TestPollAtStopsWhenDoneOrCanceled(t *testing.T) {
+	calls := 0
+	PollAt(context.Background(), []time.Duration{0, 0, 0}, func() bool { calls++; return calls == 2 })
+	if calls != 2 {
+		t.Fatalf("calls = %d, want to stop at the 2nd, which reports done", calls)
 	}
-	for _, tc := range []struct {
-		raw  string
-		want proto.BackgroundTaskStatus
-		ok   bool
-	}{
-		{"CORTEX_STEP_STATUS_DONE", proto.BackgroundTaskStatusCompleted, true},
-		{"CORTEX_STEP_STATUS_ERROR", proto.BackgroundTaskStatusFailed, true},
-		{"CORTEX_STEP_STATUS_CANCELED", proto.BackgroundTaskStatusKilled, true},
-		{"CORTEX_STEP_STATUS_CANCELLED", proto.BackgroundTaskStatusKilled, true},
-		{"CORTEX_STEP_STATUS_RUNNING", "", false},
-	} {
-		got, ok := AgyTerminalStatus(tc.raw)
-		if got != tc.want || ok != tc.ok {
-			t.Fatalf("AgyTerminalStatus(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
-		}
-	}
-	for _, tc := range []struct {
-		raw, errText string
-		want         proto.BackgroundTaskStatus
-		ok           bool
-	}{
-		{"CORTEX_STEP_STATUS_DONE", "", proto.BackgroundTaskStatusCompleted, true},
-		{"CORTEX_STEP_STATUS_DONE", "exit status 1", proto.BackgroundTaskStatusFailed, true},
-		{"FINISHED", "boom", proto.BackgroundTaskStatusFailed, true},
-		{"CORTEX_STEP_STATUS_CANCELED", "aborted", proto.BackgroundTaskStatusKilled, true},
-		{"CORTEX_STEP_STATUS_RUNNING", "partial", "", false},
-	} {
-		got, ok := AgyStepTerminalStatus(tc.raw, tc.errText)
-		if got != tc.want || ok != tc.ok {
-			t.Fatalf("AgyStepTerminalStatus(%q, %q) = (%q, %v), want (%q, %v)", tc.raw, tc.errText, got, ok, tc.want, tc.ok)
-		}
-	}
-	if AgyPlannerFailed("", "") || AgyPlannerFailed("DONE", "") || AgyPlannerFailed("CORTEX_STEP_STATUS_DONE", "") || AgyPlannerFailed("CORTEX_STEP_STATUS_RUNNING", "") {
-		t.Fatal("AgyPlannerFailed falsely flagged non-failed planner")
-	}
-	if !AgyPlannerFailed("DONE", "boom") || !AgyPlannerFailed("CORTEX_STEP_STATUS_ERROR", "") || !AgyPlannerFailed("CORTEX_STEP_STATUS_CANCELLED", "") {
-		t.Fatal("AgyPlannerFailed missed failed planner")
-	}
-	if !AgyDoneErrorOutput("Error: denied") || !AgyDoneErrorOutput("Failed to kill subagent x") || AgyDoneErrorOutput("Successfully killed 1 subagent(s).") {
-		t.Fatal("AgyDoneErrorOutput mismatch")
+	ctx, cancel := context.WithCancel(context.Background())
+	calls = 0
+	// The second offset is an hour away: only the cancellation ends this call.
+	PollAt(ctx, []time.Duration{0, time.Hour}, func() bool { calls++; cancel(); return false })
+	if calls != 1 {
+		t.Fatalf("calls = %d, want none after cancellation", calls)
 	}
 }

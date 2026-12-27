@@ -121,12 +121,20 @@ func TestPlanLinksAndDeduplication(t *testing.T) {
 }
 
 func TestWaitClaims(t *testing.T) {
-	for _, s := range []string{"Waiting for the user: none", "Not waiting on user approval", "Waiting on owner:\n- None", "等用户：待核实", "等用户确认：无", "Waiting for user input: none", "~~~\nWaiting for the user: approval\n~~~", "ユーザー待ち：なし", "用户待确认：无", "等用户", "We were waiting for user approval."} {
+	for _, s := range []string{"Waiting for the user: none", "Not waiting on user approval", "Waiting on owner:\n- None", "等用户：待核实", "等用户确认：无", "Waiting for user input: none", "~~~\nWaiting for the user: approval\n~~~", "ユーザー待ち：なし", "用户待确认：无", "等用户", "We were waiting for user approval.",
+		"## 等用户\n- 核对某配置，卡片 ID 待核实（只在聊天里问过）。", "等用户：任务不确定", "等用户：卡片未确认", "等用户：任务暂未确认",
+		"Waiting for user:\n- Check config (card ID unverified)", "Waiting on owner: card ID unknown",
+		"Waiting for user: approval TBD", "Waiting for user: approval not verified",
+		"ユーザー待ち：カード未確認", "ユーザー待ち：設定は要確認",
+	} {
 		if ClaimsWait(s) {
 			t.Error(s)
 		}
 	}
-	for _, s := range []string{"Waiting for the user: approval", "## 等用户\n- todo_one", "ユーザー待ち：承認"} {
+	for _, s := range []string{"Waiting for the user: approval", "## 等用户\n- todo_one", "ユーザー待ち：承認",
+		"Waiting for user: approval for no-op mode", "Waiting for user: confirm none of the changes are lost",
+		"Waiting on owner: unknowns review", "等用户：确认无障碍模式", "ユーザー待ち：設定の承認",
+	} {
 		if !ClaimsWait(s) {
 			t.Error(s)
 		}
@@ -145,5 +153,50 @@ func TestFullPromiseRecovery(t *testing.T) {
 		if len(got) > 6144 || !utf8.ValidString(got) || !strings.Contains(got, promises) || !strings.Contains(got, "[wait |") || !strings.Contains(got, "[active |") {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestLaunchingMarksActiveWithoutOwnerWaitCard(t *testing.T) {
+	p := Read(t.Context(), scan(func(p *Projection) {
+		p.Launching("todo_launching")
+		p.Launching("")
+	}))
+	if !p.Complete() {
+		t.Fatal("launching projection should remain complete")
+	}
+	if !p.IsLaunching("todo_launching") || p.IsLaunching("") || p.IsLaunching("other") {
+		t.Fatalf("unexpected launching flags: %+v", p.launching)
+	}
+	if len(p.cards) != 0 {
+		t.Fatalf("launching must not fabricate owner-wait cards: %+v", p.cards)
+	}
+	if !p.Unsupported("Waiting on user: approval") {
+		t.Fatal("launching must not mask unsupported owner-wait claims")
+	}
+	item := NewHandoff("todo_launching", "task", "waiting", "", time.Time{}, time.Time{})
+	item.Wait("owner", "check")
+	if got := Pointer(p, item, func(_, _, _, b string, _ time.Time) string { return b }); !strings.Contains(got, "INVALID_OWNER_WAIT") {
+		t.Fatalf("launching must not satisfy owner-wait pointer: %q", got)
+	}
+}
+
+func TestMissingLaunchDoesNotBreakOwnerWaitCompleteness(t *testing.T) {
+	p := Read(t.Context(), scan(func(p *Projection) {
+		p.MissingLaunch()
+	}))
+	if !p.Complete() {
+		t.Fatal("MissingLaunch must not mark owner-wait projection incomplete")
+	}
+	if !p.Unsupported("Waiting on user: approval") {
+		t.Fatal("MissingLaunch must not disable unsupported owner-wait audit")
+	}
+	s := NewSweep(p, time.Now())
+	s.Observe("todo_1", false, time.Time{}, nil)
+	var got capture
+	if err := s.Apply(t.Context(), &got, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got.complete {
+		t.Fatal("MissingLaunch must make Sweep.Apply fail closed (complete=false)")
 	}
 }

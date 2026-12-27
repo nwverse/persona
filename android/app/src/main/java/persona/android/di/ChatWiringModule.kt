@@ -145,7 +145,10 @@ internal suspend fun createChatWiring(
         ),
         execution = persona.core.hub.HttpExecutionConfig(connection),
         review = persona.core.hub.HttpReviewApi(connection, ::current),
+        dictation = persona.core.hub.HttpHubDictation(connection, data.coroutineScope),
         uiPlacements = persona.core.hub.UIPlacementsReader(data.coroutineScope, connection),
+        reactions = persona.feature.chat.ReactionService(connection, data.scope.hubId,
+            { key, manager -> persona.core.hub.HttpMessageReactions(connection, key, manager) }, data.items::reactions),
         translation = HttpTranslationTransport(connection),
         translationSettings = translationSettings,
         skillCatalog = HttpSkillCatalogApi(connection, ::current),
@@ -292,6 +295,7 @@ private class RoutedAssistantManagement(
     override suspend fun taskTrust() = api().taskTrust()
     override suspend fun revokeTaskTrust(key: String) = api().revokeTaskTrust(key)
     override suspend fun leaders() = api().leaders()
+    override suspend fun directionNotes(id: String) = api().directionNotes(id)
     override suspend fun updateDirectionNotes(id: String, notes: String, notesAt: String?) = api().updateDirectionNotes(id, notes, notesAt)
     override suspend fun repositories() = api().repositories()
     override suspend fun repositoryProviders() = api().repositoryProviders()

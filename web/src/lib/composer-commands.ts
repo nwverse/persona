@@ -2,7 +2,9 @@
 // Android canTypeClaudeCommands): the "/" list. The pictures a message takes are the hub's (lib/image-limits.ts).
 import { agentName, sessionAgent } from "./agent-kind";
 import { WORKFLOWS_COMMAND } from "./background-panel";
+import { lookupActiveDescriptor } from "./driver-store";
 import { canSwitchModel, isModelCommand, requestModelPicker } from "./model-switch";
+import { GOAL_COMMAND } from "./goal-command";
 import { hasLoop, LOOP_TEXT } from "./loop-command";
 import { sessionCan, activityOf } from "./format";
 import { parseSessionClearSupport } from "./session-clear-support-wire";
@@ -25,11 +27,16 @@ type ClearTarget = Pick<Machine, "online" | "session_clear">;
 
 const CLEARABLE_TERMINAL_AGENTS = new Set(["claude", "codex", "agy"]);
 
+function isClaudeDriver(s: Session): boolean {
+  const live = lookupActiveDescriptor(s);
+  return live ? live.family?.toLowerCase() === "claude" : (!s.agent || s.agent === "claude");
+}
+
 /** Claude Code in a herdr pane: it takes `/model` and legacy literal `/clear` typed into its terminal (Codex, a
  *  compatible CLI, the assistant and the read-only sources have no such commands here). */
 export function paneClaude(s: Session | undefined): boolean {
   if (!s || s.assistant || s.source_kind || !s.pane_id) return false;
-  if (s.agent && s.agent !== "claude") return false;
+  if (!isClaudeDriver(s)) return false;
   return sessionCan(s, "send") && sessionCan(s, "terminal");
 }
 
@@ -37,7 +44,14 @@ export function paneClaude(s: Session | undefined): boolean {
 export function canRequestTerminalClear(s: Session | undefined, features?: readonly string[]): boolean {
   if (!features?.includes(SESSION_CLEAR_FEATURE)) return false;
   if (!s || s.assistant || s.archived || s.source_kind || s.read_only_reason || !s.pane_id) return false;
-  if (s.agent && !CLEARABLE_TERMINAL_AGENTS.has(s.agent)) return false;
+  const live = lookupActiveDescriptor(s);
+  if (live) {
+    const fam = (live.family ?? "").toLowerCase();
+    const clearable = CLEARABLE_TERMINAL_AGENTS.has(fam) || (fam !== "traex" && Boolean(live.uses?.terminal_pane && live.behaviors?.run_here));
+    if (!clearable) return false;
+  } else if (s.agent && !CLEARABLE_TERMINAL_AGENTS.has(s.agent)) {
+    return false;
+  }
   return sessionCan(s, "send") && sessionCan(s, "terminal");
 }
 
@@ -54,12 +68,36 @@ export function canClearTerminalSession(s: Session | undefined, features?: reado
 export function claudeTerminal(s: Session | undefined): boolean {
   if (!s) return true;
   if (s.assistant || s.source_kind) return false;
-  return !s.agent || s.agent === "claude";
+  return isClaudeDriver(s);
 }
 
-/** Writable Antigravity CLI companion runtime (handles `/compact` natively via `session.send`). */
+/** Writable companion runtime (e.g. Antigravity CLI, handles `/compact` natively via `session.send`). */
 export function isAgyCompanion(s: Session | undefined): boolean {
-  return Boolean(s && !s.assistant && s.source_kind === "runtime" && s.agent === "agy" && !s.host && sessionCan(s, "send"));
+  if (!s || s.assistant || s.source_kind !== "runtime" || s.host || !sessionCan(s, "send")) return false;
+  const live = lookupActiveDescriptor(s);
+  return live ? Boolean(live.dispatch?.companion) : s.agent === "agy";
+}
+
+const GOAL_TERMINAL_AGENTS = new Set(["claude", "codex", "agy"]);
+
+/** Whether `s` accepts `/goal <condition>`: Claude Code assistant conversations, writable terminal Agents on
+ *  Claude Code / Codex / Antigravity, or a writable Antigravity CLI companion. Read-only, archived, and other
+ *  runtime/engine sessions are excluded so the palette never advertises an unsupported `/goal`. */
+export function canUseGoalCommand(s: Session | undefined, assistant?: boolean): boolean {
+  if (!s || s.archived || s.read_only_reason) return false;
+  if (assistant || s.assistant) {
+    if (!sessionCan(s, "send")) return false;
+    return isClaudeDriver(s);
+  }
+  if (isAgyCompanion(s)) return true;
+  if (s.source_kind) return false;
+  if (!sessionCan(s, "send")) return false;
+  const live = lookupActiveDescriptor(s);
+  if (live) {
+    const fam = (live.family ?? "").toLowerCase();
+    return GOAL_TERMINAL_AGENTS.has(fam);
+  }
+  return !s.agent || GOAL_TERMINAL_AGENTS.has(s.agent);
 }
 
 /** An agent's own `/compact`: any terminal agent or writable Antigravity CLI companion, never the assistant or other runtimes. */
@@ -70,9 +108,9 @@ function takesTypedCommands(s: Session | undefined): boolean {
 /** The agent commands the "/" list shows for `s`: /model wherever the model can switch (the same rule as the model pill,
  *  any runtime that says so included), /compact and /context only where something reads them as commands, /permissions
  *  where the permission picker is (lib/permissions-command.ts), /clear for eligible idle terminal Agents when the hub
- *  and target computer support structured clear (or legacy pane Claude while idle), /loop and /workflows (its Background tasks panel,
- *  #5421) for Claude Code Agents. The agent's own slash commands (`agent`) are labelled with its name, the source the
- *  palette shows on their row. */
+ *  and target computer support structured clear (or legacy pane Claude while idle), /goal for sessions that accept it,
+ *  /loop and /workflows (its Background tasks panel, #5421) for Claude Code Agents. The agent's own slash commands
+ *  (`agent`) are labelled with its name, the source the palette shows on their row. */
 export function agentCommands<C extends { text: string; agent?: boolean; source?: string }>(
   all: C[],
   s: Session | undefined,
@@ -94,6 +132,7 @@ export function agentCommands<C extends { text: string; agent?: boolean; source?
         if (hasSessionClear) return canClearTerminalSession(s, features, target);
         return paneClaude(s) && st !== "working" && st !== "needs_you" && st !== "offline";
       }
+      if (word === GOAL_COMMAND) return canUseGoalCommand(s);
       if (c.text === LOOP_TEXT) return hasLoop(s);
       if (word === WORKFLOWS_COMMAND) return hasLoop(s) && !s?.assistant;
       return true;

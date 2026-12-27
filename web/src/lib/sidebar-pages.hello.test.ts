@@ -4,7 +4,7 @@ import "./start-page";
 
 const events = vi.hoisted(() => new Map<string, (msg: Record<string, unknown>) => void>());
 vi.mock("./ui-placements-client", () => ({ usePublicUIPlacementsReadOnly: () => "unsupported" }));
-vi.mock("./store", () => ({ onHubEvent: (type: string, handler: (msg: Record<string, unknown>) => void) => events.set(type, handler), useStore: vi.fn() }));
+vi.mock("./store", () => ({ onHubEvent: (type: string, handler: (msg: Record<string, unknown>) => void) => events.set(type, handler), useStore: vi.fn(), getState: () => ({ conn: "offline", features: [] }) }));
 const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 const local = { order: ["home"], shown: [], hidden: [], more: false };
 const remote = { ...local, hidden: ["inbox"], more: true };
@@ -15,7 +15,7 @@ afterEach(async () => { await flush(); vi.useRealTimers(); vi.unstubAllGlobals()
 async function setup() {
   const auth = await import("./api");
   auth.setPairedToken("test-owner");
-  const pages = await import("./sidebar-pages");
+  const pages = { ...(await import("./sidebar-pages")), ...(await import("./sidebar-page-more")) };
   await import("./start-page");
   pages.adoptSidebarPrefs(local);
   type Request = { body: { pages?: unknown }; resolve: (value: unknown) => void; reject: (error: Error) => void };

@@ -58,6 +58,8 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
         #if os(iOS)
         case "preferences":
             self = .preferences
+        case "defaultPermissions":
+            self = .defaultPermissions
         #endif
         case "replySpeech":
             self = .replySpeech
@@ -551,8 +553,8 @@ struct AssistantProfileView: View {
     /// The main conversation and the leader conversations fold their background rounds (docs/apple/ios.md
     /// "Background rounds", #6595); nil (no switch) from a hub without the setting.
     private var backgroundFolded: Binding<Bool>? {
-        guard let on = model.assistantConfig?.mainBackgroundFolded else { return nil }
-        return Binding(get: { on }, set: { v in Task { await model.setMainBackgroundFolded(v) } })
+        guard model.assistantConfig?.mainBackgroundFolded != nil else { return nil }
+        return Binding(get: { model.mainBackgroundFolded }, set: { v in Task { await model.setMainBackgroundFolded(v) } })
     }
     /// Follow-ups in Assistant and Agents. Hidden when the hub omits the preference.
     private var followUpBehavior: Binding<Bool>? {
@@ -579,7 +581,6 @@ struct AssistantProfileView: View {
         })
     }
     private static let relayTitle = String(localized: "Fold routine replies from other chats")
-    private static let relayFooter = String(localized: "When background rounds are folded, routine replies from other chats stay in an expandable row in the main chat and skip the finished notification. Questions and replies marked for you still appear.")
     private static let foldTitle = String(localized: "Fold background rounds")
     private static let foldFooter = String(localized: "Rounds that another conversation, a scheduled task or a follow-up started in the main chat or a leader conversation show as one line you can open. Rounds that ask or tell you something stay shown.")
 
@@ -695,6 +696,10 @@ struct AssistantProfileView: View {
 }
 
 #endif
+
+extension AssistantProfileView {
+    static let relayFooter = String(localized: "Skip completion notifications for routine replies from other chats in the main chat. Questions and replies marked for you still notify you. Turn this off to use your usual notification settings.")
+}
 
 /// One thing Persona will do on its own: a task's next run.
 struct AssistantUpcoming: Identifiable, Hashable {

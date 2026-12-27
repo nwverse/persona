@@ -2,6 +2,7 @@ package kb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/aiwire"
@@ -51,10 +52,17 @@ const (
 const (
 	compressRetry    = 10 * time.Minute
 	compressRetryMax = 6 * time.Hour
-	// compressBackoffRev is bumped when a fix resolves systemic truncation failures so prior persisted backoffs
-	// clear once on startup without discarding future non-truncation backoffs.
-	compressBackoffRev    = 1
+	// Deterministic JSON/format decode failures use a bounded short retry window so a bad reply does not spam every
+	// round, yet never enters multi-hour exponential backoff.
+	compressFormatRetry    = 5 * time.Minute
+	compressFormatRetryMax = 30 * time.Minute
+	// compressBackoffRev is bumped when a fix resolves systemic compression failures so prior persisted backoffs
+	// clear once on startup without discarding future unrelated backoffs.
+	// 1: systemic truncation failures (thinking budget);
+	// 2: non-string importance decode errors and format-error backoff classification.
+	compressBackoffRev    = 2
 	compressFailTruncated = "truncated"
+	compressFailFormat    = "format"
 )
 
 // retryWait is how long work waits after its failures-th failure in a row: compressRetry, doubled per further failure,
@@ -69,14 +77,58 @@ func retryWait(failures int) time.Duration {
 	return compressRetryMax
 }
 
+func compressRetryWait(failures int, reason string) time.Duration {
+	if reason == compressFailFormat {
+		if n := failures - 1; n >= 0 && n < 16 {
+			return min(compressFormatRetry<<n, compressFormatRetryMax)
+		}
+		if failures <= 0 {
+			return compressFormatRetry
+		}
+		return compressFormatRetryMax
+	}
+	return retryWait(failures)
+}
+
+func classifyCompressFailure(err error) string {
+	if errors.Is(err, ai.ErrTruncated) {
+		return compressFailTruncated
+	}
+	if isCompressFormatError(err) {
+		return compressFailFormat
+	}
+	return ""
+}
+
+func isCompressFormatError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ai.ErrNoObject) || errors.Is(err, ai.ErrUnterminated) {
+		return true
+	}
+	var typeErr *json.UnmarshalTypeError
+	var syntaxErr *json.SyntaxError
+	return errors.As(err, &typeErr) || errors.As(err, &syntaxErr)
+}
+
+func shouldClearCompressBackoff(c *Chat) bool {
+	if c.Pending == 0 || (c.CompressFailures == 0 && c.CompressRetryAt.IsZero()) {
+		return false
+	}
+	return c.CompressBackoffRev < compressBackoffRev ||
+		c.CompressFailReason == compressFailTruncated ||
+		c.CompressFailReason == compressFailFormat
+}
+
 var importanceRe = lazyre.New(`^P[0-3]$`)
 
 type chatDigest struct {
-	Summary    string     `json:"summary"`
-	OneLine    string     `json:"one_line"`
-	Importance string     `json:"importance"`
-	Relevance  modelScore `json:"relevance"`
-	Tags       []string   `json:"tags"`
+	Summary    string          `json:"summary"`
+	OneLine    string          `json:"one_line"`
+	Importance modelImportance `json:"importance"`
+	Relevance  modelScore      `json:"relevance"`
+	Tags       []string        `json:"tags"`
 	Projects   []struct {
 		Name    string   `json:"name"`
 		Kind    string   `json:"kind"`
@@ -181,14 +233,11 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, 
 		return fmt.Errorf("%w: skipped its messages up to %s", err, c.LastAt.UTC().Format(time.RFC3339))
 	}
 	current.CompressFailures++
-	wait := retryWait(current.CompressFailures)
+	reason := classifyCompressFailure(err)
+	wait := compressRetryWait(current.CompressFailures, reason)
 	current.CompressRetryAt = e.now().Add(wait)
 	current.CompressBackoffRev = compressBackoffRev
-	if errors.Is(err, ai.ErrTruncated) {
-		current.CompressFailReason = compressFailTruncated
-	} else {
-		current.CompressFailReason = ""
-	}
+	current.CompressFailReason = reason
 	if perr := e.Store.PutChat(current); perr != nil {
 		return perr
 	}
@@ -196,17 +245,15 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, 
 }
 
 // ClearStaleCompressBackoff clears persisted compression backoff once on startup for pending chats whose backoff
-// predates compressBackoffRev or was caused by output truncation, so backlog chats re-run immediately after a fix.
+// predates compressBackoffRev or was caused by output truncation or a JSON/format decode failure, so backlog chats
+// re-run immediately after a fix or restart.
 func (e *Engine) ClearStaleCompressBackoff() int {
 	if e.Store.ReadOnly() {
 		return 0
 	}
 	var ids []string
 	for _, c := range e.Store.Chats() {
-		if c.Pending == 0 || (c.CompressFailures == 0 && c.CompressRetryAt.IsZero()) {
-			continue
-		}
-		if c.CompressBackoffRev < compressBackoffRev || c.CompressFailReason == compressFailTruncated {
+		if shouldClearCompressBackoff(c) {
 			ids = append(ids, c.ID)
 		}
 	}
@@ -218,8 +265,7 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 			continue
 		}
 		cur, ok := e.Store.Chat(id)
-		if !ok || cur.Pending == 0 || (cur.CompressFailures == 0 && cur.CompressRetryAt.IsZero()) ||
-			(cur.CompressBackoffRev >= compressBackoffRev && cur.CompressFailReason != compressFailTruncated) {
+		if !ok || !shouldClearCompressBackoff(cur) {
 			e.Store.chatMu.Unlock()
 			continue
 		}
@@ -254,6 +300,21 @@ func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
 	}
 	*c = *cur
 	return true, nil
+}
+
+// timelineAt dates the timeline lines a compression of c adds (#38893): when the messages it read were written, not
+// when it ran. That is the newest minute its window read, else the chat's last message (a first compression reads its
+// newest history, up to that message), and never later than now; a chat with neither gets now. A backlog compressed
+// late (a model that failed for hours, a knowledge base switched on over old history) keeps each update on its own day.
+func timelineAt(c *Chat, w compressWindow, now time.Time) time.Time {
+	at := w.newest
+	if at.IsZero() {
+		at = c.LastAt
+	}
+	if at.IsZero() || at.After(now) {
+		return now
+	}
+	return at
 }
 
 // Compress folds a chat's new messages into its summary and tags, then evolves the projects and people it mentions.
@@ -304,8 +365,10 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		return err
 	}
 	owner := e.knowledgeOwner()
+	summary := e.Store.Summary(KindChat, c.ID)
 	in := prompts.RenderKBCompressInput(prompts.KBCompressInput{Language: owner.Language, Name: c.Name, Kind: c.Kind, Automated: c.Kind == "mail" && !HasPeople(c),
-		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(), Tags: e.TopTags(40), Summary: e.Store.Summary(KindChat, c.ID), News: news})
+		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(strings.Join([]string{c.Name, c.Pinned, summary, news}, "\n")),
+		Tags: e.TopTags(40), Summary: summary, News: news})
 
 	var d chatDigest
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
@@ -327,18 +390,31 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 		}
 	}
 	c.OneLine = oneLine(d.OneLine)
-	imp, rel := calibrateChatScore(c, d.Importance, int(d.Relevance), now)
+	imp, rel := calibrateChatScore(c, d.Importance.String(), int(d.Relevance), now)
 	applyTags(&c.Tagging, imp, rel, d.Tags, now)
+	dirtyPeople := map[string]bool{}
+	projectLinked := map[string]bool{}
 	if HasPeople(c) {
 		for _, p := range d.Projects {
-			slug := e.evolveProject(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, now)
+			slug, linked := e.evolveProjectLinked(p.Name, p.Kind, p.Aliases, p.MyRole, c, link, p.Update, timelineAt(c, w, now), now)
 			c.Projects = addUnique(c.Projects, slug)
+			for _, pid := range linked {
+				dirtyPeople[pid] = true
+				projectLinked[pid] = true
+			}
 		}
 	}
 	for _, p := range d.People {
-		e.notePersonNote(c, p.Name, p.Note)
+		if pid, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
+			dirtyPeople[pid] = true
+		}
 	}
+	var prevImp string
+	var prevRel int
+	var prevMine bool
+	var prevTaggedAt time.Time
 	written, err := e.putCompressed(c, func(cur *Chat) {
+		prevImp, prevRel, prevMine, prevTaggedAt = cur.Importance, cur.Relevance, cur.Mine, cur.TaggedAt
 		cur.Tagging, cur.OneLine, cur.TagRev = c.Tagging, c.OneLine, tagRev
 		for _, slug := range c.Projects {
 			// A project deleted while the model ran (project_trash.go) is not linked again.
@@ -367,8 +443,11 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 	// signal from their scored chats and live projects so they do not stay at relevance=0 indefinitely.
 	if c.Kind == "dm" || c.Kind == "mail" {
 		for _, pid := range c.People {
-			p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
+			p, personWritten, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 				if p.Locked || p.Status == "ignored" {
+					return false
+				}
+				if p.Importance == c.Importance && p.Relevance == c.Relevance && slices.Equal(p.Tags, c.Tags) && !p.TaggedAt.IsZero() {
 					return false
 				}
 				p.Importance, p.Relevance = c.Importance, c.Relevance
@@ -376,24 +455,48 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 				p.TaggedAt = now
 				return true
 			})
-			if written && p != nil {
+			if personWritten && p != nil {
 				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 			}
 		}
 	} else if c.Importance != "" || c.Relevance > 0 {
+		scoreInputChanged := prevTaggedAt.IsZero() || prevImp != c.Importance || prevRel != c.Relevance || prevMine != c.Mine
 		for _, pid := range c.People {
-			e.syncDerivedPersonScore(pid, now)
+			if !scoreInputChanged && !projectLinked[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+				continue
+			}
+			if e.syncDerivedPersonScore(pid, now) {
+				dirtyPeople[pid] = true
+			}
 		}
 	}
 	for _, pid := range c.People {
+		if c.Kind == "group" && !prevTaggedAt.IsZero() && !dirtyPeople[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			continue
+		}
 		e.WritePersonSummary(pid)
 	}
 	return nil
 }
 
+// derivedPersonRelevanceMinDelta suppresses minor same-tier relevance jitter on already-tagged group-only people so
+// routine group compressions do not fan out no-op meta.json and summary.md rewrites across large groups.
+const derivedPersonRelevanceMinDelta = 10
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func shouldUpdateDerivedPersonScore(p *Person, imp string, rel int) bool {
+	return p.Importance != imp || p.TaggedAt.IsZero() || absInt(p.Relevance-rel) >= derivedPersonRelevanceMinDelta
+}
+
 // syncDerivedPersonScore updates an unlocked group-only person's importance/relevance from their linked scored chats
-// and live projects when no direct DM/mail chat sets their score.
-func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
+// and live projects when no direct DM/mail chat sets their score. It reports whether meta.json was written.
+func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 	p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 		if p.Locked || p.Status == "ignored" {
 			return false
@@ -402,7 +505,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
 		if !ok || fromDirect {
 			return false
 		}
-		if p.Importance == imp && p.Relevance == rel && !p.TaggedAt.IsZero() {
+		if !shouldUpdateDerivedPersonScore(p, imp, rel) {
 			return false
 		}
 		p.Importance, p.Relevance, p.TaggedAt = imp, rel, now
@@ -410,7 +513,9 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) {
 	})
 	if written && p != nil {
 		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		return true
 	}
+	return false
 }
 
 // automatedSender matches mail addresses of notifications and newsletters (only the inbox is read, so a reply of

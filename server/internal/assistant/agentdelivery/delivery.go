@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -58,11 +60,19 @@ func DeliverWake(ctx context.Context, e db.SessionWork, kind string, now time.Ti
 	}
 	attempt := max(e.Retries, e.Wakes)
 	if err := send(ctx, WakeID(e, kind)); err != nil {
+		deadTerminal := assistantwire.DeadTerminalRefusal(err)
 		update(func(latest db.SessionWork, ok bool) (db.SessionWork, bool) {
 			if !sameActiveTurn(latest, ok, e.TurnAt) {
 				return db.SessionWork{}, false
 			}
 			next := e
+			if deadTerminal {
+				// The agent/terminal is gone, so replaying this wake two minutes later cannot help. Keep the attempt
+				// counters as they were and disarm both wake timestamps; the same CAS check above still protects a
+				// concurrent cancellation, deferral, retirement or newer turn (#42881).
+				next.WakeAt, next.Work.WakeAt = nil, time.Time{}
+				return next, true
+			}
 			at := now.Add(2 * time.Minute).UTC()
 			next.WakeAt, next.Work.WakeAt = &at, at
 			if kind == "woke" {
@@ -109,7 +119,24 @@ func RetiredRetry(c proto.Session, e db.SessionWork, failure string, rateLimited
 	e.WakeAt, e.InteractionID = nil, ""
 	e.Retries, e.Wakes = 0, 0
 	e.RateLimitRetries, e.RateLimitLauncher = 0, ""
+	e.OwnerContinued = false
 	return e, true
+}
+
+// WorkSendWait returns the send timeout for session sid on its machine.
+func WorkSendWait(row proto.Session, ok bool, sid string) time.Duration {
+	if ok {
+		if row.CanRefreshTerminalLauncher() {
+			return proto.LauncherRefreshSendWait
+		}
+		if row.Agent == "agy" {
+			return 2 * time.Minute
+		}
+	}
+	if strings.HasPrefix(sid, "agy-") {
+		return 2 * time.Minute
+	}
+	return 30 * time.Second
 }
 
 // ClearWake resets pending wake scheduling and transient attempt counters on e.

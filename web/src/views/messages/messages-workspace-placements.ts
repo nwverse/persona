@@ -1,8 +1,13 @@
 // Pure runtime projection for `core/messages.workspace-toolbar` (#28869 Phase 5-4).
-// Reconciles the six server-recommended Messages header and collaboration thread controls against
+// Reconciles the server-recommended Messages header and collaboration thread controls against
 // `usePublicUIPlacements` under Option A per-client scopes (`web:regular` / `web:compact`) with zero-surprise fallback.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import {
+  releasedSpecFromDefaults,
+  resolveRegionPlacements,
+  type ReleasedRegionSpec,
+} from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -17,6 +22,12 @@ export const MESSAGES_COLLABORATION_MENTIONS =
   "core/messages.collaboration-mentions" satisfies WebUIPlacementEntryID;
 export const MESSAGES_COLLABORATION_QUARANTINE =
   "core/messages.collaboration-quarantine" satisfies WebUIPlacementEntryID;
+export const MESSAGES_COLLABORATION_NEXT_ROUND =
+  "core/messages.collaboration-next-round" satisfies WebUIPlacementEntryID;
+export const MESSAGES_COLLABORATION_CHAIR_ADVICE =
+  "core/messages.collaboration-chair-advice" satisfies WebUIPlacementEntryID;
+export const MESSAGES_COLLABORATION_RESULT_LINKS =
+  "core/messages.collaboration-result-links" satisfies WebUIPlacementEntryID;
 
 export const messagesWorkspaceToolbarPlacementBinding = {
   region: MESSAGES_WORKSPACE_TOOLBAR_REGION,
@@ -27,6 +38,9 @@ export const messagesWorkspaceToolbarPlacementBinding = {
     [MESSAGES_SETTINGS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [MESSAGES_COLLABORATION_MENTIONS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [MESSAGES_COLLABORATION_QUARANTINE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [MESSAGES_COLLABORATION_NEXT_ROUND]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [MESSAGES_COLLABORATION_CHAIR_ADVICE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
+    [MESSAGES_COLLABORATION_RESULT_LINKS]: { defaultVisibility: "hidden" as UIPlacementVisibility },
   },
 } as const;
 
@@ -64,9 +78,14 @@ const BUNDLED_VISIBILITY: Readonly<Record<MessagesWorkspaceToolbarEntryID, UIPla
   [MESSAGES_SETTINGS]: "pinned",
   [MESSAGES_COLLABORATION_MENTIONS]: "pinned",
   [MESSAGES_COLLABORATION_QUARANTINE]: "pinned",
+  [MESSAGES_COLLABORATION_NEXT_ROUND]: "hidden",
+  [MESSAGES_COLLABORATION_CHAIR_ADVICE]: "hidden",
+  [MESSAGES_COLLABORATION_RESULT_LINKS]: "hidden",
 };
 
-const EMPTY_HIDDEN: ReadonlySet<MessagesWorkspaceToolbarEntryID> = new Set<MessagesWorkspaceToolbarEntryID>();
+const BUNDLED_HIDDEN: ReadonlySet<MessagesWorkspaceToolbarEntryID> = new Set(
+  ALL_ENTRIES.filter((id) => BUNDLED_VISIBILITY[id] === "hidden"),
+);
 
 export interface ProjectedMessagesWorkspaceToolbar {
   pinned: readonly MessagesWorkspaceToolbarEntryID[];
@@ -79,36 +98,41 @@ export interface ProjectedMessagesWorkspaceToolbar {
 }
 
 const BUNDLED_RESULT: ProjectedMessagesWorkspaceToolbar = {
-  pinned: ALL_ENTRIES,
+  pinned: ALL_ENTRIES.filter((id) => BUNDLED_VISIBILITY[id] === "pinned"),
   more: [],
-  hidden: EMPTY_HIDDEN,
+  hidden: BUNDLED_HIDDEN,
   visibility: BUNDLED_VISIBILITY,
   headerPinned: BUNDLED_HEADER_PINNED,
   headerMore: [],
 };
+
+export function releasedMessagesWorkspaceToolbarSpec(): ReleasedRegionSpec<MessagesWorkspaceToolbarEntryID> {
+  return releasedSpecFromDefaults(
+    MESSAGES_WORKSPACE_TOOLBAR_REGION,
+    "overflow",
+    ALL_ENTRIES,
+    BUNDLED_VISIBILITY,
+  );
+}
 
 export function projectMessagesWorkspaceToolbar(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedMessagesWorkspaceToolbar {
   if (!placements) return BUNDLED_RESULT;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === MESSAGES_WORKSPACE_TOOLBAR_REGION);
-  if (!bucket) return BUNDLED_RESULT;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedMessagesWorkspaceToolbarSpec());
+  if (!resolved.fromServerResolved && !resolved.hasBucket) return BUNDLED_RESULT;
 
   const rawPinned: MessagesWorkspaceToolbarEntryID[] = [];
   const rawMore: MessagesWorkspaceToolbarEntryID[] = [];
-  for (const entry of bucket.entries ?? []) {
-    if (!entry.binding?.hosts.includes("web") || !KNOWN_ENTRIES.has(entry.id)) continue;
+  for (const entry of resolved.entries) {
+    if (!KNOWN_ENTRIES.has(entry.id)) continue;
     const id = entry.id as MessagesWorkspaceToolbarEntryID;
     if (entry.visibility === "pinned") rawPinned.push(id);
     else if (entry.visibility === "more") rawMore.push(id);
   }
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
+  const cap = resolved.limit !== undefined && resolved.limit >= 0 ? resolved.limit : undefined;
   const pinned = cap !== undefined ? rawPinned.slice(0, cap) : rawPinned;
   const spilled = cap !== undefined ? rawPinned.slice(cap) : [];
   const more = [...spilled, ...rawMore];
@@ -135,6 +159,6 @@ export function projectMessagesWorkspaceToolbar(
     visibility,
     headerPinned: pinned.filter((id): id is MessagesHeaderActionID => HEADER_SET.has(id)),
     headerMore: more.filter((id): id is MessagesHeaderActionID => HEADER_SET.has(id)),
-    limit: bucket.limit,
+    limit: resolved.limit,
   };
 }

@@ -24,9 +24,6 @@ export const PACKAGES = addPackageAliases({
   'persona-paseo-runtime': ['paseo/package.json', 'paseo/bridge.mjs', 'paseo/lib/*.js', 'runtime-sdk/package.json', 'runtime-sdk/index.js', 'runtime-sdk/lib/*.js'],
 })
 
-/** A package name, as personad takes it. */
-export const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
-
 /** Bounds a package (all its files), as personad does. */
 export const MAX_SIZE = 8 << 20
 

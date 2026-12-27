@@ -52,7 +52,7 @@ fun Interaction.askWords(): CoreText? {
     fun literal(text: String?) = text?.replace(Whitespace, " ")?.trim()?.takeIf(String::isNotEmpty)?.take(AskMax)?.let(CoreText::plain)
     fun words(text: String?) = text?.let(::plainMarkdown)?.replace(Whitespace, " ")?.trim()?.takeIf(String::isNotEmpty)?.take(AskMax)?.let(CoreText::plain)
     return when (kind) {
-        "question" -> words(questions?.firstOrNull()?.question?.takeIf(String::isNotBlank) ?: summary)
+        "question" -> words(firstQuestionPrompt() ?: summary)
         // A command keeps its backticks, underscores and stars: only its whitespace is folded into one line. With nothing to go on, the tool's name.
         "permission" -> if (summary.isNullOrBlank() && toolInput == null) toolDisplayName(toolName)?.let(CoreText::plain)
         else permissionSummary().text.let { text ->

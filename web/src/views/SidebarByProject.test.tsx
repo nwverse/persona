@@ -3,6 +3,7 @@
 // the app names it, with its online state, its spaces inside (same-named ones told apart by their parent folder), and
 // Agent rows that leave out the computer their heading already says.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -17,7 +18,7 @@ import { SESSIONS_AGENTS_ONLY_FEATURE } from "../lib/runtime-list";
 import { SESSIONS_CATALOG_FEATURE } from "../lib/session-groups";
 import { listPair } from "../lib/session-list";
 import type { Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 class FakeSocket {
@@ -97,6 +98,7 @@ beforeAll(() => loadPages(), 60_000);
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);

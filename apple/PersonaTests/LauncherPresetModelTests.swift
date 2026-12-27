@@ -54,6 +54,24 @@ struct LauncherPresetModelTests {
         #expect(!ext.isBuiltin && ext.title == "示例网关 · 团队" && ext.displayName == nil && ext.signupURL == nil && ext.auth == nil)
     }
 
+    @Test func groupedPresetsCollapseIntoOneRowAndKeepTheirVariants() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/launchers/presets", json: #"""
+        {"presets":[
+          {"id":"builtin/volcengine","plugin":"builtin","group":"volcengine","group_name":"火山方舟","group_description":"按量付费和套餐使用各自独立的 Key","variant_name":"按量付费","name":"Volcengine Ark","display_name":"火山方舟","kind":"launcher","base_url":"https://ark.example.com/api/compatible"},
+          {"id":"builtin/volcengine-coding","plugin":"builtin","group":"volcengine","variant_name":"Coding Plan","name":"Volcengine Ark Coding Plan","display_name":"火山方舟 Coding Plan","kind":"launcher","base_url":"https://ark.example.com/api/coding"},
+          {"id":"builtin/volcengine-agent","plugin":"builtin","group":"volcengine","variant_name":"Agent Plan","name":"Volcengine Ark Agent Plan","display_name":"火山方舟 Agent Plan","kind":"launcher","base_url":"https://ark.example.com/api/plan"}
+        ]}
+        """#)
+        let m = make(hub)
+        await m.load()
+        #expect(m.groups.count == 1)
+        let g = try #require(m.groups.first)
+        #expect(g.isGroup && g.title == "火山方舟" && g.detail == "按量付费和套餐使用各自独立的 Key")
+        #expect(g.presets.map(\.variantTitle) == ["按量付费", "Coding Plan", "Agent Plan"])
+        #expect(g.presets[0].group == "volcengine")
+    }
+
     @Test func anOlderHubHasNoPresets() async {
         let hub = FakeHub() // no route: 404, like a hub from before the plugin base
         let m = make(hub)

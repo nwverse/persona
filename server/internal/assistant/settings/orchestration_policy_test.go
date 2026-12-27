@@ -167,7 +167,7 @@ func TestValidateOrchestrationPolicyHTTP(t *testing.T) {
 	}
 }
 
-func TestValidateOrchestrationPolicyToolWriteBlocksAutonomous(t *testing.T) {
+func TestValidateOrchestrationPolicyToolWrite(t *testing.T) {
 	for _, policy := range []string{OrchestrationGuided, "model_led", "MODEL_LED", " model_led "} {
 		got, err := ValidateOrchestrationPolicyToolWrite(json.RawMessage(`"` + policy + `"`))
 		if err != nil || got != OrchestrationGuided {
@@ -175,17 +175,18 @@ func TestValidateOrchestrationPolicyToolWriteBlocksAutonomous(t *testing.T) {
 		}
 	}
 
-	if got, err := ValidateOrchestrationPolicyToolWrite(json.RawMessage(`"autonomous"`)); err == nil || got != "" {
-		t.Fatalf("tool write autonomous must be refused: got=%q err=%v", got, err)
-	} else {
-		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			if msg := i18n.Localize(err, lang); strings.TrimSpace(msg) == "" {
-				t.Fatalf("empty localized autonomous_owner_settings_only for lang=%s", lang)
-			}
+	if got, err := ValidateOrchestrationPolicyToolWrite(json.RawMessage(`"autonomous"`)); err != nil || got != OrchestrationAutonomous {
+		t.Fatalf("tool write autonomous must be accepted for owner confirmation card: got=%q err=%v", got, err)
+	}
+
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		card := OrchestrationPolicyCardText(lang, OrchestrationGuided, OrchestrationAutonomous)
+		if !strings.Contains(card, OrchestrationGuided+" -> "+OrchestrationAutonomous) {
+			t.Fatalf("card text missing transition for lang=%s: %q", lang, card)
 		}
 	}
 
-	for _, bad := range []string{`""`, `null`, `true`, `123`, `"invalid"`} {
+	for _, bad := range []string{`""`, `null`, `true`, `123`, `"invalid"`, `"AUTONOMOUS"`, `" autonomous"`} {
 		if got, err := ValidateOrchestrationPolicyToolWrite(json.RawMessage(bad)); err == nil || got != "" {
 			t.Fatalf("tool write invalid %s: got=%q err=%v", bad, got, err)
 		}
@@ -267,7 +268,8 @@ func TestRetireStoredModelLed(t *testing.T) {
 	}
 	var audit struct{ Operation, Setting, Before, After string }
 	if ix := audited.records[0]; json.Unmarshal(ix.ToolInput, &audit) != nil || ix.ID != "ix_retire" || ix.Summary != ModelLedRetirementSummary ||
-		audit.Operation != ModelLedRetirementOperation || audit.Setting != OrchestrationPolicyKey || audit.Before != " Model_Led " || audit.After != OrchestrationGuided {
+		audit.Operation != ModelLedRetirementOperation || audit.Setting != OrchestrationPolicyKey || audit.Before != " Model_Led " || audit.After != OrchestrationGuided ||
+		ix.SessionTitle != "Persona" || !ix.Titles.Own {
 		t.Fatalf("audit record %+v: %s", ix, ix.ToolInput)
 	}
 	failing := &retireHistoryStore{retireStore: retireStore{values: map[string]json.RawMessage{"assistant": json.RawMessage(doc)}}, insertErr: errors.New("down")}
@@ -282,5 +284,21 @@ func TestRetireStoredModelLed(t *testing.T) {
 	}
 	if moved, err := RetireStoredModelLed(t.Context(), &retireStore{values: map[string]json.RawMessage{}}, "assistant", newID, t.Logf); moved || err != nil {
 		t.Fatalf("nothing stored: moved %v (%v)", moved, err)
+	}
+}
+
+func TestPromptSlimCatalogDefaults(t *testing.T) {
+	for _, key := range []string{PromptRuntimeSlimKey, PromptContextDedupKey} {
+		entry := ManagerEntry(key, []string{"get", "set"})
+		aboutLower := strings.ToLower(entry.About)
+		if !strings.Contains(aboutLower, "on by default") || !strings.Contains(aboutLower, "false") || !strings.Contains(entry.Value, "default true") {
+			t.Fatalf("%s catalog does not reflect default-on with explicit false opt-out: About=%q Value=%q", key, entry.About, entry.Value)
+		}
+	}
+	for _, key := range []string{PromptWorkerSlimKey, ScheduleConclusionRelayKey, ScheduleLauncherFallbackKey} {
+		entry := ManagerEntry(key, []string{"get", "set"})
+		if !strings.Contains(strings.ToLower(entry.About), "off by default") {
+			t.Fatalf("%s catalog should remain off by default: About=%q", key, entry.About)
+		}
 	}
 }

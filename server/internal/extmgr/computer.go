@@ -130,26 +130,19 @@ func (h *Manager) cua() cuaSettings { return h.machineExtension(cuaExtensionID) 
 
 // machineExtension is a built-in plugin that is turned on per Mac (cua, ego): on or not, its Macs, whether to ask first.
 func (h *Manager) machineExtension(id string) cuaSettings {
-	if h.extensions == nil || h.extensions.reg == nil {
-		return cuaSettings{}
-	}
-	// A snapshot, not the registry's shared *Extension: SetEnabled and SetConfig write its record under the
-	// registry lock while tells and refreshes read it here.
-	p := h.extensions.reg.Snapshot(id)
-	if p == nil || !p.Record.Enabled {
-		return cuaSettings{}
-	}
-	s := cuaSettings{On: true}
-	_ = json.Unmarshal(h.extensions.reg.Config(p), &s)
+	var s cuaSettings
+	s.On = h.deviceSettings(id).read(&s)
 	return s
 }
 
-// operable: the plugin is on and m is a Mac (the only kind Cua Driver runs on here).
+// operable: the plugin is on, m is a Mac (the only kind Cua Driver runs on here), the computer-use module is in this
+// hub's switch, and m's node advertises cua when it advertises programs at all (a trimmed node omits it; an empty
+// builtin_programs list is a legacy node and keeps the call path).
 func (h *Manager) operable(m *Machine) bool {
 	m.mu.Lock()
 	goos := m.info.OS
 	m.mu.Unlock()
-	return h.cua().On && goos == "darwin"
+	return h.cua().On && goos == "darwin" && h.programModuleOn(cuaExtensionID) && h.nodeAdvertisesBuiltin(m, cuaExtensionID)
 }
 
 // computerOf is m's proto.Machine.Computer: nil unless the plugin is on and m is a Mac; else the last status the node
@@ -160,7 +153,7 @@ func (h *Manager) computerOf(m *Machine) *proto.Computer {
 	m.mu.Lock()
 	darwin, last := m.info.OS == "darwin", m.computer
 	m.mu.Unlock()
-	if !s.On || !darwin {
+	if !s.On || !darwin || !h.programModuleOn(cuaExtensionID) || !h.nodeAdvertisesBuiltin(m, cuaExtensionID) {
 		return nil
 	}
 	c := proto.Computer{}
@@ -262,56 +255,26 @@ func (h *Manager) putComputer(w http.ResponseWriter, r *http.Request, m *Machine
 		return
 	}
 	if in.Enabled != nil {
-		if err := h.setExtensionMachine(r.Context(), cuaExtensionID, m.cfg.ID, *in.Enabled); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "machines", m.cfg.ID, *in.Enabled); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 	}
 	if in.NoAutoLock != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] no auto lock %v", m.cfg.ID, *in.NoAutoLock)
 	}
 	if in.ScreenX264 != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] live screen x264 %v", m.cfg.ID, *in.ScreenX264)
 	}
 	writeJSON(w, i18n.ComputerStatus(h.requestLang(r), h.refreshComputer(r.Context(), m)))
-}
-
-// setExtensionMachine turns a per-Mac plugin on or off for a machine: its config's machines (the machine page's switch,
-// the same as the plugin page's).
-func (h *Manager) setExtensionMachine(ctx context.Context, extension, machine string, on bool) error {
-	return h.setExtensionList(ctx, extension, "machines", machine, on)
-}
-
-// setExtensionList puts machine in, or takes it out of, the plugin's machine list key.
-func (h *Manager) setExtensionList(ctx context.Context, extension, key, machine string, on bool) error {
-	reg := h.extensions.reg
-	p := reg.Snapshot(extension)
-	if p == nil {
-		return i18n.ErrEnglish("hub-computer.err_no_extension", i18n.Args{"extension": extension})
-	}
-	cfg := map[string]any{}
-	saved, revision := reg.ConfigSnapshot(p)
-	_ = json.Unmarshal(p.Schema.Effective(saved), &cfg)
-	var list []string
-	if raw, err := json.Marshal(cfg[key]); err == nil {
-		_ = json.Unmarshal(raw, &list)
-	}
-	list = slices.DeleteFunc(list, func(id string) bool { return id == machine })
-	if on {
-		list = append(list, machine)
-	}
-	cfg[key] = list
-	raw, _ := json.Marshal(cfg)
-	_, err := reg.SaveConfig(ctx, extension, raw, "app", true, revision)
-	return err
 }
 
 // postComputerJob: POST /api/v1/machines/{mid}/computer/{install|grant|cancel}, the machine page's "Install Cua
@@ -382,9 +345,17 @@ func (h *Manager) writeComputerBodyErr(w http.ResponseWriter, r *http.Request, e
 // ---- the assistant's tools ----
 // Tool diagnostics below are model instructions and raw runtime output, not client interface copy.
 
-// computerTools are the assistant's tools while the plugin is on for some machine.
+// computerTools are the assistant's tools while the plugin is on for some machine and at least one configured Mac
+// can serve cua (module on and not a trimmed node that omits the program).
 func (h *Manager) computerTools() []proto.Tool {
-	if s := h.cua(); !s.On || len(s.Machines) == 0 {
+	if !h.programModuleOn(cuaExtensionID) {
+		return nil
+	}
+	s := h.cua()
+	if !s.On || len(s.Machines) == 0 {
+		return nil
+	}
+	if !h.builtinProgramAvailableOnConfigured(cuaExtensionID, s.Machines) {
 		return nil
 	}
 	return []proto.Tool{mcpTool("computer_state"), mcpTool("computer_run")}
@@ -394,6 +365,8 @@ func isComputerTool(name string) bool { return name == "computer_state" || name 
 
 // computerMost: the most of a tool's JSON the model gets back (a window's tree runs long; it can narrow with query).
 const computerMost = 60000
+
+var computerInputGuard = protectedapps.NewInputGuard()
 
 // callComputerTool runs computer_state or computer_run for the assistant's conversation sessionID.
 func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, args json.RawMessage) proto.ToolResult {
@@ -427,6 +400,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+	var reads *screenReads      // what this call read of the screen is read once (computer_reads.go)
 	if name == "computer_run" { // a fill's references: computer_secrets.go
 		if a.Script != "" && len(h.scriptSecretRefs(a.Script)) > 0 {
 			return proto.TextResult(`Nothing was filled: a script cannot take secret references; give steps, with {"secret": "op://…"} in a type_text or set_value step`, true)
@@ -443,6 +417,8 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			return h.callComputerWithSecrets(ctx, m, sessionID, computerFillCall{app: a.App, pid: a.PID, win: a.WindowID,
 				steps: a.Steps, observe: a.Observe, delay: b.Delay}, refs)
 		}
+		reads = newScreenReads(h, m)
+		ctx = reads.with(ctx)
 	}
 	session := cuaConversationLabel(sessionID)
 	lcu := h.callBackend(m) == "lcu"
@@ -518,6 +494,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return proto.TextResult(protectedapps.UnreadableScript, true)
 	}
 	var known []protectedapps.App
+	var lastLook *protectedapps.Look
 	// guard checks this call, or one of its steps alone, on the Mac as it is now (protectedapps.Look.Check). LCU asks
 	// before touching any app, and those questions are refused for these (computer_lcu.go): it only checks names here.
 	guard := func(string, map[string]any) protectedapps.Verdict { return protectedapps.Verdict{} }
@@ -531,7 +508,8 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	} else {
 		guard = func(tool string, in map[string]any) protectedapps.Verdict {
 			raw, _ := json.Marshal(in)
-			look := h.protectedLook(ctx, m, known)
+			look := h.protectedLook(ctx, m, nil)
+			lastLook = look
 			v := look.Check(m.name(), tool, raw)
 			known = look.Apps()
 			return v
@@ -542,6 +520,20 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return proto.TextResult(v.Why, true)
 	}
 	if v := guard(tool, in); v.Why != "" {
+		return refuse(v)
+	}
+	// A declined card must not advance the input history. Scope it to this
+	// machine as well as the conversation, including when labels coincide.
+	key := ""
+	if sessionID != "" {
+		// The driver label is abbreviated and may collide across conversations.
+		key = cuaKey(m.cfg.ID, sessionID)
+	}
+	rawIn, err := json.Marshal(in)
+	if err != nil {
+		return proto.TextResult("invalid computer input", true)
+	}
+	if v := computerInputGuard.CheckCallDryRun(m.name(), key, tool, rawIn, lastLook); v.Why != "" {
 		return refuse(v)
 	}
 	what := computerSummary(h.userLang(), m.name(), tool, a.Script, a.Steps)
@@ -555,9 +547,13 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return declined(computerLogWhat(tool, a.Script, a.Steps), r)
 	}
 	if asked || h.cua().Confirm { // a card may have waited minutes: look again
+		reads.newEpoch() // at the Mac as it is now, not as it was before the card
 		if v := guard(tool, in); v.Why != "" {
 			return refuse(v)
 		}
+	}
+	if v := computerInputGuard.CheckCall(m.name(), key, tool, rawIn, lastLook); v.Why != "" {
+		return refuse(v)
 	}
 	start := time.Now()
 	var res *proto.ComputerResult
@@ -567,10 +563,12 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		callMore = map[string]any{"diff": true}
 	}
 
-	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) {
-		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, callMore, func(step json.RawMessage) protectedapps.Verdict {
+	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
+		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
+			reads.newEpoch() // the step before it ran: the screen may have changed
 			return guard("run_steps", map[string]any{"steps": []json.RawMessage{step}})
-		})
+		}
+		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, callMore, oneByOne)
 	} else {
 		res, err = h.computerCallMore(ctx, m, session, sessionID, tool, in, callMore)
 	}

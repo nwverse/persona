@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act, StrictMode, type ReactNode } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ManagerList } from "../lib/managers";
@@ -46,7 +47,7 @@ let root: Root;
 let reads: string[];
 let store: typeof import("../lib/store");
 let gate: typeof import("../lib/first-screen-gate");
-let sidebar: typeof import("./Sidebar");
+let sidebar: typeof import("./shell/navigation/Sidebar");
 let i18n: typeof import("../i18n");
 let answerTail: (() => void) | undefined;
 let tailPending: Promise<void> | undefined;
@@ -142,7 +143,7 @@ beforeAll(async () => {
     import("../lib/store"),
     import("../lib/first-screen-gate"),
     import("../lib/agents-display"),
-    import("./Sidebar"),
+    import("./shell/navigation/Sidebar"),
     import("../App"),
   ]);
 }, 60_000);
@@ -150,13 +151,14 @@ beforeAll(async () => {
 beforeEach(async () => {
   vi.resetModules();
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   sessionStorage.clear();
   localStorage.setItem("persona.agentGrouping", "state");
   history.replaceState(null, "", "/persona");
   i18n = await import("../i18n");
   await i18n.initI18n(i18n.SOURCE_LANG);
   [store, gate, sidebar] = await Promise.all([
-    import("../lib/store"), import("../lib/first-screen-gate"), import("./Sidebar"),
+    import("../lib/store"), import("../lib/first-screen-gate"), import("./shell/navigation/Sidebar"),
   ]);
   const { seedAgentsDisplay } = await import("../lib/agents-display");
   seedAgentsDisplay(agentsDisplay);
@@ -370,13 +372,14 @@ describe("the complete catalog on the main first screen", () => {
       const at = "2026-01-01T00:00:00Z";
       return <HandoverDialog open todo={{ id: "demo", title: "Example", created_at: at, updated_at: at }} machines={[]} onClose={noop} />;
     }],
-    ["recording handoff", async () => {
-      const { useRecordingHandoff } = await import("../modules/recording/RecordingHandoff");
-      function RecordingHandoff() {
-        useRecordingHandoff(undefined, true);
+    // a module's page reads the roster through the same hook (modules/recording/RecordingHandoff.test.tsx)
+    ["module page", async () => {
+      const { useCompleteAgentSessions } = await import("../lib/sessions");
+      function ModulePage() {
+        useCompleteAgentSessions(true);
         return null;
       }
-      return <RecordingHandoff />;
+      return <ModulePage />;
     }],
   ];
 
@@ -472,5 +475,21 @@ describe("the complete catalog on the main first screen", () => {
     await act(async () => answerTail!());
     expect(selection()).toBe(`${working} 2`);
     expect(host.textContent).not.toContain(i18n.t("sidebar.loading"));
+  });
+});
+
+describe("the pinned Agents' button in the Labs sidebar layout (#39431)", () => {
+  it("lists a pinned Agent beyond the first page, as the default sidebar does", async () => {
+    writeSidebarDerivedNav(true);
+    localStorage.setItem("persona.sidebarPrimaryTab", "local");
+    hub({ pinned: true });
+    await mountSidebar();
+    await hello(pagingFeatures);
+    const chip = host.querySelector<HTMLButtonElement>("[data-pinned-quick]");
+    expect(chip).not.toBeNull();
+    await act(async () => chip!.click());
+    await flush();
+    const items = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent);
+    expect(items).toEqual([expect.stringContaining(summary.title), expect.stringContaining(tail.title)]);
   });
 });

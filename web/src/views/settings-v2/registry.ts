@@ -1,10 +1,13 @@
 // Settings v2 information architecture registry (#23352, #24153, #28869):
-// - 18 categories across 4 groups, matching SETTINGS_CATEGORY_GROUPS
+// - 19 categories across 4 groups, matching SETTINGS_CATEGORY_GROUPS
 // - Zero compound "A & B" / "与" labels; zero group/item name collisions
 import { readModuleSwitches } from "../../core/module-switch";
 import { t } from "../../i18n";
+import { localUILabChoice } from "../../lib/labs-catalog";
+import { resolveFeaturePlacement, type NamedFeatureSettingsTargetId } from "../../lib/settings/feature-targets";
 import { hasModifiedAppearancePreferences, hasModifiedGeneralPreferences, hasModifiedShortcuts } from "../../lib/settings/modified-preferences";
 import { chosen, getSidebarPrefs } from "../../lib/sidebar-pages";
+import type { FeatureDecision } from "../../lib/types";
 import { publicPlacementsSnapshot } from "../../lib/ui-placements-client";
 import {
   resolveSettingsV2Route,
@@ -38,6 +41,7 @@ export interface V2SearchResult {
   integrationSub?: string;
   anchor?: string;
   title: string;
+  target?: NamedFeatureSettingsTargetId;
 }
 
 export const V2_GROUPS: readonly V2GroupMeta[] = [
@@ -47,7 +51,7 @@ export const V2_GROUPS: readonly V2GroupMeta[] = [
   { id: "system", labelKey: "settings-v2.group_system" },
 ];
 
-/** Strictly 18 concise categories: 5 + 5 + 5 + 3. */
+/** Strictly 19 concise categories: 5 + 6 + 5 + 3. */
 export const V2_CATEGORIES: readonly V2CategoryMeta[] = [
   // Preferences (5)
   { id: "general", group: "preferences", icon: "gear", labelKey: "settings-v2.cat_general", hintKey: "settings-v2.hint_general" },
@@ -56,12 +60,13 @@ export const V2_CATEGORIES: readonly V2CategoryMeta[] = [
   { id: "notifications", group: "preferences", icon: "bell", labelKey: "settings-v2.cat_notifications", hintKey: "settings-v2.hint_notifications" },
   { id: "shortcuts", group: "preferences", icon: "keyboard", labelKey: "settings-v2.cat_shortcuts", hintKey: "settings-v2.hint_shortcuts" },
 
-  // Intelligence (5)
+  // Intelligence (6)
   { id: "assistant", group: "intelligence", icon: "spark", labelKey: "settings-v2.cat_assistant", hintKey: "settings-v2.hint_assistant", assistantScoped: true },
   { id: "memory", group: "intelligence", icon: "book", labelKey: "settings-v2.cat_memory", hintKey: "settings-v2.hint_memory", assistantScoped: true },
   { id: "knowledge", group: "intelligence", icon: "filter", labelKey: "settings-v2.cat_knowledge", hintKey: "settings-v2.hint_knowledge", assistantScoped: true },
   { id: "automation", group: "intelligence", icon: "loop", labelKey: "settings-v2.cat_automation", hintKey: "settings-v2.hint_automation", assistantScoped: true },
   { id: "safety", group: "intelligence", icon: "shield", labelKey: "settings-v2.cat_safety", hintKey: "settings-v2.hint_safety", assistantScoped: true },
+  { id: "background-ai", group: "intelligence", icon: "sparkles", labelKey: "settings-v2.cat_background_ai", hintKey: "settings-v2.hint_background_ai", assistantScoped: true },
 
   // Capabilities (5)
   { id: "models", group: "capabilities", icon: "layers", labelKey: "settings-v2.cat_models", hintKey: "settings-v2.hint_models", assistantScoped: true },
@@ -97,6 +102,7 @@ export function groupLabel(group: V2GroupMeta): string {
 /** Extra Settings v2-specific search entries beyond the shared Settings index. */
 export const V2_EXTRA_SEARCH: readonly {
   category: V2CategoryId;
+  integrationSub?: string;
   anchor: string;
   labelKey: string;
   keywordsKey: string;
@@ -113,16 +119,19 @@ export const V2_EXTRA_SEARCH: readonly {
   { category: "skills", anchor: "cli-skills", labelKey: "settings-v2.skills_cli_title", keywordsKey: "settings-v2.search_cli_skills_keywords" },
   { category: "skills", anchor: "saved-prompts", labelKey: "settings-savedprompts.title", keywordsKey: "settings-v2.search_saved_prompts_keywords" },
   { category: "automation", anchor: "admission", labelKey: "settings-admission.title", keywordsKey: "settings-admission.search_keywords" },
+  { category: "automation", integrationSub: "admission", anchor: "admission-global", labelKey: "settings-admission.section_global", keywordsKey: "settings-admission.search_keywords" },
+  { category: "automation", integrationSub: "admission", anchor: "admission-per-machine", labelKey: "settings-admission.section_machines_override", keywordsKey: "settings-admission.search_keywords" },
 ];
 
 const norm = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
 
-/** Live cross-page search across all 17 categories, shared Settings rows, and v2 controls. */
+/** Live cross-page search across all 19 categories, shared Settings rows, and v2 controls. */
 export function searchV2Settings(
   rawQuery: string,
   hasInboxSources?: boolean,
   hasWebShells?: boolean,
   taskWorkspace?: boolean,
+  features?: readonly FeatureDecision[] | null,
 ): { categories: V2CategoryMeta[]; items: V2SearchResult[] } {
   const q = rawQuery.trim().toLocaleLowerCase();
   const compact = norm(rawQuery);
@@ -148,13 +157,14 @@ export function searchV2Settings(
       push({
         key: `${extra.category}/${extra.anchor}/${title}`,
         category: extra.category,
+        integrationSub: extra.integrationSub,
         anchor: extra.anchor,
         title,
       });
     }
   }
 
-  const shared = searchSettings(rawQuery, hasInboxSources, hasWebShells);
+  const shared = searchSettings(rawQuery, hasInboxSources, hasWebShells, features);
   for (const g of shared.groups) {
     const url = new URL(`/settings?tab=${encodeURIComponent(g.tab)}${g.anchor ? `#${encodeURIComponent(g.anchor)}` : ""}`, "https://example.invalid");
     const route = resolveSettingsV2Route(url, { taskWorkspace });
@@ -167,6 +177,7 @@ export function searchV2Settings(
       integrationSub,
       anchor,
       title: g.group,
+      ...(g.target && { target: g.target }),
     });
   }
 
@@ -205,7 +216,9 @@ export function detectModifiedCategories(
       || assistant.stale_todo_owner_after_minutes !== undefined && assistant.stale_todo_owner_after_minutes !== 10080) {
       modified.add("automation");
     }
-    if (typeof assistant.workspace_cleanup_retention === "string" && assistant.workspace_cleanup_retention && assistant.workspace_cleanup_retention !== "24h") {
+    if ((typeof assistant.workspace_cleanup_retention === "string" && assistant.workspace_cleanup_retention && assistant.workspace_cleanup_retention !== "24h")
+      || assistant.workspace_reclaim_on_pr_merged === true
+      || assistant.workspace_reclaim_on_archive === true) {
       modified.add("automation");
     }
     if ((typeof assistant.todos_v2_auto_seen === "string" && assistant.todos_v2_auto_seen !== "all_autonomous")
@@ -216,10 +229,47 @@ export function detectModifiedCategories(
       || (typeof assistant.todos_v2_digest_window_minutes === "number" && assistant.todos_v2_digest_window_minutes !== 0)) {
       modified.add("automation");
     }
-    if (assistant.default_permission_mode && assistant.default_permission_mode !== "default") modified.add("safety");
+    if ((assistant.permission_tier && assistant.permission_tier !== "default")
+      || (assistant.default_permission_mode && assistant.default_permission_mode !== "default")) modified.add("safety");
     if (assistant.owner_reply_approval === true) modified.add("safety");
-    if (assistant.meeting_attendance_default && assistant.meeting_attendance_default !== "off") modified.add("integrations");
+    if (
+      (assistant.meeting_attendance_default && assistant.meeting_attendance_default !== "off")
+      || assistant.meeting_live_explainer === true
+      || (typeof assistant.meeting_live_explainer_context === "string" && assistant.meeting_live_explainer_context.trim() !== "")
+      || assistant.meeting_private_ask_enabled === false
+      || (typeof assistant.meeting_private_ask_mode === "string" && assistant.meeting_private_ask_mode !== "direct")
+    ) modified.add("integrations");
     if (typeof assistant.main_compact_window === "number" && assistant.main_compact_window !== 400_000) modified.add("models");
+  }
+  const decisions = Array.isArray(assistant?.features)
+    ? (assistant.features as FeatureDecision[])
+    : undefined;
+  let sidebarLocalChoice: boolean | null = null;
+  try {
+    sidebarLocalChoice = localUILabChoice("sidebar_keep_place");
+  } catch {
+    // ignore storage failures
+  }
+  const sidebarDecision = decisions?.find((d) => d.id === "sidebar_keep_place");
+  const sidebarHubValue = assistant?.sidebar_keep_place;
+  // An upgraded hub can return the field as null while this browser still keeps a pre-upgrade local choice.
+  // ui-lab-source resolves `raw ?? local ?? channel`, so that local choice stays the effective value until the
+  // hub stores one; it must count as modified even when the decision projection is present (#35626 review).
+  const sidebarLocalWins = typeof sidebarHubValue !== "boolean" && sidebarLocalChoice !== null;
+  const sidebarKeepPlaceModified = sidebarDecision
+    ? sidebarDecision.source === "override" || typeof sidebarHubValue === "boolean" || sidebarLocalWins
+    : typeof sidebarHubValue === "boolean" || sidebarLocalWins;
+  if (sidebarKeepPlaceModified) {
+    const placed = resolveFeaturePlacement("sidebar_keep_place", decisions);
+    modified.add(placed.placement === "advanced" ? placed.target.category : "labs");
+  }
+  const highlightsDecision = decisions?.find((d) => d.id === "agents_highlights");
+  const agentsHighlightsModified = highlightsDecision
+    ? highlightsDecision.source === "override"
+    : assistant?.agents_highlights === true;
+  if (agentsHighlightsModified) {
+    const placed = resolveFeaturePlacement("agents_highlights", decisions);
+    modified.add(placed.placement === "advanced" ? placed.target.category : "labs");
   }
   return modified;
 }

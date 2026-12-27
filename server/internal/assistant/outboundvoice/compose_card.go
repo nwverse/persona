@@ -22,10 +22,13 @@ import (
 const (
 	composeOriginalDraftMaxRunes = 600
 	composeInboxNoteMaxRunes     = 600
+	preSendWarningsMaxItems      = 4
+	preSendWarningsMaxItemRunes  = 200
+	preSendWarningsMaxTotalRunes = 600
 )
 
 // ValidateMessageSendPurpose validates the optional purpose field on message_send
-// (inform, ask, review, signoff) without accepting arbitrary strings.
+// (inform, ask, review, signoff, handoff) without accepting arbitrary strings.
 func ValidateMessageSendPurpose(raw string) (visiblewrite.IntentPurpose, error) {
 	if !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
 		return visiblewrite.IntentPurpose{}, errors.New("purpose must be valid UTF-8")
@@ -36,7 +39,7 @@ func ValidateMessageSendPurpose(raw string) (visiblewrite.IntentPurpose, error) 
 	}
 	p, ok := visiblewrite.ParseIntentPurpose(trimmed)
 	if !ok || p == visiblewrite.PurposeProposalReview {
-		return visiblewrite.IntentPurpose{}, fmt.Errorf("invalid purpose %q: must be one of inform, ask, review, signoff", trimmed)
+		return visiblewrite.IntentPurpose{}, fmt.Errorf("invalid purpose %q: must be one of inform, ask, review, signoff, handoff", trimmed)
 	}
 	return p, nil
 }
@@ -182,6 +185,53 @@ func PrependSummaryHint(lang i18n.Lang, summary, hint string) string {
 	return hint + "\n\n" + summary
 }
 
+// FormatPreSendWarningsHint formats sender-only pre-send warnings into a single bounded,
+// localized read-only notice line for message_send approval cards. It strips control and
+// invisible format characters, flattens newlines/tabs into spaces, clips each item to 200
+// runes, deduplicates, keeps at most 4 items, and bounds the formatted line to 600 runes.
+// Returns "" when no non-empty warnings remain.
+func FormatPreSendWarningsHint(lang i18n.Lang, warnings []string) string {
+	if len(warnings) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, min(len(warnings), preSendWarningsMaxItems))
+	items := make([]string, 0, min(len(warnings), preSendWarningsMaxItems))
+	for _, raw := range warnings {
+		if len(items) >= preSendWarningsMaxItems {
+			break
+		}
+		clean := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+			if r == '\n' || r == '\r' || r == '\t' || r == '\u2028' || r == '\u2029' {
+				return ' '
+			}
+			if unicode.Is(unicode.Cf, r) || unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, strings.TrimSpace(raw))), " ")
+		if clean == "" {
+			continue
+		}
+		if label, ok := visiblewrite.DecodeMissingRefNotice(clean); ok {
+			clean = i18n.T(lang, "assistant-outbound.compose_missing_ref_warning", i18n.Args{"label": label})
+		}
+		clean = clipComposeRunes(clean, preSendWarningsMaxItemRunes)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		items = append(items, clean)
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	sep := i18n.T(lang, "assistant-outbound.compose_pre_send_warnings_sep")
+	formatted := i18n.T(lang, "assistant-outbound.compose_pre_send_warnings", i18n.Args{
+		"warnings": strings.Join(items, sep),
+	})
+	return clipComposeRunes(formatted, preSendWarningsMaxTotalRunes)
+}
+
 // AttachComposeInboxAnnotations clones wireReport (NEVER mutating TelemetryLintReport) and attaches
 // the collapsed Original Draft soft hint (when composed & changed) plus non-blocking inline hints
 // to both wireReport.SoftHints and the Inbox suggestion note (bounded to 600 runes).
@@ -296,14 +346,37 @@ func clipComposeRunes(s string, maxRunes int) string {
 func FormatAsyncPendingMessageSendJSON(cardID string) string {
 	raw, _ := json.Marshal(struct {
 		Pending         bool   `json:"pending"`
+		InteractionID   string `json:"interaction_id"`
 		PendingActionID string `json:"pending_action_id"`
 		Status          string `json:"status"`
 		Message         string `json:"message"`
 	}{
 		Pending:         true,
+		InteractionID:   cardID,
 		PendingActionID: cardID,
 		Status:          "pending_approval",
-		Message:         "Approval card is being prepared and will be posted for owner confirmation. Do not retry message_send; a later message will report the owner's decision.",
+		Message:         "Approval card is being prepared and will be posted for owner confirmation. Do not retry message_send; a later message will report the owner's decision, or withdraw it with ask_user_withdraw if obsolete.",
+	})
+	return string(raw)
+}
+
+// FormatCoalescedPendingMessageSendJSON builds the coalesced non-blocking JSON response when
+// a same-origin active message_send card with identical target and payload already exists.
+func FormatCoalescedPendingMessageSendJSON(cardID string) string {
+	raw, _ := json.Marshal(struct {
+		Pending         bool   `json:"pending"`
+		InteractionID   string `json:"interaction_id"`
+		PendingActionID string `json:"pending_action_id"`
+		Status          string `json:"status"`
+		Coalesced       bool   `json:"coalesced"`
+		Message         string `json:"message"`
+	}{
+		Pending:         true,
+		InteractionID:   cardID,
+		PendingActionID: cardID,
+		Status:          "pending_approval",
+		Coalesced:       true,
+		Message:         "An identical message_send approval card is already pending for owner confirmation. Do not retry message_send; wait for the owner's decision or withdraw it with ask_user_withdraw if obsolete.",
 	})
 	return string(raw)
 }
@@ -393,11 +466,143 @@ func ResolveMessageSendOptionForApproval(prepOptions []assistantwire.InboxOutbou
 				matches++
 			}
 		}
-		if chosen == nil || chosen.Disabled || chosen.Identity != connectorwire.OutboundIdentityBot || matches != 1 {
+		if chosen == nil || chosen.Disabled || chosen.Identity != connectorwire.OutboundIdentityBot || IsBotInviteOption(*chosen) || IsGroupBotKey(chosen.Key) || matches != 1 {
 			return nil, errInvalidSender
 		}
 	}
 	return chosen, nil
+}
+
+// ApplyFrozenMessageSendText applies a composed rewrite when frozen changed the baseline editable text,
+// returning the updated wire text, prepared message, and whether the compose rewrite applied.
+func ApplyFrozenMessageSendText(
+	prepared outboundtext.Message,
+	mentions []outboundtext.Mention,
+	origText string,
+	composed bool,
+	finalText string,
+) (string, outboundtext.Message, bool) {
+	return ApplyFrozenOrDegradedMessageSendText(prepared, mentions, origText, composed, false, finalText)
+}
+
+// ApplyFrozenOrDegradedMessageSendText applies an adopted composed rewrite, or—only when the
+// caller supplied no surviving draft text after ingress sanitization—an explicit-intent plain
+// degraded draft when composition fell back without adopting a candidate (composedApplied stays
+// false for degraded drafts). For channel-aware non-IM surfaces (such as email or web_publish),
+// use ApplyFrozenOrDegradedMessageSendTextForChannel.
+func ApplyFrozenOrDegradedMessageSendText(
+	prepared outboundtext.Message,
+	mentions []outboundtext.Mention,
+	origText string,
+	composed, degradedExplicitIntent bool,
+	finalText string,
+) (string, outboundtext.Message, bool) {
+	return ApplyFrozenOrDegradedMessageSendTextForChannel("", prepared, mentions, origText, composed, degradedExplicitIntent, finalText)
+}
+
+// ApplyFrozenOrDegradedMessageSendTextForChannel applies an adopted composed rewrite, or an
+// explicit-intent plain degraded draft when composition fell back without adopting a candidate
+// (composedApplied stays false for degraded drafts). On IM channels (and default empty channel),
+// whenever the caller's draft remains non-empty after visiblewrite ingress sanitization, fallback
+// fails open and preserves the caller's prepared baseline rather than overwriting it with
+// third-person structured intent fields; non-IM channels (email, web_publish, doc) and
+// sanitized-empty IM drafts honor Core's degradedExplicitIntent fallback.
+func ApplyFrozenOrDegradedMessageSendTextForChannel(
+	channel string,
+	prepared outboundtext.Message,
+	mentions []outboundtext.Mention,
+	origText string,
+	composed, degradedExplicitIntent bool,
+	finalText string,
+) (string, outboundtext.Message, bool) {
+	if composed && strings.TrimSpace(finalText) != "" && finalText != prepared.EditableText {
+		if updatedPrep, wire, ok := ApplyComposedMessageSendText(prepared, mentions, finalText); ok {
+			return wire, updatedPrep, true
+		}
+		return origText, prepared, false
+	}
+	allowDegraded := isNonIMMessageChannel(channel) || strings.TrimSpace(sanitizedEditableDraftBody(prepared.EditableText, mentions)) == ""
+	if !composed && degradedExplicitIntent && allowDegraded && strings.TrimSpace(finalText) != "" {
+		if len(outboundtext.RawAtTagRe.FindAllString(finalText, -1)) == 0 {
+			if reprepared, err := outboundtext.Prepare(finalText, mentions); err == nil &&
+				strings.TrimSpace(reprepared.WireText) != "" &&
+				len(reprepared.WireText) <= outboundtext.MaxMessageBytes {
+				return reprepared.WireText, reprepared, false
+			}
+		}
+	}
+	return origText, prepared, false
+}
+
+func isNonIMMessageChannel(channel string) bool {
+	switch strings.ToLower(strings.TrimSpace(channel)) {
+	case "mail", "email", "github", "web", "web_publish", "blog", "public", "doc", "docs", "feishu_doc", "lark_doc":
+		return true
+	}
+	if ch, ok := visiblewrite.ParseChannel(channel); ok && ch != visiblewrite.ChannelIM {
+		return true
+	}
+	return false
+}
+
+func sanitizedEditableDraftBody(editableText string, mentions []outboundtext.Mention) string {
+	if strings.TrimSpace(editableText) == "" {
+		return ""
+	}
+	policy, ok := visiblewrite.LookupBuiltin("message_send")
+	if !ok {
+		policy = visiblewrite.NewToolPolicy("message_send", visiblewrite.AudienceHumanExternal)
+	}
+	var opts []visiblewrite.EnvelopeOption
+	if len(mentions) > 0 {
+		refs := make([]visiblewrite.MentionRef, 0, len(mentions))
+		for _, m := range mentions {
+			refs = append(refs, visiblewrite.NewMentionRef(m.UserID, m.Name, ""))
+		}
+		opts = append(opts, visiblewrite.WithMentions(refs))
+	}
+	return visiblewrite.PrepareEnvelope(visiblewrite.NewEnvelope(policy, editableText, opts...)).BaselineBody()
+}
+
+// PrepareMessageSendValidated validates message_send basics, brief fields, purpose, and text/mentions,
+// returning normalized brief values, lintSource, prepared text, and bot-group standing-grant flags.
+func PrepareMessageSendValidated(
+	channel, target, text, key, replyTo string,
+	replyInThread bool,
+	sourceAccount, msgType, singleAsk string,
+	sourceFacts []string,
+	priorThreadRef, purposeRaw string,
+	mentions []outboundtext.Mention,
+) (
+	normMsgType, normSingleAsk string,
+	normFacts []string,
+	normPriorRef string,
+	purpose visiblewrite.IntentPurpose,
+	lintSource string,
+	prepared outboundtext.Message,
+	plainBotGroup, standingBotGroup bool,
+	err error,
+) {
+	if err = ValidateMessageSendBasics(channel, target, text, key, replyTo, replyInThread, sourceAccount); err != nil {
+		return
+	}
+	if normMsgType, normSingleAsk, normFacts, normPriorRef, err = ValidateAndNormalizeBrief(msgType, singleAsk, sourceFacts, priorThreadRef); err != nil {
+		return
+	}
+	if purpose, err = ValidateMessageSendPurpose(purposeRaw); err != nil {
+		return
+	}
+	lintSource = BuildLintSource(normFacts)
+	if prepared, err = outboundtext.Prepare(text, mentions); err != nil {
+		return
+	}
+	if strings.TrimSpace(prepared.WireText) == "" || len(prepared.WireText) > outboundtext.MaxMessageBytes {
+		err = errors.New("a valid channel, target, text (1–16000 bytes), and stable idempotency_key are required")
+		return
+	}
+	plainBotGroup = channel == "larkcli" && ValidMessageChat(target) && replyTo == "" && !replyInThread && sourceAccount == ""
+	standingBotGroup = channel == "larkcli" && GroupBotRequest(channel, target, sourceAccount, replyTo, replyInThread)
+	return
 }
 
 // MessageSendExcludedNow reports whether the current visibility settings exclude a prepared send.
@@ -608,6 +813,7 @@ func BuildMessageSendCardArtifacts(
 	composed bool,
 	baselineText string,
 	missingDecisionAsk, dialectResidual bool,
+	preSendWarnings ...string,
 ) (
 	wireReport, rawReport *proto.VoiceLintReport,
 	draftSHA, summary string,
@@ -630,6 +836,9 @@ func BuildMessageSendCardArtifacts(
 			normalizeLineEndings(prepared.EditableText) != normalizeLineEndings(baselineText)
 		composeAnnotated = wantOrig || missingDecisionAsk || dialectResidual
 		wireReport, summary = AttachComposeCardAnnotations(lang, wireReport, summary, composed, prepared.EditableText, baselineText, missingDecisionAsk, dialectResidual)
+	}
+	if hint := FormatPreSendWarningsHint(lang, preSendWarnings); hint != "" {
+		summary = PrependSummaryHint(lang, summary, hint)
 	}
 	mentions := outboundtext.PreparedMentions(prepared.Bindings)
 	envPrep = PrepareMessageSendEnvelope(channel, target, replyTo, replyInThread, string(defaultSender), sourceAccount, prepared.EditableText, mentions, nil, nil)

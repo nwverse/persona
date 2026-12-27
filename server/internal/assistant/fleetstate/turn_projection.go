@@ -9,17 +9,49 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// TurnEnded includes an unknown row only when the runtime reported a failure.
+// An unknown row without a failure can still be a transient polling gap.
+func TurnEnded(sess *proto.Session) bool {
+	return sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle ||
+		sess.Status == proto.StatusUnknown && strings.TrimSpace(sess.TurnError) != ""
+}
+
 // TurnError is the model API error that cut s's latest turn off, while it has
 // stopped (unread or idle): not finished (#1516), and its kind when the agent's
-// record gives one. The node's word comes first: the agent's own record said the
-// turn failed (Codex, #2185). Otherwise its last words when they are the error, as
-// Claude Code writes it; only an answer that starts with the error counts: a reply
+// record gives one. For StateUnknown, an explicit non-empty runtime TurnError is
+// preserved so crashes reported on unknown sessions are never silently erased.
+// The node's word comes first: the agent's own record said the turn failed
+// (Codex, #2185). Otherwise its last words when they are the error, as Claude
+// Code writes it; only an answer that starts with the error counts: a reply
 // that talks about one ("fixed the crash on API Error: …") is a reply.
 func TurnError(sess proto.Session) (text, kind string) {
-	if sess.State != proto.StateUnread && sess.State != proto.StateIdle {
+	switch sess.State {
+	case proto.StateUnread, proto.StateIdle:
+		return models.LatestTurnError(sess)
+	case proto.StateUnknown:
+		if strings.TrimSpace(sess.TurnError) == "" {
+			return "", ""
+		}
+		return models.LatestTurnError(sess)
+	default:
 		return "", ""
 	}
-	return models.LatestTurnError(sess)
+}
+
+// ClassifyTurnError refines TurnErrorKind after turn error codes and upstream marks are set.
+func ClassifyTurnError(row *proto.Session, isUserError func(string) bool, isTransient func(string) bool) {
+	if row.TurnError == "" {
+		return
+	}
+	if proto.UnrecoverableTurnErrorCode(row.TurnError) != "" {
+		row.TurnErrorKind = proto.TurnErrorUnrecoverable
+	}
+	if row.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable {
+		row.TurnErrorKind = proto.TurnErrorUser
+	}
+	if row.TurnErrorKind == "" && isUserError(row.TurnErrorCode) && !isTransient(row.TurnError) {
+		row.TurnErrorKind = proto.TurnErrorUser
+	}
 }
 
 // PendingUnseenResult reports whether a done turn nobody has seen is a result the
@@ -29,7 +61,7 @@ func TurnError(sess proto.Session) (text, kind string) {
 // session; quietRunHolds is the scheduled-run quiet verdict.
 func PendingUnseenResult(sess *proto.Session, quietHolds, quietRunHolds bool) bool {
 	if sess.Archived || sess.PendingInteractions == 0 || sess.Status != proto.StatusDone || sess.UpdatedAt.IsZero() ||
-		SeenFinishedTurn(sess.UpdatedAt, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
+		ResultSeen(sess, sess.SeenAt) || sess.Starting || sess.StartError != "" ||
 		sess.StartErrorCode != "" || sess.TurnErrorCode != "" || strings.TrimSpace(assistantwire.FinishedText(*sess)) == "" {
 		return false
 	}
@@ -43,10 +75,12 @@ func PendingUnseenResult(sess *proto.Session, quietHolds, quietRunHolds bool) bo
 // AwaitsReply reports whether a stopped (Unread or Seen) session sits on a
 // question to the user the triage or its closing words ask, with nothing else to
 // answer it: no card (that is Needs You), no model error, no background work or
-// /loop. A done turn the triage found asks nothing; a blocked card the user put
-// off (Deferred) is not an await.
+// /loop. A bot's chat waits on the owner only through explicit cards or items,
+// never inferred from its closing words or triage (#42034). A done turn the
+// triage found asks nothing; a blocked card the user put off (Deferred) is not
+// an await.
 func AwaitsReply(sess proto.Session) bool {
-	if sess.Assistant || sess.State != proto.StateUnread && sess.State != proto.StateIdle || sess.PendingInteractions > 0 ||
+	if sess.Assistant || sess.IsBot() || sess.State != proto.StateUnread && sess.State != proto.StateIdle || sess.PendingInteractions > 0 ||
 		sess.TurnError != "" || sess.Loop != nil || todoruntime.BackgroundRunning(sess) {
 		return false
 	}
@@ -74,10 +108,23 @@ func (f AskTextFunc) Of(sessionID, lastText string) string { return f(sessionID,
 
 // DecorateAwaits fills Session.Asks from the node's last words when the node sent
 // no asks (older node) and sets AwaitsReply. A node that read the reply and found
-// no question (or found it answered) is taken at its word.
+// no question (or found it answered) is taken at its word. Bot sessions never
+// infer questions from prose, so any ask text is cleared and AwaitsReply is false.
 func DecorateAwaits(sess *proto.Session, asks AskTextProvider) {
+	if sess.IsBot() {
+		sess.Asks, sess.AsksRead, sess.AwaitsReply = "", true, false
+		return
+	}
 	if !sess.AsksRead && sess.Asks == "" && sess.LastText != "" && !strings.HasSuffix(sess.LastText, "…") {
 		sess.Asks = asks.Of(sess.SessionID, sess.LastText)
 	}
 	sess.AwaitsReply = AwaitsReply(*sess)
+}
+
+// LateAnswer covers a completed turn whose working row was coalesced away,
+// or whose final transcript revision arrived after the first stopped row.
+func LateAnswer(row proto.Session, previous string, revision int64) bool {
+	return previous != "" && row.Assistant && !row.Starting && !row.IsDeleted() &&
+		(row.Status == proto.StatusDone || row.Status == proto.StatusIdle) &&
+		row.Rev > revision && row.LastText != "" && row.TurnError == ""
 }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -12,6 +12,8 @@ const written: Uint8Array[] = [];
 let onDataCb: ((data: string) => void) | null = null;
 
 vi.mock("../../lib/store", () => ({
+  onAppSocket: () => () => {},
+  onUIPlacementMessage: () => () => {},
   onHubEvent: (type: string, fn: HubHandler) => {
     let set = listeners.get(type);
     if (!set) {
@@ -69,6 +71,11 @@ function emit(type: string, msg: Record<string, unknown>) {
 describe("ExtensionTerminalView", () => {
   let host: HTMLDivElement;
   let root: Root;
+
+  // Connect loads these on demand. Loaded first, they do not use up the wait for ext_terminal_open.
+  beforeAll(async () => {
+    await Promise.all([import("../session/terminal/feed"), import("../session/terminal/colors")]);
+  });
 
   beforeEach(() => {
     listeners.clear();

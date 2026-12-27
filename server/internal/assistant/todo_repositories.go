@@ -131,9 +131,9 @@ func (s *Service) readTodoRepositories(ctx context.Context, id string) (reposito
 // Meeting reads must not migrate metadata or acknowledge historical reports.
 // Sessionless Agent calls conservatively use the same machine-wide meeting check.
 func (s *Service) readTodoRepositoriesForTool(ctx context.Context, machine, session, id string) (repository.TaskSet, error) {
-	running, err := s.meetingTurnRunning(ctx, machine, session)
+	running, err := s.meetingHooks().TurnRunning(ctx, machine, session)
 	if session == "" {
-		running, err = s.meetingTurnAgentRunning(ctx, machine)
+		running, err = s.meetingHooks().TurnAgentRunning(ctx, machine)
 	}
 	if err != nil {
 		return repository.TaskSet{}, err
@@ -323,13 +323,13 @@ func (s *Service) toolTodoRepositories(ctx context.Context, machine, self, name 
 	if !ok {
 		return "", db.ErrTodoNotFound
 	}
-	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, "", todo.Title, args); err != nil || !ok {
+	if ok, outcome, err := s.outboundGate().Confirm(ctx, machine, self, name, "", todo.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
 	var set repository.TaskSet
 	var err error
 	if todo.Supervision != nil {
-		ctx = repositorystore.WithSupervisedLinkEdit(ctx)
+		ctx = s.supervisedLinkEditContext(ctx, todo.ID)
 	}
 	if name == "todo_repositories_set" {
 		if in.RepoID != "" || in.Links != nil {

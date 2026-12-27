@@ -1,7 +1,9 @@
 package kb
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -37,6 +39,8 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 			return Forgotten{}, fmt.Errorf("invalid archive source %q", name)
 		}
 	}
+	defer e.Store.bumpMutationVersion()
+	defer e.Store.bumpCountsVersion()
 	defer e.Store.SearchIndexPurge() // what is forgotten leaves the search index at its next update
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
@@ -59,7 +63,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, c := range chats {
 		if owned(c.Connector, c.Source, c.ID) {
 			out.Chats = append(out.Chats, c.ID)
-			names[c.Name] = true
+			names[c.Name], names[LogSourcePart(c.Name)] = true, true // as written before and since LogSourcePart
 		}
 	}
 	// Old timeline lines carry a display name rather than a chat ID. A shared
@@ -67,6 +71,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, c := range chats {
 		if !slices.Contains(out.Chats, c.ID) {
 			delete(names, c.Name)
+			delete(names, LogSourcePart(c.Name))
 		}
 	}
 	for _, p := range e.Store.People() {
@@ -208,12 +213,16 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		}
 	}
 	var forgottenChats, forgottenPeople []string
+	var syncIndex bool
 	defer func() {
 		for _, id := range forgottenChats {
 			e.Store.noteCommunicationStyle(KindChat, id, false)
 		}
 		for _, id := range forgottenPeople {
 			e.Store.noteCommunicationStyle(KindPerson, id, false)
+		}
+		if syncIndex {
+			e.Store.syncIndexIfExists()
 		}
 	}()
 	if len(out.Posts) > 0 {
@@ -230,6 +239,9 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		}
 		e.Store.invalidatePrompt()
 		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
+		e.Store.chatFactsIdx.drop(e.Store.path(KindChat, id, "meta.json"))
+		e.Store.bumpMutationVersion() // under metaMu, like the write path: no reader sees the removal under the old version
+		e.Store.bumpCountsVersion()
 		forgottenChats = append(forgottenChats, id)
 	}
 	for _, id := range out.People {
@@ -240,8 +252,12 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	}
 	for kind, ids := range out.Items {
 		for _, id := range ids {
-			if err := removeForgottenFile(e.Store.entityPath(kind, id)); err != nil {
+			path := e.Store.entityPath(kind, id)
+			if err := removeForgottenFile(path); err != nil {
 				return out, err
+			}
+			if kind == KindDoc || kind == KindMeeting || kind == KindEvent {
+				e.Store.itemMeta.drop(path)
 			}
 		}
 	}
@@ -280,11 +296,22 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	if err := e.Store.forgetSelect(source); err != nil {
 		return out, err
 	}
+	_, skipped, relationErr := e.Store.RemoveRelationsBySourceRecover(true, sources...)
+	e.noteRelationRecovery(skipped, relationErr)
+	relationRefs := make([]string, 0, len(out.People)+len(out.Items[KindTopic]))
+	for _, id := range out.People {
+		relationRefs = append(relationRefs, KindPerson+"/"+id)
+	}
+	for _, id := range out.Items[KindTopic] {
+		relationRefs = append(relationRefs, KindTopic+"/"+id)
+	}
+	_, skipped, relationErr = e.Store.RemoveEntityRelationsRecover(relationRefs, true)
+	e.noteRelationRecovery(skipped, relationErr)
 	if len(out.Chats) > 0 {
 		e.Store.sweepAttachmentPoolFromAllChatsLocked()
 	}
-	if len(out.Projects) > 0 || len(out.Items[KindTopic]) > 0 {
-		e.Store.syncIndexIfExists()
+	if len(out.Chats) > 0 || len(out.Projects) > 0 || len(out.Items[KindTopic]) > 0 {
+		syncIndex = true
 	}
 	return out, nil
 }
@@ -305,8 +332,12 @@ func forgottenLogLine(line string, names map[string]bool) bool {
 	return len(parts) == 3 && names[parts[1]]
 }
 
-// dropLogLines rewrites a project's timeline without the lines from forgotten sources.
+// dropLogLines rewrites a project's archive shards and active log.md without the lines from forgotten sources.
+// Shards left without timeline entries are removed; read-only or symlinked shards fail closed.
 func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
+	if !validProjectSlug(slug) {
+		return fmt.Errorf("invalid project slug %q", slug)
+	}
 	s.lockArchive()
 	defer func() {
 		s.unlockArchive()
@@ -317,15 +348,69 @@ func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
 	if _, err := s.settleLogLocked(slug); err != nil {
 		return err
 	}
-	p := s.path(KindProject, slug, "log.md")
-	raw, err := os.ReadFile(p)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	shards, err := s.projectLogShardPaths(slug)
 	if err != nil {
 		return err
 	}
+	type shardRewrite struct {
+		path   string
+		data   []byte
+		remove bool
+	}
+	var rewrites []shardRewrite
+	for _, shardPath := range shards {
+		info, err := os.Lstat(shardPath)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return &fs.PathError{Op: "write", Path: shardPath, Err: errors.New("not a regular file")}
+		}
+		raw, ok, err := readRegularFileStrict(shardPath)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		lines := strings.SplitAfter(string(raw), "\n")
+		kept := slices.DeleteFunc(slices.Clone(lines), func(line string) bool { return forgottenLogLine(line, names) })
+		if len(kept) == len(lines) {
+			continue
+		}
+		if info.Mode().Perm()&0o200 == 0 {
+			return &fs.PathError{Op: "write", Path: shardPath, Err: fs.ErrPermission}
+		}
+		if !slices.ContainsFunc(kept, func(line string) bool { return strings.HasPrefix(line, "- ") }) {
+			rewrites = append(rewrites, shardRewrite{path: shardPath, remove: true})
+		} else {
+			rewrites = append(rewrites, shardRewrite{path: shardPath, data: []byte(strings.Join(kept, ""))})
+		}
+	}
+	for _, rw := range rewrites {
+		if rw.remove {
+			if err := os.Remove(rw.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		} else if err := archiveWrite(rw.path, rw.data); err != nil {
+			return err
+		}
+	}
+	p := s.path(KindProject, slug, "log.md")
+	raw, ok, err := readRegularFileStrict(p)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
 	lines := strings.SplitAfter(string(raw), "\n")
-	kept := slices.DeleteFunc(lines, func(line string) bool { return forgottenLogLine(line, names) })
+	kept := slices.DeleteFunc(slices.Clone(lines), func(line string) bool { return forgottenLogLine(line, names) })
+	if len(kept) == len(lines) {
+		return nil
+	}
 	return archiveWrite(p, []byte(strings.Join(kept, "")))
 }

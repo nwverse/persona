@@ -1,6 +1,7 @@
 import AppIntents
 import CoreSpotlight
 import Foundation
+import os
 
 // Personal agents (/api/v1/agents/*) for Siri, Shortcuts and Spotlight: pick a session, hand it a task, hear what is
 // unread. Everything goes straight to the hub, like the other intents.
@@ -16,17 +17,21 @@ struct PersonalAgentEntity: IndexedEntity, Hashable, Sendable {
     var provider: String
     var unread: Int
     var canSend: Bool
+    /// An Orca bot's, with the chat it opens (`PersonalAgentSession.botChat`).
+    var bot: PersonalAgentBot?
 
-    nonisolated init(id: String, title: String, provider: String = "", unread: Int = 0, canSend: Bool = true) {
+    nonisolated init(id: String, title: String, provider: String = "", unread: Int = 0, canSend: Bool = true,
+                     bot: PersonalAgentBot? = nil) {
         self.id = id
         self.title = title
         self.provider = provider
         self.unread = unread
         self.canSend = canSend
+        self.bot = bot
     }
 
     nonisolated init(_ s: PersonalAgentSession) {
-        self.init(id: s.id, title: s.title, provider: s.provider, unread: s.unreadCount, canSend: s.canSend)
+        self.init(id: s.id, title: s.title, provider: s.provider, unread: s.unreadCount, canSend: s.canSend, bot: s.bot)
     }
 
     /// The session to open from Spotlight: what the entity knows, until the conversation's first page brings the
@@ -35,7 +40,8 @@ struct PersonalAgentEntity: IndexedEntity, Hashable, Sendable {
         let colon = id.firstIndex(of: ":")
         return PersonalAgentSession(id: id, source: colon.map { String(id[..<$0]) } ?? "",
                                     sessionKey: colon.map { String(id[id.index(after: $0)...]) } ?? id,
-                                    provider: provider, title: title, canSend: canSend, unreadCount: unread, rankTimeMs: 0)
+                                    provider: provider, title: title, canSend: canSend, unreadCount: unread, rankTimeMs: 0,
+                                    bot: bot)
     }
 
     var displayRepresentation: DisplayRepresentation {
@@ -143,7 +149,8 @@ struct AgentsStatusIntent: AppIntent {
     }
 }
 
-/// Opens the app on one personal agent's conversation (Spotlight results and the dialog buttons land here).
+/// Opens the app on one personal agent's conversation, or an Orca bot's own chat (Spotlight results and the dialog buttons
+/// land here).
 struct OpenPersonalAgentIntent: OpenIntent {
     nonisolated static let title: LocalizedStringResource = "Open Personal Agent"
     @available(iOS 26.0, *)
@@ -159,15 +166,7 @@ struct OpenPersonalAgentIntent: OpenIntent {
 
     nonisolated func perform() async throws -> some IntentResult {
         let session = target.session
-        await MainActor.run {
-            // Straight into that conversation, over the personal agents list as a tap in the app opens it (#4519).
-            // Off the shell's settings sheet, which would cover it, and no chat the last launch kept is pushed first.
-            let model = AppModel.shared
-            model.shellSettings = false
-            model.openChat = nil
-            model.selectedTab = .chats
-            model.openPersonalAgent = session
-        }
+        await MainActor.run { AppModel.shared.showPersonalAgent(session) } // straight into it, as a tap in the app (#4519)
         return .result()
     }
 }
@@ -228,8 +227,17 @@ nonisolated enum PersonalAgentIntentText {
 
 /// Spotlight: the sessions the Agents page just loaded become searchable (and Siri can suggest them).
 nonisolated enum PersonalAgentIndex {
+    /// What the last update indexed: a bot's state and latest words change its row far more often than what Spotlight shows.
+    private static let indexed = OSAllocatedUnfairLock<[String]>(initialState: [])
+
     static func update(_ sessions: [PersonalAgentSession]) {
         let entities = sessions.map(PersonalAgentEntity.init)
+        let shown = entities.map { [$0.id, $0.title, $0.provider, String($0.unread)].joined(separator: "\n") }
+        let changed = indexed.withLock { last in
+            defer { last = shown }
+            return last != shown
+        }
+        guard changed else { return }
         Task.detached(priority: .utility) {
             try? await CSSearchableIndex.default().indexAppEntities(entities)
         }

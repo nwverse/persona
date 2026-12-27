@@ -11,7 +11,7 @@ import { setToken } from "../../lib/api";
 import type { InboxItem } from "../../lib/inbox";
 import { resetTypedAsksForTests } from "../../lib/inbox-handoff";
 import { chooseManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
-import { queueToSession, sendToSession } from "../../lib/outbox";
+import { queueToSession, sendToSession } from "../../lib/outbox-ask";
 import { pinnedOrderKey } from "../../lib/sidebar-directions";
 import { getState } from "../../lib/store";
 import type { Session } from "../../lib/types";
@@ -21,7 +21,7 @@ import { handOffs, queueRowHandOff, rememberInboxHandOff } from "./handoff-send"
 
 vi.mock("../../lib/new-agent", async (orig) => ({ ...await orig<typeof import("../../lib/new-agent")>(), openNewAgent: vi.fn() }));
 vi.mock("../../lib/router", async (orig) => ({ ...await orig<typeof import("../../lib/router")>(), navigate: vi.fn() }));
-vi.mock("../../lib/outbox", async (orig) => ({ ...await orig<typeof import("../../lib/outbox")>(),
+vi.mock("../../lib/outbox-ask", async (orig) => ({ ...await orig<typeof import("../../lib/outbox-ask")>(),
   queueToSession: vi.fn(() => ({ id: "mock", sent: Promise.resolve(true) })), sendToSession: vi.fn(async () => true) }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -506,6 +506,15 @@ describe.each(["bar", "dialog"])("Inbox %s", (surface) => {
     expect(rows().at(-1)?.disabled).toBe(true);
     expect(rows().at(-1)?.textContent).toContain("Archived");
     checkDraft();
+  });
+
+  it("uses origin for handoff eligibility regardless of selective Unread visibility", async () => {
+    sessions.push({ ...agent(1), background_unread: true },
+      { ...agent(2), agent_introduced: true, background_unread: false },
+      { ...agent(3), is_subagent: true, background_unread: false });
+    await draw();
+    await open();
+    expect(ids("Agent")).toEqual([1]);
   });
 
   it("only explains readable stopped, archived and read-only Agents, never selecting them", async () => {

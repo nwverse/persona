@@ -15,16 +15,6 @@ import (
 )
 
 func TestModelTierSpeedSettingRoundTrip11141(t *testing.T) {
-	for _, speed := range []string{"", "standard", "fast", "ultrafast"} {
-		tiers := map[string]models.ModelTier{"standard": speedTier11141(t, models.ModelTier{Launcher: "codex", Model: "gpt-tier"}, speed)}
-		if err := models.CheckModelTiers(tiers); err != nil {
-			t.Errorf("valid speed %q: %v", speed, err)
-		}
-	}
-	if tiers := map[string]models.ModelTier{"standard": speedTier11141(t, models.ModelTier{Launcher: "codex"}, "ludicrous")}; models.CheckModelTiers(tiers) == nil {
-		t.Error("an invalid preset speed passed validation")
-	}
-
 	f := newFakeHub().withMachine()
 	f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}, {Name: "claude", Agent: "claude"}}
 	s := newTestService(t, f)
@@ -159,14 +149,7 @@ func speedSchemaFields11141(t *testing.T, tool proto.Tool, nested bool) (speed, 
 
 func TestSpeedToolSchemas11141(t *testing.T) {
 	s, _, _ := newProfileTaskService(t)
-	raw, err := json.Marshal(map[string]any{"session_id": "main", "assistant": true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, handled, err := s.NodeRequest(context.Background(), "server", "mcp.tools", raw)
-	if err != nil || !handled {
-		t.Fatalf("mcp.tools: handled %v err %v", handled, err)
-	}
+	out := privacyRequest(t, s, "server", "mcp.tools", map[string]any{"session_id": "main", "assistant": true})
 	listed, ok := out.(map[string]any)["tools"].([]proto.Tool)
 	if !ok {
 		t.Fatalf("mcp.tools result: %+v", out)

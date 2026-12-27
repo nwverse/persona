@@ -34,12 +34,14 @@ const (
 // LauncherSyncTimeout is how long the list waits for one machine (its node caches a minute and keeps listing past
 // it, so a slow rc file is there the next time); the page shows that machine as timed out with its last list.
 var LauncherSyncTimeout = 10 * time.Second
+var pickerSlackFloor time.Duration // PickerSlack's least, zero in production; short-timeout tests raise it
 
 // launcherMeta is what is kept of a machine's last good launcher list besides the list.
 type launcherMeta struct {
 	Shell    string    `json:"shell,omitempty"`
 	RCFile   string    `json:"rc_file,omitempty"`
 	SyncedAt time.Time `json:"synced_at"`
+	Partial  bool      `json:"partial,omitempty"`
 }
 
 // LauncherSync is how one machine's launchers came in this time, for Settings › Model providers (docs/integrations/launchers.md, “Sync state”):
@@ -73,6 +75,10 @@ type StoredLauncher struct {
 	// record from before scopes, every confirmed computer as then.
 	Share         string   `json:"share,omitempty"`
 	ScopeMachines []string `json:"scope_machines,omitempty"`
+	// RemoteBaseURL and MachineBaseURLs are the Base URLs other computers get (models_launchers_baseurl.go): every
+	// computer but the hub's own, and single computers by id. Empty: the stored Base URL, unless it is loopback.
+	RemoteBaseURL   string            `json:"remote_base_url,omitempty"`
+	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
 	// ViaMachine (kind api): the computer whose node sends this connection's requests (models_via.go); "" the manager.
 	ViaMachine string    `json:"via_machine,omitempty"`
 	Created    time.Time `json:"created"`
@@ -88,6 +94,7 @@ type LauncherView struct {
 	Agent                  string                  `json:"agent,omitempty"`
 	API                    string                  `json:"api,omitempty"`
 	Name                   string                  `json:"name"`
+	Fallbacks              []proto.FallbackTarget  `json:"fallbacks,omitempty"`
 	DisplayName            string                  `json:"display_name,omitempty"` // managed: the name shown, "" shows Name
 	Source                 string                  `json:"source"`                 // zshrc (an rc file's) | persona | agy | builtin (plain claude)
 	BaseURL                string                  `json:"base_url,omitempty"`
@@ -143,14 +150,20 @@ type LauncherView struct {
 	// "Launchers are aliases"): clients show it read-only and edit it through the channel, as the launcher routes
 	// refuse to change it on its own (err_alias_read_only). Empty for a launcher of its own.
 	Channel string `json:"channel,omitempty"`
+	// Local and Program (managed): the computer's own CLI and the program it runs (proto.ManagedLauncher).
+	Local   bool   `json:"local,omitempty"`
+	Program string `json:"program,omitempty"`
 	// Managed only: the device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"). LegacyScope:
 	// saved before scopes, read as all (work computers too) + push + use. KeyMachines: the computers with a key of their own.
 	Share         string   `json:"share,omitempty"`
 	ScopeMachines []string `json:"scope_machines,omitempty"`
-	Delivery      string   `json:"delivery,omitempty"`
-	OwnService    string   `json:"own_service,omitempty"`
-	KeyMachines   []string `json:"key_machines,omitempty"`
-	LegacyScope   bool     `json:"legacy_scope,omitempty"`
+	// RemoteBaseURL and MachineBaseURLs (managed): the Base URLs other computers get (models_launchers_baseurl.go).
+	RemoteBaseURL   string            `json:"remote_base_url,omitempty"`
+	MachineBaseURLs map[string]string `json:"machine_base_urls,omitempty"`
+	Delivery        string            `json:"delivery,omitempty"`
+	OwnService      string            `json:"own_service,omitempty"`
+	KeyMachines     []string          `json:"key_machines,omitempty"`
+	LegacyScope     bool              `json:"legacy_scope,omitempty"`
 	// Pi (managed): pi can use it too on the computers in its scope (proto.ManagedLauncher.PiAPI,
 	// docs/integrations/pi.md "Persona's model providers").
 	Pi bool `json:"pi,omitempty"`
@@ -169,6 +182,9 @@ type LauncherView struct {
 	// came from a verified built-in Antigravity companion, which machines have a model.run-compatible entry, and which
 	// machines support assistant or inbox chats (non-nil when built from machine snapshots).
 	builtinCompanion         bool
+	modelRun                 bool
+	remoteAgent              bool
+	driver                   *proto.DriverDescriptorWire
 	companionMachines        []string
 	ModelRunMachines         []string `json:"-"`
 	assistantMachines        []string
@@ -177,17 +193,32 @@ type LauncherView struct {
 	guestMachines            []string
 }
 
+// PickerSlack bounds what a picker waits past the scan: the node's held list, a refresh's reserve for it, own-service probes.
+func PickerSlack() time.Duration { return max(LauncherSyncTimeout/10, pickerSlackFloor) }
+
 // launcherView is a managed launcher for the app: never the key or the headers.
 func launcherView(l StoredLauncher) LauncherView {
-	return LauncherView{Kind: l.Kind, Agent: l.Agent, API: l.API, Name: l.Name, DisplayName: l.DisplayName, Source: "persona", BaseURL: l.BaseURL, Model: l.Model, SmallModel: l.SmallModel,
+	v := LauncherView{Kind: l.Kind, Agent: l.Agent, API: l.API, Name: l.Name, Fallbacks: l.Fallbacks, DisplayName: l.DisplayName, Source: "persona", BaseURL: l.BaseURL, Model: l.Model, SmallModel: l.SmallModel,
 		SubagentModel: l.SubagentModel, CustomModel: l.CustomModel, CustomModelName: l.CustomModelName,
 		CustomModelDescription: l.CustomModelDescription, Args: l.Args, HasKey: l.KeySealed != "", Auth: l.Auth,
 		Models: l.Models, OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
 		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: l.Proxy, NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
 		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, DisableOneMillionSuffix: l.DisableOneMillionSuffix, Effort: l.Effort, Origin: l.Source,
-		Channel: l.ChannelAlias,
-		Share:   l.share(), ScopeMachines: l.ScopeMachines, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
+		Channel: l.ChannelAlias, Local: l.Local, Program: l.Program,
+		Share: l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
 		Pi: l.PiAPI() != "" && l.share() != ShareNone, ViaMachine: l.ViaMachine, keySealed: l.KeySealed}
+	if l.Kind == proto.KindFallback {
+		v.Share, v.Delivery, v.OwnService, v.LegacyScope, v.Pi = "", "", "", false, false
+	}
+	return v
+}
+
+func managedLaunchersOf(list []StoredLauncher) []proto.ManagedLauncher {
+	out := make([]proto.ManagedLauncher, len(list))
+	for i, l := range list {
+		out[i] = l.ManagedLauncher
+	}
+	return out
 }
 
 // launcherView adds the only header metadata safe to reopen in an editor: field names, never their values. An
@@ -234,8 +265,9 @@ type SettingsMemoKey struct{}
 // settingsMemo is what one read-only request has read of the settings, by key: Settings › Model configuration
 // resolves every purpose against the same provider list and records, which would otherwise be read again for each.
 type settingsMemo struct {
-	mu   sync.Mutex
-	vals map[string]memoVal
+	mu      sync.Mutex
+	vals    map[string]memoVal
+	managed *managedLaunchersSnapshot
 }
 
 type memoVal struct {
@@ -292,25 +324,20 @@ func (c *Component) StoredLaunchersKnown(ctx context.Context) ([]StoredLauncher,
 	if list, ok := ctx.Value(ManagedSnapshotKey{}).([]StoredLauncher); ok {
 		return list, true
 	}
-	st := c.host.Store()
-	if st == nil {
-		return nil, true // no database configured: no managed launchers, as before
+	if c == nil || c.host == nil {
+		return nil, true
 	}
-	var list []StoredLauncher
-	if _, err := MemoSetting(ctx, st, LaunchersManagedKey, &list); err != nil {
-		return nil, false
-	}
-	catalog, ok := c.channelCatalog(ctx)
-	if !ok {
-		return list, false
-	}
-	return WithChannelAliases(list, catalog, c.RuntimeCaps(ctx)), true
+	view, known := c.managedLaunchersView(ctx)
+	return slices.Clone(view.list), known
 }
 
 var errManagedLaunchersRead = errors.New("managed provider configuration unavailable")
 
 // errChannelsRead: the managed channels, whose aliases are managed launchers too, could not be read.
 var errChannelsRead = errors.New("managed channels unavailable")
+
+// errRuntimeCapsRead: assistant.execution's custom runtimes, which make some channel aliases, could not be read.
+var errRuntimeCapsRead = errors.New("runtime capabilities unavailable")
 
 // ReadStoredLaunchers preserves every raw sealed record for mutation decisions. A missing setting is empty;
 // storage and JSON failures abort the operation. Decryption belongs to consumers that need credentials,
@@ -332,7 +359,11 @@ func (c *Component) ReadStoredLaunchers(ctx context.Context) (list []StoredLaunc
 	if !ok {
 		return nil, errChannelsRead
 	}
-	return WithChannelAliases(list, catalog, c.RuntimeCaps(ctx)), nil
+	caps, ok := c.runtimeCapsKnown(ctx)
+	if !ok {
+		return nil, errRuntimeCapsRead
+	}
+	return WithChannelAliases(list, catalog, caps), nil
 }
 
 // readHiddenLaunchers reads launchers.hidden from the store itself (never a request's memo) for a change to it, made
@@ -371,5 +402,9 @@ func (c *Component) PutSetting(ctx context.Context, key string, v any) error {
 	if st == nil {
 		return errors.New("no database")
 	}
-	return st.PutSetting(ctx, key, v)
+	if err := st.PutSetting(ctx, key, v); err != nil {
+		return err
+	}
+	c.onSettingWritten(key)
+	return nil
 }

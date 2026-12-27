@@ -38,6 +38,8 @@ import persona.core.contracts.api.MessageTransportResult
 import persona.core.contracts.api.ResolveOutcome
 import persona.core.contracts.api.TerminalSize
 import persona.core.domain.answer.AnswerAction
+import persona.core.hub.HubDictationFrame
+import persona.core.hub.HubDictationProtocol
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import persona.core.domain.answer.AnswerDraft
@@ -77,8 +79,6 @@ import persona.spacepro.ui.SpatialQuickSwitcherModel
 import persona.spacepro.ui.SpatialMarkdownBlock
 import persona.spacepro.ui.SpatialMarkdownParser
 import persona.spacepro.ui.SpatialPalettes
-import persona.spacepro.voice.HubDictationFrame
-import persona.spacepro.voice.HubDictationProtocol
 import persona.spacepro.voice.VoiceRmsMath
 import java.util.ArrayDeque
 import java.util.Base64
@@ -657,7 +657,7 @@ class SpaceProPropertyAndInvariantTest {
                 when (block) {
                     is SpatialMarkdownBlock.Heading -> assertTrue(block.level in 1..6)
                     is SpatialMarkdownBlock.BulletList -> assertTrue(block.items.isNotEmpty())
-                    is SpatialMarkdownBlock.TaskList -> assertTrue(block.items.isNotEmpty())
+                    is SpatialMarkdownBlock.Checklist -> assertTrue(block.items.isNotEmpty())
                     is SpatialMarkdownBlock.OrderedList -> assertTrue(block.items.isNotEmpty())
                     is SpatialMarkdownBlock.Paragraph -> assertTrue(block.text.isNotBlank())
                     is SpatialMarkdownBlock.BlockQuote -> assertTrue(block.text.isNotBlank())

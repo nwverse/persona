@@ -1,15 +1,16 @@
 import { ApiError, enc, isNetworkFailure } from "./api";
 import { answerTaken } from "./answer-taken";
-import { sameManager } from "./manager-choice";
+import { defaultManager, sameManager } from "./manager-choice";
 import { apiTaskTwin, taskOwnerHeaders } from "./task-twin";
 import { getState, putTodo, refreshTodos } from "./store";
 import { sayStillRunning } from "./still-running";
 import type { TodoStillRunning } from "./todo-view-wire";
-import { updateTodo, type Todo } from "./todos";
+import type { Todo } from "./todos";
+import { updateTodo } from "./todo-writes";
 
 /** How a decision is answered other than by taking its recommendation (#3804): one of its options by its label, or one
  *  of the fixed responses that say the owner cannot answer it as asked. */
-export type AskAnswer = { option: string } | { response: string } | { answers: Record<string, string> };
+export type AskAnswer = { option: string; execution_mode?: string; execution_revision?: string } | { response: string } | { answers: Record<string, string> };
 
 /** The waits before an accept's second and third try (#17431): a restarting hub drops the connection or answers an
  *  empty 502/503 for a moment. None under Vitest. */
@@ -73,18 +74,36 @@ export function reconcileTodoAnswerRow(raw: unknown, todoId: string, manager?: s
  *  `answer`: a decision's option or fixed response instead of its recommendation. */
 export type AcceptBriefResult = "accepted" | "recorded" | "pending" | "handled";
 
-export async function acceptBrief(todoId: string, askedAt: string, answer?: AskAnswer, manager?: string): Promise<AcceptBriefResult> {
+export function acceptBrief(todoId: string, askedAt: string, answer?: AskAnswer, manager?: string): Promise<AcceptBriefResult> {
+  const round = JSON.stringify([manager || defaultManager(), todoId, askedAt]);
+  const first = answering.get(round);
+  if (first) return first.then(() => "handled");
+  const sent = sendAccept(todoId, askedAt, answer, manager);
+  answering.set(round, sent);
+  const release = () => { answering.delete(round); };
+  // An answer taken keeps its round until the to-dos were read again, when the other card of it is gone too.
+  void sent.then(() => refreshTodos(), () => {}).then(release, release);
+  return sent;
+}
+
+/** The rounds being answered from this page. One decision can be on screen twice, in Needs you and in its task's side
+ *  panel: the first press is the answer, and a press on the other card reads as handled, or fails with the first. */
+const answering = new Map<string, Promise<AcceptBriefResult>>();
+
+async function sendAccept(todoId: string, askedAt: string, answer?: AskAnswer, manager?: string): Promise<AcceptBriefResult> {
   try {
     const title = getState().todos.find((td) => td.id === todoId)?.title ?? "";
     const res = await postAccept(todoId, askedAt, answer, manager);
-    void refreshTodos();
     // a Pass that closed it while its Agent still runs something (#25811): say what, with View and Undo (reopen)
     sayStillRunning(res?.still_running, title, true, () => void updateTodo(todoId, { done: false }, manager).then(() => refreshTodos(), () => {}));
     return answerTaken(res.delivered);
   } catch (e) {
+    if (e instanceof ApiError && e.code === "execution_permission_changed") {
+      reconcileTodoAnswerRow(e.body?.todo, todoId, manager);
+      void refreshTodos({ invalidate: true });
+    }
     if (staleRound(e)) {
       reconcileTodoAnswerRow(e.body?.todo, todoId, manager);
-      void refreshTodos();
       return "handled";
     }
     throw e;

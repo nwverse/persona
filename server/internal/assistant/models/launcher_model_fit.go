@@ -2,9 +2,11 @@ package models
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,8 +38,9 @@ func (c *Component) familyModelOn(ctx context.Context, machine, launcher, model,
 		_, bare := bareModelFamily(id) // a launcher that names a family as its model names no model
 		return !bare && proto.ModelFamily(proto.ChannelModel{}, id) == family
 	}
-	if set := c.LauncherModelSet(ctx, machine, launcher); set != nil {
-		fit.known = true
+	set, partial := c.launcherModels(ctx, machine, launcher)
+	if set != nil {
+		fit.known = !partial
 		// a copy: the cache owns its slice, and the managed launcher's own models are appended to it below
 		fit.declared = slices.Clone(c.declaredLauncherModels(ctx, machine, launcher))
 		if i := slices.IndexFunc(fit.declared, func(d string) bool { return strings.EqualFold(d, strings.TrimSpace(model)) }); i >= 0 {
@@ -49,7 +52,7 @@ func (c *Component) familyModelOn(ctx context.Context, machine, launcher, model,
 			return fit
 		}
 	}
-	l, managed := c.ManagedNamed(ctx, launcher)
+	l, managed := c.ManagedOn(ctx, machine, launcher)
 	if managed && l.Model != "" {
 		if of(l.Model) {
 			fit.id = l.Model
@@ -69,7 +72,7 @@ func (c *Component) familyModelOn(ctx context.Context, machine, launcher, model,
 		if m.ID == "" {
 			continue
 		}
-		fit.known = true
+		fit.known = !partial
 		fit.declared = append(fit.declared, m.ID)
 		if fit.id == "" && of(m.ID) {
 			fit.id = m.ID
@@ -100,4 +103,25 @@ func (c *Component) ResolveCandidateModel(ctx context.Context, machine, launcher
 		return model, true
 	}
 	return "", false
+}
+
+// ValidateLauncherModel applies the native runtime's declared families to an explicit model. Only a launcher named as
+// its runtime gets this static check; aliases and custom launchers remain fail-open. A catalog entry that explicitly
+// offers the model is stronger evidence than the runtime's native family, matching the start path's compatibility rule.
+func (c *Component) ValidateLauncherModel(ctx context.Context, machine string, b assistantwire.ModelBinding) error {
+	launcher, isLauncher := strings.CutPrefix(b.Provider, "launcher.")
+	family := proto.ModelFamily(proto.ChannelModel{}, b.Model)
+	if !isLauncher || launcher == "" || b.Model == "" || family == "" {
+		return nil
+	}
+	runtime, known := c.RuntimeCaps(ctx)[launcher]
+	if !known || len(runtime.Families) == 0 || slices.Contains(runtime.Families, family) {
+		return nil
+	}
+	if c.LauncherModelSet(ctx, machine, launcher) != nil {
+		if _, offered := c.ResolveCandidateModel(ctx, machine, launcher, b.Model); offered {
+			return nil
+		}
+	}
+	return fmt.Errorf("launcher %q does not support model %q (model family %q); choose a compatible model or leave model empty to use the launcher default", launcher, b.Model, family)
 }

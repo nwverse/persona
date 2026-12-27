@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -335,12 +337,15 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 		"notify",
 		"direction.create",
 		"direction.progress",
-		"conversation.quiet_send",
+		"conversation.quiet_send", "conversation.daemon_alert",
 		nodeclient.DirectionFileKind,
 		nodeclient.DirectionFilingKind,
 		assistantwire.MethodDecisionRaise,
 		assistantwire.MethodDecisionGet,
 		assistantwire.MethodDecisionWithdraw,
+		assistantwire.MethodKBSearch,
+		assistantwire.MethodKBList,
+		assistantwire.MethodKBGet,
 		nodeclient.KBPutDocKind,
 		"bundle_update.prepare",
 	} {
@@ -505,11 +510,14 @@ func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 		"notify",
 		"direction.create",
 		"direction.progress",
-		"conversation.quiet_send",
+		"conversation.quiet_send", "conversation.daemon_alert",
 		nodeclient.DirectionFileKind,
 		nodeclient.DirectionFilingKind,
 		assistantwire.MethodDecisionRaise,
 		assistantwire.MethodDecisionWithdraw,
+		assistantwire.MethodKBSearch,
+		assistantwire.MethodKBList,
+		assistantwire.MethodKBGet,
 		nodeclient.KBPutDocKind,
 		"bundle_update.prepare",
 	} {

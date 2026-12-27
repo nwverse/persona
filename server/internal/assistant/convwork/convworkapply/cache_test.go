@@ -1,0 +1,378 @@
+package convworkapply_test
+
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func makeScaleFacts(now time.Time) []fact {
+	oldDone := now.Add(-30 * 24 * time.Hour)
+	recentDone := now.Add(-2 * time.Hour)
+	origins := []string{"lead_a", "lead_b", "lead_c"}
+	facts := make([]fact, 0, 5244)
+	for i := range 5103 {
+		d := oldDone
+		facts = append(facts, fact{origin: origins[i%len(origins)], doneAt: &d})
+	}
+	for i := range 141 {
+		f := fact{origin: origins[i%len(origins)]}
+		if i < 20 {
+			d := recentDone
+			f.doneAt = &d
+		}
+		facts = append(facts, f)
+	}
+	return facts
+}
+
+func sourceOfFacts(facts []fact) convworkapply.TodoSource {
+	ids := make([]string, len(facts))
+	for i := range facts {
+		ids[i] = fmt.Sprintf("t%d", i)
+	}
+	return func(yield convworkapply.TodoYield) {
+		for i, f := range facts {
+			yield(ids[i], f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held, f.heldUntil)
+		}
+	}
+}
+
+func TestDecorateConversationWorkCacheHitAndInvalidation(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var cache convworkapply.Cache
+	var gen atomic.Uint64
+	gen.Store(1)
+
+	var mu sync.RWMutex
+	facts := []fact{{origin: "conv"}, {origin: "conv"}}
+	var scans atomic.Int64
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		scans.Add(1)
+		mu.RLock()
+		defer mu.RUnlock()
+		fn(gen.Load(), sourceOfFacts(facts))
+	}
+
+	rows := []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, now, gen.Load(), withSource, nil)
+	if rows[0].Work == nil || rows[0].Work.Running != 2 {
+		t.Fatalf("first decorate = %+v, want running 2", rows[0].Work)
+	}
+	if scans.Load() != 1 {
+		t.Fatalf("scans = %d, want 1", scans.Load())
+	}
+
+	// Repeated decoration at the same generation hits the cache without calling withSource.
+	for range 10 {
+		rows = []proto.Session{{SessionID: "conv"}}
+		cache.DecorateCached(rows, now.Add(time.Minute), gen.Load(), withSource, nil)
+		if rows[0].Work == nil || rows[0].Work.Running != 2 {
+			t.Fatalf("cached decorate = %+v, want running 2", rows[0].Work)
+		}
+	}
+	if scans.Load() != 1 {
+		t.Fatalf("scans after cache hits = %d, want 1", scans.Load())
+	}
+
+	// Closing a todo and bumping gen makes the change immediately visible.
+	doneAt := now.Add(2 * time.Minute)
+	mu.Lock()
+	facts[0].doneAt = &doneAt
+	gen.Add(1)
+	mu.Unlock()
+	rows = []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, doneAt, gen.Load(), withSource, nil)
+	if rows[0].Work == nil || rows[0].Work.Running != 1 || rows[0].Work.DoneRecent != 1 {
+		t.Fatalf("after close = %+v, want running 1 done_recent 1", rows[0].Work)
+	}
+	if scans.Load() != 2 {
+		t.Fatalf("scans after close = %d, want 2", scans.Load())
+	}
+
+	// Cancelling the remaining todo immediately drops it from Work.
+	cancelAt := doneAt.Add(time.Minute)
+	mu.Lock()
+	facts[1].cancelledAt = &cancelAt
+	facts[0].doneBy = "cancelled"
+	gen.Add(1)
+	mu.Unlock()
+	rows = []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, cancelAt, gen.Load(), withSource, nil)
+	if rows[0].Work != nil {
+		t.Fatalf("after cancel = %+v, want nil Work", rows[0].Work)
+	}
+	if scans.Load() != 3 {
+		t.Fatalf("scans after cancel = %d, want 3", scans.Load())
+	}
+
+	// Zero generation bypasses the cache so direct test fixtures stay immediately visible.
+	rows = []proto.Session{{SessionID: "conv"}}
+	cache.DecorateAt(rows, cancelAt, 0, sourceOfFacts([]fact{{origin: "conv"}}), nil)
+	if rows[0].Work == nil || rows[0].Work.Running != 1 {
+		t.Fatalf("zero gen = %+v, want running 1", rows[0].Work)
+	}
+}
+
+func TestDecorateConversationWorkRecentWindowExpiry(t *testing.T) {
+	base := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	done1 := base.Add(-23 * time.Hour)
+	done2 := base.Add(-22 * time.Hour)
+	facts := []fact{
+		{origin: "conv", doneAt: &done1},
+		{origin: "conv", doneAt: &done2},
+	}
+	var cache convworkapply.Cache
+	var scans atomic.Int64
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		scans.Add(1)
+		fn(7, sourceOfFacts(facts))
+	}
+
+	// Initial build at base: both todos are inside 24h recent window.
+	rows := []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, base, 7, withSource, nil)
+	if rows[0].Work == nil || rows[0].Work.DoneRecent != 2 {
+		t.Fatalf("at base = %+v, want done_recent 2", rows[0].Work)
+	}
+
+	// Exactly at done1 + 24h: still recent (inclusive boundary), cache hit without rescanning.
+	rows = []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, done1.Add(24*time.Hour), 7, withSource, nil)
+	if rows[0].Work == nil || rows[0].Work.DoneRecent != 2 || scans.Load() != 1 {
+		t.Fatalf("at boundary = %+v scans=%d, want done_recent 2 scans=1", rows[0].Work, scans.Load())
+	}
+
+	// 1ns past done1 + 24h: automatically recomputes even with unchanged gen; done2 remains recent.
+	rows = []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, done1.Add(24*time.Hour+time.Nanosecond), 7, withSource, nil)
+	if rows[0].Work == nil || rows[0].Work.DoneRecent != 1 || scans.Load() != 2 {
+		t.Fatalf("after first expiry = %+v scans=%d, want done_recent 1 scans=2", rows[0].Work, scans.Load())
+	}
+
+	// 1ns past done2 + 24h: recomputes again and drops the second todo.
+	rows = []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, done2.Add(24*time.Hour+time.Nanosecond), 7, withSource, nil)
+	if rows[0].Work != nil || scans.Load() != 3 {
+		t.Fatalf("after second expiry = %+v scans=%d, want nil scans=3", rows[0].Work, scans.Load())
+	}
+
+	// Backwards clock recomputes safely rather than serving a future expired snapshot.
+	rows = []proto.Session{{SessionID: "conv"}}
+	cache.DecorateCached(rows, base, 7, withSource, nil)
+	if rows[0].Work == nil || rows[0].Work.DoneRecent != 2 || scans.Load() != 4 {
+		t.Fatalf("backwards clock = %+v scans=%d, want done_recent 2 scans=4", rows[0].Work, scans.Load())
+	}
+}
+
+func TestTodoWorkCacheHitAndInvalidation(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var cache convworkapply.Cache
+	var scans atomic.Int64
+	facts := []fact{
+		{origin: "c1"},
+		{origin: "c2", phase: assistantwire.TaskPhaseWaiting, waitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitUser}},
+	}
+	withSource := func(gen uint64) func(func(uint64, convworkapply.TodoSource)) {
+		return func(fn func(uint64, convworkapply.TodoSource)) {
+			scans.Add(1)
+			fn(gen, sourceOfFacts(facts))
+		}
+	}
+
+	got := cache.TodoWorkCached(now, 3, withSource(3))
+	if got["c1"].Running != 1 || got["c2"].NeedsYou != 1 || scans.Load() != 1 {
+		t.Fatalf("first TodoWorkCached = %+v scans=%d", got, scans.Load())
+	}
+	got2 := cache.TodoWorkCached(now.Add(time.Second), 3, withSource(3))
+	if got2["c1"].Running != 1 || got2["c2"].NeedsYou != 1 || scans.Load() != 1 {
+		t.Fatalf("cached TodoWorkCached = %+v scans=%d", got2, scans.Load())
+	}
+}
+
+func TestHeldSLADeadlineAndInvalidateRecompute(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	deadline := now.Add(time.Hour)
+	held, heldUntil := true, deadline
+	scans := 0
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		scans++
+		fn(5, func(yield convworkapply.TodoYield) {
+			yield("t", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", held, heldUntil)
+		})
+	}
+
+	var cache convworkapply.Cache
+	if got := cache.TodoWorkCached(now, 5, withSource); len(got) != 0 || scans != 1 {
+		t.Fatalf("held TodoWorkCached = %+v scans=%d, want empty at first scan", got, scans)
+	}
+	if got := cache.TodoWorkCached(deadline.Add(-time.Nanosecond), 5, withSource); len(got) != 0 || scans != 1 {
+		t.Fatalf("before SLA deadline = %+v scans=%d, want cached empty", got, scans)
+	}
+	held = false
+	if got := cache.TodoWorkCached(deadline, 5, withSource); got["conv"].NeedsYou != 1 || scans != 2 {
+		t.Fatalf("at SLA deadline = %+v scans=%d, want needs_you=1 rescanned", got, scans)
+	}
+
+	var invalidated convworkapply.Cache
+	held, heldUntil = true, time.Time{}
+	if got := invalidated.TodoWorkCached(now, 5, withSource); len(got) != 0 || scans != 3 {
+		t.Fatalf("held before invalidate = %+v scans=%d, want empty", got, scans)
+	}
+	held = false
+	if got := invalidated.TodoWorkCached(now, 5, withSource); len(got) != 0 || scans != 3 {
+		t.Fatalf("same gen without invalidate = %+v scans=%d, want cached empty", got, scans)
+	}
+	invalidated.Invalidate()
+	if got := invalidated.TodoWorkCached(now, 5, withSource); got["conv"].NeedsYou != 1 || scans != 4 {
+		t.Fatalf("after invalidate = %+v scans=%d, want needs_you=1 rescanned", got, scans)
+	}
+}
+
+func TestDecorateConversationWorkConcurrentRace(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	var cache convworkapply.Cache
+	var mu sync.RWMutex
+	var gen atomic.Uint64
+	gen.Store(1)
+	facts := []fact{{origin: "conv"}}
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		mu.RLock()
+		defer mu.RUnlock()
+		fn(gen.Load(), sourceOfFacts(facts))
+	}
+
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				rows := []proto.Session{{SessionID: "conv"}}
+				cache.DecorateCached(rows, now.Add(time.Duration(i)*time.Second), gen.Load(), withSource, nil)
+				_ = cache.TodoWorkCached(now.Add(time.Duration(i)*time.Second), gen.Load(), withSource)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 50 {
+			mu.Lock()
+			if i%2 == 0 {
+				facts = append(facts, fact{origin: "conv"})
+			} else if len(facts) > 1 {
+				facts = facts[:len(facts)-1]
+			}
+			gen.Add(1)
+			mu.Unlock()
+		}
+	}()
+	wg.Wait()
+}
+
+func BenchmarkDecorateConversationWork(b *testing.B) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	facts := makeScaleFacts(now)
+	src := sourceOfFacts(facts)
+	origins := []string{"lead_a", "lead_b", "lead_c"}
+	base := make([]proto.Session, 30)
+	for i := range base {
+		sid := fmt.Sprintf("sess_%02d", i)
+		if i < len(origins) {
+			sid = origins[i]
+		}
+		base[i] = proto.Session{MachineID: "mac", SessionID: sid}
+	}
+	rows := make([]proto.Session, len(base))
+
+	b.Run("UncachedStreaming", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			copy(rows, base)
+			convworkapply.DecorateAt(rows, now, src, nil)
+		}
+	})
+
+	b.Run("CachedHit", func(b *testing.B) {
+		var cache convworkapply.Cache
+		withSource := func(fn func(uint64, convworkapply.TodoSource)) { fn(1, src) }
+		copy(rows, base)
+		cache.DecorateCached(rows, now, 1, withSource, nil)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			copy(rows, base)
+			cache.DecorateCached(rows, now, 1, withSource, nil)
+		}
+	})
+}
+
+// A source read before an Invalidate that came while it was read is not kept, and the cached read takes a fresh one:
+// a hold that ends after the source took its snapshot of held decisions, before the cache was written, shows in both
+// what is returned (and published) and what is cached (#39237).
+func TestCacheReadsAgainWhenInvalidatedAfterTheSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	var cache convworkapply.Cache
+	held := true // the decision is held for the briefing
+	reads := 0
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		reads++
+		snapshot := held // the snapshot comes first, as the root takes it before s.todos.mu
+		if reads == 1 {
+			// After the snapshot, before the cache is written: the hold ends and the cache is invalidated.
+			held = false
+			cache.Invalidate()
+		}
+		fn(1, sourceOfFacts([]fact{{origin: "conv", supervision: "needs_user", phase: assistantwire.TaskPhaseWaiting, held: snapshot}}))
+	}
+	if got := cache.TodoWorkCached(now, 1, withSource)["conv"].NeedsYou; got != 1 {
+		t.Fatalf("returned needs_you %d, want 1: the hold ended before the cache was written", got)
+	}
+	if reads != 2 {
+		t.Fatalf("source read %d times, want 2 (the first snapshot predates the invalidation)", reads)
+	}
+	if got := cache.TodoWorkCached(now, 1, withSource)["conv"].NeedsYou; got != 1 || reads != 2 {
+		t.Fatalf("cached needs_you %d after %d reads, want 1 from the cache without another read", got, reads)
+	}
+}
+
+// A source that never reports ends the read instead of retrying.
+func TestCacheReadEndsWhenTheSourceGivesNothing(t *testing.T) {
+	var cache convworkapply.Cache
+	calls := 0
+	if got := cache.TodoWorkCached(time.Now(), 1, func(func(uint64, convworkapply.TodoSource)) { calls++ }); len(got) != 0 || calls != 1 {
+		t.Fatalf("got %v after %d calls, want nothing after one", got, calls)
+	}
+}
+
+// Invalidate takes no lock: called while a compute holds the cache's lock (here from inside the source it streams, as
+// the manager calls it while holding its acceptance book's lock), it returns, and that compute's totals are not kept.
+func TestCacheInvalidateDuringAComputeNeitherBlocksNorKeepsIt(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	var cache convworkapply.Cache
+	reads := 0
+	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
+		reads++
+		first := reads == 1
+		fn(1, func(yield convworkapply.TodoYield) {
+			if first {
+				cache.Invalidate() // under the compute's lock: must not wait for it
+			}
+			yield("t0", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", false, time.Time{})
+		})
+	}
+	if got := cache.TodoWorkCached(now, 1, withSource)["conv"].NeedsYou; got != 1 || reads != 2 {
+		t.Fatalf("needs_you %d after %d reads, want 1 after 2: the totals read across an Invalidate are read again", got, reads)
+	}
+	if cache.TodoWorkCached(now, 1, withSource); reads != 2 {
+		t.Fatalf("read %d times, want the second read's totals kept", reads)
+	}
+}

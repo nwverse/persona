@@ -11,7 +11,7 @@ import { parseUsageAlert, SIDEBAR_USAGE_ALERT_KEY, SIDEBAR_USAGE_KEY, sidebarUsa
 import { setUsageAlertAt } from "../lib/sidebar-usage-settings";
 import { remainingTone } from "../lib/usage-windows";
 import type { UsageAccount } from "../lib/usage-windows";
-import { SidePanel } from "./SidePanel";
+import { SidePanel } from "./shell/overlays/SidePanel";
 import { SidebarUsage } from "./UsageBars";
 import { SidebarUsageRow } from "./settings/LookSettings";
 import { UsageSettingsRow } from "./settings/UsageSettingsRow";
@@ -217,8 +217,13 @@ describe("sidebar usage card setting", () => {
     const popover = document.body.querySelector('[data-usage-popover="open"]')!;
     expect(popover.getAttribute("data-fit-anchor")).toBe("true");
     expect(popover.textContent).toContain("Claude Code");
-    await act(async () => popover.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!.click());
-    expect(popover.textContent).toContain(t("usage.connect_action"));
+    const toggle = popover.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!;
+    const connect = popover.querySelector("[data-usage-connect=claude]")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(connect.textContent).toBe(t("usage.connect_action_short"));
+    expect(connect.getAttribute("aria-label")).toBe(t("usage.connect_action"));
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("is gone once the setting is off, and back when it is turned on", async () => {

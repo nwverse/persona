@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -41,7 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
-// serviceHost is the Host the root package's Service is for the component (models_wire.go's modelsHost), as the root's
+// serviceHost is the Host the root package's Service is for the component (kernel/assembly/models.go's modelsHost), as the root's
 // tests built that Service: on the root's fake hub (fake_test.go's fakeHub, most with the machine "server"), with an
 // in-memory store or none, no device layer (Service.devs nil: no fleet), no trust source and no settings of its own
 // saved. The tests that moved here from the root package built such a Service only to reach the component
@@ -51,6 +52,9 @@ import (
 // names, so the moved tests set and read them as they did. The Host is embedded nil: a method none of these tests
 // needs panics instead of answering a guess, and whoever moves the next test adds it here the same way.
 type serviceHostStub struct{ Host }
+
+// PhysicalDeviceLayer is absent from this lightweight test host.
+func (serviceHostStub) PhysicalDeviceLayer() DeviceLayer { return nil }
 
 type serviceHost struct {
 	serviceHostStub
@@ -641,6 +645,11 @@ func (h *serviceHost) SameMachine(a, b string) bool {
 
 func (h *serviceHost) MachinePending(context.Context, string) bool { return false }
 
+// LogicalIndex: no conversation of these tests ever switched.
+func (h *serviceHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return nil, nil, nil
+}
+
 func (h *serviceHost) SecretRefs() LauncherSecrets {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1210,11 +1219,12 @@ type viaDevs struct {
 	saw   proto.ModelHTTPParams
 }
 
-func (d *viaDevs) getErr() error                { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
-func (d *viaDevs) Has(id string) bool           { return id == "server" }
-func (d *viaDevs) Canonical(id string) string   { return id }
-func (d *viaDevs) List() []devices.Summary      { return nil }
-func (d *viaDevs) ConnectedAt(string) time.Time { return time.Time{} }
+func (d *viaDevs) getErr() error                          { d.viaMu.Lock(); defer d.viaMu.Unlock(); return d.err }
+func (d *viaDevs) Has(id string) bool                     { return id == "server" }
+func (d *viaDevs) Canonical(id string) string             { return id }
+func (d *viaDevs) List() []devices.Summary                { return nil }
+func (d *viaDevs) Summary(string) (devices.Summary, bool) { return devices.Summary{}, false }
+func (d *viaDevs) ConnectedAt(string) time.Time           { return time.Time{} }
 func (d *viaDevs) CallNode(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	d.calls.Add(1)
 	if method != proto.MethodModelHTTP || id != "server" {
@@ -1583,8 +1593,17 @@ func (st *providerReadFailureStore) Setting(ctx context.Context, key string, out
 }
 
 func (st *providerReadFailureStore) PutSetting(ctx context.Context, key string, value any) error {
-	err := st.MemStore.PutSetting(ctx, key, value)
-	if err == nil && key == LaunchersManagedKey {
+	return st.written(st.MemStore.PutSetting(ctx, key, value), key == LaunchersManagedKey)
+}
+
+// PutSettings is how a deletion writes: the providers, and the record of what was deleted, in one transaction.
+func (st *providerReadFailureStore) PutSettings(ctx context.Context, values map[string]any) error {
+	_, managed := values[LaunchersManagedKey]
+	return st.written(st.MemStore.PutSettings(ctx, values), managed)
+}
+
+func (st *providerReadFailureStore) written(err error, managed bool) error {
+	if err == nil && managed {
 		st.faultMu.Lock()
 		st.wrote = true
 		st.faultMu.Unlock()

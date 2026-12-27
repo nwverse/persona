@@ -25,7 +25,7 @@ func firstQueried(qs []history.HistoryQuery) []string {
 // page; equal ranks rotate; the chat whose turn just ended goes again only when nothing else is ready; run_last
 // chats come after every other ready chat; and when nothing is ready the earliest deadline is the wait.
 func TestHistoryNextWorkRanksReadyChats(t *testing.T) {
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	now := time.Date(2024, 2, 3, 12, 0, 0, 0, time.UTC)
 	group := func(id string, seed float64) historyWork {
 		return historyWork{chat: planChat{ID: id, Kind: "group"}, id: id, seed: seed}
 	}
@@ -92,11 +92,16 @@ func TestHistoryNextWorkRanksReadyChats(t *testing.T) {
 func TestHistoryQueuedSeedAndBuckets(t *testing.T) {
 	for _, c := range []struct {
 		estimate, read, retries int
+		whole                   bool
 		want                    float64
 	}{
-		{500, 0, 0, 50}, {500, 480, 0, 20}, {12, 30, 0, 1}, {0, 0, 0, 1}, {500, 0, 2, 0},
+		{500, 0, 0, true, 50}, {500, 480, 0, true, 20}, {12, 30, 0, true, 1}, {0, 0, 0, true, 1}, {500, 0, 2, true, 0},
+		// A personal read visits anchor windows, not the whole history: the listed estimate must not make it a
+		// full-page candidate before its first window. A deferred personal chat still seeds at zero.
+		{500, 0, 0, false, 1}, {500, 480, 0, false, 1}, {500, 0, 2, false, 0},
 	} {
-		w := queued(historyWork{chat: planChat{Kind: "group", Estimate: c.estimate}}, history.HistoryState{Read: c.read, Retries: c.retries}, false)
+		w := queued(historyWork{chat: planChat{Kind: "group", Estimate: c.estimate}, need: history.ReadPlan{Whole: c.whole}},
+			history.HistoryState{Read: c.read, Retries: c.retries}, false)
 		if w.seed != c.want || w.interrupted {
 			t.Errorf("%+v: seed %v", c, w.seed)
 		}
@@ -109,12 +114,13 @@ func TestHistoryQueuedSeedAndBuckets(t *testing.T) {
 }
 
 // Repeated deferred answers back off per chat even while the estimate keeps going down: the first decrease is
-// released at once, then 30s doubling to 30 minutes. A committed page starts over.
+// released at once, then 30s doubling up to the zero-yield limit (historyProgressBackoff itself caps at 30 minutes).
+// A committed page starts over.
 func TestHistoryDeferredProgressBacksOff(t *testing.T) {
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	now := time.Date(2024, 2, 3, 12, 0, 0, 0, time.UTC)
 	var st history.HistoryState
 	want := []time.Duration{5 * time.Minute, 0, 30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute,
-		8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+		8 * time.Minute}
 	for i, w := range want {
 		if !scheduleRetry(&st, int64(1000-i), now) {
 			t.Fatalf("answer %d ended the retries", i+1)
@@ -123,9 +129,15 @@ func TestHistoryDeferredProgressBacksOff(t *testing.T) {
 		if !st.RetryAt.IsZero() {
 			got = st.RetryAt.Sub(now)
 		}
-		if got != w || i > 0 && st.Stalls != 0 {
+		if got != w || i > 0 && st.Stalls != 0 || st.ZeroYieldRetries != i+1 {
 			t.Fatalf("answer %d: wait %v, want %v (%+v)", i+1, got, w, st)
 		}
+	}
+	if scheduleRetry(&st, int64(1000-len(want)), now) || st.ZeroYieldRetries != historyZeroYieldLimit {
+		t.Fatalf("answer %d should trip the zero-yield limit: %+v", historyZeroYieldLimit, st)
+	}
+	if got := historyProgressBackoff(9); got != 30*time.Minute {
+		t.Fatalf("backoff cap at 9 = %v, want 30m", got)
 	}
 	// The stall rule is unchanged: six answers without a decrease end in a visible deferral.
 	stalled := history.HistoryState{}
@@ -135,8 +147,34 @@ func TestHistoryDeferredProgressBacksOff(t *testing.T) {
 		}
 	}
 	clearRetry(&st)
-	if scheduleRetry(&st, 5, now); st.RetryAt.Sub(now) != 5*time.Minute || st.Retries != 1 {
+	if scheduleRetry(&st, 5, now); st.RetryAt.Sub(now) != 5*time.Minute || st.Retries != 1 || st.ZeroYieldRetries != 1 {
 		t.Fatalf("a committed page must start a fresh budget: %+v", st)
+	}
+}
+
+// The progress backoff counts every deferred answer since the last committed page, not only the consecutive
+// decreases. A stall therefore does not restart its exponent when the estimate starts falling again; the stall count
+// itself still resets and a new non-decrease uses the longer stall wait.
+func TestHistoryProgressBackoffCountsAnswersAcrossStalls(t *testing.T) {
+	now := time.Date(2024, 2, 3, 12, 0, 0, 0, time.UTC)
+	var st history.HistoryState
+	for _, c := range []struct {
+		remaining int64
+		wantWait  time.Duration
+		stalls    int
+	}{
+		{100, 5 * time.Minute, 1},
+		{100, 10 * time.Minute, 2},
+		{90, 30 * time.Second, 0}, // third answer: 30 s, not the "first decrease" zero wait
+		{80, time.Minute, 0},
+		{80, 5 * time.Minute, 1}, // no decrease: the reset stall schedule starts at 5 min again
+	} {
+		if !scheduleRetry(&st, c.remaining, now) {
+			t.Fatalf("answer remaining %d ended retries: %+v", c.remaining, st)
+		}
+		if got := st.RetryAt.Sub(now); got != c.wantWait || st.Stalls != c.stalls {
+			t.Fatalf("remaining %d: wait %v stalls %d, want %v/%d (%+v)", c.remaining, got, st.Stalls, c.wantWait, c.stalls, st)
+		}
 	}
 }
 
@@ -156,13 +194,13 @@ func TestHistoryDeferredChatYieldsToProductiveOnes(t *testing.T) {
 			return history.HistoryPage{}, nil, false
 		}
 		asked = append(asked, ht.clock.Now())
-		if len(asked) <= 9 {
+		if len(asked) <= 7 {
 			return retryPage(int64(100 - len(asked))), nil, true
 		}
 		return history.HistoryPage{}, nil, true
 	}
 	ht.run()
-	if st := ht.state("stuck"); st.State != history.HistoryDone || st.Retries != 0 || st.Deferred != 9 {
+	if st := ht.state("stuck"); st.State != history.HistoryDone || st.Retries != 0 || st.Deferred != 7 {
 		t.Fatalf("stuck %+v", st)
 	}
 	if st := ht.state("busy"); st.State != history.HistoryDone || st.Written != n {
@@ -262,9 +300,9 @@ func TestHistoryRestartReadsInterruptedChatFirst(t *testing.T) {
 // A checkpoint a stopped run paused in the middle of a turn is queued as interrupted, with its cursor and counters
 // as they were; a pause for the chat's own pace is not.
 func TestHistoryPausedCheckpointQueuesAsInterrupted(t *testing.T) {
-	src := &fakeHistory{chats: []history.HistoryChat{{ID: "a", Kind: "group", Estimate: 100}, {ID: "b", Kind: "group", Estimate: 100}}}
+	src := &fakeHistory{chats: []history.HistoryChat{{ID: "a", Kind: "group", Estimate: 100}, {ID: "b", Kind: "group", Estimate: 100}, {ID: "c", Kind: "group", Estimate: 100}}}
 	ht := newHistoryTest(t, src)
-	ht.plan(true, map[string]string{"a": "full", "b": "full"})
+	ht.plan(true, map[string]string{"a": "full", "b": "full", "c": "full"})
 	p, _, err := ht.e.LoadPlan(testSource)
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +311,7 @@ func TestHistoryPausedCheckpointQueuesAsInterrupted(t *testing.T) {
 	for _, r := range planReading(p, ht.e.Selection()) {
 		needs[r.chat.ID] = r.need
 	}
-	for id, lastErr := range map[string]string{"a": "stopped", "b": "retry_after=1000"} {
+	for id, lastErr := range map[string]string{"a": "stopped", "b": "retry_after=1000", "c": "source_stop"} {
 		need := needs[id]
 		st := history.HistoryState{Source: testSource, Connector: testSource, SourceID: history.HistoryChatID(id), Mode: historyMode(need),
 			State: history.HistoryPaused, LastError: lastErr, Cursor: "60", Read: 40, Written: 40, Plan: &need}
@@ -284,7 +322,7 @@ func TestHistoryPausedCheckpointQueuesAsInterrupted(t *testing.T) {
 	ht.d.source = testSource
 	ht.d.yields = map[string]float64{}
 	work, _, err := ht.d.sourceWork(context.Background(), ht.e, nil, false, "")
-	if err != nil || len(work) != 2 {
+	if err != nil || len(work) != 3 {
 		t.Fatalf("work %v: %v", work, err)
 	}
 	for _, w := range work {
@@ -292,7 +330,7 @@ func TestHistoryPausedCheckpointQueuesAsInterrupted(t *testing.T) {
 		if err != nil || st.State != history.HistoryRunning || st.Cursor != "60" || st.Read != 40 || st.Written != 40 {
 			t.Fatalf("%s reloaded as %+v: %v", w.id, st, err)
 		}
-		if want := w.chat.ID == "a"; w.interrupted != want || ht.d.rank(w).first != want {
+		if want := w.chat.ID == "a" || w.chat.ID == "c"; w.interrupted != want || ht.d.rank(w).first != want {
 			t.Fatalf("%s interrupted %v", w.chat.ID, w.interrupted)
 		}
 	}
@@ -301,7 +339,7 @@ func TestHistoryPausedCheckpointQueuesAsInterrupted(t *testing.T) {
 // A turn that gives under two messages a page yields once a better ranked chat is ready; a productive turn, a turn
 // that has not read a page yet, and a turn whose only better chat waits or runs last do not.
 func TestHistoryLowYieldTurnYields(t *testing.T) {
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	now := time.Date(2024, 2, 3, 12, 0, 0, 0, time.UTC)
 	probe := historyWork{chat: planChat{ID: "probe", Kind: "group"}, id: "probe", seed: 50}
 	busy := historyWork{chat: planChat{ID: "busy", Kind: "group"}, id: "busy", seed: 50}
 	d := &historyDriver{yields: map[string]float64{}}

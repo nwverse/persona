@@ -40,15 +40,21 @@ var promptNames = []string{"usernotificationcenter", "securityagent", "coreautha
 func Is(bundleID, name string) bool { return isSettings(bundleID, name) || IsPrompt(bundleID, name) }
 
 // IsPrompt says whether an app is one of the permission and password prompts' processes (Is, without System
-// Settings).
+// Settings), normalized against Unicode homoglyph / invisible-character spoofing.
 func IsPrompt(bundleID, name string) bool {
-	id, name := strings.ToLower(strings.TrimSpace(bundleID)), strings.ToLower(strings.TrimSpace(name))
-	return promptIDs[id] || promptIDs[name] || slices.Contains(promptNames, name)
+	id, n := strings.ToLower(strings.TrimSpace(bundleID)), strings.ToLower(strings.TrimSpace(name))
+	if promptIDs[id] || promptIDs[n] || slices.Contains(promptNames, n) {
+		return true
+	}
+	return matchNormalizedApp(bundleID, name, promptIDs, promptNames)
 }
 
 func isSettings(bundleID, name string) bool {
-	id, name := strings.ToLower(strings.TrimSpace(bundleID)), strings.ToLower(strings.TrimSpace(name))
-	return settingsIDs[id] || settingsIDs[name] || slices.Contains(settingsNames, name)
+	id, n := strings.ToLower(strings.TrimSpace(bundleID)), strings.ToLower(strings.TrimSpace(name))
+	if settingsIDs[id] || settingsIDs[n] || slices.Contains(settingsNames, n) {
+		return true
+	}
+	return matchNormalizedApp(bundleID, name, settingsIDs, settingsNames)
 }
 
 // App is one of Cua Driver's list_apps: bundle id, name, pid while running, and whether it is the frontmost app.
@@ -131,8 +137,13 @@ var (
 )
 
 // ScriptApps is the apps a Cua run_script names with literal cua.getApp("…") / cua.launch("…") calls, and whether
-// that is all of them (false: one named by expression, a call the literal reader cannot read, or none at all).
+// that is all of them (false: one named by expression, a call the literal reader cannot read, Unicode spoofing hiding
+// callees, or none at all).
 func ScriptApps(script string) (apps []string, all bool) {
+	uni := normalizeUnicodeSecurity(script)
+	if uni.HasBiDiOverride || uni.HasTagSmuggling {
+		return nil, false
+	}
 	add := func(a string) {
 		if a = strings.TrimSpace(a); a != "" && !slices.Contains(apps, a) {
 			apps = append(apps, a)
@@ -144,8 +155,16 @@ func ScriptApps(script string) (apps []string, all bool) {
 	for _, m := range launchLiteral.FindAllStringSubmatch(script, -1) {
 		add(m[1] + m[2])
 	}
-	return apps, len(apps) > 0 && len(getAppWord.FindAllString(script, -1)) == len(getAppLiteral.FindAllString(script, -1)) &&
-		len(launchWord.FindAllString(script, -1)) == len(launchLiteral.FindAllString(script, -1))
+	getAppCount := len(getAppWord.FindAllString(script, -1))
+	launchCount := len(launchWord.FindAllString(script, -1))
+	if uni.Skeleton != script {
+		if len(getAppWord.FindAllString(uni.Skeleton, -1)) != getAppCount ||
+			len(launchWord.FindAllString(uni.Skeleton, -1)) != launchCount {
+			return apps, false
+		}
+	}
+	return apps, len(apps) > 0 && getAppCount == len(getAppLiteral.FindAllString(script, -1)) &&
+		launchCount == len(launchLiteral.FindAllString(script, -1))
 }
 
 type stepAction struct {
@@ -374,5 +393,11 @@ const UnreadableScript = "Refused: this script names the apps it operates by exp
 	"cannot be checked. Name each one with a literal cua.getApp(\"…\") or cua.launch(\"…\"), or use steps."
 
 // Unchecked is what the model is told when the windows on the screen could not be read to check.
-const Unchecked = "Nothing was done: the Mac's windows could not be read to check for System Settings or a " +
-	"permission prompt. Try again shortly."
+const Unchecked = unchecked + ". Try again shortly."
+
+const unchecked = "Nothing was done: the Mac's windows could not be read to check for System Settings or a permission prompt"
+
+// UncheckedBecause is Unchecked with what the failed read said.
+func UncheckedBecause(cause string) string {
+	return unchecked + " (" + cause + "). Try again shortly."
+}

@@ -13,8 +13,17 @@ import (
 // ListKey ignores fields that churn without meaning. Preallocate the previous key's length
 // when known. Lists change little between publishes.
 func ListKey(list []proto.Session, size int) string {
+	return ListKeyWithCompleteness(list, size, false)
+}
+
+// ListKeyWithCompleteness is ListKey prefixed when incomplete so transitioning from an incomplete
+// list to a complete list with identical rows still publishes.
+func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) string {
 	var w keyWriter
 	w.b.Grow(size)
+	if incomplete {
+		w.b.WriteString("incomplete:")
+	}
 	for i := range list {
 		s := &list[i]
 		w.str(s.SessionID, '|')
@@ -66,6 +75,23 @@ func ListKey(list []proto.Session, size int) string {
 			w.b.WriteString("lineage:")
 			w.quote(h.AskingParentSessionID, '/')
 			w.int(unixOf(&h.StartedAt), '/')
+			// Keep the existing key for ordinary rows and encode each runtime hint independently.
+			if h.RuntimeFollowup || h.RuntimeDispatch || h.ScheduledRun {
+				w.str(strconv.FormatBool(h.RuntimeFollowup), '/')
+				w.str(strconv.FormatBool(h.RuntimeDispatch), '/')
+				w.str(strconv.FormatBool(h.ScheduledRun), '/')
+			}
+			if h.QuietEnd {
+				w.b.WriteString("quiet:")
+				w.int(unixOf(&h.SaidAt), '/')
+				w.int(unixOf(&h.RuntimeReadAt), '/')
+			}
+			if bot := s.Bot(); bot != nil {
+				w.b.WriteString("bot:")
+				w.quote(string(bot.ID), '/')
+				w.quote(bot.Name, '/')
+				w.str(strconv.FormatBool(bot.Home), '/')
+			}
 			w.str(strconv.FormatBool(h.AgentIntroduced), '\n')
 		}
 		if a := s.Aliases(); len(a) > 0 { // the ids its conversation went by, which the manager finds it by (agyaliases.go)
@@ -81,6 +107,13 @@ func ListKey(list []proto.Session, size int) string {
 		}
 		writeContextBreakdownKey(&w, s.ContextBreakdown())
 		writeUltracodeKey(&w, s)
+		if q := s.PendingModelValue(); q != nil {
+			w.b.WriteString("pending_model:")
+			w.quote(q.Model, '/')
+			w.quote(q.Effort, '/')
+			w.int(q.At.UnixNano(), '/')
+			w.quote(q.Error, '\n')
+		}
 		if s.ServiceTier != "" || len(s.ServiceTiers) > 0 {
 			fmt.Fprintf(&w.b, "speed:%q/%v\n", s.ServiceTier, s.ServiceTiers)
 		}
@@ -113,6 +146,12 @@ func ListKey(list []proto.Session, size int) string {
 			w.quote(s.Launcher, '/')
 			w.str(strconv.FormatBool(s.StartedByPersona), '/')
 			w.quote(s.WorkspaceID, '\n')
+			// A manual reminder or a new receipt target can leave the transcript revision unchanged.
+			if turn := s.RuntimeReadTurn(); turn != "" {
+				w.b.WriteString("runtime-read:")
+				w.quote(turn, '/')
+				w.str(strconv.FormatBool(s.RuntimeMarkedUnread()), '\n')
+			}
 		}
 		// A new reason or link alone is a change.
 		w.b.WriteString("attention:")
@@ -314,6 +353,9 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	if c.Model != nil {
 		w.b.WriteString(" model=" + strconv.FormatBool(*c.Model))
 	}
+	if c.ModelQueue {
+		w.b.WriteString(" model_queue=true")
+	}
 	if c.Close != nil {
 		w.b.WriteString(" close=" + strconv.FormatBool(*c.Close))
 	}
@@ -326,8 +368,20 @@ func (w *keyWriter) caps(c *proto.SessionCapabilities) {
 	if c.RewindCode != nil {
 		w.b.WriteString(" rewind_code=" + strconv.FormatBool(*c.RewindCode))
 	}
+	if c.QueueEdit != nil {
+		w.b.WriteString(" queue_edit=" + strconv.FormatBool(*c.QueueEdit))
+	}
+	if c.QueueSendNow != nil {
+		w.b.WriteString(" queue_send_now=" + strconv.FormatBool(*c.QueueSendNow))
+	}
+	if c.QueueWithdraw != nil {
+		w.b.WriteString(fmt.Sprintf(" queue_withdraw=%q", *c.QueueWithdraw))
+	}
 	if c.EditInPlace {
 		w.b.WriteString(" edit_in_place=true")
+	}
+	if c.QueueExpected {
+		w.b.WriteString(" queue_expected=true")
 	}
 	if c.PluginInput {
 		w.b.WriteString(" plugin_input=true")
@@ -366,6 +420,17 @@ func writeContextBreakdownKey(w *keyWriter, bd *proto.ContextBreakdown) {
 		} else {
 			w.int(int64(*p), '/')
 		}
+	}
+	for _, server := range bd.MCPServers {
+		w.quote(server.Name, '/')
+		w.int(int64(server.EagerTools), '/')
+		w.int(int64(server.LazyTools), '/')
+		w.int(int64(server.EstimatedTokens), '/')
+		w.str(strconv.FormatBool(server.ConfiguredOnly), '/')
+	}
+	for _, source := range bd.RuleSources {
+		w.quote(source.Label, '/')
+		w.int(int64(source.EstimatedTokens), '/')
 	}
 	w.b.WriteByte('\n')
 }

@@ -41,6 +41,18 @@ import (
 // holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
 // build tag, so every shard build of this package compiles it.
 
+// waitSignal blocks until ch is closed or fails the test after a bounded deadline, without fixed sleeps.
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-ch:
+	case <-timeout.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 const (
 	delegateAnswer = "answer" // the assistant answers for the user
 	delegateAsk    = "ask"    // the user is asked
@@ -300,9 +312,9 @@ func toolListed(tools []proto.Tool, name string) bool {
 	return false
 }
 
-// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing.
+// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing (#39824).
 func withOptIn(disabled ...string) []string {
-	return append(slices.Clone(disabled), modapi.OptInModules()...)
+	return append(slices.Clone(disabled), slices.DeleteFunc(append([]string{"external-review"}, modapi.OptInModules()...), func(id string) bool { return slices.Contains(disabled, id) })...)
 }
 
 const testChannel = `{"base_url":"https://gw.example.com","api_key":"` + fakeKey + `",
@@ -1348,12 +1360,6 @@ func repoMachine(f *fakeHub, offline *bool) {
 
 var planIDPattern = regexp.MustCompile(`plan_[0-9a-f]+`)
 
-func fakeStarts(f *fakeHub) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.starts)
-}
-
 func trustFixture(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	f := newFakeHub().withMachine()
@@ -2077,11 +2083,9 @@ type containerTestHarness struct {
 	startCalls   int
 	lastPrepare  taskworkspace.Request
 	lastStart    struct {
-		cwd         string
-		host        string
-		prompt      string
-		workspace   taskworkspace.Request
-		workspaceID string
+		cwd, host, prompt string
+		workspace         taskworkspace.Request
+		workspaceID, opID string
 	}
 	physical map[string]*taskworkspace.Record
 	failNext error
@@ -2197,6 +2201,7 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 				Host        string                `json:"host"`
 				Prompt      string                `json:"prompt"`
 				WorkspaceID string                `json:"workspace_id"`
+				OpID        string                `json:"op_id"`
 				Workspace   taskworkspace.Request `json:"backend_workspace"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -2204,11 +2209,9 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 			}
 			h.mu.Lock()
 			h.startCalls++
-			h.lastStart.cwd = in.Cwd
-			h.lastStart.host = in.Host
-			h.lastStart.prompt = in.Prompt
+			h.lastStart.cwd, h.lastStart.host, h.lastStart.prompt = in.Cwd, in.Host, in.Prompt
 			h.lastStart.workspace = in.Workspace
-			h.lastStart.workspaceID = in.WorkspaceID
+			h.lastStart.workspaceID, h.lastStart.opID = in.WorkspaceID, in.OpID
 			fail := h.failNext
 			h.failNext = nil
 			sid := fmt.Sprintf("sess_container_%d", h.startCalls)
@@ -2289,7 +2292,7 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 			agentLinks++
 		}
 	}
-	if agentLinks != 1 || !item.open() {
+	if agentLinks != 1 || !item.Open() {
 		t.Fatalf("Inbox detail needs exactly one live Agent link and must remain open: %d, %+v", agentLinks, item)
 	}
 }
@@ -2466,11 +2469,7 @@ func readonlyEngineLaunchers() []proto.Launcher {
 
 func taskRecoveryDatabase(t *testing.T) *db.DB {
 	t.Helper()
-	database, err := db.Open(context.Background(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	return database
 }
 
@@ -2737,9 +2736,6 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	old := quietNoticeDelay
 	quietNoticeDelay = 30 * time.Millisecond
 	t.Cleanup(func() { quietNoticeDelay = old })
-	reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-	agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
@@ -2748,6 +2744,7 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	f.ownModels = true
 	h := &successorGateHub{Hub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
 	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	shortAgentReach(s)
 	t.Cleanup(s.stopQuietTimers)
 	shortSupervise(t, s)
 	f.hello.Assistant.MachineID = "server"

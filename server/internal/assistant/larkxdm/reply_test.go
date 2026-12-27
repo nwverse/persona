@@ -44,63 +44,95 @@ func (s *testStore) PutSetting(_ context.Context, key string, value any) error {
 }
 
 type testStartCall struct {
-	machine     string
-	sessionID   string
-	key         string
-	prompt      string
-	tools       []string
-	purpose     string
-	fullSession bool
+	machine      string
+	sessionID    string
+	key          string
+	prompt       string
+	tools        []string
+	purpose      string
+	fullSession  bool
+	unrestricted bool
 }
 
 type testHost struct {
-	store         *testStore
-	sends         []map[string]any
-	audits        []string
-	decisions     int
-	withdrawn     []string
-	starts        []string
-	startReqs     []testStartCall
-	researchTools [][]string
-	backgrounds   []string
-	titles        []string
-	reviewSystems []string
-	nextSessionID func() string
-	startReturnID func(testStartCall) string
-	raiseHook     func(context.Context, assistantwire.OutsideDecisionRequest) (string, error)
+	store           *testStore
+	sends           []map[string]any
+	audits          []string
+	decisions       int
+	withdrawn       []string
+	starts          []string
+	startReqs       []testStartCall
+	researchTools   [][]string
+	backgrounds     []string
+	titles          []string
+	reviewSystems   []string
+	nextSessionID   func() string
+	startReturnID   func(testStartCall) string
+	startErr        error
+	sendErr         error
+	raiseHook       func(context.Context, assistantwire.OutsideDecisionRequest) (string, error)
+	sessionReusable func(context.Context, string, string) bool
+	bindThread      func(chatID, requestID, machine, session string) bool
+	threadBindings  []threadBindingCall
+	reusableChecks  []string
+	lang            i18n.Lang
+	locale          string
+	knowledgeDir    string
+	unrestricted    bool
 }
 
 func (h *testHost) Store() Store                     { return h.store }
 func (h *testHost) MachineID(context.Context) string { return "mac" }
-func (h *testHost) KnowledgeDir() string             { return "" }
+func (h *testHost) KnowledgeDir() string             { return h.knowledgeDir }
 func (h *testHost) MemoryContents(context.Context, []string) (map[string]string, error) {
 	return map[string]string{"MEMORY.md": "PRIVATE INDEX"}, nil
 }
-func (h *testHost) Owner(context.Context) string   { return "owner" }
-func (h *testHost) Locale(context.Context) string  { return "zh-CN" }
-func (h *testHost) Lang(context.Context) i18n.Lang { return "zh-Hans" }
-func (h *testHost) Logf(string, ...any)            {}
-func (h *testHost) NewSessionID() string {
+func (h *testHost) Owner(context.Context) string { return "owner" }
+func (h *testHost) Locale(context.Context) string {
+	if h.locale != "" {
+		return h.locale
+	}
+	return "zh-CN"
+}
+func (h *testHost) Lang(context.Context) i18n.Lang {
+	if h.lang != "" {
+		return h.lang
+	}
+	return "zh-Hans"
+}
+func (h *testHost) Logf(string, ...any) {}
+func (h *testHost) allocSessionID() string {
 	if h.nextSessionID != nil {
 		return h.nextSessionID()
 	}
 	return "sess_new"
 }
-func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
-	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession}
+func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession, unrestricted bool) (string, error) {
+	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession, unrestricted: unrestricted}
 	h.starts = append(h.starts, prompt)
 	h.startReqs = append(h.startReqs, req)
 	if !fullSession && (len(tools) > 1 || purpose != "") {
 		h.researchTools = append(h.researchTools, append([]string(nil), tools...))
+	}
+	if h.startErr != nil {
+		return "", h.startErr
 	}
 	if h.startReturnID != nil {
 		return h.startReturnID(req), nil
 	}
 	return id, nil
 }
-func (h *testHost) SendOnce(_ context.Context, _, session, text, clientMessageID string) error {
+func (h *testHost) SendOnce(_ context.Context, _ string, p map[string]any) error {
+	text, _ := p["text"].(string)
 	h.starts = append(h.starts, text)
-	return nil
+	return h.sendErr
+}
+func (h *testHost) SessionReusable(ctx context.Context, machine, session string) bool {
+	h.reusableChecks = append(h.reusableChecks, machine+"/"+session)
+	if h.sessionReusable != nil {
+		return h.sessionReusable(ctx, machine, session)
+	}
+	return true
 }
 func (h *testHost) KnowsSession(_ context.Context, key, requestSession, session string) bool {
 	return session == requestSession
@@ -111,6 +143,21 @@ func (h *testHost) Audit(_ context.Context, action, reason string, _ assistantwi
 func (h *testHost) SendAnswer(_ context.Context, chatID, requestID, text, class string) error {
 	h.sends = append(h.sends, map[string]any{"chat_id": chatID, "reply_to": requestID, "text": text, "class": class})
 	return nil
+}
+
+type threadBindingCall struct {
+	chatID    string
+	requestID string
+	machine   string
+	session   string
+}
+
+func (h *testHost) BindFullSessionThread(_ context.Context, chatID, requestID, machine, session string) bool {
+	h.threadBindings = append(h.threadBindings, threadBindingCall{chatID, requestID, machine, session})
+	if h.bindThread != nil {
+		return h.bindThread(chatID, requestID, machine, session)
+	}
+	return true
 }
 
 // answerSends returns only reviewed draft deliveries, excluding the one-time hold placeholder.
@@ -154,8 +201,9 @@ func (h *testHost) ReviewModel(_ context.Context, system, _, _ string) (string, 
 
 func newTestService(mode string) (*Service, *testHost, *record) {
 	h := &testHost{store: &testStore{}}
-	s := &Service{}
-	s.Bind(h)
+	s := &Service{newID: h.allocSessionID}
+	s.Bind(h, WithThreadBinder(h))
+	s.SetUnrestrictedPolicy(func(context.Context) bool { return h.unrestricted })
 	rec := &record{Key: "u_guest/oc_dm", ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac",
 		SessionID: "sess_dm", RequestID: "om_1", State: stateAsked, Mode: mode, Review: "rules",
 		At: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
@@ -352,7 +400,15 @@ func TestStartLarkxDMGuestEmptyQuestionAsksWhatTheyNeed(t *testing.T) {
 	if err := s.Start(context.Background(), turn); err != nil {
 		t.Fatal(err)
 	}
-	if len(h.starts) != 1 || !strings.Contains(h.starts[0], "Question: (none)") || strings.Contains(h.starts[0], "看上面的上下文") {
-		t.Fatalf("prompt = %q", h.starts)
+	if len(h.starts) != 1 {
+		t.Fatalf("starts = %d, want 1", len(h.starts))
+	}
+	prompt := h.starts[0]
+	// The empty request keeps the localized short placeholder as the bubble body, never the raw trigger text.
+	if !strings.Contains(prompt, "没有提出问题") && !strings.Contains(prompt, "asked no question") {
+		t.Fatalf("empty-question body placeholder missing: %q", prompt)
+	}
+	if strings.Contains(prompt, "看上面的上下文") || strings.Contains(prompt, "Question: (none)") {
+		t.Fatalf("raw trigger or old Question line leaked into prompt: %q", prompt)
 	}
 }

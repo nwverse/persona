@@ -1,7 +1,7 @@
 // Exporting a conversation as Markdown (#7375, docs/web/web.md "Exporting a conversation"): the whole chat read from the
 // hub page by page, whatever the page holds, and written as one document people can keep, paste or file. The rules of
 // the document are here, pure, with the words passed in, so spec/fixtures/chat-export (and later the apps) can check
-// the same file; the dialog (views/chat/ExportDialog.tsx) reads, shows the progress and saves.
+// the same file; the dialog (views/shell/chat/ExportDialog.tsx) reads, shows the progress and saves.
 import { replaceUserContextBlocks } from "./turns";
 import type { Item, ItemsPage } from "./types";
 
@@ -170,9 +170,11 @@ export function transcriptMarkdown(items: readonly Item[], meta: ExportMeta, o: 
     }
     // the agent's part
     if (it.kind === "text") {
-      if (!it.text?.trim()) continue;
+      const trimmed = it.text?.trim() ?? "";
+      const serverCut = (it.full_size ?? 0) > 0;
+      if (!trimmed && !serverCut) continue;
       agentHeading(it);
-      block(it.text.trim() + cutNote(0, (it.full_size ?? 0) > 0));
+      block(trimmed ? trimmed + cutNote(0, serverCut) : `_${w.cutUnknown}_`);
     } else if (it.kind === "image" && !it.tool_use_id) {
       agentHeading(it);
       block(`_[${w.image}]_`);
@@ -186,9 +188,12 @@ export function transcriptMarkdown(items: readonly Item[], meta: ExportMeta, o: 
     } else if (!o.work) {
       continue;
     } else if (it.kind === "thinking") {
-      if (!it.text?.trim()) continue;
+      const trimmed = it.text?.trim() ?? "";
+      const serverCut = (it.full_size ?? 0) > 0;
+      if (!trimmed && !serverCut) continue;
       agentHeading(it);
-      block(`<details>\n<summary>${summaryText(w.thinking)}</summary>\n\n${it.text.trim()}${cutNote(0, (it.full_size ?? 0) > 0)}\n\n</details>`);
+      const body = trimmed ? trimmed + cutNote(0, serverCut) : `_${w.cutUnknown}_`;
+      block(`<details>\n<summary>${summaryText(w.thinking)}</summary>\n\n${body}\n\n</details>`);
     } else if (it.kind === "tool_use") {
       agentHeading(it);
       const parts = [`<details>\n<summary>${toolSummary(it)}</summary>`, ""];
@@ -285,9 +290,19 @@ export async function readConversation(o: ReadOptions): Promise<{ items: Item[];
   const check = () => {
     if (o.stopped?.()) throw new ExportStopped("cancelled");
   };
-  for (let attempt = 0; ; attempt++) {
+  const fetchPage = async (query: string): Promise<ItemsPage> => {
     check();
-    const first = await o.page(base);
+    try {
+      const page = await o.page(query);
+      check();
+      return page;
+    } catch (err) {
+      check();
+      throw err;
+    }
+  };
+  for (let attempt = 0; ; attempt++) {
+    const first = await fetchPage(base);
     const history = first.history;
     const bySeq = new Map<string, Item>();
     const add = (items: readonly Item[] | undefined) => items?.forEach((i) => bySeq.set(i.id, i));
@@ -307,7 +322,7 @@ export async function readConversation(o: ReadOptions): Promise<{ items: Item[];
         partial = true;
         break;
       }
-      const p = await o.page(`${base}&before_seq=${oldest}`);
+      const p = await fetchPage(`${base}&before_seq=${oldest}`);
       if (p.history && history && p.history !== history) {
         changed = true;
         break;

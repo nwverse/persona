@@ -4,6 +4,7 @@ import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { Symbols } from '../design/Symbols';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
@@ -93,8 +94,22 @@ export struct AttachmentStrip {
       this.preparingTile(item)
     } else {
     Row({ space: Tokens.gap }) {
-      if (item.kind === 'image') Image(item.previewUri).width(42).height(42).borderRadius(Tokens.radiusBadge).objectFit(ImageFit.Cover)
-        .accessibilityText(item.name).onClick(() => this.onPreview(item)).bindContextMenu(this.imageMenu(item), ResponseType.LongPress)
+      if (item.kind === 'image') {
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          Image(item.previewUri).width(42).height(42).borderRadius(Tokens.radiusBadge).objectFit(ImageFit.Cover)
+            .accessibilityText(item.name).onClick(() => this.onPreview(item)).bindContextMenu(this.imageMenu(item), ResponseType.LongPress)
+          if (item.sliceCount > 1) {
+            Text(formatCount(tr, 'chat_long_image_slices_badge_one', 'chat_long_image_slices_badge', item.sliceCount))
+              .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.onAction)
+              .backgroundColor(Colors.action)
+              .borderRadius(Tokens.radiusCapsule)
+              .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+              .margin({ right: 2, bottom: 2 })
+              .hitTestBehavior(HitTestMode.None)
+          }
+        }.width(42).height(42)
+      }
       else SymbolGlyph(Symbols.document).fontSize(Tokens.symbolFont).fontColor([Colors.link])
       Column({ space: Tokens.fine }) {
         Text(item.name)
@@ -125,7 +140,7 @@ export struct AttachmentStrip {
       if (this.attachments.length) Scroll() {
         Row({space:6}) {
           ForEach(this.attachments, (item: ChatAttachment) => this.item(item),
-            (item: ChatAttachment) => item.id + ':' + item.status + ':' + item.name + ':' + item.previewUri)
+            (item: ChatAttachment) => item.id + ':' + item.status + ':' + item.name + ':' + item.previewUri + ':' + String(item.sliceCount))
         }
       }.width('100%').align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).id('chat.attachments')
 

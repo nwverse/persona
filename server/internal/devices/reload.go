@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -31,6 +32,11 @@ func restartingError(err error) bool {
 	return errors.As(err, &coded) && coded.Code == nodeproto.CodeRestarting
 }
 
+func staleManagerEpochError(err error) bool {
+	var coded *rpc.Error
+	return errors.As(err, &coded) && coded.Code == nodeproto.CodeStaleManagerEpoch
+}
+
 func handshakeInterrupted(err error) bool {
 	return restartingError(err) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, io.EOF)
 }
@@ -47,11 +53,13 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 		peer.ResumeCalls()
 		m.reloadUntil = time.Time{}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		return map[string]bool{"restart_ready": false}, nil
 	}
 	m.reloadUntil = time.Now().Add(m.reconnectGrace)
 	peer.SuspendCalls()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	if err := peer.WaitPending(ctx); err != nil {
 		m.mu.Lock()
 		if m.peer == peer {
@@ -59,6 +67,17 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 			peer.ResumeCalls()
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
+		// Name what kept the barrier from draining: the calls whose replies never arrived before
+		// the announcement gave up and closed the connection.
+		if m.d != nil && m.d.logf != nil {
+			if methods := peer.PendingMethods(); len(methods) > 0 {
+				m.d.logf("[%s] resident restart barrier ended with %d call(s) still out: %s (reason: %v)",
+					m.cfg.ID, len(methods), strings.Join(methods, ", "), err)
+			} else {
+				m.d.logf("[%s] resident restart barrier ended before its pending calls drained (reason: %v)", m.cfg.ID, err)
+			}
+		}
 		return nil, err
 	}
 	return map[string]bool{"restart_ready": true}, nil
@@ -110,8 +129,13 @@ func taskExecutionCall(method string, params any) bool {
 
 // callWithSnapshot leaves a successful call's actual RPC attempt in snapshot, including after a wait or retry.
 func (m *Machine) callWithSnapshot(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (err error) {
+	if putsAgentUp(method) {
+		m.startsOut.Add(1) // before startsBegun: a look between the two counts the call twice, never not at all
+		m.startsBegun.Add(1)
+		defer m.startsOut.Add(-1)
+	}
 	start, tries := time.Now(), 0
-	defer func() { m.logCall(method, err, time.Since(start), tries) }()
+	defer func() { m.logCallWithPayload(method, params, out, err, time.Since(start), tries) }()
 	var deadline time.Time
 	var switchingDeadline time.Time
 	wait := reloadRetryEvery
@@ -124,6 +148,12 @@ func (m *Machine) callWithSnapshot(ctx context.Context, method string, params an
 		}
 		tries++
 		err := m.callOnce(ctx, method, params, out, snapshot)
+		if staleManagerEpochError(err) {
+			if m.d.opts.OnStaleManagerEpoch != nil {
+				m.d.opts.OnStaleManagerEpoch()
+			}
+			return err
+		}
 		m.mu.Lock()
 		updateHandoff := m.updateHandoff
 		m.mu.Unlock()

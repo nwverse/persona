@@ -1,11 +1,13 @@
 package persona.core.contracts.api
 
+import java.io.IOException
 import persona.core.contracts.FeedItem
 import persona.core.contracts.LnModeResponse
 import persona.core.contracts.PushInterceptsResponse
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.generated.RolePipelineRecoveryKind
 import persona.core.contracts.generated.TodoBoardProjection
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoSharedBlocker
@@ -15,6 +17,12 @@ data class MessageDraftDismissal(val item: FeedItem, val dismissalId: String)
 
 /** [TasksApi.sessionChanges]: the revision to follow next, and every session added, changed or removed before it. */
 data class SessionChanges(val revision: String, val touched: Set<persona.core.contracts.SessionKey>)
+
+/** A task-private report's exact response bytes and declared Content-Type. */
+data class TodoReportContent(val bytes: ByteArray, val mime: String)
+
+/** The bounded native reader refuses a response before it can exhaust the app's memory. */
+class TodoReportTooLargeException : IOException("Todo report is too large")
 
 /** One bounded feed range, with its request owner captured before the first page. */
 fun interface FeedPageReader {
@@ -66,6 +74,9 @@ interface TasksApi {
     suspend fun todoHistory(cursor: TodoHistoryCursor): TodoHistoryPage = TodoHistoryPage(emptyList())
     /** A single to-do, including one beyond the default list window. */
     suspend fun todo(id: String): Todo? = null
+
+    /** True when [todo] is a narrow list summary whose detail has not been read at this revision. */
+    fun todoNeedsDetail(todo: Todo): Boolean = false
     suspend fun todoHandoffs(id: String): List<TodoContextHandoff> = emptyList()
     suspend fun requestTodoHandoff(id: String, request: TodoHandoffRequest): TodoContextHandoff =
         throw UnsupportedOperationException("To-do handoffs unavailable")
@@ -92,18 +103,11 @@ interface TasksApi {
     /** Reads one private to-do image's exact bytes (`GET /api/v1/todos/{id}/images/{image}`, #11084) under [manager]. */
     suspend fun todoImageBytes(todoId: String, imageId: String, manager: String? = null): ByteArray =
         throw persona.core.contracts.TodoImagesUnsupportedException()
-    /**
-     * Reads on-demand causal audit events for a to-do (`GET /api/v1/todos/{id}/trace`, #16433) under [manager].
-     * Returns null when the hub does not expose the trace route (older hub 404) or when `todos_v2` is disabled (409).
-     */
-    suspend fun todoCausalTrace(todoId: String, manager: String? = null): persona.core.contracts.TodoCausalTraceResponse? = null
-    /**
-     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`, #18465).
-     * Returns null on older hubs, when `todos_v2` is disabled, or when the route is unavailable.
-     */
-    suspend fun todoBoard(manager: String? = null): persona.core.contracts.generated.TodoBoardRead? = null
+    /** Reads a task-private Markdown/text report. Null [manager] sends no ambient manager scope. */
+    suspend fun todoReport(todoId: String, reportId: String, manager: String? = null): TodoReportContent =
+        throw UnsupportedOperationException("Task reports unavailable")
     suspend fun patchTodo(id: String, title: String? = null, notes: String? = null, done: Boolean? = null): Todo = error("patchTodo not implemented")
-    /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE …/{id}/seen`). */
+    /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE .../{id}/seen`). */
     suspend fun setTodoSeen(id: String, seen: Boolean): Todo = error("setTodoSeen not implemented")
     /** Moves a to-do's due date (`PATCH /api/v1/todos/{id}` with `due_at` or `due_date`, the other cleared; #2045). */
     suspend fun setTodoDue(id: String, due: persona.core.contracts.TodoDue): Todo = error("setTodoDue not implemented")
@@ -158,6 +162,25 @@ interface TasksApi {
     suspend fun startPlan(id: String, remember: Boolean): TaskPlan
     /** "Start" after "Edit": [tasks] replaces the plan's tasks by index with what the user changed (null: as planned). */
     suspend fun startPlan(id: String, remember: Boolean, tasks: List<persona.core.contracts.PlanTask>?): TaskPlan = startPlan(id, remember)
+    /** Previews resolved per-task execution permissions before starting a plan or resuming deferred tasks. */
+    suspend fun previewPlanPermissions(
+        id: String,
+        tasks: List<persona.core.contracts.PlanTask>? = null,
+    ): persona.core.contracts.generated.PlanPermissionReview =
+        throw UnsupportedOperationException("Plan permission preview unavailable")
+    /**
+     * Starts a plan (or resumes deferred tasks) with a confirmed permission snapshot. [confirmUnverified] names the
+     * indices of owner-confirmable unverified rows the owner explicitly confirmed on this displayed preview revision
+     * (permission-start `confirm_unverified`).
+     */
+    suspend fun startPlanWithPermissions(
+        id: String,
+        remember: Boolean,
+        tasks: List<persona.core.contracts.PlanTask>? = null,
+        permissions: List<persona.core.contracts.generated.TaskPermissionPreview> = emptyList(),
+        startReadyOnly: Boolean = false,
+        confirmUnverified: List<Int> = emptyList(),
+    ): TaskPlan = if (tasks == null) startPlan(id, remember) else startPlan(id, remember, tasks)
     suspend fun dismissPlan(id: String): TaskPlan
     /**
      * "Retry" on a task whose agent did not start (#1396): the hub starts the same task again in the same todo and answers
@@ -231,7 +254,7 @@ interface TasksApi {
      * the answers again and makes the rule only if they still earn it. 404: not earned any more, or already answered.
      */
     suspend fun ruleAlways(suggestionId: String): persona.core.contracts.RuleSuggestionMade = error("Rule suggestions unavailable")
-    /** "Not now": the line is not shown for its kind and scope for 30 days (`…/rule-suggestions/{id}/not-now`). */
+    /** "Not now": the line is not shown for its kind and scope for 30 days (`.../rule-suggestions/{id}/not-now`). */
     suspend fun ruleNotNow(suggestionId: String): Unit = error("Rule suggestions unavailable")
     /** Sends text straight to a task's agent; the answer is the conversation's new `routed` item. */
     suspend fun route(conversation: String, todoId: String, text: String): FeedItem
@@ -278,11 +301,52 @@ interface TasksApi {
     /** What an assistant's HTML page asked for through its bridge, after the user confirmed it. */
     suspend fun viewHtmlAction(conversation: String, key: String, input: persona.core.contracts.generated.ExtensionAssistantHTMLActionInput): AssistantViewAnswer =
         error("viewHtmlAction not implemented")
+
+    /**
+     * Hot-swaps the active role of a running role-orchestration pipeline (`POST /api/v1/tasks/{id}/pipeline/hot-swap`,
+     * with the legacy `/todos/{id}/pipeline/hot-swap` twin). Carries the optimistic revision and idempotency key when known.
+     */
+    suspend fun hotSwapRolePipeline(
+        todoId: String,
+        manager: String?,
+        role: String,
+        reason: String? = null,
+        expectedRevision: Int? = null,
+        idempotencyKey: String? = null,
+    ) = Unit
+
+    /**
+     * Applies one server-recommended recovery action (`POST /api/v1/tasks/{id}/pipeline/recover`, with the legacy
+     * `/todos/{id}/pipeline/recover` twin), carrying the optimistic revision and idempotency key when known.
+     */
+    suspend fun recoverRolePipeline(
+        todoId: String,
+        manager: String?,
+        action: RolePipelineRecoveryKind,
+        expectedRevision: Int? = null,
+        idempotencyKey: String? = null,
+        note: String? = null,
+    ) = Unit
+
+    /** Cancels a pipeline (`POST /api/v1/tasks/{id}/pipeline/cancel`, with the legacy twin). */
+    suspend fun cancelRolePipeline(
+        todoId: String,
+        manager: String?,
+        expectedRevision: Int? = null,
+        idempotencyKey: String? = null,
+    ) = Unit
+
+    /** Continues a blocked pipeline whose rework budget ran out (`POST /api/v1/tasks/{id}/pipeline/resume`, legacy twin). */
+    suspend fun resumeRolePipeline(todoId: String, manager: String?) = Unit
 }
 
 /** An owner's answer to a decision (`POST /api/v1/todos/{id}/accept`): an option by its label, or a fixed response. */
 sealed interface AskAnswer {
-    data class Option(val label: String) : AskAnswer
+    data class Option(
+        val label: String,
+        val executionMode: String? = null,
+        val executionRevision: String? = null,
+    ) : AskAnswer
 
     /** [code]: `decide_yourself`, `not_what_i_asked` or `explain_first`. */
     data class Response(val code: String) : AskAnswer

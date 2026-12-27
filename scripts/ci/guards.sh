@@ -1,7 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-ci_run 'Repository privacy' 180 python3 scripts/privacy_check.py
+# Every guard runs even when another fails, so one failure never hides the next; the script fails if any did.
+failed=()
+ci_run() { ci_run_step "$@" || failed+=("$1"); }
+trap 'exit 130' INT
+# The full-tree scan grows with the tracked tree (60,423 files measured clean in
+# 628s on the 0.25.0-beta.3 source in the Android release lane; ~61.9k by
+# 2026-12-23) and the old 180s cap kills it deterministically (issue #39447).
+# 900s matches the container lane (#38947); the scan rules are unchanged.
+ci_run 'Repository privacy' 900 python3 scripts/privacy_check.py
 if [ -n "${CI_BASE_SHA:-}" ]; then
   ci_run 'Commit and changed-file privacy' 180 python3 scripts/privacy_check.py --range "${CI_BASE_SHA}..HEAD"
 fi
@@ -49,3 +57,11 @@ ci_run 'No CallKit in Apple sources and build settings' 120 python3 scripts/test
 # Generated wire types (schema/extension, schema/wire) match their schemas; fixture samples hold to schema/wire; no
 # hand-written copy of a generated type returns (#7891 stage 5).
 ci_run 'Generated wire types' 120 python3 scripts/test/test_wire_schema.py
+# Standalone extensions under extensions/<id>/ may only depend on sdk/go, sdk/ts, and pluginkit —
+# never outer repository directories or sibling extensions.
+ci_run 'Extension import isolation' 60 python3 scripts/extensions/check-isolation.py
+if [ "${#failed[@]}" -gt 0 ]; then
+  printf '\nRepository guards: %d failed\n' "${#failed[@]}"
+  printf '  %s\n' "${failed[@]}"
+  exit 1
+fi

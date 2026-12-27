@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -98,8 +97,10 @@ func writeTopologyError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &badReq), errors.As(err, &pe):
 		apierr.Write(w, http.StatusBadRequest, err)
-	case errors.As(err, &conflict), errors.Is(err, db.ErrTodoCompleted):
+	case errors.As(err, &conflict), errors.Is(err, db.ErrTodoCompleted), errors.Is(err, db.ErrCatchupInProgress):
 		apierr.Write(w, http.StatusConflict, err)
+	case isInvestigationGuardError(err):
+		apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 	case errors.Is(err, db.ErrTodoNotFound), errors.Is(err, topology.ErrBlockerNotFound):
 		apierr.Write(w, http.StatusNotFound, err)
 	case errors.Is(err, errTodosUnavailable):
@@ -158,7 +159,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 			return assistantwire.WorkspaceSplitResult{}, topologyBadRequestError{err: fmt.Errorf("child %d: %w", i, err)}
 		}
 		c.After = cleanIDs(c.After)
-		c.AfterIndices = uniqueSplitIndices(c.AfterIndices)
+		c.AfterIndices = topology.UniqueSplitIndices(c.AfterIndices)
 		c.MoveBlockerIDs = cleanIDs(c.MoveBlockerIDs)
 		slices.Sort(c.MoveBlockerIDs)
 		for _, bid := range c.MoveBlockerIDs {
@@ -172,7 +173,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 		children[i] = c
 		copyLinks = copyLinks || c.CopyRepoLinks
 	}
-	childIDs, err := splitChildIDs(sourceID, children)
+	childIDs, err := topology.SplitChildIDs(sourceID, children)
 	if err != nil {
 		return assistantwire.WorkspaceSplitResult{}, err
 	}
@@ -278,33 +279,6 @@ func splitChildResult(id, title string, after []string) assistantwire.WorkspaceS
 	return assistantwire.WorkspaceSplitChildResult{
 		ID: assistantwire.TaskID(id), Title: assistantwire.TaskTitle(title), After: workspaceIDs[assistantwire.TaskID](after),
 	}
-}
-
-func uniqueSplitIndices(indices []int) []int {
-	seen := make(map[int]bool, len(indices))
-	var unique []int
-	for _, id := range indices {
-		if !seen[id] {
-			seen[id] = true
-			unique = append(unique, id)
-		}
-	}
-	return unique
-}
-
-// splitChildIDs gives an identical normalized split the same IDs, including across restarts.
-// The children are the durable record of the split even when its optional audit note is off.
-func splitChildIDs(sourceID string, children []todoSplitChildInput) ([]string, error) {
-	payload, err := json.Marshal(children)
-	if err != nil {
-		return nil, err
-	}
-	ids := make([]string, len(children))
-	for i := range ids {
-		sum := sha256.Sum256(fmt.Appendf(nil, "todo_split\x00%s\x00%d\x00%s", sourceID, i, payload))
-		ids[i] = fmt.Sprintf("todo_%x", sum[:8])
-	}
-	return ids, nil
 }
 
 func splitSourceBlockers(ctx context.Context, st topology.Edges, sourceID string, moves map[string]int) (map[string]db.TodoBlockerRow, error) {

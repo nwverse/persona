@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UIPlace } from "../lib/extension-ui";
@@ -28,17 +29,20 @@ import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree } from "../lib/direction-tree";
 import { setSidebarCollapsed } from "../lib/layout";
 import {
+  ENABLED_NAV_PAGES_KEY,
   HIDDEN_NAV_PAGES_KEY,
   resetHiddenNavPages,
+  resetLocalEnabledNavPages,
   resetSidebarRowDisplay,
   ROW_DISPLAY_KEY,
 } from "../lib/sidebar-display";
-import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
+import { resetSidebarPrefs } from "../lib/sidebar-pages";
 import { refresh, reset } from "../lib/store";
 import { href } from "../lib/router";
 import type { Machine, Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";
-import { Sidebar, SidebarRail, useNavPages } from "./Sidebar";
+import { Icon } from "../ui/icons";
+import { Sidebar, SidebarRail, useNavPages } from "./shell/navigation/Sidebar";
 import { SidebarNavVisibilityGroup } from "./settings/SidebarNavVisibility";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -157,11 +161,13 @@ const closeMenu = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
   reset();
   resetSidebarPrefs();
   resetSidebarRowDisplay();
   resetHiddenNavPages();
+  resetLocalEnabledNavPages();
   resetDirectionTree();
   resetDirectionNames();
   slotState.places = [...extNavPages];
@@ -186,6 +192,7 @@ afterEach(() => {
   resetSidebarPrefs();
   resetSidebarRowDisplay();
   resetHiddenNavPages();
+  resetLocalEnabledNavPages();
   resetDirectionTree();
   resetDirectionNames();
   slotState.places = [];
@@ -221,12 +228,12 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const recentRow = () => host.querySelector<HTMLAnchorElement>('a[href="/persona/recent-1"]')!;
     const trigger = () => host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
 
-    // Default untouched state matches main: machine capsules, fork/origin icons, timestamps, and direction hints all visible
-    expect(mainRow().querySelector("[data-execution-machine]")).not.toBeNull();
-    expect(leadRow().querySelector("[data-execution-machine]")).not.toBeNull();
+    // Default untouched state: machine capsules start hidden (#40229), while fork/origin icons, timestamps, and direction hints are visible
+    expect(mainRow().querySelector("[data-execution-machine]")).toBeNull();
+    expect(leadRow().querySelector("[data-execution-machine]")).toBeNull();
     expect(leadRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
     expect(leadRow().textContent).toContain(t("sidebar.leader_needs_you", { count: 1 }));
-    expect(recentRow().querySelector("[data-execution-machine]")).not.toBeNull();
+    expect(recentRow().querySelector("[data-execution-machine]")).toBeNull();
     expect(recentRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
     expect(recentRow().querySelector("time")).not.toBeNull();
 
@@ -243,15 +250,15 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(menuCheckbox(t("sidebar-display.todo_tag"))!.getAttribute("aria-checked")).toBe("false");
     expect(JSON.parse(localStorage.getItem(ROW_DISPLAY_KEY)!)).toEqual({ todoTag: false });
 
-    // 1. Toggle Machine badge off independently
+    // 1. Toggle Machine badge on independently
     const machineItem = menuCheckbox(t("sidebar-display.machine_badge"))!;
-    expect(machineItem.getAttribute("aria-checked")).toBe("true");
+    expect(machineItem.getAttribute("aria-checked")).toBe("false");
     act(() => machineItem.click());
     await flush();
-    expect(menuCheckbox(t("sidebar-display.machine_badge"))!.getAttribute("aria-checked")).toBe("false");
-    expect(mainRow().querySelector("[data-execution-machine]")).toBeNull();
-    expect(leadRow().querySelector("[data-execution-machine]")).toBeNull();
-    expect(recentRow().querySelector("[data-execution-machine]")).toBeNull();
+    expect(menuCheckbox(t("sidebar-display.machine_badge"))!.getAttribute("aria-checked")).toBe("true");
+    expect(mainRow().querySelector("[data-execution-machine]")).not.toBeNull();
+    expect(leadRow().querySelector("[data-execution-machine]")).not.toBeNull();
+    expect(recentRow().querySelector("[data-execution-machine]")).not.toBeNull();
     // Other metadata stays visible
     expect(leadRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
     expect(recentRow().querySelector("time")).not.toBeNull();
@@ -285,7 +292,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     act(() => root.unmount());
     root = createRoot(host);
     await mountSidebar();
-    expect(host.querySelector("[data-execution-machine]")).toBeNull();
+    expect(host.querySelector("[data-execution-machine]")).not.toBeNull();
     expect(host.querySelector('[data-origin-mark="spawned"]')).toBeNull();
     expect(host.querySelector<HTMLAnchorElement>('a[href="/persona/recent-1"]')?.querySelector("time")).toBeNull();
 
@@ -296,7 +303,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     act(() => resetBtn.click());
     await flush();
     expect(localStorage.getItem(ROW_DISPLAY_KEY)).toBeNull();
-    expect(leadRow().querySelector("[data-execution-machine]")).not.toBeNull();
+    expect(leadRow().querySelector("[data-execution-machine]")).toBeNull();
     expect(leadRow().querySelector('[data-origin-mark="spawned"]')).not.toBeNull();
     expect(recentRow().querySelector("time")).not.toBeNull();
 
@@ -306,7 +313,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(undoBtn).toBeDefined();
     act(() => undoBtn.click());
     await flush();
-    expect(host.querySelector("[data-execution-machine]")).toBeNull();
+    expect(host.querySelector("[data-execution-machine]")).not.toBeNull();
     expect(host.querySelector('[data-origin-mark="spawned"]')).toBeNull();
   });
 
@@ -315,6 +322,25 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const trigger = () => host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
     // a ⌄ on a filled square, so the heading's fold chevron stays hidden until the row is hovered
     expect(trigger().className).toContain("bg-field");
+    expect(trigger().className).toContain("bg-hover");
+    expect(trigger().className).toContain("border-line-strong");
+    expect(trigger().className).toContain("size-5");
+    expect(trigger().className).toContain("pointer-coarse:size-7");
+    expect(trigger().className).toContain("rounded-chip");
+    expect(trigger().className).toContain("touch-hit");
+
+    // chevron glyph matches sibling SectionAdd's 12px icon scale for crisp centering
+    const refBox = document.createElement("div");
+    const refRoot = createRoot(refBox);
+    act(() => refRoot.render(<Icon name="chevron" size={12} stroke={2} />));
+    const expectedSvg = refBox.querySelector("svg")!;
+    const actualSvg = trigger().querySelector("svg")!;
+    expect(actualSvg.innerHTML).toBe(expectedSvg.innerHTML);
+    expect(actualSvg.getAttribute("width")).toBe("12");
+    expect(actualSvg.getAttribute("height")).toBe("12");
+    expect(actualSvg.getAttribute("stroke-width")).toBe("2");
+    act(() => refRoot.unmount());
+
     const heading = trigger().closest(".group\\/sec")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
     expect(heading.querySelector("svg")!.getAttribute("class")).toContain("opacity-0");
     // folded, the chevron is the only way to see the section opens again: always drawn
@@ -347,7 +373,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     expect(host.querySelector("[data-sidebar-nav-display-btn]")).toBeNull();
   });
 
-  it("Settings › Appearance › Show in sidebar & More hides and restores built-in and extension pages in the sidebar at once, keeps Settings required and ⌘K intact, and resets with Undo", async () => {
+  it("Settings › Appearance › Show in sidebar & More hides all built-in pages (including Settings) by default, lets users opt in/out and keeps ⌘K intact, and resets with Undo", async () => {
     let latestNav: ReturnType<typeof useNavPages> | null = null;
     function NavProbe() {
       latestNav = useNavPages();
@@ -365,6 +391,10 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const resetButton = () =>
       [...group().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("sidebar-display.reset"));
     const moreFold = () => host.querySelector<HTMLElement>('[data-page-list] [data-page-group="more"]');
+    const topLinks = () =>
+      [...host.querySelectorAll<HTMLAnchorElement>('[data-page-list] a')]
+        .filter((a) => !a.closest('[data-page-group]'))
+        .map((a) => a.getAttribute("href"));
     const moreLinks = () =>
       [...host.querySelectorAll<HTMLAnchorElement>('[data-page-list] [data-page-group="more"] a')].map((a) =>
         a.getAttribute("href"),
@@ -373,8 +403,12 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const extHref = href({ name: "extension", extension: "demo-ext", ui: "dashboard" });
 
     expect(group().querySelector("[data-group-title]")?.textContent).toBe(t("sidebar-display.nav_header"));
-    // every page has its check, on by default, and nothing to reset yet
-    expect(check("review-center").getAttribute("aria-checked")).toBe("true");
+    // all built-in pages (including Settings) start unchecked by default; extension pages start checked; nothing to reset yet
+    expect(check("home").getAttribute("aria-checked")).toBe("false");
+    expect(check("routines").getAttribute("aria-checked")).toBe("false");
+    expect(check("settings").getAttribute("aria-checked")).toBe("false");
+    expect(check("settings").disabled).toBe(false);
+    expect(check("settings").textContent).not.toContain(t("sidebar-display.required"));
     expect(check(extKey).getAttribute("aria-checked")).toBe("true");
     expect(check(extKey).textContent).toContain("Demo Board");
     expect(resetButton()).toBeUndefined();
@@ -383,60 +417,49 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     const heading = [...group().querySelectorAll("h3")].find((h) => h.textContent === t("sidebar-display.extensions_group"))!;
     expect(heading).toBeDefined();
     expect(heading.compareDocumentPosition(check(extKey)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(heading.compareDocumentPosition(check("review-center")) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(heading.compareDocumentPosition(check("routines")) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
 
-    // Settings is required: checked, disabled, says so, and a click changes nothing
-    expect(check("settings").getAttribute("aria-checked")).toBe("true");
-    expect(check("settings").disabled).toBe(true);
-    expect(check("settings").textContent).toContain(t("sidebar-display.required"));
-    act(() => check("settings").click());
-    await flush();
-    expect(check("settings").getAttribute("aria-checked")).toBe("true");
-    expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toBeNull();
-
-    // External Reviews and the extension's page are under More by default
+    // Only the extension page waits under More by default; built-in pages are hidden from sidebar and More
+    expect(topLinks()).toEqual([]);
     act(() => moreFold()!.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!.click());
     await flush();
-    expect(moreLinks()).toContain("/review-center");
-    expect(moreLinks()).toContain(extHref);
+    expect(moreLinks()).toEqual([extHref]);
+    // ⌘K Quick Search and direct routes still have every built-in page including Settings
+    expect(latestNav!.all.some((p) => p.k === "routines")).toBe(true);
+    expect(latestNav!.all.some((p) => p.k === "settings")).toBe(true);
 
-    // unchecking them in Settings takes them out of the sidebar at once
-    act(() => check("review-center").click());
-    act(() => check(extKey).click());
+    // Checking built-in pages (including Settings) opts them into the sidebar immediately
+    act(() => check("routines").click());
+    act(() => check("settings").click());
     await flush();
-    expect(check("review-center").getAttribute("aria-checked")).toBe("false");
-    expect(check(extKey).getAttribute("aria-checked")).toBe("false");
-    expect(moreLinks()).not.toContain("/review-center");
-    expect(moreLinks()).not.toContain(extHref);
-    // ⌘K Quick Search and direct routes still have them
-    expect(latestNav!.all.some((p) => p.k === "review-center")).toBe(true);
-    expect(latestNav!.all.some((p) => p.k === extKey)).toBe(true);
-    // the same browser storage as before the move
-    expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toContain("review-center");
-    expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toContain(extKey);
+    expect(check("routines").getAttribute("aria-checked")).toBe("true");
+    expect(check("settings").getAttribute("aria-checked")).toBe("true");
+    expect(topLinks()).toContain("/routines");
+    expect(topLinks()).toContain("/settings");
+    expect(localStorage.getItem(ENABLED_NAV_PAGES_KEY)).toContain("routines");
+    expect(localStorage.getItem(ENABLED_NAV_PAGES_KEY)).toContain("settings");
     expect(resetButton()).toBeDefined();
 
-    // with Settings moved to the list and the rest of More hidden, More goes away
-    act(() => setPageShown("settings", true));
+    // Unchecking the extension page removes More when nothing else sits under More
+    act(() => check(extKey).click());
     await flush();
-    for (const k of ["routines", "kb", "machines"]) act(() => check(k).click());
-    await flush();
+    expect(check(extKey).getAttribute("aria-checked")).toBe("false");
+    expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toContain(extKey);
     expect(moreFold()).toBeNull();
 
-    // checking one again brings More back
-    act(() => check("review-center").click());
-    await flush();
-    expect(moreFold()).not.toBeNull();
-
-    // Reset to defaults shows every page again, and Undo hides them again
+    // Reset to defaults returns all built-ins to hidden and restores the extension page; Undo restores the prior state
     act(() => resetButton()!.click());
     await flush();
+    expect(localStorage.getItem(ENABLED_NAV_PAGES_KEY)).toBeNull();
     expect(localStorage.getItem(HIDDEN_NAV_PAGES_KEY)).toBeNull();
+    expect(check("routines").getAttribute("aria-checked")).toBe("false");
+    expect(check("settings").getAttribute("aria-checked")).toBe("false");
     expect(check(extKey).getAttribute("aria-checked")).toBe("true");
     expect(resetButton()).toBeUndefined();
     if (!moreLinks().length) act(() => moreFold()!.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!.click());
     await flush();
-    expect(moreLinks()).toContain(extHref);
+    expect(moreLinks()).toEqual([extHref]);
+
     const undoBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
       (b) => b.textContent?.trim() === t("sidebar-display.undo"),
     )!;
@@ -444,7 +467,8 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     act(() => undoBtn.click());
     await flush();
     expect(check(extKey).getAttribute("aria-checked")).toBe("false");
-    expect(check("machines").getAttribute("aria-checked")).toBe("false");
-    expect(moreLinks()).not.toContain(extHref);
+    expect(check("routines").getAttribute("aria-checked")).toBe("true");
+    expect(check("settings").getAttribute("aria-checked")).toBe("true");
+    expect(moreFold()).toBeNull();
   });
 });

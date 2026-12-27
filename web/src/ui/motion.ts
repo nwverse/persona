@@ -9,14 +9,14 @@ import { prefersReducedMotion } from "./stream/motion";
 /** How long a number takes to count to its new value, and a chart's marks to move. */
 export const TWEEN_MS = 600;
 /** How long a row takes to come in or go (and a text that changed to fade in). */
-export const ENTER_MS = 240;
+export const ENTER_MS = 140;
 /** A fill, a highlight or a color going to its new place or value (a workflow's progress bar, its current phase, a
  *  status chip turning green). */
-export const MOVE_MS = 300;
+export const MOVE_MS = 160;
 /** The quicker settle/entrance duration the starting card and the shell's drag reorder use. */
-export const SETTLE_MS = 220;
+export const SETTLE_MS = 130;
 /** A chart's hover read-out (its card, crosshair and dots) gliding to the label under the pointer: short, so it keeps up. */
-export const GLIDE_MS = 140;
+export const GLIDE_MS = 90;
 /** The running bar's token count easing up to the new one (cindy's useAnimatedNumber). */
 export const COUNT_MS = 400;
 /** The running bar after its turn: how long it stays as it was, then how long it fades out. */
@@ -66,9 +66,6 @@ export const ease = bezier(EASE);
 export const reducedMotion = () => prefersReducedMotion();
 
 const same = (a: number[], b: number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
-
-/** The running bar's curve: fast, then settling (1 − (1 − p)³). */
-export const easeOutCubic = (p: number) => 1 - (1 - p) ** 3;
 
 export interface TweenOptions {
   /** How long a move takes (TWEEN_MS). */
@@ -124,50 +121,6 @@ export function useTween(to: number[], shape: string, { ms = TWEEN_MS, curve = e
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
   return now && now.id === id && now.v.length === to.length ? now.v : null;
-}
-
-const goesDown = (from: number[], to: number[]) => to[0] < from[0];
-
-/** One number easing up to `target` over `ms` (the running bar's tokens, cindy's useAnimatedNumber): a drop (a new
- *  turn) snaps, and so does everything with reduced motion. */
-export function useCountUp(target: number, ms = COUNT_MS): number {
-  return useTween([target], "count", { ms, curve: easeOutCubic, jump: goesDown })?.[0] ?? target;
-}
-
-/**
- * One breath (`.status-breath` in ui/stream/stream.css, 1.5 s) each time `value` moves while `on`: the next cycle replays the
- * one-shot animation. A change during a breath queues one more, so steady output breathes continuously and silence (a
- * long think, a tool) stays still.
- */
-export function useBreath(value: number | undefined, on: boolean): { cycle: number; ended: () => void } {
-  const [cycle, setCycle] = useState(0);
-  const playing = useRef(false);
-  const pending = useRef(false);
-  const seen = useRef(value);
-  useEffect(() => {
-    if (!on) {
-      playing.current = pending.current = false;
-      seen.current = value;
-      return;
-    }
-    if (value === seen.current) return;
-    seen.current = value;
-    if (value === undefined || reducedMotion()) return; // reduced: the animation never ends
-    if (playing.current) {
-      pending.current = true;
-      return;
-    }
-    playing.current = true;
-    setCycle((n) => n + 1);
-  }, [value, on]);
-  const ended = () => {
-    playing.current = false;
-    if (!pending.current) return;
-    pending.current = false;
-    playing.current = true;
-    setCycle((n) => n + 1);
-  };
-  return { cycle, ended };
 }
 
 // A number in a value: 1,234.5 or 12 or 0.75 (a sign, a currency, a unit and the rest stay as they are)
@@ -243,56 +196,40 @@ export function useFlash(id: string, ms = ENTER_MS): number {
 }
 
 /**
- * The keys that joined `keys` since the last draw, each for `ms` (the rows that fade in): none on the first draw, none
- * with reduced motion. Keys that leave are simply gone (nothing slides or is kept in their place).
- */
-export function useArrivals(keys: string[], ms = ENTER_MS): ReadonlySet<string> {
-  const [fresh, setFresh] = useState<ReadonlySet<string>>(NONE);
-  const prev = useRef<Set<string> | null>(null);
-  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
-  const joined = keys.join("\n");
-  useLayoutEffect(() => {
-    const before = prev.current;
-    const now = new Set(keys);
-    prev.current = now;
-    if (!before || reducedMotion()) return;
-    const came = keys.filter((k) => !before.has(k));
-    if (!came.length) return;
-    setFresh((f) => new Set([...[...f].filter((k) => now.has(k)), ...came]));
-    const t = setTimeout(() => {
-      timers.current.delete(t);
-      setFresh((f) => {
-        const next = new Set(f);
-        came.forEach((k) => next.delete(k));
-        return next.size ? next : NONE;
-      });
-    }, ms + 40);
-    timers.current.add(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [joined]);
-  useEffect(() => {
-    const ts = timers.current;
-    return () => ts.forEach(clearTimeout);
-  }, []);
-  return fresh;
-}
-
-const NONE: ReadonlySet<string> = new Set();
-
-/**
  * Rows held still glide to their new places once let go (the sidebar's Persona chats, `use-held-persona-chats.ts`):
  * while `held`, where each row under `root` (`data-row-key`) is drawn is noted, relative to `root` so a scroll changes
  * nothing; released, each one the new order moved slides from there to its place over MOVE_MS, transforms only. A row
  * that was not there just appears. Nothing moves with reduced motion or without Web Animations.
+ * The places are noted when the hold begins; while it lasts, a render notes them again after the next paint, when
+ * the page is already laid out. Reading them in the render's own layout effect made every render of the sidebar (a
+ * push, a click on a row) lay out the whole page (#36378).
  */
 export function useReorderGlide(root: RefObject<HTMLElement | null>, held: boolean): void {
   const before = useRef<Map<string, number> | null>(null);
-  useLayoutEffect(() => {
-    const el = root.current;
-    if (!el || (!held && !before.current)) return;
+  // the note waiting for its paint; dropped (set to null) by a release, which reads the places itself
+  const pending = useRef<object | null>(null);
+  // where each row is drawn, relative to the root's top
+  const rowPlaces = (el: HTMLElement) => {
     const rows = [...el.querySelectorAll<HTMLElement>("[data-row-key]")];
     const top = el.getBoundingClientRect().top;
-    const places = new Map(rows.map((row): [string, number] => [row.dataset.rowKey ?? "", row.getBoundingClientRect().top - top]));
+    return { rows, places: new Map(rows.map((row): [string, number] => [row.dataset.rowKey ?? "", row.getBoundingClientRect().top - top])) };
+  };
+  useLayoutEffect(() => {
+    const el = root.current;
+    if (el && held && before.current) {
+      // one note after the next paint covers every render until then (unmounted by then, root.current is null)
+      if (pending.current) return;
+      const note = (pending.current = {});
+      requestAnimationFrame(() => setTimeout(() => {
+        if (pending.current !== note) return;
+        pending.current = null;
+        if (root.current) before.current = rowPlaces(root.current).places;
+      }, 0));
+      return;
+    }
+    pending.current = null;
+    if (!el || (!held && !before.current)) return;
+    const { rows, places } = rowPlaces(el);
     if (held) {
       before.current = places;
       return;

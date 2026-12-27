@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
@@ -17,18 +18,12 @@ import (
 
 func directionPromptSettingKey(id string) string { return settings.DirectionPromptKey(id) }
 
-func directionPromptSettingID(key string) (string, bool) { return settings.DirectionPromptID(key) }
-
 func directionAutoReviewPolicySettingKey(id string) string {
 	return settings.DirectionAutoReviewPolicyKey(id)
 }
 
-func directionAutoReviewPolicySettingID(key string) (string, bool) {
-	return settings.DirectionAutoReviewPolicyID(key)
-}
-
 // directionOwnSettings adds the current directions to the ordinary settings catalog. Reads stay available to every
-// assistant conversation; toolPersonaSettings enforces the main-only write boundary before dispatch.
+// assistant conversation; toolPersonaSettings enforces the write boundary (main, or own active lead for prompt).
 func (s *Service) directionOwnSettings(ctx context.Context) []ownSetting {
 	cfg := s.settings(ctx)
 	ids := make([]string, 0, len(cfg.Leaders))
@@ -43,10 +38,9 @@ func (s *Service) directionOwnSettings(ctx context.Context) []ownSetting {
 	for _, id := range ids {
 		id, name := id, names[id]
 		out = append(out, ownSetting{Setting: Setting{
-			Key:   directionPromptSettingKey(id),
-			Title: "Direction notes: " + name,
-			About: "the owner's prompt for this direction, given to its lead conversation and its new Agents; " +
-				"any assistant conversation may read it, but only the main conversation may propose a change",
+			Key:     directionPromptSettingKey(id),
+			Title:   "Direction notes: " + name,
+			About:   "owner's prompt for this direction; readable anywhere, editable by main or this direction's own lead",
 			Value:   `a string (the whole prompt), or {"old":"one exact unique fragment","new":"replacement"} to change only that fragment; get first`,
 			Actions: []string{"get", "set"},
 		},
@@ -132,6 +126,18 @@ func (s *Service) setDirectionPromptSetting(ctx context.Context, id, name string
 		return key + " updated; the lead takes it on its next idle send and new direction Agents receive it.", nil
 	}
 	return &ownChange{
+		stage: func(b *settings.BatchRows) error {
+			book := *b.Snapshot(directionsKey).(*map[string]*direction)
+			d := book[id]
+			if d == nil || d.Notes != before || !sameNotesAt(d.NotesAt, beforeAt) {
+				return approvalops.ErrStale
+			}
+			prompt := s.directionPrompt(ctx, id)
+			applyDirectionNotes(d, cleanDirectionNotes(after), &prompt, time.Now().UTC())
+			b.Put(directionsKey, book)
+			b.AfterCommit(func(context.Context) { s.directionsSoon() })
+			return nil
+		},
 		applyChecksProposal: true,
 		preview:             &settingChangePreview{before: before, after: after},
 		proposalDigest:      settingProposalDigest(key, "set", before, after),
@@ -183,6 +189,17 @@ func (s *Service) setDirectionAutoReviewPolicySetting(ctx context.Context, id, n
 		return key + " updated to " + shownAfter + ".", nil
 	}
 	return &ownChange{
+		stage: func(b *settings.BatchRows) error {
+			book := *b.Snapshot(directionsKey).(*map[string]*direction)
+			d := book[id]
+			if d == nil || d.AutoReviewPolicy != before {
+				return approvalops.ErrStale
+			}
+			d.AutoReviewPolicy = after
+			b.Put(directionsKey, book)
+			b.AfterCommit(func(context.Context) { s.directionsSoon() })
+			return nil
+		},
 		applyChecksProposal: true,
 		preview:             &settingChangePreview{before: shownBefore, after: shownAfter},
 		proposalDigest:      settingProposalDigest(key, "set", shownBefore, shownAfter),
@@ -216,7 +233,7 @@ func (s *Service) directionApprovalNames(ctx context.Context, cfg Settings, befo
 			continue
 		}
 		space := runSpace(session)
-		if s.justMeNow(machine, id) || session.HiddenByDirectory() || s.hiddenByDirectory(machine, session) ||
+		if s.meetingHooks().JustMeNow(machine, id) || session.HiddenByDirectory() || s.hiddenByDirectory(machine, session) ||
 			space != "" && interactionTrackPolicyBlocked(s.trackPolicy(ctx, space)) {
 			names[id] = id
 		} else if name == id && session.Title != id {

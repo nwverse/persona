@@ -17,7 +17,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -48,44 +50,28 @@ func admissionRequest(handler http.Handler, method, path, token string, headers 
 	return response
 }
 
-func TestClientAdmissionBuildFloor(t *testing.T) {
-	hub := newTestHub(t)
-	const socket = "/api/v1/ws?platform=web&client_protocol=1&min_hub_protocol=1"
-	for _, test := range []struct {
-		name, path, header, build string
-		minClientProtocol         int
-		want                      string
-	}{
-		{"web HTTP", "/api/v1/read-settings", "Web/1", "", 0, ""},
-		{"web socket", socket, "", "", 0, ""},
-		{"old native app", "/api/v1/read-settings", "ios/1", "9", 0, "app_too_old"},
-		{"native header wins", socket, "android/1", "9", 0, "app_too_old"},
-		{"no HTTP query exemption", "/api/v1/read-settings?platform=web", "", "", 0, "app_too_old"},
-		{"old tab", socket, "", "", 2, "app_too_old"},
-		{"old hub", "/api/v1/ws?platform=web&client_protocol=1&min_hub_protocol=" + strconv.Itoa(proto.Protocol+1), "", "", 0, "hub_too_old"},
-		{"missing protocol", "/api/v1/ws?platform=web&client_protocol=1", "", "", 0, "app_too_old"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, test.path, nil)
-			if req.URL.Path != "/api/v1/ws" {
-				req.Header.Set("X-Persona-Client-Protocol", "1")
-				req.Header.Set("X-Persona-Min-Hub-Protocol", "1")
-			}
-			if test.header != "" {
-				req.Header.Set("X-Persona-Client", test.header)
-			}
-			if test.build != "" {
-				req.Header.Set("X-Persona-App-Build", test.build)
-			}
-			logRequests(hub, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-				client := declaredClient(r)
-				code, err := client.incompatibility(10, test.minClientProtocol)
-				if code != test.want || (err == nil) != (test.want == "") {
-					t.Fatalf("%+v: got %q, %v; want %q", client, code, err, test.want)
+func TestClientAdmissionIdentity(t *testing.T) {
+	upgradetest.CheckClientIdentity(t, func(t *testing.T, floors upgradetest.ClientFloors) upgradetest.ClientIdentityHub {
+		policy := hubPolicy{}.WithClientFloors(floors.Build, floors.Protocol).WithBuildFloors(floors.Units)
+		h := newTestHub(t)
+		h.cfg.Token, h.upd.clientPolicy = "identity-fixture", &policy
+		srv := httptest.NewServer(h.routes())
+		t.Cleanup(srv.Close)
+		return upgradetest.ClientIdentityHub{URL: srv.URL, Token: h.cfg.Token, MAC: h.computeURLSigMAC,
+			VoiceFallback: func(signed string) string {
+				r := httptest.NewRequest(http.MethodGet, signed, nil)
+				p, _, _ := h.verifySignedURL(r)
+				p, _ = decodePeerAuth(encodePeerAuth(p))
+				w := httptest.NewRecorder()
+				if p = peerAuthFromWire(peerAuthToWire(p)); p.signed == nil {
+					return "signature lost"
 				}
-			})).ServeHTTP(httptest.NewRecorder(), req)
-		})
-	}
+				if h.admitClient(w, r, p) != nil {
+					return ""
+				}
+				return errorResponse(t, w)["code"].(string)
+			}}
+	})
 }
 
 func TestClientAdmissionHTTP(t *testing.T) {
@@ -107,7 +93,8 @@ func TestClientAdmissionHTTP(t *testing.T) {
 			return
 		}
 		body := errorResponse(t, got)
-		if got.Code != http.StatusConflict || body["code"] != code || body["error"] == "" {
+		if got.Code != http.StatusConflict || body["code"] != code || body["error"] == "" ||
+			body["min_client_protocol"] != float64(proto.MinClientProtocol) || body["hub_protocol"] != float64(proto.Protocol) {
 			t.Fatalf("GET: %d %v, want %s", got.Code, body, code)
 		}
 	}
@@ -134,6 +121,28 @@ func TestClientAdmissionHTTP(t *testing.T) {
 		headers := admissionHeaders()
 		headers.Set("X-Persona-App-Build", strconv.Itoa(proto.MinAppBuild-1))
 		check(headers, "app_too_old")
+	}
+}
+
+// A2A speaks its own A2A-Version negotiation, so at floor 2 its two standard
+// endpoints need no Persona protocol headers; other scoped routes still 409 (#35436).
+func TestClientAdmissionStandardA2ANeedsNoPersonaHeaders(t *testing.T) {
+	h := newTestHub(t)
+	h.routes()
+	who := principal{Role: roleScoped}
+	for _, c := range []struct {
+		m, p  string
+		block bool
+	}{
+		{http.MethodGet, "/api/v1/a2a/mid/sid/.well-known/agent-card.json", false},
+		{http.MethodPost, "/api/v1/a2a/mid/sid/rpc", false},
+		{http.MethodGet, "/api/v1/sessions", true},
+	} {
+		rec := httptest.NewRecorder()
+		got := h.admitClient(rec, httptest.NewRequest(c.m, c.p, nil), who)
+		if c.block && (got != nil || rec.Code != http.StatusConflict || errorResponse(t, rec)["code"] != "app_too_old") || !c.block && got == nil {
+			t.Fatalf("%s: admitted=%v code=%d %s", c.p, got != nil, rec.Code, rec.Body)
+		}
 	}
 }
 
@@ -259,6 +268,39 @@ func TestClientAdmissionBeforeReplay(t *testing.T) {
 	}
 	check(query+"&min_hub_protocol=1", nil, "")
 	check("", admissionHeaders(), "")
+}
+
+func TestClientAdmissionRecoveryWiring(t *testing.T) {
+	h := newTestHub(t)
+	h.routes()
+	oldHub := admissionHeaders()
+	oldHub.Set("X-Persona-Min-Hub-Protocol", strconv.Itoa(proto.Protocol+1)) // hub_too_old
+	admit := func(method, path string, who principal, hdr http.Header) *http.Request {
+		r := httptest.NewRequest(method, path, nil)
+		r.Header = hdr.Clone()
+		return h.admitClient(httptest.NewRecorder(), r, who)
+	}
+	if admit("POST", "/api/v1/hub/update/check", principal{}, oldHub) == nil {
+		t.Fatal("hub_too_old update check blocked")
+	}
+	if admit("POST", "/api/v1/hub/update/check", principal{}, nil) != nil {
+		t.Fatal("app_too_old must not steer a hub update")
+	}
+	who := principal{ID: "dev1", Role: roleFull}
+	r := admit("GET", "/api/v1/auth/tokens", who, oldHub)
+	if r == nil || !compat.RecoverySelfList(r.Context()) {
+		t.Fatal("self list not marked")
+	}
+	rec := httptest.NewRecorder()
+	h.apiMux.ServeHTTP(rec, r)
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"current":"dev1"}`+"\n" {
+		t.Fatalf("self list scope: %d %q", rec.Code, rec.Body.String())
+	}
+	for id, allowed := range map[string]bool{"dev1": true, "dev2": false} {
+		if got := admit("DELETE", "/api/v1/auth/tokens/"+id, who, oldHub); (got != nil) != allowed {
+			t.Fatalf("delete %s admitted=%v want %v", id, got != nil, allowed)
+		}
+	}
 }
 
 func TestClientAdmissionBrowserSignIn(t *testing.T) {

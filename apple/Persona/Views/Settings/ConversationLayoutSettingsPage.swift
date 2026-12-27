@@ -5,11 +5,56 @@ import SwiftUI
 
 struct ConversationLayoutSettingsPage: View {
     @Environment(AppModel.self) private var model
+    @State private var showRecommendationSheet = false
+    @State private var showTimelineSheet = false
+    @State private var undoNotice: String?
+    @StoredValue("layoutRecommendation.ignored.ios:compact") private var ignoredIPhone = ""
+    @StoredValue("layoutRecommendation.ignored.ios:regular") private var ignoredIPad = ""
 
     var body: some View {
         let scope = HubLink.placementScope
+        let reader = model.hub?.uiPlacementEditor
+        let editor = reader?.editor(in: ConversationHeaderPlacement.region.id)
         SettingsForm {
             Section {
+                if let reader, let editor, reader.planSupported, let plan = reader.recommendationPlan,
+                   editor.status == .ready, plan.hasAnyChanges,
+                   reader.recommendationDigest.isEmpty || ignoredDigest(scope: scope) != reader.recommendationDigest {
+                    recommendationUpdateRow(plan: plan)
+                    if !reader.recommendationDigest.isEmpty {
+                        Button {
+                            dismiss(reader.recommendationDigest, scope: scope)
+                        } label: {
+                            Text("Ignore This Version").lineLimit(1)
+                        }
+                        .accessibilityIdentifier("layout-recommendation-ignore")
+                    }
+                }
+                if let reader, let editor, let undo = reader.protectedUndo {
+                    protectedUndoRow(reader: reader, undo: undo, editor: editor)
+                }
+                if let editor, editor.status == .ready, editor.feedback != nil {
+                    LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                } else if let reader, let editor, editor.canRetry {
+                    LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                    Button("Try Again") { reader.retry() }
+                        .accessibilityIdentifier("layout-recommendation-retry")
+                } else if let reader, let editor, editor.status == .ready,
+                          reader.planSupported, reader.recommendationPlanStatus == .failed {
+                    Text("Couldn't load recommended layout updates.")
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("layout-recommendation-plan-failed")
+                    Button("Try Again") { retry(reader) }
+                        .accessibilityIdentifier("layout-recommendation-plan-retry")
+                }
+                if let undoNotice {
+                    Text(verbatim: undoNotice)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("layout-recommendation-undo-status")
+                }
                 if let hub = model.hub, model.isMultiHub {
                     LabeledContent("Hub", value: model.groupName(hub.group))
                 }
@@ -24,6 +69,11 @@ struct ConversationLayoutSettingsPage: View {
                     Text("Message Blocks & Order")
                 }
                 .accessibilityIdentifier("conversation-layout-message-blocks")
+                if reader?.timelineEditor.available == true {
+                    TimelineLayoutEntryRow {
+                        showTimelineSheet = true
+                    }
+                }
                 group(.composer)
                 NavigationLink {
                     SavedPromptLayoutSettings()
@@ -77,6 +127,136 @@ struct ConversationLayoutSettingsPage: View {
         .themedGroupedPage()
         .detailTitle(String(localized: "Interface Layout"))
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showRecommendationSheet) {
+            if let reader = model.hub?.uiPlacementEditor {
+                LayoutRecommendationSheet(reader: reader)
+            }
+        }
+        .sheet(isPresented: $showTimelineSheet) {
+            if let reader = model.hub?.uiPlacementEditor {
+                TimelineLayoutSettingsSheet(reader: reader)
+            }
+        }
+        .onChange(of: reader?.protectedUndo) { _, undo in
+            if undo != nil { undoNotice = nil }
+        }
+    }
+
+    private func ignoredDigest(scope: AppleUIPlacementScope) -> String {
+        scope == .iPad ? ignoredIPad : ignoredIPhone
+    }
+
+    private func dismiss(_ digest: String, scope: AppleUIPlacementScope) {
+        if scope == .iPad { ignoredIPad = digest } else { ignoredIPhone = digest }
+        Haptics.tap()
+    }
+
+    private func expand() {
+        showRecommendationSheet = true
+    }
+
+    private func retry(_ reader: UIPlacementReader) {
+        reader.retryRecommendationPlan()
+    }
+
+    private func recommendationUpdateRow(plan: UIPlacementPlan) -> some View {
+        let summary = summaryText(plan)
+        return Button {
+            expand()
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                ThemedIcon(Theme.Icon.ai)
+                    .foregroundStyle(Theme.accent)
+                    .scaledFrame(width: Theme.Size.iconS)
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text("Recommended Layout Updates")
+                        .foregroundStyle(Color.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: summary)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: Theme.Space.s)
+                ThemedIcon(Theme.Icon.disclosure)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .tapTargetHeight()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("Recommended Layout Updates"))
+        .accessibilityValue(Text(verbatim: summary))
+        .accessibilityIdentifier("layout-recommendation-update")
+    }
+
+    private func summaryText(_ plan: UIPlacementPlan) -> String {
+        var parts = [String(localized: "\(plan.totalChangeCount) changes"),
+                     String(localized: "Ready to apply: \(plan.safeCount)")]
+        let customCount = plan.overrideCount + plan.dormantCount
+        if customCount > 0 {
+            parts.append(String(localized: "Custom settings kept: \(customCount)"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func protectedUndoRow(reader: UIPlacementReader, undo: UIPlacementProtectedUndo,
+                                  editor: UIPlacementReader.Editor) -> some View {
+        let title = undo.presetId == .compactFocus
+            ? String(localized: "Restore Previous Layout")
+            : String(localized: "Undo Last Layout Update")
+        let detail: String
+        if undo.presetId == .compactFocus {
+            detail = String(localized: "Applied the “Compact Focus” preset. You can restore your previous layout in one step.")
+        } else if undo.presetId != nil {
+            detail = String(localized: "Applied a layout preset. You can restore your previous layout in one step.")
+        } else {
+            detail = String(localized: "Your last grouped layout update can be undone safely.")
+        }
+        return Button {
+            restore(reader)
+        } label: {
+            HStack(spacing: Theme.Space.s) {
+                ThemedIcon(Theme.Icon.undo)
+                    .foregroundStyle(.secondary)
+                    .scaledFrame(width: Theme.Size.iconS)
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(verbatim: title)
+                        .foregroundStyle(Color.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: detail)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: Theme.Space.s)
+                if editor.status == .saving { RowProgress() }
+            }
+            .tapTargetHeight()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(editor.status != .ready)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityHint(Text(verbatim: detail))
+        .accessibilityIdentifier("layout-protected-undo")
+    }
+
+    private func restore(_ reader: UIPlacementReader) {
+        guard model.hub?.uiPlacementEditor === reader else { return }
+        Task {
+            let outcome = await reader.undoProtectedChange()
+            switch outcome {
+            case .restored:
+                let notice = String(localized: "Restored the layout from before the last update.")
+                undoNotice = notice
+                AccessibilityNotification.Announcement(notice).post()
+            case .conflict, .failed, .readOnly, .unavailable:
+                undoNotice = nil
+            }
+        }
     }
 
     private func group(_ region: PublicLayoutGroup) -> some View {
@@ -453,13 +633,14 @@ struct LayoutPlacementStatus: View {
             switch editor?.feedback {
             case .conflict: String(localized: "The layout changed. Review the latest setting and try again.")
             case .saveFailed: String(localized: "Your change could not be confirmed. Try again.")
+            case .tooLarge: String(localized: "Too many layout changes to save at once. Select fewer changes and try again.")
             case nil: nil
             }
         }
     }
 }
 
-private extension ConversationHeaderPlacement {
+extension ConversationHeaderPlacement {
     var title: LocalizedStringResource {
         switch self {
         case .overview: "Session overview [Session Overview]"
@@ -472,7 +653,7 @@ private extension ConversationHeaderPlacement {
         }
     }
 }
-private extension MessageFooterPlacement {
+extension MessageFooterPlacement {
     var title: LocalizedStringResource {
         switch self {
         case .copy: "Copy [Message Menu 63d90d]"
@@ -483,6 +664,7 @@ private extension MessageFooterPlacement {
         case .forward: "Forward [Message Menu]"
         case .shareImage: "Share as Image…"
         case .star: "Star"
+        case .react: "React to Message"
         case .edit: "Edit [Message Menu 051836]"
         case .selectText: "Select Text [Message Menu 4d8efc]"
         case .rewindConversation: "Rewind Chat Only"
@@ -493,7 +675,7 @@ private extension MessageFooterPlacement {
     }
 }
 
-private extension ComposerActionPlacement {
+extension ComposerActionPlacement {
     var title: LocalizedStringResource {
         switch self {
         case .openAttachments: "Add photo or file"

@@ -140,6 +140,7 @@ struct RootView: View {
         let _ = PerfTrace.body("RootView")
         #endif
         let extensionSource = ExtensionSlots.source(model)
+        let readingTypeSize = model.textSize.applied(to: systemTypeSize)
         Group {
             if let ref = model.pairingEngineMachine {
                 PairingEngineView(ref: ref)
@@ -174,6 +175,13 @@ struct RootView: View {
         // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」).
         .task(id: extensionSource) {
             await ExtensionSlots.shared.reload(for: extensionSource)
+        }
+        // Keep the default Manager's Health home probe warm even while a secondary Manager is selected in the sidebar.
+        .task(id: HealthExtensionHomeProbe.scope(for: model)) {
+            await HealthExtensionHomeProbe.shared.probe(scope: HealthExtensionHomeProbe.scope(for: model))
+        }
+        .onChange(of: ExtensionSlots.shared.pages) { _, _ in
+            HealthExtensionHomeProbe.shared.syncFromSharedSlots(scope: HealthExtensionHomeProbe.scope(for: model))
         }
         // Read the Inbox catalog independently, even while another extension is slow to list.
         .task(id: extensionSource) {
@@ -247,18 +255,25 @@ struct RootView: View {
         .tint(Theme.accent)
         .fontDesign(model.style.fontDesign)
         // The interface stops at xxxLarge; reading content takes the chosen size on to AX5 (`readingContent()`).
-        .dynamicTypeSize(Theme.interfaceTypeSize(model.textSize.applied(to: systemTypeSize)))
-        .environment(\.shellBaseTypeSize, Theme.interfaceTypeSize(model.textSize.applied(to: systemTypeSize)))
-        .environment(\.readingTypeSize, model.textSize.applied(to: systemTypeSize))
+        .dynamicTypeSize(Theme.interfaceTypeSize(readingTypeSize))
+        .environment(\.shellBaseTypeSize, Theme.interfaceTypeSize(readingTypeSize))
+        .environment(\.readingTypeSize, readingTypeSize)
         .buiTheme(.persona())
         // No scroll bars anywhere (2026-10-31, the user: they look bad); the environment reaches every ScrollView,
         // List and sheet below. UIKit scroll views (MonoTextView, the terminal, web views) turn theirs off themselves.
         .scrollIndicators(.hidden)
-        .markdownInlineImageProvider(MathInlineImages()).markdownImageProvider(WebMarkdownImages()) // inline formulas in every Markdown (MathMarkdown)
+        .mathInlineImages(typeSize: readingTypeSize).markdownImageProvider(WebMarkdownImages()) // inline formulas in every Markdown (MathMarkdown)
         // On iOS the shell and the tabs show the toasts in a window of their own (`ToastWindow`), over their covers and
         // sheets too: drawn here, the tabs' Saved to Photos was under the image viewer and the share card (#1492). Where
         // there is no such window they are drawn here: a pairing link that failed on the welcome page said nothing (#4273).
         .overlay(alignment: .top) { if overlayToasts { ToastOverlay().padding(.top, toastClearance) } }
+        #if os(iOS)
+        // Save to Files downloads the app was killed in the middle of go on as it starts, and offer Save to Files here
+        // when each is whole, whatever page is in front (#37542).
+        .task { await SavedDownloads.shared.resume(model) }
+        .fileMover(isPresented: Binding(get: { SavedDownloads.shared.saving != nil }, set: { if !$0 { SavedDownloads.shared.saved() } }),
+                   file: SavedDownloads.shared.saving) { _ in SavedDownloads.shared.saved() }
+        #endif
         // Persistent Demo Mode strip (#25136, Guideline 2.1(a)): labels the bundled sample data on every screen and
         // offers one-tap exit back to the pairing page. Demo Mode is only reachable from the unpaired WelcomeView.
         .modifier(DemoStripAbove(shown: model.isDemo))
@@ -267,6 +282,9 @@ struct RootView: View {
             model.colorScheme.apply()
             #if DEBUG || PERF_SIGNPOST
             PerfTrace.firstFrame()
+            #endif
+            #if os(iOS) && canImport(Sentry)
+            SDKTelemetry.firstFrameShown() // the Sentry SDK, when it is to run, starts once this frame is out (#35649)
             #endif
         }
         #if os(iOS)

@@ -3,6 +3,7 @@ package topology
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -21,8 +22,15 @@ type Store interface {
 
 // Write keeps all mutations of one topology command in the same transaction.
 type Write struct {
-	tx pgx.Tx
-	at time.Time
+	tx       pgx.Tx
+	at       time.Time
+	personal db.PersonalTodoStore
+}
+
+// Personal makes Edit write through store, for a caller that knows the to-do it edits is personal. Nil changes nothing.
+func (w Write) Personal(store db.PersonalTodoStore) Write {
+	w.personal = store
+	return w
 }
 
 func Transact(ctx context.Context, store Store, at time.Time, apply func(Write) error) error {
@@ -111,6 +119,9 @@ func (w Write) Create(ctx context.Context, row db.TodoRow, repositories *reposit
 }
 
 func (w Write) Edit(ctx context.Context, id string, edit db.TodoEdit) (*db.TodoRow, error) {
+	if w.personal != nil {
+		return w.personal.EditPersonalTodoTx(ctx, w.tx, id, edit, w.at)
+	}
 	return db.EditTodoTx(ctx, w.tx, id, edit, w.at, statestore.Machine{})
 }
 
@@ -159,4 +170,40 @@ func optional(row *db.TodoBlockerRow, err error) (*db.TodoBlockerRow, error) {
 		return nil, nil
 	}
 	return row, err
+}
+
+func (w Write) TodoDetailsByID(ctx context.Context, ids []string) ([]db.TodoDetail, error) {
+	return db.ReadTodoDetails(ctx, w.tx, ids)
+}
+
+// Require matching bindings before treating a title match as a retry.
+func CheckCreateRetry(ctx context.Context, list func(context.Context, string) ([]db.TodoBlockerRow, error), t, requested db.TodoRow, bindings *repository.CreateBindings, blockers []string) error {
+	if requested.PartOf != "" && requested.PartOf != t.PartOf {
+		return fmt.Errorf("to-do %s already exists with a different part_of", t.ID)
+	}
+	if bindings != nil {
+		return fmt.Errorf("to-do %s already exists; associations were not changed: read todo_repositories_get and edit with todo_repositories_set", t.ID)
+	}
+	conflict := fmt.Errorf("to-do %s already exists with different prerequisites or PR blockers", t.ID)
+	for _, dep := range requested.After {
+		if !slices.Contains(t.After, dep) {
+			return conflict
+		}
+	}
+	if len(blockers) == 0 {
+		return nil
+	}
+	rows, err := list(ctx, t.ID)
+	if err != nil {
+		return err
+	}
+	for _, ref := range blockers {
+		if !slices.ContainsFunc(rows, func(row db.TodoBlockerRow) bool {
+			return row.Kind == PRMerged && SameTarget(row.Kind, row.TargetRef, ref) &&
+				row.State != db.TodoBlockerStateCancelled
+		}) {
+			return conflict
+		}
+	}
+	return nil
 }

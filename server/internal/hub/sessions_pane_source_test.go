@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionlist"
 )
@@ -162,7 +161,7 @@ func TestRuntimePaneSource8000(t *testing.T) {
 					t.Fatal("page contract changed")
 				}
 				for _, row := range p.Sessions {
-					key := runtimeListID(row.MachineID, row.SessionID)
+					key := sessionlist.ListID(row.MachineID, row.SessionID)
 					if seen[key] {
 						t.Fatalf("duplicate %s", key)
 					}
@@ -259,7 +258,7 @@ func TestRuntimePaneSourceFrozenAndDelta(t *testing.T) {
 	}
 	rows := append(delta.Sessions, next.Sessions...)
 	removes := append(delta.Remove, next.Remove...)
-	if len(rows) != 1 || rows[0].SessionID != "c" || rows[0].PaneSource != "terminal" || !reflect.DeepEqual(removes, []string{runtimeListID("demo", "b")}) {
+	if len(rows) != 1 || rows[0].SessionID != "c" || rows[0].PaneSource != "terminal" || !reflect.DeepEqual(removes, []string{sessionlist.ListID("demo", "b")}) {
 		t.Fatalf("enter/leave: %+v %v", rows, removes)
 	}
 	if c := getOriginCounts(t, h, deltaQ); !reflect.DeepEqual(c, current) {
@@ -370,33 +369,5 @@ func TestRuntimePaneSourceExtensionScope(t *testing.T) {
 	var c sessionlist.Counts
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &c) != nil || c.Total != 2 || c.Revision != first.Revision || c.PaneSource["terminal"] != 2 {
 		t.Fatalf("authorized frozen counts: %d %s", w.Code, w.Body)
-	}
-}
-
-func TestRuntimeOriginSummaryCompatibility(t *testing.T) {
-	summary := runtimeSummary(proto.Session{StartedByPersona: true, Host: "paseo", Background: []proto.BackgroundTask{{ID: "bg"}}})
-	// By value, by pointer and as a slice element: the last two would pick Session's promoted MarshalJSONTo.
-	for _, v := range []any{summary, &summary, []runtimeRowSummary{summary}} {
-		raw, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if raw[0] == '[' {
-			raw = raw[1 : len(raw)-1]
-		}
-		checkOriginSummaryWire(t, raw)
-	}
-}
-
-func checkOriginSummaryWire(t *testing.T, raw []byte) {
-	t.Helper()
-	var wire map[string]any
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		t.Fatal(err)
-	}
-	for key, want := range map[string]any{"started_by_persona": true, compat.StartedField: true, "pane_source": "desktop", "host": "paseo", "waiting": true, "background_count": float64(1)} {
-		if wire[key] != want {
-			t.Fatalf("%s=%v want %v", key, wire[key], want)
-		}
 	}
 }

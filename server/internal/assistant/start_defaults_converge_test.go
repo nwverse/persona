@@ -554,19 +554,6 @@ func TestStartDefaultsPreviewCallerResolutionMatchesStart(t *testing.T) {
 
 // External adapter refusals are deterministic caller/target failures, not internal server errors. Keep this
 // classification separate from storage and configuration-read failures.
-func TestStartDefaultsPreviewExternalRefusalsAreBadRequests(t *testing.T) {
-	for _, key := range []string{
-		"purpose_unsupported", "target_not_found", "credentials_missing", "platform_unsupported", "runtime_unsupported",
-	} {
-		if got := startDefaultsPreviewErrorStatus(i18n.Err("external-adapter." + key)); got != http.StatusBadRequest {
-			t.Errorf("%s: status=%d, want 400", key, got)
-		}
-	}
-	if got := startDefaultsPreviewErrorStatus(i18n.Err("assistant-models.err_no_database")); got != http.StatusInternalServerError {
-		t.Errorf("database read failure: status=%d, want 500", got)
-	}
-}
-
 // The built-in Codex goal is omitted for launchers whose runtime cannot accept /goal. An explicit rule goal remains
 // visible, matching applyStartGoal's default-only refusal behavior.
 func TestStartDefaultsPreviewCodexAppGoalRefusal(t *testing.T) {
@@ -1349,19 +1336,7 @@ func TestStartDefaultsCandidateNameCanonicalizationRoundTrips(t *testing.T) {
 // injected source a start would read.
 func TestStartDefaultsPreviewMatchesRealStartSemantics(t *testing.T) {
 	s, _ := defaultsHub(t)
-	post := func(body string) map[string]any {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out
-	}
+	post := func(body string) map[string]any { return previewStartDefaults(t, s, body) }
 	// An omitted role is a worker: a worker-scoped rule matches a preview that never names a role.
 	out := post(`{"task":{"machine":"box"},"start_defaults":{"rules":[{"applies_when":{"role":"worker"},"then":{"effort":"max"}}]}}`)
 	if out["matched"] != true || out["effort"] != "max" {
@@ -1417,13 +1392,7 @@ func TestStartDefaultsPreviewLeavesAllSettingsUntouched(t *testing.T) {
 		`{"task":{"machine":"box"}}`,
 		`{"task":{"machine":"box"},"start_defaults":{"rules":[{"applies_when":{},"then":{"candidates":[{"name":"deep"}],"effort":"low","ultracode":true}}]}}`,
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
+		previewStartDefaults(t, s, body)
 	}
 	after, _ := json.Marshal(s.settings(ctx))
 	if !reflect.DeepEqual(before, after) {
@@ -1473,19 +1442,7 @@ func codexDefaultsHub(t *testing.T) (*Service, *fakeHub) {
 // and ultracode; a Codex goal off suppresses even the default. Claude Code takes no default goal.
 func TestStartDefaultsPreviewCodexAgent(t *testing.T) {
 	s, _ := codexDefaultsHub(t)
-	post := func(body string) map[string]any {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out
-	}
+	post := func(body string) map[string]any { return previewStartDefaults(t, s, body) }
 	// An explicit Codex launcher with no fitting rule: the Codex default goal applies; Claude Code takes none.
 	out := post(`{"task":{"machine":"box","done_when":2},"caller":{"launcher":"cx"}}`)
 	if out["goal_by_default"] != true {
@@ -1545,16 +1502,7 @@ func TestStartDefaultsPreviewAgentFromSelectedCandidate(t *testing.T) {
 		}}
 	})
 	// Preview: no explicit launcher/model/tier, two criteria.
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview",
-		strings.NewReader(`{"task":{"machine":"box","done_when":2}}`))
-	req.Header.Set(RoleHeader, roleFull)
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-	}
-	var out map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	out := previewStartDefaults(t, s, `{"task":{"machine":"box","done_when":2}}`)
 	if out["sample"] != "codex-tier" || out["sample_agent"] != "codex" || out["goal_by_default"] != true {
 		t.Fatalf("preview did not resolve the Codex candidate: %v", out)
 	}
@@ -1599,6 +1547,16 @@ func assertStartDefaultsPreviewNoSideEffects(t *testing.T, s *Service, f *fakeHu
 	if s.taskStarting.Load() != 0 {
 		t.Fatal("preview claimed a start")
 	}
+}
+
+// previewStartDefaults posts a start-defaults preview that must succeed and returns its answer.
+func previewStartDefaults(t *testing.T, s *Service, body string) map[string]any {
+	t.Helper()
+	code, out := postStartDefaultsPreview(t, s, body)
+	if code != http.StatusOK {
+		t.Fatalf("preview: %d %v", code, out)
+	}
+	return out
 }
 
 func postStartDefaultsPreview(t *testing.T, s *Service, body string) (int, map[string]any) {
@@ -1759,19 +1717,7 @@ func TestStartDefaultsPreviewEmptyDraft(t *testing.T) {
 // ultracode win, and a candidates-only rule with a caller effort reports no effort win.
 func TestStartDefaultsPreviewCallerMarkersOnlyWhenReal(t *testing.T) {
 	s, _ := defaultsHub(t)
-	post := func(body string) map[string]any {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out
-	}
+	post := func(body string) map[string]any { return previewStartDefaults(t, s, body) }
 	// An effort-only rule: the caller's launcher and ultracode off block nothing, because the rule names no candidates
 	// and no ultracode.
 	out := post(`{"task":{"machine":"box"},"caller":{"launcher":"claude","ultracode":false},"start_defaults":{"rules":[{"applies_when":{},"then":{"effort":"max"}}]}}`)

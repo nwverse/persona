@@ -329,8 +329,8 @@ func TestBackgroundWithoutAnchorMovesLegacyWorkToMain(t *testing.T) {
 		got := strings.Join(f.noticesTo("conv1"), "\n")
 		return strings.Contains(got, "50 分钟没有进展") && strings.Contains(got, "被模型服务出错打断了") && strings.Contains(got, "顺便看看")
 	})
-	if got := s.settings(ctx).BackgroundSupervisor; got != old || len(conversationStarts(f)) != 0 || s.isArchived(old) {
-		t.Fatalf("retirement replaced or archived the old conversation: %q, %d starts, archived %v", got, len(conversationStarts(f)), s.isArchived(old))
+	if got := s.settings(ctx).BackgroundSupervisor; got != old || len(conversationStarts(f)) != 0 || s.archive().Has(old) {
+		t.Fatalf("retirement replaced or archived the old conversation: %q, %d starts, archived %v", got, len(conversationStarts(f)), s.archive().Has(old))
 	}
 	if s.queuedFor(old) != 0 || outgrownOf(s, old) != "no_anchor" {
 		t.Fatalf("after the move: old queue %d, outgrown %q", s.queuedFor(old), outgrownOf(s, old))
@@ -366,8 +366,8 @@ func TestBackgroundOversizedTranscriptMovesLegacyWorkToMain(t *testing.T) {
 	waitFor(t, "the oversized legacy work in main", func() bool {
 		return strings.Contains(strings.Join(f.noticesTo("conv1"), "\n"), "signal="+sigIdle)
 	})
-	if len(conversationStarts(f)) != 0 || s.isArchived(bg) || outgrownOf(s, bg) != "oversized" {
-		t.Fatalf("after the move: %d starts, archived %v, outgrown %q", len(conversationStarts(f)), s.isArchived(bg), outgrownOf(s, bg))
+	if len(conversationStarts(f)) != 0 || s.archive().Has(bg) || outgrownOf(s, bg) != "oversized" {
+		t.Fatalf("after the move: %d starts, archived %v, outgrown %q", len(conversationStarts(f)), s.archive().Has(bg), outgrownOf(s, bg))
 	}
 }
 
@@ -387,13 +387,8 @@ func TestRoundToolSet(t *testing.T) {
 		if set != "" {
 			params["tool_set"] = set
 		}
-		raw, _ := json.Marshal(params)
-		out, handled, err := s.NodeRequest(context.Background(), "server", "mcp.tools", raw)
-		if err != nil || !handled {
-			t.Fatalf("mcp.tools: %v %v", handled, err)
-		}
 		var got []string
-		for _, tool := range out.(map[string]any)["tools"].([]proto.Tool) {
+		for _, tool := range privacyRequest(t, s, "server", "mcp.tools", params).(map[string]any)["tools"].([]proto.Tool) {
 			got = append(got, tool.Name)
 		}
 		return got
@@ -460,7 +455,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 		}
 		card := i18n.T(i18n.Default, "assistant-settings_tool.change_background_supervisor_keeps_context",
 			i18n.Args{"before": i18n.T(i18n.Default, "assistant-settings_tool.off"), "after": i18n.T(i18n.Default, "assistant-settings_tool.on")})
-		go func() {
+		testGo(t, func() {
 			q, ok := awaitCard(s)
 			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
@@ -471,7 +466,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: raw}); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 		if out, _ := tool(`{"action":"set","key":"` + key + `","value":true}`); !strings.HasPrefix(out, key+" is true") || get() != "true" {
 			t.Fatalf("approved: %s", out)
 		}
@@ -520,7 +515,7 @@ func TestBackgroundOutgrownKeepsExistingModelPick(t *testing.T) {
 	if !ok || got.Launcher != pick.Launcher || got.Model != pick.Model {
 		t.Fatalf("the existing conversation's pick: %+v %v, want %+v", got, ok, pick)
 	}
-	if s.settings(ctx).BackgroundSupervisor != bg || s.isArchived(bg) || len(conversationStarts(f)) != 0 {
-		t.Fatalf("retirement changed the conversation: archived %v, %d starts", s.isArchived(bg), len(conversationStarts(f)))
+	if s.settings(ctx).BackgroundSupervisor != bg || s.archive().Has(bg) || len(conversationStarts(f)) != 0 {
+		t.Fatalf("retirement changed the conversation: archived %v, %d starts", s.archive().Has(bg), len(conversationStarts(f)))
 	}
 }

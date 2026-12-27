@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,26 +49,10 @@ func TestResolveInteractionSessionTitlePrioritizesRealTitles(t *testing.T) {
 	ft.s.todos.mu.Lock()
 	ft.s.todos.loaded = true
 	ft.s.todos.todos = map[string]*Todo{
-		"todo-1": {
-			ID:        "todo-1",
-			Title:     "Ship approval targeting",
-			Origin:    "dir-1",
-			CreatedAt: time.Now().UTC(),
-			UpdatedAt: time.Now().UTC(),
-			Agents:    []TodoAgent{{MachineID: "mac", SessionID: "agent-todo", LinkedAt: time.Now().UTC()}},
-		},
-		"todo-2": {
-			ID:        "todo-2",
-			Title:     "Audit release checklist",
-			CreatedAt: time.Now().UTC(),
-			UpdatedAt: time.Now().UTC(),
-			Agents:    []TodoAgent{{MachineID: "mac", SessionID: "agent-personal-todo", LinkedAt: time.Now().UTC()}},
-		},
+		"todo-1": {ID: "todo-1", Title: "Ship approval targeting", Origin: "dir-1", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Agents: []TodoAgent{{MachineID: "mac", SessionID: "agent-todo", LinkedAt: time.Now().UTC()}}},
+		"todo-2": {ID: "todo-2", Title: "Audit release checklist", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Agents: []TodoAgent{{MachineID: "mac", SessionID: "agent-personal-todo", LinkedAt: time.Now().UTC()}}},
 	}
-	ft.s.todos.activeBySession = map[[2]string]string{
-		{"mac", "agent-todo"}:          "todo-1",
-		{"mac", "agent-personal-todo"}: "todo-2",
-	}
+	ft.s.todos.activeBySession = map[[2]string]string{{"mac", "agent-todo"}: "todo-1", {"mac", "agent-personal-todo"}: "todo-2"}
 	ft.s.todos.mu.Unlock()
 	ft.s.fleetTakeSnapshot(ft.s.snapshotWithCards(ctx))
 
@@ -393,4 +379,24 @@ func TestApprovalMirrorInheritsResolvedDirectionTitle(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-done
+}
+
+func TestOldNodeStartScriptTitleFallsBack(t *testing.T) {
+	const title = ". /Users/u/.persona-nas/agent-start-3456784508.sh && true"
+	sess := proto.Session{SessionID: "s1", MachineID: "mac", Title: title, Cwd: "/work/demo", Status: proto.StatusIdle}
+	ix := proto.Interaction{MachineID: "mac", SessionID: "s1", SessionTitle: title, Cwd: sess.Cwd, Kind: proto.IxScreen}
+	if got := screencard.CleanTitle(ix).SessionTitle; got != "demo" {
+		t.Errorf("card title = %q, want demo", got)
+	}
+	if got := fleetlive.SessionTitle(&sess); got != "demo" {
+		t.Errorf("session title = %q, want demo", got)
+	}
+	ft := newFleetTest(t)
+	if got, _, _ := ft.s.feishuAgentPlaceParts(t.Context(), ix); got != "demo" {
+		t.Errorf("Feishu agent label without a listed session = %q, want demo", got)
+	}
+	ft.d.setSessions("mac", []proto.Session{sess})
+	if got, _, _ := ft.s.feishuAgentPlaceParts(t.Context(), ix); got != "demo" {
+		t.Errorf("Feishu agent label with the legacy row = %q, want demo", got)
+	}
 }

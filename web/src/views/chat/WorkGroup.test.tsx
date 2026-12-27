@@ -4,20 +4,22 @@ import type { Item } from "../../lib/types";
 import type { Step } from "../../lib/turns";
 import type { ToolStep, WorkGroupNode, WorkNode } from "../../lib/work-groups";
 import { Icon } from "../../ui/icons";
-import { ActionRow, argumentLines, computeIntralineDiff, DIFF_FOLD_LINES, DiffBlocks, diffStats, editDiffs, foldDiffs, formatUnifiedDiff, inlineInput, lineDiff, presentAction, truncateParam } from "./ActionRow";
+import { ActionRow, argumentLines, DIFF_FOLD_LINES, diffStats, editDiffs, foldDiffs, formatUnifiedDiff, inlineInput, lineDiff, presentAction, truncateParam } from "./ActionRow";
+import { AnsiOutput } from "./AnsiOutput";
+import { computeIntralineDiff, DiffBlocks } from "./DiffBlocks";
 import { inOpenedFold, MAX_EXPANDED_ENTRIES, openFoldRange } from "./expanded";
-import { PlanCard } from "./PlanCard";
+import { PlanChip } from "./PlanCard";
 import { Answer, bubbleLines, SegmentView, UserBubble } from "./SegmentView";
 import { SubagentCard } from "./SubagentCard";
 import { LiveThinking } from "./ThinkingCard";
 import { ThinkingRow } from "./ThinkingRow";
 import { turnCapsule } from "./TurnStatusCapsule";
-import { clusterWorkChildren, summarizeWorkSteps, WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
+import { clusterWorkChildren, preloadWorkDetails, summarizeWorkSteps, WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
 import { ClusterRow } from "./ClusterRow";
 import { t } from "../../i18n";
 
 beforeAll(async () => {
-  await turnCapsule.load();
+  await Promise.all([turnCapsule.load(), preloadWorkDetails()]);
 });
 
 const T0 = Date.parse("2026-11-04T10:00:00Z");
@@ -36,7 +38,8 @@ describe("WorkGroup", () => {
     expect(head).toContain(`[@media(pointer:coarse)]:-my-[7.5px] ${coarse}`);
     // a task the agent started is a progress row, a finger tall on every pointer (#24666, P6 Q3)
     expect(renderToStaticMarkup(<SubagentCard step={tool("a1", "Task", { description: "查", prompt: "p" })} status="completed" mid="m" />)).toContain("min-h-11");
-    expect(renderToStaticMarkup(<PlanCard id="p" todos={[{ content: "读", status: "pending" }]} />)).toContain(coarse);
+    // the plan's chip in a header reaches a finger's size through touch-hit
+    expect(renderToStaticMarkup(<PlanChip id="p" plan={{ todos: [{ content: "读", status: "pending" }, { content: "写", status: "pending" }], done: 0, total: 2 }} live />)).toContain("touch-hit");
   });
 
   it("draws the tasks the agent started next to each other as rows of one card, one as a card of its own (#24666)", () => {
@@ -438,14 +441,7 @@ describe("DiffBlocks & formatUnifiedDiff", () => {
   });
 
   it("renders dim ANSI output without low-opacity contrast loss", () => {
-    const step: ToolStep = {
-      kind: "tool",
-      id: "ansi-dim#0",
-      use: use("ansi-dim", "Bash", { command: "test" }),
-      result: res("ansi-dim", "\u001b[2mdim default\u001b[0m \u001b[2;30mdim dark\u001b[0m \u001b[2;34mdim blue\u001b[0m"),
-      images: [],
-    };
-    const html = renderToStaticMarkup(<ActionRow step={step} mid="m" sid="s" scope="ansi:" expanded />);
+    const html = renderToStaticMarkup(<AnsiOutput text={"\u001b[2mdim default\u001b[0m \u001b[2;30mdim dark\u001b[0m \u001b[2;34mdim blue\u001b[0m"} />);
     expect(html).not.toContain("opacity-65");
     expect(html).toContain("text-ink-3");
     expect(html).toContain("color-mix(in srgb, var(--accent-ink) 72%, var(--ink-3))");

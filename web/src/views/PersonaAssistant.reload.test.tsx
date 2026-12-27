@@ -19,7 +19,7 @@ import { resetRoster, setRoster, type ManagerList } from "../lib/managers";
 import { parse, routePath } from "../lib/router";
 import { getSession, getState, reset } from "../lib/store";
 import type { Session } from "../lib/types";
-import { PersonaAssistant } from "./PersonaAssistant";
+import { PersonaAssistant } from "./shell/overlays/PersonaAssistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 vi.hoisted(() => {
@@ -30,7 +30,7 @@ vi.hoisted(() => {
   });
 });
 // the conversation page as far as this needs it: the exact lookup ChatView makes (the real one) and whether it can send
-vi.mock("./chat/ChatView", async () => {
+vi.mock("./shell/chat/ChatView", async () => {
   const { useRuntimeSession } = await vi.importActual<typeof import("../lib/runtime-session")>("../lib/runtime-session");
   const { sessionCan: can } = await vi.importActual<typeof import("../lib/format")>("../lib/format");
   return {
@@ -73,7 +73,7 @@ beforeEach(() => {
     return { ok: true, status: 200, text: async () => JSON.stringify(body), headers: new Headers() } as Response;
   }));
   // a hub with the paged list and the exact lookup: no `sessions` pushes, nothing listed until a page asks
-  Object.assign(getState(), { conn: "online", features: ["sessions_list", "sessions_lookup"], sessions: {}, assistant: { machine_id: "hub", main: "main-a", conversations: [] } });
+  Object.assign(getState(), { conn: "online", loaded: true, features: ["sessions_list", "sessions_lookup"], sessions: {}, assistant: { machine_id: "hub", main: "main-a", conversations: [] } });
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);

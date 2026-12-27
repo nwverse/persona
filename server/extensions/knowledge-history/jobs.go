@@ -38,7 +38,7 @@ func (s *Driver) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 		// chats finished. A terminal observation stops the watcher permanently.
 		now := time.Now()
 		j := jobSnapshot(why, st, stopped, lease.Heartbeat, now, stop)
-		if j.State == bgjobwire.StateCompleted && anchorsPending(data, src.Name, p) {
+		if j.State == bgjobwire.StateCompleted && anchorsPending(e, src.Name, p, sel) {
 			j = jobSnapshot("", st, stopped, lease.Heartbeat, now, stop)
 		}
 		j.JobKey = src.Name
@@ -50,14 +50,37 @@ func (s *Driver) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 	return out
 }
 
-func anchorsPending(data, source string, p Plan) bool {
-	// The loader synthesizes an unfinished cache for a missing file. Sources
-	// without anchor search may never create one.
-	if _, err := os.Stat(historyAnchorsPath(data, source)); errors.Is(err, os.ErrNotExist) {
+func anchorsPending(e Assets, source string, p Plan, sel Rules) bool {
+	if e == nil || p == nil || sel == nil {
 		return false
 	}
-	cache, err := loadHistoryAnchors(data, source)
-	return err != nil || !cache.Done || len(unlistedChats(p, cache.Anchors)) > 0
+	data := e.DataDir()
+	personal := false
+	for _, r := range planReading(p, sel) {
+		if !r.need.Whole {
+			personal = true
+			break
+		}
+	}
+	u := unlistedNeed(sel, source)
+	if !personal && !u.Read {
+		return false
+	}
+	// The loader synthesizes an unfinished cache for a missing file. Sources
+	// without anchor search may never create one.
+	path := historyAnchorsPath(data, source)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		defaultAnchorSummaryCache.invalidate(path)
+		return false
+	}
+	summary, err := loadHistoryAnchorsSummary(data, source)
+	if err != nil || !summary.Done {
+		return true
+	}
+	if u.Read && u.Days > 0 && !summary.since().IsZero() && !summary.covers(e.CutoffFor(u.Days)) {
+		return true
+	}
+	return u.Read && len(summary.unlistedChats(p)) > 0
 }
 
 func jobSnapshot(block string, st sourceStatus, stopped bool, heartbeat, now time.Time, provenance ...stopRecord) bgjobwire.JobSnapshot {

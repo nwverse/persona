@@ -20,6 +20,30 @@ nonisolated enum SecretRun {
     static let tool = "secret_run"
 }
 
+/// Permission-card decision rule shared by Apple Watch (`WatchInteractionView`, `WatchModel.resolve`) and unit tests:
+/// cards requiring in-app input or full-card review (`requires_review: true` or interactive outbound approval) never
+/// allow one-tap approval on the wrist, while Deny stays available.
+nonisolated enum WatchPermissionPolicy {
+    enum Action: Equatable, Sendable {
+        case allow
+        case reviewOnPhone
+        case fillOnPhoneOrComputer
+    }
+
+    static func action(for interaction: Interaction, latest: Interaction? = nil) -> Action {
+        let needsInput = interaction.requiresInput || latest?.requiresInput == true
+        guard needsInput else { return .allow }
+        let reviewOnPhone = interaction.requiresInteractiveApproval || interaction.requiresFullCardReview
+            || latest?.requiresInteractiveApproval == true || latest?.requiresFullCardReview == true
+        return reviewOnPhone ? .reviewOnPhone : .fillOnPhoneOrComputer
+    }
+
+    static func canResolve(_ interaction: Interaction, latest: Interaction? = nil, resolution: Resolution) -> Bool {
+        if (resolution.allow == true || resolution.approve == true), action(for: interaction, latest: latest) != .allow { return false }
+        return true
+    }
+}
+
 nonisolated extension Interaction {
     /// The password card. Its raw tool name is never shown: its title names it, its summary says what it runs.
     var isSecretRun: Bool { kind == .permission && toolName == SecretRun.tool }
@@ -195,13 +219,28 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
     case computer
     case codexTerminal
     case sourceUnavailable
+    /// Another app takes the answer (`terminal_only: true` with known `answer_in`, #41220).
+    case answerInApp(AnswerApp)
+
+    /// True when the block is a quiet informational line naming the external app that takes the answer.
+    var isAnswerInApp: Bool {
+        if case .answerInApp = self { return true }
+        return false
+    }
 
     var message: String {
         switch self {
-        case .attach: String(localized: "Attach live to answer it here, or answer it on the computer.")
-        case .computer: String(localized: "This session can't be answered from here. Answer it on the computer.")
-        case .codexTerminal: String(localized: "Review the hooks in the original Codex terminal.")
-        case .sourceUnavailable: String(localized: "Waiting for the original Codex question to become available again.")
+        case .attach:
+            return String(localized: "Attach live to answer it here, or answer it on the computer.")
+        case .computer:
+            return String(localized: "This session can't be answered from here. Answer it on the computer.")
+        case .codexTerminal:
+            return String(localized: "Review the hooks in the original Codex terminal.")
+        case .sourceUnavailable:
+            return String(localized: "Waiting for the original Codex question to become available again.")
+        case .answerInApp(let app):
+            let name = MachineEngine.displayName(app.rawValue)
+            return String(localized: "This version of \(name) takes the answer only in \(name) itself, on the computer or in its phone app.")
         }
     }
 }
@@ -211,10 +250,28 @@ nonisolated extension Interaction {
     /// session the node could tie it to (docs/integrations/script-cli.md「Attribution」).
     var isSessionless: Bool { sessionID.isEmpty }
 
+    /// Whether another app takes this card's answer (`terminal_only: true` with non-empty `answer_in`, #41220;
+    /// matches server's `proto.Interaction.AnsweredElsewhere()`). Stays the owner's until answered there.
+    var answeredElsewhere: Bool { terminalOnly == true && answerIn != nil }
+
+    /// The known external app whose read-only card this client renders (`terminal_only: true` with `answer_in: "orca"`,
+    /// #41220; web's `cardToRead`). Nil for every other card, including an app a later hub names (which stays locked
+    /// with the generic "answer it on the computer" line).
+    var readInApp: AnswerApp? {
+        guard terminalOnly == true, case .orca? = answerIn else { return nil }
+        return .orca
+    }
+
     var codexSourceBlock: AnswerBlock? {
         if questionSourceUnavailable == true { return .sourceUnavailable }
+        if let app = readInApp { return .answerInApp(app) }
         if terminalOnly == true { return kind == .screen ? .codexTerminal : .computer }
         return nil
+    }
+
+    /// Driver facts resolved from `agent` without coercing an absent agent to Claude.
+    var resolvedDriver: ResolvedDriver {
+        resolveDriver(agent: agent, defaultToClaudeWhenEmpty: false)
     }
 
     /// Native questions can use the owning desktop session's send route.
@@ -222,7 +279,7 @@ nonisolated extension Interaction {
     func canAnswer(session: Session?) -> Bool {
         guard codexSourceBlock == nil else { return false }
         if isSessionless { return true }
-        if kind == .question, agent == "codex", toolName == "request_user_input_async" {
+        if kind == .question, resolveDriverFamily(agent: agent) == .codex, toolName == "request_user_input_async" {
             guard let session, session.key == sessionKey, questions?.isEmpty == false,
                   session.isSubagent != true, (session.parentThreadID ?? "").isEmpty,
                   session.sourceKind != "identity_conflict" else { return false }

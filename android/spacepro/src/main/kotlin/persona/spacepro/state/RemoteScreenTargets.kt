@@ -2,6 +2,7 @@ package persona.spacepro.state
 
 import persona.core.contracts.Machine
 import persona.core.contracts.api.ComputerOs
+import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.remote.ScreenPhase
 
@@ -24,11 +25,18 @@ data class RemoteScreenCredentials(
  * as the machine appears, and never switches to a different machine.
  */
 object RemoteScreenTargets {
-    /** An explicitly opened target wins; otherwise the target is hydrated from [SpatialUiState.machines]. */
+    /** An explicitly opened target wins; otherwise the target is hydrated from online confirmed [SpatialUiState.machines]. */
     fun resolve(state: SpatialUiState, machineId: String): RemoteScreenTarget? {
+        val machine = state.machineById[machineId]
+        // P1-01: Unconfirmed pending computers can never be resolved as Remote Screen targets
+        // (including restored windows, cached targets, or cold-start fallback launches).
+        if (machine != null && machine.pending) return null
+        val demo = state.workspaceMode == WorkspaceMode.Demo || state.remoteScreenCredentials?.demoMode == true
+        if (machine != null && !demo && !machine.online) return null
+        if (!demo && state.machines.isNotEmpty() && machine == null) return null
         state.remoteScreenTargets[machineId]?.let { return it }
         val credentials = state.remoteScreenCredentials ?: return null
-        val machine = state.machines.firstOrNull { it.id == machineId } ?: return null
+        if (machine == null) return null
         return RemoteScreenTarget(
             machineId = machine.id,
             machineName = machine.displayName,
@@ -42,13 +50,55 @@ object RemoteScreenTargets {
         )
     }
 
+    /**
+     * Rehydrates a live [target] whenever connection-specific fields in [credentials] have rotated
+     * (e.g. hub route switch within the same generation), preserving user preferences (`viewOnly`,
+     * `machineName`, `os`) and resetting stale connection phase to [ScreenPhase.Unknown].
+     */
+    fun rehydrateTargetForRoute(
+        target: RemoteScreenTarget,
+        credentials: RemoteScreenCredentials,
+    ): RemoteScreenTarget {
+        if (target.demoMode || credentials.demoMode || credentials.hubUrl.isNullOrBlank()) return target
+        val routeChanged = target.hubUrl != credentials.hubUrl ||
+            target.bearerToken != credentials.bearerToken ||
+            target.hubFingerprint != credentials.hubFingerprint ||
+            target.systemTrusted != credentials.systemTrusted
+        return if (!routeChanged) {
+            target
+        } else {
+            target.copy(
+                hubUrl = credentials.hubUrl,
+                bearerToken = credentials.bearerToken,
+                hubFingerprint = credentials.hubFingerprint,
+                systemTrusted = credentials.systemTrusted,
+                phase = ScreenPhase.Unknown,
+            )
+        }
+    }
+
+    /** Rehydrates every cached live target in [targets] against [credentials] after a hub route change. */
+    fun rehydrateForRoute(
+        targets: Map<String, RemoteScreenTarget>,
+        credentials: RemoteScreenCredentials,
+    ): Map<String, RemoteScreenTarget> {
+        if (targets.isEmpty() || credentials.demoMode || credentials.hubUrl.isNullOrBlank()) return targets
+        var changed = false
+        val updated = targets.mapValues { (_, target) ->
+            val next = rehydrateTargetForRoute(target, credentials)
+            if (next !== target) changed = true
+            next
+        }
+        return if (changed) updated else targets
+    }
+
     /** [machine]'s system from what its node reported (the list's `os`, else its system details). */
     fun osOf(machine: Machine): ComputerOs? = ComputerOs.of(machine.os?.takeIf(String::isNotBlank) ?: machine.system?.os)
 
-    /** Target for a window opened without a bound machine id: the active one, then any explicit one. */
+    /** Target for a window opened without a bound machine id: the active one, then any eligible explicit one. */
     fun resolveUnbound(state: SpatialUiState): RemoteScreenTarget? =
         state.activeRemoteScreenMachineId?.let { resolve(state, it) }
-            ?: state.remoteScreenTargets.values.firstOrNull()
+            ?: state.remoteScreenTargets.keys.firstNotNullOfOrNull { resolve(state, it) }
 
     /**
      * Records the page's [phase] on [machineId]'s target. A machine this state cannot resolve (not opened, not listed)
@@ -65,21 +115,28 @@ object RemoteScreenTargets {
      * desktop has no Screen Sharing flag), then the first listed.
      */
     fun defaultMachine(machines: List<Machine>): Machine? =
-        machines.firstOrNull { it.online && it.computer?.screenSharing == true }
-            ?: machines.firstOrNull { it.online }
-            ?: machines.firstOrNull()
+        machines.firstOrNull { !it.pending && it.online && it.computer?.screenSharing == true }
+            ?: machines.firstOrNull { !it.pending && it.online }
+            ?: machines.firstOrNull { !it.pending }
 
     /**
-     * The computer an "open Remote Screen" request shows. An explicit [requestedId] names it, and an unknown one never
-     * falls back to another computer. Without one: the computer already chosen, then [defaultMachine].
+     * The computer an "open Remote Screen" request shows. An explicit [requestedId] names it, and an unknown or
+     * unconfirmed pending one never falls back to another computer. Without one: the computer already chosen
+     * (if still eligible and confirmed), then [defaultMachine] over the first-occurrence deduplicated machine roster.
      */
-    fun machineForRequest(state: SpatialUiState, requestedId: String?): Machine? =
+    fun machineForRequest(state: SpatialUiState, requestedId: String?): Machine? {
         if (requestedId != null) {
-            state.machines.firstOrNull { it.id == requestedId }
-        } else {
-            state.activeRemoteScreenMachineId?.let { id -> state.machines.firstOrNull { it.id == id } }
-                ?: defaultMachine(state.machines)
+            return state.machineById[requestedId]?.takeIf { !it.pending }
         }
+        val isDemo = state.workspaceMode == WorkspaceMode.Demo || state.remoteScreenCredentials?.demoMode == true
+        val active = state.activeRemoteScreenMachineId?.let { id ->
+            state.machineById[id]?.takeIf { !it.pending && (isDemo || it.online) }
+        }
+        return active
+            ?: state.firstOnlineScreenSharingMachine
+            ?: state.firstOnlineMachine
+            ?: state.firstConfirmedMachine
+    }
 
     /** A hub without a pinned fingerprint, or reached on an origin the system trusts, needs no SPKI preflight. */
     fun systemTrusted(fingerprint: String?, liveUrl: String?, systemOrigins: Set<String>): Boolean =
@@ -90,13 +147,39 @@ object RemoteScreenTargets {
         token: String?,
         fingerprint: String?,
         systemOrigins: Set<String>,
-    ): RemoteScreenCredentials = RemoteScreenCredentials(
-        hubUrl = hubUrl,
-        bearerToken = token,
-        hubFingerprint = fingerprint,
-        systemTrusted = systemTrusted(fingerprint, hubUrl, systemOrigins),
-        demoMode = false,
-    )
+    ): RemoteScreenCredentials {
+        val isDirectLoopbackHttp = hubUrl != null &&
+            hubUrl.startsWith("http://", ignoreCase = true) &&
+            PairingInputParser.isLoopbackUrl(hubUrl)
+        val effectiveFingerprint = if (isDirectLoopbackHttp) null else fingerprint
+        val effectiveTrusted = isDirectLoopbackHttp || systemTrusted(effectiveFingerprint, hubUrl, systemOrigins)
+        return RemoteScreenCredentials(
+            hubUrl = hubUrl,
+            bearerToken = token,
+            hubFingerprint = effectiveFingerprint,
+            systemTrusted = effectiveTrusted,
+            demoMode = false,
+        )
+    }
+
+    /** Derives [RemoteScreenCredentials] from resolved [webAccess] (preserving loopback HTTP compatibility), falling back to raw route params. */
+    fun credentialsFor(
+        webAccess: HubWebAccess?,
+        fallbackUrl: String?,
+        token: String?,
+        fingerprint: String?,
+        systemOrigins: Set<String>,
+    ): RemoteScreenCredentials = if (webAccess != null) {
+        RemoteScreenCredentials(
+            hubUrl = webAccess.hubUrl,
+            bearerToken = webAccess.bearerToken,
+            hubFingerprint = webAccess.hubFingerprint,
+            systemTrusted = webAccess.systemTrusted,
+            demoMode = false,
+        )
+    } else {
+        credentialsFor(fallbackUrl, token, fingerprint, systemOrigins)
+    }
 
     val demoCredentials: RemoteScreenCredentials = RemoteScreenCredentials(demoMode = true)
 }

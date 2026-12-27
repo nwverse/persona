@@ -200,15 +200,51 @@ enum ExtensionSignIn {
     static func isQR(_ p: ConnectorPrompt) -> Bool { p.kind == "qr" && !(p.qr?.rows.isEmpty ?? true) }
     /// A page to open (and maybe a code to enter there).
     static func isDeviceCode(_ p: ConnectorPrompt) -> Bool { p.kind == "device_code" && link(p) != nil }
+    static func isOAuth(_ p: ConnectorPrompt) -> Bool {
+        if p.isOAuth2 { return webLink(p.url)?.scheme?.lowercased() == "https" }
+        guard p.kind == "loopback_oauth", let state = p.state, !state.isEmpty, let url = webLink(p.url) else { return false }
+        return url.scheme?.lowercased() == "https"
+    }
     /// Fields to fill.
     static func isForm(_ p: ConnectorPrompt) -> Bool { (p.kind ?? "").isEmpty && !(p.fields ?? []).isEmpty }
     /// The step is asked again on its own until the user has acted somewhere else.
-    static func polls(_ p: ConnectorPrompt) -> Bool { isQR(p) || isDeviceCode(p) }
+    static func polls(_ p: ConnectorPrompt) -> Bool { isQR(p) || isDeviceCode(p) || isOAuth(p) }
     /// A kind this app does not know, or one that came without what it needs.
-    static func cannotDraw(_ p: ConnectorPrompt) -> Bool { !isQR(p) && !isDeviceCode(p) && !isForm(p) }
+    static func cannotDraw(_ p: ConnectorPrompt) -> Bool { !isQR(p) && !isDeviceCode(p) && !isForm(p) && !isOAuth(p) }
+    /// Credential-free HTTPS or loopback HTTP address with an explicit authority and host.
+    static func webLink(_ raw: String?) -> URL? {
+        guard let s = raw, !s.isEmpty else { return nil }
+        let scalars = s.unicodeScalars
+        guard !scalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F || $0 == "\\" || $0.properties.isWhitespace }) else {
+            return nil
+        }
+        let schemeEnd: String.UnicodeScalarView.Index
+        if String(scalars.prefix(8)).lowercased() == "https://" {
+            schemeEnd = scalars.index(scalars.startIndex, offsetBy: 8)
+        } else if String(scalars.prefix(7)).lowercased() == "http://" {
+            schemeEnd = scalars.index(scalars.startIndex, offsetBy: 7)
+        } else {
+            return nil
+        }
+        let afterScheme = scalars[schemeEnd...]
+        let authEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authEnd]
+        guard !authority.isEmpty, !authority.contains("@") else { return nil }
+        guard let url = URL(string: s, encodingInvalidCharacters: false),
+              let host = url.host()?.lowercased(), !host.isEmpty, !host.contains("%"),
+              url.user == nil, url.password == nil else { return nil }
+        let loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
+        let scheme = url.scheme?.lowercased()
+        return scheme == "https" || (scheme == "http" && loopback) ? url : nil
+    }
     /// The step's link: opened on this device (a Feishu link opens Feishu on the iPhone).
     static func link(_ p: ConnectorPrompt) -> URL? {
-        guard let s = p.url, let url = URL(string: s), let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
+        guard let s = p.url else { return nil }
+        // Forms and OAuth steps link to a web page. Other steps can also open a provider's app.
+        if isForm(p) || p.kind == "oauth2" || p.kind == "loopback_oauth" {
+            return webLink(s)
+        }
+        guard let url = URL(string: s), let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
               !["javascript", "data", "file"].contains(scheme) else { return nil }
         return url
     }

@@ -1,6 +1,7 @@
 package uiplacementsadapt
 
 import (
+	"encoding/json"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -12,6 +13,29 @@ type storedLayout struct {
 	Revision  assistantwire.UIPlacementRevision                          `json:"revision"`
 	Baseline  []settingshape.Preserving[storedBucket]                    `json:"baseline"`
 	Overrides []settingshape.Preserving[storedBucket]                    `json:"overrides"`
+	// WebTemplate is the built-in arrangement Web shows in place of its own choices. Baseline and Overrides then hold
+	// the custom arrangement, untouched. Absent means those choices are in effect.
+	WebTemplate assistantwire.UIPlacementTemplate `json:"web_template,omitempty"`
+	// Timeline is an optional scene section in the same row and revision. Legacy writes carry the pointer forward
+	// unchanged; timeline writes replace it through the preserving merge in timeline.go.
+	Timeline *settingshape.Preserving[storedTimelineSection] `json:"timeline,omitempty"`
+	// ProtectedUndo is the single latest grouped-adoption restore record. It is written in the same row update as
+	// the layout, so the pre-image and the committed revision can never diverge.
+	ProtectedUndo *storedProtectedUndo `json:"protected_undo,omitempty"`
+}
+
+// storedProtectedUndo binds the pre-grouped-adoption row image to the revision the adoption committed. The image is
+// the exact prior row bytes (unknown members included) and is never projected to clients.
+type storedProtectedUndo struct {
+	CommittedRevision assistantwire.UIPlacementRevision `json:"committed_revision"`
+	PresetID          assistantwire.UIPlacementPresetID `json:"preset_id,omitempty"`
+	Scopes            []assistantwire.UIPlacementScope  `json:"scopes,omitempty"`
+	Previous          json.RawMessage                   `json:"previous"`
+	// TimelineOnly marks an adoption that touched no legacy background leaf, so its undo bypasses the profile bridge.
+	TimelineOnly bool `json:"timeline_only,omitempty"`
+	// PreviousFold records the public owner's legacy fold boolean before first timeline takeover so undoing
+	// takeover restores both the unadopted layout image and the original fold value together.
+	PreviousFold *bool `json:"previous_fold,omitempty"`
 }
 
 type storedBucket struct {
@@ -36,6 +60,7 @@ type storedEntry struct {
 func (r storedLayout) wire() assistantwire.UIPlacementLayout {
 	return assistantwire.UIPlacementLayout{
 		Owner: r.Owner.Value(), Revision: r.Revision, Baseline: bucketValues(r.Baseline), Overrides: bucketValues(r.Overrides),
+		Timeline: timelineSectionWire(r.Timeline),
 	}
 }
 

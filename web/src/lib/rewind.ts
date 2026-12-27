@@ -66,6 +66,19 @@ export interface CheckpointTurn {
   changed: number;
 }
 
+/** Read-only file diff preview for restoring one turn's checkpoint. */
+export interface CheckpointPreview {
+  turn: number;
+  ref: string;
+  hash: string;
+  restore_count: number;
+  remove_count: number;
+  restore_files: string[];
+  remove_files: string[];
+  limit: number;
+  truncated: boolean;
+}
+
 /** One message of yours, as Claude Code lists it in /rewind: the lines of one transcript entry are one message. */
 interface Prompt {
   id: string; // the first item of the entry: UserMessage.id
@@ -145,6 +158,7 @@ export function rewindFailure(e: unknown): string {
   if (e instanceof ApiError && e.status === 403) return t("rewind.needs_full_device");
   if (e instanceof ApiError && e.code === "checkpoint_not_found") return t("rewind.checkpoint_not_found");
   if (e instanceof ApiError && e.code === "checkpoint_restore_failed") return t("rewind.checkpoint_restore_failed");
+  if (e instanceof ApiError && e.code === "checkpoints_unreadable") return t("rewind.checkpoints_unreadable_failed");
   if (e instanceof ApiError && e.code === "rewind_before_compact") return t("chat-rewind-edit.error_before_compact");
   if (e instanceof ApiError && e.code === "rewind_retired_segment") return t("chat-rewind-edit.error_retired_segment");
   return errorText(e);

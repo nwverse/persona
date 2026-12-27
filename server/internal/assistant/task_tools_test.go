@@ -29,20 +29,6 @@ func attachTaskMCPNode(t *testing.T, s *Service, hub *fakeHub) {
 	s.devs = devs
 }
 
-func callAssistantMCP(t *testing.T, ctx context.Context, s *Service, machine, session, name, args string) proto.ToolResult {
-	t.Helper()
-	in, err := json.Marshal(map[string]any{"assistant": true, "session_id": session, "name": name, "args": json.RawMessage(args)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, handled, err := s.NodeRequest(ctx, machine, "mcp.call", in)
-	result, ok := out.(proto.ToolResult)
-	if err != nil || !handled || !ok || len(result.Content) == 0 {
-		t.Fatalf("%s: handled=%v, result=%+v, error=%v", name, handled, out, err)
-	}
-	return result
-}
-
 func taskMCPReply[T any](t *testing.T, result proto.ToolResult) T {
 	t.Helper()
 	var reply T
@@ -112,11 +98,7 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 
 		list := func(args map[string]any) assistantwire.TaskList {
 			t.Helper()
-			body, err := json.Marshal(args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return taskMCPReply[assistantwire.TaskList](t, call(string(body)))
+			return taskMCPReply[assistantwire.TaskList](t, call(string(mustMarshal(args))))
 		}
 		counts := assistantwire.TaskListCounts{Open: 3, NeedsYou: 1, Closed: 1}
 		var found []assistantwire.TaskID
@@ -139,13 +121,16 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 			for i := range tc.rows {
 				got := list(args)
 				want := decodeTaskReply[assistantwire.TaskList](t, e.must(http.MethodGet, "/api/v1/tasks?"+q.Encode(), ""))
-				if len(got.Tasks) != 1 || got.Counts != counts || !reflect.DeepEqual(got, want) {
+				// Only HTTP pins a snapshot. Compare the full keyset with that token attached to a copy.
+				pinned := got
+				pinned.NextCursor = assistantwire.AttachCursorSnapshot(got.NextCursor, assistantwire.CursorSnapshotToken(want.NextCursor))
+				if len(got.Tasks) != 1 || got.Counts != counts || !reflect.DeepEqual(pinned, want) {
 					t.Fatalf("filter %q page %d: MCP %+v, HTTP %+v, counts want %+v", tc.filter, i, got, want, counts)
 				}
 				if tc.query != "" {
 					found = append(found, got.Tasks[0].ID)
 				}
-				if (got.NextCursor != "") != (i+1 < tc.rows) {
+				if (got.NextCursor != "") != (i+1 < tc.rows) || assistantwire.CursorSnapshotToken(got.NextCursor) != "" {
 					t.Fatalf("filter %q page %d: unexpected cursor %q", tc.filter, i, got.NextCursor)
 				}
 				args["cursor"] = got.NextCursor
@@ -172,6 +157,8 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 		} {
 			if got := call(tc.args); !got.IsError || !strings.Contains(got.Content[0].Text, tc.code) {
 				t.Errorf("task_list %s: %+v, want %s", tc.args, got, tc.code)
+			} else if tc.code == "invalid_task_filter" && !strings.Contains(got.Content[0].Text, "active, needs_you, closed or all") {
+				t.Errorf("missing filter values: %s", got.Content[0].Text)
 			}
 		}
 	})

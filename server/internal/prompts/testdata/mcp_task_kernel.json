@@ -604,16 +604,20 @@
   },
   "task_get/en": {
     "Name": "task_get",
-    "Description": "Read task state, criteria and progress by ID. view defaults to summary; use full for complete notes or history. Use task_list for IDs.",
+    "Description": "Read task state, criteria and progress by ID. view defaults to summary; use full for complete notes or history. ids reads up to 20 tasks as compact rows. Use task_list for IDs.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
         },
         "view": {
           "type": "string",
@@ -627,16 +631,20 @@
   },
   "task_get/ja": {
     "Name": "task_get",
-    "Description": "ID で状態・基準・進捗を確認。view は既定 summary、full で完全なメモと履歴。ID 不明は task_list。",
+    "Description": "ID で状態・基準・進捗を確認。view は既定 summary、full で完全なメモと履歴。ID 不明は task_list。ids: up to 20 compact rows.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
         },
         "view": {
           "type": "string",
@@ -650,16 +658,20 @@
   },
   "task_get/zh-Hans": {
     "Name": "task_get",
-    "Description": "按 ID 读任务；默认 summary，full 完整。",
+    "Description": "按 ID 读任务；默认 summary，full 完整。ids: up to 20 compact rows.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "id"
-      ],
       "properties": {
         "id": {
           "type": "string"
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20
         },
         "view": {
           "type": "string",
@@ -856,7 +868,7 @@
   },
   "task_list/en": {
     "Name": "task_list",
-    "Description": "List by latest update (open by default). query searches titles and notes; pass next_cursor as cursor for the next page. Counts cover all visible tasks.",
+    "Description": "List by latest update (open by default). query searches titles and notes case-insensitively; pass next_cursor as cursor for the next page.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -888,7 +900,7 @@
   },
   "task_list/ja": {
     "Name": "task_list",
-    "Description": "更新順に一覧表示（既定は未完了）。query でタイトルとメモを検索し、next_cursor で次へ。件数は全表示タスクの集計。",
+    "Description": "更新順に一覧表示（既定は未完了）。query はタイトルとメモを大文字小文字を区別せず検索し、next_cursor を cursor に渡して次へ。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -920,7 +932,7 @@
   },
   "task_list/zh-Hans": {
     "Name": "task_list",
-    "Description": "按更新排序，默认未完成；query 搜标题/备注，cursor 翻页。计数含全部可见任务。",
+    "Description": "按更新排序，默认未完成；query 忽略大小写搜标题/备注；next_cursor→cursor 翻页。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,

@@ -191,22 +191,22 @@ func TestLinkToken(t *testing.T) {
 func TestMinutesLinkBecomesAStub(t *testing.T) {
 	e := testEngine(t, nil)
 	if _, err := e.Ingest(context.Background(), named("feed"), SourceChat{ID: "c", Name: "Example"}, []SourceMessage{
-		{ID: "m1", SenderName: "Example Sender", Text: "notes https://example.feishu.cn/minutes/obcnStub here", At: time.Now().Add(-time.Hour)},
+		{ID: "m1", SenderName: "Example Sender", Text: "notes https://example.feishu.cn/minutes/obcnStub00000000 here", At: time.Now().Add(-time.Hour)},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if it, ok := e.Store.Item(KindMeeting, "obcnStub"); !ok || it.URL != "https://example.feishu.cn/minutes/obcnStub" {
+	if it, ok := e.Store.Item(KindMeeting, "obcnStub00000000"); !ok || it.URL != "https://example.feishu.cn/minutes/obcnStub00000000" {
 		t.Fatalf("minutes stub: %+v, %v", it, ok)
 	}
-	if _, ok := e.Store.Item(KindDoc, "obcnStub"); ok {
+	if _, ok := e.Store.Item(KindDoc, "obcnStub00000000"); ok {
 		t.Fatal("a minutes link also made a document stub")
 	}
-	collect(t, e, "larksync", kbwire.Item{Kind: KindMeeting, ID: "obcnStub", Title: "Weekly sync", URL: "https://example.feishu.cn/minutes/obcnStub",
-		At: time.Now().Add(-time.Hour).UTC(), CanonicalKey: "feishu_minute:obcnStub", Revision: 1, Content: "transcript",
+	collect(t, e, "larksync", kbwire.Item{Kind: KindMeeting, ID: "obcnStub00000000", Title: "Weekly sync", URL: "https://example.feishu.cn/minutes/obcnStub00000000",
+		At: time.Now().Add(-time.Hour).UTC(), CanonicalKey: "feishu_minute:obcnStub00000000", Revision: 1, Content: "transcript",
 		Sources: []kbwire.SourceRef{syncRef("primary~a1", "drive")}})
 	meetings := 0
-	for _, it := range e.Store.Items(KindMeeting) {
-		if strings.Contains(it.URL, "obcnStub") {
+	for _, it := range e.Store.ItemsWithContent(KindMeeting) {
+		if strings.Contains(it.URL, "obcnStub00000000") {
 			meetings++
 			if it.Content != "transcript" {
 				t.Errorf("the synced minutes did not fill the stub: %+v", it)
@@ -350,7 +350,7 @@ func TestCollectItemsCanonicalSignalsUnionAndSelection(t *testing.T) {
 	}
 
 	// An existing pure viewed doc is not rewritten while viewed is off, but once promoted to mentions at the same
-	// revision its signals upgrade without re-tagging.
+	// revision its signal upgrade invalidates the previous tag result.
 	tagged := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	if err := e.Store.PutItem(&Item{
 		Kind: KindDoc, ID: "doxPromoted", Source: larksyncwire.ConnectorID, Title: "Viewed Doc",
@@ -370,7 +370,7 @@ func TestCollectItemsCanonicalSignalsUnionAndSelection(t *testing.T) {
 	promoted := syncDoc("doxPromoted", 4, "Viewed Doc", "body 4", syncRef("b1", larksyncwire.EntryMessage))
 	promoted.Signals = []string{kbwire.SignalMentions}
 	collect(t, e, larksyncwire.ConnectorID, promoted)
-	if it, _ := e.Store.Item(KindDoc, "doxPromoted"); !slices.Equal(it.Signals, []string{kbwire.SignalMentions, kbwire.SignalViewed}) || !it.TaggedAt.Equal(tagged) {
-		t.Fatalf("promoted doc = %+v, want signals [mentions viewed] and preserved TaggedAt", it)
+	if it, _ := e.Store.Item(KindDoc, "doxPromoted"); !slices.Equal(it.Signals, []string{kbwire.SignalMentions, kbwire.SignalViewed}) || !it.TaggedAt.IsZero() {
+		t.Fatalf("promoted doc = %+v, want signals [mentions viewed] and cleared TaggedAt", it)
 	}
 }

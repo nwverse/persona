@@ -43,8 +43,9 @@ public enum HubLink: Equatable, Sendable {
 /// a feature the web adds must be listed here or in the parity file's `client_features_deferred`.
 public enum MacClientFeatures {
     public static let requested = ["elicitation", "managers", "approval_mirrors", "counts_view", "feed_full", "tool_views", "agent_message_hold"]
-    /// Public placements are currently consumed by the native session toolbar.
-    static let socket = requested + [UIPlacementHello.feature]
+    /// Public placements are currently consumed by the native session toolbar; `features_changed` keeps their owner's
+    /// features up to date.
+    static let socket = requested + [UIPlacementHello.feature, UIPlacementHello.featuresChangedType]
 }
 
 /// Keeps the event socket open with backoff (1 s doubling to 30 s), the way the web client reconnects.
@@ -53,10 +54,12 @@ public enum MacClientFeatures {
 public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
     public var onEvent: ((HubEvent) -> Void)?
     public var onLink: ((HubLink) -> Void)?
+    public var onPinRotation: ((SPKIPinSet) -> Void)?
     public private(set) var incompatibility: HubIncompatibility?
 
     private let client: HubClient
-    private let pin: HubPin?
+    private let pinnedOrigin: URL?
+    private var pinSet: SPKIPinSet?
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var retryWorkItem: DispatchWorkItem?
@@ -74,9 +77,14 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
     /// Schedules a reconnect attempt after a delay; replaceable in tests.
     var scheduleRetry: ((TimeInterval, @escaping () -> Void) -> DispatchWorkItem)?
 
-    public init(client: HubClient, pin: HubPin?) {
+    public init(client: HubClient, pinSet: SPKIPinSet?, pinnedOrigin: URL? = nil) {
         self.client = client
-        self.pin = pin
+        self.pinSet = pinSet
+        self.pinnedOrigin = pinnedOrigin
+    }
+
+    public convenience init(client: HubClient, pin: HubPin?) {
+        self.init(client: client, pinSet: pin.map { SPKIPinSet(primary: $0.spki) }, pinnedOrigin: nil)
     }
 
     public func start() {
@@ -127,6 +135,7 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
     public func stop() {
         stopped = true
         admitted = false
+        client.noteHello(features: [])
         incompatibility = nil
         awaitingRejectionError = false
         lastHello = nil
@@ -150,12 +159,14 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func connect() {
         guard !stopped, incompatibility == nil, let request = client.socketRequest(features: MacClientFeatures.socket) else { return }
+        // Until this connection's hello lists capabilities, use the legacy routes every hub serves.
+        client.noteHello(features: [])
         cancelPendingRetry()
         onLink?(.connecting)
         admitted = false
         lastHello = nil
         awaitingRejectionError = false
-        let pinned = PinnedSessionDelegate(pin: pin)
+        let pinned = PinnedSessionDelegate(pinSet: pinSet, pinnedOrigin: pinnedOrigin ?? client.base)
         closeTransport()
         let session = URLSession(configuration: .ephemeral, delegate: pinned, delegateQueue: .main)
         self.session = session
@@ -212,13 +223,25 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
                 blockForIncompatibility(issue, closeConnection: false)
                 return
             }
+            client.noteHello(features: contract.features)
             delay = 1
+            if let currentPins = pinSet {
+                let rotated = currentPins.applyingAnnouncement(fp: contract.fp, fpNext: contract.fpNext)
+                if rotated != currentPins {
+                    pinSet = rotated
+                    onPinRotation?(rotated)
+                }
+            }
             admitConnection()
             onLink?(.live)
             onEvent?(event)
             return
         }
 
+        if event.type == UIPlacementHello.featuresChangedType {
+            struct Changed: Decodable { let features: [String]? }
+            client.noteHello(features: (try? JSON.decoder.decode(Changed.self, from: event.json))?.features ?? [])
+        }
         onEvent?(event)
     }
 
@@ -240,6 +263,7 @@ public final class HubSocket: NSObject, URLSessionWebSocketDelegate {
     /// The connection dropped: the next one waits for `hello` admission again before subscribing.
     func connectionLost() {
         admitted = false
+        client.noteHello(features: [])
         lastHello = nil
         awaitingRejectionError = false
     }

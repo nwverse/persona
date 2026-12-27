@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -88,7 +90,7 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 func (n *Node) readOutsideScreen(ctx context.Context, id, pane, source string, lines int, ansi, card bool) (string, string, error) {
 	status := proto.StatusUnknown
 	if c, ok := n.outsideClaude(id); ok {
-		if s, ok := claudeBgStatus[c.Status]; ok {
+		if s := claude.MapBgStatus(c.Status); s != "" {
 			status = s
 		}
 	}
@@ -134,14 +136,15 @@ func (n *Node) screenBefore(ctx context.Context, id string, anchor []string, lin
 		a.PaneID = pane
 	}
 	if all, dropped, ok := n.scrollback(ctx, a.PaneID, 0); ok {
-		return pageBefore(all, anchor, lines, loaded, dropped), nil
+		text, hasMore, atLimit, outDropped := termhost.PageBefore(all, anchor, lines, loaded, dropped)
+		return map[string]any{"text": text, "has_more": hasMore, "at_limit": atLimit, "dropped": outDropped}, nil
 	}
 	text, err := n.readPane(ctx, a.PaneID, "recent", herdrScrollbackLines)
 	if err != nil {
 		return nil, err
 	}
 	all := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	at := nearestBlock(all, anchor, len(all)-loaded)
+	at := termhost.NearestBlock(all, anchor, len(all)-loaded)
 	if at < 0 { // the anchor scrolled out of the kept window: nothing older can be placed before it
 		return map[string]any{"text": "", "has_more": false, "at_limit": len(all) >= herdrScrollbackLines-20}, nil
 	}
@@ -193,62 +196,12 @@ func (n *Node) scrollback(ctx context.Context, pane string, lines int) (all []st
 	if strings.TrimSpace(text) != "" {
 		shown = strings.Split(strings.TrimRight(text, "\n"), "\n")
 	}
-	return aboveScreen(out, shown), dropped, true
+	return termhost.AboveScreen(out, shown), dropped, true
 }
 
 // scrollbackScreenRoom: the lines of output a screen may take, asked for on top of what a caller wants (Orca's screen
 // read sends at most 120 rows, and leaves blank ones out).
 const scrollbackScreenRoom = 250
-
-// aboveScreen is the output older than the screen, then the screen. The output ends with what the screen shows, so
-// it is cut where the screen's rows start: the place in it where most of the screen's rows follow in order (the
-// latest of equals). Blank lines are passed over, since a screen read may leave them out, and the screen's last rows
-// may differ (a prompt the read shows without the text typed into it). No such place: all the output, then the
-// screen.
-func aboveScreen(out, shown []string) []string {
-	var rows []string // the screen's rows with text
-	for _, s := range shown {
-		if s = strings.TrimRight(s, " "); s != "" {
-			rows = append(rows, s)
-		}
-	}
-	if len(rows) == 0 {
-		return out
-	}
-	var text []int // where out has text
-	for i, l := range out {
-		if strings.TrimSpace(l) != "" {
-			text = append(text, i)
-		}
-	}
-	cut, best := len(out), 0
-	for c := len(text) - 1; c >= 0; c-- {
-		run := 0
-		for run < len(rows) && c+run < len(text) && strings.TrimRight(out[text[c+run]], " ") == rows[run] {
-			run++
-		}
-		if run > best {
-			cut, best = text[c], run
-		}
-	}
-	if best < min(2, len(rows)) {
-		cut = len(out)
-	}
-	return append(append(make([]string, 0, cut+len(shown)), out[:cut]...), shown...)
-}
-
-// pageBefore is the page of all right before the anchor (screenBefore) for a host that says where its kept output
-// begins: dropped, the output before all[0] is gone, so reaching all[0] says so (at_limit too, for clients that know
-// only that, #17048); otherwise all[0] is where the output began.
-func pageBefore(all, anchor []string, lines, loaded int, dropped bool) map[string]any {
-	at := nearestBlock(all, anchor, len(all)-loaded)
-	if at < 0 { // the anchor is no longer in what is kept: nothing older can be placed before it
-		return map[string]any{"text": "", "has_more": false, "at_limit": dropped, "dropped": dropped}
-	}
-	start := max(at-lines, 0)
-	top := start == 0 && dropped
-	return map[string]any{"text": strings.Join(all[start:at], "\n"), "has_more": start > 0, "at_limit": top, "dropped": top}
-}
 
 // screenRefresh is how often a client watching the session's screen may read it again, in milliseconds (0: the usual
 // once a second): the pane's host's own pace (host.QuickScreen) when its screen read is cheap. A client reads this
@@ -275,45 +228,9 @@ func (n *Node) screenRefresh(id string) int64 {
 	return 0
 }
 
-// nearestBlock is the match of block whose start is closest to want, -1 when it does not appear.
-func nearestBlock(all, block []string, want int) int {
-	best := -1
-	for i := len(all) - len(block); i >= 0; {
-		j := findBlock(all[:i+len(block)], block)
-		if j < 0 {
-			break
-		}
-		if best < 0 || abs(j-want) < abs(best-want) {
-			best = j
-		}
-		i = j - 1
-	}
-	return best
-}
-
 func abs(x int) int {
 	if x < 0 {
 		return -x
 	}
 	return x
-}
-
-// findBlock returns where the lines of block start in all (the last match), -1 if they do not appear.
-func findBlock(all, block []string) int {
-	if len(block) == 0 {
-		return len(all)
-	}
-	for i := len(all) - len(block); i >= 0; i-- {
-		match := true
-		for j, b := range block {
-			if strings.TrimRight(all[i+j], " ") != strings.TrimRight(b, " ") {
-				match = false
-				break
-			}
-		}
-		if match {
-			return i
-		}
-	}
-	return -1
 }

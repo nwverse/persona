@@ -15,6 +15,7 @@
   "cmd_context_desc": "コンテキストを表示",
   "cmd_model_desc": "モデルを切り替え",
   "cmd_loop_desc": "定期的に同じ作業を繰り返す",
+  "cmd_goal_desc": "達成目標を設定（/goal <条件> または /goal clear）",
   "cmd_workflows_desc": "バックグラウンドタスクと workflow を表示",
   "cmd_clear_desc": "チャットをクリアして最初から",
   "cmd_clear_confirm": "このエージェントのチャットをクリアしますか？これまでのコンテキストは失われます。",
@@ -51,5 +52,7 @@
   "follow_up_queue_tip": "返信中は順番待ち · クリックですぐ送信へ切替（単発 Cmd/Ctrl+Enter）",
   "follow_up_steer_tip": "返信中はすぐ送信 · クリックで順番待ちへ切替（単発 Cmd/Ctrl+Enter）",
   "follow_up_toggle_failed": "返信中の送信設定を更新できませんでした：{error}",
-  "follow_up_toggle_unconfirmed": "サーバーで変更を確認できませんでした。"
+  "follow_up_toggle_unconfirmed": "サーバーで変更を確認できませんでした。",
+  "long_image_split": "（長い画像を順番に {count} 枚に分割）",
+  "long_image_partial": "（長い画像を順番に {total} 枚に分割、最初の {count} 枚のみ添付）"
 }

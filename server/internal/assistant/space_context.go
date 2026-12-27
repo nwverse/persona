@@ -3,10 +3,13 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/spaceanchor"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,6 +22,10 @@ const (
 	spaceOwnerMax      = 40
 	spaceLookupTimeout = 2 * time.Second
 )
+
+// spacesWriter is the space-metadata write boundary in infoaccess: the user, or an extension token whose route the
+// hub already opened with the spaces scope.
+func spacesWriter(w http.ResponseWriter, r *http.Request) bool { return infoaccess.SpacesWriter(w, r) }
 
 // contextSpace prefers the recorded space, then the session and its directory. For older nodes
 // without a directory, ambiguous in-flight starts suppress the main snapshot. Unknown sessions
@@ -67,17 +74,7 @@ func (s *Service) spaceProfile(ctx context.Context, slug string) spaceprofileada
 			seat = lead.ID
 		}
 	}
-	return e.contextProfile(seat)
-}
-
-func (e trackEntry) contextProfile(seat string) spaceprofileadapt.Record {
-	slug := e.Slug
-	c := e.Config
-	p, err := spaceprofileadapt.Context(spaceprofileadapt.Record{Slug: slug, DirName: e.DirName, WorkDirRoot: c.WorkDirRoot, Domain: c.Domain, Projects: c.Projects, ContextMode: c.Context, SupervisionPolicy: c.Supervision, Assembly: c.Assembly}, seat)
-	if err != nil {
-		return spaceprofileadapt.Record{Slug: slug, DirName: e.DirName, WorkDirRoot: c.WorkDirRoot, Domain: "", ContextMode: "none", Assembly: "track"}
-	}
-	return p
+	return spaceprofileadapt.FromConfig(slug, e.DirName, e.Config, seat)
 }
 
 // Unknown tracks still get an isolated context named by slug.
@@ -108,4 +105,49 @@ func (s *Service) spaceContext(ctx context.Context, slug, sessionID string) stri
 		snap = nil
 	}
 	return livesnapshot.Space(c, slug, sessionID, profile.ContextMode, profile.Projects, snap, spaceContextMax)
+}
+
+// anchorContext injects the current registry snapshot. Archived tracks stay in it because their deny-main-read
+// bindings still constrain a shared project.
+func (s *Service) anchorContext(ctx context.Context, slug string) string {
+	spaces := make([]spaceanchor.Space, 0)
+	for _, e := range s.tracks(ctx) {
+		spaces = append(spaces, spaceprofileadapt.AnchorSpace(e.Slug, cmp.Or(e.Title, e.Slug), e.DirName,
+			e.Config, e.Archived, e.Builtin, e.policy().DeniesMainRead()))
+	}
+	var engines spaceanchor.EngineSource
+	if s.knowledge != nil {
+		engines = s.knowledge
+	}
+	return spaceanchor.Context(ctx, spaceanchor.ContextRequest{Slug: slug, ContextSpace: slug,
+		Spaces: spaces, Store: s.store(), Engines: engines, TodoSpace: s.anchorTodoSpace, Logf: s.logf})
+}
+
+// anchorTodoSpace resolves the todo's conversation identities through the same conversation-space registry the
+// rest of the assistant uses. Code-workspace Todo.Spaces are deliberately not discussion-space evidence. Missing
+// identities, unknown conversations and any disagreement between ConversationID, Origin and Supervisor fail closed.
+func (s *Service) anchorTodoSpace(ctx context.Context, id string) (string, bool) {
+	t, ok, err := s.todo(ctx, id)
+	if err != nil || !ok {
+		return "", false
+	}
+	var ids []string
+	for _, conversation := range []string{t.ConversationID, t.Origin} {
+		if conversation != "" {
+			ids = append(ids, conversation)
+		}
+	}
+	if t.Supervision != nil && t.Supervision.Supervisor != "" {
+		ids = append(ids, t.Supervision.Supervisor)
+	}
+	if len(ids) == 0 {
+		return "", true
+	}
+	told := s.conversationSpaces(ctx, ids)
+	rows := make([]spaceanchor.ConversationSpace, 0, len(ids))
+	for _, conversation := range ids {
+		row := told[conversation]
+		rows = append(rows, spaceanchor.NewConversationSpace(row.space, row.known))
+	}
+	return spaceanchor.ResolveTodoSpace(rows)
 }

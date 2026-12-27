@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
-	if s.memoryEntrySrc() == nil && s.memoryExtension == nil {
+	if s.memoryEntrySrc() == nil && s.memoryExtension == nil || s.visitorTodo(ctx, t.TodoID) != "" { // a visitor's Agent gets none
 		return assembled{}
 	}
 	personal := machine != "" && machine == s.settings(ctx).MachineID
@@ -35,13 +35,13 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		}
 	}
 	t.Project = project
-	f := assembleFor{Role: assembleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
+	f := assembleFor{Role: memoryapp.RoleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
 	s.checkMemoryApplicability(ctx, &f, cmp.Or(t.Origin, t.Supervisor), "worker", t.Project)
 	if f.MemoryCheck && t.TodoID != "" {
 		f.MemoryPlace = memoryapp.CurrentPlace(f.MemoryPlace[memoryapp.PlaceSystem], f.MemoryPlace[memoryapp.PlaceSpace], f.MemoryPlace[memoryapp.PlaceProject], t.TodoID)
 	}
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
-		f.Topic, f.TopicKnown = t.MemoryTopic, true
+		f.Topic, f.TopicKnown, f.Scene = t.MemoryTopic, true, f.Scene.WithConfirmedTopic(t.MemoryTopic)
 	}
 	all, info := s.memorySources(ctx, entries, ext, f)
 	if len(all) == 0 {
@@ -67,7 +67,7 @@ func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info fun
 	}
 	rules, facts := memoryapp.PartitionHandoff(all, ruleIDs)
 	rf := f
-	rf.Role = assembleHandOffRules
+	rf.Role = memoryapp.RoleHandOffRules
 	ra := assembleEntries(rules, rf, info)
 	fa := assembleEntries(facts, f, info)
 	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive)}

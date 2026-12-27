@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -16,6 +17,11 @@ var requestWords = lazyre.New(`^invalid launcher |^invalid session id |^invalid 
 	`^unsupported agent type |^permission mode and effort are only supported for Claude starts|` +
 	`^普通 Agent 的启动只支持|^新建 Codex 的思考(强度|深度)由其启动器管理`) // i18n-ignore: legacy node replies
 
+// A terminal exit can include the command, a wrapped path and a shell prompt.
+// Match the diagnostic itself, never a path or a flag echoed by the shell.
+var workspaceArgError = lazyre.New(`(?i)ignoring --add-dir[[:space:]]*\(|` +
+	`error: (?:a value is required for|invalid value '[^'\n]*' for|the argument) ['"]--(?:add-dir|sandbox|ask-for-approval|cd)(?:['"]|[[:space:]]|=)`)
+
 func requestRejected(text string) bool {
 	switch text {
 	case assistantwire.ConfigDirClaudeOnly,
@@ -25,7 +31,7 @@ func requestRejected(text string) bool {
 		"新しいCodexの思考レベルはランチャーで管理されます。継承に戻してください":      // i18n-ignore: effort validation
 		return true
 	}
-	return requestWords.MatchString(text)
+	return requestWords.MatchString(text) || workspaceArgError.MatchString(text)
 }
 
 func resumeFailed(msg string) bool {
@@ -72,21 +78,22 @@ const credentialWords = `invalid (or missing )?(api[ _-]?key|x-api-key|token|bea
 // Keep the launcher checks' distinctions for uncoded diagnostics. The caller
 // decides whether a hint warrants a check. A hint never proves a tab was kept.
 var (
-	// Older launcher-only callers recognize these three pool diagnostics.
-	launcherPoolWords = lazyre.New(`(?i)no other eligible account|no eligible upstream|upstream attempt budget`)
+	// Older launcher-only callers recognize these pool diagnostics.
+	launcherPoolWords = lazyre.New(`(?i)no other eligible account|no eligible upstream|upstream attempt budget|\bno_account\b`)
 	usageWords        = lazyre.New(`(?i)\byou(?:'|’)ve hit your [^·\n.]{0,40}\blimit\b|usage limit reached|` +
 		`usage_limit_exceeded|usageLimitExceeded|\b(?:individual|third-party) quota reached\b`)
 	routeWords = lazyre.New(`(?i)bare claude model name|cannot be routed|no account match|` +
 		`model[^.\n]{0,60}(not found|not supported|not available|does not exist|unknown)|unknown model|invalid model`)
 	authWords = lazyre.New(`(?i)` + credentialWords +
-		`|\b40[13]\b|unauthori[sz]ed|permission_error|forbidden|verification[ _-]?required`)
+		`|unauthori[sz]ed|permission_error|forbidden|verification[ _-]?required`)
 	signInWords = lazyre.New(`(?i)` + credentialWords +
-		`|missing bearer|401\s+unauthori[sz]ed|\bunauthori[sz]ed\b|no oauth token|codex_not_logged_in|sign in|please log in`)
+		`|missing bearer|\bunauthori[sz]ed\b|no oauth token|codex_not_logged_in|sign in|please log in`)
 	outdatedWords = lazyre.New(`(?i)unknown option|unrecognized option|unexpected argument|method not found|` +
 		`please (update|upgrade)|(update|upgrade) (claude|codex|your)|` +
 		`version[^.\n]{0,40}(too old|no longer supported|not supported|outdated)|minimum (required )?version|requires (a )?newer`)
-	timeoutWords = lazyre.New(`(?i)deadline exceeded|timed? ?out|秒内没有回答`) // i18n-ignore: legacy node timeout
-	quotaWords   = lazyre.New(`(?i)quota|credit|billing|budget`)
+	timeoutWords             = lazyre.New(`(?i)deadline exceeded|timed? ?out|秒内没有回答`) // i18n-ignore: legacy node timeout
+	incompatibleRuntimeWords = lazyre.New(`(?i)\bis not compatible with this Persona\b|\bno longer serves\b.*\bon its language server\b|\bagy_incompatible\b`)
+	quotaWords               = lazyre.New(`(?i)quota|credit|billing|budget`)
 )
 
 func hintFact(text string) Fact {
@@ -110,6 +117,9 @@ func hintFact(text string) Fact {
 }
 
 func launcherHint(text string, exhausted bool) Fact {
+	if incompatibleRuntimeWords.MatchString(text) {
+		return Fact{}
+	}
 	f := Fact{evidence: EvidenceHint()}
 	switch {
 	case strings.Contains(text, "hasCompletedOnboarding"), strings.Contains(text, "first-run setup"):
@@ -120,7 +130,7 @@ func launcherHint(text string, exhausted bool) Fact {
 		f.kind = KindUpstreamUnavailable()
 	case routeWords.MatchString(text):
 		f.kind = KindModelRoute()
-	case authWords.MatchString(text):
+	case httpstatus.Has(text, "401", "403"), authWords.MatchString(text):
 		f.kind = KindAuth()
 		f.signInHint = signInWords.MatchString(text)
 	case outdatedWords.MatchString(text):

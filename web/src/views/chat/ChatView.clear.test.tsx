@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ComposerCommand } from "../../lib/extension-prompts";
 import type { Machine, Session } from "../../lib/types";
-import type { Outgoing } from "./Composer";
+import type { Outgoing } from "../shell/chat/Composer";
 
 const captured = vi.hoisted(() => ({
   onSend: undefined as ((out: Outgoing) => Promise<boolean>) | undefined,
@@ -15,8 +15,8 @@ const captured = vi.hoisted(() => ({
   machines: [] as Machine[],
 }));
 
-vi.mock("./Composer", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./Composer")>(),
+vi.mock("../shell/chat/Composer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../shell/chat/Composer")>(),
   Composer: ({ onSend, commands }: { onSend: (out: Outgoing) => Promise<boolean>; commands?: ComposerCommand[] }) => {
     captured.onSend = onSend;
     captured.commands = commands;
@@ -65,7 +65,7 @@ vi.mock("../assistant/Tasks", () => ({
 }));
 
 import { forgetMainCleared } from "../../lib/main-clear";
-import { ChatView } from "./ChatView";
+import { ChatView } from "../shell/chat/ChatView";
 
 function render(sid = "c1", assistant = true) {
   captured.onSend = undefined;
@@ -95,8 +95,8 @@ const paths = () => fetcher.mock.calls.map(([url, init]) => `${init?.method ?? "
 describe("/clear in the main conversation", () => {
   it("is in its command list, with no confirmation", () => {
     const { commands } = render();
-    // with /permissions, which every Persona conversation offers (#6476)
-    expect(commands.map((c) => c.word)).toEqual(["/clear", "/permissions"]);
+    // with /goal (for Claude assistant chats) and /permissions (#6476)
+    expect(commands.map((c) => c.word)).toEqual(["/clear", "/goal", "/permissions"]);
     expect(commands.find((c) => c.word === "/clear")?.confirm).toBeUndefined();
   });
 
@@ -125,11 +125,11 @@ describe("/clear in the main conversation", () => {
   it.each([
     ["another of Persona's conversations", "c9", true, ["assistant_main_clear"]],
     ["a hub that cannot clear it", "c1", true, []],
-  ] as const)("not in %s: no /clear (only /permissions, #6476), and /clear goes as words", async (_, sid, assistant, features) => {
+  ] as const)("not in %s: no /clear (only /goal and /permissions), and /clear goes as words", async (_, sid, assistant, features) => {
     captured.state = { main: "c1", features: [...features] };
     captured.session = { ...captured.session, session_id: sid };
     const { send, commands } = render(sid, assistant);
-    expect(commands.map((c) => c.word)).toEqual(["/permissions"]);
+    expect(commands.map((c) => c.word)).toEqual(["/goal", "/permissions"]);
     expect(await send({ text: "/clear", images: [] })).toBe(true);
     expect(paths()).toEqual([`POST /api/v1/sessions/hub/${sid}/messages`]);
     captured.session = { ...captured.session, session_id: "c1" };

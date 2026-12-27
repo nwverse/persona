@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
@@ -180,6 +181,9 @@ func buildSubscriptionDurable(
 // a manager restart, re-verifying expiry, privacy, policy, and current state
 // before executing at most once.
 func (h *Manager) ExecuteDurableApproval(ctx context.Context, d approval.Durable, r proto.Resolution) (string, error) {
+	if h.drQuarantined() {
+		return "", fmt.Errorf("%w: %s", approval.ErrNotApplied, assistantwire.CodeDRQuarantined)
+	}
 	if err := d.Validate(); err != nil {
 		return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 	}
@@ -372,7 +376,7 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 		fresh.effectiveDigest(a.Key, a.Action, fresh.summary) != meta.ExpectedDigest {
 		return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", a.Key, approval.ErrStale)
 	}
-	if !r.UserAllowed() && (len(fresh.fields) > 0 || (fresh.preview != nil && fresh.preview.redacted) || proto.SecretKey(a.Key) || a.Key == "mail.accounts") {
+	if !r.UserAllowed() && (fresh.ownerOnly || len(fresh.fields) > 0 || (fresh.preview != nil && fresh.preview.redacted) || proto.SecretKey(a.Key) || a.Key == "mail.accounts" || proto.IsExtensionSkipWriteApprovalKey(a.Key)) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
 	for _, f := range fresh.fields {
@@ -381,7 +385,7 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 		}
 	}
 	out, err := fresh.apply(ctx, r.Values)
-	if err == nil && a.Key == "extension."+iphoneExtensionID && !h.iphoneSomeAllowed() {
+	if err == nil && a.Key == "extension."+iphoneExtensionID && h.iphoneNeedsSetup() {
 		out += "\n" + iphoneSetupHint
 	}
 	return out, err

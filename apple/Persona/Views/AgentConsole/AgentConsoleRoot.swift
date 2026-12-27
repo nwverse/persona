@@ -172,7 +172,7 @@ struct AgentConsoleModePicker: View {
                 }
             } empty: {
                 SplitPlaceholder(symbol: Theme.Icon.personalAgents,
-                                 title: String(localized: "Personal Agents"),
+                                 title: String(localized: "Bots"),
                                  message: String(localized: "Choose an item on the left."))
             }
         } else {
@@ -187,9 +187,14 @@ struct AgentConsoleModePicker: View {
 
 private struct AgentConsoleExternalDestinations: ViewModifier {
     func body(content: Content) -> some View {
-        content.navigationDestination(for: PersonalAgentSession.self) { session in
-            PersonalAgentSessionView(session: session).id(session.id).splitDetailPage()
-        }
+        content
+            .navigationDestination(for: PersonalAgentSession.self) { session in
+                PersonalAgentSessionView(session: session).id(session.id).splitDetailPage()
+            }
+            // An Orca bot's own chat (`botChat`).
+            .navigationDestination(for: SessionKey.self) { key in
+                ChatView(key: key).id(key).splitDetailPage(ownsBack: true)
+            }
     }
 }
 

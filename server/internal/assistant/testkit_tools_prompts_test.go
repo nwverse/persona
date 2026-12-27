@@ -17,11 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/mcpdiscovery/mcpdiscoverytest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/mcptoolgolden"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -87,7 +89,6 @@ func (f *fakeGitLab) read(_ context.Context, id repository.Identity, link reposi
 	}
 	return repository.ReviewStatus{State: f.state}, nil
 }
-
 func (f *fakeGitLab) set(state string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -127,7 +128,6 @@ func (f *mergeRequestProvider) RepositoryLink(_ context.Context, repo repository
 	kind := map[string]string{"merge_requests": "pull_request", "issues": "issue"}[rest[0]]
 	return repository.CheckLinkAnswer(repo, in, repository.LinkAnswer{Kind: kind, Number: rest[1], CanonicalURL: in.URL})
 }
-
 func (f *mergeRequestProvider) RepositoryDescribe(_ context.Context, _, canonicalURL string) (repository.Description, error) {
 	f.call("describe")
 	f.mu.Lock()
@@ -151,7 +151,6 @@ func (f *prStatusProvider) RepositoryProviderForHost(host string) (repository.Pr
 	info.Capabilities = []string{"pr_status"}
 	return info, ok
 }
-
 func (f *prStatusProvider) RepositoryPRStatus(_ context.Context, provider, canonicalURL string) (repository.ReviewStatus, error) {
 	f.call("pr_status")
 	if provider != acmeProviderID || canonicalURL != acmeMR {
@@ -272,6 +271,8 @@ func promptSizePieces(t *testing.T) map[string]int {
 		t.Fatal(err)
 	}
 	set("supervision_instructions", len(policy))
+	// Watched separately so the fixed side safety fragment never silently grows into the role manual (#41245).
+	set("supervision_safety", len(prompts.RenderSupervisionSafety()))
 
 	// The fixed prefix of each role (fixedPrefixKey). Tools missing from the list (a connector's Lark tools) weigh nothing.
 	eager := func(names ...[]string) int {
@@ -305,7 +306,7 @@ func promptSizePieces(t *testing.T) map[string]int {
 		{"side", "full", supervisionrole.RoleSide(), [][]string{toolfold.LegacyCoreTools}},
 		{"background", "background", supervisionrole.RoleBackground(), [][]string{toolfold.LegacyCoreTools}},
 	} {
-		set(fixedPrefixKey+r.name, md(r.variant)+len(supervisionPolicy(r.role))+eager(r.tools...))
+		set(fixedPrefixKey+r.name, md(r.variant)+len(mustSupervisionRole(t, r.role))+eager(r.tools...))
 	}
 	return sizes
 }
@@ -439,28 +440,12 @@ func (r *changeWhileReading) Read(p []byte) (int, error) {
 
 func visibilityDiscovery(t *testing.T, s *Service, ctx context.Context, input string) assistantwire.MCPToolsReply {
 	t.Helper()
-	out := requestVisibilityDiscovery(t, s, ctx, input)
-	if out.Error != "" {
-		t.Fatalf("discovery: %s", out.Error)
-	}
-	return out
+	return mcpdiscoverytest.Success(t, requestVisibilityDiscovery(t, s, ctx, input))
 }
 
 func requestVisibilityDiscovery(t *testing.T, s *Service, ctx context.Context, input string) assistantwire.MCPToolsReply {
 	t.Helper()
-	res, handled, err := s.NodeRequest(ctx, "mac", assistantwire.NodeMCPTools, json.RawMessage(input))
-	if err != nil || !handled {
-		t.Fatalf("discovery handled=%t: %v", handled, err)
-	}
-	raw, err := json.Marshal(res)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out assistantwire.MCPToolsReply
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("discovery: %s (%v)", raw, err)
-	}
-	return out
+	return mcpdiscoverytest.Request(t, ctx, s.NodeRequest, "mac", input)
 }
 
 // runTool runs one of the assistant's tools for conversation self on machine mac: its text, or the error it said.
@@ -519,28 +504,10 @@ func agentStartTimeoutOf(t *testing.T, d time.Duration) {
 
 func discoveryTools(t *testing.T, out map[string]any) ([]proto.Tool, string) {
 	t.Helper()
-	if out["unchanged"] == true {
-		t.Fatalf("watch stayed unchanged: %+v", out)
-	}
-	tools, ok := out["tools"].([]proto.Tool)
-	if !ok {
-		t.Fatalf("watch returned no full tool list: %+v", out)
-	}
-	revision, _ := out["revision"].(string)
-	if revision == "" {
-		t.Fatalf("watch returned no revision: %+v", out)
-	}
-	return tools, revision
+	return mcpdiscoverytest.Tools(t, out)
 }
 
 func requireWatchEvent(t *testing.T, events chan string, want string) {
 	t.Helper()
-	select {
-	case got := <-events:
-		if got != want {
-			t.Fatalf("watch event %q, want %q", got, want)
-		}
-	case <-time.After(time.Second):
-		t.Fatalf("watch did not emit %q", want)
-	}
+	mcpdiscoverytest.WatchEvent(t, events, want)
 }

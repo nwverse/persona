@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
@@ -20,33 +21,18 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Automatic cross-machine failover (#15119, docs/assistant/agent-work.md "Offline computer: automatic machine failover"):
-// when the computer hosting the main conversation, an active direction leader, or unbound default scheduled routines
-// stays offline past assistant.machine_fallback_minutes, Persona moves them to the first eligible backup computer in
-// assistant.machine_fallbacks (reachable, with a healthy compatible launcher supporting SupervisionPolicy).
-// Empty assistant.machine_fallbacks (the default) disables failover completely.
+// Automatic cross-machine failover (#15119): moves main, leaders, and default routines when a computer stays offline.
 
 const (
 	defaultMachineFallbackMinutes = 10
 	minMachineFallbackMinutes     = 1
 	maxMachineFallbackMinutes     = 1440
 	maxMachineFallbacks           = 8
-	machineFallbackKeep           = 7 * 24 * time.Hour
 	machineFallbackSweepTimeout   = 2 * time.Minute
 )
 
 func machineFallbacksOf(v Settings) []string {
-	return cleanMachineFallbacks(v.MachineFallbacks)
-}
-
-func cleanMachineFallbacks(names []string) []string {
-	var out []string
-	for _, name := range names {
-		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-	}
-	return out
+	return models.CleanLimitFallbacks(v.MachineFallbacks)
 }
 
 func machineFallbackMinutesOf(v Settings) int {
@@ -63,7 +49,7 @@ func machineFallbackThreshold(v Settings) time.Duration {
 // A logical root may look online through its active segment. Only the physical
 // link is evidence of an outage. Reachable can lead Online on reconnect.
 func (s *Service) machineLink(ctx context.Context, machine string) (online, reachable, known bool) {
-	if pd := s.physicalDevices(); pd != nil {
+	if pd := s.logicalHistory().PhysicalDevices(); pd != nil {
 		m, ok := pd.Summary(machine)
 		return m.Online, m.Reachable, ok
 	}
@@ -75,7 +61,7 @@ func (s *Service) machinePhysicallyOnline(ctx context.Context, machine string) b
 	if machine == "" {
 		return false
 	}
-	if pd := s.physicalDevices(); pd != nil {
+	if pd := s.logicalHistory().PhysicalDevices(); pd != nil {
 		if m, ok := pd.Summary(machine); ok {
 			return m.Online
 		}
@@ -90,7 +76,7 @@ func (s *Service) machinePhysicallyOffline(ctx context.Context, machine string) 
 	if machine == "" {
 		return false
 	}
-	if pd := s.physicalDevices(); pd != nil {
+	if pd := s.logicalHistory().PhysicalDevices(); pd != nil {
 		if m, ok := pd.Summary(machine); ok {
 			return !m.Online
 		}
@@ -142,7 +128,7 @@ func (s *Service) machineFallbackEvidence(ctx context.Context, machine, id strin
 		return mf, false
 	}
 	if h == nil {
-		return mf, s.isZeroTurnPreparedSegment(ctx, c, source)
+		return mf, s.logicalHistory().IsZeroTurnPreparedSegment(ctx, c, source)
 	}
 	if h.History == "" || source.SourceHistory != "" && source.SourceHistory != h.History || h.Revision < source.SourceRevision {
 		return mf, false
@@ -176,10 +162,10 @@ func (s *Service) machineFallbackReady(ctx context.Context, c *db.LogicalConvers
 		return false
 	}
 	_, bad := s.models().LauncherUnusable(ctx, p.MachineID, p.Launcher)
-	return !bad && s.machineFallbackValid(ctx, c.MachineID, c.SessionID, c, p)
+	return !bad && !s.models().MachineFallbackAuthBlocked(ctx, p.MachineID, p.Launcher, time.Time{}) && s.machineFallbackValid(ctx, c.MachineID, c.SessionID, c, p)
 }
 
-func (s *Service) cancelMachineFallback(ctx context.Context, st logicalSwitchStore, c *db.LogicalConversation) error {
+func (s *Service) cancelMachineFallback(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation) error {
 	op := c.Switch
 	cancelled, err := st.CancelConversationSwitch(ctx, c.MachineID, c.SessionID, op.OperationID, op.ExpectedEpoch, "machine failover conditions changed")
 	if cancelled {
@@ -210,44 +196,20 @@ func (s *Service) machineFallbackConversations(ctx context.Context) [][2]string 
 }
 
 // Prefer the current launcher, then the configured and discovered alternatives.
-func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferred string, cfg Settings) (launcher, passed string) {
-	var candidates []string
-	add := func(name string) {
-		name = strings.TrimSpace(name)
-		if name == "" || proto.IsExternalLauncher(name) || slices.Contains(candidates, name) {
-			return
-		}
-		candidates = append(candidates, name)
-	}
-	add(preferred)
-	add(cfg.Launcher)
-	add(s.launcherNow(ctx))
-	for _, fb := range limitFallbacksOf(cfg) {
-		add(fb)
-	}
-	type discoveredFallback struct {
-		name  string
-		agent string
-	}
-	var discovered []discoveredFallback
-	if list, known := s.models().LaunchersHere(ctx, machine); known {
-		agentOf := s.models().CandidateAgentLookup(ctx, machine, list, known)
-		for _, l := range list {
-			if l.Source != proto.ExternalLauncherSource && !l.IsAgyProfile() {
-				discovered = append(discovered, discoveredFallback{name: l.Name, agent: cmp.Or(l.Agent, agentOf(l.Name))})
-			}
-		}
-	}
-	discovered = append(discovered, discoveredFallback{name: "claude", agent: "claude"})
-	models.SortReplacementOrder(discovered, func(d discoveredFallback) (string, string) {
-		return d.name, d.agent
+func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferred string, cfg Settings, refused map[string]time.Time) (launcher, passed string) {
+	candidates := s.models().MachineFallbackCandidates(ctx, machine, preferred, cfg.Launcher, limitFallbacksOf(cfg))
+	candidates = slices.DeleteFunc(candidates, func(name string) bool {
+		return s.models().MachineFallbackAuthBlocked(ctx, machine, name, refused[name])
 	})
-	for _, d := range discovered {
-		add(d.name)
-	}
+	return s.compatibleFallbackLauncher(ctx, machine, candidates, false)
+}
 
+func (s *Service) compatibleFallbackLauncher(ctx context.Context, machine string, candidates []string, newSpace bool) (launcher, passed string) {
 	var skipped []string
 	for _, name := range candidates {
+		if name == "" || proto.IsExternalLauncher(name) || newSpace && s.models().ModelPickRefusal(ctx, machine, name, s.lang(ctx), true) != nil {
+			continue
+		}
 		if h, found := s.models().LauncherHealth(ctx, machine, name); found && h.Unusable() {
 			skipped = append(skipped, name+": "+cmp.Or(h.Kind, h.State))
 			continue
@@ -270,7 +232,7 @@ func (s *Service) machineFallbackLauncher(ctx context.Context, machine, preferre
 func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 	cfg := s.settings(ctx)
 	backups := machineFallbacksOf(cfg)
-	st, ok := s.store().(logicalSwitchStore)
+	st, ok := s.store().(logicalhistory.LogicalSwitchStore)
 	if !ok || len(backups) == 0 || !s.segmentsEnabled(ctx) {
 		return
 	}
@@ -296,7 +258,7 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 			continue
 		}
 		if !known {
-			row = proto.Session{MachineID: machine, SessionID: id, Assistant: true, Launcher: cfg.Launcher, PermissionMode: cmp.Or(cfg.DefaultPermissionMode, "default")}
+			row = proto.Session{MachineID: machine, SessionID: id, Assistant: true, LogicalPlaceholder: true, Launcher: cfg.Launcher, PermissionMode: cmp.Or(cfg.DefaultPermissionMode, "default")}
 		}
 		before := models.ExecutionNow(machine, row, c)
 		if before.Machine != evidence.SourceMachine || proto.IsAgyAccountLauncher(before.Launcher) {
@@ -315,7 +277,7 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 			if !ok || !reachable || s.physicalSameMachine(to.Machine, before.Machine) {
 				return errors.New("unreachable backup")
 			}
-			launcher, why := s.machineFallbackLauncher(ctx, to.Machine, before.Launcher, cfg)
+			launcher, why := s.machineFallbackLauncher(ctx, to.Machine, before.Launcher, cfg, intent.RefusedLaunchers(state, to.Machine))
 			if launcher == "" {
 				return errors.New(cmp.Or(why, "no compatible launcher"))
 			}
@@ -324,6 +286,9 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 		})
 		if err != nil {
 			s.logf("machine fallback %s/%s: %v", machine, short(id), err)
+			if errors.Is(err, convswitch.ErrMachineFallbackRateLimited) {
+				break
+			}
 		}
 	}
 }
@@ -331,35 +296,10 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 // settleMachineFallbacks wakes queued undelivered and relay messages once a failover batch
 // finishes switching, and prunes old settled failover batches.
 func (s *Service) settleMachineFallbacks(ctx context.Context, state *convswitch.ConversationSwitchState, now time.Time) bool {
-	changed := false
-	for i := range state.Batches {
-		b := &state.Batches[i]
-		mf := b.MachineFallback
-		if mf == nil || mf.Drained || !convswitch.ItemsSettled(b.Items) {
-			continue
-		}
-		for _, item := range b.Items {
-			if item.Outcome == convswitch.Switched {
-				s.keptMessages().WakeFor(item.Machine, item.ConversationID)
-				s.wakeRelaysFor(item.Machine, item.ConversationID)
-			}
-		}
-
-		mf.Drained = true
-		changed = true
-	}
-	if pruneMachineFallbacks(state, now) {
-		changed = true
-	}
-	return changed
-}
-
-func pruneMachineFallbacks(state *convswitch.ConversationSwitchState, now time.Time) bool {
-	before := len(state.Batches)
-	state.Batches = slices.DeleteFunc(state.Batches, func(b convswitch.ConversationSwitchBatch) bool {
-		return b.MachineFallback != nil && b.MachineFallback.Drained && now.Sub(b.CreatedAt) > machineFallbackKeep && convswitch.ItemsSettled(b.Items)
+	return state.SettleMachineFallbacks(now, s.nodeOfflineSince, func(machine, id string) {
+		s.keptMessages().WakeFor(machine, id)
+		s.wakeRelaysFor(machine, id)
 	})
-	return len(state.Batches) != before
 }
 
 // wakeRelaysFor clears delivery backoff for sid and immediately drains its queued relay messages
@@ -445,7 +385,7 @@ func (s *Service) setMachineFallbacks(ctx context.Context, raw json.RawMessage) 
 	if err := json.Unmarshal(raw, &names); err != nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_machine_fallbacks")
 	}
-	value := cleanMachineFallbacks(names)
+	value := models.CleanLimitFallbacks(names)
 	if len(value) > maxMachineFallbacks {
 		return nil, i18n.Err("assistant-settings_tool.bad_machine_fallbacks")
 	}

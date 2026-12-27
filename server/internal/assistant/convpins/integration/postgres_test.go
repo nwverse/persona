@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
@@ -39,7 +40,7 @@ func observed(t *testing.T, observer *pgx.Conn) [3]g.Row {
 	t.Helper()
 	var rows [3]g.Row
 	err := observer.QueryRow(t.Context(), `SELECT coalesce(profile.value::text,''),coalesce(profile.revision,0),coalesce(archive.value::text,''),coalesce(archive.revision,0),coalesce(deleted.value::text,''),coalesce(deleted.revision,0)
-	FROM (VALUES(1)) AS seed(id) LEFT JOIN settings profile ON profile.key=$1 LEFT JOIN settings archive ON archive.key=$2 LEFT JOIN settings deleted ON deleted.key=$3`, settings.ProfileKey, convpins.ArchiveKey, db.ConversationDeletionsKey).Scan(&rows[0].JSON, &rows[0].Rev, &rows[1].JSON, &rows[1].Rev, &rows[2].JSON, &rows[2].Rev)
+	FROM (VALUES(1)) AS seed(id) LEFT JOIN settings profile ON profile.key=$1 LEFT JOIN settings archive ON archive.key=$2 LEFT JOIN settings deleted ON deleted.key=$3`, settings.ProfileKey, archive.Key, db.ConversationDeletionsKey).Scan(&rows[0].JSON, &rows[0].Rev, &rows[1].JSON, &rows[1].Rev, &rows[2].JSON, &rows[2].Rev)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +82,7 @@ func TestPostgresPinOrdinaryClaudeInventory(t *testing.T) {
 }
 
 func TestPostgresArchiveRollback(t *testing.T) {
-	for _, target := range []string{settings.ProfileKey, convpins.ArchiveKey} {
+	for _, target := range []string{settings.ProfileKey, archive.Key} {
 		t.Run(target, func(t *testing.T) {
 			store, observer, _ := postgres(t)
 			service, _ := manager(store)
@@ -265,8 +266,9 @@ func TestPostgresApprovalRevalidatesIdentity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := service.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: answer}); err != nil {
-				t.Fatal(err)
+			res, err := service.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: answer})
+			if wantEnded := mutation != "approved"; (err != nil) != wantEnded || (wantEnded && res.OK) {
+				t.Fatalf("answer mutation=%q res=%+v err=%v", mutation, res, err)
 			}
 			select {
 			case result := <-done:
@@ -413,7 +415,7 @@ func TestPostgresDirectionsMigrateOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	g.Put(t, store, convpins.ArchiveKey, map[string]any{"archived": map[string]string{"machine_id": "mac"}})
+	g.Put(t, store, archive.Key, map[string]any{"archived": map[string]string{"machine_id": "mac"}})
 	g.Put(t, store, db.ConversationDeletionsKey, map[string]any{g.JSON(t, []string{"mac", "deleted"}): map[string]string{"machine_id": "mac", "session_id": "deleted"}})
 	before := observed(t, observer)
 	service, _ := manager(store)
@@ -429,7 +431,9 @@ func TestPostgresDirectionsMigrateOnce(t *testing.T) {
 	if !strings.Contains(answer.Body.String(), "conversation_pin_limit") {
 		t.Fatal(answer.Body)
 	}
-	edit(t, service, "DELETE", pin, true)
+	// Unpinning migrated direction g.Other drops its pin and atomically ends its direction.
+	editWithEnded(t, service, "DELETE", pin, true, true)
+	afterUnpin := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == g.Other })
 	for _, method := range []string{"PUT", "PATCH"} {
 		new(g.Trace).Do(t, service, method, g.Root, `{"pinned_directions_migrated":false,"pinned_conversations":[],"notes":"stale"}`, 200)
 	}
@@ -437,35 +441,49 @@ func TestPostgresDirectionsMigrateOnce(t *testing.T) {
 	peer, _, _ := pooltest.OpenObserved(t, url)
 	restarted, _ := manager(repositorystore.New(peer))
 	got = view(t, restarted, "full", true, true)
-	wantStoredDirectionIDs(t, store, ids...)
+	wantStoredDirectionIDs(t, store, afterUnpin...)
 	if !slices.Equal(got.PinnedConversations, slices.Delete(want, convpins.Limit, convpins.Limit+1)) || observed(t, observer) != before || !profile(t, store).PinnedDirectionsMigrated {
 		t.Fatal("restart repeated migration or changed supervision")
 	}
 	edit(t, restarted, "POST", g.Root+"/directions/remote/end-and-pin", true)
-	wantStoredDirectionIDs(t, store, slices.DeleteFunc(ids, func(id string) bool { return id == "remote" })...)
+	wantStoredDirectionIDs(t, store, slices.DeleteFunc(afterUnpin, func(id string) bool { return id == "remote" })...)
 }
 
-func TestPostgresPinEditsKeepDirectionTasks(t *testing.T) {
+func TestPostgresUnpinEndsDirectionAndHandsBackTasks(t *testing.T) {
 	store, _, _ := postgres(t)
 	ctx, now := t.Context(), time.Now().UTC()
 	service, _ := manager(store)
 	new(g.Trace).Do(t, service, "POST", direction+"/make", "", 200)
-	edit(t, service, "DELETE", pin, true)
 	if err := store.CreateTodo(ctx, db.TodoRow{ID: "task", Title: "Make a plan", ItemType: db.ItemTypeTask, Origin: g.Other, CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "task", Supervisor: g.Other, SupervisorSource: "manual", DoneWhen: []string{"Plan ready"}, Reviews: json.RawMessage(`[]`), UpdatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	for _, method := range []string{"POST", "DELETE"} {
-		edit(t, service, method, pin, true)
-		supervision, err := store.ListTodoSupervision(ctx)
-		wantActiveDirection(t, service, g.Other, true)
-		wantStoredDirectionIDs(t, store, g.Other)
-		if err != nil || len(supervision) != 1 || supervision[0].Supervisor != g.Other {
-			t.Fatalf("%s changed supervision: %+v, %v", method, supervision, err)
-		}
+	// The manager writes its tasks itself; one written straight to the database is read by a manager started after it.
+	service, _ = manager(store)
+	// Re-pinning an already pinned direction is a no-op and keeps its tasks.
+	edit(t, service, "POST", pin, false)
+	supervision, err := store.ListTodoSupervision(ctx)
+	wantActiveDirection(t, service, g.Other, true)
+	wantStoredDirectionIDs(t, store, g.Other)
+	if err != nil || len(supervision) != 1 || supervision[0].Supervisor != g.Other {
+		t.Fatalf("POST changed supervision: %+v, %v", supervision, err)
 	}
+	// Unpinning the active direction atomically ends it and hands open tasks back to main: the end and the hand-back
+	// each publish a snapshot.
+	trace := new(g.Trace)
+	var receipt w.EndAndPinReceipt
+	if body := trace.Do(t, service, "DELETE", pin, "", 200).Body.Bytes(); json.Unmarshal(body, &receipt) != nil || string(receipt.ConversationID) != g.Other || !receipt.Changed || !receipt.Ended || receipt.Pinned {
+		t.Fatalf("DELETE %s = %s", pin, body)
+	}
+	supervision, err = store.ListTodoSupervision(ctx)
+	if err != nil || len(supervision) != 1 || supervision[0].Supervisor != g.Main {
+		t.Fatalf("DELETE did not hand back supervision to main (%s): %+v, %v", g.Main, supervision, err)
+	}
+	trace.WantEvents(t, 2, w.AssistantID)
+	wantActiveDirection(t, service, g.Other, false)
+	wantStoredDirectionIDs(t, store)
 }
 
 func TestPostgresMigrationConflictsWithArchive(t *testing.T) {
@@ -475,7 +493,7 @@ func TestPostgresMigrationConflictsWithArchive(t *testing.T) {
 	other := repositorystore.New(peer)
 	before := observed(t, observer)
 	service, _ := manager(&intercepted{Store: store, before: func() {
-		g.Put(t, other, convpins.ArchiveKey, map[string]any{g.Other: map[string]string{"machine_id": "mac"}})
+		g.Put(t, other, archive.Key, map[string]any{g.Other: map[string]string{"machine_id": "mac"}})
 	}})
 	request := httptest.NewRequest("GET", g.Root, nil)
 	request.Header.Set(w.RoleHeader, "full")

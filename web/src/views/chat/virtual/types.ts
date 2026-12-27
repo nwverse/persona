@@ -18,7 +18,9 @@ export interface VirtualTranscriptRow {
   lineId?: string;
   /** A collapsed group owns each of its chat lines, even before their DOM exists. */
   members?: readonly { id: string; live?: boolean }[];
-  /** Optional height estimate. Unmeasured exchanges otherwise use their message content. */
+  /** Optional height estimate. Unmeasured exchanges otherwise use their message content. 0: it is known to draw nothing,
+   *  so it has no place and no gap from the start. It is a row all the same: the chat can still find its line, and one
+   *  that had a height gives that up only as every other row does. */
   estimate?: number;
   /** Present for exchange rows (segment virtualization + height cache). */
   segment?: VirtualRowSegment;
@@ -31,6 +33,8 @@ export interface VirtualTranscriptController {
   indexOfLine(lineId: string): number | undefined;
   /** Content-coordinate top of a row (px from the scroll container's content start), even while unmounted. */
   offsetOfLine(lineId: string): number | undefined;
+  /** Content-coordinate `[start, end]` of a row by its virtual key, even while unmounted. */
+  rangeOfKey(rowKey: string): { start: number; end: number } | undefined;
   /** Pin a line so it never unmounts until unpinned (active jump target, reveal, landing). */
   pinLine(lineId: string): void;
   unpinLine(lineId: string): void;

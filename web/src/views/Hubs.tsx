@@ -3,7 +3,8 @@
 // before (only Settings shows the list, to add one from).
 import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { errorText } from "../lib/api";
-import { addHub, here, hostOf, hubTitle, normalizeHubURL, removeHub, renameHub, restoreHub, type SavedHub } from "../lib/hubs";
+import { here, hostOf, hubTitle, type SavedHub } from "../lib/hubs";
+import { addHub, normalizeHubURL, removeHub, renameHub, restoreHub } from "../lib/hubs-manage";
 import { Button, Dialog, IconButton, toast, type ToastAction } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { Group, Pill, Row } from "./settings/SettingsParts";
@@ -361,6 +362,8 @@ export function HubListView({
           </Button>
         }
         footer={t("hubs.group_footer")}
+        collapsible
+        reveal={rows.some((h) => h.url !== current) || switchingUrl !== null || removingUrls.length > 0}
       >
         {actionError ? <p role="alert" className="px-4 py-2 text-submeta text-red">{actionError}</p> : null}
         {rows.length === 0 && <Row label={hostOf(current)} hint={t("hubs.this_hub")} />}

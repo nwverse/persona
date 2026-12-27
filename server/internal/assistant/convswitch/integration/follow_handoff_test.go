@@ -29,9 +29,24 @@ import (
 
 type handoffTestStore struct {
 	*platformtest.MemStore
-	mu       sync.Mutex
-	convs    map[[2]string]*db.LogicalConversation
-	switches []db.ConversationSwitch
+	mu           sync.Mutex
+	convs        map[[2]string]*db.LogicalConversation
+	switches     []db.ConversationSwitch
+	onSetPick    func(machine, sid string, pick db.ConversationPick)
+	onPutSetting func(key string)
+}
+
+func (s *handoffTestStore) PutSetting(ctx context.Context, key string, val any) error {
+	if err := s.MemStore.PutSetting(ctx, key, val); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	hook := s.onPutSetting
+	s.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
+	return nil
 }
 
 func newHandoffTestStore() *handoffTestStore {
@@ -155,9 +170,9 @@ func (s *handoffTestStore) ConversationSwitch(_ context.Context, machine, sid, o
 
 func (s *handoffTestStore) SetConversationPick(_ context.Context, machine, sid string, epoch int64, pick db.ConversationPick) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	c := s.convs[[2]string{machine, sid}]
 	if c == nil || c.Epoch != epoch {
+		s.mu.Unlock()
 		return db.ErrConversationEpoch
 	}
 	for i := range c.Segments {
@@ -166,6 +181,11 @@ func (s *handoffTestStore) SetConversationPick(_ context.Context, machine, sid s
 			c.Segments[i].Model = pick.Model
 			c.Segments[i].Effort = pick.Effort
 		}
+	}
+	hook := s.onSetPick
+	s.mu.Unlock()
+	if hook != nil {
+		hook(machine, sid, pick)
 	}
 	return nil
 }
@@ -271,10 +291,11 @@ func (s *handoffTestStore) ConversationClosureDone(context.Context, string, stri
 var _ ports.LogicalSwitchStore = (*handoffTestStore)(nil)
 
 type handoffTestHub struct {
-	mu        sync.Mutex
-	sessions  map[[2]string]proto.Session
-	launchers []proto.Launcher
-	engines   map[string]string
+	mu         sync.Mutex
+	sessions   map[[2]string]proto.Session
+	launchers  []proto.Launcher
+	engines    map[string]string
+	onSnapshot func()
 }
 
 func newHandoffTestHub() *handoffTestHub {
@@ -354,6 +375,12 @@ func (h *handoffTestHub) NotifyRequest(context.Context, assistant.NotifyRequest)
 }
 func (h *handoffTestHub) Broadcast(context.Context, assistant.Broadcast) {}
 func (h *handoffTestHub) Snapshot(context.Context, assistant.Snapshot) (assistant.SnapshotResult, error) {
+	h.mu.Lock()
+	hook := h.onSnapshot
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return assistant.SnapshotResult{}, nil
 }
 func (h *handoffTestHub) InboxChanged(context.Context, assistantwire.InboxChanged) {}
@@ -785,4 +812,191 @@ func TestMainConversationFollowsRuntimeDefaultWithoutModelList(t *testing.T) {
 			t.Fatalf("unexpected explicit switch request: %+v", swReq)
 		}
 	})
+}
+
+func TestSegmentPickClearsFollowMarkBeforePublishAndRelayResume(t *testing.T) {
+	const relayKey = "assistant.relay"
+
+	hasFollowMark := func(t *testing.T, ctx context.Context, store *handoffTestStore, sid string) bool {
+		t.Helper()
+		var marks map[string]map[string]any
+		if _, err := store.Setting(ctx, models.FollowDefaultsKey, &marks); err != nil {
+			t.Fatalf("read %s: %v", models.FollowDefaultsKey, err)
+		}
+		_, ok := marks[sid]
+		return ok
+	}
+
+	cases := []struct {
+		name string
+		run  func(t *testing.T, ctx context.Context, svc *assistant.Service, store *handoffTestStore)
+	}{
+		{
+			name: "http_model_pick",
+			run: func(t *testing.T, ctx context.Context, svc *assistant.Service, _ *handoffTestStore) {
+				req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/api/v1/assistant/conversations/side-multi/model",
+					strings.NewReader(`{"machine_id":"server","launcher":"claude","model":"claude-new"}`))
+				rec := httptest.NewRecorder()
+				svc.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("PUT /model status = %d, body = %s", rec.Code, rec.Body.String())
+				}
+			},
+		},
+		{
+			name: "conversation_switch_apply",
+			run: func(t *testing.T, ctx context.Context, svc *assistant.Service, store *handoffTestStore) {
+				before := models.ConversationExecution{Machine: "server", Launcher: "claude"}
+				target := models.ConversationExecution{Machine: "server", Launcher: "claude", Model: "claude-new"}
+				batch := convswitch.ConversationSwitchBatch{
+					ID: "batch-order",
+					Items: []convswitch.ConversationSwitchItem{{
+						Machine:        "server",
+						ConversationID: "side-multi",
+						ExpectedEpoch:  2,
+						Before:         before,
+						Target:         target,
+						OperationID:    "op-live-pick",
+						Outcome:        convswitch.Queued,
+						ListedPick:     true,
+					}},
+					CreatedAt: time.Now().UTC(),
+				}
+				if err := store.PutSetting(ctx, convswitch.SwitchesKey, convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{batch}}); err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/assistant/conversation-switches/batch-order", nil)
+				rec := httptest.NewRecorder()
+				svc.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET /conversation-switches/batch-order status = %d, body = %s", rec.Code, rec.Body.String())
+				}
+				var report convswitch.ConversationSwitchReport
+				if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+					t.Fatalf("decode switch report: %v", err)
+				}
+				if len(report.Items) != 1 || report.Items[0].Outcome != convswitch.Switched {
+					t.Fatalf("switch report = %+v, want single switched item", report)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc, hub, store := newHandoffFixture(t, true, assistantwire.ModelBinding{
+				Provider: "launcher.agy", Model: "gemini-4-neon",
+			})
+			hub.sessions[[2]string{"server", "side-multi"}] = proto.Session{
+				SessionID: "side-multi", MachineID: "server", Assistant: true, Agent: "claude", Launcher: "claude", Status: proto.StatusIdle,
+			}
+			hub.sessions[[2]string{"server", "phys-claude"}] = proto.Session{
+				SessionID: "phys-claude", MachineID: "server", Assistant: true, Agent: "claude", Launcher: "claude", Status: proto.StatusIdle,
+			}
+			store.putConv(&db.LogicalConversation{
+				MachineID: "server", SessionID: "side-multi", Epoch: 2,
+				Segments: []logwire.Segment{
+					makeTestSegment("seg-1", 1, "server", "side-multi", "codex", "codex", "", "", "", "retired"),
+					makeTestSegment("seg-2", 2, "server", "phys-claude", "claude", "claude", "", "", "", "active"),
+				},
+			})
+			if err := store.PutSetting(ctx, models.FollowDefaultsKey, map[string]map[string]any{
+				"side-multi": {"machine_id": "server", "at": time.Now().UTC().Format(time.RFC3339)},
+				"other":      {"machine_id": "server", "at": time.Now().UTC().Format(time.RFC3339)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.PutSetting(ctx, relayKey, map[string]any{
+				"setup_notified": map[string][]string{"side-multi": {"launcher_missing"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				orderMu              sync.Mutex
+				order                []string
+				followMarkAtPublish  bool
+				followMarkAtResume   bool
+				sawPublish, sawRelay bool
+			)
+			record := func(step string) {
+				orderMu.Lock()
+				order = append(order, step)
+				orderMu.Unlock()
+			}
+			store.mu.Lock()
+			store.onSetPick = func(_, sid string, _ db.ConversationPick) {
+				if sid == "side-multi" {
+					record("set_pick")
+				}
+			}
+			store.onPutSetting = func(key string) {
+				switch key {
+				case models.FollowDefaultsKey:
+					record("drop_follow_mark")
+				case relayKey:
+					orderMu.Lock()
+					if !sawRelay {
+						sawRelay = true
+						followMarkAtResume = hasFollowMark(t, ctx, store, "side-multi")
+						order = append(order, "resume_setup_relays")
+					}
+					orderMu.Unlock()
+				}
+			}
+			store.mu.Unlock()
+			hub.mu.Lock()
+			hub.onSnapshot = func() {
+				orderMu.Lock()
+				if !sawPublish {
+					sawPublish = true
+					followMarkAtPublish = hasFollowMark(t, ctx, store, "side-multi")
+					order = append(order, "publish")
+				}
+				orderMu.Unlock()
+			}
+			hub.mu.Unlock()
+
+			tc.run(t, ctx, svc, store)
+
+			orderMu.Lock()
+			gotOrder := slices.Clone(order)
+			gotPublishMark := followMarkAtPublish
+			gotResumeMark := followMarkAtResume
+			orderMu.Unlock()
+
+			wantOrder := []string{"set_pick", "drop_follow_mark", "publish", "resume_setup_relays"}
+			if !slices.Equal(gotOrder, wantOrder) {
+				t.Fatalf("segment pick order = %v, want %v", gotOrder, wantOrder)
+			}
+			if gotPublishMark {
+				t.Fatal("follow-defaults mark was still present when publish ran")
+			}
+			if gotResumeMark {
+				t.Fatal("follow-defaults mark was still present when resumeSetupRelays ran")
+			}
+			if hasFollowMark(t, ctx, store, "side-multi") {
+				t.Fatal("side-multi follow-defaults mark was not cleared")
+			}
+			if !hasFollowMark(t, ctx, store, "other") {
+				t.Fatal("other conversation's follow-defaults mark was unexpectedly cleared")
+			}
+
+			// A resumed send after the explicit segment pick must stay on claude/claude-new and never start a
+			// follow-defaults cross-agent handoff to agy.
+			params, err := svc.SendParams(ctx, assistant.SendParams{
+				MachineID: "server", SessionID: "side-multi", Params: map[string]any{"text": "resumed relay"},
+			})
+			if err != nil {
+				t.Fatalf("SendParams after pick: %v", err)
+			}
+			if params["launcher"] != "claude" || params["model"] != "claude-new" {
+				t.Fatalf("resumed send routed to launcher=%v model=%v, want claude/claude-new", params["launcher"], params["model"])
+			}
+			if switches := store.startedSwitches(); len(switches) != 0 {
+				t.Fatalf("explicit segment pick still triggered follow-defaults handoff: %+v", switches)
+			}
+		})
+	}
 }

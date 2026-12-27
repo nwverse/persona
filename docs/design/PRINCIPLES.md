@@ -38,7 +38,7 @@ Complex capabilities sit behind settings or an advanced entry and open on reques
 - New advanced options default to off and live in Settings or an advanced group, not on the main chat or Agents screens.
 - Detail opens on request: tool execution stays one summary line (super rule 2); expert terms and raw values (model IDs, ports, paths, hub, node, MCP) appear only in the advanced area that needs them, or come with a plain explanation (`DESIGN_SYSTEM.md` section 5).
 - A new look is an opt-in style or theme color; the default style stays pixel-identical.
-- Temporary UI trials live in Web Labs and follow the 3-stage Labs lifecycle and preference placement rules in [Labs](../web/web.md#labs).
+- Temporary UI trials live in Web Labs and follow the Labs lifecycle (dev, beta, stable: [feature channels](../architecture/feature-channels.md)) and preference placement rules in [Labs](../web/web.md#labs).
 
 ### Settings Copy, Live Previews, and Habit-Changing Labs Guardrail
 
@@ -79,9 +79,11 @@ Start with the familiar behavior as the default and require explicit opt-in. Nam
 accounts, when the trial takes effect, and how to restore the previous behavior with one switch. Switching back
 preserves saved data and drafts. Define exit criteria in the tracking issue and use evidence from actual use to
 confirm stability before considering a default change or switch removal. Keep a lossless opt-out if the default changes.
-Follow the [three-stage Labs lifecycle](../web/web.md#labs). Graduation may set an approved default for new users;
-an upgrade or rollout alone must never switch existing users. Preserve the distinction between no choice and an
-explicit choice in either direction.
+Follow the [Labs lifecycle](../web/web.md#labs). Graduation may set an approved default for new users;
+an upgrade or rollout alone must never switch existing users: when such a change reaches stable, an existing assistant
+that never chose keeps the familiar behavior and Labs offers the new one. Choosing the beta or dev
+[feature channel](../architecture/feature-channels.md) counts as an explicit choice of the features at those stages.
+Preserve the distinction between no choice and an explicit choice in either direction.
 
 **Explicit exemptions (do not add toggles for these):**
 - **Bugfixes restoring prior commitments**: fixes that restore documented or tested behavior; the PR cites the original spec, test, or acceptance criterion.
@@ -171,6 +173,7 @@ Recent examples, so the principles are concrete. Numbers are issues and PRs in t
 | A finished task's Agent opened from the iPhone showed "No Terminal" (#4328): the hub had closed its tab when the task was done, and the node closed any Persona tab left with a bare shell after ten minutes. #4754 stops the Agent and keeps its terminal, and a guard test pins every place that may close one. | 3 User control | Automation may stop work, but closing what the user may still want to see (a terminal, a tab) is the user's call. |
 | Agents started from the main chat always ran in "Ask every step", ignoring the permission mode the user had set in the computer's Agent settings (#3026); #3047 follows that setting. | 1 Defaults first, 4 Consistency | A built-in default must not override a choice the user already made, and the same start should behave the same from every entry point. |
 | A follow-up queued during an active turn vanished for 5–10s after leaving `Session.queued` while the runtime ran slow turn setup before echoing `client_msg_id` (#22388). | 7 Fast, local-first and stateful, 4 Consistency | Keep queue-to-turn handoff atomic with one owning surface per send, never settle local continuity on queue acceptance, and keep explicit withdrawal separate from implicit server dequeue. |
+| #25286 narrowed auto-archive's desktop exemption to rows with no `source_kind` so Codex App threads (`codex_history`, `agent_surface: desktop`) were auto-archived Persona-only after 3 quiet days while staying unarchived in Codex App's sidebar, diverging from Claude Desktop (#8408). #40213 restores one `DesktopSidebarOwned` rule across all `agent_surface: desktop` sessions, pinned by `TestAutoArchivableDesktopSurfaceInvariant`. | 1 Defaults first, 3 User control, 4 Consistency | When a desktop app owns a sidebar and archive that Persona mirrors, background automation must never hide its sessions behind a Persona-only archive; archive in the app (which Persona honors) or by explicit user action in Persona (which syncs natively where supported). |
 
 ## How the principles enter the workflow
 

@@ -1,7 +1,8 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,14 +89,6 @@ func TestEngineHerdrMakesNoHerdrCoreCall(t *testing.T) {
 		t.Error("herdr-core subscribed to")
 	default:
 	}
-}
-
-func hostKinds(n *Node) []string {
-	var out []string
-	for _, h := range n.hosts.All() {
-		out = append(out, h.Kind())
-	}
-	return out
 }
 
 // engine.use switches the node's one host at run time: the old engine's sessions go, the new one's are pushed, its
@@ -274,26 +267,6 @@ func TestEngineDetection(t *testing.T) {
 	}
 }
 
-// hubPipe gives n a hub connection without starting anything: what n pushes comes out of the channel.
-func hubPipe(t *testing.T, n *Node) <-chan hubPush {
-	t.Helper()
-	pr, pw := io.Pipe()
-	n.peer, n.events = rpc.New("n", pw), newHerdrEvents()
-	out := make(chan hubPush, 64)
-	go func() {
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 1<<20), 1<<24)
-		for sc.Scan() {
-			var m hubPush
-			if json.Unmarshal(sc.Bytes(), &m) == nil {
-				out <- m
-			}
-		}
-	}()
-	t.Cleanup(func() { pw.Close() })
-	return out
-}
-
 // pushedSessions are the session lists in what was pushed within d.
 func pushedSessions(pushes <-chan hubPush, d time.Duration) [][]proto.Session {
 	var out [][]proto.Session
@@ -433,10 +406,10 @@ func blockedEngineList(t *testing.T) (*Node, <-chan struct{}, func()) {
 
 // engine.use answers once the engine is switched; the new engine's list follows when it is built, however long that
 // takes (on a machine with dozens of agents and cold caches it took longer than the hub's 30 s, and the app's engine
-// picker waited on that call: #635).
+// picker waited on that call: #635). When the generation moves meanwhile, the poll sends it.
 func TestEngineUseAnswersBeforeTheList(t *testing.T) {
 	n, entered, unblock := blockedEngineList(t)
-	pushes := hubPipe(t, n)
+	pushes, _ := pollNode(t, n)
 
 	done := make(chan error, 1)
 	go func() {
@@ -455,7 +428,7 @@ func TestEngineUseAnswersBeforeTheList(t *testing.T) {
 	if got := n.engine(); got != proto.EngineHerdrCore {
 		t.Fatalf("engine %q", got)
 	}
-
+	n.outsideListGen.Add(1)
 	unblock()
 	waitPushed(t, pushes, func(rows map[string]proto.Session) bool { return rows[sidB].SessionID == sidB })
 }
@@ -467,7 +440,7 @@ func TestEngineSwitchEndsTerminalStreams(t *testing.T) {
 	t.Setenv("HC_SOCKET", hc.sock)
 	pushes := hubPipe(t, n)
 	sctx, cancel := context.WithCancel(context.Background())
-	n.setTermStream(sidA, &termStream{cancel: cancel})
+	n.setTermStream(sidA, newTestStream(cancel, nil))
 	if err := n.useEngine(context.Background(), proto.EngineHerdrCore); err != nil {
 		t.Fatal(err)
 	}

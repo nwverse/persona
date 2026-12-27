@@ -3,14 +3,15 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historyread"
@@ -26,47 +27,31 @@ import (
 // caps.history. History rows are only read: they never enter the live list.
 
 // runtimeHistoryTimeout bounds one runtime's answer to one sessions.history page.
-var runtimeHistoryTimeout = 30 * time.Second
+const runtimeHistoryTimeout = 30 * time.Second
 
-// The node names its built-in sources. The hub relays these strings unchanged.
+// The node names its built-in sources. The hub relays these strings unchanged;
+// the canonical constants live with the history rules in sessionexec.
 const (
-	historySourceTraex  = "traex"
-	historySourceOmp    = "omp"
-	historySourceCursor = "cursor" // Cursor CLI conversations, once Cursor is on for this computer (cursor_history.go)
+	historySourceTraex  = sessionexec.HistorySourceTraex
+	historySourceOmp    = sessionexec.HistorySourceOmp
+	historySourceCursor = sessionexec.HistorySourceCursor
 )
-
-type historyParams struct {
-	Since   string `json:"since"`
-	Until   string `json:"until"`
-	Cursor  string `json:"cursor"`
-	Limit   int    `json:"limit"`
-	Source  string `json:"source"`
-	Runtime string `json:"runtime"`
-	// Assistant selects the assistant-conversation history window behind assistant.conversations: the
-	// node's own Claude/Codex assistant scans (Codex archived_sessions included) and the assistant-classified
-	// rows of runtimes that declare caps.history. The default (false) is the Agent sessions history the hub's
-	// /api/v1/sessions?include_inactive=1 serves and keeps assistant conversations out.
-	Assistant bool `json:"assistant"`
-}
 
 func init() { nodeRPC("sessions.history", (*Node).sessionsHistory) } // sessions active in a time window, inactive ones too
 
 // sessionsHistory answers sessions.history: one page of every source's sessions in the window (or of the one source
 // asked), merged newest first, and how each source answered.
 func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (historywire.Answer, error) {
-	var p historyParams
-	if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
-		return historywire.Answer{}, errors.New("sessions.history: malformed params")
+	p, err := sessionexec.ParseHistoryParams(raw)
+	if err != nil {
+		return historywire.Answer{}, err
 	}
 	q, err := historywire.Parse(p.Since, p.Until, p.Cursor, p.Limit, time.Now())
 	if err != nil {
 		return historywire.Answer{}, err
 	}
-	switch p.Source {
-	case "", historywire.SourceClaude, historywire.SourceCodex, historywire.SourceRuntime,
-		historySourceTraex, historySourceOmp, historySourceCursor:
-	default:
-		return historywire.Answer{}, errors.Join(historywire.ErrInvalid, errors.New("unknown source "+p.Source))
+	if !sessionexec.ValidHistorySource(p.Source) {
+		return historywire.Answer{}, sessionexec.UnknownHistorySourceError(p.Source)
 	}
 	after := historyread.CursorKey(q)
 	wants := func(source string) bool { return p.Source == "" || p.Source == source }
@@ -84,7 +69,7 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 	if err := n.state.loaded(ctx); err != nil {
 		return historywire.Answer{}, err
 	}
-	linkedCursor := n.cursorPanes.linkedIDs()
+	linkedCursor := n.cursorPanes.LinkedIDs()
 	exclude := func(s *proto.Session) bool {
 		return linkedCursor[s.SessionID] || (ownedOnly && !n.startedByPersona(s)) || n.listBlocked(s.SessionID, s.Cwd)
 	}
@@ -104,15 +89,9 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 		local(historywire.SourceCodex, n.codexHistory(q, ownedOnly))
 	}
 	if wants(historywire.SourceRuntime) && n.runtimes != nil {
-		for _, h := range n.runtimes.ready() {
-			id := h.id()
-			if p.Runtime != "" && p.Runtime != id {
-				continue
-			}
-			part, state := n.runtimeHistory(ctx, h, q, exclude, nil)
-			parts = append(parts, part)
-			sources = append(sources, state)
-		}
+		asked := slices.DeleteFunc(n.runtimes.ready(), func(h *runtimeConn) bool { return p.Runtime != "" && p.Runtime != h.id() })
+		read, states := n.runtimesHistory(ctx, asked, q, exclude, nil)
+		parts, sources = append(parts, read...), append(sources, states...)
 	}
 	// The connected omp extension runs as an omp-<pid> runtime and already serves its full catalog through
 	// listHistory; the built-in omp disk scan covers stopped sessions with no extension connection. Dedup by id so
@@ -135,20 +114,7 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 		local(historySourceCursor, n.cursorHistory(q, ownedOnly, runtimeHistoryIDs))
 	}
 	ans := historyread.Answer(parts, sources, q.Limit)
-	for i := range ans.Rows {
-		r := &ans.Rows[i]
-		if r.Session.Agent == "" {
-			// Every history row names its runtime: the built-in sources set Agent explicitly and runtime rows are
-			// normalized from the hello agent; this keeps the wire invariant for any future source.
-			if r.Runtime != "" {
-				r.Session.Agent = r.Runtime
-			} else {
-				r.Session.Agent = r.Source
-			}
-		}
-		r.Session.Title = transcript.ListTitle(r.Session.Title) // as the live list's rows (sessionListIn, #16343)
-	}
-	return ans, nil
+	return sessionexec.FinalizeHistoryAnswer(ans), nil
 }
 
 // historyItem is the shared assembly point for the node's own history rows. It restores launch provenance before the
@@ -164,6 +130,13 @@ func (n *Node) historyItem(r historywire.Row) sessionhistory.Item[historywire.Ro
 // that only had started_at out of its requested window.
 func (n *Node) restoreHistoryOrigin(s *proto.Session) {
 	s.StartedByPersona = n.startedByPersona(s)
+}
+
+// runtimesHistory asks the runtimes for the page side by side, so it waits for the slowest and not for their sum.
+func (n *Node) runtimesHistory(ctx context.Context, asked []*runtimeConn, q historywire.Query, exclude, keep func(*proto.Session) bool) ([]sessionhistory.Part[historywire.Row], []historywire.SourceState) {
+	return historyread.SideBySide(asked, func(h *runtimeConn) (sessionhistory.Part[historywire.Row], historywire.SourceState) {
+		return n.runtimeHistory(ctx, h, q, exclude, keep)
+	})
 }
 
 // runtimeHistory asks one runtime for the page: not at all when it does not declare caps.history. A session the live
@@ -363,6 +336,9 @@ func (n *Node) codexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 			Cwd: m.cwd, Model: m.model, LastText: snippet(m.lastText), UpdatedAt: updated, Rev: c.st.Size(),
 			AgentSurface: m.surface, Title: threadTitle(c.home, c.thread), AgentName: filepath.Base(c.home),
 			Archived: c.archived, Capabilities: &proto.SessionCapabilities{Read: true},
+		}
+		if m.surface == transcript.SurfaceT3Code {
+			s.AgentName = "T3 Code"
 		}
 		untitled(&s, m)
 		out = append(out, n.historyItem(historywire.Row{Session: s, Source: historywire.SourceCodex, ActiveAt: updated}))

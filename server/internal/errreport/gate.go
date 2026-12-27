@@ -27,6 +27,9 @@ var idPattern = lazyre.New(`^[A-Za-z0-9._:\-]{1,64}$`)
 
 // Normalize checks the fields a report must have and fills the ones it may leave out; an error: drop it.
 func Normalize(r *wire.ErrorReport, now time.Time) error {
+	if r == nil {
+		return errors.New("report: nil")
+	}
 	if !idPattern.MatchString(r.ID) {
 		return errors.New("id: 1-64 of A-Z a-z 0-9 . _ : -")
 	}
@@ -56,11 +59,27 @@ var (
 	digits  = lazyre.New(`0x[0-9a-fA-F]+|\d+`)
 	spaces  = lazyre.New(`\s+`)
 	logTime = lazyre.New(`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(\.\d+)? `)
+	// what differs between two times of one problem and is no part of it: a request's id ("[17387d82]"), how long it
+	// took however written ("3s", "3.001s", "1m32s", "4ms") and which way a call went ("via=local", "via=ssh")
+	hexID    = lazyre.New(`\[[0-9a-fA-F-]{4,32}\]`)
+	duration = lazyre.New(`\b\d+(?:\.\d+)?(?:h|ms|m|s|µs|us|ns)(?:\d+(?:\.\d+)?(?:ms|m|s|µs|us|ns))*\b`)
+	via      = lazyre.New(`\bvia=\S+`)
+	// what the call log adds about one call rather than its problem: how many like it went unlogged
+	// ("repeats_not_logged=4", "offline_not_logged=2", devices/calllog.go) and, on a slow call, what the connection's
+	// writer held then, in units that change ("lanes=on queued=0/1/0 bytes=0B/8192B/0B … window=90KiB … rtt=41ms",
+	// rpc.LaneStats)
+	unlogged  = lazyre.New(`\b(?:repeats|offline)_not_logged=\S+`)
+	laneStats = lazyre.New(`\blanes=(?:off|on(?: (?:queued|bytes|maxwait|sent|window|inflight|rtt|resume|kept|resent)=\S+)*)`)
 )
 
 // Fingerprint says which problem r is: its source, kind, the type of the innermost exception and its nearest in-app
-// frames; without frames, its message with the numbers taken out (two "timeout after 31s" are the same problem).
+// frames; without frames, its message with the numbers, request ids, durations, call routes and the call log's
+// unlogged counts and connection figures taken out (two "timeout after 31s" are the same problem, and so are
+// "[17387d82] … (12ms)" and "[c1337358] … (1ms)").
 func Fingerprint(r *wire.ErrorReport) string {
+	if r == nil {
+		return ""
+	}
 	parts := []string{r.Source, r.Kind}
 	frames := 0
 	if n := len(r.Exceptions); n > 0 {
@@ -84,6 +103,11 @@ func Fingerprint(r *wire.ErrorReport) string {
 
 func normalizeText(s string) string {
 	s = logTime.ReplaceAllString(s, "")
+	s = unlogged.ReplaceAllString(s, "")
+	s = laneStats.ReplaceAllString(s, "")
+	s = hexID.ReplaceAllString(s, "[#]")
+	s = duration.ReplaceAllString(s, "<dur>")
+	s = via.ReplaceAllString(s, "via=*")
 	s = digits.ReplaceAllString(s, "#")
 	s = spaces.ReplaceAllString(s, " ")
 	return cut(strings.TrimSpace(s), 200)
@@ -115,21 +139,44 @@ func NewGate(now func() time.Time) *Gate {
 	return &Gate{now: now, ids: map[string]time.Time{}, folds: map[string]*fold{}, counts: map[string]int{}}
 }
 
+func (g *Gate) initLocked() {
+	if g.now == nil {
+		g.now = time.Now
+	}
+	if g.ids == nil {
+		g.ids = map[string]time.Time{}
+	}
+	if g.folds == nil {
+		g.folds = map[string]*fold{}
+	}
+	if g.counts == nil {
+		g.counts = map[string]int{}
+	}
+}
+
+func foldActive(sent, now time.Time) bool {
+	return !sent.IsZero() && !now.Before(sent) && now.Sub(sent) < FoldWindow
+}
+
 // Admit says whether r (normalized, with its fingerprint) goes on; sender is who sent it ("hub" for the hub and the
 // manager, else the device). One it lets on carries in Count what it folded before.
 func (g *Gate) Admit(r *wire.ErrorReport, sender string) bool {
+	if g == nil || r == nil {
+		return false
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.initLocked()
 	now := g.now()
-	if t, ok := g.ids[r.ID]; ok && now.Sub(t) < IDWindow {
+	if t, ok := g.ids[r.ID]; ok && !now.Before(t) && now.Sub(t) < IDWindow {
 		return false
 	}
 	g.remember(r.ID, now)
-	if f := g.folds[r.Fingerprint]; f != nil && now.Sub(f.sent) < FoldWindow {
+	if f := g.folds[r.Fingerprint]; f != nil && foldActive(f.sent, now) {
 		f.folded++
 		return false
 	}
-	if now.Sub(g.minute) >= time.Minute {
+	if g.minute.IsZero() || now.Before(g.minute) || now.Sub(g.minute) >= time.Minute {
 		g.minute, g.total = now, 0
 		clear(g.counts)
 	}
@@ -154,7 +201,7 @@ func (g *Gate) Admit(r *wire.ErrorReport, sender string) bool {
 	f.sent, f.folded = now, 0
 	if len(g.folds) > idsMost {
 		for k, v := range g.folds {
-			if v.folded == 0 && now.Sub(v.sent) >= FoldWindow {
+			if v.folded == 0 && !foldActive(v.sent, now) {
 				delete(g.folds, k)
 			}
 		}
@@ -162,7 +209,7 @@ func (g *Gate) Admit(r *wire.ErrorReport, sender string) bool {
 			if len(g.folds) <= idsMost {
 				break
 			}
-			if k != r.Fingerprint && now.Sub(v.sent) >= FoldWindow {
+			if k != r.Fingerprint && !foldActive(v.sent, now) {
 				delete(g.folds, k)
 			}
 		}
@@ -173,8 +220,12 @@ func (g *Gate) Admit(r *wire.ErrorReport, sender string) bool {
 // Unsent gives back a report Admit let on that was not delivered after all (no room for it): the next one of its
 // problem is not folded into it and carries its count. Its id stays: a retry would count it twice.
 func (g *Gate) Unsent(r *wire.ErrorReport) {
+	if g == nil || r == nil {
+		return
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.initLocked()
 	f := g.folds[r.Fingerprint]
 	if f == nil {
 		f = &fold{}
@@ -189,6 +240,12 @@ func (g *Gate) remember(id string, now time.Time) {
 		if i := slices.Index(g.order, id); i >= 0 {
 			g.order = slices.Delete(g.order, i, i+1)
 		}
+	}
+	for len(g.order) > 0 && now.Before(g.ids[g.order[len(g.order)-1]]) {
+		last := len(g.order) - 1
+		delete(g.ids, g.order[last])
+		g.order[last] = ""
+		g.order = g.order[:last]
 	}
 	g.ids[id] = now
 	g.order = append(g.order, id)

@@ -75,14 +75,21 @@ func ageQueuedSideDigest(t *testing.T, s *Service, age time.Duration) {
 // held-relay recovery must therefore recheck its aged queue explicitly, escalate the still-valid orphan to main as an
 // unreachable-supervisor decision, and leave task ownership unchanged.
 func TestMissingSupervisorEscalatesQueuedOrphanAfterTimeout(t *testing.T) {
-	for _, space := range []bool{false, true} {
-		t.Run(map[bool]string{false: "original", true: "USM04"}[space], func(t *testing.T) {
+	for _, name := range []string{"original", "USM04", "its latest turn was refused for safety"} {
+		t.Run(name, func(t *testing.T) {
 			s, f, todo := queuedSideOrphan(t)
-			if space {
+			if name == "USM04" {
 				spaceSupervised(s, "space-alpha", "conv2")
 			}
+			main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+			f.setSessions("server", main)
+			if strings.HasPrefix(name, "its") {
+				f.setSessions("server", main, proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusDone, TurnError: "The model's safeguards flagged this request."})
+				if s.drainHeldRelays(context.Background(), time.Now()); s.queuedFor("conv2") != 1 {
+					t.Fatal("taken from the supervisor before the usual wait")
+				}
+			}
 			ageQueuedSideDigest(t, s, 31*time.Minute)
-			f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
 			s.drainHeldRelays(context.Background(), time.Now())
 
@@ -192,7 +199,7 @@ func TestSupervisorTimeoutMovesOnlyAgedStructuredMessage(t *testing.T) {
 	}
 	// Put an unrelated relay ahead of the aged digest: timeout recovery must not require it to be the queue head.
 	s.relays.mu.Lock()
-	prefix := relayMsg{From: "owner", Tool: askAnswerTool, Text: "keep this answer", At: time.Now(), QueuedAt: time.Now(), Owner: true}
+	prefix := relayMsg{From: "owner", Tool: askAnswerTool, Text: "keep this answer", At: time.Now().UTC().Round(0), QueuedAt: time.Now().UTC().Round(0), Owner: true} // as stored: UTC with no monotonic reading, as JSON decodes it
 	s.relays.st.Queue["conv2"] = append([]relayMsg{prefix}, s.relays.st.Queue["conv2"]...)
 	if err := s.saveRelayLocked(); err != nil {
 		s.relays.mu.Unlock()

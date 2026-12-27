@@ -183,7 +183,8 @@ internal fun targetOptions(
         current?.kind == "conversation" && current.machineId == machine && current.sessionId == session
     val recent = detail.conversations.filter { it.machineId.isNotBlank() && it.sessionId.isNotBlank() }
         .map { Triple(it.machineId, it.sessionId, it.title?.takeIf(String::isNotBlank)) }
-    val others = assistant.filter { it.assistant }.sortedByDescending { it.updated }
+    // A side chat (`origin: "aside"`) is in no conversation list, this one included (#40584).
+    val others = assistant.filter { it.assistant && it.origin != "aside" }.sortedByDescending { it.updated }
         .map { Triple(it.machineId, it.sessionId, it.title.takeIf(String::isNotBlank) ?: it.lastText?.takeIf(String::isNotBlank)?.take(40)) }
     // The effective conversation (and server conversation, when different) stays selectable even if neither recent nor listed.
     val chosen = listOfNotNull(current, detail.channel.target)
@@ -240,10 +241,10 @@ internal data class BindState(
     val active: Boolean get() = prompt != null
     /** A code or QR code on screen, asked again by itself; never a step this app cannot draw (#4488). */
     val polled: Boolean get() = prompt?.let { !it.done && StepView.of(it).asksAgain } == true
-    /** Fields to fill in, at least one filled (the hub says which it still needs). */
+    /** Every field returned for this step is required. */
     val canSubmit: Boolean get() {
         val p = prompt ?: return false
-        return !sending && StepView.of(p) == StepView.Fields && p.fields.any { values[it.name].orEmpty().isNotBlank() }
+        return !sending && StepView.of(p) == StepView.Fields && p.fields.isNotEmpty() && p.fields.all { values[it.name].orEmpty().isNotBlank() }
     }
     /** How long to wait before asking the hub again, at least a second. */
     val pollMillis: Long get() = (prompt?.interval ?: 0).coerceAtLeast(MinPollSeconds) * 1000L

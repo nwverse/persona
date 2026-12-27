@@ -55,6 +55,20 @@ function choose(select: HTMLSelectElement, value: string) {
 }
 
 describe("language controls", () => {
+  it("uses system fonts for native non-Latin names in both language pickers", async () => {
+    act(() => root.render(<><LanguageRow /><AccountLanguageRow /></>));
+    await act(async () => calls[0].resolve({ locale: "ja", configured: true }));
+    const pickers = host.querySelectorAll("select");
+    expect(pickers).toHaveLength(2);
+    for (const picker of pickers) {
+      for (const lang of ["zh-Hans", "ja", "en"]) {
+        const option = picker.querySelector<HTMLOptionElement>(`option[value="${lang}"]`)!;
+        expect(option.lang).toBe(lang);
+        expect(option.classList.contains("font-system")).toBe(lang !== "en");
+      }
+    }
+  });
+
   it("persists the current fallback when no account language has been seeded", async () => {
     act(() => root.render(<AccountLanguageRow />));
     await act(async () => calls[0].resolve({ locale: "zh-Hans", configured: false }));

@@ -81,6 +81,56 @@ func TestSessionWorkRateLimitMetadataJSON(t *testing.T) {
 	}
 }
 
+// SettledTurnAt is manager-only JSON inside the existing work jsonb: it round-trips
+// through marshal/unmarshal and is absent (zero) for rows written before it existed.
+func TestSessionWorkSettledTurnAtJSON(t *testing.T) {
+	turn := time.Date(2026, 12, 18, 3, 4, 5, 0, time.UTC)
+	encoded, err := json.Marshal(sessionWorkJSON{SettledTurnAt: turn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored sessionWorkJSON
+	if err := json.Unmarshal(encoded, &restored); err != nil || !restored.SettledTurnAt.Equal(turn) {
+		t.Fatalf("settled turn not restored: %+v err=%v", restored.SettledTurnAt, err)
+	}
+	var legacy sessionWorkJSON
+	if err := json.Unmarshal([]byte(`{"phase":"blocked"}`), &legacy); err != nil || !legacy.SettledTurnAt.IsZero() {
+		t.Fatalf("legacy row should have no settled turn: %+v err=%v", legacy.SettledTurnAt, err)
+	}
+}
+
+func TestSessionWorkOwnerContinuedJSON(t *testing.T) {
+	work := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: "Retrying"}
+	encoded, err := json.Marshal(sessionWorkJSON{WorkState: work, OwnerContinued: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored sessionWorkJSON
+	if err := json.Unmarshal(encoded, &restored); err != nil || !restored.OwnerContinued || !reflect.DeepEqual(restored.WorkState, work) {
+		t.Fatalf("owner_continued not restored: %+v err=%v", restored, err)
+	}
+	var legacy sessionWorkJSON
+	if err := json.Unmarshal([]byte(`{"phase":"blocked","on":"transient"}`), &legacy); err != nil || legacy.OwnerContinued {
+		t.Fatalf("legacy row should default owner_continued=false: %+v err=%v", legacy, err)
+	}
+}
+
+func TestSessionWorkTurn1FailoverDoneJSON(t *testing.T) {
+	work := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: "Retrying"}
+	encoded, err := json.Marshal(sessionWorkJSON{WorkState: work, Turn1FailoverDone: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored sessionWorkJSON
+	if err := json.Unmarshal(encoded, &restored); err != nil || !restored.Turn1FailoverDone || !reflect.DeepEqual(restored.WorkState, work) {
+		t.Fatalf("turn1_failover_done not restored: %+v err=%v", restored, err)
+	}
+	var legacy sessionWorkJSON
+	if err := json.Unmarshal([]byte(`{"phase":"blocked","on":"transient"}`), &legacy); err != nil || legacy.Turn1FailoverDone {
+		t.Fatalf("legacy row should default turn1_failover_done=false: %+v err=%v", legacy, err)
+	}
+}
+
 func TestSessionWorkRestoresOldModelRetry(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	_, _ = d.pool.Exec(ctx, `TRUNCATE session_work, session_work_events`)

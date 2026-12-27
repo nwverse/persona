@@ -34,6 +34,7 @@ const onboardingBackBar = document.querySelector("#onboarding-back-bar");
 const backToHubButton = document.querySelector("#back-to-hub");
 const toggleHelpButton = document.querySelector("#toggle-help");
 const onboardingHelp = document.querySelector("#onboarding-help");
+const onboardingNoHub = document.querySelector("#onboarding-no-hub");
 const openLinkViewButton = document.querySelector("#open-link-view");
 
 const state = document.querySelector("#link-state");
@@ -84,26 +85,50 @@ function stripQuotes(raw) {
   return s;
 }
 
+function validPort(raw) {
+  const trimmed = raw?.trim() ?? "";
+  if (!/^\d{1,5}$/.test(trimmed)) return "";
+  const n = Number(trimmed);
+  return n >= 1 && n <= 65535 ? String(n) : "";
+}
+
+function validPin(raw) {
+  return /^[A-Za-z0-9_-]{43}$/.test(raw?.trim() ?? "");
+}
+
 function extractLinkInfo(raw) {
   const cleaned = stripQuotes(raw);
-  const match = cleaned.match(/(?:persona|jarvis):\/\/link\?[^\s'"<>]+/i);
+  const match = cleaned.match(/(?:persona|jarvis):\/\/link\/?\?[^\s'"<>]+/i);
   if (!match) return null;
   try {
     const parsed = new URL(match[0]);
-    if (parsed.host !== "link") return null;
+    if (
+      parsed.host !== "link"
+      || (parsed.pathname && parsed.pathname !== "/")
+      || parsed.username || parsed.password || parsed.port || parsed.hash || !parsed.search
+    ) return null;
     const urlParam = parsed.searchParams.get("url")?.trim();
-    const tls = parsed.searchParams.get("tls")?.trim();
+    const tls = validPort(parsed.searchParams.get("tls"));
+    const fp = parsed.searchParams.get("fp")?.trim() ?? "";
     let suggestedHub = "";
     if (urlParam) {
-      const base = new URL(urlParam);
-      if (base.protocol === "https:") {
-        suggestedHub = `${base.origin}${base.pathname.replace(/\/+$/, "")}/`;
-      } else if (tls && /^\d{1,5}$/.test(tls)) {
-        const host = base.hostname.includes(":") && !base.hostname.startsWith("[") ? `[${base.hostname}]` : base.hostname;
-        suggestedHub = `https://${host}:${tls}/`;
-      } else {
-        suggestedHub = `${base.origin}${base.pathname.replace(/\/+$/, "")}/`;
-      }
+      try {
+        const base = new URL(urlParam);
+        if (
+          (base.protocol === "https:" || base.protocol === "http:")
+          && base.hostname && !base.username && !base.password && !base.hash
+        ) {
+          const pathname = `${base.pathname.replace(/\/+$/, "")}/`;
+          if (base.protocol === "https:") {
+            suggestedHub = `${base.origin}${pathname}`;
+          } else if (tls && validPin(fp)) {
+            const host = base.hostname.includes(":") && !base.hostname.startsWith("[") ? `[${base.hostname}]` : base.hostname;
+            suggestedHub = `https://${host}:${tls}${pathname}`;
+          } else {
+            suggestedHub = `${base.origin}${pathname}`;
+          }
+        }
+      } catch { /* ignore invalid suggested hub URL */ }
     }
     return { linkURL: parsed.href, suggestedHub };
   } catch {
@@ -111,16 +136,54 @@ function extractLinkInfo(raw) {
   }
 }
 
+function parseOptionalPairURLParams(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^(?:persona|jarvis):\/\/pair(?:[/?#]|$)/i.test(trimmed)) return null;
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.pathname && parsed.pathname !== "/") || parsed.username || parsed.password || parsed.port || parsed.hash) {
+      return null;
+    }
+    return parsed.searchParams;
+  } catch {
+    return null;
+  }
+}
+
+function detectPairJSON(cleaned) {
+  if (!cleaned.startsWith("{") || !cleaned.endsWith("}") || cleaned.length > 32768) return null;
+  let obj;
+  try { obj = JSON.parse(cleaned); } catch { return null; }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const pairURL = typeof obj.pair_url === "string" ? obj.pair_url.trim() : "";
+  const linkInfo = pairURL ? extractLinkInfo(pairURL) : null;
+  if (linkInfo) return { kind: "link", ...linkInfo };
+  if (typeof obj.machine === "string" && obj.machine.trim()) return { kind: "hub" };
+  const fallbackParams = parseOptionalPairURLParams(pairURL);
+  const token = (typeof obj.token === "string" ? obj.token.trim() : "") || (fallbackParams?.get("token")?.trim() ?? "");
+  const url = (typeof obj.url === "string" ? obj.url.trim() : "") || (fallbackParams?.get("url")?.trim() ?? "");
+  if (!token || !url || token.length > 2048 || /[\u0000-\u0020\u007f]/.test(token)) return { kind: "hub" };
+  const fp = (typeof obj.fp === "string" ? obj.fp.trim() : "") || (fallbackParams?.get("fp")?.trim() ?? "");
+  return { kind: "pair", hasPin: validPin(fp) };
+}
+
 function detectInputKind(raw) {
   const cleaned = stripQuotes(raw);
   if (!cleaned) return { kind: "empty" };
+  const jsonDetected = detectPairJSON(cleaned);
+  if (jsonDetected) return jsonDetected;
   const linkInfo = extractLinkInfo(cleaned);
   if (linkInfo) return { kind: "link", ...linkInfo };
-  if (/^(?:persona|jarvis):\/\/pair\?/i.test(cleaned)) {
+  if (/^(?:persona|jarvis):\/\/pair\/?\?/i.test(cleaned)) {
     try {
       const u = new URL(cleaned);
+      if ((u.pathname && u.pathname !== "/") || u.username || u.password || u.port || u.hash) {
+        return { kind: "hub" };
+      }
       const hasToken = Boolean(u.searchParams.get("token")?.trim());
-      const hasPin = /^[A-Za-z0-9_-]{43}$/.test(u.searchParams.get("fp")?.trim() ?? "");
+      const hasPin = validPin(u.searchParams.get("fp"));
       if (hasToken) return { kind: "pair", hasPin };
     } catch { /* fall through */ }
   }
@@ -506,6 +569,12 @@ toggleHelpButton.addEventListener("click", () => {
   const open = onboardingHelp.hidden;
   onboardingHelp.hidden = !open;
   toggleHelpButton.setAttribute("aria-expanded", String(open));
+  if (open) onboardingHelp.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  else if (onboardingNoHub) onboardingNoHub.open = false;
+});
+
+onboardingNoHub?.addEventListener("toggle", () => {
+  if (onboardingNoHub.open) onboardingNoHub.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
 });
 
 openLinkViewButton.addEventListener("click", () => {

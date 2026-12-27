@@ -2,13 +2,12 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/infoaccess"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,8 +51,15 @@ func (s *Service) extensionGrantOf(ctx context.Context, ext string) extensionGra
 	}
 	t := all[ext]
 	cats, _ := normalCategories(t.Categories)
-	return extensionGrant{Owner: t.Trust == assistantwire.ExtensionTrustOwner, Categories: cats}
+	if t.Trust == assistantwire.ExtensionTrustOwner {
+		return extensionGrant{sceneuse.OwnerGrant()}
+	}
+	return extensionGrant{sceneuse.CategoryGrant(cats)}
 }
+
+// extensionGrant carries what an extension may read, as the store's trust says it, to a request's reads and to the
+// knowledge base (Hides). What it covers is sceneuse's to decide (sceneuse.Grant).
+type extensionGrant struct{ scope sceneuse.Grant }
 
 // trackUse is what everything from track space carries at least (trackFloor), for a decision made by track.
 func (s *Service) trackUse(ctx context.Context, space string) infoUse {
@@ -73,6 +79,15 @@ func (s *Service) extensionHidesConversation(ctx context.Context, c proto.Sessio
 	return conversationReader{service: s}.hides(ctx, c)
 }
 
+// entityHidesSession is the entity graph's visibility rule: an assistant conversation by its own categories, another
+// session by the space it works in, a subfolder of a space's directory counting as the space.
+func (s *Service) entityHidesSession(ctx context.Context, c proto.Session) bool {
+	if c.Assistant {
+		return s.extensionHidesConversation(ctx, c)
+	}
+	return s.extensionHides(ctx, runSpace(c))
+}
+
 type conversationReader struct {
 	service          *Service
 	excludeSensitive bool
@@ -80,7 +95,7 @@ type conversationReader struct {
 
 func (reader conversationReader) hides(ctx context.Context, c proto.Session) bool {
 	s := reader.service
-	space, known := s.conversationRowSpace(ctx, c)
+	space, known := s.logicalHistory().ConversationRowSpace(ctx, c)
 	if !known || reader.excludeSensitive && (space == SpaceHealth || runSpace(c) == SpaceHealth) {
 		return true
 	}
@@ -134,11 +149,7 @@ func (s *Service) extensionReaderRequest(r *http.Request) *http.Request {
 // userOnly answers 403 unless r is the user's own (a full-access client): an extension's token, a scoped device or
 // an agent never changes who reads what (#13246).
 func userOnly(w http.ResponseWriter, r *http.Request) bool {
-	if !fullRole(r) {
-		apierr.Write(w, http.StatusForbidden, errors.New("only the user changes this, in the app"))
-		return false
-	}
-	return true
+	return infoaccess.UserOnly(w, r)
 }
 
 // The extension trust's routes, the owners cache and a conversation's category routes are internal/assistant/infoaccess

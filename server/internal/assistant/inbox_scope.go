@@ -8,10 +8,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -120,30 +121,6 @@ func (s *Service) inboxScopeOf(ctx context.Context, id modapi.InboxScopeID) (inb
 	return answer, nil
 }
 
-// inboxScopeMatch says whether the scope covers an item: an entry of the item's source that names its channel, or
-// names none (the whole source).
-func inboxScopeMatch(channels []modapi.InboxScopeChannel) func(*InboxItem) bool {
-	type key struct {
-		source string
-		id     connectorwire.ThingChannelID
-	}
-	whole := map[string]bool{}
-	named := map[key]bool{}
-	for _, c := range channels {
-		if c.ID == "" {
-			whole[c.Source] = true
-		} else {
-			named[key{c.Source, c.ID}] = true
-		}
-	}
-	return func(it *InboxItem) bool {
-		if whole[it.Source] {
-			return true
-		}
-		return it.Connector != nil && it.Connector.Channel != nil && named[key{it.Source, it.Connector.Channel.ID}]
-	}
-}
-
 // inboxScopedResponse is GET /api/v1/inbox?scope's answer: the list's, with the scope it was narrowed to.
 type inboxScopedResponse struct {
 	AsOf          time.Time                         `json:"as_of"`
@@ -151,32 +128,41 @@ type inboxScopedResponse struct {
 	Scope         inboxScopeAnswer                  `json:"scope"`
 	StoredSources *assistantwire.InboxStoredSources `json:"stored_sources,omitempty"`
 	Triage        InboxTriage                       `json:"triage"`
+	AIVisible     bool                              `json:"ai_visible,omitempty"`
 }
 
 // writeInboxScoped answers GET /api/v1/inbox?scope=<id>: always the whole scoped list (no cursor: ?since is not
 // read). An unknown scope is 404 not_found; a provider that could not be asked is 503 scope_unavailable, so the apps
 // keep what they show instead of taking an empty or unfiltered list for the scope's.
-func (s *Service) writeInboxScoped(w http.ResponseWriter, r *http.Request, all bool, id string, filter db.InboxSourceFilter) {
+func (s *Service) writeInboxScoped(w http.ResponseWriter, r *http.Request, all bool, id string, filter db.InboxSourceFilter, aiVisible bool) {
 	scope, err := s.inboxScopeOf(r.Context(), modapi.InboxScopeID(id))
-	switch {
-	case errors.Is(err, modapi.ErrInboxScopeUnknown):
-		apierr.WriteCode(w, http.StatusNotFound, proto.CodeNotFound, i18n.Err("assistant-inbox.scope_not_found"))
-		return
-	case err != nil:
-		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxScopeUnavailable, i18n.Err("assistant-inbox.scope_unavailable"))
+	if err != nil {
+		inboxcontext.WriteInboxScopeError(w, errors.Is(err, modapi.ErrInboxScopeUnknown), proto.CodeNotFound)
 		return
 	}
-	stored, known := s.inboxStoredSources(r.Context())
-	var presence *assistantwire.InboxStoredSources
-	if known {
-		presence = &stored
+	visCfg, providerAllowed, ok := inboxVisGate(s).FilterConfig(w, r.Context(), aiVisible)
+	if !ok {
+		return
 	}
-	matchScope := inboxScopeMatch(scope.Channels)
+	presence := s.inboxPresence(r)
+	r, collected := inboxview.StartList(r)
+	matchScope := inboxread.NewScopeMatcher(scope.Channels)
 	items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
-		return matchScope(it) && filter.Matches(it.Source, it.SourceLabel)
+		channelID := ""
+		if it.Connector != nil && it.Connector.Channel != nil {
+			channelID = string(it.Connector.Channel.ID)
+		}
+		if !matchScope.Matches(it.Source, channelID) || !filter.Matches(it.Source, it.SourceLabel) {
+			return false
+		}
+		return !aiVisible || inboxVisibilityAllowedLocked(&s.inbox, it, visCfg, providerAllowed)
 	})
+	collected(len(items))
 	if s.projectInboxItems(w, r, items) {
-		apierr.WriteJSON(w, inboxScopedResponse{AsOf: asOf, Items: items, Scope: scope, StoredSources: presence, Triage: s.inboxTriage()})
+		apierr.WriteJSON(w, inboxScopedResponse{
+			AsOf: asOf, Items: items, Scope: scope,
+			StoredSources: presence, Triage: s.inboxTriage(), AIVisible: aiVisible,
+		})
 	}
 }
 

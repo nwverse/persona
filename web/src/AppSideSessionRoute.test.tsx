@@ -11,18 +11,18 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 const drawn = vi.hoisted(() => ({ chatSid: "" }));
-vi.mock("./views/Sidebar", () => ({ Sidebar: () => null, SidebarRail: () => null }));
-vi.mock("./views/chat/ChatView", () => ({
+vi.mock("./views/shell/navigation/Sidebar", () => ({ Sidebar: () => null, SidebarRail: () => null }));
+vi.mock("./views/shell/chat/ChatView", () => ({
   ChatView: ({ sid }: { sid: string }) => {
     drawn.chatSid = sid;
     return null;
   },
 }));
-vi.mock("./views/Palette", () => ({ Palette: () => null }));
+vi.mock("./views/shell/overlays/Palette", () => ({ Palette: () => null }));
 vi.mock("./views/NewAgent", () => ({ NewAgent: () => null }));
-vi.mock("./views/NewWorktreeHost", () => ({ NewWorktreeHost: () => null }));
-vi.mock("./views/SidePanel", () => ({ SidePanel: () => null }));
-vi.mock("./views/ShortcutHelp", () => ({ ShortcutHelp: () => null }));
+vi.mock("./views/shell/overlays/NewWorktreeHost", () => ({ NewWorktreeHost: () => null }));
+vi.mock("./views/shell/overlays/SidePanel", () => ({ SidePanel: () => null }));
+vi.mock("./views/shell/overlays/ShortcutHelp", () => ({ ShortcutHelp: () => null }));
 vi.mock("./lib/store", async (load) => ({ ...(await load<typeof import("./lib/store")>()), connect: () => {}, disconnect: () => {} }));
 import { refresh, reset } from "./lib/store";
 import { setSideFold } from "./lib/side-fold";
@@ -90,6 +90,13 @@ describe("a link to a side session", () => {
     expect(location.pathname).toBe("/s/mac/review");
     expect(drawn.chatSid).toBe("review");
     expect(asked).toEqual({ side: "btw", at: undefined });
+  });
+
+  it.each(["chat", "term"] as const)("keeps an explicit %s view on the parent's page", async (view) => {
+    setSideFold(true);
+    await open(`/s/mac/btw?view=${view}`);
+    expect(location.pathname + location.search).toBe(`/s/mac/review?view=${view}`);
+    expect(drawn.chatSid).toBe("review");
   });
 
   it("opens a row of a side's own at the side, its chat asked for the row's card", async () => {

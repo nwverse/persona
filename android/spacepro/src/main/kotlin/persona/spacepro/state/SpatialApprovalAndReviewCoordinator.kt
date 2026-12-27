@@ -6,6 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import persona.core.contracts.AnswerDelivery
 import persona.core.contracts.HubScope
 import persona.core.contracts.Interaction
 import persona.core.contracts.SecondOpinionRequest
@@ -13,6 +14,10 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionReviewRequest
 import persona.core.contracts.SessionReviewStateResponse
 import persona.core.contracts.api.ChatTransport
+import persona.core.contracts.api.CodexAnswerGoneException
+import persona.core.contracts.api.CodexAnswerUnconfirmedException
+import persona.core.contracts.api.InteractionGoneException
+import persona.core.contracts.api.InteractionPromptChangedException
 import persona.core.contracts.api.ReviewApi
 import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
@@ -43,6 +48,8 @@ internal class SpatialApprovalAndReviewCoordinator(
         chatTransport: ChatTransport,
         childScope: CoroutineScope,
     ) -> Unit,
+    private val stubGenerationLocked: (SessionKey) -> Long = { 0L },
+    private val onFormUpdatedLocked: (Interaction) -> Unit = {},
 ) {
     private val reviewLoadSeq = mutableMapOf<SessionKey, Long>()
     private val reviewLoadJobs = mutableMapOf<SessionKey, Job>()
@@ -82,37 +89,50 @@ internal class SpatialApprovalAndReviewCoordinator(
         appliedResolveReceiptSeq = ++nextResolveReceiptSeq
     }
 
-    fun toggleSessionReviewPicker(sessionKey: SessionKey) {
-        val currentlyOpen = state.value.sessionReviews[sessionKey]?.pickerOpen == true
+    fun toggleSessionReviewPicker(sessionKey: SessionKey, expectedHubGen: Long? = null) {
+        val currentlyOpen = synchronized(hubStorageLock) {
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            state.value.sessionReviews[sessionKey]?.pickerOpen == true
+        }
         if (currentlyOpen) {
-            closeSessionReviewPicker(sessionKey)
+            closeSessionReviewPicker(sessionKey, expectedHubGen = expectedHubGen)
         } else {
-            openSessionReviewPicker(sessionKey)
+            openSessionReviewPicker(sessionKey, expectedHubGen = expectedHubGen)
         }
     }
 
-    fun openSessionReviewPicker(sessionKey: SessionKey) {
-        state.update { current ->
-            val existing = current.sessionReviews[sessionKey] ?: SpatialSessionReviewState()
-            current.copy(sessionReviews = current.sessionReviews + (sessionKey to existing.copy(pickerOpen = true)))
+    fun openSessionReviewPicker(sessionKey: SessionKey, expectedHubGen: Long? = null) {
+        synchronized(hubStorageLock) {
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            state.update { current ->
+                val existing = current.sessionReviews[sessionKey] ?: SpatialSessionReviewState()
+                current.copy(sessionReviews = current.sessionReviews + (sessionKey to existing.copy(pickerOpen = true)))
+            }
         }
-        refreshSessionReview(sessionKey)
+        refreshSessionReview(sessionKey, expectedHubGen = expectedHubGen)
     }
 
-    fun closeSessionReviewPicker(sessionKey: SessionKey) {
-        state.update { current ->
-            val existing = current.sessionReviews[sessionKey] ?: return@update current
-            current.copy(sessionReviews = current.sessionReviews + (sessionKey to existing.copy(pickerOpen = false)))
+    fun closeSessionReviewPicker(sessionKey: SessionKey, expectedHubGen: Long? = null) {
+        synchronized(hubStorageLock) {
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            state.update { current ->
+                val existing = current.sessionReviews[sessionKey] ?: return@update current
+                current.copy(sessionReviews = current.sessionReviews + (sessionKey to existing.copy(pickerOpen = false)))
+            }
         }
     }
 
     /** Refreshes `GET /api/v1/sessions/{mid}/{sid}/review` strictly scoped to [sessionKey], clearing any prior error. */
-    fun refreshSessionReview(sessionKey: SessionKey) {
+    fun refreshSessionReview(sessionKey: SessionKey, expectedHubGen: Long? = null) {
         val api: ReviewApi
         val activeScope: CoroutineScope
         val expectedGen: Long
         val seq: Long
         synchronized(hubStorageLock) {
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            if (SpatialSwarmBoardModel.isReadOnlySwarmStub(state.value.sessions.firstOrNull { it.key == sessionKey })) {
+                return
+            }
             api = activeReviewApiLocked() ?: return
             activeScope = activeScopeLocked() ?: defaultScope
             expectedGen = currentGenLocked()
@@ -159,14 +179,24 @@ internal class SpatialApprovalAndReviewCoordinator(
     }
 
     /** Starts an independent review strictly scoped to [sessionKey], never polluting another session's `running` state. */
-    fun startSessionReview(sessionKey: SessionKey, request: SessionReviewRequest = SessionReviewRequest()) {
+    fun startSessionReview(
+        sessionKey: SessionKey,
+        request: SessionReviewRequest = SessionReviewRequest(),
+        expectedHubGen: Long? = null,
+    ) {
         val api: ReviewApi
         val activeScope: CoroutineScope
         val expectedGen: Long
+        val stubGen: Long
         synchronized(hubStorageLock) {
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            if (SpatialSwarmBoardModel.isReadOnlySwarmStub(state.value.sessions.firstOrNull { it.key == sessionKey })) {
+                return
+            }
             api = activeReviewApiLocked() ?: return
             activeScope = activeScopeLocked() ?: defaultScope
             expectedGen = currentGenLocked()
+            stubGen = stubGenerationLocked(sessionKey)
             if (reviewStartingKeys.containsKey(sessionKey)) return
             reviewStartingKeys[sessionKey] = expectedGen
             reviewLoadJobs.remove(sessionKey)?.cancel()
@@ -181,6 +211,24 @@ internal class SpatialApprovalAndReviewCoordinator(
             }
         }
         activeScope.launch {
+            val blocked = synchronized(hubStorageLock) {
+                val stale = currentGenLocked() != expectedGen ||
+                    stubGenerationLocked(sessionKey) != stubGen ||
+                    SpatialSwarmBoardModel.isReadOnlySwarmStub(state.value.sessions.firstOrNull { it.key == sessionKey })
+                if (stale) {
+                    val removed = reviewStartingKeys.remove(sessionKey, expectedGen)
+                    if (removed && currentGenLocked() == expectedGen) {
+                        state.update { current ->
+                            val existing = current.sessionReviews[sessionKey] ?: return@update current
+                            current.copy(
+                                sessionReviews = current.sessionReviews + (sessionKey to existing.copy(starting = false)),
+                            )
+                        }
+                    }
+                }
+                stale
+            }
+            if (blocked) return@launch
             val outcome = runCatching { api.startSessionReview(sessionKey.machineId, sessionKey.sessionId, request) }
             val err = outcome.exceptionOrNull()
             if (err is CancellationException) {
@@ -336,10 +384,29 @@ internal class SpatialApprovalAndReviewCoordinator(
         }
     }
 
+    /** UI events can outlive the draft they came from, especially in a detached window. */
+    private fun formIsCurrentLocked(request: Interaction): Boolean {
+        val ui = state.value
+        return request in ui.pendingInteractions && request.canUseSpatialForm(ui.sessionByKey[request.sessionKey])
+    }
+
+    /** A title can change in flight. A new occurrence, terminal revision or delivery state wins over the old receipt. */
+    private fun currentFormLocked(form: SpatialAnswerForm): Interaction? =
+        state.value.pendingInteractions.firstOrNull { it.answerDelivery == form.request.answerDelivery && form.matches(it) }
+
+    /** Replay this receipt over any pending snapshot that began before the response arrived. */
+    private fun replaceFormLocked(current: Interaction, updated: Interaction) {
+        onFormUpdatedLocked(updated)
+        state.update { ui ->
+            ui.withPendingInteractions(ui.pendingInteractions.map { if (it == current) updated else it })
+        }
+    }
+
     fun resolveInteraction(
         interaction: Interaction,
         action: AnswerAction,
         draft: AnswerDraft = AnswerDraft(),
+        expectedHubGen: Long? = null,
     ) {
         val hasReviewedNonBlankPlan = !interaction.plan.isNullOrBlank() && interaction.id in state.value.reviewedPlanIds
         val context = AnswerContext(
@@ -347,18 +414,26 @@ internal class SpatialApprovalAndReviewCoordinator(
         )
         val built = AnswerBuilder.build(interaction, action, draft, context)
         val resolution = built.resolution ?: return
+        val form = if (interaction.hasSpatialAnswerForm) SpatialAnswerForm(interaction) else null
         val resolveKey = SessionReviewPresentation.occurrenceKey(interaction)
         val hubGen: Long
+        val stubGen: Long
         val receiptSeq: Long
         val transport: ChatTransport
         val hubScope: HubScope
         val activeScope: CoroutineScope
         synchronized(hubStorageLock) {
-            if (interaction.isSessionReview && resolveKey in resolvingInteractionCounts) return
+            if (expectedHubGen != null && currentGenLocked() != expectedHubGen) return
+            if (SpatialSwarmBoardModel.isReadOnlySwarmStub(state.value.sessions.firstOrNull { it.key == interaction.sessionKey })) {
+                return
+            }
+            if (interaction.hasSpatialAnswerForm && !formIsCurrentLocked(interaction)) return
+            if ((interaction.isSessionReview || interaction.hasSpatialAnswerForm) && resolveKey in resolvingInteractionCounts) return
             transport = activeChatTransportLocked() ?: return
             hubScope = activeHubScopeLocked() ?: return
             activeScope = activeScopeLocked() ?: defaultScope
             hubGen = currentGenLocked()
+            stubGen = stubGenerationLocked(interaction.sessionKey)
             receiptSeq = ++nextResolveReceiptSeq
             resolvingInteractionCounts[resolveKey] = (resolvingInteractionCounts[resolveKey] ?: 0) + 1
             val snapshot = resolvingInteractionCounts.keys.toSet()
@@ -366,8 +441,31 @@ internal class SpatialApprovalAndReviewCoordinator(
         }
         activeScope.launch {
             try {
+                val blocked = synchronized(hubStorageLock) {
+                    currentGenLocked() != hubGen ||
+                        activeHubScopeLocked() !== hubScope ||
+                        stubGenerationLocked(interaction.sessionKey) != stubGen ||
+                        (interaction.hasSpatialAnswerForm && !formIsCurrentLocked(interaction)) ||
+                        SpatialSwarmBoardModel.isReadOnlySwarmStub(
+                            state.value.sessions.firstOrNull { it.key == interaction.sessionKey },
+                        )
+                }
+                if (blocked) return@launch
                 val outcome = transport.resolveOccurrence(interaction, resolution)
-                if (!outcome.queued) {
+                if (form != null) {
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() != hubGen || activeHubScopeLocked() !== hubScope) return@launch
+                        val current = currentFormLocked(form) ?: return@launch
+                        // Disable every copy of this form as soon as the server locks the answer.
+                        val locked = AnswerDelivery.entries.firstOrNull { it.wire == outcome.status && it.locksAnswer }
+                        if (locked != null) {
+                            replaceFormLocked(current, current.copy(answerDelivery = locked.wire))
+                        } else {
+                            // Remove by id only while the occurrence and the terminal revision still match.
+                            onInteractionResolved(interaction.id, interaction.sessionKey, hubGen, hubScope, transport, activeScope)
+                        }
+                    }
+                } else if (!outcome.queued) {
                     val receipt = SpatialParityCodecs.buildApprovalReceipt(interaction, resolution, outcome)
                     if (receipt != null) {
                         synchronized(hubStorageLock) {
@@ -390,36 +488,64 @@ internal class SpatialApprovalAndReviewCoordinator(
                 throw err
             } catch (err: Exception) {
                 val failure = HubFailure.from(err)
+                val goneRefusal = err is InteractionGoneException || err is CodexAnswerGoneException || failure.status == 410
                 val voiceGateRefusal = OutboundSenderRules.isVoiceGateError(failure.status, failure.code, failure.message)
                 val senderRefusal = OutboundSenderRules.isPermissionSenderError(failure.status, failure.code, failure.message)
                 val shouldResetAck = OutboundSenderRules.isApprovedTextMismatchError(failure.status, failure.code, failure.message) ||
                     OutboundSenderRules.isVoiceLintAckRequiredError(failure.status, failure.code, failure.message)
-                synchronized(hubStorageLock) {
-                    if (currentGenLocked() == hubGen && activeHubScopeLocked() === hubScope) {
-                        val showFailure = receiptSeq >= appliedResolveReceiptSeq
-                        if (showFailure) appliedResolveReceiptSeq = receiptSeq
-                        state.update { current ->
-                            val nextResets = if (shouldResetAck) {
-                                current.interactionAckResetGenerations +
-                                    (resolveKey to ((current.interactionAckResetGenerations[resolveKey] ?: 0) + 1))
-                            } else {
-                                current.interactionAckResetGenerations
-                            }
-                            current.copy(
-                                bannerNotice = if (showFailure) {
-                                    SpatialErrorFormatting.formatUserFacingError(err, current.selectedLanguageTag)
-                                } else current.bannerNotice,
-                                approvalReceipt = if (showFailure) null else current.approvalReceipt,
-                                interactionAckResetGenerations = nextResets,
-                            )
+                val pendingAtFailure = synchronized(hubStorageLock) {
+                    if (currentGenLocked() != hubGen || activeHubScopeLocked() !== hubScope) return@launch
+                    if (form != null) {
+                        val current = currentFormLocked(form) ?: return@launch
+                        if (err is CodexAnswerUnconfirmedException) {
+                            replaceFormLocked(current, current.copy(answerDelivery = AnswerDelivery.Unconfirmed.wire))
                         }
                     }
+                    val showFailure = receiptSeq >= appliedResolveReceiptSeq
+                    if (showFailure) appliedResolveReceiptSeq = receiptSeq
+                    state.update { current ->
+                        val nextResets = if (shouldResetAck) {
+                            current.interactionAckResetGenerations +
+                                (resolveKey to ((current.interactionAckResetGenerations[resolveKey] ?: 0) + 1))
+                        } else {
+                            current.interactionAckResetGenerations
+                        }
+                        current.copy(
+                            bannerNotice = if (showFailure) {
+                                SpatialErrorFormatting.formatUserFacingError(err, current.selectedLanguageTag)
+                            } else current.bannerNotice,
+                            approvalReceipt = if (showFailure) null else current.approvalReceipt,
+                            interactionAckResetGenerations = nextResets,
+                        )
+                    }
+                    state.value.pendingInteractions
                 }
-                if (voiceGateRefusal || senderRefusal) {
+                if (form != null && (goneRefusal || err is InteractionPromptChangedException)) {
+                    // The hub refused this exact question. A refresh can discover its replacement but must never
+                    // resurrect the old prompt or overwrite other cards updated over the socket in the meantime.
+                    val replacement = try {
+                        transport.interactions().firstOrNull {
+                            it.id == interaction.id && it.sessionKey == interaction.sessionKey &&
+                                (it.createdAt != interaction.createdAt || (!goneRefusal && !form.matches(it)))
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    synchronized(hubStorageLock) {
+                        if (currentGenLocked() != hubGen || activeHubScopeLocked() !== hubScope) return@launch
+                        val current = currentFormLocked(form) ?: return@launch
+                        if (replacement != null) replaceFormLocked(current, replacement)
+                        else onInteractionResolved(interaction.id, interaction.sessionKey, hubGen, hubScope, transport, activeScope)
+                    }
+                } else if (goneRefusal || voiceGateRefusal || senderRefusal) {
                     try {
                         val refreshed = transport.interactions()
                         synchronized(hubStorageLock) {
-                            if (currentGenLocked() == hubGen && activeHubScopeLocked() === hubScope) {
+                            if (currentGenLocked() == hubGen && activeHubScopeLocked() === hubScope &&
+                                state.value.pendingInteractions === pendingAtFailure
+                            ) {
                                 state.update { current -> current.withPendingInteractions(refreshed) }
                             }
                         }

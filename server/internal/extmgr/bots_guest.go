@@ -124,6 +124,10 @@ func (h *Manager) botGuestMessage(api botport.Client, set FeishuBotSettings, ev 
 	}
 	mode := set.GroupAccess.Mode.Effective()
 	tools := append([]string(nil), set.GroupAccess.GuestTools...)
+	kbScope := set.groupKBScope(msg.ChatID)
+	if kbScope.Active() {
+		tools = append(tools, "kb_search", "kb_list", "kb_get")
+	}
 	var launcher string
 	if set.Handoff != nil {
 		launcher = set.Handoff.Launcher
@@ -135,7 +139,8 @@ func (h *Manager) botGuestMessage(api botport.Client, set FeishuBotSettings, ev 
 		"chat_id": msg.ChatID, "guest_id": src.ID, "mode": string(mode), "in_thread": inThread,
 	})
 	turn := assistantwire.FeishuGuestTurn{ID: assistantwire.FeishuGuestID(src.ID), ChatID: assistantwire.FeishuChatID(msg.ChatID),
-		Conversation: conv, SenderName: name, Question: question, Tools: tools, Launcher: launcher, ExpiresAt: now.Add(botGuestReplyFor)}
+		Conversation: conv, SenderName: name, Question: question, Tools: tools, KBScopeHash: kbScopeHash(kbScope),
+		Launcher: launcher, ExpiresAt: now.Add(botGuestReplyFor)}
 	if err := h.callAssistantWaiting(assistantwire.MethodFeishuGuest, turn, nil, time.Now().Add(inboundWait), 20*time.Second); err != nil {
 		h.finishGuest(src.ID, "failed")
 		h.logf("bots: guest %s: %v", src.ID, err)
@@ -469,8 +474,8 @@ func (h *Manager) endGuest(ctx context.Context, id, outcome string) error {
 
 // hubHosts is the host of the hub's public URL, the one a guest's reply must not link to.
 func (h *Manager) hubHosts() []string {
-	if h.cfg == nil || h.cfg.PublicURL == "" {
-		return nil
+	if u := h.publicURL(); u != "" {
+		return []string{u}
 	}
-	return []string{h.cfg.PublicURL}
+	return nil
 }

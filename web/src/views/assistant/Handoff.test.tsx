@@ -13,7 +13,7 @@ vi.hoisted(() => {
 
 import { currentLanguage, initI18n, t } from "../../i18n";
 import { when } from "../../lib/format";
-import { getFeedState, loadEarlierFeed, loadFeed, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { getFeedState, loadEarlierFeed, loadFeed, type DisplayLine, type FeedItem, type PlanTask, type TaskPlan } from "../../lib/feed";
 import { handoffFrom } from "../../lib/handoff";
 import { setAgentOpenMode } from "../../lib/agent-open";
 import { BUILTIN_MANAGER, noteConversation, resetManagerChoice } from "../../lib/manager-choice";
@@ -58,11 +58,15 @@ const cards = () => [...host.querySelectorAll<HTMLElement>("[data-handoff-card]"
 
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-    // one to-do's own read, as the hub answers it: the row, or 404 once it is deleted
-    const row = /\/api\/v1\/todos\/([^/?]+)(?:\?|$)/.exec(String(url))?.[1];
+    // one to-do's own read, as the hub answers it: the row, or 404 once it is deleted. W2-S5b tries /tasks first
+    // ({ task } envelope), then the strict N-1 fallback /todos ({ todo } envelope).
+    const taskRow = /\/api\/v1\/tasks\/([^/?]+)(?:\?|$)/.exec(String(url))?.[1];
+    const row = taskRow ?? /\/api\/v1\/todos\/([^/?]+)(?:\?|$)/.exec(String(url))?.[1];
     if (row) {
       const todo = served.find((x) => x.id === decodeURIComponent(row));
-      return todo ? Response.json({ todo }) : Response.json({ error: "not found", code: "todo_not_found" }, { status: 404 });
+      if (todo) return Response.json(taskRow ? { task: todo } : { todo });
+      // A handler-level business 404 (task_not_found) is never route absence; the harness mirrors the hub.
+      return Response.json({ error: "not found", code: taskRow ? "task_not_found" : "todo_not_found" }, { status: 404 });
     }
     return new Response(JSON.stringify(String(url).includes("/todos") ? { todos: served, todo_write_seq: 10 } : String(url).includes("/items") ? { items: [], to_seq: 0 } : {}), { headers: { "Content-Type": "application/json" } });
   }));
@@ -1060,12 +1064,14 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
   // Already active beside "This task no longer exists", and re-read the list without end.
   describe("a task the caught-up list leaves out", () => {
     const listReads = () => vi.mocked(fetch).mock.calls.filter(([url]) => /\/api\/v1\/todos(\?|$)/.test(String(url))).length;
-    const rowReads = (id: string) => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes(`/api/v1/todos/${id}`)).length;
+    const rowReads = (id: string) => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes(`/api/v1/tasks/${id}`) || String(url).includes(`/api/v1/todos/${id}`)).length;
     const hubWith = (rows: Todo[], seq = 10) => vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-      const row = /\/api\/v1\/todos\/([^/?]+)(?:\?|$)/.exec(String(url))?.[1];
+      const taskRow = /\/api\/v1\/tasks\/([^/?]+)(?:\?|$)/.exec(String(url))?.[1];
+      const row = taskRow ?? /\/api\/v1\/todos\/([^/?]+)(?:\?|$)/.exec(String(url))?.[1];
       if (row) {
         const todo = rows.find((x) => x.id === decodeURIComponent(row));
-        return todo ? Response.json({ todo }) : Response.json({ error: "not found", code: "todo_not_found" }, { status: 404 });
+        if (todo) return Response.json(taskRow ? { task: todo } : { todo });
+        return Response.json({ error: "not found", code: taskRow ? "task_not_found" : "todo_not_found" }, { status: 404 });
       }
       // the bounded list: none of these rows, caught up to the cards' writes. A read loop stalls at 40 reads, so it fails
       // the read count below instead of hanging the run.
@@ -1141,7 +1147,7 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
       let answer: (r: Response) => void = () => {};
       hubWith([]);
       const base = vi.mocked(fetch).getMockImplementation()!;
-      vi.mocked(fetch).mockImplementation(async (url) => String(url).includes("/api/v1/todos/pending-task") ? new Promise<Response>((r) => { answer = r; }) : base(url));
+      vi.mocked(fetch).mockImplementation(async (url) => /\/api\/v1\/(?:tasks|todos)\/pending-task/.test(String(url)) ? new Promise<Response>((r) => { answer = r; }) : base(url));
       await show({ id: "pending-ev", conversation, at, kind: "task", ref: "pending-task", todo_write_seq: 10, body: { wake: "active" } }, [], []);
       await settled();
       const [card] = cards();
@@ -1304,6 +1310,113 @@ describe("covered and superseded hand-offs (#21809)", () => {
     expect(handoffLiveBucket({ key: "k1", title: "Covered", wake: "created", covered: true }, state)).toBe("covered");
     expect(handoffLiveBucket({ key: "k2", title: "Superseded", wake: "created", todo: "sup-1", failure: "offline" }, state, new Set(["sup-1"]))).toBe("covered");
     expect(handoffLiveBucket({ key: "k3", title: "Real fail", wake: "created", todo: "fail-1", failure: "offline" }, state, new Set())).toBe("failed");
+  });
+
+  // A start can fail before its to-do is written (#34869: the continuation's snapshot was refused by the database), so
+  // the plan task has no todo_id and nothing for supersededFailedStartTargets to match. The assistant retries it at once
+  // in a new plan; once that retry runs or finishes, the first card is covered, not a red failure left on the head.
+  describe("a failed start without a to-do, retried by a later plan (#34869)", () => {
+    const title = "热上线8795并注册arkconn节点";
+    const refused = 'ERROR: invalid byte sequence for encoding "UTF8": 0x00 (SQLSTATE 22021)';
+    const failedPlan: TaskPlan = {
+      id: "plan-no-todo-failed",
+      conversation,
+      state: "started",
+      created_at: "2026-11-10T08:00:00Z",
+      tasks: [{ title, prompt: "a", cwd: "/example", machine: "example-computer", continues: "t-prev", error: refused }],
+    };
+    const retryPlan = (task: Partial<PlanTask>, extra: Partial<TaskPlan> = {}): TaskPlan => ({
+      id: "plan-no-todo-retry",
+      conversation,
+      state: "started",
+      created_at: "2026-11-10T08:00:07Z",
+      tasks: [{ title: "热上线 8795 并注册 ArkConn 节点。", prompt: "a", cwd: "/example", machine: "example-computer", todo_id: "t-retry", ...task }],
+      ...extra,
+    });
+    async function showRun(plans: TaskPlan[], todos: Todo[], sessions: Session[], shown = plans) {
+      served = todos;
+      await act(async () => {
+        applyCompleteSessions(sessions);
+        await refreshTodos();
+      });
+      for (const p of plans) getFeedState().plans[p.id] = p;
+      const items: FeedItem[] = shown.map((p) => ({ id: `${p.id}-ev`, conversation, at: p.created_at!, kind: "plan", ref: p.id }));
+      await act(async () => root.render(<StrictMode><HandoffFeedRun items={items} /></StrictMode>));
+      await settle();
+    }
+    const segment = (bucket: string) => summaryEl()?.querySelector(`[data-handoff-summary-state="${bucket}"]`)?.textContent;
+
+    it.each([
+      ["running", "working" as const, {}],
+      ["finished", "idle" as const, { done_at: "2026-11-10T08:30:00Z" }],
+    ])("is covered once the retry with the same title is %s: no red failure on the group's head", async (_, state, extra) => {
+      const s = mkSession("s-retry", "Retry Agent", state);
+      const retry = retryPlan({});
+      await showRun([failedPlan, retry], [linked("t-retry", "热上线 8795 并注册 ArkConn 节点。", [s], { plan_id: retry.id, ...extra })], [s]);
+
+      expect(segment("failed")).toBeUndefined();
+      expect(segment("covered")).toBe(t("assistant-tasks.multi_handoff_covered", { count: 1 }));
+      act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+      const failedCard = cards()[0]!;
+      expect(failedCard.querySelector("[data-handoff-failure]")).toBeNull();
+      expect(failedCard.querySelector('[data-handoff-state="covered"]')?.textContent).toContain(
+        t("assistant-tasks.handoff_covered_by", { title: "热上线 8795 并注册 ArkConn 节点。" }),
+      );
+      act(() => failedCard.click());
+      expect(getPanel()).toEqual({ kind: "task", todo: "t-retry" });
+    });
+
+    it("is covered by a retry whose line is in another run, as a single card", async () => {
+      const s = mkSession("s-retry", "Retry Agent", "working");
+      const retry = retryPlan({});
+      await showRun([failedPlan, retry], [linked("t-retry", title, [s], { plan_id: retry.id })], [s], [failedPlan]);
+
+      const [card] = cards();
+      expect(card!.querySelector("[data-handoff-failure]")).toBeNull();
+      expect(card!.querySelector('[data-handoff-state="covered"]')).not.toBeNull();
+    });
+
+    it.each<[string, number, () => { plans: TaskPlan[]; todos: Todo[] }]>([
+      ["no later task has its title", 1, () => {
+        const retry = retryPlan({ title: "Register another node" });
+        return { plans: [failedPlan, retry], todos: [linked("t-retry", "Register another node", [], { plan_id: retry.id })] };
+      }],
+      ["the retry failed to start too, without a to-do", 2, () => ({
+        plans: [failedPlan, retryPlan({ todo_id: undefined, continues: undefined, error: "launcher missing" })],
+        todos: [],
+      })],
+      ["the retry's to-do failed to start", 2, () => {
+        const retry = retryPlan({});
+        return { plans: [failedPlan, retry], todos: [linked("t-retry", title, [], { plan_id: retry.id, start_error: "machine offline", done_at: "2026-11-10T08:00:09Z" })] };
+      }],
+      ["the retry continues another to-do", 1, () => {
+        const retry = retryPlan({ continues: "t-other" });
+        return { plans: [failedPlan, retry], todos: [linked("t-retry", title, [], { plan_id: retry.id })] };
+      }],
+      ["the task with its title ran before it, not after", 1, () => {
+        const earlier = retryPlan({}, { created_at: "2026-11-10T07:59:00Z" });
+        return { plans: [earlier, failedPlan], todos: [linked("t-retry", title, [], { plan_id: earlier.id })] };
+      }],
+    ])("stays a red start failure when %s", async (_, failed, setup) => {
+      const { plans, todos } = setup();
+      await showRun(plans, todos, []);
+
+      expect(segment("failed")).toBe(t("assistant-tasks.multi_handoff_failed", { count: failed }));
+      expect(segment("covered")).toBeUndefined();
+      act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+      const failedCard = cards()[plans.indexOf(failedPlan)]!;
+      expect(failedCard.querySelector("[data-handoff-failure]")).not.toBeNull();
+      expect(failedCard.querySelector('[data-handoff-state="covered"]')).toBeNull();
+    });
+
+    it("stays a red start failure when the task with its title is in another conversation", async () => {
+      const retry = retryPlan({}, { conversation: "another-conversation" });
+      await showRun([failedPlan, retry], [linked("t-retry", title, [], { plan_id: retry.id })], [], [failedPlan]);
+
+      const [card] = cards();
+      expect(card!.querySelector("[data-handoff-failure]")).not.toBeNull();
+      expect(card!.querySelector('[data-handoff-state="covered"]')).toBeNull();
+    });
   });
 
   it.each([
@@ -1576,5 +1689,115 @@ describe("covered and superseded hand-offs (#21809)", () => {
     };
     await show({ id: "ev-solo-spawned", conversation, at, kind: "task", ref: solo.id }, [solo], [w1, s1]);
     expect(cards().map((c) => c.dataset.handoffCard)).toEqual(["example-computer/worker-1"]);
+  });
+
+  it("uses plan placement.session_id, completed_todo links, and Core task.phase under narrow summaries", async () => {
+    const placedWorker: Session = {
+      ...agent,
+      session_id: "81c78c90-1111-4444-8888-1234567890ab",
+      title: "Placed worker",
+      state: "working",
+      status: "working",
+      background_working: true,
+      updated_at: at,
+    };
+    const closedWorker: Session = {
+      ...agent,
+      session_id: "99a1b2c3-2222-4444-8888-1234567890cd",
+      title: "Completed worker",
+      state: "idle",
+      status: "done",
+      completed_todo: { id: "todo_closed_linked", title: "Closed with session" },
+      updated_at: at,
+    };
+    const plan: TaskPlan = {
+      id: "plan-narrow-core",
+      conversation,
+      state: "started",
+      created_at: at,
+      tasks: [
+        {
+          title: "Placed running task", prompt: "run", machine: placedWorker.machine_id, cwd: "/example",
+          todo_id: "todo_placed",
+          placement: { status: "chosen", choice: placedWorker.machine_id, session_id: placedWorker.session_id },
+        },
+        {
+          title: "Unlinked working task", prompt: "run", machine: placedWorker.machine_id, cwd: "/example",
+          todo_id: "todo_phase_working",
+        },
+        {
+          title: "Closed narrow task without session", prompt: "run", machine: placedWorker.machine_id, cwd: "/example",
+          todo_id: "todo_closed_unlinked",
+        },
+        {
+          title: "Closed narrow task with completed_todo", prompt: "run", machine: closedWorker.machine_id, cwd: "/example",
+          todo_id: "todo_closed_linked",
+        },
+      ],
+    };
+    const narrowTodos: Todo[] = [
+      { id: "todo_placed", title: "Placed running task", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, phase: "working", working: { reason: "running" } },
+      { id: "todo_phase_working", title: "Unlinked working task", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, phase: "working", working: { reason: "running", since: at } },
+      { id: "todo_closed_unlinked", title: "Closed narrow task without session", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "done" },
+      { id: "todo_closed_linked", title: "Closed narrow task with completed_todo", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "done" },
+    ];
+    getFeedState().plans[plan.id] = plan;
+    await show({ id: "ev-narrow-core", conversation, at, kind: "plan", ref: plan.id }, narrowTodos, [placedWorker, closedWorker]);
+
+    // Collapsed summary must count 2 working and 2 done (0 starting).
+    expect(host.querySelector('[data-handoff-summary-state="starting"]')).toBeNull();
+    expect(host.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 2));
+    expect(host.querySelector('[data-handoff-summary-state="done"]')?.textContent).toBe(stateCount("done", 2));
+
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    const [placedCard, workingCard, closedUnlinkedCard, closedLinkedCard] = cards();
+
+    // 1. placement.session_id links the card to the live session even without Session.todo.
+    expect(placedCard!.dataset.handoffCard).toBe(`${placedWorker.machine_id}/${placedWorker.session_id}`);
+    expect(placedCard!.querySelector('[data-handoff-state="working"]')?.textContent).toBe(t("lib-state-labels.working"));
+
+    // 2. Narrow working task without any linked session respects Core phase ("Working", not "Starting the agent").
+    expect(workingCard!.querySelector('[data-handoff-state="working"]')?.textContent).toBe(t("lib-state-labels.working"));
+    expect(workingCard!.textContent).not.toContain(t("assistant-tasks.starting_agent"));
+
+    // 3. Closed narrow task with no session in memory shows Done, never "Closed before an Agent started".
+    expect(closedUnlinkedCard!.querySelector('[data-handoff-state="done"]')?.textContent).toBe(TODO_STATUS_INFO.done.label);
+    expect(closedUnlinkedCard!.textContent).not.toContain(t("assistant-tasks.handoff_closed"));
+
+    // 4. Closed narrow task with completed_todo links back to its Agent and shows Done.
+    expect(closedLinkedCard!.dataset.handoffCard).toBe(`${closedWorker.machine_id}/${closedWorker.session_id}`);
+    expect(closedLinkedCard!.querySelector('[data-handoff-state="done"]')?.textContent).toBe(TODO_STATUS_INFO.done.label);
+    expect(closedLinkedCard!.textContent).not.toContain(t("assistant-tasks.handoff_closed"));
+  });
+
+  it("never labels an unenriched narrow failed-start summary as Done", async () => {
+    const plan: TaskPlan = {
+      id: "plan-narrow-failed-start",
+      conversation,
+      state: "started",
+      created_at: at,
+      tasks: [
+        { title: "Idle failed start", prompt: "run", machine: agent.machine_id, cwd: "/example", todo_id: "todo_idle_failed" },
+        { title: "Retry needed start", prompt: "run", machine: agent.machine_id, cwd: "/example", todo_id: "todo_retry_failed" },
+      ],
+    };
+    const narrowFailedTodos: Todo[] = [
+      { id: "todo_idle_failed", title: "Idle failed start", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "idle", idle: { reason: "start_failed", since: at } },
+      { id: "todo_retry_failed", title: "Retry needed start", origin: conversation, plan_id: plan.id, created_at: at, updated_at: at, done_at: at, phase: "needs_you", needs: { kind: "retry" } },
+    ];
+    getFeedState().plans[plan.id] = plan;
+    await show({ id: "ev-narrow-failed", conversation, at, kind: "plan", ref: plan.id }, narrowFailedTodos, []);
+
+    expect(host.querySelector('[data-handoff-summary-state="failed"]')?.textContent).toBe(
+      t("assistant-tasks.multi_handoff_failed", { count: 2 }),
+    );
+    expect(host.querySelector('[data-handoff-summary-state="done"]')).toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
+    const [idleFailedCard, retryFailedCard] = cards();
+    for (const card of [idleFailedCard!, retryFailedCard!]) {
+      expect(card.querySelector('[data-handoff-state="failed"]')?.textContent).toBe(t("lib-state-labels.failed"));
+      expect(card.querySelector('[data-handoff-state="done"]')).toBeNull();
+    }
   });
 });

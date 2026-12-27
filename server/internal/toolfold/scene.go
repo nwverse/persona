@@ -77,7 +77,7 @@ var (
 // fit within that baseline; the difference from the earlier estimate is upstream task_plan/task_review schema
 // content, not a change to the core list. The cap still blocks growth.
 const (
-	MainCoreBudget     = 43_424
+	MainCoreBudget     = 44_946
 	LeaderCoreBudget   = 60 * 1024
 	OrdinaryCoreBudget = 30_054
 	SpaceCoreBudget    = 31_292

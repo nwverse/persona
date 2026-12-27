@@ -29,21 +29,23 @@ type row struct {
 // Tally is the rows that need the owner on one surface, in the order the surface lists them, and the surface's number.
 // The zero Tally is empty, and on no surface.
 type Tally struct {
-	tally []row
-	total RowCount
-	on    Surface
+	tally    []row
+	total    RowCount
+	botHomes RowCount
+	on       Surface
 }
 
-// TallyVisitor is told every row of a tally, then the total.
+// TallyVisitor is told every row of a tally, then the total and how many of the counted rows are bots' open Home Chats.
 type TallyVisitor interface {
 	VisitAgent(agent slot.Slot, why Why, since instant.Instant) // an agent waiting with no card standing for it
 	VisitCard(card slot.Slot, why Why)                          // a card counted by itself, without an agent row
-	VisitAgentByCard(agent, card slot.Slot, why Why)            // an agent its oldest standing card stands for
+	VisitAgentByCard(agent, card slot.Slot, why Why)            // an agent its first card that may stand for it stands for
 	VisitCardUnder(card slot.Slot)                              // a further card of the row told just before
 	VisitTotal(total RowCount)
+	VisitBotHomes(botHomes RowCount)
 }
 
-// Accept tells v every row, then the total.
+// Accept tells v every row, then the total and bot Home Chat count.
 func (t Tally) Accept(v TallyVisitor) {
 	for i := range t.tally {
 		r := &t.tally[i]
@@ -59,6 +61,7 @@ func (t Tally) Accept(v TallyVisitor) {
 		}
 	}
 	v.VisitTotal(t.total)
+	v.VisitBotHomes(t.botHomes)
 }
 
 // On says whether the tally is a surface's rows: what renders one surface's rows refuses another's.
@@ -71,11 +74,13 @@ func (t Tally) On(surface Surface) bool { return t.on == surface && surface != (
 //     card from no session a row of its own; rows go oldest first. Muted agents, quiet tasks' agents and sessions whose
 //     only cards are questions the assistant is still deciding on are listed but not counted; a directory-hidden
 //     session and a card its task's supervisor holds are in no row.
-//   - The Live Activity and Persona Link list an agent by its first card that stands for it, as the cards come, then the
-//     agents waiting in a terminal dialog, in the agents' order; neither folds, nor lists a card from no session. Persona
-//     Link's card is the first one handed to the owner while the agent has one (its summary orders the rows newest first
-//     itself). An agent whose every card its task's supervisor holds is none of theirs, and neither is a quiet task's
-//     agent or a directory-hidden one (Visibility.LeftOut), with its cards.
+//   - The Live Activity and Persona Link list an agent by its first card that may stand for it (stands), as the cards
+//     come, then the agents waiting in a terminal dialog, in the agents' order; neither folds, nor lists a card from no
+//     session. On the Live Activity a card its task's supervisor holds never stands for its agent, so an agent beside
+//     one is listed by its first card that waits for the owner, or as waiting in its terminal when none stands (#38710).
+//     Persona Link's card is the first one handed to the owner while the agent has one (its summary orders the rows
+//     newest first itself). An agent whose every card its task's supervisor holds is none of theirs, and neither is a
+//     quiet task's agent or a directory-hidden one (Visibility.LeftOut), with its cards.
 //   - Persona counts one row per pending owner card on its conversations and quiet tasks' agents (PersonaCards).
 //
 // So one list of agents and cards serves every surface: the caller hands in the quiet and the hidden with the rest. The
@@ -100,7 +105,13 @@ func AgentsNeedsYou(on Surface, agents Agents, cards Cards) Tally {
 // PersonaCards is one row per pending card for the owner on a Persona conversation or a quiet task's agent (D9/D11).
 // The manager can supply the quiet agents it keeps out of the other surfaces as a second list. Each card follows the
 // session that asked it, including when the session folds under another row. Forms count too, and a terminal wait
-// contributes only through its pending card. Sessionless cards belong to the Agents badge.
+// contributes only through its pending card.
+//
+// A card with no asking session (an unattributed connector/MCP call or a `personad ask` outside a terminal) is an
+// owner decision with no conversation to hang it on. It stays in the Agents badge and is additionally homed to the
+// main Persona conversation's Needs-you entry, so the owner sees it where they work; the two surfaces are separate
+// counts and the card is counted once on each (D9/D18). Only owner-held, standing cards qualify: a card the assistant
+// or a supervisor still holds is not yet the owner's.
 func PersonaCards(agents, quiet Agents, cards Cards) Tally {
 	on := SurfacePersonaCards()
 	if len(cards.cards) == 0 {
@@ -115,9 +126,6 @@ func PersonaCards(agents, quiet Agents, cards Cards) Tally {
 			}
 		}
 	}
-	if len(eligible) == 0 {
-		return Tally{on: on}
-	}
 	var rows []row
 	for i := range cards.cards {
 		c := &cards.cards[i]
@@ -128,7 +136,11 @@ func PersonaCards(agents, quiet Agents, cards Cards) Tally {
 			if _, ok := eligible[ref]; ok {
 				rows = append(rows, row{kind: cardRow(), card: c.at, why: WhyNeedsYou()})
 			}
-		}, func() {})
+		}, func() {
+			// No asker: home the owner's sessionless decision to the main Persona conversation. This does not need
+			// an eligible Persona agent in the supplied list, because the card itself is the owner's global item.
+			rows = append(rows, row{kind: cardRow(), card: c.at, why: WhyNeedsYou()})
+		})
 	}
 	return Tally{tally: rows, total: RowCount{rowCount: len(rows)}, on: on}
 }
@@ -170,6 +182,7 @@ func fleetRows(on Surface, agents []Agent, cards []Card) Tally {
 		}
 	}
 	rows := make([]row, 0, fleetBound(agents, cards))
+	botHomes := 0
 	for i := range cards {
 		c := &cards[i]
 		if c.standing == CardStandingDisplayCopy() {
@@ -181,6 +194,9 @@ func fleetRows(on Surface, agents []Agent, cards []Card) Tally {
 				return
 			}
 			markAll(on, agents, marks, ref, markAsked)
+			if agents[j].role == RoleBotHome() {
+				botHomes++
+			}
 			rows = append(rows, row{kind: agentByCardRow(), agent: agents[j].at, card: c.at, why: fleetWhy(on, agents[j], marks[j])})
 		}, func() {})
 	}
@@ -191,10 +207,13 @@ func fleetRows(on Surface, agents []Agent, cards []Card) Tally {
 			m = marks[i]
 		}
 		if a.Counts(on) && a.waitsInItsTerminal() && !m.has(markAsked) && !m.supervisedOnly() {
+			if a.role == RoleBotHome() {
+				botHomes++
+			}
 			rows = append(rows, row{kind: agentRow(), agent: a.at, why: fleetWhy(on, *a, m), since: a.waitingSince()})
 		}
 	}
-	return Tally{tally: rows, total: RowCount{rowCount: len(rows)}}
+	return Tally{tally: rows, total: RowCount{rowCount: len(rows)}, botHomes: RowCount{rowCount: botHomes}}
 }
 
 // fleetBound is the most rows fleetRows can make: one per card with an asker and one per agent the hub says waits.
@@ -232,13 +251,17 @@ func lastCounting(on Surface, agents []Agent, ref agentref.Ref) int {
 	return -1
 }
 
-// stands says whether a card may stand for its agent on the Live Activity or in Persona Link's summary: never a form,
+// stands says whether a card may stand for its agent on the Live Activity or in Persona Link's summary: never a form;
+// on the Live Activity never one its task's supervisor still holds, which is not yet the owner's to answer (#38710);
 // and in Persona Link's only one handed to the owner while the agent has one.
 func stands(on Surface, c *Card, m mark) bool {
-	if c.standing != CardStandingStands() {
+	switch {
+	case c.standing != CardStandingStands():
 		return false
+	case on == SurfaceLiveActivity():
+		return c.holding != HoldingHeldBySupervisor()
 	}
-	return on != SurfaceLink() || c.handed() || !m.has(markHanded)
+	return c.handed() || !m.has(markHanded)
 }
 
 // fleetWhy is a Live Activity or Persona Link row's reason. The Live Activity's rows all wait for the owner (it counts
@@ -337,11 +360,14 @@ func badgeRows(agents []Agent, cards []Card) Tally {
 	}
 	slices.SortStableFunc(rows, func(x, y int) int { return compareInstants(since[x], since[y]) })
 	out := make([]row, 0, len(cards)+len(rows))
-	counted := 0
+	counted, botHomes := 0, 0
 	for _, g := range rows {
 		why := badgeWhy(agents, agentOf[g], own[g])
 		if why.Counted() {
 			counted++
+			if agentOf[g] >= 0 && agents[agentOf[g]].role == RoleBotHome() {
+				botHomes++
+			}
 		}
 		switch {
 		case agentOf[g] < 0:
@@ -355,7 +381,7 @@ func badgeRows(agents []Agent, cards []Card) Tally {
 			}
 		}
 	}
-	return Tally{tally: out, total: RowCount{rowCount: counted}}
+	return Tally{tally: out, total: RowCount{rowCount: counted}, botHomes: RowCount{rowCount: botHomes}}
 }
 
 // compareInstants orders two instants, an unknown one first.

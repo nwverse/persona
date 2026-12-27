@@ -1,8 +1,7 @@
 // Package loadadmit computes how many new execution-agent slots a computer and a fleet can absorb.
-// It is a pure rule layer: callers supply the machine facts they already read from the resource
-// snapshot, the resolved admission floor and the recent-start reservations. Nothing here performs
-// I/O, reads a clock or keeps per-machine state (except the optional process-wide reservation
-// ledger used by the assistant root package).
+// The rule layer takes machine facts, the resolved admission floor and recent-start reservations;
+// it performs no I/O, reads no clock and keeps no per-machine state (apart from the process-wide
+// reservation ledger used by the assistant root package).
 //
 // The dynamic line is deliberately separate from the existing hard admission lines. The hard
 // lines still decide whether a machine is eligible at all; this package only answers how many
@@ -18,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 )
 
 const (
@@ -31,11 +32,11 @@ const (
 	WorkloadHeavy    = "heavy"
 
 	// MemoryLightBytes is the light per-slot memory budget (1 GiB).
-	MemoryLightBytes int64 = GiB
+	MemoryLightBytes int64 = admissionline.SessionMemoryLightBytes
 	// MemoryStandardBytes is the standard per-slot memory budget (2.5 GiB).
-	MemoryStandardBytes int64 = 5 * GiB / 2
+	MemoryStandardBytes int64 = admissionline.SessionMemoryStandardBytes
 	// MemoryHeavyBytes is the heavy per-slot memory budget (6 GiB).
-	MemoryHeavyBytes int64 = 6 * GiB
+	MemoryHeavyBytes int64 = admissionline.SessionMemoryHeavyBytes
 
 	// CPULightCores is the light per-slot CPU budget (0.5 core).
 	CPULightCores = 0.5
@@ -118,6 +119,20 @@ func BudgetFor(workload string) Budget {
 	}
 }
 
+// SessionBudget resolves the memory estimated for one session. A positive override replaces the light and standard
+// defaults; heavy sessions keep their six-gibibyte floor even when the operator configures a smaller override. A nil
+// or non-positive override selects the workload's built-in budget and preserves legacy behavior.
+func SessionBudget(workload string, override *int64) int64 {
+	base := BudgetFor(workload).memoryBytes
+	if override == nil || *override <= 0 {
+		return base
+	}
+	if strings.EqualFold(strings.TrimSpace(workload), WorkloadHeavy) {
+		return max(*override, MemoryHeavyBytes)
+	}
+	return *override
+}
+
 // DefaultMemoryFloor returns the built-in available-memory floor for an OS and whether the
 // machine is the hub's own computer. Callers with a resolved user or window override pass that
 // value in Input.MemoryFloorBytes instead.
@@ -144,6 +159,7 @@ type Input struct {
 	available       int64
 	totalMemory     int64
 	memoryFloor     int64
+	sessionMemory   *int64
 	inFlightMemory  int64
 	reservedMemory  int64
 	swapUsed        int64
@@ -152,6 +168,7 @@ type Input struct {
 	maxSwapPercent  float64
 	diskFree        *int64
 	workload        string
+	external        ExternalReading
 }
 
 // WithOS sets the lowercase OS name ("darwin" selects the 1.5 macOS load target and swap budget).
@@ -178,8 +195,14 @@ func (in Input) WithMemory(available, total int64) Input {
 // WithMemoryFloor sets the resolved floor; zero chooses the OS default and a negative value disables it.
 func (in Input) WithMemoryFloor(v int64) Input { in.memoryFloor = v; return in }
 
+// WithSessionMemory sets the configured per-session memory override; nil keeps the workload default.
+func (in Input) WithSessionMemory(v *int64) Input { in.sessionMemory = v; return in }
+
 // WithReservedMemory sets the already-computed startup reservation.
 func (in Input) WithReservedMemory(v int64) Input { in.inFlightMemory = v; return in }
+
+// WithExternalReading adds an optional heavy-job ramp reservation and may carry a fresh host-memory freeze.
+func (in Input) WithExternalReading(v ExternalReading) Input { in.external = v; return in }
 
 // WithSwap sets raw swap bytes.
 func (in Input) WithSwap(used, total int64) Input { in.swapUsed, in.swapTotal = used, total; return in }
@@ -199,13 +222,15 @@ func (in Input) WithWorkload(v string) Input { in.workload = v; return in }
 // Result is the slot calculation's intermediate values. Unlimited is used for an unknown CPU or
 // disk reading; Total is the number of slots that may newly start.
 type Result struct {
-	memorySlots int
-	cpuSlots    int
-	diskSlots   int
-	swapFactor  float64
-	load1       float64
-	total       int
-	limitedBy   string
+	memorySlots      int
+	cpuSlots         int
+	diskSlots        int
+	swapFactor       float64
+	load1            float64
+	total            int
+	limitedBy        string
+	externalReserved int64
+	hostBlocked      bool
 }
 
 // MemorySlots is the memory-bottleneck slot count.
@@ -226,8 +251,14 @@ func (r Result) Load1() float64 { return r.load1 }
 // Total is the number of new slots supported.
 func (r Result) Total() int { return r.total }
 
-// LimitedBy names the binding resource ("memory", "cpu" or "disk").
+// LimitedBy names the binding resource ("memory", "cpu", "disk" or "host").
 func (r Result) LimitedBy() string { return r.limitedBy }
+
+// ExternalReservedBytes is the heavy-task ramp reservation included in the memory calculation.
+func (r Result) ExternalReservedBytes() int64 { return r.externalReserved }
+
+// HostBlocked reports whether a fresh host/parent memory sample froze new starts.
+func (r Result) HostBlocked() bool { return r.hostBlocked }
 
 // Slots is a shorthand for Evaluate(in).Total().
 func Slots(in Input) int { return Evaluate(in).Total() }
@@ -243,8 +274,8 @@ func Evaluate(in Input) Result {
 	} else if floor < 0 {
 		floor = 0
 	}
-	reserved := max(in.inFlightMemory, in.reservedMemory, 0)
-	mem := MemorySlots(in.available, floor, reserved, budget.memoryBytes)
+	reserved := saturatingAdd(max(in.inFlightMemory, in.reservedMemory, 0), in.external.HeavyReservedBytes())
+	mem := MemorySlots(in.available, floor, reserved, SessionBudget(in.workload, in.sessionMemory))
 
 	load, hasLoad := smoothedLoad(in)
 	cpu := UnlimitedSlots
@@ -277,37 +308,55 @@ func Evaluate(in Input) Result {
 		// combination with a non-positive memory budget.
 		total = 0
 	}
+	hostBlocked := in.external.HostBlocked()
+	if hostBlocked {
+		total, limited = 0, "host"
+	}
 	return Result{memorySlots: mem, cpuSlots: cpu, diskSlots: disk, swapFactor: factor,
-		load1: load, total: total, limitedBy: limited}
+		load1: load, total: total, limitedBy: limited, externalReserved: in.external.HeavyReservedBytes(),
+		hostBlocked: hostBlocked}
 }
 
 // UnlimitedSlots is the sentinel used when a resource does not report a reading.
 const UnlimitedSlots = 1 << 20
 
 // MemorySlots returns floor((available-floor-reserved)/perSlot), clamped at zero. perSlot must be
-// positive; an invalid budget yields zero rather than a division by zero.
+// positive; an invalid budget yields zero rather than a division by zero. Subtraction is staged so extreme
+// reservations or a negative available reading can never underflow into a huge positive slot count.
 func MemorySlots(available, floor, reserved, perSlot int64) int {
-	if perSlot <= 0 {
+	if perSlot <= 0 || available <= max(floor, 0) {
 		return 0
 	}
-	headroom := available - max(floor, 0) - max(reserved, 0)
-	if headroom <= 0 {
+	rem := available - max(floor, 0)
+	reserved = max(reserved, 0)
+	if rem <= reserved {
 		return 0
 	}
-	return int(headroom / perSlot)
+	return int((rem - reserved) / perSlot)
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // CPUSlots returns floor((cores*targetLoad-load)/perSlot), clamped at zero. A nil/unreported load
 // is represented by hasLoad=false in Evaluate; this function always has a numeric load.
 func CPUSlots(cores int, targetLoad, load, perSlot float64) int {
-	if cores <= 0 || perSlot <= 0 || targetLoad <= 0 {
+	if cores <= 0 || !isFinite(targetLoad) || !isFinite(load) || !isFinite(perSlot) || perSlot <= 0 || targetLoad <= 0 {
 		return 0
 	}
 	headroom := float64(cores)*targetLoad - load
-	if headroom <= 0 {
+	if !isFinite(headroom) || headroom <= 0 {
 		return 0
 	}
-	return int(math.Floor(headroom / perSlot))
+	slots := math.Floor(headroom / perSlot)
+	if !isFinite(slots) || slots <= 0 {
+		return 0
+	}
+	if slots >= float64(UnlimitedSlots) {
+		return UnlimitedSlots - 1
+	}
+	return int(slots)
 }
 
 // DiskSlots returns floor(free/10GiB). A nil reading means "not reported" and is unlimited; a
@@ -330,16 +379,27 @@ func SwapPressureFactor(osName string, available, totalMemory, swapUsed, swapTot
 	if totalMemory > 0 && available >= totalMemory/SwapFreeShare {
 		return 1
 	}
-	if maxSwap <= 0 || maxSwap > 100 {
+	if !isFinite(maxSwap) || maxSwap <= 0 || maxSwap > 100 {
 		maxSwap = DefaultMaxSwapPercent
 	}
 	used := swapUsedPercent
+	if math.IsInf(used, 1) {
+		return 0
+	}
+	if !isFinite(used) {
+		used = 0
+	}
 	if used <= 0 && swapTotal > 0 {
-		if strings.EqualFold(strings.TrimSpace(osName), "darwin") && totalMemory > 0 {
+		if swapUsed <= 0 {
+			used = 0
+		} else if strings.EqualFold(strings.TrimSpace(osName), "darwin") && totalMemory > 0 {
 			used = float64(swapUsed) * 100 / (float64(totalMemory) * 0.4)
 		} else {
 			used = float64(swapUsed) * 100 / float64(swapTotal)
 		}
+	}
+	if !isFinite(used) {
+		return 0
 	}
 	if maxSwap <= SwapPressureStartPercent {
 		if used >= maxSwap {
@@ -357,18 +417,15 @@ func SwapPressureFactor(osName string, available, totalMemory, swapUsed, swapTot
 	return math.Max(0, math.Min(1, f))
 }
 
-// SmoothLoad returns the exponential moving average of the last three samples, seeded with the
-// oldest sample and smoothed with alpha 0.5. Samples must be oldest first; non-finite and negative
-// values are ignored. It returns 0 when no usable sample exists.
-func SmoothLoad(samples []float64) float64 {
+func smoothLoad(samples []float64) (float64, bool) {
 	clean := make([]float64, 0, len(samples))
 	for _, v := range samples {
-		if !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
+		if isFinite(v) && v >= 0 {
 			clean = append(clean, v)
 		}
 	}
 	if len(clean) == 0 {
-		return 0
+		return 0, false
 	}
 	if len(clean) > LoadSampleCount {
 		clean = clean[len(clean)-LoadSampleCount:]
@@ -377,14 +434,22 @@ func SmoothLoad(samples []float64) float64 {
 	for _, v := range clean[1:] {
 		ema = 0.5*v + 0.5*ema
 	}
-	return ema
+	return ema, true
+}
+
+// SmoothLoad returns the exponential moving average of the last three samples, seeded with the
+// oldest sample and smoothed with alpha 0.5. Samples must be oldest first; non-finite and negative
+// values are ignored. It returns 0 when no usable sample exists.
+func SmoothLoad(samples []float64) float64 {
+	v, _ := smoothLoad(samples)
+	return v
 }
 
 func smoothedLoad(in Input) (float64, bool) {
-	if len(in.loadSamples) > 0 {
-		return SmoothLoad(in.loadSamples), true
+	if v, ok := smoothLoad(in.loadSamples); ok {
+		return v, true
 	}
-	if in.load1 != nil && !math.IsNaN(*in.load1) && !math.IsInf(*in.load1, 0) {
+	if in.load1 != nil && isFinite(*in.load1) {
 		return math.Max(0, *in.load1), true
 	}
 	return 0, false
@@ -450,21 +515,125 @@ func NormalizeRemote(remote string) string {
 	if r == "" {
 		return ""
 	}
-	if i := strings.Index(r, "://"); i >= 0 {
-		r = r[i+3:]
-		if at := strings.LastIndex(r, "@"); at >= 0 {
-			r = r[at+1:]
+	if scheme, rest, ok := strings.Cut(r, "://"); ok {
+		auth, path, hasSlash := strings.Cut(rest, "/")
+		if at := strings.LastIndex(auth, "@"); at >= 0 {
+			auth = auth[at+1:]
 		}
-	} else if at := strings.Index(r, "@"); at >= 0 {
-		r = r[at+1:]
-	}
-	if i := strings.Index(r, ":"); i > 0 && !strings.Contains(r[:i], "/") {
-		// scp-style SSH remote: host:owner/repo.
-		r = r[:i] + "/" + r[i+1:]
+		auth = stripDefaultRemotePort(scheme, auth)
+		if hasSlash {
+			r = auth + "/" + path
+		} else {
+			r = auth
+		}
+	} else {
+		r = normalizeSchemelessRemote(r)
 	}
 	r = strings.TrimRight(r, "/")
 	r = strings.TrimSuffix(r, ".git")
 	return strings.TrimRight(r, "/")
+}
+
+func normalizeSchemelessRemote(r string) string {
+	first, rest, hasSlash := strings.Cut(r, "/")
+	if open := strings.Index(first, "["); open >= 0 && (open == 0 || first[open-1] == '@') {
+		if closeRel := strings.Index(first[open:], "]"); closeRel > 1 {
+			scpUser := false
+			if open > 0 {
+				user := first[:open-1]
+				scpUser = !isCanonicalAccountPrincipal(user)
+				first = first[open:]
+			}
+			end := closeRel
+			if end+1 < len(first) && first[end+1] == ':' {
+				after := first[end+2:]
+				if scpUser || !hasSlash || !isPortNumber(after) {
+					if after == "" && hasSlash {
+						first = first[:end+1]
+					} else {
+						first = first[:end+1] + "/" + after
+					}
+				}
+			}
+		}
+	} else if colon := strings.Index(first, ":"); colon > 0 {
+		host, after := first[:colon], first[colon+1:]
+		scpUser := false
+		if at := strings.LastIndex(host, "@"); at > 0 {
+			user := host[:at]
+			host = host[at+1:]
+			scpUser = !isCanonicalAccountPrincipal(user)
+		}
+		if scpUser || !hasSlash || !isPortNumber(after) {
+			if after == "" && hasSlash {
+				first = host
+			} else {
+				first = host + "/" + after
+			}
+		} else {
+			first = host + ":" + after
+		}
+	} else if at := strings.LastIndex(first, "@"); at > 0 {
+		first = first[at+1:]
+	}
+	if hasSlash {
+		return first + "/" + rest
+	}
+	return first
+}
+
+func stripDefaultRemotePort(scheme, auth string) string {
+	var def string
+	switch scheme {
+	case "http":
+		def = ":80"
+	case "https":
+		def = ":443"
+	case "ssh":
+		def = ":22"
+	default:
+		return auth
+	}
+	if strings.HasPrefix(auth, "[") {
+		if end := strings.Index(auth, "]"); end > 0 && auth[end+1:] == def {
+			return auth[:end+1]
+		}
+		return auth
+	}
+	if strings.Count(auth, ":") == 1 {
+		return strings.TrimSuffix(auth, def)
+	}
+	return auth
+}
+
+// isCanonicalAccountPrincipal matches the principal digest emitted by
+// workspace.GitNetworkOrigin ("account-" followed by 32 lowercase hex chars).
+func isCanonicalAccountPrincipal(user string) bool {
+	const prefix = "account-"
+	if len(user) != len(prefix)+32 || !strings.HasPrefix(user, prefix) {
+		return false
+	}
+	for i := len(prefix); i < len(user); i++ {
+		c := user[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPortNumber(s string) bool {
+	if len(s) == 0 || len(s) > 5 || s[0] == '0' {
+		return false
+	}
+	port := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		port = port*10 + int(s[i]-'0')
+	}
+	return port >= 1 && port <= 65535
 }
 
 // remoteHasHost reports whether the first path segment is a DNS name, IP address or localhost.
@@ -554,9 +723,9 @@ func ReservationBytes(starts []Start, now time.Time) int64 {
 			continue
 		}
 		if st.memoryBytes > 0 {
-			total += st.memoryBytes
+			total = saturatingAdd(total, st.memoryBytes)
 		} else {
-			total += BudgetFor(st.workload).memoryBytes
+			total = saturatingAdd(total, SessionBudget(st.workload, nil))
 		}
 	}
 	return total
@@ -570,8 +739,19 @@ type Reservations struct {
 	starts map[string][]Start
 }
 
-// Note records one start. An empty machine is ignored.
+// Note records one start using its workload's default memory budget.
 func (r *Reservations) Note(machine, workload string, now time.Time) {
+	r.note(machine, NewStart(machine, workload, now))
+}
+
+// NoteBytes records one start with the exact session budget resolved at admission. A non-positive byte count falls
+// back to the standard workload budget. Keeping the note for the warm-up window prevents concurrent starts from all
+// spending memory that the latest resource sample has not observed yet.
+func (r *Reservations) NoteBytes(machine string, memoryBytes int64, now time.Time) {
+	r.note(machine, NewStart(machine, WorkloadStandard, now).WithMemoryBytes(memoryBytes))
+}
+
+func (r *Reservations) note(machine string, st Start) {
 	if strings.TrimSpace(machine) == "" {
 		return
 	}
@@ -580,7 +760,7 @@ func (r *Reservations) Note(machine, workload string, now time.Time) {
 	if r.starts == nil {
 		r.starts = map[string][]Start{}
 	}
-	r.starts[machine] = append(r.starts[machine], NewStart(machine, workload, now))
+	r.starts[machine] = append(r.starts[machine], st)
 }
 
 // Memory returns the machine's unexpired reservation bytes and prunes expired entries.

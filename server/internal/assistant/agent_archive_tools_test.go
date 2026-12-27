@@ -13,17 +13,17 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func archiveTool(t *testing.T, ft *fleetTest, name string, args map[string]any) (string, error) {
-	t.Helper()
-	return runJSON(t, ft.s, "conv1", name, args)
-}
-
 func blockedDiscoveredCodex(row *proto.Session) {
 	row.Agent, row.SessionID, row.PaneID = "codex", "external-thread", ""
 	row.StartedByPersona = false
 	row.SourceKind, row.SourceInstanceID = "codex_app_server", "discovered-1234"
 	row.Status, row.State = proto.StatusBlocked, proto.StateNeedsYou
 	row.Capabilities = &proto.SessionCapabilities{Read: true}
+}
+
+func archiveTool(t *testing.T, ft *fleetTest, name string, args map[string]any) (string, error) {
+	t.Helper()
+	return runJSON(t, ft.s, "conv1", name, args)
 }
 
 func TestAgentArchiveReadOnlyDiscoveredCodex(t *testing.T) {
@@ -84,12 +84,12 @@ func TestAgentArchiveControllableCodexWait(t *testing.T) {
 func TestAgentArchiveDiscoveredCodexCloseRefused(t *testing.T) {
 	ft, row := closeTestService(t, blockedDiscoveredCodex)
 	setSettings(t, ft.s, func(settings *Settings) { settings.Main = "conv1" })
-	ft.d.machines["mac"].call = func(method string, raw json.RawMessage) (any, error) {
+	ft.d.setArchiveCall(row.MachineID, func(method string, raw json.RawMessage) (any, error) {
 		if method == "session.close" {
 			return nil, &rpc.Error{Code: "codex_read_only", Message: "external owner"}
 		}
 		return nil, nil
-	}
+	})
 	args := map[string]any{"machine": "mac", "session_id": row.SessionID, "close": true}
 	if _, err := archiveTool(t, ft, "agent_archive", args); err == nil || !strings.Contains(err.Error(), "waiting") {
 		t.Fatalf("close: %v", err)
@@ -100,34 +100,6 @@ func TestAgentArchiveDiscoveredCodexCloseRefused(t *testing.T) {
 	}
 	if archivedIDs(t, ft.s)[row.SessionID] || ft.s.nativeArchiveView("mac", row.SessionID) != nil {
 		t.Fatal("refused close changed the archive")
-	}
-}
-
-func TestAgentArchiveDiscoveredCodexGuards(t *testing.T) {
-	for name, edit := range map[string]func(*proto.Session){
-		"queued":     func(row *proto.Session) { row.Queued = []string{"Stop"} },
-		"pane":       func(row *proto.Session) { row.PaneID = "w1:p1" },
-		"ordinary":   func(row *proto.Session) { row.SourceInstanceID = "managed" },
-		"history":    func(row *proto.Session) { row.SourceKind = "codex_history" },
-		"unknown":    func(row *proto.Session) { row.Capabilities = nil },
-		"send":       func(row *proto.Session) { row.Capabilities.Send = true },
-		"interrupt":  func(row *proto.Session) { row.Capabilities.Interrupt = true },
-		"approve":    func(row *proto.Session) { row.Capabilities.Approve = true },
-		"answer":     func(row *proto.Session) { row.Capabilities.AnswerQuestions = true },
-		"terminal":   func(row *proto.Session) { row.Capabilities.Terminal = true },
-		"attach":     func(row *proto.Session) { row.Capabilities.Attach = true },
-		"close":      func(row *proto.Session) { row.Capabilities.Close = proto.Bool(true) },
-		"pending":    func(row *proto.Session) { row.PendingInteractions = 1 },
-		"background": func(row *proto.Session) { row.BackgroundWorking = true },
-	} {
-		t.Run(name, func(t *testing.T) {
-			var row proto.Session
-			blockedDiscoveredCodex(&row)
-			edit(&row)
-			if !agentArchiveBusy(row) {
-				t.Fatal("blocked session lost archive protection")
-			}
-		})
 	}
 }
 

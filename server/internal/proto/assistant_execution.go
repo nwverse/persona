@@ -10,6 +10,13 @@ type AssistantExecution struct {
 	HarnessLabel string             `json:"harness_label,omitempty"`
 	Location     *ExecutionLocation `json:"location,omitempty"`
 
+	// StopCause is the native node’s current stop record when the listing lags behind recovery.
+	StopCause StopCause `json:"stop_cause,omitempty"`
+
+	// RuntimeConnected is evidence from the node that the session's runtime is connected.
+	// Older nodes omit it, so an offline runtime session can still be ambiguous.
+	RuntimeConnected bool `json:"runtime_connected,omitempty"`
+
 	// Mode is how a native Claude process runs when the assistant's claude_interactive setting is on (#10058):
 	// "interactive" (interactive Claude Code) or "print" (claude -p although interactive was asked for, ModeNote
 	// saying why). Empty when the setting is off, and for anything but Claude.
@@ -32,3 +39,22 @@ const (
 	ExecutionStopped  = "stopped"
 	ExecutionOffline  = "offline"
 )
+
+// ExecutionStateForSessionStatus maps a persisted session status to the
+// liveness state the interrupted-turn scan uses. Idle, done and interrupted
+// mean the runtime is no longer generating, so they read as stopped; the legacy
+// mapping left them unknown, which the scan treated as "still alive" and never
+// recovered. Starting is deliberately not folded in: callers apply the row's
+// Starting flag on top of this mapping.
+func ExecutionStateForSessionStatus(status string) string {
+	switch status {
+	case StatusWorking, StatusBlocked:
+		return ExecutionRunning
+	case StatusIdle, StatusDone, StatusInterrupted:
+		return ExecutionStopped
+	case StatusOffline:
+		return ExecutionOffline
+	default:
+		return ExecutionUnknown
+	}
+}

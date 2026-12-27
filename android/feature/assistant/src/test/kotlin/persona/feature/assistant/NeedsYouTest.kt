@@ -155,4 +155,29 @@ class NeedsYouTest {
         ))
         assertEquals(listOf("inbox:mine"), needs.lines.map { it.key })
     }
+
+    @Test fun ordinaryThreeParagraphQuestionKeepsAllParagraphsWhileFlattenedOrcaCardShowsFirstQuestion() {
+        val threeParagraphs = "First paragraph sets the context.\n\nSecond paragraph explains the trade-off.\n\nThird paragraph asks what you prefer?"
+        val ordinary = request("r-ord", "s-ord", kind = "question", title = "Worker").copy(
+            questions = listOf(Question(question = threeParagraphs, options = emptyList())),
+        )
+        val flattenedOrca = request("r-orca", "s-orca", kind = "question", title = "Orca chat").copy(
+            terminalOnly = true,
+            answerIn = "orca",
+            questions = listOf(
+                Question(
+                    question = "1. Which branch?\n• main\n• dev\n\n2. Run tests?\n• Yes\n• No\n\n3. Tag release?\n• Yes\n• No",
+                    options = emptyList(),
+                ),
+            ),
+        )
+        val expectedOrdinary = "First paragraph sets the context. Second paragraph explains the trade-off. Third paragraph asks what you prefer?"
+        val legacy = needsYou(listOf(ordinary, flattenedOrca), emptyList(), AgentPreferences(), emptyList()).lines
+        val bySession = needsYouBySession(needsYouRows(listOf(ordinary, flattenedOrca), emptyList()), emptyList(), emptyList())
+        for (lines in listOf(legacy, bySession)) {
+            val byId = lines.filterIsInstance<NeedsYouLine.Agent>().associateBy { it.requestId }
+            assertEquals(expectedOrdinary, byId.getValue("r-ord").what)
+            assertEquals("1. Which branch?", byId.getValue("r-orca").what)
+        }
+    }
 }

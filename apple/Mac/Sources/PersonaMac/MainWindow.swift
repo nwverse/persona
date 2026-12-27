@@ -192,6 +192,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
             state["placements"] = controller.placementEditorValue()
             state["secondaryLayout"] = controller.secondaryEditorValue()
             state["savedPromptLayout"] = controller.savedPromptEditorValue()
+            state["recommendation"] = controller.recommendationEditorValue()
+            state["timelineLayout"] = controller.timelineEditorValue()
         }
         guard let screen = HostedScreen.make(route.name, controller: controller, state: state) else {
             controller.openWeb(path: route.path)
@@ -229,6 +231,16 @@ final class MainWindow: NSObject, NSWindowDelegate {
     func placementEditorChanged(_ editor: Value) {
         guard current?.name == "settings" else { return }
         current?.set("placements", editor)
+    }
+
+    func recommendationChanged() {
+        guard current?.name == "settings" else { return }
+        current?.set("recommendation", controller.recommendationEditorValue())
+    }
+
+    func timelineLayoutChanged() {
+        guard current?.name == "settings" else { return }
+        current?.set("timelineLayout", controller.timelineEditorValue())
     }
 
     func secondaryLayoutChanged() {
@@ -313,6 +325,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
 
     func sidebarOmissionsChanged(_ keys: [String]) {
         sidebar?.set("sidebarOmitted", .list(keys.map(Value.string)))
+    }
+
+    func sidebarVisibilityChanged(omitted: [String], enabled: [String]) {
+        sidebar?.set("sidebarOmitted", .list(omitted.map(Value.string)))
+        sidebar?.set("sidebarEnabled", .list(enabled.map(Value.string)))
     }
 
     func conversationsChanged(_ projection: Value) {

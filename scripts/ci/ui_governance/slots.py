@@ -54,9 +54,10 @@ def web_paths(web):
 
 
 def rows(data):
-    if (not isinstance(data, dict) or data.keys() - {"slots", "migrations"} or
+    if (not isinstance(data, dict) or data.keys() - {"slots", "migrations", "retirements"} or
             not isinstance(data.get("slots"), list) or not data["slots"]):
-        raise ValueError(f"{PATH}: expected a nonempty slots array and optional migrations")
+        raise ValueError(
+            f"{PATH}: expected a nonempty slots array and optional migrations/retirements")
     keys = ("client", "surface", "adapter")
     for row in data["slots"]:
         if (not isinstance(row, dict) or set(row) != {*keys, "binding"} or
@@ -83,6 +84,68 @@ def migrations(records, paths):
             raise ValueError(f"{PATH}: migration must retire {old} and register {new}")
         moves[old] = new
     return moves
+
+
+RETIREMENT_FIELDS = {"path", "slots", "reason", "issue"}
+RETIREMENT_KEY_FIELDS = ("client", "surface", "adapter", "role", "symbol")
+_ISSUE_REF = re.compile(r"(?:#\d+|/issues/\d+)")
+# The Web conversation-header graph stores caller/child path lists as 7-tuples
+# (client, surface, adapter, role, field, "[]", path) rather than (client, surface, adapter, path, role, symbol).
+WEB_HEADER_PATH_LIST_KEYS = {
+    ("web", "conversation-header", "react", "builders", "callers"),
+    ("web", "conversation-header", "react", "bindings", "children"),
+}
+
+
+def retirement_records(records):
+    """Validate the fail-closed ledger of permanently removed managed slots.
+
+    A migration accounts for a control that moved to a live destination. A retirement is the
+    opposite: the whole owning source is gone for good, so the record must lock the exact slot
+    keys that disappear, justify the removal and name a tracking issue. Structural fields are
+    checked here; the base/merge source-deletion invariants are enforced against Git in
+    ``Catalog.losses`` so a live file can never be de-governed by a ledger entry.
+    """
+    if records is None:
+        return {}
+    if not isinstance(records, list):
+        raise ValueError(f"{PATH}: expected a retirements array")
+    ledger = {}
+    for record in records:
+        if not isinstance(record, dict) or set(record) != RETIREMENT_FIELDS:
+            raise ValueError(f"{PATH}: retirement must have exactly path, slots, reason and issue")
+        old = record["path"]
+        if not isinstance(old, str) or not valid_source(old):
+            raise ValueError(f"{PATH}: retirement path must be a canonical production source")
+        reason, issue = record["reason"], record["issue"]
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{PATH}: retirement {old} requires a non-empty reason")
+        if not isinstance(issue, str) or not issue.strip() or not _ISSUE_REF.search(issue):
+            raise ValueError(f"{PATH}: retirement {old} requires a tracking issue reference")
+        raw_keys = record["slots"]
+        if not isinstance(raw_keys, list) or not raw_keys:
+            raise ValueError(f"{PATH}: retirement {old} must lock at least one slot key")
+        keys = []
+        for key in raw_keys:
+            if not isinstance(key, dict) or set(key) != set(RETIREMENT_KEY_FIELDS):
+                raise ValueError(
+                    f"{PATH}: retirement {old} slot must name client, surface, adapter, role and symbol")
+            values = tuple(key[field] for field in RETIREMENT_KEY_FIELDS)
+            if any(not isinstance(value, str) or not value.strip() for value in values):
+                raise ValueError(f"{PATH}: retirement {old} has an empty slot key {key!r}")
+            if values[3] not in ROLES:
+                raise ValueError(f"{PATH}: retirement {old} uses unknown role {values[3]!r}")
+            client, surface, adapter, role, symbol = values
+            if values in WEB_HEADER_PATH_LIST_KEYS:
+                keys.append((client, surface, adapter, role, symbol, "[]", old))
+            else:
+                keys.append((client, surface, adapter, old, role, symbol))
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"{PATH}: duplicate slot key in retirement {old}")
+        if old in ledger:
+            raise ValueError(f"{PATH}: duplicate retirement record for {old}")
+        ledger[old] = (tuple(sorted(keys)), reason.strip(), issue.strip())
+    return ledger
 
 
 class Catalog:
@@ -152,6 +215,7 @@ class Catalog:
         if self.roles.keys() & set(self.placements.values()):
             raise ValueError(f"{PATH}: ambiguous placement binding")
         self.migrations = migrations(data.get("migrations", []), self.source_paths)
+        self.retirements = retirement_records(data.get("retirements"))
 
     def location(self, path, symbol):
         """Distinguish two suppliers with the same name in different declared roles."""
@@ -180,6 +244,15 @@ class Catalog:
         """A declaration already in the parent cannot authorize another retirement."""
         return dict(sorted(self.migrations.items() - base.migrations.items()))
 
+    def retirements_from(self, base):
+        """Retirement paths absent from the parent ledger.
+
+        A record keyed by a path the parent already retired is inherited history and can never
+        authorize a new deletion, even if its prose is edited in this change.
+        """
+        return {path: record for path, record in self.retirements.items()
+                if path not in base.retirements}
+
     def host_entries(self, path, replacement):
         """Substitute only the source field, never a role, symbol, caller prop or client."""
         for entry in self.entries:
@@ -197,6 +270,27 @@ class Catalog:
         removed = self.entries - candidate.entries
         problems = []
         paths = self.source_paths
+        # Clean up a manifest symbol that is absent from both the trusted base and merged sources.
+        # This cannot authorize deleting a live control in the same change (present in `before`),
+        # nor introducing a new control while dropping its registration (present in `after`).
+        stale = set()
+        for entry in removed:
+            if (len(entry) != 6 or entry[4] not in ROLES or before is None or after is None):
+                continue
+            path, name = entry[3], entry[5]
+            prior, current = before.get(path), after.get(path)
+            if (not isinstance(prior, bytes) or not prior.strip()
+                    or not isinstance(current, bytes) or not current.strip()
+                    or path.endswith(".html")):
+                continue
+            prior_symbols = {part for token in tokens(prior.decode("utf-8", "replace"))
+                             for part in token[0].split(".")}
+            current_symbols = {part for token in tokens(current.decode("utf-8", "replace"))
+                               for part in token[0].split(".")}
+            parts = set(name.split("."))
+            if not (parts <= prior_symbols) and not (parts <= current_symbols):
+                stale.add(entry)
+        removed.difference_update(stale)
         for old, new in candidate.moves_from(self).items():
             prior = (before or {}).get(old)
             source = (after or {}).get(new)
@@ -228,6 +322,35 @@ class Catalog:
                     problems.append(f"{label} missing source bindings {sorted(missing)}")
                     continue
                 removed.difference_update(self.host_entries(old, old))
+        for old, (keys, reason, issue) in candidate.retirements_from(self).items():
+            # A ledger entry only retires slots that really disappear with a deleted source.
+            # The record's reason/issue are audited at parse time; they name why and the tracker.
+            label = f"{PATH}: retirement {old} ({issue}: {reason})"
+            record_problems = []
+            prior = (before or {}).get(old)
+            # The merge snapshot must name the path: None means the blob is gone, while a bytes
+            # payload (even empty) means the file still exists and cannot be de-governed by a ledger.
+            if after is None or old not in after:
+                record_problems.append(f"{label} requires the merged source snapshot to verify deletion")
+            elif after[old] is not None:
+                record_problems.append(
+                    f"{label} source still exists in the merge; a ledger entry cannot ungovern a live file")
+            if not isinstance(prior, bytes) or not prior.strip():
+                record_problems.append(f"{label} requires a non-empty source in the base tree")
+            unknown = [entry for entry in keys if entry not in self.entries]
+            if unknown:
+                record_problems.append(f"{label} locks slot(s) absent from the base catalog {unknown}")
+            else:
+                still_declared = [entry for entry in keys if entry in candidate.entries]
+                if still_declared:
+                    record_problems.append(
+                        f"{label} locks slot(s) still registered in the merge {still_declared}")
+            if record_problems:
+                problems.extend(record_problems)
+                continue
+            # Every locked key is a real base entry that is gone and whose owner file is deleted;
+            # subtract exactly those entries so an under-claim still leaves the rest as losses.
+            removed.difference_update(set(keys))
         return problems + [f"{PATH}: removed managed slot {' / '.join(entry)}" for entry in sorted(removed)]
 
 

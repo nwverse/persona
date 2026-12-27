@@ -12,26 +12,34 @@ import (
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func continuationEnv(t *testing.T, backend string) (*threadEnv, Store) {
+	t.Helper()
+	var store Store
+	if backend == "database" {
+		store = taskRecoveryDatabase(t)
+	}
+	return newThreadEnv(t, store), store
+}
 
 func TestContinuationStopsAndReleasesLiveAgent(t *testing.T) {
 	for _, backend := range []string{"memory", "database"} {
 		t.Run(backend, func(t *testing.T) {
-			var store Store
-			if backend == "database" {
-				store = taskRecoveryDatabase(t)
-			}
-			e := newThreadEnv(t, store)
+			e, _ := continuationEnv(t, backend)
 			ctx := context.Background()
 			todo, err := e.s.createTaskTodo(ctx, "Ship the fix", "Keep this task's notes.", "m1", "", "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/box/agent01", "")
 			brief, err := e.s.ensureTaskBrief(ctx, todoNow(e.s, todo.ID))
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
+			e.f.beforeNodeCall(DeviceSessionStart, func(ctx context.Context, _ DeviceCall) error {
+				if owner, ok := e.s.taskOf(ctx, "box", "agent01"); !ok || owner.ID != todo.ID {
+					t.Errorf("predecessor lost its task before the replacement answered")
+				}
+				return nil
+			})
 			if _, err := e.s.toolTaskPlan(ctx, "m1", continuesArgs(todo.ID)); err != nil {
 				t.Fatal(err)
 			}
@@ -71,6 +79,75 @@ func TestContinuationStopsAndReleasesLiveAgent(t *testing.T) {
 	}
 }
 
+func TestContinuationUnknownStartKeepsPredecessor(t *testing.T) {
+	e := newThreadEnv(t, nil)
+	ctx := t.Context()
+	todo, err := e.s.createTaskTodo(ctx, "Continue work", "Check the previous result", "m1", "", "")
+	mustDo(t, err)
+	e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/box/agent01", "")
+	e.f.setFailStart(context.DeadlineExceeded)
+	_, err = e.s.toolTaskPlan(ctx, "m1", continuesArgs(todo.ID))
+	mustDo(t, err)
+	waitFor(t, "unconfirmed start", func() bool {
+		h := e.s.latestTodoContextHandoff(ctx, todo.ID)
+		return e.s.taskStarting.Load() == 0 && h != nil && h.DeliveryStatus == handoffDeliveryUnknown
+	})
+	if owner, ok := e.s.taskOf(ctx, "box", "agent01"); !ok || owner.ID != todo.ID || owner.StartError != "" {
+		t.Fatalf("unknown start lost the predecessor or became retryable: %+v", todoNow(e.s, todo.ID).Agents)
+	}
+	if starts := e.f.started(); len(starts) != 1 {
+		t.Fatalf("unknown start dispatched %d times", len(starts))
+	}
+	next := PlanTask{ReuseTodo: todo.ID, Continues: todo.ID}
+	if _, err := e.s.takeTodoForTask(ctx, "next-plan", "m1", &next); err == nil {
+		t.Fatal("another plan could dispatch before the previous start was confirmed")
+	}
+	assertOneStopFor(t, e.todoEnv, "agent01")
+}
+
+func TestContinuationDeferredActivation(t *testing.T) {
+	for _, tc := range []struct {
+		status  string
+		sendErr error
+	}{
+		{handoffDeliveryAccepted, nil},
+		{handoffDeliveryRejected, &rpc.Error{Code: "mcp_start_failed", Message: "activation rejected"}},
+		{handoffDeliveryUnknown, &rpc.Error{Code: "peer_unconfirmed", Message: "answer lost", Data: json.RawMessage(`{"delivered":"unknown"}`)}},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			s, f := newQuietService(t)
+			prepareDeferredAgy(f)
+			f.setSessions("box", proto.Session{SessionID: "agent01", Agent: "agy", Launcher: "agy", Status: proto.StatusWorking, PermissionMode: "bypassPermissions"})
+			todo, err := s.createTaskTodo(t.Context(), "Continue the investigation", "", "conv1", "", "")
+			mustDo(t, err)
+			mustDo(t, s.linkTodoAgentWithSourceAllowingDone(t.Context(), todo.ID, "box", "agent01", "previous", "/code/app", "agy", "", "manual", "", false))
+			f.beforeNodeCall(DeviceSessionSend, func(context.Context, DeviceCall) error {
+				if _, ok := findActiveLinkedAgent(todoNow(s, todo.ID), "box", "agent01"); !ok {
+					t.Error("released the predecessor before the first prompt")
+				}
+				return tc.sendErr
+			})
+			planAgyLeaderWith(t, s, func(task map[string]any) {
+				task["continues"], task["continues_why"] = todo.ID, "Continue the same work"
+			})
+			waitFor(t, "Companion activation", func() bool { return s.taskStarting.Load() == 0 })
+			h := s.latestTodoContextHandoff(t.Context(), todo.ID)
+			got := todoNow(s, todo.ID)
+			if h == nil || string(h.DeliveryStatus) != tc.status || len(f.started()) != 1 || len(got.Agents) != 2 {
+				t.Fatalf("handoff = %+v, agents = %+v, starts = %d", h, got.Agents, len(f.started()))
+			}
+			if got.Agents[0].active() != (tc.status != handoffDeliveryAccepted) ||
+				got.Agents[1].active() != (tc.status != handoffDeliveryRejected) ||
+				(got.StartError != "") != (tc.status == handoffDeliveryRejected) {
+				t.Fatalf("activation %s: links = %+v, start error = %q", tc.status, got.Agents, got.StartError)
+			}
+			if tc.status == handoffDeliveryUnknown && len(agyCallSessions(f, deviceSessionStop)) != 1 {
+				t.Fatal("stopped the replacement after an unknown activation")
+			}
+		})
+	}
+}
+
 func TestContinuationKeepsAnAgentNowWorkingOnAnotherTodo(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	agent := TodoAgent{MachineID: "box", SessionID: "agent01"}
@@ -105,23 +182,15 @@ func TestContinuationKeepsAnAgentNowWorkingOnAnotherTodo(t *testing.T) {
 func TestContinuationReopensClosedTodo(t *testing.T) {
 	for _, backend := range []string{"memory", "database"} {
 		t.Run(backend, func(t *testing.T) {
-			var store Store
-			if backend == "database" {
-				store = taskRecoveryDatabase(t)
-			}
-			e := newThreadEnv(t, store)
+			e, store := continuationEnv(t, backend)
 			ctx := context.Background()
 			todo, err := e.s.createTaskTodo(ctx, "Follow up the fix", "Original notes", "m1", "", "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/box/agent01", "")
 			e.stoppedAgent01()
 			e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`)
 			brief, err := e.s.ensureTaskBrief(ctx, todoNow(e.s, todo.ID))
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			if _, err := e.s.toolTaskPlan(ctx, "m1", continuesArgs(todo.ID)); err != nil {
 				t.Fatal(err)
 			}
@@ -135,9 +204,7 @@ func TestContinuationReopensClosedTodo(t *testing.T) {
 			}
 			if store != nil {
 				loaded := newThreadEnv(t, store)
-				if err := loaded.s.ensureTodosLoaded(ctx); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, loaded.s.ensureTodosLoaded(ctx))
 				if got := todoNow(loaded.s, todo.ID); got.DoneAt != nil || got.ReopenedAt == nil {
 					t.Fatalf("reopen did not persist: %+v", got)
 				}
@@ -152,9 +219,7 @@ func TestContinuationStopFailureDoesNotSplitOrReleaseTodo(t *testing.T) {
 		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	e.f.retireErr = errors.New("stop refused")
 	result, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_x"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	if !strings.Contains(result, "stop refused") {
 		t.Fatalf("stop failure was not reported: %q", result)
 	}
@@ -186,24 +251,44 @@ func TestContinuationUnknownComputerDoesNotPermitReplacement(t *testing.T) {
 	putTodo(e.s, Todo{ID: "todo_x", Title: "Ship the fix", Origin: "m1",
 		Agents: []TodoAgent{{MachineID: "unknown", SessionID: "agent01"}}})
 	res, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_x"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	// Continuing from machine "unknown" onto "box" is a cross-machine handoff, so task_plan waits for owner Start.
 	planID := planIDRe.FindString(res)
 	if planID == "" || !strings.Contains(res, "nothing has started") {
 		t.Fatalf("expected cross-machine continuation card before Start, got: %q", res)
 	}
 	started, err := e.s.startPlan(ownerStart(context.Background()), planID, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	if len(started.Tasks) != 1 || !strings.Contains(started.Tasks[0].Error, "cannot confirm") || todoCount(e.s) != 1 || len(e.f.starts) != 0 {
 		t.Fatalf("an unconfirmed predecessor permitted a replacement: %+v", started.Tasks)
 	}
 	if todoNow(e.s, "todo_x").Agents[0].ReleasedAt != nil {
 		t.Fatal("unknown predecessor was released without confirmation")
 	}
+}
+
+func startCodexPredecessor(t *testing.T, e *threadEnv, readonly bool) (PlanTask, *TaskPlan) {
+	t.Helper()
+	ctx := t.Context()
+	e.f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
+	e.f.ownModels = true
+	first := readonlyTestTask("bypassPermissions")
+	first.Launcher, first.Goal, first.ExpectMinutes = "codex", "Find and fix the failure", 10
+	if !readonly {
+		first.Readonly, first.Goal = false, "Implement a fix, then verify it"
+	}
+	_, err := e.s.toolTaskPlan(ctx, "m1", readonlyTaskArgs(t, first))
+	mustDo(t, err)
+	original := planOf(t, e.s, "m1")
+	if !readonly && original.State == planOpen {
+		original, err = e.s.startPlan(ctx, original.ID, nil, false)
+		mustDo(t, err)
+	}
+	id := original.Tasks[0].TodoID
+	waitFor(t, "original agent", func() bool { return len(todoNow(e.s, id).Agents) == 1 })
+	old := todoNow(e.s, id).Agents[0]
+	e.sessions("box", proto.Session{SessionID: old.SessionID, Agent: "codex", Status: proto.StatusWorking})
+	return first, original
 }
 
 func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
@@ -215,18 +300,8 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e := newThreadEnv(t, nil)
 			ctx := context.Background()
-			e.f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
-			e.f.ownModels = true
-			first := readonlyTestTask("bypassPermissions")
-			first.Launcher, first.Goal, first.ExpectMinutes = "codex", "Find and fix the failure", 10
-			if _, err := e.s.toolTaskPlan(ctx, "m1", readonlyTaskArgs(t, first)); err != nil {
-				t.Fatal(err)
-			}
-			original := planOf(t, e.s, "m1")
+			first, original := startCodexPredecessor(t, e, true)
 			id := original.Tasks[0].TodoID
-			waitFor(t, "original read-only agent", func() bool { return len(todoNow(e.s, id).Agents) == 1 })
-			old := todoNow(e.s, id).Agents[0]
-			e.sessions("box", proto.Session{SessionID: old.SessionID, Agent: "codex", Status: proto.StatusWorking})
 			if closed {
 				e.must("PATCH", "/api/v1/todos/"+id, `{"done":true}`)
 			}
@@ -240,9 +315,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			}
 			next.Permission = "bypassPermissions"
 			res, err := e.s.toolTaskPlan(ctx, "m1", readonlyTaskArgs(t, next))
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			if len(e.f.starts) != 1 || len(e.f.stopped) != 0 {
 				t.Fatalf("planning changed running Agents: %s", res)
 			}
@@ -250,13 +323,9 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 				t.Fatal("planning reopened the to-do before Start")
 			}
 			plan, err := e.s.startPlan(ownerStart(ctx), planIDRe.FindString(res), nil, false)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			waitFor(t, "writable replacement on original to-do", func() bool { return len(todoNow(e.s, id).Agents) == 2 })
-			e.f.mu.Lock()
-			starts := append([]map[string]any(nil), e.f.starts...)
-			e.f.mu.Unlock()
+			starts := e.f.started()
 			if len(starts) != 2 || starts[0]["permission_mode"] != "plan" || starts[1]["permission_mode"] != "bypassPermissions" {
 				t.Fatalf("Codex permission transition: %+v", starts)
 			}
@@ -285,9 +354,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			if spawn.IsError {
 				t.Fatalf("the writable replacement could not spawn: %+v", spawn.Content)
 			}
-			e.f.mu.Lock()
-			starts = append([]map[string]any(nil), e.f.starts...)
-			e.f.mu.Unlock()
+			starts = e.f.started()
 			if len(starts) != 3 || starts[2]["permission_mode"] != "bypassPermissions" {
 				t.Fatalf("continuation child did not inherit the current assignment: %+v", starts)
 			}
@@ -309,9 +376,7 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 			if spawn.IsError {
 				t.Fatalf("the replacement could not spawn after main handovers: %+v", spawn.Content)
 			}
-			e.f.mu.Lock()
-			starts = append([]map[string]any(nil), e.f.starts...)
-			e.f.mu.Unlock()
+			starts = e.f.started()
 			if len(starts) != 4 || starts[3]["permission_mode"] != "bypassPermissions" {
 				t.Fatalf("handovers lost the current continuation assignment: %+v", starts)
 			}
@@ -322,32 +387,10 @@ func TestReadonlyCodexContinuationBecomesWritableOnSameTodo(t *testing.T) {
 func TestContinuationAfterMainHandoverRetiresFormerConversationBinding(t *testing.T) {
 	for _, backend := range []string{"memory", "database"} {
 		t.Run(backend, func(t *testing.T) {
-			var store Store
-			if backend == "database" {
-				store = taskRecoveryDatabase(t)
-			}
-			e := newThreadEnv(t, store)
+			e, _ := continuationEnv(t, backend)
 			ctx := context.Background()
-			e.f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
-			e.f.ownModels = true
-			first := readonlyTestTask("bypassPermissions")
-			first.Launcher, first.Goal, first.ExpectMinutes = "codex", "Implement a fix, then verify it", 10
-			first.Readonly, first.Permission = false, "bypassPermissions"
-			if _, err := e.s.toolTaskPlan(ctx, "m1", readonlyTaskArgs(t, first)); err != nil {
-				t.Fatal(err)
-			}
-			original := planOf(t, e.s, "m1")
-			if original.State == planOpen {
-				started, startErr := e.s.startPlan(ctx, original.ID, nil, false)
-				if startErr != nil {
-					t.Fatal(startErr)
-				}
-				original = started
-			}
+			first, original := startCodexPredecessor(t, e, false)
 			id := original.Tasks[0].TodoID
-			waitFor(t, "the former main conversation's agent", func() bool { return len(todoNow(e.s, id).Agents) == 1 })
-			old := todoNow(e.s, id).Agents[0]
-			e.sessions("box", proto.Session{SessionID: old.SessionID, Agent: "codex", Status: proto.StatusWorking})
 			if moved := e.s.handOverMainTasks(ctx, "m1", "m2"); moved != 1 {
 				t.Fatalf("main handover moved %d tasks", moved)
 			}
@@ -357,16 +400,12 @@ func TestContinuationAfterMainHandoverRetiresFormerConversationBinding(t *testin
 			next.Readonly, next.Permission = true, "plan"
 			next.Continues, next.ContinuesWhy = id, "Continue the same work with read-only verification."
 			next.Prompt = "Verify the fix without changing files."
-			if _, err := e.s.toolTaskPlan(ctx, "m2", readonlyTaskArgs(t, next)); err != nil {
-				t.Fatal(err)
-			}
+			_, err := e.s.toolTaskPlan(ctx, "m2", readonlyTaskArgs(t, next))
+			mustDo(t, err)
 			plan := planOf(t, e.s, "m2")
 			if plan.State == planOpen {
-				started, startErr := e.s.startPlan(ctx, plan.ID, nil, false)
-				if startErr != nil {
-					t.Fatal(startErr)
-				}
-				plan = started
+				plan, err = e.s.startPlan(ctx, plan.ID, nil, false)
+				mustDo(t, err)
 			}
 			waitFor(t, "the read-only replacement after the handover", func() bool { return len(todoNow(e.s, id).Agents) == 2 })
 			previous, err := e.s.loadPlan(ctx, original.ID)
@@ -381,9 +420,7 @@ func TestContinuationAfterMainHandoverRetiresFormerConversationBinding(t *testin
 			if spawn.IsError {
 				t.Fatalf("the read-only continuation could not spawn: %+v", spawn.Content)
 			}
-			e.f.mu.Lock()
-			starts := append([]map[string]any(nil), e.f.starts...)
-			e.f.mu.Unlock()
+			starts := e.f.started()
 			if len(starts) != 3 || starts[2]["permission_mode"] != "plan" {
 				t.Fatalf("the former conversation's writable assignment escaped into the child: %+v", starts)
 			}
@@ -395,13 +432,23 @@ func TestContinuationFailedStartRetriesCurrentAssignment(t *testing.T) {
 	for _, backend := range []string{"memory", "database"} {
 		for _, entry := range []string{"http", "mcp"} {
 			t.Run(backend+"/"+entry, func(t *testing.T) {
-				var store Store
-				if backend == "database" {
-					store = taskRecoveryDatabase(t)
-				}
-				e := newThreadEnv(t, store)
+				e, store := continuationEnv(t, backend)
 				ctx := context.Background()
 				id, originalID, plan := failedWritableCodexContinuation(t, e)
+				failed := todoNow(e.s, id)
+				old := failed.Agents[0]
+				if owner, ok := e.s.taskOf(ctx, old.MachineID, old.SessionID); !ok || owner.ID != id || !old.active() {
+					t.Fatalf("rejected replacement left no owner: start error %q, predecessor %+v", failed.StartError, old)
+				}
+				if h := e.s.latestTodoContextHandoff(ctx, id); h == nil || h.DeliveryStatus != handoffDeliveryRejected {
+					t.Fatalf("missing rejection: %+v", h)
+				}
+				if store != nil {
+					loaded := newThreadEnv(t, store)
+					if owner, ok := loaded.s.taskOf(ctx, old.MachineID, old.SessionID); !ok || owner.ID != id || owner.StartError == "" {
+						t.Fatal("reloading the failed start lost the predecessor or failure reason")
+					}
+				}
 				if entry == "http" {
 					w := e.do(http.MethodPost, "/api/v1/todos/"+id+"/retry", "")
 					if w.Code != http.StatusOK {
@@ -414,19 +461,21 @@ func TestContinuationFailedStartRetriesCurrentAssignment(t *testing.T) {
 					}
 				}
 				waitFor(t, "the continuation retry to link", func() bool {
-					e.f.mu.Lock()
-					starts := len(e.f.starts)
-					e.f.mu.Unlock()
+					starts := len(e.f.started())
 					current := todoNow(e.s, id)
-					return starts == 3 && current.DoneAt == nil && len(current.Agents) == 2
+					return starts == 3 && current.DoneAt == nil && len(current.Agents) == 2 && e.s.taskStarting.Load() == 0
 				})
-				e.f.mu.Lock()
-				starts := append([]map[string]any(nil), e.f.starts...)
-				e.f.mu.Unlock()
+				starts := e.f.started()
 				if got := starts[2]["permission_mode"]; got != "bypassPermissions" {
 					t.Fatalf("retry permission = %v, want the current writable assignment", got)
 				}
 				current := todoNow(e.s, id)
+				if current.Agents[0].active() || !current.Agents[1].active() {
+					t.Fatalf("retry did not transfer ownership: %+v", current.Agents)
+				}
+				if h := e.s.latestTodoContextHandoff(ctx, id); h == nil || h.DeliveryStatus != handoffDeliveryAccepted {
+					t.Fatalf("missing acceptance after retry: %+v", h)
+				}
 				if current.PlanID != originalID || current.PlanID == plan.ID {
 					t.Fatalf("retry rewrote the historical plan: %+v; current plan %s", current, plan.ID)
 				}
@@ -440,31 +489,17 @@ func TestContinuationFailedStartRetriesCurrentAssignment(t *testing.T) {
 func failedWritableCodexContinuation(t *testing.T, e *threadEnv) (string, string, *TaskPlan) {
 	t.Helper()
 	ctx := context.Background()
-	e.f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
-	e.f.ownModels = true
-	first := readonlyTestTask("bypassPermissions")
-	first.Launcher, first.Goal, first.ExpectMinutes = "codex", "Find and fix the failure", 10
-	if _, err := e.s.toolTaskPlan(ctx, "m1", readonlyTaskArgs(t, first)); err != nil {
-		t.Fatal(err)
-	}
-	original := planOf(t, e.s, "m1")
+	first, original := startCodexPredecessor(t, e, true)
 	id := original.Tasks[0].TodoID
-	waitFor(t, "the original continuation fixture agent", func() bool { return len(todoNow(e.s, id).Agents) == 1 })
-	old := todoNow(e.s, id).Agents[0]
-	e.sessions("box", proto.Session{SessionID: old.SessionID, Agent: "codex", Status: proto.StatusWorking})
 	next := first
 	next.Readonly, next.Permission = false, "bypassPermissions"
 	next.Continues, next.ContinuesWhy = id, "Diagnosis is complete; implement the requested fix."
 	next.Prompt = "Implement the fix and verify it by writing a temporary marker."
 	res, err := e.s.toolTaskPlan(ctx, "m1", readonlyTaskArgs(t, next))
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.f.failStart = errors.New("replacement failed")
+	mustDo(t, err)
+	e.f.setFailStart(errors.New("replacement failed"))
 	plan, err := e.s.startPlan(ownerStart(ctx), planIDRe.FindString(res), nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	waitFor(t, "the continuation start failure", func() bool {
 		current := todoNow(e.s, id)
 		if current.DoneAt == nil || current.StartError == "" {
@@ -474,11 +509,46 @@ func failedWritableCodexContinuation(t *testing.T, e *threadEnv) (string, string
 		// The failure becomes visible before the async start releases its takeover claim; a retry in that gap is a no-op.
 		return e.s.taskStarting.Load() == 0 && err == nil && failed.Tasks[0].Error != ""
 	})
-	e.f.failStart = nil
+	e.f.setFailStart(nil)
 	if current := todoNow(e.s, id); current.PlanID != original.ID {
 		t.Fatalf("fixture changed the historical plan: %+v", current)
 	}
 	return id, original.ID, plan
+}
+
+// The failed continuation's start had opened session late, which the node knows by the handoff's id. A retry adopts it
+// while it runs, and once it has stopped starts one Agent under a fresh op id. Either replaces the predecessor.
+func TestContinuationRetryAdoptsOrReplacesConfirmedSession(t *testing.T) {
+	for _, late := range []proto.Session{
+		{SessionID: "late", Agent: "codex", Status: proto.StatusWorking},
+		{SessionID: "late", Agent: "codex", Status: proto.StatusOffline, Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true}},
+	} {
+		e := newThreadEnv(t, nil)
+		id, _, _ := failedWritableCodexContinuation(t, e)
+		before, handoff := len(e.f.started()), e.s.latestTodoContextHandoff(t.Context(), id)
+		e.sessions("box", late)
+		e.f.answerNode(proto.MethodStartStatus, func(_ string, raw json.RawMessage) (any, error) {
+			if !strings.Contains(string(raw), string(handoff.ID)) {
+				return proto.StartStatus{State: proto.StartStatusUnknown}, nil
+			}
+			return proto.StartStatus{State: proto.StartStatusStarted, SessionID: "late"}, nil
+		})
+		_, err := e.s.retryTask(t.Context(), id)
+		mustDo(t, err)
+		queueSettle(t, e.s)
+		todo, starts := todoNow(e.s, id), e.f.started()[before:]
+		if len(todo.Agents) != 2 || todo.Agents[0].active() || !todo.Agents[1].active() {
+			t.Fatalf("%s: expected a single replacement: %+v", late.Status, todo.Agents)
+		}
+		target, adopt := todo.Agents[1].SessionID, late.Status == proto.StatusWorking
+		if adopt != (target == "late") || adopt && len(starts) != 0 ||
+			!adopt && (len(starts) != 1 || starts[0]["op_id"] == nil || starts[0]["op_id"] == string(handoff.ID)) {
+			t.Fatalf("%s: replacement %s after starts %v; the handoff is %s", late.Status, target, starts, handoff.ID)
+		}
+		if h := e.s.latestTodoContextHandoff(t.Context(), id); h == nil || h.DeliveryStatus != handoffDeliveryAccepted || h.TargetSession.String() != target {
+			t.Fatalf("%s: the replacement was not recorded: %+v", late.Status, h)
+		}
+	}
 }
 
 func TestContinuationTakeoverHoldPreventsConcurrentReplacement(t *testing.T) {
@@ -507,13 +577,9 @@ func TestLegacyContinuationCardRebindsAtStart(t *testing.T) {
 	plan := &TaskPlan{ID: "legacy-plan", Conversation: "m1", State: planOpen,
 		Tasks: []PlanTask{{Title: "Continue the fix", Prompt: "Verify the fix", Machine: "box", Cwd: "/code/app",
 			Readonly: true, Continues: "todo_x", ContinuesWhy: "Follow-up verification"}}}
-	if err := e.s.savePlan(ctx, plan); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, e.s.savePlan(ctx, plan))
 	started, err := e.s.startPlan(ctx, plan.ID, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	newAgentOn(t, e, "todo_x")
 	if started.Tasks[0].TodoID != "todo_x" || todoCount(e.s) != 1 {
 		t.Fatalf("legacy card created a second to-do: %+v", started.Tasks[0])

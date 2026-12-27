@@ -10,20 +10,23 @@ import { collaborationAgentName, isMarked, markId, providerAgent, sessionAgent }
 import { roleMention } from "../../lib/collaboration-role-reads";
 import { useCollaborationRole } from "../../lib/use-collaboration-role";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
-import { field, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { isSettledDispatchedFeed } from "../../lib/dispatched-feed";
+export { isSettledDispatchedFeed, isSettledDispatchedTodo, planTaskTodo } from "../../lib/dispatched-feed";
 import { startFailureCardLine } from "../../lib/start-failure";
-import { interruption, isSupersededFailedStart, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
+import { failedToStart, interruption, isSupersededFailedStart, todoStatus, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
 import { stateOf, when } from "../../lib/format";
-import { stateName, waitName } from "../../lib/state-labels";
+import { stateName, waitName, type StateName } from "../../lib/state-labels";
 import { ensureTodo, taskSessionLookup, useStore, type State } from "../../lib/store";
 import { PHONE, useMedia } from "../../lib/viewport";
 import type { BackgroundFoldCategory } from "../../lib/main-chat-fold";
 import { completedInternalCardReview } from "../../lib/internal-card-review";
 import { inboxForwardFallback } from "../../lib/message-source";
 import type { ChatLine } from "../../lib/turns";
-import type { Session } from "../../lib/types";
+import type { Session, StatusMarkState } from "../../lib/types";
 import { cx, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { rowLoading } from "../../ui/row-loading";
 import { StatusMark } from "../../ui/StatusMark";
 import { ROLE_ACTIVITY_CHIP, ROLE_ACTIVITY_ROW, ROLE_ACTIVITY_SURFACE, RoleActivityContent } from "../chat/CollaborationHeader";
 import { t } from "../../i18n";
@@ -34,6 +37,8 @@ const LazyInboxForwardGroup = lazy(() => import("./InboxForwardGroup").then((m) 
 const LazyInboxForwardLine = lazy(() => import("./InboxForwardGroup").then((m) => ({ default: m.InboxForwardLine })));
 // The action and its strings load only for a task that has a report.
 const LazyTaskResultStatus = lazy(() => import("./TaskResultStatus").then((m) => ({ default: m.TaskResultStatus })));
+// The role-pipeline launch receipt loads only when collaboration_roles is on and the task has a role_pipeline.
+const LazyPipelineLaunchReceipt = lazy(() => import("./PipelineLaunchReceipt"));
 
 /** How the Agent came to the task (a `task` feed item's `wake`): started for it (New), running already when the task
  *  took it over (Already active), or closed and resumed by the hand-off's message (Resumed). A plan can start a new Agent (Started)
@@ -120,6 +125,43 @@ export function lastActive(session: Pick<Session, "activity_at" | "updated_at"> 
   return words ? t("assistant-tasks.handoff_last_active", { when: words }) : undefined;
 }
 
+/** Presentation for a narrow Core Task summary row when its live Agent session is not in memory yet. */
+function narrowPhaseLook(todo: Todo): { mark: StatusMarkState; word: string; wordState: string; tone?: string; since?: string } | undefined {
+  if (todo.phase === undefined) return undefined;
+  if (failedToStart(todo)) {
+    return { mark: "error", word: stateName("failed"), wordState: "failed", tone: "font-medium text-red", since: todo.idle?.since };
+  }
+  switch (todo.phase) {
+    case "working": {
+      if (todo.working?.reason === "starting") return undefined;
+      if (todo.working?.reason === "reviewing") {
+        return { mark: "working", word: todoStatusLabel(todo, "follow_up"), wordState: "working", since: todo.working.since };
+      }
+      if (todo.working?.reason === "background") {
+        return { mark: "working", word: stateName("waiting"), wordState: "working", since: todo.working.since };
+      }
+      return { mark: "working", word: stateName("working"), wordState: "working", since: todo.working?.since };
+    }
+    case "needs_you":
+      return { mark: "needs_you", word: stateName("needs_you"), wordState: "needs_you", tone: "font-medium text-status-needs-ink" };
+    case "pending_review":
+      return { mark: "needs_you", word: todoStatusLabel(todo, "follow_up"), wordState: "needs_you", tone: "font-medium text-status-needs-ink" };
+    case "waiting":
+      return { mark: "idle", word: todoStatusLabel(todo, todoStatus(todo)), wordState: "waiting" };
+    case "idle": {
+      const r = todo.idle?.reason;
+      if (!r || r === "not_started") return undefined;
+      if (r === "queued") return { mark: "idle", word: stateName("queued"), wordState: "queued", since: todo.idle?.since };
+      if (r === "start_failed") return { mark: "error", word: stateName("failed"), wordState: "error", tone: "font-medium text-red", since: todo.idle?.since };
+      const st = todoStatus(todo);
+      const stateKey: StateName = st === "unread" ? "unread" : r === "computer_offline" ? "offline" : "idle";
+      return { mark: st === "unread" ? "unread" : r === "computer_offline" ? "offline" : "idle", word: stateName(stateKey), wordState: stateKey, since: todo.idle?.since };
+    }
+    default:
+      return undefined;
+  }
+}
+
 /** `row`: one row of a hand-off group's card (HandoffGroup.tsx), no card of its own, its open arrow on hover. */
 export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; row?: boolean; carriedOver?: boolean }) {
   const { mid, sid, todo, failure, wake } = handoff;
@@ -171,8 +213,10 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   // and "running already" only beside its Agent: on a closed or deleted task it read as the task's state.
   const fromBefore = (wake === "active" && agent) || wake === "continuation";
   const badge = !carriedOver && !covered && !closed && !handoff.ended && fromBefore ? t(`assistant-tasks.handoff_wake_${wake}`) : undefined;
+  const hasRolePipeline = Boolean(rolesEnabled && todoItem?.role_pipeline);
   const open = () => {
-    if (agent) openAgent(agent.mid, agent.sid);
+    if (hasRolePipeline && todo) openTask(todo);
+    else if (agent) openAgent(agent.mid, agent.sid);
     else if (covered && coveredTargetId) openTask(coveredTargetId);
     else if (todo) openTask(todo);
   };
@@ -183,8 +227,9 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   // a turn the model service cut off, while the task is open: the card says so with why (the row in Needs you continues it)
   const cut = !closed ? interruption(session) : undefined;
   const phone = useMedia(PHONE);
-  const fallbackAt = (session || closed || linkedAgent?.released_at)
-    ? [todoItem?.done_at, linkedAgent?.released_at, todoItem?.updated_at, linkedAgent?.linked_at]
+  const narrowPhase = !session && todoItem ? narrowPhaseLook(todoItem) : undefined;
+  const fallbackAt = (session || closed || linkedAgent?.released_at || narrowPhase)
+    ? [todoItem?.done_at, linkedAgent?.released_at, narrowPhase?.since, todoItem?.updated_at, linkedAgent?.linked_at]
       .find((ts): ts is string => Boolean(ts && Number.isFinite(Date.parse(ts))))
     : undefined;
   const active = lastActive(session, Date.now(), phone) ?? (fallbackAt ? lastActive({ updated_at: fallbackAt }, Date.now(), phone) : undefined);
@@ -222,6 +267,12 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
       wordState = state;
       if (state === "needs_you") wordTone = "font-medium text-status-needs-ink";
       sub = <span className="min-w-0 truncate">{time}</span>;
+    } else if (narrowPhase) {
+      mark = <StatusMark state={narrowPhase.mark} size="sm" label={false} />;
+      word = narrowPhase.word;
+      wordState = narrowPhase.wordState;
+      if (narrowPhase.tone) wordTone = narrowPhase.tone;
+      sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
     } else {
       // linked, its session not in yet: the state column says what the "Started" chip used to (D1, "Starting")
       word = t("assistant-tasks.starting_agent");
@@ -244,8 +295,24 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     word = stateName("failed");
     wordTone = "font-medium text-red";
     sub = <span data-handoff-failure className="min-w-0 break-words text-red">{startFailureCardLine(failure, interactive)}</span>;
+  } else if (todoItem && failedToStart(todoItem)) {
+    mark = errorMark;
+    word = stateName("failed");
+    wordState = "failed";
+    wordTone = "font-medium text-red";
+    sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
   } else if (handoff.ended) {
-    sub = <span className="min-w-0 truncate text-ink-3">{todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone")}</span>;
+    // Narrow Core task summaries omit `agents`; a closed summary row without an attached agent in memory must not claim
+    // "Closed before an Agent started" when the task completed normally — show its closed outcome instead.
+    if (todoItem && todoItem.phase !== undefined && todoItem.agents === undefined) {
+      mark = doneMark;
+      word = todoStatusLabel(todoItem, "done");
+      wordState = "done";
+      finished = true;
+      sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
+    } else {
+      sub = <span className="min-w-0 truncate text-ink-3">{todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone")}</span>;
+    }
   } else if (handoff.checking) {
     // its own read is on the way: no claim yet
   } else if (handoff.waitingPrerequisites) {
@@ -263,6 +330,12 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     word = queued ? stateName("queued") : undefined;
     wordState = queued ? "queued" : undefined;
     sub = placement ? <span className="min-w-0 break-words">{placement}</span> : null;
+  } else if (narrowPhase) {
+    mark = <StatusMark state={narrowPhase.mark} size="sm" label={false} />;
+    word = narrowPhase.word;
+    wordState = narrowPhase.wordState;
+    if (narrowPhase.tone) wordTone = narrowPhase.tone;
+    sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
   } else {
     word = reason === "rest" ? stateName("not_started") : t("assistant-tasks.starting_agent");
     wordState = reason === "rest" ? "not_started" : "starting";
@@ -272,7 +345,16 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
       badge={badge && <span data-handoff-wake={wake} className="shrink-0 rounded-chip bg-field px-1.5 py-px text-submeta font-medium whitespace-nowrap text-ink-2">{badge}</span>}
       chip={binding && <span data-handoff-binding data-role-activity-binding={rolesEnabled || undefined} title={binding} className={ROLE_ACTIVITY_CHIP}>{binding}</span>}
       meta={(carriedOver || !result) && sub}
-      extra={handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
+      extra={(handoff.quotaNote || hasRolePipeline) && (
+        <>
+          {handoff.quotaNote && <span className="break-words text-label text-ink-2">{handoff.quotaNote}</span>}
+          {hasRolePipeline && todoItem && (
+            <Suspense fallback={null}>
+              <LazyPipelineLaunchReceipt todo={todoItem} />
+            </Suspense>
+          )}
+        </>
+      )}
       status={word && <span data-handoff-state={wordState} className={cx("max-w-[40%] shrink-0 truncate text-label", wordTone)}>{word}</span>}
       trailing={interactive && (
         <span data-handoff-slot className="flex size-5 shrink-0 items-center justify-center">
@@ -323,54 +405,65 @@ export const HANDOFF_COLLAPSE_MIN = 2;
  *  item into a consecutive run keeps the user's toggle without leaking across conversations or tests. */
 export const HandoffGroupStateContext = createContext<Map<string, boolean> | null>(null);
 
-/** The to-do plan task i ran on: its todo_id, or, once a later plan continued that to-do and cleared it (#11854), the
- *  one it continued or reused, else the one only this task can have made (the to-do keeps the plan it came from). A
- *  task that failed to start keeps none: its card says why. */
-export function planTaskTodo(plan: TaskPlan, i: number, todos: Todo[]): string | undefined {
-  const task = plan.tasks[i];
-  if (!task) return undefined;
-  if (task.todo_id) return task.todo_id;
-  if (task.error || plan.state !== "started") return undefined;
-  if (task.continues || task.reuse_todo) return task.continues || task.reuse_todo;
-  const bare = plan.tasks.filter((x) => !x.todo_id && !x.error && !x.continues && !x.reuse_todo);
-  const held = new Set(plan.tasks.map((x) => x.todo_id || x.continues || x.reuse_todo).filter(Boolean));
-  const made = todos.filter((x) => x.plan_id === plan.id && !held.has(x.id));
-  return bare.length === 1 && made.length === 1 ? made[0]!.id : undefined;
-}
-
 export type BackgroundFoldLine = Extract<ChatLine, { kind: "supervision" }> & { foldCategory: BackgroundFoldCategory };
+
+/** One server-folded background activity placeholder (`KindFold(scope="background")`). */
+export type ServerBackgroundFoldLine = Extract<ChatLine, { kind: "background_fold" }>;
 
 /** One completed routed internal card-review exchange, aggregated with its consecutive peers. */
 export type InternalReviewLine = Extract<ChatLine, { kind: "segment" }>;
 
-/** A member of an inline fold group: a classified background round or an aggregated completed card review. */
-export type FoldGroupLine = BackgroundFoldLine | InternalReviewLine;
+/** A member of an inline fold group: client background round, server background fold, or completed card review. */
+export type FoldGroupLine = BackgroundFoldLine | InternalReviewLine | ServerBackgroundFoldLine;
+
+/** An automatic context-rollover divider (`AutoFreshSegmentNotice`). */
+export type AutoSectionDisplayLine = Extract<DisplayLine, { kind: "auto_section" }>;
+
+/** One chronological member inside a unified heterogeneous background fold group. */
+export type BackgroundFoldEntry =
+  | { kind: "chat"; id: string; line: BackgroundFoldLine | InternalReviewLine }
+  | { kind: "server_fold"; id: string; line: ServerBackgroundFoldLine }
+  | { kind: "feed"; id: string; item: FeedItem }
+  | AutoSectionDisplayLine;
 
 /** Explicit aggregation eligibility supplied by the chat host (it knows the timeline mode and fold switches). */
 export interface GroupAssistantOptions {
   /** Allow consecutive completed internal card-review segments to join the background fold group. False in Leader
    *  Full log or when inline background folding is off; the single per-card review bar still renders either way. */
   internalReviews?: boolean;
-  /** Ids anchoring a failed outbox bubble before them (`outbox.placeFailed` `before` keys). A fold run must not extend
-   *  across such an anchor, or the bubble is rendered before an earlier member and time order breaks. Applied to every
-   *  fold kind, not just reviews. */
+  /** Coalesce automated background feed notices (`isInboxAutoForward` and non-owner-answer `sentByPersona` routed
+   *  receipts), settled dispatched task/plan strips following background rounds, and automatic context-rollover
+   *  dividers (`sectionKind === "auto"`) into inline background fold groups. True only when inline background folding
+   *  is active; false in Leader legacy / Full log or when folding is off. */
+  coalesceBackground?: boolean;
+  /** Live plans map for checking whether a `plan` feed item is already settled (no open Start card / deferred task). */
+  plans?: Readonly<Record<string, TaskPlan>>;
+  /** Live to-do rows used to verify a dispatched task/plan's real-time terminal settlement. Without them a dispatched
+   *  strip cannot be proven settled and stays fail-visible (#36137). */
+  todos?: readonly Todo[];
+  /** Ids anchoring a failed bubble before them (`outbox.placeFailed` / `outbox.placeUndelivered` `before` keys). A
+   *  fold run must not extend across such an anchor, or the bubble is rendered before an earlier member and time order
+   *  breaks. Applied to every fold kind, not just reviews. */
   failedAnchorIds?: ReadonlySet<string>;
   /** Review segment ids that are fail-visible or unconfirmed after the projection cleared their marker (emptyResponse /
    *  cut) or sit next to an error line. They stay standalone with their retry/error affordances. */
   blockedReviewIds?: ReadonlySet<string>;
 }
 
-/** A homogeneous fold-group member list: one kind per group so supervision rounds and card reviews never merge. */
-export type FoldGroupLines = readonly BackgroundFoldLine[] | readonly InternalReviewLine[];
+/** Unified heterogeneous fold-group member list across server folds, client background rounds, and internal reviews. */
+export type FoldGroupLines = readonly FoldGroupLine[];
 
 export type GroupedDisplayLine =
   | DisplayLine
   | { kind: "handoff_run"; id: string; items: FeedItem[] }
   | { kind: "inbox_forward_run"; id: string; items: FeedItem[] }
-  | { kind: "background_group"; id: string; lines: FoldGroupLines };
+  | { kind: "background_group"; id: string; lines: FoldGroupLines; entries?: readonly BackgroundFoldEntry[] };
 
 const isBackgroundFoldRound = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: BackgroundFoldLine } =>
   d.kind === "chat" && d.line.kind === "supervision" && d.line.foldCategory !== undefined;
+
+const isServerBackgroundFold = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: ServerBackgroundFoldLine } =>
+  d.kind === "chat" && d.line.kind === "background_fold";
 
 const isInternalReviewDisplay = (d: DisplayLine, opts: GroupAssistantOptions): d is Extract<DisplayLine, { kind: "chat" }> & { line: InternalReviewLine } =>
   opts.internalReviews === true
@@ -386,11 +479,30 @@ export const isMainHandover = (item: FeedItem) => item.kind === "task" && item.b
 
 /** Whether a feed item is an inbox auto-forward audit notice (`recordTodoForwardAudit`, `todo_forward_status`). */
 export function isInboxAutoForward(item: FeedItem): boolean {
-  if (!sentByPersona(item)) return false;
-  if (field(item, "todo_forward_status")) return true;
-  const text = field(item, "text") ?? "";
-  return text.startsWith("Inbox auto-forward (");
+  return isInboxAutoForwardFeed(item);
 }
+
+/** Whether a feed item is an automated background routing/auto-forward receipt eligible to coalesce into an inline
+ *  background fold group. Strictly excludes user-authored routed messages, owner answer relays (`relay === "answer"`),
+ *  failed/fallback/unconfirmed Inbox delivery audits, and non-routed cards (plans, tasks, decisions, notices, errors). */
+export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
+  if (!sentByPersona(item) || item.body?.relay === "answer") return false;
+  if (isInboxAutoForwardFeed(item) && !isConfirmedInboxAutoForward(item)) return false;
+  return true;
+}
+
+const isAutomatedFeedDisplay = (d: DisplayLine): d is Extract<DisplayLine, { kind: "feed" }> =>
+  d.kind === "feed" && isAutomatedBackgroundFeed(d.item);
+
+const isSettledDispatchedDisplay = (
+  d: DisplayLine,
+  plans?: Readonly<Record<string, TaskPlan>>,
+  todos?: readonly Todo[],
+): d is Extract<DisplayLine, { kind: "feed" }> =>
+  d.kind === "feed" && isSettledDispatchedFeed(d.item, plans, todos);
+
+const isAutoRolloverDisplay = (d: DisplayLine): d is AutoSectionDisplayLine =>
+  d.kind === "auto_section" && d.sectionKind === "auto";
 
 /** A promoted source already describes that fallback. Keep receipts without a matching task and Inbox event. */
 function withoutDuplicateInboxForwards(lines: readonly DisplayLine[]): readonly DisplayLine[] {
@@ -406,49 +518,95 @@ function withoutDuplicateInboxForwards(lines: readonly DisplayLine[]): readonly 
     || !represented.has(JSON.stringify([row.item.ref, field(row.item, "inbox_item")]))) : lines;
 }
 
-/** Coalesces consecutive background fold rounds (bridging empty day dividers), eligible internal card reviews,
- *  plan/task cards, and inbox auto-forward notices. */
+/** Coalesces consecutive background fold rounds, server KindFold(scope="background") placeholders, completed internal
+ *  card reviews, automated feed notices, and auto-section dividers (bridging empty day dividers) into one unified
+ *  heterogeneous fold row, plus plan/task cards and standalone inbox auto-forward notices. */
 export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAssistantOptions = {}): GroupedDisplayLine[] {
   const lines = withoutDuplicateInboxForwards(input);
   const out: GroupedDisplayLine[] = [];
   // Same call text as the original supervision-only guard: widened here with the explicit host eligibility so the
   // background fold's existing conditional item keeps its source condition (Core UI governance compares it).
-  const isBackgroundFoldDisplay = (d: DisplayLine): d is Extract<DisplayLine, { kind: "chat" }> & { line: FoldGroupLine } =>
-    isBackgroundFoldRound(d) || isInternalReviewDisplay(d, opts);
+  const isBackgroundFoldDisplay = (d: DisplayLine): boolean =>
+    isBackgroundFoldRound(d)
+    || isServerBackgroundFold(d)
+    || isInternalReviewDisplay(d, opts)
+    || (opts.coalesceBackground === true && (isAutomatedFeedDisplay(d) || isAutoRolloverDisplay(d)));
+  const skipDays = (from: number) => {
+    let k = from, lastDay: DisplayLine | undefined;
+    while (k < lines.length && lines[k]!.kind === "day") lastDay = lines[k++]!;
+    return { k, lastDay, next: lines[k] };
+  };
   let i = 0;
   while (i < lines.length) {
     const cur = lines[i]!;
     if (isBackgroundFoldDisplay(cur)) {
-      const curKind = cur.line.kind; // "supervision" | "segment": runs never mix kinds
-      const isReview = curKind === "segment";
-      const grouped: FoldGroupLine[] = [cur.line];
       let j = i + 1;
       let bridgedDay: DisplayLine | undefined;
+      const entries: BackgroundFoldEntry[] = [];
+      const groupLines: FoldGroupLine[] = [];
+      let bgCount = 0;
+      let serverFoldCount = 0;
+      let reviewCount = 0;
+      let feedCount = 0;
+      let sectionCount = 0;
+      let allInboxForward = true;
+      const addEntry = (d: DisplayLine) => {
+        if (isBackgroundFoldRound(d)) {
+          entries.push({ kind: "chat", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          bgCount++;
+          allInboxForward = false;
+        } else if (isServerBackgroundFold(d)) {
+          entries.push({ kind: "server_fold", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          serverFoldCount++;
+          allInboxForward = false;
+        } else if (isInternalReviewDisplay(d, opts)) {
+          entries.push({ kind: "chat", id: d.id, line: d.line });
+          groupLines.push(d.line);
+          reviewCount++;
+          allInboxForward = false;
+        } else if (isAutomatedFeedDisplay(d)) {
+          entries.push(d);
+          feedCount++;
+          if (!isInboxAutoForward(d.item)) allInboxForward = false;
+        } else if (opts.coalesceBackground === true && isSettledDispatchedDisplay(d, opts.plans, opts.todos)) {
+          entries.push(d);
+          feedCount++;
+          allInboxForward = false;
+        } else if (isAutoRolloverDisplay(d)) {
+          entries.push(d);
+          sectionCount++;
+          allInboxForward = false;
+        }
+      };
+      addEntry(cur);
       while (j < lines.length) {
-        let k = j, lastDay: DisplayLine | undefined;
-        while (k < lines.length && lines[k]!.kind === "day") lastDay = lines[k++]!;
-        const next = lines[k];
-        if (!next || !isBackgroundFoldDisplay(next)) break;
-        // Never merge across kinds (background round vs card review): doing so would combine counts and swallow the
-        // day divider between them. The kind check runs before consuming the member or the skipped day.
-        if (next.line.kind !== curKind) break;
-        // A failed outbox bubble anchored to a later member must stay before that member, so the run breaks here for
-        // every fold kind and the anchored member starts its own row/group. The first member may carry the anchor: its
-        // bubbles are emitted ahead of the whole group, which is still chronological.
-        if (opts.failedAnchorIds?.has(next.line.id)) break;
-        grouped.push(next.line);
+        const { k, lastDay, next } = skipDays(j);
+        const continues = Boolean(
+          next && (
+            isBackgroundFoldDisplay(next)
+            || (opts.coalesceBackground === true && isSettledDispatchedDisplay(next, opts.plans, opts.todos))
+          ),
+        );
+        if (!next || !continues) break;
+        if (next.kind === "chat" && opts.failedAnchorIds?.has(next.line.id)) break;
+        addEntry(next);
         if (lastDay) bridgedDay = lastDay;
         j = k + 1;
       }
-      // A lone card review must keep its exact standalone SegmentView row (with retry/error affordances); only a run
-      // of two or more reviews becomes a fold group. Background rounds always fold as before.
-      const singletonReview = isReview && grouped.length < 2;
+      const pureSameDayInboxForward = allInboxForward && !bridgedDay && bgCount === 0 && serverFoldCount === 0 && reviewCount === 0 && sectionCount === 0;
+      const singletonReview = !(bgCount > 0 || serverFoldCount > 0 || reviewCount >= 2
+        || (reviewCount > 0 && (feedCount > 0 || sectionCount > 0))
+        || (feedCount >= 2 && !pureSameDayInboxForward));
       if (!singletonReview) {
-        // The same-kind invariant above makes this a homogeneous member list for the renderer's union type.
-        const homogeneous = isReview
-          ? grouped as InternalReviewLine[]
-          : grouped as BackgroundFoldLine[];
-        out.push({ kind: "background_group", id: cur.line.id, lines: homogeneous });
+        const needsEntries = feedCount > 0 || sectionCount > 0 || serverFoldCount > 0 || (reviewCount > 0 && bgCount > 0);
+        out.push({
+          kind: "background_group",
+          id: groupLines[0]?.id ?? entries[0]!.id,
+          lines: groupLines,
+          ...(needsEntries ? { entries } : {}),
+        });
         if (bridgedDay && j < lines.length && lines[j]!.kind !== "day") out.push(bridgedDay);
         i = j;
         continue;
@@ -471,11 +629,11 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
         continue;
       }
     }
-    if (cur.kind === "feed" && isInboxAutoForward(cur.item)) {
+    if (cur.kind === "feed" && isInboxAutoForward(cur.item) && isConfirmedInboxAutoForward(cur.item)) {
       let j = i + 1;
       while (j < lines.length) {
         const next = lines[j]!;
-        if (next.kind === "feed" && isInboxAutoForward(next.item)) j++;
+        if (next.kind === "feed" && isInboxAutoForward(next.item) && isConfirmedInboxAutoForward(next.item)) j++;
         else break;
       }
       if (j - i >= 2) {
@@ -496,7 +654,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
 
 export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedItem[]; renderOther?: (item: FeedItem) => React.ReactNode }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyHandoffFeedRunImpl items={items} renderOther={renderOther} />
     </Suspense>
   );
@@ -504,7 +662,7 @@ export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedIte
 
 export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyInboxForwardGroup items={items} groupKey={items[0]?.id} />
     </Suspense>
   );
@@ -512,7 +670,7 @@ export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
 
 export function InboxForwardFeedLine({ item, title, onOpenTask }: { item: FeedItem; title: string; onOpenTask?: () => void }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyInboxForwardLine item={item} title={title} onOpenTask={onOpenTask} />
     </Suspense>
   );

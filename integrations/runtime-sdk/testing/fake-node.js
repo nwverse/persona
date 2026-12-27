@@ -14,9 +14,11 @@ import { Peer, RpcError } from '../lib/wire.js'
  *   the runtime); the node's features; the hub's tools mcp.tools answers (n.tools changes them); strict: a card for a
  *   session the runtime's last list does not have is refused, as the node refuses it.
  * @returns {Promise<{ path: string, ready: Promise<void>, hello: any, peer: Peer, peers: Set<Peer>, events: {event: string, params: any}[],
- *   last(event: string): any, all(event: string): any[], asked: any[], refused: any[], resolve: (ix: any) => any,
+ *   last(event: string): any, all(event: string): any[], asked: any[], refused: any[], resolve: (ix: any, signal: AbortSignal) => any,
  *   input(request: import('../index.js').SessionInput): Promise<import('../index.js').TypedInput>, close(): void }>}
+ *   resolve answers a card; signal aborts when the runtime cancels that request.
  *   Also: tools / toolCalls / callTool (how mcp.call answers), refuseHello (an RpcError hello answers with, or none),
+ *   visitorRun (session id → what runtime.visitor_run answers to put before that session's program; needs the feature),
  *   holdHello (a promise the next hellos wait on before they are answered, or none),
  *   offer (a package {name, hash, version, files} this node carries: hello offers it to a runtime running another hash
  *   of it, runtime.package answers it; offerUpdates false leaves only runtime.package) and packageCalls (the runtime.package calls).
@@ -37,7 +39,7 @@ export async function startFakeNode(t, opts = {}) {
     const p = new Peer(socket, {
       prefix: 'b',
       cancels: opts.cancels,
-      onRequest: async (method, params) => {
+      onRequest: async (method, params, signal) => {
         if (method === 'runtime.hello') {
           n.hellos++
           if (n.holdHello) await n.holdHello
@@ -46,6 +48,9 @@ export async function startFakeNode(t, opts = {}) {
           n.peer = p
           setImmediate(connected)
           const res = { protocol: 1, node_version: 'fake', hub: n.hub, features: opts.features ?? ['prefer_running', 'resume_argv', 'handover', 'input', 'session_live', 'keep_sessions'] }
+          if (opts.readonlySandbox) {
+            res.readonly_sandbox = opts.readonlySandbox
+          }
           if (Array.isArray(n.keepSessions) && n.keepSessions.length > 0) {
             res.keep_sessions = [...n.keepSessions]
           }
@@ -60,6 +65,7 @@ export async function startFakeNode(t, opts = {}) {
           return n.offer
         }
         if (method === 'runtime.a2a_mcp' && n.a2aMcpToken) return { token: n.a2aMcpToken(params.session_id) }
+        if (method === 'runtime.visitor_run' && n.visitorRun) return { command: n.visitorRun(params.session_id) }
         if (method === 'session.attest_origin') {
           n.attestations.push(params)
           return n.attestOrigin(params)
@@ -75,7 +81,7 @@ export async function startFakeNode(t, opts = {}) {
             throw new Error(`session ${sid} is not listed by this runtime`)
           }
           n.asked.push(params.interaction)
-          return n.resolve(params.interaction)
+          return n.resolve(params.interaction, signal)
         }
         if (method === 'mcp.tools') return { tools: n.tools }
         if (method === 'mcp.call') {
@@ -115,13 +121,14 @@ export async function startFakeNode(t, opts = {}) {
   return n
 }
 
-/** Wait until ok() is truthy (it may be async), or fail after ms. */
+/** Wait until ok() is truthy (it may be async), or fail after ms. By the clock no test sets: under a Date.now that a test
+ *  holds still, the limit would never come. */
 export async function until(what, ok, ms = 3000) {
-  const end = Date.now() + ms
+  const end = performance.now() + ms
   for (;;) {
     const v = await ok()
     if (v) return v
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
+    if (performance.now() > end) throw new Error(`timed out waiting for ${what}`)
     await new Promise((r) => setTimeout(r, 10))
   }
 }

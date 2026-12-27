@@ -32,19 +32,31 @@ type Logf func(format string, args ...any)
 // Option configures a Dispatcher.
 type Option func(*Dispatcher)
 
-// WithEnforceTimeout overrides the enforced prepare budget.
+// WithEnforceTimeout overrides the enforced prepare budget. Non-positive values are ignored.
 func WithEnforceTimeout(d time.Duration) Option {
-	return func(x *Dispatcher) { x.enforceTimeout = d }
+	return func(x *Dispatcher) {
+		if d > 0 {
+			x.enforceTimeout = d
+		}
+	}
 }
 
-// WithShadowTimeout overrides the shadow prepare budget.
+// WithShadowTimeout overrides the shadow prepare budget. Non-positive values are ignored.
 func WithShadowTimeout(d time.Duration) Option {
-	return func(x *Dispatcher) { x.shadowTimeout = d }
+	return func(x *Dispatcher) {
+		if d > 0 {
+			x.shadowTimeout = d
+		}
+	}
 }
 
-// WithObserveTimeout overrides the observe budget.
+// WithObserveTimeout overrides the observe budget. Non-positive values are ignored.
 func WithObserveTimeout(d time.Duration) Option {
-	return func(x *Dispatcher) { x.observeTimeout = d }
+	return func(x *Dispatcher) {
+		if d > 0 {
+			x.observeTimeout = d
+		}
+	}
 }
 
 // WithLogf replaces the fault logger. The default writes through the standard
@@ -53,6 +65,20 @@ func WithLogf(logf Logf) Option {
 	return func(x *Dispatcher) {
 		if logf != nil {
 			x.logf = logf
+		}
+	}
+}
+
+// WithProviderSource supplies the current providers on every prepare/observe
+// snapshot. It is for a host whose providers come and go (extension processes
+// restart on reconcile): the source re-resolves the live caller each call, so
+// a provider bound to a stopped process is never retained. Static Register
+// providers are kept alongside the sourced ones. The source is called without
+// the dispatcher lock; it must be cheap and safe for concurrent use.
+func WithProviderSource(source func() []outboundhookwire.Provider) Option {
+	return func(x *Dispatcher) {
+		if source != nil {
+			x.source = source
 		}
 	}
 }
@@ -80,6 +106,7 @@ type registeredProvider struct {
 type Dispatcher struct {
 	mu             sync.RWMutex
 	providers      []registeredProvider
+	source         func() []outboundhookwire.Provider
 	enforceTimeout time.Duration
 	shadowTimeout  time.Duration
 	observeTimeout time.Duration
@@ -109,7 +136,7 @@ func NewDispatcher(opts ...Option) *Dispatcher {
 // provider id is read exactly once here and cached; it is never called again on
 // a failure or timeout path.
 func (d *Dispatcher) Register(p outboundhookwire.Provider) {
-	if p == nil {
+	if d == nil || p == nil {
 		return
 	}
 	entry := registeredProvider{id: outboundhookwire.ProviderID(p.ID()), provider: p}
@@ -120,6 +147,9 @@ func (d *Dispatcher) Register(p outboundhookwire.Provider) {
 
 // Providers returns a copy of the registered providers in order.
 func (d *Dispatcher) Providers() []outboundhookwire.Provider {
+	if d == nil {
+		return nil
+	}
 	entries := d.entries()
 	out := make([]outboundhookwire.Provider, len(entries))
 	for i, e := range entries {
@@ -128,12 +158,51 @@ func (d *Dispatcher) Providers() []outboundhookwire.Provider {
 	return out
 }
 
-// entries returns a snapshot of the registered providers with their cached ids.
+func (d *Dispatcher) enforceBudget() time.Duration {
+	if d != nil && d.enforceTimeout > 0 {
+		return d.enforceTimeout
+	}
+	return DefaultEnforceTimeout
+}
+
+func (d *Dispatcher) shadowBudget() time.Duration {
+	if d != nil && d.shadowTimeout > 0 {
+		return d.shadowTimeout
+	}
+	return DefaultShadowTimeout
+}
+
+func (d *Dispatcher) observeBudget() time.Duration {
+	if d != nil && d.observeTimeout > 0 {
+		return d.observeTimeout
+	}
+	return DefaultObserveTimeout
+}
+
+func (d *Dispatcher) logFault(format string, args ...any) {
+	if d != nil && d.logf != nil {
+		d.logf(format, args...)
+	}
+}
+
+// entries returns a snapshot of the registered providers with their cached ids,
+// followed by the current providers from the optional source. The source runs
+// outside the lock so a slow or re-entrant source cannot block registration.
 func (d *Dispatcher) entries() []registeredProvider {
 	d.mu.RLock()
-	defer d.mu.RUnlock()
 	out := make([]registeredProvider, len(d.providers))
 	copy(out, d.providers)
+	source := d.source
+	d.mu.RUnlock()
+	if source == nil {
+		return out
+	}
+	for _, p := range source() {
+		if p == nil {
+			continue
+		}
+		out = append(out, registeredProvider{id: outboundhookwire.ProviderID(p.ID()), provider: p})
+	}
 	return out
 }
 
@@ -142,14 +211,32 @@ func (d *Dispatcher) entries() []registeredProvider {
 // errors or panics is skipped; the returned slice never includes an error and
 // never blocks beyond the per-provider budget.
 func (d *Dispatcher) Prepare(ctx context.Context, req outboundhookwire.PrepareRequest) []outboundhookwire.PrepareResult {
-	return d.prepare(contextOrBackground(ctx), req, d.enforceTimeout)
+	if d == nil {
+		return nil
+	}
+	return d.prepare(contextOrBackground(ctx), req, d.enforceBudget())
+}
+
+// PrepareWithTimeout runs every provider under timeout (falling back to the
+// dispatcher's configured enforce timeout when timeout <= 0).
+func (d *Dispatcher) PrepareWithTimeout(ctx context.Context, req outboundhookwire.PrepareRequest, timeout time.Duration) []outboundhookwire.PrepareResult {
+	if d == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = d.enforceBudget()
+	}
+	return d.prepare(contextOrBackground(ctx), req, timeout)
 }
 
 // PrepareShadow runs every provider under the shorter shadow budget. It has the
 // same fail-open semantics as Prepare; its results are for comparison or
 // observation and are not adopted by the caller.
 func (d *Dispatcher) PrepareShadow(ctx context.Context, req outboundhookwire.PrepareRequest) []outboundhookwire.PrepareResult {
-	return d.prepare(contextOrBackground(ctx), req, d.shadowTimeout)
+	if d == nil {
+		return nil
+	}
+	return d.prepare(contextOrBackground(ctx), req, d.shadowBudget())
 }
 
 func (d *Dispatcher) prepare(parent context.Context, req outboundhookwire.PrepareRequest, timeout time.Duration) []outboundhookwire.PrepareResult {
@@ -169,9 +256,14 @@ func (d *Dispatcher) prepare(parent context.Context, req outboundhookwire.Prepar
 }
 
 // prepareOutcome carries one provider call's result across the worker boundary.
+//
+// fault is the sanitized, fixed classification computed inside the worker. It
+// is a plain string so the caller goroutine never invokes provider-controlled
+// error methods (errors.Is/Unwrap) that could block or panic outside the
+// worker's timeout and recovery. An empty fault means the call succeeded.
 type prepareOutcome struct {
 	res      outboundhookwire.PrepareResult
-	err      error
+	fault    string
 	panicked bool
 }
 
@@ -186,7 +278,7 @@ func (d *Dispatcher) callPrepare(parent context.Context, entry registeredProvide
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				d.logf("outboundhook: provider %q prepare panicked: %s", string(entry.id), panicClass(r))
+				d.logFault("outboundhook: provider %q prepare panicked: %s", string(entry.id), panicClass(r))
 				outcomeCh <- prepareOutcome{panicked: true}
 			}
 		}()
@@ -194,7 +286,15 @@ func (d *Dispatcher) callPrepare(parent context.Context, entry registeredProvide
 		if err == nil && res.ProviderID == "" {
 			res.ProviderID = entry.id
 		}
-		outcomeCh <- prepareOutcome{res: res, err: err}
+		// Classify inside the worker: faultClass calls errors.Is, which can
+		// invoke provider-controlled Is/Unwrap. Computing it here keeps a
+		// blocking or panicking classifier inside the timeout/recovery
+		// boundary rather than on the caller goroutine.
+		fault := ""
+		if err != nil {
+			fault = faultClass(err)
+		}
+		outcomeCh <- prepareOutcome{res: res, fault: fault}
 	}()
 
 	timer := time.NewTimer(timeout)
@@ -205,13 +305,15 @@ func (d *Dispatcher) callPrepare(parent context.Context, entry registeredProvide
 		if out.panicked {
 			return outboundhookwire.PrepareResult{}, false
 		}
-		if out.err != nil {
-			d.logf("outboundhook: provider %q prepare failed: %s", string(entry.id), faultClass(out.err))
+		if out.fault != "" {
+			// out.fault is already a pure, sanitized string; the caller never
+			// touches the provider error object or its Is/Unwrap methods.
+			d.logFault("outboundhook: provider %q prepare failed: %s", string(entry.id), out.fault)
 			return outboundhookwire.PrepareResult{}, false
 		}
 		return out.res, true
 	case <-timer.C:
-		d.logf("outboundhook: provider %q prepare timed out after %s: %s",
+		d.logFault("outboundhook: provider %q prepare timed out after %s: %s",
 			string(entry.id), timeout, faultDeadlineExceeded)
 		return outboundhookwire.PrepareResult{}, false
 	case <-parent.Done():
@@ -224,6 +326,9 @@ func (d *Dispatcher) callPrepare(parent context.Context, entry registeredProvide
 // isolated with its own budget and recovery; a faulty observer does not affect
 // the others.
 func (d *Dispatcher) Observe(ctx context.Context, ev outboundhookwire.ObserveEvent) {
+	if d == nil {
+		return
+	}
 	entries := d.entries()
 	if len(entries) == 0 {
 		return
@@ -248,7 +353,8 @@ func (d *Dispatcher) observeAll(parent context.Context, entries []registeredProv
 }
 
 func (d *Dispatcher) callObserve(parent context.Context, entry registeredProvider, ev outboundhookwire.ObserveEvent) {
-	ctx, cancel := context.WithTimeout(parent, d.observeTimeout)
+	budget := d.observeBudget()
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 
 	done := make(chan struct{})
@@ -256,21 +362,21 @@ func (d *Dispatcher) callObserve(parent context.Context, entry registeredProvide
 		defer close(done)
 		defer func() {
 			if r := recover(); r != nil {
-				d.logf("outboundhook: provider %q observe panicked: %s", string(entry.id), panicClass(r))
+				d.logFault("outboundhook: provider %q observe panicked: %s", string(entry.id), panicClass(r))
 			}
 		}()
 		if err := entry.provider.Observe(ctx, ev); err != nil {
-			d.logf("outboundhook: provider %q observe failed: %s", string(entry.id), faultClass(err))
+			d.logFault("outboundhook: provider %q observe failed: %s", string(entry.id), faultClass(err))
 		}
 	}()
 
-	timer := time.NewTimer(d.observeTimeout)
+	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
 	case <-done:
 	case <-timer.C:
-		d.logf("outboundhook: provider %q observe timed out after %s: %s",
-			string(entry.id), d.observeTimeout, faultDeadlineExceeded)
+		d.logFault("outboundhook: provider %q observe timed out after %s: %s",
+			string(entry.id), budget, faultDeadlineExceeded)
 	case <-parent.Done():
 	}
 }

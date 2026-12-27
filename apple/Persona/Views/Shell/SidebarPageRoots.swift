@@ -2,7 +2,7 @@ import SwiftUI
 
 /// What the page beside the Sidebar layout's column shows at its root (#8359, docs/design/sidebar-navigation.md option 3):
 /// the main conversation, or one thing the sidebar opened (a place, `ShellRoute`; Health or Messages, `SidebarRoute`; an
-/// Agent's chat, `SessionKey`; or another page the Agents list opens: a space, Personal Agents, a machine…). Each is a
+/// Agent's chat, `SessionKey`; or another page the Agents list opens: a space, Bots, a machine…). Each is a
 /// root of its own, as a system sidebar's items are: choosing one replaces the page, it is not pushed over the conversation.
 enum SidebarPageRoot: Hashable {
     case conversation

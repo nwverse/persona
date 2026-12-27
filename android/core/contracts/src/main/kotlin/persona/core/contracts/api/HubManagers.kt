@@ -155,6 +155,7 @@ object AssistantManagerChoice {
 
     private val state = MutableStateFlow(Choice())
     val current: StateFlow<Choice> = state.asStateFlow()
+    private const val UNKEYED_HUB = ""
 
     /** Shows [manager] of [hubId]'s hub (null or the default: the default, with no header). */
     fun choose(hubId: String?, manager: String?, defaultId: String) {
@@ -166,7 +167,10 @@ object AssistantManagerChoice {
     fun pick(manager: String?) = state.value.let { choose(it.hubId, manager, it.defaultId) }
 
     /** Back to the default (another hub, unpaired, a test's end). */
-    fun reset() { select(Choice()) }
+    fun reset() {
+        rosters.clear()
+        select(Choice())
+    }
 
     /**
      * Now on [hubId]'s hub, its roster not read yet: the default, under that hub, so what its lists note before the
@@ -188,6 +192,18 @@ object AssistantManagerChoice {
     // is kept; whether it needs a header is decided when asked, against the default then (the roster may move it). The
     // web keeps the same registry (manager-choice.ts).
     private val items = java.util.concurrent.ConcurrentHashMap<Pair<String?, List<String>>, String>()
+
+    // The latest roster each hub returned. HTTP task reads use it to enumerate manager-scoped optional modules
+    // without depending on the app's roster UI source (SpacePro has a different shell).
+    private val rosters = java.util.concurrent.ConcurrentHashMap<String, ManagerRoster>()
+
+    /** Records the roster [hubId]'s hub returned, for cross-manager reads outside the settings UI. */
+    fun noteRoster(roster: ManagerRoster, hubId: String? = state.value.hubId) {
+        rosters[hubId ?: UNKEYED_HUB] = roster
+    }
+
+    /** The last roster recorded for [hubId], or null before this hub's first successful roster read. */
+    fun roster(hubId: String? = state.value.hubId): ManagerRoster? = rosters[hubId ?: UNKEYED_HUB]
 
     /** A merged list of [hubId]'s hub (the one shown now) showed the thing at [path] (segments under /api/v1) as [manager]'s. */
     fun noteItem(path: List<String>, manager: String?, hubId: String? = state.value.hubId) {
@@ -269,8 +285,29 @@ data class HubManager(
     @SerialName("capabilities_catalog_v1") val capabilitiesCatalogV1: Boolean = false,
     /** Assistant integrations projection (`/api/v1/assistant/integrations`) support; absent (false) on older managers. */
     @SerialName("integrations_projection_v1") val integrationsProjectionV1: Boolean = false,
+    /** Per-manager negotiated history timeline metadata and `fold_classes` support (`assistant_timeline_v1`). */
+    @SerialName("assistant_timeline_v1") val assistantTimelineV1: Boolean? = null,
 ) {
     val isInstalling: Boolean get() = !installing.isNullOrBlank()
+}
+
+/**
+ * Whether the Manager that serves the target conversation's history supports `fold_classes` (`assistant_timeline_v1`).
+ * `hello.features` only reflects the default manager (`extensions_link.go`), so a conversation owned by a different
+ * manager must prove support through its own roster entry instead of inheriting the default manager's flag (#37328).
+ */
+fun targetHistorySupportsTimeline(
+    helloFeatures: Collection<String>,
+    targetManagerId: String?,
+    defaultManagerId: String = ManagerRoster.ASSISTANT_MANAGER,
+    roster: ManagerRoster? = null,
+): Boolean {
+    val defaultOwner = defaultManagerId.ifBlank { ManagerRoster.ASSISTANT_MANAGER }
+    val target = targetManagerId?.takeIf(String::isNotBlank) ?: defaultOwner
+    val manager = roster?.manager(target)
+    if (manager?.assistantTimelineV1 != null) return manager.assistantTimelineV1
+    if (target != defaultOwner) return false
+    return persona.core.contracts.AssistantTimelineFeature in helloFeatures
 }
 
 /**

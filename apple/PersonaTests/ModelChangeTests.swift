@@ -59,6 +59,13 @@ struct ModelChangeTests {
             switch line.content {
             case .modelChange: [line]
             case .supervision(_, let children, _, _): modelLines(children)
+            case .backgroundGroup(_, let members, _, _):
+                members.flatMap { member -> [ChatLine] in
+                    if case .round(let round) = member, case .supervision(_, let children, _, _) = round.content {
+                        return modelLines(children)
+                    }
+                    return []
+                }
             default: []
             }
         }
@@ -164,8 +171,15 @@ struct ModelChangeTests {
             user(1, "first"), answer(2, Self.opus), supervise, hiddenSupervision, scheduled, hiddenBackground,
             user(7, "second"), answer(8, Self.sonnet),
         ], folded: true)
-        #expect(lines.filter { if case .supervision = $0.content { true } else { false } }.count == 2,
-                "the fixture really folded both hidden rounds")
+        let foldedRounds = lines.flatMap { line -> [ChatLine] in
+            switch line.content {
+            case .supervision: return [line]
+            case .backgroundGroup(_, let members, _, _):
+                return members.compactMap { member in if case .round(let round) = member { return round } else { return nil } }
+            default: return []
+            }
+        }
+        #expect(foldedRounds.count == 2, "the fixture really folded both hidden rounds into the unified background group")
         #expect(changes(lines) == ["\(Self.opus) → \(Self.sonnet)"])
         #expect(changeIDs(lines) == ["mc-7#0"], "neither folded model replaces Opus as the previous visible reply")
     }
@@ -285,6 +299,15 @@ struct ModelChangeTests {
         let larger = "claude-opus-5-5-20260101[1m]"
         #expect(bareModel(larger) == "claude-opus-5-5[1m]")
         #expect(replyModelName(larger) == "Opus 5.5")
+        #expect(bareModel("gemini-4-neon-261118") == "gemini-4-neon")
+        #expect(bareModel("gemini-4-neon-261118[1m]") == "gemini-4-neon[1m]")
+        #expect(bareModel("vendor/seed-lite-261124-1") == "seed-lite")
+        #expect(bareModel("model-999999") == "model-999999")
+        #expect(bareModel("model-123456") == "model-123456")
+        #expect(bareModel("model-260015") == "model-260015")
+        #expect(bareModel("model-261301") == "model-261301")
+        #expect(bareModel("261118") == "261118")
+        #expect(bareModel("-261118") == "-261118")
         #expect(bareModel("deepseek-v3") == "deepseek-v3", "a version in the name is not Bedrock's suffix")
     }
 

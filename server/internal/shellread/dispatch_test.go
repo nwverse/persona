@@ -21,10 +21,12 @@ func TestMetadataShapes(t *testing.T) {
 	for want, lines := range map[bool][]string{
 		true: {
 			"tool --version", "gh -V", "gh a b c --help", "docker ps -h", "kubectl help get pods", "python3 --help",
+			"mycorp-cli db --help", "mycorp-cli db schema --help",
 			"go version", "helm version", "terraform version", "gh version", "cargo version", "gcloud version",
 		},
 		false: {
-			"tool -V", "tool help", "tool help a b", "tool a -h", "tool a --help", "shutdown -h", "halt -h", "reboot --version",
+			"tool -V", "tool help", "tool help a b", "tool a -h", "shutdown -h", "halt -h", "reboot --version",
+			"mycorp-cli db -h", "mycorp-cli run db --help", "mycorp-cli db --help extra", "mycorp-cli db/value --help", "mycorp-cli a b c d --help",
 			"kill -h", "sudo --help", "sh -c id", "env --help", "python3 help run", "node -h", "op --help", "git help checkout",
 			"tool help a b c", "tool --help extra", "ls -h", "sort -h", "df -h",
 			"go version /bin/ls", "go version -m /bin/ls", "helm version --kubeconfig /tmp/prod",
@@ -165,7 +167,7 @@ func TestStreamFilterAndTreeReadsReadOnlyForms(t *testing.T) {
 		{"sed", "1p", "file.txt"},
 		{"sed", "-e", "1p", "file.txt"},
 		{"awk", "-f", "script.awk"},
-		{"awk", "-v", "x=1", "{print $1}"},
+		{"awk", "-v", "ENVIRON=x", "{print $1}"},
 		{"awk", "-F:", "{print $1}", "file.txt"},
 		{"awk", "{system(\"id\")}"},
 		{"awk", "{print $1 > \"out\"}"},
@@ -630,14 +632,7 @@ func TestStreamFilterAndKubeReadOnlyFalsePositives(t *testing.T) {
 		{"grep", "--no-context-separator", "needle"},
 		{"jq", "-j", ".name", "file.json"},
 		{"jq", "-R", ".", "file.txt"},
-		{"jq", "-n", "."},
-		{"jq", ".items[:]"},
-		{"jq", ".items[-]"},
-		{"jq", ".items[--1]"},
-		{"jq", ".items[1:2:3]"},
-		{"jq", ".items[1:-]"},
-		{"jq", ".items[-:2]"},
-		{"jq", ".items[::]"},
+		{"jq", "--run-tests", "."},
 	}
 	for _, w := range refusedFilter {
 		if StreamFilter(w) {
@@ -936,6 +931,9 @@ func TestCLIQueryReadOnlyFalsePositives(t *testing.T) {
 		{"yq", "e", "-r", "-e", ".version"},
 		{"yq", "-c", "-C", ".name"},
 		{"yq", "-r", "--", ".name"},
+		{"yq", ".name", "-r"},
+		{"yq", ".items[0]", "-o", "json"},
+		{"yq", "eval", ".metadata.name", "--output-format=json", "-I", "2"},
 	}
 	for _, w := range allowedYqQuery {
 		if !YqQuery(w) {
@@ -979,6 +977,9 @@ func TestCLIQueryReadOnlyFalsePositives(t *testing.T) {
 		{"-o", "json", "-P", "-I", "2", ".", "a.yaml", "b.yaml"},
 		{"eval", "-o=json", ".version", "--", "config.yaml"},
 		{"-p=json", "-o=yaml", ".", "-"},
+		{".items[0]", "config.yaml", "-o", "json"},
+		{"eval", ".name", "config.yaml", "-r", "-P", "-I", "2"},
+		{"-p", "json", ".name", "data.json", "-o", "yaml"},
 	}
 	for _, args := range allowedYqReads {
 		if !YqReads(args) {
@@ -1424,7 +1425,7 @@ func TestCLIQueryJqPsDockerKubeFalsePositives(t *testing.T) {
 		{"jq", "--seq=true", ".name"},
 		{"jq", "--stream=true", ".name"},
 		{"jq", "--seq", "env"},
-		{"jq", "-n", "--seq", ".name"},
+		{"jq", "-L", "/tmp", ".name"},
 		{"jq", "--seq", ".name", "secret.json"},
 	}
 	for _, w := range refusedJq {
@@ -1781,12 +1782,6 @@ func TestAwkRangeFieldAndPsReadOnlyFalsePositives(t *testing.T) {
 		{"awk", "NR>=10 && NR<=20 {print > out}"},
 		{"awk", "NR==1 {system(\"id\")}"},
 		{"awk", "{print ENVIRON[\"HOME\"]}"},
-		{"awk", "{print $(NF+1)}"},
-		{"awk", "{print $(1-1)}"},
-		{"awk", "BEGIN {print}"},
-		{"awk", "END {print}"},
-		{"awk", "NR=1 {print}"},
-		{"awk", "NR>=1 && NR<=2 && NR!=3 {print}"},
 		{"awk", "{print}", "file.txt"},
 		{"awk", "NR==10,NR==20", "file.txt"},
 	}
@@ -1823,6 +1818,112 @@ func TestAwkRangeFieldAndPsReadOnlyFalsePositives(t *testing.T) {
 	for _, w := range refusedPs {
 		if ProcessQuery(w) {
 			t.Errorf("ProcessQuery(%q) = true, want false", w)
+		}
+	}
+}
+
+func TestLsofAndDockerReadOnlyFalsePositives(t *testing.T) {
+	allowedLsof := [][]string{
+		{"lsof", "-a", "-p", "1234", "-d", "cwd"},
+		{"lsof", "-a", "-p", "1234", "-dcwd,txt,0-2"},
+		{"lsof", "-nP", "-i", ":8080", "-F", "pn"},
+		{"lsof", "-nP", "-i", ":8080", "-Fpn0"},
+		{"lsof", "-nP", "-F", "-i", ":8080"},
+		{"lsof", "-nPR", "-p", "1234"},
+	}
+	for _, w := range allowedLsof {
+		if !LsofQuery(w) {
+			t.Errorf("LsofQuery(%q) = false, want true", w)
+		}
+		if !programReads(w[0], w[1:]) {
+			t.Errorf("programReads(%q) = false, want true", w)
+		}
+	}
+
+	refusedLsof := [][]string{
+		{"lsof", "-c", "ssh"},
+		{"lsof", "-u", "root"},
+		{"lsof", "-d"},
+		{"lsof", "-d", "/etc"},
+		{"lsof", "-d", "^cwd"},
+		{"lsof", "+d", "/tmp"},
+		{"lsof", "+D", "/tmp"},
+		{"lsof", "-F", "/etc/passwd"},
+		{"lsof", "-F", "README"},
+		{"lsof", "-F?"},
+		{"lsof", "-r", "5"},
+		{"lsof", "-nP", "/etc/passwd"},
+	}
+	for _, w := range refusedLsof {
+		if LsofQuery(w) {
+			t.Errorf("LsofQuery(%q) = true, want false", w)
+		}
+	}
+
+	allowedDocker := []string{
+		"docker context show",
+		"docker context ls",
+		"docker context list -q",
+		"docker context ls --format json",
+		"docker context ls --format 'table {{.Name}}\t{{.Current}}'",
+		"docker system df",
+		"docker system df -v",
+		"docker system df --verbose --format json",
+		"docker diff web",
+		"docker container diff web",
+		"docker top web",
+		"docker container top web",
+		"docker compose images",
+		"docker compose images -q api",
+		"docker compose -p myapp images --format json web worker",
+		"docker compose top",
+		"docker compose -p myapp top api",
+	}
+	for _, line := range allowedDocker {
+		w, ok := SplitStatic(line)
+		if !ok || len(w) != 1 {
+			t.Fatalf("SplitStatic(%q) failed", line)
+		}
+		if !ContainerQuery(w[0]) {
+			t.Errorf("ContainerQuery(%q) = false, want true", line)
+		}
+		if !programReads(w[0][0], w[0][1:]) {
+			t.Errorf("programReads(%q) = false, want true", line)
+		}
+	}
+
+	refusedDocker := []string{
+		"docker context show extra",
+		"docker context use prod",
+		"docker context inspect default",
+		"docker context export default",
+		"docker context rm staging",
+		"docker context ls --format '{{.Config.Env}}'",
+		"docker context ls extra",
+		"docker system prune",
+		"docker system events",
+		"docker system df extra",
+		"docker system df --format '{{.Mounts}}'",
+		"docker diff",
+		"docker diff web extra",
+		"docker diff ../bad",
+		"docker container diff",
+		"docker top",
+		"docker top web auxe",
+		"docker top web -E",
+		"docker container top web -ef",
+		"docker compose images --format '{{.Config.Env}}'",
+		"docker compose images ../bad",
+		"docker compose top -e",
+		"docker compose top ../bad",
+	}
+	for _, line := range refusedDocker {
+		w, ok := SplitStatic(line)
+		if !ok || len(w) != 1 {
+			t.Fatalf("SplitStatic(%q) failed", line)
+		}
+		if ContainerQuery(w[0]) {
+			t.Errorf("ContainerQuery(%q) = true, want false", line)
 		}
 	}
 }

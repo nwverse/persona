@@ -16,7 +16,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -36,7 +35,7 @@ const (
 // them (the round is the module's own; a Core test writes the files it leaves).
 var moduleOffMinutes = kb.Minutes{Version: 1, Revision: 1, Title: "Export review", When: "today",
 	Points:    []kb.MinutesPoint{{Text: "Entries over 4 MB are dropped by the export", At: 10}},
-	Decisions: []kb.MinutesItem{{Text: "This version keeps the quota", At: 20}},
+	Decisions: []kb.MinutesPoint{{Text: "This version keeps the quota", At: 20}},
 	Markdown:  "# Export review\n\n## Points\n\n- [00:00:10] Entries over 4 MB are dropped by the export\n\n## Decisions\n\n- [00:00:20] This version keeps the quota"}
 
 // seedModuleOffUpload stores upload u of a meeting as recording id the way the module's upload leaves it, through the
@@ -196,7 +195,7 @@ func TestStoredRecordingsOutliveTheirModule(t *testing.T) {
 	f.mu.Unlock()
 	st := &memStore{}
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: dir},
-		ModulesOff: []string{recordinghost.ModuleID}}))
+		ModulesOff: []string{"recording"}}))
 	t.Cleanup(s.knowledge.End)
 	if s.recordingOn() {
 		t.Fatal("the recording module is on")
@@ -442,7 +441,7 @@ func TestStoredAudioStaysUntouchedWithoutTheModule(t *testing.T) {
 	f.mu.Unlock()
 	ms := &memStore{}
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return ms }, Logf: testLogf(t), KB: &knowledge.Options{Dir: dir},
-		ModulesOff: []string{recordinghost.ModuleID}}))
+		ModulesOff: []string{"recording"}}))
 	t.Cleanup(s.knowledge.End)
 	if code, out := moduleOffRequest(t, s, "GET", "/api/v1/kb/recordings/"+id); code != http.StatusOK || !strings.Contains(string(out["detail"]), kb.PausedModuleOff) {
 		t.Errorf("the in-flight recording's detail: %d %s", code, out["detail"])

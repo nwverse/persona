@@ -22,17 +22,49 @@ func AgentState(sess proto.Session, seenAt time.Time) string {
 		return proto.StateWorking
 	case proto.StatusDone:
 		// Archived sessions are at least read: never surface an archived turn as unread.
-		// The transcript stops changing when the turn ends, so updated_at is when it finished.
-		if sess.Archived || SeenFinishedTurn(sess.UpdatedAt, seenAt) {
+		// An explicit reminder in the runtime reopens this result even after a previous Persona receipt. A turn that
+		// ended with nothing to say has none to reopen.
+		if sess.Archived || ResultSeen(&sess, seenAt) && (sess.QuietEnd() || !sess.RuntimeMarkedUnread()) {
 			return proto.StateIdle
 		}
 		return proto.StateUnread
 	case proto.StatusIdle:
 		return proto.StateIdle
+	case proto.StatusInterrupted:
+		// Older clients infer the restart remedy from interrupted/unknown
+		// when the node supplies no state. Keep that wire pair alongside
+		// the computed restart view. Unknown still blocks maintenance.
+		if sess.State == proto.StateNeedsYou {
+			return proto.StateNeedsYou
+		}
+		if sess.Starting || sess.State == proto.StateWorking || todoruntime.BackgroundRunning(sess) {
+			return proto.StateWorking
+		}
+		if sess.State == proto.StateOffline {
+			return proto.StateOffline
+		}
+		return proto.StateUnknown
 	case proto.StatusOffline:
 		return proto.StateOffline
 	}
 	return proto.StateUnknown
+}
+
+// ResultSeen reports whether the user has seen what a finished session has to show: its last turn's end, which is its
+// updated_at (the transcript stops changing when the turn ends). A bot's chat never turns unread on a finished turn by
+// itself (only explicit runtime reminders, RuntimeMarkedUnread, or pending cards/items surface it, #42034), so its
+// result counts as seen. A turn that ended with nothing to say (QuietEnd) shows nothing: what counts then is what the
+// agent said before it, read here or in the runtime's own app (RuntimeReadAt), and there is nothing to see when that is
+// not known.
+func ResultSeen(sess *proto.Session, seenAt time.Time) bool {
+	if sess.IsBot() {
+		return true
+	}
+	if !sess.QuietEnd() {
+		return SeenFinishedTurn(sess.UpdatedAt, seenAt)
+	}
+	said := sess.SaidAt()
+	return said.IsZero() || SeenFinishedTurn(said, seenAt) || SeenFinishedTurn(said, sess.RuntimeReadAt())
 }
 
 // SeenFinishedTurn reports whether the app has seen the turn, allowing for timestamp skew.

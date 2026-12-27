@@ -11,18 +11,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Agents display settings, with the hub's pins and deleted-session notes, are internal/assistant/agentprefs.
 // agentPrefs is the fleet book's: made at its first use, a Service a test builds as a literal too.
 func (s *Service) agentPrefs() *agentprefs.Component {
 	if c := s.fleet.prefs.Load(); c != nil {
 		return c
 	}
-	s.fleet.prefs.CompareAndSwap(nil, agentprefs.New(agentPrefsHost{s, s, s}))
+	s.fleet.prefs.CompareAndSwap(nil, agentprefs.New(agentPrefsHost{s, s, s}, agentprefs.WithCanonicalMachine(s.canonical), agentprefs.WithLiveSession(s.decoratedSession)))
 	return s.fleet.prefs.Load()
 }
 
-// agentPrefsHost is the Agents display settings' Host: the Service it forwards to, held in a field (platform_host.go
-// says why). Each method reads the Service when it is called, never when the component is made.
+// agentPrefsHost is the Agents display settings' Host (platform_host.go).
 type agentPrefsHost struct {
 	platform.Base
 	platform.Routes
@@ -30,10 +28,18 @@ type agentPrefsHost struct {
 }
 
 func (h agentPrefsHost) FleetOn() bool                 { return h.s.fleetOn() }
-func (h agentPrefsHost) LiveChanged()                  { h.s.fleetLive().LiveChanged(false) }
 func (h agentPrefsHost) BotmuxOwner() agentprefs.Owner { return h.s.botmuxOwner() }
 
-// The component's names under the root's, for the root files that still call them.
+func (h agentPrefsHost) UnreadChanged(list bool) {
+	if list {
+		for _, machine := range h.s.fleetMachines() {
+			h.s.publishSessions(machine.ID)
+		}
+	}
+	h.s.fleetLive().LiveChanged(false)
+}
+
+// Forwarding wrappers for root files calling agentprefs.
 func (s *Service) useHerdrTabName(ctx context.Context) bool {
 	return s.agentPrefs().UseHerdrTabName(ctx)
 }

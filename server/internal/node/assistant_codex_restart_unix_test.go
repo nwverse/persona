@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build (linux || darwin) && (!node_shard || node_assistant)
 
 package node
 
@@ -79,7 +79,7 @@ func TestFakeCodexLockingAppServer(t *testing.T) {
 			return err == nil
 		})
 	}
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 func TestPreparedCodexSessionSendReusesWriter(t *testing.T) {

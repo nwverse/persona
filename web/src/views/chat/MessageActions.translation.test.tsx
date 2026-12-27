@@ -15,8 +15,9 @@ vi.mock("../../ui/media-query", async (original) => ({
 import { initI18n, t } from "../../i18n";
 import { ApiError, setToken } from "../../lib/api";
 import { LinkManager } from "../../lib/manager-choice";
+import { noteTranslationOff } from "../../lib/translation-switch";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
-import { MessageActions } from "./MessageActions";
+import { MessageActions } from "../shell/chat/MessageActions";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -196,7 +197,7 @@ describe("a reply already in the interface language", () => {
   const openMore = async (selector: string) => {
     await settle(async () => {
       host.querySelector(selector)!.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click();
-      await import("./ReplyBar");
+      await import("../shell/chat/ReplyBar");
     });
   };
 
@@ -215,11 +216,42 @@ describe("a reply already in the interface language", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it("offers no translation once the owner switched it off, and offers it again when it is back on", async () => {
+    const shown = () => host.querySelector('[data-testid="reply-translate"]') !== null;
+    const inMenu = async () => {
+      await settle(async () => { host.querySelector("[data-original]")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })); });
+      const items = [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent);
+      await settle(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      expect(items.length).toBeGreaterThan(0);
+      return items.some((label) => label?.includes(t("chat-messageactions.translate")));
+    };
+    await draw({ textLang: "zh-Hans" });
+    expect(await inMenu()).toBe(true); // a reply in the reader's language has it in the menu only
+    await settle(() => noteTranslationOff("chosen-assistant", true));
+    expect(await inMenu()).toBe(false);
+    await draw();
+    expect(shown()).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    await settle(() => noteTranslationOff("chosen-assistant", false));
+    expect(shown()).toBe(true);
+  });
+
+  it("says translation is off when the hub refuses, and hides the button from then on", async () => {
+    const words = "翻译已关闭。";
+    request.mockRejectedValue(new ApiError(409, words, { code: "model_switched_off", error: words }, true, undefined, "/translate/message"));
+    await draw();
+    await settle(async () => translationButton().click());
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(words);
+    expect(host.querySelector('[data-testid="reply-translate"]')).toBeNull();
+    expect(host.querySelector("[data-original]")).not.toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it("has Translate in the right-click menu too", async () => {
     await draw({ text: "中文回复", textLang: "zh" });
     await settle(async () => {
       host.querySelector("[data-original]")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
-      await import("./ReplyBar");
+      await import("../shell/chat/ReplyBar");
     });
     expect(menuItem(t("chat-messageactions.translate"))).toBeTruthy();
   });

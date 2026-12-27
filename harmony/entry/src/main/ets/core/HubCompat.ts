@@ -2,11 +2,11 @@
  * Protocol handshake constants, Hub compatibility evaluation, runtime admission helpers,
  * and Hub upgrade two-level decision / confirmation helpers (#21232, #30273).
  * Aligned with `server/internal/hub/client_admission.go`, `requestclient.go`,
- * `selfupdate_routes.go`, `schema/wire/hub-upgrade.schema.json`, and `docs/protocol/protocol.md`.
+ * `selfupdate.go`, `updateprogram/routes.go`, `schema/wire/hub-upgrade.schema.json`, and `docs/protocol/protocol.md`.
  * Zero ArkUI dependencies so Node host tests can import directly.
  */
 
-export const CLIENT_PROTOCOL: number = 2;
+export const CLIENT_PROTOCOL: number = 3;
 export const MIN_HUB_PROTOCOL: number = 1;
 
 export type HubCompatState = 'ok' | 'hubTooOld' | 'appTooOld';
@@ -46,6 +46,7 @@ export interface HubUpgradeDecisionView {
   readonly hardBlocked: boolean;
   readonly recoveryBlocked: boolean;
   readonly autoPausedForClientCompat: boolean;
+  readonly affectsInitiatingClient: boolean;
   readonly newlyIncompatibleCount: number;
   readonly previouslyIncompatibleCount: number;
   readonly visibleClients: HubUpgradeAffectedClient[];
@@ -92,7 +93,7 @@ export function evaluateHubCompat(
   }
   const minAppBuild = asInt(hello.min_app_build);
   const normalizedAppBuild = asInt(appBuild);
-  if (minAppBuild > 0 && normalizedAppBuild > 0 && normalizedAppBuild < minAppBuild) {
+  if (minAppBuild > 0 && normalizedAppBuild < minAppBuild) {
     return 'appTooOld';
   }
   const hubProtocol = asInt(hello.protocol);
@@ -292,6 +293,9 @@ export function parseHubUpgradeDecision(raw: Record<string, Object> | undefined 
   const autoEnabled = !!doc && doc['auto'] === true;
   const latestNewer = !!latest && latest['newer'] === true;
   const autoPausedForClientCompat = autoEnabled && risk === 'client_compat_warning' && latestNewer;
+  const affectsInitiatingClient = checks.some((check: HubUpgradeCheckSummary) =>
+    check.affected.includes('initiating_client')
+  );
   const errorMessage = asText(doc, 'error');
 
   return {
@@ -302,6 +306,7 @@ export function parseHubUpgradeDecision(raw: Record<string, Object> | undefined 
     hardBlocked,
     recoveryBlocked,
     autoPausedForClientCompat,
+    affectsInitiatingClient,
     newlyIncompatibleCount: newlyCount,
     previouslyIncompatibleCount: previouslyCount,
     visibleClients,

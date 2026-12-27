@@ -18,7 +18,22 @@ var usageLimitLine = sync.OnceValue(func() *regexp.Regexp {
 // UsageLimitText: text is a model-runtime line for a subscription usage or quota limit (only as the start of the
 // text: a reply may quote one). transcript.UsageLimitText calls this, so the line has one definition; CutOff uses it too.
 func UsageLimitText(text string) bool {
-	return usageLimitLine().MatchString(strings.TrimSpace(text)) || GatewayQuotaText(text) || AgyQuotaText(text)
+	t := strings.TrimSpace(text)
+	// Every list round asks this of each session's last words, nearly none of which is a limit line: the pattern's
+	// fixed start is looked for before the matcher is set up (it clears a table sized by the text on every call).
+	return strings.HasPrefix(t, "You") && usageLimitLine().MatchString(t) || GatewayQuotaText(text) || AgyQuotaText(text)
+}
+
+var singleModelFamilyWord = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(?:opus|sonnet|haiku)\b`)
+})
+
+// NativeAccountUsageLimitText reports whether text starts with a native subscription's
+// account-wide usage-limit line (excluding single-family Opus/Sonnet/Haiku limits).
+// Matching is anchored on the leading limit phrase so truncated 160-char summaries match identically.
+func NativeAccountUsageLimitText(text string) bool {
+	head := usageLimitLine().FindString(strings.TrimSpace(text))
+	return head != "" && !singleModelFamilyWord().MatchString(head)
 }
 
 var agyQuotaLine = sync.OnceValue(func() *regexp.Regexp {
@@ -27,7 +42,8 @@ var agyQuotaLine = sync.OnceValue(func() *regexp.Regexp {
 
 // AgyQuotaText matches Antigravity's quota message at the start of the answer, with or without its warning and status.
 func AgyQuotaText(text string) bool {
-	return agyQuotaLine().MatchString(strings.TrimSpace(text))
+	t := strings.TrimSpace(text)
+	return strings.Contains(t, "quota reached") && agyQuotaLine().MatchString(t) // the words every match holds, first
 }
 
 // GatewayQuotaText matches the gateway's own quota error, never a quotation in a normal answer.

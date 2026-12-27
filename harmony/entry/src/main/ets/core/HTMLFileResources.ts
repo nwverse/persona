@@ -45,17 +45,41 @@ export function isRelativeResourceRef(ref: string): boolean {
   return true;
 }
 
+function normalizePosixDir(dir: string): string {
+  const parts = dir.replace(/\\/g, '/').split('/').filter((seg: string) => seg.length > 0 && seg !== '.');
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(parts[i]);
+    }
+  }
+  return '/' + out.join('/');
+}
+
+function isPathWithinRoot(resolvedPath: string, rootDir: string): boolean {
+  if (!resolvedPath || resolvedPath.indexOf('\u0000') >= 0) return false;
+  if (rootDir === '/') return resolvedPath.startsWith('/');
+  return resolvedPath === rootDir || resolvedPath.startsWith(rootDir + '/');
+}
+
 export function resolveRelativeResourcePath(dir: string, ref: string): string {
   let clean = ref.trim();
   const queryAt = clean.indexOf('?');
   const hashAt = clean.indexOf('#');
   const cut = queryAt >= 0 && hashAt >= 0 ? Math.min(queryAt, hashAt) : Math.max(queryAt, hashAt);
   if (cut >= 0) clean = clean.slice(0, cut);
+  let decoded: string;
   try {
-    clean = decodeURIComponent(clean);
-  } catch (_) {}
+    decoded = decodeURIComponent(clean);
+  } catch (_) {
+    return '';
+  }
+  if (decoded.indexOf('\u0000') >= 0) return '';
+  clean = decoded.replace(/\\/g, '/');
 
-  const parts = dir.split('/').filter((seg: string) => seg.length > 0);
+  const parts = normalizePosixDir(dir).split('/').filter((seg: string) => seg.length > 0);
   const relSegments = clean.split('/');
   for (let i = 0; i < relSegments.length; i++) {
     const seg = relSegments[i];
@@ -76,9 +100,11 @@ export function parentDirectoryOf(path: string): string {
 }
 
 export function mimeTypeForResourcePath(path: string): string {
-  const dot = path.lastIndexOf('.');
-  if (dot < 0 || dot === path.length - 1) return 'application/octet-stream';
-  const ext = path.slice(dot + 1).toLowerCase();
+  const slash = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  const base = slash >= 0 ? path.slice(slash + 1) : path;
+  const dot = base.lastIndexOf('.');
+  if (dot <= 0 || dot === base.length - 1) return 'application/octet-stream';
+  const ext = base.slice(dot + 1).toLowerCase();
   return MIME_MAP.get(ext) || 'application/octet-stream';
 }
 
@@ -104,58 +130,180 @@ export function uint8ArrayToBase64(bytes: Uint8Array): string {
 function decodeUtf8(bytes: Uint8Array): string {
   let out = '';
   let i = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    i = 3;
+  }
   while (i < bytes.length) {
-    const b0 = bytes[i];
+    const b0 = bytes[i++];
     if (b0 < 0x80) {
       out += String.fromCharCode(b0);
-      i++;
-    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < bytes.length) {
-      out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
-      i += 2;
-    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < bytes.length) {
-      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
-      i += 3;
-    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < bytes.length) {
-      const cp =
-        ((b0 & 0x07) << 18) |
-        ((bytes[i + 1] & 0x3f) << 12) |
-        ((bytes[i + 2] & 0x3f) << 6) |
-        (bytes[i + 3] & 0x3f);
-      const offset = cp - 0x10000;
-      out += String.fromCharCode(0xd800 + (offset >> 10), 0xdc00 + (offset & 0x3ff));
-      i += 4;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i < bytes.length && (bytes[i] & 0xc0) === 0x80) {
+        const b1 = bytes[i++];
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      } else {
+        out += '\ufffd';
+      }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const minB1 = b0 === 0xe0 ? 0xa0 : 0x80;
+      const maxB1 = b0 === 0xed ? 0x9f : 0xbf;
+      if (i < bytes.length && bytes[i] >= minB1 && bytes[i] <= maxB1) {
+        const b1 = bytes[i++];
+        if (i < bytes.length && (bytes[i] & 0xc0) === 0x80) {
+          const b2 = bytes[i++];
+          out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+        } else {
+          out += '\ufffd';
+        }
+      } else {
+        out += '\ufffd';
+      }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const minB1 = b0 === 0xf0 ? 0x90 : 0x80;
+      const maxB1 = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (i < bytes.length && bytes[i] >= minB1 && bytes[i] <= maxB1) {
+        const b1 = bytes[i++];
+        if (i < bytes.length && (bytes[i] & 0xc0) === 0x80) {
+          const b2 = bytes[i++];
+          if (i < bytes.length && (bytes[i] & 0xc0) === 0x80) {
+            const b3 = bytes[i++];
+            const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+            const offset = cp - 0x10000;
+            out += String.fromCharCode(0xd800 + (offset >> 10), 0xdc00 + (offset & 0x3ff));
+          } else {
+            out += '\ufffd';
+          }
+        } else {
+          out += '\ufffd';
+        }
+      } else {
+        out += '\ufffd';
+      }
     } else {
       out += '\ufffd';
-      i++;
     }
   }
   return out;
 }
 
+interface TagAttributeMatch {
+  value: string;
+  valueStart: number;
+  valueEnd: number;
+}
+
+interface CssImportMatch {
+  whole: string;
+  ref: string;
+  media: string;
+}
+
+function isAsciiSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function findTagAttribute(tag: string, name: string): TagAttributeMatch | undefined {
+  const want = name.toLowerCase();
+  const len = tag.length;
+  let i = 0;
+  if (i < len && tag[i] === '<') i++;
+  while (i < len && !isAsciiSpace(tag.charCodeAt(i)) && tag[i] !== '>' && tag[i] !== '/') {
+    i++;
+  }
+  while (i < len) {
+    while (i < len && isAsciiSpace(tag.charCodeAt(i))) i++;
+    if (i >= len || tag[i] === '>' || (tag[i] === '/' && i + 1 < len && tag[i + 1] === '>')) {
+      break;
+    }
+    if (tag[i] === '/') {
+      i++;
+      continue;
+    }
+    const nameStart = i;
+    while (
+      i < len &&
+      !isAsciiSpace(tag.charCodeAt(i)) &&
+      tag[i] !== '=' &&
+      tag[i] !== '>' &&
+      tag[i] !== '/'
+    ) {
+      i++;
+    }
+    const attrName = tag.slice(nameStart, i).toLowerCase();
+    while (i < len && isAsciiSpace(tag.charCodeAt(i))) i++;
+    if (i >= len || tag[i] !== '=') {
+      continue;
+    }
+    i++;
+    while (i < len && isAsciiSpace(tag.charCodeAt(i))) i++;
+    if (i >= len || tag[i] === '>') break;
+
+    const valueStart = i;
+    let value = '';
+    let valueEnd = i;
+    const quote = tag[i];
+    if (quote === '"' || quote === "'") {
+      i++;
+      const contentStart = i;
+      while (i < len && tag[i] !== quote) i++;
+      value = tag.slice(contentStart, i);
+      if (i < len && tag[i] === quote) i++;
+      valueEnd = i;
+    } else {
+      while (
+        i < len &&
+        !isAsciiSpace(tag.charCodeAt(i)) &&
+        tag[i] !== '>' &&
+        !(tag[i] === '/' && i + 1 < len && tag[i + 1] === '>')
+      ) {
+        i++;
+      }
+      value = tag.slice(valueStart, i);
+      valueEnd = i;
+    }
+    if (attrName === want) {
+      return { value, valueStart, valueEnd };
+    }
+  }
+  return undefined;
+}
+
 function readTagAttribute(tag: string, name: string): string | undefined {
-  const re = new RegExp('\\s' + name + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>"\']+))', 'i');
-  const m = re.exec(tag);
-  if (!m) return undefined;
-  return m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3];
+  const match = findTagAttribute(tag, name);
+  return match ? match.value : undefined;
 }
 
 function replaceTagAttribute(tag: string, name: string, value: string): string {
-  const re = new RegExp('(\\s' + name + '\\s*=\\s*)(?:"[^"]*"|\'[^\']*\'|[^\\s>]+)', 'i');
-  return tag.replace(re, '$1"' + value + '"');
+  const match = findTagAttribute(tag, name);
+  if (!match) return tag;
+  return tag.slice(0, match.valueStart) + '"' + value + '"' + tag.slice(match.valueEnd);
 }
 
 class ResourceReader {
   private readonly fetch: HTMLResourceFetcher;
+  private readonly rootDir: string;
   private readonly cache: Map<string, Uint8Array | undefined> = new Map();
   private totalBytes: number = 0;
   loaded: number = 0;
   missing: number = 0;
 
-  constructor(fetch: HTMLResourceFetcher) {
+  constructor(fetch: HTMLResourceFetcher, rootDir: string) {
     this.fetch = fetch;
+    this.rootDir = normalizePosixDir(rootDir);
   }
 
   async readBytes(path: string): Promise<Uint8Array | undefined> {
+    if (!isPathWithinRoot(path, this.rootDir)) {
+      return undefined;
+    }
     if (this.cache.has(path)) {
       return this.cache.get(path);
     }
@@ -199,27 +347,30 @@ class ResourceReader {
 async function inlineCSS(css: string, dir: string, reader: ResourceReader, depth: number): Promise<string> {
   let out = css;
   if (depth < HTML_INLINE_MAX_IMPORT_DEPTH) {
-    const importRe = /@import\s+(?:url\(\s*)?["']?([^"')\s;]+)["']?\s*\)?[^;]*;/gi;
-    const importMatches: Array<[string, string]> = [];
+    const importRe = /@import\s+(?:url\(\s*(?:"([^"]+)"|'([^']+)'|([^"')\s;]+))\s*\)|"([^"]+)"|'([^']+)')([^;]*);/gi;
+    const importMatches: CssImportMatch[] = [];
     const seen = new Set<string>();
     let m: RegExpExecArray | null = importRe.exec(out);
     while (m !== null) {
       const whole = m[0];
-      const ref = m[1];
+      const ref = m[1] || m[2] || m[3] || m[4] || m[5] || '';
+      const media = (m[6] || '').trim();
       if (!seen.has(whole) && isRelativeResourceRef(ref)) {
         seen.add(whole);
-        importMatches.push([whole, ref]);
+        importMatches.push({ whole, ref, media });
       }
       m = importRe.exec(out);
     }
     for (let i = 0; i < importMatches.length; i++) {
-      const whole = importMatches[i][0];
-      const ref = importMatches[i][1];
-      const resolved = resolveRelativeResourcePath(dir, ref);
+      const entry = importMatches[i];
+      const resolved = resolveRelativeResourcePath(dir, entry.ref);
       const sub = await reader.readText(resolved);
       if (sub === undefined) continue;
       const inlined = await inlineCSS(sub, parentDirectoryOf(resolved), reader, depth + 1);
-      out = out.split(whole).join(inlined);
+      const wrapped = entry.media && !/^(?:layer(?:\s|\(|$)|supports\s*\()/i.test(entry.media)
+        ? '@media ' + entry.media + ' {\n' + inlined + '\n}'
+        : inlined;
+      out = out.split(entry.whole).join(wrapped);
     }
   }
 
@@ -251,7 +402,7 @@ export async function inlineHTMLFileResources(
   dir: string,
   fetch: HTMLResourceFetcher
 ): Promise<HTMLInlineResult> {
-  const reader = new ResourceReader(fetch);
+  const reader = new ResourceReader(fetch, dir);
   let out = html;
 
   const styleBlocks = out.match(/<style\b[^>]*>[\s\S]*?<\/style>/gi) || [];
@@ -260,9 +411,12 @@ export async function inlineHTMLFileResources(
     const block = styleBlocks[i];
     if (seenStyles.has(block)) continue;
     seenStyles.add(block);
-    const sheet = await inlineCSS(block, dir, reader, 0);
-    if (sheet !== block) {
-      out = out.split(block).join(sheet);
+    const parts = /^(<style\b[^>]*>)([\s\S]*?)(<\/style>)$/i.exec(block);
+    if (!parts) continue;
+    const sheet = await inlineCSS(parts[2], dir, reader, 0);
+    if (sheet !== parts[2]) {
+      const safeSheet = sheet.replace(/<\/style/gi, '<\\/style');
+      out = out.split(block).join(parts[1] + safeSheet + parts[3]);
     }
   }
 
@@ -280,7 +434,10 @@ export async function inlineHTMLFileResources(
     if (css === undefined) continue;
     const sheet = await inlineCSS(css, parentDirectoryOf(resolved), reader, 0);
     const safeSheet = sheet.replace(/<\/style/gi, '<\\/style');
-    out = out.split(tag).join('<style>\n' + safeSheet + '\n</style>');
+    const media = readTagAttribute(tag, 'media');
+    const mediaTrimmed = media ? media.trim() : '';
+    const openStyle = mediaTrimmed ? '<style media="' + escapeHtmlAttr(mediaTrimmed) + '">' : '<style>';
+    out = out.split(tag).join(openStyle + '\n' + safeSheet + '\n</style>');
   }
 
   const srcTags = out.match(/<(?:img|script|source|audio|video|input)\b[^>]*>/gi) || [];
@@ -301,6 +458,35 @@ export async function inlineHTMLFileResources(
     loaded: reader.loaded,
     missing: reader.missing
   };
+}
+
+function skipHtmlPreamble(html: string, start: number): number {
+  let pos = start;
+  while (pos < html.length) {
+    while (pos < html.length && html.charCodeAt(pos) <= 0x20) {
+      pos++;
+    }
+    if (html.startsWith('<!--', pos)) {
+      const endComment = html.indexOf('-->', pos + 4);
+      if (endComment < 0) return html.length;
+      pos = endComment + 3;
+      continue;
+    }
+    if (html.startsWith('<?', pos)) {
+      const endPi = html.indexOf('?>', pos + 2);
+      if (endPi < 0) return html.length;
+      pos = endPi + 2;
+      continue;
+    }
+    if (/^<!doctype\b/i.test(html.slice(pos))) {
+      const endDecl = html.indexOf('>', pos + 2);
+      if (endDecl < 0) return html.length;
+      pos = endDecl + 1;
+      continue;
+    }
+    break;
+  }
+  return pos;
 }
 
 export function wrapIsolatedHTMLFile(
@@ -335,7 +521,8 @@ export function wrapIsolatedHTMLFile(
         "base-uri 'none'",
         "form-action 'none'"
       ];
-  const viewportMeta = /<meta\b[^>]*name\s*=\s*["']?viewport["']?/i.test(html)
+  const uncommentedHtml = html.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  const viewportMeta = /<meta\b[^>]*name\s*=\s*["']?viewport["']?/i.test(uncommentedHtml)
     ? ''
     : '<meta name="viewport" content="width=device-width,initial-scale=1">';
   const headInjection =
@@ -344,11 +531,22 @@ export function wrapIsolatedHTMLFile(
     '<meta http-equiv="Content-Security-Policy" content="' + cspParts.join('; ') + '">' +
     '<style>:root{color-scheme:' + colorScheme + ';}</style>';
 
-  if (/<head\b[^>]*>/i.test(html)) {
-    return html.replace(/<head\b[^>]*>/i, (match: string): string => match + headInjection);
+  const startPos = skipHtmlPreamble(html, 0);
+  const htmlMatch = /^<html(?:\s[^>]*)?>/i.exec(html.slice(startPos));
+  if (htmlMatch) {
+    const afterHtml = startPos + htmlMatch[0].length;
+    const afterHtmlPos = skipHtmlPreamble(html, afterHtml);
+    const headMatch = /^<head(?:\s[^>]*)?>/i.exec(html.slice(afterHtmlPos));
+    if (headMatch) {
+      const insertAt = afterHtmlPos + headMatch[0].length;
+      return html.slice(0, insertAt) + headInjection + html.slice(insertAt);
+    }
+    return html.slice(0, afterHtml) + '<head>' + headInjection + '</head>' + html.slice(afterHtml);
   }
-  if (/<html\b[^>]*>/i.test(html)) {
-    return html.replace(/<html\b[^>]*>/i, (match: string): string => match + '<head>' + headInjection + '</head>');
+  const bareHeadMatch = /^<head(?:\s[^>]*)?>/i.exec(html.slice(startPos));
+  if (bareHeadMatch) {
+    const insertAt = startPos + bareHeadMatch[0].length;
+    return html.slice(0, insertAt) + headInjection + html.slice(insertAt);
   }
   return '<!doctype html><html><head>' + headInjection + '</head><body>' + html + '</body></html>';
 }

@@ -27,6 +27,21 @@ def read(path):
     return (ROOT / path).read_text(encoding='utf-8')
 
 
+def live_scopes(path, text, scopes):
+    """The registered names the source still declares: those with a body the guard scans, and Swift settings
+    (`@StoredValue(key) private var name`), which have none, while a scanned region binds them as `$name`."""
+    source = guard.Source(text, Path(path).suffix[1:])
+    words, regions = source.words, list(guard.regions(path, source, scopes))
+    stored = set()
+    for index, word in enumerate(words):
+        if word == 'StoredValue' and words[index - 1] == '@':
+            end = source.after(index + 1, '(')
+            if words[end:end + 2] == ['private', 'var']:
+                stored.add(words[end + 2])
+    bound = {word[1:] for start, end, _ in regions for word in words[start:end] if word.startswith('$')}
+    return {scope for _, _, scope in regions} | stored & bound
+
+
 def toolbar(contents):
     return '.toolbar { ToolbarItemGroup(placement: .topBarTrailing) { ' + contents + ' } }'
 
@@ -52,10 +67,12 @@ class NativeHosts(unittest.TestCase):
         self.blocked(path, original, original.replace(anchor, replacement), expected)
 
     def test_real_native_baseline(self):
-        started = time.perf_counter()
+        # The budget is this process's CPU time: the shard runs its suites side by side, and a wall clock also counted
+        # the time this process waited for a core (#40574).
+        started = time.process_time()
         sources = {path: read(path) for path in CATALOG.native_paths}
         self.assertEqual(guard.compare(sources, dict(sources)), [])
-        self.assertLess(time.perf_counter() - started, 2)
+        self.assertLess(time.process_time() - started, 2)
 
     def test_swift_tool_views_with_extended_regex(self):
         path = guard.VIEWS + 'Chat/ToolViews.swift'
@@ -153,9 +170,16 @@ class NativeHosts(unittest.TestCase):
     def test_all_native_slot_declarations_are_live(self):
         for path, scopes in CATALOG.builders.items():
             with self.subTest(path=path):
-                source = guard.Source(read(path), Path(path).suffix[1:])
-                found = {scope for _, _, scope in guard.regions(path, source, scopes)}
-                self.assertLessEqual(scopes, found)
+                self.assertLessEqual(scopes, live_scopes(path, read(path), scopes))
+
+    def test_a_stored_setting_is_live_only_while_a_registered_region_binds_it(self):
+        path = guard.VIEWS + 'Settings/AppearanceSettingsView.swift'
+        scopes, source = CATALOG.builders[path], read(path)
+        self.assertIn('hideInlinePaste', live_scopes(path, source, scopes))
+        for old, new in (('isOn: $hideInlinePaste', 'isOn: $other'), ('var hideInlinePaste', 'var renamed')):
+            with self.subTest(old=old):
+                self.assertEqual(source.count(old), 1)
+                self.assertNotIn('hideInlinePaste', live_scopes(path, source.replace(old, new), scopes))
 
     def test_go_linktray_host_is_recognized_only_as_the_managed_ui_surface(self):
         # The Windows Link tray is a Go host: its catalog and embedded web sources are valid slot sources.
@@ -211,6 +235,14 @@ class NativeHosts(unittest.TestCase):
         exact = guard.snapshot(sources, CATALOG, guard.Source, set())
         covered = {path for path, scope, *_ in exact if scope != 'display'}
         self.assertEqual(set(sources) - covered, set())
+
+    def test_the_android_bots_section_compares_its_fold_and_open_actions(self):
+        path = 'android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt'
+        source = read(path)
+        for old in ('section.folded, onFold,', 'spoken, onOpen,'):
+            with self.subTest(old=old):
+                self.assertEqual(source.count(old), 1)
+                self.blocked(path, source, source.replace(old, old.split(',')[0] + ', onExtra,'), 'onExtra')
 
     def test_production_bindings_without_page_discovery(self):
         assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
@@ -400,7 +432,8 @@ class NativeHosts(unittest.TestCase):
 
     def test_apple_and_harmony_message_and_task_actions(self):
         swift = ' Button(action: extra) { Text(name) }'
-        self.mutate(guard.VIEWS + 'Chat/MessageMenu.swift', 'ForEach(actions) { action in', swift, 'Button')
+        self.mutate(guard.VIEWS + 'Chat/MessageMenu.swift',
+                    'ForEach(actions[start..<min(start + columns, actions.count)]) {', swift, 'Button')
         self.mutate('apple/Persona/Features/TasksKernel/CoreTasksListView.swift', '.pageToolbar {', swift, 'Button')
         self.mutate('apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift',
                     'ToolbarItem(placement: .primaryAction) {', swift, 'Button')
@@ -750,6 +783,68 @@ class NativeHosts(unittest.TestCase):
             with self.subTest(word=word):
                 self.assertFalse(guard.extra_control(word))
 
+    def test_display_collection_regex_names_only_ui_id_sets(self):
+        # The exact local `ids` list used by managed message/composer menus and the explicit
+        # UI action/menu/tool/shortcut/placement/slot/tab/button ID suffixes stay protected.
+        for owner in ('ids', 'menuIds', 'actionIds', 'toolIds', 'shortcutIds', 'placementIds',
+                      'slotIds', 'tabIds', 'buttonIds', 'messageMenuIds', 'actions', 'filters',
+                      'tools', 'menuItems', 'shortcuts', 'options', 'buttons', 'tabs',
+                      'interactions'):
+            with self.subTest(owner=owner):
+                self.assertTrue(guard.DISPLAY_COLLECTION_RE.search(owner))
+        # Generic state/transport and content-deduplication ID sets are not UI collections.
+        for owner in ('acceptedClientIds', 'mergedNoticeIds', 'clientIds', 'noticeIds',
+                      'requestIds', 'sessionIds'):
+            with self.subTest(owner=owner):
+                self.assertFalse(guard.DISPLAY_COLLECTION_RE.search(owner))
+
+    def test_display_edges_run_only_for_registered_hosts(self):
+        # A non-host state/transport file is discovered for page_actions but must not be read as
+        # a display/ordering collection (the acceptedClientIds false positive, #34850).
+        state_path = 'android/spacepro/src/main/kotlin/persona/spacepro/state/ProbeCoordinator.kt'
+        self.assertNotIn(state_path, CATALOG.native_paths)
+        state_edge = 'fun probe() { acceptedClientIds.add("client-1") }'
+        state_entries = guard.snapshot({state_path: state_edge}, CATALOG, guard.Source, {state_path})
+        self.assertFalse([entry for entry in state_entries if entry[1] == 'display'])
+        state_before = 'class Coordinator { private val acceptedClientIds = mutableSetOf<String>() }'
+        state_after = state_before + '\nfun track(id: String) { acceptedClientIds.add(id) }'
+        self.assertEqual(guard.compare({state_path: state_before}, {state_path: state_after}), [])
+
+        # The same display-edge machinery still guards a declared host.
+        host_edge = 'fun probe() { menuIds.add("core/menu/probe") }'
+        host_entries = guard.snapshot({SCREEN: host_edge}, CATALOG, guard.Source, set())
+        self.assertTrue([entry for entry in host_entries if entry[1] == 'display'])
+        self.blocked(SCREEN, '',
+                     'fun Probe() { val menuIds = mutableListOf<String>(); menuIds.add("core/menu/probe") }',
+                     'core/menu/probe')
+
+    def test_arkts_type_positions_are_not_rendered_controls(self):
+        type_only = '''
+export interface AgentBrandBadge { readonly icon: Resource }
+export type BrandBadgeAlias = AgentBrandBadge;
+export function agentBrandBadge(x: string): AgentBrandBadge { return {} as AgentBrandBadge }
+class BadgeList implements AgentBrandBadge {}
+class BadgeExt extends AgentBrandBadge {}
+'''
+        self.assertEqual(list(guard.page_actions(guard.Source(type_only, 'ets'), set())), [])
+        # Real invocations stay visible, including a component used as a colon-prefixed value.
+        for call in ('AgentBrandBadge({ brand: "x" })', 'SomeBadge()',
+                     'const box = { badge: AgentBrandBadge({ brand: "x" }) }'):
+            with self.subTest(call=call):
+                self.assertTrue(list(guard.page_actions(guard.Source(call, 'ets'), set())), call)
+        # End-to-end on the reported design file: adding only type declarations is clean, while a
+        # genuine new component mount is still blocked.
+        path = ETS + 'design/AgentBrand.ets'
+        original = read(path)
+        type_addition = (
+            '\nexport interface AgentBrandBadge { icon: Resource; glyph: string }'
+            '\nexport function probeBadge(x: string): AgentBrandBadge { return {} as AgentBrandBadge }\n'
+        )
+        self.assertEqual(guard.compare({path: original}, {path: original + type_addition}), [])
+        self.blocked(path, original,
+                     original + '\n@Builder probeRender() { AgentBrandBadge({ brand: "x" }) }\n',
+                     'AgentBrandBadge')
+
     def _positional_entries(self, source):
         parsed = guard.Source(source, 'kt')
         return list(guard.actions('android/platform/capsule/Probe.kt', parsed, 0,
@@ -784,6 +879,63 @@ class NativeHosts(unittest.TestCase):
         self.assertEqual(self._positional_entries(pending_bare),
                          [('probe', 'setOnClickPendingIntent', 'R.id.refresh', 'pendingIntent')])
 
+    def _tap_control_name(self, snippet, strict):
+        source = guard.Source('struct Probe { var body: some View { Color.clear' + snippet + ' } }', 'swift')
+        index = source.words.index('onTapGesture')
+        return guard.control(source, index, strict=strict)[1]
+
+    def test_swiftui_coordinate_tap_is_spatial_picking_outside_core_hosts(self):
+        # A chart/canvas/calendar tap that reads the coordinate point's x/y is spatial
+        # picking, the SwiftUI counterpart of Android pointerInput detectTapGestures,
+        # not a page-level optional control. Ordinary non-host files must pass.
+        chart_path = 'apple/Persona/DesignSystem/DataChart.swift'
+        coordinate_taps = (
+            # Exact shape added by PR #35151 DataChart.swift.
+            '.onTapGesture(coordinateSpace: .local) { point in '
+            'toggle(atX: point.x - plot.minX, width: plot.width) }',
+            # Anonymous $0 shorthand.
+            '.onTapGesture(coordinateSpace: .local) { select($0.x, width: proxy.size.width) }',
+            # Named parameter, multiple statements and a y read.
+            '.onTapGesture(coordinateSpace: .named(Self.space)) { p in '
+            'pickDay(day, UnitPoint(x: p.x / w, y: p.y / h)) }',
+            # Parenthesized named parameter reading y.
+            '.onTapGesture(coordinateSpace: .local) { (point) in toggle(point.y) }',
+        )
+        for snippet in coordinate_taps:
+            with self.subTest(snippet=snippet):
+                source_text = 'struct Probe { var body: some View { Color.clear' + snippet + ' } }'
+                self.assertEqual(guard.compare({chart_path: ''}, {chart_path: source_text}), [])
+                self.assertIsNone(self._tap_control_name(snippet, strict=False))
+
+    def test_swiftui_coordinate_tap_fail_closed_for_discarded_or_unused_point(self):
+        # Without coordinateSpace, with a discarded `_` point, or with a declared point
+        # that never reads x/y, the gesture is an ordinary business tap and stays counted.
+        chart_path = 'apple/Persona/DesignSystem/DataChart.swift'
+        ordinary_taps = (
+            '.onTapGesture { togglePanel() }',
+            '.onTapGesture(coordinateSpace: .local) { _ in openSecretSheet() }',
+            '.onTapGesture(coordinateSpace: .local) { point in openSecretSheet() }',
+            # A coordinate space alone does not make a gesture spatial if $0 is never read.
+            '.onTapGesture(coordinateSpace: .local) { openSecretSheet() }',
+        )
+        for snippet in ordinary_taps:
+            with self.subTest(snippet=snippet):
+                source_text = 'struct Probe { var body: some View { Color.clear' + snippet + ' } }'
+                failures = guard.compare({chart_path: ''}, {chart_path: source_text})
+                self.assertTrue(failures, snippet)
+                self.assertIsNotNone(self._tap_control_name(snippet, strict=False))
+
+    def test_swiftui_coordinate_tap_stays_blocked_in_registered_core_hosts(self):
+        # Registered core shell hosts are strict: the coordinate-pick exemption never
+        # applies there, even when the closure genuinely reads point.x/y.
+        host = CHAT
+        self.assertIn(host, CATALOG.native_paths)
+        snippet = '.onTapGesture(coordinateSpace: .local) { point in toggle(atX: point.x) }'
+        self.assertIsNotNone(self._tap_control_name(snippet, strict=True))
+        source_text = 'struct Probe { var body: some View { Color.clear' + snippet + ' } }'
+        failures = guard.compare({host: ''}, {host: source_text})
+        self.assertTrue(any('onTapGesture' in failure and 'toggle' in failure for failure in failures), failures)
+
     def test_positional_actions_reject_short_and_lookalike_sources(self):
         for source in (
             # Fewer arguments than the key/target positions require.
@@ -795,6 +947,85 @@ class NativeHosts(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertEqual(self._positional_entries(source), [])
+
+    def test_retiring_prompt_cache_chrome_placement_keeps_live_apple_projections_guarded(self):
+        # #41029: removing ConversationChromePlacement / showsPromptCacheNotice and its Mac editor
+        # branches must pass, while removing any surviving live placement projection still fails.
+        api_path = 'apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ConversationActionPlacements.swift'
+        hosts_path = 'apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ShellHosts.swift'
+        mac_path = 'apple/Mac/Sources/PersonaMac/AppController.swift'
+
+        old_api = '''
+public enum AgyAccountsPlacement: String {
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+}
+public enum ConversationChromePlacement: String, CaseIterable, Sendable {
+    case promptCacheNotice = "core/conversation.prompt-cache-notice"
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) == .pinned }
+}
+'''
+        new_api = '''
+public enum AgyAccountsPlacement: String {
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+}
+'''
+        self.assertEqual(guard.compare({api_path: old_api}, {api_path: new_api}), [])
+        self.blocked(api_path, new_api, 'public enum AgyAccountsPlacement: String {}', 'shows')
+
+        old_hosts = '''
+public struct AppleShellPlacements {
+    public var showsPromptCacheNotice: Bool { ConversationChromePlacement.promptCacheNotice.shows(in: chrome) }
+    public var showsDirectionBadge: Bool { SidebarConversationPlacement.directionBadge.shows(in: sidebar) }
+}
+'''
+        new_hosts = '''
+public struct AppleShellPlacements {
+    public var showsDirectionBadge: Bool { SidebarConversationPlacement.directionBadge.shows(in: sidebar) }
+}
+'''
+        self.assertEqual(guard.compare({hosts_path: old_hosts}, {hosts_path: new_hosts}), [])
+        self.blocked(hosts_path, new_hosts, 'public struct AppleShellPlacements {}', 'shows')
+
+        old_mac = '''
+final class AppController {
+    func secondaryEditorValue() -> Value {
+        chromeGroup["actions"] = .list(ConversationChromePlacement.allCases.map { item in
+            row["visibility"] = .string(item.shows(in: shellPlacements.chrome) ? "pinned" : "hidden")
+            return .record(row)
+        })
+        return .list(groups.map { region in SidebarConversationPlacement.directionBadge.shows(in: shellPlacements.sidebar) })
+    }
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        if key == ConversationChromePlacement.region.id.rawValue {
+            switch choice {
+            case "retry": uiPlacements.retry()
+            default: let visibility = UIPlacementVisibility(rawValue: choice)
+            }
+            return
+        }
+        switch choice {
+        case "retry": uiPlacements.retry()
+        default: break
+        }
+    }
+}
+'''
+        new_mac = '''
+final class AppController {
+    func secondaryEditorValue() -> Value {
+        return .list(groups.map { region in SidebarConversationPlacement.directionBadge.shows(in: shellPlacements.sidebar) })
+    }
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        switch choice {
+        case "retry": uiPlacements.retry()
+        default: break
+        }
+    }
+}
+'''
+        self.assertEqual(guard.compare({mac_path: old_mac}, {mac_path: new_mac}), [])
+        self.blocked(mac_path, new_mac, new_mac.replace('switch choice', 'switch mode'), 'choice')
+        self.blocked(mac_path, new_mac, new_mac.replace('.shows(in: shellPlacements.sidebar)', '.enabled'), 'shows')
 
 
 if __name__ == '__main__':

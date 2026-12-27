@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -185,16 +187,6 @@ func roundStarts(t *testing.T, argv string) [][]string {
 	return out
 }
 
-// argAfter is what follows name in args ("" when it is not there).
-func argAfter(args []string, name string) string {
-	for i, a := range args {
-		if a == name && i+1 < len(args) {
-			return args[i+1]
-		}
-	}
-	return ""
-}
-
 func hasArg(args []string, name string) bool {
 	for _, a := range args {
 		if a == name {
@@ -234,7 +226,7 @@ func idleRound(n *Node) *assistantProc {
 	if p != nil {
 		p.mu.Lock()
 		p.busy = false
-		p.lastOut.Store(int64(time.Since(p.born) - assistantSettle)) // its last line a settle ago (printed)
+		p.lastOut.Store(int64(time.Since(p.born) - settleFor())) // its last line a settle ago (printed)
 		p.mu.Unlock()
 	}
 	return p

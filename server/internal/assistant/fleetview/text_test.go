@@ -2,6 +2,7 @@ package fleetview
 
 import (
 	"encoding/json"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -180,6 +181,24 @@ func TestClaudeLiveTextInEachLanguage(t *testing.T) {
 	}
 }
 
+func TestUnboundClaudeReadOnlyReason(t *testing.T) {
+	const original = "This session is read-only until Persona can confirm its terminal pane."
+	if proto.ReadOnlyClaudeUnbound != original {
+		t.Fatal("older nodes still send the original English reason")
+	}
+	seen := map[string]bool{}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		s := proto.Session{SourceKind: proto.SourceClaudeTerminal, Status: proto.StatusWorking, ReadOnlyReason: original}
+		LocalizeSession(lang, &s)
+		got := s.ReadOnlyReason
+		want := tt(lang, "read_only_claude_unbound")
+		if got != want || got == "" || seen[got] || (lang == i18n.En && got != original) {
+			t.Errorf("%s: got %q, want a distinct translation %q", lang, got, want)
+		}
+		seen[got] = true
+	}
+}
+
 func TestCodexHistoryReadOnlyReasonsLocalizeInEachLanguage(t *testing.T) {
 	cases := []struct {
 		key  string
@@ -310,17 +329,29 @@ func TestClaudePluginPassedOverAttentionExplainsEngineAlternative(t *testing.T) 
 	}
 }
 
-func TestWorkAgentFirstDialogAttentionLocalized(t *testing.T) {
-	raw := i18n.T(i18n.Default, "hub-transcript_text.work_agent_first_dialog")
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		t.Run(string(lang), func(t *testing.T) {
-			s := proto.Session{AttentionReason: raw}
-			LocalizeSession(lang, &s)
-			want := i18n.T(lang, "hub-transcript_text.work_agent_first_dialog")
-			if s.AttentionReason != want {
-				t.Fatalf("LocalizeSession(%s) = %q, want %q", lang, s.AttentionReason, want)
-			}
-		})
+func TestWorkAgentFirstMessageAttentionLocalized(t *testing.T) {
+	for _, key := range []string{
+		"hub-transcript_text.work_agent_first_dialog",
+		"rpc-errors.agy_eligibility",
+		"hub-transcript_text.agy_first_eligibility",
+	} {
+		raw := i18n.T(i18n.Default, key)
+		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+			t.Run(key+"/"+string(lang), func(t *testing.T) {
+				s := proto.Session{AttentionReason: raw}
+				LocalizeSession(lang, &s)
+				want := i18n.T(lang, key)
+				if s.AttentionReason != want || want == key || (lang != i18n.Default && want == raw) {
+					t.Fatalf("LocalizeSession(%s) = %q, want %q", lang, s.AttentionReason, want)
+				}
+				other := raw + " (custom detail)"
+				s.AttentionReason = other
+				LocalizeSession(lang, &s)
+				if s.AttentionReason != other {
+					t.Fatalf("rewrote an unknown reason as %q", s.AttentionReason)
+				}
+			})
+		}
 	}
 }
 
@@ -377,5 +408,32 @@ func TestInteractionLineSaysWhatIsAsked(t *testing.T) {
 	got := InteractionWorkLine(i18n.ZhHans, three)
 	if !strings.HasSuffix(got, "…（还有 2 个问题）") || utf8.RuneCountInString(got) != 61 {
 		t.Errorf("long question: %q (%d runes)", got, utf8.RuneCountInString(got))
+	}
+}
+
+// Antigravity's companion says in English what became of a cut session's background command, and the list in the reader's
+// language. The companion's words are the catalog's.
+func TestAgyCutCommandInEachLanguage(t *testing.T) {
+	source, err := os.ReadFile("../../../../integrations/antigravity/src/dead-conversations.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"agy_cut_running", "agy_cut_ended", "agy_cut_unknown"} {
+		words, said := tt(i18n.En, key), map[string]bool{}
+		if !strings.Contains(string(source), `"`+words+`"`) {
+			t.Errorf("%s: the companion does not say %q", key, words)
+		}
+		for _, l := range i18n.Langs {
+			s := proto.Session{TurnError: words}
+			LocalizeSession(l, &s)
+			if s.TurnError != tt(l, key) || said[s.TurnError] {
+				t.Errorf("%s in %s: %q", key, l, s.TurnError)
+			}
+			said[s.TurnError] = true
+		}
+	}
+	own := proto.Session{TurnError: "API Error: overloaded"}
+	if LocalizeSession(i18n.ZhHans, &own); own.TurnError != "API Error: overloaded" {
+		t.Errorf("another error became %q", own.TurnError)
 	}
 }

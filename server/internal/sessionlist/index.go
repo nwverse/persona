@@ -43,7 +43,7 @@ type Item struct {
 	Private bool
 	// HiddenByDirectory remains indexed for explicit inspection, but is excluded by default.
 	HiddenByDirectory bool
-	// Assistant marks a Persona conversation, excluded from the Agents list and active Agent aggregate.
+	// Assistant marks a Persona conversation, excluded from the Agents list and active Agent aggregate unless Fold.ListedInAgents is set.
 	Assistant bool
 	// Subagent marks a delegated subagent session. Under Options.Roots, subagents (including orphans whose parent is
 	// archived or not listed) are excluded from the main Agents list so they never leak as top-level rows.
@@ -84,6 +84,28 @@ type Fold struct {
 	BackgroundWaiting                 bool
 	HasLegacyFold                     bool
 	LegacyBackgroundWaiting           bool
+	BackgroundUnread                  bool
+	BackgroundUnreadSet               bool
+	// ListedInAgents marks an eligible Lark-originated assistant conversation moved into the Agents sidebar list (#37843).
+	ListedInAgents bool
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while staying under its owning conversation (#40686).
+	HiddenInAgents bool
+	// BotHome marks a bot's open Home Chat (Session.bot.home == true, #42034) so Counts can report BotHomes in the
+	// same shape without growing Item past its allocation size class.
+	BotHome bool
+	// UnreadDisplay contains the list-only representations for older clients
+	// when the selected Unread group differs from actual origin.
+	UnreadDisplay *UnreadDisplay
+}
+
+// UnreadDisplay is immutable, shared with frozen pages just like Fold.
+type UnreadDisplay struct {
+	full, summary json.RawMessage
+}
+
+// NewUnreadDisplay keeps the two immutable display encodings of a list row.
+func NewUnreadDisplay(full, summary json.RawMessage) *UnreadDisplay {
+	return &UnreadDisplay{full: full, summary: summary}
 }
 
 // root is the session v is folded under ("" for none).
@@ -150,6 +172,14 @@ func (v *Item) matchesUnder(machine, session string) bool {
 	return false
 }
 
+func (v *Item) backgroundUnread() bool { return v.Fold != nil && v.Fold.BackgroundUnread }
+
+func (v *Item) listedInAgents() bool { return v.Fold != nil && v.Fold.ListedInAgents }
+
+func (v *Item) hiddenInAgents() bool { return v.Fold != nil && v.Fold.HiddenInAgents }
+
+func (v *Item) botHome() bool { return v.Fold != nil && v.Fold.BotHome }
+
 // todo is the open to-do v is on ("" for none).
 func (v *Item) todo() string {
 	if v.Fold == nil {
@@ -194,6 +224,9 @@ type Options struct {
 	// NoPrivate leaves the Private items out of the rows, the totals and every count; like Manager it is the adapter's
 	// to set (who asks), not a key Parse reads, and it binds a cursor as the other filters do.
 	NoPrivate bool
+	// ProjectUnread is set by the runtime list adapter only for display pages.
+	// An exact lookup or a provenance consumer always gets the original row.
+	ProjectUnread bool
 	// IncludeHidden opts into directory-hidden rows without changing the stored rules.
 	IncludeHidden bool
 	// IncludeArchived opts into archived Agent rows on exact lookup and ranked search (include_archived=1).
@@ -222,7 +255,8 @@ type Options struct {
 	JustFinished string
 	// AgentIntroduced (agent_introduced=0|1) selects items by Item.AgentIntroduced (#19545): agent_introduced=0 leaves
 	// out Agent-introduced rows (e.g. in Unread when quiet mode is on), and agent_introduced=1 selects only them.
-	AgentIntroduced string
+	AgentIntroduced  string
+	BackgroundUnread string
 }
 
 // TodoNone is the todo value that selects the items on no to-do: no to-do id is spelled so ("todo_<hex>").
@@ -265,6 +299,8 @@ type Counts struct {
 	// JustFinished: how many of State["idle"] are Just finished (#9751): a client that shows them apart takes them out
 	// of its Seen count.
 	JustFinished int `json:"just_finished,omitempty"`
+	// BackgroundUnread counts selective Unread candidates, independent of origin.
+	BackgroundUnread int `json:"background_unread,omitempty"`
 	// AgentIntroducedUnread: how many of State["unread"] were introduced by an Agent (#19545): clients hiding them in
 	// Unread subtract this from State["unread"] and show the hidden count; when off, a non-zero count powers the hint.
 	AgentIntroducedUnread int `json:"agent_introduced_unread,omitempty"`
@@ -273,8 +309,11 @@ type Counts struct {
 	// SupervisorHeld: how many of State["needs_you"] only wait on cards their task's supervisor holds (a non-question
 	// card marked delegating, docs/assistant/unified-entry.md "Asks go to the supervisor first"): not the user's until
 	// the supervisor escalates them, so clients take them out of every Needs you count. None of them is in HeldNeeds.
-	SupervisorHeld int    `json:"supervisor_held,omitempty"`
-	Revision       string `json:"revision"`
+	SupervisorHeld int `json:"supervisor_held,omitempty"`
+	// BotHomes counts how many of this view's counted rows are bots' open Home Chats (Session.bot.home == true, #42034),
+	// in the same shape as Counts (without Revision or nested BotHomes). Omitted when there are none.
+	BotHomes *Counts `json:"bot_homes,omitempty"`
+	Revision string  `json:"revision,omitempty"`
 }
 
 // PageWithCounts is a page with its view's current counts (with_counts=1): what a separate ?counts=1 read with the
@@ -311,12 +350,12 @@ type journalEntry struct {
 }
 
 type filters struct {
-	ID, State, Machine, Project, Group, Source, Provider, Q, PaneSource, Manager, Under, UnderMachine, Todo, Waiting, ExcludePaneSource, JustFinished, AgentIntroduced string
+	ID, State, Machine, Project, Group, Source, Provider, Q, PaneSource, Manager, Under, UnderMachine, Todo, Waiting, ExcludePaneSource, JustFinished, AgentIntroduced, BackgroundUnread string
 	// Places and Spaces are Options' as placesKey spells them, Providers as
 	// providersKey spells the set, and AllowedMachines as allowedMachineKey
 	// spells the authorization allowlist: filters stay comparable.
-	Places, Spaces, Providers, AllowedMachines                                          string
-	Roots, CrossMachineHierarchy, NoPrivate, IncludeHidden, IncludeArchived, AgentsOnly bool
+	Places, Spaces, Providers, AllowedMachines                                                         string
+	Roots, CrossMachineHierarchy, NoPrivate, IncludeHidden, IncludeArchived, AgentsOnly, ProjectUnread bool
 }
 
 type binding struct {
@@ -354,7 +393,11 @@ type cacheEntry struct {
 type snapshot struct {
 	binding binding
 	result  *result
+	// members holds the frozen matching records for delta cursor snapshots (Since != ""),
+	// where result.events contains only changed/removed items rather than full membership.
+	members map[string]*record
 	expires time.Time
+	ended   bool // before its time (EndCursors)
 }
 
 // Index is safe for concurrent use. Its zero value is ready to use; do not copy
@@ -543,6 +586,15 @@ func (i *Index) Items(ids []string) []Item {
 		}
 	}
 	return out
+}
+
+// EndCursors ends every cursor given so far, as when its time is over: what its next page holds is not to be read any more.
+func (i *Index) EndCursors() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, s := range i.snapshots { // kept until then, to tell a cursor of another query as before
+		s.ended = true
+	}
 }
 
 func (i *Index) pruneSnapshots() {

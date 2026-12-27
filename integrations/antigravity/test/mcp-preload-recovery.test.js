@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { appendFileSync, closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { describe, it } from 'node:test'
@@ -50,19 +51,28 @@ function send(msg) {
 }
 
 const proxies = new Map()
-async function preload(msg, sessionId, config) {
-  const server = msg.params?.mcpServers?.find(({ name }) => name === 'persona')
-  if (!config.preload || !server) return
-  proxies.get(sessionId)?.stdin.end()
+const readyServers = new Set()
+async function preloadServer(server, key, config) {
+  if (config.preloadAll && readyServers.has(key)) return false
+  proxies.get(key)?.stdin.end()
   const proxy = spawn(server.command, server.args, {
-    env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) },
+    env: { ...process.env, ...Object.fromEntries((server.env || []).map(({ name, value }) => [name, value])) },
     stdio: ['pipe', 'pipe', 'ignore'],
   })
-  proxies.set(sessionId, proxy)
+  proxies.set(key, proxy)
   const listed = new Promise((resolve) => {
-    proxy.once('error', resolve)
-    proxy.once('exit', resolve)
-    proxy.stdin.on('error', resolve)
+    let settled = false
+    let timedOut = false
+    let timer
+    const done = (flag = false) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(flag)
+    }
+    proxy.once('error', () => done(timedOut))
+    proxy.once('exit', () => done(timedOut))
+    proxy.stdin.on('error', () => done(timedOut))
     createInterface({ input: proxy.stdout }).on('line', (line) => {
       const response = JSON.parse(line)
       if (response.id === 1) {
@@ -71,11 +81,37 @@ async function preload(msg, sessionId, config) {
           jsonrpc: '2.0', id: 2, method: 'tools/list', params: { fail: config.failList },
         }) + '\\n')
       }
-      if (response.id === 2) resolve()
+      if (response.id === 2) {
+        if (config.preloadAll) readyServers.add(key)
+        done(false)
+      }
     })
+    if (Number(config.preloadTimeoutMs) > 0) {
+      timer = setTimeout(() => {
+        timedOut = true
+        // Real agy closes mcp-proxy stdin when preload times out, causing proxy to exit and write proxy_exited.
+        try { proxy.stdin.end() } catch {}
+        if (config.waitProxyExitOnTimeout) {
+          timer = setTimeout(() => done(true), 2000)
+        } else {
+          done(true)
+        }
+      }, Number(config.preloadTimeoutMs))
+    }
   })
   proxy.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }) + '\\n')
-  await listed
+  return await listed
+}
+async function preload(msg, sessionId, config) {
+  const list = msg.params?.mcpServers || []
+  if (!config.preload || !list.length) return false
+  if (config.preloadAll) {
+    const outcomes = await Promise.all(list.map((server) => preloadServer(server, sessionId + ':' + server.name, config)))
+    return outcomes.some(Boolean)
+  }
+  const server = list.find(({ name }) => name === 'persona')
+  if (!server) return false
+  return await preloadServer(server, sessionId, config)
 }
 
 createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () => {
@@ -130,8 +166,17 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('close', () =>
         })
         if (receiptPath) setTimeout(() => writeFileSync(receiptPath, process.pid + '\\n'), Number(c.lateReceiptMs))
         return
-      } else await preload(msg, msg.params.sessionId, c)
-      if (logFile && resumeCount <= warnCount) appendFileSync(logFile, ${JSON.stringify(PRELOAD_WARN)})
+      } else {
+        const timedOut = await preload(msg, msg.params.sessionId, c)
+        if (timedOut && logFile) appendFileSync(logFile, c.warnLine || ${JSON.stringify(PRELOAD_WARN)})
+      }
+      if (c.receiptStatus) {
+        const server = msg.params?.mcpServers?.find(({ name }) => name === 'persona')
+        const receiptName = server?.args?.[server.args.indexOf('--receipt') + 1]
+        const receiptPath = receiptName ? join(dirname(logFile), receiptName) : ''
+        if (receiptPath) writeFileSync(receiptPath, String(c.receiptStatus) + '\\n')
+      }
+      if (logFile && resumeCount <= warnCount) appendFileSync(logFile, c.warnLine || ${JSON.stringify(PRELOAD_WARN)})
       send({
         jsonrpc: '2.0',
         id: msg.id,
@@ -191,10 +236,10 @@ function proxiedMcp(dir, tools) {
 const preloadLogs = (logs) => logs.filter((line) => line.startsWith('{"event":"agy_mcp_preload"')).map(JSON.parse)
 
 describe('required Persona MCP discovery', () => {
-  for (const [name, config, reason] of [
-    ['server never started', {}, 'discovery_unconfirmed'],
-    ['discovery returned an empty catalog', { preload: true }, 'empty_catalog'],
-    ['discovery returned an error', { preload: true, failList: true }, 'discovery_failed'],
+  for (const [name, config, reason, retryable, wantResumes] of [
+    ['server never started', {}, 'discovery_unconfirmed', true, 3],
+    ['discovery returned an empty catalog', { preload: true }, 'empty_catalog', false, 1],
+    ['discovery returned an error', { preload: true, failList: true }, 'discovery_failed', false, 1],
   ]) {
     it(`rejects a successful ACP resume when ${name}`, TIMEOUT, async (t) => {
       const { dir, client, calls, logs } = makeHarness(t, config, { verifyPersonaMcp: true })
@@ -202,12 +247,23 @@ describe('required Persona MCP discovery', () => {
       await assert.rejects(async () => {
         await client.ensureSessionLoaded('s-required', dir, servers)
         await client.prompt('s-required', [{ type: 'text', text: 'First input' }])
-      }, { code: 'agy_mcp_unavailable' })
-      assert.equal(calls().filter((call) => call.method === 'session/resume').length, 3)
+      }, (error) => {
+        assert.equal(error.code, 'agy_mcp_unavailable')
+        assert.deepEqual(error.data, { delivered: 'none', retryable, reason })
+        return true
+      })
+      assert.equal(calls().filter((call) => call.method === 'session/resume').length, wantResumes)
       assert.equal(calls().some((call) => call.method === 'session/prompt'), false)
       assert.equal(preloadLogs(logs).at(-1)?.reason, reason)
     })
   }
+
+  it('marks preload_timeout retryable with structured reason in error data', TIMEOUT, async (t) => {
+    const { client } = makeHarness(t, {}, { verifyPersonaMcp: true })
+    const err = client._mcpUnavailable('session/resume', 'preload_timeout')
+    assert.equal(err.code, 'agy_mcp_unavailable')
+    assert.deepEqual(err.data, { delivered: 'none', retryable: true, reason: 'preload_timeout' })
+  })
 
   it('waits for agy to reach Google again before retrying, then recovers', TIMEOUT, async (t) => {
     const { dir, client, calls, logs } = makeHarness(
@@ -249,6 +305,40 @@ describe('required Persona MCP discovery', () => {
     assert.ok(Date.now() - started < 3_000)
     assert.equal(calls().some((call) => call.method === 'session/prompt'), false)
     assert.equal(preloadLogs(logs).at(-1)?.reason, 'google_unreachable')
+  })
+
+  it('keeps google_unreachable instead of retry_timeout when a retry resume times out before Google recovers', TIMEOUT, async (t) => {
+    const { dir, client, logs } = makeHarness(
+      t, { preload: true, unreachableResumes: 10, resumeDelays: [0, 800] }, { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 120 },
+    )
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    await assert.rejects(async () => {
+      await client.ensureSessionLoaded('s-google-timeout', dir, servers)
+      await client.prompt('s-google-timeout', [{ type: 'text', text: 'First input' }])
+    }, (error) => {
+      assert.equal(error.code, 'agy_mcp_unavailable')
+      assert.equal(error.message, 'Antigravity can’t reach Google right now. Check the network connection, then try again.')
+      assert.deepEqual(error.data, { delivered: 'none', retryable: true, reason: 'google_unreachable' })
+      return true
+    })
+    assert.equal(preloadLogs(logs).at(-1)?.reason, 'google_unreachable')
+  })
+
+  it('reports retry_timeout when Google recovers during the wait before the retry resume times out', TIMEOUT, async (t) => {
+    const { dir, client, logs } = makeHarness(
+      t, { preload: true, unreachableResumes: 1, reachedAfterMs: 40, resumeDelays: [0, 800] }, { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 250 },
+    )
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    await assert.rejects(async () => {
+      await client.ensureSessionLoaded('s-google-then-timeout', dir, servers)
+      await client.prompt('s-google-then-timeout', [{ type: 'text', text: 'First input' }])
+    }, (error) => {
+      assert.equal(error.code, 'agy_mcp_unavailable')
+      assert.equal(error.message, 'Antigravity could not load Persona tools. Try again.')
+      assert.deepEqual(error.data, { delivered: 'none', retryable: false, reason: 'retry_timeout' })
+      return true
+    })
+    assert.equal(preloadLogs(logs).at(-1)?.reason, 'retry_timeout')
   })
 
   it('protects a normal resume from late history inspection cleanup', TIMEOUT, async (t) => {
@@ -467,9 +557,11 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
   })
 
   it('blocks the first prompt when session/new cannot recover MCP preload', TIMEOUT, async (t) => {
-    const { dir, client, calls } = makeHarness(t, {
-      warnOnNew: true, warnOnResumeCount: 5, sessionId: 's-new-exhaust',
-    })
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnNew: true, warnOnResumeCount: 5, sessionId: 's-new-exhaust' },
+      { mcpPreloadRetryLimit: 2 },
+    )
     await assert.rejects(async () => {
       const { sessionId } = await client.newSession({ cwd: dir, mcpServers: MCP_SERVERS })
       await client.prompt(sessionId, [{ type: 'text', text: 'First input' }])
@@ -511,10 +603,14 @@ describe('agy acp MCP preload timeout detection and recovery', () => {
       { warnOnResumeCount: 5, resumeDelays: [0, 800] },
       { mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 120 },
     )
-    await assert.rejects(client.ensureSessionLoaded('s-budget', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    await assert.rejects(client.ensureSessionLoaded('s-budget', dir, MCP_SERVERS), (err) => {
+      assert.equal(err.code, 'agy_mcp_unavailable')
+      assert.deepEqual(err.data, { delivered: 'none', retryable: true, reason: 'preload_timeout' })
+      return true
+    })
     assert.equal(calls().filter((c) => c.method === 'session/resume').length, 2)
     assert.notEqual(client.loadedSessions.get('s-budget')?.mcpKey, JSON.stringify(MCP_SERVERS))
-    assert.equal(preloadLogs(logs).at(-1)?.reason, 'retry_timeout')
+    assert.equal(preloadLogs(logs).at(-1)?.reason, 'preload_timeout')
   })
 
   it('resets appliedModel/appliedMode/appliedEffort/appliedOrch after session/resume in ensureSessionLoaded and newSession recovery', TIMEOUT, async (t) => {
@@ -592,6 +688,7 @@ describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () =
     assert.ok(staleReason, 'the warm worker is marked stale for the idle replacement path')
     assert.match(staleReason, /unconfirmed/)
     assert.equal(client.mcpStale, 'discovery_unconfirmed')
+    assert.equal(client.mcpStaleCause, 'warm_reconnect')
 
     // The runtime's idle-worker path recycles the marked process; a fresh worker rediscovers and confirms tools.
     await client.recycle('idle replacement for unconfirmed MCP')
@@ -603,11 +700,124 @@ describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () =
     await client.prompt('s-warm-stale', [{ type: 'text', text: 'next send' }])
   })
 
-  it('does not mark a cold worker when its first discovery never confirms', TIMEOUT, async (t) => {
-    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+  it('marks a cold worker stale after an unconfirmed first discovery so it cannot be reused forever', TIMEOUT, async (t) => {
+    // Regression for the 2026-12-18 14:56 incident: after a cutover the cold worker failed every bounded confirmation
+    // but was neither warm nor plugin-skipped, so it was never flagged and two sends 9 s apart hit the same process.
+    const { dir, client, logs } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
     await assert.rejects(client.ensureSessionLoaded('s-cold', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
-    assert.ok(!client.mcpStaleFor)
-    assert.equal(client.mcpDiscoveryStaleReason(), '')
+    assert.equal(client.mcpStale, 'discovery_unconfirmed')
+    assert.equal(client.mcpStaleCause, 'cold_discovery_unconfirmed')
+    assert.match(client.mcpDiscoveryStaleReason(), /unconfirmed/)
+    assert.deepEqual(preloadLogs(logs).at(-2), {
+      event: 'agy_mcp_preload', method: 'session/resume', outcome: 'worker_marked_stale',
+      reason: 'discovery_unconfirmed', cause: 'cold_discovery_unconfirmed', coldGenerations: 1,
+    })
+  })
+
+  it('withholds the cold marker when another healthy session is already loaded on the shared worker', TIMEOUT, async () => {
+    // ma-review P2: a pool worker is shared by channel+cwd across sessions. A brand-new session failing discovery on a
+    // worker that already serves a loaded session must not be flagged/replaced (that would drop the healthy session's
+    // live MCP connection). The failing session itself is still cold (it is recorded only after recovery succeeds).
+    const logs = []
+    const client = new AgyAcpClient({ verifyPersonaMcp: true, mcpPreloadRetryLimit: 0, mcpReceiptWaitMs: 0, log: (m) => logs.push(m) })
+    client.loadedSessions.set('s-healthy-other', { loadedAt: Date.now() - 1000, inspectOnly: false })
+    await assert.rejects(
+      client._recoverMcpPreload({
+        sessionId: 's-new-cold', params: { cwd: process.cwd() }, originMethod: 'session/resume',
+        probe: { child: {}, receipt: undefined }, seq: 1, signal: undefined, timeoutMs: 30000,
+        reason: 'discovery_unconfirmed', previousResult: {},
+      }),
+      { code: 'agy_mcp_unavailable' },
+    )
+    assert.equal(client.mcpStale, null, 'a shared worker with a healthy loaded session is not flagged cold')
+    assert.equal(client.mcpColdMarkedGenerations, 0)
+    assert.deepEqual(preloadLogs(logs).at(-2), {
+      event: 'agy_mcp_preload', method: 'session/resume', outcome: 'cold_stale_held',
+      reason: 'discovery_unconfirmed', cause: 'shared_worker_sessions', loadedSessions: 1,
+    })
+  })
+
+  it('keeps one cold marker for the same bad child across repeated sends and spends no extra generation', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = MCP_SERVERS
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(client.ensureSessionLoaded(`s-cold-repeat-${i}`, dir, servers), { code: 'agy_mcp_unavailable' })
+    }
+    assert.equal(client.mcpStale, 'discovery_unconfirmed')
+    assert.equal(client.mcpColdMarkedGenerations, 1, 'the same child failing twice is one replacement generation')
+    assert.equal(client.mcpColdMarkedChild, client.proc)
+  })
+
+  it('caps cold-worker replacement generations and retries only after the cooldown', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(
+      t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0, mcpColdStaleReplaceLimit: 2, mcpColdStaleCooldownMs: 1000 },
+    )
+    const child = {}
+    assert.equal(client._markColdWorkerStale(child, 0), true)
+    assert.equal(client._markColdWorkerStale({}), true)
+    assert.equal(client._markColdWorkerStale({}, 10), false, 'third distinct generation is held until cooldown')
+    assert.equal(client.mcpColdCooldownUntil, 1010)
+    // A new generation inside the cooldown stays unflagged.
+    assert.equal(client._markColdWorkerStale({}, 500), false)
+    // After the cooldown the budget resets and one round is allowed again.
+    assert.equal(client._markColdWorkerStale({}, 1010), true)
+    assert.equal(client.mcpColdMarkedGenerations, 1)
+  })
+
+  it('keeps the generation/cooldown bound across a client the runtime discards (ma-review P2)', () => {
+    // retireAssistantAcp / retireShared delete the whole AgyAcpClient for assistant-bound and non-default pool
+    // workers. A replacement client keyed to the same worker must inherit the ledger, otherwise the cap/cooldown
+    // resets and the flag-then-replace loop is unbounded for those workers.
+    const key = 'test-worker-ledger-' + Math.random().toString(36).slice(2)
+    const make = () => new AgyAcpClient({ mcpColdBudgetKey: key, mcpColdStaleReplaceLimit: 2, mcpColdStaleCooldownMs: 1000 })
+    const first = make()
+    assert.equal(first._markColdWorkerStale({ pid: 1 }, 0), true)
+    assert.equal(first._markColdWorkerStale({ pid: 2 }, 10), true)
+    assert.equal(first._markColdWorkerStale({ pid: 3 }, 20), false, 'third generation is cooled down on the first client')
+    // Runtime retires the whole client; the replacement starts with fresh instance fields but the shared ledger.
+    const replacement = make()
+    assert.equal(replacement.mcpColdMarkedGenerations, 0, 'instance state starts fresh')
+    assert.equal(replacement._markColdWorkerStale({ pid: 4 }, 30), false, 'cooldown survives client retirement')
+    assert.equal(replacement.mcpColdCooldownUntil, 1020)
+    assert.equal(replacement._markColdWorkerStale({ pid: 5 }, 1019), false)
+    assert.equal(replacement._markColdWorkerStale({ pid: 6 }, 1020), true, 'cooldown expiry allows one round on the new client')
+    // A successful discovery on the replacement resets the shared ledger.
+    replacement._resetColdStaleBudget('sess-x')
+    assert.equal(replacement._markColdWorkerStale({ pid: 7 }, 1100), true)
+  })
+
+  it('resets the cold replacement budget once discovery confirms', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    await assert.rejects(client.ensureSessionLoaded('s-cold-budget', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    assert.ok(client.mcpColdMarkedGenerations > 0)
+    client._resetColdStaleBudget()
+    assert.equal(client.mcpColdMarkedGenerations, 0)
+    assert.equal(client.mcpColdMarkedChild, null)
+    assert.equal(client.mcpColdCooldownUntil, 0)
+  })
+
+  it('replaces the flagged cold worker and rediscovers on the fresh process (#12-18 incident)', TIMEOUT, async (t) => {
+    const { dir, client, setCfg } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 })
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    await assert.rejects(client.ensureSessionLoaded('s-cold-replace', dir, servers), { code: 'agy_mcp_unavailable' })
+    const firstChild = client.proc
+    assert.equal(client.mcpStale, 'discovery_unconfirmed')
+
+    // The runtime guard recycles the idle flagged worker; the fresh child gets a working proxy.
+    client.replaceStaleWorker = async (worker) => {
+      assert.equal(worker, client)
+      await worker.recycle('idle cold discovery replacement')
+      return true
+    }
+    const replaced = await client.replaceStaleBeforeReuse()
+    assert.equal(replaced, true)
+    assert.notEqual(client.proc, firstChild)
+    assert.equal(client.mcpStale, null)
+
+    setCfg({ preload: true })
+    await client.ensureSessionLoaded('s-cold-replace', dir, servers)
+    assert.equal(client.mcpPromptIssue('s-cold-replace'), undefined)
+    assert.equal(client.mcpColdMarkedGenerations, 0, 'a successful discovery resets the cold budget')
   })
 
   it('marks a cold worker whose agy skipped plugins while offline once it allows them again', TIMEOUT, async (t) => {
@@ -699,6 +909,19 @@ describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () =
     assert.ok(gaps[2] >= 990 && gaps[2] < 1_300, `third backoff ~1000 ms, got ${gaps[2]}`)
   })
 
+  it('uses the enlarged cold-start confirmation window and backoff table by default', () => {
+    // The 2026-12-18 high-load cutover incident exhausted two retries in ~1.6 s because the default receipt window
+    // was only 500 ms and the backoff table started at 250 ms. Pin the enlarged cold-start budget.
+    const client = new AgyAcpClient({ verifyPersonaMcp: true })
+    assert.equal(client.mcpReceiptWaitMs, 2_000)
+    assert.deepEqual(client.mcpDiscoveryBackoffMs, [500, 1_000, 2_000])
+    assert.equal(client.mcpPreloadRetryLimit, 2)
+    assert.ok(client.mcpPreloadRecoveryBudgetMs >= 15_000)
+    assert.equal(client.mcpColdStaleReplaceLimit, 2)
+    assert.equal(client.mcpColdStaleCooldownMs, 10 * 60_000)
+    assert.equal(client.mcpColdRequestRetryBudgetMs, 8_000)
+  })
+
   it('caps the discovery backoff at the remaining recovery budget and repeats the last table entry', () => {
     const client = new AgyAcpClient({ mcpDiscoveryBackoffMs: [250, 500, 1000] })
     const now = Date.now()
@@ -761,6 +984,176 @@ describe('warm reconnect with an unreadable or missing proxy pid (#33248)', () =
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('receipt inode stays stable across discovery retries (#12-18 cold retry incident)', () => {
+  it('resets the receipt in place on retry instead of unlinking the inode a live proxy watches', TIMEOUT, async (t) => {
+    // The companion used to unlink+recreate the same receipt name on every retry prepare. mcp-proxy watches the
+    // receipt and shuts itself down when its pinned inode reaches nlink 0, so a still-starting proxy was killed
+    // by the retry that was meant to give it more time. The inode must survive the reset.
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpReceiptWaitMs: 0, mcpDiscoveryBackoffMs: [0, 0, 0] })
+    await client.ensureStarted()
+    const child = client.proc
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    const params = { sessionId: 's-inode', cwd: dir, mcpServers: servers }
+    const probe = {}
+    const preparedFirst = client._prepareMcp(params, child, probe)
+    assert.ok(probe.receipt)
+    const first = statSync(probe.receipt)
+    assert.equal(first.size, 0)
+    // A retry resume prepares the same probe/receipt while the first proxy is still discovering.
+    const preparedSecond = client._prepareMcp(params, child, probe)
+    const second = statSync(probe.receipt)
+    assert.equal(second.ino, first.ino, 'unlink+recreate changes the inode and kills the watched proxy')
+    assert.equal(preparedSecond.mcpServers[0].args.filter((arg) => arg === '--receipt').length, 1, 'receipt flag is not duplicated')
+    assert.equal(preparedFirst.mcpServers[0].args[preparedFirst.mcpServers[0].args.indexOf('--receipt') + 1],
+      preparedSecond.mcpServers[0].args[preparedSecond.mcpServers[0].args.indexOf('--receipt') + 1])
+  })
+
+  it('does not unlink the warm session receipt on a recovery retry (ma-review P1 follow-up)', TIMEOUT, async (t) => {
+    // ARK review of #35225: on a warm reconnect loadedSessions still owns the same stable receipt path when the
+    // bounded recovery loop re-prepares the probe. The unconditional removeMcpReceipt(previous.mcpReceipt) unlinked
+    // that inode before resetOrCreateReceipt ran, killing the proxy still finishing discovery. Only the first prepare
+    // of a fresh request may retire the previous generation; recovery retries of the same probe keep the inode.
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true, mcpReceiptWaitMs: 0 })
+    await client.ensureStarted()
+    const child = client.proc
+    const launchDir = client.nativeLogs.get(child).directory
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    const params = { sessionId: 's-warm-p1', cwd: dir, mcpServers: servers }
+    const probe = {}
+    client._prepareMcp(params, child, probe)
+    assert.ok(probe.receipt)
+    // Pin the inode exactly like mcp-proxy does with its O_APPEND fd: an unlink drops the directory entry but the
+    // inode stays alive (nlink 0) and its number cannot be recycled until this fd closes.
+    const pinnedFd = openSync(probe.receipt, 'r')
+    t.after(() => closeSync(pinnedFd))
+    const firstInode = fstatSync(pinnedFd).ino
+    // Simulate the warm record the failed reconnect leaves in loadedSessions.
+    client.loadedSessions.set('s-warm-p1', { mcpReceipt: probe.receipt, loadedAt: Date.now() - 1000 })
+    // The recovery loop's retry resume re-runs prepare with the same probe.
+    client._prepareMcp(params, child, probe)
+    assert.equal(statSync(probe.receipt).ino, firstInode, 'the warm receipt inode survives a recovery retry prepare')
+    assert.equal(fstatSync(pinnedFd).ino, firstInode, 'the proxy-pinned inode was not unlinked')
+    // A brand-new request (fresh probe) is allowed to retire the previous generation's receipt; with the old inode
+    // still pinned, the replacement must get a different inode number.
+    const freshProbe = {}
+    client._prepareMcp(params, child, freshProbe)
+    assert.notEqual(statSync(freshProbe.receipt).ino, firstInode, 'a new request invalidates the prior generation')
+  })
+
+  it('keeps a slow real proxy alive through an in-place receipt reset and lets it write its pid', TIMEOUT, async (t) => {
+    // End-to-end variant with the real mcp-proxy and an upstream that answers tools/list only after the first
+    // confirmation window would have expired under load.
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true })
+    await client.ensureStarted()
+    const child = client.proc
+    const launchDir = client.nativeLogs.get(child).directory
+    const slowCatalog = join(dir, 'slow-catalog.json')
+    writeFileSync(slowCatalog, JSON.stringify({ tools: [{ name: 'slow_tool', description: 'd', inputSchema: { type: 'object' } }], listDelayMs: 700 }))
+    const originalServers = [{ name: 'persona', command: process.execPath, args: [PROXY, process.execPath, UPSTREAM, slowCatalog], env: [] }]
+    const params = { sessionId: 's-slow-real', cwd: dir, mcpServers: originalServers }
+    const probe = {}
+    const prepared = client._prepareMcp(params, child, probe)
+    const server = prepared.mcpServers[0]
+    const receiptName = server.args[server.args.indexOf('--receipt') + 1]
+    const receiptPath = join(launchDir, receiptName)
+    const proxy = spawn(server.command, server.args, {
+      env: { ...process.env, PERSONA_AGY_RECEIPT_DIR: launchDir },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    t.after(() => proxy.kill('SIGKILL'))
+    proxy.stderr?.on?.('data', () => {})
+    let buf = ''
+    proxy.stdout.on('data', (chunk) => { buf += chunk })
+    const send = (msg) => proxy.stdin.write(JSON.stringify(msg) + '\n')
+    send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'agy', version: '1.6.0' } } })
+    send({ jsonrpc: '2.0', method: 'notifications/initialized' })
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    // The retry prepare lands before the slow list completes.
+    client._prepareMcp(params, child, probe)
+    await new Promise((resolve) => setTimeout(resolve, 1_100))
+    assert.equal(proxy.exitCode, null, 'the slow proxy was not killed by the receipt reset')
+    assert.match(readFileSync(receiptPath, 'utf8').trim(), /^\d+$/, 'the surviving proxy wrote its pid')
+  })
+})
+
+describe('same-request retry on a fresh worker after cold discovery replacement (#12-18 incident)', () => {
+  it('retries the load once on the replacement worker and succeeds without surfacing the refusal', TIMEOUT, async (t) => {
+    const { dir, client, calls, setCfg, logs } = makeHarness(t, {}, { verifyPersonaMcp: true })
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    let replacements = 0
+    client.replaceStaleWorker = async (worker) => {
+      replacements++
+      assert.equal(worker, client)
+      await worker.recycle('cold discovery replacement for in-request retry')
+      // The replacement worker starts a healthy proxy on its first discovery.
+      setCfg({ preload: true })
+      return true
+    }
+    const result = await client.ensureSessionLoaded('s-retry-ok', dir, servers)
+    assert.ok(result)
+    assert.equal(replacements, 1)
+    assert.equal(client.mcpPromptIssue('s-retry-ok'), undefined)
+    assert.equal(client.mcpStale, null, 'a successful retry clears the stale marker')
+    assert.equal(client.mcpColdMarkedGenerations, 0, 'successful discovery resets the cold budget')
+    assert.ok(calls().filter((call) => call.method === 'initialize').length >= 2, 'the retry runs on a fresh agy process')
+    const events = preloadLogs(logs)
+    assert.ok(events.some((event) => event.outcome === 'request_worker_replaced_retry'),
+      `expected a request retry event, got ${JSON.stringify(events)}`)
+  })
+
+  it('retries at most once: a replacement that still fails ends the request with the refusal', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true })
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    let replacements = 0
+    client.replaceStaleWorker = async (worker) => {
+      replacements++
+      await worker.recycle('cold discovery replacement that stays broken')
+      return true
+    }
+    await assert.rejects(client.ensureSessionLoaded('s-retry-still-bad', dir, servers), { code: 'agy_mcp_unavailable' })
+    assert.equal(replacements, 1, 'the same request replaces and retries only once')
+  })
+
+  it('does not retry when the runtime guard refuses the replacement (busy/protected worker)', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true })
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    let guardCalls = 0
+    client.replaceStaleWorker = async () => { guardCalls++; return false }
+    await assert.rejects(client.ensureSessionLoaded('s-retry-guard', dir, servers), { code: 'agy_mcp_unavailable' })
+    assert.equal(guardCalls, 1, 'the failed request asks once and accepts the guard refusal')
+  })
+
+  it('does not replace-and-retry for inspect-only history reads', TIMEOUT, async (t) => {
+    const { dir, client } = makeHarness(t, {}, { verifyPersonaMcp: true })
+    const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+    let guardCalls = 0
+    client.replaceStaleWorker = async () => { guardCalls++; return true }
+    await assert.rejects(client.ensureSessionLoaded('s-retry-inspect', dir, servers, [], { inspectOnly: true }), { code: 'agy_mcp_unavailable' })
+    assert.equal(guardCalls, 0, 'inspect-only reads never recycle the worker inside the request')
+  })
+
+  it('does not retry a warm-reconnect stale marker inside the request (ma-review P2 follow-up)', TIMEOUT, async (t) => {
+    // The warm reconnect branch in _recoverMcpPreload flags the same mcpStale reason but its recovery path is the
+    // runtime's idle replacement, not a cold-request retry. The old predicate matched the reason alone and recycled
+    // a warm worker (and spent another recovery round) inside the failed request.
+    const { dir, client } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true, mcpPreloadRetryLimit: 1 })
+    const servers = proxiedMcp(dir, [{ name: 'task_get', inputSchema: { type: 'object' } }])
+    await client.ensureSessionLoaded('s-warm-p2', dir, servers)
+    const receipt = client.loadedSessions.get('s-warm-p2').mcpReceipt
+    writeFileSync(receipt, '')
+    // Empty config stops the fake from driving discovery on the reconnect, reproducing the stuck warm connection.
+    const setEmpty = () => writeFileSync(join(dir, 'cfg.json'), JSON.stringify({}))
+    setEmpty()
+    let guardCalls = 0
+    client.replaceStaleWorker = async () => { guardCalls++; return true }
+    await assert.rejects(client.ensureSessionLoaded('s-warm-p2', dir, servers), { code: 'agy_mcp_unavailable' })
+    assert.equal(client.mcpStale, 'discovery_unconfirmed')
+    assert.equal(client.mcpStaleCause, 'warm_reconnect')
+    assert.equal(guardCalls, 0, 'warm markers are left to the idle replacement path, not the in-request retry')
   })
 })
 
@@ -837,6 +1230,315 @@ describe('mcpPromptIssue', () => {
       assert.equal(guest.mcpPromptIssue('g'), undefined, 'guest MCP is not receipt-verified')
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('budget-driven preload_timeout retries, definite receipt failures, and failure diagnostics', () => {
+  it('retries preload_timeout past the old count of 2 when no explicit retry limit is set and recovers within the budget', TIMEOUT, async (t) => {
+    const { dir, client, calls, logs } = makeHarness(
+      t,
+      { warnOnResumeCount: 4, resumeDelayMs: 40 },
+      { mcpPreloadRecoveryBudgetMs: 3_000 },
+    )
+    const res = await client.ensureSessionLoaded('s-budget-retries', dir, MCP_SERVERS)
+    const resumes = calls().filter((c) => c.method === 'session/resume')
+    assert.equal(resumes.length, 5, 'initial resume + 4 retries within budget')
+    assert.equal(res?.models?.availableModels?.[0]?.id, 'm-resume-5')
+    assert.equal(client.isSessionLoaded('s-budget-retries'), true)
+    assert.equal(preloadLogs(logs).at(-1)?.outcome, 'recovered')
+  })
+
+  it('honours an explicit mcpPreloadRetryLimit even for preload_timeout', TIMEOUT, async (t) => {
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnResumeCount: 10, resumeDelayMs: 20 },
+      { mcpPreloadRetryLimit: 2, mcpPreloadRecoveryBudgetMs: 10_000 },
+    )
+    await assert.rejects(client.ensureSessionLoaded('s-explicit-limit', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    assert.equal(calls().filter((c) => c.method === 'session/resume').length, 3, 'initial + 2 explicit retries')
+  })
+
+  for (const [receiptStatus, cfg] of [
+    ['discovery_failed', { preload: true, failList: true, warnOnResumeCount: 10 }],
+    ['empty_catalog', { preload: true, warnOnResumeCount: 10 }],
+  ]) {
+    it(`reports definite receipt failure ${receiptStatus} immediately without mistaking it for preload_timeout`, TIMEOUT, async (t) => {
+      const { dir, client, calls, logs } = makeHarness(t, cfg, { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000 })
+      const servers = proxiedMcp(dir, [])
+      await assert.rejects(client.ensureSessionLoaded(`s-definite-${receiptStatus}`, dir, servers), (err) => {
+        assert.equal(err.code, 'agy_mcp_unavailable')
+        assert.deepEqual(err.data, { delivered: 'none', retryable: false, reason: receiptStatus })
+        return true
+      })
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 1, 'definite receipt failure must not be retried blindly')
+      const failed = preloadLogs(logs).at(-1)
+      assert.equal(failed?.outcome, 'failed')
+      assert.equal(failed?.reason, receiptStatus)
+      assert.equal(failed?.receiptState, receiptStatus)
+    })
+  }
+
+  it('recovers when agy closes mcp-proxy stdin on preload timeout (proxy_exited + timeout marker) across >2 retries', TIMEOUT, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-preload-close-proxy-'))
+    const timedUpstream = join(dir, 'timed-upstream.mjs')
+    // Answers tools/list once readyMs have elapsed from t0 (simulating a shared hub flight outlasting >3 preloads).
+    writeFileSync(timedUpstream, `import { createInterface } from 'node:readline'
+const t0 = Number(process.argv[2]), readyMs = Number(process.argv[3])
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'persona', version: '1' } } })
+  if (m.method === 'tools/list') {
+    const wait = Math.max(10, t0 + readyMs - Date.now())
+    setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'ask_user', inputSchema: { type: 'object' } }] } }), wait)
+  }
+})
+`)
+    const { client, calls } = makeHarness(
+      t,
+      { preload: true, preloadTimeoutMs: 180, waitProxyExitOnTimeout: true },
+      { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000, mcpPreloadTimeoutBackoffMs: [0] },
+      dir,
+    )
+    await client.ensureStarted()
+    const t0 = Date.now()
+    const servers = [{ name: 'persona', command: process.execPath, args: [PROXY, process.execPath, timedUpstream, String(t0), '850'], env: [] }]
+    await client.ensureSessionLoaded('s-real-proxy-timeout', dir, servers)
+    const resumes = calls().filter((c) => c.method === 'session/resume')
+    assert.ok(resumes.length >= 4, `expected >= 4 resumes past the old limit of 2, got ${resumes.length}`)
+    assert.equal(client.mcpPromptIssue('s-real-proxy-timeout'), undefined)
+  })
+
+  for (const [label, personaReadyMs, a2aReadyMs] of [
+    ['persona early, persona_a2a late', 0, 500],
+    ['persona_a2a early, persona late', 500, 0],
+  ]) {
+    it(`preserves a live persona proxy receipt across preload_timeout retries with two servers (${label})`, TIMEOUT, async (t) => {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-two-servers-'))
+      const timedUpstream = join(dir, 'timed-upstream.mjs')
+      writeFileSync(timedUpstream, `import { createInterface } from 'node:readline'
+const t0 = Number(process.argv[2]), readyMs = Number(process.argv[3]), toolName = process.argv[4]
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: toolName, version: '1' } } })
+  if (m.method === 'tools/list') {
+    const wait = Math.max(10, t0 + readyMs - Date.now())
+    setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: toolName, inputSchema: { type: 'object' } }] } }), wait)
+  }
+}).on('close', () => process.exit(0))
+`)
+      const { client } = makeHarness(
+        t,
+        { preload: true, preloadAll: true, preloadTimeoutMs: 180, waitProxyExitOnTimeout: true },
+        { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000, mcpPreloadTimeoutBackoffMs: [0] },
+        dir,
+      )
+      await client.ensureStarted()
+      const t0 = Date.now()
+      const servers = [
+        { name: 'persona', command: process.execPath, args: [PROXY, process.execPath, timedUpstream, String(t0), String(personaReadyMs), 'ask_user'], env: [] },
+        { name: 'persona_a2a', command: process.execPath, args: [timedUpstream, String(t0), String(a2aReadyMs), 'a2a_send'], env: [] },
+      ]
+      await client.ensureSessionLoaded('s-two-servers', dir, servers)
+      assert.equal(client.mcpPromptIssue('s-two-servers'), undefined)
+    })
+  }
+
+  it('keeps bounded 2 retries for proxy_exited without timeout marker and recovers from a one-shot proxy crash', TIMEOUT, async (t) => {
+    // 1. Continuous proxy_exited without timeout marker retries twice (3 resumes total), then reports proxy_exited.
+    {
+      const { dir, client, calls, logs } = makeHarness(
+        t,
+        { receiptStatus: 'proxy_exited' },
+        { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000 },
+      )
+      const servers = proxiedMcp(dir, [{ name: 'ask_user', inputSchema: { type: 'object' } }])
+      await assert.rejects(client.ensureSessionLoaded('s-proxy-crash-all', dir, servers), (err) => {
+        assert.equal(err.code, 'agy_mcp_unavailable')
+        assert.deepEqual(err.data, { delivered: 'none', retryable: false, reason: 'proxy_exited' })
+        return true
+      })
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 3, 'proxy_exited without timeout keeps 2 retries')
+      assert.equal(preloadLogs(logs).at(-1)?.receiptState, 'proxy_exited')
+    }
+
+    // 2. Proxy that crashes once on startup recovers on retry.
+    {
+      const dir = mkdtempSync(join(tmpdir(), 'agy-proxy-crash-once-'))
+      const flag = join(dir, 'crashed')
+      const crashOnce = join(dir, 'crash-once.mjs')
+      writeFileSync(crashOnce, `import { existsSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+const [flag, ...rest] = process.argv.slice(2)
+if (!existsSync(flag)) { writeFileSync(flag, ''); process.exit(1) }
+const p = spawn(process.execPath, rest, { stdio: 'inherit' })
+p.on('exit', (c) => process.exit(c ?? 0))
+process.on('SIGTERM', () => p.kill())
+`)
+      const catalog = join(dir, 'catalog.json')
+      writeFileSync(catalog, JSON.stringify([{ name: 'ask_user', inputSchema: { type: 'object' } }]))
+      const servers = [{ name: 'persona', command: process.execPath, args: [PROXY, process.execPath, crashOnce, flag, UPSTREAM, catalog], env: [] }]
+      const { client, calls } = makeHarness(t, { preload: true }, { verifyPersonaMcp: true }, dir)
+      await client.ensureSessionLoaded('s-proxy-crash-once', dir, servers)
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 2)
+      assert.equal(client.mcpPromptIssue('s-proxy-crash-once'), undefined)
+    }
+  })
+
+  it('replaces the receipt inode on preload_timeout retry so a late-exiting old proxy cannot spoil the next attempt', TIMEOUT, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-late-exit-'))
+    const slowExit = join(dir, 'slow-exit.mjs')
+    const flag = join(dir, 'first')
+    // First spawn hangs and takes 400ms to exit on SIGTERM; second spawn answers immediately.
+    writeFileSync(slowExit, `import { existsSync, writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const flag = process.argv[2]
+const first = !existsSync(flag)
+if (first) writeFileSync(flag, '')
+process.on('SIGTERM', () => setTimeout(() => process.exit(0), first ? 400 : 0))
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line)
+  if (m.id === undefined) return
+  if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'persona', version: '1' } } })
+  if (m.method === 'tools/list' && !first) send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'ask_user', inputSchema: { type: 'object' } }] } })
+})
+`)
+    const servers = [{ name: 'persona', command: process.execPath, args: [PROXY, process.execPath, slowExit, flag], env: [] }]
+    const { client } = makeHarness(
+      t,
+      { preload: true, preloadTimeoutMs: 150 },
+      { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 5_000, mcpPreloadTimeoutBackoffMs: [0] },
+      dir,
+    )
+    await client.ensureSessionLoaded('s-late-exit', dir, servers)
+    // Wait past the old proxy's 400ms delayed exit and verify the confirmed receipt is still live and unspoiled.
+    await new Promise((r) => setTimeout(r, 600))
+    assert.equal(client.mcpPromptIssue('s-late-exit'), undefined, 'late-exiting old proxy must not write proxy_exited into the new receipt')
+  })
+
+  it('shares an agy_mcp_unavailable preload failure with an overlapping load for the same session instead of doubling the wait', TIMEOUT, async (t) => {
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnResumeCount: 100, resumeDelayMs: 120 },
+      { verifyPersonaMcp: true, mcpPreloadRecoveryBudgetMs: 400, mcpPreloadTimeoutBackoffMs: [0] },
+    )
+    const servers = proxiedMcp(dir, [{ name: 'ask_user', inputSchema: { type: 'object' } }])
+    const started = Date.now()
+    const [r1, r2] = await Promise.allSettled([
+      client.ensureSessionLoaded('s-dup-fail', dir, servers),
+      new Promise((r) => setTimeout(r, 40)).then(() => client.ensureSessionLoaded('s-dup-fail', dir, servers)),
+    ])
+    const elapsed = Date.now() - started
+    assert.equal(r1.status, 'rejected')
+    assert.equal(r2.status, 'rejected')
+    assert.equal(r1.reason.code, 'agy_mcp_unavailable')
+    assert.equal(r2.reason.code, 'agy_mcp_unavailable')
+    assert.equal(r2.reason.data?.reason, 'preload_timeout')
+    assert.equal(r2.reason.data?.retryable, true)
+    assert.ok(elapsed < 900, `second waiter must not run a second full budget, took ${elapsed}ms`)
+    const resumes = calls().filter((c) => c.method === 'session/resume').length
+    assert.ok(resumes <= 6, `expected single recovery round, got ${resumes} resumes`)
+  })
+
+  it('paces fast-failing preload_timeout retries so they cannot spin in a tight loop until the budget ends', TIMEOUT, async (t) => {
+    const { dir, client, calls } = makeHarness(
+      t,
+      { warnOnResumeCount: 1000, resumeDelayMs: 0 },
+      { mcpPreloadRecoveryBudgetMs: 900 },
+    )
+    const started = Date.now()
+    await assert.rejects(client.ensureSessionLoaded('s-fast-fail', dir, MCP_SERVERS), { code: 'agy_mcp_unavailable' })
+    const elapsed = Date.now() - started
+    const resumes = calls().filter((c) => c.method === 'session/resume').length
+    assert.ok(resumes >= 2 && resumes <= 6, `expected paced retries (2..6), got ${resumes} in ${elapsed}ms`)
+    assert.ok(elapsed < 2_000, `bounded within budget, took ${elapsed}ms`)
+  })
+
+  it('stops preload retries immediately on cancel or stop during backoff without leaving a process behind', TIMEOUT, async (t) => {
+    // 1. Abort during backoff sleep stops immediately.
+    {
+      const { dir, client, calls } = makeHarness(
+        t,
+        { warnOnResumeCount: 1000, resumeDelayMs: 0 },
+        { mcpPreloadRecoveryBudgetMs: 15_000 },
+      )
+      const ac = new AbortController()
+      const p = client.ensureSessionLoaded('s-abort-backoff', dir, MCP_SERVERS, [], { signal: ac.signal })
+      const waitDeadline = Date.now() + 5_000
+      while (calls().filter((c) => c.method === 'session/resume').length < 2) {
+        if (Date.now() > waitDeadline) throw new Error('second resume did not start')
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      // Now inside the backoff sleep before attempt 3.
+      const abortAt = Date.now()
+      ac.abort(new Error('cancelled during backoff'))
+      await assert.rejects(p, /cancelled during backoff/)
+      assert.ok(Date.now() - abortAt < 250, 'abort during backoff must wake immediately')
+      assert.equal(calls().filter((c) => c.method === 'session/resume').length, 2)
+    }
+
+    // 2. client.stop() during backoff sleep stops immediately and kills the child process.
+    {
+      const { dir, client, calls } = makeHarness(
+        t,
+        { warnOnResumeCount: 1000, resumeDelayMs: 0 },
+        { mcpPreloadRecoveryBudgetMs: 15_000 },
+      )
+      const p = client.ensureSessionLoaded('s-stop-backoff', dir, MCP_SERVERS)
+      const waitDeadline = Date.now() + 5_000
+      while (calls().filter((c) => c.method === 'session/resume').length < 2) {
+        if (Date.now() > waitDeadline) throw new Error('second resume did not start')
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      const childPid = client.proc?.pid
+      assert.ok(childPid > 0)
+      const stopAt = Date.now()
+      const stopping = client.stop()
+      await assert.rejects(p, /stopped/)
+      await stopping
+      assert.ok(Date.now() - stopAt < 500, 'stop during backoff must wake immediately')
+      assert.equal(client.proc, null)
+      // Verify the child process is actually gone.
+      let alive = true
+      try { process.kill(childPid, 0) } catch (err) { if (err?.code === 'ESRCH') alive = false }
+      assert.equal(alive, false, 'stopped client must not leave agy process behind')
+    }
+  })
+
+  it('logs only closed-set native preload error causes and receipt state without ever logging raw upstream text or secrets', TIMEOUT, async (t) => {
+    const secrets = [
+      'super-secret-pw', 'tok_secret_123', 'github_pat_secret999', 'S3CRETjsonVal', 'ApiKeySecret888',
+    ]
+    for (const [label, detail, wantCause] of [
+      ['timeout with JSON/env/URL secrets', `{"token":"${secrets[3]}"} PERSONA_A2A_TOKEN=${secrets[1]} https://bob:${secrets[0]}@hub.example.com/mcp?key=${secrets[2]} context deadline exceeded`, 'timeout'],
+      ['connection refused with ApiKey header', `Authorization: ApiKey ${secrets[4]} dial tcp 127.0.0.1:1: connect: connection refused`, 'connection_refused'],
+      ['EOF', `reading header: unexpected EOF (${secrets[1]})`, 'eof'],
+      ['unrecognized error', `custom failure {"password":"${secrets[0]}"} github_pat=${secrets[2]}`, 'other'],
+    ]) {
+      await t.test(label, async (t) => {
+        const rawWarn = `W1224 01:02:03.000000 120 session_handlers.go:401] Failed to preload the session's MCP servers: ${detail}\n`
+        const { dir, client, logs } = makeHarness(
+          t,
+          { warnOnResumeCount: 10, warnLine: rawWarn },
+          { verifyPersonaMcp: true, mcpPreloadRetryLimit: 0 },
+        )
+        const servers = proxiedMcp(dir, [{ name: 'agents_list', inputSchema: { type: 'object' } }])
+        await assert.rejects(client.ensureSessionLoaded('s-classify', dir, servers), { code: 'agy_mcp_unavailable' })
+        const failed = preloadLogs(logs).at(-1)
+        assert.equal(failed?.outcome, 'failed')
+        assert.equal(failed?.reason, 'preload_timeout')
+        assert.equal(failed?.receiptState, 'empty')
+        assert.equal(failed?.nativeError, wantCause)
+        const serialized = JSON.stringify(logs)
+        for (const secret of secrets) {
+          assert.equal(serialized.includes(secret), false, `secret leaked: ${secret}`)
+        }
+      })
     }
   })
 })

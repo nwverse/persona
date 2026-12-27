@@ -749,6 +749,7 @@ test('guest start advertises caps.guest_isolation, attests strictly before MCP l
     assistant: true,
     permission_mode: 'default',
     guest_token: 'gtok-start-01',
+    memory_dir: join(guestDir, 'memory'),
     guest_policy: {
       kind: 'meeting_room',
       tools: ['meeting_say', 'meeting_skip'],
@@ -784,6 +785,7 @@ test('guest start advertises caps.guest_isolation, attests strictly before MCP l
 
   const resumeRec = recs.find((r) => r.event === 'rpc' && r.method === 'session/resume')
   assert.ok(resumeRec)
+  assert.equal(resumeRec.params.additionalDirectories, undefined)
   assert.equal(resumeRec.params.mcpServers.length, 1)
   assert.equal(resumeRec.params.mcpServers[0].command, fakePersonad)
   assert.deepEqual(resumeRec.params.mcpServers[0].args, ['mcp'])
@@ -1075,7 +1077,7 @@ test('explicit falsy or malformed guest_policy fails closed without stripping gu
     for (const bad of [null, false, '', 0, [], 'meeting_room']) {
       await assert.rejects(
         node.peer.call('session.send', { session_id: sid, assistant: true, text: 'downgrade attempt', guest_policy: bad }),
-        (err) => err.code === GUEST_POLICY_ERROR_CODE,
+        { code: GUEST_POLICY_ERROR_CODE, data: { delivered: 'none', retryable: false } },
         `session.send must reject guest_policy=${JSON.stringify(bad)}`,
       )
       await assert.rejects(
@@ -1085,6 +1087,10 @@ test('explicit falsy or malformed guest_policy fails closed without stripping gu
       )
     }
 
+    await assert.rejects(
+      node.peer.call('session.send', { session_id: sid, assistant: true, text: 'Invalid mode', mode: 'auto' }),
+      { code: 'invalid_permission_mode', data: { delivered: 'none', retryable: false } },
+    )
     await assert.rejects(
       node.peer.call('session.send', { session_id: sid, assistant: true, text: 'inbox combo', origin: 'inbox' }),
       (err) => err.code === GUEST_POLICY_ERROR_CODE,

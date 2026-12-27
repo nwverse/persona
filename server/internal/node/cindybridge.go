@@ -6,28 +6,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cindy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Thin RuntimeHost wiring for the in-process Cindy bridge. The bridge protocol
-// and adapter logic live in server/internal/agentexec/cindy; this file only owns
+// and adapter logic live in server/internal/node/agentexec/cindy; this file only owns
 // the RuntimeHost lifecycle state and the Node engine probe.
 
 const cindyRuntimeID = cindy.RuntimeID
 
-// Compatibility aliases for the node white-box tests that predate the Cindy
-// extraction. The implementation lives in server/internal/agentexec/cindy.
-type cindyDBRow = cindy.DBRow
-
-var mapCindySessionRow = cindy.MapSessionRow
-
-// Test and lifecycle knobs. Tests override these to isolate timing and the binary.
-var (
-	cindyBridgePoll    = cindy.PollInterval
-	cindyBridgeRestart = cindy.RestartInterval
-	cindyBin           = cindy.FindBin
-)
+// Test seam for overriding installed Cindy binary discovery (e.g. bridge lifecycle tests).
+var cindyBin = cindy.FindBin
 
 // cindyBridgeState is the RuntimeHost-owned lifecycle wrapper for the Cindy bridge.
 type cindyBridgeState struct {
@@ -45,7 +35,7 @@ func (rh *RuntimeHost) setCindyBridge(on bool) {
 		rh.stopCindyBridge("the engine is not Cindy any more")
 		return
 	}
-	b := &rh.cindy
+	b := rh.cindy()
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
 	b.mu.Lock()
@@ -53,49 +43,30 @@ func (rh *RuntimeHost) setCindyBridge(on bool) {
 	if b.cancel != nil {
 		return
 	}
-	base := rh.ctx
-	if base == nil {
-		base = context.Background()
-	}
-	ctx, cancel := context.WithCancel(base)
+	ctx, cancel := rh.bridgeContext()
 	done := make(chan struct{})
 	b.cancel, b.done, b.status = cancel, done, ""
 	go rh.cindyBridgeLoop(ctx, done)
 }
 
 func (rh *RuntimeHost) stopCindyBridge(reason string) {
-	b := &rh.cindy
-	b.lifecycleMu.Lock()
-	defer b.lifecycleMu.Unlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.cancel == nil {
-		return
-	}
-	b.cancel()
-	b.cancel = nil
-	done := b.done
-	b.mu.Unlock()
-	<-done
-	b.mu.Lock()
-	if reason != "" {
-		rh.logger.Printf("cindy bridge: stopped (%s)", reason)
-	}
+	b := rh.cindy()
+	rh.stopEngineBridge("cindy", &b.lifecycleMu, &b.mu, &b.cancel, &b.done, reason)
 }
 
 func (rh *RuntimeHost) cindyBridgeStatus() string {
-	rh.cindy.mu.Lock()
-	defer rh.cindy.mu.Unlock()
-	if rh.cindy.cancel == nil {
+	rh.cindy().mu.Lock()
+	defer rh.cindy().mu.Unlock()
+	if rh.cindy().cancel == nil {
 		return ""
 	}
-	return rh.cindy.status
+	return rh.cindy().status
 }
 
 func (rh *RuntimeHost) setCindyStatus(s string) {
-	rh.cindy.mu.Lock()
-	rh.cindy.status = s
-	rh.cindy.mu.Unlock()
+	rh.cindy().mu.Lock()
+	rh.cindy().status = s
+	rh.cindy().mu.Unlock()
 }
 
 func (rh *RuntimeHost) cindyBridgeLoop(ctx context.Context, done chan struct{}) {
@@ -109,13 +80,13 @@ func (rh *RuntimeHost) cindyBridgeLoop(ctx context.Context, done chan struct{}) 
 			}
 			if err != nil {
 				rh.setCindyStatus(err.Error())
-				rh.logger.Printf("cindy bridge: %v (again in %s)", err, cindyBridgeRestart)
+				rh.logger.Printf("cindy bridge: %v (again in %s)", err, cindy.RestartInterval)
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(cindyBridgeRestart):
+		case <-time.After(cindy.RestartInterval):
 		}
 	}
 }
@@ -134,7 +105,7 @@ func (rh *RuntimeHost) runCindyBridge(ctx context.Context, ep *cindy.Endpoint) e
 	defer cancel()
 	hostEnd, bridgeEnd := net.Pipe()
 	go func() {
-		rh.serveConn(ctx, hostEnd, "")
+		rh.serveConn(ctx, hostEnd, "", "")
 		cancel()
 	}()
 	ver := ep.Version
@@ -145,7 +116,6 @@ func (rh *RuntimeHost) runCindyBridge(ctx context.Context, ep *cindy.Endpoint) e
 		ver = rh.version
 	}
 	b := cindy.NewBridge(ep, bridgeEnd, rh.logger.Printf)
-	b.SetPollInterval(cindyBridgePoll)
 	rh.setCindyStatus("")
 	return b.Run(ctx, ver)
 }

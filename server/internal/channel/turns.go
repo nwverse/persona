@@ -65,6 +65,11 @@ type Run struct {
 	// external wait) and later untagged continuation or wake inputs in the conversation belong to it rather than
 	// starting a separate request.
 	FollowContinuations bool `json:"follow_continuations,omitempty"`
+	// RelatedIDs are the client_msg_ids of other requests answered in the same place by runs of their own: mid-turn they
+	// are follow-ups, not another destination. RelatedProbes find those whose message carries none. Filled in by the
+	// caller for a read, never stored.
+	RelatedIDs    []string `json:"-"`
+	RelatedProbes []string `json:"-"`
 	// ToneCard is the tone card the message it answers carried (a public mention's), which its answer is written with
 	// and the sent-as-user ledger names (#28985); none for no card. A fold keeps the later message's.
 	ToneCard proto.ToneCardRef `json:"tone_card,omitzero"`
@@ -146,10 +151,19 @@ func (m Message) PluginRunExt(v View) map[string]string {
 	}
 	if v.Capabilities.Threads {
 		thread := strings.TrimSpace(m.Thread)
+		chatID := ext["chat_id"]
+		topicID := ext["topic_id"]
+		kind := m.ChatKind.Known()
 		switch {
+		case chatID != "" && topicID == "" && (kind == ChatKindGroup || kind == ChatKindDirect) &&
+			(thread == "" || m.ID != "" && thread == chatID+":"+m.ID):
+			// Top-level messages in a structured group or direct chat share one chat destination even when a
+			// thread-capable plugin also sends a per-message legacy thread key (<chat_id>:<msg_id>). Different
+			// sessions still never fold because Foldable checks SessionID.
+			ext["reply_scope"] = "chat:" + string(kind)
 		case thread != "":
 			ext["reply_scope"] = "thread:" + thread
-		case ext["chat_id"] != "" && ext["topic_id"] != "" && m.ChatKind.Known() != ChatKindDirect:
+		case chatID != "" && topicID != "" && kind != ChatKindDirect:
 			ext["reply_scope"] = "topic"
 		default:
 			ext["reply_scope"] = "message:" + m.ID
@@ -394,6 +408,11 @@ type Reading struct {
 	InFlight bool
 	// LastItemAt is the newest timestamp the turn's items carry (zero when the transcript has none).
 	LastItemAt time.Time
+	// Mixed: the turn also took in a message from another destination, so Answer speaks to more than this run's.
+	Mixed bool
+	// Requests are the run's own messages, set with Answer.
+	Requests []string
+	openSeq  int // the run's first message was absorbed into a turn that began before this seq (OpenedElsewhere)
 	// Unrelated: an ordinary user turn followed a held run, rather than the background wake it was waiting for.
 	Unrelated bool
 }
@@ -416,6 +435,8 @@ type Result struct {
 	Quiet bool
 	// Stopped is why the turn ended without words, when known (Reading.Stopped).
 	Stopped string
+	// Mixed: Answer was written for several destinations and must not be sent (WithholdMixed). Withheld: it was replaced by a neutral line.
+	Mixed, Withheld bool
 }
 
 // MarkNoAnswer explains a silent or placeholder reply once recovery is exhausted.
@@ -436,8 +457,8 @@ func (r *Run) Decide(rd Reading, l Look) *Result {
 	if r.Held && rd.Unrelated {
 		return &Result{Quiet: true, End: EndUnrelated, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
 	}
-	if rd.InFlight && rd.Stopped == "" && !l.Failed && !l.Offline && !rd.LastItemAt.IsZero() && l.Now.Sub(rd.LastItemAt) < InFlightMost {
-		return nil // still running: answering now would send the passing line written before its tool call (#31323)
+	if rd.InFlight && rd.Stopped == "" && !l.Failed && !rd.LastItemAt.IsZero() && l.Now.Sub(rd.LastItemAt) < InFlightMost {
+		return nil // the turn may still be running or resume after a restart
 	}
 	if strings.TrimSpace(rd.Answer) == "" {
 		switch {
@@ -454,7 +475,7 @@ func (r *Run) Decide(rd Reading, l Look) *Result {
 			return nil // not started yet (queued behind another message, a slow start)
 		}
 	}
-	res := &Result{Answer: rd.Answer, Held: held, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
+	res := &Result{Answer: rd.Answer, Mixed: rd.Mixed, Held: held, Last: rd.Last, History: rd.History, Rescanned: rd.Rescanned}
 	if strings.TrimSpace(rd.Answer) == "" {
 		res.Stopped = rd.Stopped
 	}
@@ -530,23 +551,42 @@ func (r *Run) Find(items []proto.Item, holds func(proto.Item) bool) (int, bool) 
 // Answer picks a turn's answer out of its items: every text the assistant wrote after the last message it was given
 // (a message taken mid-turn) or notice, in order, but the passing lines said right before a tool call
 // (transcript.AnswerParts, the rule the push body follows); without any after those, its last text. A report written
-// before a tool call is part of the answer, not only the words after the last call.
+// before a tool call is part of the answer, not only the words after the last call. A turn that ended with nothing to say
+// (CodexHeartbeatQuiet) has none, whatever it wrote on the way.
 func Answer(items []proto.Item) []proto.Item {
 	var texts []proto.Item
 	var parts []transcript.AnswerPart
+	// placeholderMarks indexes texts/parts that are a terminal whole-reply sentinel
+	// projected as folded thinking. Indices are per reset segment, so a notice or a
+	// new user input clears the segment and the marks together.
+	placeholderMarks := map[int]bool{}
 	var last *proto.Item
 	for i, it := range items {
 		switch {
+		case it.CodexHeartbeatQuiet:
+			last, texts, parts, placeholderMarks = nil, nil, nil, map[int]bool{}
 		case it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "":
 			last = &items[i]
 			texts = append(texts, it)
 			parts = append(parts, transcript.AnswerPart{Text: it.Text})
+		case it.Role == "assistant" && it.Kind == proto.KindThinking && it.FullSize == 0 &&
+			transcript.ReplyPlaceholder(it.Text):
+			// The node projects a whole-reply sentinel (foreground work or a background round) as folded
+			// thinking. Keep it as the terminal placeholder answer for a bare turn so channel recovery still
+			// asks again and names the sentinel. When AnswerParts also retains substantive text, the sentinel
+			// is terminal classification only: appending it would join the runtime words onto the report,
+			// stop Placeholder matching the whole answer and leak the sentinel into the channel message.
+			last = &items[i]
+			idx := len(texts)
+			texts = append(texts, it)
+			parts = append(parts, transcript.AnswerPart{Text: it.Text})
+			placeholderMarks[idx] = true
 		case it.Kind == proto.KindToolUse:
 			if n := len(parts); n > 0 {
 				parts[n-1].BeforeTool = true
 			}
 		case it.Kind == proto.KindNotice || it.Role == "user" && it.Kind == proto.KindText:
-			texts, parts = nil, nil
+			texts, parts, placeholderMarks = nil, nil, map[int]bool{}
 		}
 	}
 	if len(texts) == 0 {
@@ -556,6 +596,17 @@ func Answer(items []proto.Item) []proto.Item {
 		return nil
 	}
 	keep := transcript.AnswerParts(parts)
+	// Drop the sentinel only when real text survives; a turn whose only retained block is the sentinel
+	// keeps it so the placeholder classification and recovery path are unchanged.
+	substantive := make([]int, 0, len(keep))
+	for _, i := range keep {
+		if !placeholderMarks[i] {
+			substantive = append(substantive, i)
+		}
+	}
+	if len(substantive) > 0 {
+		keep = substantive
+	}
 	out := make([]proto.Item, 0, len(keep))
 	for _, i := range keep {
 		out = append(out, texts[i])

@@ -27,8 +27,6 @@ func inboxScopeOf(it *InboxItem) inboxScope {
 	return inboxScope{repo: repo, keys: keys}
 }
 
-func namesRepo(text, repo string) bool { return taskapp.NamesRepo(text, repo) }
-
 func taskOfRepo(t Todo, repo string) bool {
 	paths := make([]string, 0, len(t.Agents)+len(t.Spaces))
 	for _, a := range t.Agents {
@@ -49,5 +47,14 @@ func (s *Service) scopeInboxTasks(sc inboxScope, tasks []prompts.InboxTask) []pr
 	})
 }
 
-func foldSpace(s string) string                            { return taskapp.FoldSpace(s) }
-func judgeEvidence(task prompts.InboxTask, ev string) bool { return taskapp.JudgeEvidence(task, ev) }
+func inboxTaskLinkEligible(it *InboxItem) bool {
+	c := it.Connector
+	if c == nil {
+		return taskapp.InboxTaskLinkEligible(it.Source, it.Kind, "", false, nil)
+	}
+	return taskapp.InboxTaskLinkEligible(it.Source, it.Kind, c.Thread, c.OwnerPromise != nil, func(fn func(string, string)) {
+		for _, tag := range c.Tags {
+			fn(tag.Key, tag.Value)
+		}
+	})
+}

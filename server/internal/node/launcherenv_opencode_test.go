@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -10,63 +12,14 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type nodeRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f nodeRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func TestProviderEnvOpenCodeGoCustomHeaders(t *testing.T) {
-	l := proto.ManagedLauncher{
-		Name:    "opencode-claude",
-		BaseURL: "https://opencode.ai/inference/go/anthropic/v1/messages",
-		APIKey:  "sk-test",
-		Model:   "claude-sonnet-5-5",
-	}
-	envA := providerEnv(l, "", "", false)
-	envB := providerEnv(l, "", "", false)
-	if envA["ANTHROPIC_BASE_URL"] != "https://opencode.ai/inference/go/anthropic" {
-		t.Fatalf("ANTHROPIC_BASE_URL = %q", envA["ANTHROPIC_BASE_URL"])
-	}
-	want := modelhttp.OpenCodeSessionHeader + ": " + modelhttp.OpenCodeSessionID("launcher:opencode-claude")
-	if envA["ANTHROPIC_CUSTOM_HEADERS"] != want || envB["ANTHROPIC_CUSTOM_HEADERS"] != want {
-		t.Fatalf("ANTHROPIC_CUSTOM_HEADERS = %q / %q, want %q", envA["ANTHROPIC_CUSTOM_HEADERS"], envB["ANTHROPIC_CUSTOM_HEADERS"], want)
-	}
-
-	// Appends cleanly when other custom headers exist without x-opencode-session.
-	withTeam := l
-	withTeam.Headers = "X-Team: alpha"
-	if got := providerEnv(withTeam, "", "", false)["ANTHROPIC_CUSTOM_HEADERS"]; got != "X-Team: alpha\n"+want {
-		t.Fatalf("merged headers = %q", got)
-	}
-
-	// Preserves user-supplied x-opencode-session.
-	withExplicit := l
-	withExplicit.Headers = "X-OpenCode-Session: ses_custom"
-	if got := providerEnv(withExplicit, "", "", false)["ANTHROPIC_CUSTOM_HEADERS"]; got != "X-OpenCode-Session: ses_custom" {
-		t.Fatalf("explicit header overwritten: %q", got)
-	}
-
-	// Non-OpenCode gateways stay untouched.
-	other := proto.ManagedLauncher{Name: "other", BaseURL: "https://notopencode.ai/inference/go/anthropic", APIKey: "sk-test", Model: "m"}
-	if got := providerEnv(other, "", "", false)["ANTHROPIC_CUSTOM_HEADERS"]; strings.Contains(got, modelhttp.OpenCodeSessionHeader) {
-		t.Fatalf("unexpected header on non-opencode gateway: %q", got)
-	}
-
-	// ANTHROPIC_BASE_URL in l.Env determines whether OpenCode Go session headers are injected.
-	envOverrideIn := other
-	envOverrideIn.Env = "ANTHROPIC_BASE_URL=https://opencode.ai/zen/go/anthropic"
-	wantOverride := modelhttp.OpenCodeSessionHeader + ": " + modelhttp.OpenCodeSessionID("launcher:other")
-	if got := providerEnv(envOverrideIn, "", "", false)["ANTHROPIC_CUSTOM_HEADERS"]; got != wantOverride {
-		t.Fatalf("env override into OpenCode Go: got %q, want %q", got, wantOverride)
-	}
-	envOverrideOut := l
-	envOverrideOut.Env = "ANTHROPIC_BASE_URL=https://api.anthropic.com"
-	if got := providerEnv(envOverrideOut, "", "", false)["ANTHROPIC_CUSTOM_HEADERS"]; strings.Contains(got, modelhttp.OpenCodeSessionHeader) {
-		t.Fatalf("env override away from OpenCode Go kept header: %q", got)
-	}
-}
 
 func TestCodexManagedEnvAndLaunchArgsStripLegacyResponsesSuffix(t *testing.T) {
 	legacy := proto.ManagedLauncher{
@@ -99,9 +52,9 @@ func TestCodexManagedEnvAndLaunchArgsStripLegacyResponsesSuffix(t *testing.T) {
 		t.Fatalf("codexCatalogInputOf = %+v, %v", catIn, ok)
 	}
 
-	piProv, ok := piProviderOf(legacy)
+	piProv, ok := light.ProviderOf(legacy)
 	if !ok || piProv.BaseURL != "https://gw.example/v1" {
-		t.Fatalf("piProviderOf = %+v, %v", piProv, ok)
+		t.Fatalf("light.ProviderOf = %+v, %v", piProv, ok)
 	}
 }
 
@@ -123,8 +76,8 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	if !slices.Equal(env, wantEnv) {
 		t.Fatalf("managedEnv = %v, want %v", env, wantEnv)
 	}
-	if !slices.Contains(envClearFor(oc), openCodeSessionEnv) {
-		t.Fatalf("envClearFor missing %s: %v", openCodeSessionEnv, envClearFor(oc))
+	if !slices.Contains(modelswitch.EnvClearFor(oc), openCodeSessionEnv) {
+		t.Fatalf("envClearFor missing %s: %v", openCodeSessionEnv, modelswitch.EnvClearFor(oc))
 	}
 
 	argv := launchArgv("codex", []string{"exec", "hi"}, nil, "", "gpt-5.4", env, "")
@@ -180,8 +133,8 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	}
 
 	// pi provider registration also carries x-opencode-session on OpenCode Go Codex and Claude entries.
-	piProv, ok := piProviderOf(oc)
+	piProv, ok := light.ProviderOf(oc)
 	if !ok || piProv.Headers[modelhttp.OpenCodeSessionHeader] != wantSession {
-		t.Fatalf("piProviderOf = %+v, %v", piProv, ok)
+		t.Fatalf("light.ProviderOf = %+v, %v", piProv, ok)
 	}
 }

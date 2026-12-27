@@ -5,7 +5,7 @@
 // Loaded only once there is a group, so the first screen stays as it was.
 import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { t } from "../i18n";
-import { hue } from "../lib/extension-ui-colors";
+import { TAG_GROUP_LABEL, tagGroupBarStyle as barStyle, tagGroupCapsuleStyle as capsuleStyle, tagGroupRowsStyle as rowsStyle } from "./SidebarLazyAtoms";
 import type { ConversationTagGroup } from "../lib/conversation-groups";
 import { moveGroupTo, tagGroupFoldedCounts } from "../lib/conversation-group-actions";
 import type { LeaderCounts } from "../lib/direction-names";
@@ -17,7 +17,7 @@ import { contextMenuProps } from "../ui/context-menu";
 import type { MenuAt } from "../ui/menu-model";
 import { StateTally } from "../ui/StatusMark";
 import { GroupCount } from "./SidebarParts";
-import { unreadShown, useSidebarConversationsPlacement } from "./SidebarRows";
+import { unreadShown, useSidebarConversationsPlacement } from "./shell/navigation/SidebarRows";
 
 export interface SidebarTagGroupsProps {
   groups: readonly ConversationTagGroup<Session>[];
@@ -35,16 +35,6 @@ export interface SidebarTagGroupsProps {
 const GROUP_DRAG_MIME = "application/x-persona-conversation-group";
 // Inline, as the pinned directions' drop line (SidebarDirections.tsx): no new classes in the first-screen stylesheet.
 const DROP_LINE: CSSProperties = { position: "absolute", left: 8, right: 8, height: 2, borderRadius: 1, background: "var(--color-accent)", zIndex: 2, pointerEvents: "none" };
-const capsuleStyle = (color: string): CSSProperties => ({ background: `color-mix(in srgb, ${hue(color)} 18%, transparent)` });
-const barStyle = (color: string, offset: number): CSSProperties => ({
-  position: "absolute",
-  left: `max(1px, calc(var(--conv-row-indent, 12px) - ${offset}px))`,
-  top: 3,
-  bottom: 3,
-  width: 2,
-  borderRadius: 1,
-  background: hue(color),
-});
 
 const groupWrites = () => import("../lib/conversation-groups-save");
 
@@ -79,6 +69,7 @@ export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts,
         const folded = isGroupFolded(group.tag);
         const foldedCounts = folded ? tagGroupFoldedCounts(group.items, counts, unreadShown) : null;
         const reserveSlot = isExpandable ? group.items.some(isExpandable) : false;
+        const hung = indent.anchor === "dot" && reserveSlot;
         const dragging = drop?.from === group.tag;
         const line = drop && drop.over === group.tag && drop.from !== group.tag ? (drop.after ? "after" : "before") : undefined;
         return (
@@ -133,7 +124,7 @@ export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts,
                     if (action) setMenu({ tag: group.tag, at, anchor, action });
                   }) : {})}
                   style={capsuleStyle(group.color)}
-                  className="touch-hit relative inline-flex h-5 max-w-full min-w-0 items-center gap-1 rounded-full pr-1.5 pl-2 text-label font-semibold whitespace-nowrap text-ink [@media(pointer:coarse)]:min-h-11"
+                  className={TAG_GROUP_LABEL}
                 >
                   <span className="min-w-0 truncate">{group.tag}</span>
                   <SidebarFoldChevron open={!folded} className="shrink-0 text-ink-2 transition-transform" />
@@ -153,11 +144,11 @@ export function SidebarTagGroups({ groups, isGroupFolded, onToggleGroup, counts,
               )}
             </div>
             <Collapse open={!folded} sidebarFold>
-              <div className="sidebar-indent relative" data-conv-rows="" inert={folded || undefined}>
-                <span aria-hidden style={barStyle(group.color, indent.anchor === "dot" && reserveSlot ? 15 : 7)} />
+              <div className="relative [&_a:focus-visible]:-outline-offset-2!" data-conv-rows="" style={rowsStyle(hung)} inert={folded || undefined}>
+                <span aria-hidden data-tag-group-bar="" style={barStyle(group.color, hung)} />
                 {group.items.length > 0
                   ? group.items.map((session) => renderRow(session, reserveSlot))
-                  : <p className="px-2 py-1 text-submeta text-ink-3">{t("conversation-groups.drop_here")}</p>}
+                  : <p className="sidebar-row-start py-1 pr-2 text-submeta text-ink-3">{t("conversation-groups.drop_here")}</p>}
               </div>
             </Collapse>
           </div>

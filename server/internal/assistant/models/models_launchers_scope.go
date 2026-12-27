@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -70,8 +71,24 @@ func (l StoredLauncher) ownService() string {
 	return l.OwnService
 }
 
-// SavedRev is what changes when the provider is saved (a key for one computer too: that saves it).
-func (l StoredLauncher) SavedRev() string { return strconv.FormatInt(l.Updated.UnixNano(), 36) }
+// SavedRev changes when the provider is saved (a key for one computer too: that saves it), and when a logical
+// alias resolves to different delivered model fields. Catalog syncs that keep the same resolution keep the same Rev.
+func (l StoredLauncher) SavedRev() string {
+	rev := strconv.FormatInt(l.Updated.UnixNano(), 36)
+	resolved, err := resolveLauncherFamilyAliases(l)
+	if err != nil {
+		return rev + ".unresolved"
+	}
+	before := [8]string{l.Model, l.SmallModel, l.SubagentModel, l.CustomModel, l.OpusModel, l.SonnetModel, l.HaikuModel, l.FableModel}
+	after := [8]string{resolved.Model, resolved.SmallModel, resolved.SubagentModel, resolved.CustomModel,
+		resolved.OpusModel, resolved.SonnetModel, resolved.HaikuModel, resolved.FableModel}
+	if before == after {
+		return rev
+	}
+	raw, _ := json.Marshal(after)
+	sum := sha256.Sum256(raw)
+	return rev + "." + hex.EncodeToString(sum[:12])
+}
 
 // ProcRevFor is proto.ManagedLauncher.ProcRev: l as stored (its sealed secrets, keySealed the key machine uses) without
 // its model list and save times, so a change of the models alone leaves it.
@@ -127,14 +144,18 @@ func (c *Component) inScopeList(ids []string, machine string) bool {
 // Trust (a computer waiting to be confirmed) is the caller's.
 func (c *Component) ScopeReason(l StoredLauncher, machine string) string {
 	switch l.Share {
-	case "", ShareAll:
-		return ""
 	case ShareNone:
 		return "err_scope_none"
 	case ShareSelected:
 		if !c.inScopeList(l.ScopeMachines, machine) {
 			return "err_scope_machine"
 		}
+	}
+	if c.deliveredBaseFor(l, machine).Loopback != "" {
+		return "err_scope_loopback" // only a loopback address that computer cannot reach (models_launchers_baseurl.go)
+	}
+	if l.Local && c.localNodeOutdated(machine) {
+		return scopeNodeOutdated
 	}
 	return ""
 }
@@ -146,6 +167,9 @@ func (c *Component) scopeText(ctx context.Context, lang i18n.Lang, key string, l
 		name = d.Name
 	}
 	args := i18n.Args{"provider": cmp.Or(l.DisplayName, l.Name), "machine": name}
+	if key == "err_scope_loopback" {
+		args["url"] = shownBase(c.deliveredBaseFor(l, machine).Loopback)
+	}
 	for _, m := range more {
 		for k, v := range m {
 			args[k] = v
@@ -168,10 +192,11 @@ func (c *Component) ManagedNamed(ctx context.Context, name string) (StoredLaunch
 }
 
 // LauncherScopeErr refuses launcher name on machine when it is a Persona-managed provider out of the computer's scope,
-// or one that skips a computer with its own service where the node said it has one (known only from what was asked
-// before: the node's own pull is the last word). nil for every other launcher.
+// a local launcher the computer's Persona is too old for, or one that skips a computer with its own service where the
+// node said it has one (known only from what was asked before: the node's own pull is the last word). nil for every
+// other launcher, a local one on a computer it is not registered for included.
 func (c *Component) LauncherScopeErr(ctx context.Context, machine, name string) error {
-	l, ok := c.ManagedNamed(ctx, name)
+	l, ok := c.ManagedOn(ctx, machine, name)
 	if !ok {
 		return nil
 	}
@@ -183,7 +208,7 @@ func (c *Component) managedLauncherScopeErr(ctx context.Context, machine string,
 		return nil
 	}
 	if key := c.ScopeReason(l, machine); key != "" {
-		return &rpc.Error{Code: proto.CodeLauncherOutOfScope, Message: c.scopeText(ctx, c.host.Lang(ctx), key, l, machine)}
+		return c.scopeRefusal(ctx, c.host.Lang(ctx), key, l, machine)
 	}
 	if l.SkipsOwnService() {
 		if st, ok := c.OwnServiceCached(machine, l.AgentType()); ok && st.Known && st.Own {
@@ -256,6 +281,9 @@ func (c *Component) OwnService(ctx context.Context, machine, agent string) proto
 	if previous.Agent == "" {
 		previous.Agent = agent
 	}
+	if ctx.Err() != nil {
+		return previous // the caller is already gone: do not replace or renew the cached answer
+	}
 	st := proto.OwnServiceState{Agent: agent}
 	wait := ownServiceWait
 	if deadline, ok := ctx.Value(PickerDiscoveryDeadline{}).(time.Time); ok {
@@ -267,8 +295,8 @@ func (c *Component) OwnService(ctx context.Context, machine, agent string) proto
 	cctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	if err := c.host.Call(cctx, machine, DeviceLaunchersOwnService, map[string]any{"agent": agent}, &st); err != nil {
-		if wait < ownServiceWait && cctx.Err() != nil {
-			return previous // a picker giving up early must not replace or renew the cached answer
+		if ctx.Err() != nil || (wait < ownServiceWait && cctx.Err() != nil) {
+			return previous // the caller gave up: a cancelled probe must not replace or renew the cached answer
 		}
 		st = proto.OwnServiceState{Agent: agent}
 	}
@@ -340,6 +368,10 @@ func (c *Component) AgentsDefault(ctx context.Context, machine string) map[strin
 
 // openFor is the provider with its secrets for machine: that computer's own key over the provider's.
 func (c *Component) openFor(ctx context.Context, l StoredLauncher, keys []MachineKey, machine string) (proto.ManagedLauncher, error) {
+	l, err := resolveLauncherFamilyAliases(l)
+	if err != nil {
+		return l.ManagedLauncher, err
+	}
 	m, err := c.OpenStoredLauncher(l)
 	if err != nil {
 		return m, err
@@ -349,6 +381,7 @@ func (c *Component) openFor(ctx context.Context, l StoredLauncher, keys []Machin
 	if m.APIKey, err = c.OpenManagedKey(ctx, l, c.keySealedFor(l, keys, machine), machine); err != nil {
 		return m, err
 	}
+	c.deliveredBaseFor(l, machine).apply(&m)
 	m.Rev = l.SavedRev()
 	return m, nil
 }
@@ -363,14 +396,28 @@ func (c *Component) keySealedFor(l StoredLauncher, keys []MachineKey, machine st
 func (c *Component) NodeLaunchersFor(ctx context.Context, stored []StoredLauncher, keys []MachineKey, machine string) (catalog, legacy []proto.ManagedLauncher, err error) {
 	catalog, legacy = []proto.ManagedLauncher{}, []proto.ManagedLauncher{}
 	for _, l := range stored {
-		if l.Kind == "api" && !MessagesAPI(l.API) {
+		if l.Kind == proto.KindFallback || (l.Kind == "api" && !MessagesAPI(l.API)) {
 			continue
 		}
-		if c.ScopeReason(l, machine) != "" {
+		rev := l.SavedRev()
+		resolved, e := resolveLauncherFamilyAliases(l)
+		if e != nil {
+			err = e
 			continue
 		}
-		pub := l.ManagedLauncher
-		pub.BaseURL, pub.Rev, pub.ProcRev = pub.LaunchBaseURL(), l.SavedRev(), l.ProcRevFor(c.keySealedFor(l, keys, machine))
+		if key := c.ScopeReason(l, machine); key != "" {
+			if key == "err_scope_loopback" {
+				c.host.Logf("launchers: %s is not given to %s: its only address there, %s, is loopback (set its remote_base_url)",
+					l.Name, machine, shownBase(c.deliveredBaseFor(l, machine).Loopback))
+			}
+			continue
+		}
+		if l.Local && !c.localNodeAnnounced(machine) {
+			continue // strictly: a node not heard from may be an old one
+		}
+		pub := resolved.ManagedLauncher
+		pub.BaseURL, pub.Rev, pub.ProcRev = pub.LaunchBaseURL(), rev, l.ProcRevFor(c.keySealedFor(l, keys, machine))
+		c.deliveredBaseFor(l, machine).apply(&pub)
 		catalog = append(catalog, pub.Public())
 		if l.SkipsOwnService() {
 			if st, ok := c.OwnServiceCached(machine, l.AgentType()); ok && st.Known && st.Own {
@@ -402,7 +449,7 @@ func IsUnknownMethod(err error) bool {
 func (c *Component) giveNodeLaunchers(ctx context.Context, machine string, stored []StoredLauncher, keys []MachineKey) {
 	catalog, legacy, err := c.NodeLaunchersFor(ctx, stored, keys, machine)
 	if err != nil {
-		c.host.Logf("launchers: %s: a provider's secrets do not open: %v", machine, err)
+		c.host.Logf("launchers: %s: prepare provider configuration: %v", machine, err)
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -433,12 +480,16 @@ func (c *Component) PullLauncher(ctx context.Context, machine string, params jso
 		return nil, err
 	}
 	i := slices.IndexFunc(stored, func(l StoredLauncher) bool { return l.Name == p.Name })
-	if i < 0 || (stored[i].Kind == "api" && !MessagesAPI(stored[i].API)) {
+	if i < 0 || stored[i].Kind == proto.KindFallback || (stored[i].Kind == "api" && !MessagesAPI(stored[i].API)) {
 		return nil, &rpc.Error{Code: proto.CodeLauncherOutOfScope, Message: i18n.T(lang, "assistant-models_launchers.err_pull_unknown", i18n.Args{"provider": p.Name})}
 	}
 	l := stored[i]
-	if key := c.ScopeReason(l, machine); key != "" {
-		return nil, &rpc.Error{Code: proto.CodeLauncherOutOfScope, Message: c.scopeText(ctx, lang, key, l, machine)}
+	key := c.ScopeReason(l, machine)
+	if key == "" && l.Local && !c.localNodeAnnounced(machine) {
+		key = scopeNodeOutdated
+	}
+	if key != "" {
+		return nil, c.scopeRefusal(ctx, lang, key, l, machine)
 	}
 	if p.OwnService != nil && p.OwnService.Known {
 		c.models.OwnMu.Lock()
@@ -476,6 +527,10 @@ type scopeInput struct {
 	MachineKeys   map[string]*string `json:"machine_keys"` // machine → key; "" (or null) removes it
 	// MachineKeyReferences: machine → a reference in place of its key (launcher_secrets.go); "" (or null) removes it.
 	MachineKeyReferences map[string]*string `json:"machine_key_references"`
+	// RemoteBaseURL is the Base URL computers other than the hub's own get (models_launchers_baseurl.go); "" removes
+	// it. MachineBaseURLs: machine → its own Base URL over both; "" (or null) removes it.
+	RemoteBaseURL   *string            `json:"remote_base_url"`
+	MachineBaseURLs map[string]*string `json:"machine_base_urls"`
 }
 
 var errScopeEmpty = i18n.Err("assistant-models_launchers.err_scope_empty")
@@ -491,15 +546,39 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 	if in.OwnService != nil && *in.OwnService != proto.OwnServiceSkip && *in.OwnService != proto.OwnServiceUse {
 		return i18n.Err("assistant-models_launchers.err_own_service_value")
 	}
+	if in.RemoteBaseURL != nil && strings.TrimSpace(*in.RemoteBaseURL) != "" {
+		if err := checkGateway(*in.RemoteBaseURL); err != nil {
+			return err
+		}
+	}
+	for _, base := range in.MachineBaseURLs {
+		if base != nil && strings.TrimSpace(*base) != "" {
+			if err := checkGateway(*base); err != nil {
+				return err
+			}
+		}
+	}
 	named := []string{}
+	// Only a non-empty value writes a computer's entry, so it names a computer the hub must know. A nil, empty or
+	// whitespace value removes an entry, including one for a computer that has since left the inventory; the deletion
+	// must not be blocked by the existence check below.
+	for m, base := range in.MachineBaseURLs {
+		if keyGiven(base) {
+			named = append(named, m)
+		}
+	}
 	if in.ScopeMachines != nil {
 		named = append(named, *in.ScopeMachines...)
 	}
-	for m := range in.MachineKeys {
-		named = append(named, m)
+	for m, v := range in.MachineKeys {
+		if keyGiven(v) {
+			named = append(named, m)
+		}
 	}
-	for m := range in.MachineKeyReferences {
-		named = append(named, m)
+	for m, v := range in.MachineKeyReferences {
+		if keyGiven(v) {
+			named = append(named, m)
+		}
 	}
 	if len(named) == 0 {
 		return nil
@@ -517,12 +596,13 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 }
 
 // applyScope writes the scope fields given into l; a new provider (isNew) takes the defaults for what is left out:
-// every computer, on demand, skipping computers with their own service unless it is assigned to purposes right away
-// or is a direct API connection (picked for what the manager calls itself, not to fill a computer's gap).
+// every computer, on demand, skipping computers with their own service unless it is assigned to purposes right away,
+// is a direct API connection (picked for what the manager calls itself, not to fill a computer's gap) or is the
+// computer's own CLI (its own service is what it runs).
 func (in scopeInput) applyScope(l *StoredLauncher, isNew, assigned bool) error {
 	if isNew {
 		l.Share, l.Delivery, l.OwnService = ShareAll, proto.DeliveryOnDemand, proto.OwnServiceSkip
-		if assigned || l.Kind == "api" {
+		if assigned || l.Kind == "api" || l.Local {
 			l.OwnService = proto.OwnServiceUse
 		}
 	}
@@ -547,6 +627,29 @@ func (in scopeInput) applyScope(l *StoredLauncher, isNew, assigned bool) error {
 	}
 	if in.OwnService != nil {
 		l.OwnService = *in.OwnService
+	}
+	if in.RemoteBaseURL != nil {
+		l.RemoteBaseURL = strings.TrimRight(strings.TrimSpace(*in.RemoteBaseURL), "/")
+	}
+	if len(in.MachineBaseURLs) > 0 {
+		l.MachineBaseURLs = maps.Clone(l.MachineBaseURLs) // l may share the stored record's map
+	}
+	for m, base := range in.MachineBaseURLs {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		if base == nil || strings.TrimSpace(*base) == "" {
+			delete(l.MachineBaseURLs, m)
+			continue
+		}
+		if l.MachineBaseURLs == nil {
+			l.MachineBaseURLs = map[string]string{}
+		}
+		l.MachineBaseURLs[m] = strings.TrimRight(strings.TrimSpace(*base), "/")
+	}
+	if len(l.MachineBaseURLs) == 0 {
+		l.MachineBaseURLs = nil
 	}
 	if l.Share == ShareSelected && len(l.ScopeMachines) == 0 {
 		return errScopeEmpty
@@ -602,7 +705,7 @@ func (c *Component) purposeScopeStatus(ctx context.Context, lang i18n.Lang, prov
 	if !ok || machine == "" {
 		return ""
 	}
-	l, ok := c.ManagedNamed(ctx, name)
+	l, ok := c.ManagedOn(ctx, machine, name)
 	if !ok {
 		return ""
 	}

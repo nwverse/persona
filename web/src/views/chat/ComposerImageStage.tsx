@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type HTMLAttributes, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
+import { overlayAbove } from "../../lib/overlay-open";
 import { useCloseOnBack } from "../../lib/back-close";
 import type { DraftImage } from "../../lib/drafts";
 import {
@@ -87,8 +88,8 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function hasExternalOverlay(): boolean {
-  return Boolean(document.querySelector("[role=dialog],[role=menu]"));
+function hasExternalOverlay(subject?: Element | null): boolean {
+  return subject ? overlayAbove(subject) : Boolean(document.querySelector("[role=dialog],[role=menu]"));
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -708,7 +709,7 @@ export function ComposerImageStage({
     const cur = latest.current;
     const native = "nativeEvent" in e ? e.nativeEvent : e;
     if (cur.closing || e.defaultPrevented || native.isComposing || native.keyCode === 229) return;
-    if (cur.modalOpen || cur.menuOpen || hasExternalOverlay()) return;
+    if (cur.modalOpen || cur.menuOpen || hasExternalOverlay(rootRef.current)) return;
 
     if (e.key === "Escape") {
       e.preventDefault();
@@ -758,7 +759,7 @@ export function ComposerImageStage({
     if (e.target === e.currentTarget) {
       suppressBackdropClickRef.current = false;
     }
-    hadOverlayAtDown.current = innerOverlayOpen || menu !== null || hasExternalOverlay();
+    hadOverlayAtDown.current = innerOverlayOpen || menu !== null || hasExternalOverlay(rootRef.current);
     didSwipe.current = false;
     if (e.pointerType !== "mouse" && many && !editActive) {
       swipeStart.current = { x: e.clientX, y: e.clientY };

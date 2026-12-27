@@ -2,7 +2,7 @@
 // mode its menu items are listed as commands, under "Pane · <the pane's title>" (or "Tab · …") and "Space · <its space>",
 // in the words the menus use and with the names as written (Moshi's "Workspace · …" was English in every language and
 // drawn in capitals). They are the same items the node's context menu has (lib/node-actions.ts): a rename asks for the
-// name in a small dialog, a close asks once more, a failure is a toast. Registered when this module is first imported: by views/Palette.tsx the first time it
+// name in a small dialog, a close asks once more, a failure is a toast. Registered when this module is first imported: by views/shell/overlays/Palette.tsx the first time it
 // opens (or by the Terminal page, which tells it the panes), never by the first screen or the idle tier.
 import { t } from "../i18n";
 import { errorText } from "./api";
@@ -88,7 +88,7 @@ export function nodesFor(ctx: PaletteContext): Where[] {
     return [sectionOf(one ? termTabNode(mid, sp, tab, online) : termPaneNode(mid, sp, tab, pane, online), pane.title), sectionOf(termSpaceNode(mid, sp, online), sp.label)];
   }
   if (ctx.pane) {
-    const s = state.sessions[ctx.pane.mid]?.find((x) => x.session_id === ctx.pane!.sid);
+    const s = state.sessions[ctx.pane.mid]?.find((x) => x.session_id === ctx.pane!.sid && !x.unlisted);
     if (!s || s.assistant) return [];
     const online = machine(s.machine_id)?.online !== false;
     const out: Where[] = [sectionOf(sessionNode(s, online, { sessionOnly: false }), sessionTitle(s))];

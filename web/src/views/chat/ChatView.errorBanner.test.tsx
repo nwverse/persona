@@ -26,8 +26,8 @@ const captured = vi.hoisted(() => ({
   ownerOffline: undefined as string | undefined,
 }));
 
-vi.mock("./Composer", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./Composer")>(),
+vi.mock("../shell/chat/Composer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../shell/chat/Composer")>(),
   Composer: () => <textarea aria-label="composer" data-composer-input />,
 }));
 // one transcript for every render; a test swaps its items and draws again
@@ -57,8 +57,8 @@ vi.mock("../../lib/panel", async (importOriginal) => ({
   usePanel: () => null,
   openPanel: openPanelSpy,
 }));
-vi.mock("../ManagerParts", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../ManagerParts")>(),
+vi.mock("../manager-hooks", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../manager-hooks")>(),
   useManagerOffline: () => captured.ownerOffline,
 }));
 vi.mock("../../lib/router", async (importOriginal) => ({
@@ -85,7 +85,7 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
   toast: vi.fn(),
 }));
 
-const { ChatView } = await import("./ChatView");
+const { ChatView } = await import("../shell/chat/ChatView");
 const { toast } = await import("../../ui/atoms");
 const { onModelPicker } = await import("../../lib/model-switch");
 const { onPermissionPicker } = await import("../../lib/permissions-command");
@@ -890,5 +890,70 @@ describe("clean-context recovery for stalled or oversized conversations", () => 
     expect(switchCalls).toHaveLength(1);
     expect(switchCalls[0].body.fresh_segment).toBe(true);
     expect(bodies.map((b) => b.text)).toEqual(["继续整理结论"]);
+  });
+});
+
+// A safeguards refusal (#38992): nothing goes on by itself. Another model from the chat's picker, then the owner's own
+// press sends the refused message again, not "continue": the hub cuts the refused turn from the conversation.
+describe("a turn the safeguards refused in a Persona chat", () => {
+  const REFUSED = "API Error: Sample's safeguards flagged this session. Details: [some_category]";
+  const refused = (over: Partial<Session> = {}) => {
+    captured.session = { ...IDLE, assistant: true, launcher: "claude", turn_error: REFUSED, ...over } as Session;
+    transcript.items = [msg("u1", 1, "user", "原来的问题"), msg("e1", 2, "assistant", REFUSED)];
+  };
+
+  it("opens the chat's model picker and sends the refused message again on a press", async () => {
+    refused();
+    await draw(true);
+    await waitFor(() => expect(banner()).not.toBeNull());
+    expect(banner()!.textContent).toContain("模型的安全检查拦截了这条消息");
+    expect(button(banner(), "重试")).toBeUndefined();
+    const opened = vi.fn();
+    const off = onModelPicker("assistant:hub/c1", opened);
+    act(() => button(banner(), "换个模型")!.click());
+    off();
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(bodies).toHaveLength(0);
+    act(() => button(banner(), "重新发送")!.click());
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0].text).toBe("原来的问题");
+    expect(banner()).toBeNull();
+  });
+
+  // The words say it was refused whatever code the hub read off the rest of them, and whichever service refused.
+  it.each([
+    ["a 429's code", "API Error: 429 Sample's safeguards flagged this session.", { turn_error_code: "rate_limited" }],
+    ["another service", "API Error: This request has been flagged for possible cybersecurity risk.", {}],
+    ["no error on the session yet", REFUSED, { turn_error: undefined }],
+  ])("sends the message, never \"continue\": %s", async (_, text, over) => {
+    refused({ turn_error: text, ...over });
+    transcript.items = [msg("u1", 1, "user", "原来的问题"), msg("e1", 2, "assistant", text)];
+    await draw(true);
+    await waitFor(() => expect(button(banner(), "重新发送")).toBeDefined());
+    if (!("turn_error" in over)) {
+      const opened = vi.fn();
+      const off = onModelPicker("assistant:hub/c1", opened);
+      act(() => button(banner(), "换个模型")!.click());
+      off();
+      expect(opened).toHaveBeenCalledTimes(1);
+    }
+    act(() => button(banner(), "重新发送")!.click());
+    await waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0].text).toBe("原来的问题");
+  });
+
+  it("does not offer to send it again once the turn had done some work", async () => {
+    refused({ turn_error_after_work: true });
+    await draw(true);
+    await waitFor(() => expect(button(banner(), "换个模型")).toBeDefined());
+    expect(button(banner(), "重新发送")).toBeUndefined();
+  });
+
+  it("keeps an Agent's chat as it was", async () => {
+    refused({ assistant: false });
+    await draw();
+    await waitFor(() => expect(banner()).not.toBeNull());
+    expect(button(banner(), "换个模型")).toBeUndefined();
+    expect(button(banner(), "重新发送")).toBeUndefined();
   });
 });

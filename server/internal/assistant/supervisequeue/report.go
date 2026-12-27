@@ -1,14 +1,54 @@
 package supervisequeue
 
 import (
-	"encoding/json"
-	"errors"
+	"crypto/sha256"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+const ReadonlyStopKey = "readonly-stop:"
+
+// Worker reports and decision notes share the same rate limits.
+const (
+	WorkerReportLimit  = 10
+	WorkerReportWindow = 10 * time.Minute
+)
+
+func CriteriaWords(list []string) string {
+	if len(list) == 0 {
+		return "not set (judge by what the task is for; set it with task_scope)"
+	}
+	return strconv.Quote(strings.Join(list, "; "))
+}
+
+func JoinReportDetail(previous, next string) string {
+	if previous == "" || previous == next {
+		return next
+	}
+	return textfmt.ClipMiddle(previous+"\n—\n"+next, 3000)
+}
+
+func ReportFeedID(receiptKey string) string {
+	return fmt.Sprintf("feed_report_%x", sha256.Sum256([]byte(receiptKey)))
+}
+
+func ReadonlyStopText(lang i18n.Lang, input assistantwire.ReadonlyStopDetails) string {
+	details := assistantwire.NewReadonlyStopDetails(string(input.Tool), string(input.Reason))
+	tool := string(details.Tool)
+	if details.Tool == assistantwire.ReadonlyStopToolUnknown {
+		tool = i18n.T(lang, "node-dispatch-readonly.unknown_tool")
+	}
+	reason := i18n.T(lang, "node-dispatch-readonly.category_"+string(details.Reason))
+	return i18n.T(lang, "node-dispatch-readonly.supervisor_alert", i18n.Args{"tool": tool, "reason": reason})
+}
 
 // DigestDue selects the first deliverable signal from a batch.
 type DigestDue struct{ next time.Time }
@@ -101,6 +141,9 @@ func (r *ReportRate) Allow(machine, session string, now time.Time, limit int, wi
 // AllowRetry records a report at now if the session has made fewer than limit reports in the window.
 // When rejected, retryAfter is the remaining duration until the oldest active timestamp expires.
 func (r *ReportRate) AllowRetry(machine, session string, now time.Time, limit int, window time.Duration) (bool, time.Duration) {
+	if limit <= 0 {
+		return false, max(window, time.Second)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.seen == nil {
@@ -115,9 +158,6 @@ func (r *ReportRate) AllowRetry(machine, session string, now time.Time, limit in
 	}
 	if len(kept) >= limit {
 		r.seen[key] = kept
-		if len(kept) == 0 {
-			return false, window
-		}
 		oldest := kept[0]
 		for _, at := range kept[1:] {
 			if at.Before(oldest) {
@@ -125,12 +165,17 @@ func (r *ReportRate) AllowRetry(machine, session string, now time.Time, limit in
 			}
 		}
 		retry := window - now.Sub(oldest)
+		if window > 0 && retry > window {
+			retry = window
+		}
 		if retry < time.Second {
 			retry = time.Second
 		}
 		return false, retry
 	}
-	r.seen[key] = append(kept, now)
+	kept = append(kept, now)
+	slices.SortFunc(kept, time.Time.Compare)
+	r.seen[key] = kept
 	for other, list := range r.seen {
 		if other != key && (len(list) == 0 || now.Sub(list[len(list)-1]) >= window) {
 			delete(r.seen, other)
@@ -188,55 +233,7 @@ func (e ReportRateLimitError) RetryAfterSeconds() int {
 	return e.retryAfter
 }
 
-const reportWaitExample = `{"kind":"blocked","phase":"waiting","text":"Need approval","wait_state":{"waiting_on":"user","wait_target":{"ref":"current chat","kind":"chat"},"reason":"Awaiting approval"}}`
-
-const reportMinimalExample = `{"kind":"progress","text":"...","evidence":["..."]}`
-
-// FormatReportArgsError translates raw JSON unmarshal errors for report_to_supervisor into actionable schema hints.
+// FormatReportArgsError keeps the hub entry point for contract-level argument guidance.
 func FormatReportArgsError(err error) error {
-	if err == nil {
-		return nil
-	}
-	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) {
-		field := strings.TrimSpace(typeErr.Field)
-		got := cmpOr(strings.TrimSpace(typeErr.Value), "invalid JSON value")
-		switch field {
-		case "evidence":
-			return fmt.Errorf(`arguments: field "evidence" expects a JSON array of strings, e.g. ["tests passed","https://example.com/pr/1"] (got %s); example: %s`, got, reportMinimalExample)
-		case "wait_state.wait_target", "wait_target":
-			return fmt.Errorf(`arguments: field "wait_state.wait_target" expects a JSON object {"ref":"...","kind":"chat"} (got %s); example: %s`, got, reportWaitExample)
-		case "wait_state":
-			return fmt.Errorf(`arguments: field "wait_state" expects a JSON object (got %s); schema: "waiting_on":"user|external|dependency|date" (choose one), "wait_target":{"ref":"..."}, "reason":"..."; example: %s`, got, reportWaitExample)
-		case "wait_state.waiting_on", "wait_state.wait_target.kind", "wait_state.wait_target.ref", "wait_state.reason":
-			return fmt.Errorf(`arguments: field %q expects a string (got %s); example: %s`, field, got, reportWaitExample)
-		case "criteria":
-			return fmt.Errorf(`arguments: field "criteria" expects a JSON array of objects [{"number":1,"state":"met","evidence":"..."}] (got %s)`, got)
-		case "findings":
-			return fmt.Errorf(`arguments: field "findings" expects a JSON array of objects [{"id":"...","summary":"...","next":"...","source":"..."}] (got %s)`, got)
-		case "kind":
-			return fmt.Errorf(`arguments: field "kind" expects a string: progress, question, blocked or done (got %s); example: %s`, got, reportMinimalExample)
-		case "phase":
-			return fmt.Errorf(`arguments: field "phase" expects a string: preparing, working, waiting, reviewing or done (got %s)`, got)
-		case "step", "steps":
-			return fmt.Errorf(`arguments: field %q expects an integer (got %s)`, field, got)
-		case "urgent":
-			return fmt.Errorf(`arguments: field "urgent" expects a boolean (got %s)`, got)
-		case "text", "delivery_pr":
-			return fmt.Errorf(`arguments: field %q expects a string (got %s); example: %s`, field, got, reportMinimalExample)
-		default:
-			if field != "" {
-				return fmt.Errorf(`arguments: field %q has invalid JSON type (got %s); example: %s`, field, got, reportMinimalExample)
-			}
-			return fmt.Errorf(`arguments: expected a JSON object (got %s); example: %s`, got, reportMinimalExample)
-		}
-	}
-	return fmt.Errorf(`arguments: invalid JSON (%v); pass a valid JSON object (or stdin "-" / --json-file), e.g. %s`, err, reportMinimalExample)
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
+	return assistantwire.FormatWorkerReportArgsError(err)
 }

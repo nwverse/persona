@@ -10,6 +10,8 @@ public enum HubError: Error, Equatable, Sendable {
     case unauthorized
     case http(status: Int, code: String?, message: String?)
     case badResponse
+    /// The hub reported its module system without `module.personal-todos`: the personal module is switched off.
+    case personalTodosModuleOff
 
     /// A short stable code the screens map to localized text (`Error.<code>` in the strings).
     public var code: String {
@@ -20,6 +22,7 @@ public enum HubError: Error, Equatable, Sendable {
         case .unauthorized: return "unauthorized"
         case let .http(_, code, _): return code ?? "http"
         case .badResponse: return "bad_response"
+        case .personalTodosModuleOff: return HubTodoRoutePolicy.personalTodosDisabledCode
         }
     }
 
@@ -44,13 +47,25 @@ public protocol HubTransporting: AnyObject {
 }
 
 public final class URLSessionTransport: HubTransporting {
+    private let delegate: PinnedSessionDelegate
     private let session: URLSession
 
-    public init(pin: HubPin?) {
+    public init(pinSet: SPKIPinSet?, pinnedOrigin: URL? = nil) {
+        let delegate = PinnedSessionDelegate(pinSet: pinSet, pinnedOrigin: pinnedOrigin)
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.waitsForConnectivity = false
-        session = URLSession(configuration: config, delegate: PinnedSessionDelegate(pin: pin), delegateQueue: nil)
+        config.timeoutIntervalForRequest = 30; config.waitsForConnectivity = false
+        self.delegate = delegate
+        self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    public convenience init(pin: HubPin?) { self.init(pinSet: pin.map { SPKIPinSet(primary: $0.spki) }, pinnedOrigin: nil) }
+
+    deinit { session.finishTasksAndInvalidate() }
+
+    public func updatePinSet(_ newPinSet: SPKIPinSet?) {
+        guard delegate.pinSet != newPinSet else { return }
+        delegate.updatePinSet(newPinSet)
+        session.reset {}
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -75,6 +90,23 @@ public final class HubClient {
     public let identity: HubClientIdentity
     /// Invoked whenever a Hub HTTP call returns 409 `app_too_old` or `hub_too_old`.
     public var onIncompatibility: ((HubIncompatibility) -> Void)?
+    /// Capabilities from the authenticated `hello`; absent features mean an older Hub's legacy routes.
+    public private(set) var taskRouteFeatures = HubTaskRouteFeatures()
+    /// Raw capabilities announced by the latest authenticated `hello` or `features_changed` frame.
+    public private(set) var helloFeatures: Set<String> = []
+    /// Managers named by the last hello/roster are not needed here; each call may name its own `X-Persona-Manager`.
+    public func noteHello(features: [String]) {
+        helloFeatures = Set(features)
+        taskRouteFeatures = HubTaskRouteFeatures(features: features)
+    }
+
+    public var supportsSidebarVisibilityV1: Bool {
+        helloFeatures.contains(NavigationSidebarVisibility.v1Feature)
+    }
+
+    public var supportsSidebarVisibilityV2: Bool {
+        helloFeatures.contains(NavigationSidebarVisibility.v2Feature)
+    }
 
     public init(
         base: URL,
@@ -91,7 +123,8 @@ public final class HubClient {
     }
 
     public convenience init(account: HubAccount, identity: HubClientIdentity = .current) {
-        self.init(base: account.url, token: account.token, transport: URLSessionTransport(pin: account.pin), identity: identity)
+        self.init(base: account.url, token: account.token,
+                  transport: URLSessionTransport(pinSet: account.pinSet, pinnedOrigin: account.url), identity: identity)
     }
 
     public func replaceToken(_ token: String) { self.token = token }
@@ -126,12 +159,15 @@ public final class HubClient {
         return url
     }
 
-    public func request(_ method: HubMethod, _ path: String, body: Data? = nil) throws -> URLRequest {
+    public func request(_ method: HubMethod, _ path: String, body: Data? = nil, manager: String? = nil) throws -> URLRequest {
         var req = URLRequest(url: try url(for: path))
         req.httpMethod = method.rawValue
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(language, forHTTPHeaderField: "Accept-Language")
+        if let manager, !manager.isEmpty {
+            req.setValue(manager, forHTTPHeaderField: "X-Persona-Manager")
+        }
         identity.applyHeaders(to: &req)
         if let body {
             req.httpBody = body
@@ -140,21 +176,90 @@ public final class HubClient {
         return req
     }
 
-    /// The answer's JSON, or an empty object for a 204.
-    public func call(_ method: HubMethod, _ path: String, body: Data? = nil) async throws -> Data {
-        try await call(try request(method, path, body: body))
+    /// The answer's JSON, or an empty object for a 204. Canonical task and personal-todos paths are resolved here:
+    /// capability chooses the route before sending, and only a provable pre-handler refusal tries the legacy twin.
+    public func call(_ method: HubMethod, _ path: String, body: Data? = nil, manager: String? = nil) async throws -> Data {
+        switch HubTodoRoutePolicy.resolve(method, path: path, features: taskRouteFeatures) {
+        case let .reply(data):
+            return data
+        case let .failure(error):
+            throw error
+        case let .plan(plan):
+            if method == .get && plan.path == "/api/v1/todos" && plan.responseShape != .none {
+                return try await legacyDirectory(manager, shape: plan.responseShape)
+            }
+            let answer: (data: Data, response: HTTPURLResponse)
+            do {
+                answer = try await send(try request(method, plan.path, body: body, manager: manager))
+            } catch let error as HubError {
+                guard let fallbackPath = plan.fallbackPath, HubTodoRoutePolicy.allowsTwinRetry(error) else { throw error }
+                if method == .get && fallbackPath == "/api/v1/todos" {
+                    return try await legacyDirectory(manager, shape: plan.fallbackResponseShape)
+                }
+                let legacy = try await send(try request(method, fallbackPath, body: body, manager: manager))
+                return HubTodoRoutePolicy.convert(legacy.data, shape: plan.fallbackResponseShape)
+            }
+            if plan.requiresOwnerRowsHonor, !HubTodoRoutePolicy.honorsOwnerRows(answer.response) {
+                guard plan.fallbackPath == "/api/v1/todos" else { throw HubError.badResponse }
+                return try await legacyDirectory(manager, shape: plan.fallbackResponseShape)
+            }
+            return HubTodoRoutePolicy.convert(answer.data, shape: plan.responseShape)
+        }
+    }
+
+    // The Loom caller speaks Core cursors. Finish a scoped legacy snapshot here
+    // so a legacy cursor can never be replayed against the Core endpoint.
+    private func legacyDirectory(_ manager: String?, shape: HubResponseShape) async throws -> Data {
+        let path = "/api/v1/todos"
+        guard let manager, !manager.isEmpty else {
+            return HubTodoRoutePolicy.convert(try await call(request(.get, path)), shape: shape)
+        }
+        let data: Data
+        do {
+            data = try await call(request(.get, path + "?closed_limit=50", manager: manager))
+        } catch HubError.http(400, "invalid_todo_closed_limit", _) {
+            return HubTodoRoutePolicy.convert(try await call(request(.get, path, manager: manager)), shape: shape)
+        }
+        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var rows = root["todos"] as? [[String: Any]] else { throw HubError.badResponse }
+        var cursor = root.removeValue(forKey: "closed_next_cursor") as? String
+        var more = root.removeValue(forKey: "closed_has_more") as? Bool == true
+        var ids = Set(rows.compactMap { $0["id"] as? String })
+        var seen = Set<String>()
+        while more || cursor?.isEmpty == false {
+            guard let token = cursor, !token.isEmpty, seen.count < 100, seen.insert(token).inserted else { throw HubError.badResponse }
+            let next = path + "?limit=200&cursor=" + Self.queryValue(token)
+            let body = try await call(request(.get, next, manager: manager))
+            guard let page = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let tail = page["todos"] as? [[String: Any]] else { throw HubError.badResponse }
+            for row in tail {
+                guard let id = row["id"] as? String else { throw HubError.badResponse }
+                if ids.insert(id).inserted { rows.append(row) }
+            }
+            cursor = page["next_cursor"] as? String
+            more = page["has_more"] as? Bool == true
+        }
+        root["todos"] = rows
+        return HubTodoRoutePolicy.convert(try JSONSerialization.data(withJSONObject: root), shape: shape)
     }
 
     private func call(_ request: URLRequest) async throws -> Data {
+        try await send(request).data
+    }
+
+    private func send(_ request: URLRequest) async throws -> (data: Data, response: HTTPURLResponse) {
         let (data, http) = try await transport.send(request)
         switch http.statusCode {
         case 200..<300:
-            return data.isEmpty ? Data("{}".utf8) : data
+            return (data.isEmpty ? Data("{}".utf8) : data, http)
         case 401:
             throw HubError.unauthorized
         default:
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let error = HubError.http(status: http.statusCode, code: object?["code"] as? String, message: object?["error"] as? String)
+            let rawText = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let plainText = (object == nil && rawText?.isEmpty == false) ? rawText : nil
+            let error = HubError.http(status: http.statusCode, code: object?["code"] as? String,
+                                      message: (object?["error"] as? String) ?? plainText)
             if let incompatibility = error.incompatibility {
                 onIncompatibility?(incompatibility)
             }
@@ -162,21 +267,98 @@ public final class HubClient {
         }
     }
 
-    public func get(_ path: String) async throws -> Data { try await call(.get, path) }
+    public func get(_ path: String, manager: String? = nil) async throws -> Data { try await call(.get, path, manager: manager) }
+
+    public struct SidebarVisibilityState: Equatable, Sendable {
+        public let omitted: [String]
+        public let enabled: [String]
+
+        public init(omitted: [String] = [], enabled: [String] = []) {
+            self.omitted = omitted
+            self.enabled = enabled
+        }
+    }
 
     public func sidebarOmissions() async throws -> [String] {
+        try await sidebarVisibility().omitted
+    }
+
+    public func sidebarVisibility() async throws -> SidebarVisibilityState {
         let data = try await get("/api/v1/navigation")
         let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
-        return preferences.sidebarOmitted?.map(\.rawValue) ?? []
+        return SidebarVisibilityState(
+            omitted: preferences.sidebarOmitted?.map(\.rawValue) ?? [],
+            enabled: preferences.sidebarEnabled?.map(\.rawValue) ?? []
+        )
+    }
+
+    /// Applies one atomic `PATCH /api/v1/navigation` sidebar visibility edit (`enable_page`, `disable_page`,
+    /// `omit_page`, `restore_page`) without touching `pages`.
+    public func patchSidebarPage(
+        _ op: NavigationClient.SidebarUpdate.Operation,
+        page: String
+    ) async throws -> SidebarVisibilityState {
+        guard let edit = NavigationClient.SidebarUpdate(op, page: NavigationPageID(rawValue: page)) else {
+            throw HubError.badResponse
+        }
+        let body = try JSON.encoder.encode(edit)
+        let data = try await call(.patch, "/api/v1/navigation", body: body)
+        let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
+        return SidebarVisibilityState(
+            omitted: preferences.sidebarOmitted?.map(\.rawValue) ?? [],
+            enabled: preferences.sidebarEnabled?.map(\.rawValue) ?? []
+        )
+    }
+
+    /// Resets sidebar visibility via `PUT /api/v1/navigation {"sidebar_enabled": [], "sidebar_omitted": []}`
+    /// (or only `sidebar_omitted` on v1-only hubs) without touching `pages`.
+    public func resetSidebarVisibility(includeEnabled: Bool) async throws -> SidebarVisibilityState {
+        let update = NavigationClient.SidebarVisibilityUpdate(
+            sidebarEnabled: includeEnabled ? [] : nil,
+            sidebarOmitted: []
+        )
+        let body = try JSON.encoder.encode(update)
+        let data = try await call(.put, "/api/v1/navigation", body: body)
+        let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
+        return SidebarVisibilityState(
+            omitted: preferences.sidebarOmitted?.map(\.rawValue) ?? [],
+            enabled: preferences.sidebarEnabled?.map(\.rawValue) ?? []
+        )
     }
 
     public func placements(_ patch: UIPlacementPatch? = nil, hello: UIPlacementHello? = nil,
                            privateManager: UIPlacementManagerID? = nil) async throws -> Data {
         do {
             let body = try patch.map { try JSON.encoder.encode($0) }
-            let query = hello?.publicView.map { "?view=\($0)" } ?? ""
-            let path = try privateManager.map(UIPlacementHello.privatePath) ?? (UIPlacementHello.path + query)
+            let path: String
+            if let privateManager {
+                path = try UIPlacementHello.privatePath(privateManager)
+            } else {
+                var comps = URLComponents()
+                comps.path = UIPlacementHello.path
+                let items = UIPlacementHello.publicQuery(hello: hello, resolvedHost: .macos, isPatch: patch != nil)
+                    .sorted { $0.key < $1.key }
+                    .map { URLQueryItem(name: $0.key, value: $0.value) }
+                if !items.isEmpty { comps.queryItems = items }
+                guard let built = comps.string else { throw CocoaError(.coderInvalidValue) }
+                path = built
+            }
             return try await call(patch == nil ? .get : .patch, path, body: body)
+        } catch let HubError.http(status, code, _) {
+            throw UIPlacementReader.HTTPFailure(status: status, code: code)
+        }
+    }
+
+    public func placementPlan(scope: AppleUIPlacementScope, source: UIPlacementPlanSource,
+                              hello: UIPlacementHello?) async throws -> Data {
+        do {
+            var comps = URLComponents()
+            comps.path = UIPlacementHello.planPath
+            comps.queryItems = UIPlacementHello.planQuery(scope: scope, source: source, hello: hello)
+                .sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+            guard let path = comps.string else { throw CocoaError(.coderInvalidValue) }
+            return try await call(.get, path)
         } catch let HubError.http(status, code, _) {
             throw UIPlacementReader.HTTPFailure(status: status, code: code)
         }
@@ -189,8 +371,8 @@ public final class HubClient {
         return try JSON.decoder.decode(SavedPromptPlacement.Library.self, from: data).prompts
     }
 
-    public func post(_ path: String, json: [String: Any]) async throws -> Data {
-        try await call(.post, path, body: try JSONSerialization.data(withJSONObject: json))
+    public func post(_ path: String, json: [String: Any], manager: String? = nil) async throws -> Data {
+        try await call(.post, path, body: try JSONSerialization.data(withJSONObject: json), manager: manager)
     }
 
     /// The event socket's address: `ws(s)://…/api/v1/ws?features=…&client_protocol=…&min_hub_protocol=…&app_build=…`.

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,6 +73,7 @@ func (h *Hub) forgetManagerState(id string) {
 	s.mu.Lock()
 	delete(s.by, id)
 	s.mu.Unlock()
+	h.clearModuleHold(id, false)
 	h.takeTodoReport(id, &assistantwire.TodoReport{})
 	h.ext.reportsMu.Lock()
 	delete(h.ext.reports, id)
@@ -202,6 +204,7 @@ func (h *Hub) extReportOf(id string) *extwire.Report {
 
 // keepExtReport keeps manager id's report; the one it replaces.
 func (h *Hub) keepExtReport(id string, r *extwire.Report) *extwire.Report {
+	defer h.featuresChanged() // the extensions' features are in the hello's (hello.go)
 	if id == assistantwire.AssistantID {
 		return h.ext.report.Swap(r)
 	}
@@ -228,11 +231,8 @@ func (h *Hub) extReport() extwire.Report {
 				out.Features = append(out.Features, f)
 			}
 		}
-		for _, a := range r.APIs {
-			if !slices.ContainsFunc(out.APIs, func(b extwire.APIPrefix) bool { return b.Prefix == a.Prefix }) {
-				out.APIs = append(out.APIs, a)
-			}
-		}
+		// Keep every item: one prefix can declare several method+path routes.
+		out.APIs = append(out.APIs, r.APIs...)
 		for mid, x := range r.Machines {
 			if h.machineOwner(mid) == id { // a machine's extras are its manager's only (ownership.go)
 				out.Machines[mid] = x
@@ -272,22 +272,18 @@ func (h *Hub) extReporters() []string {
 	return append([]string{assistantwire.AssistantID}, ids...)
 }
 
-// extPrefixOwner is the manager whose extensions serve /api/v1/<prefix>/ ("": none). Several serve it: the one the
-// request names (named), else the default manager (def), else the first that reports it (the assistant first).
+func (h *Hub) extAPIReports(id string) []extwire.APIPrefix {
+	if r := h.extReportOf(id); r != nil {
+		return r.APIs
+	}
+	return nil
+}
+
+// extPrefixOwner is the manager whose extensions serve /api/v1/<prefix>/ ("": none).
 func (h *Hub) extPrefixOwner(prefix, named, def string) string {
-	serves := func(id string) bool {
-		r := h.extReportOf(id)
-		return r != nil && slices.ContainsFunc(r.APIs, func(a extwire.APIPrefix) bool { return a.Prefix == prefix })
-	}
-	for _, id := range []string{named, def} {
-		if id != "" && serves(id) {
-			return id
-		}
-	}
-	for _, id := range h.extReporters() {
-		if r := h.extReportOf(id); r != nil && slices.ContainsFunc(r.APIs, func(a extwire.APIPrefix) bool { return a.Prefix == prefix }) {
-			return id
-		}
-	}
-	return ""
+	return routeowner.PrefixOwner(named, def, h.extReporters(), h.extAPIReports, prefix)
+}
+
+func (h *Hub) extAPIOwner(prefix, method, escapedPath, named, def string) (string, *extwire.APIPrefix) {
+	return routeowner.APIOwner(named, def, h.extReporters(), h.extAPIReports, prefix, method, escapedPath)
 }

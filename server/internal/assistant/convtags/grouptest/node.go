@@ -18,6 +18,7 @@ type Node struct {
 	Machine string
 	Rows    []proto.Session
 	Cards   chan proto.Interaction
+	Items   []proto.Item // every conversation's latest turn, set before the manager starts
 }
 
 func Inventory(machine string, ids ...string) *Node {
@@ -28,7 +29,8 @@ func Inventory(machine string, ids ...string) *Node {
 	return n
 }
 func (n *Node) Hello(context.Context) (w.Hello, error) {
-	return w.Hello{Locale: "en", Assistant: w.Placement{MachineID: n.Machine, Machines: []string{n.Machine}}}, nil
+	// IncompleteSessions: the hub merges incomplete machine lists, as every hub has announced since #41555.
+	return w.Hello{Locale: "en", IncompleteSessions: true, Assistant: w.Placement{MachineID: n.Machine, Machines: []string{n.Machine}}}, nil
 }
 func (n *Node) DeviceCall(_ context.Context, p w.DeviceCall) (json.RawMessage, error) {
 	switch p.Method {
@@ -49,6 +51,9 @@ func (n *Node) DeviceCall(_ context.Context, p w.DeviceCall) (json.RawMessage, e
 			}
 		}
 		return json.RawMessage(`{"ok":false,"exists":false}`), nil
+	}
+	if p.Method == w.DeviceSessionItems && n.Items != nil {
+		return json.Marshal(map[string]any{"items": n.Items, "history": "h1"})
 	}
 	return json.RawMessage(`{}`), nil
 }

@@ -5,6 +5,8 @@ import PersonaWire
 final class MockTransport: HubTransporting {
     var requests: [URLRequest] = []
     var answers: [(Int, String)]
+    /// Optional response headers per answer, consumed in order; an empty or shorter list means no headers.
+    var headers: [[String: String]] = []
 
     init(_ answers: [(Int, String)]) { self.answers = answers }
 
@@ -12,24 +14,56 @@ final class MockTransport: HubTransporting {
         requests.append(request)
         guard !answers.isEmpty else { throw HubError.unreachable("no answer") }
         let (status, body) = answers.removeFirst()
+        let header = headers.isEmpty ? [:] : headers.removeFirst()
         if status == 0 { throw HubError.unreachable("down") }
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
+                                       headerFields: header.isEmpty ? nil : header)!
         return (Data(body.utf8), response)
     }
 }
 
 final class HubClientTests: XCTestCase {
-    func testSidebarOmissionsOnlyReadEntryPreferences() async throws {
+    func testSidebarVisibilityReadsAndMutatesEnabledAndOmittedIncludingSettings() async throws {
         let transport = MockTransport([
-            (200, #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["settings","inbox"]}"#),
+            (200, #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["settings","inbox"],"sidebar_enabled":["knowledge","schedules","settings"]}"#),
             (200, #"{"pages":{"hidden":["inbox"]}}"#),
+            (200, #"{"sidebar_enabled":["kb","settings"]}"#),
+            (200, #"{"sidebar_enabled":["kb"]}"#),
+            (200, #"{"sidebar_enabled":[],"sidebar_omitted":[]}"#),
         ])
         let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
-        let omitted = try await client.sidebarOmissions()
-        XCTAssertEqual(omitted, ["inbox"])
+        client.noteHello(features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"])
+        XCTAssertTrue(client.supportsSidebarVisibilityV1)
+        XCTAssertTrue(client.supportsSidebarVisibilityV2)
+
+        let visibility = try await client.sidebarVisibility()
+        XCTAssertEqual(visibility.omitted, ["settings", "inbox"])
+        XCTAssertEqual(visibility.enabled, ["kb", "routines", "settings"])
         XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/navigation")
-        let legacy = try await client.sidebarOmissions()
-        XCTAssertEqual(legacy, [])
+
+        let legacy = try await client.sidebarVisibility()
+        XCTAssertEqual(legacy.omitted, [])
+        XCTAssertEqual(legacy.enabled, [])
+
+        let enabled = try await client.patchSidebarPage(.enable, page: "settings")
+        XCTAssertEqual(enabled.enabled, ["kb", "settings"])
+        XCTAssertEqual(transport.requests[2].httpMethod, "PATCH")
+        let enableBody = try JSONDecoder().decode([String: String].self, from: try XCTUnwrap(transport.requests[2].httpBody))
+        XCTAssertEqual(enableBody, ["op": "enable_page", "page": "settings"])
+
+        let disabled = try await client.patchSidebarPage(.disable, page: "settings")
+        XCTAssertEqual(disabled.enabled, ["kb"])
+        let disableBody = try JSONDecoder().decode([String: String].self, from: try XCTUnwrap(transport.requests[3].httpBody))
+        XCTAssertEqual(disableBody, ["op": "disable_page", "page": "settings"])
+
+        let reset = try await client.resetSidebarVisibility(includeEnabled: true)
+        XCTAssertEqual(reset.enabled, [])
+        XCTAssertEqual(reset.omitted, [])
+        XCTAssertEqual(transport.requests[4].httpMethod, "PUT")
+        let resetObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[4].httpBody)) as? [String: Any])
+        XCTAssertEqual(Set(resetObj.keys), ["sidebar_enabled", "sidebar_omitted"])
+        XCTAssertEqual(resetObj["sidebar_enabled"] as? [String], [])
+        XCTAssertEqual(resetObj["sidebar_omitted"] as? [String], [])
     }
 
     func testPlacementReadUsesThePublicRouteAndOptsIntoInvalidations() async throws {
@@ -82,6 +116,24 @@ final class HubClientTests: XCTestCase {
         let query = "view=ui_placements_entry_presentation_v1"
         XCTAssertEqual(transport.requests.map { $0.url?.query }, [query, nil, query, nil])
         XCTAssertEqual(transport.requests.map(\.httpMethod), ["GET", "GET", "PATCH", "PATCH"])
+    }
+
+    func testPublicPlanAndApplyPatchShareTimelineV1QueryWithoutResolved() async throws {
+        let transport = MockTransport(Array(repeating: (200, "{}"), count: 3))
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let hello = UIPlacementHello(features: [
+            UIPlacementHello.feature,
+            UIPlacementHello.entryPresentationFeature,
+            UIPlacementHello.resolvedFeature,
+            UIPlacementHello.planFeature,
+            UIPlacementHello.timelineV1Feature,
+        ], owner: nil)
+        _ = try await client.placements(hello: hello)
+        _ = try await client.placementPlan(scope: .mac, source: UIPlacementPlanSource(kind: .recommendation), hello: hello)
+        _ = try await client.placements(UIPlacementPatch(), hello: hello)
+        XCTAssertEqual(transport.requests[0].url?.query, "resolved=macos&timeline=1&view=ui_placements_entry_presentation_v1")
+        XCTAssertEqual(transport.requests[1].url?.query, "scope=macos:regular&source=recommendation&timeline=1&view=ui_placements_entry_presentation_v1")
+        XCTAssertEqual(transport.requests[2].url?.query, "timeline=1&view=ui_placements_entry_presentation_v1")
     }
 
     func testPrivatePlacementsAndPromptLibraryUseIndependentAssistantRoutes() async throws {
@@ -165,12 +217,12 @@ final class HubClientTests: XCTestCase {
         let identity = HubClientIdentity(shortVersion: "1.4.0", build: "52")
         let client = HubClient(base: URL(string: "https://hub.example.com:18663")!, token: "jd_1", transport: MockTransport([]), identity: identity)
         XCTAssertEqual(client.socketURL(features: ["counts_view", "managers"])?.absoluteString,
-                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view,managers&client_protocol=2&min_hub_protocol=1&app_build=52")
+                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view,managers&client_protocol=3&min_hub_protocol=1&app_build=52")
         XCTAssertEqual(client.socketURL(features: [])?.absoluteString,
-                       "wss://hub.example.com:18663/api/v1/ws?client_protocol=2&min_hub_protocol=1&app_build=52")
+                       "wss://hub.example.com:18663/api/v1/ws?client_protocol=3&min_hub_protocol=1&app_build=52")
         let plain = HubClient(base: URL(string: "http://192.0.2.10:18662/persona/")!, token: "jd_1", transport: MockTransport([]), identity: identity)
         XCTAssertEqual(plain.socketURL(features: ["managers"])?.absoluteString,
-                       "ws://192.0.2.10:18662/persona/api/v1/ws?features=managers&client_protocol=2&min_hub_protocol=1&app_build=52")
+                       "ws://192.0.2.10:18662/persona/api/v1/ws?features=managers&client_protocol=3&min_hub_protocol=1&app_build=52")
     }
 
     func testSocketRequestSendsTheTokenInAHeader() throws {
@@ -179,11 +231,11 @@ final class HubClientTests: XCTestCase {
                                transport: MockTransport([]), language: "ja", identity: identity)
         let request = try XCTUnwrap(client.socketRequest(features: ["counts_view"]))
         XCTAssertEqual(request.url?.absoluteString,
-                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view&client_protocol=2&min_hub_protocol=1&app_build=52")
+                       "wss://hub.example.com:18663/api/v1/ws?features=counts_view&client_protocol=3&min_hub_protocol=1&app_build=52")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer jd_1+/=")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept-Language"), "ja")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-Client"), "macos-app/1.4.0+52")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-Client-Protocol"), "2")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-Client-Protocol"), "3")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-Min-Hub-Protocol"), "1")
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Persona-App-Build"), "52")
         XCTAssertNil(request.value(forHTTPHeaderField: "Sec-WebSocket-Protocol"), "the header alone authenticates, on hubs old and new")
@@ -192,7 +244,7 @@ final class HubClientTests: XCTestCase {
         client.replaceToken("jd_2")
         let next = try XCTUnwrap(client.socketRequest(features: []))
         XCTAssertEqual(next.value(forHTTPHeaderField: "Authorization"), "Bearer jd_2", "a reconnect uses the current credential")
-        XCTAssertEqual(next.url?.query, "client_protocol=2&min_hub_protocol=1&app_build=52")
+        XCTAssertEqual(next.url?.query, "client_protocol=3&min_hub_protocol=1&app_build=52")
     }
 
     func testWebURLKeepsTheQuery() {
@@ -216,20 +268,75 @@ final class HubClientTests: XCTestCase {
 
 final class PairingTests: XCTestCase {
     func testPairingTradesTheTokenAndFallsBackPastADeadAddress() async throws {
-        let fp = "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80"
-        let link = try PairLink.parse("persona://pair?url=http%3A%2F%2F192.0.2.10%3A18662&token=jp_a&hub=h1&fp=\(fp)&tls=18663&alt=https%3A%2F%2Fhub.example.com").get()
+        let fp = "43YZE9hfQiS_lt5Jcl-UeAT3jQvIioSjYYBWEGfG5wY"
+        let fpNext = "aAXjxfewbLJxAa-suB36yp9z_YhkdaS6yagRIamlOB0"
+        let link = try PairLink.parse("persona://pair?url=http%3A%2F%2F192.0.2.10%3A18662&token=jp_a&hub=h1&fp=\(fp)&fp_next=\(fpNext)&tls=18663&alt=https%3A%2F%2Fhub.example.com").get()
         let transport = MockTransport([(0, ""), (200, "{\"id\":\"c1\",\"token\":\"jd_full\",\"role\":\"full\",\"name\":\"Mac\"}")])
         let store = MemoryHubAccountStore()
-        let account = try await Pairing(store: store, deviceName: "Mac") { _ in transport }.pair(link)
+        var passedPinSets: [SPKIPinSet?] = []
+        let account = try await Pairing(store: store, deviceName: "Mac") { pinSet in
+            passedPinSets.append(pinSet)
+            return transport
+        }.pair(link)
         XCTAssertEqual(account.token, "jd_full")
         XCTAssertEqual(account.credentialID, "c1")
         XCTAssertEqual(account.url.absoluteString, "https://192.0.2.10:18663")
+        XCTAssertEqual(account.pin?.base64URL, fp)
+        XCTAssertEqual(account.pinNext?.base64URL, fpNext)
+        XCTAssertEqual(passedPinSets.count, 2)
+        XCTAssertNil(passedPinSets[0], "reverse-proxy alt must not receive self-signed pin")
+        XCTAssertEqual(passedPinSets[1]?.primary.base64URL, fp)
+        XCTAssertEqual(passedPinSets[1]?.next?.base64URL, fpNext)
         XCTAssertEqual(store.load(), account)
         XCTAssertEqual(transport.requests.count, 2)
         let body = try XCTUnwrap(transport.requests.last?.httpBody)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertEqual(json["kind"] as? String, "web")
         XCTAssertEqual(transport.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer jp_a")
+    }
+
+    func testPairingOverReverseProxyAltSavesUnpinnedAccount() async throws {
+        let fp = "43YZE9hfQiS_lt5Jcl-UeAT3jQvIioSjYYBWEGfG5wY"
+        let link = try PairLink.parse("persona://pair?url=http%3A%2F%2F192.0.2.10%3A18662&token=jp_a&hub=h1&fp=\(fp)&tls=18663&alt=https%3A%2F%2Fhub.example.com").get()
+        let transport = MockTransport([(200, "{\"id\":\"c1\",\"token\":\"jd_full\",\"role\":\"full\",\"name\":\"Mac\"}")])
+        let store = MemoryHubAccountStore()
+        let account = try await Pairing(store: store, deviceName: "Mac") { pinSet in
+            XCTAssertNil(pinSet)
+            return transport
+        }.pair(link)
+        XCTAssertEqual(account.url.absoluteString, "https://hub.example.com")
+        XCTAssertNil(account.pin)
+        XCTAssertNil(account.pinNext)
+    }
+
+    func testHubSocketAppliesWSHelloRotationAndRejectsUnknownFP() throws {
+        let pinA = try XCTUnwrap(SPKIPin(base64URL: "43YZE9hfQiS_lt5Jcl-UeAT3jQvIioSjYYBWEGfG5wY"))
+        let pinB = try XCTUnwrap(SPKIPin(base64URL: "aAXjxfewbLJxAa-suB36yp9z_YhkdaS6yagRIamlOB0"))
+        let attacker = try XCTUnwrap(SPKIPin(base64URL: "pFKJn0Cj7FqAz-MRi9q8lQnD7Q941dYssUoObAX7pSA"))
+        let client = HubClient(base: URL(string: "https://192.0.2.10:18663")!, token: "jd_1", transport: MockTransport([]))
+        let socket = HubSocket(client: client, pinSet: SPKIPinSet(primary: pinA), pinnedOrigin: client.base)
+        socket.sendFrame = { _ in }
+        var rotations: [SPKIPinSet] = []
+        socket.onPinRotation = { rotations.append($0) }
+
+        // Soak: hub announces fp == pinA, fp_next == pinB.
+        socket.handleIncomingText("{\"type\":\"hello\",\"protocol\":2,\"min_client_protocol\":1,\"fp\":\"\(pinA.base64URL)\",\"fp_next\":\"\(pinB.base64URL)\"}")
+        XCTAssertEqual(rotations, [SPKIPinSet(primary: pinA, next: pinB)])
+
+        // Malformed non-empty fp_next must NOT wipe existing staged pinB.
+        socket.connectionLost()
+        socket.handleIncomingText("{\"type\":\"hello\",\"protocol\":2,\"min_client_protocol\":1,\"fp\":\"\(pinA.base64URL)\",\"fp_next\":\"corrupt\"}")
+        XCTAssertEqual(rotations.count, 1)
+
+        // Reconnect MITM: unknown fp must be ignored.
+        socket.connectionLost()
+        socket.handleIncomingText("{\"type\":\"hello\",\"protocol\":2,\"min_client_protocol\":1,\"fp\":\"\(attacker.base64URL)\"}")
+        XCTAssertEqual(rotations.count, 1)
+
+        // Reconnect cutover: hub now serves pinB, clears fp_next.
+        socket.connectionLost()
+        socket.handleIncomingText("{\"type\":\"hello\",\"protocol\":2,\"min_client_protocol\":1,\"fp\":\"\(pinB.base64URL)\"}")
+        XCTAssertEqual(rotations.last, SPKIPinSet(primary: pinB, next: nil))
     }
 
     func testSignOutRevokesAndForgets() async {

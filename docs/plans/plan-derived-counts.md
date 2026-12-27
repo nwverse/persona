@@ -35,7 +35,7 @@ Section 6 and the lines it changes were re-checked on `origin/main` at 81361c1dd
   | A muted agent | 0 (on a hub with bounded lists, 1 for a card in a muted space whose row is not loaded) | 1 | 1 | 0 |
   | A quiet task's agent, hub with bounded lists | 0 (iPhone: on the Persona tab if it has a card; Android: 1 if it has a card and its row is not loaded) | 1 | 0 | 0 |
   | A directory-hidden session (an Agent-folder hide rule) | iPhone 0. Android 0 for a loaded session and 1 for a card whose session row is missing | 0 | 0 | 0 |
-  | A card on no session (`personad ask` outside herdr) | 1 | 0 | 0 | 0 |
+  | A card on no session (`personad ask` outside herdr) | 1 | 1 (D20: owner-held cards also home to the main Persona conversation) | 0 | 0 |
   | A Persona conversation with a card | 0 (iPhone Persona tab 1) | 0 | 0 | 1 |
 
   The switcher (several assistants) counts by the rule `docs/assistant/managers.md` ("Counts") writes, not the Agents
@@ -70,7 +70,7 @@ Paths in the server rows are under `server/internal`. Every row was checked at e
 | Live Activity `needsYou` / `working` / `unread` | manager: `assistant/fleetlive/fleet_live.go` buildFleetIn → needsYou(liveCounts, cardStands), foldSidesIn | decorated rows, visible pending cards, mutes | Live Activity (APNs); the open Apple and Android apps (`{type:fleet}`); Android's ongoing notification, widget and tile; the hub's widget wakes (`hub/widget_wake.go` widgetCountsOf) | One per agent. Quiet and directory-hidden rows are skipped (fleetInputsInto); muted agents and subtasks are out; sides count under their parent. A Persona conversation counts only by a standing card. An elicitation does not stand. No card on no session. `working` includes rows that only wait in the background. Default manager only |
 | Persona Link `needs_you` | manager: `assistant/fleetlive/fleet_attention.go` linkAttention | same inputs | Persona Link | Rows in needs_you, not the assistant's and not quiet. Muted agents and delegating cards count. At most 20 items plus `more`. Equal to the web badge's rule (`spec/fixtures/attention`) |
 | Roster `inbox_needs_you` | manager: `assistant/inbox_store.go` tellInboxNeedsYou; hub: `hub/managers.go` | inbox items' status() | every client's switcher | Open action items, read or not. Told on every change; the hub drops repeats and coalesces the push over 1 s |
-| Paged session counts and catalog | hub: `sessionlist/query.go` addCount; `hub/sessions_catalog.go` | the sessionlist index | web badge on bounded hubs; Android paged chips; the Rust core's aggregates | A state map over the whole filtered list. No mutes or quiet applied. `background_waiting` is a subset of working, `just_finished` of idle |
+| Paged session counts and catalog | hub: `sessionlist/query.go` addCount; `hub/sessions_read.go` | the sessionlist index | web badge on bounded hubs; Android paged chips; the Rust core's aggregates | A state map over the whole filtered list. No mutes or quiet applied. `background_waiting` is a subset of working, `just_finished` of idle |
 | TodoCounts and places | manager: `assistant/todo/projection/list.go` Counts; hub sum: `hub/todo_view.go` | to-dos, linked sessions, cards | iOS only, behind the V1 gate (TodoCountsSource) | N is the Needs you section, each to-do once; quiet and Can wait are out; a step counts with its parent |
 | Direction tree counts | manager: `assistant/direction_tree.go` | todo_triage.go (triageCountsAsOpen) | web and Android leader rows | Tasks by tree state; quiet tasks included, unlike TodoCounts |
 | Row `pending_interactions`, state, children | manager: `assistant/fleet_sessions.go` decorateInventory, `assistant/fleet_fold.go` | pending cards, host status | every row | Per row; the basis of every state count. Possible gap, read from code only: the row count takes `s.fleet.interactions`, while pendingCards (`assistant/fleet_ix.go`) also merges session-review cards from the review store |
@@ -672,6 +672,15 @@ Section 6.2 says what the decisions change in the steps, and 6.3 which docs chan
   superseded questions stay with the supervisor and do not inflate this number. Selecting it opens exactly those
   counted items on iPhone and the shared web/Mac UI. This surface does not change D1's Agents-list badge, D8's To-dos
   count or their rows, and it does not settle D11's open routed-terminal case for those other surfaces.
+- **D20** Sessionless owner cards also reach the main Persona conversation (new with the owner's 2026-12-16 ruling for
+  #32885). A pending owner-held, non-mirror card with no asking session — an unattributed connector/MCP write approval
+  or a `personad ask` outside a terminal — keeps its standalone `card:<id>` row and count on the Agents badge (D9) and is
+  additionally homed to the main conversation's Needs-you entry, where `persona_cards` counts it as a `card:<id>` row.
+  The card is counted once per surface (the two surfaces are separate counts, not one shared total), so the Agents and
+  main-conversation numbers both stay truthful and no cross-surface double count occurs. Cards the assistant or a
+  supervisor still holds (`delegating`), questions held by Persona, and display mirrors stay out of the main entry. The
+  Android and Web main trays apply the same owner-held/non-mirror predicate as the server `PersonaCards` tally; iOS
+  follows the shared `persona_cards` contract in a later aligned change.
 
 ### 6.2 What the decisions change in the steps
 

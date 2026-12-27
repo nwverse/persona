@@ -21,6 +21,24 @@ func fixture(t *testing.T, name string) []byte {
 	return b
 }
 
+func TestBootTimeMatchesReadSystem(t *testing.T) {
+	bt := BootTime()
+	sys := ReadSystem(context.Background())
+	if sys.BootTime <= 0 {
+		if !bt.IsZero() {
+			t.Fatalf("BootTime = %v, want zero when ReadSystem has no boot time", bt)
+		}
+		return
+	}
+	if bt.IsZero() || bt.After(time.Now().Add(time.Minute)) {
+		t.Fatalf("BootTime = %v, out of range", bt)
+	}
+	diff := bt.Unix() - sys.BootTime
+	if diff < -5 || diff > 5 {
+		t.Fatalf("BootTime=%d ReadSystem.BootTime=%d differ by %ds", bt.Unix(), sys.BootTime, diff)
+	}
+}
+
 func TestProcStatCPU(t *testing.T) {
 	all0, cores0, boot := parseProcStat(fixture(t, "proc_stat"))
 	all1, cores1, _ := parseProcStat(fixture(t, "proc_stat_later"))
@@ -349,12 +367,31 @@ func TestCgroupMemory(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			limit, used, ok := cgroupMemory(write(t, c.files))
+			root := write(t, c.files)
+			self := "0::/"
+			if _, v1 := c.files["memory/memory.limit_in_bytes"]; v1 {
+				self = "4:memory:/"
+			}
+			if got := cgroupMemoryLimit(root, []byte(self)); got != c.limit {
+				t.Fatalf("hard limit = %d, want %d", got, c.limit)
+			}
+			limit, used, ok := cgroupMemory(root)
 			if limit != c.limit || used != c.used || ok != c.ok {
 				t.Fatalf("got %d / %d %v, want %d / %d %v", used, limit, ok, c.used, c.limit, c.ok)
 			}
 		})
 	}
+	t.Run("process limit excludes host memory", func(t *testing.T) {
+		root := write(t, map[string]string{
+			"memory.max": "8192", "service/memory.max": "2048", "service/worker/memory.max": "4096",
+		})
+		if got := cgroupMemoryLimit(root, []byte("0::/service/worker")); got != 2048 {
+			t.Fatalf("effective limit = %d, want 2048", got)
+		}
+		if got := cgroupMemoryLimit(root, nil); got != 0 {
+			t.Fatalf("limit without membership = %d, want 0", got)
+		}
+	})
 }
 
 // LoadAverage reads the kernel value (no locale-dependent CLI). On darwin and linux it must be a finite non-negative number.

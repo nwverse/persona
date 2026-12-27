@@ -43,7 +43,7 @@ func TestPageSlotSchema(t *testing.T) {
 }
 
 func TestPageSlotDeclarations(t *testing.T) {
-	page := &db.AssistantPageRow{View: json.RawMessage(`{"sections":[{"items":[
+	page := &db.AssistantPageRow{OwnerKind: db.AssistantPageOwnerMain, View: json.RawMessage(`{"sections":[{"items":[
 		{"key":"count","type":"metric","value":"1","label":"Count"},
 		{"key":"click","type":"text","text":"Click","action":{"id":"click"}},
 		{"key":"url","type":"text","text":"https://example.com"},
@@ -65,17 +65,26 @@ type slotHost struct {
 	id string
 }
 
-func (h slotHost) PageRoutineTimes(context.Context, string) (time.Time, time.Time, time.Time, bool) {
+type slotPageRoutines struct {
+	pagesHostRoutines
+	id string
+}
+
+func (slotPageRoutines) AccessChanged(context.Context) {}
+
+func (slotPageRoutines) Times(context.Context, string) (time.Time, time.Time, time.Time, bool) {
 	return time.Time{}, time.Time{}, time.Time{}, false
 }
 
-func (h slotHost) PageRoutineOf(context.Context, string, string) (string, string, bool, error) {
-	return "routine", h.id, true, nil
+func (r slotPageRoutines) Of(context.Context, string, string) (string, string, bool, error) {
+	return "routine", r.id, true, nil
 }
 
-func (h slotHost) PageRoutineGrant(context.Context, string, string, string, string, string, string, bool) (*db.AssistantPageRow, string, string, string, error) {
-	return nil, "server", "slot-run", "run-1", nil
+func (r slotPageRoutines) Grant(context.Context, string, string, string, string, string, string, bool) (*db.AssistantPageRow, string, string, string, error) {
+	return &db.AssistantPageRow{ID: r.id, OwnerKind: db.AssistantPageOwnerMain}, "server", "slot-run", "run-1", nil
 }
+
+func (h slotHost) PageRoutines() PageRoutines { return slotPageRoutines{id: h.id} }
 
 type refreshSlotHost struct {
 	slotHost

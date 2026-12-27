@@ -265,3 +265,71 @@ test('runtime wires conversationDir into work.quiet for managed-profile UNSPECIF
   await until('managed-profile session listed', () => !!row())
   assert.equal(row().status, 'unknown', 'fresh managed-profile db-wal prevents premature quietUnspecified -> idle')
 })
+
+test('work.foreground 8-minute shell probe samples the newest non-daemon shell and reports shell_count', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-shell-sample-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const tasksDir = join(dir, 'brain', SESSION, '.system_generated', 'tasks')
+  mkdirSync(tasksDir, { recursive: true })
+  writeFileSync(join(tasksDir, 'task-598.log'), 'x'.repeat(2548))
+  writeFileSync(join(tasksDir, 'task-750.log'), 'fresh-output\n')
+
+  const now = Date.now()
+  const logs = []
+  const work = createWorkProgress(dir, () => false, {
+    grace: 5_000, quiet: 0, probe: 8 * 60_000, limit: 16 * 60_000, epoch: now,
+  }, line => logs.push(JSON.parse(line)))
+  const worker = { proc: {}, startedAt: now - 60_000, loadedSessions: new Map(), isSessionLoaded: id => id === SESSION }
+  const steps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(now - 50_000).toISOString(), content: 'hi' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(now - 40_000).toISOString(),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'old-check', IsDaemon: false } }] },
+    { step_index: 2, type: 'GENERIC', status: 'RUNNING', created_at: new Date(now - 40_000).toISOString(),
+      content: `Tool is running as a background task with task id: ${SESSION}/task-598` },
+    { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(now - 5_000).toISOString(),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'new-check', IsDaemon: false } }] },
+    { step_index: 4, type: 'GENERIC', status: 'RUNNING', created_at: new Date(now - 5_000).toISOString(),
+      content: `Tool is running as a background task with task id: ${SESSION}/task-750` },
+  ]
+  const inventory = extractBackground(steps, SESSION, now)
+  const turn = {
+    exportedBaseMax: -1, exportBranch: '', inputCount: 1, baseMaxIndex: -1,
+    foregroundAt: 0, wakeCheckedMax: -1, streamingText: '', activeThoughtStep: null, pendingThought: '', liveSteps: [],
+  }
+  const decision = work.foreground(worker, SESSION, turn, { history: 'h', branch: '', steps }, 8 * 60_000, () => new Map(), () => inventory)
+  assert.equal(decision, undefined)
+  const waitLog = logs.find(entry => entry.event === 'agy_prompt_wait')
+  assert.ok(waitLog, '8-minute probe logs agy_prompt_wait')
+  assert.equal(waitLog.task, `${SESSION}/task-750`)
+  assert.equal(waitLog.bytes, Buffer.byteLength('fresh-output\n'))
+  assert.equal(waitLog.shell_count, 2)
+})
+
+test('a swarm worker whose only recent write is a background task log still counts as progress (#40640)', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-swarm-task-log-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const child = '22222222-3333-4444-8555-666666666666'
+  const now = Date.now()
+  const generated = (id, name) => {
+    const path = join(dir, 'brain', id, '.system_generated', name)
+    mkdirSync(path, { recursive: true })
+    return path
+  }
+  writeFileSync(join(generated(SESSION, 'swarm'), 'members.json'), JSON.stringify({
+    members: { worker: { conversation_id: child, role: 'worker' } },
+  }))
+  const old = new Date(now - 30 * 60_000)
+  const transcript = join(generated(child, 'logs'), 'transcript.jsonl')
+  writeFileSync(transcript, '{}\n')
+  utimesSync(transcript, old, old)
+  const taskLog = join(generated(child, 'tasks'), 'task-1.log')
+  writeFileSync(taskLog, 'building...\n')
+
+  const work = createWorkProgress(dir, state => state?.status === 'RUNNING', {}, () => {})
+  const worker = { proc: {}, startedAt: now - 60 * 60_000, loadedSessions: new Map(), isSessionLoaded: id => id === SESSION }
+  const protects = status => work.protectsWorker(worker, SESSION, new Map([[child, { status }]]), { runningAll: [] }, true)
+  assert.equal(protects('RUNNING'), true, 'a growing task log is progress')
+  assert.equal(protects('IDLE'), false, 'a worker that stopped is not')
+  utimesSync(taskLog, old, old)
+  assert.equal(protects('RUNNING'), false, 'an old task log is not')
+})

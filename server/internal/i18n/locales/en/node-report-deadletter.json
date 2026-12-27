@@ -1,0 +1,9 @@
+{
+  "title": "The task report didn't reach the supervisor",
+  "body": "We couldn't verify {cause}. Automatic retries have stopped. Ask the agent to correct the report and resend it.",
+  "task_suffix": " Task: {todo}.",
+  "report_suffix": " Report ID: {report}.",
+  "cause_delivery_pr": "the pull request submitted for delivery",
+  "cause_pr_artifact": "the pull request linked as evidence",
+  "cause_arguments": "the report details"
+}

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -40,6 +42,13 @@ func installCountedDBGlobs(t *testing.T, home string) (history, state *atomic.In
 		codexAppDBGlob = oldApp
 	})
 	return history, state
+}
+
+func sqliteFallbackForTest(t *testing.T, dirs ...string) {
+	t.Helper()
+	old := codexSQLiteFallbackDirs
+	codexSQLiteFallbackDirs = func() []string { return dirs }
+	t.Cleanup(func() { codexSQLiteFallbackDirs = old })
 }
 
 // installMissingSQLite makes every injected LookPath report sqlite3 absent and counts the real lookup attempts.

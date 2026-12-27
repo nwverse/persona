@@ -15,9 +15,16 @@ final class TasksStore {
 
     var todos: [String: TodoItem] { todoStore.byID }
     var views: [String: TodoSummary] { todoStore.views }
+    /// `TodoStore.supersededFailedStarts(now:)` for `todos`, worked out once per list (#40471); nil when the list holds an
+    /// id twice, where a set worked out from `todos` could differ, and the caller works it out as before.
+    func supersededFailedStarts(now: Date) -> Set<String>? {
+        todoStore.listsEachTodoOnce ? todoStore.supersededFailedStarts(now: now) : nil
+    }
     private(set) var plans: [String: TaskPlan] = [:]
     /// Conversation id → its feed, oldest first.
     private(set) var feeds: [String: [FeedItem]] = [:]
+    /// Conversation id → its live task cards (`task_cards` on the feed response), oldest first.
+    private(set) var taskCards: [String: [FeedTaskCard]] = [:]
     /// Conversation id → the task the next message goes straight to (Message “xx”), set by @ or Message.
     var routes: [String: String] = [:]
     /// The task whose detail sheet is open, and whether the board is.
@@ -63,6 +70,10 @@ final class TasksStore {
     var error: String?
 
     private var earlierFeeds: [String: [FeedItem]] = [:]
+    /// Authoritative feed `timeline_entries` display metadata per conversation, kept in session memory only.
+    private(set) var feedTimelineEntries: [String: [TimelineEntryMeta]] = [:]
+    /// Monotonic version per conversation bumped whenever `feedTimelineEntries` changes.
+    private(set) var feedTimelineEntriesVersion: [String: Int] = [:]
     @ObservationIgnored private var earlierCursors: [String: String] = [:]
     @ObservationIgnored private var feedFloors: [String: Date] = [:]
     @ObservationIgnored private var awaitingFeedFloor: Set<String> = []
@@ -75,6 +86,12 @@ final class TasksStore {
     @ObservationIgnored private let openTodoHandler: (@MainActor (String) -> Void)?
     @ObservationIgnored private let openURLHandler: (@MainActor (URL) -> Void)?
     @ObservationIgnored private let todoStore: TodoStore
+    /// `taskAgents()`'s last set and the list revision it was gathered from.
+    @ObservationIgnored private var taskAgentsKept: (revision: UInt64, keys: Set<TaskAgents.Key>)?
+    #if DEBUG
+    /// How many times `taskAgents()` gathered its set rather than reusing it (tests).
+    @ObservationIgnored private(set) var taskAgentsGathered = 0
+    #endif
     @ObservationIgnored private let viewStore: AssistantViewsStore
     @ObservationIgnored private var generation: UInt = 0
     @ObservationIgnored private var loading: [String: Task<Void, Never>] = [:]
@@ -125,6 +142,8 @@ final class TasksStore {
         feedAPIs = [:]
         feedCursors = [:]
         earlierFeeds = [:]
+        feedTimelineEntries = [:]
+        feedTimelineEntriesVersion = [:]
         earlierCursors = [:]
         awaitingFeedFloor = []
         feedFloors = [:]
@@ -184,7 +203,8 @@ final class TasksStore {
         // Pin the owner while this conversation is shown; Undo must not follow a later manager selection.
         feedAPIs[conversation] = api.manager(api.managerID ?? api.shownManager)
         if let task = loading[conversation] { return task }
-        if refreshTodos { reloadTodos(api: injected) }
+        // The list is the hub's, not the conversation's: read again only when it may be stale (#41256).
+        if refreshTodos { todoStore.conversationOpened(api: injected) }
         let first = feeds[conversation]?.last?.at
         let window = feedWindows[conversation]
         let ticket = generation
@@ -197,7 +217,9 @@ final class TasksStore {
                 let writes = messageWrites
                 let res: APIClient.FeedResponse
                 do {
-                    res = try await api.feed(conversation: conversation, since: since, cursor: cursor)
+                    let wantTimelineMeta = AppModel.shared.historySupportsFoldClasses(for: api.group)
+                    res = try await api.feed(conversation: conversation, since: since, cursor: cursor,
+                                             timelineMeta: wantTimelineMeta)
                 } catch let error as APIError where error.status == 400 && cursor != nil {
                     guard !Task.isCancelled, generation == ticket, feedWindows[conversation] == window else { return }
                     // A cursor from before a remote clear is invalid at the hub. Read a fresh window.
@@ -232,6 +254,7 @@ final class TasksStore {
                 }
                 for item in items { viewStore.receive(item, group: api.group) }
                 for (id, plan) in res.plans ?? [:] where plan.conversation == conversation && plans[id] != plan { plans[id] = plan }
+                recordTimelineEntries(res.timelineEntries, for: conversation)
                 merge(items, into: conversation)
                 if let next = res.nextCursor {
                     guard !next.isEmpty else {
@@ -279,7 +302,10 @@ final class TasksStore {
 
     private func resetFeedContents(_ conversation: String, group: String) {
         feeds[conversation] = []
+        taskCards[conversation] = nil
         earlierFeeds[conversation] = nil
+        feedTimelineEntries[conversation] = nil
+        feedTimelineEntriesVersion[conversation, default: 0] &+= 1
         earlierCursors[conversation] = nil
         feedCursors[conversation] = nil
         feedRecoveryPending.remove(conversation)
@@ -293,13 +319,16 @@ final class TasksStore {
         if cursor == "" { return }
         var seenCursors: Set<String> = []
         for _ in 0..<FeedPaging.maxPages {
-            let res = try await api.feed(conversation: conversation, cursor: cursor, beforeClear: true)
+            let wantTimelineMeta = AppModel.shared.historySupportsFoldClasses(for: api.group)
+            let res = try await api.feed(conversation: conversation, cursor: cursor,
+                                         beforeClear: true, timelineMeta: wantTimelineMeta)
             try Task.checkCancellation()
             guard generation == ticket, feedWindows[conversation] == window else { return }
             guard let floor = res.clearFloorAt, !awaitingFeedFloor.contains(conversation), floor == feedFloors[conversation] else {
                 throw EarlierFeedError.windowChanged
             }
             receiveSnapshot(res, conversation: conversation, group: api.group)
+            recordTimelineEntries(res.timelineEntries, for: conversation)
             let items = res.items.filter { $0.conversation == conversation }
             for item in items { viewStore.receive(item, group: api.group) }
             for (id, plan) in res.plans ?? [:] where plan.conversation == conversation && plans[id] != plan { plans[id] = plan }
@@ -316,7 +345,33 @@ final class TasksStore {
 
     nonisolated private enum EarlierFeedError: Error { case windowChanged, incomplete }
 
+    /// Mirrors Web `upsertTaskCards`: newest update per card id, kept in card time order.
+    nonisolated static func upsertTaskCards(_ previous: [FeedTaskCard], _ incoming: [FeedTaskCard]) -> [FeedTaskCard] {
+        guard !incoming.isEmpty else { return previous }
+        var byID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        for card in incoming {
+            if let old = byID[card.id] {
+                let oldAt = old.updatedAt ?? .distantPast
+                let newAt = card.updatedAt ?? .distantPast
+                guard newAt >= oldAt else { continue }
+                var merged = card
+                if merged.at == nil { merged.at = old.at }
+                byID[card.id] = merged
+            } else {
+                byID[card.id] = card
+            }
+        }
+        return byID.values.sorted { a, b in
+            let atA = a.at ?? .distantPast
+            let atB = b.at ?? .distantPast
+            return atA != atB ? atA < atB : a.id < b.id
+        }
+    }
+
     private func receiveSnapshot(_ res: APIClient.FeedResponse, conversation: String, group: String) {
+        if let cards = res.taskCards, !cards.isEmpty {
+            taskCards[conversation] = Self.upsertTaskCards(taskCards[conversation] ?? [], cards)
+        }
         viewStore.receive(res.views ?? [:], conversation: conversation, group: group)
         viewStore.receiveActions(res.viewActions ?? [:], conversation: conversation, group: group)
         viewStore.receiveBlocks(res.viewBlocks ?? [], conversation: conversation, group: group)
@@ -346,9 +401,10 @@ final class TasksStore {
                 viewStore.receive(item, group: group)
             }
         }
-        // As a `todos` push: spaced, and only when the hub's revision moved (`TodoStore.pushed`).
+        // As a `todos` push: spaced, and only when the hub's revision moved (`TodoStore.pushed`). A plan waiting for the
+        // owner's Start reads at once: its tasks' rows are what the owner is about to look at.
         if item.kind == .plan || item.kind == .task || item.kind == .receipt || item.kind == .review || item.kind == .report {
-            todoStore.pushed()
+            todoStore.pushed(now: item.kind == .plan && item.plan?.isPendingStart == true)
         }
         if item.kind == .task, let id = item.ref, todoStore.byID[id] == nil {
             todoStore.ensureTodo(id, writeSeq: item.todoWriteSeq)
@@ -358,7 +414,7 @@ final class TasksStore {
 
     func received(_ plan: TaskPlan) {
         if plans[plan.id] != plan { plans[plan.id] = plan }
-        if plan.state != .open { planOverlaps[plan.id] = nil }
+        if !plan.isPendingStart { planOverlaps[plan.id] = nil }
         // A plan can name a to-do whose `todos` notification is still in the delayed/backoff path: fetch it now.
         for task in plan.tasks {
             if let id = task.todoID, todoStore.byID[id] == nil {
@@ -406,9 +462,57 @@ final class TasksStore {
         return (earlierFeeds[conversation] ?? []) + current
     }
 
-    /// The tasks the conversation opened, newest first.
+    func timelineEntries(for conversation: String) -> [TimelineEntryMeta] {
+        feedTimelineEntries[conversation] ?? []
+    }
+
+    func timelineEntriesVersion(for conversation: String) -> Int {
+        feedTimelineEntriesVersion[conversation] ?? 0
+    }
+
+    /// Re-fetches the conversation's feed with `timeline_meta=1` when a timeline policy activates after feed rows
+    /// were already cached without display metadata.
+    func refreshTimelineMeta(_ conversation: String, api injected: APIClient? = nil) {
+        guard let api = injected ?? feedAPIs[conversation] ?? AppModel.shared.api,
+              AppModel.shared.historySupportsFoldClasses(for: api.group) else { return }
+        let window = feedWindows[conversation]
+        let ticket = generation
+        Task {
+            var cursor: String?
+            var seenCursors: Set<String> = []
+            var collected: [TimelineEntryMeta] = []
+            for _ in 0..<FeedPaging.maxPages {
+                guard let res = try? await api.feed(conversation: conversation, since: nil, cursor: cursor,
+                                                    timelineMeta: true),
+                      !Task.isCancelled, generation == ticket, feedWindows[conversation] == window else { return }
+                if let entries = res.timelineEntries { collected.append(contentsOf: entries) }
+                guard let next = res.nextCursor, !next.isEmpty, next != cursor, seenCursors.insert(next).inserted else {
+                    break
+                }
+                cursor = next
+            }
+            recordTimelineEntries(collected, for: conversation, replace: true)
+        }
+    }
+
+    private func recordTimelineEntries(_ entries: [TimelineEntryMeta]?, for conversation: String, replace: Bool = false) {
+        let incoming = entries ?? []
+        if !replace && incoming.isEmpty { return }
+        var byID: [TimelineEntryID: TimelineEntryMeta] = replace ? [:] : Dictionary(
+            (feedTimelineEntries[conversation] ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { _, newer in newer }
+        )
+        for entry in incoming { byID[entry.id] = entry }
+        let sorted = byID.values.sorted { $0.id.rawValue < $1.id.rawValue }
+        if sorted != (feedTimelineEntries[conversation] ?? []) {
+            feedTimelineEntries[conversation] = sorted
+            feedTimelineEntriesVersion[conversation, default: 0] &+= 1
+        }
+    }
+
+    /// The tasks belonging to the conversation (by origin, current supervisor, or direction), newest first.
     func tasks(of conversation: String) -> [TodoItem] {
-        todos.values.filter { $0.origin == conversation }
+        todos.values.filter { AssistantEntries.belongsToConversation($0, conversation: conversation, everyTodo: false) }
             .sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }
     }
 
@@ -418,7 +522,7 @@ final class TasksStore {
         let model = AppModel.shared
         guard let main = model.assistantMain?.sessionID, conversation == main else { return [] }
         let group = model.hub?.group ?? ""
-        let tasks = todos.values.filter { !($0.origin ?? "").isEmpty && $0.doneAt == nil }
+        let tasks = todos.values.filter { !($0.origin ?? "").isEmpty && $0.effectiveDoneAt == nil }
         let keys = Set(tasks.flatMap { t in
             t.activeAgents.map { SessionKey(group: group, machineID: $0.machineID, sessionID: $0.sessionID) }
         })
@@ -427,11 +531,29 @@ final class TasksStore {
                                taskAgents: keys, manualTodos: Set(manual))
     }
 
+    /// `task(of:) != nil` for many keys at once (the widget snapshot's rows, #40471): the active agents of the open tasks,
+    /// gathered once per to-do list instead of a scan of every to-do for each key. A kept set reads nothing a view
+    /// observes: its one caller, the widget snapshot, is written on `TodoStore.hubListChanged`, not by observation.
+    func taskAgents() -> TaskAgents {
+        let group = AppModel.shared.hub?.group ?? ""
+        let revision = todoStore.todosRevision
+        if let kept = taskAgentsKept, kept.revision == revision { return TaskAgents(group: group, keys: kept.keys) }
+        var keys = Set<TaskAgents.Key>()
+        for t in todos.values where t.origin != nil && t.effectiveDoneAt == nil {
+            for a in t.activeAgents { keys.insert(.init(machine: a.machineID, session: a.sessionID)) }
+        }
+        #if DEBUG
+        taskAgentsGathered += 1
+        #endif
+        taskAgentsKept = (revision, keys)
+        return TaskAgents(group: group, keys: keys)
+    }
+
     /// The task (a todo from an assistant conversation, not done) an agent works for.
     func task(of key: SessionKey) -> TodoItem? {
         guard key.group == (AppModel.shared.hub?.group ?? "") else { return nil }
         return todos.values.first { t in
-            t.origin != nil && t.doneAt == nil && t.activeAgents.contains { $0.machineID == key.machineID && $0.sessionID == key.sessionID }
+            t.origin != nil && t.effectiveDoneAt == nil && t.activeAgents.contains { $0.machineID == key.machineID && $0.sessionID == key.sessionID }
         }
     }
 
@@ -447,12 +569,12 @@ final class TasksStore {
     /// by the hub's view (#21809).
     func supersededInfo(for todo: TodoItem, now: Date = .now) -> TodoSupersededInfo? {
         let view = todoStore.views[todo.id]
-        let target: TodoSupersededTarget? = (todo.failedToStart || view?.isSuperseded == true)
+        let target: TodoSupersededTarget? = (todo.failedToStart(view: view) || todo.isSuperseded(view: view))
             ? TodoTriageLogic.supersededFailedStartTargets(todoStore.todos, now: now, views: todoStore.views)[todo.id]
             : nil
         return TodoTriageLogic.supersededSummary(
             view: view,
-            superseded: target != nil,
+            superseded: todo.isSuperseded(view: view) || target != nil,
             target: target,
             titleOf: { self.todoStore.byID[$0]?.title }
         )
@@ -460,7 +582,7 @@ final class TasksStore {
 
     func state(_ todo: TodoItem) -> TaskState {
         if supersededInfo(for: todo) != nil { return .done }
-        let state = TaskState(todo: todo, sessions: sessions(todo))
+        let state = TaskState(todo: todo, sessions: sessions(todo), view: todoStore.views[todo.id])
         // A hub from before #1077 leaves the todo open when the agent did not start; its plan still says why.
         if state == .notStarted, todo.agents.isEmpty, planError(todo) != nil { return .failed }
         if state == .notStarted, !todo.isDone, !todo.isCancelled, let rolled = activeSubtaskState(for: todo) {
@@ -492,6 +614,31 @@ final class TasksStore {
         return todo.agents.isEmpty ? planError(todo) : nil
     }
 
+    /// Whether an Agent is actively being started for a to-do with no live session yet (mirrors Web's `beingStarted`
+    /// and `AssistantEntries.startInFlight`, while preserving `#40210` follow-up start diagnostics).
+    func isStarting(_ todo: TodoItem) -> Bool {
+        let view = todoStore.views[todo.id]
+        guard todo.effectiveDoneAt(view: view) == nil,
+              !todo.isCancelled,
+              sessions(todo).isEmpty,
+              todo.wait == nil,
+              todo.openAsk == nil,
+              view?.isSuperseded != true,
+              !todo.hasStartFailureDiagnostic,
+              !todo.failedToStart(view: view),
+              startFailure(todo) == nil else {
+            return false
+        }
+        if let view {
+            return view.reason == .starting
+        }
+        if todo.corePhase == "idle" { return false }
+        if let review = todo.reviewState, review != .ongoing && review != .rework {
+            return false
+        }
+        return AssistantEntries.startInFlight(todo, plans: plans)
+    }
+
     private func planError(_ todo: TodoItem) -> String? {
         guard let task = planTask(todo), !task.isCoveredOrSkipped,
               let error = task.error, !error.isEmpty else { return nil }
@@ -505,18 +652,26 @@ final class TasksStore {
         TaskStartRemedy.retryLauncher(planTask(todo), features: features)
     }
 
+    /// Only a genuine initial failure owns a list or handoff headline. The raw diagnostic stays available to detail.
+    private func startFailureHeadline(_ todo: TodoItem) -> String? {
+        if todo.hasFollowUpStartDiagnostic(view: todoStore.views[todo.id]) { return nil }
+        return startFailure(todo)
+    }
+
     func startFailureRow(_ todo: TodoItem) -> String? {
+        guard let failure = startFailureHeadline(todo) else { return nil }
         let task = planTask(todo)
         if let line = TaskStartRemedy.failureLine(code: task?.errorCode, args: task?.errorArgs) { return line }
-        return startFailure(todo).map(StartFailureWords.rowLine)
+        return StartFailureWords.rowLine(failure)
     }
 
     func startFailureCard(_ todo: TodoItem, canOpen: Bool) -> String? {
+        guard let failure = startFailureHeadline(todo) else { return nil }
         let task = planTask(todo)
         if let line = TaskStartRemedy.failureLine(code: task?.errorCode, args: task?.errorArgs) {
             return String(localized: "Didn't start: \(line) [Tasks Store 38bbb7]")
         }
-        return startFailure(todo).map { StartFailureWords.cardLine($0, canOpen: canOpen) }
+        return StartFailureWords.cardLine(failure, canOpen: canOpen)
     }
 
     /// The detail page leads with the coded short line; its raw hub error remains available under Details.
@@ -707,7 +862,8 @@ final class TasksStore {
     /// Whether Needs You leaves this decision out: put off, or dismissed (here, or elsewhere: the hub's `dismissal_id`).
     func decisionHidden(_ todo: TodoItem) -> Bool {
         let key = Self.laterKey(todo)
-        return laterDecisions.contains(key) || dismissedDecisions[key] != nil || todo.decisionDismissed
+        return laterDecisions.contains(key) || dismissedDecisions[key] != nil || todo.decisionDismissed ||
+            todo.activeDecisionLater != nil
     }
 
     /// Don't handle: the hub keeps the round dismissed and the task open (`POST /todos/{id}/decision-dismiss`); a toast
@@ -810,6 +966,11 @@ final class TasksStore {
             guard generation == ticket else { return false }
             Haptics.success()
             return true
+        } catch let apiError as APIError where apiError.code == TodoAskRefusal.executionPermissionChanged {
+            guard generation == ticket else { return false }
+            showToast(Toast(String(localized: "Retry paused because the confirmed permissions can’t be verified. Review the launch settings before retrying."), style: .info))
+            reloadTodos(api: injected)
+            return false
         } catch {
             guard generation == ticket else { return false }
             showToast(Toast(String(localized: "Couldn't start it again: \(error.localizedDescription)"), style: .error))
@@ -887,21 +1048,41 @@ final class TasksStore {
         return model.api?.manager(model.feedManager(of: plan.conversation, group: model.hub?.group ?? ""))
     }
 
+    enum PlanStartResult: Equatable, Sendable {
+        case started, overlap, permissionChanged, failed
+    }
+
+    func previewPlanPermissions(_ plan: TaskPlan, edits: [PlanTask]? = nil,
+                                api injected: APIClient? = nil) async throws -> PlanPermissionReview {
+        guard let api = injected ?? client(for: plan) else {
+            throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]"))
+        }
+        return try await api.previewPlanPermissions(plan.id, edits: edits)
+    }
+
+    @discardableResult
     func start(_ plan: TaskPlan, edits: [PlanTask]? = nil, remember: Bool = false, scheduleGrant: Bool = false,
-               api injected: APIClient? = nil) async {
-        guard let api = injected ?? client(for: plan), !busyPlans.contains(plan.id) else { return }
+               permissions: [TaskPermissionPreview]? = nil, startReadyOnly: Bool = false, confirmUnverified: [Int] = [],
+               api injected: APIClient? = nil) async -> PlanStartResult {
+        guard let api = injected ?? client(for: plan), !busyPlans.contains(plan.id) else { return .failed }
         let ticket = generation
         planOverlaps[plan.id] = nil
         busyPlans.insert(plan.id)
         defer { if generation == ticket { busyPlans.remove(plan.id) } }
         do {
-            let started = try await api.startPlan(plan.id, edits: edits, remember: remember, scheduleGrant: scheduleGrant)
-            guard generation == ticket else { return }
+            let started = try await api.startPlan(plan.id, edits: edits, remember: remember, scheduleGrant: scheduleGrant,
+                                                  permissions: permissions, startReadyOnly: startReadyOnly,
+                                                  confirmUnverified: confirmUnverified)
+            guard generation == ticket else { return .failed }
             received(started)
             reloadTodos(api: injected)
             Haptics.success()
+            return .started
+        } catch let apiError as APIError where apiError.code == "permission_preview_changed" {
+            guard generation == ticket else { return .failed }
+            return .permissionChanged
         } catch let apiError as APIError where apiError.code == "plan_overlap" {
-            guard generation == ticket else { return }
+            guard generation == ticket else { return .failed }
             let notice = PlanOverlapNotice(error: apiError) ?? PlanOverlapNotice(message: apiError.message)
             planOverlaps[plan.id] = notice
             self.error = notice.message
@@ -909,10 +1090,12 @@ final class TasksStore {
                 self?.openPlanOverlap(notice)
             } : nil
             showToast(Toast(notice.message, style: .error, action: action))
+            return .overlap
         } catch {
-            guard generation == ticket else { return }
+            guard generation == ticket else { return .failed }
             self.error = error.localizedDescription
             showToast(Toast(String(localized: "Didn't start: \(error.localizedDescription) [Tasks Store 38bbb7]"), style: .error))
+            return .failed
         }
     }
 
@@ -1033,4 +1216,20 @@ nonisolated struct TaskDetailRoute: Hashable, Sendable {
     var agent: SessionKey?
     /// A dispatch's resolved Agent, shown first on the task's page.
     var taskAgent: SessionKey?
+}
+
+/// The agents some open task works with (`TasksStore.taskAgents()`), on the hub group it was gathered for.
+nonisolated struct TaskAgents: Sendable {
+    struct Key: Hashable, Sendable {
+        let machine: String
+        let session: String
+    }
+
+    let group: String
+    let keys: Set<Key>
+
+    /// Whether `key` is one of them: `TasksStore.task(of:) != nil`.
+    func contains(_ key: SessionKey) -> Bool {
+        key.group == group && keys.contains(Key(machine: key.machineID, session: key.sessionID))
+    }
 }

@@ -92,7 +92,7 @@ struct RecordingsSection: View {
                         .accessibilityIdentifier("recording-start-privacy")
                 } else {
                     // In the start's place: why there is none, and that nothing already here went with it.
-                    Text("Meeting recording is off on this hub. The recordings you already have stay here to read or delete.")
+                    Text("Meeting recording is off on this hub.")
                         .accessibilityIdentifier("recording-module-off")
                 }
                 #else
@@ -110,10 +110,8 @@ struct RecordingsSection: View {
         }
         // Hub transcription (#3862 phase 5): whether the hub can transcribe now (the start offers On the Hub only then),
         // read again as the page opens, and the speech service the line under Record names when it isn't the built-in one.
-        .task(id: "\(MeetingAttendees.transcription(model))-\(MeetingSpeechSetup.shared.setups)") {
+        .task(id: MeetingAttendees.transcription(model)) {
             guard MeetingAttendees.transcription(model), let api = model.api else { return }
-            // What the hub recommends while it can't transcribe (#23457), read with its settings.
-            await MeetingSpeechSetup.shared.refresh(api: api)
             await model.refreshAssistant()
             let ref = model.assistantConfig?.meetingTranscriptionExtension ?? ""
             var name: String?
@@ -153,7 +151,7 @@ struct RecordingsSection: View {
                         } message: { Text("The audio on this device will be deleted now. Its text in Knowledge is removed after sync succeeds; if Knowledge is off or read-only, that deletion stays pending.") }
                         .swipeActions(edge: .trailing) {
                             // A recording the watch is still making has no Delete, as on its page.
-                            if !entry.active {
+                            if recording.offersWrites, !entry.active {
                                 // No `.destructive` role: it takes the row off the screen at once, before the confirmation (red comes from the tint).
                                 Button { pendingDelete = entry.id } label: {
                                     Label("Delete", systemImage: Theme.Icon.delete)
@@ -266,6 +264,7 @@ private struct RowTitle: View {
 enum RecordingDeletion {
     /// nil: deleted; otherwise the words for the alert.
     @MainActor static func run(_ id: UUID) -> String? {
+        guard RecordingModule.allowance.offersWrites else { return String(localized: "Meeting recording is off on this hub.") }
         RecordingTranscription.shared.cancel(id)
         do { try RecordingSync.shared.delete(id); return nil } catch { return String(localized: "The recording wasn't deleted. Try again later.") }
     }
@@ -405,8 +404,6 @@ struct RecordingCaptureControls: View {
     var onShowFeishuPicker: (() -> Void)? = nil
     @State private var ownForm = RecordingStartForm()
     private var form: RecordingStartForm { sharedForm ?? ownForm }
-    @State private var speechSetup = MeetingSpeechSetup.shared
-    @State private var speechSetupOpen = false
     @State private var larkJoin = LarkMeetingJoinModel.shared
     #endif
     @State private var capture = RecordingCapture.shared
@@ -584,35 +581,10 @@ struct RecordingCaptureControls: View {
         let mode = meeting ? MeetingAttendees.startTranscription(model, picked: offers ? form.pickedTranscription : nil) : nil
         let settings = MeetingAttendees.transcriptionSettings(model)
         let hubDown = meeting && MeetingAttendees.transcription(model) && settings.mode == .hub && !settings.ready
-        // The hub's speech setup offer (#23457), only where hub transcription could be picked and can't be now.
-        let setup = meeting && MeetingAttendees.transcription(model) && !offers ? speechSetup.offer : nil
-        return MeetingTranscriptionLine(mode: mode, hubDown: hubDown, service: MeetingTranscription.shared.service, offersHub: offers,
-                                        setup: setup, openSetup: { speechSetupOpen = true }) {
+        return MeetingTranscriptionLine(mode: mode, hubDown: hubDown, service: MeetingTranscription.shared.service, offersHub: offers) {
             form.pickedTranscription = $0
         }
-        .sheet(isPresented: $speechSetupOpen) {
-            if let setup {
-                SpeechSetupSheet(offer: setup, setUp: { key in
-                    guard let api = model.api else { return }
-                    try await MeetingSpeechSetup.shared.setUp(api: api, key: key)
-                }) { Task { await model.refreshAssistant() } }
-            }
-        }
-        #if DEBUG
-        // `-openSpeechSetup YES|key` (with `-openMeetingsPage YES`): the offer's steps open once it is there (`key`: at
-        // the key field), for screenshots.
-        .task(id: setup != nil) {
-            if setup != nil, UserDefaults.standard.string(forKey: "openSpeechSetup") != nil, !Self.speechSetupShown {
-                Self.speechSetupShown = true
-                speechSetupOpen = true
-            }
-        }
-        #endif
     }
-
-    #if DEBUG
-    private static var speechSetupShown = false
-    #endif
 
     /// Persona invited into the next meeting: picked here, else the hub's default role answers.
     private var invited: Bool { form.invited ?? MeetingAttendees.defaultRole(model).answers }
@@ -1132,9 +1104,9 @@ struct RecordingDetailView: View {
         .navigationTitle("Recording")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            if library.entries.contains(where: \.isRolling) {
+            if minutes.offersWrites, library.entries.contains(where: \.isRolling) {
                 #if os(iOS)
-                await RecordingHealthSignals.requestAccess() // HealthKit bookmarks are iOS only
+                if AppModel.shared.loadsHealth { await RecordingHealthSignals.requestAccess() }
                 #endif
                 await keeper.run()
             }
@@ -1161,6 +1133,7 @@ struct RecordingDetailView: View {
         } message: { Text("The audio on this device will be deleted now. Its text in Knowledge is removed after sync succeeds; if Knowledge is off or read-only, that deletion stays pending.") }
         .accessibleConfirmationDialog("Erase the last 10 minutes?", isPresented: $erasing, titleVisibility: .visible) {
             Button("Erase", role: .destructive) {
+                guard minutes.offersWrites else { return }
                 let now = Date.now
                 library.erase(id, from: now.addingTimeInterval(-RecordingRolling.eraseMinutes * 60), to: now)
             }
@@ -1203,7 +1176,7 @@ struct RecordingDetailView: View {
             meetingSection(entry)
             #endif
             if entry.isRolling {
-                rollingSections(entry)
+                rollingSections(entry).disabled(!minutes.offersWrites)
             } else {
                 let synced = sync.status(entry) == .synced
                 #if os(iOS)
@@ -1237,9 +1210,9 @@ struct RecordingDetailView: View {
                 transcriptSection(entry)
                 #endif
             }
-            if !entry.active {
+            if !entry.active, minutes.offersWrites {
                 Section {
-                    if !entry.isDay, minutes.offersWrites {
+                    if !entry.isDay {
                         Button("Rename") { renaming = id }.lineLimit(1)
                             .accessibilityIdentifier("recording-rename")
                     }
@@ -1571,6 +1544,7 @@ struct RecordingDetailView: View {
     }
 
     private func saveAsClip(_ indexes: [Int]) {
+        guard minutes.offersWrites else { return }
         do {
             _ = try library.saveClip(from: id, indexes: indexes)
         } catch {

@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"testing"
@@ -27,7 +28,8 @@ type mcpWaitElicitExtension struct {
 	call   func(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool)
 }
 
-func (e *mcpWaitElicitExtension) ConnectorTool(string) bool { return false }
+func (e *mcpWaitElicitExtension) ConnectorTool(string) bool      { return false }
+func (e *mcpWaitElicitExtension) ToolAccess(string) (bool, bool) { return false, false }
 func (e *mcpWaitElicitExtension) AgentTools(context.Context, bool) ([]proto.Tool, []proto.Tool) {
 	return nil, nil
 }
@@ -40,7 +42,6 @@ func (e *mcpWaitElicitExtension) CallTool(ctx context.Context, machine, session,
 	}
 	return e.call(ctx, machine, session, name, args, assistant)
 }
-
 func assertNoMCPWaitEvent(t *testing.T, events chan devicewire.NodeEvent, what string) {
 	t.Helper()
 	select {
@@ -177,11 +178,11 @@ func TestMCPWaitInteractionKindOverride(t *testing.T) {
 	defer ft.s.endMCPWait(outer)
 	nextMCPWaitEvent(t, events, callID, proto.MCPWaitComputer)
 	ctx := mcpwait.WithInteractionKind(outer, "ix_native", proto.MCPWaitApproval)
-	resumeNative := pushMCPInteraction(ctx, proto.Interaction{ID: "ix_native", Kind: proto.IxQuestion})
+	resumeNative := mcpwaitreport.PushInteraction(ctx, proto.Interaction{ID: "ix_native", Kind: proto.IxQuestion})
 	nextMCPWaitEvent(t, events, callID, proto.MCPWaitApproval)
 	resumeNative()
 	nextMCPWaitEvent(t, events, callID, proto.MCPWaitComputer)
-	resumeEnum := pushMCPInteraction(ctx, proto.Interaction{ID: "ix_enum", Kind: proto.IxQuestion})
+	resumeEnum := mcpwaitreport.PushInteraction(ctx, proto.Interaction{ID: "ix_enum", Kind: proto.IxQuestion})
 	nextMCPWaitEvent(t, events, callID, proto.MCPWaitAnswer)
 	resumeEnum()
 	nextMCPWaitEvent(t, events, callID, proto.MCPWaitComputer)
@@ -190,18 +191,14 @@ func TestMCPWaitInteractionKindOverride(t *testing.T) {
 func TestMCPWaitNodeRequestRequiresOptIn(t *testing.T) {
 	ft, events := newMCPWaitTest(t)
 	params := json.RawMessage(`{"name":"unknown","args":{},"wait_updates":true,"call_id":"10000000-0000-4000-8000-000000000004"}`)
-	if _, handled, err := ft.s.NodeRequest(context.Background(), "mac", "mcp.call", params); !handled || err != nil {
-		t.Fatalf("NodeRequest handled = %v, err = %v", handled, err)
-	}
+	privacyRequest(t, ft.s, "mac", "mcp.call", params)
 	nextMCPWaitEvent(t, events, "10000000-0000-4000-8000-000000000004", proto.MCPWaitComputer)
 	stillLive := ft.s.mcpWaits.HasCall("10000000-0000-4000-8000-000000000004")
 	if stillLive {
 		t.Fatal("the live call registration survived its tool result")
 	}
 	params = json.RawMessage(`{"name":"unknown","args":{},"call_id":"10000000-0000-4000-8000-000000000005"}`)
-	if _, handled, err := ft.s.NodeRequest(context.Background(), "mac", "mcp.call", params); !handled || err != nil {
-		t.Fatalf("old NodeRequest handled = %v, err = %v", handled, err)
-	}
+	privacyRequest(t, ft.s, "mac", "mcp.call", params)
 	assertNoMCPWaitEvent(t, events, "a call without wait_updates published")
 }
 
@@ -223,9 +220,7 @@ func TestMCPWaitNodeRequestRejectsInvalidAndDuplicateIDs(t *testing.T) {
 	defer ft.s.endMCPWait(registered)
 	nextMCPWaitEvent(t, events, liveID, proto.MCPWaitComputer)
 	params := json.RawMessage(`{"name":"unknown","args":{},"wait_updates":true,"call_id":"` + liveID + `"}`)
-	if _, handled, err := ft.s.NodeRequest(context.Background(), "other", "mcp.call", params); !handled || err != nil {
-		t.Fatalf("a duplicate id must not fail the tool call: handled = %v, err = %v", handled, err)
-	}
+	privacyRequest(t, ft.s, "other", "mcp.call", params)
 	assertNoMCPWaitEvent(t, events, "a duplicate live id replaced or reused the origin")
 }
 
@@ -246,9 +241,7 @@ func TestMCPWaitComputerElicitRequiresLiveCall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, handled, err := ft.s.NodeRequest(context.Background(), "target", "computer.elicit", params); !handled || err != nil {
-				t.Fatalf("the elicitation itself must proceed without reporting: handled = %v, err = %v", handled, err)
-			}
+			privacyRequest(t, ft.s, "target", "computer.elicit", params)
 			assertNoMCPWaitEvent(t, events, "an elicitation without a live valid call published")
 		})
 	}
@@ -268,9 +261,7 @@ func TestMCPWaitComputerElicitUsesRegisteredOrigin(t *testing.T) {
 		return map[string]any{"action": "cancel"}, nil
 	}})
 	params := json.RawMessage(`{"conversation":"session","params":{},"call_id":"` + callID + `","wait_machine":"other"}`)
-	if _, handled, err := ft.s.NodeRequest(context.Background(), "target", "computer.elicit", params); !handled || err != nil {
-		t.Fatalf("computer.elicit handled = %v, err = %v", handled, err)
-	}
+	privacyRequest(t, ft.s, "target", "computer.elicit", params)
 	nextMCPWaitEvent(t, events, callID, proto.MCPWaitAnswer)
 	nextMCPWaitEvent(t, events, callID, proto.MCPWaitApproval)
 	resumeOuter()
@@ -369,3 +360,15 @@ func TestMCPCallOpIDDedupEndToEnd(t *testing.T) {
 		t.Fatalf("dedup wiring: r1=%+v r2=%+v rOther=%+v runs=%d", r1, r2, rOther, runs)
 	}
 }
+
+func (s *Service) mcpWaitContext(ctx context.Context, machine, callID string, enabled bool) context.Context {
+	var notify func(devicewire.NodeEvent)
+	if n, ok := s.logicalHistory().PhysicalDevices().(interface{ Notify(devicewire.NodeEvent) }); ok {
+		notify = n.Notify
+	}
+	return s.mcpWaits.Open(ctx, notify, machine, callID, enabled)
+}
+func (s *Service) mcpWaitElicitContext(ctx context.Context, callID string) context.Context {
+	return s.mcpWaits.Join(ctx, callID)
+}
+func (s *Service) endMCPWait(ctx context.Context) { s.mcpWaits.End(ctx) }

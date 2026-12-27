@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,16 +20,20 @@ import (
 // Both the handover and every download consult the installed identity. A check,
 // a staged build, or an unresolved adoption can never authorize distribution.
 func (u *updater) confirmedDevelopment() (*devicewire.DevelopmentTarget, bool) {
+	return u.confirmedTarget(u.dir, u.h.version, u.h.build)
+}
+
+func (u *updateState) confirmedTarget(dir, version string, build update.Build) (*devicewire.DevelopmentTarget, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.adoptionUnresolved() {
+	if update.AdoptionUnresolved(dir) {
 		return nil, true
 	}
-	if !strings.HasPrefix(u.h.version, "web-dev-") {
+	if !strings.HasPrefix(version, "web-dev-") {
 		return nil, false
 	}
-	installed := devicewire.DevelopmentBuild(u.h.build.Commit, u.h.version, u.h.build.Number)
-	if !u.confirmed || !u.loaded || !installed.Valid() || slices.Contains(u.settings.DevelopmentBad, installed.Commit) {
+	installed := devicewire.DevelopmentBuild(build.Commit, version, build.Number)
+	if !u.confirmed.Load() || !u.loaded || !installed.Valid() || slices.Contains(u.settings.DevelopmentBad, installed.Commit) {
 		return nil, true
 	}
 	if receipt := u.settings.ConfirmedDevelopment; receipt != nil && *receipt == installed {
@@ -48,25 +51,6 @@ func (u *updater) confirmedDevelopment() (*devicewire.DevelopmentTarget, bool) {
 		}
 	}
 	return nil, true
-}
-
-func (u *updater) stageDevelopmentPackages(r *update.Published, staged string) error {
-	source, err := url.Parse(r.Source)
-	if err != nil || source.Scheme != "file" {
-		return errors.New("development packages require a local build directory")
-	}
-	if err := update.Save(filepath.Join(source.Path, "manifest.json"), r.Manifest); err != nil {
-		return err
-	}
-	destination := filepath.Join(staged, "packages")
-	if source.Path != destination {
-		if err := os.Rename(source.Path, destination); err != nil {
-			return err
-		}
-		u.removeDevelopmentBuild(r)
-		r.Source = (&url.URL{Scheme: "file", Path: destination}).String()
-	}
-	return nil
 }
 
 func (u *updater) packageStore() string { return filepath.Join(u.dir, "development-packages") }

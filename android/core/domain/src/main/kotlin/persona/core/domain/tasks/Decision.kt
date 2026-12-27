@@ -15,6 +15,20 @@ import persona.core.contracts.parseTime
 
 const val ASK_DELIVERY_BLOCKED = "blocked"
 const val CODE_ANSWER_RECORDED = "answer_recorded"
+const val CODE_EXECUTION_PERMISSION_CHANGED = "execution_permission_changed"
+const val CODE_PERMISSION_PREVIEW_CHANGED = "permission_preview_changed"
+
+/** True when [error] is HTTP 409 `execution_permission_changed`: never treat as already handled elsewhere. */
+fun isExecutionPermissionChanged(error: Throwable): Boolean {
+    val coded = hubCodedFailure(error) ?: return false
+    return coded.status == 409 && coded.code == CODE_EXECUTION_PERMISSION_CHANGED
+}
+
+/** True when [error] is HTTP 409 `permission_preview_changed`: never silently auto-start; re-preview first. */
+fun isPermissionPreviewChanged(error: Throwable): Boolean {
+    val coded = hubCodedFailure(error) ?: return false
+    return coded.status == 409 && coded.code == CODE_PERMISSION_PREVIEW_CHANGED
+}
 
 /**
  * The recorded answer of a blocked round (`delivery == "blocked"`, #25490), kept verbatim without stripping Markdown.
@@ -174,3 +188,19 @@ val TodoAsk.fallback: AskDefault?
 
 /** What is to be decided: the decision's own sentence, else its verdict line (an older hub's ask). */
 val TodoAsk.asked: String get() = question?.takeIf(String::isNotBlank) ?: verdict
+
+/** A compact picker cannot show all the findings covered by each option. */
+val TodoAsk.hasFindingDrop: Boolean
+    get() = options.orEmpty().any { !it.dropsFindings.isNullOrEmpty() }
+
+private val TodoDecisionOption.scopeNotice: String?
+    get() = findingDropNotice?.takeIf { it.isNotEmpty() && !dropsFindings.isNullOrEmpty() }
+
+val TodoDecisionOption.decisionEffect: String
+    get() = scopeNotice?.let { leadsTo.removePrefix("$it\n") } ?: leadsTo
+
+/** Keep the original fallback for plain text and second-opinion hashes. */
+val TodoAsk.structuredQuestion: String
+    get() = decisionOptions.foldRight(asked) { option, text ->
+        option.scopeNotice?.let { text.removeSuffix("\n\n$it") } ?: text
+    }

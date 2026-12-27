@@ -16,7 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -418,8 +419,7 @@ func TestUltracodeStateLoadsFromTheHub(t *testing.T) {
 // its stored observation is read in again: what is written next is the stored one, its Since, LostAt and
 // LostDismissed kept, not the empty one read in before.
 func TestUltracodeStoredObservationSurvivesALateLoad(t *testing.T) {
-	defer func(d []time.Duration) { hooks.ReplayRetryAfter = d }(hooks.ReplayRetryAfter)
-	hooks.ReplayRetryAfter = []time.Duration{10 * time.Millisecond}
+	defer hooks.OverrideReplayRetryAfterForTest(10 * time.Millisecond)()
 	old := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
 	boundary := old.Add(time.Hour)
 	recent := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
@@ -742,8 +742,10 @@ func TestUltracodeRequestBackToTheCurrentValueCancelsTheQueue(t *testing.T) {
 // botmux takes messages only: the switch is refused at once, and a switch queued before (an older node) ends with a
 // note and a pause instead of being tried again on every list.
 func TestBotmuxRefusesUltracode(t *testing.T) {
-	n, f, _, home := bmxNode(t)
-	f.rows = []map[string]any{bmxRow(sidA, "claude-code", "alive", "idle", false, "a")}
+	n, stub, _, home := bmxBridgeNode(t)
+	stub.mu.Lock()
+	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}
+	stub.mu.Unlock()
 	writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
 	s := byID(listSessions(t, n))[sidA]
 	if s.PaneID == "" {
@@ -765,13 +767,13 @@ func TestBotmuxRefusesUltracode(t *testing.T) {
 	if pending != nil || note != ultracodeScreenlessNote || !retry.After(time.Now()) {
 		t.Fatalf("pending %v note %q retry %v", pending, note, retry)
 	}
-	if got := f.sent(); len(got) != 0 {
-		t.Fatalf("sent to botmux: %v", got)
+	if got := stub.promptTexts(); len(got) != 0 {
+		t.Fatalf("sent to botmux before a send: %v", got)
 	}
 	if err := n.send(context.Background(), sidA, "继续", nil, sendOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.sent(); len(got) != 1 || got[0]["instruction"] != "继续" {
+	if got := stub.promptTexts(); len(got) != 1 || got[0] != "继续" {
 		t.Fatalf("sent: %v", got)
 	}
 }

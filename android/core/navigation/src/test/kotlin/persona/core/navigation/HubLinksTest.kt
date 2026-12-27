@@ -93,6 +93,9 @@ class HubLinksTest {
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("$hub/settings/labs"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("persona://open/settings/labs"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Labs)), page("persona://settings/labs"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Templates)), page("$hub/settings?tab=general&template=default"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Templates)), page("persona://open/settings?tab=general&template=default"))
+        assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Templates)), page("persona://settings/templates"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Managers)), page("$hub/settings?tab=managers"))
         assertEquals(HubPage.Screen(SettingsPageRoute(SettingsPage.Devices)), page("$hub/settings?tab=devices"))
     }
@@ -154,6 +157,42 @@ class HubLinksTest {
             restoreSecondaryParents(stack)
             assertEquals(listOf(AssistantRoute, SettingsRoute, route), stack)
         }
+    }
+
+    @Test fun taskReportLinksOpenTheNativeReader() {
+        val expected = HubPage.Screen(TaskReportRoute("todo 1", "rpt+1", "team a"))
+        val links = listOf(
+            "$hub/report/todo%201/rpt%2B1?manager=team%20a",
+            "persona://open/report/todo%201/rpt%2B1?manager=team%20a#ignored",
+            "persona://open?route=%2Freport%2Ftodo%25201%2Frpt%252B1%3Fmanager%3Dteam%2520a",
+        )
+        links.forEach { assertEquals(it, expected, page(it)) }
+        assertEquals(
+            HubPage.Screen(TaskReportRoute("t1", "r1")),
+            page("$hub/report/t1/r1?manager=%20&unknown=dropped"),
+        )
+        val parsed = HubLinks.parse(
+            "persona://open/report/t1/r1?manager=work&hub=hub-b",
+            listOf(HubLinks.Hub("hub-b", emptyList())),
+        )
+        assertEquals(HubLinks.Result.Page(HubPage.Screen(TaskReportRoute("t1", "r1", "work")), "hub-b"), parsed)
+    }
+
+    @Test fun taskReportLinksRejectEmptyTraversalAndNonCanonicalSegments() {
+        val invalid = listOf(
+            "/report/t1", "/report/t1/r1/extra", "/report/t1/r1/", "/report//r1", "/report/t1//r1",
+            "/report//t1/r1", "/report/%20/r1", "/report/t1/%20", "/report/t1/%2E", "/report/%2E%2E/r1",
+            "/report/t1/a%2Fb", "/report/a%2Fb/r1", "/report/t1/a%5Cb", "/report/t1/%00", "/report/t1/%E0%A4%A",
+            "/report/t1/r1?manager=bad%0A",
+        )
+        invalid.forEach { path ->
+            assertNull("web $path", page("$hub$path"))
+            assertNull("app $path", page("persona://open$path"))
+        }
+        val traversal = HubLinks.parse("persona://open/report/t1/%2e%2e", emptyList())
+        assertEquals(HubLinks.Result.Rejected(HubLinks.Reason.Unsafe), traversal)
+        val slash = HubLinks.parse("$hub/report/t1/a%2Fb", listOf(HubLinks.Hub("", hubs)))
+        assertEquals(HubLinks.Result.Rejected(HubLinks.Reason.NotAPage), slash)
     }
 
     @Test fun leavesPagesWithoutAScreenToTheWeb() {
@@ -310,6 +349,10 @@ class HubLinksTest {
         assertTrue(
             "AndroidManifest.xml is missing persona:// hosts handled by HubLinks: $missing (declared: $declared)",
             missing.isEmpty(),
+        )
+        assertTrue(
+            "AndroidManifest.xml must declare open and settings hosts for external template deep links (declared: $declared)",
+            setOf("open", "settings").all { it in declared },
         )
     }
 

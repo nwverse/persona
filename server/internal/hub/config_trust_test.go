@@ -110,7 +110,7 @@ func TestLegacyWorkConfigHandoverKeepsMachine(t *testing.T) {
 		t.Fatalf("manager handover: %+v, %v", machine, err)
 	}
 	entries := h.recordEntries()
-	if len(entries) != 1 || entries[0].ID != "legacy-work" || entries[0].Cfg.Trust != "" || entries[0].Cfg.SSHHost != "" {
+	if len(entries) != 1 || entries[0].ID != "legacy-work" || entries[0].Cfg.(MachineConfig).Trust != "" || entries[0].Cfg.(MachineConfig).SSHHost != "" {
 		t.Fatalf("mesh handover: %+v", entries)
 	}
 }
@@ -121,7 +121,7 @@ func TestMemberHubWorkPathDoesNotBlockAssistantPlacement(t *testing.T) {
 		paths: []pathInfo{{Via: viaHub, HubID: "member", ID: "computer"}}}
 	h.machines, h.byID[m.cfg.ID] = []*Machine{m}, m
 	for _, trust := range []string{"", "work", "personal"} {
-		h.mesh.view.Store(&meshView{hubs: map[string]*viewHub{"member": {rec: &hubRecord{Machines: []recMachine{{ID: "computer", Cfg: MachineConfig{Trust: trust}}}}}}})
+		h.mesh.view.Store(newTopologyView("", map[string]*topologyViewHub{"member": {Rec: &hubRecord{Machines: []recMachine{{ID: "computer", Cfg: MachineConfig{Trust: trust}}}}}}))
 		if got := h.defaultAssistantMachine(); got != "remote" {
 			t.Fatalf("trust %q: assistant %q, want remote", trust, got)
 		}

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { navigate } from "../../lib/router";
@@ -11,24 +12,46 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
   onStatus: (status: HubUpdateStatus) => void;
   onDismiss: (dismissed: string[]) => void;
 }) {
-  function open() {
+  const [starting, setStarting] = useState(false);
+  function openSettings() {
     navigate("/settings?tab=hub");
     onNavigate?.();
   }
-  async function update(request: Promise<HubUpdateStatus>) {
+  async function update(request: Promise<HubUpdateStatus | null>) {
     try {
-      onStatus(await request);
+      const status = await request;
+      if (status) onStatus(status);
     } catch (error) {
       const conflict = extractConflictUpdateStatus(error);
       if (conflict) {
         onStatus(conflict);
-        open();
+        openSettings();
         return;
       }
       toast(errorText(error), "error");
     }
   }
-  const warn = notice.kind === "rolled_back" || notice.kind === "client_compat_paused";
+  // Features that would pause are listed in Settings' confirmation, so an update that has any starts there.
+  async function startOrList(): Promise<HubUpdateStatus | null> {
+    setStarting(true);
+    const paused = await import("../../lib/update-pauses").then((m) => m.pausedByLatest()).catch(() => []);
+    try {
+      if (paused.length === 0) return await startHubUpdate(false);
+      openSettings();
+      return null;
+    } finally {
+      setStarting(false);
+    }
+  }
+  const warn =
+    notice.kind === "rolled_back"
+    || notice.kind === "client_compat_paused"
+    || notice.kind === "client_compat_warning"
+    || notice.kind === "upgrade_blocked";
+  const showReview =
+    notice.kind === "client_compat_paused"
+    || notice.kind === "client_compat_warning"
+    || notice.kind === "upgrade_blocked";
   const key = hubNoticeKey(notice);
   const title = hubNoticeTitle(notice);
   const action = "inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded-control px-1.5 text-label font-medium text-accent-ink transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-2";
@@ -40,7 +63,7 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
     >
       <button
         type="button"
-        onClick={open}
+        onClick={openSettings}
         title={title}
         aria-label={title}
         aria-live="polite"
@@ -57,11 +80,11 @@ export default function HubNoticeView({ notice, onNavigate, onStatus, onDismiss 
           <button type="button" data-testid="hub-notice-seen" onClick={() => void update(setHubUpdateSettings({ auto_notice_seen: true }))} className={action}>{t("lib-hub-update.notice_got_it")}</button>
         </>
       )}
-      {notice.kind === "client_compat_paused" && (
-        <button type="button" data-testid="hub-notice-review" onClick={open} className={action}>{t("lib-hub-update.notice_review")}</button>
+      {showReview && (
+        <button type="button" data-testid="hub-notice-review" onClick={openSettings} className={action}>{t("lib-hub-update.notice_review")}</button>
       )}
       {notice.kind === "available" && (
-        <button type="button" data-testid="hub-notice-update" onClick={() => void update(startHubUpdate(false))} className={action}>{t("lib-hub-update.notice_update")}</button>
+        <button type="button" data-testid="hub-notice-update" disabled={starting} aria-busy={starting || undefined} onClick={() => void update(startOrList())} className={action}>{starting ? <Spinner size={11} /> : t("lib-hub-update.notice_update")}</button>
       )}
       {key && (
         <button

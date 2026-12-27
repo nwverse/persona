@@ -9,6 +9,25 @@ import (
 	"testing"
 )
 
+// listNames lists dir with a test node and returns the entries and the truncated flag.
+func listNames(t *testing.T, n *Node, dir string) ([]DirEntry, bool) {
+	t.Helper()
+	res, err := n.listDir(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res["entries"].([]DirEntry), res["truncated"].(bool)
+}
+
+func writeEmpty(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // linkFixture makes a folder with a file, a subfolder and links: relative to the file, absolute to the subfolder, to
 // nothing, a loop, and into ~/.ssh. Returns the folder.
 func linkFixture(t *testing.T, home string) string {
@@ -139,14 +158,5 @@ func TestStatDetail(t *testing.T) {
 	plain := n.statPaths([]string{"a.txt", "rel"}, dir)
 	if plain[0].Mode != nil || plain[0].ModTime != nil || plain[1].Symlink {
 		t.Fatalf("fs.stat without detail grew fields: %+v", plain)
-	}
-}
-
-func TestUnixModeKeepsSpecialBits(t *testing.T) {
-	if m := unixMode(os.ModeSetuid | os.ModeSticky | 0o755); m != 0o5755 {
-		t.Fatalf("mode %o, want 5755", m)
-	}
-	if m := unixMode(os.ModeSetgid | 0o640); m != 0o2640 {
-		t.Fatalf("mode %o, want 2640", m)
 	}
 }

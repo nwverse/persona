@@ -21,7 +21,7 @@ export struct PhoneMoreOverlay {
   @Param todoCount: number = 0;
   @Param hubName: string = '';
   @Param interactive: boolean = true;
-  @Param model: ClientModel = client;
+  @Param model: ClientModel = client.windowModel();
   @Param reviewStore: ReviewCenterStore = reviewCenterStore;
   @Event onSelectSpace: (kind: string) => void = (_kind: string): void => {};
   @Event onOpenReviewCenter?: () => void;
@@ -65,13 +65,13 @@ export struct PhoneMoreOverlay {
 
   private symbolFor(kind: string): Resource {
     if (kind === 'persona') return $r('sys.symbol.house');
-    if (kind === 'overview') return Symbols.apps;
+    if (kind === 'overview') return $r('sys.symbol.sun_max');
     if (kind === 'schedules') return $r('sys.symbol.alarm');
     if (kind === 'recordings' || kind === 'agents') return Symbols.agents;
     if (kind === 'projects') return Symbols.folder;
     if (kind === 'inbox') return $r('sys.symbol.inbox');
     if (kind === 'todo') return $r('sys.symbol.list_checkmark');
-    if (kind === 'knowledge') return $r('sys.symbol.books_vertical_fill');
+    if (kind === 'knowledge') return $r('sys.symbol.book');
     if (kind === 'health') return $r('sys.symbol.heart');
     if (kind === 'devices') return $r('sys.symbol.matebook_and_phone_fill');
     if (kind === 'notifications') return $r('sys.symbol.bell');
@@ -94,12 +94,12 @@ export struct PhoneMoreOverlay {
     for (const key of this.spaces) {
       if (key && !out.includes(key)) out.push(key);
     }
-    if (!out.includes('review_center')) {
+    if (this.model.isExternalReviewModuleAllowed() && !out.includes('review_center') &&
+      this.model.arrangedSidebarSpaces(['review_center']).includes('review_center')) {
       const settingsIndex = out.indexOf('settings');
       if (settingsIndex >= 0) out.splice(settingsIndex, 0, 'review_center');
       else out.push('review_center');
     }
-    if (!out.includes('settings')) out.push('settings');
     return out;
   }
 

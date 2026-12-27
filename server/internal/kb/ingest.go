@@ -118,6 +118,31 @@ func (s *Store) readReceipts(id string) (messageReceipts, bool, error) {
 	return r, true, nil
 }
 
+// ingestStateView runs under chatMu and returns a read-only cached view of receipts without cloning or scanning
+// every historical receipt on disk. Callers validate cut-expired IDs lazily for the messages in the incoming batch.
+func (s *Store) ingestStateView(source string, sc SourceChat) (*Chat, bool, receiptView, error) {
+	id := ChatID(source, sc.ID)
+	if err := s.recoverIngest(id); err != nil {
+		return nil, false, receiptView{}, err
+	}
+	rv, err := s.receiptView(source, sc.ID, id)
+	if err != nil {
+		return nil, false, receiptView{}, err
+	}
+	var c Chat
+	exists, err := readJSON(s.entityPath(KindChat, id), &c)
+	if err != nil {
+		return nil, false, rv, err
+	}
+	if exists && (c.Source != source || c.SourceID != sc.ID) {
+		return nil, false, rv, fmt.Errorf("archive identity mismatch for %s", id)
+	}
+	if !exists {
+		c = Chat{ID: id, Source: source, SourceID: sc.ID, Kind: sc.Kind, Name: sc.Name, Created: time.Now().UTC()}
+	}
+	return &c, exists, rv, nil
+}
+
 // ingestState runs under chatMu. Live ingestion and alignment repairs also hold ingestMu;
 // cleanup may retire receipts while attachment downloads are in progress.
 func (s *Store) ingestState(source string, sc SourceChat, cut time.Time) (*Chat, bool, messageReceipts, error) {
@@ -233,7 +258,11 @@ func (s *Store) recoverIngestLocked(id string) error {
 			return fmt.Errorf("invalid archive day %q", day)
 		}
 	}
-	return s.finishIngestLocked(&in, &c, true)
+	if err := s.finishIngestLocked(&in, &c, true); err != nil {
+		return err
+	}
+	s.bumpCountsVersion()
+	return nil
 }
 
 func (in *ingestIntent) validFor(c *Chat) bool {
@@ -327,6 +356,7 @@ func (s *Store) installIngestLocked(in *ingestIntent, c *Chat) error {
 }
 
 func (s *Store) replaceReceiptBaseline(id string, raw []byte) error {
+	defer s.receiptsCache.drop(id)
 	return replaceArchiveBaseline(s.path(KindChat, id, ingestReceipts), s.path(KindChat, id, ingestReceiptLog), raw, s.writeIngest)
 }
 
@@ -391,12 +421,13 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 		if update := s.applyLedger(c.ID, usual, notes); update != nil {
 			in.RetentionDelta = &update.delta
 			if update.create {
-				in.RetentionRule = &update.ledger.Rule
+				in.RetentionRule = &update.rule
 			}
 		}
 	}
 	current := map[string]json.RawMessage{}
-	if _, err := readJSON(s.entityPath(KindChat, c.ID), &current); err != nil {
+	existed, err := readJSON(s.entityPath(KindChat, c.ID), &current)
+	if err != nil {
 		return err
 	}
 	incoming := protectedEntity(c, &c.Tagging, current, false)
@@ -406,6 +437,9 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 	}
 	if err := s.installIngestLocked(&in, c); err != nil {
 		return err
+	}
+	if !existed {
+		s.bumpCountsVersion()
 	}
 	*c = Chat{}
 	if err := json.Unmarshal(in.Meta, c); err != nil {

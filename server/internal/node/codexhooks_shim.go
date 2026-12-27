@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,12 +36,8 @@ var codexHookHomes codexHomeIndex
 
 func codexHookBinary(path string) bool { return codexhooks.Binary(path) }
 
-func codexHookCommandLine(dir, bin string) string {
-	return codexHookCommandLineFor(dir, bin, CodexHookCommand)
-}
-
-func codexHookCommandLineFor(dir, bin, command string) string {
-	return codexhooks.CommandLineFor(dir, bin, command)
+func codexHookCommandLine(home, dir, bin string) (string, error) {
+	return codexhooks.StableCommand(home, dir, bin)
 }
 
 func (n *Node) ensureCodexHooks(homes []string) {
@@ -51,7 +47,14 @@ func (n *Node) ensureCodexHooks(homes []string) {
 	if !codexHookBinary(n.bin) {
 		return
 	}
-	command := codexHookCommandLine(n.dir, n.bin)
+	command, err := codexHookCommandLine(n.home, n.dir, n.bin)
+	if err != nil {
+		n.logf("codex hook launcher: %v", err)
+		return
+	}
+	if command == "" {
+		return
+	}
 	install := func(home string) []string {
 		path := filepath.Join(home, "hooks.json")
 		if real, err := filepath.EvalSymlinks(path); err == nil {
@@ -67,7 +70,7 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		return nil
 	}
 	for _, home := range homes {
-		if n.codexDirBlocked(home) {
+		if n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
 			continue
 		}
 		codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string { return install(home) })
@@ -78,10 +81,6 @@ func personaCodexHook(raw json.RawMessage) bool { return codexhooks.IsPersonaHoo
 
 func installCodexHooks(path, command string) (bool, error) {
 	return codexhooks.InstallHooks(path, command)
-}
-
-func replaceCodexHookGroups(groups []json.RawMessage, want json.RawMessage) []json.RawMessage {
-	return codexhooks.ReplaceHookGroups(groups, want)
 }
 
 type codexHookState struct {
@@ -177,7 +176,7 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	n.mu.Unlock()
 	if !subagent && req.Pane != "" {
 		if sig, ok := n.watcherSignal(host.ParsePane(req.Pane).Kind); ok {
-			sig.poke(false)
+			sig.Poke(false)
 		}
 	}
 	n.notifyCodex()

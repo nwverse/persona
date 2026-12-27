@@ -4,11 +4,18 @@ import { agentRowMenuPlacementBinding } from "../views/agents/agent-row-menu-pla
 import { agyAccountPlacementBinding } from "../views/chat/agy-account-placements";
 import { agentsDirectoryPlacementBinding } from "../views/agents/agents-directory-placements";
 import { agentsHistoryPlacementBinding } from "../views/agents/agents-history-placements";
+import { agentsLaunchBarPlacementBinding } from "../views/agents/agents-launch-bar-placements";
+import { routinesAttentionPlacementBinding } from "../views/assistant/routines-attention-placements";
 import { schedulesAutomationToolbarPlacementBinding } from "../views/assistant/schedules-automation-placements";
+import { taskOutcomesPlacementBinding } from "../views/assistant/task-outcomes-placements";
 import { attachmentsMenuPlacementBinding, composerTrailingPlacementBinding, headerActionsPlacementBinding, headerOverflowPlacementBinding } from "../views/chat/fixed-chat-placements";
+import { backgroundActivityPlacementBinding } from "../views/chat/background-activity-placements";
 import { composerActionsPlacementBinding } from "../views/chat/composer-actions-placements";
+import { composerDraftPlacementBinding } from "../views/chat/composer-draft-placements";
 import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
 import { checkpointForkPlacementBinding } from "../views/chat/checkpoint-fork-placements";
+import { rewindPlacementBinding } from "../views/chat/rewind-placements";
+import { compactWindowPlacementBinding } from "../views/chat/compact-window-placements";
 import { conversationChromePlacementBinding } from "../views/chat/conversation-chrome-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding, messageMorePlacementBinding } from "../views/chat/message-footer-placements";
@@ -18,6 +25,7 @@ import { conversationTaskTrayPlacementBinding } from "../views/assistant/convers
 import { inboxDetailToolbarPlacementBinding } from "../views/inbox/inbox-detail-toolbar-placements";
 import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
 import { onlineMeetingsPlacementBinding } from "../views/meetings/online-meetings-placements";
+import { workspaceNewTabPlacementBinding } from "../views/workspace-new-tab-placements";
 import { webPreviewToolbarPlacementBinding } from "../views/link/web-preview-toolbar-placements";
 import { devicesActionsPlacementBinding } from "../views/machines/devices-actions-placements";
 import { messagesWorkspaceToolbarPlacementBinding } from "../views/messages/messages-workspace-placements";
@@ -37,8 +45,10 @@ import {
 } from "../views/sidebar-placements";
 import { usagePopoverPlacementBinding } from "../views/usage-popover-placements";
 import { projectsSpacesActionsPlacementBinding } from "../views/spaces/spaces-actions-placements";
+import { taskStoryPlacementBinding } from "../views/assistant/task-story-placements";
 import { tasksBoardToolbarPlacementBinding } from "../views/tasks/tasks-board-toolbar-placements";
 import { tasksDetailToolbarPlacementBinding } from "../views/tasks/tasks-detail-toolbar-placements";
+import { tasksDirectionOkrPlacementBinding } from "../views/tasks/tasks-direction-okr-placements";
 import { terminalActionsPlacementBinding } from "../views/terminal/terminal-actions-placements";
 import { workspaceBoardPlacementBinding } from "../views/workspace-board/workspace-board-placements";
 import { worktreeActionsPlacementBinding } from "../views/worktree-actions-placements";
@@ -64,20 +74,28 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/agents.history-actions:web/src/views/CompareRuns.tsx": agentsHistoryPlacementBinding,
   "core/agents.history-actions:web/src/views/agents/AgentArchives.tsx": agentsHistoryPlacementBinding,
   "core/agents.history-actions:web/src/views/agents/HistoryBrowser.tsx": agentsHistoryPlacementBinding,
+  "core/agents.launch-bar:web/src/pages/staged-new-agent/StagedNewAgentPage.tsx": agentsLaunchBarPlacementBinding,
   "core/agents.row-menu:web/src/views/AgentMenus.tsx": agentRowMenuPlacementBinding,
   "core/agents.row-menu:web/src/views/AgentRowMenu.tsx": agentRowMenuPlacementBinding,
+  "core/agents.row-menu:web/src/views/agents/AgentSelectionBar.tsx": agentRowMenuPlacementBinding,
   "core/agents.row-menu:web/src/views/agents/LocalAgentsTab.tsx": agentRowMenuPlacementBinding,
   "core/agents.workspace-board-toolbar:web/src/views/WorkspaceBoard.tsx": workspaceBoardPlacementBinding,
   "core/agents.workspace-board-toolbar:web/src/views/workspace-board/BulkControls.tsx": workspaceBoardPlacementBinding,
   "core/agents.worktree-actions:web/src/views/WorktreeActions.tsx": worktreeActionsPlacementBinding,
   "core/model.agy-accounts:web/src/ui/model-panel/AgyAccountStrip.tsx": agyAccountPlacementBinding,
   "core/agents.worktree-actions:web/src/views/WorktreeActionsMenu.tsx": worktreeActionsPlacementBinding,
-  "core/composer.actions:web/src/views/chat/Composer.tsx": composerActionsPlacementBinding,
-  "core/composer.actions:web/src/views/chat/ComposerPanel.tsx": composerActionsPlacementBinding,
-  "core/composer.actions:web/src/views/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,
+  "core/composer.actions:web/src/views/shell/chat/Composer.tsx": composerActionsPlacementBinding,
+  "core/composer.draft-tools:web/src/views/shell/chat/Composer.tsx": composerDraftPlacementBinding,
+  "core/composer.draft-tools:web/src/views/chat/ComposerOverlays.tsx": composerDraftPlacementBinding,
+  "core/composer.actions:web/src/views/shell/chat/ComposerPanel.tsx": composerActionsPlacementBinding,
+  "core/composer.actions:web/src/views/shell/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ContextMeter.tsx": composerActionsPlacementBinding,
+  "core/conversation.background-drawer:web/src/views/chat/BackgroundActivity.tsx": backgroundActivityPlacementBinding,
+  "core/conversation.chrome:web/src/views/shell/chat/ChatView.tsx": conversationChromePlacementBinding,
   "core/conversation.checkpoint-fork:web/src/views/chat/CheckpointForkBar.tsx": checkpointForkPlacementBinding,
-  "core/conversation.header:web/src/views/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
+  "core/conversation.rewind:web/src/views/chat/RewindHere.tsx": rewindPlacementBinding,
+  "core/conversation.compact-window:web/src/views/chat/SessionInsightsPopover.tsx": compactWindowPlacementBinding,
+  "core/conversation.header:web/src/views/shell/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
   "core/devices.actions:web/src/views/ConnectionPill.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/Machines.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/machines/AddComputer.tsx": devicesActionsPlacementBinding,
@@ -91,7 +109,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/files.preview-toolbar:web/src/views/session/PreviewPanel.tsx": filePreviewToolbarPlacementBinding,
   "core/files.preview-toolbar:web/src/views/session/files/ArchiveView.tsx": filePreviewToolbarPlacementBinding,
   "core/files.preview-toolbar:web/src/views/session/files/FileView.tsx": filePreviewToolbarPlacementBinding,
-  "core/files.workspace-tabs:web/src/views/SidePanel.tsx": workspaceTabsPlacementBinding,
+  "core/files.workspace-tabs:web/src/views/shell/overlays/SidePanel.tsx": workspaceTabsPlacementBinding,
   "core/files.workspace-tabs:web/src/views/WorktreeActions.tsx": workspaceTabsPlacementBinding,
   "core/files.workspace-tabs:web/src/views/session/ChangesPanel.tsx": workspaceTabsPlacementBinding,
   "core/files.workspace-tabs:web/src/views/session/FilesPanel.tsx": workspaceTabsPlacementBinding,
@@ -107,54 +125,67 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/inbox.list-toolbar:web/src/views/inbox/InboxFolders.tsx": inboxListToolbarPlacementBinding,
   "core/inbox.list-toolbar:web/src/views/inbox/InboxList.tsx": inboxListToolbarPlacementBinding,
   "core/inbox.list-toolbar:web/src/views/inbox/InboxScopes.tsx": inboxListToolbarPlacementBinding,
-  "core/message.more:web/src/views/chat/MessageActions.tsx": messageMorePlacementBinding,
-  "core/message.footer:web/src/views/chat/MessageActions.tsx": messageFooterPlacementBinding,
-  "core/message.footer:web/src/views/chat/ReplyBar.tsx": messageFooterPlacementBinding,
+  "core/message.more:web/src/views/shell/chat/MessageActions.tsx": messageMorePlacementBinding,
+  "core/message.footer:web/src/views/shell/chat/MessageActions.tsx": messageFooterPlacementBinding,
+  "core/message.footer:web/src/views/shell/chat/ReplyBar.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/ReplyTranslationButton.tsx": messageFooterPlacementBinding,
+  "core/message.footer:web/src/views/chat/MessageOutlineSlot.tsx": messageFooterPlacementBinding,
+  "core/message.footer:web/src/views/chat/MessageReactions.tsx": messageFooterPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/PinnedMessagePanel.tsx": selectionToolbarPlacementBinding,
   "core/media.online-meetings:web/src/modules/recording/meetings/MeetingsPage.tsx": onlineMeetingsPlacementBinding,
   "core/media.online-meetings:web/src/modules/recording/meetings/OnlineMeetings.tsx": onlineMeetingsPlacementBinding,
   "core/messages.workspace-toolbar:web/src/views/messages/CollabThread.tsx": messagesWorkspaceToolbarPlacementBinding,
+  "core/shell.side-workspace:web/src/views/WorkspaceRow.tsx": workspaceNewTabPlacementBinding,
   "core/settings.meeting-auto-join:web/src/views/settings/integrations/FeishuBotSection.tsx": meetingAutoJoinPlacementBinding,
   "core/settings.meeting-auto-join:web/src/views/settings/integrations/MeetingRules.tsx": meetingAutoJoinPlacementBinding,
   "core/messages.workspace-toolbar:web/src/views/messages/Messages.tsx": messagesWorkspaceToolbarPlacementBinding,
-  "core/navigation.mobile-tab-bar:web/src/views/PhoneTabBar.tsx": mobileTabBarPlacementBinding,
+  "core/navigation.mobile-tab-bar:web/src/views/shell/navigation/PhoneTabBar.tsx": mobileTabBarPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenuItems.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationRowMenu.tsx": sidebarConversationMenuPlacementBinding,
-  "core/navigation.sidebar-conversations:web/src/views/Sidebar.tsx": sidebarConversationsPlacementBinding,
-  "core/navigation.sidebar-conversations:web/src/views/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/shell/navigation/Sidebar.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDirections.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDisplayControls.tsx": sidebarConversationsPlacementBinding,
-  "core/navigation.sidebar-conversations:web/src/views/SidebarRail.tsx": sidebarConversationsPlacementBinding,
-  "core/navigation.sidebar-conversations:web/src/views/SidebarRows.tsx": sidebarConversationsPlacementBinding,
-  "core/navigation.sidebar-conversations:web/src/views/assistant/AllChatsPopover.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRail.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRows.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/shell/navigation/AllChatsPopover.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/AssistantSwitcherMenu.tsx": sidebarHeaderPlacementBinding,
-  "core/navigation.sidebar-header:web/src/views/Sidebar.tsx": sidebarHeaderPlacementBinding,
-  "core/navigation.sidebar-header:web/src/views/SidebarDerived.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/shell/navigation/Sidebar.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/shell/navigation/SidebarDerived.tsx": sidebarHeaderPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/SidebarFullscreenButton.tsx": sidebarHeaderPlacementBinding,
-  "core/navigation.sidebar-header:web/src/views/SidebarRail.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.sidebar-header:web/src/views/shell/navigation/SidebarRail.tsx": sidebarHeaderPlacementBinding,
   "core/overview.header:web/src/views/Home.tsx": overviewHeaderPlacementBinding,
   "core/overview.header:web/src/views/extensions/OverviewArrange.tsx": overviewHeaderPlacementBinding,
   "core/projects.spaces-actions:web/src/views/SpaceMenu.tsx": projectsSpacesActionsPlacementBinding,
   "core/projects.spaces-actions:web/src/views/SpacePage.tsx": projectsSpacesActionsPlacementBinding,
   "core/projects.spaces-actions:web/src/views/spaces/Space.tsx": projectsSpacesActionsPlacementBinding,
+  "core/schedules.attention:web/src/views/assistant/Routines.tsx": routinesAttentionPlacementBinding,
+  "core/schedules.attention:web/src/views/assistant/RoutinesAttentionSection.tsx": routinesAttentionPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/assistant/ExternalWatches.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/assistant/Routines.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/schedules.automation-toolbar:web/src/views/settings-v2/AutomationPage.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/subscriptions/SourcesGraph.tsx": schedulesAutomationToolbarPlacementBinding,
   "core/schedules.automation-toolbar:web/src/views/subscriptions/SubscriptionsPage.tsx": schedulesAutomationToolbarPlacementBinding,
+  "core/usage.popover:web/src/views/UsagePopover.tsx": usagePopoverPlacementBinding,
+  "core/usage.task-outcomes:web/src/views/assistant/TaskOutcomesSection.tsx": taskOutcomesPlacementBinding,
+  "core/usage.task-outcomes:web/src/views/assistant/TaskDetailDialog.tsx": taskOutcomesPlacementBinding,
   "core/tasks.board-toolbar:web/src/core/TasksSlots.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/assistant/TaskPanel.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/assistant/TaskWorkspace.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/assistant/TaskWorkspaceControls.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/tasks/TasksBasicPage.tsx": tasksBoardToolbarPlacementBinding,
   "core/tasks.board-toolbar:web/src/views/tasks/TasksViewSwitcher.tsx": tasksBoardToolbarPlacementBinding,
+  "core/tasks.direction-okr:web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx": tasksDirectionOkrPlacementBinding,
   "core/tasks.detail-toolbar:web/src/core/TasksSlots.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/assistant/Handoff.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/assistant/TaskDeliverables.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/assistant/TaskWatchInfo.tsx": tasksDetailToolbarPlacementBinding,
+  "core/tasks.detail-toolbar:web/src/views/assistant/TaskStory.tsx": taskStoryPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailHeaderContext.tsx": tasksDetailToolbarPlacementBinding,
   "core/tasks.detail-toolbar:web/src/views/tasks/TaskDetailView.tsx": tasksDetailToolbarPlacementBinding,
+  "core/tasks.detail-toolbar:web/src/views/tasks/TaskStoryDiagram.tsx": tasksDetailToolbarPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/session/TerminalPanel.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/session/terminal/PaneActions.tsx": terminalActionsPlacementBinding,
   "core/terminal.history-and-pane-actions:web/src/views/terminal/ShellPage.tsx": terminalActionsPlacementBinding,
@@ -193,7 +224,9 @@ describe("Web placement composition root", () => {
       }
     }
     expect(hosts.sort()).toEqual(Object.keys(boundHosts).sort());
-    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-row-direction-badge"].defaultVisibility).toBe("hidden");
+    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-row-direction-badge"].defaultVisibility).toBe("pinned");
+    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-row-machine"].defaultVisibility).toBe("hidden");
+    expect(sidebarConversationsPlacementBinding.entries["core/navigation.conversation-create-direction"].defaultVisibility).toBe("hidden");
   });
 
   it("keeps existing navigation attributes under the navigation owner", () => {

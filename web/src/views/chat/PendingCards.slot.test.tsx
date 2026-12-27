@@ -9,7 +9,7 @@ vi.hoisted(() => {
 });
 // the rest of lib/ops stays real: pages that loadPages() loads read its constants as they load
 vi.mock("../../lib/ops", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/ops")>(), apiOp: vi.fn(async () => ({})) }));
-import { messageStream, preloadInteractiveCards } from "./MessageStream";
+import { messageStream, preloadInteractiveCards } from "../shell/chat/MessageStream";
 import { getState, reset } from "../../lib/store";
 import type { AnsweredCard } from "../../lib/store";
 import type { Interaction, Session } from "../../lib/types";
@@ -181,6 +181,15 @@ describe("the answered line", () => {
     expect(summary()?.textContent).toContain("已回答");
     expect(summary()?.textContent).toContain("允许");
     expect(summary()?.textContent).toContain("run d1");
+  });
+
+  it("says a Markdown question in plain words, folded and in its list (#41426)", () => {
+    const question = "**Publish the 2.4 notes**\n\nThe notes are drafted.";
+    const ix = { ...perm("asks"), kind: "question", tool_name: "AskUserQuestion", format: "markdown", questions: [{ question, options: [{ label: "Wait for Monday" }] }] } as Interaction;
+    render({ answered: [{ ix, resolution: { answers: { [question]: "Wait for Monday" } }, at: T0 }] });
+    expect(summary()!.querySelector("button")!.textContent).toContain("Wait for Monday · Publish the 2.4 notes The notes are drafted.");
+    expect(summary()!.querySelector("[data-answered-about]")?.textContent).toBe("Publish the 2.4 notes The notes are drafted.");
+    expect(summary()!.innerHTML).not.toContain("**");
   });
 
   it("names the command it allowed exactly as the card showed it", () => {

@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -199,10 +200,6 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 	}
 	path, err := writeModelSettings(n.dir, "model-aliases", raw)
 	return path, selected, err
-}
-
-func claudeLauncherDefaultModel(model string, env []string) string {
-	return claudeLauncherDefaultModelFor(model, env, false)
 }
 
 func claudeLauncherDefaultModelFor(model string, env []string, disableSuffix bool) string {
@@ -556,7 +553,7 @@ func (n *Node) excludePluginWorktreeInstructions(s map[string]any, cwd, configDi
 			paths = append(paths, filepath.Join(parent, "CLAUDE.md"), filepath.Join(parent, "CLAUDE.local.md"))
 		}
 	}
-	s["claudeMdExcludes"] = mergeUniqueStrings(claudeMdExcludes(s), paths)
+	s["claudeMdExcludes"] = runtimeextras.MergeUniqueStrings(claudeMdExcludes(s), paths)
 }
 
 func claudeMdExcludes(s map[string]any) []string {
@@ -582,7 +579,7 @@ func (n *Node) claudeSettings(ctx context.Context, launcher, ours, cwd string, c
 }
 
 func (n *Node) mergeClaudeStartSettings(ctx context.Context, launcher, ours, cwd, worktreeCwd string, configDir ...string) string {
-	if m, ok := n.managedLauncher(launcher); ok {
+	if m, ok := n.managedLauncher(launcher); ok && !m.Local {
 		// A managed launcher has no settings file of its own, but its gateway and key must beat the user's global
 		// settings env (another gateway): put them in ours.
 		if path, err := n.mergeManagedStartSettings(launcher, m, ours, worktreeCwd, configDir...); err != nil {
@@ -594,7 +591,8 @@ func (n *Node) mergeClaudeStartSettings(ctx context.Context, launcher, ours, cwd
 	}
 	own := n.launcherOwnSettings(ctx, launcher)
 	if own == "" {
-		if worktreeCwd != "" && (launcher == "" || launcher == "claude") {
+		// A local launcher's settings are its program's: Persona's hooks and these exclusions only, as for plain claude.
+		if worktreeCwd != "" && (launcher == "" || launcher == "claude" || n.localLauncher(launcher)) {
 			if path, err := n.plainPluginWorktreeSettings(ours, worktreeCwd); err == nil {
 				return path
 			} else {
@@ -639,7 +637,10 @@ func (n *Node) launcherOwnSettings(ctx context.Context, launcher string) string 
 	if launcher == "" || launcher == "claude" {
 		return ""
 	}
-	if _, ok := n.managedLauncher(launcher); ok {
+	if l, ok := n.managedLauncher(launcher); ok {
+		if l.Local {
+			return settingsArg(l.Args) // registered: ours would replace it unless merged (its script's is not seen)
+		}
 		return "" // personad launch sets its environment and execs claude: no settings of its own
 	}
 	launcherCache.Lock()
@@ -674,7 +675,7 @@ func (n *Node) mergeLauncherStartSettings(launcher, own, ours, cwd, worktreeCwd 
 	}
 	settings := mergeClaudeSettings(theirs, mine)
 	if worktreeCwd != "" {
-		settings["claudeMdExcludes"] = mergeUniqueStrings(claudeMdExcludes(theirs), claudeMdExcludes(mine))
+		settings["claudeMdExcludes"] = runtimeextras.MergeUniqueStrings(claudeMdExcludes(theirs), claudeMdExcludes(mine))
 	}
 	return n.writeClaudeStartSettings(launcher+"-"+filepath.Base(ours), settings, worktreeCwd, "")
 }

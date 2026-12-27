@@ -37,7 +37,7 @@ func (f *fakeMemoryReader) MemorySourceReads(_ context.Context, b extmgr.MemoryR
 	if onRead != nil {
 		onRead(n)
 	}
-	if b.PageLimit != memoryExtensionPageLimit || b.ReadTimeout != memoryExtensionReadTimeout || b.TotalMost != memoryExtensionTotalMost ||
+	if b.PageLimit != memoryExtensionPageLimit || b.MaxPages != memoryExtensionMaxPages || b.ReadTimeout != memoryExtensionReadTimeout || b.TotalMost != memoryExtensionTotalMost ||
 		b.CallTimeout != memoryExtensionCallTimeout || b.AnswerMost != memoryExtensionAnswerMost {
 		return []extmgr.MemorySourceRead{{Err: errors.New("unexpected bounds")}}
 	}
@@ -67,6 +67,19 @@ func qaMemoryPage(entries ...wire.MemoryEntry) []wire.MemoryEntriesResult {
 	return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
 }
 
+// memoryExtensionTestBatch maps one source's pages through the domain parser directly, with the same
+// entry, tag, ordering and budget result the production merge uses. Tests about multiple sources,
+// duplicates across sources or failed sources call memoryExtensionMerge.
+func memoryExtensionTestBatch(pages []wire.MemoryEntriesResult) memoryExtensionBatch {
+	entries, tagged, standingBytes, _ := memoryapp.BatchOf(pages)
+	return memoryExtensionBatch{Entries: entries, Tagged: tagged, StandingBytes: standingBytes}
+}
+
+// assistantEntries converts parsed entries as the assembler's source boundary does.
+func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
+	return (memoryapp.Scene{}).WithCallerScene(wire.MemoryCallerSceneOwnerMain).Entries(b.Entries, "")
+}
+
 // Merge rules: failed source contributes nothing, untagged entries are unknown, duplicate ids keep the first.
 func TestMemoryExtensionMerge(t *testing.T) {
 	b, failed := memoryExtensionMerge([]extmgr.MemorySourceRead{
@@ -90,7 +103,7 @@ func TestMemoryExtensionMerge(t *testing.T) {
 	}
 }
 
-// The cache reads once per minute and generation, again sooner after a read in which a source failed, and its batch is what the sources answered.
+// The cache reads each generation, and again sooner after a failed read.
 func TestMemoryExtensionCache(t *testing.T) {
 	if memoryExtensionCallTimeout != 10*time.Second {
 		t.Fatalf("memoryExtensionCallTimeout = %s, want 10s", memoryExtensionCallTimeout)
@@ -194,7 +207,7 @@ func TestDecisionsQueryMemoryTags(t *testing.T) {
 		{ID: "qa-unrelated", Text: "qa: prepare a weekly note", Facet: "judgement", Status: "active"},
 		{ID: "qa-finance", Text: "qa: private budget", Facet: "workflow", Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	for _, tc := range []struct{ tag, want string }{
 		{"workflow", "qa-workflow"}, {"WORKFLOW", "qa-workflow"}, {"judgement", "qa-unrelated"},
 		{"release rollback", "qa-workflow"}, {"  ROLLBACK \t RELEASE  ", "qa-workflow"},
@@ -470,7 +483,7 @@ func TestDecisionsQueryMemoryRankedFallbackAndBudget(t *testing.T) {
 		{ID: "qa-huge", Text: "qa: atlas " + strings.Repeat("x", memoryRecallMax), Subjects: []string{"atlas"}, Rank: 999, Status: "active"},
 		{ID: "qa-sensitive", Text: "qa: deploy atlas rollback secret", Subjects: []string{"atlas"}, Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Rank: 999, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"atlas deploy rollback"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -525,7 +538,7 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 		{ID: "qa-beta", Text: "deploy proj-beta scoped rule", Subjects: []string{"scope:project:proj-beta"}, Rank: 900, Status: "active"},
 		{ID: "qa-global", Text: "deploy global checklist", Subjects: []string{"scope:global"}, Rank: 700, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	queryIDs := func(session, args string) []string {
 		t.Helper()
 		raw, err := s.toolEntries(ctx, "qa-machine", session, "decisions_query", json.RawMessage(args))
@@ -612,8 +625,8 @@ func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 		s.directions.m["qa-lead"].Project, s.directions.m["qa-lead"].EndedAt = "proj-alpha", c.endedAt
 		s.directions.mu.Unlock()
 		dedup := memrecall.NewTurnDedup()
-		text := s.leaderRulebooksSectionWith(ctx, c.machine, "qa-lead", dedup)
-		if plain := s.leaderRulebooksSection(ctx, c.machine, "qa-lead"); plain != text {
+		text := s.rulebooks().LeaderSection(ctx, c.machine, "qa-lead", dedup, s.ownersPersonal, normalizeMemoryLine)
+		if plain := s.rulebooks().LeaderSection(ctx, c.machine, "qa-lead", nil, s.ownersPersonal, normalizeMemoryLine); plain != text {
 			t.Errorf("%s, direction ended %v: the section without a turn's dedup is\n%s\nwant\n%s", c.machine, c.endedAt != nil, plain, text)
 		}
 		for key, want := range map[[2]string]bool{
@@ -645,7 +658,7 @@ func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
 		{ID: "qa-empty-scope", Text: "qa: deploy entry with empty project tag", Subjects: []string{"scope:project:", "scope:global"}, Rank: 720, Status: "active"},
 		{ID: "qa-global-low", Text: "qa: deploy global low rule", Rank: 700, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 
 	idsOf := func(tag, project string) []string {
 		var ids []string
@@ -693,7 +706,7 @@ func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
 		{ID: "qa-alpha-partial", Text: "qa: deploy alpha pipeline", Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
 		{ID: "qa-beta-full", Text: "qa: deploy rollback beta checklist", Subjects: []string{"scope:project:beta"}, Rank: 999, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{pageMulti})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{pageMulti})}
 	if got, want := idsOf("deploy rollback", "alpha"), []string{"qa-global-full", "qa-alpha-partial"}; !slices.Equal(got, want) {
 		t.Fatalf("multi-term project recall = %v, want %v", got, want)
 	}
@@ -703,7 +716,7 @@ func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
 		{ID: "qa-global-big", Text: "qa: deploy global " + filler, Subjects: []string{"scope:global"}, Rank: 950, Status: "active"},
 		{ID: "qa-alpha-big", Text: "qa: deploy alpha " + filler, Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{pageBudget})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{pageBudget})}
 	if got, want := idsOf("deploy", "alpha"), []string{"qa-alpha-big"}; !slices.Equal(got, want) {
 		t.Fatalf("budget project recall = %v, want %v", got, want)
 	}
@@ -721,7 +734,7 @@ func TestDecisionsQueryProjectEndToEnd(t *testing.T) {
 		{ID: "qa-alpha", Text: "qa: deploy alpha service", Subjects: []string{"scope:project:alpha"}, Rank: 800, Status: "active"},
 		{ID: "qa-alpha-secret", Text: "qa: deploy alpha finance rule", Subjects: []string{"scope:project:alpha"}, Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Rank: 990, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	check := func(args, omission string, want ...string) {
 		t.Helper()
 		raw, err := s.toolEntries(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(args))
@@ -760,7 +773,7 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 		id := "portrait:cat:" + cat + ":example"
 		cards = append(cards, wire.MemoryEntry{ID: id, Text: "restricted " + cat, Categories: []string{cat}, Subjects: []string{"track:portrait"}, OriginSpace: "qa-plain", Status: "active", Standing: false, Rank: 620})
 	}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf(qaMemoryPage(cards...))}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch(qaMemoryPage(cards...))}
 	query := func() []string {
 		raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"channel":"portrait"}`))
 		if err != nil {
@@ -835,11 +848,11 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 
 func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 	s, src := memoryExtensionService(t, false)
-	pool := src.batch
+	pool, sc := src.batch, (memoryapp.Scene{}).WithCallerScene(wire.MemoryCallerSceneOwnerMain)
 	pool.Names, pool.StandingBytes, pool.Drops = []string{"pool"}, 4096, map[string]int{"old": 2}
 	r := &sceneMemoryReader{scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
 	s.setMemorySources(r)
-	read := func() memoryExtensionBatch { return s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool) }
+	read := func() memoryExtensionBatch { return s.sceneBatch(t.Context(), sc, true, pool) }
 	if b := read(); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, pool.Names) || b.Drops["old"] != 2 || len(b.Entries) != len(pool.Entries) {
 		t.Fatal(b)
 	}

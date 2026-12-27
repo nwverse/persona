@@ -23,14 +23,44 @@ const (
 	KindNotice     = "notice"
 	KindImage      = "image"
 	KindRecap      = "recap" // Claude Code's "while you were away" summary
-	// KindVisualization is a Codex visualize reference: a self-contained HTML fragment on the node's disk that the
-	// Codex client draws inline. The item carries the node-side path, never the bytes; clients fetch them through the
-	// session visualization route.
+	// KindVisualization is an HTML page the agent shows in its reply (Codex's visualize plugin, ::persona-visual, an Orca
+	// chat's inline visual). The item names the page, never carries it; clients fetch it through the session
+	// visualization route.
 	KindVisualization = "visualization"
 	// KindFold stands for a run of the agent's work left out of a page (Item.Fold); only for callers that ask
 	// (fold_work).
 	KindFold = "fold"
 )
+
+// FoldScope says what a KindFold placeholder groups. The zero value and FoldScopeWork are the existing single-turn
+// tool-call fold; FoldScopeBackground groups a run of heterogeneous cross-turn background rounds (patrols, follow-ups,
+// relays, scheduled tasks, settled approvals) into one placeholder (#35466).
+type FoldScope string
+
+const (
+	FoldScopeWork       FoldScope = "work"
+	FoldScopeBackground FoldScope = "background"
+)
+
+// FoldBackgroundCategory is the closed classification of one background round counted in Fold.Categories. The values
+// mirror the web client's BackgroundFoldCategory and the transcript's source kinds.
+type FoldBackgroundCategory string
+
+const (
+	FoldCategorySupervision     FoldBackgroundCategory = "supervision"
+	FoldCategoryConversation    FoldBackgroundCategory = "conversation"
+	FoldCategoryPatrol          FoldBackgroundCategory = "patrol"
+	FoldCategoryScheduledTask   FoldBackgroundCategory = "scheduled_task"
+	FoldCategoryExtension       FoldBackgroundCategory = "extension"
+	FoldCategoryNotice          FoldBackgroundCategory = "notice"
+	FoldCategorySettledApproval FoldBackgroundCategory = "settled_approval"
+)
+
+// FoldCategoryCount counts background rounds of one category inside a scope="background" fold, in first-seen order.
+type FoldCategoryCount struct {
+	Kind  FoldBackgroundCategory `json:"kind"`
+	Count int                    `json:"count"`
+}
 
 // Fold is what a KindFold item stands for: a run of tool calls with their results and thoughts, from the item it is
 // named after ("fold:" + its id, at its seq and time) through ThroughID. A chat shows the run folded into counts;
@@ -39,6 +69,13 @@ type Fold struct {
 	Items    int `json:"items"`
 	Tools    int `json:"tools"`
 	Thoughts int `json:"thoughts"` // thoughts with words (blank ones are not shown)
+	// Scope distinguishes the legacy in-turn work fold (empty/"work") from a cross-turn background-round fold
+	// ("background", #35466). Older clients ignore the additive fields.
+	Scope FoldScope `json:"scope,omitempty"`
+	// Rounds is the number of real background rounds merged into a scope="background" fold.
+	Rounds int `json:"rounds,omitempty"`
+	// Categories counts the merged background rounds by FoldBackgroundCategory, in first-seen order.
+	Categories []FoldCategoryCount `json:"categories,omitempty"`
 	// Errors: how many of the run's tool results were errors, and ToolNames the tools it called, each once in the
 	// order first called, at most FoldToolNamesMax: what a reader needs to tell a run that went wrong without opening
 	// it (docs/protocol/protocol.md "Folded work"). ToolNames is always a list: a fold without it (an older node) says
@@ -62,6 +99,14 @@ type Fold struct {
 	LatestThinking *Item `json:"latest_thinking,omitempty"`
 	// SupervisionUser preserves an explicit user-visible action hidden inside this work range.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
+	// OwnerAlert records whether this fold contained an attempted owner-facing alert/question/review/escalation call
+	// (including failed calls). New nodes emit FoldOwnerAlertNone or FoldOwnerAlertAttempt; empty indicates an older
+	// node without this evidence so strict detachment fails visible on potentially owner-facing tool_names.
+	OwnerAlert FoldOwnerAlert `json:"owner_alert,omitempty"`
+	// UnrecoveredError records whether any failed tool call inside this fold remained unrecovered by a later
+	// matching tool success in the same turn. New nodes emit FoldErrorNone or FoldErrorUnrecovered; empty indicates
+	// an older node without this evidence (strict detachment treats Errors > 0 as unrecovered).
+	UnrecoveredError FoldErrorState `json:"unrecovered_error,omitempty"`
 	// Changes: the files the run's successful edits changed, in the order first edited (FoldChange), so a chat shows its
 	// turn's changed-files card without opening the run. Always a list, empty when the run edited nothing: a fold
 	// without it (an older node) leaves the edits unknown.
@@ -75,6 +120,46 @@ type Fold struct {
 	// ToolViews: the out-of-band declarative views returned by the run's connector tool calls (FoldToolView), rendered
 	// beside Images under the assistant's reply without opening the fold.
 	ToolViews []FoldToolView `json:"tool_views,omitempty"`
+}
+
+// FoldOwnerAlert records whether a folded run attempted an owner-facing alert, question, review, or escalation call
+// (including failed calls). Empty means an older node omitted this field.
+type FoldOwnerAlert string
+
+const (
+	FoldOwnerAlertUnknown FoldOwnerAlert = ""
+	FoldOwnerAlertNone    FoldOwnerAlert = "none"
+	FoldOwnerAlertAttempt FoldOwnerAlert = "attempt"
+)
+
+// Valid reports whether a is an explicit known FoldOwnerAlert state.
+func (a FoldOwnerAlert) Valid() bool {
+	return a == FoldOwnerAlertNone || a == FoldOwnerAlertAttempt
+}
+
+// IsAlert reports whether a indicates an owner-facing alert attempt (or an unrecognized future non-none value).
+func (a FoldOwnerAlert) IsAlert() bool {
+	return a != FoldOwnerAlertUnknown && a != FoldOwnerAlertNone
+}
+
+// FoldErrorState records whether any tool error inside a folded run remained unrecovered in its turn.
+// Empty means an older node omitted this field.
+type FoldErrorState string
+
+const (
+	FoldErrorUnknown     FoldErrorState = ""
+	FoldErrorNone        FoldErrorState = "none"
+	FoldErrorUnrecovered FoldErrorState = "unrecovered"
+)
+
+// Valid reports whether s is an explicit known FoldErrorState.
+func (s FoldErrorState) Valid() bool {
+	return s == FoldErrorNone || s == FoldErrorUnrecovered
+}
+
+// IsUnrecovered reports whether s indicates an unrecovered tool error (or an unrecognized future non-none value).
+func (s FoldErrorState) IsUnrecovered() bool {
+	return s != FoldErrorUnknown && s != FoldErrorNone
 }
 
 // FoldSourcesMax bounds Fold.Sources.
@@ -241,6 +326,9 @@ type NativeLoopID string
 
 // Item is one content block of a Claude Code transcript.
 type Item struct {
+	// AssistantRound binds blocks emitted by one native assistant message.
+	// Absent when the source cannot prove the boundary. Never a tool-call id.
+	AssistantRound string `json:"assistant_round,omitempty"`
 	// Stored identifies an incomplete durable copy. Its source can be requested from
 	// the existing full-item/image routes; availability still depends on the runtime.
 	Stored    *StoredItem     `json:"stored,omitempty"`
@@ -275,8 +363,9 @@ type Item struct {
 	// and Claude put its words back into its input box. Set by the node on every item of the message (its words, its
 	// pictures), from the transcript and the terminal seen together, or from the file alone once a later message hangs
 	// beside it (transcript/withdrawn.go). The items stay for history and search; the apps do not draw them as a sent
-	// message, and the device that sent it gets the words back in its composer. Absent on anything else and from older
-	// nodes. docs/protocol/protocol.md "Withdrawn messages".
+	// message, and the device that sent it gets the words back in its composer. An item of the agent's that its row does
+	// not have any more is taken back the same way, without a text (an Orca chat's half-written page, #41424). Absent on
+	// anything else and from older nodes. docs/protocol/protocol.md "Withdrawn messages".
 	Withdrawn bool `json:"withdrawn,omitempty"`
 	// FullSize: Text was cut for pages and pushes (it ends in a "truncated, open for the full text" line, in Chinese); the whole of it, this many
 	// bytes, comes from GET /api/v1/sessions/{mid}/{sid}/items/{item id}/full.
@@ -319,13 +408,20 @@ type Item struct {
 	Compact *Compact `json:"compact,omitempty"`
 	// ModelRefusal preserves Claude Code's refusal record on a notice.
 	ModelRefusal *ModelRefusal `json:"model_refusal,omitempty"`
-	// CodexHeartbeatQuiet identifies a generated answer from a DONT_NOTIFY envelope, not model-written prose.
-	// It travels from the node to the hub so the hub can localize Text without guessing from its wording.
+	// CodexHeartbeatQuiet: the turn ended with nothing to say, and Text is the node's, not model-written prose: a Codex
+	// heartbeat's DONT_NOTIFY envelope, or a reply that was only Orca's NO_REPLY (#41190). No reader takes it for an
+	// answer. It travels from the node to the hub so the hub can localize Text without guessing from its wording.
 	CodexHeartbeatQuiet bool `json:"codex_heartbeat_quiet,omitempty"`
 	// Model is the model that wrote this assistant item as the transcript records it: Claude Code's message.model
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// RuntimePlaceholder marks an assistant item Claude Code itself wrote without a model (message.model
+	// "<synthetic>"), such as the whole-reply "No response requested." sentinel. It is provenance, not a display
+	// instruction; older nodes omit it and older clients ignore it.
+	RuntimePlaceholder bool `json:"runtime_placeholder,omitempty"`
+	// TurnModel is the request for this reply alone, when it overrides the conversation choice.
+	TurnModel string `json:"turn_model,omitempty"`
 	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
 	// ("Set model to …"): the id the switch passed (Persona's own live switch, a /model typed into the terminal), else
 	// the name the confirmation gives. The apps draw it as a marker on the next reply, never as a message the owner
@@ -351,12 +447,15 @@ type Item struct {
 	// reply. Text keeps the transcript's words, for the apps to show the original. Set by the node; absent for
 	// anything else, for text it cannot read, and from older nodes.
 	Botmux *Botmux `json:"botmux,omitempty"`
-	// Visualization is set on KindVisualization items: a Codex visualize marker's reference to an HTML fragment on
-	// the node. The bytes are not carried here; the session visualization route serves them after path checks.
+	// Visualization is set on KindVisualization items: the page they show. The bytes are not carried here; the session
+	// visualization route serves them after checking where they are.
 	Visualization *Visualization `json:"visualization,omitempty"`
 	// TTFTMS is the observed time-to-first-token in milliseconds from turn send/request start to the first
 	// assistant token/chunk during live streaming execution. Nil when not observed (such as historical replays).
 	TTFTMS *int64 `json:"ttft_ms,omitempty"`
+	// StreamTextSpanMS sums first-to-last text chunk intervals within uninterrupted
+	// runs on a live item. This includes transport delays, not provider decode time.
+	StreamTextSpanMS *int64 `json:"stream_text_span_ms,omitempty"`
 	// ToolViews are out-of-band declarative views attached to a tool_result by the node when recording the turn,
 	// rendered inline in conversation UIs and never included in model context.
 	ToolViews []wire.View `json:"tool_views,omitempty"`
@@ -376,8 +475,8 @@ type StoredItem struct {
 	ItemID      string `json:"item_id"`
 }
 
-// Visualization is one Codex visualize reference (the visualize plugin's in-conversation HTML contract): the
-// fragment's absolute path on the node, its display mode ("" for the regular 736 px surface, "wide" for up to
+// Visualization is one page of a reply: its absolute path on the node, or, for an Orca chat's inline visual, the bare
+// name of a file only Orca knows the folder of; its display mode ("" for the regular 736 px surface, "wide" for up to
 // 1024 px) and an optional title.
 type Visualization struct {
 	Path  string `json:"path"`
@@ -565,9 +664,14 @@ const (
 // TaskResultTurnID is the receipt identity of a specific task's completed Agent turn.
 type TaskResultTurnID string
 
+// ReactionID identifies a single manager-issued reaction wake.
+type ReactionID string
+
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
+	// TurnModel records the resolved request of a dedicated supervision turn in its native transcript.
+	TurnModel      string `json:"turn_model,omitempty"`
 	Kind           string `json:"kind"`
 	ConversationID string `json:"conversation_id,omitempty"`
 	Title          string `json:"title,omitempty"`
@@ -576,6 +680,8 @@ type MessageSource struct {
 	Push string `json:"push,omitempty"`
 	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
+	// ReactionID binds an idle reaction wake to the manager's durable delivery.
+	ReactionID ReactionID `json:"reaction_id,omitempty"`
 	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
 	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
 	// OwnerSubscribed marks a source the owner asked to hear from (a routine, follow-up or watch), or a notice that
@@ -594,10 +700,11 @@ const (
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
-	SourceAutoContinue  = "auto-continue" // a hub-generated continuation after a transient error or usage-limit reset
+	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
+	SourceReaction      = "reaction"
 	SourceNotice        = "notice"         // a notice relayed by Persona
-	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat
+	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat, a run Orca started
 	// SourceMeeting is a batch of a recorded meeting the session attends (docs/assistant/meeting-minutes.md "Feeding
 	// the attending session"): other people's words, never the user's; Title is the meeting's name.
 	SourceMeeting = "meeting"

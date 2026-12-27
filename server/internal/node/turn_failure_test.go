@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -26,9 +27,9 @@ const (
 
 var claudeLimitReset = time.Date(2026, 1, 1, 16, 20, 0, 0, time.UTC)
 
-func writeLines(t *testing.T, path string, lines []string) os.FileInfo {
+func writeBody(t *testing.T, path, body string) os.FileInfo {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(path)
@@ -36,6 +37,11 @@ func writeLines(t *testing.T, path string, lines []string) os.FileInfo {
 		t.Fatal(err)
 	}
 	return st
+}
+
+func writeLines(t *testing.T, path string, lines []string) os.FileInfo {
+	t.Helper()
+	return writeBody(t, path, strings.Join(lines, "\n")+"\n")
 }
 
 // The quick read carries Claude Code's limit with its reset and promise. A prompt line too big to parse (a long task
@@ -238,8 +244,8 @@ func TestQuickMetaSuccessfulTurnKeepsOrdinaryReply(t *testing.T) {
 	}
 	assertReply := func(t *testing.T, m quickMeta) {
 		t.Helper()
-		if m.lastText != "Recovered normally" || assistantAnswer(m) != "Recovered normally" {
-			t.Fatalf("the ordinary reply was not kept: last %q, answer %q", m.lastText, assistantAnswer(m))
+		if m.lastText != "Recovered normally" || nodeassistant.AnswerText(m.answer, m.lastText) != "Recovered normally" {
+			t.Fatalf("the ordinary reply was not kept: last %q, answer %q", m.lastText, nodeassistant.AnswerText(m.answer, m.lastText))
 		}
 	}
 	m := readQuickMeta(path, writeLines(t, path, lines))

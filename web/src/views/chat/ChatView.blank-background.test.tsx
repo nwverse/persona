@@ -23,7 +23,7 @@ vi.hoisted(() => {
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 });
 
-vi.mock("./Composer", async (importOriginal) => ({ ...await importOriginal<typeof import("./Composer")>(), Composer: () => null }));
+vi.mock("../shell/chat/Composer", async (importOriginal) => ({ ...await importOriginal<typeof import("../shell/chat/Composer")>(), Composer: () => null }));
 const transcript = vi.hoisted(() => ({
   items: [] as Item[],
   history: "h1" as string | undefined,
@@ -73,7 +73,7 @@ import { openFirstScreenGateForRoute } from "../../lib/first-screen-gate";
 import { resetRoster, setRoster } from "../../lib/managers";
 import { outboxKey } from "../../lib/outbox";
 import { applyCompleteSessions, getState, reset, setOutbox } from "../../lib/store";
-const { ChatView } = await import("./ChatView");
+const { ChatView } = await import("../shell/chat/ChatView");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -427,6 +427,29 @@ describe("ChatView short-page reader gestures are filtered by target and fold (#
     },
   );
 
+  it.each(["ArrowUp", "PageUp", "Home"])("lets the composer preview handle %s without loading earlier messages", async (key) => {
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    await renderProtectedShortPage(loadEarlier);
+    // This suite stubs Composer. Its scrollable preview and its links sit outside the transcript.
+    const preview = document.createElement("div");
+    preview.setAttribute("data-composer-input", "");
+    preview.tabIndex = 0;
+    const link = document.createElement("a");
+    link.href = "#map";
+    preview.append(link);
+    host.append(preview);
+    for (const target of [preview, link]) {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      act(() => {
+        target.focus();
+        target.dispatchEvent(event);
+      });
+      await flush(1);
+      expect(event.defaultPrevented).toBe(false);
+      expect(loadEarlier).not.toHaveBeenCalled();
+    }
+  });
+
   it("does not page on wheel-up inside an inner fold that can still scroll upward", async () => {
     const loadEarlier = vi.fn(() => Promise.resolve(undefined));
     await renderProtectedShortPage(loadEarlier);
@@ -632,5 +655,114 @@ describe("ChatView split-pane keyboard ownership (#25188)", () => {
     await flush(2);
     expect(loadA).toHaveBeenCalledTimes(1);
     expect(loadB).not.toHaveBeenCalled();
+  });
+});
+
+describe("ChatView when main_background_to_notifications detaches the whole page (#24004)", () => {
+  const detachedPatrolItems: Item[] = [
+    {
+      id: "det-u#0",
+      seq: 110,
+      ts: "2026-12-07T08:05:00Z",
+      role: "user",
+      kind: "text",
+      text: "Check cluster health",
+      source: { kind: "patrol", title: "Health patrol", push: "asked" },
+    },
+    {
+      id: "det-a#0",
+      seq: 111,
+      ts: "2026-12-07T08:05:10Z",
+      role: "assistant",
+      kind: "text",
+      text: "All nodes are healthy.",
+    },
+  ];
+
+  it("auto-pages earlier when every loaded round is detached and older history exists", async () => {
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    getState().assistant = {
+      machine_id: MID,
+      main: SID,
+      conversations: [],
+      main_background_to_notifications: true,
+    };
+    Object.assign(transcript, {
+      items: [],
+      loading: true,
+      firstRead: false,
+      hasMore: true,
+      loadEarlier,
+    });
+    renderChat();
+    await flush();
+
+    // First transcript page arrives containing only detached routine patrols while older history remains.
+    size = { scrollHeight: 300, clientHeight: 800 };
+    top = 0;
+    Object.assign(transcript, {
+      items: detachedPatrolItems,
+      loading: false,
+      firstRead: true,
+      hasMore: true,
+    });
+    renderChat();
+    await flush();
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
+    expect(scroller().textContent).not.toContain("All nodes are healthy.");
+  });
+
+  it("shows the quiet-background note instead of a blank screen when history is exhausted", async () => {
+    getState().assistant = {
+      machine_id: MID,
+      main: SID,
+      conversations: [],
+      main_background_to_notifications: true,
+    };
+    size = { scrollHeight: 300, clientHeight: 800 };
+    Object.assign(transcript, {
+      items: detachedPatrolItems,
+      hasMore: false,
+    });
+    renderChat();
+    await flush();
+    const hint = host.querySelector<HTMLElement>("[data-testid='quiet-background-hint']");
+    expect(hint).not.toBeNull();
+    expect(hint?.textContent).toContain(t("chat-chatview.quiet_background_only_hint"));
+  });
+
+  it("auto-pages earlier when main_background_to_notifications toggles on for an already-open all-patrol page", async () => {
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    getState().assistant = {
+      machine_id: MID,
+      main: SID,
+      conversations: [],
+      main_background_to_notifications: false,
+    };
+    size = { scrollHeight: 2000, clientHeight: 800 };
+    top = 1200;
+    Object.assign(transcript, {
+      items: detachedPatrolItems,
+      hasMore: true,
+      loadEarlier,
+    });
+    renderChat();
+    await flush();
+    expect(scroller().textContent).toContain("All nodes are healthy.");
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    // Toggling the setting on without replacing transcript.items collapses the timeline; ChatView must page earlier.
+    size = { scrollHeight: 300, clientHeight: 800 };
+    top = 0;
+    getState().assistant = {
+      machine_id: MID,
+      main: SID,
+      conversations: [],
+      main_background_to_notifications: true,
+    };
+    renderChat();
+    await flush();
+    expect(scroller().textContent).not.toContain("All nodes are healthy.");
+    expect(loadEarlier).toHaveBeenCalledTimes(1);
   });
 });

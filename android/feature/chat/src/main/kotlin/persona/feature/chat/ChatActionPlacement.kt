@@ -7,6 +7,7 @@ import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementRegionID
+import persona.core.contracts.generated.UIPlacementResolvedSource
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.moduleapi.PlacementAction
 import persona.core.moduleapi.SecondaryPlacementRegion
@@ -24,6 +25,7 @@ enum class MessageFooterAction(
     Forward("forward", R.string.chat_menu_forward),
     ShareImage("share-image", R.string.chat_menu_share),
     Star("star", R.string.chat_menu_star),
+    React("react", persona.core.designsystem.R.string.designsystem_reaction_react, UIPlacementVisibility.Hidden),
     UseAsContext("use-as-context", R.string.chat_menu_context),
     Edit("edit", R.string.chat_menu_edit, UIPlacementVisibility.Pinned),
     Fork("fork", R.string.chat_menu_fork, UIPlacementVisibility.Pinned),
@@ -36,7 +38,11 @@ enum class MessageFooterAction(
 
     companion object {
         val actions: List<PlacementAction> = entries + SecondaryPlacementRegion.MessageFooter.actions
-        val region = UIPlacementRegion(UIPlacementRegionID("core/message.footer"), actions.mapTo(linkedSetOf()) { it.id })
+        val region = UIPlacementRegion(
+            UIPlacementRegionID("core/message.footer"),
+            actions.mapTo(linkedSetOf()) { it.id },
+            nativeVisibility = actions.associate { it.id to it.defaultVisibility },
+        )
     }
 }
 
@@ -51,10 +57,41 @@ enum class ComposerTool(val id: UIPlacementID, @StringRes val label: Int, val de
 
     companion object {
         val region = UIPlacementRegion(
-            UIPlacementRegionID("core/composer.actions"), entries.mapTo(mutableSetOf()) { it.id },
+            UIPlacementRegionID("core/composer.actions"), entries.mapTo(linkedSetOf()) { it.id },
             entryVariants = mapOf(Model.id to ComposerModelVariant.entries.mapTo(mutableSetOf()) { it.id }),
+            nativeVisibility = entries.associate { it.id to it.defaultVisibility },
         )
     }
+}
+
+/**
+ * Process-block region registration (#36137). The unified non-user background-activity fold switch is a two-state
+ * control (hidden folds, pinned expands) and defaults hidden; the conversation canvas binds its control in a later
+ * phase. Only the leaf the server binds to Android is declared here, so the registry stays in exact parity.
+ */
+enum class MessageProcessBlock(
+    val id: UIPlacementID,
+    val defaultVisibility: UIPlacementVisibility = UIPlacementVisibility.Hidden,
+) {
+    BackgroundActivity(UIPlacementID("core/message.background-activity"));
+
+    companion object {
+        val region = UIPlacementRegion(
+            UIPlacementRegionID("core/message.process-blocks"), entries.mapTo(mutableSetOf()) { it.id },
+        )
+    }
+}
+
+/**
+ * Effective visibility of the background-activity fold leaf for [form], or null when the Hub does not advertise the
+ * leaf for Android (an older Hub). The chat fold prefers this governed value over the legacy
+ * `assistant.main_background_folded` boolean (#36137). This is a direct snapshot projection, not a shell action
+ * placement, so it needs no new governed host mount.
+ */
+fun UIPlacementSnapshot.backgroundActivityVisibility(form: UIPlacementFormFactor): UIPlacementVisibility? {
+    val projection = project(MessageProcessBlock.region, form)
+    if (projection.sourceOf(MessageProcessBlock.BackgroundActivity.id) == UIPlacementResolvedSource.Released) return null
+    return projection.entries.firstOrNull { it.id == MessageProcessBlock.BackgroundActivity.id }?.visibility
 }
 
 /** The accepted public layout is usable during a write. A read-only or unavailable Hub uses the native controls. */
@@ -66,7 +103,9 @@ class ChatActionPlacement internal constructor(
 ) {
     private val projection = snapshot?.project(region, form)
     private val entries = projection?.entries.orEmpty().associateBy { it.id }
-    val modelVariant = if (snapshot?.entryPresentation == true) {
+    val modelVariant = if (snapshot?.entryPresentation == true &&
+        projection?.sourceOf(ComposerTool.Model.id) != UIPlacementResolvedSource.Released
+    ) {
         ComposerModelVariant.entries.firstOrNull { it.id == entries[ComposerTool.Model.id]?.variant }
     } else null
 

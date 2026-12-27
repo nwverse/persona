@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -75,40 +74,109 @@ func TestCompactRecoveryDeliveryRetryAndRestart(t *testing.T) {
 }
 
 func TestCompactRecoverySummaryInstructionsReachRuntimes(t *testing.T) {
-	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
-	instructions := prompts.RenderCompactInstructions("zh-Hans")
-	n.state.put(id, sessionState{CompactInstructions: instructions})
-	if got := n.assistantCompactCommand(id); got != "/compact "+instructions {
-		t.Fatalf("Claude command: %q", got)
-	}
-	config := n.codexAssistantConfig("proc-test", []string{"persona"}, codexThreadOptions{compactPrompt: n.assistantCompactInstructions(id)})
-	if config["compact_prompt"] != instructions {
-		t.Fatalf("Codex compact prompt: %q", config["compact_prompt"])
-	}
+	const custom = "CUSTOM_COMPACT_RULES: keep open tasks and exact paths."
 
-	// External runtimes (e.g. Antigravity) also receive the aligned compact instructions.
-	rn, hub := runtimeNode(t)
-	assistantHub(hub)
-	rtID := agyAgent + "-" + id
-	cwd := filepath.Join(rn.home, ".persona", "assistant")
-	rn.state.put(rtID, sessionState{Launcher: agyAgent, Cwd: cwd, CompactInstructions: instructions})
-	host := dialAgyCompanionForStoppedTest(t, rn, rtID, time.Now().Add(-time.Minute))
-	var sent map[string]any
-	setRuntimeAnswer(host, func(method string, raw json.RawMessage) (any, error) {
-		if method == "session.send" {
-			if err := json.Unmarshal(raw, &sent); err != nil {
-				return nil, err
+	for _, tc := range []struct {
+		name           string
+		instructions   string
+		wantCommand    string
+		wantCodexKey   bool
+		wantCodexValue string
+	}{
+		{name: "default native compaction", instructions: "", wantCommand: "/compact", wantCodexKey: false},
+		{name: "custom instructions", instructions: custom, wantCommand: "/compact " + custom, wantCodexKey: true, wantCodexValue: custom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := assistantNode(t)
+			n.state.put(id, sessionState{CompactInstructions: tc.instructions})
+			if got := n.assistantCompactCommand(id); got != tc.wantCommand {
+				t.Fatalf("Claude command = %q, want %q", got, tc.wantCommand)
 			}
+			config := n.codexAssistantConfig("proc-test", []string{"persona"}, codexThreadOptions{compactPrompt: n.assistantCompactInstructions(id)})
+			gotPrompt, hasPrompt := config["compact_prompt"]
+			if hasPrompt != tc.wantCodexKey || (tc.wantCodexKey && gotPrompt != tc.wantCodexValue) {
+				t.Fatalf("Codex compact_prompt = (%v, %q), want (%v, %q)", hasPrompt, gotPrompt, tc.wantCodexKey, tc.wantCodexValue)
+			}
+
+			// External runtimes (e.g. Antigravity) receive the same bare or custom command.
+			rn, hub := runtimeNode(t)
+			assistantHub(hub)
+			rtID := agyAgent + "-" + id
+			cwd := filepath.Join(rn.home, ".persona", "assistant")
+			rn.state.put(rtID, sessionState{Launcher: agyAgent, Cwd: cwd, CompactInstructions: tc.instructions})
+			host := dialAgyCompanionForStoppedTest(t, rn, rtID, time.Now().Add(-time.Minute))
+			var sent map[string]any
+			setRuntimeAnswer(host, func(method string, raw json.RawMessage) (any, error) {
+				if method == "session.send" {
+					if err := json.Unmarshal(raw, &sent); err != nil {
+						return nil, err
+					}
+				}
+				return map[string]any{"ok": true}, nil
+			})
+			if err := rn.assistantCompactRuntime(context.Background(), rtID, false); err != nil {
+				t.Fatalf("assistantCompactRuntime: %v", err)
+			}
+			wantCompactOnly := tc.instructions != ""
+			if sent["text"] != tc.wantCommand || (sent["compact_only"] == true) != wantCompactOnly {
+				t.Fatalf("unexpected maintenance command: text=%q, compact_only=%v (want %v)", sent["text"], sent["compact_only"], wantCompactOnly)
+			}
+		})
+	}
+}
+
+func TestCompactInstructionsRollingUpgradeAndCacheClear(t *testing.T) {
+	const id = "11111111-2222-3333-4444-555555555555"
+	empty := ""
+	legacy := "LEGACY_HUB_TEMPLATE"
+
+	t.Run("empty hub instruction clears stale node cache", func(t *testing.T) {
+		n, _ := closeoutHookNode(t, func(method string, _ json.RawMessage) (any, error) {
+			if method != "assistant.context" {
+				return nil, &rpc.Error{Code: "unexpected", Message: method}
+			}
+			return contextAnswer{CompactProfile: compaction.Delivery(), CompactInstructions: &empty}, nil
+		})
+		n.state.put(id, sessionState{Launcher: "claude", Cwd: "/example", CompactProfile: compaction.Delivery(), CompactInstructions: "STALE_CACHED_4KB"})
+		if got := n.assistantCompactCommand(id); got != "/compact" {
+			t.Fatalf("command = %q, want bare /compact", got)
 		}
-		return map[string]any{"ok": true}, nil
+		st, _ := n.state.get(id)
+		if st.CompactInstructions != "" {
+			t.Fatalf("stale cached instruction was not cleared: %q", st.CompactInstructions)
+		}
+		config := n.codexAssistantConfig("proc-test", []string{"persona"}, codexThreadOptions{compactPrompt: n.assistantCompactInstructions(id)})
+		if _, ok := config["compact_prompt"]; ok {
+			t.Fatalf("Codex config unexpectedly kept compact_prompt: %+v", config)
+		}
 	})
-	if err := rn.assistantCompactRuntime(context.Background(), rtID, false); err != nil {
-		t.Fatalf("assistantCompactRuntime: %v", err)
-	}
-	if sent["text"] != "/compact "+instructions || sent["compact_only"] != true {
-		t.Fatalf("unexpected maintenance command: text=%q, compact_only=%v", sent["text"], sent["compact_only"])
-	}
+
+	t.Run("older hub omitting field keeps cached instruction", func(t *testing.T) {
+		n, _ := closeoutHookNode(t, func(method string, _ json.RawMessage) (any, error) {
+			if method != "assistant.context" {
+				return nil, &rpc.Error{Code: "unexpected", Message: method}
+			}
+			return contextAnswer{Text: "snapshot"}, nil
+		})
+		n.state.put(id, sessionState{Launcher: "claude", Cwd: "/example", CompactInstructions: "KEEP_CACHED"})
+		if got := n.assistantCompactCommand(id); got != "/compact KEEP_CACHED" {
+			t.Fatalf("command = %q, want cached instruction preserved", got)
+		}
+	})
+
+	t.Run("older hub sending legacy template still delivers it", func(t *testing.T) {
+		n, _ := closeoutHookNode(t, func(method string, _ json.RawMessage) (any, error) {
+			if method != "assistant.context" {
+				return nil, &rpc.Error{Code: "unexpected", Message: method}
+			}
+			return contextAnswer{CompactProfile: compaction.Delivery(), CompactInstructions: &legacy}, nil
+		})
+		n.state.put(id, sessionState{Launcher: "claude", Cwd: "/example"})
+		if got := n.assistantCompactCommand(id); got != "/compact "+legacy {
+			t.Fatalf("command = %q, want legacy hub template", got)
+		}
+	})
 }
 
 func TestCompactRecoveryDoesNotFetchIntentionallyOmittedContext(t *testing.T) {

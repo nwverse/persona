@@ -52,32 +52,55 @@ func testPrincipalOf(ctx context.Context) testPrincipal {
 
 // memSettingsStore is an in-memory settings store for tests.
 type memSettingsStore struct {
-	mu   sync.Mutex
-	vals map[string]json.RawMessage
+	mu               sync.Mutex
+	vals             map[string]json.RawMessage
+	checkCtx         bool
+	failPutRemaining int
+	putAttempts      int
+	bindingsReads    int
+	putErr           error
 }
 
 func newMemSettingsStore() *memSettingsStore {
 	return &memSettingsStore{vals: map[string]json.RawMessage{}}
 }
 
-func (s *memSettingsStore) Setting(_ context.Context, key string, out any) (bool, error) {
+func (s *memSettingsStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	s.mu.Lock()
+	if key == bindingsKey {
+		s.bindingsReads++
+	}
+	checkCtx := s.checkCtx
 	raw, ok := s.vals[key]
 	s.mu.Unlock()
+	if checkCtx && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	if !ok {
 		return false, nil
 	}
 	return true, json.Unmarshal(raw, out)
 }
 
-func (s *memSettingsStore) PutSetting(_ context.Context, key string, v any) error {
+func (s *memSettingsStore) PutSetting(ctx context.Context, key string, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.putAttempts++
+	if s.checkCtx && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if s.failPutRemaining > 0 {
+		s.failPutRemaining--
+		if s.putErr != nil {
+			return s.putErr
+		}
+		return context.DeadlineExceeded
+	}
 	s.vals[key] = raw
-	s.mu.Unlock()
 	return nil
 }
 
@@ -100,6 +123,7 @@ type memSyncStore struct {
 	seq       int64
 	commits   int
 	commitErr error
+	tenure    larksyncwire.Tenure // zero: the sync never changed hands
 }
 
 func newMemSyncStore(now func() time.Time) *memSyncStore {
@@ -113,6 +137,29 @@ func newMemSyncStore(now func() time.Time) *memSyncStore {
 
 var _ larksyncwire.Store = (*memSyncStore)(nil)
 
+func (s *memSyncStore) LarkSyncTenure(context.Context) (larksyncwire.Tenure, error) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	return s.tenureLocked(), nil
+}
+
+func (s *memSyncStore) tenureLocked() larksyncwire.Tenure {
+	if s.tenure == (larksyncwire.Tenure{}) {
+		return larksyncwire.FirstTenure()
+	}
+	return s.tenure
+}
+
+func (s *memSyncStore) refuses(held larksyncwire.Tenure) bool {
+	return held != s.tenureLocked() || held.Owner != larksyncwire.OwnerBuiltin
+}
+
+func (s *memSyncStore) changeOwner(to larksyncwire.Owner) {
+	s.lmu.Lock()
+	defer s.lmu.Unlock()
+	s.tenure = larksyncwire.Tenure{Owner: to, Generation: s.tenureLocked().Generation + 1}
+}
+
 func (s *memSyncStore) LarkSyncCursors(_ context.Context, binding string) (map[string]string, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
@@ -123,9 +170,12 @@ func (s *memSyncStore) LarkSyncCursors(_ context.Context, binding string) (map[s
 	return out, nil
 }
 
-func (s *memSyncStore) DeleteLarkSyncCursors(_ context.Context, binding string) error {
+func (s *memSyncStore) DeleteLarkSyncCursors(_ context.Context, held larksyncwire.Tenure, binding string) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
+	if s.refuses(held) {
+		return larksyncwire.ErrNotOwner
+	}
 	delete(s.cursors, binding)
 	return nil
 }
@@ -142,9 +192,12 @@ func (s *memSyncStore) LarkSyncIndex(_ context.Context, keys []string) (map[stri
 	return out, nil
 }
 
-func (s *memSyncStore) CommitLarkSyncRun(_ context.Context, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []larksyncwire.OutboxRow) error {
+func (s *memSyncStore) CommitLarkSyncRun(_ context.Context, held larksyncwire.Tenure, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []larksyncwire.OutboxRow) error {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
+	if s.refuses(held) {
+		return larksyncwire.ErrNotOwner
+	}
 	if s.commitErr != nil {
 		return s.commitErr
 	}
@@ -202,9 +255,12 @@ func (s *memSyncStore) LarkSyncDocsSince(_ context.Context, since time.Time) ([]
 	return out, nil
 }
 
-func (s *memSyncStore) PruneLarkSyncOutbox(_ context.Context, before time.Time) (int64, error) {
+func (s *memSyncStore) PruneLarkSyncOutbox(_ context.Context, held larksyncwire.Tenure, before time.Time) (int64, error) {
 	s.lmu.Lock()
 	defer s.lmu.Unlock()
+	if s.refuses(held) {
+		return 0, larksyncwire.ErrNotOwner
+	}
 	n := len(s.outbox)
 	s.outbox = slices.DeleteFunc(s.outbox, func(o larksyncwire.OutboxRow) bool { return o.CreatedAt.Before(before) })
 	return int64(n - len(s.outbox)), nil
@@ -274,17 +330,22 @@ func (r *fakeRegistrar) lastBegin(t *testing.T) larksyncwire.RegisterOptions {
 
 // fakeUserAuth is the user OAuth fake.
 type fakeUserAuth struct {
-	mu         sync.Mutex
-	now        func() time.Time
-	refreshes  atomic.Int32
-	refresh    func(app larksyncwire.App, refreshToken string) (larksyncwire.Token, error)
-	configure  larksyncwire.RedirectReport
-	configured []string
-	deviceErr  error
-	devicePoll []larksyncwire.DevicePoll
-	exchange   map[string]larksyncwire.Token
-	exchanged  []string
-	authorized []larksyncwire.AuthRequest
+	mu               sync.Mutex
+	now              func() time.Time
+	refreshes        atomic.Int32
+	refresh          func(app larksyncwire.App, refreshToken string) (larksyncwire.Token, error)
+	refreshCtx       func(ctx context.Context, app larksyncwire.App, refreshToken string) (larksyncwire.Token, error)
+	configure        larksyncwire.RedirectReport
+	configured       []string
+	configuredScopes []string
+	scopesListed     atomic.Int32
+	openedScopes     []string
+	scopeListErr     error
+	deviceErr        error
+	devicePoll       []larksyncwire.DevicePoll
+	exchange         map[string]larksyncwire.Token
+	exchanged        []string
+	authorized       []larksyncwire.AuthRequest
 }
 
 func (f *fakeUserAuth) AuthorizeURL(r larksyncwire.AuthRequest) string {
@@ -305,11 +366,15 @@ func (f *fakeUserAuth) Exchange(_ context.Context, _ larksyncwire.App, code, red
 	return tok, nil
 }
 
-func (f *fakeUserAuth) Refresh(_ context.Context, app larksyncwire.App, refreshToken string) (larksyncwire.Token, error) {
+func (f *fakeUserAuth) Refresh(ctx context.Context, app larksyncwire.App, refreshToken string) (larksyncwire.Token, error) {
 	f.refreshes.Add(1)
 	f.mu.Lock()
+	fnCtx := f.refreshCtx
 	fn := f.refresh
 	f.mu.Unlock()
+	if fnCtx != nil {
+		return fnCtx(ctx, app, refreshToken)
+	}
 	if fn != nil {
 		return fn(app, refreshToken)
 	}
@@ -341,10 +406,18 @@ func (f *fakeUserAuth) DevicePoll(_ context.Context, _ larksyncwire.App, deviceC
 	return p, nil
 }
 
-func (f *fakeUserAuth) ConfigureRedirect(_ context.Context, app larksyncwire.App, redirectURI string, _ []string) larksyncwire.RedirectReport {
+func (f *fakeUserAuth) GrantedUserScopes(context.Context, larksyncwire.App) ([]string, error) {
+	f.scopesListed.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.openedScopes, f.scopeListErr
+}
+
+func (f *fakeUserAuth) ConfigureRedirect(_ context.Context, app larksyncwire.App, redirectURI string, scopes []string) larksyncwire.RedirectReport {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.configured = append(f.configured, app.AppID+" "+redirectURI)
+	f.configuredScopes = scopes
 	return f.configure
 }
 

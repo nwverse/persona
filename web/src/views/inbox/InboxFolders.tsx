@@ -2,7 +2,8 @@
 // picked, the folders under it as chips), "Move to folder…" from an item's menu, and the folder settings from the ⋯
 // menu (the model files items when on; the user's folder rules guide it).
 import { useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
-import { moveToFolder, useInbox, type InboxItem } from "../../lib/inbox";
+import { useInbox, type InboxItem } from "../../lib/inbox";
+import { moveToFolder } from "../../lib/inbox-writes";
 import { childFolders, folderCrumbs, knownFolders, normalizeFolder, saveFolderSettings, unfiledCount, UNFILED, useFolderSettings } from "../../lib/inbox-folders";
 import { errorText } from "../../lib/api";
 import { composing } from "../../lib/send-history";
@@ -133,7 +134,6 @@ export function MoveFolderDialog({ item, onClose }: { item: InboxItem; onClose: 
     <Dialog open onClose={onClose} title={t("inbox-folders.move_title")} width={420}
       footer={
         <>
-          {/* cancels the move-to-folder dialog */}
           <Button tone="quiet" onClick={onClose}>{t("common.cancel")}</Button>
           {/* confirms the destination in the move-to-folder dialog */}
           <Button tone="primary" icon="folder" busy={busy} disabled={!path} onClick={() => void move(path)}>{t("inbox-folders.move")}</Button>
@@ -163,7 +163,7 @@ export function MoveFolderDialog({ item, onClose }: { item: InboxItem; onClose: 
       <div className="mt-3 flex flex-wrap gap-1.5 border-t border-line pt-3">
         {/* restores automatic filing for this item */}
         <Button tone="secondary" icon="sparkles" disabled={busy || (!item.folder_by && !item.folder)} onClick={() => void move(null)}>{t("inbox-folders.auto")}</Button>
-        {/* removes the current folder in the move-to-folder dialog */}
+        {/* An empty path keeps this item unfiled. Only null restores automatic filing. */}
         <Button tone="secondary" icon="x" disabled={busy || (item.folder_by === "user" && !item.folder)} onClick={() => void move("")}>{t("inbox-folders.none")}</Button>
       </div>
     </Dialog>
@@ -200,9 +200,7 @@ export function FolderSettingsDialog({ onClose }: { onClose: () => void }) {
     <Dialog open onClose={onClose} title={t("inbox-folders.settings_title")} width={460}
       footer={
         <>
-          {/* cancels the folder settings dialog */}
           <Button tone="quiet" onClick={onClose}>{t("common.cancel")}</Button>
-          {/* saves the folder settings dialog */}
           <Button tone="primary" busy={busy} disabled={!settings} onClick={() => void save()}>{t("common.save")}</Button>
         </>
       }>

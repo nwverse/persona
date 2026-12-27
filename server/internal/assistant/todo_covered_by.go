@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/watchstall"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -27,29 +28,7 @@ const (
 	coveredByWakesKey = "assistant.covered_by_wakes"
 )
 
-// coveredByWakeMarker is the durable idempotency record for one source/target terminal generation.
-type coveredByWakeMarker struct {
-	Key    string    `json:"key"`
-	At     time.Time `json:"at"`
-	Target string    `json:"target,omitempty"`
-}
-
-// coveredByTargetState classifies the covering task at registration and at terminal evaluation.
-type coveredByTargetState struct {
-	todo      Todo
-	terminal  bool
-	cancelled bool
-	hasAgent  bool
-}
-
-// coveredByError is a refused cover registration; its message is shown to the supervisor model.
-type coveredByError struct{ msg string }
-
-func (e *coveredByError) Error() string { return e.msg }
-
-func coveredByValidationError(format string, args ...any) error {
-	return &coveredByError{msg: fmt.Sprintf(format, args...)}
-}
+type coveredByWakeMarker = db.CoveredByWakeMarker
 
 // validateCoveredByTarget checks a task_review covered_by_todo_id argument against current state. The target must
 // exist, differ from the source and be open (not done, cancelled or start-failed). A live Agent is expected in the
@@ -58,29 +37,29 @@ func coveredByValidationError(format string, args ...any) error {
 func (s *Service) validateCoveredByTarget(sourceID, targetID string) (Todo, error) {
 	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
-		return Todo{}, coveredByValidationError("covered_by_todo_id requires a task id")
+		return Todo{}, fmt.Errorf("covered_by_todo_id requires a task id")
 	}
 	if targetID == sourceID {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q must name another task, not the task being reviewed", targetID)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q must name another task, not the task being reviewed", targetID)
 	}
 	target, ok := s.todoNow(targetID)
 	if !ok {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q does not exist", targetID)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q does not exist", targetID)
 	}
 	if target.DoneAt != nil || target.Cancelled() || target.StartError != "" {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q (%q) is already closed; name an open task that is carrying the remaining work", targetID, target.Title)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) is already closed; name an open task that is carrying the remaining work", targetID, target.Title)
 	}
 	// The product case is work actually being carried by another task with a live Agent binding. A task with no
 	// unreleased Agent is not "in progress"; the supervisor should start/continue it first.
 	if !todoHasActiveAgent(target) {
-		return Todo{}, coveredByValidationError("covered_by_todo_id %q (%q) has no active Agent; start or continue that task before registering it as covering work", targetID, target.Title)
+		return Todo{}, fmt.Errorf("covered_by_todo_id %q (%q) has no active Agent; start or continue that task before registering it as covering work", targetID, target.Title)
 	}
 	// Refuse a cycle A -> B -> ... -> A through existing edges.
 	seen := map[string]bool{sourceID: true}
 	cur := targetID
 	for cur != "" {
 		if seen[cur] {
-			return Todo{}, coveredByValidationError("covered_by relation would cycle through task %q", cur)
+			return Todo{}, fmt.Errorf("covered_by relation would cycle through task %q", cur)
 		}
 		seen[cur] = true
 		next, ok := s.todoNow(cur)
@@ -94,8 +73,17 @@ func (s *Service) validateCoveredByTarget(sourceID, targetID string) (Todo, erro
 
 // coveredByRegistration is the resolved argument for one review call.
 type coveredByRegistration struct {
-	targetID string
-	target   Todo
+	targetID    string
+	target      Todo
+	fingerprint string
+}
+
+func coveredByScopeFingerprint(target Todo) string {
+	var dw []string
+	if target.Supervision != nil {
+		dw = target.Supervision.DoneWhen
+	}
+	return db.CoveredByScopeFingerprint(target.Title, target.Notes, dw)
 }
 
 // resolveCoveredByRegistration enforces the feature gate and the target rules for a review call. It returns a zero
@@ -110,44 +98,8 @@ func (s *Service) resolveCoveredByRegistration(ctx context.Context, sourceID, id
 	if err != nil {
 		return coveredByRegistration{}, err
 	}
-	return coveredByRegistration{targetID: id, target: target}, nil
+	return coveredByRegistration{targetID: id, target: target, fingerprint: coveredByScopeFingerprint(target)}, nil
 }
-
-// todoCoveredByStore is the narrow Postgres capability for the covered-by column (#31238).
-type todoCoveredByStore interface {
-	SetTodoCoveredBy(ctx context.Context, id, target string, at time.Time) (*db.TodoRow, error)
-}
-
-// persistCoveredBy stores the edge on the source row and updates the in-memory copy. It is called after the review
-// ledger/closure write so the relation column never races the terminal update.
-func (s *Service) persistCoveredBy(ctx context.Context, sourceID, targetID string) error {
-	targetID = strings.TrimSpace(targetID)
-	if sourceID == "" || targetID == "" {
-		return nil
-	}
-	now := time.Now().UTC()
-	if st, ok := s.store().(todoCoveredByStore); ok {
-		row, err := st.SetTodoCoveredBy(ctx, sourceID, targetID, now)
-		if err != nil {
-			return err
-		}
-		s.setTodoRow(sourceID, *row, nil)
-		return nil
-	}
-	// Storeless / in-memory test path: update memory directly.
-	s.todos.mu.Lock()
-	if t := s.todos.todos[sourceID]; t != nil {
-		t.CoveredBy = targetID
-		t.UpdatedAt = now
-	}
-	s.todos.mu.Unlock()
-	return nil
-}
-
-// clearCoveredBy removes a stale edge when a review explicitly registers an empty cover? The tool has no clear
-// argument in the first slice; reopening a covered source keeps the edge for the look-back history. Reserved for the
-// settings/UI path.
-var _ = sort.Strings
 
 // coveredBySources returns open-or-closed source tasks whose covered_by names targetID.
 func (s *Service) coveredBySources(targetID string) []Todo {
@@ -188,13 +140,13 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 	if len(sources) == 0 {
 		return
 	}
-	outcome := coveredByTerminalOutcome(target)
+	outcome := watchstall.TerminalOutcome(target.Cancelled(), target.StartError != "")
 	generation := outcome
 	if target.ReopenedAt != nil && !target.ReopenedAt.IsZero() {
 		generation += "@reopen:" + target.ReopenedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
 	for _, src := range sources {
-		markerKey := "covered_by:" + targetID + ":" + generation + ":source:" + src.ID
+		markerKey := watchstall.TerminalMarkerKey(targetID, generation, src.ID)
 		recorded, err := s.coveredByWakeRecorded(ctx, src.ID, markerKey)
 		if err != nil {
 			s.logf("covered_by: load wake marker for %s: %v", src.ID, err)
@@ -214,56 +166,64 @@ func (s *Service) evaluateCoveredByForTarget(ctx context.Context, targetID strin
 	}
 }
 
-func coveredByTerminalOutcome(t Todo) string {
-	switch {
-	case t.Cancelled():
-		return "cancelled"
-	case t.StartError != "":
-		return "start_failed"
-	default:
-		return "done"
+type coveredByDoneSignal = db.CoveredByDoneSignal
+
+func coveredByParkChainStart(t Todo) (time.Time, bool) {
+	if t.Supervision == nil || t.Supervision.parking() == nil {
+		return time.Time{}, false
+	}
+	steps := make([]watchstall.ParkStep, len(t.Supervision.Reviews))
+	for i, r := range t.Supervision.Reviews {
+		steps[i] = watchstall.NewParkStep(r.At, r.Verdict == reviewParked)
+	}
+	return watchstall.ContinuousParkStart(steps), true
+}
+
+// evaluateCoveredByHealthForTarget is the F4 periodic backstop: a long non-terminal stall owes one durable health revisit per episode; terminal stays with evaluateCoveredByForTarget.
+func (s *Service) evaluateCoveredByHealthForTarget(ctx context.Context, targetID string, now time.Time) {
+	if s == nil || targetID == "" || s.ensureTodosLoaded(ctx) != nil {
+		return
+	}
+	target, ok := s.todoNow(targetID)
+	if !ok || target.DoneAt != nil || target.Cancelled() || target.StartError != "" {
+		return
+	}
+	sources := s.coveredBySources(targetID)
+	if len(sources) == 0 {
+		return
+	}
+	parkAt, parked := coveredByParkChainStart(target)
+	ids := make([]string, len(sources))
+	for i, src := range sources {
+		ids[i] = src.ID
+	}
+	plans := watchstall.PlansForSources(targetID, staleTodoBaseline(target), parkAt, now, parked, false, ids,
+		func(key string) bool {
+			recorded, err := s.coveredByWakeRecorded(ctx, "", key)
+			if err != nil {
+				s.logf("covered_by: load health marker %s: %v", key, err)
+				return true
+			}
+			return recorded
+		}, watchstall.DefaultHealthAfter)
+	for _, p := range plans {
+		src, ok := s.todoNow(p.SourceID())
+		if !ok || watchstall.SourceGone(src.DoneAt != nil, src.failedStart()) {
+			continue
+		}
+		g := superviseSignal{Todo: src.ID, Kind: sigCoveredByDone, Key: p.Key(), To: s.coveredByLookbackRecipient(ctx, src),
+			CoveredByDone: &coveredByDoneSignal{TargetID: targetID, HealthReason: p.Reason(), HealthHours: p.Hours()}}
+		if err := s.enqueueTodoWake(ctx, g); err != nil {
+			s.logf("covered_by: queue health revisit for source %s: %v", src.ID, err)
+			continue
+		}
+		_ = s.recordCoveredByWake(ctx, src.ID, coveredByWakeMarker{Key: p.Key(), Target: targetID, At: now})
 	}
 }
 
-// coveredByDoneSignal is the structured payload of a sigCoveredByDone wake, persisted with the digest signal.
-type coveredByDoneSignal struct {
-	TargetID string `json:"target_id"`
-	Outcome  string `json:"outcome"`
-}
-
-// coveredByParkAnswer is the task_review tool result for a covered-by park. It states the relation and the look-back
-// guarantee instead of the clock-based parked wording.
-func coveredByParkAnswer(sourceID string, target Todo) string {
-	return fmt.Sprintf("Task %s is recorded as covered by task %s (%q): it stays open but waits on that task's terminal state, "+
-		"not a clock, and no postponement consent card is sent. When %s closes or is cancelled, you get one look-back "+
-		"supervision message to confirm the remaining work is done or hand out the gap. If %s is no longer carrying it, "+
-		"review again with rework/accepted or change the cover.", sourceID, target.ID, target.Title, target.ID, target.ID)
-}
-
-// coveredByLookbackRecipient resolves the conversation that registered the cover: the source ledger's supervisor,
-// then its origin, then the main conversation. Never the background supervisor for a user-facing reminder.
 func (s *Service) coveredByLookbackRecipient(ctx context.Context, src Todo) string {
 	cfg := s.settings(ctx)
-	if sup := supervisorOf(src); sup != "" && sup != cfg.BackgroundSupervisor {
-		if s.isLeaderRef(sup) {
-			return "" // leader Agent: route to it
-		}
-		if sup == cfg.Main || s.supervisionRoleOf(ctx, sup).IsLeader() {
-			return sup
-		}
-		if m := s.directionMachine(ctx, cfg, sup); m != "" {
-			if c, ok := s.session(ctx, m, sup); ok && c.Assistant {
-				return sup
-			}
-		}
-		if sup != "" {
-			return sup
-		}
-	}
-	if src.Origin != "" && src.Origin != cfg.BackgroundSupervisor {
-		return src.Origin
-	}
-	return cfg.Main
+	return watchstall.Recipient(supervisorOf(src), src.Origin, cfg.BackgroundSupervisor, cfg.Main, s.isLeaderRef(supervisorOf(src)))
 }
 
 // ---- durable idempotency markers (same KV pattern as parent closeout) ----
@@ -329,52 +289,47 @@ func (s *Service) sweepCoveredByLookbacks(ctx context.Context) {
 		}
 	}
 	s.todos.mu.RUnlock()
+	now := time.Now().UTC()
 	for id := range targets {
 		s.evaluateCoveredByForTarget(ctx, id)
+		s.evaluateCoveredByHealthForTarget(ctx, id, now)
 	}
 }
 
-// coveredByDoneDigestEntry builds the supervision entry for a covered_by_done signal, revalidating the terminal
-// target and the marker key at delivery time.
+// coveredByDoneDigestEntry builds the covered_by family entry; the component classifies terminal vs health.
 func (s *Service) coveredByDoneDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
 	src, ok := s.todoNow(g.Todo)
-	if !ok {
+	if !ok || watchstall.SourceGone(src.DoneAt != nil, src.failedStart()) {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	targetID := ""
+	targetID, healthReason, healthHours := "", "", 0
 	if g.CoveredByDone != nil {
-		targetID = g.CoveredByDone.TargetID
+		targetID, healthReason, healthHours = g.CoveredByDone.TargetID, g.CoveredByDone.HealthReason, g.CoveredByDone.HealthHours
 	}
 	if targetID == "" {
-		// Older in-memory signals or sweeps: derive from the source's stored relation.
-		targetID = strings.TrimSpace(src.CoveredBy)
+		targetID = strings.TrimSpace(src.CoveredBy) // older signals derive the relation
 	}
 	target, exists := s.todoNow(targetID)
 	if !exists {
 		return prompts.SuperviseEntry{}, false, false
 	}
-	if !(target.DoneAt != nil || target.Cancelled() || target.StartError != "") {
-		return prompts.SuperviseEntry{}, false, true // transient: retry on a later sweep
-	}
 	lang := answerLanguage(string(s.botLang(ctx)))
 	if g.To == "" && src.Supervision != nil && s.isLeaderRef(src.Supervision.Supervisor) {
 		lang = "English"
 	}
-	text := prompts.RenderCoveredByDoneWake(prompts.CoveredByDoneWake{
-		Language:    lang,
-		SourceID:    src.ID,
-		SourceTitle: src.Title,
-		TargetID:    target.ID,
-		TargetTitle: target.Title,
-		Outcome:     coveredByTerminalOutcome(target),
-	})
 	var doneWhen []string
 	if src.Supervision != nil {
 		doneWhen = src.Supervision.DoneWhen
 	}
-	e := prompts.SuperviseEntry{
-		ID: src.ID, Title: src.Title, Kind: sigCoveredByDone, DoneWhen: doneWhen,
-		Link: todoLink(web, src.ID), Quiet: src.Quiet, CoveredByDone: text,
+	now := time.Now().UTC()
+	parkAt, parked := coveredByParkChainStart(target)
+	e, ok, retry := watchstall.EntryForSignal(lang, src.ID, src.Title, target.ID, target.Title,
+		healthReason, healthHours, watchstall.EpisodeFromMarkerKey(g.Key), staleTodoBaseline(target), parkAt, parked,
+		target.DoneAt != nil || target.Cancelled() || target.StartError != "",
+		watchstall.TerminalOutcome(target.Cancelled(), target.StartError != ""),
+		doneWhen, todoLink(web, src.ID), src.Quiet, now)
+	if !ok {
+		return prompts.SuperviseEntry{}, false, retry
 	}
 	s.setEntryTaskContext(ctx, src, web, &e)
 	return e, true, false

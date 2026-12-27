@@ -19,8 +19,10 @@ import {
   type HubUpgradeSeverity,
   type HubUpgradeStatus,
 } from "../../lib/hub-update";
+import type { PausedFeature } from "../../lib/update-pauses";
 import { Button, cx, Dialog, Spinner } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
+import { PausedFeatures } from "./HandoffReviewCard";
 import { Pill } from "./SettingsParts";
 
 type ActivePhase = Exclude<HubUpgradePhase, "recovery_blocked">;
@@ -193,6 +195,11 @@ export function hasHubUpgradeDisplay(upgrade?: HubUpgradeStatus): boolean {
 /** Whether the Hub is fenced in recovery_blocked and cannot automatically roll back or apply updates. */
 export function isRecoveryBlocked(upgrade?: HubUpgradeStatus): boolean {
   return upgrade?.attempt?.phase === "recovery_blocked";
+}
+
+/** Whether upgrade checks report that the initiating client itself will become incompatible after upgrading. */
+export function hasInitiatingClientIncompatibility(upgrade?: HubUpgradeStatus): boolean {
+  return (upgrade?.checks ?? []).some((check) => check.affected?.includes("initiating_client"));
 }
 
 /** Checks that block installing the selected candidate. */
@@ -670,6 +677,7 @@ export function ClientCompatConfirmDialog({
   loadingDetails,
   starting,
   notice,
+  pauses = [],
   onClose,
   onRefresh,
   onConfirm,
@@ -680,10 +688,13 @@ export function ClientCompatConfirmDialog({
   loadingDetails?: boolean;
   starting?: boolean;
   notice?: string;
+  /** Features in use that stop after this update: only said here, never a reason to refuse. */
+  pauses?: readonly PausedFeature[];
   onClose: () => void;
   onRefresh: () => void;
   onConfirm: () => void;
 }) {
+  const selfLockout = hasInitiatingClientIncompatibility(upgrade);
   return (
     <Dialog
       open={open}
@@ -708,6 +719,23 @@ export function ClientCompatConfirmDialog({
       }
     >
       <div data-upgrade-client-confirm="" className="space-y-3">
+        {selfLockout && (
+          <div
+            role="alert"
+            data-upgrade-self-lockout=""
+            className="flex items-start gap-2.5 rounded-control bg-danger-wash px-3 py-2.5 text-ink"
+          >
+            <Icon name="shieldAlert" size={15} className="mt-0.5 shrink-0 text-red" />
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="text-meta font-semibold leading-snug break-words text-red">
+                {t("settings-hubsettings.upgrade_confirm_self_lockout_title")}
+              </p>
+              <p className="text-label leading-relaxed break-words text-ink">
+                {t("settings-hubsettings.upgrade_confirm_self_lockout_body")}
+              </p>
+            </div>
+          </div>
+        )}
         <div className="flex items-start gap-2.5 rounded-control bg-orange-tint px-3 py-2.5">
           <Icon name="warning" size={15} className="mt-0.5 shrink-0 text-orange" />
           <p className="min-w-0 flex-1 text-label leading-relaxed break-words text-ink-2">
@@ -741,6 +769,7 @@ export function ClientCompatConfirmDialog({
             </Button>
           </div>
         )}
+        <PausedFeatures features={pauses} />
         <p className="text-label leading-relaxed break-words text-ink-3">
           {t("settings-hubsettings.upgrade_confirm_clients_consequence")}
         </p>

@@ -38,7 +38,13 @@ class HubChatTransport internal constructor(
     private val sessionsSearch: () -> Boolean = { false },
     private val agentSessionArchives: () -> Boolean = { false },
     private val snapshotPageBytes: Long = 16L shl 20,
+    /** Whether the app draws a reply's HTML pages; otherwise the hub names them in the reply's words. */
+    drawsPages: Boolean = false,
 ) : ChatTransport {
+    // Said on every read of items and not only in the socket's hello: a read may reach the hub first, and what it brings is kept.
+    internal val itemFeatures = mapOf("X-Persona-Features" to
+        if (drawsPages) ExtensionHubCapability.TOOL_VIEWS + "," + VisualizationsFeature else ExtensionHubCapability.TOOL_VIEWS)
+
     constructor(connection: OkHttpHubConnection) : this(
         { path, method, body, headers -> connection.request(path, method, body, headers) },
         { timeout -> withTimeoutOrNull(timeout) { connection.state.first { it == ConnectionState.Online } } != null },
@@ -47,6 +53,7 @@ class HubChatTransport internal constructor(
         spaceOrder = { SESSIONS_SPACE_ORDER in connection.serverFeatures.value },
         sessionsSearch = { SESSIONS_SEARCH_FEATURE in connection.serverFeatures.value },
         agentSessionArchives = { AgentArchives.FEATURE in connection.serverFeatures.value },
+        drawsPages = VisualizationsFeature in connection.clientFeatures,
     )
 
     /** Fixed origins are only available to tests in this module. */
@@ -183,26 +190,13 @@ class HubChatTransport internal constructor(
 
     override suspend fun items(session: SessionKey, query: ItemsQuery): ItemsResponse {
         val url = path("sessions", session.machineId, session.sessionId, "items").apply {
-            addQueryParameter("lazy_images", "1")
-            when {
-                query.afterSeq != null -> addQueryParameter("after_seq", query.afterSeq.toString())
-                query.fromSeq != null -> {
-                    addQueryParameter("from_seq", query.fromSeq.toString())
-                    addQueryParameter("through_seq", query.throughSeq.toString())
-                    query.history?.let { addQueryParameter("history", it) }
-                }
-                else -> {
-                    addQueryParameter("turns", "2")
-                    addQueryParameter("fold_work", "1")
-                    query.beforeSeq?.let { addQueryParameter("before_seq", it.toString()) }
-                }
-            }
+            itemsQueryParameters(query).forEach { (name, value) -> addQueryParameter(name, value) }
         }.build()
-        return try { getPage(url.encodedPath + "?" + url.encodedQuery, ToolViewsHeader) }
+        return try { getPage(url.encodedPath + "?" + url.encodedQuery, itemFeatures) }
         catch (failure: HubFailure) {
             if (failure.code != PAGE_TOO_LARGE) throw failure
             val one = url.newBuilder().removeAllQueryParameters("turns").setQueryParameter("limit", "1").build()
-            getPage(one.encodedPath + "?" + one.encodedQuery, ToolViewsHeader)
+            getPage(one.encodedPath + "?" + one.encodedQuery, itemFeatures)
         }
     }
 
@@ -333,8 +327,12 @@ class HubChatTransport internal constructor(
         request(api("sessions", session.machineId, session.sessionId, "items", itemId, "image"), "GET", null)
             .use { it.body!!.bytes() }
 
+    override suspend fun visualization(session: SessionKey, itemId: String): String =
+        send(api("sessions", session.machineId, session.sessionId, "items", itemId, "visualization"), "GET", null, emptyMap())
+            .use { it.body!!.string() }
+
     override suspend fun fullItem(session: SessionKey, itemId: String): Item =
-        get(api("sessions", session.machineId, session.sessionId, "items", itemId, "full"), ToolViewsHeader)
+        get(api("sessions", session.machineId, session.sessionId, "items", itemId, "full"), itemFeatures)
 
     override suspend fun branch(session: SessionKey, branchId: String): ConversationBranch {
         require(session.machineId.isNotBlank() && session.sessionId.isNotBlank() && branchId.isNotBlank())
@@ -342,7 +340,7 @@ class HubChatTransport internal constructor(
             .addQueryParameter("fold_work", "1")
             .addQueryParameter("lazy_images", "1")
             .build()
-        return send(url.encodedPath + "?" + url.encodedQuery, "GET", null, ToolViewsHeader).use { response ->
+        return send(url.encodedPath + "?" + url.encodedQuery, "GET", null, itemFeatures).use { response ->
             if (!response.isSuccessful) throw HubFailure.from(response)
             try { JsonCodec.decodeFromString<ConversationBranch>(response.body!!.string()) }
             catch (error: Exception) { throw HubFailure(HubError.Protocol, retryable = false, cause = error) }
@@ -351,7 +349,36 @@ class HubChatTransport internal constructor(
 
     companion object {
         private const val PAGE_TOO_LARGE = "snapshot_page_too_large"
-        private val ToolViewsHeader = mapOf("X-Persona-Features" to ExtensionHubCapability.TOOL_VIEWS)
+
+        /**
+         * Ordered `/items` query parameters for [query] (#35466). The order is part of the wire contract asserted by the
+         * routing tests; keeping it a pure list lets the fold flags be unit-tested without a server.
+         */
+        internal fun itemsQueryParameters(query: ItemsQuery): List<Pair<String, String>> = buildList {
+            add("lazy_images" to "1")
+            when {
+                query.afterSeq != null -> add("after_seq" to query.afterSeq.toString())
+                query.fromSeq != null -> {
+                    add("from_seq" to query.fromSeq.toString())
+                    add("through_seq" to query.throughSeq.toString())
+                    query.history?.let { add("history" to it) }
+                    // Expanding a server background fold asks the hub to keep inner work folded (#35466).
+                    if (query.foldWork) add("fold_work" to "1")
+                }
+                else -> {
+                    add("turns" to "2")
+                    add("fold_work" to "1")
+                    if (query.timelineMeta) add("timeline_meta" to "1")
+                    val foldClasses = query.foldClasses
+                    when {
+                        !foldClasses.isNullOrEmpty() ->
+                            add("fold_classes" to foldClasses.map { it.raw }.sorted().joinToString(","))
+                        foldClasses == null && query.foldBackground -> add("fold_background" to "1")
+                    }
+                    query.beforeSeq?.let { add("before_seq" to it.toString()) }
+                }
+            }
+        }
         private val MODE_CHANGE_KINDS = setOf("set", "restart_done", "restart_failed", "restart_dropped")
         const val OP_ID_HEADER = "X-Persona-Op-Id"
         const val RESOLVE_RETRY_MILLIS = 60_000L

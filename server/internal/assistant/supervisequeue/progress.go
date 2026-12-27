@@ -33,8 +33,8 @@ func NormalizeProgress(a assistantwire.LeaderProgressInput, at time.Time) (assis
 	p := assistantwire.LeaderProgressSnapshot{Reached: textfmt.Clip(textfmt.OneLine(a.Reached), progressPartMost), Doing: textfmt.Clip(textfmt.OneLine(a.Doing), progressPartMost),
 		NeedsYou: textfmt.Clip(textfmt.OneLine(a.NeedsYou), progressPartMost), At: at}
 	for _, l := range a.Links {
-		if l = strings.TrimSpace(l); l != "" && !slices.Contains(p.Links, l) && len(p.Links) < progressLinksMost {
-			p.Links = append(p.Links, textfmt.Clip(l, 500))
+		if l = textfmt.Clip(strings.TrimSpace(l), 500); l != "" && !slices.Contains(p.Links, l) && len(p.Links) < progressLinksMost {
+			p.Links = append(p.Links, l)
 		}
 	}
 	if p.Reached == "" && p.Doing == "" && p.NeedsYou == "" {
@@ -60,9 +60,9 @@ func ProgressEvent(p assistantwire.LeaderProgressSnapshot, l i18n.Lang, lead, sl
 	}
 	if slug != "" {
 		ev.Scope, ev.SpaceSlug = "space", slug
-		if private {
-			ev.Text, ev.Link, ev.Reached, ev.Doing, ev.NeedsYou, ev.Links = ev.Kind, "", "", "", "", nil
-		}
+	}
+	if private { // a direction seat has no slug and is private by its conversation's space (#35196)
+		ev.Text, ev.Link, ev.Reached, ev.Doing, ev.NeedsYou, ev.Links = ev.Kind, "", "", "", "", nil
 	}
 	return ev
 }

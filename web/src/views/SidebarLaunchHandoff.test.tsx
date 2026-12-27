@@ -3,6 +3,7 @@
 // "Starting" placeholder directly into "Working" without briefly flashing/counting into "Done unread" ("完成未看")
 // in the "Not on a to-do" group.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -31,7 +32,7 @@ vi.hoisted(() => {
 import { deliverLaunch, launchAgent } from "../lib/new-agent";
 import { connect, flushPushes, getState, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -65,6 +66,7 @@ const startingSection = () => [...host.querySelectorAll("[data-sidebar-group-hea
 beforeEach(() => {
   (globalThis as unknown as { __socks: Sock[] }).__socks.length = 0;
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   localStorage.setItem("persona.token", "tok");
   reset();
   host = document.createElement("div");

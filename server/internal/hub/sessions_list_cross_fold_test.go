@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 // crossFoldRoots is where the paged index folds each of box's rows: "mac/<root>" for a row folded under a mac
@@ -12,9 +13,9 @@ func crossFoldRoots(t *testing.T, h *Hub, box *Machine) map[string]string {
 	t.Helper()
 	var ids []string
 	for _, s := range box.keptSessions() {
-		ids = append(ids, runtimeListID("box", s.SessionID))
+		ids = append(ids, sessionlist.ListID("box", s.SessionID))
 	}
-	items := h.listCache.index.Items(ids)
+	items := h.listCache.TransportIndex().Items(ids)
 	out := make(map[string]string, len(items))
 	for i, it := range items {
 		if it.ID != ids[i] {

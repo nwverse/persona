@@ -47,6 +47,9 @@
     <string name="notify_resume">再開</string>
     <string name="notify_public_title">Personaから新しいメッセージ</string>
     <string name="notify_question_more_options">ほか %1$d 個</string>
+    <string name="notify_answer_in_app">%1$s（コンピューターまたはスマートフォンアプリ）で回答してください。</string>
+    <string name="notify_terminal_only">コンピューターで回答してください。</string>
+    <string name="notify_terminal_only_hooks">元の Codex ターミナルでフックを確認してください。</string>
     <string name="notify_extension_action_done_title">拡張機能の操作が完了しました</string>
     <string name="notify_extension_action_failed_title">拡張機能の操作が完了しませんでした</string>
     <string name="notify_extension_action_expired_title">通知の有効期限が切れました</string>

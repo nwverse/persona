@@ -9,14 +9,14 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/scriptnotify"
 )
 
 // POST /api/v1/notify lets extensions with the notify scope, full credentials and peer components alert the user's
@@ -33,7 +33,7 @@ const (
 	notifyRefMost      = extwire.NotifyRefMost
 	// notifyPayloadMost keeps the whole push under APNs' 4 KB with room for hub_id; the relay shortens alerts
 	// itself (sealFor), a direct push would be refused.
-	notifyPayloadMost = 3500
+	notifyPayloadMost = push.NotifyPayloadMost
 	// notifyCollapse keeps a caller's ids apart from the hub's own (interaction ids).
 	notifyCollapse = "notify:"
 	// extensionCollapse keeps an extension's (extensionNotifyIDs) apart from every other caller's.
@@ -42,64 +42,8 @@ const (
 	kindAlert = "alert"
 )
 
-// actionIDsHash computes an 8-hex hash of the action IDs for the category identifier (ext.<extension>.<hash>).
-func actionIDsHash(actions []wire.NotifyAction) string {
-	ids := make([]string, len(actions))
-	for i, a := range actions {
-		ids[i] = a.ID
-	}
-	sum := sha256.Sum256([]byte(strings.Join(ids, ",")))
-	return hex.EncodeToString(sum[:4])
-}
-
-// notifyPayload is the APNs alert for a caller's notification. Like the interaction alerts it threads by session and
-// carries machine_id / session_id, so a tap opens the session. For extension callers (extID != ""), missing session threads
-// by extension.<extID>, actions set aps.category (ext.<extID>.<hash>), and extension_notification carries the action spec.
 func notifyPayload(r notifyRequest, machine, extID string) map[string]any {
-	alert := map[string]any{"title": r.Title, "body": r.Body}
-	if machine != "" {
-		alert["subtitle"] = machine
-	}
-	aps := map[string]any{"alert": alert, "sound": "default", "interruption-level": r.Level}
-	if r.Silent {
-		delete(aps, "sound")
-	}
-	if r.SessionID != "" {
-		aps["thread-id"] = r.SessionID.String()
-	} else if extID != "" {
-		aps["thread-id"] = "extension." + extID
-	}
-	if extID != "" && len(r.Actions) > 0 {
-		aps["category"] = "ext." + extID + "." + actionIDsHash(r.Actions)
-		// Register a new category before delivery even when the app is in the background.
-		aps["mutable-content"] = 1
-	}
-	payload := map[string]any{"aps": aps, "machine_id": r.MachineID.String(), "session_id": r.SessionID.String()}
-	if r.Link != "" {
-		payload["link"] = r.Link
-	}
-	if r.Route != "" {
-		payload["route"] = r.Route
-	}
-	if extID != "" {
-		extNotif := map[string]any{"extension": extID}
-		if r.Category != "" {
-			// The category id lets clients route the alert to its per-category channel (Android) and group it in
-			// notification settings; older clients ignore the unknown field.
-			extNotif["category"] = r.Category
-		}
-		if r.UI != "" {
-			extNotif["ui"] = r.UI
-		}
-		if r.State != "" {
-			extNotif["state"] = string(r.State)
-		}
-		if len(r.Actions) > 0 {
-			extNotif["actions"] = r.Actions
-		}
-		payload["extension_notification"] = extNotif
-	}
-	return payload
+	return pushburst.NotifyPayload(r, machine, extID)
 }
 
 // extensionOf is the extension a caller is, "" for any other credential.
@@ -142,12 +86,17 @@ func extensionNotifyIDs(manager, extension, id string) (ws, collapse string) {
 // `personad notify` or for a request naming that computer): devices that turned that manager's pushes off skip it;
 // "" (no extension and no computer of this hub named) is the hub's own, which no device mutes.
 func (h *Hub) deliverNotify(in notifyRequest, machine, extID, manager string) (wire.NotifyResult, error) {
+	return h.deliverNotifyLocalized(in, machine, extID, manager, nil)
+}
+
+func (h *Hub) deliverNotifyLocalized(in notifyRequest, machine, extID, manager string, localize scriptnotify.Localizer) (wire.NotifyResult, error) {
 	// A switched-off alert category takes the same muted answer as a muted session: no payload build, push, WebSocket
 	// event or intercept. categoryOff is set by the handler's alertCategory resolution (#13402).
 	if in.CategoryOff || (in.SessionID != "" && h.muted(in.MachineID.String(), in.SessionID.String())) {
 		return wire.NotifyResult{Reason: "muted"}, nil
 	}
-	payload := notifyPayload(in, machine, extID)
+	defaultIn := scriptnotify.RenderFor(in, machine, h.userLang(), localize, fitBody)
+	payload := notifyPayload(defaultIn, machine, extID)
 	if raw, _ := json.Marshal(payload); len(raw) > notifyPayloadMost {
 		return wire.NotifyResult{}, errors.New("notification is too large")
 	}
@@ -160,12 +109,17 @@ func (h *Hub) deliverNotify(in notifyRequest, machine, extID, manager string) (w
 	}
 	// Something that needs you: devices that turned off "Needs you" (prefs.input) get none of these either.
 	wants := pushWants{Kind: "input"}.fn()
-	build := func(i18n.Lang) map[string]any { return payload }
+	build := func(lang i18n.Lang) map[string]any {
+		if localize == nil {
+			return payload
+		}
+		return notifyPayload(scriptnotify.RenderFor(in, machine, lang, localize, fitBody), machine, extID)
+	}
 	extSubject := extID
 	if extID != "" && in.Category != "" {
 		extSubject = extID + ":" + in.Category
 	}
-	policy := pushPolicy{kind: kindAlert, level: in.PushLevel, machineID: in.MachineID.String(), sessionID: in.SessionID.String(), title: in.Title, body: in.Body, extension: extSubject}
+	policy := pushPolicy{kind: kindAlert, level: in.PushLevel, machineID: in.MachineID.String(), sessionID: in.SessionID.String(), title: defaultIn.Title, body: defaultIn.Body, extension: extSubject}
 	if in.ID != "" { // the caller's own id, apart from every other manager's and extension's same id
 		policy.relatedKey = "notify:" + manager + "/" + extID + "/" + string(in.ID)
 	}
@@ -180,165 +134,73 @@ func (h *Hub) deliverNotify(in notifyRequest, machine, extID, manager string) (w
 	ws := build
 	if id != "" {
 		// The WebSocket event carries the id itself (not the push), so an Android phone replaces the earlier alert too.
-		withID := maps.Clone(payload)
-		withID["id"] = id
-		ws = func(i18n.Lang) map[string]any { return withID }
+		ws = func(lang i18n.Lang) map[string]any {
+			withID := maps.Clone(build(lang))
+			withID["id"] = id
+			return withID
+		}
 	}
 	wsr := h.notifyWSFrom(manager, kindAlert, ws, wants, quiet)
-	tracker.setLiveDelivered(wsr.liveDelivered)
-	h.push.settleBurst(burstRes, pushSelected+wsr.selected > 0)
+	h.push.settleDelivery(tracker, burstRes, wsr.liveDelivered, pushSelected+wsr.selected > 0)
 	if reason := (pushOutcome{devices: pushSelected + wsr.selected, reachable: pushReachable + wsr.reachable}).reason(); reason != "" {
 		return wire.NotifyResult{Reason: reason}, nil
 	}
 	return wire.NotifyResult{Sent: true}, nil
 }
 
-// scriptNotify is a node's `personad notify` (node/scriptcli.go): the machine is the node's own, the session the one
-// that runs in the caller's pane when a hook told the node. It carries no extension and no actions, and is the
-// machine's manager's (machineOwner): a device that muted that manager gets none.
+// scriptNotify is a node's `personad notify` (node/scriptcli.go), attributed to the machine's manager (machineOwner).
 func (m *Machine) scriptNotify(params json.RawMessage) (any, error) {
-	var in notifyRequest
-	if err := json.Unmarshal(params, &in); err != nil {
+	in, loc, err := scriptnotify.DecodeScript(params, m.cfg.ID, m.name(), fitBody)
+	if err != nil {
 		return nil, err
 	}
-	in.Actions, in.UI, in.State, in.Category = nil, "", "", ""
-	in.Destination, in.OccurrenceKey = nil, ""
-	if in.SessionID != "" {
-		in.MachineID = wireids.MachineID(m.cfg.ID)
-	}
-	if err := in.Validate(); err != nil {
-		return nil, err
-	}
-	in.Body = fitBody(in, m.name())
-	return m.hub.deliverNotify(in, m.name(), "", m.hub.machineOwner(m.cfg.ID))
+	return m.hub.deliverNotifyLocalized(in, m.name(), "", m.hub.machineOwner(m.cfg.ID), loc)
 }
 
-// fitBody is in's body cut (ending in …) so that its push fits notifyPayloadMost. The node cuts a script's texts by
-// characters (docs/integrations/script-cli.md: cut, not refused), but the payload is bounded in bytes: 1000 emoji, or 1000 of
-// < > & (escaped six bytes each in JSON), would otherwise be refused and the notification lost.
 func fitBody(in notifyRequest, machine string) string {
-	fits := func(body string) bool {
-		if utf8.RuneCountInString(body) > notifyBodyMost {
-			return false
-		}
-		in.Body = body
-		raw, _ := json.Marshal(notifyPayload(in, machine, ""))
-		return len(raw) <= notifyPayloadMost
-	}
-	body := in.Body
-	if fits(body) {
-		return body
-	}
-	runes := []rune(body)
-	lo, hi := 0, len(runes)-1 // the longest prefix that fits with "…" after it is in [lo, hi]
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		if fits(string(runes[:mid]) + "…") {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	if lo == 0 { // not even "…" fits (the title alone is too large): deliverNotify says so
-		return body
-	}
-	return strings.TrimSpace(string(runes[:lo])) + "…"
+	return scriptnotify.FitBody(in, machine, notifyPayloadMost, notifyPayload)
 }
 
 type notifyOccurrenceStore interface {
 	AcceptNotifyOccurrence(context.Context, string, string, wire.NotifyOccurrenceKey) (bool, error)
 }
 
-func (h *Hub) notifyRoutes(api *http.ServeMux) {
-	api.HandleFunc("POST /api/v1/notify", func(w http.ResponseWriter, r *http.Request) {
-		p := principalOf(r.Context())
-		var in notifyRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
-		if p.Role == roleExtension {
-			decoder.DisallowUnknownFields()
-		}
-		if err := decoder.Decode(&in); err != nil {
-			writeBodyErr(w, err, err)
-			return
-		}
-		if (in.Destination != nil || in.OccurrenceKey != "") && (p.Role != roleExtension || p.notifyInstallation == "") {
-			writeErr(w, http.StatusForbidden, errors.New("requires an installed extension with explicit notify permission"))
-			return
-		}
-		if p.Role == bus.RoleComponent {
-			// Only the component alert fields contribute to the notification. In particular a component
-			// cannot target a session or replace an alert sent by another credential.
-			in = notifyRequest{Title: in.Title, Body: in.Body, Route: in.Route}
-		}
-		// Whether the caller named push_level before validate() fills its P1 default: a category's priority is the
-		// default only when the request did not name a level (#13402 design 6.4 case 6).
-		explicitLevel := in.PushLevel != ""
-		if p.Role != roleExtension && in.Category != "" {
-			writeErr(w, http.StatusBadRequest, errors.New("category is only accepted for extension callers"))
-			return
-		}
-		if p.Role != roleExtension && (len(in.Actions) > 0 || in.UI != "" || in.State != "") {
-			writeErr(w, http.StatusBadRequest, errors.New("actions, ui and state are only accepted for extension callers"))
-			return
-		}
-		if err := in.Validate(); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		if p.Role == roleExtension {
-			// Resolve the category against this extension's own manager report (the token pins p.Manager): the two
-			// 400 codes, the muted flag and the category's default priority (notify_categories.go).
-			priority, off, code := h.alertCategory(p.Manager, p.Extension, in.Category)
-			if code != "" {
-				writeErrCode(w, http.StatusBadRequest, code, errors.New(categoryCodeMessage(code)))
-				return
+// notifyDeps binds the moved POST /api/v1/notify handler to the Hub root's delivery, category and ownership
+// adapters. Registration, decoding, validation, typed request/response shapes and error mapping live in hub/push.
+func (h *Hub) notifyDeps() push.NotifyDeps {
+	return push.NotifyDeps{
+		Principal: func(r *http.Request) push.NotifyPrincipal {
+			p := principalOf(r.Context())
+			return push.NotifyPrincipal{
+				Extension:    p.Role == roleExtension,
+				Component:    p.Role == bus.RoleComponent,
+				ExtensionID:  extensionOf(p),
+				Manager:      p.Manager,
+				Installation: p.notifyInstallation,
 			}
-			in.CategoryOff = off
-			if !explicitLevel && priority != "" {
-				in.PushLevel = priority
-			}
-		}
-		// An extension's notification names only its own manager's machine and session (ownership.go ownsRef).
-		if p.Role == roleExtension && p.Manager != "" && !h.ownsRef(p.Manager, in.MachineID.String(), in.SessionID.String()) {
+		},
+		AlertCategory:   h.alertCategory,
+		CategoryMessage: categoryCodeMessage,
+		OwnsRef:         h.ownsRef,
+		RejectOtherManager: func(w http.ResponseWriter) {
 			writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
-			return
-		}
-		// Whose it is, for the devices that muted a manager: an extension's is its manager's; any other credential's that
-		// names a computer of this hub is that computer's manager's, as `personad notify` there (scriptNotify); else
-		// (no machine, or an id this hub has no computer for) the hub's own, as before.
-		manager := ""
-		switch {
-		case p.Role == roleExtension:
-			manager = p.Manager
-		case h.machineByID(in.MachineID.String()) != nil:
-			manager = h.machineOwner(in.MachineID.String())
-		}
-		machine := h.machineNameFor(in)
-		if in.OccurrenceKey != "" {
-			if raw, _ := json.Marshal(notifyPayload(in, machine, p.Extension)); len(raw) > notifyPayloadMost {
-				writeErr(w, http.StatusBadRequest, errors.New("notification is too large"))
-				return
-			}
-			store, ok := h.store.(notifyOccurrenceStore)
-			if !ok {
-				writeErr(w, http.StatusServiceUnavailable, errors.New("notification receipts unavailable"))
-				return
-			}
-			accepted, err := store.AcceptNotifyOccurrence(r.Context(), manager, p.notifyInstallation, in.OccurrenceKey)
-			if err != nil {
-				writeErr(w, http.StatusServiceUnavailable, errors.New("notification acceptance failed"))
-				return
-			}
-			if !accepted {
-				writeJSON(w, wire.NotifyResult{Duplicate: true, Reason: "already_accepted"})
-				return
-			}
-		}
-		res, err := h.deliverNotify(in, machine, extensionOf(p), manager)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		writeJSON(w, res)
-	})
+		},
+		MachineExists: func(id string) bool { return h.machineByID(id) != nil },
+		MachineOwner:  h.machineOwner,
+		MachineName:   h.machineNameFor,
+		OccurrenceStoreAvailable: func() bool {
+			_, ok := h.store.(notifyOccurrenceStore)
+			return ok
+		},
+		AcceptOccurrence: func(ctx context.Context, manager, installation string, key wire.NotifyOccurrenceKey) (bool, error) {
+			store, _ := h.store.(notifyOccurrenceStore)
+			return store.AcceptNotifyOccurrence(ctx, manager, installation, key)
+		},
+		Deliver: h.deliverNotify,
+	}
+}
+
+// notifyRoutes is the thin root bridge used by production registration and the root's white-box tests.
+func (h *Hub) notifyRoutes(api *http.ServeMux) {
+	push.RegisterNotifyRoutes(api, h.notifyDeps())
 }

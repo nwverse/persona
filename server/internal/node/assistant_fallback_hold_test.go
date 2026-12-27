@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -13,23 +15,21 @@ import (
 
 // A worker can hold the fallback that answered. Main and supervisor conversations keep their configured model (#12169).
 func TestAssistantStaysOnTheFallbackThatAnswered(t *testing.T) {
-	f := cliTest(t)
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+claudeLikeCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	f := cliTestBash(t) // without zsh it would skip, which is how its counts went stale
+	replaceFakeClaude(t, claudeLikeCLI)
 	configured := modelExecution{Model: "primary-model", Fingerprint: "fp-main"}
 	cwd := t.TempDir()
 	id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "original request", nil, "", "", configured)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cliWait(t, "the refusal to move to the fallback", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 2 })
+	cliWait(t, "the refusal to move to the fallback", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3 }) // the request, its retry, the fallback's
 	f.idle(t, id)
 	starts := strings.Count(f.file("cli-argv"), "\n")
 	if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "next message", nil, "", "", configured); err != nil {
 		t.Fatal(err)
 	}
-	cliWait(t, "the next message to be answered", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3 })
+	cliWait(t, "the next message to be answered", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 4 })
 	f.idle(t, id)
 	if got := strings.Count(f.file("cli-argv"), "\n"); got != starts {
 		t.Fatalf("the next message restarted the conversation (%d starts, was %d): %s", got, starts, f.file("cli-argv"))
@@ -54,7 +54,7 @@ func TestProtectedConversationDoesNotSwitchToTheFallback(t *testing.T) {
 					t.Fatal("protected failure entered automatic model recovery")
 				}
 			}
-			if p.model.Model != "primary-model" || n.modelRecovery(id) != nil || n.recoveries[id] != nil || len(sent) != 0 {
+			if p.model.Model != "primary-model" || n.modelRecovery(id) != nil || n.recoveryReg().Lookup(id) != nil || len(sent) != 0 {
 				t.Fatal("protected failure changed model or queued an immediate retry")
 			}
 		})
@@ -148,7 +148,7 @@ func TestAssistantHoldStartsOnlyWhenTheSwitchAnswered(t *testing.T) {
 		n := assistantNode(t)
 		p := &assistantProc{id: id, launcher: "claude", model: modelExecution{Model: "fallback-model"}}
 		n.processes.Register(id, "", p)
-		n.recoveries = map[string]*assistantTurnRecovery{id: {launcher: "claude", from: modelExecution{Model: "primary-model"}, switched: c.switched}}
+		n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {launcher: "claude", from: modelExecution{Model: "primary-model"}, switched: c.switched}})
 		n.clearAssistantRecovery(p, c.answered)
 		f := n.fallbacks[id]
 		if (f != nil) != c.want || f != nil && (f.to.Model != "fallback-model" || f.from.Model != "primary-model") {
@@ -161,7 +161,7 @@ func TestAssistantHoldStartsOnlyWhenTheSwitchAnswered(t *testing.T) {
 func TestAssistantHandoverKeepsTheFallbackHold(t *testing.T) {
 	k := newAssistantKeeper()
 	a, b := assistantNode(t), assistantNode(t)
-	a.keeper, b.keeper = k, k
+	a.keeperState, b.keeperState = k, k
 	const id = "11111111-2222-3333-4444-555555555555"
 	keptProc(t, a, id, "claude")
 	a.mu.Lock()
@@ -176,7 +176,7 @@ func TestAssistantHandoverKeepsTheFallbackHold(t *testing.T) {
 
 // A gateway's quota 429 says "usage limit" but its record says throttling: it is recovered. A subscription limit, by
 // its record, and the words without one, are not (#3788).
-func TestAssistantGatewayQuotaIsRecovered(t *testing.T) {
+func TestAssistantGatewayQuotaKeepsTheResetWait(t *testing.T) {
 	const gateway = "API Error: Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at 13:30 UTC (in 23h45m)"
 	// The pure kinds table moved to assistantrecovery/golden_test.go (TestGoldenGatewayQuotaRecordKinds).
 	n := assistantNode(t)
@@ -188,7 +188,7 @@ func TestAssistantGatewayQuotaIsRecovered(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.paths[id] = path
-	if kinds := n.claudeResultKinds(id); !assistantRecoverable(true, gateway, kinds) {
-		t.Fatalf("the transcript's record did not make the gateway's 429 recoverable: kinds %v", kinds)
+	if kinds := n.claudeResultKinds(id); assistantRecoverable(true, gateway, kinds) {
+		t.Fatalf("the gateway quota started local recovery: kinds %v", kinds)
 	}
 }

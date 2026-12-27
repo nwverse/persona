@@ -334,30 +334,22 @@ export function stepPlan(s: Step): PlanList | undefined {
   return { todos, done: todos.filter((todo) => todo.status === "completed").length, total: todos.length };
 }
 
-/** A plan of two or more items, which draws a card and the pill (cindy draws none for a list of one). */
+/** A plan of two or more items, which draws the header's chip and the pill (cindy draws none for a list of one). */
 export const isPlanOfTwo = (plan: PlanList | undefined): plan is PlanList => !!plan && plan.total >= 2 && plan.todos.length > 0;
 
-/** A plan call that can be its exchange's plan card: its plan (stepPlan) has two or more items. The one rule for the
- *  card and the pill. */
-export const isPlanList = (s: Step): s is ToolStep => s.kind === "tool" && isPlanOfTwo(stepPlan(s));
-
-/** The step of an exchange that draws its plan card: its latest plan list, "" for none (cindy draws one card per plan,
- *  where its latest list was written). Its other plan updates stay in the summary as ordinary rows, each inspectable
- *  (super rule 2; cindy drops them). The hub's list is the whole plan as it stands, so the exchange's latest one decides:
- *  of fewer than two items it is no plan, and an earlier list of the exchange is a state the plan has left. A
- *  TodoWrite's own list from an older hub keeps the rule it had: a later list of one gives way to an earlier one. */
-export function planCardStep(steps: Step[]): string {
-  for (let i = steps.length - 1; i >= 0; i--) {
-    if (isPlanList(steps[i])) return steps[i].id;
-    if (hubPlan(steps[i])) return "";
-  }
-  return "";
+/** Locatable DOM anchor in the chat transcript for a plan step with recorded progress. */
+export interface PlanStepAnchor {
+  /** Tool call (`tool_use_id`, DOM `[data-tool-use]`) where this step entered `in_progress` or was updated. */
+  call?: string;
+  /** Plan chip id (`data-plan-id`) fallback when no individual tool call id is available. */
+  planId?: string;
 }
 
 export interface Todo {
   content: string;
   status: "pending" | "in_progress" | "completed";
   activeForm?: string;
+  anchor?: PlanStepAnchor;
 }
 
 export function planTodos(s: ToolStep): Todo[] {
@@ -370,17 +362,6 @@ export function planTodos(s: ToolStep): Todo[] {
     const status = o.status === "completed" || o.status === "in_progress" ? o.status : "pending";
     return content ? [{ content, status, ...(typeof o.activeForm === "string" ? { activeForm: o.activeForm } : {}) }] : [];
   });
-}
-
-/** done / total, the current step (in progress, else the next pending, else the last), and its 1-based number. */
-export function planProgress(todos: Todo[]): { done: number; total: number; current: string; step: number; allDone: boolean } {
-  const done = todos.filter((t) => t.status === "completed").length;
-  const total = todos.length;
-  const active = todos.findIndex((t) => t.status === "in_progress");
-  const pending = todos.findIndex((t) => t.status === "pending");
-  const idx = active >= 0 ? active : pending >= 0 ? pending : Math.max(0, total - 1);
-  const allDone = total > 0 && done >= total;
-  return { done, total, current: todos[idx]?.content ?? "", step: allDone ? total : idx + 1, allDone };
 }
 
 // ── what a group says and shows ──

@@ -31,6 +31,8 @@ import (
 // TestMain doubles as the plugin: HOST_TEST_PLUGIN=<mode> runs the test binary as one.
 func TestMain(m *testing.M) {
 	switch os.Getenv("HOST_TEST_PLUGIN") {
+	case "drain":
+		serveDrainFixture()
 	case "":
 		RestartFirst, RanAWhile, StopGrace, PingEvery, PingTimeout, HealthFirst = 50*time.Millisecond, time.Hour, time.Second, time.Hour, time.Second, 50*time.Millisecond
 		os.Exit(m.Run())
@@ -176,6 +178,10 @@ func demo() serve.Program {
 					return out, err
 				case "busy": // reports its params as host.busy (busy_test.go)
 					return nil, hub.Notify(extension.EventBusy, params)
+				case "pressure": // asks the host for host.pressure (pressure_test.go)
+					var out json.RawMessage
+					err := hub.Call(ctx, "host.pressure", struct{}{}, &out)
+					return out, err
 				}
 				return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: method}
 			}},
@@ -977,7 +983,7 @@ func TestJobsStatusCallerDeadlineDoesNotStrike(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.mu.Lock()
-		n := p.strikes
+		n := p.strikes.Count()
 		p.mu.Unlock()
 		if n != 0 {
 			t.Fatal(n)

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -17,11 +18,11 @@ func TestSettingsTextsInEachLanguage(t *testing.T) {
 		i18n.En:     "1 needs you · 2 working · 3 done",
 		i18n.Ja:     "1件が要対応 · 2件が作業中 · 3件が完了",
 	} {
-		if got := fleetSentence(l, st); got != want {
+		if got := pushapp.FleetSentence(l, st); got != want {
 			t.Errorf("%s fleet: %q", l, got)
 		}
 	}
-	if got := fleetSentence(i18n.En, FleetState{NeedsYou: 2}); got != "2 need you" {
+	if got := pushapp.FleetSentence(i18n.En, FleetState{NeedsYou: 2}); got != "2 need you" {
 		t.Errorf("en plural: %q", got)
 	}
 	// The live activity's start alert, built without a language, is the Chinese it was.

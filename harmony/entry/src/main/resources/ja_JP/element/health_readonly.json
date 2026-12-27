@@ -1,0 +1,108 @@
+{
+  "string": [
+    {
+      "name": "health_history_records_title",
+      "value": "保存済みの健康履歴"
+    },
+    {
+      "name": "health_history_records_desc",
+      "value": "記録済みの摂取・筋力トレーニング・健康サンプル履歴をいつでも閲覧・書き出しできます。"
+    },
+    {
+      "name": "health_history_tab_intake",
+      "value": "摂取記録"
+    },
+    {
+      "name": "health_history_tab_strength",
+      "value": "筋トレ"
+    },
+    {
+      "name": "health_history_tab_samples",
+      "value": "サンプル"
+    },
+    {
+      "name": "health_history_empty_intake",
+      "value": "摂取履歴はまだありません。"
+    },
+    {
+      "name": "health_history_empty_strength",
+      "value": "筋トレの履歴はまだありません。"
+    },
+    {
+      "name": "health_history_empty_samples",
+      "value": "保存された健康サンプルはまだありません。"
+    },
+    {
+      "name": "health_history_export",
+      "value": "書き出し"
+    },
+    {
+      "name": "health_history_exporting",
+      "value": "書き出し中…"
+    },
+    {
+      "name": "health_history_exported",
+      "value": "{name} を書き出しました"
+    },
+    {
+      "name": "health_history_export_failed",
+      "value": "健康履歴を書き出せませんでした。"
+    },
+    {
+      "name": "health_history_load_more",
+      "value": "さらに読み込む"
+    },
+    {
+      "name": "health_history_loading_more",
+      "value": "読み込み中…"
+    },
+    {
+      "name": "health_history_load_failed",
+      "value": "健康履歴を読み込めませんでした。"
+    },
+    {
+      "name": "health_history_unavailable",
+      "value": "健康履歴は現在利用できません。"
+    },
+    {
+      "name": "health_history_unsupported",
+      "value": "永続的な健康履歴を表示するには Hub を更新してください。"
+    },
+    {
+      "name": "health_history_removed",
+      "value": "削除済み"
+    },
+    {
+      "name": "health_history_warmup",
+      "value": "ウォームアップ"
+    },
+    {
+      "name": "health_history_strength_set",
+      "value": "{weight} kg × {reps}"
+    },
+    {
+      "name": "health_route_tab_home",
+      "value": "ヘルス"
+    },
+    {
+      "name": "health_route_tab_workspace",
+      "value": "レポートと会話"
+    },
+    {
+      "name": "health_route_tab_history",
+      "value": "履歴"
+    },
+    {
+      "name": "health_readonly_archived_title",
+      "value": "ヘルスは無効です"
+    },
+    {
+      "name": "health_readonly_archived_body",
+      "value": "ヘルス拡張機能が無効またはアンインストールされていても、保存済みの履歴はいつでも閲覧・書き出しできます。"
+    },
+    {
+      "name": "health_kit_sync_manage_settings",
+      "value": "デバイス設定で Huawei Health 同期を管理"
+    }
+  ]
+}

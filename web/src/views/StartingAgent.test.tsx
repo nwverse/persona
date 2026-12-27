@@ -7,7 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { setToken } from "../lib/api";
 import { getState } from "../lib/store";
+import { withContexts } from "../lib/context-xml";
+import { forwardRef } from "../lib/forward-block";
 import type { AgentLaunch } from "../lib/new-agent";
+import { parseUserText } from "../lib/turns";
 
 vi.mock("../lib/store", async (original) => ({
   ...(await original<typeof import("../lib/store")>()),
@@ -89,8 +92,8 @@ describe("starting an agent", () => {
     act(() => root.render(<StartingAgent launch={item} />));
     await flush();
     expect(host.textContent).toContain(t("startingagent.discard_hint"));
-    const discard = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("startingagent.discard"))!;
-    act(() => discard.click());
+    const dismiss = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === t("startingagent.discard"))!;
+    act(() => dismiss.click());
     expect(getState().launches[item.id]).toBeUndefined();
     act(() => root.render(<StartingAgent launch={launch({ id: "u1", uncertain: true })} />));
     await flush();
@@ -192,4 +195,82 @@ it("replays an inline TRAE CLI attempt with the same operation and payload after
   expect(new Headers(starts[0][1]!.headers).get("X-Persona-Op-Id")).toBe("00000000-1111-4000-8000-000000000002");
   expect(new Headers(starts[1][1]!.headers).get("X-Persona-Op-Id")).toBe("00000000-1111-4000-8000-000000000002");
   expect(fixture.fetcher.mock.calls.filter(([url]) => url.endsWith("/messages"))).toHaveLength(0);
+});
+
+it("retries a refused folder with the edited directory and the original draft", async () => {
+  const deliver = vi.fn();
+  const failed = launch({ text: "Draft", correctFolder: true, workspaceId: "old", desktopProjectId: "stale" });
+  let live = failed;
+  const put = vi.fn((updated: AgentLaunch) => { live = updated; });
+  await act(async () => root.render(<StartingAgent launch={failed} deps={{ getLaunch: () => live, putLaunch: put, deliverLaunch: deliver }} />));
+  await flush();
+  const folder = host.querySelector<HTMLInputElement>('input[aria-label="' + t("newagent.folder") + '"]');
+  expect(folder?.value).toBe(failed.cwd);
+  const retry = () => [...host.querySelectorAll("button")].find((b) => b.textContent === t("startingagent.retry"))!;
+  const edit = async (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(folder, value);
+    folder!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await edit("relative");
+  expect(retry().disabled).toBe(true);
+  await edit("/work/next");
+  await act(async () => retry().click());
+  expect(put.mock.calls[0]?.[0]).toMatchObject({ cwd: "/work/next", workspaceId: undefined, desktopProjectId: undefined, text: "Draft" });
+  expect(deliver).toHaveBeenCalledTimes(1);
+});
+
+it("sends a corrected path through the store and delivery module once", async () => {
+  const fixture = await retryFixture({ agentType: "codex", correctFolder: true, workspaceId: "previous", desktopProjectId: "old" });
+  typeRetry(host.querySelector<HTMLInputElement>('input[aria-label="' + t("newagent.folder") + '"]')!, "/work/recovered");
+  await retry(fixture);
+  const body = JSON.parse(fixture.starts()[0][1]!.body as string);
+  expect(body).toMatchObject({ cwd: "/work/recovered", prompt: "Original task" });
+  expect(body).not.toHaveProperty("workspace_id");
+  expect(body).not.toHaveProperty("desktop_project_id");
+  expect(fixture.starts()).toHaveLength(1);
+});
+
+describe("a first message with forwards in front (#41717)", () => {
+  const forwarded = (item: string, text: string) => forwardRef(text, { mid: "mac", sid: "s1", item, role: "agent", author: "Claude", chat: "Network tests" });
+  const settle = async () => {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+  };
+
+  it.each([1, 4])("says whom %i forwarded are from and what they say, never the block they travel in", async (count) => {
+    const refs = Array.from({ length: count }, (_, i) => forwarded(`i${i}`, `Three **times** ${i}`));
+    act(() => root.render(<StartingAgent launch={launch({ phase: "creating", text: withContexts(refs, "Same for photos") })} />));
+    await settle();
+    const carried = host.querySelector("[data-starting-carried]")!;
+    expect(carried.textContent).toContain("Network tests");
+    expect(carried.textContent).toContain("Three times 0");
+    expect(carried.textContent?.includes(t("chat-forwardto.more", { count: 1 }))).toBe(count > 3);
+    expect(carried.querySelector("button, a, [role=button]")).toBeNull(); // the cards to press are the chat's
+    expect(host.querySelector("[data-starting-message]")!.textContent).toMatch(/Same for photos$/);
+    expect(host.textContent).not.toContain("persona-context");
+  });
+
+  it("offers only the words to edit after a failure and sends the forward with them as it was", async () => {
+    const text = withContexts([forwarded("i1", "Three times")], "Same for photos");
+    const fixture = await retryFixture({ text, agentType: "codex" });
+    await settle();
+    const words = host.querySelector("textarea")!;
+    expect(words.value).toBe("Same for photos");
+    expect(host.textContent).not.toContain("persona-context");
+    typeRetry(words, "Only the uploads");
+    expect(words.value).toBe("Only the uploads");
+    await retry(fixture);
+    // read back: a hub that hasn't said what it knows is written the older tag names (lib/compatibility.ts)
+    const sent = parseUserText(JSON.parse(fixture.starts()[0][1]!.body as string).prompt);
+    expect(sent.text).toBe("Only the uploads");
+    expect(sent.contexts).toMatchObject([{ kind: "forward", text: "Three times", attrs: parseUserText(text).contexts[0].attrs }]);
+  });
+
+  it("shows words that only mention such a block as they were typed", async () => {
+    const text = "What does <persona-context kind=\"forward\"> do?";
+    act(() => root.render(<StartingAgent launch={launch({ text })} />));
+    await settle();
+    expect(host.querySelector("[data-starting-message]")?.textContent).toBe(text);
+    expect(host.querySelector("textarea")!.value).toBe(text);
+  });
 });

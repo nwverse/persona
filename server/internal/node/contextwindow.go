@@ -4,6 +4,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -40,7 +42,7 @@ func contextWindowOf(model string, recorded, used int) int {
 	// agy 1.5.15 reports the active models' capacities in ACP usage_update.size. Older Gemini text
 	// models also publish their input limits. Match whole IDs so custom and media variants stay unknown.
 	switch id {
-	case "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen",
+	case "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-helium",
 		"gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon",
 		"gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
 		"gemini-3.1-pro-preview", "gemini-3-pro-preview", "gemini-3-flash-preview",
@@ -232,10 +234,7 @@ func setContext(s *proto.Session, m quickMeta) {
 
 // Claude Desktop's meter uses the effective budget when its process sets an earlier compaction threshold.
 func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
-	limit := smallerCapacity(contextLimit(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]), contextLimit(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]))
-	if limit > 0 {
-		s.ContextWindow = proto.Tokens32(smallerCapacity(int(s.ContextWindow), limit))
-	}
+	claude.SetClaudeProcessWindow(s, env)
 }
 
 // setRuntimeContext is setContext for a runtime's session whose conversation is a transcript here (Paseo). The model
@@ -247,7 +246,7 @@ func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
 // Paseo makes of that prompt (runtimetitle.go, #8133).
 func setRuntimeContext(s *proto.Session, m quickMeta) {
 	setContext(s, m)
-	runtimeTitleSource(s, m)
+	runtimereg.TitleSource(s, m.first)
 	if s.ContextTokens == 0 || m.contextWindow > 0 || m.modelFallback != nil {
 		return
 	}

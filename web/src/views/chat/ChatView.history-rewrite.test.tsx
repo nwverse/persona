@@ -13,7 +13,7 @@ vi.hoisted(() => {
   g.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   g.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 });
-vi.mock("./Composer", async (importOriginal) => ({ ...await importOriginal<typeof import("./Composer")>(), Composer: () => null }));
+vi.mock("../shell/chat/Composer", async (importOriginal) => ({ ...await importOriginal<typeof import("../shell/chat/Composer")>(), Composer: () => null }));
 const transcript = vi.hoisted(() => ({
   items: [] as Item[],
   history: "" as string | undefined,
@@ -35,7 +35,7 @@ vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
 import { applyCompleteSessions, reset } from "../../lib/store";
-const { ChatView } = await import("./ChatView");
+const { ChatView } = await import("../shell/chat/ChatView");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -249,6 +249,59 @@ describe("ChatView history rewrite scroll preservation", () => {
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
 
+    expect(loadEarlier).not.toHaveBeenCalled();
+  });
+
+  // The first page counts as a replacement when the main chat reads it again on learning how it folds its rounds, and
+  // when a chat opened from its saved copy has moved on too far to be joined to it.
+  it.each([["nothing", []], ["a saved copy", olderItems]])("fills a short first page of the hub's that takes the place of %s", async (_, before) => {
+    size = { scrollHeight: 800, clientHeight: 800 };
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    Object.assign(transcript, {
+      items: before,
+      history: before.length ? "agy:conv:rev1" : "",
+      replaceEpoch: 0,
+      anchored: false,
+      hasMore: false,
+      loading: true,
+      loadingEarlier: false,
+      earlierPage: undefined,
+      streaming: "",
+      loadEarlier,
+    });
+    act(() => applyCompleteSessions([row]));
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    Object.assign(transcript, { items: latestOnly, history: "agy:conv:rev1", replaceEpoch: 1, anchored: true, hasMore: true, loading: false });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(loadEarlier).toHaveBeenCalledOnce();
+
+    // From here on another page is a rewrite. It says so by letting go of the last one first.
+    loadEarlier.mockClear();
+    Object.assign(transcript, { anchored: false, replacing: true });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    Object.assign(transcript, { items: [...latestOnly], history: "agy:conv:rev2", replaceEpoch: 2, anchored: true, replacing: false });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(loadEarlier).not.toHaveBeenCalled();
+  });
+
+  it("takes a page for a rewrite when the hub had nothing to add to the saved copy before", async () => {
+    size = { scrollHeight: 800, clientHeight: 800 };
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    Object.assign(transcript, { items: olderItems, history: "agy:conv:rev1", replaceEpoch: 0, anchored: false, hasMore: false, loading: false, loadingEarlier: false, earlierPage: undefined, streaming: "", loadEarlier });
+    act(() => applyCompleteSessions([row]));
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    Object.assign(transcript, { anchored: true }); // the same items
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    Object.assign(transcript, { anchored: false, replacing: true });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    Object.assign(transcript, { items: latestOnly, history: "agy:conv:rev2", replaceEpoch: 1, anchored: true, replacing: false, hasMore: true });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
     expect(loadEarlier).not.toHaveBeenCalled();
   });
 });

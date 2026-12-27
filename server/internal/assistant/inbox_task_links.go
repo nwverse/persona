@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -92,7 +94,7 @@ func activeTaskAgent(agents []TodoAgent) (wireids.MachineID, wireids.SessionID) 
 func (s *Service) inboxOwnerDirectory(ctx context.Context, cfg Settings) inboxview.OwnerDirectory {
 	_, leaderNames := s.currentLeaders(ctx, cfg)
 	mainMachine, defaultMachine := wireids.MachineID(cfg.mainRouteMachine()), wireids.MachineID(cmp.Or(cfg.MachineID, cfg.mainRouteMachine()))
-	archived, _ := s.archiveSnapshot(ctx)
+	archived, _ := s.archive().Snapshot(ctx)
 	deleted, _ := s.deletedConversationsSnapshot(ctx)
 	delPairs := taskapp.CollectMapValues(deleted, func(_ string, row deletedConversation) ([2]string, bool) {
 		return [2]string{row.ID, row.Machine}, !row.Hidden
@@ -109,7 +111,7 @@ func (s *Service) inboxOwnerDirectory(ctx context.Context, cfg Settings) inboxvi
 		})
 	}
 	b.mu.Unlock()
-	return inboxview.PopulateOwnerDirectory(mainTitle, mainMachine, defaultMachine, wireids.SessionID(cfg.Main), slices.Collect(maps.Keys(archived)), delPairs, s.sameMachine, refs, leaderNames)
+	return inboxview.PopulateOwnerDirectory(mainTitle, mainMachine, defaultMachine, wireids.SessionID(cfg.Main), slices.Collect(maps.Keys(archived.Machines())), delPairs, s.sameMachine, refs, leaderNames)
 }
 
 var inboxTaskURL = lazyre.New(`https?://[^\s<>"\x60]+`)
@@ -118,7 +120,6 @@ func inboxLinkRef(raw string) (string, string) { return taskapp.InboxLinkRef(raw
 func taskText(t Todo) string {
 	return t.PRURL + "\n" + strings.Join(t.PRs, "\n") + "\n" + t.Title + "\n" + t.Notes
 }
-func inboxItemPR(it *InboxItem) string { return taskapp.InboxItemPR(connectorURL(it)) }
 func matchTaskOf(t Todo) taskapp.MatchTask {
 	return taskapp.NewMatchTask(t.ID, t.PRURL, t.PRs, t.Title, t.Notes, func(repo string) bool { return taskOfRepo(t, repo) })
 }
@@ -147,20 +148,58 @@ func inboxItemNumber(it *InboxItem) uint64 {
 	}
 	return taskapp.InboxItemNumber(it.Source, it.Connector.Thread)
 }
+
+// inboxTaskLinkInputsOf is what links item it to a task; an item about PRs (inboxItemPRs) links by those PRs alone.
 func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
-	if c := it.Connector; c != nil {
-		return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, c.URL, c.Thread, c.Tags)
-	}
-	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, "", "", nil)
+	c := cmp.Or(it.Connector, &InboxConnector{})
+	prs, _ := inboxItemPRs(it)
+	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, c.URL, c.Thread, c.Tags).About(prs)
 }
 
-func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, ref string) bool {
+// inboxItemPRs is which PRs item it is about (taskapp.InboxItemPRs): a mail's by its text (inboxItemTexts), any other's by its links.
+func inboxItemPRs(it *InboxItem) (prs []string, own bool) {
+	if it.Connector != nil || it.Mail == nil {
+		return taskapp.InboxItemPRs(inboxConnectorLinks(it.Connector), "", nil)
+	}
+	return taskapp.InboxItemPRs(nil, it.Mail.MessageID, inboxItemTexts(it))
+}
+
+// inboxForeignPR says Inbox item `item`, about pull requests prs (inboxItemLinksNow), is a PR task t neither delivers (none
+// of them) nor came from, or t's PR roles are unread (inboxForeignPRChecked tells which): another task's business.
+func (s *Service) inboxForeignPR(ctx context.Context, t Todo, item string, prs []string) bool {
+	foreign, err := s.inboxForeignPRChecked(ctx, t, item, prs)
+	return foreign || err != nil
+}
+func (s *Service) inboxForeignPRChecked(ctx context.Context, t Todo, item string, prs []string) (bool, error) {
+	if prs = taskapp.PRKeys(prs); t.InboxItem == item || len(prs) == 0 {
+		return false, nil
+	} else if cur, ok := s.todoNow(t.ID); ok {
+		delivery, err := s.todoDeliveryPRs(ctx, cur)
+		return !slices.ContainsFunc(delivery, func(raw string) bool { return slices.Contains(prs, normalizePRKey(raw)) }), err
+	}
+	return true, nil
+}
+
+// inboxItemLinksNow is the PRs Inbox item `item` is about now or, once it left the Inbox, the ones carried (else its url).
+func (s *Service) inboxItemLinksNow(item, url string, carried ...string) []string {
+	s.inbox.mu.Lock()
+	defer s.inbox.mu.Unlock()
+	if it := s.inbox.items[item]; it != nil {
+		prs, _ := inboxItemPRs(it)
+		return prs
+	} else if carried != nil {
+		return carried
+	}
+	return []string{url}
+}
+
+func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, pr string) bool {
 	todo, ok := s.todoNow(id)
 	if !ok {
 		return false
 	}
 	delivery, err := s.todoDeliveryPRs(ctx, todo)
-	return err == nil && slices.ContainsFunc(delivery, func(raw string) bool { link, _ := inboxLinkRef(raw); return link == ref })
+	return err == nil && slices.ContainsFunc(delivery, func(raw string) bool { return normalizePRKey(raw) == pr })
 }
 
 func (b *inboxBook) inboxClosesIndexLocked(excluded func(*InboxItem) bool) map[string][]uint64 {
@@ -185,11 +224,14 @@ func (s *Service) inboxVisibilityProviders(visCfg *assistantwire.InboxVisibility
 			out[it.Source] = false
 		}
 	}
-	s.inbox.mu.Unlock()
-	for src := range out {
-		out[src] = s.inboxVisibilityProviderAllowed(visCfg, src)
+	for _, m := range s.inbox.mutes {
+		out[m.Source] = false
 	}
-	return out
+	for _, p := range s.inbox.policies {
+		out[p.Source] = false
+	}
+	s.inbox.mu.Unlock()
+	return inboxcontext.ResolveProviders(visCfg, out, s.inboxVisibilityProviderAllowed)
 }
 
 // linkInboxTaskURLs runs before the AI twin's switch: exact task links need neither triage nor a model. Keep
@@ -203,18 +245,17 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 	}
 	visCfg, followAcceptedPRs := fullCfg.Visibility, s.inboxSignalsOn(ctx)
 	providerAllowed, idx := s.inboxVisibilityProviders(visCfg), taskapp.NewInboxTaskIndex()
-	var tasks []Todo
+	tasks, err := s.todos.read(ctx, nil, func(t *Todo) bool {
+		return !t.Cancelled() && !isAskTodo(t.ID) && (t.DoneAt == nil || followAcceptedPRs && taskAcceptedForFeedback(*t))
+	})
+	if err != nil {
+		return
+	}
 	var ids []string
 	indexed := map[string]Todo{}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t.Cancelled() || isAskTodo(t.ID) || t.DoneAt != nil && (!followAcceptedPRs || !taskAcceptedForFeedback(*t)) {
-			continue
-		}
-		cp := copyTodoLocked(t)
-		tasks, ids, indexed[t.ID] = append(tasks, cp), append(ids, t.ID), cp
+	for _, t := range tasks {
+		ids, indexed[t.ID] = append(ids, t.ID), t
 	}
-	s.todos.mu.RUnlock()
 	if _, ok := s.store().(todoRepositoryStore); ok {
 		for _, todo := range tasks {
 			if todo.DoneAt != nil {
@@ -231,18 +272,18 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			}
 		}
 	}
-	var repositories map[string][]repository.TaskRepository
-	if st, ok := s.store().(todoRepositoryBatchStore); ok {
-		if repositories, err = st.ListTodoRepositories(ctx, ids); err != nil {
-			s.logf("inbox: task repository bindings could not be read: %v", err)
-			return
-		}
-	} else {
-		repositories = s.loadOpenTodoRepositories(ctx, ids)
+	repositories, err := s.openTodoRepositories(ctx, ids)
+	seen, seenErr := taskapp.LinkReceipts(ctx, s.store(), ids)
+	if err = errors.Join(err, seenErr); err != nil {
+		s.logf("inbox: task repository links could not be read: %v", err)
+		return
 	}
+	excludedOf := map[string]map[string]bool{}
 	acceptedPRs := idx.IndexLinkTasks(len(tasks), func(i int) (string, *time.Time, []string, taskapp.MatchTask) {
-		t := tasks[i]
-		return t.ID, t.DoneAt, append(slices.Clone(t.PRs), t.PRURL), matchTaskOf(t)
+		t, excluded := tasks[i], repository.ExcludedPRKeys(repositories[tasks[i].ID], seen[tasks[i].ID], normalizePRKey)
+		excludedOf[t.ID] = excluded
+		t.PRURL, t.PRs = "", slices.DeleteFunc(append(slices.Clone(t.PRs), t.PRURL), func(u string) bool { return excluded[normalizePRKey(u)] })
+		return t.ID, t.DoneAt, t.PRs, matchTaskOf(t) // without the PRs it references or removed: the delivering task's
 	}, repositories, triageNormalizePRURL)
 	b, linked, candItems := &s.inbox, map[*InboxItem]bool{}, map[string]*InboxItem{}
 	var (
@@ -258,19 +299,22 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 	b.mu.Lock()
 	b.taskLinkCache.Prune(func(id string) bool { return b.items[id] != nil })
 	for _, it := range b.items {
-		if itemVisExcludedLocked(it) || it.externallyRouted() || !inboxTaskLinkEligible(it) {
+		if itemVisExcludedLocked(it) || it.ExternallyRouted() || !inboxTaskLinkEligible(it) {
 			continue
 		}
-		if !it.open() {
+		if !it.Open() {
 			if it.Agent != nil && it.Agent.TodoID != "" {
 				done = append(done, it)
 			}
 			continue
 		}
-		if a := it.Agent; a != nil && a.TodoID != "" {
-			if t, ok := indexed[a.TodoID]; ok && t.InboxItem != it.ID && (it.TodoForward == nil || it.TodoForward.TodoID != a.TodoID) {
+		if a := it.Agent; a != nil && a.TodoID != "" { // what was forwarded to the task stays, a PR's while it still waits on it
+			prs, _ := inboxItemPRs(it)
+			t, ok := indexed[a.TodoID]
+			if wait, _ := inboxForwardWait(t); ok && t.InboxItem != it.ID && (it.TodoForward == nil || it.TodoForward.TodoID != a.TodoID ||
+				len(prs) > 0 && !taskapp.WaitsOnPR(wait, it.Kind, prs, excludedOf[t.ID])) {
 				repo := inboxScopeOf(it).repo
-				if idx.OutsideTaskScope(t.ID, connectorURL(it), repo, inboxItemNumber(it), t.DoneAt != nil, repo != "" && taskOfRepo(t, repo), repositories[t.ID]) {
+				if idx.OutsideTaskScope(t.ID, connectorURL(it), prs, repo, inboxItemNumber(it), t.DoneAt != nil, repo != "" && taskOfRepo(t, repo), repositories[t.ID]) {
 					w := beginWrite(it)
 					unlinked, a.TodoID = append(unlinked, it.ID+" from "+a.TodoID), ""
 					b.settle(w)
@@ -299,7 +343,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		b.mu.Lock()
 		for _, c := range admitted {
 			it := candItems[c.ItemID()]
-			if b.items[c.ItemID()] != it || !it.open() || itemVisExcludedLocked(it) || it.externallyRouted() || !inboxTaskLinkEligible(it) || it.Agent != nil && it.Agent.TodoID != "" {
+			if b.items[c.ItemID()] != it || !it.Open() || itemVisExcludedLocked(it) || it.ExternallyRouted() || !inboxTaskLinkEligible(it) || it.Agent != nil && it.Agent.TodoID != "" {
 				continue
 			}
 			w := beginWrite(it)
@@ -453,8 +497,8 @@ func (b *inboxBook) applyHandoffTaskFollowLocked(it *InboxItem, todoID, taskTitl
 		it.Agent = &InboxAgent{State: AgentSkipped}
 	}
 	it.Agent.TodoID, it.Agent.TaskMatchOf, it.Agent.TaskMatchHigh = todoID, "", false
-	delete(b.listMemo.kept, it.ID)
-	if !it.open() || markDone {
+	b.listMemo.forget(it.ID)
+	if !it.Open() || markDone {
 		return
 	}
 	sameFollow, curWho, curNext := followTaskID(it) == todoID, "", ""
@@ -467,7 +511,7 @@ func (b *inboxBook) applyHandoffTaskFollowLocked(it *InboxItem, todoID, taskTitl
 	}
 	inFlight := it.Handling != nil && (it.Handling.State == HandlingLooking || it.Handling.State == HandlingAgent) ||
 		it.Agent != nil && (it.Agent.Wake || it.Handling == nil && (it.Agent.State == AgentRunning || it.Agent.State == AgentQueued))
-	if currentSuggestion(it) == nil {
+	if record.CurrentSuggestion(it) == nil {
 		if inFlight {
 			it.Agent.Back = HandlingWaiting
 		} else {
@@ -573,7 +617,7 @@ func (s *Service) reconcileInboxTaskProgress(ctx context.Context, ev taskapp.Ter
 	}
 	s.inbox.mu.Lock()
 	extra := taskapp.CollectMapValues(s.inbox.items, func(_ string, it *InboxItem) (string, bool) {
-		return it.ID, it != nil && it.open() && it.Handling != nil && it.Handling.State == HandlingWaiting && followTaskID(it) == t.ID
+		return it.ID, it != nil && it.Open() && it.Handling != nil && it.Handling.State == HandlingWaiting && followTaskID(it) == t.ID
 	})
 	s.inbox.mu.Unlock()
 	if len(extra) > 0 {
@@ -600,7 +644,7 @@ func (s *Service) reconcileInboxTaskTerminal(ctx context.Context, ev taskapp.Ter
 	hasOpen := false
 	s.inbox.mu.Lock()
 	for _, it := range s.inbox.items {
-		if it != nil && it.open() {
+		if it != nil && it.Open() {
 			hasOpen = true
 			if it.Agent != nil && it.Agent.TodoID == t.ID || followTaskID(it) == t.ID {
 				extra = append(extra, it.ID)
@@ -624,7 +668,7 @@ func (s *Service) fileTaskDone(ctx context.Context, items []*InboxItem) {
 	var extraPairs [][2]string
 	s.inbox.mu.Lock()
 	for _, it := range s.inbox.items {
-		if it != nil && it.open() {
+		if it != nil && it.Open() {
 			openIDs = append(openIDs, it.ID)
 			if tid := followTaskID(it); tid != "" {
 				extraPairs = append(extraPairs, [2]string{tid, it.ID})
@@ -632,7 +676,7 @@ func (s *Service) fileTaskDone(ctx context.Context, items []*InboxItem) {
 		}
 	}
 	extraPairs = append(extraPairs, taskapp.CollectMapped(items, func(it *InboxItem) ([2]string, bool) {
-		if it != nil && it.open() && it.Agent != nil && it.Agent.TodoID != "" {
+		if it != nil && it.Open() && it.Agent != nil && it.Agent.TodoID != "" {
 			return [2]string{it.Agent.TodoID, it.ID}, true
 		}
 		return [2]string{}, false
@@ -665,7 +709,7 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 		b.mu.Lock()
 		checkVis = taskapp.CollectMapped(candidateIDs, func(id string) (*InboxItem, bool) {
 			it := b.items[id]
-			return it, it != nil && it.open() && it.Agent != nil && it.Agent.SessionID != ""
+			return it, it != nil && it.Open() && it.Agent != nil && it.Agent.SessionID != ""
 		})
 		b.mu.Unlock()
 	}
@@ -689,7 +733,7 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 		hasSession := it.Agent != nil && it.Agent.SessionID != ""
 		var compiledErr error
 		if policy.appliesToItem(it) {
-			compiledErr = policy.allowsOwnerDraft(it.ReplyPolicy, replyPolicyContentVersion(it))
+			compiledErr = policy.allowsOwnerDraft(it.ReplyPolicy, record.ReplyPolicyContentVersion(it))
 		}
 		policyPending := replyPolicyQueuePending(it, fullCfg.ReplyPolicy) || errors.Is(compiledErr, errReplyPolicyMissingSnapshot) || errors.Is(compiledErr, errReplyPolicyStaleSnapshot)
 		replyAllowed := !policyPending && !replyPolicyQueueBlocked(it, fullCfg.ReplyPolicy) && compiledErr == nil
@@ -699,18 +743,18 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 			lastKey = ""
 		}
 		twinReady, twinPending := hasSession && agentCfg.Enabled && modelAllowed[id] && replyAllowed, hasSession && agentCfg.Enabled && modelAllowed[id] && policyPending
-		canReply := itemOffers(it).CanReply == assistantwire.InboxOfferedTrue
+		canReply := record.ItemOffers(it).CanReply == assistantwire.InboxOfferedTrue
 		var archive, wake, surfaceDue, surfaceAsk, chainOnly bool
 		if ev.IsProgress() {
 			var f InboxFollow
 			if it.Follow != nil {
 				f = *it.Follow
 			}
-			wake, surfaceDue, surfaceAsk, chainOnly = taskapp.DecideItemProgress(ev, it.open(), visExcluded, it.externallyRouted(), it.Handling != nil && it.Handling.State == HandlingWaiting, currentSuggestion(it) != nil, inFlight, canReply, it.Follow != nil, f.TargetKind, f.TaskID, f.Next, f.Checks, hasSession, twinReady, twinPending, lastKey, mark.WakeAt, now, hasDeferred)
+			wake, surfaceDue, surfaceAsk, chainOnly = taskapp.DecideItemProgress(ev, it.Open(), visExcluded, it.ExternallyRouted(), it.Handling != nil && it.Handling.State == HandlingWaiting, record.CurrentSuggestion(it) != nil, inFlight, canReply, it.Follow != nil, f.TargetKind, f.TaskID, f.Next, f.Checks, hasSession, twinReady, twinPending, lastKey, mark.WakeAt, now, hasDeferred)
 		} else {
 			var chk inboxfollowadapt.TaskTerminalCheck
 			chk.Event(ev.EventKind(), assistantwire.TaskID(t.ID), instant.At(ev.EventAt()))
-			chk.Item(it.open(), visExcluded, it.externallyRouted(), currentSuggestion(it) != nil, otherOpen[id], ev.IsDone() && followAcceptedPRs && acceptedPRFeedback(t, inboxOpenPR(it)), inFlight)
+			chk.Item(it.Open(), visExcluded, it.ExternallyRouted(), record.CurrentSuggestion(it) != nil, otherOpen[id], ev.IsDone() && followAcceptedPRs && acceptedPRFeedback(t, inboxOpenPR(it)), inFlight)
 			chk.Reply(canReply, it.Kind, it.Source, it.Tier, it.Lark != nil && it.Lark.AtMe, it.RepliedOf != "" && it.RepliedOf == it.Last || ownSend(it, ""))
 			if it.Follow != nil {
 				chk.Follow(it.Follow.TargetKind, it.Follow.TaskID, it.Follow.Next)
@@ -737,7 +781,7 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 			if it.Follow != nil {
 				it.Follow.CheckAt, it.Follow.Due = nil, false
 			}
-			it.done(now, doneByManager)
+			it.Done(now, doneByManager)
 			b.chainAdd(it, InboxChainEntry{Kind: ChainDone, At: now, By: doneByManager, Text: i18n.T(b.userLang(), "assistant-inbox_chain.done_task"), Detail: san.ChainDetail, Link: link})
 			it.SettledOf = "todo:" + t.ID
 			setTaskEventKey(it, san.TaskID, san.DedupKey)
@@ -801,7 +845,7 @@ func followUpAskCandidatesLocked(b *inboxBook, onlyTaskID string) map[string][]t
 	out := map[string][]taskapp.RecoveryCandidate{}
 	for _, it := range b.items {
 		tid := followTaskID(it)
-		if tid == "" || onlyTaskID != "" && tid != onlyTaskID || !it.open() || it.Handling == nil || it.Handling.State != HandlingDone ||
+		if tid == "" || onlyTaskID != "" && tid != onlyTaskID || !it.Open() || it.Handling == nil || it.Handling.State != HandlingDone ||
 			it.Follow.Checks < inboxFollowUpAskChecks || it.Follow.CheckAt != nil || hasPendingInboxSuggestion(it) {
 			continue
 		}
@@ -810,7 +854,7 @@ func followUpAskCandidatesLocked(b *inboxBook, onlyTaskID string) map[string][]t
 	return out
 }
 func hasPendingInboxSuggestion(it *InboxItem) bool {
-	return it.Suggestion != nil || currentSuggestion(it) != nil || it.Agent != nil && it.Agent.State == AgentDrafted
+	return it.Suggestion != nil || record.CurrentSuggestion(it) != nil || it.Agent != nil && it.Agent.State == AgentDrafted
 }
 func taskAgentsForRecovery(ctx context.Context, s *Service, t Todo, lists machineSessions) ([]proto.Session, bool) {
 	agents := s.taskAgentsIn(ctx, t, lists)
@@ -901,7 +945,7 @@ func applyInboxTaskRecovery(ctx context.Context, s *Service, taskID string, san 
 		}
 		inFlight := it.Agent != nil && (it.Agent.Wake || it.Agent.DeferredAt != nil || inboxConversationRunning(it) || it.Agent.State == AgentQueued || it.Agent.State == AgentRunning)
 		hasUnread := it.Agent != nil && (it.Agent.SessionID != "" || it.Agent.Of != "") && it.Agent.Of != it.Last
-		if !taskapp.ShouldSelfHealItem(taskID, it.open(), inboxItemVisExcludedLocked(b, it, visCfg, providerAllowed), it.externallyRouted(), it.Tier, hasPendingInboxSuggestion(it), it.Handling.State == HandlingDone, inFlight, hasUnread, it.Handling.Since, it.Follow.TargetKind, it.Follow.TaskID, it.Follow.Checks, it.Follow.CheckAt != nil, realtimeEdge, activelyAdvancing, progressAt) {
+		if !taskapp.ShouldSelfHealItem(taskID, it.Open(), inboxItemVisExcludedLocked(b, it, visCfg, providerAllowed), it.ExternallyRouted(), it.Tier, hasPendingInboxSuggestion(it), it.Handling.State == HandlingDone, inFlight, hasUnread, it.Handling.Since, it.Follow.TargetKind, it.Follow.TaskID, it.Follow.Checks, it.Follow.CheckAt != nil, realtimeEdge, activelyAdvancing, progressAt) {
 			continue
 		}
 		w := beginWrite(it)
@@ -945,4 +989,12 @@ func (s *Service) matchInboxTaskURL(ctx context.Context, target *InboxItem) stri
 	closes, item := s.inbox.inboxClosesIndexLocked(func(it *InboxItem) bool { return it.VisibilityExcluded }), inboxTaskLinkInputsOf(target).MatchItem()
 	s.inbox.mu.Unlock()
 	return idx.Match(item, closes)
+}
+
+func inboxTaskTermHandover(s *Service) (func(context.Context) (int, []byte, error), func(context.Context, int, []byte) error) {
+	return s.inbox.taskTerm.HandoverSnapshot, s.inbox.taskTerm.HandoverRestore
+}
+
+func inboxReplayRestoredTaskEvents(s *Service) {
+	s.inbox.taskTerm.ReplayRestored(s.notifyInboxTaskEvent)
 }

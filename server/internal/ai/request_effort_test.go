@@ -51,10 +51,13 @@ func TestRequestEffectiveEffortClearedOnCompatibilityRetry(t *testing.T) {
 	for _, tc := range []struct{ api, field, rejection string }{
 		{"messages", "thinking", `{"error":{"message":"Unsupported parameter: 'thinking'"}}`},
 		{"chat", "reasoning_effort", `{"error":{"message":"Unsupported parameter: 'reasoning_effort'"}}`},
-		{"responses", "reasoning", responsesNoneRejected},
+		{"responses", "reasoning", `{"error":{"message":"Unsupported value: 'none' is not supported.","param":"reasoning.effort","code":"unsupported_value"}}`},
 	} {
 		t.Run(tc.api, func(t *testing.T) {
 			cfg := Config{API: tc.api, Model: "retry-" + tc.api, BaseURL: "https://retry.example/v1", APIKey: "fixture", ReasoningEffort: "high"}
+			t.Cleanup(func() {
+				clearEffortCachesForTest(cfg)
+			})
 			calls := 0
 			client := NewWith(cfg, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				defer r.Body.Close()
@@ -77,12 +80,59 @@ func TestRequestEffectiveEffortClearedOnCompatibilityRetry(t *testing.T) {
 			if _, err := client.Chat(t.Context(), req); err != nil || !slices.Equal(got, []string{"off", ""}) {
 				t.Fatalf("retry reported %q: %v", got, err)
 			}
-			if tc.api != "responses" {
-				got = nil
-				if _, err := client.Chat(t.Context(), req); err != nil || !slices.Equal(got, []string{""}) {
-					t.Fatalf("cached rejection reported %q: %v", got, err)
-				}
+			got = nil
+			if _, err := client.Chat(t.Context(), req); err != nil || !slices.Equal(got, []string{""}) {
+				t.Fatalf("cached rejection reported %q: %v", got, err)
 			}
 		})
 	}
+}
+
+func TestRequestEffectiveEffortUpdatedOnLowestFallback(t *testing.T) {
+	for _, tc := range []struct{ api, rejection, wantFallback string }{
+		{"messages", `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported value: 'none' is not supported. Supported values are: 'low', 'medium', 'high'."}}`, "low"},
+		{"chat", `{"detail":[{"loc":["body","reasoning_effort"],"msg":"Input should be 'minimal', 'low', 'medium' or 'high'","type":"enum"}]}`, "minimal"},
+		{"responses", responsesNoneRejected, "medium"},
+	} {
+		t.Run(tc.api, func(t *testing.T) {
+			cfg := Config{API: tc.api, Model: "fallback-" + tc.api, BaseURL: "https://fallback.example/v1", APIKey: "fixture", ReasoningEffort: "high"}
+			t.Cleanup(func() {
+				clearEffortCachesForTest(cfg)
+			})
+			calls := 0
+			client := NewWith(cfg, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				calls++
+				if calls == 1 {
+					return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Request: r, Body: io.NopCloser(strings.NewReader(tc.rejection))}, nil
+				}
+				return okStreamResponse(r, tc.api), nil
+			}))
+			var got []string
+			req := shortRequest(true)
+			req.OnEffort = func(level string) { got = append(got, level) }
+			if _, err := client.Chat(t.Context(), req); err != nil || !slices.Equal(got, []string{"off", tc.wantFallback}) {
+				t.Fatalf("retry reported %q, want [off %s]: %v", got, tc.wantFallback, err)
+			}
+			got = nil
+			if _, err := client.Chat(t.Context(), req); err != nil || !slices.Equal(got, []string{tc.wantFallback}) {
+				t.Fatalf("cached fallback reported %q, want [%s]: %v", got, tc.wantFallback, err)
+			}
+		})
+	}
+}
+
+func clearEffortCachesForTest(cfg Config) {
+	msgKey := messagesEffortCacheKey(cfg.BaseURL, cfg.APIKey, cfg.Model, cfg.ViaMachine)
+	processMessagesEffortCache.mu.Lock()
+	delete(processMessagesEffortCache.entries, msgKey)
+	processMessagesEffortCache.mu.Unlock()
+	chatKey := chatEffortCacheKey(cfg.BaseURL, cfg.APIKey, cfg.Model, cfg.ViaMachine)
+	processChatEffortCache.mu.Lock()
+	delete(processChatEffortCache.entries, chatKey)
+	processChatEffortCache.mu.Unlock()
+	respKey := responsesEffortCacheKey(cfg.BaseURL, cfg.APIKey, cfg.Model, cfg.ViaMachine)
+	processResponsesEffortCache.mu.Lock()
+	delete(processResponsesEffortCache.entries, respKey)
+	processResponsesEffortCache.mu.Unlock()
 }

@@ -226,33 +226,43 @@ func provePsArgs(args []string) bool {
 	return true
 }
 
-var (
-	gwJqSafeIdentRe  = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	gwJqSafeBuiltins = map[string]bool{
-		"keys": true, "keys_unsorted": true, "length": true, "type": true,
-		"values": true, "empty": true, "first": true, "last": true,
-		"reverse": true, "sort": true, "unique": true, "add": true,
-		"min": true, "max": true, "tonumber": true, "tostring": true,
-		"not": true, "ascii_downcase": true, "ascii_upcase": true,
-		"flatten": true, "to_entries": true, "from_entries": true,
-	}
-)
-
 // JqFilterWithExpr reports whether w is a safe stdin jq stage carrying an explicit
-// filter expression (never an implicit `.`), suitable as the prefix before file operands.
+// filter expression (never an implicit `.` or explicit `-` stdin operand),
+// suitable as the prefix before a single file operand.
 func JqFilterWithExpr(w []string) bool {
-	return len(w) > 0 && w[0] == "jq" && stdinJq(w[1:], true)
+	if len(w) == 0 || w[0] != "jq" {
+		return false
+	}
+	files, hasStdinDash, ok := parseJqArgs(w[1:], true)
+	return ok && len(files) == 0 && !hasStdinDash
 }
 
-// stdinJq permits jq ONLY as a pure stdin filter with safe output
-// formatting flags (no -n/--null-input, no -L/--library-path, no file flags),
-// zero file operands, and (when provided) a strictly allowlisted read-only filter
-// expression. When requireFilter is false, zero operands are permitted because jq
-// defaults to the identity `.` filter on stdin.
+// JqFiles validates jq args with an explicit read-only filter expression and
+// safe options in any position before `--`, returning any file operands
+// (treating unescaped `-` after the filter as stdin rather than a file path).
+func JqFiles(args []string) ([]string, bool) {
+	files, _, ok := parseJqArgs(args, true)
+	if !ok {
+		return nil, false
+	}
+	return files, true
+}
+
+// stdinJq permits jq as a pure query filter with safe query/formatting flags
+// (blocking --run-tests, -f/--from-file, -L/--library-path, --rawfile,
+// --slurpfile, and --argfile), zero file operands (unescaped `-` stdin markers
+// after the filter are allowed), and a validated filter expression. When
+// requireFilter is false, zero operands are permitted because jq defaults to
+// the identity `.` filter on stdin.
 func stdinJq(args []string, requireFilter bool) bool {
-	// Deliberately excludes -n/--null-input, -L/--library-path, -f/--from-file,
-	// --rawfile, --slurpfile, --argfile, --arg, --argjson.
-	const shortBool = "rceSMasjCR"
+	files, _, ok := parseJqArgs(args, requireFilter)
+	return ok && len(files) == 0
+}
+
+func parseJqArgs(args []string, requireFilter bool) (files []string, hasStdinDash bool, ok bool) {
+	// Deliberately excludes -L/--library-path, -f/--from-file, --run-tests,
+	// --rawfile, --slurpfile, --argfile.
+	const shortBool = "rceSMasjCRnb"
 	afterEnd := false
 	filterSeen := false
 	for i := 0; i < len(args); i++ {
@@ -261,135 +271,57 @@ func stdinJq(args []string, requireFilter bool) bool {
 			afterEnd = true
 			continue
 		}
-		if !afterEnd && !filterSeen && strings.HasPrefix(a, "--") {
+		if !afterEnd && strings.HasPrefix(a, "--") {
 			switch a {
 			case "--raw-output", "--compact-output", "--exit-status", "--sort-keys",
 				"--monochrome-output", "--ascii-output", "--slurp", "--unbuffered",
 				"--join-output", "--color-output", "--raw-input", "--tab", "--raw-output0",
-				"--seq", "--stream", "--stream-errors":
+				"--seq", "--stream", "--stream-errors", "--null-input", "--binary":
 				continue
 			case "--indent":
 				if i+1 >= len(args) || !digits(args[i+1]) {
-					return false
+					return nil, false, false
 				}
 				i++
 				continue
+			case "--arg", "--argjson":
+				if i+2 >= len(args) || args[i+1] == "" || args[i+1] == "ENV" {
+					return nil, false, false
+				}
+				i += 2
+				continue
 			default:
-				return false
+				return nil, false, false
 			}
 		}
-		if !afterEnd && !filterSeen && strings.HasPrefix(a, "-") && len(a) > 1 {
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
 			for j := 1; j < len(a); j++ {
 				if !strings.ContainsRune(shortBool, rune(a[j])) {
-					return false
+					return nil, false, false
 				}
 			}
 			continue
 		}
 		if !filterSeen {
-			if !isSafeJqFilterExpr(a) {
-				return false
+			if a == "-" || !isSafeJqFilterExpr(a) {
+				return nil, false, false
 			}
 			filterSeen = true
 			continue
 		}
-		// Any positional argument after the filter is a file operand: rejected for Tier 0.
-		return false
-	}
-	return filterSeen || !requireFilter
-}
-
-// isSafeJqFilterExpr enforces a strict allowlisted pure read-only jq subset
-// (field/index traversal and pure read-only builtins separated by `|`).
-// Rejects all module imports/includes (with or without whitespace), quotes,
-// semicolons, `::`, `$` variables, and unsafe builtins.
-func isSafeJqFilterExpr(expr string) bool {
-	expr = strings.TrimSpace(expr)
-	if expr == "" || len(expr) > 256 {
-		return false
-	}
-	// Reject quotes, semicolons, module separators, variables, escapes, control chars.
-	if strings.ContainsAny(expr, `"'`+";$\\`\n\r\x00") || strings.Contains(expr, "::") {
-		return false
-	}
-	// Every stage must be either an allowlisted pure read-only builtin or a strict
-	// `.field` / `[index]` JSON path (where identifiers after `.` are object keys,
-	// not jq builtin calls such as `env`, `error`, `debug`, or `input`).
-	for _, stage := range strings.Split(expr, "|") {
-		stage = strings.TrimSpace(stage)
-		if stage == "" {
-			return false
+		if a == "" || strings.ContainsRune(a, 0) {
+			return nil, false, false
 		}
-		if gwJqSafeBuiltins[stage] {
+		if !afterEnd && a == "-" {
+			hasStdinDash = true
 			continue
 		}
-		if !isSafeJqFieldPath(stage) {
-			return false
-		}
+		files = append(files, a)
 	}
-	return true
-}
-
-func isSafeJqInt(s string) bool {
-	if strings.HasPrefix(s, "-") {
-		s = s[1:]
+	if requireFilter && !filterSeen {
+		return nil, false, false
 	}
-	return digits(s)
-}
-
-// isSafeJqFieldPath accepts pure JSON path projections such as `.`, `.name`,
-// `.data.id`, `.items[]`, `.items[0].name`, `.items[-1]`, `.items[0:5]`, `.a?.b`.
-func isSafeJqFieldPath(s string) bool {
-	if s == "." {
-		return true
-	}
-	if !strings.HasPrefix(s, ".") {
-		return false
-	}
-	i := 0
-	for i < len(s) {
-		switch s[i] {
-		case '.':
-			i++
-			if i == len(s) {
-				return false
-			}
-			if s[i] == '[' {
-				continue
-			}
-			start := i
-			for i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_') {
-				i++
-			}
-			if i == start || !gwJqSafeIdentRe.MatchString(s[start:i]) {
-				return false
-			}
-		case '[':
-			closeIdx := strings.IndexByte(s[i+1:], ']')
-			if closeIdx < 0 {
-				return false
-			}
-			inner := s[i+1 : i+1+closeIdx]
-			if inner != "" {
-				if left, right, hasColon := strings.Cut(inner, ":"); hasColon {
-					if left == "" && right == "" {
-						return false
-					}
-					if (left != "" && !isSafeJqInt(left)) || (right != "" && !isSafeJqInt(right)) {
-						return false
-					}
-				} else if !isSafeJqInt(inner) {
-					return false
-				}
-			}
-			i += closeIdx + 2
-		case '?':
-			i++
-		default:
-			return false
-		}
-	}
-	return true
+	return files, hasStdinDash, true
 }
 
 func CommandLookup(w []string) bool {
@@ -452,68 +384,67 @@ func isGuardedYqDotfile(expr string) bool {
 	return false
 }
 
-func parseYqFilter(args []string) ([]string, bool) {
-	i := 0
+func parseYqArgs(args []string) (files []string, hasStdinDash bool, ok bool) {
 	seenSub := false
-	for i < len(args) {
+	exprSeen := false
+	afterEnd := false
+	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--" {
-			i++
-			break
-		}
-		if !seenSub && (a == "eval" || a == "e") {
-			seenSub = true
-			i++
+		if !afterEnd && a == "--" {
+			afterEnd = true
 			continue
 		}
-		if strings.HasPrefix(a, "--") {
+		if !afterEnd && !exprSeen && !seenSub && (a == "eval" || a == "e") {
+			seenSub = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "--") {
 			flag, val, inline := strings.Cut(a, "=")
 			switch flag {
 			case "--unwrapScalar", "--prettyPrint", "--no-colors", "--colors", "--no-doc",
 				"--exit-status", "--compact-output", "--raw-output", "--sort-keys", "--monochrome-output":
 				if inline {
-					return nil, false
+					return nil, false, false
 				}
 			case "--output-format":
 				if !inline {
 					if i+1 >= len(args) {
-						return nil, false
+						return nil, false, false
 					}
 					i++
 					val = args[i]
 				}
 				if !validYqOutputFormat(val) {
-					return nil, false
+					return nil, false, false
 				}
 			case "--input-format":
 				if !inline {
 					if i+1 >= len(args) {
-						return nil, false
+						return nil, false, false
 					}
 					i++
 					val = args[i]
 				}
 				if !validYqInputFormat(val) {
-					return nil, false
+					return nil, false, false
 				}
 			case "--indent":
 				if !inline {
 					if i+1 >= len(args) {
-						return nil, false
+						return nil, false, false
 					}
 					i++
 					val = args[i]
 				}
 				if !digits(val) {
-					return nil, false
+					return nil, false, false
 				}
 			default:
-				return nil, false
+				return nil, false, false
 			}
-			i++
 			continue
 		}
-		if strings.HasPrefix(a, "-") && len(a) > 1 {
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
 			for j := 1; j < len(a); j++ {
 				switch a[j] {
 				case 'r', 'P', 'M', 'C', 'N', 'e', 'c':
@@ -521,7 +452,7 @@ func parseYqFilter(args []string) ([]string, bool) {
 					val := a[j+1:]
 					if val == "" {
 						if i+1 >= len(args) {
-							return nil, false
+							return nil, false, false
 						}
 						i++
 						val = args[i]
@@ -531,61 +462,80 @@ func parseYqFilter(args []string) ([]string, bool) {
 					switch a[j] {
 					case 'o':
 						if !validYqOutputFormat(val) {
-							return nil, false
+							return nil, false, false
 						}
 					case 'p':
 						if !validYqInputFormat(val) {
-							return nil, false
+							return nil, false, false
 						}
 					case 'I':
 						if !digits(val) {
-							return nil, false
+							return nil, false, false
 						}
 					}
 					j = len(a)
 				default:
-					return nil, false
+					return nil, false, false
 				}
 			}
-			i++
 			continue
 		}
-		break
+		if !exprSeen {
+			expr := strings.TrimSpace(a)
+			if expr == "" {
+				return nil, false, false
+			}
+			switch expr[0] {
+			case '.':
+				if isGuardedYqDotfile(expr) {
+					return nil, false, false
+				}
+			case '[', '{', '(':
+			default:
+				return nil, false, false
+			}
+			if !isSafeYqFilterExpr(expr) {
+				return nil, false, false
+			}
+			exprSeen = true
+			continue
+		}
+		if strings.ContainsRune(a, 0) {
+			return nil, false, false
+		}
+		if !afterEnd && a == "-" {
+			hasStdinDash = true
+		}
+		files = append(files, a)
 	}
-	if i >= len(args) || !strings.HasPrefix(args[i], ".") || isGuardedYqDotfile(args[i]) || !isSafeJqFilterExpr(args[i]) {
-		return nil, false
+	if !exprSeen {
+		return nil, false, false
 	}
-	return args[i+1:], true
+	return files, hasStdinDash, true
 }
 
 func YqQuery(w []string) bool {
 	if len(w) < 2 || w[0] != "yq" {
 		return false
 	}
-	rest, ok := parseYqFilter(w[1:])
-	return ok && len(rest) == 0
+	files, _, ok := parseYqArgs(w[1:])
+	return ok && len(files) == 0
+}
+
+// YqFiles validates yq args as a safe read-only projection and returns any
+// file operands (rejecting unescaped "-" stdin markers for file-path callers).
+func YqFiles(args []string) ([]string, bool) {
+	files, hasStdinDash, ok := parseYqArgs(args)
+	if !ok || hasStdinDash {
+		return nil, false
+	}
+	return files, true
 }
 
 // YqReads reports whether yq args run a safe read-only projection over stdin or file operands.
 func YqReads(args []string) bool {
-	rest, ok := parseYqFilter(args)
-	if !ok {
-		return false
-	}
-	afterEnd := false
-	for _, f := range rest {
-		if !afterEnd && f == "--" {
-			afterEnd = true
-			continue
-		}
-		if !afterEnd && strings.HasPrefix(f, "-") && f != "-" {
-			return false
-		}
-		if strings.ContainsRune(f, 0) {
-			return false
-		}
-	}
-	return true
+	_, _, ok := parseYqArgs(args)
+	return ok
 }
 
 // Consume a required flag argument exactly once, including the inline form.
@@ -700,10 +650,66 @@ func ContainerQuery(w []string) bool {
 	startIdx := 2
 	switch cmd {
 	case "container":
-		if len(w) < 3 || (w[2] != "ls" && w[2] != "ps") {
+		if len(w) < 3 {
 			return false
 		}
-		cmd, startIdx = "ps", 3
+		switch w[2] {
+		case "ls", "ps":
+			cmd, startIdx = "ps", 3
+		case "diff", "top":
+			return len(w) == 4 && BareName(w[3])
+		default:
+			return false
+		}
+	case "diff", "top":
+		return len(w) == 3 && BareName(w[2])
+	case "context":
+		if len(w) < 3 {
+			return false
+		}
+		switch w[2] {
+		case "show":
+			return len(w) == 3
+		case "ls", "list":
+			formatted := false
+			for i := 3; i < len(w); i++ {
+				switch w[i] {
+				case "-q", "--quiet":
+					continue
+				}
+				if !strings.HasPrefix(w[i], "-") {
+					return false
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok || k != "--format" || formatted || !validDockerProjection(v) {
+					return false
+				}
+				formatted = true
+			}
+			return true
+		default:
+			return false
+		}
+	case "system":
+		if len(w) < 3 || w[2] != "df" {
+			return false
+		}
+		formatted := false
+		for i := 3; i < len(w); i++ {
+			switch w[i] {
+			case "-v", "--verbose":
+				continue
+			}
+			if !strings.HasPrefix(w[i], "-") {
+				return false
+			}
+			k, v, ok := optionValue(w, &i)
+			if !ok || k != "--format" || formatted || !validDockerProjection(v) {
+				return false
+			}
+			formatted = true
+		}
+		return true
 	case "image":
 		if len(w) < 3 || w[2] != "ls" {
 			return false
@@ -893,6 +899,33 @@ func ContainerQuery(w []string) bool {
 				}
 			}
 			return true
+		case "images":
+			formatted := false
+			for i := subIdx + 1; i < len(w); i++ {
+				switch w[i] {
+				case "-q", "--quiet":
+					continue
+				}
+				if !strings.HasPrefix(w[i], "-") {
+					if !BareName(w[i]) {
+						return false
+					}
+					continue
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok || k != "--format" || formatted || (v != "table" && v != "json") {
+					return false
+				}
+				formatted = true
+			}
+			return true
+		case "top":
+			for i := subIdx + 1; i < len(w); i++ {
+				if strings.HasPrefix(w[i], "-") || !BareName(w[i]) {
+					return false
+				}
+			}
+			return true
 		default:
 			return false
 		}
@@ -1009,10 +1042,15 @@ func ContainerQuery(w []string) bool {
 }
 
 var (
-	kubeSortPathRe   = lazyre.New(`^\.[A-Za-z0-9_.\[\]-]+$`)
-	kubeLabelKeyRe   = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$`)
-	kubeAPIVersionRe = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)?$`)
+	kubeSortPathRe    = lazyre.New(`^\.[A-Za-z0-9_.\[\]-]+$`)
+	kubeLabelKeyRe    = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?)?$`)
+	kubeAPIVersionRe  = lazyre.New(`^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?:/[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)?$`)
+	kubeContextNameRe = lazyre.New(`^[A-Za-z0-9._:@/+-]{1,256}$`)
 )
+
+func validKubeContext(v string) bool {
+	return kubeContextNameRe.MatchString(v)
+}
 
 func isKubeBoolFlag(arg, flag string) bool {
 	return arg == flag || arg == flag+"=true" || arg == flag+"=false"
@@ -1058,9 +1096,24 @@ func KubeQuery(w []string) bool {
 		}
 	}
 	subIdx := 1
+	hasNS, hasContext := false, false
 	for subIdx < len(w) && strings.HasPrefix(w[subIdx], "-") {
 		k, v, ok := optionValue(w, &subIdx)
-		if !ok || (k != "-n" && k != "--namespace") || !BareName(v) {
+		if !ok {
+			return false
+		}
+		switch k {
+		case "-n", "--namespace":
+			if !BareName(v) {
+				return false
+			}
+			hasNS = true
+		case "--context":
+			if !validKubeContext(v) {
+				return false
+			}
+			hasContext = true
+		default:
 			return false
 		}
 		subIdx++
@@ -1068,11 +1121,10 @@ func KubeQuery(w []string) bool {
 	if subIdx >= len(w) {
 		return false
 	}
-	hasNS := subIdx > 1
 	sub := w[subIdx]
 	switch sub {
 	case "config":
-		if hasNS || subIdx+1 >= len(w) {
+		if hasNS || hasContext || subIdx+1 >= len(w) {
 			return false
 		}
 		switch w[subIdx+1] {
@@ -1098,8 +1150,90 @@ func KubeQuery(w []string) bool {
 		default:
 			return false
 		}
-	case "cluster-info":
-		return !hasNS && len(w) == subIdx+1
+	case "cluster-info", "api-versions":
+		if hasNS {
+			return false
+		}
+		for i := subIdx + 1; i < len(w); i++ {
+			if !strings.HasPrefix(w[i], "-") {
+				return false
+			}
+			k, v, ok := optionValue(w, &i)
+			if !ok || k != "--context" || !validKubeContext(v) {
+				return false
+			}
+		}
+		return true
+	case "auth":
+		if subIdx+1 >= len(w) {
+			return false
+		}
+		switch w[subIdx+1] {
+		case "whoami":
+			if hasNS {
+				return false
+			}
+			for i := subIdx + 2; i < len(w); i++ {
+				if !strings.HasPrefix(w[i], "-") {
+					return false
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok {
+					return false
+				}
+				switch k {
+				case "--context":
+					if !validKubeContext(v) {
+						return false
+					}
+				case "-o", "--output":
+					if v != "wide" && v != "yaml" && v != "json" {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			return true
+		case "can-i":
+			listMode := false
+			operands := 0
+			for i := subIdx + 2; i < len(w); i++ {
+				if !strings.HasPrefix(w[i], "-") {
+					operands++
+					continue
+				}
+				switch w[i] {
+				case "-A", "--all-namespaces", "--no-headers", "-q", "--quiet":
+					continue
+				case "--list":
+					listMode = true
+					continue
+				}
+				k, v, ok := optionValue(w, &i)
+				if !ok {
+					return false
+				}
+				switch k {
+				case "-n", "--namespace", "--subresource":
+					if !BareName(v) {
+						return false
+					}
+				case "--context":
+					if !validKubeContext(v) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			if listMode {
+				return operands == 0
+			}
+			return operands == 2
+		default:
+			return false
+		}
 	case "rollout":
 		if subIdx+1 >= len(w) || w[subIdx+1] != "history" {
 			return false
@@ -1117,6 +1251,10 @@ func KubeQuery(w []string) bool {
 			switch k {
 			case "-n", "--namespace":
 				if !BareName(v) {
+					return false
+				}
+			case "--context":
+				if !validKubeContext(v) {
 					return false
 				}
 			case "--revision":
@@ -1189,6 +1327,10 @@ func KubeQuery(w []string) bool {
 		switch k {
 		case "-n", "--namespace", "-c", "--container":
 			if !BareName(v) {
+				return false
+			}
+		case "--context":
+			if !validKubeContext(v) {
 				return false
 			}
 		case "--tail":
@@ -1386,6 +1528,33 @@ func validLsofPIDList(s string) bool {
 	return true
 }
 
+var lsofFDSpecRe = lazyre.New(`^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?$`)
+
+func validLsofFDList(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, part := range strings.Split(s, ",") {
+		if !lsofFDSpecRe.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func validLsofFields(s string) bool {
+	if s == "" {
+		return false
+	}
+	const allowed = "acCdDfGeiIkKlLmMnNopgPrRsStTuUzZ0"
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(allowed, s[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func LsofQuery(w []string) bool {
 	if len(w) < 1 || w[0] != "lsof" {
 		return false
@@ -1398,7 +1567,7 @@ func LsofQuery(w []string) bool {
 		flags := arg[1:]
 		for j := 0; j < len(flags); j++ {
 			switch flags[j] {
-			case 'n', 'P', 'U', 't', 'a', 'w', 'l':
+			case 'n', 'P', 'U', 't', 'a', 'w', 'l', 'R':
 				continue
 			case 'i':
 				rest := flags[j+1:]
@@ -1414,6 +1583,29 @@ func LsofQuery(w []string) bool {
 					continue
 				}
 				// Otherwise `-i` has no inline spec and is followed by more short flags (e.g. `-nPiU`).
+			case 'F':
+				rest := flags[j+1:]
+				if rest == "" {
+					if i+1 < len(w) && validLsofFields(w[i+1]) {
+						i++
+					}
+				} else if !validLsofFields(rest) {
+					return false
+				}
+				j = len(flags)
+			case 'd':
+				val := flags[j+1:]
+				if val == "" {
+					if i+1 >= len(w) {
+						return false
+					}
+					i++
+					val = w[i]
+				}
+				if !validLsofFDList(val) {
+					return false
+				}
+				j = len(flags)
 			case 's':
 				val := flags[j+1:]
 				if val == "" {

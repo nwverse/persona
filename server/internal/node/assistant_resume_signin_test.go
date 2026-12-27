@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -30,9 +32,7 @@ esac
 func signInTest(t *testing.T) (f *cliFixture, real, id, cwd, private string) {
 	t.Helper()
 	f, real = resumeTest(t)
-	if err := os.WriteFile(filepath.Join(real, "bin", "claude"), []byte("#!/bin/sh\n"+signInCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, signInCLI)
 	n := f.n
 	n.claudeV.set("2.1.308")
 	id = "a5500000-0000-4000-8000-000000011694"
@@ -150,5 +150,3 @@ func TestAssistantSignedInResumeBoundaries(t *testing.T) {
 		}
 	})
 }
-
-func ptr[T any](v T) *T { return &v }

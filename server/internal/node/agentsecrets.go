@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 // Agent runtimes keep their credentials in their own config directories, which a launcher may move: Claude Code in
@@ -22,13 +24,13 @@ var claudeSecretNames = []string{".credentials.json", "settings.json", "settings
 var codexSecretNames = []string{"auth.json"}
 
 // agyCredentialNames are the files of an Antigravity CLI data directory that hold credentials or settings.
-var agyCredentialNames = []string{agyLegacyTokenFile, agyUnifiedTokenFile, agyUnifiedSessionFile, "settings.json"}
+var agyCredentialNames = []string{agy.LegacyTokenFile, agy.UnifiedTokenFile, agy.UnifiedSessionFile, "settings.json"}
 
 // agentSecret says whether path (absolute, clean) is a credential of an agent config directory the node knows. It
 // reads only what is already known (no process scan) and compares by name as written and by the directories' real
 // paths, so a link to such a directory is refused as the directory is.
 func (n *Node) agentSecret(path string) bool {
-	dir, base := filepath.Dir(path), strings.ToLower(filepath.Base(path))
+	dir, base := filepath.Dir(path), fold(filepath.Base(path))
 	claude, codex := n.knownAgentDirs()
 	return secretIn(dir, base, claude, claudeSecretNames) ||
 		secretIn(dir, base, codex, codexSecretNames) ||
@@ -49,20 +51,7 @@ func (n *Node) managedAgyProfileSecret(path string) bool {
 }
 
 func (n *Node) knownAgyDirs() []string {
-	var agy []string
-	add := func(p string) {
-		if p = proto.ExpandHome(strings.TrimSpace(p), n.home); p != "" && filepath.IsAbs(p) {
-			p = filepath.Clean(p)
-			if !slices.Contains(agy, p) {
-				agy = append(agy, p)
-			}
-		}
-	}
-	add(n.agyDataRoot())
-	if n.home != "" {
-		add(filepath.Join(n.home, ".gemini", "antigravity-cli"))
-	}
-	return agy
+	return writeboundary.KnownAgyDirs(n.agyDataRoot(), n.home)
 }
 
 func secretIn(dir, base string, dirs, names []string) bool {

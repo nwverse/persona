@@ -164,8 +164,8 @@ struct TerminalPanel: View {
         }
         .onChange(of: sizeMode) { _, mode in feed.setWantsControl(mode == "phone", model) }
         #if os(iOS)
-        .onChange(of: nativeVT) { _, enabled in
-            feed.setWantsNativeVT(TerminalPrefs.nativeVTRequested(stored: enabled), model)
+        .onChange(of: nativeVT) { _, _ in
+            feed.setWantsNativeVT(TerminalPrefs.nativeVTRequested(stored: DeviceFeatureChannel.on(TerminalPrefs.nativeVT, feature: DeviceFeatureChannel.nativeTerminal)), model)
         }
         #endif
         .photosPicker(isPresented: $pickingPhotos, selection: $photoPicks, maxSelectionCount: 10,
@@ -195,7 +195,7 @@ struct TerminalPanel: View {
             if feed.key != key { feed = TerminalFeed(key: key) }
             feed.wantsControl = sizeMode == "phone"
             #if os(iOS)
-            feed.wantsNativeVT = TerminalPrefs.nativeVTRequested(stored: nativeVT)
+            feed.wantsNativeVT = TerminalPrefs.nativeVTRequested(stored: DeviceFeatureChannel.on(TerminalPrefs.nativeVT, feature: DeviceFeatureChannel.nativeTerminal))
             #endif
             #if DEBUG
             // `-terminalPages N`: load N pages of history once the screen is there (what scrolling up does).
@@ -342,7 +342,7 @@ struct TerminalPanel: View {
     /// Code, Codex or a compatible CLI), a Codex thread nothing has open, or a Claude Code session of the engine that is
     /// not being started.
     private var canResume: Bool {
-        guard let s = model.session(key), !s.assistant, s.starting != true else { return false }
+        guard let s = model.session(key), !s.unlisted, !s.assistant, s.starting != true else { return false }
         // Nothing to resume it in (#5521): the same rule as ⋯'s Resume in Terminal. Its computer is read only for a
         // session that isn't running, so a live terminal never watches the machines (P5).
         if s.status == .offline || s.status == .unknown, s.terminalResume(on: model.machine(s.machineRef)) == .noEngine { return false }
@@ -365,15 +365,13 @@ struct TerminalPanel: View {
 
     /// Resumes it with what it ran with (the node fills in what is left out) and connects as soon as it is up.
     private func resumeSession() {
-        guard let s = model.session(key), let api = model.api(key.group), !resuming else { return }
+        guard canResume, let s = model.session(key), let api = model.api(key.group), !resuming else { return }
         Haptics.tap()
         resuming = true
         Task {
             defer { resuming = false }
             do {
-                let started = try await api.start(.init(machineID: key.machineID, cwd: s.cwd, launcher: s.launcher ?? "", prompt: nil,
-                                                        resumeSessionID: key.sessionID, workspaceID: nil,
-                                                        permissionMode: s.permissionMode, effort: s.effort))
+                let started = try await api.start(AppModel.stoppedResumeStartRequest(for: s))
                 Haptics.success()
                 model.adopt(started)
                 feed.retryNow(model)

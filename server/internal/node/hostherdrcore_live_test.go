@@ -1,4 +1,4 @@
-//go:build hclive
+//go:build hclive && (!node_shard || node_host)
 
 package node
 
@@ -342,7 +342,7 @@ func TestHerdrCoreLiveReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{home: home, paths: map[string]string{}, agents: map[string]host.Agent{}, panes: map[string]string{},
+	n := &Node{home: home, paths: map[string]string{}, agents: map[string]host.Agent{},
 		panePIDs: map[string]panePID{}, state: newState(), cdirs: newClaudeDirs()}
 	n.hosts = host.NewRegistry(newHerdrCoreHost(c))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

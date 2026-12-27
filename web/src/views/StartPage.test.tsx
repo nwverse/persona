@@ -116,7 +116,7 @@ async function open(stored: string | undefined, ui: "sidebar" | "settings", feat
   page.openStartPage();
   const node =
     ui === "sidebar"
-      ? createElement((await import("./Sidebar")).Sidebar, { route: router.parse(location.pathname), onSearch() {}, onNewAgent() {} })
+      ? createElement((await import("./shell/navigation/Sidebar")).Sidebar, { route: router.parse(location.pathname), onSearch() {}, onNewAgent() {} })
       : createElement((await import("./settings/StartPage")).StartPageGroup);
   const root = createRoot(host);
   act(() => root.render(node));
@@ -144,7 +144,7 @@ beforeAll(async () => {
     import("../lib/start-page"),
     import("../lib/store"),
     import("../lib/router"),
-    import("./Sidebar"),
+    import("./shell/navigation/Sidebar"),
     import("./settings/StartPage"),
   ]);
 }, 60_000);
@@ -294,5 +294,18 @@ describe("Settings › General › Start page", () => {
     const { hello } = await open(undefined, "settings");
     await hello();
     expect(host.textContent).toContain("仅保存在当前浏览器；此 Persona 服务器暂不支持跨设备同步。");
+  });
+
+  it("resolves legacy saved 'health' start page to standalone p:health/home in Settings without reporting unavailable", async () => {
+    places = [
+      todayPlace,
+      { extension: "health", extension_name: "Health", id: "home", title: "Health", placement: "nav_page", icon: "heart" },
+    ];
+    navigation = { start: "health" };
+    const { hello } = await open("health", "settings");
+    await hello();
+    expect(select().value).toBe("p:health/home");
+    expect(options().some((o) => o.disabled)).toBe(false);
+    expect(host.textContent).not.toContain("当前不可用的页面");
   });
 });

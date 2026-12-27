@@ -47,6 +47,7 @@ it("waits on the main conversation and stays open after the first items read", a
 it.each([
   { name: "persona", sid: "linked-chat" },
   { name: "persona-new" },
+  { name: "agent-new" },
   { name: "agents" },
   { name: "settings" },
 ] satisfies Route[])("opens immediately on $name ($sid)", async (route) => {
@@ -204,4 +205,28 @@ it.each([false, true])("releases the sidebar at its absolute cap and the rest ca
   await vi.advanceTimersByTimeAsync(1);
   expect(catalogReady).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("uses one post-hello sidebar read when hello beats the first messages", async () => {
+  const gate = await import("./first-screen-gate");
+  const read = vi.fn(async () => {});
+  const hello = gate.startupSidebarRead(() => true, read);
+  const done = hello();
+  expect(read).not.toHaveBeenCalled();
+  gate.openFirstScreenGate();
+  await done;
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("reconciles a late hello and ignores a replaced credential", async () => {
+  const gate = await import("./first-screen-gate");
+  const read = vi.fn(async () => {});
+  const hello = gate.startupSidebarRead(() => true, read);
+  const stale = gate.startupSidebarRead(() => false, read);
+  gate.openFirstScreenGate();
+  await gate.afterFirstMessages();
+  expect(read).toHaveBeenCalledTimes(1);
+  await hello();
+  await stale();
+  expect(read).toHaveBeenCalledTimes(2);
 });

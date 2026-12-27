@@ -5,8 +5,10 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"testing"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 )
 
 // The Codex process argv/environment classification core lives in
@@ -64,47 +66,22 @@ func codexProcessArgs(pid int, args []string, env string) (codexProcess, bool) {
 	return mapCodexDiscoveryProcess(p), ok
 }
 
-func codexCommand(args []string) (execPath string, rest []string, gui bool, ok bool) {
-	return codexdiscovery.Command(args)
-}
-
-func codexAppServerIndex(rest []string) int { return codexdiscovery.AppServerIndex(rest) }
-
-func codexAppServerArgs(after []string) (listen, subcmd string) {
-	return codexdiscovery.AppServerArgs(after)
-}
-
-func isCodexBinary(arg string) bool { return codexdiscovery.IsBinary(arg) }
-
-func isCodexJSRuntime(arg string) bool { return codexdiscovery.IsJSRuntime(arg) }
-
-func isCodexScript(arg string) bool { return codexdiscovery.IsScript(arg) }
-
-func jsRuntimeScriptIndex(args []string) int { return codexdiscovery.JSRuntimeScriptIndex(args) }
-
-func jsRuntimeFlagTakesValue(flag string) bool { return codexdiscovery.JSRuntimeFlagTakesValue(flag) }
-
-func codexGlobalFlagTakesValue(flag string) bool { return codexdiscovery.GlobalFlagTakesValue(flag) }
-
-func codexDesktopAppBundle(exe string) bool { return codexdiscovery.DesktopAppBundle(exe) }
-
 func codexDesktopAppGUI(exe string) bool { return codexdiscovery.DesktopAppGUI(exe) }
 
-func crossBaseName(path string) string { return codexdiscovery.CrossBaseName(path) }
-
 func isRegularFile(path string) bool { return codexdiscovery.IsRegularFile(path) }
-
-func reassembleAbsPathAt(args []string, start int, isFile func(string) bool) []string {
-	return codexdiscovery.ReassembleAbsPathAt(args, start, isFile)
-}
-
-func reassemblePSCommand(args []string, isFile func(string) bool) []string {
-	return codexdiscovery.ReassemblePSCommand(args, isFile)
-}
 
 func scanCodexProcesses() []codexProcess {
 	out, _ := scanCodexProcessesChecked()
 	return out
+}
+
+// WithCodexScanForTest controls completeness of an empty process table on one test node.
+func WithCodexScanForTest(complete func() bool) NodeOption {
+	return func(n *Node) {
+		if testing.Testing() {
+			n.codices.checked = func() ([]codexProcess, bool) { return nil, complete() }
+		}
+	}
 }
 
 // scanCodexProcessesChecked is scanCodexProcesses, and whether the processes could be listed and read: a resume
@@ -118,7 +95,7 @@ func scanCodexProcessesChecked() ([]codexProcess, bool) {
 	ok := true
 	// The shared walk of this user's processes (userProcesses: /proc, or macOS's process table), which the Claude scan
 	// took moments ago in steady state (runCodex).
-	if procs, complete, listed := userProcessArgv(false); listed {
+	if procs, complete, listed := hostproc.UserProcessArgv(false); listed {
 		ok = complete
 		for _, pid := range slices.Sorted(maps.Keys(procs)) {
 			args := procs[pid]
@@ -126,7 +103,7 @@ func scanCodexProcessesChecked() ([]codexProcess, bool) {
 			if _, ok := codexProcessArgs(pid, args, ""); !ok {
 				continue
 			}
-			env, err := readProcEnviron(pid)
+			env, err := hostproc.ReadProcEnviron(pid)
 			if err != nil {
 				if !os.IsNotExist(err) { // exited since the walk is fine; unreadable is not
 					ok = false

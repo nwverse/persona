@@ -27,11 +27,11 @@ func preparedRestartHarness(t *testing.T, st Store, f *fakeHub, d *fleetDevs, or
 	})
 	ctx := context.Background()
 	if order == "scheduler_first" {
-		s.recoverApprovalJournals(ctx)
+		s.approvals.Recover(journalPort(s), ctx)
 		s.restoreInteractions(ctx)
 	} else {
 		s.restoreInteractions(ctx)
-		s.recoverApprovalJournals(ctx)
+		s.approvals.Recover(journalPort(s), ctx)
 	}
 	return s
 }
@@ -167,11 +167,7 @@ func TestPreparedApprovalsRestartPostgres(t *testing.T) {
 		for _, scenario := range []string{"confirm", "deny", "applying", "executing", "expired", "stale"} {
 			t.Run(order+"/"+scenario, func(t *testing.T) {
 				ctx := context.Background()
-				database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(database.Close)
+				database := managerDB(t)
 
 				oldWait := approvalInitialWait
 				approvalInitialWait = 20 * time.Millisecond
@@ -201,7 +197,7 @@ func TestPreparedApprovalsRestartPostgres(t *testing.T) {
 
 				switch scenario {
 				case "applying":
-					if err := ft.s.approvalJournalApplying(ctx, liveCard.ix); err != nil {
+					if err := ft.s.approvals.Applying(journalPort(ft.s), ctx, liveCard.ix); err != nil {
 						t.Fatal(err)
 					}
 				case "executing":
@@ -264,8 +260,8 @@ func TestPreparedApprovalsRestartPostgres(t *testing.T) {
 				}
 
 				allow := scenario != "deny"
-				if err := restarted.resolve(card.ID, proto.Resolution{Allow: &allow}); err != nil {
-					t.Fatalf("resolve after restart failed: %v", err)
+				if err := restarted.resolve(card.ID, proto.Resolution{Allow: &allow}); (scenario == "stale") != errors.Is(err, errNotPending) || (scenario != "stale" && err != nil) {
+					t.Fatalf("resolve after restart (%s) err = %v", scenario, err)
 				}
 				result := waitFakeApprovalResult(t, ft.f, card.ID)
 				switch scenario {
@@ -394,7 +390,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		restarted.SetExtensions(ext2)
 		restarted.restoreInteractions(context.Background())
-		restarted.recoverApprovalJournals(context.Background())
+		restarted.approvals.Recover(journalPort(restarted), context.Background())
 
 		pending := restarted.pendingInteractions()
 		if len(pending) != 1 || pending[0].ID != ix.ID {
@@ -470,7 +466,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		ft.s.fleet.mu.Lock()
 		crashed := ft.s.fleet.interactions[live.ID].prepared
 		stopPreparedTimersLocked(crashed)
-		close(crashed.release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
+		close(crashed.Release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
 		ft.s.fleet.mu.Unlock()
 		<-done
 
@@ -479,7 +475,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		restarted.SetExtensions(ext2)
 		restarted.restoreInteractions(context.Background())
-		restarted.recoverApprovalJournals(context.Background())
+		restarted.approvals.Recover(journalPort(restarted), context.Background())
 
 		if pending := restarted.pendingInteractions(); len(pending) != 0 {
 			t.Fatalf("interrupted executing card restored as pending: %+v", pending)
@@ -542,7 +538,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		ft.s.fleet.mu.Lock()
 		crashed := ft.s.fleet.interactions[ix.ID].prepared
 		stopPreparedTimersLocked(crashed)
-		close(crashed.release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
+		close(crashed.Release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
 		ft.s.fleet.mu.Unlock()
 		<-done
 
@@ -551,7 +547,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		restarted := newRestartedService(t, Options{Hub: ft.f, Devices: ft.d, Store: func() Store { return st }, Logf: testLogf(t)})
 		restarted.SetExtensions(ext2)
 		restarted.restoreInteractions(context.Background())
-		restarted.recoverApprovalJournals(context.Background())
+		restarted.approvals.Recover(journalPort(restarted), context.Background())
 
 		pending := restarted.pendingInteractions()
 		if len(pending) != 1 || pending[0].ID != ix.ID {

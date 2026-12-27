@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,7 +44,7 @@ func TestDeletePersonaConversation(t *testing.T) {
 	if w := serve(s, "GET", path+"/feed", ""); w.Code != 410 {
 		t.Fatalf("feed: %d %s", w.Code, w.Body.String())
 	}
-	if _, err := s.toolConversationRead(context.Background(), "main-0000-0000", []byte(`{"id":"work-0000-0000"}`)); convCode(err) != "conversation_deleted" {
+	if _, err := s.toolConversationRead(context.Background(), "main-0000-0000", []byte(`{"id":"work-0000-0000","include_segments":true}`)); convCode(err) != "conversation_deleted" {
 		t.Fatalf("read: %v", err)
 	}
 	// The source transcript and every unrelated session are untouched.
@@ -71,7 +72,7 @@ func TestDeletePersonaFormerMainAndStoredReferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, todo.ID, id, []string{"Synthetic completion"}, 30)
-	if old, err := s.clearMain(ctx, id); err != nil || old != id {
+	if old, err := s.mainConversation().Clear(ctx, id); err != nil || old != id {
 		t.Fatalf("clear: %s %v", old, err)
 	}
 	before := todoNow(s, todo.ID)
@@ -152,6 +153,58 @@ func TestListedSessionUnreadDeletionLedger(t *testing.T) {
 	// The privacy-preserving filter leaves no assistant row; listedSession must not index it (#10305).
 	if got, ok := ft.s.listedSession("mac", row.SessionID); ok || got.SessionID != "" {
 		t.Fatalf("unread deletion ledger exposed a listed assistant row: %+v, %v", got, ok)
+	}
+}
+
+// secret_store's caller check (verifySecretSession) reads the real ledgers itself: a running non-assistant
+// Agent whose conversation was deleted or archived is never a known caller, cached or node-attested (assumePresent), and
+// an unreadable deletion ledger is an error rather than the non-assistant pass decorateInventory gives.
+func TestSecretStoreVerifySessionLedgers(t *testing.T) {
+	ft := newFleetTest(t)
+	setSettings(t, ft.s, func(v *Settings) { v.MachineID = "mac" })
+	live := proto.Session{MachineID: "mac", SessionID: "agent-live", Agent: "codex", Status: proto.StatusWorking}
+	deleted := proto.Session{MachineID: "mac", SessionID: "agent-deleted", Agent: "codex", Status: proto.StatusWorking}
+	archived := proto.Session{MachineID: "mac", SessionID: "agent-archived", Agent: "codex", Status: proto.StatusIdle}
+	ft.d.setSessions("mac", []proto.Session{live, deleted, archived})
+	h := ft.s.verifySecretSession
+	resetLedger := func() {
+		ft.s.deletedConversations.mu.Lock()
+		ft.s.deletedConversations.loaded, ft.s.deletedConversations.rows = false, nil
+		ft.s.deletedConversations.mu.Unlock()
+	}
+	tomb := deletedConversation{Machine: "mac", ID: deleted.SessionID, At: time.Now().UTC()}
+	if err := ft.st.PutSetting(t.Context(), deletedConversationsKey, map[string]deletedConversation{runtimeListID("mac", deleted.SessionID): tomb}); err != nil {
+		t.Fatal(err)
+	}
+	resetLedger()
+	if err := ft.s.noteAgentArchive(t.Context(), archived, true); err != nil {
+		t.Fatal(err)
+	}
+	if row, found, absent, err := h(t.Context(), "mac", live.SessionID, false); !found || absent || err != nil || row.SessionID != live.SessionID {
+		t.Fatalf("live Agent = %+v found=%v absent=%v err=%v", row, found, absent, err)
+	}
+	for _, sid := range []string{deleted.SessionID, archived.SessionID} {
+		for _, assume := range []bool{false, true} {
+			if row, found, absent, err := h(t.Context(), "mac", sid, assume); found || !absent || err != nil {
+				t.Fatalf("%s (assumePresent=%v) = %+v found=%v absent=%v err=%v, want authoritative rejection", sid, assume, row, found, absent, err)
+			}
+		}
+	}
+	if err := ft.s.agentArchives.lock(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ft.s.agentArchives.loaded = false // the next read goes to the store
+	ft.s.agentArchives.unlock()
+	ft.st.FailKey(agentArchivesKey, errors.New("synthetic archive read failure"))
+	resetLedger()
+	ft.st.FailKey(deletedConversationsKey, errors.New("synthetic read failure"))
+	for _, key := range []string{deletedConversationsKey, agentArchivesKey} {
+		for _, assume := range []bool{false, true} {
+			if _, found, _, err := h(t.Context(), "mac", live.SessionID, assume); found || err == nil {
+				t.Fatalf("unreadable %s (assumePresent=%v): found=%v err=%v, want an error", key, assume, found, err)
+			}
+		}
+		ft.st.FailKey(deletedConversationsKey, nil) // then the archive alone
 	}
 }
 
@@ -278,14 +331,17 @@ func TestDeletePersonaDoesNotReplayPendingMainHandoff(t *testing.T) {
 	s := newTestService(t, f)
 	ctx := context.Background()
 	h := mainHandoff{MachineID: "server", From: "work-0000-0000", Summary: "synthetic saved context"}
-	if err := s.saveHandoff(ctx, h); err != nil {
+	if err := leaveMainHandoff(ctx, s, h); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.deleteConversation(ctx, "server", h.From); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.loadHandoff(ctx); got.From != "" || got.Summary != "" || len(got.Recent) > 0 {
-		t.Fatalf("deleted history still queued: %+v", got)
+	if _, err := s.mainConversation().Start(ctx, StartParams{Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.lastSend(t)["text"].(string); got != "hello" {
+		t.Fatalf("deleted history was replayed: %q", got)
 	}
 }
 
@@ -501,4 +557,30 @@ func BenchmarkDeletionRowsDurable(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(st.settingReads.Load())/float64(ops), "db-reads/op")
+}
+func TestKeyedResumeBlocksConversationDeletionWhileInFlight(t *testing.T) {
+	shorten(t, &conversationDeleteDrain, 500*time.Millisecond, 2*time.Second)
+	s := newTestService(t, healthHub())
+	const id = "work-0000-0000"
+	leave, err := s.admitConversationWrite(context.Background(), map[string]any{"resume_session_id": id}, nil)
+	if err != nil || !conversationWrite(devicewire.MethodResumeSessionOnce) || !s.conversationGuard.busy(id) {
+		t.Fatalf("keyed resume admission: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.deleteConversation(context.Background(), "server", id) }()
+	waitFor(t, "deletion waiting on the keyed resume", func() bool {
+		s.conversationGuard.mu.Lock()
+		defer s.conversationGuard.mu.Unlock()
+		return s.conversationGuard.changed != nil
+	})
+	time.Sleep(10 * time.Millisecond) // sleep-ok: hold the deletion in its drain before the resume leaves
+	leave()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("deletion after keyed resume drained: %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("deletion was not woken by the keyed resume leaving")
+	}
 }

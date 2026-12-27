@@ -241,8 +241,17 @@ def inspect_pe(path: Path, expected_arch: Optional[str] = None) -> PEInfo:
 def convert_console_to_gui_pe(src: Path, dst: Path) -> PEInfo:
     """Create a Windows GUI-subsystem copy matching server/cmd/persona-link/guicopy.go."""
     info = inspect_pe(src)
+    tmp = dst.with_name(dst.name + ".tmp")
     if info.subsystem == PE_SUBSYSTEM_GUI:
-        shutil.copy2(src, dst)
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return inspect_pe(dst)
     if info.subsystem != PE_SUBSYSTEM_CONSOLE:
         raise UpgradeError(f"{src} subsystem is {info.subsystem}, want GUI (2) or console (3)")
@@ -250,9 +259,15 @@ def convert_console_to_gui_pe(src: Path, dst: Path) -> PEInfo:
     pe_offset = struct.unpack_from("<I", raw, 0x3C)[0]
     subsys_offset = pe_offset + 4 + 20 + 68
     struct.pack_into("<H", raw, subsys_offset, PE_SUBSYSTEM_GUI)
-    tmp = dst.with_name(dst.name + ".tmp")
-    tmp.write_bytes(raw)
-    os.replace(tmp, dst)
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return inspect_pe(dst)
 
 
@@ -269,7 +284,7 @@ def read_link_status(status_path: Path) -> Optional[LinkStatusSnapshot]:
     if not isinstance(data, dict):
         return None
     pid_raw = data.get("pid", 0)
-    pid = pid_raw if isinstance(pid_raw, int) else 0
+    pid = pid_raw if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) else 0
     return LinkStatusSnapshot(
         state=str(data.get("state", "")),
         node=str(data.get("node", "")),
@@ -371,8 +386,10 @@ class WindowsServiceController(ServiceController):
         raw = (proc.stdout or "").strip()
         try:
             data = json.loads(raw)
-            if isinstance(data, dict) and isinstance(data.get("limit_flags"), int):
-                return data["limit_flags"]
+            if isinstance(data, dict):
+                flags = data.get("limit_flags")
+                if isinstance(flags, int) and not isinstance(flags, bool):
+                    return flags
         except ValueError:
             pass
         try:
@@ -384,15 +401,19 @@ class WindowsServiceController(ServiceController):
 def swap_binary_with_retire(src: Path, dst: Path) -> str:
     """Replace dst with src, moving a possibly-busy dst aside first (Windows rename semantics)."""
     retired = dst.with_name(f".{dst.name}.retired-{os.getpid()}-{int(time.time() * 1000)}")
+    staged = dst.with_name(f".{dst.name}.stage-{os.getpid()}")
     moved_old = False
     try:
+        shutil.copy2(src, staged)
         if dst.exists():
             os.replace(dst, retired)
             moved_old = True
-        staged = dst.with_name(f".{dst.name}.stage-{os.getpid()}")
-        shutil.copy2(src, staged)
         os.replace(staged, dst)
-    except Exception:
+    except BaseException:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
         if moved_old and retired.exists() and not dst.exists():
             try:
                 os.replace(retired, dst)
@@ -411,8 +432,15 @@ def swap_binary_with_retire(src: Path, dst: Path) -> str:
 def write_journal(journal_path: Path, payload: Mapping[str, Any]) -> None:
     journal_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = journal_path.with_name(journal_path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, journal_path)
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, journal_path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def wait_for_health_and_reconnect(
@@ -426,6 +454,7 @@ def wait_for_health_and_reconnect(
     reconnect_timeout_s: float,
     require_breakaway: bool,
     poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+    prior_statuses: Sequence[Optional[LinkStatusSnapshot]] = (),
 ) -> tuple[Optional[int], bool]:
     """Wait for service start, optional Job breakaway verification, and node auto-reconnect."""
     start_deadline = controller.now() + start_timeout_s
@@ -443,15 +472,16 @@ def wait_for_health_and_reconnect(
             )
 
     reconnect_deadline = controller.now() + reconnect_timeout_s
-    pre_pid = pre_status.pid if pre_status is not None else 0
+    prior = [s for s in (pre_status, *prior_statuses) if s is not None]
+    prior_pids = {s.pid for s in prior if s.pid > 0}
     while True:
         if not controller.is_service_running(task_name, target_exe):
             raise UpgradeError("Service exited before node reconnected")
         st = controller.read_status(status_path)
-        if st is not None and st.state == "connected" and st.node == "online":
+        if st is not None and st.state == "connected" and st.node == "online" and st not in prior:
             ts = parse_rfc3339(st.updated_at)
             fresh_time = ts is not None and ts >= started_at
-            fresh_pid = st.pid > 0 and (pre_pid == 0 or st.pid != pre_pid)
+            fresh_pid = st.pid > 0 and (not prior_pids or st.pid not in prior_pids)
             if fresh_time or fresh_pid:
                 return limit_flags, True
         if controller.now() >= reconnect_deadline:
@@ -606,6 +636,7 @@ def perform_upgrade(
             report.final_sha256 = restored_sha
             report.steps.append(f"restored backup executable to {target_exe} (verified sha256={restored_sha[:12]})")
 
+            pre_rollback_status = controller.read_status(status_path)
             rollback_started_at = controller.wall_now()
             controller.start_task(task_name)
             _, reconnected = wait_for_health_and_reconnect(
@@ -613,12 +644,13 @@ def perform_upgrade(
                 task_name,
                 target_exe,
                 status_path,
-                pre_status,
+                pre_rollback_status,
                 rollback_started_at,
                 start_timeout_s,
                 reconnect_timeout_s,
                 require_breakaway=False,  # old binary may predate BREAKAWAY_OK
                 poll_interval_s=poll_interval_s,
+                prior_statuses=(pre_status,),
             )
             report.rollback_verified = reconnected
             report.node_reconnected = reconnected

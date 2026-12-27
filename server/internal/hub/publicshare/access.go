@@ -57,7 +57,6 @@ type Gateway interface {
 	Admit(w http.ResponseWriter, r *http.Request, tokenHash string, now time.Time) (ipHash string, release func(), admitted bool)
 	InviteKey() []byte
 	CheckPasscode(encoded, password string) bool
-	SectionLabel(markdown, sectionKey, storedLabel, quoteText string) string
 	WakeDigest()
 }
 
@@ -236,8 +235,6 @@ func (access *Access) Serve(w http.ResponseWriter, r *http.Request, store Store,
 	}
 	if tail == "profile" {
 		profile(w, r, store, snap, reviewer, inv)
-	} else if snap.Locked {
-		Error(w, http.StatusLocked, "locked", "Comments are locked for this review")
 	} else {
 		access.comment(w, r, store, gateway, snap, reviewer, inv, ipHash, now)
 	}

@@ -5,10 +5,10 @@ import { resolveSettingsV2Route, SETTINGS_CATEGORY_GROUPS } from "./compat-route
 const resolve = (path: string) => resolveSettingsV2Route(new URL(path, "https://example.invalid"));
 
 describe("Settings v2 destinations", () => {
-  it("keeps the eighteen canonical categories in sidebar order", () => {
+  it("keeps the nineteen canonical categories in sidebar order", () => {
     expect(SETTINGS_CATEGORY_GROUPS).toEqual({
       preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
-      intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
+      intelligence: ["assistant", "memory", "knowledge", "automation", "safety", "background-ai"],
       capabilities: ["models", "agents", "repositories", "skills", "integrations"],
       system: ["devices", "hub", "labs"],
     });
@@ -66,11 +66,19 @@ describe("Settings v2 destinations", () => {
 
   it.each([
     ["/settings?tab=general#theme", { category: "appearance", anchor: "theme" }],
+    ["/settings/appearance#sidebar-keep-place", { category: "appearance", anchor: "sidebar-keep-place" }],
+    ["/settings#sidebar-keep-place", { category: "appearance", anchor: "sidebar-keep-place" }],
+    ["/settings/agents#highlights", { category: "agents", anchor: "highlights" }],
+    ["/settings#highlights", { category: "agents", anchor: "highlights" }],
     ["/settings#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=general#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=system&safe_ui=1#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=hub#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings/hub#about-persona", { category: "general", anchor: "about-persona" }],
+    ["/settings?tab=hub#read-group", { category: "notifications", anchor: "read-group" }],
+    ["/settings/hub#read-group", { category: "notifications", anchor: "read-group" }],
+    ["/settings?tab=hub#workflow-board", { category: "agents", anchor: "workflow-board" }],
+    ["/settings/hub#workflow-board", { category: "agents", anchor: "workflow-board" }],
     ["/settings?tab=advanced#glass-translucency", { category: "appearance", anchor: "glass-translucency" }],
     ["/settings?tab=advanced#outward-confirmation", { category: "safety", anchor: "outward-confirmation" }],
     ["/settings?tab=persona&manager=work#default-permissions", { category: "safety", anchor: "default-permissions" }],
@@ -122,6 +130,29 @@ describe("Settings v2 destinations", () => {
   ])("resolves %s", (path, destination) => {
     expect(resolve(path)).toEqual(destination);
   });
+
+  it.each([
+    "memory-files",
+    "memory-dreaming-switch",
+    "memory-quality",
+    "memory-quality-repeat-memory-cooldown",
+    "memory-quality-preference-source-evidence",
+    "memory-quality-task-outcome-evidence",
+    "memory-quality-style-regression-gate",
+    "memory-quality-weighted-lexical-ranking",
+    "memory-quality-unique-project-alias",
+    "memory-quality-budget-fairness",
+    "memory-quality-quality-report",
+  ])("routes the bare #%s anchor to Memory", (anchor) => {
+    expect(resolve(`/settings#${anchor}`)).toEqual({ category: "memory", anchor });
+  });
+
+  it.each(["memory-files-extra", "memory-quality-unknown", "memory-qualityful"])(
+    "leaves the unrelated bare #%s anchor on General",
+    (anchor) => {
+      expect(resolve(`/settings#${anchor}`)).toEqual({ category: "general", anchor });
+    },
+  );
 
   it("opens direction notes in Task Workspace when it owns them", () => {
     const url = new URL("https://example.invalid/settings?tab=persona#direction-notes");

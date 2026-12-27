@@ -3,6 +3,7 @@
 // hub's direction tree lists under it, each task to its agents and theirs; folded by default, kept per leader. The
 // secretary's group has no row of its own (the main chat's row is it). A hub without the tree keeps the plain rows.
 import { readFileSync } from "node:fs";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -22,9 +23,12 @@ import { SIDEBAR_KEEP_PLACE_KEY } from "../lib/labs-sidebar-keep-place";
 import { holdSidebarScroll, sidebarScrollHeld } from "../lib/sidebar-api";
 import { refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 import { SidebarDirectionsSection } from "./SidebarDirections";
-import { SessionRow } from "./SidebarRows";
+import { SessionRow } from "./shell/navigation/SidebarRows";
+import { NAV_CONVERSATION_CREATE_DIRECTION, SIDEBAR_CONVERSATIONS_REGION } from "./sidebar-placements";
+import type { PublicPlacements } from "../lib/ui-placements-client";
+import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../lib/ui-placements-wire";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -70,6 +74,7 @@ const mainChatRow = () => host.querySelector<HTMLAnchorElement>("[data-main-chat
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   screen.narrow = false;
   leaders = ["lead-a", "lead-b"];
   tree = TREE;
@@ -118,16 +123,17 @@ async function renderSidebar() {
 }
 
 describe("the 常驻 rows' disclosure", () => {
-  it("starts folded on #4610's row, with its name and what it has going, and no row for the secretary", async () => {
+  it("starts folded on #4610's row, with its name and what it has going, and no row for the secretary when conversation trees are off", async () => {
+    writeSidebarConversationTreeEnabled(false);
     await renderSidebar();
     const rows = [...host.querySelectorAll<HTMLElement>("[data-direction]")].map((el) => el.dataset.direction);
     expect(rows).toEqual(["lead-a", "lead-b"]);
     const lead = direction("lead-a")!;
     expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).toContain("Product");
-    // its tasks waiting on you in words, what runs under it as the arc alone (#6626)
-    expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).toContain("待处理 1");
+    // Needs-you subtasks take priority: blue alert ring-dot and "等你 1" badge
+    expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).toContain("等你 1");
     expect(lead.querySelector('a[href="/persona/lead-a"]')!.textContent).not.toContain("进行中");
-    expect(lead.querySelector('a[href="/persona/lead-a"] [data-shape="arc"][data-state="working"]')).not.toBeNull();
+    expect(lead.querySelector('a[href="/persona/lead-a"] [data-shape="alert"][data-state="needs_you"]')).not.toBeNull();
     expect(host.textContent).not.toContain("书记官");
     expect(disclosure("lead-a").getAttribute("aria-expanded")).toBe("false");
     // #6214: the fold says the action in words, and flips to "collapse" once open
@@ -149,7 +155,7 @@ describe("the 常驻 rows' disclosure", () => {
     expect(localStorage.getItem("fold:direction:lead-a")).toBe("0");
     const open = direction("lead-a")!;
     await act(async () => { await vi.dynamicImportSettled(); });
-    expect([...open.querySelectorAll('a[href^="/todos?id="]')].map((a) => a.getAttribute("href"))).toEqual(["/todos?id=t-ask", "/todos?id=t-run"]);
+    expect([...open.querySelectorAll('a[href^="/todos?id="]')].map((a) => a.getAttribute("href"))).toEqual(["/todos?id=t-ask&standalone=1", "/todos?id=t-run&standalone=1"]);
     expect([...open.querySelectorAll("[data-task-state]")].map((el) => el.textContent)).toEqual(["需要你", "进行中"]);
     // the task's fold says it opens the agents, apart from the link to the to-do of the same name
     const task = open.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Pick the icon" })}"]`)!;
@@ -192,7 +198,8 @@ describe("the 常驻 rows' disclosure", () => {
     expect(taskLinks()).toEqual([]);
   });
 
-  it("leaves the sidebar as it was with no leader, the secretary's tasks and all", async () => {
+  it("leaves the sidebar as it was with no leader when conversation trees are off", async () => {
+    writeSidebarConversationTreeEnabled(false);
     leaders = undefined;
     tree = { directions: [TREE.directions[2]] };
     await renderSidebar();
@@ -291,9 +298,9 @@ describe("direction_sessions filed rows and details link (#24314)", () => {
     expect(direction("tasks-only")!.querySelector("[data-task-state]")).not.toBeNull();
     expect(direction("sessions-only")!.querySelector("[data-direction-filed]")?.textContent).toContain("Linked session");
 
-    // Filed rows and the direction details footer share TreeBranch's leading disclosure offset (#24436).
+    // Filed rows align their leading icon at L_tree (pl-6 = 24px) while the details footer aligns with titles (52px).
     for (const filed of filedLinks) {
-      expect(filed.className.split(/\s+/)).toContain("sidebar-branch-start");
+      expect(filed.className.split(/\s+/)).toContain("pl-6");
       expect(filed.className.split(/\s+/)).not.toContain("pl-2");
     }
     expect(viewAll.className.split(/\s+/)).toEqual(expect.arrayContaining(["sidebar-branch-start", "pr-2"]));
@@ -317,6 +324,7 @@ describe("the main chat's opt-in disclosure", () => {
   };
 
   it("keeps the original pinned markup when the preference is off even with a saved open fold", async () => {
+    writeSidebarConversationTreeEnabled(false);
     localStorage.setItem("fold:direction:main", "0");
     await renderSidebar();
     expectPlainMainChat();
@@ -348,7 +356,9 @@ describe("the main chat's opt-in disclosure", () => {
     expect(toggle!.getAttribute("aria-label")).toBe(t("sidebar.direction_tasks_collapse", { name: t("sidebar.main_chat") }));
     expect(localStorage.getItem("fold:direction:main")).toBe("0");
     const main = direction("main")!;
-    expect(main.querySelector('a[href="/todos?id=t-own"]')?.textContent).toContain("Own task");
+    const ownLink = main.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-own"]');
+    expect(ownLink?.getAttribute("href")).toBe("/todos?id=t-own&standalone=1");
+    expect(ownLink?.textContent).toContain("Own task");
     expect(main.querySelector("[data-task-state]")?.textContent).toBe(t("lib-state-labels.direction_stuck"));
     const agent = main.querySelector<HTMLAnchorElement>('a[href="/s/mac/main-worker"]');
     expect(agent?.getAttribute("aria-label")).toBe(t("sidebar.open_task_agent", { name: "Own task" }));
@@ -376,12 +386,15 @@ describe("the main chat's opt-in disclosure", () => {
     expect(main?.contains(mainChatRow())).toBe(true);
     act(() => disclosure("lead-a").click());
     await flush();
-    expect(direction("lead-a")?.querySelector('a[href="/todos?id=t-ask"]')?.textContent).toContain("Pick the icon");
-    expect(host.querySelector('a[href="/todos?id=t-own"]')).toBeNull();
+    const askLink = direction("lead-a")?.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-ask"]');
+    expect(askLink?.getAttribute("href")).toBe("/todos?id=t-ask&standalone=1");
+    expect(askLink?.textContent).toContain("Pick the icon");
+    expect(host.querySelector('a[href^="/todos?id=t-own"]')).toBeNull();
 
     act(() => disclosure("main").click());
     await flush();
-    const ownTask = host.querySelector('a[href="/todos?id=t-own"]');
+    const ownTask = host.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-own"]');
+    expect(ownTask?.getAttribute("href")).toBe("/todos?id=t-own&standalone=1");
     expect(ownTask?.closest("[data-direction]")).toBe(main);
     expect(direction("lead-b")?.querySelector("span[aria-hidden].invisible")).not.toBeNull();
   });
@@ -437,8 +450,9 @@ describe("pinned direction trailing-edge alignment (#25978)", () => {
   it("matches .sidebar-direction:has(...) for both unwrapped and drag-wrapped pinned directions without matching Collapse descendants", async () => {
     const plainRule = ruleSelector("plain");
     const menuRule = ruleSelector("menu");
-    expect(plainRule.body).toContain("--sidebar-direction-end: --spacing(3);");
-    expect(menuRule.body).toContain("--sidebar-direction-end: calc(--spacing(2.5) + var(--sidebar-inline-menu-size));");
+    expect(plainRule.body).toContain("--sidebar-direction-end: --spacing(2);");
+    expect(menuRule.body).toContain("--sidebar-direction-end: --spacing(2);");
+    expect(stylesCss).toMatch(/@media\s*\(hover:\s*none\)\s*\{[^}]*--sidebar-direction-end:\s*calc\(--spacing\(2\.5\) \+ var\(--sidebar-inline-menu-size\)\);/);
 
     const extLeader = { id: "ext-dir", name: "External", external: true, machine_id: "mac", session_id: "ext-sess" };
     const extTree: DirectionTree = {
@@ -565,13 +579,138 @@ describe("pinned direction trailing-edge alignment (#25978)", () => {
 
     const plainHeaderDir = direction("plain-header")!;
     act(() => disclosure("plain-header").click());
-    await vi.waitFor(() => expect(plainHeaderDir.querySelector("[data-tree-branch-row]")).not.toBeNull());
+    await vi.waitFor(() => expect(plainHeaderDir.querySelector("[data-tree-branch-row]")!).not.toBeNull());
     // Simulate a nested descendant inside <Collapse> carrying [data-sidebar-trailing="menu"] (must never match).
     const nestedSlot = document.createElement("div");
     nestedSlot.setAttribute("data-sidebar-trailing", "menu");
     plainHeaderDir.querySelector("[data-tree-branch-row]")!.append(nestedSlot);
     expect(plainHeaderDir.matches(menuRule.selector)).toBe(false);
     expect(plainHeaderDir.matches(plainRule.selector)).toBe(false);
+  });
+
+  it("propagates sidebar-direction-end to expanded child and spawned agent rows and aligns task state slots (#35318)", async () => {
+    const updatedAt = "2026-12-18T10:00:00Z";
+    const treeWithAgents: DirectionTree = {
+      directions: [
+        {
+          id: "lead-a",
+          name: "Product",
+          counts: counts(1, 0),
+          running: true,
+          tasks: [
+            {
+              id: "t-multi",
+              title: "Ship alignment fix",
+              state: "waiting",
+              wait_kind: "external_event",
+              agents: [
+                {
+                  machine_id: "mac",
+                  session_id: "a1",
+                  title: "Worker 1",
+                  state: "idle",
+                  children: [{ machine_id: "mac", session_id: "a1-sub", title: "Spawned helper", state: "working" }],
+                },
+                { machine_id: "mac", session_id: "a2", title: "Worker 2", state: "working" },
+              ],
+            },
+            { id: "t-single", title: "Single agent task", state: "working", agents: [{ machine_id: "mac", session_id: "a3", title: "Solo", state: "working" }] },
+          ],
+        },
+      ],
+    };
+    const agentSessions: Session[] = [
+      { machine_id: "mac", session_id: "a1", title: "Worker 1", cwd: "/repo", status: "idle", state: "idle", updated_at: updatedAt },
+      { machine_id: "mac", session_id: "a1-sub", title: "Spawned helper", cwd: "/repo", status: "working", state: "working", updated_at: updatedAt },
+      { machine_id: "mac", session_id: "a2", title: "Worker 2", cwd: "/repo", status: "working", state: "working", updated_at: updatedAt },
+      { machine_id: "mac", session_id: "a3", title: "Solo", cwd: "/repo", status: "working", state: "working", updated_at: updatedAt },
+    ];
+    const leadConv = conversation("lead-a", "Product");
+
+    act(() => {
+      root.render(
+        <SidebarDirectionsSection
+          directions={[{ id: leadConv.session_id, conversation: leadConv }]}
+          nameOf={(d) => d.conversation?.title ?? d.id}
+          renderRow={(d) => (leading) => (
+            <SessionRow
+              s={d.conversation!}
+              k={`j:${d.id}`}
+              reg={() => () => {}}
+              hover={() => {}}
+              active={false}
+              to={{ name: "persona", sid: d.id }}
+              go={() => () => {}}
+              keepTrailing
+              leading={leading}
+              onMenu={() => {}}
+            />
+          )}
+          reg={() => () => {}}
+          hover={() => {}}
+          go={() => (e) => e.preventDefault()}
+          directionTree={treeWithAgents}
+          agentSessions={agentSessions}
+          features={[DIRECTION_SESSIONS_FEATURE]}
+        />,
+      );
+    });
+    await flush();
+
+    const dirA = direction("lead-a")!;
+    act(() => disclosure("lead-a").click());
+    await vi.waitFor(() => expect(dirA.querySelector('[data-tree-branch="todo:t-multi"]')).not.toBeNull());
+
+    // Task state words use the right-aligned flex-basis slot so single-agent icons and multi-agent counts align.
+    const stateBadges = [...dirA.querySelectorAll<HTMLElement>("[data-task-state]")];
+    expect(stateBadges).toHaveLength(2);
+    for (const badge of stateBadges) {
+      const classes = badge.className.split(/\s+/);
+      expect(classes).toContain("text-right");
+      expect(classes).toContain("min-w-0");
+      expect(classes).toContain("shrink");
+      expect(classes).toContain("truncate");
+      expect(classes).toContain("basis-[3.75rem]");
+    }
+
+    // Task titles keep a minimum floor, multi-agent count shrinks before the state slot, and single-agent icons align flush.
+    const multiRow = dirA.querySelector<HTMLElement>('[data-tree-branch="todo:t-multi"] [data-tree-branch-row]')!;
+    const singleRow = dirA.querySelector<HTMLElement>('[data-tree-branch="todo:t-single"] [data-tree-branch-row]')!;
+    const multiLink = multiRow.querySelector<HTMLAnchorElement>('a[href^="/todos?id=t-multi"]')!;
+    expect(multiLink.getAttribute("href")).toBe("/todos?id=t-multi&standalone=1");
+    expect(multiLink.className.split(/\s+/)).toContain("min-w-7");
+    const countSpan = [...multiRow.querySelectorAll("span")].find((el) => /Agent/.test(el.textContent ?? "") && !el.hasAttribute("data-task-state"))!;
+    expect(countSpan.className.split(/\s+/)).toContain("shrink-[100]");
+    expect(countSpan.className.split(/\s+/)).toContain("@max-[264px]:hidden");
+    const singleAgentIconLink = singleRow.querySelector<HTMLAnchorElement>('a[href="/s/mac/a3"]')!;
+    expect(singleAgentIconLink.className.split(/\s+/)).toContain("-mx-1");
+
+    // Expand the multi-agent task and its spawned child agent.
+    const multiBranch = dirA.querySelector<HTMLElement>('[data-tree-branch="todo:t-multi"]')!;
+    const taskToggle = multiBranch.querySelector<HTMLButtonElement>("[data-tree-branch-row] button[aria-expanded]")!;
+    act(() => taskToggle.click());
+    await flush();
+
+    const a1Row = multiBranch.querySelector<HTMLAnchorElement>('a[href="/s/mac/a1"]')!;
+    const a2Row = multiBranch.querySelector<HTMLAnchorElement>('a[href="/s/mac/a2"]')!;
+    for (const agentRow of [a1Row, a2Row]) {
+      const classes = agentRow.className.split(/\s+/);
+      expect(classes).toContain("sidebar-direction-end");
+      expect(classes).toContain("pl-2");
+      expect(classes).not.toContain("px-2");
+    }
+
+    // Expand spawned child agent under a1 and confirm it inherits sidebar-direction-end as well.
+    const spawnToggle = multiBranch.querySelector<HTMLButtonElement>('[data-tree-branch-list] button[aria-expanded]')!;
+    if (spawnToggle.getAttribute("aria-expanded") === "false") {
+      act(() => spawnToggle.click());
+      await flush();
+    }
+    const spawnedRow = multiBranch.querySelector<HTMLAnchorElement>('a[href="/s/mac/a1-sub"]')!;
+    const spawnedClasses = spawnedRow.className.split(/\s+/);
+    expect(spawnedClasses).toContain("sidebar-direction-end");
+    expect(spawnedClasses).toContain("pl-2");
+    expect(spawnedClasses).not.toContain("px-2");
   });
 });
 
@@ -648,7 +787,7 @@ describe("ordinary conversation disclosure", () => {
     await renderSidebar();
     expect(slot("other")).toBe("disclosure");
     expect(slot("plain")).toBe("spacer");
-    expect(chatLink("other").querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
+    expect(chatLink("other").querySelector('[data-shape="alert"][data-state="needs_you"]')).not.toBeNull();
     expect(chatLink("other").textContent).toContain(t("sidebar.leader_needs_you", { count: 1 }));
     expect(direction("other")?.querySelector("[data-conversation-children]")).toBeNull();
 
@@ -668,7 +807,7 @@ describe("ordinary conversation disclosure", () => {
     expect(body.querySelector('a[href="/s/garden/soil"]')).not.toBeNull();
     expect(body.querySelector('a[href="/s/garden/light"]')).not.toBeNull();
     act(() => body.querySelector<HTMLAnchorElement>("[data-conversation-agent-todo]")!.click());
-    expect(location.pathname + location.search).toBe("/todos?id=t-map");
+    expect(location.pathname + location.search).toBe("/todos?id=t-map&standalone=1");
     act(() => body.querySelector<HTMLAnchorElement>("[data-conversation-agent]")!.click());
     expect(location.pathname).toBe("/s/garden/map");
 
@@ -792,7 +931,7 @@ describe("ordinary conversation disclosure", () => {
   });
 });
 
-describe("pinned direction drag grip styles", () => {
+describe("pinned direction drag handle styles", () => {
   const stylesCss = readFileSync(join(__dirname, "../styles.css"), "utf8");
   const ruleBody = (selector: string) => {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -801,33 +940,77 @@ describe("pinned direction drag grip styles", () => {
     return match![1]!;
   };
 
-  it("makes the whole header a grab surface and switches to grabbing while a drag is in flight", () => {
+  it("makes the whole header a grab surface without negative margin gutters or floating grip icons", () => {
     const handle = ruleBody("[data-direction-drag-handle]");
     expect(handle).toContain("cursor: grab");
     expect(handle).toContain("position: relative");
-    // The handle's own padding sits under the click-through grip; the row content keeps its original inset.
-    expect(handle).toContain("margin-inline-start: calc(var(--sidebar-indent) * -1)");
-    expect(handle).toContain("padding-inline-start: var(--sidebar-indent)");
+    expect(handle).not.toContain("margin-inline-start");
+    expect(handle).not.toContain("padding-inline-start");
     expect(ruleBody('[data-direction-dragging] [data-direction-drag-handle]')).toContain("cursor: grabbing");
+    expect(stylesCss).not.toContain(".direction-drag-grip");
   });
+});
 
-  it("floats a decorative grip in the indent gutter without intercepting clicks", () => {
-    const body = ruleBody(".direction-drag-grip");
-    expect(body).toContain("position: absolute");
-    expect(body).toContain("inset-inline-start: 0");
-    expect(body).toContain("pointer-events: none");
-    expect(body).toContain("opacity: 0");
-    expect(body).toContain("color: var(--color-ink-3)");
-  });
+describe("SidebarDirectionsSection create-direction action", () => {
+  const makePlacements = (visibility: "hidden" | "pinned"): PublicPlacements => {
+    const bucket = {
+      scope: uIPlacementScope("global"),
+      region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+      entries: [{ id: uIPlacementID(NAV_CONVERSATION_CREATE_DIRECTION), visibility, binding: { hosts: ["web"] } }],
+    };
+    return {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "hub-1", manager_id: uIPlacementManagerID("default") },
+        revision: uIPlacementRevision("rev-1"),
+        baseline: [bucket],
+        overrides: [],
+      },
+      recommendation: { digest: "d1", baseline: [bucket] },
+    };
+  };
 
-  it("reveals the grip on row hover/focus and dragging, always on touch screens, and skips its fade under reduced motion", () => {
-    expect(ruleBody("[data-direction-drag-handle]:is(:hover, :focus-within) .direction-drag-grip")).toContain("opacity: 1");
-    expect(ruleBody("[data-direction-dragging] .direction-drag-grip")).toContain("opacity: 1");
-    const touchBlock = /@media\s*\(hover:\s*none\)\s*\{([^}]*\.direction-drag-grip\s*\{[^}]*\}[^}]*)\}/.exec(stylesCss);
-    expect(touchBlock, "missing the hover:none touch rule").not.toBeNull();
-    expect(touchBlock![1]).toContain("opacity: 1");
-    const reducedBlock = /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([^}]*\.direction-drag-grip\s*\{[^}]*\}[^}]*)\}/.exec(stylesCss);
-    expect(reducedBlock, "missing the reduced-motion rule").not.toBeNull();
-    expect(reducedBlock![1]).toContain("transition: none");
+  it("renders nothing for 0 directions when hidden or without onCreateDirection, and shows the heading + button when enabled", () => {
+    const onCreate = vi.fn();
+
+    // 1. Default hidden: 0 directions returns null even if callback is provided.
+    act(() => {
+      root.render(
+        <SidebarDirectionsSection
+          directions={[]}
+          nameOf={(d) => d.id}
+          renderRow={(d) => <span>{d.id}</span>}
+          reg={() => () => {}}
+          hover={() => {}}
+          go={() => (e) => e.preventDefault()}
+          onCreateDirection={onCreate}
+          placements={makePlacements("hidden")}
+        />,
+      );
+    });
+    expect(host.querySelector("[data-directions-section]")).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_CREATE_DIRECTION}"]`)).toBeNull();
+
+    // 2. Enabled + onCreateDirection: renders heading + button even with 0 directions, and invokes callback on click.
+    act(() => {
+      root.render(
+        <SidebarDirectionsSection
+          directions={[]}
+          nameOf={(d) => d.id}
+          renderRow={(d) => <span>{d.id}</span>}
+          reg={() => () => {}}
+          hover={() => {}}
+          go={() => (e) => e.preventDefault()}
+          onCreateDirection={onCreate}
+          createPlacementId={NAV_CONVERSATION_CREATE_DIRECTION}
+          placements={makePlacements("pinned")}
+        />,
+      );
+    });
+    expect(host.querySelector("[data-directions-section]")).not.toBeNull();
+    const btn = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_CONVERSATION_CREATE_DIRECTION}"]`)!;
+    expect(btn).not.toBeNull();
+    expect(btn.getAttribute("aria-label")).toBe(t("sidebar.new_direction"));
+    act(() => btn.click());
+    expect(onCreate).toHaveBeenCalledTimes(1);
   });
 });

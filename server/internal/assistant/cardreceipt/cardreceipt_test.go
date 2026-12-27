@@ -159,6 +159,18 @@ func TestStampDenyResolution(t *testing.T) {
 	}
 }
 
+func TestPolicyDenyResolutionCarriesReason(t *testing.T) {
+	for _, tc := range []struct{ kind, reason string }{
+		{KindPlan, "readonly_plan_exit"},
+		{KindPermission, "readonly_write"},
+	} {
+		got := PolicyDenyResolution(i18n.En, tc.kind, tc.reason)
+		if got.Reason != tc.reason || got.ReceiptMessage == "" || got.Feedback == "" && got.Message == "" {
+			t.Errorf("%s policy denial = %+v", tc.kind, got)
+		}
+	}
+}
+
 func TestAttributionCoversEveryDecisionAndLocale(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		for _, kind := range []string{KindPlan, KindPermission, KindQuestion} {
@@ -231,6 +243,25 @@ func TestLegacyPlanReceiptExactMatch(t *testing.T) {
 	}
 }
 
+func TestPermissionAttributionStaysOnResolution(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, actor := range []string{ActorDispatcher, ActorChain, ActorAssistant} {
+			r := Approval(lang, false, actor, true, "in scope", "in scope")
+			if r.UserAllowed() || r.AnsweredBy != proto.AnsweredByAssistant || r.ReceiptMessage == "" || r.ReceiptMessage != Attribution(lang, KindPermission, actor) {
+				t.Fatalf("%s/%s: missing supervisor attribution: %+v", lang, actor, r)
+			}
+			denied := Approval(lang, false, actor, false, "use a narrower command", "reviewed")
+			if denied.UserDenied() || denied.Message != "use a narrower command" || denied.ReceiptMessage != Deny(lang, KindPermission, actor, denied.Message) {
+				t.Fatalf("%s/%s: missing denial feedback: %+v", lang, actor, denied)
+			}
+		}
+	}
+	result := ApprovalResult(false, true, false, "task")
+	if !strings.Contains(result, "permission resolution only") || !strings.Contains(result, "not the user's own") || strings.Contains(result, "sent to the Agent") {
+		t.Fatal(result)
+	}
+}
+
 func TestDeliveryConfirmation(t *testing.T) {
 	if got := ForCard(proto.Interaction{Kind: proto.IxQuestion, ID: "first"}, "Answered"); got != "[question #first] Answered" {
 		t.Fatal(got)
@@ -291,5 +322,32 @@ func TestDeliveryEchoAfterRelease(t *testing.T) {
 				t.Fatalf("sent=%v probes=%d err=%v", sent, probes, err)
 			}
 		})
+	}
+}
+
+func TestPlanApprovalForModePreservesBypass(t *testing.T) {
+	r := ApprovalForMode(i18n.En, true, proto.AnsweredByAssistant, true, proto.ModeBypass, "ok", "")
+	if r.Approve == nil || !*r.Approve || r.Mode != proto.ModeBypass || r.AnsweredBy != proto.AnsweredByAssistant {
+		t.Fatalf("bypass plan approval = %+v", r)
+	}
+	msg := ApprovalResultForMode(true, true, true, proto.ModeBypass, "t1")
+	if strings.Contains(msg, "Writes may still require separate permission.") {
+		t.Fatalf("bypass plan approval message unexpectedly warned about writes: %q", msg)
+	}
+
+	rEdits := ApprovalForMode(i18n.En, true, proto.AnsweredByAssistant, true, "acceptEdits", "ok", "")
+	if rEdits.Mode != "acceptEdits" {
+		t.Fatalf("acceptEdits plan approval = %+v", rEdits)
+	}
+	msgEdits := ApprovalResultForMode(true, true, true, "acceptEdits", "t1")
+	if !strings.Contains(msgEdits, "Writes may still require separate permission.") {
+		t.Fatalf("non-bypass plan approval omitted write note: %q", msgEdits)
+	}
+
+	if def := ApprovalForMode(i18n.ZhHans, true, proto.AnsweredByAssistant, true, "", "ok", ""); def.Mode != proto.ModeDefault {
+		t.Fatalf("empty planMode fell back to %q, want %q", def.Mode, proto.ModeDefault)
+	}
+	if legacy := Approval(i18n.En, true, proto.AnsweredByAssistant, true, "ok", ""); legacy.Mode != proto.ModeDefault {
+		t.Fatalf("Approval() changed default mode to %q", legacy.Mode)
 	}
 }

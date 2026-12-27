@@ -1,6 +1,6 @@
 // What picked messages carry as text and as a picture (#9469; iOS ChatExport.swift): which questions each reply brings
 // (Include questions), each message read whole as a forward reads it, the copied text, and where a long picture's
-// pages break. The picture itself is drawn by views/chat/ExportImage.tsx, a chunk of its own. No DOM here.
+// pages break. The picture itself is drawn by views/shell/chat/ExportImage.tsx, a chunk of its own. No DOM here.
 import { fullItem } from "./api";
 import { FORWARD_LIMIT, forwardBody } from "./forward-block";
 import type { ForwardChat, ForwardDraft, ForwardPick, ForwardRole } from "./forward";
@@ -140,6 +140,11 @@ export const MAX_BYTES = 64 * 1024 * 1024;
 /** A page's height at most, in CSS px, for a picture `width` px wide drawn at `scale`. */
 export function pageHeight(width: number, scale: number): number {
   return Math.floor(Math.min(MAX_PIXELS, MAX_BYTES / (4 * width * scale)) / scale);
+}
+
+/** Keep one long image intact. Only lower its resolution when the measured sheet exceeds a page's canvas budget. */
+export function singleImageScale(width: number, height: number, scale: number): number {
+  return Math.min(scale, MAX_PIXELS / Math.max(width, height), Math.sqrt(MAX_BYTES / (4 * width * height)));
 }
 
 /** The heading's second line: the day (or days) the messages are from, and who answers. */

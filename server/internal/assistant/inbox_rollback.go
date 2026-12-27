@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"reflect"
-	"time"
 )
 
 // A write whose row failed must not leave memory ahead of the database (#4366): a restart would read the old row,
@@ -16,28 +16,23 @@ import (
 
 // inboxWrite is one item's change on its way to the database.
 type inboxWrite struct {
-	it      *InboxItem
-	prev    []byte // the item's stored form before the change; nil for an item the change created
-	told    int    // the agent's in-memory note count before the change
-	applied []byte // the stored form the change left (settle); nil while a round's step is changing it (roundWrite)
-	gen     uint64 // the mutation stamp settle took
-	undone  bool   // its row failed and the change was undone (saveWrites)
-	paced   func() // what the Inbox's pacing learns from the change (triagepace.Book), run only once its row is saved
-}
-
-// itemState is an item's stored form, leaving out the arrival stamp the save itself sets (arrived). Under b.mu.
-func itemState(it *InboxItem) []byte {
-	c := *it
-	c.ArrivedOf, c.ArrivedAt = "", time.Time{}
-	raw, _ := json.Marshal(&c)
-	return raw
+	it         *InboxItem
+	review     *InboxExternalReview
+	superseded bool
+	open, held bool
+	prev       []byte // the item's stored form before the change; nil for an item the change created
+	told       int    // the agent's in-memory note count before the change
+	applied    []byte // the stored form the change left (settle); nil while a round's step is changing it (roundWrite)
+	gen        uint64 // the mutation stamp settle took
+	undone     bool   // its row failed and the change was undone (saveWrites)
+	paced      func() // what the Inbox's pacing learns from the change (triagepace.Book), run only once its row is saved
 }
 
 // beginWrite snapshots an item before a change; newWrite stands for an item the change creates. Under b.mu.
 func beginWrite(it *InboxItem) *inboxWrite {
-	w := &inboxWrite{it: it, prev: itemState(it)}
+	w := &inboxWrite{it: it, review: it.ExternalReview, prev: record.StateOf(it), open: it.Open(), held: inboxConversationRunning(it)}
 	if it.Agent != nil {
-		w.told = it.Agent.told
+		w.told = it.Agent.NotesTold()
 	}
 	return w
 }
@@ -46,20 +41,30 @@ func newWrite(it *InboxItem) *inboxWrite { return &inboxWrite{it: it} }
 
 // settle records what the change left and stamps the item. Under b.mu, right after the change.
 func (b *inboxBook) settle(w *inboxWrite) {
-	w.applied = itemState(w.it)
+	if !w.open && w.it.DoneAt == nil && b.filing[w.it.ID] == nil {
+		b.cardFiling.ObservePrevJSON(w.it.ID, w.prev)
+	}
+	if it := w.it; w.open && !it.Open() && it.Agent != nil && b.filing[it.ID] == nil {
+		if b.closing.Decision(it) == nil {
+			it.RetireTurn(false)
+		}
+		// Some source paths clear handling before setting DoneAt.
+		b.closing.Begin(it, w.held)
+	}
+	w.applied = record.StateOf(w.it)
 	w.gen = b.touched(w.it.ID)
 }
 
 // holds says the item is still the one this change left. Under b.mu.
 func (b *inboxBook) holds(w *inboxWrite) bool {
-	return b.items[w.it.ID] == w.it && b.mark[w.it.ID] == w.gen && bytes.Equal(itemState(w.it), w.applied)
+	return b.holdsState(w.it, w.gen, w.applied)
 }
 
 // restore gives the item back what it held before the change; an item the change created is forgotten. Pointers whose value did not change are kept, as are the agent and handling records
 // themselves (copied into), so code holding them (deliverNotes compares it.Agent) still finds them. Under b.mu.
 func (b *inboxBook) restore(w *inboxWrite) {
 	if w.prev == nil {
-		delete(b.items, w.it.ID)
+		b.unpublishItem(w.it.ID)
 		return
 	}
 	var p InboxItem
@@ -67,10 +72,11 @@ func (b *inboxBook) restore(w *inboxWrite) {
 		return
 	}
 	cur, agent, handling := w.it, w.it.Agent, w.it.Handling
+	cur.Timing().Unobserved(p.Last) // The JSON rollback cannot restore observed intervals.
 	if cur.Last != p.Last {
 		// An Inbox version whose transaction failed cannot leave a receipt
 		// behind for a later, unrelated save.
-		cur.externalMoves, cur.externalChecking = nil, false
+		cur.RouteChecked(nil)
 	}
 	cv, pv := reflect.ValueOf(cur).Elem(), reflect.ValueOf(&p).Elem()
 	for i := range cv.NumField() {
@@ -93,7 +99,7 @@ func (b *inboxBook) restore(w *inboxWrite) {
 		cur.Agent = agent
 	}
 	if cur.Agent != nil {
-		cur.Agent.told = w.told
+		cur.Agent.UndoNotesTold(w.told)
 	}
 	if handling != nil && p.Handling != nil {
 		*handling = *p.Handling
@@ -149,7 +155,7 @@ func (b *inboxBook) settleRound() {
 // roundHolds is holds for a write of the running round, whose new plugin items wait in its batch. Under b.mu.
 func (b *inboxBook) roundHolds(w *inboxWrite) bool {
 	if r := b.batch; r != nil && r.items[w.it.ID] == w.it {
-		return b.mark[w.it.ID] == w.gen && bytes.Equal(itemState(w.it), w.applied)
+		return b.markOf(w.it.ID) == w.gen && bytes.Equal(record.StateOf(w.it), w.applied)
 	}
 	return b.holds(w)
 }
@@ -191,6 +197,9 @@ func (s *Service) saveWrites(ctx context.Context, ws []*inboxWrite, what string)
 	if len(ws) == 0 {
 		return nil
 	}
+	if len(ws) == 1 && ws[0].review != nil {
+		return s.saveInboxRows(ctx, itemsOf(ws), nil, nil, s.undoWrites(ws, what), nil, false, nil, ws[0])
+	}
 	return s.saveInboxUndo(ctx, itemsOf(ws), s.undoWrites(ws, what))
 }
 
@@ -203,7 +212,7 @@ func (s *Service) undoWrites(ws []*inboxWrite, what string) func(failed map[stri
 				b.restore(w)
 				w.undone = true
 				s.logf("inbox: %s: %s could not be saved; it is undone and comes again on the next pass", w.it.ID, what)
-			} else if w.paced != nil && !failed[w.it.ID] && b.items[w.it.ID] == w.it { // its row was written
+			} else if w.paced != nil && !failed[w.it.ID] && b.isCurrent(w.it) { // its row was written
 				w.paced()
 			}
 		}

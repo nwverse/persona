@@ -44,7 +44,7 @@ if [ "$lane" = all ] || [ "$lane" = build ]; then
   # selects, they read the source whatever the build, and their `go list` never gets the tag), so a run per module
   # repeated the same 76-125 s and kept the step past its 900 s with 5-9 of 21 modules done (#30089).
   ci_run 'Builds without each module' 900 bash -c 'cd server && for m in internal/modules/*/module.json; do id="$(basename "$(dirname "$m")")" && t="persona_without_${id//-/_}" && go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=4m ./internal/modules/all/... || exit 1; done && go test -count=1 -timeout=4m ./internal/archguard/...'
-  ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_sdk_bundle.py'
+  ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_template_schema.py && python3 scripts/test/test_sdk_bundle.py'
   ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -count=1 -timeout=4m ./...'
   # The sample extensions' own tests: gofmt over every sample, then go vet and go test in each sample module
   # (quicknotes: a page/route/flag sample; reminders: scheduled jobs and a switchable alert category, #13402).
@@ -76,7 +76,11 @@ TEST_GOFLAGS=$(sh scripts/test/go_trimpath.sh --test)
 # internal/assistant's and internal/node's test binaries, about two minutes each on a hosted runner, for tests those
 # lanes already ran in full.
 if [ "$lane" = all ] || [ "$lane" = node ]; then
-  ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra" ./internal/node/ || exit 1; done'
+  ci_run 'Builds without the node modules' 900 bash -c 'cd server && go build -tags persona_core_only ./... && GOOS=windows go build -tags persona_core_only ./cmd/persona-node ./cmd/personad && for t in persona_without_office persona_without_screen_share persona_without_phone_extra persona_without_engines_extra persona_without_computer_use; do GOOS=windows go build -tags "$t" ./cmd/persona-node ./cmd/personad && go test -tags "$t" -count=1 -timeout=6m ./internal/nodecmd/commandport/... ./internal/node/screenport/... ./internal/node/iphoneport/... ./internal/node/engineport/... ./internal/modules/all/node/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=8m -run "Builtin|IPhone|PortDial|Link|EnginesExtra|Ego|ComputerUse" ./internal/node/ || exit 1; done && go test -tags persona_without_computer_use -count=1 -timeout=6m -run "TestComputerUseProgram" ./internal/modules/all/'
+  # The ego/cua -> computer-use ownership stays registered in every build (tag-free composition root), but the
+  # provider is compiled out under persona_without_computer_use; assert that presence is reported absent so extmgr
+  # gates the programs off instead of defaulting an unknown module to on. persona_core_only covers the same
+  # assertion through the core-other shard, which runs ./internal/modules/all with that tag.
   # Persona Core without its feature modules (docs/architecture/core-and-modules.md "The switch"): the core builds, and
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
   # check the core without it) pass with the pilot left out; with every module left out they are the core lanes'. The
@@ -90,10 +94,18 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
     ci_run 'Builds without the mail module' 900 bash -ec 'cd server; t=persona_without_mail; go build -tags "$t" ./...; go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/mailwire/... ./internal/extmgr/mailhost/...; go test -tags "$t" -count=1 -timeout=6m -run "Mail|Inbox|Connector|SelfSettings|Sent|Recall|Golden|SourceMove" ./internal/extmgr/'
   fi
   # Meeting recording (docs/architecture/core-and-modules.md "Recording"): left out, the server builds and the core's
-  # tests of where it meets the module pass (the routes, capabilities and room tools are absent, the module's paths
-  # skip); its own tests do not depend on the tags and run in the shards.
-  if [ -d server/internal/modules/recording ]; then
-    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go test -tags "$t" -count=1 -timeout=6m ./internal/recordinghost/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ ./internal/assistant/exttranscribe/ || exit 1; done'
+  # tests of where it meets the extension pass (routes, capabilities and room tools absent; Core KB history reads stay).
+  if [ -d server/extensions/recording ]; then
+    ci_run 'Server build without the recording module' 600 bash -c 'cd server && go build -tags persona_without_recording ./...'
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/assistant/meetingbook/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ ./internal/assistant/exttranscribe/ || exit 1; done'
+  fi
+  # Quick capture (#35361, docs/architecture/core-and-modules.md "The switch"): with the write module left out the
+  # server builds, the captureshost seam and the Core read plane (GET list, BriefLines, storage CHECK hooks) still
+  # pass and the module list drops captures; the root's Service/HTTP capture write cases skip because the seam has no
+  # provider, while the prompt/golden and briefing cases still run. The module's own engine tests are tag-free and run
+  # in the shards.
+  if [ -d server/internal/modules/captures ]; then
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the captures module' 900 bash -c 'cd server && t=persona_without_captures; go build -tags "$t" ./...; go test -tags "$t" -count=1 -timeout=6m ./internal/captureshost/... ./internal/assistant/captures/... ./internal/modules/all/... && go test -tags "$t" -count=1 -timeout=8m -run "Capture|Brief" ./internal/assistant/ || exit 1'
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = core-node ]; then

@@ -5,26 +5,47 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.generated.UIPlacementInvalidation
 import persona.core.contracts.generated.UIPlacementPatch
 import persona.core.contracts.generated.UIPlacementRecommendation
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
 import persona.core.contracts.generated.UIPlacementSetSlot
+import persona.core.contracts.generated.UIPlacementUndoGroupedAdoption
 
 class UIPlacementEventsTest {
-    @Test fun roundTripsEntryChoicesAndTypedOperations() {
+    private fun entryPresentationCases(): List<JsonObject> {
         val fixture = File(System.getProperty("persona.repo.root"), "spec/fixtures/ui-placements/entry-presentation.json")
-        val input = JsonCodec.parseToJsonElement(fixture.readText()).jsonObject.getValue("cases").jsonArray
-            .single().jsonObject.getValue("input").jsonObject
+        return JsonCodec.parseToJsonElement(fixture.readText()).jsonObject.getValue("cases").jsonArray
+            .map { it.jsonObject }
+    }
+
+    private fun entryPresentationCase(name: String): JsonObject =
+        entryPresentationCases().single { it.getValue("name").jsonPrimitive.content == name }
+
+    @Test fun roundTripsEntryChoicesAndTypedOperations() {
+        val input = entryPresentationCase("entry_presentation").getValue("input").jsonObject
         val recommendation = JsonCodec.decodeFromJsonElement(UIPlacementRecommendation.serializer(), input.getValue("recommendation"))
         val patch = JsonCodec.decodeFromJsonElement(UIPlacementPatch.serializer(), input.getValue("patch"))
         val choice = requireNotNull(recommendation.entryChoices).first()
-        assertEquals(choice.slots?.first(), patch.operations.filterIsInstance<UIPlacementSetSlot>().single().slot)
+        val slot = patch.operations.filterIsInstance<UIPlacementSetSlot>().single().slot
+        assertEquals("in-composer-right", slot.raw)
+        assertTrue(slot in requireNotNull(choice.slots))
         assertEquals(choice.variants?.last(), patch.operations.filterIsInstance<UIPlacementSetEntryVariant>().single().variant)
         assertEquals(input["recommendation"], JsonCodec.encodeToJsonElement(UIPlacementRecommendation.serializer(), recommendation))
+        assertEquals(input["patch"], JsonCodec.encodeToJsonElement(UIPlacementPatch.serializer(), patch))
+    }
+
+    @Test fun roundTripsProtectedUndoOperation() {
+        val input = entryPresentationCase("protected_undo_operation").getValue("input").jsonObject
+        val patch = JsonCodec.decodeFromJsonElement(UIPlacementPatch.serializer(), input.getValue("patch"))
+        val undo = patch.operations.single() as UIPlacementUndoGroupedAdoption
+        assertEquals("undo_grouped_adoption", undo.op)
+        assertEquals(patch.revision, undo.revision)
         assertEquals(input["patch"], JsonCodec.encodeToJsonElement(UIPlacementPatch.serializer(), patch))
     }
 

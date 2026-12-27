@@ -192,7 +192,7 @@ func diffQueries(t *testing.T, e *Engine, rng *rand.Rand, n int) []string {
 	out := append([]string{}, diffFixed...)
 	var texts []string
 	for _, d := range e.files().all {
-		if raw, err := os.ReadFile(d.path); err == nil && len(raw) > 0 {
+		if raw, err := os.ReadFile(d.fullPath(e.Store.Dir)); err == nil && len(raw) > 0 {
 			texts = append(texts, string(raw))
 		}
 	}
@@ -605,7 +605,8 @@ func TestSearchesWithADamagedIndexGiveWhatTheScanGives(t *testing.T) {
 func TestSearchesReadOnlyWhatTheIndexLeaves(t *testing.T) {
 	e := indexArchive(t)
 	updateIndex(t, e)
-	files := len(e.indexFiles())
+	entries := e.indexFiles()
+	files := len(entries)
 	reads := func(f func(e *Engine)) int {
 		t.Helper()
 		st, err := NewStore(e.Store.Dir)
@@ -638,13 +639,21 @@ func TestSearchesReadOnlyWhatTheIndexLeaves(t *testing.T) {
 		}
 	}
 	// Without the index every file is read, which is what the counts above are measured against.
+	// Find skips non-entry files. Committed recording projections are indexed
+	// but use the snapshot reader, outside the ordinary text read counter.
+	wantReads := 0
+	for _, d := range entries {
+		if d.kind() != "" && !recordingViewFile(d.rel) {
+			wantReads++
+		}
+	}
 	if got := reads(func(e *Engine) {
 		if err := os.RemoveAll(e.Store.searchDir()); err != nil {
 			t.Fatal(err)
 		}
 		e.Find("nowhere", 80)
-	}); got < files-2 {
-		t.Fatalf("Find without an index read %d files of %d", got, files)
+	}); got != wantReads {
+		t.Fatalf("Find without an index read %d ordinary files, want %d of %d indexed files", got, wantReads, files)
 	}
 }
 
@@ -731,9 +740,9 @@ func TestSearchesWithAnIndexOnTheGeneratedArchive(t *testing.T) {
 			for i, d := range days {
 				switch {
 				case i%10 == 3:
-					matchesWrite(t, d.path, "# day\n- 09:00 同事1: rewritten zqrewritten 周报 build\n")
+					matchesWrite(t, d.fullPath(e.Store.Dir), "# day\n- 09:00 sender: rewritten zqrewritten weekly build\n")
 				case i%10 == 7:
-					if err := os.Remove(d.path); err != nil {
+					if err := os.Remove(d.fullPath(e.Store.Dir)); err != nil {
 						t.Fatal(err)
 					}
 				}

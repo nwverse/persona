@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hubedge"
 )
 
 // configurableVoiceBackend is a fake voice extension unix-socket server whose behavior can be switched at runtime
@@ -316,7 +317,7 @@ func waitLocalVoiceReady(t *testing.T, hub *voiceMeshHub, token string) {
 
 func startPublicMemberServer(t *testing.T, member *voiceMeshHub) *httptest.Server {
 	t.Helper()
-	memberPub := httptest.NewUnstartedServer(idleBodies(member.h.routes()))
+	memberPub := httptest.NewUnstartedServer(hubedge.IdleBodies(member.h.routes()))
 	memberPub.EnableHTTP2 = true
 	memberPub.Config.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
 		return context.WithValue(ctx, publicProxyKey{}, true)
@@ -998,31 +999,6 @@ func TestMemberVoiceFallbackWhenCenterVoiceUnavailable(t *testing.T) {
 	})
 }
 
-func TestIsVoiceExtensionPath(t *testing.T) {
-	for _, tc := range []struct {
-		path, id, leaf string
-		ok             bool
-	}{
-		{"/api/v1/extensions/voice/info", "voice", "info", true},
-		{"/api/v1/extensions/voice/ws", "voice", "ws", true},
-		{"/api/v1/extensions/voice/avatar/ws", "voice", "avatar/ws", true},
-		{"/api/v1/plugins/voice/avatar/ws", "voice", "avatar/ws", true},
-		// The poster, other avatar paths and anything below the video socket are no call's voice route.
-		{"/api/v1/extensions/voice/avatar/poster", "", "", false},
-		{"/api/v1/extensions/voice/avatar", "", "", false},
-		{"/api/v1/extensions/voice/avatar/ws/x", "", "", false},
-		{"/api/v1/extensions/voice/avatar/", "", "", false},
-		{"/api/v1/extensions/-/avatar/ws", "", "", false},
-		{"/api/v1/extensions//avatar/ws", "", "", false},
-		{"/api/v1/sessions/voice/avatar/ws", "", "", false},
-	} {
-		id, leaf, ok := isVoiceExtensionPath(tc.path)
-		if id != tc.id || leaf != tc.leaf || ok != tc.ok {
-			t.Errorf("isVoiceExtensionPath(%q) = %q, %q, %v, want %q, %q, %v", tc.path, id, leaf, ok, tc.id, tc.leaf, tc.ok)
-		}
-	}
-}
-
 // dialAvatarVideo opens the voice extension's avatar video socket of call through baseURL (a member's public
 // address) and returns its first frame, or the status and body the upgrade was refused with.
 func dialAvatarVideo(t *testing.T, h1 *http.Client, baseURL, token, call string) (frame string, status int, body string) {
@@ -1171,10 +1147,10 @@ func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
 	})
 
 	linkA := memberA.h.peerLinkTo(hubC)
-	if linkA == nil || linkA.transport == nil {
+	if linkA == nil || linkA.Transport == nil {
 		t.Fatal("memberA has no peer transport to center")
 	}
-	peerClient := &http.Client{Transport: linkA.transport}
+	peerClient := &http.Client{Transport: linkA.Transport}
 
 	// Spoofed identity: memberA's authenticated peer link claims X-Persona-Peer-Local=hubB with no Authorization.
 	// Center must reject this as unauthenticated (401), never granting roleFull.
@@ -1242,10 +1218,10 @@ func TestPeerLocalHeaderMustMatchAuthenticatedPeer(t *testing.T) {
 		})
 
 		linkBA := transitB.h.peerLinkTo(hubA)
-		if linkBA == nil || linkBA.transport == nil {
+		if linkBA == nil || linkBA.Transport == nil {
 			t.Fatal("transitB has no peer transport to transitA")
 		}
-		transitClient := &http.Client{Transport: linkBA.transport}
+		transitClient := &http.Client{Transport: linkBA.Transport}
 		req, _ := http.NewRequest(http.MethodGet, "http://peer/api/v1/machines", nil)
 		req.Header.Set(hdrPeerTTL, itoa(meshTTL))
 		req.Header.Set(hdrPeerSource, "lan 127.0.0.1 plain")

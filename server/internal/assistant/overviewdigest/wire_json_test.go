@@ -2,6 +2,8 @@ package overviewdigest_test
 
 import (
 	"encoding/json"
+	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,47 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+func TestUngroupedDigest(t *testing.T) {
+	raw, err := os.ReadFile("../../../../spec/fixtures/overview-digest/ungrouped.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got, want map[string]any
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	in := baseInput()
+	in.Items = []assistantwire.OverviewDigestItem{{ID: "plain", Open: true, BoardBucket: "todo", CreatedAt: hoursAgo(2)}}
+	data, err := json.Marshal(overviewdigest.Build(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ungrouped digest = %s, want %s", data, raw)
+	}
+}
+
+func TestNamedClustersAcrossAxes(t *testing.T) {
+	for _, item := range []assistantwire.OverviewDigestItem{
+		{ID: "category", CategoryID: "cat_home", Open: true},
+		{ID: "direction", DirectionID: "dir_home", Open: true},
+		{ID: "project_history", Project: "home", BoardBucket: "done"},
+	} {
+		in := baseInput()
+		in.Items = []assistantwire.OverviewDigestItem{{ID: "plain", Open: true}, item}
+		for _, axis := range []string{overviewdigest.AxisCategory, overviewdigest.AxisDirection, overviewdigest.AxisProject} {
+			in.Axis = axis
+			d := overviewdigest.Build(in)
+			if d.NamedClusters != assistantwire.OverviewNamedClustersPresent {
+				t.Errorf("missing grouping for %s on %s", item.ID, axis)
+			}
+		}
+	}
+}
 
 // TestWireJSONShape pins the JSON contract the web client depends on: named id/enum types marshal as plain
 // strings, the typed reason params use snake_case keys, and a zero optional due clock is omitted.

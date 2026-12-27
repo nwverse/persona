@@ -93,7 +93,7 @@ class ConversationHistoryTest {
     }
 
     private fun show(hub: HistoryHub = HistoryHub(main, first, second)): HistoryHub {
-        rule.setContent {
+        rule.setFlatSidebarContent {
             CompositionLocalProvider(LocalAppFeedback provides object : AppFeedback {
                 override fun failure(failure: Throwable, operation: Boolean): Boolean {
                     notices += failure.message.orEmpty() to FeedbackStyle.Error
@@ -101,6 +101,10 @@ class ConversationHistoryTest {
                 }
                 override fun notice(message: String) = false
                 override fun notice(message: String, style: FeedbackStyle): Boolean {
+                    notices += message to style
+                    return true
+                }
+                override fun notice(message: String, action: persona.core.designsystem.FeedbackAction, style: FeedbackStyle): Boolean {
                     notices += message to style
                     return true
                 }

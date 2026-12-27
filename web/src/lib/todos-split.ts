@@ -1,9 +1,8 @@
-import { useSyncExternalStore } from "react";
 import { moduleOn, useModuleStates } from "../core/module-host";
 import type { TargetTasksCapability } from "../features/tasks/target-capability";
 import { api, ApiError, enc } from "./api";
 import { stampedHeaders, useShownManager } from "./manager-choice";
-import { currentRoster, onRoster, useRoster } from "./managers";
+import { useRoster } from "./managers";
 import type { Route } from "./router";
 import { PERSONAL_TODOS_PAGE } from "./personal-todos-address";
 import { useStore } from "./store";
@@ -13,15 +12,6 @@ export { isPersonalTodosAddress, PERSONAL_TODOS_PAGE } from "./personal-todos-ad
 /** Whether the Task Kernel reads are on for the assistant shown: its roster entry's flag, else the hub's. */
 export function useTodosSplit(): boolean {
   const roster = useRoster();
-  const shown = useShownManager();
-  const hub = useStore((s) => s.features.includes("tasks_contracts_v1") || s.assistant?.tasks_kernel === true);
-  const entry = roster?.managers.find((m) => m.id === shown);
-  return entry ? entry.tasks_contracts_v1 === true : hub;
-}
-
-/** Side-effect-free variant of `useTodosSplit()` that reads only already-loaded roster and store state (zero network fetches). */
-export function useTodosSplitReadOnly(): boolean {
-  const roster = useSyncExternalStore(onRoster, currentRoster, currentRoster);
   const shown = useShownManager();
   const hub = useStore((s) => s.features.includes("tasks_contracts_v1") || s.assistant?.tasks_kernel === true);
   const entry = roster?.managers.find((m) => m.id === shown);
@@ -53,7 +43,7 @@ export function todosSplitTarget(route: TodosRoute, target: TargetTasksCapabilit
   if (target.status === "confirmed_legacy") return { kind: "legacy", target };
   if (target.status !== "supported") return { kind: "unavailable", status: target.status };
 
-  const { id, direction, conversation, mode, date } = route;
+  const { id, direction, conversation, mode, date, standalone } = route;
   const manager = route.manager ? { manager: target.manager } : {};
   const personal = (path: string[]): Extract<Route, { name: "module" }> => ({ name: "module", module: PERSONAL_TODOS_PAGE, base: PERSONAL_TODOS_PAGE, path, ...manager });
   if (route.view === "calendar" && !id && !conversation && !direction) {
@@ -64,7 +54,7 @@ export function todosSplitTarget(route: TodosRoute, target: TargetTasksCapabilit
     if (personalItem === undefined) return { kind: "read-item", manager: target.manager, id };
     if (personalItem) return { kind: "replace", route: personal(["items", id]) };
   }
-  return { kind: "replace", route: { name: "tasks", ...manager, ...(id && { id }), ...(direction && { direction }), ...(conversation && { conversation }) } };
+  return { kind: "replace", route: { name: "tasks", ...manager, ...(id && { id }), ...(direction && { direction }), ...(conversation && { conversation }), ...(id && standalone && { standalone: true }) } };
 }
 
 /** The roster omits its Core flag until the first snapshot. A scoped 409 can also occur in that window. */

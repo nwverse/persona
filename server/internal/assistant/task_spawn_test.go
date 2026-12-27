@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -46,12 +45,12 @@ const spawnArgs = `{"title":"Check the regression","prompt":"Inspect the tests a
 
 func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 	s, f, before := spawnFixture(t, "codex", "plan")
-	ctx := context.Background()
-	tools := s.sessionMCPTools(ctx, "box", "s1", false, false)
+	s.tbriefs.briefs[s.tbriefs.links[before.ID].Brief].rec.OutOfBounds = []string{"Do not change the wire schema."}
+	tools := s.sessionMCPTools(t.Context(), "box", "s1", false, false)
 	if !toolListed(tools, "task_spawn") || toolListed(tools, "task_plan") {
 		t.Fatalf("ordinary task Agent's tools: %+v", tools)
 	}
-	res := s.mcpCall(ctx, "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
+	res := s.mcpCall(t.Context(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)
 	if res.IsError {
 		t.Fatal(res.Content)
 	}
@@ -73,7 +72,7 @@ func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 		t.Fatalf("child escaped the parent's machine/directory/permission: %+v", start)
 	}
 	prompt, _ := start["prompt"].(string)
-	for _, guard := range []string{"task_spawn", "create_thread", "~/.persona/hub.json", "/api/v1", "never read"} {
+	for _, guard := range []string{"task_spawn", "create_thread", "~/.persona/hub.json", "/api/v1", "never read", "- Do not change the wire schema.\n"} {
 		if !strings.Contains(prompt, guard) {
 			t.Errorf("assignment lacks %q: %s", guard, prompt)
 		}
@@ -585,6 +584,7 @@ func TestTaskSpawnAmbiguousContinuationAssignmentStaysReadOnly(t *testing.T) {
 
 func TestTaskSpawnAllowsLegacyWorkTrust(t *testing.T) {
 	s, f, _ := spawnFixture(t, "codex", "plan")
+	waitFor(t, "leader dispatch to finish before replacing devices", func() bool { return s.taskStarting.Load() == 0 })
 	f.setHello(func(h *Hello) { h.Assistant.WorkMachines = []string{"box"} })
 	delegationMachineTrust(t, s, "box", "work")
 	s.devs.(*fleetDevs).setSessions("box", f.sessions["box"])
@@ -619,16 +619,8 @@ func TestTaskSpawnFailureDoesNotLeaveAnUntrackedChild(t *testing.T) {
 			if fail == "task-closed" && !strings.Contains(res.Content[0].Text, "was not linked") {
 				t.Fatalf("child cleanup not reported: %+v", res)
 			}
-			if fail == "task-closed" {
-				stopped := false
-				for _, call := range f.calls {
-					if call.Method == deviceSessionStop && call.Device == "box" {
-						stopped = true
-					}
-				}
-				if !stopped {
-					t.Fatal("unlinked child was not stopped")
-				}
+			if fail == "task-closed" && countDeviceCalls(f, "box", deviceSessionStop) == 0 {
+				t.Fatal("unlinked child was not stopped")
 			}
 		})
 	}
@@ -698,8 +690,4 @@ func TestTaskSpawnCodexEffortSkipsParentRouteNotice(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestGoldenTaskHandoff(t *testing.T) {
-	golden(t, "task_handoff", prompts.RenderTaskHandoff(prompts.TaskHandoff{MCP: true}))
 }

@@ -32,12 +32,6 @@ func followCheckHub(t *testing.T, checks int) (*inboxHub, *InboxItem, time.Time)
 	return h, it, now
 }
 
-func followCheckItemState(h *inboxHub, it *InboxItem) string {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	return string(itemState(it))
-}
-
 func followCheckNoFailure(t *testing.T, h *inboxHub, it *InboxItem) {
 	t.Helper()
 	h.Service.inbox.mu.Lock()
@@ -77,11 +71,11 @@ func TestInboxCheckSkipsItemsThatMustNotRun(t *testing.T) {
 			h.Service.inbox.mu.Lock()
 			tc.prepare(it, now)
 			h.Service.inbox.mu.Unlock()
-			before := followCheckItemState(h, it)
+			before := stateOf(h, it)
 
 			h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now)
 
-			if after := followCheckItemState(h, it); after != before {
+			if after := stateOf(h, it); after != before {
 				t.Fatalf("a skipped item changed:\nbefore %s\nafter  %s", before, after)
 			}
 			if got := len(h.f.sentToAgents()); got != 0 {
@@ -164,7 +158,7 @@ func TestInboxCheckTwinOffReturnsCheckDue(t *testing.T) {
 		t.Fatalf("handling %q, wake %v", state, wake)
 	}
 	h.Service.inbox.mu.Lock()
-	listed := it.listed()
+	listed := it.Listed()
 	pending := len(it.Agent.Pending)
 	h.Service.inbox.mu.Unlock()
 	if listed.Now != NowCheckDue || listed.Status != StatusAction || listed.Tier != TierAction {
@@ -199,7 +193,7 @@ func TestInboxCheckAfterThreeLooksAsksWithoutWake(t *testing.T) {
 		t.Fatalf("handling %q, wake %v", state, wake)
 	}
 	h.Service.inbox.mu.Lock()
-	listed := it.listed()
+	listed := it.Listed()
 	pending := len(it.Agent.Pending)
 	h.Service.inbox.mu.Unlock()
 	if listed.Now != NowFollowUpAsk || listed.Status != StatusAction || listed.Tier != TierAction {
@@ -224,11 +218,11 @@ func TestInboxCheckWaitsForConcurrencyCapacity(t *testing.T) {
 	h.Service.inbox.setHandling(busy, HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	cfg := InboxAgentConfig{Enabled: true, Concurrency: 1}
-	before := followCheckItemState(h, it)
+	before := stateOf(h, it)
 
 	h.Service.checkInboxFollowUps(context.Background(), cfg, now)
 
-	if after := followCheckItemState(h, it); after != before {
+	if after := stateOf(h, it); after != before {
 		t.Fatalf("the due check ran without capacity:\nbefore %s\nafter  %s", before, after)
 	}
 
@@ -408,7 +402,7 @@ func TestInboxCheckWithoutSessionReturnsCheckDue(t *testing.T) {
 	}
 	h.Service.inbox.mu.Lock()
 	state, agentState, wake, pending := it.Handling.State, it.Agent.State, it.Agent.Wake, len(it.Agent.Pending)
-	listed := it.listed()
+	listed := it.Listed()
 	h.Service.inbox.mu.Unlock()
 	if state != HandlingDone || agentState == AgentQueued || wake || pending != 0 {
 		t.Fatalf("without a conversation: handling %q, agent %q, wake %v, %d notes", state, agentState, wake, pending)
@@ -538,9 +532,9 @@ func TestInboxCheckBoundaryAndNoFollow(t *testing.T) {
 	h3.Service.inbox.mu.Lock()
 	it3.Follow = nil
 	h3.Service.inbox.mu.Unlock()
-	before := followCheckItemState(h3, it3)
+	before := stateOf(h3, it3)
 	h3.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now3)
-	if after := followCheckItemState(h3, it3); after != before {
+	if after := stateOf(h3, it3); after != before {
 		t.Fatalf("an item without a follow changed:\nbefore %s\nafter  %s", before, after)
 	}
 }
@@ -605,7 +599,7 @@ func TestInboxCheckTwinOffAfterThreeLooksKeepsTheCount(t *testing.T) {
 		t.Fatalf("follow with the twin off after three looks: %+v", f)
 	}
 	h.Service.inbox.mu.Lock()
-	state, listed := it.Handling.State, it.listed()
+	state, listed := it.Handling.State, it.Listed()
 	h.Service.inbox.mu.Unlock()
 	if state != HandlingDone || listed.Status != StatusAction {
 		t.Fatalf("handling %q, status %q", state, listed.Status)
@@ -661,7 +655,7 @@ func TestInboxCheckThreeRoundsThenAsks(t *testing.T) {
 		t.Fatalf("after three looks: handling %q, wake %v", state, wake)
 	}
 	h.Service.inbox.mu.Lock()
-	listed := it.listed()
+	listed := it.Listed()
 	pending := len(it.Agent.Pending)
 	h.Service.inbox.mu.Unlock()
 	if listed.Now != NowFollowUpAsk {
@@ -853,7 +847,7 @@ func TestInboxCheckTwinOffWithoutNewContentIsDue(t *testing.T) {
 	h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{}, now)
 
 	h.Service.inbox.mu.Lock()
-	state, listed, checks := it.Handling.State, it.listed(), it.Follow.Checks
+	state, listed, checks := it.Handling.State, it.Listed(), it.Follow.Checks
 	h.Service.inbox.mu.Unlock()
 	if state != HandlingDone || !it.Follow.Due || it.Follow.CheckAt != nil || checks != 2 {
 		t.Fatalf("twin off with no news: handling %q, follow %+v", state, it.Follow)

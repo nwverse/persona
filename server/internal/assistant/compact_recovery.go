@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
@@ -55,6 +56,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	})
 	waits := truth.Read(ctx, waitHost{s, todos, p.MachineID, p.SessionID, loadErr, hidden, nil})
 	waits.Apply(&out)
+	out.Waits = s.approvalDurable().AppendOwnPendingMessageSendWaits(ctx, out.Waits, p.MachineID, p.SessionID, s.physicalAliases)
 	slugs := []string{}
 	lead := p.SessionID
 	if isWorker {
@@ -204,12 +206,12 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 		return
 	}
 	key := [2]string{p.MachineID, p.SessionID}
-	caller, _ := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated)
+	caller, _ := ctx.Value(logicalhistory.LogicalAuthenticatedKey{}).(logicalhistory.LogicalAuthenticated)
 	s.compactRecovery.Prepare(ctx, key, caller.Epoch, func(ctx context.Context) compactRecoveryData { return s.compactRecoverySource(ctx, p) })
 }
 
 func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) ContextResult {
-	if p.RecoveryID == "" || s.schedule().CleanRoundSession(p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) {
+	if p.RecoveryID == "" || s.schedule().CleanRoundSession(p.SessionID) || s.isGuest(ctx, p.MachineID, p.SessionID) || s.visitor(ctx, p.MachineID, p.SessionID) != "" {
 		return ContextResult{}
 	}
 	budget := s.compactRecoveryBudget(ctx, p)
@@ -219,7 +221,7 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	var data compactRecoveryData
 	cached := false
 	if p.RecoveryOnly {
-		caller, _ := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated)
+		caller, _ := ctx.Value(logicalhistory.LogicalAuthenticatedKey{}).(logicalhistory.LogicalAuthenticated)
 		data, cached = s.compactRecovery.Load([2]string{p.MachineID, p.SessionID}, caller.Epoch)
 	}
 	if !cached {
@@ -276,6 +278,13 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		return
 	}
 	s.accept.mu.Unlock()
+	var queued map[string]*PlanTask
+	if slices.ContainsFunc(h.todos, func(t Todo) bool { return t.DoneAt == nil && t.CancelledAt == nil }) {
+		var err error
+		if queued, err = s.queuedTodoTasks(ctx); err != nil {
+			p.MissingLaunch()
+		}
+	}
 	for _, t := range h.todos {
 		if ctx.Err() != nil {
 			return
@@ -290,6 +299,9 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		if t.DoneAt != nil {
 			continue
+		}
+		if s.taskStartInFlight(t.ID) || queued[t.ID] != nil && todoWaitsForStart(t, queued[t.ID].Queue.QueuedAt) && truth.QueuedLaunchActive(queued[t.ID].Queue.Key, queued[t.ID].Skipped, queued[t.ID].Error) {
+			p.Launching(t.ID)
 		}
 		if t.Origin != "" && currentDelivery(t).waitsForOwner() {
 			p.Approval(t.ID)

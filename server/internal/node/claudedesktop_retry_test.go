@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 )
 
 func desktopRetryTerminalCall(f *fakeHerdr) string {
@@ -74,18 +78,16 @@ func TestClaudeDesktopOpenFailureNeverResumesTerminal(t *testing.T) {
 			} else {
 				writeDesktopEntry(t, first, sidA, sidA, false, nil, "")
 			}
-			oldOpen := openDesktopLink
 			var links []string
-			openDesktopLink = func(_ context.Context, link string) error {
+			t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 				links = append(links, link)
 				return errors.New("desktop URI handler unavailable")
-			}
-			t.Cleanup(func() { openDesktopLink = oldOpen })
+			}))
 			terminal.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 			terminal.reset()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := n.send(ctx, sidA, "continue", nil, sendOpts{}); refusalCode(err) != desktopOpenFailed {
+			if err := n.send(ctx, sidA, "continue", nil, sendOpts{}); refusalCode(err) != desktop.DesktopOpenFailedCode {
 				t.Fatalf("opener failure was not refused: %v", err)
 			}
 			if len(links) != 1 {
@@ -127,7 +129,7 @@ func TestClaudeDesktopPendingImportChecksBeforeOpening(t *testing.T) {
 					local = sidB
 				}
 				entry := writeDesktopEntry(t, first, local, sidA, false, nil, "")
-				readClaudeDesktopIndex(home) // observe the local session's exact association before deletion
+				desktop.ReadIndex(home) // observe the local session's exact association before deletion
 				if err := os.Remove(entry); err != nil {
 					t.Fatal(err)
 				}
@@ -135,12 +137,10 @@ func TestClaudeDesktopPendingImportChecksBeforeOpening(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			oldOpen := openDesktopLink
-			openDesktopLink = func(context.Context, string) error {
+			t.Cleanup(desktop.OverrideOpenLinkForTest(func(context.Context, string) error {
 				t.Error("refused session opened the desktop app")
 				return errors.New("unexpected open")
-			}
-			t.Cleanup(func() { openDesktopLink = oldOpen })
+			}))
 			handled, err := n.sendThroughDesktopApp(context.Background(), sidA, tc.text, nil)
 			if !handled || refusalCode(err) != tc.code {
 				t.Fatalf("handled=%v err=%v", handled, err)
@@ -155,13 +155,11 @@ func TestClaudeDesktopPendingImportWaitsForPersistedOwnership(t *testing.T) {
 	useDesktopDirs(t)
 	n.state.beginLoad()
 	defer n.state.endLoad()
-	oldOpen := openDesktopLink
 	opened := make(chan string, 1)
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		opened <- link
 		return errors.New("desktop URI handler unavailable")
-	}
-	t.Cleanup(func() { openDesktopLink = oldOpen })
+	}))
 	type result struct {
 		handled bool
 		err     error
@@ -184,7 +182,7 @@ func TestClaudeDesktopPendingImportWaitsForPersistedOwnership(t *testing.T) {
 	n.state.endLoad()
 	select {
 	case got := <-done:
-		if !got.handled || refusalCode(got.err) != desktopOpenFailed {
+		if !got.handled || refusalCode(got.err) != desktop.DesktopOpenFailedCode {
 			t.Fatalf("persisted desktop ownership was lost: %+v", got)
 		}
 	case <-ctx.Done():
@@ -205,10 +203,8 @@ func TestClaudeDesktopResumeRejectsUnsupportedSettingsBeforeImport(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _ := testNode(t)
-			oldDirs, oldOpen := claudeDesktopDirs, openDesktopLink
-			claudeDesktopDirs = func(string) []string { t.Fatal("an invalid recovery inspected the desktop index"); return nil }
-			openDesktopLink = func(context.Context, string) error { t.Fatal("an invalid recovery opened the app"); return nil }
-			t.Cleanup(func() { claudeDesktopDirs, openDesktopLink = oldDirs, oldOpen })
+			t.Cleanup(desktop.OverrideDirsForTest(func(string) []string { t.Fatal("an invalid recovery inspected the desktop index"); return nil }))
+			t.Cleanup(desktop.OverrideOpenLinkForTest(func(context.Context, string) error { t.Fatal("an invalid recovery opened the app"); return nil }))
 			if _, err := n.resumeDesktopSession(context.Background(), runtimeStartParams{Resume: sidA, Model: tc.model, Effort: tc.effort, PermissionMode: tc.mode, DesktopProjectID: tc.project}); err == nil {
 				t.Fatal("invalid recovery settings were accepted")
 			}
@@ -241,9 +237,9 @@ func TestClaudeDesktopPartialSeedRecoveryKeepsStartSettings(t *testing.T) {
 			if got := importedDesktopMode(t, n.transcriptPath(s.SessionID)); got != mode {
 				t.Fatalf("partial seed mode = %q, want %q", got, mode)
 			}
-			n.ccPlugins.mu.Lock()
-			prepared := n.ccPlugins.queued[s.SessionID].settings
-			n.ccPlugins.mu.Unlock()
+			n.ccPlugins.Mu.Lock()
+			prepared := n.ccPlugins.Queued[s.SessionID].Settings
+			n.ccPlugins.Mu.Unlock()
 			if prepared.Model != params.Model || prepared.Effort != params.Effort {
 				t.Fatalf("the partial seed lost settings before direct-send recovery: %+v", prepared)
 			}
@@ -258,9 +254,9 @@ func TestClaudeDesktopPartialSeedRecoveryKeepsStartSettings(t *testing.T) {
 			if got := app.importedMode(s.SessionID); got != mode {
 				t.Fatalf("imported mode = %q, want %q", got, mode)
 			}
-			n.ccPlugins.mu.Lock()
-			settings := n.ccPlugins.queued[s.SessionID].settings
-			n.ccPlugins.mu.Unlock()
+			n.ccPlugins.Mu.Lock()
+			settings := n.ccPlugins.Queued[s.SessionID].Settings
+			n.ccPlugins.Mu.Unlock()
 			if recovered.Model != params.Model || recovered.Effort != params.Effort || settings.Model != params.Model || settings.Effort != params.Effort {
 				t.Fatalf("recovered settings = %+v, queued = %+v", recovered, settings)
 			}

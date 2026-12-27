@@ -22,14 +22,42 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
+	"github.com/nwverse/persona/server/internal/upgrade/cutovertrace"
 )
 
 const managerDrill = "PERSONA_TEST_MANAGER_CUTOVER"
 const candidateStamp = "standalone-manager-reference-candidate"
+
+// The deadlines of the releases before the launcher's wait grew to ten minutes.
+const (
+	releasedLauncherWait   = 5 * time.Minute
+	releasedCandidateLimit = 4*time.Minute + 30*time.Second
+)
+
+// A launcher of either release outlasts a candidate of either release, with the reserve for its startup. One that gave
+// up first could leave a candidate past its commit boundary with nobody waiting for it.
+func TestLauncherOutlastsTheCandidate(t *testing.T) {
+	if controlledStartupWait != hubedge.ControlledActivateWait {
+		t.Errorf("the launcher waits %s, the Hub %s", controlledStartupWait, hubedge.ControlledActivateWait)
+	}
+	for _, pair := range []struct {
+		name                string
+		launcher, candidate time.Duration
+	}{
+		{"released launcher, this candidate", releasedLauncherWait, controlledCutoverLimit},
+		{"this launcher, released candidate", controlledStartupWait, releasedCandidateLimit},
+		{"this launcher, this candidate", controlledStartupWait, controlledCutoverLimit},
+	} {
+		if spare := pair.launcher - pair.candidate; spare < upgrade.CutoverStartupReserve {
+			t.Errorf("%s: %s to spare, want at least %s", pair.name, spare, upgrade.CutoverStartupReserve)
+		}
+	}
+}
 
 func referenceManagerTarget(candidate bool) devicewire.DevelopmentTarget {
 	if candidate {
@@ -100,6 +128,9 @@ func referenceManagerRegistry(scenario string) upgrade.Registry {
 	unit := db.ControlledMigration{
 		Track: db.ManagerMigrationTrack(), ID: "reference_manager_split", FromGeneration: 1,
 		Transform: func(ctx context.Context, tx db.MigrationSQL) error {
+			if at, ok := ctx.Deadline(); !ok || time.Until(at) > releasedCandidateLimit {
+				return fmt.Errorf("the candidate's deadline %v outlasts the launchers released before it", at)
+			}
 			_, err := tx.Exec(ctx, `CREATE TABLE reference_details (id int PRIMARY KEY REFERENCES reference_entries(id), label text NOT NULL);
 				INSERT INTO reference_details SELECT id, label FROM reference_entries;
 				ALTER TABLE reference_entries DROP COLUMN label`)
@@ -348,12 +379,17 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 				})
 			}
 			state := managerInstallState(dir)
+			trace := cutovertrace.Open("mgr_ref_" + name)
+			defer trace.Close()
 			switch name {
 			case "complete", "chain":
 				verifyReferenceCandidate(t, dir, true, run)
 				if name == "chain" {
 					assertManagerChain(t, state, url)
 				}
+				trace.CheckpointSeed(cutovertrace.State{
+					Site: "Solo", Phase: "resolved", Image: "new", Run: "end", Receipt: "none",
+				})
 				verifyReferenceCandidate(t, dir, false, run)
 				// A later startup failure must not turn the launcher or the generation-1 worker into a fallback.
 				if err := os.Remove(candidate.binary(dir)); err != nil {
@@ -370,6 +406,9 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 				if status, err := state.Inspect(); err != nil || status.Phase() != upgrade.NoAttempt() {
 					t.Fatalf("pre-commit failure did not resolve rollback: %v, %v", status.Phase(), err)
 				}
+				trace.CheckpointSeed(cutovertrace.State{
+					Site: "Solo", Phase: "resolved", Image: "old", Run: "end", Receipt: "rollback",
+				})
 				if tried, err := DevelopmentTried(dir, candidate.Target); tried || err != nil {
 					t.Fatalf("pre-commit failure blacklisted the candidate: tried=%t err=%v", tried, err)
 				}
@@ -414,6 +453,9 @@ func TestReferenceStandaloneManagerSplitTableRecovery(t *testing.T) {
 				if err != nil || status.Phase() != phase {
 					t.Fatalf("state %v, error %v, want %v", status.Phase(), err, phase)
 				}
+				trace.CheckpointSeed(cutovertrace.State{
+					Site: "Solo", Phase: phase.String(), Run: "off",
+				})
 				if tried, err := DevelopmentTried(dir, candidate.Target); !tried || err != nil {
 					t.Fatalf("failed post-fence trial was not recorded: tried=%t err=%v", tried, err)
 				}

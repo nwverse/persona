@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -16,33 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/update"
 )
-
-type updateSettingsErrorStore struct {
-	settingsStore
-	readErr  error
-	writeErr error
-	reads    int
-}
-
-func (s *updateSettingsErrorStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	s.reads++
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	if s.readErr != nil {
-		// A decoding failure can leave the destination partially populated.
-		out.(*updateSettings).Bad = []int64{999}
-		return false, s.readErr
-	}
-	return s.settingsStore.Setting(ctx, key, out)
-}
-
-func (s *updateSettingsErrorStore) PutSetting(ctx context.Context, key string, value any) error {
-	if s.writeErr != nil {
-		return s.writeErr
-	}
-	return s.settingsStore.PutSetting(ctx, key, value)
-}
 
 func updaterWithStoredSettings(t *testing.T) (*updater, *updateSettingsErrorStore, updateSettings) {
 	t.Helper()
@@ -88,7 +63,7 @@ func TestUpdateSettingsReadFailureIsRetried(t *testing.T) {
 func TestUpdateSettingsMissingRowIsLoaded(t *testing.T) {
 	u, st, _ := updaterWithStoredSettings(t)
 	delete(st.vals, updateSettingsKey)
-	if err := u.load(context.Background()); err != nil || !u.loaded || !u.settings.auto() {
+	if err := u.load(context.Background()); err != nil || !u.loaded || !u.settings.AutoEnabled() {
 		t.Fatalf("missing row: err = %v, loaded = %v, settings = %+v", err, u.loaded, u.settings)
 	}
 	st.readErr = errors.New("database unavailable")
@@ -108,8 +83,7 @@ func TestUpdateRoutesRefuseUnreadableSettings(t *testing.T) {
 		t.Run(route.method+route.path, func(t *testing.T) {
 			u, st, _ := updaterWithStoredSettings(t)
 			st.readErr = errors.New("database unavailable")
-			mux := http.NewServeMux()
-			u.routes(mux)
+			mux := updateTestMux(u)
 			handler := logRequests(u.h, mux)
 			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 				req := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
@@ -134,8 +108,7 @@ func TestUpdateRoutesRefuseUnreadableSettings(t *testing.T) {
 func TestUpdateSettingsWriteAfterRecoveryPreservesHistory(t *testing.T) {
 	u, st, want := updaterWithStoredSettings(t)
 	st.readErr = errors.New("database unavailable")
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	put := func() *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/hub/update/settings", strings.NewReader(`{"auto":true}`)))
@@ -152,7 +125,7 @@ func TestUpdateSettingsWriteAfterRecoveryPreservesHistory(t *testing.T) {
 	if _, err := st.Setting(context.Background(), updateSettingsKey, &got); err != nil {
 		t.Fatal(err)
 	}
-	if !got.auto() || !got.AutoNoticeSeen || !reflect.DeepEqual(got.History, want.History) || !slices.Equal(got.Bad, want.Bad) {
+	if !got.AutoEnabled() || !got.AutoNoticeSeen || !reflect.DeepEqual(got.History, want.History) || !slices.Equal(got.Bad, want.Bad) {
 		t.Fatalf("saved settings lost history or bad builds: %+v", got)
 	}
 }
@@ -163,8 +136,7 @@ func TestUpdateSettingsFailedWriteKeepsStoredSettings(t *testing.T) {
 	u, st, want := updaterWithStoredSettings(t)
 	u.h.build = update.Make("v1-202611021500", "release", "202611021500", "https://example.com/dl")
 	st.writeErr = errors.New("database unavailable")
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	w := httptest.NewRecorder()
 	logRequests(u.h, mux).ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/hub/update/settings", strings.NewReader(`{"auto":true}`)))
 	if w.Code != http.StatusServiceUnavailable || st.puts != 1 {
@@ -273,8 +245,7 @@ func TestUpdateHTTPCheckRecoversRollbackBeforeAutomaticUpdate(t *testing.T) {
 
 	// An app can request a check before the periodic update loop retries the failed startup read.
 	st.readErr = nil
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	w := httptest.NewRecorder()
 	logRequests(h, mux).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/hub/update/check", nil))
 	var view updateView

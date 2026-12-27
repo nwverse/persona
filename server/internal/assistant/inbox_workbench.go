@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,7 +44,7 @@ func (s *Service) workbenchInbox(ctx context.Context, lang i18n.Lang, projectLim
 	b := &s.inbox
 	b.mu.Lock()
 	for i := range limit {
-		if it := b.items[out[i].ID]; it != nil && !it.VisibilityExcluded && (providerAllowed == nil || providerAllowed[it.Source]) && !inboxVisibilityWithMembersExcludedLocked(b, it, visCfg) {
+		if it := b.items[out[i].ID]; inboxVisibilityAllowedLocked(b, it, visCfg, providerAllowed) {
 			ids = append(ids, it.ID)
 			hints.Capture(it.ID, inboxViewItem(it))
 		}
@@ -82,7 +83,7 @@ func (s *Service) draftWorkbenchReply(ctx context.Context, id, instruction strin
 	if publishedVersion > 0 && err == nil {
 		// Render only the exact text/version pair created by this generation. A replacement installed before this
 		// reload must never lend its newer version to the older generated text.
-		g := currentSuggestion(&live)
+		g := record.CurrentSuggestion(&live)
 		if !liveOK || g == nil || g.Kind != SuggestReply || g.Version != publishedVersion || g.Text != text {
 			err = errSuggestionStale
 		}

@@ -170,29 +170,29 @@ func TestDelegateOnlyQuestions(t *testing.T) {
 	}
 }
 
-// An Orca item question stays with the owner. The assistant is not asked, and interaction_answer cannot
-// resolve it: the local runtime refuses the owner comment, so a delivered answer would not land.
+// An Orca item question or card only Orca answers stays with the owner; /resolve refuses the latter with terminal_only.
 func TestOrcaOwnerItemStaysWithTheOwner(t *testing.T) {
 	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
 		return DelegateResult{Answer: true, Answers: map[string]string{"用哪个分支？": "main"}}, nil
 	})
-	ix := delegateQuestion("orcaitem_abc")
-	if routable(ix) {
-		t.Fatal("an Orca owner item is routable")
-	}
-	answered := df.ask(ix)
-	waitDelegate(t, "pushed to the owner", func() bool { return df.pushedFor(ix.ID) != nil })
-	if df.delegateCalls() != 0 {
-		t.Fatalf("delegated %d times", df.delegateCalls())
-	}
-	ok, _, err := df.s.answerQuestion(context.Background(), "mac", "s1", ix.ID, map[string]string{"用哪个分支？": "main"}, "because", "")
-	if ok || err == nil || !strings.Contains(err.Error(), "only the owner can answer") {
-		t.Fatalf("answerQuestion = %v, %v", ok, err)
-	}
-	select {
-	case res := <-answered:
-		t.Fatalf("resolved %+v", res)
-	case <-time.After(200 * time.Millisecond):
+	ro, h := delegateQuestion("orca_read"), df.s.fleetHandler(http.NotFoundHandler())
+	ro.TerminalOnly, ro.AnswerIn = true, proto.AnswerAppOrca
+	for want, ix := range map[string]proto.Interaction{"only the owner can answer": delegateQuestion("orcaitem_abc"), "Orca": ro} {
+		answered := df.ask(ix)
+		waitDelegate(t, "pushed to the owner", func() bool { return df.pushedFor(ix.ID) != nil })
+		if ok, _, err := df.s.answerQuestion(context.Background(), "mac", "s1", ix.ID, map[string]string{"用哪个分支？": "main"}, "because", ""); routable(ix) || df.delegateCalls() != 0 || ok || err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s routable=%v delegated=%d answerQuestion=%v,%v", ix.ID, routable(ix), df.delegateCalls(), ok, err)
+		}
+		if w := httptest.NewRecorder(); ix.AnsweredElsewhere() {
+			if h.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+ix.ID+"/resolve", strings.NewReader(`{"answers":{"用哪个分支？":"main"}}`))); w.Code != 409 || !strings.Contains(w.Body.String(), `"terminal_only"`) || !strings.Contains(w.Body.String(), "Orca") {
+				t.Fatalf("resolve %s: %d %s", ix.ID, w.Code, w.Body.String())
+			}
+		}
+		select {
+		case res := <-answered:
+			t.Fatalf("%s resolved %+v", ix.ID, res)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 
@@ -486,24 +486,6 @@ func TestDelegateFailedCallForgets(t *testing.T) {
 	answerOf(t, firstAnswered)
 }
 
-func TestSameAsk(t *testing.T) {
-	for _, c := range []struct {
-		a, b string
-		same bool
-	}{
-		{"等 runner 恢复 + im-extension 0.14.0 发版", "等 runner 恢复和 im-extension 0.14.0 发版", true},
-		{"用哪个分支？", "用哪个分支?", true},
-		{"用哪个分支？", "要不要合并？", false},
-		{"PR #100 还是 Draft，下一步？", "PR #3407 的 CI 一直排队，接下来怎么处理？", false},
-	} {
-		a := delegateText(proto.Interaction{Questions: []proto.Question{{Question: c.a}}})
-		b := delegateText(proto.Interaction{Questions: []proto.Question{{Question: c.b}}})
-		if got := sameAsk(a, b); got != c.same {
-			t.Errorf("sameAsk(%q, %q) = %v", c.a, c.b, got)
-		}
-	}
-}
-
 func TestFleetDelegateCoversRoutineAskUserOnAgyAndBlocksP0(t *testing.T) {
 	df := newDelegateFleet(t, func(p DelegateParams) (DelegateResult, error) {
 		q := p.Interaction.Questions[0]
@@ -602,7 +584,7 @@ func (m *restartMem) kinds(id string) []string {
 	events, _ := m.WorkEvents(context.Background(), time.Time{})
 	var out []string
 	for _, e := range events {
-		if e.Detail["id"] == id {
+		if e.Detail["id"] == id && strings.HasPrefix(e.Kind, "delegate_") { // the delegation's marks, not the delegated note
 			out = append(out, e.Kind)
 		}
 	}

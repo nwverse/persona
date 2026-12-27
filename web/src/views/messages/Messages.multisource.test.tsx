@@ -12,7 +12,7 @@ vi.mock("../../lib/store", async (original) => ({
   ...(await original<typeof import("../../lib/store")>()),
   useLarkOn: () => false,
 }));
-vi.mock("../../views/chat/ChatView", () => ({
+vi.mock("../../views/shell/chat/ChatView", () => ({
   ChatView: ({ mid, sid }: { mid: string; sid: string }) => <div data-testid="embedded-coding-chat">{mid}/{sid}</div>,
 }));
 await import("./Messages");
@@ -232,6 +232,15 @@ describe("multi-source Messages without Lark", () => {
     expect(calls.some((c) => c.url.includes("/community_dm/pinned"))).toBe(false);
     expect(calls.some((c) => c.url.includes("/community_dm/accounts"))).toBe(false);
     expect(calls.some((c) => c.url.includes("/work_chat/pinned"))).toBe(true);
+  });
+
+  it("draws the whole emoji a conversation's name starts with when it has no picture", async () => {
+    workRows = [conv("w10", "🦊 Fox den", 10)];
+    const m = await load();
+    await act(async () => root.render(<m.Messages onToggleSidebar={() => {}} />));
+    await flush();
+    const row = host.querySelector('a[data-chat="source:work_chat/w10"]')!;
+    expect([...row.querySelectorAll("span.rounded-full")].map((el) => el.textContent)).toContain("🦊");
   });
 
   it("respects pagination boundary so older items wait when a source has more pages", async () => {

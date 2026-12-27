@@ -29,8 +29,9 @@ import type { ToolStep } from "../../lib/work-groups";
 import { NO_WORKFLOW_CALLS, workflowCalls } from "../../lib/workflows";
 import { TWEEN_MS } from "../../ui/motion";
 import { ChatContext, type ChatContextValue } from "./chat-context";
-import { RunningStatusView } from "./RunningStatusBar";
+import { RunningStatusView } from "../shell/chat/RunningStatusBar";
 import { SegmentView } from "./SegmentView";
+import { preloadWorkDetails } from "./WorkGroup";
 import { WorkflowCallCard } from "./WorkflowCard";
 import { WorkflowCard } from "./WorkflowRun";
 
@@ -91,7 +92,9 @@ let nextFrame = 0;
 let clock = 0;
 
 // What opens below a card is its own chunk (WorkflowRun.tsx): in, so a test draws it as a reader does once it has come.
-beforeAll(() => loadPages());
+beforeAll(async () => {
+  await Promise.all([loadPages(), preloadWorkDetails()]);
+});
 
 beforeEach(() => {
   frames = new Map();

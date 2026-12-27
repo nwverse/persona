@@ -19,9 +19,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
+
+// Pure OpenCode companion discovery, argv, and never-connected backoff tests live in
+// server/internal/node/agentexec/light/{discovery_test.go,companion_test.go,supervisor_test.go}.
+// The tests below cover RuntimeHost wiring, plugin takeover, resident shutdown, and root executable lookup.
 
 func startOpencodeHello(t *testing.T, ctx context.Context, host *RuntimeHost, runtimeID, instance string) (net.Conn, <-chan error) {
 	t.Helper()
@@ -85,20 +90,15 @@ func TestFindOpencodeExecutable(t *testing.T) {
 }
 
 func TestOpencodeBridgeDisabledSwitch(t *testing.T) {
-	oldFind, oldCmd, oldProbe := findOpencodeExecutable, opencodeBridgeCommand, opencodeBridgeProbeEvery
-	t.Cleanup(func() {
-		findOpencodeExecutable, opencodeBridgeCommand, opencodeBridgeProbeEvery = oldFind, oldCmd, oldProbe
-	})
-	opencodeBridgeProbeEvery = 30 * time.Second
-	findOpencodeExecutable = func() string { return "opencode" }
+	swap(t, &findOpencodeExecutable, func() string { return "opencode" })
 	t.Setenv("PERSONA_BUILTIN_OPENCODE", "0")
 
 	synctest.Test(t, func(t *testing.T) {
 		started := make(chan struct{}, 1)
-		opencodeBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+		swap(t, &opencodeBridgeCommand, func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
 			started <- struct{}{}
 			return nil, errors.New("should not start")
-		}
+		})
 		host := testRuntimeHost(t, "test", "runtime.sock")
 		host.setOpencodeBridge(true)
 		defer host.setOpencodeBridge(false)
@@ -112,20 +112,15 @@ func TestOpencodeBridgeDisabledSwitch(t *testing.T) {
 }
 
 func TestOpencodeBridgeWakesOnExternalDisconnect(t *testing.T) {
-	oldFind, oldCmd, oldProbe := findOpencodeExecutable, opencodeBridgeCommand, opencodeBridgeProbeEvery
-	t.Cleanup(func() {
-		findOpencodeExecutable, opencodeBridgeCommand, opencodeBridgeProbeEvery = oldFind, oldCmd, oldProbe
-	})
-	opencodeBridgeProbeEvery = 30 * time.Second
-	findOpencodeExecutable = func() string { return "opencode" }
+	swap(t, &findOpencodeExecutable, func() string { return "opencode" })
 	t.Setenv("PERSONA_BUILTIN_OPENCODE", "")
 
 	synctest.Test(t, func(t *testing.T) {
 		start := make(chan struct{}, 1)
-		opencodeBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+		swap(t, &opencodeBridgeCommand, func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
 			start <- struct{}{}
 			return nil, errors.New("test companion")
-		}
+		})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		host := testRuntimeHost(t, "test", "runtime.sock")
@@ -151,20 +146,15 @@ func TestOpencodeBridgeWakesOnExternalDisconnect(t *testing.T) {
 }
 
 func TestOpencodeBridgeYieldsToServePlugin(t *testing.T) {
-	oldFind, oldCmd, oldProbe := findOpencodeExecutable, opencodeBridgeCommand, opencodeBridgeProbeEvery
-	t.Cleanup(func() {
-		findOpencodeExecutable, opencodeBridgeCommand, opencodeBridgeProbeEvery = oldFind, oldCmd, oldProbe
-	})
-	opencodeBridgeProbeEvery = 30 * time.Second
-	findOpencodeExecutable = func() string { return "opencode" }
+	swap(t, &findOpencodeExecutable, func() string { return "opencode" })
 	t.Setenv("PERSONA_BUILTIN_OPENCODE", "")
 
 	synctest.Test(t, func(t *testing.T) {
 		start := make(chan struct{}, 1)
-		opencodeBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+		swap(t, &opencodeBridgeCommand, func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
 			start <- struct{}{}
 			return nil, errors.New("test companion")
-		}
+		})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		host := testRuntimeHost(t, "test", "runtime.sock")
@@ -195,26 +185,25 @@ func TestOpencodeBridgeSupervisesAndYieldsToExternalAndPlugin(t *testing.T) {
 	}
 	dir := t.TempDir()
 	marks := filepath.Join(dir, "starts")
-	oldFind, oldCmd, oldMin, oldProbe := findOpencodeExecutable, opencodeBridgeCommand, opencodeBridgeRestartMin, opencodeBridgeProbeEvery
-	t.Cleanup(func() {
-		findOpencodeExecutable, opencodeBridgeCommand = oldFind, oldCmd
-		opencodeBridgeRestartMin, opencodeBridgeProbeEvery = oldMin, oldProbe
-	})
-	opencodeBridgeRestartMin, opencodeBridgeProbeEvery = 10*time.Millisecond, 10*time.Millisecond
 	t.Setenv("PERSONA_BUILTIN_OPENCODE", "")
 	var probes atomic.Int32
-	findOpencodeExecutable = func() string {
+	swap(t, &findOpencodeExecutable, func() string {
 		probes.Add(1)
 		return "/opt/agent/bin/opencode"
-	}
+	})
 	instances := make(chan string, 4)
-	opencodeBridgeCommand = func(ctx context.Context, rh *RuntimeHost, opencodeBin, instance string) (*exec.Cmd, error) {
+	swap(t, &opencodeBridgeCommand, func(ctx context.Context, rh *RuntimeHost, opencodeBin, instance string) (*exec.Cmd, error) {
 		instances <- instance
 		return markedUntilTerm(marks, opencodeBin), nil
-	}
+	})
 
 	n, hub := runtimeNode(t)
 	assistantHub(hub)
+	n.runtimeHost.opencode().mu.Lock()
+	n.runtimeHost.opencode().opts = []light.CompanionOption{
+		light.WithCompanionTimings(10*time.Millisecond, 0, 0, 10*time.Millisecond, 0, 0),
+	}
+	n.runtimeHost.opencode().mu.Unlock()
 	n.runtimeHost.setOpencodeBridge(true)
 	defer n.runtimeHost.setOpencodeBridge(false)
 
@@ -363,32 +352,28 @@ func TestOpencodeBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cmd.Dir, "opencode", "companion.mjs")); err != nil {
 		t.Fatalf("unpacked companion.mjs missing: %v", err)
 	}
-	for _, flag := range []string{"--socket", sock, "--bin", "/usr/local/bin/opencode", "--no-update", "--parent-stdin", "--instance", "builtin-opencode-1-1"} {
+	for _, flag := range []string{"--socket", sock, "--bin", "/usr/local/bin/opencode", "--personad-bin", ownProgram(), "--no-update", "--parent-stdin", "--instance", "builtin-opencode-1-1"} {
 		if !slices.Contains(cmd.Args, flag) {
 			t.Fatalf("cmd.Args %v missing %q", cmd.Args, flag)
 		}
 	}
 }
 
-// fakeOpencodeClock replaces the restart loop's clock: every wait returns at once and moves the clock on by its length,
-// so a test sees an hour of restarts without waiting for it.
+// fakeOpencodeClock replaces one host's restart loop clock without mutating package globals.
 type fakeOpencodeClock struct {
 	mu    sync.Mutex
 	now   time.Time
 	waits []time.Duration
 }
 
-func useFakeOpencodeClock(t *testing.T) *fakeOpencodeClock {
-	t.Helper()
+func useFakeOpencodeClock(host *RuntimeHost) *fakeOpencodeClock {
 	c := &fakeOpencodeClock{now: time.Unix(1_700_000_000, 0)}
-	oldNow, oldAfter := opencodeBridgeNow, opencodeBridgeAfter
-	t.Cleanup(func() { opencodeBridgeNow, opencodeBridgeAfter = oldNow, oldAfter })
-	opencodeBridgeNow = func() time.Time {
+	nowFn := func() time.Time {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.now
 	}
-	opencodeBridgeAfter = func(d time.Duration) <-chan time.Time {
+	afterFn := func(d time.Duration) <-chan time.Time {
 		c.mu.Lock()
 		c.now = c.now.Add(d)
 		c.waits = append(c.waits, d)
@@ -397,6 +382,9 @@ func useFakeOpencodeClock(t *testing.T) *fakeOpencodeClock {
 		c.mu.Unlock()
 		return fired
 	}
+	host.opencode().mu.Lock()
+	host.opencode().opts = append(host.opencode().opts, light.WithCompanionClock(nowFn, afterFn))
+	host.opencode().mu.Unlock()
 	return c
 }
 
@@ -404,62 +392,6 @@ func (c *fakeOpencodeClock) recorded() []time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.waits)
-}
-
-// #12848: a companion that exits before it ever reaches runtime.sock (there, an entry check that skipped main() under
-// a symlinked home: exit 0, no output) is logged with its exit status and how long it ran, and is retried with a wait
-// that keeps doubling up to an hour instead of once a minute for good.
-func TestOpencodeBridgeBacksOffCompanionThatNeverConnects(t *testing.T) {
-	oldFind, oldCmd := findOpencodeExecutable, opencodeBridgeCommand
-	t.Cleanup(func() { findOpencodeExecutable, opencodeBridgeCommand = oldFind, oldCmd })
-	t.Setenv("PERSONA_BUILTIN_OPENCODE", "")
-	findOpencodeExecutable = func() string { return "opencode" }
-	clock := useFakeOpencodeClock(t)
-
-	const runs = 16
-	startedAt := make(chan time.Time, 64)
-	opencodeBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		select {
-		case startedAt <- opencodeBridgeNow():
-		default:
-		}
-		if runtime.GOOS == "windows" {
-			return exec.Command("cmd", "/c", "exit 0"), nil
-		}
-		return exec.Command("/bin/sh", "-c", "exit 0"), nil
-	}
-
-	host := testRuntimeHost(t, "test", "runtime.sock")
-	logs := &lockedLog{}
-	host.logger = log.New(logs, "", 0)
-	host.setOpencodeBridge(true)
-	var starts []time.Time
-	for len(starts) < runs {
-		select {
-		case at := <-startedAt:
-			starts = append(starts, at)
-		case <-time.After(10 * time.Second):
-			t.Fatalf("only %d companion starts", len(starts))
-		}
-	}
-	host.setOpencodeBridge(false)
-
-	if got := logs.String(); !strings.Contains(got, "companion exited (exit status 0) after ") || !strings.Contains(got, "without connecting to runtime.sock") {
-		t.Fatalf("no log for the companion that exited without connecting:\n%s", got)
-	}
-	inFirstHour := 0
-	for _, at := range starts {
-		if at.Sub(starts[0]) < time.Hour {
-			inFirstHour++
-		}
-	}
-	if inFirstHour > 13 {
-		t.Fatalf("%d starts within the first hour, want at most 13 (waits %v)", inFirstHour, clock.recorded())
-	}
-	waits := clock.recorded()
-	if len(waits) < runs-1 || waits[runs-2] != time.Hour {
-		t.Fatalf("waits do not reach an hour: %v", waits)
-	}
 }
 
 // A companion that reached runtime.sock and then exits is restarted as before: the wait never passes a minute and the
@@ -472,7 +404,6 @@ func TestOpencodeBridgeConnectedCompanionKeepsMinuteCap(t *testing.T) {
 	t.Cleanup(func() { findOpencodeExecutable, opencodeBridgeCommand = oldFind, oldCmd })
 	t.Setenv("PERSONA_BUILTIN_OPENCODE", "")
 	findOpencodeExecutable = func() string { return "opencode" }
-	clock := useFakeOpencodeClock(t)
 
 	dir := t.TempDir()
 	instances := make(chan string, 1)
@@ -486,6 +417,7 @@ func TestOpencodeBridgeConnectedCompanionKeepsMinuteCap(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	host := testRuntimeHost(t, "test", "runtime.sock")
+	clock := useFakeOpencodeClock(host)
 	logs := &lockedLog{}
 	host.logger = log.New(logs, "", 0)
 	host.setOpencodeBridge(true)
@@ -609,10 +541,10 @@ func TestAttachStopsOpencodeBridgeOnShutdown(t *testing.T) {
 		t.Fatal("Attach did not return after opencode bridge stopped")
 	}
 
-	rh.opencode.mu.Lock()
-	stillRunning := rh.opencode.cancel != nil
-	done := rh.opencode.done
-	rh.opencode.mu.Unlock()
+	rh.opencode().mu.Lock()
+	stillRunning := rh.opencode().cancel != nil
+	done := rh.opencode().done
+	rh.opencode().mu.Unlock()
 	if stillRunning {
 		t.Fatal("Attach returned with opencode bridge still marked active")
 	}
@@ -696,10 +628,10 @@ func TestNodeServeStopsOpencodeBridgeOnShutdown(t *testing.T) {
 	if rh == nil {
 		t.Fatal("expected standalone RuntimeHost")
 	}
-	rh.opencode.mu.Lock()
-	stillRunning := rh.opencode.cancel != nil
-	done := rh.opencode.done
-	rh.opencode.mu.Unlock()
+	rh.opencode().mu.Lock()
+	stillRunning := rh.opencode().cancel != nil
+	done := rh.opencode().done
+	rh.opencode().mu.Unlock()
 	if stillRunning {
 		t.Fatal("Node.Serve returned with opencode bridge still marked active")
 	}

@@ -2,7 +2,7 @@
 import { useEffect } from "react";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, listedModel, modelName, type AgentModel, type LauncherModels } from "./launcher-models";
 import type { ModelBinding } from "./model-config";
-import { defaultVariant, groupVariants, variantName } from "./model-variant-groups";
+import { defaultVariant, groupVariants, variantName } from "./model-variant-list";
 import { CODEX_EFFORT_IDS } from "./session-actions";
 
 const levelOf = (model: AgentModel) => model.default_effort;
@@ -16,7 +16,7 @@ export type LauncherModelOption = AgentModel & { variants?: true };
 export function foldLauncherModels(models: AgentModel[]): LauncherModelOption[] {
   return groupVariants(models, baseOf).map((group) => {
     if (group.length === 1) return group[0];
-    const { id } = recommended(group);
+    const { id, owned_by } = recommended(group);
     const base = baseOf(group[0])!;
     const name = variantName(group.map((model) => model.name), base);
     const aliases = group.flatMap((model) => [model.id, ...(model.aliases ?? [])]);
@@ -26,6 +26,7 @@ export function foldLauncherModels(models: AgentModel[]): LauncherModelOption[] 
       resolved: base,
       aliases,
       variants: true,
+      ...(owned_by && group.every((m) => m.owned_by === owned_by) ? { owned_by } : {}),
       ...(group.some((model) => model.default) ? { default: true } : {}),
     };
   });

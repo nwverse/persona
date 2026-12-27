@@ -7,16 +7,18 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+import { Peer } from '../../runtime-sdk/lib/wire.js'
 import { AgyAcpClient } from '../lib/acp.js'
+import { remoteInstanceOptions, REMOTE_PREFIX } from '../lib/remote-agent.js'
 import { toAgyId } from '../lib/map.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import '../lib/prompt-order.js'
 
 const fake = fileURLToPath(new URL('./fake-acp-policy.mjs', import.meta.url))
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB9sAAAAASUVORK5CYII='
 const BAD_PNG = Buffer.from(PNG, 'base64').subarray(0, 8).toString('base64')
 
-async function fixture(t, options = {}) {
+async function fixture(t, options = {}, features = ['assistant_pids']) {
   const home = mkdtempSync(join(tmpdir(), 'agy-isolation-'))
   const binary = join(home, 'agy')
   const record = join(home, 'requests.jsonl')
@@ -24,7 +26,11 @@ async function fixture(t, options = {}) {
   mkdirSync(assistantDir, { recursive: true })
   writeFileSync(record, '')
   writeFileSync(binary, `#!/bin/sh\nexec '${process.execPath}' '${fake}' --record '${record}' "$@"\n`, { mode: 0o700 })
-  const node = await startFakeNode(t, { features: ['assistant_pids'] })
+  if (options.remoteAgent) {
+    features.push('remote_agent')
+    options = { agyArgs: ['acp', '--remote-agent'], ...remoteInstanceOptions({}, { home, env: {} }), ...options }
+  }
+  const node = await startFakeNode(t, { features, cancels: options.remoteAgent ? ['session.start'] : undefined })
   const runtime = createAgyRuntime({ home, agyBin: binary, personadBin: binary, socketPath: node.path, log: () => {}, coldStartGateMs: 0, ...options })
   t.after(async () => { await runtime.stop(); rmSync(home, { recursive: true, force: true }) })
   await runtime.start()
@@ -35,6 +41,90 @@ async function fixture(t, options = {}) {
   const call = (method, session_id, params = {}) => node.peer.call(`session.${method}`, { session_id, ...params })
   const request = (method, session) => calls().findLast((entry) => entry.method === method && entry.params?.sessionId === toAgyId(session))
   return { node, home, runtime, assistantDir, calls, pids, start, call, request }
+}
+
+for (const remoteAgent of [false, true]) {
+  test(`${remoteAgent ? 'Remote' : 'Local'} Assistant repeats its worker PID before the first resume with a delayed session list`,
+    { timeout: 15_000 }, t => checkFirstResume(t, remoteAgent))
+}
+
+async function checkFirstResume(t, remoteAgent) {
+  const { node, start, call, calls } = await fixture(t, { remoteAgent })
+  await until('initial inventory', () => node.last('runtime.sessions'))
+  const write = Peer.prototype.writeLine
+  const held = []
+  let inventoryBatch = false
+  let session, reported, atLoad
+  // Hold the SDK's inventory and its synchronous PID replay together. Only a
+  // separate notification after session.start can identify the worker in time.
+  t.mock.method(Peer.prototype, 'writeLine', function (line) {
+    const { event, params } = JSON.parse(line)
+    if (event === 'runtime.sessions') {
+      inventoryBatch = true
+      queueMicrotask(() => { inventoryBatch = false })
+    }
+    if (inventoryBatch && (event === 'runtime.sessions' || event === 'runtime.assistant_pids')) {
+      held.push(() => write.call(this, line))
+      return true
+    }
+    const sent = write.call(this, line)
+    if (sent && session && event === 'runtime.assistant_pids') reported = params.pids[session]
+    return sent
+  })
+  session = await start(remoteAgent ? { assistant: true } : { assistant: true, prompt: 'First input', defer_mcp: true })
+  const rawId = remoteAgent ? session.slice(REMOTE_PREFIX.length) : toAgyId(session)
+  const worker = calls().find(entry => entry.method === 'session/new').worker
+  assert.ok(worker > 0)
+  assert.equal(calls().some(entry => entry.method === 'session/resume'), false)
+  const load = AgyAcpClient.prototype.ensureSessionLoaded
+  t.mock.method(AgyAcpClient.prototype, 'ensureSessionLoaded', function (id, ...args) {
+    if (id === rawId && !atLoad) atLoad = { reported, worker: this.proc?.pid }
+    return load.call(this, id, ...args)
+  })
+  await call('send', session, { assistant: true, text: 'First input' })
+  assert.deepEqual(atLoad, { reported: worker, worker })
+  const resume = calls().find(entry => entry.method === 'session/resume')
+  assert.equal(resume.worker, worker)
+  assert.equal(resume.params.sessionId, rawId)
+  assert.ok(resume.params.mcpServers.some(server => server.name === 'persona'))
+  assert.equal(node.last('runtime.sessions').sessions.some(row => row.session_id === session), false)
+  for (const release of held) release()
+}
+
+test('Remote Assistant keeps the eager load on nodes without worker reports', async t => {
+  const { start, calls } = await fixture(t, { remoteAgent: true }, [])
+  await start({ assistant: true })
+  assert.ok(calls().some(entry => entry.method === 'session/resume'))
+})
+
+for (const reason of ['cancelled', 'failed', 'disconnected']) {
+  test(`Remote Assistant drops a ${reason} start before discovery, including on reconnect`, { timeout: 20_000 }, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-start-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const gate = join(dir, 'gate')
+    const model = 'test-model'
+    const { node, home, calls } = await fixture(t, {
+      remoteAgent: true,
+      agyArgs: ['acp', '--remote-agent', ...(reason === 'failed' ? ['--reject-model', model] : ['--set-model-gate', gate])],
+    })
+    const controller = new AbortController()
+    const starting = node.peer.call('session.start', { cwd: home, assistant: true, model }, { signal: controller.signal })
+    const peer = node.peer
+    const before = node.all('runtime.sessions').length
+    if (reason !== 'failed') {
+      await until('model selection', () => calls().some(c => c.setModelHolding))
+      if (reason === 'disconnected') peer.close()
+      else controller.abort(new Error('cancel start'))
+    }
+    await assert.rejects(starting, reason === 'failed' ? /model/i : /cancel start|closed/i)
+    await until('rollback', () => calls().some(c => c.method === 'session/cancel'))
+    writeFileSync(gate, 'go')
+    if (reason !== 'disconnected') peer.close()
+    await until('reconnected inventory', () => node.peer !== peer && node.all('runtime.sessions').length > before)
+    assert.equal(calls().some(c => c.method === 'session/resume'), false)
+    assert.equal(node.all('runtime.assistant_pids').some(({ pids }) => Object.values(pids).some(Boolean)), false)
+    assert.deepEqual(node.last('runtime.sessions').sessions, [])
+  })
 }
 
 test('Assistant sends the user request before its live snapshot on the first and next turn', async (t) => {
@@ -63,21 +153,32 @@ test('Assistant sends the user request before its live snapshot on the first and
   assert.deepEqual(request('session/prompt', session).params.prompt, [{ type: 'text', text: '/compact' }])
 })
 
-test('only the live buffer stays outside native checkpoint requests', async t => {
+test('only durable request context enters native checkpoint requests; ephemeral typed context stays in the virtual file buffer', async t => {
   const { calls, start, call, request } = await fixture(t)
   const session = await start({ assistant: true })
-  const typed = ['forward', 'quote', 'message-source', 'compaction-recovery', 'context']
+  const durable = ['forward', 'quote', 'quoted-message', 'message-source']
     .map(kind => `<persona-context kind="${kind}">keep ${kind}</persona-context>`)
+  const ephemeral = ['compaction-recovery', 'skill-instructions', 'context', 'lark']
+    .map(kind => `<persona-context kind="${kind}">turn-only ${kind}</persona-context>`)
   const text = 'Read @[report.pdf]'
   const live = '<persona-context>clock and tasks</persona-context>'
-  await call('send', session, { assistant: true, text, context: [live, ...typed].join('\n\n') })
+  await call('send', session, { assistant: true, text, context: [live, ...durable, ...ephemeral].join('\n\n') })
   await until('prompt completed', () => calls().some(entry => entry.ended === toAgyId(session)))
   const blocks = request('session/prompt', session).params.prompt
   assert.deepEqual(blocks[0], { type: 'text', text: `${text}\n` })
-  assert.deepEqual(blocks.slice(1, -1).map(b => b.resource.text), typed)
+  assert.deepEqual(blocks.slice(1, -1).map(b => b.resource.text), durable)
   assert.ok(blocks.slice(1, -1).every(b => b.resource.uri === 'persona-context:///typed.txt'))
   assert.equal(blocks.at(-1).resource.uri, 'file:///.persona-snapshot')
-  assert.equal(blocks.at(-1).resource.text, live)
+  assert.equal(blocks.at(-1).resource.text, [live, ...ephemeral].join('\n\n'))
+
+  // Ephemeral-only context (recovery + skill instructions + live snapshot) emits no persona-context:///typed.txt
+  // and needs no trailing newline on the user text block.
+  await call('send', session, { assistant: true, text, context: [live, ...ephemeral].join('\n\n') })
+  await until('second prompt completed', () => calls().filter(entry => entry.ended === toAgyId(session)).length === 2)
+  assert.deepEqual(request('session/prompt', session).params.prompt, [
+    { type: 'text', text },
+    { type: 'resource', resource: { uri: 'file:///.persona-snapshot', mimeType: 'text/plain', text: [live, ...ephemeral].join('\n\n') } },
+  ])
 })
 
 test('agy workflow commands keep their first text block at byte 0 and put context resources last', async (t) => {
@@ -151,10 +252,12 @@ test('Agents share their own worker; a foreground handoff or crash leaves Assist
   await call('modes', otherAgent, { model: 'test-model' })
   assert.equal(request('session/set_model', otherAgent).worker, shared)
   process.kill(shared, 'SIGKILL')
+  // A model change while the Agent's turn is still settling waits for it to rest (#38181) and then goes to the new worker.
   await until('crashed Agent worker replaced', async () => {
     try {
       await call('modes', agent, { model: 'test-model' })
-      return request('session/set_model', agent).worker !== shared
+      const set = request('session/set_model', agent)
+      return !!set && set.worker !== shared
     } catch (error) {
       if (!/agy acp (exited|process|stdin)|write EPIPE|Antigravity session is busy/.test(error.message)) throw error
       return false

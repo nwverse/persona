@@ -1,28 +1,26 @@
 // Settings v2 polished General page (#23352):
-// Consolidates General into 4 high-cohesion titled cards with 1:1 SSOT right-rail TOC alignment,
+// Consolidates General into 5 high-cohesion titled cards with 1:1 SSOT right-rail TOC alignment,
 // unified 13.5px dark headings, inline single-line compact hints, and zero outer footers or cross-domain clutter:
 // 1. Language (UI + assistant/hub reply language)
-// 2. Translation (auto-translate, model, reply display, target language, mail & Lark chats in one card)
+// 2. Translation (the assistant-wide switch, auto-translate, model, reply display, target language, mail & Lark chats in one card)
 // 3. Start & Main Chat (start page, reply animation, starred messages, Needs you auto-open, return position)
-// 4. About Persona (desktop app local options when available, source code, Developing Persona diagnostics)
+// 4. Templates (named configuration sets applied in one step with preview, shareable by link)
+// 5. About Persona (desktop app local options when available, source code, Developing Persona diagnostics)
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { errorText, getToken } from "../../lib/api";
 import { hasSlots } from "../../lib/extension-slots";
-import { setMainChatReturnPosition, useMainChatReturnPosition } from "../../lib/main-chat-return";
-import { otherManager, useChosenManager } from "../../lib/manager-choice";
+import { setMainChatReturnPosition, useMainChatReturnPosition } from "../../lib/main-chat-return-choice";
+import { otherManager, shownManager, useChosenManager } from "../../lib/manager-choice";
 import { managerOf, useRoster } from "../../lib/managers";
-import { modelPurpose, modelSummary, type ModelPurposeBody } from "../../lib/model-config";
-import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../../lib/needs-you-auto-open";
+import { modelPurpose, modelSummary, switchModelPurpose, type ModelPurposeBody } from "../../lib/model-config";
+import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../../lib/needs-you-auto-open-choice";
 import { defaultReplyMode, setDefaultReplyMode, type ReplyTranslationMode } from "../../lib/reply-translation-mode";
-import { ordered, showTurnedOnPage, useSidebarPrefs } from "../../lib/sidebar-pages";
+import { ordered, useSidebarPrefs } from "../../lib/sidebar-pages";
+import { showTurnedOnPage } from "../../lib/sidebar-page-more";
 import { setStarredEnabled, useStarredSetting } from "../../lib/starred-summary";
-import {
-  startPageGone,
-  useExtensionPagesKnown,
-  useStartPage,
-  useStartPageSynced,
-} from "../../lib/start-page";
+import { startPageGone, useExtensionPagesKnown } from "../../lib/start-page";
+import { resolveStartPageKey, useStartPage, useStartPageSynced } from "../../lib/start-page-choice";
 import { useLarkOn, useStore } from "../../lib/store";
 import {
   LANGUAGES,
@@ -31,14 +29,16 @@ import {
   useTranslatePrefs,
   type TranslateChat,
 } from "../../lib/translate";
+import { noteTranslationOff } from "../../lib/translation-switch";
 import { useWorkspaceBoardSetting } from "../../lib/workspace-board-setting";
-import { Button, cx, Dialog, IconButton, Loading } from "../../ui/atoms";
+import { Button, cx, Dialog, IconButton, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { setReplyMotionEnabled, useReplyMotionSetting } from "../../ui/stream/motion";
+import { setReplyMotionEnabled, useReplyMotionSetting } from "../../ui/stream/reply-motion";
 import { LarkAvatar } from "../inbox/InboxParts";
 import { useNavPages } from "../SidebarParts";
 import { AccountLanguageRow } from "../settings/AccountLanguageRow";
 import { DevModeRows } from "../settings/DevModeSettings";
+import { PlacementUsageRows } from "./PlacementUsageRows";
 import { ReplyMotionPreview, TranslationDisplayPreview } from "../settings/GeneralSettingPreviews";
 import { LanguageRow } from "../settings/LanguageRow";
 import {
@@ -50,6 +50,7 @@ import {
   Switch,
 } from "../settings/SettingsParts";
 import { chooseStartPage } from "../settings/StartPage";
+import { TemplatesGroup } from "../settings/Templates";
 
 export function GeneralPage({ onModel }: { onModel: () => void }) {
   return (
@@ -62,6 +63,8 @@ export function GeneralPage({ onModel }: { onModel: () => void }) {
       <TranslationCard onModel={onModel} />
 
       <StartAndChatCard />
+
+      <TemplatesGroup collapsible />
 
       <AboutPersonaCard />
     </>
@@ -77,6 +80,26 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
   const roster = useRoster();
   const other = otherManager(useChosenManager() ?? undefined);
   const defaultName = other ? managerOf(roster, roster?.default ?? "")?.name ?? "" : "";
+  const [switching, setSwitching] = useState(false);
+  const purpose = model?.purpose;
+  const off = purpose?.disabled === true;
+
+  const allowTranslation = async (on: boolean) => {
+    if (!purpose || switching) return;
+    setSwitching(true);
+    setModel((m) => m && { ...m, purpose: { ...m.purpose, disabled: !on } });
+    try {
+      const saved = await switchModelPurpose(purpose, !on);
+      setModel(saved);
+      noteTranslationOff(roster?.default ?? shownManager(), saved.purpose.disabled === true);
+    } catch (e) {
+      // Changed on another device meanwhile (409), or not saved: show what the server has.
+      setModel(await modelPurpose("translate").catch(() => ({ ...model!, purpose })));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      setSwitching(false);
+    }
+  };
 
   useEffect(() => {
     let live = true;
@@ -99,16 +122,33 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
 
   return (
     <>
-      <Group title={t("settings-nav.tab_translate")} anchor="settings-translation">
+      <Group title={t("settings-nav.tab_translate")} anchor="settings-translation" collapsible>
+        {purpose?.can_disable && (
+          <Row
+            icon="translate"
+            anchor="translate-allow"
+            label={t("settings-translationsettings.allow")}
+            hint={t("settings-translationsettings.allow_hint")}
+            wrapHint
+          >
+            <Switch
+              on={!off}
+              disabled={switching}
+              onChange={(on) => void allowTranslation(on)}
+              label={t("settings-translationsettings.allow")}
+            />
+          </Row>
+        )}
         <Row
-          icon="translate"
+          icon={purpose?.can_disable ? undefined : "translate"}
           anchor="translate-auto"
           label={t("settings-translationsettings.auto")}
-          hint={t("settings-v2.translate_auto_hint")}
+          hint={off ? t("settings-translationsettings.off_reason") : t("settings-v2.translate_auto_hint")}
           wrapHint
         >
           <Switch
-            on={prefs.enabled}
+            on={prefs.enabled && !off}
+            disabled={off}
             onChange={(on) => setTranslatePrefs({ enabled: on })}
             label={t("settings-translationsettings.auto")}
           />
@@ -127,12 +167,13 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
             <Row
               anchor="translate-reply-display"
               label={t("settings-translationsettings.reply_display")}
-              hint={t("settings-general.reply_display_hint")}
+              hint={off ? t("settings-translationsettings.off_reason") : t("settings-general.reply_display_hint")}
               wrapHint
               stackOnNarrow
             >
               <select
                 value={replyMode}
+                disabled={off}
                 onChange={(e) => {
                   const mode = e.target.value as ReplyTranslationMode;
                   setDefaultReplyMode(mode);
@@ -149,7 +190,7 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
           </div>
         </CompactRowHints.Provider>
 
-        {prefs.enabled && (
+        {prefs.enabled && !off && (
           <>
             <Row
               anchor="translate-target"
@@ -371,7 +412,8 @@ function StartAndChatCard() {
   )
     .filter((k) => k !== "settings")
     .map((k) => byKey.get(k)!);
-  const listed = !startKey || byKey.has(startKey);
+  const resolvedStartKey = resolveStartPageKey(startKey, (k) => byKey.has(k));
+  const listed = !resolvedStartKey || byKey.has(resolvedStartKey);
   const gone =
     !listed &&
     online &&
@@ -389,7 +431,7 @@ function StartAndChatCard() {
   const returnPosition = useMainChatReturnPosition();
 
   return (
-    <Group title={t("settings-v2.section_main_chat")} anchor="start-page">
+    <Group title={t("settings-v2.section_main_chat")} anchor="start-page" collapsible>
       <Row
         anchor="open-on"
         label={
@@ -409,7 +451,7 @@ function StartAndChatCard() {
         stackOnNarrow
       >
         <select
-          value={startKey}
+          value={resolvedStartKey}
           onChange={(e) => void chooseStartPage(e.target.value)}
           aria-label={t("settings.start_page_open_on")}
           className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
@@ -421,7 +463,7 @@ function StartAndChatCard() {
             </option>
           ))}
           {!listed && (
-            <option value={startKey} disabled>
+            <option value={resolvedStartKey} disabled>
               {gone ? t("settings.start_page_unavailable") : t("settings.start_page_checking")}
             </option>
           )}
@@ -504,7 +546,7 @@ function AboutPersonaCard() {
     typeof window !== "undefined" ? window.personaDesktop?.openLocalSettings : undefined;
 
   return (
-    <Group title={t("settings.about_persona")} anchor="about-persona">
+    <Group title={t("settings.about_persona")} anchor="about-persona" collapsible>
       {typeof openDesktopSettings === "function" && (
         <Row
           anchor="desktop-options"
@@ -524,6 +566,7 @@ function AboutPersonaCard() {
           github.com/nwverse/persona
         </a>
       </Row>
+      <PlacementUsageRows />
       <DevModeRows />
     </Group>
   );

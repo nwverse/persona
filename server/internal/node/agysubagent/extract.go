@@ -1,14 +1,16 @@
-// Package agysubagent extracts Antigravity subagent lifecycles and parent-child
-// authorization sets from parsed Antigravity transcripts.
+// Package agysubagent extracts Antigravity subagent lifecycles, background command/step
+// normalization helpers, and parent-child authorization sets from parsed Antigravity transcripts.
 //
 //persona:layer library
 package agysubagent
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,9 +19,12 @@ import (
 )
 
 const (
-	staleRunningAfter = 20 * time.Minute
-	endedRetainFor    = 24 * time.Hour
-	lastTextMaxRunes  = 160
+	// StaleRunningAfter: a subagent listed as running with no sign of life for this long has ended. Swarm workers are
+	// held to it too (agyswarm.Working).
+	StaleRunningAfter      = 20 * time.Minute
+	endedRetainFor         = 24 * time.Hour
+	lastTextMaxRunes       = 160
+	maxExternalOutputBytes = 4 << 20
 )
 
 var (
@@ -95,12 +100,24 @@ func ExternalReader(root *os.Root) func(int) string {
 		return nil
 	}
 	return func(stepIdx int) string {
-		p := filepath.Join(".system_generated", "steps", itoa(stepIdx), "output.txt")
-		info, err := root.Stat(p)
-		if err != nil || !info.Mode().IsRegular() {
+		if stepIdx < 0 {
 			return ""
 		}
-		b, err := root.ReadFile(p)
+		p := filepath.Join(".system_generated", "steps", strconv.Itoa(stepIdx), "output.txt")
+		linfo, err := root.Lstat(p)
+		if err != nil || !linfo.Mode().IsRegular() {
+			return ""
+		}
+		f, err := root.Open(p)
+		if err != nil {
+			return ""
+		}
+		defer f.Close()
+		finfo, err := f.Stat()
+		if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+			return ""
+		}
+		b, err := io.ReadAll(io.LimitReader(f, maxExternalOutputBytes))
 		if err != nil {
 			return ""
 		}
@@ -206,7 +223,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 
 	for stepIdx, step := range steps {
 		stepAt := parseStepTime(step.createdAt, step.updatedAt)
-		switch step.typ {
+		switch normalizeStepType(step.typ) {
 		case "PLANNER_RESPONSE":
 			slots = slots[:0]
 			plannerNum = 0
@@ -226,7 +243,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 				name := stripDefaultAPI(tc.name)
 				pc := pendingCall{name: name, calledAt: stepAt}
 				if step.key != "" {
-					pc.toolUseID = "call_" + step.key + "_" + itoa(k)
+					pc.toolUseID = "call_" + step.key + "_" + strconv.Itoa(k)
 				}
 				switch name {
 				case "invoke_subagent":
@@ -292,7 +309,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 			plannerNum = 0
 			plannerHasIndex = false
 			sawOther = false
-		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+		case "SYSTEM_MESSAGE":
 			sawOther = true
 			lower := strings.ToLower(step.content)
 			var idleMatches, msgStarts [][]int
@@ -554,7 +571,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 		if refTime.IsZero() {
 			refTime = sub.StartedAt
 		}
-		if sub.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > staleRunningAfter {
+		if sub.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > StaleRunningAfter {
 			sub.Running = false
 		}
 		if !sub.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > endedRetainFor {
@@ -579,7 +596,7 @@ func Apply(parentSessionID string, parentStopped bool, src []proto.Subagent, now
 		if refTime.IsZero() {
 			refTime = s.StartedAt
 		}
-		if parentStopped || (s.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > staleRunningAfter) {
+		if parentStopped || (s.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > StaleRunningAfter) {
 			s.Running = false
 		}
 		if !s.Running && !now.IsZero() && !refTime.IsZero() && now.Sub(refTime) > endedRetainFor {
@@ -631,9 +648,7 @@ func pairSlot(slots []pendingCall, seq, plannerSeq int, plannerHasIndex, stepHas
 	return -1
 }
 
-func stripDefaultAPI(name string) string {
-	return strings.TrimPrefix(strings.TrimSpace(name), "default_api:")
-}
+func stripDefaultAPI(name string) string { return AgyToolName(name) }
 
 func decodeArgs(raw json.RawMessage) map[string]json.RawMessage {
 	var args map[string]json.RawMessage
@@ -725,9 +740,11 @@ func resolveGenericOutput(step Step, curNum int, readExternal func(int) string) 
 	return out, !truncated
 }
 
-func normalizeStepStatus(status string) string {
-	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(status)), "CORTEX_STEP_STATUS_")
+func normalizeStepType(typ string) string {
+	return strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(typ)), "CORTEX_STEP_TYPE_")
 }
+
+func normalizeStepStatus(status string) string { return AgyStepStatus(status) }
 
 func isLiveStepStatus(status string) bool {
 	switch normalizeStepStatus(status) {
@@ -871,7 +888,7 @@ func nextNoticeBound(after, total int, lists ...[][]int) int {
 
 func extractIdlePreview(tail string) string {
 	const marker = "most recent response:"
-	if idx := strings.Index(strings.ToLower(tail), marker); idx >= 0 {
+	if idx := indexFoldASCII(tail, marker); idx >= 0 {
 		tail = tail[idx+len(marker):]
 	}
 	if cut, _, ok := strings.Cut(tail, "</SYSTEM_MESSAGE>"); ok {
@@ -892,6 +909,41 @@ func extractIdlePreview(tail string) string {
 	return ""
 }
 
+func indexFoldASCII(s, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if len(s) < n {
+		return -1
+	}
+	first := lowerNeedle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if strings.TrimSpace(v) != "" {
@@ -899,18 +951,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }

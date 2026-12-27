@@ -5,9 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { BUILTIN_MANAGER, chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { loadRoster, resetRoster } from "../../lib/managers";
-import { getState, reset } from "../../lib/store";
+import { getSession, getState, reset, upsertSession, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
-import { AssistantModelPill } from "../chat/ModelPill";
+import { onModelPicker } from "../../lib/model-switch";
+import { MainRotationSlot, PersistentAssistantStatus } from "./MainRuntimeSlot";
+import { AssistantModelPill, assistantPickerKey } from "../chat/ModelPill";
 import { CompactionStrip } from "./AssistantChat";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -147,6 +149,116 @@ describe("Main chat catalog reads", () => {
     await act(async () => { rosterResponse.answer(json({ error: "not found" }, 404)); await loading; });
     await flush();
     expect(catalogCalls()).toEqual(requests(BUILTIN_MANAGER));
+  });
+});
+
+describe("persistent direction notices", () => {
+  it.each(["handoff", "accepted"])("keeps a tentative direction pick open until the server answers (%s)", async (answer) => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+    const s = session({ session_id: "garden" });
+    getState().assistant!.leaders = [s.session_id];
+    getState().features.push("assistant_segments");
+    getState().assistant!.conversations = [s];
+    upsertSession(s);
+    const studio = { name: "studio", agent: "codex", source: "path" };
+    launchersResponse = () => json(catalog("claude", [claude, codex, studio]));
+    const save = deferredResponse();
+    const original = fetch;
+    const requests = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/garden/model") && init?.method === "PUT") return save.promise;
+      if (String(input).includes("/studio/models")) return json({ models: [{ id: "studio-model", name: "Studio model" }] });
+      return original(input, init);
+    });
+    vi.stubGlobal("fetch", requests);
+    function LiveDirection() {
+      const current = useStore(() => getSession(s.machine_id, s.session_id))!;
+      return <CompactionStrip session={current} />;
+    }
+    await act(async () => root.render(<LiveDirection />));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    await act(async () => notice()!.querySelector("button")!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await act(async () => document.querySelector<HTMLElement>('[data-panel-launcher="studio"]')!.click());
+    const model = [...document.querySelectorAll<HTMLElement>("[data-panel-row]")].find((row) => row.textContent?.includes("Studio model"));
+    await act(async () => model!.click());
+    expect(getSession(s.machine_id, s.session_id)?.model_pick?.launcher).toBe("studio");
+    expect(document.querySelector("[data-model-panel]")).not.toBeNull();
+    await act(async () => save.answer(answer === "accepted" ? json({}) :
+      json({ error: "Switch required", reason: "explicit_switch_required", delivered: "none" }, 409)));
+    await flush();
+    if (answer === "accepted") {
+      expect(notice()).toBeNull();
+      expect(document.querySelector("[data-model-panel]")).toBeNull();
+    } else {
+      expect(getSession(s.machine_id, s.session_id)?.model_pick).toBeUndefined();
+      expect(document.body.textContent).toContain(t("chat-modelpanel.switch_confirm"));
+      const cancel = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+        .find((button) => button.textContent === t("common.cancel"));
+      await act(async () => cancel!.click());
+      expect(document.body.textContent).not.toContain(t("chat-modelpanel.switch_confirm"));
+      expect(document.querySelector("[data-model-panel]")).not.toBeNull();
+    }
+    expect(requests.mock.calls.some(([url]) => String(url).endsWith("/switch"))).toBe(false);
+  });
+
+  it("opens and dismisses the direction picker without a mounted model control", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+    const s = session({ session_id: "garden", machine_id: "logical", execution_machine_id: session().machine_id });
+    getState().assistant!.leaders = [s.session_id];
+    await show(s);
+    await act(async () => notice()!.querySelector("button")!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(document.querySelector("[data-model-panel]")).not.toBeNull();
+    expect(document.querySelector("[data-model-pill]")).toBeNull();
+    expect(catalogCalls()).toContainEqual({ url: `${launcherURL()}/codex/models?purpose=assistant`, manager: managerA });
+    expect(purposeCount("assistant.main")).toBe(0);
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    expect(document.querySelector("[data-model-panel]")).toBeNull();
+    await act(async () => notice()!.querySelector("button")!.click());
+    expect(document.querySelector("[data-model-panel]")).not.toBeNull();
+    await show({ ...s, model_pick: { launcher: "codex" } });
+    expect(document.querySelector("[data-model-panel]")).toBeNull();
+    await show(s);
+    expect(document.querySelector("[data-model-panel]")).toBeNull();
+  });
+
+  it("opens only this direction’s model picker and respects a conversation pick", async () => {
+    const s = session({ session_id: "garden" });
+    getState().assistant!.leaders = [s.session_id];
+    const open = vi.fn();
+    const unregister = onModelPicker(assistantPickerKey(s.machine_id, s.session_id), open);
+    try {
+      await show(s);
+      expect(notice()?.textContent).toContain("Codex");
+      expect(notice()?.textContent).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
+      act(() => notice()!.querySelector("button")!.click());
+      expect(open).toHaveBeenCalledOnce();
+      expect(document.querySelector("[data-model-panel]")).toBeNull();
+      expect(purposeCount("assistant.main")).toBe(0);
+      await show({ ...s, model_pick: { launcher: "codex" } });
+      expect(notice()).toBeNull();
+      await show(session({ session_id: "ordinary" }));
+      expect(notice()).toBeNull();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("uses the direction’s own state and section without reading or linking the main chat", () => {
+    const s = session({ session_id: "garden", state: "working" });
+    Object.assign(getState().assistant!, { leaders: [s.session_id], main_rotated_from: { machine_id: "other", session_id: "old" } });
+    act(() => root.render(<PersistentAssistantStatus sid={s.session_id} direction={s} showRuntime section={3} />));
+    expect(host.querySelector("[data-main-runtime]")?.textContent).toContain(t("lib-state-labels.working"));
+    expect(host.textContent).toContain(t("assistant-assistantchat.fresh_section_notice", { number: 3 }));
+    expect(host.querySelector("a")).toBeNull();
+    expect(fetchCalls.some(({ url }) => url.includes("view=main-runtime"))).toBe(false);
+    act(() => root.render(<PersistentAssistantStatus sid={s.session_id} direction={s} showRuntime={false} section={3} />));
+    expect(host.querySelector("[data-main-runtime]")).toBeNull();
+    expect(host.textContent).toContain(t("assistant-assistantchat.fresh_section_notice", { number: 3 }));
+    act(() => root.render(<MainRotationSlot sid={s.session_id} />));
+    expect(host.textContent).toBe("");
   });
 });
 
