@@ -52,6 +52,9 @@ type inputCardAt struct {
 
 // messages is what conversation's messages directory says of its tasks now: the files not read yet are read once.
 func (s *inputStore) messages(conversation, dir string, now time.Time) inputorchConv {
+	if s == nil {
+		return inputorchConv{}
+	}
 	entries, _ := os.ReadDir(dir)
 	s.mu.Lock()
 	if s.convs == nil {
@@ -73,20 +76,41 @@ func (s *inputStore) messages(conversation, dir string, now time.Time) inputorch
 	notes := inputorchReadMessages(dir, conversation, unread)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for name, m := range notes {
-		c.read[name] = true
-		if m.Task != "" {
-			c.ended[m.Task] = true
+	return s.mergeMessageNotesLocked(conversation, c, notes, now)
+}
+
+func (s *inputStore) mergeMessageNotesLocked(conversation string, c *inputConvSeen, notes map[string]inputorchMessageNote, now time.Time) inputorchConv {
+	if s.convs == nil {
+		s.convs = map[string]*inputConvSeen{}
+	}
+	cur := s.convs[conversation]
+	if cur == nil {
+		cur = c
+		if cur == nil {
+			cur = &inputConvSeen{read: map[string]bool{}, ended: map[string]bool{}}
 		}
-		if m.Restart.After(c.restart) {
-			c.restart = m.Restart
+		s.convs[conversation] = cur
+	}
+	if cur.seen.Before(now) {
+		cur.seen = now
+	}
+	for name, m := range notes {
+		cur.read[name] = true
+		if m.Task != "" {
+			cur.ended[m.Task] = true
+		}
+		if m.Restart.After(cur.restart) {
+			cur.restart = m.Restart
 		}
 	}
-	return inputorchConv{Ended: maps.Clone(c.ended), Restart: c.restart}
+	return inputorchConv{Ended: maps.Clone(cur.ended), Restart: cur.restart}
 }
 
 // quietFor says whether the log at path has looked as it does (size, modification time) for agyinput.Quiet.
 func (s *inputStore) quietFor(path string, info os.FileInfo, now time.Time) bool {
+	if s == nil || info == nil {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.logs == nil {
@@ -95,6 +119,8 @@ func (s *inputStore) quietFor(path string, info os.FileInfo, now time.Time) bool
 	l, ok := s.logs[path]
 	if !ok || l.size != info.Size() || !l.mod.Equal(info.ModTime()) {
 		l = inputLogSeen{size: info.Size(), mod: info.ModTime(), since: now}
+	} else if now.Before(l.since) {
+		l.since = now
 	}
 	l.seen = now
 	s.logs[path] = l
@@ -103,6 +129,9 @@ func (s *inputStore) quietFor(path string, info os.FileInfo, now time.Time) bool
 
 // isOver says whether the log at path, looking as info, is of a task known to wait for nothing (markOver).
 func (s *inputStore) isOver(path string, info os.FileInfo, now time.Time) bool {
+	if s == nil || info == nil {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	l, ok := s.logs[path]
@@ -116,6 +145,9 @@ func (s *inputStore) isOver(path string, info os.FileInfo, now time.Time) bool {
 
 // markOver remembers that the task whose log is at path waits for nothing while its log looks as info.
 func (s *inputStore) markOver(path string, info os.FileInfo, now time.Time) {
+	if s == nil || info == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.logs == nil {
@@ -124,19 +156,27 @@ func (s *inputStore) markOver(path string, info os.FileInfo, now time.Time) {
 	l, ok := s.logs[path]
 	if !ok || l.size != info.Size() || !l.mod.Equal(info.ModTime()) {
 		l = inputLogSeen{size: info.Size(), mod: info.ModTime(), since: now}
+	} else if now.Before(l.since) {
+		l.since = now
 	}
 	l.over, l.seen = true, now
 	s.logs[path] = l
 }
 
 func (s *inputStore) scan(pane string, now time.Time) (agyinput.PaneScan, bool) {
+	if s == nil {
+		return agyinput.PaneScan{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sc, ok := s.scans[pane]
-	return sc, ok && now.Sub(sc.At()) < agyinput.ScanKeep
+	return sc, ok && !now.Before(sc.At()) && now.Sub(sc.At()) < agyinput.ScanKeep
 }
 
 func (s *inputStore) setScan(pane string, sc agyinput.PaneScan) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.scans == nil {
@@ -147,6 +187,9 @@ func (s *inputStore) setScan(pane string, sc agyinput.PaneScan) {
 
 // cardTask is the task card id was made for, "" when the card is not known (any more).
 func (s *inputStore) cardTask(id string) string {
+	if s == nil {
+		return ""
+	}
 	s.mu.Lock()
 	c, ok := s.cards[id]
 	s.mu.Unlock()
@@ -161,13 +204,19 @@ func (s *inputStore) cardTask(id string) string {
 }
 
 func (s *inputStore) started(pane string, now time.Time) (time.Time, bool) {
+	if s == nil {
+		return time.Time{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.starts[pane]
-	return st.start, ok && now.Sub(st.at) < agyinput.StartKeep
+	return st.start, ok && !now.Before(st.at) && now.Sub(st.at) < agyinput.StartKeep
 }
 
 func (s *inputStore) setStarted(pane string, start, now time.Time) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.starts == nil {
@@ -177,6 +226,9 @@ func (s *inputStore) setStarted(pane string, start, now time.Time) {
 }
 
 func (s *inputStore) card(id string, now time.Time) (proto.Interaction, bool) {
+	if s == nil {
+		return proto.Interaction{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, ok := s.cards[id]
@@ -188,6 +240,9 @@ func (s *inputStore) card(id string, now time.Time) (proto.Interaction, bool) {
 }
 
 func (s *inputStore) keepCard(id string, ix proto.Interaction, now time.Time) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cards == nil {
@@ -198,31 +253,34 @@ func (s *inputStore) keepCard(id string, ix proto.Interaction, now time.Time) {
 
 // prune forgets what no reading looked at for a minute: logs, conversations, panes and cards that went away.
 func (s *inputStore) prune(now time.Time) {
+	if s == nil {
+		return
+	}
 	const keep = time.Minute
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, l := range s.logs {
-		if now.Sub(l.seen) > keep {
+		if now.Before(l.seen) || now.Sub(l.seen) > keep {
 			delete(s.logs, k)
 		}
 	}
 	for k, c := range s.convs {
-		if now.Sub(c.seen) > keep {
+		if now.Before(c.seen) || now.Sub(c.seen) > keep {
 			delete(s.convs, k)
 		}
 	}
 	for k, st := range s.starts {
-		if now.Sub(st.at) > keep {
+		if now.Before(st.at) || now.Sub(st.at) > keep {
 			delete(s.starts, k)
 		}
 	}
 	for k, sc := range s.scans {
-		if now.Sub(sc.At()) > keep {
+		if now.Before(sc.At()) || now.Sub(sc.At()) > keep {
 			delete(s.scans, k)
 		}
 	}
 	for k, c := range s.cards {
-		if now.Sub(c.seen) > keep {
+		if now.Before(c.seen) || now.Sub(c.seen) > keep {
 			delete(s.cards, k)
 		}
 	}
