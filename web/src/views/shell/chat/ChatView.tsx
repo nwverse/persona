@@ -6626,9 +6626,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             (no box of its own otherwise), so the pill and a flyout pinned on it stay when the phone turns */}
         {(pills || running || (short && queue)) && (
           <div className={short ? "flex shrink-0 items-center gap-2" : "flex min-w-0 items-center gap-2"}>
-            {pills && inBarRow && <div aria-hidden className="@max-[680px]:hidden min-w-0 flex-1" style={{ flexBasis: 0 }} />}
+            {pills && inBarRow && <div aria-hidden className="flex-1 min-w-0 @max-[680px]:hidden" style={{ flexBasis: 0 }} />}
             {pills && <div className={short ? "shrink-0" : "contents"}>{pills}</div>}
-            {running && <div className={short ? "shrink-0" : "min-w-0 flex-1 empty:hidden"} style={pills && inBarRow ? { flexBasis: 0 } : undefined}>{running}</div>}
+            {running && <div className={short ? "shrink-0" : "min-w-0 flex-1 empty:hidden"}>{running}</div>}
             {short && queue && <div className="min-w-0 flex-1">{queue}</div>}
           </div>
         )}
