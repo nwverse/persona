@@ -755,7 +755,6 @@ describe("groupAssistantLines coalescing automated feed notices and auto-section
       ],
       {
         coalesceBackground: true,
-        timelineAdopted: true,
         timelineVerdictIds: verdictIds,
         insideFeedIds: insideIds,
       },
@@ -781,18 +780,15 @@ describe("groupAssistantLines coalescing automated feed notices and auto-section
     const receipt = prEventRouted("routed-1", at("2026-12-10T09:12:00Z"));
     const line: DisplayLine = { kind: "feed", id: `feed-${receipt.id}`, item: receipt };
 
-    // Not adopted: the legacy source rule applies even with verdict plumbing present.
+    // No policy ready (`timelineVerdictIds` absent): the legacy source rule applies even with an inside set.
     expect(groupAssistantLines([background, line], {
       coalesceBackground: true,
-      timelineAdopted: false,
-      timelineVerdictIds: new Set([receipt.id]),
       insideFeedIds: new Set(),
     }).map((g) => g.kind)).toEqual(["background_group"]);
 
-    // Adopted but no verdict yet: the live card still coalesces until its verdict arrives.
+    // Policy ready but no verdict yet: the live card still coalesces until its verdict arrives.
     expect(groupAssistantLines([background, line], {
       coalesceBackground: true,
-      timelineAdopted: true,
       timelineVerdictIds: new Set(),
       insideFeedIds: new Set(),
     }).map((g) => g.kind)).toEqual(["background_group"]);
@@ -1132,4 +1128,15 @@ describe("groupAssistantLines Plan A settled dispatched task/plan coalescing (#3
     expect(settledGroups).toHaveLength(1);
     expect(settledGroups[0]!.entries?.map((e) => e.id)).toContain("feed-t-mid");
   });
+});
+
+it("keeps task and plan cards on their live-state rule even when an old verdict says movable", () => {
+  const [bg1] = buildFoldLines([supervisionInput("bg1#0", 1, at("2026-12-10T09:10:00Z")), folded("bg1-a#0", 2, at("2026-12-10T09:10:05Z"), "Bg 1")]);
+  const task = { id: "task-1", conversation: "c", at: "2026-12-10T09:12:00Z", kind: "task", ref: "todo-x", body: { title: "Reopened" } } as unknown as FeedItem;
+  for (const verdictIds of [undefined, new Set(["task-1"])]) {
+    const out = groupAssistantLines([{ kind: "chat", id: bg1!.id, line: bg1! }, { kind: "feed", id: "feed-task-1", item: task }], {
+      coalesceBackground: true, timelineVerdictIds: verdictIds, insideFeedIds: new Set(["task-1"]), todos: [],
+    });
+    expect(out.map((g) => g.kind), verdictIds ? "verdict present" : "no verdict").toEqual(["background_group", "feed"]);
+  }
 });

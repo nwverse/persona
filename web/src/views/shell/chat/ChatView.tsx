@@ -279,7 +279,7 @@ import { BASE } from "../../../lib/base";
 import { usageLimitLabel } from "../../../lib/usage-limit";
 import { usePlainMainChat } from "../../../lib/looks";
 import { plainChatLines, plainFeed } from "../../../lib/plain-chat";
-import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, feedCardBranchRewindVerdict, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, lockedByBody, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadFeedVerdicts, loadToday, onFeedClearFloor, preloadRoutedAnswer, reconcileFeedBranchRewind, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
+import { applyFeedBranchRewind, clearFeedBranchRewind, clearFeedSettledFallback, displayLines, feedCardBranchRewindVerdict, feedClearFence, feedClearFloorAt, feedClearFloorAtNs, feedItemDrawn, lockedByBody, getFeedState, hasRestartNotice, loadedFrom, loadBeforeClearFeed, loadFeed, loadToday, onFeedClearFloor, preloadRoutedAnswer, reconcileFeedBranchRewind, retainFeedConversation, routeTodoId, sendRouted, setFeedClearBoundary, setRoute, startOfDay, useEarlierFeed, useFeed, useFeedClearFloorSeq, type DisplayLine, type FeedBranchRewind, type FeedItem } from "../../../lib/feed";
 import { u7ClearFloorInclusive, u7WebItemCausalSeq } from "../../../lib/chat-timeline-u7";
 import { useBackgroundActivityFolded, useMessageDisplayMode } from "./message-display-mode";
 import { useSessionFullLog } from "./use-session-full-log";
@@ -4431,7 +4431,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     for (const item of unread) askedFeedMeta.current.add(item);
     // The read starts before these cards' own timestamps: a Today briefing is dated at local midnight and would
     // otherwise sit behind the incremental watermark and never receive its verdict.
-    void loadFeedVerdicts(sid, unread.map((item) => item.at));
+    const oldest = unread.map((item) => Date.parse(item.at)).filter(Number.isFinite).sort((a, b) => a - b)[0];
+    if (oldest !== undefined) void loadFeed(sid, { main: isMain, beforeAt: new Date(oldest - 1).toISOString() });
   }, [adoptedPolicy, displayFeed, sid, isMain]);
   const groupedAssistantLines = useMemo(
     () => (assistant
@@ -4439,7 +4440,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         internalReviews: inlineBackgroundFold,
         coalesceBackground: inlineBackgroundFold,
         insideFeedIds,
-        timelineAdopted: Boolean(adoptedPolicy),
         timelineVerdictIds,
         plans: assistantPlans,
         todos: assistantTodos,
@@ -4447,7 +4447,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         blockedReviewIds,
       })
       : NO_DISPLAY_LINES),
-    [assistant, assistantLines, inlineBackgroundFold, insideFeedIds, timelineVerdictIds, adoptedPolicy, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
+    [assistant, assistantLines, inlineBackgroundFold, insideFeedIds, timelineVerdictIds, assistantPlans, assistantTodos, failedAnchorIds, blockedReviewIds],
   );
   // Whether the replacement page paints any row on the main timeline. A page whose rounds are all unpromoted
   // background rounds is split into Background activity and leaves the timeline empty; the rewrite cascade guard

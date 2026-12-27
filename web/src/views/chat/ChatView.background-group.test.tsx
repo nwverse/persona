@@ -320,3 +320,37 @@ it("does not fold a locked-out routed receipt pushed next to a background round"
   expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
   expect(groups()[0]!.textContent).not.toContain("Routed work was interrupted");
 });
+
+it("does not let a stale verdict response overwrite a newer failed push", async () => {
+  placements.value = everyClassInside;
+  await open();
+  const done = card("race", 50, "notice", { text: "Build artifacts verified.", state: "done" });
+  const failed = card("race", 50, "notice", { text: "Build artifacts are corrupt.", state: "failed" });
+  const base = vi.mocked(fetch).getMockImplementation()!;
+  const release: (() => void)[] = [];
+  let verdictCalls = 0;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const u = String(input);
+    if (!u.includes("/feed?") || !u.includes("since=")) return base(input, init);
+    verdictCalls++;
+    // The first verdict read is still in flight when the same card is pushed again with a failure.
+    if (verdictCalls === 1) await new Promise<void>((r) => release.push(r));
+    const current = verdictCalls === 1 ? done : failed;
+    const body = {
+      items: [current], watermark: "2026-12-21T09:00:00Z", next_cursor: "",
+      timeline_entries: [meta(current, "task_done_notice", current === failed ? "failure_or_alert" : undefined)],
+    };
+    return Response.json(body);
+  });
+  await act(async () => { receiveFeedItems([done]); });
+  await settle();
+  expect(release).toHaveLength(1);
+  await act(async () => { receiveFeedItems([failed]); });
+  await settle();
+  expect(host.textContent).toContain("Build artifacts are corrupt.");
+  // Release the stale read: its pre-push readingAt must discard the old body; the queued re-read returns the failure.
+  await act(async () => { release[0]!(); });
+  await settle();
+  expect(host.textContent).toContain("Build artifacts are corrupt.");
+  expect(groups()).toHaveLength(0);
+});

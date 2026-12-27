@@ -436,12 +436,13 @@ export interface GroupAssistantOptions {
    *  dividers (`sectionKind === "auto"`) into inline background fold groups. True only when inline background folding
    *  is active; false in Leader legacy / Full log or when folding is off. */
   coalesceBackground?: boolean;
-  /** Feed cards the layout puts in the background group and the hub says may move (`TimelineReadPolicy.inside`). */
+  /** Feed cards the layout puts in the background group and the hub says may move (`TimelineReadPolicy.inside`).
+   *  When the unified timeline is adopted, this set decides `lockedByBody` cards and automated routed receipts that
+   *  carry a verdict. Cards without a verdict keep the source rules; task/plan cards always keep their live-state
+   *  rule (`isSettledDispatchedDisplay`) and never use this set. */
   insideFeedIds?: ReadonlySet<string>;
-  /** Unified timeline adopted and its policy ready: a feed card carrying a server verdict joins only when that verdict
-   *  puts it inside `insideFeedIds`. Cards without a verdict keep the source-based rules below. */
-  timelineAdopted?: boolean;
-  /** Feed card ids that carry a server timeline verdict (their `timeline` metadata is present). */
+  /** Ids of feed cards carrying a server timeline verdict (their `timeline` metadata is present); undefined when the
+   *  unified timeline is not adopted or its policy is not ready. */
   timelineVerdictIds?: ReadonlySet<string>;
   /** Live plans map for checking whether a `plan` feed item is already settled (no open Start card / deferred task). */
   plans?: Readonly<Record<string, TaskPlan>>;
@@ -498,26 +499,30 @@ export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
   return true;
 }
 
-/** Whether a feed card with a server verdict may join a background group under the adopted unified timeline. The
- *  verdict set is explicit: a known verdict (movable with an inside position) decides, while a card whose verdict
- *  says "stay outside" or "locked_outside" never joins even if its source is automated. */
-function isVerdictedInsideFeedDisplay(
+/** Whether a feed card may join a background group under the adopted unified timeline. Only body-locked cards and
+ *  automated routed receipts take the verdict path: their lock follows the server verdict. Task and plan cards keep
+ *  their live-state rule (see `isSettledDispatchedDisplay`). A verdict-bearing card joins only when the verdict puts
+ *  it inside; cards without a verdict keep the source-based rules. */
+function isVerdictedFeedDisplay(
   d: DisplayLine,
   opts: GroupAssistantOptions,
 ): d is Extract<DisplayLine, { kind: "feed" }> {
-  return d.kind === "feed"
-    && opts.timelineAdopted === true
-    && opts.timelineVerdictIds?.has(d.item.id) === true
-    && opts.insideFeedIds?.has(d.item.id) === true;
+  if (d.kind !== "feed" || opts.timelineVerdictIds === undefined) return false;
+  const verdict = opts.timelineVerdictIds.has(d.item.id);
+  if (!verdict) return false;
+  const verdictEligible = lockedByBody(d.item) || d.item.kind === "routed";
+  if (!verdictEligible) return false;
+  return opts.insideFeedIds?.has(d.item.id) === true;
 }
 
-/** A card still missing its verdict keeps the source-based rules; a verdict-bearing card follows only the hub. */
+/** A card still missing its verdict keeps the source-based rules; a verdict-bearing eligible card follows only the hub. */
 function isSourceCoalescedFeedDisplay(
   d: DisplayLine,
   opts: GroupAssistantOptions,
 ): d is Extract<DisplayLine, { kind: "feed" }> {
   if (d.kind !== "feed") return false;
-  if (opts.timelineAdopted === true && opts.timelineVerdictIds?.has(d.item.id) === true) return false;
+  if (opts.timelineVerdictIds?.has(d.item.id) === true
+    && (lockedByBody(d.item) || d.item.kind === "routed")) return false;
   return isAutomatedBackgroundFeed(d.item) || isInsideFeedDisplay(d, opts);
 }
 
@@ -562,7 +567,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
     || isInternalReviewDisplay(d, opts)
     || (opts.coalesceBackground === true && (
       isSourceCoalescedFeedDisplay(d, opts)
-      || isVerdictedInsideFeedDisplay(d, opts)
+      || isVerdictedFeedDisplay(d, opts)
       || isAutoRolloverDisplay(d)
     ));
   const skipDays = (from: number) => {
@@ -601,7 +606,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
           groupLines.push(d.line);
           reviewCount++;
           allInboxForward = false;
-        } else if (isSourceCoalescedFeedDisplay(d, opts) || isVerdictedInsideFeedDisplay(d, opts)) {
+        } else if (isSourceCoalescedFeedDisplay(d, opts) || isVerdictedFeedDisplay(d, opts)) {
           entries.push(d);
           feedCount++;
           if (!isAutomatedBackgroundFeed(d.item)) insideCount++;
