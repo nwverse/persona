@@ -137,7 +137,7 @@ func (n *Node) stopInventoryClear(ctx context.Context, id string, archived bool)
 	share.mu.Unlock()
 	// Check freshness and positive evidence from the same publication.
 	n.mu.Lock()
-	_, claiming := n.codexClaims[id]
+	claiming := n.panes.Claimed(id)
 	list, at := n.sessionProbeList, n.sessionProbeAt
 	n.mu.Unlock()
 	return !claiming && !resuming && (archived || sessionexec.FreshProbeInventory(at, time.Now())) &&
@@ -250,7 +250,7 @@ func (n *Node) transcriptPathIn(id string, pass *codexListPass) string {
 }
 
 // ownTranscriptPath is transcriptPath of session id's own file: never the transcript a runtime names for a session it
-// lists under that id (a fork's line names Claude sessions by their own ids, runtimealiases.go).
+// lists under that id (a fork's line names Claude sessions by their own ids, runtimeunlisted.go).
 func (n *Node) ownTranscriptPath(id string) string {
 	p := n.findOwnTranscriptPath(id, nil)
 	if !n.scopedTranscriptAllows(p) {

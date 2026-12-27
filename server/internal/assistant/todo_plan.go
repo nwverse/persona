@@ -196,7 +196,7 @@ func (s *Service) assignNewDirectionTodo(ctx context.Context, t Todo) (Todo, err
 // not supervised until an Agent works on it: the plan that starts it sets that up.
 func (s *Service) createPieceTodo(ctx context.Context, conversation, title, notes string, plan db.TodoEdit, bindings ...*repository.CreateBindings) (Todo, error) {
 	row := newPlannedTodo(title, notes, plan)
-	row.Origin, row.Quiet = conversation, s.quietTask(ctx, conversation)
+	row.Origin, row.Quiet, row.ItemType = conversation, s.quietTask(ctx, conversation), tododir.CreatedItemType(row.ItemType, conversation, "")
 	return s.insertTodo(ctx, row, bindings...)
 }
 
@@ -217,6 +217,11 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 
 // editTodoChecked runs an entry point's restriction against the current row while the ledger writer is held.
 func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit, checkActivity bool, blockers todoBlockerBindings, check func(Todo) error) (Todo, error) {
+	return s.editTodoIn(ctx, id, e, checkActivity, blockers, taskapp.SharedEditCheck(check))
+}
+
+// editTodoIn is editTodoChecked whose check also names the store of a to-do it found personal; nil otherwise.
+func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, checkActivity bool, blockers todoBlockerBindings, check func(Todo) (db.PersonalTodoStore, error)) (Todo, error) {
 	if e.Audience != nil {
 		if err := db.ValidateTodoAudience(*e.Audience); err != nil {
 			return Todo{}, err
@@ -227,6 +232,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			return Todo{}, err
 		}
 	}
+	defer s.todos.window.Pin()()
 	if err := s.todos.warm(ctx, id); err != nil {
 		return Todo{}, err
 	}
@@ -284,13 +290,15 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		}
 		s.todos.writing.Unlock()
 	}
+	var personal db.PersonalTodoStore
 	if check != nil {
 		current, ok := s.todoNow(id)
 		if !ok {
 			unlock()
 			return Todo{}, db.ErrTodoNotFound
 		}
-		if err := check(current); err != nil {
+		var err error
+		if personal, err = check(current); err != nil {
 			unlock()
 			return Todo{}, err
 		}
@@ -373,7 +381,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 	if st := s.todoDB(); st != nil {
 		var err error
 		if links || len(blockers) > 0 || reopening {
-			row, err = s.editTodoAndBlockers(ctx, id, e, blockers, now)
+			row, err = s.editTodoAndBlockers(ctx, personal, id, e, blockers, now)
+		} else if personal != nil {
+			row, err = personal.EditPersonalTodo(ctx, id, e, now)
 		} else {
 			row, err = st.EditTodo(ctx, id, e, now)
 		}
@@ -480,7 +490,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 	return out, nil
 }
 
-func (s *Service) editTodoAndBlockers(ctx context.Context, id string, edit db.TodoEdit, blockers todoBlockerBindings, at time.Time) (*db.TodoRow, error) {
+func (s *Service) editTodoAndBlockers(ctx context.Context, personal db.PersonalTodoStore, id string, edit db.TodoEdit, blockers todoBlockerBindings, at time.Time) (*db.TodoRow, error) {
 	st, ok := s.store().(topology.Store)
 	if !ok {
 		return nil, errors.New("to-do store does not support topology transactions")
@@ -494,6 +504,7 @@ func (s *Service) editTodoAndBlockers(ctx context.Context, id string, edit db.To
 	}
 	var row *db.TodoRow
 	err := topology.TransactGraph(ctx, st, at, func(w topology.Write) error {
+		w = w.Personal(personal)
 		var err error
 		if edit.Done != nil && !*edit.Done {
 			row, err = w.EditReopening(ctx, id, edit, ids)
@@ -513,10 +524,11 @@ func (s *Service) editTodoAndBlockers(ctx context.Context, id string, edit db.To
 
 // deleteTodo deletes todo id as the user's DELETE does; db.ErrTodoNotFound when it is not there.
 func (s *Service) deleteTodo(ctx context.Context, id string) error {
-	return s.deleteTodoChecked(ctx, id, nil)
+	return s.deleteTodoIn(ctx, nil, id, nil)
 }
 
-func (s *Service) deleteTodoChecked(ctx context.Context, id string, check func(Todo) error) error {
+// deleteTodoIn is deleteTodo after check, written through personal when the caller knows the to-do is one; nil otherwise.
+func (s *Service) deleteTodoIn(ctx context.Context, personal db.PersonalTodoStore, id string, check func(Todo) error) error {
 	cur, ok := s.todoNow(id)
 	if !ok {
 		return db.ErrTodoNotFound
@@ -524,7 +536,7 @@ func (s *Service) deleteTodoChecked(ctx context.Context, id string, check func(T
 	if s.outsideBackingPending(id) {
 		return errOutsideDecisionPending
 	}
-	if err := s.removeTodoChecked(ctx, id, check); err != nil {
+	if err := s.removeTodoIn(ctx, personal, id, check, true); err != nil {
 		return err
 	}
 	afterTodoRemoved(ctx, s, cur)

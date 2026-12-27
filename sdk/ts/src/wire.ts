@@ -8925,10 +8925,13 @@ export function channelMachineID(raw: string): ChannelMachineID {
 
 /**
  * error.code a program answers besides the base ErrorCode: cannot_send, nowhere to send to yet (before the owner's
- * first message). Another failure of channel.send is tried again after 1, 2 and 4 seconds with the same ref.
+ * first message); no_buttons, the chat app took no buttons and nothing was sent, so the hub asks in text. no_buttons
+ * is for a send known not to have arrived: with buttons, another failure is not tried again, since the question could
+ * then be there twice. Without buttons, another failure of channel.send is tried again after 1, 2 and 4 seconds with
+ * the same ref.
  */
-export type ChannelErrorCode = "cannot_send" | (string & {});
-export const CHANNEL_ERROR_CODES = ["cannot_send"] as const;
+export type ChannelErrorCode = "cannot_send" | "no_buttons" | (string & {});
+export const CHANNEL_ERROR_CODES = ["cannot_send", "no_buttons"] as const;
 
 /**
  * ChannelStatusParams.state: bound and taking messages, not bound or not set up, or in error (say why in error).
@@ -9167,6 +9170,68 @@ export interface ChannelAsk {
  */
 export interface ChannelSendResult {
   message_id?: string;
+}
+
+/**
+ * What became of a press. answered: it counted. processing: it was taken and its result is not known yet;
+ * channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action pressed
+ * again with confirmed counts. over: the question is over or never had this button; take the buttons off and leave
+ * the text. refused: it did not count now; the buttons stay.
+ */
+export type ChannelPressStatus = "answered" | "processing" | "confirm" | "over" | "refused";
+export const CHANNEL_PRESS_STATUSES: readonly ChannelPressStatus[] = ["answered", "processing", "confirm", "over", "refused"];
+
+/** A ChannelPressStatus this app does not know, kept as it came. */
+export interface UnknownChannelPressStatus {
+  unknown: string;
+}
+
+/** A raw ChannelPressStatus: one this app knows, or UnknownChannelPressStatus with the raw value. */
+export function parseChannelPressStatus(raw: string): ChannelPressStatus | UnknownChannelPressStatus {
+  const known = CHANNEL_PRESS_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChannelPressStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An ID: ChannelMessageID.
+ */
+export type ChannelMessageID = string & { readonly __brand: "ChannelMessageID" };
+/** A ChannelMessageID from its raw string. */
+export function channelMessageID(raw: string): ChannelMessageID {
+  return raw as ChannelMessageID;
+}
+
+/**
+ * channel.press (capabilities.asks buttons): the owner pressed a button of a question (ChannelAsk). The program only
+ * reports it; the hub decides whether it counts. Send it once: a press that got no answer may have counted.
+ */
+export interface ChannelPressParams {
+  contribution: string;
+  /** The message the button is on (ChannelSendResult.message_id). */
+  message_id: ChannelMessageID;
+  /** ChannelAsk.token of that message. */
+  token: string;
+  /** The id of the action pressed. */
+  action: string;
+  /**
+   * The program's word that the chat app named the bound owner as the one who pressed, in the chat they bound. The
+   * hub refuses a press without it.
+   */
+  owner: boolean;
+  /** The owner pressed again after a confirm answer. */
+  confirmed?: boolean;
+}
+
+/**
+ * What to show the owner about a press, in their language.
+ */
+export interface ChannelPressResult {
+  status: ChannelPressStatus;
+  text: string;
 }
 
 /**
@@ -11059,10 +11124,11 @@ export interface SupervisorProjectionTrackSupervisor {
  * (the manager is away: try again); model_unavailable (nothing to call for this extension: the user picks a model for
  * it in Settings › Model configuration); model_paused (the connection is held for quota or load, nothing was sent;
  * data ModelPause: try again after until); model_failed (the upstream failed the request: an error status or a
- * dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending
- * it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past
- * timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try;
- * data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+ * dropped connection; data ModelFailed when the failure carried an upstream HTTP status code); model_refused (the
+ * model declined to answer this input, a refusal or a content filter: sending it again unchanged gets the same
+ * answer, so split it, drop a part or report it; data ModelRefusal); timeout (past timeout_seconds); invalid_output
+ * (with json_schema, the reply was still not JSON matching it after one more try; data ModelInvalidOutput);
+ * image_input_unsupported (the selected model or launcher does not accept image input; data
  * ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
  * or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
  * answers with its own code and data).
@@ -11263,6 +11329,11 @@ export interface ModelAttempt {
   message: string;
   /** model_paused: when its connection lets go, an RFC 3339 time. */
   until?: string;
+  /**
+   * Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503) when the failure carried one; omitted
+   * otherwise.
+   */
+  http_status?: number;
   seconds: number;
   usage: ModelUsage;
 }
@@ -11272,6 +11343,14 @@ export interface ModelAttempt {
  */
 export interface ModelNotOffered {
   model: string;
+}
+
+/**
+ * Optional data of model_failed when the upstream failure carried an HTTP status code.
+ */
+export interface ModelFailed {
+  /** Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503). */
+  http_status?: number;
 }
 
 /**
@@ -11489,6 +11568,12 @@ export interface AssistantConversation {
    */
   space?: string;
   /**
+   * The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+   * health space; omitted when space has no explicit domain, for the main conversation, for direction-leader
+   * conversations, or on older hubs.
+   */
+  space_domain?: string;
+  /**
    * The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
    * ordinary conversations without that binding.
    */
@@ -11543,6 +11628,11 @@ export interface AssistantSessionPlace {
    * empty.
    */
   space?: string;
+  /**
+   * The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+   * health space; omitted when space is empty, unset, not found, or on older hubs.
+   */
+  space_domain?: string;
   /** The bound knowledge-base project slug of a direction-leader conversation. */
   project?: string;
 }
@@ -13793,6 +13883,28 @@ export type MemoryErrorCode = "not_ready" | "failed" | (string & {});
 export const MEMORY_ERROR_CODES = ["not_ready", "failed"] as const;
 
 /**
+ * The authoritative platform caller scene controlling access to life and health memories. Empty or unrecognized
+ * scenes fail closed to work_space.
+ */
+export type MemoryCallerScene = "owner_main" | "owner_leader" | "owner_private_space" | "work_space" | "dev_agent_handoff" | "outward" | "lockscreen_push" | "third_party_ext";
+export const MEMORY_CALLER_SCENES: readonly MemoryCallerScene[] = ["owner_main", "owner_leader", "owner_private_space", "work_space", "dev_agent_handoff", "outward", "lockscreen_push", "third_party_ext"];
+
+/** A MemoryCallerScene this app does not know, kept as it came. */
+export interface UnknownMemoryCallerScene {
+  unknown: string;
+}
+
+/** A raw MemoryCallerScene: one this app knows, or UnknownMemoryCallerScene with the raw value. */
+export function parseMemoryCallerScene(raw: string): MemoryCallerScene | UnknownMemoryCallerScene {
+  const known = MEMORY_CALLER_SCENES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryCallerScene = { unknown: raw };
+  return unknown;
+}
+
+/**
  * memory.entries: one page of the contribution's entries, most important first (standing ones first, then by rank,
  * then newest). Read-only: answering changes nothing in the program's state.
  */
@@ -13809,6 +13921,10 @@ export interface MemoryEntriesParams {
   query?: string;
   projects?: string[];
   layers?: string[];
+  /** The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync. */
+  caller_scene?: MemoryCallerScene;
+  /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */
+  authorized_tiers?: string[];
   /** The previous page's after, to read on; empty for the first page. */
   after?: string;
 }
@@ -14303,6 +14419,8 @@ export interface MemoryTensionBriefParams {
   domain: MemoryBriefDomain;
   space?: string;
   is_owner_private_space?: boolean;
+  /** The authoritative platform caller scene controlling access to life and health memories. */
+  caller_scene?: MemoryCallerScene;
   projects?: string[];
   /** The current question or fork, not an entire conversation transcript. */
   current_fork: string;
@@ -14649,6 +14767,10 @@ export interface MemoryRecallParams {
   domain?: MemoryBriefDomain;
   space?: string;
   is_owner_private_space?: boolean;
+  /** The authoritative platform caller scene controlling access to life and health memories. */
+  caller_scene?: MemoryCallerScene;
+  /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */
+  authorized_tiers?: string[];
   projects?: string[];
   query?: string;
   task_type?: MemoryRecallTaskType;
@@ -17012,6 +17134,7 @@ export const CALLS: Record<string, Call> = {
   "sent.record": { from: "program", params: "ConnectorSentRecordParams", result: "Empty" },
   "connector.changed": { from: "program", params: "ConnectorChangedEvent", event: true },
   "channel.receive": { from: "program", params: "ChannelReceiveParams", result: "Empty" },
+  "channel.press": { from: "program", params: "ChannelPressParams", result: "ChannelPressResult" },
   "channel.status": { from: "program", params: "ChannelStatusParams", result: "Empty" },
   "channel.send": { from: "hub", params: "ChannelSendParams", result: "ChannelSendResult" },
   "channel.typing": { from: "hub", params: "ChannelTypingParams", result: "Empty" },

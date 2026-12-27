@@ -3,8 +3,10 @@ package extmgr
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -59,29 +61,7 @@ func TestMarketHandoffStates(t *testing.T) {
 	})
 	t.Run("the market package asks for more", func(t *testing.T) {
 		h, phone, reg, _ := autoHandoffHub(t, true)
-		dir := fixtureMarketDir(t, "9.9.9")
-		path := filepath.Join(dir, extension.ManifestFile)
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var m map[string]any
-		if err := json.Unmarshal(raw, &m); err != nil {
-			t.Fatal(err)
-		}
-		permissions, _ := m["permissions"].(map[string]any)
-		if permissions == nil {
-			permissions = map[string]any{}
-		}
-		permissions["network"] = []string{"more.example.com"}
-		m["permissions"] = permissions
-		if raw, err = json.Marshal(m); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		publishFixtureMarket(t, h, phone, dir)
+		publishFixtureMarket(t, h, phone, moreNetworkDir(t))
 		h.extensionUpgrades().upgrade(t.Context())
 		if got := reg.SnapshotExact(standardID).Record.Source; got != extension.SourceBuiltin {
 			t.Fatalf("source = %q: more permissions went in unasked", got)
@@ -176,17 +156,13 @@ func TestMarketHandoffStates(t *testing.T) {
 // A build that adds a permission to a built-in under the same version keeps the program running on what the owner
 // approved, leaves its row alone and holds the handoff. It used to say nothing about it: second-opinion and
 // weekly-review stayed built in after their manifests gained models.catalog.read (#37341). Approving the permission
-// is all the handoff waits for.
+// releases the handoff to a package with the same capabilities.
 func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 	const gained = "models.catalog.read"
 	for _, id := range []string{"second-opinion", "weekly-review"} {
 		t.Run(id, func(t *testing.T) {
 			ctx := t.Context()
 			h, current, market, rec := realAutoHandoffHub(t, id, true)
-			// The helper's owner switch started the program, which reads the registry this test replaces.
-			if hp := h.extensions.get(id); hp != nil && hp.proc != nil {
-				hp.proc.Stop()
-			}
 			store := h.store.(*marketTestStore)
 			raw, err := os.ReadFile(filepath.Join("../../extensions", id, "manifest.json"))
 			if err != nil {
@@ -197,12 +173,7 @@ func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 				t.Fatal(err)
 			}
 			permissions := older["permissions"].(map[string]any)
-			var hub []any
-			for _, scope := range permissions["hub"].([]any) {
-				if scope != gained {
-					hub = append(hub, scope)
-				}
-			}
+			hub := slices.DeleteFunc(slices.Clone(permissions["hub"].([]any)), func(scope any) bool { return scope == gained })
 			if len(hub) == len(permissions["hub"].([]any)) {
 				t.Fatalf("the manifest no longer asks for %s", gained)
 			}
@@ -212,18 +183,7 @@ func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 				t.Fatal(err)
 			}
 			start := func(manifest []byte) *extension.Registry {
-				reg := extension.NewRegistry(h.extensions.root, store, nil, h.build.Number)
-				desc := builtinext.StandardExtension{Module: id, Subcommand: id, Manifest: manifest, AutoHandoff: true}
-				if err := h.addStandardBuiltin(reg, desc); err != nil {
-					t.Fatal(err)
-				}
-				if err := reg.Load(ctx); err != nil {
-					t.Fatal(err)
-				}
-				h.extensions.mu.Lock()
-				h.extensions.reg = reg
-				h.extensions.mu.Unlock()
-				return reg
+				return restartWithBuiltin(t, h, id, builtinext.StandardExtension{Module: id, Subcommand: id, Manifest: manifest, AutoHandoff: true})
 			}
 			store.mu.Lock()
 			delete(store.rows, id)
@@ -248,10 +208,24 @@ func TestMarketHandoffWaitsForAPermissionTheBuiltinGained(t *testing.T) {
 				t.Fatalf("handoff %q, pending %+v (%q)", d.MarketHandoff, d.PendingPermissions, d.PendingDigest)
 			}
 
+			if !h.builtinMarketUpgrade(rec, &extension.MarketEntry{Parsed: market}) {
+				t.Fatal("the owner cannot confirm its package while the permission waits")
+			}
 			if err := reg.ApproveBuiltinUpgrade(ctx, id, d.PendingDigest, "test"); err != nil {
 				t.Fatal(err)
 			}
 			p = reg.SnapshotExact(id)
+			if id == "weekly-review" {
+				// Approving the built-in scope does not grant the market's new tools.
+				if len(market.MCPTools()) == 0 || !extension.AutoUpgradeNeedsConsent(p, market) {
+					t.Fatal("the published weekly review tools still need consent")
+				}
+				// Isolate the original scope change with an otherwise identical package.
+				withoutTools := *market
+				withoutTools.Contributes = maps.Clone(market.Contributes)
+				delete(withoutTools.Contributes, mcpToolsPoint)
+				market = &withoutTools
+			}
 			if !h.autoHandoffEligible(p) || !h.builtinAutoMarketUpgrade(rec, &extension.MarketEntry{Parsed: market}) ||
 				extension.AutoUpgradeNeedsConsent(p, market) {
 				t.Fatalf("once approved, the market package still waits: %+v", p.Record)

@@ -540,9 +540,12 @@ platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` prove
 - **`TestExtensionGlueOnlyShrinks`**: remove retired `modapi.Host` methods and `builtinext` package exports from the
   corresponding lists in `server/internal/archguard/testdata` in the same change. Only the generic `Program` API and
   `StandardExtension`, `RegisterStandard` and `StandardExtensions` are exempt. Use these instead of a module-specific port.
-- **`TestRootPackageSizeOnlyShrinks`**: the hub and node root packages each have separate limits for source files,
+  `extmgr_business_files.txt` lists the `extmgr` files that serve one extension. The guard recognizes them by file name
+  (`extmgrBusinessFile`), so it does not see a single-extension bridge under a neutral name. A row may be added only for
+  a file that already exists at the merge base, when the guard learns to recognize it.
+- **`TestRootPackageSizeOnlyShrinks`**: the hub, node and extmgr root packages each have separate limits for source files,
   test files, source lines and test lines. Subpackages do not count. Move code into its component and run
-  `python3 scripts/ci/lower_baselines.py --only hub-root,node-root` to lower the limits.
+  `python3 scripts/ci/lower_baselines.py --only hub-root,node-root,extmgr-root` to lower the limits.
 - **`TestCoreImportsNoModule`**: no package outside `internal/modules` imports `internal/modules/…`, except the composition
   roots listed in `testdata/module_roots.txt`, which import only a list: `internal/modules/all` (the manager's) or
   `internal/modules/all/node` (the node's, imported by `internal/nodecmd`). A core package's tests may
@@ -829,23 +832,33 @@ and explicitly claimed by the owner (X5-A).
   `healthhost.Provide`/`Layer`/`Host` seam has been removed. `server/internal/modules/all/health.go` retains only thin
   opt-in catalog metadata under `!persona_without_health && !persona_core_only`.
 - **Shared with the core**: the legacy tables and read-only/migration adapters stay in `server/internal/db`; the tool
-  descriptions stay in `server/internal/prompts/mcp/health`. The Health *space* (its conversations' directory, policies
-  and outbound confirmation, `server/internal/assistant/health.go`), Tell Health host bridge
+  descriptions stay in `server/internal/prompts/mcp/health`. The Health *space* (its conversations' directory and its
+  notice, `server/internal/assistant/health.go`; what may leave it is `server/internal/assistant/outboundonce`'s), Tell Health host bridge
   (`server/internal/assistant/healthtell`), and workout upload validation/task scheduling
   (`server/internal/assistant/workouts`) stay in Core and activate only for a verified CLAIMED `extensions/health/`
   provider (`server/internal/assistant/health_layer.go`).
 - **Unclaimed / disabled / core-only**: when no claimed `extensions/health/` provider is active (or in
   `persona_without_health` / `persona_core_only` builds), all legacy writable Health routes return 404, `module.health`
   and Health capabilities are not announced, Health tools are absent, and no Health reminders run
-  (`server/internal/assistant/health_module_test.go`). Existing data stays untouched in PostgreSQL and remains
+  (`server/internal/assistant/health_module_test.go`). The phone's own health and workout tools are not part of the
+  extension: they follow the owner's Health switch alone, which the manager reports to the hub as the `phone_health`
+  capability, claimed or not (`server/internal/hub/taskcaps/phone_health.go`). Existing data stays untouched in PostgreSQL and remains
   permanently readable and exportable through the host-owned history routes below; owners can install
   `extensions/health/` and run the X5-A explicit claim migration at any time.
+- **Claiming turns Health on**: a committed claim switches the `health` module on and reports `module.health` and the
+  four Health capabilities in one status, without a restart (`Commit` in
+  `server/internal/extmgr/healthclaim`). The module is hot-reloadable. A claim that fails or is given up
+  leaves the switch as it was.
 - **History stays host-owned** (#38977). The assistant mounts `/api/v1/assistant/health/history/{intake,strength,samples}`
   and each dataset's `/export` unconditionally (`server/internal/healthhost/history`). The pages use the existing
   change-sequence cursor and include undo tombstones; export streams the same records as NDJSON. Intake and strength
   require a full credential; only the two sample routes are in `health.archive.read`'s scope map.
   `server/internal/db/health_record_history.go` routes reads by persisted `health_authority` (`LEGACY`/`FROZEN` from
   legacy tables, `CLAIMED` directly from the claimed RecordStore space) without starting an extension runtime.
+- **An upgraded owner is told once** (`TellToClaim` in `server/internal/assistant/healthtell`): when the manager starts, nobody has
+  claimed Health or started to, the owner did not switch it off, and either its switch is on or a legacy table has a row.
+  The push opens the extension's page in the official market, where it can be installed and then set up. A new
+  installation has neither sign of use and hears nothing. Nothing is installed or claimed for the owner.
 
 ### Knowledge history import
 

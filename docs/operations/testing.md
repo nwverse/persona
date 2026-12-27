@@ -155,7 +155,7 @@ the file is there from the tree (`git ls-tree <base> -- <path>`, which needs no 
 counting a failed read as "not at the base" would skip a never-raise comparison and pass. The migration freeze, the sleep and
 prompt-language ratchets and the counts table's base read work this way.
 
-The `guards` job (**Manual repository guards**) runs `scripts/ci/guards.sh`: repository/commit privacy and path safety, migration freeze, the sleep, web font, prompt-language, prompt-English and wire types ratchets ("Count ratchets" below; the wire types ratchet uses the runner's Go, which fetches the toolchain `server/go.mod` names, so every run counts it whatever lanes were selected) and the no-CallKit source guard (`docs/operations/release.md`, "No CallKit").
+The `guards` job (**Manual repository guards**) runs `scripts/ci/guards.sh`, which runs every guard and lists the ones that failed at the end: repository/commit privacy and path safety, migration freeze, the sleep, web font, prompt-language, prompt-English and wire types ratchets ("Count ratchets" below; the wire types ratchet uses the runner's Go, which fetches the toolchain `server/go.mod` names, so every run counts it whatever lanes were selected) and the no-CallKit source guard (`docs/operations/release.md`, "No CallKit").
 It checks against the base the `changes` job (**Manual path selection**) resolved, so one run has one base. No platform lane needs it:
 a failing guard says nothing about the platforms, so their results still come out, and **CI required**, which needs both
 jobs, fails and names the guards. Before #12725 the guards ran inside `changes` and a guard failure skipped every lane.
@@ -509,7 +509,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Web design tokens | per `web/src` file and kind (token files exempt): hex colors, `rounded-[…]`, `shadow-[…]`, `duration-` / `delay-` / `ease-` / `animate-[…]`, and `sticky` beside `overflow-hidden` in one class list | `scripts/ci/web_token_baseline.json` | `scripts/ci/web_token_ratchet.py` (guards) | `--update` |
 | Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
-| Prompt English | CJK-bearing prompt templates (localized or not) per directory, and CJK in built-in skill Markdown (zero allowed) | `scripts/ci/prompt_english_baseline.json` | `scripts/ci/prompt_english_ratchet.py` (guards) | `--update` |
+| Prompt English | CJK-bearing prompt templates (localized or not) per directory, and CJK in built-in skill Markdown (zero allowed) | `scripts/ci/prompt_english_baseline.json` | `scripts/ci/prompt_english_ratchet.py` (guards, merge) | `--update` |
 | Migration enums | columns the migrations leave unchecked, named `table.column` per set: a text column named `*status`, `*kind`, `*state`, `*role`, `*phase` or `*outcome` with no CHECK on it (one a later migration adds, `NOT VALID` included, counts), and a `json` / `jsonb` column with neither a CHECK on it nor an `opaque: <reason>` comment on its line, the lines just before it or `COMMENT ON COLUMN`; replayed from the SQL with no database, generated columns left out, no ignore marker (`docs/plans/plan-typed-core.md`, step P9) | `scripts/ci/migration_enum_baseline.json` | `scripts/ci/migration_enum_check.py` (guards) | `--update` |
 | Docs English only | lines with Chinese, Japanese or Korean text per Markdown file under `docs/` (`docs/archive/` excluded; a quoted string that must match real data carries `<!-- i18n-ignore -->` on its line) | `scripts/ci/docs_english_baseline.json` | `scripts/ci/docs_english_ratchet.py` (guards, merge) | `--update` |
 | CLAUDE.md size | CLAUDE.md's lines and the bullets in `docs/lessons/common.md` "Most common pitfalls" | `scripts/ci/claude_md_size_baseline.json` | `scripts/ci/claude_md_size_ratchet.py` (guards) | `--update` |
@@ -521,6 +521,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | Wire types | weak types in the contract packages (`server/internal/archguard/testdata/contracts.txt`) and the hub's handlers: bare `string` enum and `*ID` fields, `map[string]any`, `json.RawMessage`, `*time.Time` / `*bool` / `*string` `*Error` fields, inline `map[string]any{"type": ...}` events, `writeJSON(map...)` calls, `.Call(ctx, "literal", ...)`; counted with `go/parser` by `server/internal/archguard/wirecount`, as names with an occurrence count and no package, so a type that moves between packages is neutral; the baseline's `wide` counts (the same field names over every non-test package under `server/internal`, modules included) also make a field lifted into a contract package from a Core package or a module neutral, while a field written anew raises both and fails; a rename is a new name (lower the old, add an exception) | `scripts/ci/wire_types_baseline.json` | `scripts/ci/wire_types_ratchet.py` (guards job); `scripts/hooks/merge-pr.sh` counts the merge result with `scripts/ci/merge_wire_types.py` and refuses a weak name the base does not already fail; with a base, both refuse an exception that adds room (an exception may only replace a name the change removed). The default count backend runs the Go counter with `go test -run ^TestEmit$`; `--counts-file` (or the `WIRE_COUNTS_FILE` environment variable) instead reads the JSON document `wirecount.TestEmit` writes to `WIRE_COUNTS_OUT`, validates it and runs the same comparison without spawning Go, so the count can be produced on a Go-capable gate runner and consumed on a machine that never compiles Go; CI, `guards.sh` and the merge gate keep the Go default (#23480) | `--update`; an exception that must stay goes in the baseline's `exceptions` with a PR reference and a reason; `--counts-file <counts.json>` for the artifact backend |
 | Apple design rules | per Swift file: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside `apple/Shared/Design` and `apple/Persona/DesignSystem`, `.launchPersona(` in the UI tests; the same file holds the zero-count rules (no direct glass, no branch on `AppStyle`, every UI-test launch pins a style) | `scripts/test/apple_design_rules_baseline.json` | `scripts/test/test_apple_design_rules.py` (scripts lane) | `--update` |
 | Assistant root package | source files, test files, the fields declared in `Service`, and source and test lines of the root package `server/internal/assistant` (hard; the lines since the platform base and the knowledge component landed, #22547), and its `Service` methods (printed only), counted from the source; the files and fields open PRs were adding the day it landed have a row each in `assistant_root_pending.txt` beside the baseline (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_root.txt` | `TestAssistantRootOnlyShrinks` (server lane; check-fast, with its merge base; `scripts/hooks/merge-pr.sh` on the merge result through `scripts/ci/merge_assistant_root.py`, with the base's copy, `TestAssistantRootMerge`) | `ASSISTANT_ROOT_UPDATE=1`; `scripts/test/assistant_root_pending.py fold --write`, on a checkout of `main`, takes a landed row into the baseline and drops a closed one |
+| Relay state access | the functions of the assistant root package that touch a field of `relayState` or `relayBook`, resolved by type (exact; the number of accesses only falls, from the merge base's list) | `server/internal/archguard/testdata/relay_access.txt` | `TestRelayStateAccess` (server lane; check-fast, with its merge base) | `RELAY_ACCESS_UPDATE=1` takes accesses that are gone off the list |
 | Assistant component `Host` width | methods each `type Host interface` under `server/internal/assistant` declares itself, and `platform.Base` and every exported interface the `platform` package declares; the interfaces a `Host` embeds are named beside its number, not folded in, and one no line caps fails; a component no line knows takes at most 30, `knowledge`'s width (`docs/server/architecture.md` "The assistant root package") | `server/internal/archguard/testdata/assistant_host_width.txt` | `TestAssistantHostWidthOnlyShrinks` (server lane; check-fast, with its merge base) | `ASSISTANT_HOST_WIDTH_UPDATE=1`, which also drops the line of an interface that is gone |
 | Android text | hard-coded Chinese / Japanese and English UI text per Kotlin file | each module's `i18n-baseline.json` and `i18n-english-baseline.json` | `scripts/app/android_i18n_check.py` (Android lane, check-fast) | `--update` |
 | Android tokens | hard-coded values and Material 3 components per file | `android/core/designsystem/tools/token-baseline.json` | `scripts/app/android_token_baseline.py` (Android lane, check-fast) | `--update-baseline` |
@@ -1271,7 +1272,8 @@ instead (#10714):
 
 ```sh
 python3 scripts/heavy_slot.py run --kind xcode|gradle|go|web -- <command> [<argument>...]
-python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
+python3 scripts/heavy_slot.py status    # every kind's slots, who holds them and who waits, for how long
+python3 scripts/heavy_slot.py count --kind go    # that kind's slot count (0: no limit)
 ```
 
 - **Who takes one**: `scripts/app/sim.sh` for its xcodebuild (`xcode`), `scripts/app/android.sh` for every Gradle build
@@ -1284,6 +1286,10 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
   the summary counts the wait apart from the check's own time (`PASS     server go test ./... (95s, plus 140s waiting
   for a go slot)`). With `PERSONA_HEAVY_SLOTS=0`, or without `python3`, check-fast and `android.sh` run the command directly,
   without the helper.
+- **check-fast keeps its queue short**: at most as many of its go checks run or queue at a time as there are go slots
+  when it starts. The rest wait inside check-fast and start as those end, so a change with hundreds of packages does not
+  put hundreds of calls ahead of the next command. The summary's times leave that wait out. It also means that one
+  check-fast run by itself does not go above the go count in load mode; several together do.
 - **A slot** is an exclusive `fcntl.flock` on a lock file in a per-user cache directory
   (`~/Library/Caches/persona/slots` on macOS, else `$XDG_CACHE_HOME/persona/slots` or `~/.cache/persona/slots`;
   `PERSONA_HEAVY_SLOT_DIR` moves it). The helper holds the lock and runs the command as its child. The lock is not
@@ -1293,9 +1299,28 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
   2, 2, 3, 3). `PERSONA_HEAVY_SLOTS_<KIND>=<n>` sets one kind's count (`PERSONA_HEAVY_SLOTS_GO=1`; `0` is no limit).
   `PERSONA_HEAVY_SLOTS_TOTAL=<n>` also limits all kinds together (default `0`, no limit). A build then takes a slot of
   its kind and one of the total, both or neither; a kind without a limit of its own still counts towards the total.
-- **This machine's defaults**: `config.json` in the slot directory holds the same settings for callers whose `PERSONA_*`
-  variables were stripped on the way. Every field is optional, and a variable that is set wins. A file that is not valid
-  stops the helper with exit 125.
+- **By load beyond the counts** (`PERSONA_HEAVY_SLOTS_LOAD=1`, off by default): `go` and `web` commands start when the
+  machine has room, however many run. They share one queue, and only its first call looks at the machine. It never
+  starts while available memory is under `PERSONA_HEAVY_SLOTS_LOAD_MEMORY` GiB (default a quarter of the machine's
+  memory). With enough memory it starts at once where the fixed counts would let it: fewer of its kind run than its
+  count, and fewer of all kinds than the total, if there is one. A batch of short commands is therefore no slower than
+  with the counts, and other programs keeping the CPU busy cannot hold up every test. Above the counts it starts when:
+  - the last heavy build still running started at least 20 seconds ago. A Go test compiles first and takes its memory
+    after that, so a shorter gap would let several in before the first one shows;
+  - the CPU, measured over two seconds from `/proc/stat`, is at most `PERSONA_HEAVY_SLOTS_LOAD_CPU` percent busy
+    (default 75). The load average is not used: it lags by a minute.
+
+  The waiting line ends in the reason (`…, up to 45m): CPU 91% busy, over the 75% ceiling`), and `status` shows the
+  readings and limits. Nothing that runs is paused or ended, so a test that grows later can still pass a limit.
+  A count of 0 (no limit) leaves only the memory to hold that kind up. `xcode` and `gradle` keep their counts, and
+  `PERSONA_HEAVY_SLOTS=0` still turns everything off. A worktree whose script is older, or a caller without the setting,
+  goes by its count on top of what runs by load, so set the variables where every shell and Agent on the machine gets
+  them. Without `/proc` (macOS) the counts apply.
+- **This machine's defaults**: `config.json` in the slot directory holds the counts for callers whose `PERSONA_*`
+  variables were stripped on the way. Every field is optional, and a variable that is set wins. A file that is not
+  valid stops the helper with exit 125. The first call in line reads the file again before each try, so a changed count
+  applies to calls that already wait. After a lowered one, what already runs finishes, and new calls take only the
+  slots below it. A call that reads the file while it is being written goes on with the counts it had.
 
   ```json
   {"total": 4, "go": 2, "web": 2, "gradle": 1, "xcode": 1, "go_partitions_max": 6}
@@ -1309,9 +1334,18 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
   inside Go's ten-minute timeout.
 - **Waiting**: one line on stderr when it starts to wait and one when it gets a slot. After `PERSONA_HEAVY_SLOT_TIMEOUT`
   seconds (default 2700, 45 minutes) it gives up with one line and exit 124, without running the command.
-- **Nested calls never wait**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`). A call
-  of the same kind inside it runs at once; one of another kind takes a free slot or runs without one, and never counts
-  towards the total again. Nothing waits for a slot while it holds one, so slots cannot deadlock.
+- **Order**: calls of one kind get their slots first come, first served. A call takes the kind's next number, a
+  `<kind>.ticket.<n>` file in the slot directory that it keeps locked until it has a slot or gives up, and tries for a
+  slot only when no lower number is locked. A waiter that dies, even by SIGKILL, loses its lock and so its place. A
+  suspended one (Ctrl-Z) keeps it and holds up those behind it. With a total, the first in line of each kind compete for
+  it. A worktree whose script is older than the tickets still takes any slot it finds free, ahead of the queue; the slot
+  counts hold for both, the order only among newer ones, so merge `main` into a worktree that builds often.
+  Callers whose variables set different counts share the queue too: a first call with a lower count waits until one of
+  its own slots comes free, and those behind it wait with it even when their higher count has room. Set the counts in
+  `config.json`, which every caller reads, and not in some shells only.
+- **Nested calls never wait or queue**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`).
+  A call of the same kind inside it runs at once; one of another kind takes a free slot or runs without one, and never
+  counts towards the total again. Nothing waits for a slot while it holds one, so slots cannot deadlock.
 - **Signals and exit status**: TERM, HUP, INT, QUIT, USR1 and USR2 sent to the helper reach the command, a signal the
   caller ignores stays ignored, and the helper exits with the command's status (dying by the same signal when it did).
 - **Off**: `PERSONA_HEAVY_SLOTS=0` makes the helper exec the command, which then runs exactly as without it: the same
@@ -1666,6 +1700,23 @@ DOCKER=<docker client> python3 scripts/ci/module-e2e.py --core-only [--no-build-
   module's entry, address or chunk is there, and stored recordings stay readable. `--modules` is optional (every module
   by default). It has no `on`/`off`/`back-on` and no mock phases; the full gate above covers those.
 
+## Relay crash drill
+
+Run this drill when a change touches how the assistant's manager queues, sends or retires messages. It needs a local
+PostgreSQL server (`initdb`, `postgres`) and nothing of a running Persona. The cases that kill the real program run on
+Linux only and are skipped elsewhere.
+
+```sh
+python3 scripts/test/relay_crash_drill.py            # every drill, about 20 minutes
+python3 scripts/test/relay_crash_drill.py --short    # the part the ordinary Go tests run, about a minute
+python3 scripts/test/relay_crash_drill.py --prove    # takes safeguards out of a compiled copy; the drill must notice
+```
+
+It stops managers at chosen moments of a delivery and counts what each conversation received. The table `today` in
+`server/internal/assistant/relayfold/integration/judge_test.go` holds the counts of the current code, known faults
+included. A `CHANGED` line means that a count is no longer the recorded one: fix the code, or correct the table in the
+pull request that changes the behavior on purpose.
+
 ## Controlled upgrade cutover drill
 
 Run this drill when a pull request introduces a controlled breaking migration unit. Run it by hand from the
@@ -1688,7 +1739,9 @@ The separate history gate needs curl, awk, the complete Git history and the stab
 `HISTORY`. It builds each tag, checks the release rows and legacy ledgers, tests the official installer and
 compares each upgraded schema to a fresh one. It refuses binary overrides and skipped Go tests.
 Run both commands for [Bridge Stable acceptance](hub-update.md#bridge-stable-release-readiness-checklist).
-Choose a short, executable `TMPDIR` with room for the binaries, snapshots and databases.
+Choose a short, executable `TMPDIR` with room for the binaries, snapshots and databases. Before building, the drill
+refuses a folder that would push a Persona socket path over Linux's 107-byte limit, and prints the path and its length.
+A herdr installed on the computer is hidden from the sandbox, so the Node runs without a terminal host.
 
 The scenarios verify ordinary upgrade and rollback without controlled backups, empty-database startup using the
 same target schema as a `1→4` cutover, controlled cutover and redacted `hub_update` events, automatic rollback
@@ -2499,7 +2552,7 @@ To-dos view (#10465, `scripts/mock/todo_view_mock.py`): `MOCK_TODO_VIEW=1` repla
 
 Move To… and a direction's page (#11516, `scripts/mock/direction_sessions_mock.py`, a mock domain): with `MOCK_LEADERS=1`, `MOCK_DIRECTION_SESSIONS=1` lists `direction_sessions`, answers `PUT /api/v1/assistant/sessions/{mid}/{sid}/direction` (with its refusals in the request's language and Undo's `null`) and `GET /api/v1/assistant/directions/{id}`, and adds the live filed sessions to the tree. The first leader starts with a session of every standing (two chats, an Agent the owner filed, one its leader opened, one stopped, and `computer_offline`, `list_unknown`, `not_listed`, `computer_removed`), nine in all. It answers as the hub does: placed sessions by computer, then session id; refusals with the hub's own sentences in the request's language (read from `server/internal/i18n/locales`); a null write decided before any check; Undo putting back the replaced entry with its title and filing time; On Its Own without the row for a session already filed, every other write but an Undo needing its row; the background supervisor refused (with `MOCK_BACKGROUND_SUPERVISOR=1`); a listed session filed with its row's title; an ended direction refused with 409 `direction_ended` (an Undo into it excepted); `directions` pushed when a write changed the book, as the hub publishes. With it on, the mock gives the second manager (工作) one conversation of its own in `GET /api/v1/assistant`, which the app does not show on 工作's page, before #11516 and after it, so that page's one conversation row is its Main Chat. `DirectionScreensUITests`' "manager" off case (`PERSONA_OFF_CASE=manager`) compares that page's sidebar, its Main Chat row (whose long press opens the chat; it has no menu), the title menu and an Agent's ⋯ menu. It runs on a second mock started with `MOCK_LEADERS=1 MOCK_DIRECTION_SESSIONS=1 MOCK_SESSIONS_LIST=1`, named by `PERSONA_OFF_MANAGER_HUB`, and fails saying so without it. The paged list brings nothing to that page; the second mock keeps the case on the setup its main-vs-branch pairs were taken with (#12603), so a later run compares like with like. `PERSONA_SHOT_NAV` pins the layout of its runs (`sidebar`, `separate`; `auto` leaves the app's default, Merged on an iPad). An unpin made in the app (`POST …/directions/{id}/end`) ends the direction for the mock's writes and reads as `ended=<id>` does; `…/make` takes it back. `MOCK_DIRECTION_SESSIONS=missing` lists the feature but answers the routes 404 without their codes; unset, the hub has neither route. `GET /mock/direction_sessions?routes=missing|on&feature=off|on&refuse=<code>&read=fail|gone|ok&delay=<s>&put_delay=<s>&sessions_unavailable=1&ended=<id>` changes how it answers until `/mock/reset` (`ended` unpins: out of the leaders and the tree, `directions` pushed, the single read with `ended_at`, writes into it 409 `direction_ended` but an Undo); a lost answer is `POST /mock/fault {"fault":"lost_receipt"}`. `DirectionRowsUITests` turns the feature on and off this way (`PERSONA_LEADERS_HUB`); `python3 -m unittest scripts/mock/test_direction_tree_mock.py` checks the mock.
 
-A direction's OKR board (#42208): `MOCK_LEADERS=1 MOCK_DIRECTION_SESSIONS=1 MOCK_CORE_TASKS=1 MOCK_MANAGERS=1 MOCK_DIRECTION_OKR=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py`, `TEST_RUNNER_PERSONA_LEADERS_HUB=http://127.0.0.1:<port>`. `DirectionRowsUITests/testTheOKRBoardLoadsOnThePageAndOnTheTaskBoard` opens the direction's page, then the task board with that direction picked, and checks on each that the app read the board (`GET /mock/direction_okr` counts the reads) and that a metric is on screen under its own identifier. A view that never asks for its data looks like a direction without OKRs, so the count is part of the check. The answers are `scripts/mock/direction_okr_mock.py`'s.
+A direction's OKR board (#42208): `MOCK_LEADERS=1 MOCK_DIRECTION_SESSIONS=1 MOCK_CORE_TASKS=1 MOCK_MANAGERS=1 MOCK_DIRECTION_OKR=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py`, `TEST_RUNNER_PERSONA_LEADERS_HUB=http://127.0.0.1:<port>`. `DirectionRowsUITests/testTheOKRBoardLoadsOnThePageAndOnTheTaskBoard` opens the direction's page, then the task board with that direction picked, and checks on each that the app read the board (`GET /mock/direction_okr` counts the reads) and that a metric is on screen under its own identifier. It also checks a value just short of its target, the spoken percentage of one past it, and that Custom Details takes taps above and below its line, 44 pt apart. A view that never asks for its data looks like a direction without OKRs, so the count is part of the check. The answers are `scripts/mock/direction_okr_mock.py`'s.
 
 Port forwarding (`PortForwardTests`, `docs/operations/ports.md`): `:<port>` badges in chat header/replies include page titles; stopped gray. Open loads mock's page through
 `…/ports/{port}/connect` (`GET /mock/ports` records connections); gray says No longer listening:

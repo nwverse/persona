@@ -20,6 +20,7 @@ import { useDeliveryGateAuthStatus } from "../../lib/useDeliveryGateAuthStatus";
 import { refreshAssistant, useStore } from "../../lib/store";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { usePublicUIPlacementsCapabilities } from "../../lib/ui-placements-plan";
 import { useMedia } from "../../lib/viewport";
 import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { SHEET_QUERY } from "../../ui/overlay";
@@ -38,7 +39,7 @@ import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
 import { hasPromptSlim, PromptSlimRows, type PromptSlimInfo } from "../settings/PromptSlimSwitches";
-import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
+import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow, type WorkspaceCleanupPolicyPatch } from "../settings/WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
 import { WatchStallSettings } from "../settings/WatchStallSettings";
 import { ReworkEscalationCard } from "../settings/ReworkEscalationCard";
@@ -75,6 +76,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   task_workspace_preference?: "prefer-existing" | "prefer-new";
   agent_reply_wake_default?: "immediate" | "deferred" | "none";
   workspace_cleanup_retention?: string;
+  workspace_reclaim_on_pr_merged?: boolean;
+  workspace_reclaim_on_archive?: boolean;
   tasks_kernel?: boolean;
   agent_tasks?: boolean;
   close_ended_terminals?: boolean;
@@ -85,6 +88,8 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   idle_close_hours?: number;
   done_close_minutes?: number;
   archive_closed_days?: number;
+  keep_open_pr_sessions?: boolean;
+  archive_merged_pr_hours?: number;
   main_supervises_own_tasks?: boolean;
   auto_supervision_messages?: boolean;
   auto_supervision_mode?: string;
@@ -117,6 +122,7 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
 }
 
 const MAX_ARCHIVE_DAYS = 3650;
+const MAX_MERGED_PR_HOURS = 8760;
 const MAX_IDLE_HOURS = 8760;
 const MAX_DONE_MINUTES = 525600;
 const DELIVERY_GATES = ["off", "merged", "live"] as const;
@@ -197,6 +203,8 @@ function AutomationPageInner({
   const machines = useStore((s) => s.machines);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const publicPlacements = usePublicUIPlacements();
+  const placementCapabilities = usePublicUIPlacementsCapabilities();
+  const timelineTakenOver = placementCapabilities.timelineV2 && Boolean(publicPlacements?.layout.timeline?.adopted);
   const phoneLayout = useMedia(SHEET_QUERY);
   const automationPlacements = projectUsageTaskOutcomesRow(publicPlacements, phoneLayout ? "compact" : "regular");
 
@@ -326,6 +334,32 @@ function AutomationPageInner({
     }
   };
 
+  const saveWorkspaceCleanupPolicy = async (patch: WorkspaceCleanupPolicyPatch) => {
+    if (readOnly || busyField || !info) return;
+    const key = "workspace_reclaim_on_pr_merged" in patch ? "workspace_reclaim_on_pr_merged" : "workspace_reclaim_on_archive";
+    const value = patch[key as keyof WorkspaceCleanupPolicyPatch];
+    const previous = info[key];
+    setBusyField(key);
+    setInfo((cur) => (cur ? { ...cur, ...patch } : cur));
+    try {
+      const r = await scopedApi<AutomationProfile>("/assistant", {
+        method: "PUT",
+        json: patch,
+      });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || r[key] !== value) {
+        throw new Error(t("settings-assistantsettings.workspace_reclaim_policy_unconfirmed"));
+      }
+      setInfo((cur) => (cur ? { ...cur, [key]: r[key] } : cur));
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo((cur) => (cur ? { ...cur, [key]: previous } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setBusyField(null);
+    }
+  };
+
   const saveDigest = async (patch: SupervisionDigestPatch) => {
     if (readOnly || busyField || !info) return;
     const previous = info;
@@ -409,6 +443,8 @@ function AutomationPageInner({
       || typeof info.idle_close_hours === "number"
       || typeof info.done_close_minutes === "number"
       || typeof info.archive_closed_days === "number"
+      || typeof info.keep_open_pr_sessions === "boolean"
+      || typeof info.archive_merged_pr_hours === "number"
     ),
   );
 
@@ -515,20 +551,22 @@ function AutomationPageInner({
               label={t("settings-assistantsettings.quiet_tasks")}
             />
           </Row>
-          <Row
-            anchor="background-folded"
-            label={t("settings-assistantsettings.background_folded")}
-            hint={t("settings-assistantsettings.background_folded_footer")}
-            wrapHint
-            wrapLabel
-          >
-            <Switch
-              on={info.main_background_folded ?? true}
-              disabled={busyField === "main_background_folded"}
-              onChange={(on) => void patchOptimistic("main_background_folded", { main_background_folded: on }, { refresh: true })}
+          {!timelineTakenOver && (
+            <Row
+              anchor="background-folded"
               label={t("settings-assistantsettings.background_folded")}
-            />
-          </Row>
+              hint={t("settings-assistantsettings.background_folded_footer")}
+              wrapHint
+              wrapLabel
+            >
+              <Switch
+                on={info.main_background_folded ?? true}
+                disabled={busyField === "main_background_folded"}
+                onChange={(on) => void patchOptimistic("main_background_folded", { main_background_folded: on }, { refresh: true })}
+                label={t("settings-assistantsettings.background_folded")}
+              />
+            </Row>
+          )}
           {typeof info.main_background_to_notifications === "boolean" && (
             <div>
               <Row
@@ -749,8 +787,14 @@ function AutomationPageInner({
           )}
           <WorkspaceCleanupRetentionRow
             value={info.workspace_cleanup_retention}
+            reclaimOnPRMerged={info.workspace_reclaim_on_pr_merged}
+            reclaimOnArchive={info.workspace_reclaim_on_archive}
             disabled={readOnly || busyField === "workspace_cleanup_retention"}
+            policyDisabled={readOnly || busyField === "workspace_reclaim_on_pr_merged" || busyField === "workspace_reclaim_on_archive"}
+            manager={manager}
+            machines={machines}
             onChange={(val) => void saveWorkspaceCleanupRetention(val)}
+            onPolicyChange={(patch) => void saveWorkspaceCleanupPolicy(patch)}
           />
           <TaskTrust manager={manager} machineName={(id) => machines.find((m) => m.id === id)?.name || id} />
           {onOpenAdmission && (
@@ -972,6 +1016,36 @@ function AutomationPageInner({
                 onCommit={(days) => void patchOptimistic("archive_closed_days", { archive_closed_days: days })}
               />
               <span className="whitespace-nowrap">{t("settings-assistantsettings.archive_closed_unit")}</span>
+            </Row>
+          )}
+          {typeof info.keep_open_pr_sessions === "boolean" && (
+            <Row
+              label={t("settings-assistantsettings.keep_open_pr_sessions")}
+              hint={t("settings-assistantsettings.keep_open_pr_sessions_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.keep_open_pr_sessions}
+                disabled={busyField === "keep_open_pr_sessions"}
+                onChange={(on) => void patchOptimistic("keep_open_pr_sessions", { keep_open_pr_sessions: on })}
+                label={t("settings-assistantsettings.keep_open_pr_sessions")}
+              />
+            </Row>
+          )}
+          {typeof info.archive_merged_pr_hours === "number" && (
+            <Row
+              label={t("settings-assistantsettings.archive_merged_pr")}
+              hint={t("settings-assistantsettings.archive_merged_pr_hint")}
+              wrapHint
+            >
+              <IntegerField
+                value={info.archive_merged_pr_hours}
+                max={MAX_MERGED_PR_HOURS}
+                label={t("settings-assistantsettings.archive_merged_pr")}
+                disabled={busyField === "archive_merged_pr_hours"}
+                onCommit={(hours) => void patchOptimistic("archive_merged_pr_hours", { archive_merged_pr_hours: hours })}
+              />
+              <span className="whitespace-nowrap">{t("settings-assistantsettings.archive_merged_pr_unit")}</span>
             </Row>
           )}
         </Group>

@@ -21,8 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
-	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
@@ -493,6 +493,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		// The Antigravity companion runs nothing but agy: a task that names it for another kind of launcher is refused
 		// here, before any task is created, as agent_start refuses it, not when the task starts (#30253).
 		if err := models.CheckHostLauncher(params, fit); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
+		if err := s.checkRolePipelineMachine(ctx, *t, t.Machine, false, false); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.noteWhy(models.FormatLaunchNotices(resolved, s.lang(ctx)))
@@ -974,13 +977,11 @@ func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID strin
 	for _, t := range tasks {
 		out.WriteString(t.Prompt + "\n" + t.Context + "\n\n")
 	}
-	space, known := s.selfSpace(ctx, sessionID)
-	boundary := privacy.BoundaryOutside()
-	if home, ok := s.internalTodoCallerSafe(ctx, machine, sessionID, space, known); ok && s.planTargetsInternal(ctx, home, space, tasks) {
-		boundary = privacy.BoundaryInside()
+	targets := make([]outboundonce.PlanTarget, len(tasks))
+	for i, t := range tasks {
+		targets[i] = planTarget(t)
 	}
-	verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)
-	confirmOutbound = verdict.RequiresOwnerConfirmation()
+	confirmOutbound, redact, space, u := s.outboundGate().Plan(ctx, machine, sessionID, out.String(), targets)
 	if confirmOutbound && u.Known {
 		for i := range tasks {
 			tasks[i].MemoryTopic = slices.Clone(u.Categories)
@@ -989,7 +990,18 @@ func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID strin
 	for i := range tasks {
 		tasks[i].ConfirmOutbound = &confirmOutbound
 	}
-	return usageTables.PolicyOf(u).Redacts(), confirmOutbound, space
+	return redact, confirmOutbound, space
+}
+
+// planTarget is where planned task t runs, as the outbound gate reads it.
+func planTarget(t PlanTask) outboundonce.PlanTarget {
+	space, existing := "", ""
+	if t.spaceWorkspace() {
+		space = t.Workspace.Space
+	} else if t.Workspace != nil && t.Workspace.Mode == workspaceExisting {
+		existing = t.Workspace.Existing
+	}
+	return outboundonce.NewPlanTarget(t.Machine, space, t.spaceWorkspace(), taskRunDir(t), existing, t.ReuseTodo)
 }
 func (s *Service) appendPlanFeed(ctx context.Context, sessionID string, plan *TaskPlan, now time.Time) {
 	stored := *s.planWithSpace(ctx, plan)
@@ -1355,8 +1367,10 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 			}
 			cand := *task
 			var stage *assistantwire.RolePipelineStage
+			var pipe *assistantwire.RolePipeline
 			if task.RolePipeline != nil && task.RolePipeline.Enabled {
-				pipe, err := s.previewRolePlan(ctx, cand)
+				var err error
+				pipe, err = s.previewRolePlan(ctx, cand)
 				if err != nil || pipe == nil || len(pipe.Stages) == 0 || pipe.Stages[0].PersonalAgent != nil || cand.ReuseTodo != "" {
 					return permconfirm.UnverifiedPreview(cand.Title, cand.Prompt, cand.Machine, cand.Cwd, cand.Workspace, cand.Launcher, taskRunDir(cand), requested, cand.RolePipeline), nil, nil
 				}
@@ -1379,6 +1393,11 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				}
 				if cand.Machine == "" {
 					cand.Machine = permconfirm.NoComputerStarts(plain.considered, reason)
+				}
+			}
+			if cand.Machine != "" && pipe != nil {
+				if err := s.checkRolePipelineStages(ctx, *task, pipe.Stages, cand.Machine, false, true); err != nil {
+					return assistantwire.TaskPermissionPreview{}, nil, planInvalid{err}
 				}
 			}
 			if cand.Machine != "" && cand.Pool == "" && !cand.backendWorkspace() && !opts.support && s.placeTask(ctx, &cand) {

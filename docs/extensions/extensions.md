@@ -1138,7 +1138,7 @@ The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.H
   or its model list) or the purpose is bound to that model there, then direct API providers, then launchers that list it, in their order; failing those, the purpose's own provider when it
   declares no model list (it has not said what it serves, so its gateway is asked; one that does not serve the model fails like any candidate). Other providers without a list are never tried.
   A model nothing offers is skipped as `model_unavailable` (data `{model}`) without a request.
-  The result adds `candidate` (the model ID from the list that answered; `model` stays what the upstream says) and `attempts`, the candidates that failed before it (`{model, effort?, code, message, until?, seconds, usage}`);
+  The result adds `candidate` (the model ID from the list that answered; `model` stays what the upstream says) and `attempts`, the candidates that failed before it (`{model, effort?, code, message, until?, http_status?, seconds, usage}`);
   `usage` covers every attempt. A single candidate that fails answers with its own code and data, exactly as a call without candidates would, so an extension that sends one model per call and
   counts failures itself keeps its existing error handling. When two or more all fail the error is `model_candidates_failed`, its message naming each candidate and how it failed, its data `{attempts, usage}`.
   Pick the list per call, for example a short-text chain and a long-text chain chosen by the input's length.
@@ -1165,7 +1165,7 @@ The schema is `schema/extension/models.schema.json`; the Go SDK has it as `ext.H
   explicit effort, legacy `models` calls and lists the user disabled or replaced.
 - **A held connection**: when the connection is out of quota or busy (docs/assistant/model-config.md "Upstream rate limits") nothing is sent and the answer is `model_paused` with `{reason, until}`; try again after `until`.
 - **Errors**: `permission_denied` (`{scope: "models"}`), `invalid_params`, `assistant_offline`, `model_unavailable` (nothing callable for this extension: the user sets one up in Settings › Model configuration),
-  `model_paused`, `model_failed` (the upstream failed: an error status, a dropped connection, a selected model that is missing / unavailable to this key, or input over the model's context; the message distinguishes the cause), `model_refused`, `timeout`, `invalid_output`, `image_input_unsupported` (`{model, reason?}`),
+  `model_paused`, `model_failed` (the upstream failed: an error status, a dropped connection, a selected model that is missing / unavailable to this key, or input over the model's context; the message distinguishes the cause; when the failure carried an upstream HTTP status code, the error data is `{http_status}` and a failed candidate's `attempt` carries the same optional `http_status`), `model_refused`, `timeout`, `invalid_output`, `image_input_unsupported` (`{model, reason?}`),
   `model_candidates_failed` (with candidates, every one failed).
 - **A declined input**: when the model declines to answer (the Messages API's `stop_reason: "refusal"`, a Responses API refusal part, a Chat Completions refusal, or a response stopped by a `content_filter`)
   the answer is `model_refused` with `{stop_reason, usage}`; `usage` is what the declined call spent. Sending the same input again gets the same answer: split it into smaller pieces, drop
@@ -1301,9 +1301,9 @@ sends, renames, archives or changes a conversation. The manager, which owns the 
 
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
-| `assistant.conversations` | `{since, until?, include_archived?, limit?, offset?}` | `{items: [{id, title, main?, archived?, space?, project?, origin, started?, updated}], total, next_offset?}` | `assistant.read` |
+| `assistant.conversations` | `{since, until?, include_archived?, limit?, offset?}` | `{items: [{id, title, main?, archived?, space?, space_domain?, project?, origin, started?, updated}], total, next_offset?}` | `assistant.read` |
 | `assistant.messages` | `{id, since?, until?, after_seq?, limit?}` | `{messages: [{seq, at, role, text, truncated?, via?, spoken?, pasted?, own_text?}], next_seq?}` | `assistant.read` |
-| `assistant.session_places` | `{ids}` | `{items: [{id, logical_id, found, main?, space?, project?}]}` | `assistant.read` |
+| `assistant.session_places` | `{ids}` | `{items: [{id, logical_id, found, main?, space?, space_domain?, project?}]}` | `assistant.read` |
 
 The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `ext.Hub.AssistantConversations`, `AssistantMessages` and `AssistantSessionPlaces`.
 
@@ -1316,7 +1316,9 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `
   (`user`, `channel`, `inbox`, `task`, `spawned`, `lark_agent`, `extension`; what the hub cannot tell is `user`), `title` is empty while
   it has none, `main` marks the main conversation. The optional `space` is the non-main space slug of a space
   conversation; the main conversation and direction-leader conversations omit it because their space coordinate is
-  empty. The optional `project` is the bound knowledge-base project slug of a direction-leader conversation (the same
+  empty. The optional `space_domain` carries the explicitly configured memory domain of `space` (`work`, `life`,
+  `health`, or `general`), or `health` for the built-in `health` space; it is omitted when `space` has no explicit
+  domain configured, when `space` is empty, or on older hubs. The optional `project` is the bound knowledge-base project slug of a direction-leader conversation (the same
   binding used for leader project memory), omitted elsewhere. These are the authoritative coordinates for memory
   applicability `space` / `project` nodes; `task` remains that logical-root conversation `id`. `since` stays required.
 - **Batch places**: `assistant.session_places` resolves up to 200 raw ids without enumerating conversations. Empty ids
@@ -1873,14 +1875,16 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
   included) is dropped alone, never repaired, and an id seen before is dropped too; the rest of the page is kept.
 - **Errors**: the base error codes, or `not_ready` (the entries are not loaded yet) and `failed` with a one-line
   message. A timeout, an answer that is too large, a page whose own fields (`entries` as an array, `tagged`, `has_more`,
-  `after`, `standing_bytes`) do not hold to the schema, a program that does not run, and every error mean the assemblies use
-  none of the extension's entries until the next read and log why. It never falls back to the extension's text.
+  `after`, `standing_bytes`) do not hold to the schema, or a program that does not run fails that contribution.
+  The manager logs the failure and commits the providers that answered, even if they returned no entries. A failed
+  provider cannot roll back another provider's corrections or withdrawals. Only when none answered can the previous
+  nonempty batch survive, for at most 15 minutes from the first such failure in the same configuration. The manager
+  never falls back to the extension's text.
 - **Who calls**: the manager only, for the owner's personal assemblies; no other extension, device or token can.
-- **How often**: every contribution that is on is read in one go, page by page, and the merged result is kept for a
-  minute (`memoryExtensionFresh`), so a burst of messages, triaged Inbox items and started Agents asks each extension
-  once. Any change to an extension (install, upgrade, removal, a switch, its settings) reads again at the next assembly;
-  a read in which a source failed (or the extensions had not started) is kept 10 seconds only (`memoryExtensionRetry`),
-  so `not_ready` is asked again soon without each message of a burst waiting out a source that does not answer. One
+- **How often**: `memory.changed` triggers a refresh, with a 15-minute fallback (`memoryExtensionFresh`) and a
+  refresh on day rollover. Any configuration change (install, upgrade, removal, a switch, settings) reads again
+  at the next assembly. If any provider failed, the next assembly can retry after 10 seconds
+  (`memoryExtensionRetry`), then 20 and at most 30 seconds until a complete read succeeds. One
   read runs at a time, in the background: once the result is older than that, an assembly still uses it and the read
   for the next one starts; only an assembly with no result of the current extensions (the first read, or right after
   a change) waits, for at most 3 seconds (`memoryExtensionWait`), and goes without the extension's entries after that;
@@ -3388,7 +3392,7 @@ For extensions installed from an extension marketplace (source `market:<marketpl
   A new name in top-level `secrets` counts too, whether required or optional and even when absent from `node.secrets`: the marketplace candidate immediately shows `needs_permission` with "Use more secrets" and the new secrets' titles.
   Automatic checks do not download the package; the user starts a marketplace preview to review and confirm it. Repeated checks, marketplace refreshes and manager restarts do not repeat the notice for that version. Keeping, removing or reordering secret names, or changing only their titles or required flags, adds no secret permission.
 - **Telling the user**: success, rollback, waiting for confirmation and install failure are all recorded on the extension (`ExtensionView.upgrade_note`); online apps receive `{"type": "extension_upgrade", "extension", "note"}`;
-  the first three also send a quiet push (`thread-id` `plugin_upgrade`, `interruption-level` `passive`, with both `plugin_upgrade: {plugin, kind, version}` and `extension_upgrade: {extension, kind, version}`).
+  the first three also send a quiet push (`thread-id` `plugin_upgrade`, `interruption-level` `passive`, with both `plugin_upgrade: {plugin, kind, version}` and `extension_upgrade: {extension, kind, version}`). This push goes to iPhones only. One that waits for confirmation also has `link` `/settings/integrations`, the page that confirms it; the iPhone does not open that path yet, so a tap opens the app where it was.
 - **Where it is stored**: the hub setting `plugin_upgrades` (master switch, extensions switched off, skipped versions, versions already announced, each extension's last result); no new table.
 
 ### Built-ins moving to the marketplace
@@ -3396,11 +3400,11 @@ For extensions installed from an extension marketplace (source `market:<marketpl
 A built-in that opted in (`StandardExtension.AutoHandoff`) is replaced by its official marketplace package without asking when it has a saved installation, is on, and the package asks for no more than the owner approved.
 Nothing is installed silently and no permission is added: anything else leaves the built-in as it is. `ExtensionView.market_handoff` says where each built-in stands (#38391). It is omitted for an extension that is not built in, so also once the package took over.
 
-With a marketplace version on offer it is that version's `upgrade.state`. Without one it is one of:
+With a marketplace version on offer it is that version's `upgrade.state`, except that a built-in whose own permission waits always says `needs_permission`. Without one it is one of:
 
 | `market_handoff` | Why it stays built in |
 | --- | --- |
-| `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` or the app approves it, and the move follows by itself |
+| `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` on the server approves it, and the move follows by itself unless the package asks for still more. Confirming the package itself (`upgrade`, or the list below) settles it too |
 | `disabled` | It is switched off, whether or not it was ever saved. It moves after it is switched on |
 | `not_saved` | It is on and runs as compiled in, or was uninstalled: there is no saved installation to continue. The owner's first change saves one, or they confirm its package in the list below |
 | `module_off` | The module it belongs to is switched off. No list shows the extension, so only `GET …/-/upgrades` reports it |
@@ -3412,6 +3416,9 @@ With a marketplace version on offer it is that version's `upgrade.state`. Withou
 | `blocked` | Its saved installation cannot be verified: an identity conflict, a failed migration, or a row that changed |
 
 A client shows an unknown value as "built in". Code: `server/internal/extmgr/extension_autohandoff_rules.go` (`autoHandoffHold`, the same rule that decides the move).
+
+**The owner is told once.** While the official marketplace lists the package of a built-in that waits for its own permission, the owner gets the notice of a version that asks for more ("More permissions" above): once per package version, not again after a restart, and never while the built-in or its auto-upgrade is off.
+The version is offered as `upgrade` with `needs_permission`, so the extension's page has its confirmation. A package that cannot take over before the built-in's permission is approved (GitHub, Mail and Recording check the saved grant) is not offered; the notice still goes out, and the list below names the command to run.
 
 **One list, one confirmation (#42544).** The built-ins in use that only the owner can move, `not_saved` and `needs_permission`, are in `handoff_review` of `GET /api/v1/extensions/-/upgrades`, so nobody is asked once per extension. The web shows them behind one card, on Settings › Integrations and on the server's update page, only while something waits.
 
@@ -3478,6 +3485,14 @@ later replacements strict. A running HTTP-only program has no RPC drain session,
 request; stop or disable it before upgrading. The Manager stops a writer only after those checks. If another target fails first, every process already paused receives `resume`; one already stopped is started again from the registry's current
 version. A failed gate leaves the installed package and its data in place. Computer programs continue through the existing node
 selection, identity-revision and lease checks, and their callbacks are accepted only from the active package revision.
+
+**A restart that keeps the package** (restarting the extension, saving its settings) is not refused, but a program whose manifest
+declares `upgrade.writer_drain` gets time to finish first. Before the Manager revokes the program's token and closes its bridges, it
+sends `drain` with reason `restart` and waits up to 12 seconds, less when the program is done sooner. It holds no lock meanwhile: other
+extensions go on, and switching the extension off stops it at once. A program that has not finished by then, or that answers an error,
+is stopped and replaced all the same. An extension that was switched off or uninstalled, or that lost a permission or a contribution,
+gets no such time. The old program has stopped before the new one starts. The process ends after a drain with reason `restart`, or
+`manager_shutdown` when the hub stops (4 seconds for all extensions together), so a program need not wait for open connections then.
 
 `ExtensionView` has these extra fields for marketplace extensions: `auto_upgrade` (this extension's saved switch), `auto_upgrade_paused` (why that switch does not apply now: `market_removed` when its source marketplace is no longer registered, otherwise `disabled` when the extension is turned off; omitted otherwise),
 `market` (the id of the marketplace it upgrades from, also after that marketplace is removed; older hubs omit it),

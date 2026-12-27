@@ -534,13 +534,17 @@ The remaining Persona overrides serve specific launch paths (#31306):
   launch/helper boundaries fail closed if a stale token is present. An app-server without `thread/start` (JSON-RPC
   `-32601` before any thread is created) falls back to the local terminal route with these flags; an error or
   unsupported verification after a thread was created stops the start. Windows keeps its restricted-socket path.
-- **Effort fallback notice (`Notify`)**: a task start with explicit effort first sends
+- **Effort fallback note (`Notify`)**: a task start with explicit effort that can ask for approval first sends
   `codex_effort_fallback: notify`. If the shared daemon cannot prepare the effort, the node refuses with
-  `codex_effort_terminal` instead of silently switching routes; the hub posts the task-card notice explaining that
-  approvals and questions will use the terminal, then retries with `codex_effort_fallback: announced`, after which the
-  terminal fallback (with `-c model_reasoning_effort=...`) proceeds. Under `bypassPermissions` the hub announces up
-  front without a chat notice. This restriction applies before the notice is recorded, including direct terminal
-  starts that request an explicit effort; once announced, fallback is allowed.
+  `codex_effort_terminal` instead of silently switching routes, including for direct terminal starts; the hub retries
+  with `codex_effort_fallback: announced`, after which the terminal fallback (with `-c model_reasoning_effort=...`)
+  proceeds, and says once in the task card's reason line (for `agent_start`, which has no plan card, in its answer)
+  that approvals and questions use the terminal. The next attempt clears the line first, so a task moved to another
+  launcher does not keep it. No start adds a row to a conversation, and feed reads leave out the rows earlier hubs
+  stored. `plan` starts send no `codex_effort_fallback`, so the node falls back in the same call; `bypassPermissions`
+  sends `announced` up front. Neither is noted: Codex never asks for approval there. A read-only task in "Instructions
+  only" mode runs as `default` with `enforce_readonly`, keeps the launcher's approval policy and is noted.
+  Worker-spawned subagents are not noted either.
 - **Pose generation:** `scripts/assets/make_persona.py` uses `notify=[]` and `model_reasoning_effort=low` on
   `codex exec`. Neither has a dedicated flag. Unlike tool-free model runs, drawing needs the launcher's signed-in
   image tool and writable workspace; a replacement home would need to reproduce that setup.
@@ -580,7 +584,7 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   (an existing same-named shell variable wins; these words are not shell-expanded, so `$HOME` and `~` remain literal and cannot substitute values). pi's herdr-resume command `personad tab-start` shares this code without setting `HERDR_AGENT`.
 - **Match this request**: startup is synchronous. The node waits for the Codex thread to appear before replying, and returns that thread's session, so the App opens the actual Agents entry,
   not a separate "Starting" placeholder later replaced by another. Match a rollout in this directory started after launch (`session_meta` timestamp) whose first user message exactly matches what was sent.
-  During this wait `codexStarting` reserves the pane for this explicit start. Discovery leaves the pane for the start to identify.
+  During this wait `PaneBook.MarkStarting` reserves the pane for this explicit start. Discovery leaves the pane for the start to identify.
   The new tab first forgets every binding of its pane id, the node's and the pane an older session's record keeps (`forgetPane`, for every start's new
   tab): herdr numbers its workspaces again after its server restarts, so the id can be a closed tab's, and that session's binding, which the hub hands
   back, was taken for the pane's session until the thread was known. It was listed as this Codex, then left behind as an extra offline Codex row (#14682).
@@ -596,6 +600,7 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   followed by the last screen lines of that tab (falling back to the visible screen when the bottom rows are blank). If the launcher cannot run (command not found), fail as soon as a `personad codex-start:` line appears, without waiting the full timeout. codex-start's notes that it goes on after (the agent sandbox not wrapping the start) say `personad codex-start (note):` instead, so the Codex after them is not taken for a failure.
   If the terminal still reports Codex running, the error carries `agent_start_stalled`: the hub neither counts it as a broken launcher nor retries or reroutes the task automatically.
   **Not signed in**: Codex shows its sign-in screen in place of its input box when it has no login on that computer, and no wait gets past it. A start that sees that screen (with or without a first message) fails at the next look, presses no key on it, and answers `codex_not_logged_in` with the screen's last lines (`codexSignInScreen`, `codexNotLoggedIn`). The screen is known by a "Sign in with …" choice under the cursor ("Sign in with ChatGPT", "Sign in with Device Code"), not by its numbers or the other choices ("Provide your own API key" in older versions, "Sign in another way" in newer ones), and never while the input box is drawn. The hub words it in the user's language, naming the computer and the fix (run `codex login` in a terminal there), and launcher health records it as `auth` from its code, never as a stalled start (`docs/server/launcher-health.md`). The new tab is closed as below; if closing fails, the error keeps `codex_not_logged_in` and adds the cleanup's words.
+  **Hooks need review** (#44082): a fresh local Codex can also pause on its native "Hooks need review" prompt before the composer appears. Both startup waiters (`waitCodexBox` for prepared and no-message starts, and `waitCodexThread` for unprepared starts) check `screen.CodexHooksReview` (requiring the full heading and all three choices, never a generic footer alone) before answering any startup dialog, fail promptly with `agent_start_stalled` and a localized reason (`node-codex-start.hooks_review`), press no key, withhold any queued prompt, and run the normal failed-start tab and prepared-thread cleanup.
   Only after this wait returns a failure (including cancellation), the node closes the new pane to stop a Codex still waiting on a screen from later executing its queued prompt without a linked task.
   If that pane explicitly identifies a fresh thread, or its unique Codex writer holds the fresh rollout, cleanup also asks Codex to archive that thread natively after the pane closes (#11145). This removes an already-published orphan from the Agent list while retaining its transcript. A directory, title or matching first line never authorizes archive; adopted panes remain untouched. Native archive failure is retained with the failed-pane cleanup for retry.
   This uses the terminal's existing close operation instead of keeping a background start waiting indefinitely for a thread. The last screen lines remain in the error.
@@ -611,7 +616,7 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   It checks the sandbox returned by `thread/start` before resuming the thread. If Codex cannot confirm the necessary write
   access in the requested sandbox, the terminal fallback keeps the original launcher flags (#19996).
   On Orca, a new start of the stock `codex` launcher with no explicit Persona permission mode first reads `settings.getAgentLaunch` and inserts `agentDefaultArgs.codex` as literal argv before the normal model, effort and permission resolution. Alias and configured launchers, and every explicit Persona permission mode, keep their own launch configuration without reading those Orca defaults. Unavailable preferences, a custom Orca command or environment, incomplete quoting, newlines and shell-dependent arguments refuse the start with `codex_launch_preferences` before a terminal opens; Persona never writes Orca's launch settings on this path.
-  If the daemon cannot apply the effort, or the launcher's profile, provider, or isolated hooks require a terminal process, the start keeps the launcher settings and passes `-c model_reasoning_effort=...` after them, except that a task start with `codex_effort_fallback: notify` refuses with `codex_effort_terminal` first so the task card can announce that approvals and questions will use the terminal; after the notice the hub retries with `announced` and the terminal fallback proceeds. Under `bypassPermissions` the hub sends `announced` up front without a notice.
+  If the daemon cannot apply the effort, or the launcher's profile, provider, or isolated hooks require a terminal process, the start keeps the launcher settings and passes `-c model_reasoning_effort=...` after them, except that a task start with `codex_effort_fallback: notify` refuses with `codex_effort_terminal` first so the hub knows to note on the task card that approvals and questions use the terminal; the hub then retries with `announced` and the terminal fallback proceeds. `plan` starts omit the field and `bypassPermissions` sends `announced` up front, both without a note.
 - **Shell wrappers**: Persona exports `PERSONA_CODEX_START=1` before interactive shell startup for the effort probe, `personad codex-start`, and herdr restore of a Persona-started pane. An rc file that normally puts a wrapper ahead of the native CLI can check this variable while choosing its PATH. Persona preserves launcher functions and treats unrecognized scripts as opaque because they can select a different home, provider or profile.
 - **What a wrapper script may do** (#40293): when `codex` is a script (pnpm's and asdf's shims, a wrapper that loads an env file), the node reads it before
   a start and never runs it to find out. An ordinary session starts when the node can read all of the script and the ones it calls (shell, up to 64 KiB each, up to four deep) and every command and
@@ -802,6 +807,10 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
   rollout question from that turn. Persona can skip a native async question with a timestamp from the source.
   The manager records the skip for the machine, session, call and timestamp, even if a later scan changes the
   remaining question indices. Skipping removes the question from Persona. The question may still appear in Codex.
+  A skip also works on a card whose answer is queued or unconfirmed, or whose source can no longer be read (the
+  session ended or the manager restarted): the saved answer is dropped and never sent. It is refused only while a
+  delivery attempt for that answer is at the node, whose result then decides; ask again after it. A card that can
+  only be answered in the terminal offers no skip.
   A rollout-only blocking question needs the terminal's own controls for cancellation.
 - TRAE CLI shares rollout parsing (also recognizes AgentMessage / UserMessage in `history_mutation`) and screen parsing. The node determines the state from the terminal.
 - Implementation: the node scans live Codex and TRAE CLI sessions every second (`node/codexask_shim.go`; rollout reads only appended data, initially the last 8 MB). Whenever open cards change, send the complete list to the hub

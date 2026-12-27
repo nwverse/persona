@@ -46,6 +46,8 @@ var autohandoffConsentOnly = map[string]bool{
 	// projected empty; the standalone node package asks for machines:read and
 	// the node's files/macOS-privacy permissions through normal consent.
 	imessageExtensionID: true,
+	// The market package adds assistant tools absent from the built-in grant.
+	"weekly-review": true,
 }
 
 // realAutoHandoffHub registers one real standard built-in with the requested
@@ -62,25 +64,12 @@ func realAutoHandoffHub(t *testing.T, id string, optIn bool) (h *Manager, old *e
 	store := &marketTestStore{extensionStore: newExtensionStore()}
 	h.store = store
 	h.opts.Store = store
-	reg := extension.NewRegistry(h.extensions.root, h.store.(extension.Store), nil, h.build.Number)
-	reg.PlanGuard = h.guardExtensionPlan
-	reg.OnChange = h.extensions.changed
-	h.extensions.mu.Lock()
-	h.extensions.reg = reg
-	h.extensions.mu.Unlock()
-
 	raw, err := os.ReadFile(filepath.Join("../../extensions", id, "manifest.json"))
 	if err != nil {
 		t.Fatalf("read built-in manifest %s: %v", id, err)
 	}
 	desc := builtinext.StandardExtension{Module: id, Subcommand: id, Manifest: raw, AutoHandoff: optIn}
-	if err := h.addStandardBuiltin(reg, desc); err != nil {
-		t.Fatalf("register %s: %v", id, err)
-	}
-	ctx := t.Context()
-	if err := reg.Load(ctx); err != nil {
-		t.Fatalf("load %s: %v", id, err)
-	}
+	reg, ctx := restartWithBuiltin(t, h, id, desc), t.Context()
 	// Toggle once so the enabled default (or an enabled switch) is persisted
 	// with InstalledAt/UpdatedAt: an uninstalled shell is never auto-eligible.
 	if err := reg.SetEnabled(ctx, id, false, "test"); err != nil {
@@ -116,8 +105,8 @@ func realAutoHandoffHub(t *testing.T, id string, optIn bool) (h *Manager, old *e
 }
 
 // TestBuiltinAutoHandoffRealPublishedManifests runs the unattended policy
-// against the exact built-in and market manifests for all 14 published
-// extensions. Shape and eligibility must accept every slot; the two packages
+// against the exact built-in and market manifests for the published
+// extensions. Shape and eligibility must accept every slot; packages
 // that add consent dimensions must be diverted to owner confirmation.
 func TestBuiltinAutoHandoffRealPublishedManifests(t *testing.T) {
 	for _, id := range autohandoffMarketIDs {

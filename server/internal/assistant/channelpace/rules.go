@@ -51,7 +51,7 @@ func SameAskOccurrence(a *channel.Ask, ix proto.Interaction) bool {
 // question again (and the answers given before it are kept). Other ask kinds
 // record no per-question progress.
 func RewindLastAnswer(a *channel.Ask) {
-	if a.Kind != proto.IxQuestion || a.Step == 0 || a.Step > len(a.Questions) {
+	if a.Kind != proto.IxQuestion || a.Step <= 0 || a.Step > len(a.Questions) {
 		return
 	}
 	delete(a.Answers, a.Questions[a.Step-1].Question)
@@ -130,4 +130,14 @@ func FanOut(parent context.Context, ids []string, send func(ctx context.Context,
 // back (worth trying again).
 func Unreachable(err error) bool {
 	return errors.Is(err, bus.ErrOffline) || errors.Is(err, rpc.ErrClosed) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// ConnectedIM are the connected chat app channels among list that plugins contribute, each as fill returns it.
+func ConnectedIM(list []channel.View, fill func(channel.View) channel.View) (out []channel.View) {
+	for _, v := range list {
+		if v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.State == channel.StateConnected {
+			out = append(out, fill(v))
+		}
+	}
+	return out
 }

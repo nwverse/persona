@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -42,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
@@ -110,17 +112,11 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if s.storeFn.Load() != nil {
 		cfg = s.settings(ctx)
 	}
-	tools := prompts.WireToolsWithWorkspaceFork(toolNames, cfg.collaborationRolesOn(), cfg.workspaceCheckpointRewindOn())
-	for i := range tools {
-		switch {
-		case tools[i].Name == "task_plan" && s.poolsOn():
-			plan := prompts.TaskPlanWithPools(s.toolLanguage(ctx), cfg.collaborationRolesOn())
-			tools[i].Description, tools[i].InputSchema = plan.Description, plan.InputSchema
-		case tools[i].Name == "task_review" && coveredByTaskOn(cfg):
-			tr := prompts.TaskReviewTool(s.toolLanguage(ctx), true)
-			tools[i].Description, tools[i].InputSchema = tr.Description, tr.InputSchema
-		}
-	}
+	tools := prompts.WireAssistantTools(toolNames, prompts.AssistantWireToolOptions{
+		Lang: s.toolLanguage(ctx), CollaborationRoles: cfg.collaborationRolesOn(),
+		WorkspaceFork: cfg.workspaceCheckpointRewindOn(), ExecutionPools: s.poolsOn(),
+		CoveredByTask: coveredByTaskOn(cfg), ActiveMemoryRecall: memrecall.ActiveRecallEnabled(os.Getenv),
+	})
 	tools = append(tools, toolsNamed(actionbatchhost.Tools())...)
 	// The history importer's tools are listed while its module is in the build and switched on. The importer's own
 	// readiness is not a listing gate: a module that is on but not started yet still owns these names, and a call
@@ -232,7 +228,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	}
 	s.noteBackgroundToolProgress(ctx, call.SessionID, call.Name, args)
 	// A conversation that writes to other people never reads the private parts of a profile, whichever tool would
-	// give them (outward_reader.go).
+	// give them (guest.go).
 	result := proto.TextResult(outwardText(outward, res), false)
 	// #18709: while a verified owner correction sits in this conversation's relay queue, tell the model in a
 	// separate second text block to close out/yield the turn before more irreversible external writes. The first
@@ -431,7 +427,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			// which the meeting page shows.
 			return justMeNotice(s.lang(ctx)), nil
 		}
-		// The lock screen and the channels hear there is news, not what it is (health.go): decided once, for the push and
+		// The lock screen and the channels hear there is news, not what it is (info_use.go): decided once, for the push and
 		// its copies alike.
 		space, spaceKnown := s.selfSpace(ctx, self)
 		if !spaceKnown && self != "" {
@@ -855,7 +851,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if said, err := s.confirmReopenForResume(ctx, machine, self, pendingReopenTodo, am, c, resume, a.Text, approvalInput); err != nil || said != "" {
 				return said, err
 			}
-			ctx = ownerConfirmed(ctx)
+			ctx = outboundonce.WithOwnerConfirmed(ctx)
 			am, c, err = s.findAgentFor(ctx, machine, self, am.ID, c.SessionID, custody.ActionSend())
 			if err != nil {
 				return "", err
@@ -883,15 +879,15 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			desktop, summary = recipient.Desktop(am.Name, a.Effort, resumeNote, words, summary)
 		}
-		ownedFollowUp := a.Task == nil && resume == "" && s.ownedAgentFollowUp(ctx, machine, self, am, c)
-		internalDelegation := ownedFollowUp || desktop == nil && s.sameOwnerInternalAgentSend(ctx, machine, self, am, c)
+		ownedFollowUp := a.Task == nil && resume == "" && s.outboundGate().OwnFollowUp(ctx, machine, self, am.ID, c.SessionID)
+		internalDelegation := ownedFollowUp || desktop == nil && s.outboundGate().WorkspaceSend(ctx, machine, self, am.ID, c.SessionID)
 		if !internalDelegation {
-			if ok, outcome, err := s.confirmOutboundHandoff(ctx, machine, self, am.ID, c.SessionID, false, desktop, "agent_send", words, summary, approvalInput); err != nil {
+			if ok, outcome, err := s.outboundGate().ConfirmDesktop(ctx, machine, self, am.ID, c.SessionID, false, desktop, "agent_send", words, summary, approvalInput); err != nil {
 				rollbackResume()
 				return "", err
 			} else if !ok {
 				rollbackResume()
-				return outboundNotDone(outcome, "The user declined on the phone: nothing was sent to that agent.", "nothing was sent to that agent"), nil
+				return outboundonce.NotDone(outcome, "The user declined on the phone: nothing was sent to that agent.", "nothing was sent to that agent"), nil
 			}
 		}
 		// Approval may have waited while the target moved to another privacy space or runtime.
@@ -908,11 +904,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			rollbackResume()
 			return "", err
 		}
-		if ownedFollowUp && !s.ownedAgentFollowUp(ctx, machine, self, am, c) {
+		if ownedFollowUp && !s.outboundGate().OwnFollowUp(ctx, machine, self, am.ID, c.SessionID) {
 			rollbackResume()
 			return "", errors.New("the Agent's supervision or privacy space changed; nothing was sent")
 		}
-		if internalDelegation && !ownedFollowUp && !s.sameOwnerInternalAgentSend(ctx, machine, self, am, c) {
+		if internalDelegation && !ownedFollowUp && !s.outboundGate().WorkspaceSend(ctx, machine, self, am.ID, c.SessionID) {
 			rollbackResume()
 			return "", errors.New("the Agent's workspace or privacy space changed; nothing was sent")
 		}
@@ -1036,7 +1032,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if self != "" && !s.custodyAuthorize(rctx, machine, self, am.ID, c.SessionID, runSpace(c), custody.ActionModes()).Allows() {
 				return errors.New("the Agent's custody changed while updating effort; nothing was sent")
 			}
-			if (ownedFollowUp && !s.ownedAgentFollowUp(rctx, machine, self, am, c)) || (internalDelegation && !ownedFollowUp && !s.sameOwnerInternalAgentSend(rctx, machine, self, am, c)) {
+			if (ownedFollowUp && !s.outboundGate().OwnFollowUp(rctx, machine, self, am.ID, c.SessionID)) || (internalDelegation && !ownedFollowUp && !s.outboundGate().WorkspaceSend(rctx, machine, self, am.ID, c.SessionID)) {
 				return errors.New("the Agent's supervision, workspace, or privacy space changed while updating effort; nothing was sent")
 			}
 			return checkRecipient(rctx)
@@ -1354,6 +1350,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if !ok {
 			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
 		}
+		if preview != nil {
+			req := models.LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Host: a.Host}, EntryPoint: "agent_start", Lang: s.lang(ctx)}
+			if err := s.models().PipelineStageCompatibility(ctx, req, preview.Stages, am.ID, false, false); err != nil {
+				return "", fmt.Errorf("%w; no agent was started", err)
+			}
+		}
 		atts, err := cleanAttachments(a.Attachments)
 		if err == nil {
 			atts, err = s.checkAttachments(ctx, machine, self, atts)
@@ -1500,13 +1502,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if dispatch.spaceWorkspace() {
 				targetSpace = dispatch.Workspace.Space
 			}
-			if am.Kind != "hub" && s.targetSpaceAllowed(ctx, callerSpace, targetSpace) {
+			if am.Kind != "hub" && s.outboundGate().SpaceAllowed(ctx, callerSpace, targetSpace) {
 				target = am.ID
 			}
-			if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, target, "", false, name, a.Prompt, where+"\n\n"+a.Prompt, sharedelegation.WithoutSecretEnv(args)); err != nil {
+			if ok, outcome, err := s.outboundGate().ConfirmTo(ctx, machine, self, target, "", false, name, a.Prompt, where+"\n\n"+a.Prompt, sharedelegation.WithoutSecretEnv(args)); err != nil {
 				return "", err
 			} else if !ok {
-				return outboundNotDone(outcome, "The user declined on the phone: no agent was started.", "no agent was started"), nil
+				return outboundonce.NotDone(outcome, "The user declined on the phone: no agent was started.", "no agent was started"), nil
 			}
 		}
 		var res struct {
@@ -1748,7 +1750,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		sctx = context.WithValue(sctx, placementBindKey{}, decision)
 		start := func() error {
 			ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
-			return s.startWithCodexRouteNotice(sctx, task.ID, fit.Agent, params, func() error { return s.call(sctx, am.ID, DeviceSessionStart, params, &res) })
+			return s.startWithCodexRoute(task.ID, fit.Agent, params, func() error { return s.call(sctx, am.ID, DeviceSessionStart, params, &res) },
+				func() { note += " Note: Codex runs in a terminal; its approvals and questions wait there." })
 		}
 		err = start()
 		if reason, refused := s.ultracodeRefusal(ctx, err, params); refused {
@@ -2120,6 +2123,19 @@ type questions struct {
 	cards    decisionbrief.Book
 }
 
+// OwnQuestionOut: a card the conversation raised through the manager's own tools (ask_user, a confirmation) is out.
+// The snapshot puts it among the fleet's cards a moment later; one listed there already reads busy all the same.
+func (b *questions) OwnQuestionOut(machine, id string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, q := range b.m {
+		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decisionbrief.Intent) (func(), error) {
 	s.loadAskLater(ctx)
 	t, _ := s.todoNow(todo)
@@ -2372,13 +2388,11 @@ func (s *Service) pendingQuestions() []proto.Interaction {
 	s.questions.mu.Unlock()
 	// Prepared assistant approvals use the interaction queue so clarification
 	// can release the original tool without resolving the card.
-	s.fleet.mu.Lock()
-	for _, p := range s.fleet.interactions {
-		if p.prepared != nil {
-			out = append(out, p.ix)
+	for _, v := range s.fleet.activeCardViews() {
+		if v.HasPrepared() {
+			out = append(out, v.Ix())
 		}
 	}
-	s.fleet.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
 }
@@ -2405,13 +2419,9 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	if mine, err := s.workAnswer(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
-	s.fleet.mu.Lock()
-	prepared := s.fleet.interactions[a.InteractionID]
-	isPrepared := prepared != nil && prepared.prepared != nil
-	s.fleet.mu.Unlock()
-	if isPrepared {
+	if card, ok := s.fleet.cardView(a.InteractionID); ok && card.HasPrepared() {
 		if !r.Cancel {
-			s.ownerHeard(prepared.ix.SessionID)
+			s.ownerHeard(card.SessionID())
 		}
 		err := s.resolveAnswer(ctx, a.InteractionID, r, true, nil, nil)
 		return ActionResult{OK: err == nil}, err

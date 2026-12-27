@@ -333,3 +333,104 @@ test("fences stale onSelect completions against external setSelected and discard
   const statuses = ui.byRole("status").map((el) => el.textContent).filter(Boolean);
   assert.deepEqual(statuses, [], "stale onSelect failure must not leave a visible error banner");
 });
+
+test("destination picker normalizes underscore locales and falls back on blank or malformed tags", async () => {
+  const row = target("Design review", { updatedAt: new Date(Date.now() - 2 * 3_600_000).toISOString() });
+  const openTimeNode = async (locale) => {
+    const ui = fixture({
+      locale,
+      loadTargets: async () => ({ ok: true, targets: [row] }),
+      onSelect: async (t) => ({ ok: true, target: t }),
+    });
+    ui.trigger.fire("click");
+    await Promise.resolve();
+    const walk = (node) => node.tag === "time" ? node : node.children.map(walk).find(Boolean);
+    return walk(ui.section);
+  };
+
+  const zhHyphen = await openTimeNode("zh-CN");
+  const zhUnderscore = await openTimeNode("zh_CN");
+  assert.ok(zhUnderscore, "expected relative timestamp element for zh_CN");
+  assert.equal(zhUnderscore.textContent, zhHyphen.textContent);
+  assert.equal(zhUnderscore.title, zhHyphen.title);
+
+  const enHyphen = await openTimeNode("en-US");
+  const enUnderscore = await openTimeNode(" en_US ");
+  assert.ok(enUnderscore, "expected relative timestamp element for trimmed en_US");
+  assert.equal(enUnderscore.textContent, enHyphen.textContent);
+  assert.equal(enUnderscore.title, enHyphen.title);
+
+  for (const fallbackLocale of ["", "   ", "bad!locale", "en--US"]) {
+    const time = await openTimeNode(fallbackLocale);
+    assert.ok(time && time.textContent.length > 0 && time.title.length > 0, `expected fallback timestamp for ${JSON.stringify(fallbackLocale)}`);
+  }
+});
+
+test("setSelected unlocks in-flight choose immediately and stale completion does not unlock a newer pick", async () => {
+  const first = target("First chat");
+  const second = target("Second chat");
+  const third = target("Third chat");
+  const pending = [];
+
+  const ui = fixture({
+    selected: null,
+    loadTargets: async () => reply([first, second, third]),
+    onSelect: (chosen) => new Promise((resolve) => { pending.push({ chosen, resolve }); }),
+  });
+
+  // Start choosing `first`; picker is locked while onSelect(first) is pending.
+  ui.trigger.fire("click");
+  await Promise.resolve();
+  ui.byRole("option").find((el) => el.getAttribute("aria-label").startsWith(first.label)).fire("click");
+  assert.equal(pending.length, 1);
+  assert.equal(ui.trigger.getAttribute("aria-disabled"), "true");
+
+  // External setSelected supersedes `first` and must release the lock immediately, even before onSelect(first) settles.
+  ui.setSelected(second);
+  assert.equal(ui.trigger.title, second.label);
+  assert.equal(ui.trigger.getAttribute("aria-disabled"), null, "setSelected must clear aria-disabled immediately");
+
+  // User opens the picker right away and starts choosing `third` while `first` is still in flight.
+  const panel = ui.byClass("destination-panel");
+  ui.trigger.fire("click");
+  await Promise.resolve();
+  assert.equal(panel.hidden, false, "picker must open immediately after setSelected supersedes an in-flight pick");
+  ui.byRole("option").find((el) => el.getAttribute("aria-label").startsWith(third.label)).fire("click");
+  assert.equal(pending.length, 2);
+  assert.equal(ui.trigger.getAttribute("aria-disabled"), "true");
+
+  // Stale first selection settles while `third` is still pending: must NOT clear selecting / aria-disabled.
+  pending[0].resolve({ ok: true, target: first });
+  await Promise.resolve();
+  assert.equal(ui.trigger.title, second.label, "stale first completion must not overwrite current selection");
+  assert.equal(ui.trigger.getAttribute("aria-disabled"), "true", "stale completion must not unlock an active newer pick");
+
+  // Attempting to open while `third` is still pending must stay blocked.
+  ui.trigger.fire("click");
+  await Promise.resolve();
+  assert.equal(panel.hidden, true, "picker must remain locked until the active pick finishes");
+
+  // Active `third` selection finally settles and unlocks cleanly.
+  pending[1].resolve({ ok: true, target: third });
+  await Promise.resolve();
+  assert.equal(ui.trigger.title, third.label);
+  assert.equal(ui.trigger.getAttribute("aria-disabled"), null);
+
+  // Stale error settlement after setSelected + new choose must neither unlock nor show an error banner.
+  ui.trigger.fire("click");
+  await Promise.resolve();
+  ui.byRole("option").find((el) => el.getAttribute("aria-label").startsWith(first.label)).fire("click");
+  ui.setSelected(second);
+  ui.trigger.fire("click");
+  await Promise.resolve();
+  ui.byRole("option").find((el) => el.getAttribute("aria-label").startsWith(third.label)).fire("click");
+  assert.equal(pending.length, 4);
+  pending[2].resolve({ ok: false, error: "Stale error" });
+  await Promise.resolve();
+  assert.equal(ui.trigger.getAttribute("aria-disabled"), "true");
+  assert.deepEqual(ui.byRole("status").map((el) => el.textContent).filter(Boolean), []);
+  pending[3].resolve({ ok: true, target: third });
+  await Promise.resolve();
+  assert.equal(ui.trigger.title, third.label);
+  assert.equal(ui.trigger.getAttribute("aria-disabled"), null);
+});

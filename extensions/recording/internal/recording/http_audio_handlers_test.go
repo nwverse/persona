@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/audioport"
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/capturelive"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
 )
 
@@ -49,6 +50,8 @@ type fakeAudioServer struct {
 	failAppends int
 	failSyncs   int
 	failPuts    int
+	failDeletes int
+	deleteCalls int
 	appendFault fakeAudioFault
 	syncFault   fakeAudioFault
 	putFault    fakeAudioFault
@@ -105,6 +108,11 @@ func writeFakeAudioErr(w http.ResponseWriter, f fakeAudioFault) {
 }
 
 func newFakeAudio(t *testing.T) (*fakeAudioServer, *audioport.Client) {
+	t.Helper()
+	return newFakeAudioWithPCM(t, nil)
+}
+
+func newFakeAudioWithPCM(t *testing.T, fill func([]byte)) (*fakeAudioServer, *audioport.Client) {
 	t.Helper()
 	f := &fakeAudioServer{}
 	mux := http.NewServeMux()
@@ -203,7 +211,7 @@ func newFakeAudio(t *testing.T) (*fakeAudioServer, *audioport.Client) {
 		if !auth(w, r) {
 			return
 		}
-		// Silence for the held span the read starts in, as the host answers: nothing at a hole.
+		// By default, silence for the held span the read starts in, as the host answers: nothing at a hole.
 		from, _ := strconv.ParseInt(r.URL.Query().Get("from"), 10, 64)
 		most, _ := strconv.ParseInt(r.URL.Query().Get("max_bytes"), 10, 64)
 		f.mu.Lock()
@@ -219,7 +227,11 @@ func newFakeAudio(t *testing.T) (*fakeAudioServer, *audioport.Client) {
 		w.Header().Set("X-Audio-Next", strconv.FormatInt(next, 10))
 		w.Header().Set("X-Audio-EOF", strconv.FormatBool(eof))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(make([]byte, 2*(next-from)))
+		pcm := make([]byte, 2*(next-from))
+		if fill != nil {
+			fill(pcm)
+		}
+		_, _ = w.Write(pcm)
 	})
 	mux.HandleFunc("/audio/final", func(w http.ResponseWriter, r *http.Request) {
 		if !auth(w, r) {
@@ -228,6 +240,21 @@ func newFakeAudio(t *testing.T) (*fakeAudioServer, *audioport.Client) {
 		f.mu.Lock()
 		f.final = true
 		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("/audio/delete", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.deleteCalls++
+		if f.failDeletes > 0 {
+			f.failDeletes--
+			writeFakeAudioErr(w, fakeAudioFault{})
+			return
+		}
+		f.spans = nil
 		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 	})
 	// A unix socket path holds at most 108 bytes: t.TempDir() adds the (sub)test name and the runner's temp number,
@@ -581,6 +608,10 @@ func TestAudioSocketResumeGapsSeekTimelineAndReplacement(t *testing.T) {
 	app, fa := newAudioApp(t, docs)
 	fa.spans = [][2]int64{{0, 16000}, {32000, 48000}}
 	fa.confirmed = 48000
+	var err error
+	if app.capture, err = capturelive.New(capturelive.WithToken("t"), capturelive.WithDocWriter(docs)); err != nil {
+		t.Fatal(err)
+	}
 	srv := startAudioServer(t, app)
 
 	p := dialAudioWS(t, srv, audioTestID)

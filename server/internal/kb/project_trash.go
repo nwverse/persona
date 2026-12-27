@@ -73,11 +73,26 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 		return TrashEntry{}, fmt.Errorf("%s: %w", slug, ErrNotFound)
 	}
 	entry := TrashEntry{Kind: KindProject, Slug: p.Slug, Name: p.Name, DeletedAt: now.UTC()}
+	byTarget := map[string][]string{}
 	for _, other := range st.Projects() {
-		if other.MergedInto == p.Slug {
-			entry.Merged = append(entry.Merged, other.Slug)
+		if other.MergedInto != "" && other.Slug != p.Slug {
+			byTarget[other.MergedInto] = append(byTarget[other.MergedInto], other.Slug)
 		}
 	}
+	seenMerged := map[string]bool{p.Slug: true}
+	for queue := []string{p.Slug}; len(queue) > 0; {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, child := range byTarget[cur] {
+			if seenMerged[child] {
+				continue
+			}
+			seenMerged[child] = true
+			entry.Merged = append(entry.Merged, child)
+			queue = append(queue, child)
+		}
+	}
+	sort.Strings(entry.Merged)
 	if err := os.MkdirAll(filepath.Join(st.Dir, trashDirName), 0o755); err != nil {
 		return TrashEntry{}, err
 	}
@@ -117,6 +132,11 @@ func (e *Engine) DeleteProject(slug string, now time.Time) (TrashEntry, error) {
 			_ = os.Rename(moved[i][1], moved[i][0])
 		}
 		_ = os.RemoveAll(st.trashPath(entry.ID))
+	} else {
+		// Advance versions under metaMu as soon as the directory leaves projects/ so even a later
+		// cleanup error cannot hide the removal from entry-count snapshots.
+		st.bumpMutationVersion()
+		st.bumpCountsVersion()
 	}
 	st.metaMu.Unlock()
 	if err != nil {
@@ -220,8 +240,12 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 	if err == nil {
 		err = os.RemoveAll(st.path(KindProject, entry.Slug))
 	}
+	restoredDir := false
 	if err == nil {
 		err = os.Rename(st.trashPath(id, "project"), st.path(KindProject, entry.Slug))
+		if err == nil {
+			restoredDir = true
+		}
 	}
 	for _, m := range entry.Merged {
 		if err == nil {
@@ -231,6 +255,12 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 	}
 	if err == nil && len(stray) > 0 {
 		err = appendLogFile(st.path(KindProject, entry.Slug, "log.md"), stray)
+	}
+	if restoredDir {
+		// Advance versions under metaMu as soon as the directory re-enters projects/ so even a later
+		// step error cannot leave entry-count snapshots stale.
+		st.bumpMutationVersion()
+		st.bumpCountsVersion()
 	}
 	st.mu.Unlock()
 	st.metaMu.Unlock()
@@ -271,7 +301,7 @@ func (e *Engine) RestoreProject(id string) (TrashEntry, error) {
 }
 
 func appendLogFile(path string, raw []byte) error {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

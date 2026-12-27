@@ -1,5 +1,15 @@
 # Lessons: hub / node and networking
 
+## `FOR UPDATE` locks no row that is not there yet (2026-12-27, #44300)
+
+`mergeLarkSyncIndex` read the stored rows with `SELECT … FOR UPDATE`, merged in Go and wrote with `ON CONFLICT DO UPDATE`.
+Two transactions adding the same new key both read nothing. The second then waited on the insert and replaced the first
+one's row, so its source was lost, and an older revision could go over a newer one. When a merge happens outside SQL,
+insert the missing rows first (`INSERT … ON CONFLICT DO NOTHING RETURNING`, in key order), then lock and merge: the second
+transaction waits at the insert and reads what the first wrote. Insert in one fixed order, or overlapping writers deadlock.
+Test it with a second transaction that `pg_blocking_pids` shows waiting, not with goroutines that may never meet
+(`TestLarkSyncIndexMergesConcurrentNewKeys`, `TestLarkSyncIndexOverlappingCommits`).
+
 ## Compare a thing with the last list that showed it, not with the last list (2026-12-25, #41280)
 
 To notice that a workspace got another name at its computer, the list before and the new one look enough. They are not
@@ -1032,6 +1042,11 @@ registered. A manager that connects in between reaches nobody. Compare again aft
 connection was last told so that only a real difference is sent. Read the state inside the merged push, not when the
 change is noticed, and never let two pushes overlap: otherwise an older list can go out last. State that ends by a clock,
 such as the held module flags, needs its own trigger because no bus event marks its end.
+
+Pushing a list also makes a bad one stick. `features()` cannot say that it failed: without the database it takes the
+built-in assistant for the default manager and leaves flags out. A client that only had its hello kept a good list through
+that. Push only a list `healthstatus.GoodList` trusts, and otherwise try again, since no event says that the database is
+back. List the inputs too: a machine's manager counts for the features every manager must have, so a move is a change.
 
 ## Authority handover must include the trusted keeper roster (#5228)
 

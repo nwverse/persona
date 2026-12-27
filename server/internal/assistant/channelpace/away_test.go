@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -36,6 +37,11 @@ type askChat struct {
 	sending   func()          // happens while a question's text is on its way
 	lost      func()          // happens after an answer got through, whose receipt is lost
 	over      map[string]bool // the cards that ended, by id
+	buttons   bool            // it draws buttons
+	refuses   error           // how sending buttons fails
+	cards     []sentCard      // the messages with buttons it was sent
+	edits     []string        // how they were changed
+	texts     []string        // what it was sent without buttons
 }
 
 func (c *askChat) LoadState(context.Context)                {}
@@ -60,14 +66,38 @@ func (c *askChat) PendingIDs(context.Context) map[string]time.Time {
 	}
 	return up
 }
-func (c *askChat) Send(context.Context, string, string, string, string, string) error {
+func (c *askChat) Send(_ context.Context, _, _, text, _, _ string) error {
 	c.sent++
+	c.texts = append(c.texts, text)
 	if during := c.sending; during != nil {
 		c.sending = nil
 		during()
 	}
 	return nil
 }
+
+// The chat as a channel with buttons, when buttons is set.
+func (c *askChat) DrawsButtons(context.Context, string) bool  { return c.buttons }
+func (c *askChat) CardRules(proto.Interaction) (bool, string) { return false, "extension.ui" }
+func (c *askChat) EditCard(_, messageID, text string)         { c.edits = append(c.edits, messageID+": "+text) }
+func (c *askChat) SendCard(_ context.Context, _, ref, text, _ string, ask *wire.ChannelAsk) (string, error) {
+	c.sent++
+	if during := c.sending; during != nil {
+		c.sending = nil
+		during()
+	}
+	if c.refuses != nil {
+		return "", c.refuses
+	}
+	c.cards = append(c.cards, sentCard{ref, text, ask})
+	return fmt.Sprintf("m%d", len(c.cards)), nil
+}
+
+type sentCard struct {
+	ref, text string
+	ask       *wire.ChannelAsk
+}
+
 func (c *askChat) ResolveAt(_ context.Context, _, id string, r proto.Resolution, _ string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	if c.meanwhile != nil {
 		c.meanwhile()
@@ -150,7 +180,7 @@ func TestTextAskWhileItsCardIsPutAway(t *testing.T) {
 				chat.pending[ix.ID] = ix.CreatedAt
 				delete(chat.away, ix.ID)
 			}
-			end := func(ix proto.Interaction) { channelpace.InteractionEnded(ctx, chat, ix, false) }
+			end := func(ix proto.Interaction) { channelpace.InteractionEnded(ctx, chat, ix, "", false) }
 			away := func() {
 				delete(chat.pending, ix.ID)
 				chat.away[ix.ID] = true
@@ -340,7 +370,7 @@ func TestRapidRepliesWhileCardsComeAndGo(t *testing.T) {
 			case step == "end" && c.state == "up":
 				delete(chat.pending, c.ix.ID)
 				inChat := rapid.Bool().Draw(rt, "the owner wrote there")
-				channelpace.InteractionEnded(ctx, chat, c.ix, inChat)
+				channelpace.InteractionEnded(ctx, chat, c.ix, "", inChat)
 				c.state = "none"
 				asked = slices.DeleteFunc(asked, func(x *card) bool { return x == c })
 				if !inChat || len(asked) > 0 {
@@ -507,7 +537,7 @@ func TestLateRepliesToSeveralEndedQuestions(t *testing.T) {
 					delete(chat.pending, card.ID)
 					switch what {
 					case "ends", "withdrawn":
-						channelpace.InteractionEnded(t.Context(), chat, *card, what == "withdrawn")
+						channelpace.InteractionEnded(t.Context(), chat, *card, "", what == "withdrawn")
 					case "away":
 						chat.away[card.ID] = true
 						channelpace.InteractionAway(t.Context(), chat, *card)
@@ -543,7 +573,7 @@ func TestLateReplyToAQuestionThatOvertookItsText(t *testing.T) {
 		"it ends meanwhile": func(chat *askChat) {
 			delete(chat.pending, second.ID)
 			chat.over[second.ID] = true
-			channelpace.InteractionEnded(t.Context(), chat, second, false)
+			channelpace.InteractionEnded(t.Context(), chat, second, "", false)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -563,7 +593,7 @@ func TestLateReplyToAQuestionThatOvertookItsText(t *testing.T) {
 			channelpace.AskInChannel(t.Context(), chat, "chat", second)
 			if overtaken {
 				delete(chat.pending, second.ID)
-				channelpace.InteractionEnded(t.Context(), chat, second, false)
+				channelpace.InteractionEnded(t.Context(), chat, second, "", false)
 			}
 			for i, want := range [][]string{nil, {"ix_1 allow"}} {
 				chat.now = chat.now.Add(time.Second)
@@ -580,7 +610,7 @@ func TestAnswerSentAgainAfterItsReceiptWasLost(t *testing.T) {
 	ix := proto.Interaction{ID: "ix_1", Kind: proto.IxPermission, CreatedAt: rapidEpoch}
 	chat := &askChat{now: rapidEpoch, pending: map[string]time.Time{ix.ID: rapidEpoch}, away: map[string]bool{}}
 	channelpace.AskInChannel(t.Context(), chat, "chat", ix)
-	chat.lost = func() { channelpace.InteractionEnded(t.Context(), chat, ix, false) }
+	chat.lost = func() { channelpace.InteractionEnded(t.Context(), chat, ix, "", false) }
 	for i, lost := range []bool{true, false} {
 		chat.now = chat.now.Add(time.Second)
 		handled, err := channelpace.AnswerAsk(t.Context(), chat, channelpace.NewBinding("chat", "", 0, 0, 0), channel.Message{Text: "allow"}, "allow", "", func(string) {}, nil)

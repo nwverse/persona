@@ -165,10 +165,14 @@ final class AppModel {
     }
     @ObservationIgnored private var machineStore: [Machine] = []
     private var managerComputerNamesByGroup: [String: ManagerComputerNames] = [:]
+    /// Paired computer names for `group`'s hub, updating when a computer is renamed.
+    func managerComputerNames(for group: String) -> ManagerComputerNames {
+        managerComputerNamesByGroup[group] ?? .init()
+    }
     /// Assistant views use the paired names from their hub and update when a computer is renamed.
     var managerComputerNames: ManagerComputerNames {
         guard let group = hub?.group else { return .init() }
-        return managerComputerNamesByGroup[group] ?? .init()
+        return managerComputerNames(for: group)
     }
     /// Moves on each heartbeat: what `lastSeen(_:)` observes instead of `machines`.
     private var machineHeartbeat = 0
@@ -2308,6 +2312,12 @@ final class AppModel {
         interactions.values.sorted { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
     }
 
+    /// Pending interactions confirmed by the hub during this process (live events or `GET /api/v1/interactions`),
+    /// excluding unverified cards restored from the disk snapshot on launch.
+    var livePendingInteractions: [Interaction] {
+        pendingInteractions.filter { interactionSourceObservedAt[$0.uid] != nil }
+    }
+
     /// One request wherever cards are aggregated. `pendingInteractions` also retains display copies for conversations.
     var aggregatePendingInteractions: [Interaction] { pendingInteractions.filter { !$0.isDisplayMirror } }
 
@@ -3104,9 +3114,6 @@ final class AppModel {
 
     /// Change only the main conversation's relay policy. Apply it to the transcript after this hub confirms the write.
     func setRoutineRelayReplies(_ on: Bool) async {
-        #if os(iOS)
-        guard mainBackgroundFolded else { return }
-        #endif
         guard let api, let current = assistantConfig?.foldRoutineRelayReplies, current != on else { return }
         do {
             let state = try await api.setAssistant(APIClient.AssistantConfigBody(foldRoutineRelayReplies: on))
@@ -3990,6 +3997,10 @@ final class AppModel {
                     link.sidebarTotals.identifyDefault(id)
                 }
             }
+            if managerRosters != oldValue {
+                let waiting = legacyWaitingAgentsByGroup()
+                if waiting != assistantWaitingByGroup { assistantWaitingByGroup = waiting }
+            }
             refreshHealthRelays()
         }
     }
@@ -4006,9 +4017,14 @@ final class AppModel {
     /// the hub told none for is not in it. Apart from `managerRosters`, which every page that names a manager reads: these
     /// move with every change of an inbox, and only the switcher shows them.
     var inboxNeedsYou: [String: [String: Int]] = [:]
-    /// The agents waiting for the user at each assistant of the hub-level group's hub, by manager id
+    /// The agents waiting for the user at each assistant of each hub group, by group then manager id
     /// (`AssistantBadges.waiting`): counted with the tab badges, set only when a number changes.
-    private(set) var assistantWaiting: [String: Int] = [:]
+    private(set) var assistantWaitingByGroup: [String: [String: Int]] = [:]
+    /// The agents waiting for the user at each assistant of the hub-level group's hub, by manager id.
+    var assistantWaiting: [String: Int] {
+        guard let group = hub?.group else { return [:] }
+        return assistantWaitingByGroup[group] ?? [:]
+    }
     /// The hub-level hub's sessions in Needs You, every assistant's, as last read from a hub with bounded lists
     /// (`readNeedsYou`); nil until read, or where the app's own lists are whole.
     @ObservationIgnored private(set) var needsYou: (group: String, rows: [Session])?
@@ -4464,8 +4480,16 @@ final class AppModel {
             let store = chat(key)
             guard store.acceptsClearBoundary(res.span) else { return }
             let isFallback = res.fallback == true
-            let gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
-            store.recordTimelineEntries(res.timelineEntries)
+            let gap: ChatStore.Gap
+            if needsFreshTimelineMeta && !store.items.isEmpty {
+                // Keep the restored snapshot visible while fetching, then replace wholesale so old and new fold groupings never mix.
+                replaceBatch(store, items: res.items, hasMore: res.hasMore, span: res.span, fallback: isFallback)
+                store.recordTimelineEntries(res.timelineEntries, replace: true)
+                gap = .none
+            } else {
+                gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
+                store.recordTimelineEntries(res.timelineEntries)
+            }
             store.applyBranchOverlay(items: res.items, tailBranches: res.tailBranches)
             store.setRetryingItems(false)
             if !isFallback {
@@ -5073,6 +5097,8 @@ final class AppModel {
                             updated.terminalOnly = ix.terminalOnly
                             updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
+                            updated.requiresReview = ix.requiresReview
+                            if let card = ix.card { updated.card = card }
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
                     }
@@ -5523,6 +5549,16 @@ final class AppModel {
         !ix.isDisplayMirror && Delegated.announces(ix, replacing: previous)
     }
 
+    /// The copies of a hub's features kept outside its link, from a hello or the `features_changed` that replaces it.
+    private func readFeatures(_ features: Set<String>, group: String, isHub: Bool) {
+        // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
+        ModuleState.shared.heard(features, from: group, isHub: isHub)
+        agentSwitch.updateHubFeatures(group, features: features)
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        if isHub { SidebarNavigationController.shared.noteHubFeatures(features, authoritative: true) }
+        #endif
+    }
+
     func handle(_ ev: ServerEvent, group: String) {
         #if DEBUG || PERF_SIGNPOST
         PerfTrace.push(Self.perfName(ev))
@@ -5546,9 +5582,7 @@ final class AppModel {
             #endif
             countsHello(hello, group: group)
             if let link = link(group), !link.isDemo { Task { await link.agentsDisplay.refresh() } }
-            // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
-            ModuleState.shared.heard(Set(hello.features), from: group, isHub: isHub)
-            agentSwitch.updateHubFeatures(group, features: Set(hello.features))
+            readFeatures(Set(hello.features), group: group, isHub: isHub)
             if isHub { RecordingModule.tellSurfaces() } // the watch, the widgets and the control follow the recording module too (#15214)
             #if os(iOS)
             if let link = link(group) {
@@ -5609,7 +5643,7 @@ final class AppModel {
             }
             #endif
             Task { await refreshInAppTunnel(group) }
-            let rosterRead = Task { await refreshManagerRoster(group) }
+            let rosterRead = scheduleManagerRosterRefresh(group)
             // Back on the hub: an install that moved on while the connection was down shows where it is now (#3307).
             if isHub, Set(hello.features).hasExtensionFeature("operations") {
                 Task {
@@ -5650,6 +5684,14 @@ final class AppModel {
             }
             // Marks the last socket may have swallowed, or an HTTP request that failed, go again over this one.
             for key in seenOutbox.unanswered(group: group, at: Date()) { deliverSeen(key) }
+        case .featuresChanged(let features, let owner):
+            // The socket stayed up: only what follows from the features changes, nothing a screen reads on a hello.
+            guard link(group)?.featuresChanged(features, uiPlacementsOwner: owner) == true else { return }
+            #if os(iOS)
+            if isHub { refreshSavedPromptPlacements() }
+            #endif
+            readFeatures(Set(features), group: group, isHub: isHub)
+            refoldSides()
         case .counts(let message):
             if let link = link(group), let key = countsKey(for: link), navigationCounts.receive(message, from: key) {
                 countBadges()
@@ -5810,7 +5852,7 @@ final class AppModel {
             // Settings › Managers reads the roster again (ManagersView watches this).
             if isHub { managersRevision += 1 }
             if isHub { textLookup.refresh() }
-            Task { await refreshManagerRoster(group) }
+            scheduleManagerRosterRefresh(group)
         case .directions:
             // The direction tree changed (#4352): read it again. Its answer is the default manager's alone, so another
             // manager's page keeps what GET leaders gave it (docs/assistant/managers.md "Clients").
@@ -6123,6 +6165,7 @@ final class AppModel {
         case .assistantPages: "assistant_pages"
         case .navigation: "navigation"
         case .uiPlacementsChanged: UIPlacementHello.invalidationType
+        case .featuresChanged: UIPlacementHello.featuresChangedType
         case .assistantFeed: "assistant_feed"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
@@ -8192,6 +8235,7 @@ final class AppModel {
         }
         machines = allMachines
         sessionsByMachine = Dictionary(grouping: allSessions.filter { $0.deleted != true }, by: \.machineRef)
+        interactionSourceObservedAt = [:]
         interactions = Dictionary(allInteractions.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         assistantConfig = heldAssistant(hub?.group ?? "")
         _ = keepingUndeletedConversations(allSessions)
@@ -8457,8 +8501,8 @@ final class AppModel {
     func countBadges() {
         let b = resolvedTabBadges()
         if b != badges { badges = b }
-        let waiting = legacyWaitingAgents()
-        if waiting != assistantWaiting { assistantWaiting = waiting }
+        let waiting = legacyWaitingAgentsByGroup()
+        if waiting != assistantWaitingByGroup { assistantWaitingByGroup = waiting }
         if !watchingMutes { watchingMutes = true; watchMutes() }
     }
 
@@ -8941,7 +8985,7 @@ final class AppModel {
         // The assistant's settings too, once read: one changed on another device (Show Scheduled Task Chats, #8324)
         // shows here when the user comes back.
         if assistantConfig != nil { Task { await refreshAssistant() } }
-        for link in links { Task { await refreshManagerRoster(link.group) } }
+        for link in links { scheduleManagerRosterRefresh(link.group) }
         for link in links { if let api = self.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
         Task {
             let writes = muteWrites, saves = notifyPrefsWrites

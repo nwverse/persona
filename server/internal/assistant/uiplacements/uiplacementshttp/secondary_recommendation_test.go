@@ -41,11 +41,13 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/agents.row-menu", `
 			core/agents.row-seen=more core/agents.row-promote-unread=hidden core/agents.row-attach=more core/agents.row-open-spatial=more
 			core/agents.row-open-split=more core/agents.row-pin=more core/agents.row-select=hidden core/agents.row-rename=more core/agents.row-mute=more
+			core/agents.row-snooze=hidden
 			core/agents.row-hand-off=more core/agents.row-link-todo=more core/agents.row-unlink-todo=more
 			core/agents.row-move-direction=more core/agents.row-copy-folder=more core/agents.row-copy-resume=more
 			core/agents.row-archive=more core/agents.row-close=more core/agents.row-delete=more`, ""},
 		{"core/agents.worktree-actions", `
 			core/agents.worktree-open=more core/agents.worktree-new-agent=more core/agents.worktree-new-child=more
+			core/agents.worktree-project-groups=hidden
 			core/agents.worktree-rename=more core/agents.worktree-copy-name=more core/agents.worktree-copy-path=more
 			core/agents.worktree-parent=more core/agents.worktree-close=more core/agents.worktree-delete=more
 			core/agents.worktree-close-space=more`, ""},
@@ -215,7 +217,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 		{
 			region: "core/agents.worktree-actions",
 			android: `
-				worktree-new-child=more worktree-rename=more worktree-copy-name=more worktree-copy-path=more
+				worktree-new-child=more worktree-project-groups=hidden worktree-rename=more worktree-copy-name=more worktree-copy-path=more
 				worktree-delete=more`,
 			harmony: `
 				worktree-open=more worktree-new-agent=more worktree-new-child=more worktree-rename=more

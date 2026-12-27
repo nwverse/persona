@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -115,52 +116,29 @@ func (n *Node) drivenAgentsWhileDown(kind string) []host.Agent {
 	return kept
 }
 
-func withoutPane(agents []host.Agent, pane string) []host.Agent {
-	return slices.DeleteFunc(slices.Clone(agents), func(a host.Agent) bool { return a.PaneID == pane })
+func (n *Node) forgetPaneAgentsLocked(pane, kind string) (ended *panes.Wait, seq uint64) {
+	panes.ForgetAgents(n.agents, &n.onAgentsList, n.hostAgents, pane, kind)
+	panes.ForgetAliases(n.idAlias, pane, func(a paneAlias) string { return a.pane })
+	return n.panes.Evict(n.paneGrantsLocked(), pane), panes.CommitFence(&n.hostAgentsSeq, &n.agentsGen, &n.agentsCommitted, n.nextHostSnapSeqLocked, kind)
 }
 
-func (n *Node) evictHerdrPane(h *herdrHost, pane string) {
+func (n *Node) evictHerdrPane(h *herdrHost, pane string) *panes.Wait {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	h.NamedSessions().EvictPane(pane)
-	if agents, ok := n.hostAgents[host.Herdr]; ok {
-		n.hostAgents[host.Herdr] = withoutPane(agents, pane)
-	}
-	if raw := n.hostAgyRaw[host.Herdr]; raw != nil {
-		delete(raw, pane)
-	}
+	ended, seq := n.forgetPaneAgentsLocked(pane, host.Herdr)
+	delete(n.hostAgyRaw[host.Herdr], pane)
 	if l, ok := n.layouts[host.Herdr]; ok {
-		l.panes = withoutPane(l.panes, pane)
+		l.panes = panes.WithoutPane(l.panes, pane)
 		l.paneIndex = maps.Clone(l.paneIndex)
 		delete(l.paneIndex, pane)
 		n.layouts[host.Herdr] = l
 	}
-	for id, a := range n.agents {
-		if a.PaneID == pane {
-			delete(n.agents, id)
-			if n.onAgentsList[id] {
-				n.onAgentsList = maps.Clone(n.onAgentsList)
-				delete(n.onAgentsList, id)
-			}
-		}
-	}
-	n.panes.Forget(n.paneGrantsLocked(), pane)
-	for id, alias := range n.idAlias {
-		if alias.pane == pane {
-			delete(n.idAlias, id)
-		}
-	}
-	// Fence snapshots and merges already reading the old placement.
-	seq := n.nextHostSnapSeqLocked(host.Herdr)
-	if n.hostAgentsSeq == nil {
-		n.hostAgentsSeq = map[string]uint64{}
-	}
 	if n.hostLayoutSeq == nil {
 		n.hostLayoutSeq = map[string]uint64{}
 	}
-	n.hostAgentsSeq[host.Herdr], n.hostLayoutSeq[host.Herdr] = seq, seq
-	n.agentsGen++
-	n.agentsCommitted = n.agentsGen
+	n.hostLayoutSeq[host.Herdr] = seq
+	return ended
 }
 
 func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool, failed map[string]bool, proof *func() bool, only ...host.Host) error {
@@ -872,10 +850,10 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		if w != nil {
 			if ok {
 				n.mu.Lock()
-				w.herdr, w.titled = look.named, look.titled
+				w.NoteThreads(look.named, look.titled)
 				n.mu.Unlock()
 			}
-			m[w.id] = a
+			m[w.ID()] = a
 			continue
 		}
 		if !ok {
@@ -906,7 +884,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	}
 	for _, a := range unnamed {
 		n.mu.Lock()
-		starting := n.codexStarting[a.PaneID]
+		starting := n.panes.Starting(a.PaneID)
 		n.mu.Unlock()
 		if starting {
 			continue // a start of ours: its thread is not on disk yet, and an older one in the directory is not it
@@ -945,7 +923,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 	}
 	for _, a := range manual {
-		if n.codexStarting[a.PaneID] || n.state.isLoading() {
+		if n.panes.Starting(a.PaneID) || n.state.isLoading() {
 			continue // the app's start, or the manager's stored binding, has the identity for this pane
 		}
 		if bound := n.panes.Session(a.PaneID); bound != "" {
@@ -955,7 +933,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			continue
 		}
 		w := n.watchManualCodexLocked(a)
-		m[w.id] = a
+		m[w.ID()] = a
 		moved = append(moved, func() { n.saveManualCodexWait(w) })
 	}
 	// A pane that now runs another session than it did: rare, and the first thing to look at when a session drops off
@@ -1103,10 +1081,9 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			})
 		}
 	}
-	for pane, thread := range n.codexManual {
+	for pane, thread := range n.panes.Manuals() {
 		if m[thread].PaneID != pane {
-			delete(n.codexManual, pane)
-			n.panes.ReleaseIf(n.paneGrantsLocked(), pane, thread)
+			n.panes.DropManual(n.paneGrantsLocked(), pane)
 		}
 	}
 	for fallback, alias := range n.idAlias {

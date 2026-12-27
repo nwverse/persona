@@ -62,7 +62,7 @@ func (n *Node) assistantInterruptAt(id string, hubAt time.Time) error {
 	defer n.execution().Writes().Take(id)()
 	n.cancelAssistantRecovery(id)
 	if n.runtimeAssistant(id) {
-		return n.assistantInterruptRuntime(context.Background(), id)
+		return n.assistantInterruptRuntime(context.Background(), id, "user_interrupt", "assistant_stop")
 	}
 	n.mu.Lock()
 	p := n.processes.Session(id)
@@ -168,12 +168,11 @@ func (n *Node) retireAuthority(ok bool, p *assistantProc, keepRecovery bool) { /
 }
 
 // stopAtConnectionEnd ends the conversations ids, the warm spare, and any already-retired assistant process owned by
-// a node without a resident keeper, whose process exits once its connection has (`node --stdio`), and returns when
-// they have exited (stopAndWait). Each process leads its own group, so nothing else takes them down with the node: a
-// node the manager killed left them running beside the processes the next node started for the same conversations, the
-// old ones refused the assistant's tools by that node (mcpSession) and their background tasks reported lost while
-// still running (#4259). What they were running is still remembered (commitTasks), so the next node tells each
-// conversation.
+// a node without a resident keeper, whose process exits once its connection has (`node --stdio`), and returns when they
+// have exited and their runners are done (stopAndWait). Each process leads its own group, so nothing else takes them down
+// with the node: a node the manager killed left them running beside the processes the next node started for the same
+// conversations, the old ones refused the assistant's tools by that node (mcpSession) and their background tasks reported
+// lost while still running (#4259). What they were running is still remembered (commitTasks), so the next node tells each.
 func (n *Node) stopAtConnectionEnd(ids []string, spare *assistantProc) {
 	seen := map[*assistantProc]bool{}
 	var procs []*assistantProc
@@ -192,8 +191,8 @@ func (n *Node) stopAtConnectionEnd(ids []string, spare *assistantProc) {
 		}
 	}
 	add(spare)
-	// Retired processes (timed-out startup attempts, interrupted turns, replaced spares) have already been removed
-	// from the process directory / n.spare, but remain in liveAssistants until their process group has exited and been swept.
+	// Retired processes (timed-out startup attempts, interrupted turns, replaced spares) have left the process directory
+	// and n.spare, but stay in liveAssistants until their group is swept and their runner is done with its files.
 	liveAssistants.Range(func(k, _ any) bool {
 		if p := k.(*assistantProc); p.owner.Load() == n {
 			add(p)
@@ -244,13 +243,17 @@ func (p *assistantProc) stop() { p.stopOwned(false) }
 // Only a shutdown that wins the stop race for a registered, busy process
 // may leave restart evidence. Ordinary retirement and warm spares never do.
 func (p *assistantProc) stopOwned(restart bool) {
-	if p.stopped.Swap(true) {
+	var trace *nodeassistant.RunnerTrace
+	var pid int
+	if p.runner != nil {
+		trace, pid = &p.runner.trace, p.runner.childPID
+	}
+	id, _ := nodeassistant.ExitSnapshot(p)
+	if !nodeassistant.BeginStop(&p.stopped, id, p.cmd, restart, trace, pid) {
 		return
 	}
 	if n := p.owner.Load(); restart && n != nil && p.attributable() {
-		p.mu.Lock()
-		id, busy := p.id, p.busy
-		p.mu.Unlock()
+		id, busy := nodeassistant.ExitSnapshot(p)
 		if st, ok := n.state.get(id); busy && ok && id != "" && st.StopCause == proto.StopUnknown {
 			at := max(time.Now().UnixNano(), st.StopCauseAt+1)
 			if err := nodeassistant.QueueRestart(n.dir, id, st.StartedAt, st.StopCauseAt, at); err != nil {

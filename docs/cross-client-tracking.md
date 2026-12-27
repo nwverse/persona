@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
@@ -96,6 +97,27 @@
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
+
+### workspace-project-groups
+
+**Title:** Preserve native project groups when choosing an Agent workspace · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read the optional project group ID, display path and both host ranks from the workspace catalog.
+   - Use the group to find a project and to distinguish similar worktree targets. Keep pins and workspace identities intact.
+   - Offer project group management as a hidden worktree action. Read a fresh catalog and confirm the impact before deletion.
+2. **Impact**: People who group projects on their computer can find the same projects in Agents.
+3. **Rollout**: Older clients ignore the placement. Group management requires a successful list from a supporting host and explicit opt-in.
+4. **Client status**:
+   - **Server** (`shipped`): The node joins membership to the catalog and verifies group mutations against fresh host state.
+   - **Web** (`shipped`): By repo, workspace search and New Agent show groups. Worktree actions can open the group manager.
+   - **iOS** (`gap`): The workspace list shows individual projects without native group headings.
+   - **Android** (`shipped`): The Agents list and picker support group search. The worktree menu can open the group manager.
+   - **Harmony** (`gap`): The project directory still groups by project alone.
+5. **Exit bar**: All clients preserve native groups and target the selected workspace by identity.
+6. **Evidence**:
+   - Issues: [#43704](https://github.com/nwverse/persona/issues/43704), [#43899](https://github.com/nwverse/persona/issues/43899), [#44000](https://github.com/nwverse/persona/issues/44000)
+   - Paths: `server/internal/proto/workspaces.go`, `schema/wire/project-groups.schema.json`, `server/internal/proto/project_groups_gen.go`, `server/internal/node/agentexec/termhost/orcahost/project_groups.go`, `web/src/lib/workspace-projects.ts`, `android/core/domain/src/main/kotlin/persona/core/domain/sort/WorkspaceProject.kt`
 
 ### orca-bot-rows
 

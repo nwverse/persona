@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -372,6 +373,7 @@ type reportItem struct {
 }
 
 type reportBook struct {
+	stageLoading records.InventoryLoad
 	stageWriting sync.Mutex // serialize stage/delivery storage through todo publication
 	mu           sync.Mutex
 	sending      sync.Mutex             // serializes sendReports: a later timer must not take a batch while a post is still in flight
@@ -435,12 +437,12 @@ const reportStagesKey = db.TodoStagesKey
 
 // putStages keeps the tasks' stages through the gate of task supervision's writes (roundbind.Judging.Write): none
 // once stopped for good, whatever context the caller has (stopTasks).
-func (s *Service) putStages(ctx context.Context, stages map[string]todoStage) error {
+func (s *Service) putStages(ctx context.Context, id string, stages map[string]todoStage) error {
 	st := s.store()
 	if st == nil {
 		return nil
 	}
-	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return st.PutSetting(ctx, reportStagesKey, stages) })
+	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return records.SaveStage(ctx, st, id, stages, nil) })
 }
 
 // empty: st keeps nothing (its row can go).
@@ -765,21 +767,7 @@ func (st *todoStage) bindPR(pr string) bool {
 // other task's stage, PR and delivery.
 func (s *Service) loadStagesLocked(ctx context.Context) bool {
 	b := &s.reports
-	if b.loaded {
-		return true
-	}
-	stages := map[string]todoStage{}
-	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, reportStagesKey, &stages); err != nil {
-			s.logf("todo stages: %v", err)
-			return false
-		}
-		if stages == nil {
-			stages = map[string]todoStage{}
-		}
-	}
-	b.stages, b.loaded = stages, true
-	return true
+	return b.loaded || records.LoadStagesLocked(ctx, &b.stageLoading, &b.mu, &b.loaded, &b.stages, s.store(), s.logf)
 }
 
 // readonlyStage reads one persisted dispatch flag. A failed load must not
@@ -807,13 +795,9 @@ func (s *Service) todoStages(ctx context.Context) map[string]todoStage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.loadStagesLocked(ctx) {
-		return map[string]todoStage{}
+		return nil
 	}
-	out := make(map[string]todoStage, len(b.stages))
-	for k, v := range b.stages {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(b.stages)
 }
 
 // sendReports sends the changes noted since the last card: one card, the decisions first. Nothing goes out while the

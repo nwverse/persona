@@ -34,6 +34,7 @@ func webSidebarAgentsReleasedOrder() []assistantwire.UIPlacementID {
 		"core/navigation.sidebar-terminal",
 		"core/navigation.sidebar-agents-mark-all-seen",
 		"core/navigation.sidebar-agents-archives",
+		"core/navigation.sidebar-agents-snoozed",
 	}
 }
 
@@ -147,6 +148,7 @@ func navigationRegionDecls() []regionDecl {
 				webEntry("core/navigation.sidebar-terminal", pinned),
 				webEntry("core/navigation.sidebar-agents-archives", hidden).webPreAdoptionMount(pinned),
 				webEntry("core/navigation.sidebar-agents-mark-all-seen", hidden).webPreAdoptionMount(pinned),
+				webEntry("core/navigation.sidebar-agents-snoozed", hidden),
 			},
 		},
 		{
@@ -187,6 +189,15 @@ func navigationRegionDecls() []regionDecl {
 				webEntry("core/usage.task-outcomes.nature-filter", hidden),
 				webEntry("core/usage.task-outcomes.type-filter", hidden),
 				webEntry("core/usage.task-outcomes.open-detail", hidden),
+				webEntry("core/usage.task-outcomes.project", hidden),
+				webEntry("core/usage.task-outcomes.model", hidden),
+				webEntry("core/usage.task-outcomes.sort", hidden),
+				webEntry("core/usage.task-outcomes.focus", hidden),
+				webEntry("core/usage.task-outcomes.search", hidden),
+				webEntry("core/usage.task-outcomes.rework", hidden),
+				webEntry("core/usage.task-outcomes.order", hidden),
+				webEntry("core/usage.task-outcomes.reset", hidden),
+				webEntry("core/usage.task-outcomes.original", hidden),
 			},
 		},
 		{

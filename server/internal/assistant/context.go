@@ -338,7 +338,12 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	loc := zoneOf(cfg.Timezone)
 	out.Now = time.Now().In(loc)
 	out.Language = answerLanguage(s.hello(ctx).Locale)
-	cs.asked.Select(&out, machine, self, askSnapshotMax, isOutwardReader(ctx) || s.outwardReader(ctx, machine, self))
+	outward := isOutwardReader(ctx) || s.outwardReader(ctx, machine, self)
+	var inherited map[string]bool
+	if mainKnown && !outward && !main {
+		inherited = s.routineChecks(ctx).Select(ctx, machine, self, out.Asked)
+	}
+	cs.asked.SelectForRound(&out, machine, self, askSnapshotMax, outward, inherited)
 	recentConv := cmp.Or(self, scope)
 	if recentConv == "" && (main || mainKnown) {
 		recentConv = cfg.Main
@@ -434,19 +439,8 @@ func (s *Service) leaderDirectOn(ctx context.Context, id string) bool {
 		!s.isBackgroundSession(ctx, id) && !s.runsScheduledTask(ctx, id) && !s.isInboxSession(ctx, id)
 }
 
-// runsScheduledTask: session is a scheduled task's own conversation (Task.RunSessionID).
 func (s *Service) runsScheduledTask(ctx context.Context, session string) bool {
-	sc, err := s.schedule().LockedSchedule(ctx)
-	if err != nil {
-		return false
-	}
-	defer sc.Mu.Unlock()
-	for _, t := range sc.Tasks {
-		if t.RunSessionID == session {
-			return true
-		}
-	}
-	return false
+	return s.schedule().RunsScheduledTask(ctx, session)
 }
 
 const (
@@ -592,7 +586,7 @@ func (s *Service) ProfileChanged(ctx context.Context) {
 		s.mcpChanges.Notify()
 	}
 	s.models().InvalidateLauncherListCache("")
-	s.resumeSetupRelays(ctx, "", "", false)
+	s.resumeSetupRelays(ctx, "", "")
 	// A manager.json pin may have changed the supervision interval even though the saved settings did not.
 	s.rescheduleSupervision()
 }
@@ -668,7 +662,7 @@ func followingViews(items []InboxItem) []inboxread.FollowView {
 			t := *it.Handling.Since
 			since = &t
 		}
-		views = append(views, inboxread.NewFollowView(it.ID, it.Title, it.Where, it.Now, it.open(),
+		views = append(views, inboxread.NewFollowView(it.ID, it.Title, it.Where, it.Now, it.Open(),
 			it.Now == NowFollowUpAsk, it.Now == NowCheckDue, it.Follow, since))
 	}
 	return views
