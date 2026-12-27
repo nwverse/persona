@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -42,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
@@ -111,17 +113,11 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if s.storeFn.Load() != nil {
 		cfg = s.settings(ctx)
 	}
-	tools := prompts.WireToolsWithWorkspaceFork(toolNames, cfg.collaborationRolesOn(), cfg.workspaceCheckpointRewindOn())
-	for i := range tools {
-		switch {
-		case tools[i].Name == "task_plan" && s.poolsOn():
-			plan := prompts.TaskPlanWithPools(s.toolLanguage(ctx), cfg.collaborationRolesOn())
-			tools[i].Description, tools[i].InputSchema = plan.Description, plan.InputSchema
-		case tools[i].Name == "task_review" && coveredByTaskOn(cfg):
-			tr := prompts.TaskReviewTool(s.toolLanguage(ctx), true)
-			tools[i].Description, tools[i].InputSchema = tr.Description, tr.InputSchema
-		}
-	}
+	tools := prompts.WireAssistantTools(toolNames, prompts.AssistantWireToolOptions{
+		Lang: s.toolLanguage(ctx), CollaborationRoles: cfg.collaborationRolesOn(),
+		WorkspaceFork: cfg.workspaceCheckpointRewindOn(), ExecutionPools: s.poolsOn(),
+		CoveredByTask: coveredByTaskOn(cfg), ActiveMemoryRecall: memrecall.ActiveRecallEnabled(os.Getenv),
+	})
 	if s.knowledge.MemoryRetainConfigured() {
 		tools = append(tools, toolsNamed([]string{"memory_remember"})...)
 	}
