@@ -62,6 +62,11 @@
   change where a later photo has an earlier local time and an edit on a
   different report page. An incomplete scan cannot establish a missing day.
 
+- The base on a GitHub pull can differ from the live target ref (#45182).
+  Resolve the exact branch before comparing and check it again afterward.
+  A single-parent integration commit can be the last commit of a rebase.
+  Keep that scope distinct even if the reported totals happen to agree.
+
 - The GitHub comparison endpoint returns a diff from the common ancestor
   (#42487). Check that ancestor against the submitted review before using the
   files. Test a force push with a convincing patch, a renamed path reused by
@@ -108,10 +113,26 @@
   nested field replayed under an existing request ID. Existing work of
   unknown duration cannot imply free time for a new chore.
 
+- A grocery checklist can be continued with an explicit single batch
+  after the first page omitted that default (#45217). Normalize effective
+  quantities before computing the revision. Number the complete list before
+  paging so a pantry observation on the second page keeps its identity.
+
+- A Mealie ingredient's display text can already contain a rounded
+  quantity (#45190). Use the saved quantity and serving count, keep
+  different unit IDs separate and leave linked or unmeasured lines for
+  review. Include repeated names with different IDs in the test table.
+
 - Protect the stock actually allocated to future meals, including meals
   that already have a shortage (#44840). A meal using no stock after
   expiry has nothing to reserve. Test a scarce ingredient, daily use,
   two meals sharing stock and one occupied slot before saving the menu.
+
+- Compare a physical count to today's estimate before recording it
+  (#45195). A missing quantity and a counted zero are different. A matching
+  estimate from an older count can still need a fresh date. Test the
+  external decimal receipt separately from internal thousandths and reject
+  ambiguous amounts before reading an earlier request receipt.
 
 - A household preview copied through JSON loses the typed relation slices
   until `Base.Check` restores them (#42513). Check the copy before simulating
@@ -162,6 +183,16 @@
   date of the previous month using day zero in the reporting time zone. Test both sides
   of local midnight and count a date with records from two computers only once.
 
+- A Todoist project page can exceed 1 MiB even when the useful rows
+  are small (#45214). Read the page incrementally under the transport's
+  byte limit and check the response tail. Deduct the envelope and array
+  from the nesting budget when checking each task.
+
+- A Todoist parent and its last active child can appear on separate
+  pages (#45165). Link the complete project before selecting a branch
+  or counting leaf estimates. Test a moved task with a stable item count
+  and keep minute and day durations separate.
+
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
   Test the saved limits after a rejected call and a corrected retry in the same session.
@@ -169,6 +200,12 @@
 - A rolling ranking can name the wrong leader this month (#43020). Put a large usage record just
   before the first day in the reporting time zone and a different model on the first day.
   Check both rankings and keep the requested dates separate from what actually synced.
+
+- Meeting Times searches actual minutes and applies each person's local
+  calendar to that same interval (#45202). A working shift starting on
+  Monday can extend into Tuesday, but a Tuesday day off still excludes
+  those minutes. Compare the indexed result with a minute-by-minute day
+  and check a repeated hour on both sides of an offset transition.
 
 - A trip plan just outside a search date can still consume transfer time (#45124).
   Apply the connection allowance on the timeline before clipping to local hours.
