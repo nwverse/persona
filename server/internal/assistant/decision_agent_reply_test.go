@@ -101,9 +101,9 @@ func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
 
 // On a computer that reports its Agents' lines, a hook prompt waits for its line's judgement, the deadline default with it (#28478): the owner's typed line pauses the default, another sender's does not, and a prompt whose line never comes pauses it as before, so the owner's words are never taken for a script's.
 func TestHookPromptWaitsForItsLinesJudgement(t *testing.T) {
-	old := promptHoldFor
-	promptHoldFor = 400 * time.Millisecond
-	t.Cleanup(func() { promptHoldFor = old })
+	shorten(t, &promptHoldFor, 400*time.Millisecond)
+	shorten(t, &hookPromptSyncWait, 20*time.Millisecond) // no prompt reaches the transcript here: the hold starts after it
+	shorten(t, &hookPromptRetry, 5*time.Millisecond)
 	for _, tc := range []struct {
 		name         string
 		judged, mine bool // a line judged (NodeLines; its rule: ownerwords), the owner's
