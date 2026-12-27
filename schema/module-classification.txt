@@ -230,6 +230,7 @@ go server/internal/assistant/codexq core
 go server/internal/assistant/codexq/codexqtest core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
+go server/internal/assistant/conversation/archive core
 go server/internal/assistant/conversation/mainchat core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
@@ -619,6 +620,7 @@ go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/journey/integration core
 go server/internal/assistant/todo/projection core
 go server/internal/assistant/todo/projection/integration core
+go server/internal/assistant/todo/projection/needsyoutest core
 go server/internal/assistant/todo/projecttodo core
 go server/internal/assistant/todo/queuedplans core
 go server/internal/assistant/todo/roundread core
