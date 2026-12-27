@@ -864,8 +864,9 @@ type Candidate struct {
 	FromLedger      bool     // compiled from ledger-state.json (ResidentLedgerItem)
 	GuardrailExempt bool     // pure anti-misread guardrail exempt from sensitive eviction
 	HardReason      string   // user_confirmed | seed_hard | violation_promoted
-	ConfirmedBy     string   // user | seed | evidence_auto (projected from ResidentLedgerItem)
-	Origin          string   // ledger rule origin (projected from ResidentLedgerItem)
+	ConfirmedBy             string // user | seed | evidence_auto (projected from ResidentLedgerItem)
+	DirectEvidenceConfirmed bool   // hard rule backed by >=2 distinct days of strict direct user quotes
+	Origin                  string // ledger rule origin (projected from ResidentLedgerItem)
 	TraceKind       string   // ExitTraceItem.Kind hint: entry | ledger_rule | guardrail | portrait_claim
 
 	// v0.6 lineage penetration, MemoryClassV06, permission polarity, conflict ranking, and violation days (optional).
@@ -987,6 +988,9 @@ func (c Candidate) isWorkflowPolicy() bool {
 func (c Candidate) IsConfirmedHard() bool {
 	if !c.FromLedger || !c.Hard {
 		return false
+	}
+	if c.DirectEvidenceConfirmed {
+		return true
 	}
 	return entry.IsConfirmedHardLedger(entry.LedgerStatusHard, c.Origin, c.ConfirmedBy, c.HardReason, c.UserOwned)
 }
