@@ -188,7 +188,7 @@ func (e *Engine) trimPruned(r *Recording, now time.Time) (parts []string) {
 	if err != nil {
 		e.logf("recording %s: trim: %v", r.ID, err)
 	}
-	done := err == nil || errors.Is(err, errCitesUnread) // the transcript is gone, only images are left to look at again
+	done := err == nil || errors.Is(err, errImagesLeft)
 	if done && trimmed {
 		st.notify(KindRecording, string(r.ID), "metadata")
 		st.notify(KindRecording, string(r.ID), "messages")
