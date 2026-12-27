@@ -187,3 +187,124 @@ func TestAutoArchivableDesktopSurfaceInvariant(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoArchivableWithPolicyPRAndSnooze(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	policy := AutoArchivePolicy{
+		Idle:          3 * 24 * time.Hour,
+		KeepOpenPRs:   true,
+		MergedPRGrace: 2 * time.Hour,
+	}
+	old := now.Add(-5 * 24 * time.Hour)
+	recent := now.Add(-3 * time.Hour)
+	mergedAt := now.Add(-3 * time.Hour)
+	justMerged := now.Add(-30 * time.Minute)
+
+	cases := []struct {
+		name   string
+		edit   func(*proto.Session)
+		policy AutoArchivePolicy
+		facts  AutoArchiveFacts
+		want   bool
+	}{
+		{
+			name:   "open PR protected when keep_open_pr_sessions is enabled",
+			edit:   func(*proto.Session) {},
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: old, PR: SessionPRState{HasOpenPR: true, HasUnmergedPR: true}},
+			want:   false,
+		},
+		{
+			name:   "open PR archivable when keep_open_pr_sessions is disabled",
+			edit:   func(*proto.Session) {},
+			policy: AutoArchivePolicy{Idle: 3 * 24 * time.Hour, KeepOpenPRs: false, MergedPRGrace: 2 * time.Hour},
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: old, PR: SessionPRState{HasOpenPR: true, HasUnmergedPR: true}},
+			want:   true,
+		},
+		{
+			name:   "merged PR settles after short grace window",
+			edit:   func(s *proto.Session) { s.UpdatedAt = recent },
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: recent, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   true,
+		},
+		{
+			name:   "merged PR waits during grace window",
+			edit:   func(s *proto.Session) { s.UpdatedAt = recent },
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: recent, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: justMerged}},
+			want:   false,
+		},
+		{
+			name:   "merged PR fast settle disabled when grace is zero",
+			edit:   func(s *proto.Session) { s.UpdatedAt = recent },
+			policy: AutoArchivePolicy{Idle: 3 * 24 * time.Hour, KeepOpenPRs: true, MergedPRGrace: 0},
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: recent, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+		{
+			name:   "merged PR still respects awaits_reply protection",
+			edit:   func(s *proto.Session) { s.UpdatedAt = recent; s.AwaitsReply = true },
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: recent, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+		{
+			name:   "pinned session protected even when PR merged",
+			edit:   func(s *proto.Session) { s.UpdatedAt = old },
+			policy: policy,
+			facts:  AutoArchiveFacts{Pinned: true, OnTodo: true, LastDone: old, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+		{
+			name:   "snoozed session protected via facts",
+			edit:   func(s *proto.Session) { s.UpdatedAt = old },
+			policy: policy,
+			facts:  AutoArchiveFacts{Snoozed: true, OnTodo: true, LastDone: old, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+		{
+			name:   "snoozed session protected via row snoozed_until",
+			edit:   func(s *proto.Session) { s.UpdatedAt = old; s.SetSnoozedUntil(now.Add(time.Hour)) },
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: old, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+		{
+			name:   "expired row snooze does not block auto-archive",
+			edit:   func(s *proto.Session) { s.UpdatedAt = recent; s.SetSnoozedUntil(now.Add(-time.Minute)) },
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: recent, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   true,
+		},
+		{
+			name:   "desktop app session never auto-archives even when PR merged",
+			edit:   func(s *proto.Session) { s.UpdatedAt = old; s.AgentSurface = transcript.SurfaceDesktop },
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: old, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+		{
+			name:   "direction-filed session protected even when PR merged",
+			edit:   func(s *proto.Session) { s.UpdatedAt = old },
+			policy: policy,
+			facts:  AutoArchiveFacts{Filed: true, OnTodo: true, LastDone: old, PR: SessionPRState{HasMergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+		{
+			name:   "partial merged plus unmerged PR does not fast-settle",
+			edit:   func(s *proto.Session) { s.UpdatedAt = recent },
+			policy: policy,
+			facts:  AutoArchiveFacts{OnTodo: true, LastDone: recent, PR: SessionPRState{HasMergedPR: true, HasUnmergedPR: true, LatestMergedAt: mergedAt}},
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		s := closedAutoAgent(old)
+		s.LastText = "done"
+		tc.edit(&s)
+		if got := AutoArchivableWithPolicy(s, now, tc.policy, tc.facts); got != tc.want {
+			t.Errorf("%s: AutoArchivableWithPolicy = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

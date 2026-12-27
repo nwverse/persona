@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -220,4 +221,125 @@ func TestAutomaticArchiveCloseLeavesTheToolAlone(t *testing.T) {
 			t.Fatalf("the automatic close asked the tool: %v", c)
 		}
 	})
+}
+
+func TestAutoArchivePRAwareAndSnoozeAndPins(t *testing.T) {
+	ctx := context.Background()
+	ft := newFleetTest(t)
+	ft.f.mu.Lock()
+	ft.f.sessions["mac"] = nil
+	ft.f.mu.Unlock()
+	if err := ft.s.ensureTodosLoaded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	old := now.Add(-5 * 24 * time.Hour)
+	recent := now.Add(-3 * time.Hour)
+	mergedAt := now.Add(-3 * time.Hour)
+
+	row := func(id string, at time.Time) proto.Session {
+		return proto.Session{
+			MachineID: "mac", SessionID: id, Agent: "claude", Title: id,
+			Status: proto.StatusOffline, State: proto.StateOffline,
+			StartedByPersona: true, UpdatedAt: at, LastText: "done",
+		}
+	}
+	ft.d.setSessions("mac", []proto.Session{
+		row("open-pr", old),
+		row("merged-pr", recent),
+		row("pinned-merged", recent),
+		row("snoozed-merged", recent),
+	})
+	ft.s.setPins(assistantwire.Pins{Sessions: []string{"mac/pinned-merged"}})
+	if _, err := ft.s.agentPrefs().SetSnooze(ctx, "mac", "snoozed-merged", nil, now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	doneOld := old
+	doneRecent := recent
+	ft.s.todos.mu.Lock()
+	ft.s.todos.todos["t-open-pr"] = &Todo{
+		ID:     "t-open-pr",
+		Title:  "Done todo with still-open PR",
+		DoneAt: &doneOld,
+		PRURL:  "https://github.com/example/repo/pull/101",
+		PRStatus: &TodoPRStatus{
+			URL:       "https://github.com/example/repo/pull/101",
+			State:     "open",
+			CheckedAt: now,
+		},
+		Agents: []TodoAgent{{MachineID: "mac", SessionID: "open-pr"}},
+	}
+	for _, id := range []string{"merged-pr", "pinned-merged", "snoozed-merged"} {
+		ft.s.todos.todos["t-"+id] = &Todo{
+			ID:     "t-" + id,
+			Title:  "Done todo with merged PR " + id,
+			DoneAt: &doneRecent,
+			PRURL:  "https://github.com/example/repo/pull/202",
+			PRStatus: &TodoPRStatus{
+				URL:       "https://github.com/example/repo/pull/202",
+				State:     "merged",
+				MergedAt:  &mergedAt,
+				CheckedAt: now,
+			},
+			Agents: []TodoAgent{{MachineID: "mac", SessionID: id}},
+		}
+	}
+	ft.s.todos.mu.Unlock()
+
+	// Default policy: keep_open_pr_sessions=true, archive_merged_pr_hours=2.
+	if !ft.s.keepOpenPRSessions(ctx) {
+		t.Fatal("default keep_open_pr_sessions = false, want true")
+	}
+	if got := ft.s.archiveMergedPRAfter(ctx); got != 2*time.Hour {
+		t.Fatalf("default archive_merged_pr_hours = %v, want 2h", got)
+	}
+	if n := ft.s.archiveClosedSessions(ctx, now); n != 1 {
+		t.Fatalf("archived %d sessions, want 1 (only merged-pr)", n)
+	}
+	got := archivedIDs(t, ft.s)
+	if !got["merged-pr"] || got["open-pr"] || got["pinned-merged"] || got["snoozed-merged"] {
+		t.Fatalf("unexpected archived set: %v", got)
+	}
+
+	// Turning off keep_open_pr_sessions allows open-pr (5 days idle) to auto-archive.
+	keepOff := false
+	setSettings(t, ft.s, func(v *Settings) { v.KeepOpenPRSessions = &keepOff })
+	if n := ft.s.archiveClosedSessions(ctx, now); n != 1 {
+		t.Fatalf("archived %d after disabling keep_open_pr_sessions, want 1", n)
+	}
+	if !archivedIDs(t, ft.s)["open-pr"] {
+		t.Fatal("open-pr was not archived when keep_open_pr_sessions=false")
+	}
+}
+
+func TestSessionSnoozeSilencesBadgeAndAutoWakes(t *testing.T) {
+	ctx := context.Background()
+	ft := newFleetTest(t)
+	now := time.Now().UTC()
+	row := proto.Session{
+		MachineID: "mac", SessionID: "s-snooze", Agent: "claude", Title: "Snooze me",
+		Status: proto.StatusDone, State: proto.StateUnread, UpdatedAt: now.Add(-5 * time.Minute),
+		LastText: "finished",
+	}
+	ft.d.setSessions("mac", []proto.Session{row})
+
+	until := now.Add(2 * time.Hour)
+	if _, err := ft.s.agentPrefs().SetSnooze(ctx, "mac", "s-snooze", nil, until); err != nil {
+		t.Fatal(err)
+	}
+	list := []proto.Session{row}
+	due := ft.s.attachViews("mac", list)
+	if due.IsZero() || !list[0].SnoozedUntil().Equal(until.Round(0)) {
+		t.Fatalf("attachViews snooze = due=%v row=%v, want %v", due, list[0].SnoozedUntil(), until)
+	}
+	if list[0].View() != nil && list[0].View().Counted {
+		t.Fatal("snoozed session must not be counted in Needs you badge")
+	}
+
+	// User speaking clears snooze automatically.
+	ft.s.UserSpoke(ctx, SessionRef{MachineID: "mac", SessionID: "s-snooze"})
+	if ft.s.agentPrefs().IsSnoozed("mac", row, now) {
+		t.Fatal("UserSpoke did not clear active snooze")
+	}
 }

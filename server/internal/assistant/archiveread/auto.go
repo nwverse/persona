@@ -8,8 +8,8 @@ import (
 )
 
 // SessionLinks is the pure in-memory index of what the to-dos say of sessions: the ones an open to-do counts on, when
-// the latest to-do of each was done, and the reviews' reviewers. The root builds it from s.todos under its lock; this
-// type only answers the queries.
+// the latest to-do of each was done, the reviews' reviewers, and locally observed pull request facts. The root builds
+// it from s.todos under its lock; this type only answers the queries.
 // The exported name is an alias so the domain-layer rule sees an unexported record (same pattern as Record).
 type SessionLinks = sessionLinks
 
@@ -17,6 +17,63 @@ type sessionLinks struct {
 	Open      map[[2]string]bool
 	Done      map[[2]string]time.Time
 	Reviewers map[[2]string]bool
+	PRs       map[[2]string]SessionPRState
+}
+
+// SessionPRState summarizes locally observed pull request state for a session's linked to-dos without making any live
+// forge calls during the auto-archive sweep (#44352).
+// The exported name is an alias so the domain-layer rule sees an unexported record.
+type SessionPRState = sessionPRState
+
+type sessionPRState struct {
+	HasOpenPR      bool
+	HasUnmergedPR  bool
+	HasMergedPR    bool
+	LatestMergedAt time.Time
+}
+
+// AutoArchivePolicy holds the auto-archive durations and PR-linking flags for AutoArchivableWithPolicy.
+// The exported name is an alias so the domain-layer rule sees an unexported record.
+type AutoArchivePolicy = autoArchivePolicy
+
+type autoArchivePolicy struct {
+	Idle          time.Duration
+	KeepOpenPRs   bool
+	MergedPRGrace time.Duration
+}
+
+// AutoArchiveFacts holds per-session links and protection flags evaluated by AutoArchivableWithPolicy.
+// The exported name is an alias so the domain-layer rule sees an unexported record.
+type AutoArchiveFacts = autoArchiveFacts
+
+type autoArchiveFacts struct {
+	OnOpenTodo bool
+	Filed      bool
+	OnTodo     bool
+	Reviewer   bool
+	Pinned     bool
+	Snoozed    bool
+	LastDone   time.Time
+	PR         SessionPRState
+}
+
+// MergeSessionPRState combines two SessionPRState summaries across multiple to-dos or session aliases.
+func MergeSessionPRState(a, b SessionPRState) SessionPRState {
+	out := SessionPRState{
+		HasOpenPR:      a.HasOpenPR || b.HasOpenPR,
+		HasUnmergedPR:  a.HasUnmergedPR || b.HasUnmergedPR,
+		HasMergedPR:    a.HasMergedPR || b.HasMergedPR,
+		LatestMergedAt: a.LatestMergedAt,
+	}
+	if b.LatestMergedAt.After(out.LatestMergedAt) {
+		out.LatestMergedAt = b.LatestMergedAt
+	}
+	return out
+}
+
+// AllMerged reports whether the session has at least one locally observed merged delivery PR and no open or unmerged PR.
+func (p sessionPRState) AllMerged() bool {
+	return p.HasMergedPR && !p.HasOpenPR && !p.HasUnmergedPR
 }
 
 // Link is what the to-dos say of machine's session.
@@ -38,6 +95,20 @@ func (l sessionLinks) Row(machine, canonical string, c proto.Session, filed map[
 		isFiled = isFiled || filed[[2]string{canonical, id}]
 	}
 	return open, isFiled, onTodo, reviewer, lastDone
+}
+
+// RowPR merges locally observed PR state across c's own session ID and all of its aliases.
+func (l sessionLinks) RowPR(machine string, c proto.Session) SessionPRState {
+	if len(l.PRs) == 0 {
+		return SessionPRState{}
+	}
+	var out SessionPRState
+	for _, id := range append([]string{c.SessionID}, c.Aliases()...) {
+		if pr, ok := l.PRs[[2]string{machine, id}]; ok {
+			out = MergeSessionPRState(out, pr)
+		}
+	}
+	return out
 }
 
 // SessionClosed reports c's tab is gone: it runs in no host (no pane, no engine host), is not working or starting, and
@@ -74,12 +145,26 @@ func DesktopSidebarOwned(c proto.Session) bool {
 	return c.AgentSurface == transcript.SurfaceDesktop
 }
 
-// AutoArchivable says whether c may be archived by itself now: closed, idle for idle since its last step, since its
-// latest to-do was done (lastDone) and since its archive state last changed (a session the user restored is not taken
-// straight back), and none of the cases below (filed: the owner filed it under a current direction).
+// AutoArchivable says whether c may be archived by itself now under the base idle window: closed, idle for idle since
+// its last step, since its latest to-do was done (lastDone) and since its archive state last changed (a session the
+// user restored is not taken straight back), and none of the protected cases below.
 func AutoArchivable(c proto.Session, now time.Time, idle time.Duration, onOpenTodo, filed, onTodo, reviewer bool, lastDone time.Time) bool {
+	return AutoArchivableWithPolicy(c, now, AutoArchivePolicy{Idle: idle}, AutoArchiveFacts{
+		OnOpenTodo: onOpenTodo,
+		Filed:      filed,
+		OnTodo:     onTodo,
+		Reviewer:   reviewer,
+		LastDone:   lastDone,
+	})
+}
+
+// AutoArchivableWithPolicy extends AutoArchivable with pinned/snoozed protection, open-PR exemption, and the shorter
+// merged-PR auto-archive grace window (#44352).
+func AutoArchivableWithPolicy(c proto.Session, now time.Time, policy AutoArchivePolicy, facts AutoArchiveFacts) bool {
 	switch {
-	case idle <= 0 || c.Archived || onOpenTodo || filed || reviewer:
+	case (policy.Idle <= 0 && policy.MergedPRGrace <= 0) || c.Archived || facts.OnOpenTodo || facts.Filed || facts.Reviewer:
+		return false
+	case facts.Pinned || facts.Snoozed || c.IsSnoozedAt(now):
 		return false
 	case c.Assistant || c.IsSubagent || !AutoArchiveSource(c.SourceKind):
 		return false
@@ -91,17 +176,28 @@ func AutoArchivable(c proto.Session, now time.Time, idle time.Duration, onOpenTo
 		return false // working, starting, a card waiting, queued input, background work
 	case WakePending(c):
 		return false
-	case !onTodo && c.AwaitsReply:
+	case policy.KeepOpenPRs && facts.PR.HasOpenPR:
+		return false
+	case !facts.OnTodo && c.AwaitsReply:
 		return false // nobody answered what it asked, and no to-do says the matter is over
 	}
 	last := c.UpdatedAt
-	if lastDone.After(last) {
-		last = lastDone
+	if facts.LastDone.After(last) {
+		last = facts.LastDone
 	}
 	if at := c.ArchiveChangedAt; at != nil && at.After(last) {
 		last = *at
 	}
-	return now.Sub(last) >= idle
+	if policy.MergedPRGrace > 0 && facts.PR.AllMerged() && !c.AwaitsReply {
+		mergedLast := last
+		if facts.PR.LatestMergedAt.After(mergedLast) {
+			mergedLast = facts.PR.LatestMergedAt
+		}
+		if now.Sub(mergedLast) >= policy.MergedPRGrace {
+			return true
+		}
+	}
+	return policy.Idle > 0 && now.Sub(last) >= policy.Idle
 }
 
 // AutoArchiveSource reports whether non-desktop rows of sourceKind may archive themselves: Persona's own (none), a
