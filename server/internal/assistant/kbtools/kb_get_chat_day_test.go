@@ -21,7 +21,11 @@ func TestKBGetToolChatDayPathAndPrecedence(t *testing.T) {
 
 	day1 := time.Date(2025, 1, 10, 9, 0, 0, 0, time.UTC)
 	day2 := time.Date(2025, 1, 20, 9, 0, 0, 0, time.UTC)
-	if err := h.e.Store.AppendMessages(&kb.Chat{ID: "hist-chat", Name: "History Chat"}, []kb.Line{
+	chat := &kb.Chat{ID: "hist-chat", Source: "lark", SourceID: "hist-chat", Kind: "group", Name: "History Chat", Created: day1}
+	if err := h.e.Store.PutChat(chat); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.Store.AppendMessages(chat, []kb.Line{
 		{At: day1, Sender: "Alice", Text: "HISTORICAL_JAN_10"},
 		{At: day2, Sender: "Bob", Text: "HISTORICAL_JAN_20"},
 	}); err != nil {

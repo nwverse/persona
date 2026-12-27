@@ -25,7 +25,11 @@ func newChatDayTestEngine(t *testing.T) *kb.Engine {
 
 func seedChatDayMessages(t *testing.T, e *kb.Engine, chatID string, msgs []kb.Line) {
 	t.Helper()
-	if err := e.Store.AppendMessages(&kb.Chat{ID: chatID, Name: chatID}, msgs); err != nil {
+	c := &kb.Chat{ID: chatID, Source: "lark", SourceID: chatID, Kind: "group", Name: chatID}
+	if err := e.Store.PutChat(c); err != nil {
+		t.Fatalf("put chat %s: %v", chatID, err)
+	}
+	if err := e.Store.AppendMessages(c, msgs); err != nil {
 		t.Fatalf("append chat %s: %v", chatID, err)
 	}
 }
