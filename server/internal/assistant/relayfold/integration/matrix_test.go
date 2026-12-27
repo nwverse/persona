@@ -28,6 +28,8 @@ type kind struct {
 	send  func(r *rig)
 	// again is the same thing asked for once more after a crash, for a caller that got no answer.
 	again func(r *rig)
+	// decide answers each of the n notices of a card and returns how often its operation was allowed.
+	decide func(r *rig, n int) int
 }
 
 func (r *rig) tool(session, name, args string) string {
@@ -117,7 +119,18 @@ var (
 				r.t.Logf("the answer given once more: %v", err)
 			}
 		}}
-	routedCard = kind{name: "card handed over", class: once, to: "conv_main",
+	// The notice of a card may repeat (restoreRoute tells it again on purpose); the answer to it may not.
+	routedCard = kind{name: "card handed over", class: atLeastOnce, to: "conv_main",
+		decide: func(r *rig, n int) int {
+			for i := range n {
+				text, failed := r.reviews(true)
+				if failed != (i > 0) || failed && !strings.Contains(text, "already answered") {
+					r.t.Errorf("answer %d of the reviewer: %q", i+1, text)
+				}
+				r.quiet()
+			}
+			return int(r.allowed.Load())
+		},
 		prep: func(r *rig) {
 			r.fleet = true
 			r.seed("assistant", map[string]any{"machine_id": "server", "main": "conv_main", "main_machine_id": "server", "agent_card_supervision": "all"})
@@ -155,6 +168,14 @@ var (
 		send:  func(r *rig) { r.t.Logf("report: %s", r.deployFailed(mark)) },
 		again: func(r *rig) { r.t.Logf("report once more: %s", r.deployFailed(mark)) }}
 )
+
+// reviews is the main conversation deciding the card handed to it, and what it is told.
+func (r *rig) reviews(allow bool) (text string, failed bool) {
+	r.t.Helper()
+	args, _ := json.Marshal(map[string]any{"machine": "server", "session_id": "worker", "interaction_id": r.seen, "allow": allow, "reason": "decided"})
+	res := r.p.svc.Tool(r.t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "conv_main", Name: "interaction_answer", Arguments: args})
+	return res.Content[0].Text, res.IsError
+}
 
 func (r *rig) begin(k kind) {
 	r.t.Helper()
@@ -202,6 +223,9 @@ func (r *rig) hookAsks() {
 		defer close(done)
 		if reply, err := p.nodeRequest(ctx, "interaction.create", map[string]any{"interaction": ix}); ctx.Err() == nil && !p.dead.Load() {
 			raw, _ := json.Marshal(reply)
+			if res, ok := reply.(proto.Resolution); ok && res.Allow != nil && *res.Allow {
+				r.allowed.Add(1)
+			}
 			r.t.Logf("NOTE the Agent's hook is answered: %s, %v", raw, err)
 		}
 	}()
@@ -451,6 +475,9 @@ func TestMatrix(t *testing.T) {
 						note += fmt.Sprintf(", %d once the caller tried again", r.node.arrived(k.to, mark))
 					}
 					r.judge(k.name+"/"+at.name, k.class, n, note)
+					if k.decide != nil && n > 0 {
+						r.judge(k.name+"/"+at.name+", the answer", once, k.decide(r, n), fmt.Sprintf("answered %d time(s)", n))
+					}
 				})
 			})
 		}

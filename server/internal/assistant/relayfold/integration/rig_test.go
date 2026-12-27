@@ -327,6 +327,7 @@ type rig struct {
 	seen     string                             // the card a drill is about
 	fleet    bool                               // the manager knows the node itself, not only through the hub
 	hookCard proto.Interaction                  // the card an Agent's hook asks for
+	allowed  atomic.Int64                       // how often that hook was told to go ahead
 	failed   atomic.Int64                       // the saves a drill made fail
 	hook     func(key string, value any) string // what the saves of the next manager do, from its start
 }

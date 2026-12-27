@@ -43,6 +43,7 @@ var today = map[string]int{
 	"real process killed/approval result sent at once, node restarted":                             2,
 	"real process killed/message from another conversation, node restarted, transcript unreadable": 2,
 	"TestUnsavedOwnerAnswer/database_error,_manager_stopped":                                       0,
+	"approval continuation arrived twice/always allowed, the call":                                 2, // known fault: the grant, then the standing rule (#44214, fault 5)
 	"TestUnsavedRefusalNotice":                                                                     0,
 }
 

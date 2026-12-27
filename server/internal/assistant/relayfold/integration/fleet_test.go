@@ -10,6 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// assistantDir is where the assistant's own conversations run on the node.
+const assistantDir = "/home/drill/.persona/assistant"
+
 // fleet is the node as the manager's own devices show it, which a card an Agent raises needs.
 type fleet struct {
 	*devices.Devices
@@ -17,7 +20,7 @@ type fleet struct {
 }
 
 func (f *fleet) summary() devices.Summary {
-	return devices.Summary{ID: "server", Name: "server", Online: true, Reachable: true}
+	return devices.Summary{ID: "server", Name: "server", Home: "/home/drill", Online: true, Reachable: true}
 }
 func (f *fleet) Handler(next http.Handler) http.Handler { return next }
 func (f *fleet) Has(id string) bool                     { return id == "server" }
