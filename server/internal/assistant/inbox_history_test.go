@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -233,12 +234,23 @@ func TestInboxDoneRowsOutliveMemory(t *testing.T) {
 	}
 }
 
-// Forgetting a source's data deletes its rows kept only as history too, and counts them.
+// Forgetting a source's data deletes its rows kept only as history too, and counts them. A deletion the database refused
+// is an error, leaves everything in place and tells the apps nothing; the retry tells them once.
 func TestInboxForgetDeletesTheHistory(t *testing.T) {
 	h := newInboxHub(t)
 	ctx := context.Background()
+	down := errors.New("the database is down")
+	st := &inboxOver{inboxMemStore: h.st, deleteInboxSource: func(ctx context.Context, source string, ids []string) ([]string, error) {
+		if down != nil {
+			return nil, down
+		}
+		return h.st.DeleteInboxSource(ctx, source, ids)
+	}}
+	h.Service = New(Options{Hub: h.f, Store: func() Store { return st }, Logf: testLogf(t)})
+	h.in.svc = h.Service
 	old := time.Now().Add(-30 * 24 * time.Hour)
 	for _, it := range []*InboxItem{
+		{ID: "example:open", Source: "example", UpdatedAt: time.Now()},
 		{ID: "example:old", Source: "example", UpdatedAt: old, DoneAt: &old},
 		{ID: "mail:old", Source: "mail", UpdatedAt: old, DoneAt: &old},
 	} {
@@ -251,10 +263,17 @@ func TestInboxForgetDeletesTheHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := h.in.pushes()
-	if n, err := h.Service.InboxForget(ctx, "example"); err != nil || n != 1 {
+	if n, err := h.Service.InboxForget(ctx, "example"); !errors.Is(err, down) || n != 0 {
+		t.Fatalf("forget with the database down: %d %v", n, err)
+	}
+	if _, kept := h.Service.inboxItemCopy("example:open"); !kept || len(h.st.rows) != 3 || h.in.pushes() != before {
+		t.Fatalf("after a refused deletion: item kept %v, %d rows, %d pushes", kept, len(h.st.rows), h.in.pushes()-before)
+	}
+	down = nil
+	if n, err := h.Service.InboxForget(ctx, "example"); err != nil || n != 2 {
 		t.Fatalf("forget: %d %v", n, err)
 	}
-	if h.st.rows["example:old"] != nil || h.st.rows["mail:old"] == nil || h.in.pushes() != before+1 {
+	if _, kept := h.Service.inboxItemCopy("example:open"); kept || h.st.rows["example:open"] != nil || h.st.rows["example:old"] != nil || h.st.rows["mail:old"] == nil || h.in.pushes() != before+1 {
 		t.Fatalf("after forgetting: rows %v, %d pushes", h.st.rows, h.in.pushes()-before)
 	}
 	if n, err := h.Service.InboxForget(ctx, "example"); err != nil || n != 0 || h.in.pushes() != before+1 {

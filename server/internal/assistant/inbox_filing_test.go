@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -259,6 +260,56 @@ func TestInboxFilingSuccessPersistsAndTellsOnce(t *testing.T) {
 			}
 			if len(it.Chain) != 2 || it.Chain[1].Kind != ChainDone || it.ChainSeq != 2 || st.doneAt(it.ID) == nil {
 				t.Fatalf("filing/retry changed the chain or lost the row: %+v", it.Chain)
+			}
+		})
+	}
+}
+
+// A filing ends the conversation it was asked about. When another takes the item over before the row is written, or
+// while it is, neither gets the note to stop, whether the row was stored or not.
+func TestInboxFilingTellsNobodyAfterATakeover(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		early, bulk, fails bool
+	}{
+		{name: "during the write"}, {name: "during a bulk write", bulk: true},
+		{name: "before the write", early: true}, {name: "before a write that fails", early: true, fails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, st := newBulkFailHub(t)
+			it := filingItem(h, "item")
+			filingConversation(h, it, "old-conversation")
+			h.f.setSessions("server", proto.Session{SessionID: "old-conversation", Status: proto.StatusWorking},
+				proto.Session{SessionID: "new-conversation", Status: proto.StatusWorking})
+			b := &h.Service.inbox
+			takeOver := func() {
+				b.Hold()
+				defer b.Release()
+				it.Agent = &InboxAgent{State: AgentDrafted, MachineID: "server", SessionID: "new-conversation", Draft: "New draft", Wake: true}
+				it.Suggestion = &InboxSuggestion{Version: 8, Kind: SuggestReply, Text: "New draft", At: time.Now().UTC()}
+				it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking, MachineID: "server", SessionID: "new-conversation"}
+			}
+			st.failAll = tc.fails
+			failed := false
+			if tc.early {
+				w, err := b.StageDone(it.ID, true, false, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				takeOver()
+				failed = b.SaveFilings(context.Background(), []*ledger.Filing{w})[it.ID]
+			} else {
+				var once sync.Once
+				st.before = func(string, []byte) { once.Do(takeOver) }
+				failed = filingRequest(h, tc.bulk, it.ID)
+			}
+			if failed != tc.fails {
+				t.Fatalf("failed %v, want %v", failed, tc.fails)
+			}
+			h.Service.deliverNotes(context.Background(), it)
+			if got := h.f.sentToAgents(); len(got) != 0 || it.Open() != tc.fails || it.Suggestion == nil || it.Suggestion.Version != 8 ||
+				!it.Agent.Wake || it.Handling.State != HandlingLooking {
+				t.Fatalf("the filing reached the newer handling: told %q, %s", got, stateOf(h, it))
 			}
 		})
 	}
