@@ -3,7 +3,7 @@ package taskcaps
 import "testing"
 
 func TestIsPhoneHealthTool(t *testing.T) {
-	for _, name := range []string{"phone_health_summary", "phone_health_samples", "phone_health_write_sample", "phone_workouts_list", "phone_workout_detail"} {
+	for _, name := range []string{"phone_health_summary", "phone_health_samples", "phone_health_write_sample", "phone_workouts_list", "phone_workout_detail", "phone_medications"} {
 		if !IsPhoneHealthTool(name) {
 			t.Errorf("IsPhoneHealthTool(%q) = false, want true", name)
 		}
