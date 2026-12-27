@@ -5374,6 +5374,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [queueView]);
   // Above either shape of the composer, as iOS keeps its queue above the input. A phone on its side keeps it to one
   // line beside the run's status.
+  // Client ids already shown as transcript bubbles. The queue snapshot can lag the items push, so the strip hides a row
+  // with the same reliable id immediately instead of waiting for the queue to clear. Only rendered user segments count:
+  // a tagged notice or image item must not retire a row before its words are on screen.
+  const echoedMessageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const seg of segs) if (seg.user && !seg.user.injected && seg.user.client_msg_id) ids.add(seg.user.client_msg_id);
+    return ids;
+  }, [segs]);
   const queue = useMemo(
     () => (chromePlacements.showQueueStrip && session && (hasQueue || showAmbientWait) ? (
       <QueueStrip
@@ -5382,6 +5390,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         canEdit={canCompose}
         compact={short}
         persona={assistant ? persona.name : undefined}
+        echoedIds={echoedMessageIds}
         pending={queueCandidates}
         optimistic={optimisticQueue}
         memory={queueMemory}
@@ -5397,7 +5406,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onOpenBackgroundTask={embedded ? undefined : openBackgroundTask}
       />
     ) : null),
-    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
+    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, echoedMessageIds, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
   );
   // with the plan's pill showing and no status bar, "Jump to bottom" goes beside it (over the chat, they hid each other);
   // beside the bar it floats, so the bar keeps its place and width (#24239). The plan's pill keeps one wrapper either
