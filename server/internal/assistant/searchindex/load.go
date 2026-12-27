@@ -83,6 +83,9 @@ func (c *Component) paused(ctx context.Context) bool {
 	if check != nil && check(ctx) {
 		return true
 	}
+	if c.hostPressurePaused(ctx) {
+		return true
+	}
 	return c.searchLoadPressure(ctx)
 }
 
@@ -107,6 +110,9 @@ func (c *Component) searchLoadPressure(ctx context.Context) bool {
 
 // yieldNext returns how long a paused sweep waits before trying again.
 func (c *Component) yieldNext() time.Duration {
+	if d := c.hostPressureBackoffDelay(); d > searchYieldAfter {
+		return d
+	}
 	return searchYieldAfter
 }
 

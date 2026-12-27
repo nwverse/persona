@@ -105,6 +105,7 @@ type searchIndex struct {
 	now          func() time.Time
 	waitGap      func(ctx context.Context, d time.Duration) error
 	recheckBatch int
+	hostPressure hostPressureBackoff
 }
 
 func (x *searchIndex) init() {
@@ -250,13 +251,22 @@ func (c *Component) Loop(ctx context.Context) {
 	for {
 		next := c.searchSweep(ctx)
 		t := time.NewTimer(min(next, searchIdle))
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return
-		case <-wake:
-			t.Stop()
-		case <-t.C:
+		if c.hostPressureActive() {
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-wake:
+				t.Stop()
+			case <-t.C:
+			}
 		}
 		select { // at most one sweep a second, however busy the lists are
 		case <-ctx.Done():
@@ -616,7 +626,11 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 			}
 		}
 		if yielded {
-			next = min(next, s.yieldNext())
+			if d := s.hostPressureBackoffDelay(); d > 0 {
+				next = d
+			} else {
+				next = min(next, s.yieldNext())
+			}
 			break
 		}
 		if budgetStopped {
