@@ -488,19 +488,40 @@ describe("Web Studio search, scope separation & copy diff dialog (#28869 Phase 1
     await flush();
     const preview = () => host.querySelector<HTMLElement>(`[data-ui-placement="${id}"]`);
     const status = () => host.querySelector<HTMLElement>(`[data-search-result="${id}"]`)?.dataset.searchStatus;
+    expect(status()).toBe("hidden");
+    expect(preview()).toBeNull();
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
     expect(status()).toBe("visible");
     expect(preview()).not.toBeNull();
     expect(preview()?.dataset.uiGhost).toBeUndefined();
-    act(() => setSidebarRowDisplayOption("directionBadge", false));
-    expect(status()).toBe("hidden");
-    expect(preview()).toBeNull();
 
     vi.mocked(client.usePublicUIPlacements).mockReturnValue(makeStudioSnapshot());
     vi.mocked(client.usePublicUIPlacementsReadOnly).mockReturnValue(undefined);
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
-    expect(status()).toBe("visible");
-    expect(preview()).not.toBeNull();
+    // The hub decides again, and it has the badge hidden.
+    expect(status()).toBe("hidden");
+    expect(preview()).toBeNull();
+  });
+
+  it("shows a row detail the hub has on, whatever this browser's own setting was", async () => {
+    const id = uIPlacementID("core/navigation.conversation-row-origin");
+    const snapshot = makeStudioSnapshot();
+    const bucket: UIPlacementBucket = {
+      region_id: uIPlacementRegionID("core/navigation.sidebar-conversations"), scope: WEB_REGULAR,
+      entries: [{ id, visibility: "pinned", binding: { hosts: ["web"] } }],
+    };
+    snapshot.layout.baseline.push(bucket);
+    snapshot.effective!.push(bucket);
+    localStorage.setItem("persona.ui-layout.advanced-options", "1");
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(snapshot);
+    vi.mocked(client.usePublicUIPlacementsReadOnly).mockReturnValue(undefined);
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+    const mark = host.querySelector<HTMLElement>(`[data-ui-placement="${id}"]`);
+    expect(mark).not.toBeNull();
+    expect(mark!.dataset.localMasked).toBeUndefined();
+    expect(host.querySelector('[data-testid="uil-preview-local-row-mask"]')).toBeNull();
   });
 
   it("searches by trilingual aliases, dynamic extension pages, and hidden items, locating without changing editingScope (12.1)", async () => {

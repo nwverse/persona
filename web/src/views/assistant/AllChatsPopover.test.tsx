@@ -99,6 +99,7 @@ describe("All Persona chats beside the sidebar", () => {
   });
 
   it("carries each row's state and what opened it, as the sidebar row beside it does (#25035)", () => {
+    setSidebarRowDisplayOption("originMark", true);
     draw(true, vi.fn(), [
       chat("a", "群里的需求", { origin: "lark_agent", updated_at: "2026-12-01T10:03:00Z" }),
       chat("b", "晨间简报", { origin: "task", state: "unread", updated_at: "2026-12-01T10:02:00Z" }),
@@ -177,6 +178,7 @@ describe("All Persona chats beside the sidebar", () => {
   });
 
   it("falls back to scheduled tasks and background supervisor when a hub sends no origin (#25038)", () => {
+    setSidebarRowDisplayOption("originMark", true);
     const taskChats = buildTaskChatFallback(
       [
         { id: "t1", title: "Morning Briefing", run_session_id: "task-own" },
@@ -271,15 +273,19 @@ describe("All Persona chats beside the sidebar", () => {
       expect.stringContaining("Release Rollout"),
       expect.stringContaining("Reading List"),
     ]);
-    // Direction indicator is visible by default on Web (#40229) and can be hidden in display settings.
+    // The direction indicator is hidden by default on Web (#44011) and can be shown in display settings.
+    expect(panel()!.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
     expect(panel()!.querySelectorAll('[data-direction-indicator][data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toHaveLength(2);
 
     act(() => setSidebarRowDisplayOption("directionBadge", false));
     expect(panel()!.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
     act(() => resetSidebarRowDisplay());
-    expect(panel()!.querySelectorAll('[data-direction-indicator][data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toHaveLength(2);
+    expect(panel()!.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
 
-    // Placement context projection also controls visibility directly when provided.
+    // The hub's placement decides when it can be read; here this browser's own setting stands in for it.
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
     act(() => root.render(
       <SidebarConversationsPlacementContext.Provider
         value={{ ...DEFAULT_SIDEBAR_CONVERSATIONS, rowDisplay: { ...DEFAULT_ROW_DISPLAY, directionBadge: true } }}

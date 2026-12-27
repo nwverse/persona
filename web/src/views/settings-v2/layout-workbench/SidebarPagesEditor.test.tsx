@@ -282,7 +282,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     restoreLocalEnabledNavPages(["home", "inbox", "todos", "routines", "kb", "machines", "settings"]);
     setNavPageHidden("routines", true);
     setNavPageHidden("kb", true);
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("todoTag", false);
     setSidebarRowDisplayOption("timestamp", false);
 
     await act(async () => {
@@ -296,7 +296,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     expect(localCard!.textContent).toContain("This browser only");
     expect(host.querySelector('[data-local-hidden-page="routines"]')).not.toBeNull();
     expect(host.querySelector('[data-local-hidden-page="kb"]')).not.toBeNull();
-    expect(host.querySelector('[data-local-hidden-row="originMark"]')).not.toBeNull();
+    expect(host.querySelector('[data-local-hidden-row="todoTag"]')).not.toBeNull();
     expect(host.querySelector('[data-local-hidden-row="timestamp"]')).not.toBeNull();
     // Hidden pages are excluded from visible Top/Groups/More until recovered.
     expect(host.querySelector('[data-nav-page-key="routines"]')).toBeNull();
@@ -313,10 +313,10 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
 
     // Recover one row metadata option locally.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-restore-local-row="originMark"]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-restore-local-row="todoTag"]')!.click();
     });
     await flush();
-    expect(getSidebarRowDisplay().originMark).toBe(true);
+    expect(getSidebarRowDisplay().todoTag).toBe(true);
     expect(getSidebarRowDisplay().timestamp).toBe(false);
 
     // One-click "Use synced settings" clears all remaining local overrides without touching Hub.
@@ -482,7 +482,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     });
     setNavPageHidden("inbox", true);
     setNavPageHidden("review-center", true);
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("timestamp", false);
 
     const onSelectItem = vi.fn();
     await act(async () => {
@@ -495,8 +495,8 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     expect(host.querySelector('[data-ui-placement="nav:review-center"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="nav:home"]')).not.toBeNull();
 
-    // Row metadata local mask hides the Origin mark in normal mode and displays local mask recovery strip.
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-row-origin"]')).toBeNull();
+    // Row metadata local mask hides the time in normal mode and displays local mask recovery strip.
+    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-row-timestamp"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-preview-local-row-mask"]')).not.toBeNull();
 
     await act(async () => {
@@ -534,10 +534,10 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
       root.render(<PreviewHarness showHidden onSelectItem={onSelectItem} />);
     });
     await flush();
-    const ghostOrigin = host.querySelector('[data-ui-placement="core/navigation.conversation-row-origin"]');
-    expect(ghostOrigin).not.toBeNull();
-    expect(ghostOrigin!.getAttribute("data-ui-ghost")).toBe("true");
-    expect(ghostOrigin!.getAttribute("data-local-masked")).toBe("true");
+    const ghostTime = host.querySelector('[data-ui-placement="core/navigation.conversation-row-timestamp"]');
+    expect(ghostTime).not.toBeNull();
+    expect(ghostTime!.getAttribute("data-ui-ghost")).toBe("true");
+    expect(ghostTime!.getAttribute("data-local-masked")).toBe("true");
 
     // Clicking "Use synced settings" in PreviewSidebar clears local row masks.
     await act(async () => {
@@ -664,7 +664,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
 
   it("renders natural localized copy in en, zh-Hans, and ja", async () => {
     await connectHub({ features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"] });
-    setSidebarRowDisplayOption("originMark", false);
+    setSidebarRowDisplayOption("todoTag", false);
 
     for (const [lang, expectedLocal, expectedNote, expectedHidden] of [
       ["en", "This browser only", "Hiding an entry only removes it from the sidebar", "Hidden"],
