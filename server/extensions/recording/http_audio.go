@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/recording/audioport"
 	"github.com/nwverse/persona/server/extensions/recording/capturelive"
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
+	"github.com/nwverse/persona/server/extensions/recording/kbport"
 )
 
 const (
@@ -658,7 +659,7 @@ func audioStateRefusalCode(state *audioRecordState, err error, stoppedFirst bool
 			return "recording_deleted"
 		case errors.Is(err, docwriter.ErrNotFound):
 			return "recording_not_found"
-		case errors.Is(err, docwriter.ErrReadOnly), strings.Contains(strings.ToLower(err.Error()), "read-only"):
+		case errors.Is(err, docwriter.ErrReadOnly), kbport.AsError(err) != nil && kbport.AsError(err).Code() == kbport.CodeReadOnly:
 			return "kb_read_only"
 		}
 		return "hub_failed"

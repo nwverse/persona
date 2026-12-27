@@ -62,6 +62,7 @@ type kbAnswer struct {
 	status int
 	body   string
 	reads  bool
+	times  int // how many requests it answers so, 0: every one
 }
 
 type hostRecord struct {
@@ -135,6 +136,9 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.kbAnswer.status != 0 && strings.HasPrefix(r.URL.Path, "/recording/kbdoc/") && !(reads && h.kbAnswer.reads) {
 		w.WriteHeader(h.kbAnswer.status)
 		_, _ = io.WriteString(w, h.kbAnswer.body)
+		if h.kbAnswer.times--; h.kbAnswer.times == 0 {
+			h.kbAnswer = kbAnswer{}
+		}
 		return
 	}
 	if r.URL.Path == transcribeport.PathInfo {
