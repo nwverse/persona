@@ -307,9 +307,10 @@ function Composer({
   const hosts = [...new Set(choices.filter((c) => c.target.machineId === source.mid).map((c) => c.target.host))];
   const sameHost = choices.filter((c) => c.target.machineId === source.mid && c.target.host === (source.host || ""));
   const projects = orderedProjects([...new Map(sameHost.map((c) => [projectOf(c.row), c.row])).entries()], ([, w]) => w);
+  const projectLabels = groupedChoiceLabels(projects.map(([, w]) => w), "project");
   const parentRows = catalogRows.filter((w) => w.machine_id === source.mid && w.source === source.host
     && (!isFolder(w.workspace_kind) || has("folder_parent")));
-  const parentLabels = new Map(parentRows.map((w) => [w.source_id, groupedProjectLabel(w)]));
+  const parentLabels = groupedChoiceLabels(parentRows, "parent");
   const parents: WorkspaceTarget[] = orderedProjects(parentRows, (w) => w)
     .map((w) => workspaceTarget(w, catalog.owner, catalog.manager));
   if (draft.parent && !parents.some((p) => p.workspaceId === draft.parent?.workspaceId && samePlacement(source, p)) && samePlacement(source, draft.parent)) parents.unshift(draft.parent);
@@ -414,7 +415,7 @@ function Composer({
           </Select>
         </div>
         <Select label={t("worktree-composer.project")} value={project} onChange={(v) => { const choice = sameHost.find((c) => projectOf(c.row) === v); if (choice) selectSource(choice.target); }}>
-          {projects.map(([id, row]) => <option key={id} value={id}>{groupedProjectLabel(row) || row.project_name || row.title || row.cwd}</option>)}
+          {projects.map(([id, row]) => <option key={id} value={id}>{projectLabels.get(row.source_id) || row.project_name || row.title || row.cwd}</option>)}
         </Select>
         <Select label={t("worktree-composer.git_source")} value={key} onChange={(v) => { const choice = sameHost.find((c) => sourceKey(toSource(c.target)) === v); if (choice) selectSource(choice.target); }}>
           {sameHost.filter((c) => projectOf(c.row) === project).map((c) => <option key={sourceKey(toSource(c.target))} value={sourceKey(toSource(c.target))}>{c.row.title || c.row.branch || c.row.cwd}</option>)}
@@ -495,9 +496,28 @@ function Composer({
       hint={t("worktree-composer.parent_help")} onChange={(v) => session.update({ parent: v === "none" ? null : v === "source" ? undefined : parents.find((p) => `parent:${p.workspaceId}` === v) })}>
       <option value="source">{t("worktree-composer.source_parent")}</option><option value="none">{t("worktree-composer.no_parent")}</option>
       {parentMismatch && <option value={`parent:${draft.parent!.workspaceId}`}>{draft.parent!.label || draft.parent!.cwd}</option>}
-      {parents.map((p) => <option key={p.workspaceId} value={`parent:${p.workspaceId}`}>{[parentLabels.get(p.workspaceId), p.label || p.cwd].filter(Boolean).join(" › ")}</option>)}
+      {parents.map((p) => <option key={p.workspaceId} value={`parent:${p.workspaceId}`}>{parentLabels.get(p.workspaceId) || p.label || p.cwd}</option>)}
     </Select>;
   }
+}
+
+/** Both selects are scoped to one computer and host. Only duplicate breadcrumbs need the directory for clarity. */
+function groupedChoiceLabels(rows: HostWorkspace[], kind: "project" | "parent") {
+  const labels = new Map<string, string>();
+  const counts = new Map<string, number>();
+  for (const w of rows) {
+    const project = groupedProjectLabel(w);
+    if (!project) continue;
+    const label = kind === "project" ? project : `${project} › ${w.title || w.branch || w.cwd}`;
+    labels.set(w.source_id, label);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  for (const w of rows) {
+    const label = labels.get(w.source_id);
+    const path = kind === "project" ? w.project_path || w.cwd : w.cwd;
+    if (label && path && (counts.get(label) ?? 0) > 1) labels.set(w.source_id, `${label} · ${path}`);
+  }
+  return labels;
 }
 
 const isFolder = (kind?: string) => kind === "folder" || kind === "folder-workspace";

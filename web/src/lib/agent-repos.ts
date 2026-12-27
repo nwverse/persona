@@ -3,7 +3,7 @@ import { summaryState, type ChildStates } from "./herdr-tree";
 import type { Machine, Session } from "./types";
 import { byWorkspacePin, workspacePin, type HostWorkspace } from "./workspace-catalog";
 import { workspaceKey, workspaceTarget } from "./workspace-catalog-more";
-import { groupedFolder, projectGroupKey, projectGroupName, projectSections, type ProjectSection } from "./workspace-projects";
+import { groupedFolder, projectGroupKey, projectGroupName, projectSections } from "./workspace-projects";
 import { isAtsTaskSession, sessionHost } from "./agent-groups";
 import { directoryKey } from "./workspace-directory";
 import {
@@ -550,9 +550,10 @@ function joinApart(repos: RepoTree[], sessions: readonly Session[], home?: strin
     if (!r.apart) continue;
     const root = taught.get(catalogPath(r.repo));
     const named = placed.filter((p) => p.name === r.name);
-    const into = root ? placed.find((p) => catalogPath(p.repo) === catalogPath(root)) : root === undefined && named.length === 1 ? named[0] : undefined;
     // A detached directory's name or path does not place it inside another host's named project group.
-    if (!into || projectGroupName(into.worktrees[0]?.workspace)) {
+    const candidates = root ? placed.filter((p) => catalogPath(p.repo) === catalogPath(root)) : root === undefined ? named : [];
+    const into = candidates.length === 1 && !projectGroupName(candidates[0].worktrees[0]?.workspace) ? candidates[0] : undefined;
+    if (!into) {
       out.push(r);
       continue;
     }
@@ -611,21 +612,17 @@ export function groupRepoProjects(machines: RepoMachine[], structural: boolean):
   const row = (repo: RepoTree) => repo.worktrees[0]?.workspace;
   return machines.map((m) => {
     if (!m.repos.some((r) => projectGroupName(row(r)))) return m;
-    const sections = projectSections(m.repos.filter((r) => r.leadingPin === undefined), row, structural);
-    const pinned: ProjectSection<RepoTree>[] = [];
-    let previous: string | undefined;
-    for (const repo of m.repos) {
-      if (repo.leadingPin === undefined) continue;
-      const group = projectGroupKey(row(repo));
-      if (group && group === previous) pinned.at(-1)!.items.push(repo);
-      else pinned.push({ key: repo.key, name: projectGroupName(row(repo)), items: [repo] });
-      previous = group;
-    }
-    // Coalesce only adjacent runs. Pins from different groups must never swap places.
-    if (previous && previous === sections[0]?.key) {
-      sections[0].items = [...pinned.pop()!.items, ...sections[0].items];
-    }
-    const grouped = [...pinned, ...sections];
-    return { ...m, repos: grouped.flatMap((section) => section.items), projectSections: grouped };
+    const pinned = m.repos.filter((r) => r.leadingPin !== undefined);
+    const regular = projectSections(m.repos.filter((r) => r.leadingPin === undefined), row, structural);
+    const repos = [...pinned, ...regular.flatMap((section) => section.items)];
+    // Slice the ordered list at group boundaries. A pin may split a group, so name each pinned run by its first repo.
+    const keys = repos.map((r) => projectGroupKey(row(r)));
+    const starts = repos.map((_, i) => i).filter((i) => !keys[i] || keys[i] !== keys[i - 1]);
+    const sections = starts.map((start, i) => ({
+      key: start < pinned.length ? repos[start].key : keys[start],
+      name: projectGroupName(row(repos[start])),
+      items: repos.slice(start, starts[i + 1]),
+    }));
+    return { ...m, repos, projectSections: sections };
   });
 }

@@ -29,24 +29,20 @@ export function projectSections<T>(
   items: readonly T[], row: (item: T) => HostWorkspace | undefined, structural = true,
 ): ProjectSection<T>[] {
   type Section = ProjectSection<T> & { order: number };
-  const groups = new Map<string, Section>();
-  const sections: Section[] = [];
-  for (const item of items) {
+  // A position key keeps an ungrouped row exactly where the user's sort put it. Every row enters one bucket.
+  const groups = new Map<string | number, Section>();
+  for (const [index, item] of items.entries()) {
     const w = row(item);
     const key = projectGroupKey(w);
-    if (!w || !key) {
-      sections.push({ items: [item], order: Infinity });
-      continue;
-    }
-    let group = groups.get(key);
-    if (!group) {
-      group = { key, name: projectGroupName(w), items: [], order: w.project_group_order ?? Infinity };
-      groups.set(key, group);
-      sections.push(group);
-    }
+    const bucket = key ?? index;
+    const group: Section = groups.get(bucket) ?? {
+      key, name: projectGroupName(w), items: [], order: key ? w?.project_group_order ?? Infinity : Infinity,
+    };
     group.items.push(item);
+    groups.set(bucket, group);
   }
-  if (structural && groups.size) {
+  const sections = [...groups.values()];
+  if (structural) {
     sections.sort((a, b) => a.order - b.order);
     for (const group of groups.values()) {
       group.items.sort((a, b) => (row(a)?.project_order ?? Infinity) - (row(b)?.project_order ?? Infinity));

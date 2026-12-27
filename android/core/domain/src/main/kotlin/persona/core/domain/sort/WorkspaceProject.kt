@@ -45,6 +45,6 @@ internal fun <T> List<T>.inProjectGroups(structural: Boolean, place: (T) -> Work
 }
 
 /** A grouped Git worktree remains reachable even while empty. Folder workspaces can still name a live group. */
-val AgentWorkspace.listedOrcaWorktree: Boolean
-    get() = isPinnedOrcaWorktree || (source == "orca" && workspaceKind == "git" && machineId.isNotBlank() &&
-        sourceId.isNotBlank() && cwd.isNotBlank() && groupedProject != null)
+val AgentWorkspace.isGroupedOrcaWorktree: Boolean
+    get() = source == "orca" && workspaceKind == "git" && machineId.isNotBlank() &&
+        sourceId.isNotBlank() && cwd.isNotBlank() && groupedProject != null

@@ -24,10 +24,12 @@ data class WorktreeLine(
     val offline: Boolean = false,
     /** Native workspace pin. Persona's independent session/project pin controls do not edit it. */
     val pinned: Boolean = false,
-    /** A row without sessions has no session from which a menu can recover its target. */
-    val emptyWorkspace: AgentWorkspace? = null,
+    /** A pin without sessions has no session from which a menu can recover its target. */
+    val emptyPin: AgentWorkspace? = null,
+    /** Grouped Git worktrees can also be reached without a session or pin. */
+    val emptyGrouped: AgentWorkspace? = null,
 ) {
-    val emptyPin: AgentWorkspace? get() = emptyWorkspace?.takeIf { it.isPinnedOrcaWorktree }
+    val emptyWorkspace: AgentWorkspace? get() = emptyPin ?: emptyGrouped
 }
 
 /** The end of a working tree's line: "Idle" while nothing goes on in it, else "N agents". */
@@ -51,7 +53,8 @@ fun worktreeLine(tree: AgentWorktree, quiet: Boolean, agents: Int, online: Boole
     },
     offline = !online || tree.workspace?.online == false || tree.workspace?.available == false,
     pinned = tree.pin != null,
-    emptyWorkspace = tree.workspace?.takeIf { tree.members.isEmpty() && it.listedOrcaWorktree },
+    emptyPin = tree.workspace?.takeIf { tree.members.isEmpty() && it.isPinnedOrcaWorktree },
+    emptyGrouped = tree.workspace?.takeIf { tree.members.isEmpty() && it.isGroupedOrcaWorktree && !it.isPinnedOrcaWorktree },
 )
 
 /**

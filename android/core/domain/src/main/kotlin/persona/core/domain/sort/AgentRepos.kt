@@ -238,8 +238,9 @@ fun agentRepos(
         val apart = !ownProject && explicitPath == null && roots.isEmpty() && apartRepository(w.cwd, homes[w.machineId]) == path
         AgentRepo(id, w.machineId, name, path, listOf(tree), apart, catalogProject = ownProject)
     }
-    val orca = workspaces.filter { it.listedOrcaWorktree }.distinctBy { it.repoWorkspaceKey }
-    val projected = (inferredAgentRepos(assigned[null].orEmpty(), homes, orca) + paseo + herdr)
+    val orcaPins = workspaces.filter { it.isPinnedOrcaWorktree }.distinctBy { it.repoWorkspaceKey }
+    val grouped = workspaces.filter { it.isGroupedOrcaWorktree && !it.isPinnedOrcaWorktree }.distinctBy { it.repoWorkspaceKey }
+    val projected = (inferredAgentRepos(assigned[null].orEmpty(), homes, orcaPins + grouped) + paseo + herdr)
         .groupBy { it.id }.values.map { same ->
             val heading = same.firstOrNull { it.worktrees.any { tree -> tree.workspace?.inRepositoryCatalog == true } } ?: same.first()
             if (same.size == 1) heading else heading.copy(

@@ -508,10 +508,16 @@ fun buildFlatAgentList(
                     workspace = tree?.workspace?.takeIf { carriesWorkspace })
             }
             val shownWorkspaces = live.mapNotNull { it.session.repoWorkspaceKey() }.toSet()
-            val catalog = settings.workspaces.filter { w ->
-                (w.inRepositoryCatalog || w.listedOrcaWorktree) && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
+            val catalogRows = settings.workspaces.filter { w ->
+                (w.inRepositoryCatalog || w.isPinnedOrcaWorktree) && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
+                    ((!quick && settings.query.isEmpty()) || w.repoWorkspaceKey in shownWorkspaces)
+            }
+            // A project search can also find an empty tree. A quick filter still requires a matching session.
+            val grouped = settings.workspaces.filter { w ->
+                w.isGroupedOrcaWorktree && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
                     ((!quick && (query == null || query.matchesWorkspace(w))) || w.repoWorkspaceKey in shownWorkspaces)
             }
+            val catalog = if (grouped.isEmpty()) catalogRows else (catalogRows + grouped).distinctBy { it.repoWorkspaceKey }
             val knownRows = roots.filter { !it.session.assistant && !it.session.archived && !it.session.isCoveredBotHome(settings.coveredBotHomes) }
                 .groupBy { it.session.machineId }
             val known = machines + (live.map { it.session.machineId } + catalog.map { it.machineId }).distinct()
@@ -536,7 +542,7 @@ fun buildFlatAgentList(
                         .distinctBy { it.groupedProject }.singleOrNull()
                 }
                 fun idleHeading(repo: AgentRepo): Boolean = repo.pin == null && quiet(repo.members) && repo.worktrees.none {
-                    it.workspace?.source == "herdr" || it.members.isEmpty() && it.workspace?.listedOrcaWorktree == true
+                    it.workspace?.source == "herdr" || it.members.isEmpty() && it.workspace?.isGroupedOrcaWorktree == true
                 }
                 val repos = if (projects.values.none { it != null }) sorted else {
                     val (pinnedRepos, rest) = sorted.partition { it.pin != null }

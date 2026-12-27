@@ -10,9 +10,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import persona.core.contracts.api.AgentCreationService
 import persona.core.contracts.api.AgentWorkspace
-import persona.core.domain.sort.inRepositoryCatalog
 import persona.core.domain.sort.groupedProject
-import persona.core.domain.sort.listedOrcaWorktree
+import persona.core.domain.sort.inRepositoryCatalog
+import persona.core.domain.sort.isPinnedOrcaWorktree
 
 /**
  * One pairing's read-only repository workspace catalog. An incomplete read keeps the last source state. Beside it, the
@@ -24,11 +24,13 @@ internal class AgentsWorkspaceCatalog {
     val rows = _rows.asStateFlow()
     private val _orcaRows = MutableStateFlow<List<AgentWorkspace>>(emptyList())
     val orcaRows = _orcaRows.asStateFlow()
-    /** Keep ambiguous identities out of presentation without collapsing duplicates in the action gate. */
+    /** Pin visibility is independent of project membership. Only unique identities can supply additional group rows. */
     val listed: Flow<List<AgentWorkspace>> = combine(rows, orcaRows) { rows, orca ->
-        rows + orca.groupBy { it.machineId to it.sourceId }.values.mapNotNull { entries ->
-            entries.singleOrNull()?.takeIf { it.listedOrcaWorktree || it.groupedProject != null }
+        val pinned = orca.filter { it.isPinnedOrcaWorktree }
+        val grouped = orca.groupBy { it.machineId to it.sourceId }.values.mapNotNull { entries ->
+            entries.singleOrNull()?.takeIf { !it.isPinnedOrcaWorktree && it.groupedProject != null }
         }
+        rows + pinned + grouped
     }
     private var generation = 0
     private var scope: String? = null

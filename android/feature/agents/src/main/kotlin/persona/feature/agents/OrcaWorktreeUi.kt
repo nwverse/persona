@@ -67,7 +67,8 @@ import persona.core.domain.engines.HostAbilitiesSnapshot
 import persona.core.domain.sort.AgentListGroup
 import persona.core.domain.sort.WorkspaceProject
 import persona.core.domain.sort.groupedProject
-import persona.core.domain.sort.listedOrcaWorktree
+import persona.core.domain.sort.isGroupedOrcaWorktree
+import persona.core.domain.sort.isPinnedOrcaWorktree
 import persona.feature.chat.LocalHostAbilities
 
 /** Which worktree dialog is open, and for which worktree. */
@@ -110,9 +111,16 @@ internal class OrcaWorktreeActions(val api: WorktreeManagement, val registry: Wo
 
     /** An empty worktree must still match the live catalog by identity and folder. */
     fun targetOf(group: AgentListGroup): WorktreeTarget? {
-        val empty = group.worktree?.emptyWorkspace ?: return targetOf(group.rows.map { it.session })
-        val target = WorktreeTarget.of(empty)
-        return target.takeIf { group.rows.isEmpty() && gate(it).workspace?.listedOrcaWorktree == true }
+        val pin = group.worktree?.emptyPin
+        if (pin != null) {
+            val target = WorktreeTarget.of(pin)
+            return target.takeIf { group.rows.isEmpty() && gate(it).workspace?.isPinnedOrcaWorktree == true }
+        }
+        val grouped = group.worktree?.emptyGrouped ?: return targetOf(group.rows.map { it.session })
+        val target = WorktreeTarget.of(grouped)
+        val current = gate(target).workspace ?: return null
+        return target.takeIf { group.rows.isEmpty() && current.isGroupedOrcaWorktree &&
+            !current.isPinnedOrcaWorktree && current.projectGroupId == grouped.projectGroupId }
     }
 
     fun mutation(target: WorktreeTarget): WorktreeMutation = registry.mutation(api, target) { gate(target) }.also { mutation ->
