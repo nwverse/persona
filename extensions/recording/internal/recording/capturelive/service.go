@@ -46,6 +46,7 @@ type Service struct {
 	liveHints  LiveHints
 
 	openCaptures func(ctx context.Context) ([]string, error)
+	stopped      func(ctx context.Context, id string) bool
 
 	maxRequestBytes int64
 
@@ -138,6 +139,7 @@ func New(opts ...Option) (*Service, error) {
 		hubRefs:         cfg.hubSegments,
 		liveHints:       cfg.liveHints,
 		openCaptures:    cfg.openCaptures,
+		stopped:         cfg.stopped,
 		now:             time.Now,
 		livePrepareWait: livePrepareWait,
 		liveEndWait:     liveEndWait,
