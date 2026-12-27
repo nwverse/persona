@@ -124,15 +124,23 @@ class VerbatimSplitCreditTests(unittest.TestCase):
     )
     KEPT = "export function chatLines(items) {\n  return items.map(String);\n}\n"
 
+    CALLER = "web/src/views/chat/ActionRow.tsx"
+    FROM_OLD = 'import { chatLines, toolChip } from "../../lib/turns";\nexport const Row = () => toolChip(1);\n'
+    FROM_NEW = ('import { chatLines } from "../../lib/turns";\nimport { toolChip } from "../../lib/tool-chips";\n'
+                'export const Row = () => toolChip(1);\n')
+
     def credit(self, base, head, lost, gained):
         read = lambda paths: {p: base.get(p) for p in paths}
         merged = lambda paths: {p: head.get(p) for p in paths}
-        return guard.verbatim_split_credit(Counter(lost), Counter(gained), read, merged)
+        touched = sorted(p for p in set(base) | set(head) if base.get(p) != head.get(p))
+        return guard.verbatim_split_credit(Counter(lost), Counter(gained), read, merged, touched)
 
-    def split(self, new_text=None, old_head=None):
-        base = {self.OLD: 'import { x } from "./x";\n' + self.KEPT + self.MOVED}
+    def split(self, new_text=None, old_head=None, caller=None):
+        caller = caller or self.CALLER
+        base = {self.OLD: 'import { x } from "./x";\n' + self.KEPT + self.MOVED, caller: self.FROM_OLD}
         head = {self.OLD: old_head if old_head is not None else self.KEPT,
-                self.NEW: new_text if new_text is not None else '// header\nimport { y } from "./y";\n' + self.MOVED}
+                self.NEW: new_text if new_text is not None else '// header\nimport { y } from "./y";\n' + self.MOVED,
+                caller: self.FROM_NEW}
         return base, head
 
     def test_a_filter_moved_line_for_line_into_a_new_file_is_credited_to_its_old_path(self):
@@ -177,6 +185,35 @@ class VerbatimSplitCreditTests(unittest.TestCase):
         base, head = self.split()
         lost = {(self.OLD, ".filter:Boolean"): 1}
         self.assertEqual(self.credit(base, head, lost, {(self.NEW, "something else"): 1}), Counter())
+
+    def test_a_new_file_nothing_imports_gets_no_credit(self):
+        base, head = self.split()
+        head[self.CALLER] = base[self.CALLER]
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_a_new_file_only_a_test_imports_gets_no_credit(self):
+        base, head = self.split(caller="web/src/views/chat/ActionRow.test.tsx")
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_a_new_file_only_a_new_caller_imports_gets_no_credit(self):
+        base, head = self.split()
+        del base[self.CALLER]
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_a_caller_that_takes_other_names_from_the_new_file_gets_no_credit(self):
+        base, head = self.split()
+        base[self.CALLER] = 'import { chatLines } from "../../lib/turns";\nexport const Row = () => chatLines([]);\n'
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_an_old_file_that_re_exports_the_new_one_is_credited(self):
+        base, head = self.split(old_head=self.KEPT + 'export { toolChip } from "./tool-chips";\n')
+        head[self.CALLER] = base[self.CALLER]
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter(lost))
 
 
 class PathCanonTests(unittest.TestCase):
