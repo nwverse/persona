@@ -19,12 +19,21 @@ import (
 	"pgregory.net/rapid"
 )
 
-func TestReadCindySQLiteMessagesReturnsNewest500InOrder(t *testing.T) {
+func TestReadCindySQLiteMessagesPagesFullHistoryWithStableCursors(t *testing.T) {
 	sqlite, err := exec.LookPath("sqlite3")
 	if err != nil {
 		t.Skip("sqlite3 not available in PATH")
 	}
 	dbPath := filepath.Join(t.TempDir(), "cindy.db")
+
+	runSQL := func(stmt string) {
+		t.Helper()
+		cmd := exec.CommandContext(context.Background(), sqlite, dbPath)
+		cmd.Stdin = strings.NewReader(stmt)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sqlite exec: %v: %s", err, out)
+		}
+	}
 
 	var sql strings.Builder
 	sql.WriteString(`CREATE TABLE messages (
@@ -37,8 +46,10 @@ func TestReadCindySQLiteMessagesReturnsNewest500InOrder(t *testing.T) {
 		rewind_at INTEGER
 	);
 	BEGIN TRANSACTION;`)
-	const total = 520
-	for i := 1; i <= total; i++ {
+	// Row 1 is a hidden system role; rows 2..521 are visible user messages.
+	sql.WriteString("INSERT INTO messages (id, session_id, role, content, tool_use_id, created_at, rewind_at) VALUES ('sys-001', 'sess-1', 'system', 'hidden', '', 1700000000000, NULL);\n")
+	const visible = 520
+	for i := 1; i <= visible; i++ {
 		fmt.Fprintf(&sql,
 			"INSERT INTO messages (id, session_id, role, content, tool_use_id, created_at, rewind_at) VALUES ('m-%03d', 'sess-1', 'user', 'msg-%03d', '', %d, NULL);\n",
 			i, i, 1700000000000+int64(i)*1000,
@@ -48,22 +59,65 @@ func TestReadCindySQLiteMessagesReturnsNewest500InOrder(t *testing.T) {
 	sql.WriteString("INSERT INTO messages (id, session_id, role, content, tool_use_id, created_at, rewind_at) VALUES ('rewound', 'sess-1', 'user', 'dropped', '', 1700009999000, 1700009999500);\n")
 	sql.WriteString("INSERT INTO messages (id, session_id, role, content, tool_use_id, created_at, rewind_at) VALUES ('other', 'sess-2', 'user', 'other', '', 1700009999000, NULL);\n")
 	sql.WriteString("COMMIT;\n")
+	runSQL(sql.String())
 
-	cmd := exec.CommandContext(context.Background(), sqlite, dbPath)
-	cmd.Stdin = strings.NewReader(sql.String())
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("seed sqlite db: %v: %s", err, out)
+	b := newCindyBridge(&cindyEndpoint{DBPath: dbPath}, nil, nil)
+	fetch := func(limit int, before *int) ([]proto.Item, int, bool) {
+		t.Helper()
+		raw, err := b.sessionItems(context.Background(), "sess-1", limit, before)
+		if err != nil {
+			t.Fatalf("sessionItems: %v", err)
+		}
+		page := raw.(agentjson.Object)
+		return page["items"].([]proto.Item), page["to_seq"].(int), page["has_more"].(bool)
 	}
 
-	rows, err := readCindySQLiteMessages(context.Background(), dbPath, "sess-1")
-	if err != nil {
-		t.Fatalf("readCindySQLiteMessages: %v", err)
+	// Page 1 (latest 200): m-321..m-520 at stable seq 322..521, has_more=true, to_seq=521.
+	p1, to1, more1 := fetch(200, nil)
+	if len(p1) != 200 || to1 != 521 || !more1 {
+		t.Fatalf("page1: len=%d to_seq=%d has_more=%v, want 200/521/true", len(p1), to1, more1)
 	}
-	if len(rows) != 500 {
-		t.Fatalf("len(rows) = %d, want 500", len(rows))
+	if p1[0].ID != "m-321" || p1[0].Seq != 322 || p1[199].ID != "m-520" || p1[199].Seq != 521 {
+		t.Fatalf("page1 bounds: first=(%s,%d) last=(%s,%d)", p1[0].ID, p1[0].Seq, p1[199].ID, p1[199].Seq)
 	}
-	if rows[0].ID != "m-021" || rows[len(rows)-1].ID != "m-520" {
-		t.Fatalf("got window [%s .. %s], want [m-021 .. m-520]", rows[0].ID, rows[len(rows)-1].ID)
+
+	// Append 5 new messages while a client holds cursor before_seq=322: existing seqs stay stable!
+	var appendSQL strings.Builder
+	appendSQL.WriteString("BEGIN TRANSACTION;\n")
+	for i := visible + 1; i <= visible+5; i++ {
+		fmt.Fprintf(&appendSQL,
+			"INSERT INTO messages (id, session_id, role, content, tool_use_id, created_at, rewind_at) VALUES ('m-%03d', 'sess-1', 'user', 'msg-%03d', '', %d, NULL);\n",
+			i, i, 1700000000000+int64(i)*1000,
+		)
+	}
+	appendSQL.WriteString("COMMIT;\n")
+	runSQL(appendSQL.String())
+
+	// Page 2 using the pre-append cursor before_seq=322 must still return m-121..m-320 at seq 122..321.
+	cursor2 := p1[0].Seq
+	p2, to2, more2 := fetch(200, &cursor2)
+	if len(p2) != 200 || to2 != 526 || !more2 {
+		t.Fatalf("page2: len=%d to_seq=%d has_more=%v, want 200/526/true", len(p2), to2, more2)
+	}
+	if p2[0].ID != "m-121" || p2[0].Seq != 122 || p2[199].ID != "m-320" || p2[199].Seq != 321 {
+		t.Fatalf("page2 bounds: first=(%s,%d) last=(%s,%d)", p2[0].ID, p2[0].Seq, p2[199].ID, p2[199].Seq)
+	}
+
+	// Page 3 reaches all the way back to m-001 (seq 2), skipping leading system row at seq 1, with has_more=false.
+	cursor3 := p2[0].Seq
+	p3, to3, more3 := fetch(200, &cursor3)
+	if len(p3) != 120 || to3 != 526 || more3 {
+		t.Fatalf("page3: len=%d to_seq=%d has_more=%v, want 120/526/false", len(p3), to3, more3)
+	}
+	if p3[0].ID != "m-001" || p3[0].Seq != 2 || p3[119].ID != "m-120" || p3[119].Seq != 121 {
+		t.Fatalf("page3 bounds: first=(%s,%d) last=(%s,%d)", p3[0].ID, p3[0].Seq, p3[119].ID, p3[119].Seq)
+	}
+
+	// Cursor before the first visible message returns an empty non-nil slice and still preserves to_seq.
+	cursor4 := p3[0].Seq
+	p4, to4, more4 := fetch(200, &cursor4)
+	if p4 == nil || len(p4) != 0 || to4 != 526 || more4 {
+		t.Fatalf("page4: items=%#v to_seq=%d has_more=%v, want []/526/false", p4, to4, more4)
 	}
 }
 

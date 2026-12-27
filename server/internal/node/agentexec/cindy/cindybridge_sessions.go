@@ -206,6 +206,7 @@ type cindyMessageRow struct {
 	Content   string          `json:"content"`
 	ToolUseID string          `json:"toolUseId"`
 	CreatedAt json.RawMessage `json:"createdAt"`
+	seq       int
 }
 
 func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit int, beforeSeq *int) (any, error) {
@@ -213,6 +214,9 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 		limit = 200
 	}
 	var msgs []cindyMessageRow
+	toSeq := 0
+	hasMore := false
+	fromSQLite := false
 	if b.writable() {
 		var wrapped struct {
 			Messages []cindyMessageRow `json:"messages"`
@@ -222,13 +226,18 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 		} else {
 			_ = b.postJSON(ctx, "/api/messages/list", agentjson.Object{"sessionId": cindyID, "limit": 500}, &msgs)
 		}
+		toSeq = len(msgs)
 	} else if b.ep != nil && b.ep.DBPath != "" {
-		msgs, _ = readCindySQLiteMessages(ctx, b.ep.DBPath, cindyID)
+		fromSQLite = true
+		msgs, toSeq, hasMore, _ = readCindySQLiteMessages(ctx, b.ep.DBPath, cindyID, limit, beforeSeq)
 	}
 	items := make([]proto.Item, 0, len(msgs))
 	for i, m := range msgs {
 		ts, _ := parseCindyTime(m.CreatedAt, 0)
-		seq := i + 1
+		seq := m.seq
+		if seq <= 0 {
+			seq = i + 1
+		}
 		it := proto.Item{ID: m.ID, Seq: seq, TS: ts}
 		text := unwrapCindyMessageContent(m.Content)
 		switch m.Role {
@@ -247,20 +256,20 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 		}
 		items = append(items, it)
 	}
-	toSeq := len(msgs)
-	if beforeSeq != nil {
-		filtered := make([]proto.Item, 0, len(items))
-		for _, it := range items {
-			if it.Seq < *beforeSeq {
-				filtered = append(filtered, it)
+	if !fromSQLite {
+		if beforeSeq != nil {
+			filtered := make([]proto.Item, 0, len(items))
+			for _, it := range items {
+				if it.Seq < *beforeSeq {
+					filtered = append(filtered, it)
+				}
 			}
+			items = filtered
 		}
-		items = filtered
-	}
-	hasMore := false
-	if len(items) > limit {
-		items = items[len(items)-limit:]
-		hasMore = true
+		if len(items) > limit {
+			items = items[len(items)-limit:]
+			hasMore = true
+		}
 	}
 	return agentjson.Object{
 		"items":    items,
@@ -342,23 +351,62 @@ func readCindySQLiteSessions(ctx context.Context, dbPath string) ([]cindyDBRow, 
 	return rows, nil
 }
 
-func readCindySQLiteMessages(ctx context.Context, dbPath, sessionID string) ([]cindyMessageRow, error) {
+func readCindySQLiteMessages(ctx context.Context, dbPath, sessionID string, limit int, beforeSeq *int) ([]cindyMessageRow, int, bool, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
 	sqlite, err := exec.LookPath("sqlite3")
 	if err != nil || strings.ContainsAny(sessionID, "'\"\x00") {
-		return nil, err
+		return nil, 0, false, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	q := fmt.Sprintf(`SELECT id, role, content, toolUseId, createdAt FROM (`+
+	beforeClause := ""
+	if beforeSeq != nil {
+		beforeClause = fmt.Sprintf(" AND seq < %d", *beforeSeq)
+	}
+	q := fmt.Sprintf(`WITH ordered AS (`+
 		`SELECT id, role, COALESCE(content, '') AS content, COALESCE(tool_use_id, '') AS toolUseId, `+
-		`COALESCE(created_at, 0) AS createdAt, rowid AS sortRow FROM messages `+
-		`WHERE session_id = '%s' AND rewind_at IS NULL ORDER BY COALESCE(created_at, 0) DESC, rowid DESC LIMIT 500`+
-		`) ORDER BY createdAt ASC, sortRow ASC`, sessionID)
+		`COALESCE(created_at, 0) AS createdAt, `+
+		`ROW_NUMBER() OVER (ORDER BY COALESCE(created_at, 0) ASC, rowid ASC) AS seq `+
+		`FROM messages WHERE session_id = '%s' AND rewind_at IS NULL`+
+		`), page AS (`+
+		`SELECT id, role, content, toolUseId, createdAt, seq FROM ordered `+
+		`WHERE role IN ('user', 'assistant', 'tool_use', 'tool_result', 'error')%s `+
+		`ORDER BY seq DESC LIMIT %d`+
+		`) `+
+		`SELECT '' AS id, '__meta__' AS role, '' AS content, '' AS toolUseId, 0 AS createdAt, 0 AS seq, `+
+		`(SELECT COUNT(*) FROM ordered) AS total `+
+		`UNION ALL `+
+		`SELECT id, role, content, toolUseId, createdAt, seq, 0 AS total FROM page `+
+		`ORDER BY seq ASC`, sessionID, beforeClause, limit+1)
 	out, err := exec.CommandContext(cctx, sqlite, "-readonly", "-bail", "-json", "-cmd", ".timeout 2000", dbPath, q).Output()
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
-		return nil, err
+		return nil, 0, false, err
 	}
-	var rows []cindyMessageRow
-	_ = json.Unmarshal(out, &rows)
-	return rows, nil
+	var rawRows []struct {
+		cindyMessageRow
+		Seq   int `json:"seq"`
+		Total int `json:"total"`
+	}
+	if err := json.Unmarshal(out, &rawRows); err != nil {
+		return nil, 0, false, err
+	}
+	total := 0
+	msgs := make([]cindyMessageRow, 0, len(rawRows))
+	for _, r := range rawRows {
+		if r.Seq == 0 && r.Role == "__meta__" {
+			total = r.Total
+			continue
+		}
+		row := r.cindyMessageRow
+		row.seq = r.Seq
+		msgs = append(msgs, row)
+	}
+	hasMore := false
+	if len(msgs) > limit {
+		hasMore = true
+		msgs = msgs[len(msgs)-limit:]
+	}
+	return msgs, total, hasMore, nil
 }
