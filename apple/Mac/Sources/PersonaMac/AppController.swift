@@ -869,6 +869,8 @@ final class AppController {
         }
         return .record([
             "available": .bool(visible),
+            "planFailed": .bool(editable && editor.feedback == nil && uiPlacements.planSupported
+                && uiPlacements.recommendationPlanStatus == .failed),
             "summary": .string(summary),
             "reviewing": .bool(recommendationReviewOpen && hasChanges),
             "regions": .list(regions),
@@ -936,6 +938,10 @@ final class AppController {
         ignoredRecommendationDigest = digest
         UserDefaults.standard.set(digest, forKey: "layoutRecommendation.ignored.macos:regular")
         window.recommendationChanged()
+    }
+
+    func retryRecommendationPlan() {
+        uiPlacements.retryRecommendationPlan()
     }
 
     func applyRecommendationSelection() async -> Bool {
