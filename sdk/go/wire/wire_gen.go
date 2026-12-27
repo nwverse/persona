@@ -8828,16 +8828,34 @@ type ChannelSendResult struct {
 // known yet; channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action
 // pressed again with confirmed counts. over: the question is over or never had this button; take the buttons off and
 // leave the text. refused: it did not count now; the buttons stay.
+// A value this side does not know keeps its raw string and is not Valid.
+type ChannelPressStatus string
+
 const (
-	ChannelPressStatusAnswered   = "answered"
-	ChannelPressStatusProcessing = "processing"
-	ChannelPressStatusConfirm    = "confirm"
-	ChannelPressStatusOver       = "over"
-	ChannelPressStatusRefused    = "refused"
+	ChannelPressStatusAnswered   ChannelPressStatus = "answered"
+	ChannelPressStatusProcessing ChannelPressStatus = "processing"
+	ChannelPressStatusConfirm    ChannelPressStatus = "confirm"
+	ChannelPressStatusOver       ChannelPressStatus = "over"
+	ChannelPressStatusRefused    ChannelPressStatus = "refused"
 )
 
 // ChannelPressStatuses are the values of ChannelPressStatus, in order.
-var ChannelPressStatuses = []string{"answered", "processing", "confirm", "over", "refused"}
+var ChannelPressStatuses = []ChannelPressStatus{ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused}
+
+// Valid reports whether v is one of ChannelPressStatuses.
+func (v ChannelPressStatus) Valid() bool {
+	switch v {
+	case ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused:
+		return true
+	}
+	return false
+}
+
+// ChannelMessageID is an ID.
+type ChannelMessageID string
+
+// String returns the ID as it is on the wire.
+func (v ChannelMessageID) String() string { return string(v) }
 
 // ChannelPressParams: channel.press (capabilities.asks buttons): the owner pressed a button of a question
 // (ChannelAsk). The program only reports it; the hub decides whether it counts. Send it once: a press that got no
@@ -8845,7 +8863,7 @@ var ChannelPressStatuses = []string{"answered", "processing", "confirm", "over",
 type ChannelPressParams struct {
 	Contribution string `json:"contribution"`
 	// The message the button is on (ChannelSendResult.message_id).
-	MessageID string `json:"message_id"`
+	MessageID ChannelMessageID `json:"message_id"`
 	// ChannelAsk.token of that message.
 	Token string `json:"token"`
 	// The id of the action pressed.
@@ -8859,8 +8877,8 @@ type ChannelPressParams struct {
 
 // ChannelPressResult: what to show the owner about a press, in their language.
 type ChannelPressResult struct {
-	Status string `json:"status"`
-	Text   string `json:"text"`
+	Status ChannelPressStatus `json:"status"`
+	Text   string             `json:"text"`
 }
 
 // ChannelTypingParams: channel.typing (capabilities.typing): show typing, or stop.
@@ -13395,6 +13413,34 @@ const (
 // MemoryErrorCodes are the values of MemoryErrorCode, in order.
 var MemoryErrorCodes = []string{"not_ready", "failed"}
 
+// MemoryCallerScene: the authoritative platform caller scene controlling access to life and health memories. Empty or
+// unrecognized scenes fail closed to work_space.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryCallerScene string
+
+const (
+	MemoryCallerSceneOwnerMain         MemoryCallerScene = "owner_main"
+	MemoryCallerSceneOwnerLeader       MemoryCallerScene = "owner_leader"
+	MemoryCallerSceneOwnerPrivateSpace MemoryCallerScene = "owner_private_space"
+	MemoryCallerSceneWorkSpace         MemoryCallerScene = "work_space"
+	MemoryCallerSceneDevAgentHandoff   MemoryCallerScene = "dev_agent_handoff"
+	MemoryCallerSceneOutward           MemoryCallerScene = "outward"
+	MemoryCallerSceneLockscreenPush    MemoryCallerScene = "lockscreen_push"
+	MemoryCallerSceneThirdPartyExt     MemoryCallerScene = "third_party_ext"
+)
+
+// MemoryCallerScenes are the values of MemoryCallerScene, in order.
+var MemoryCallerScenes = []MemoryCallerScene{MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt}
+
+// Valid reports whether v is one of MemoryCallerScenes.
+func (v MemoryCallerScene) Valid() bool {
+	switch v {
+	case MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt:
+		return true
+	}
+	return false
+}
+
 // MemoryEntriesParams: memory.entries: one page of the contribution's entries, most important first (standing ones
 // first, then by rank, then newest). Read-only: answering changes nothing in the program's state.
 type MemoryEntriesParams struct {
@@ -13408,6 +13454,10 @@ type MemoryEntriesParams struct {
 	Query    string   `json:"query,omitempty"`
 	Projects []string `json:"projects,omitempty"`
 	Layers   []string `json:"layers,omitempty"`
+	// The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 	// The previous page's after, to read on; empty for the first page.
 	After string `json:"after,omitempty"`
 }
@@ -14241,16 +14291,20 @@ type MemoryRecallParams struct {
 	Domain              MemoryBriefDomain    `json:"domain,omitempty"`
 	Space               string               `json:"space,omitempty"`
 	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
-	Projects            []string             `json:"projects,omitempty"`
-	Query               string               `json:"query,omitempty"`
-	TaskType            MemoryRecallTaskType `json:"task_type,omitempty"`
-	ToolScopes          []string             `json:"tool_scopes,omitempty"`
-	ErrorSig            string               `json:"error_sig,omitempty"`
-	Kinds               []MemoryRecallKind   `json:"kinds,omitempty"`
-	Entities            []string             `json:"entities,omitempty"`
-	ExcludeIds          []MemoryRecallItemID `json:"exclude_ids,omitempty"`
-	CatalogHandle       string               `json:"catalog_handle,omitempty"`
-	ItemIds             []MemoryRecallItemID `json:"item_ids,omitempty"`
+	// The authoritative platform caller scene controlling access to life and health memories.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string             `json:"authorized_tiers,omitempty"`
+	Projects        []string             `json:"projects,omitempty"`
+	Query           string               `json:"query,omitempty"`
+	TaskType        MemoryRecallTaskType `json:"task_type,omitempty"`
+	ToolScopes      []string             `json:"tool_scopes,omitempty"`
+	ErrorSig        string               `json:"error_sig,omitempty"`
+	Kinds           []MemoryRecallKind   `json:"kinds,omitempty"`
+	Entities        []string             `json:"entities,omitempty"`
+	ExcludeIds      []MemoryRecallItemID `json:"exclude_ids,omitempty"`
+	CatalogHandle   string               `json:"catalog_handle,omitempty"`
+	ItemIds         []MemoryRecallItemID `json:"item_ids,omitempty"`
 	// Dynamic recall byte ceiling requested for this trigger.
 	MaxBytes int `json:"max_bytes,omitempty"`
 	// Caller-side work budget in milliseconds.

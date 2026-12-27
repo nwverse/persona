@@ -67,7 +67,7 @@ func TestPressWithoutAnAnswer(t *testing.T) {
 	raw, _ := json.Marshal(wire.ChannelPressParams{Contribution: "examplechat", MessageID: "m1", Token: "t", Action: "allow", Owner: true})
 	for name, c := range map[string]struct {
 		undelivered, inDoubt bool
-		status               string
+		status               wire.ChannelPressStatus
 	}{
 		"not delivered": {undelivered: true, status: wire.ChannelPressStatusRefused},
 		"in doubt":      {inDoubt: true, status: wire.ChannelPressStatusProcessing},

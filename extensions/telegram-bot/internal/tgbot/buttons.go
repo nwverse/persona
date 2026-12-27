@@ -125,7 +125,7 @@ func (b *Bot) handleCallback(ctx context.Context, c *Client, creds credentials, 
 		return
 	}
 	// Once: a press without an answer may have counted.
-	res, err := b.opt.Hub.Press(ctx, wire.ChannelPressParams{MessageID: strconv.FormatInt(q.Message.MessageID, 10),
+	res, err := b.opt.Hub.Press(ctx, wire.ChannelPressParams{MessageID: wire.ChannelMessageID(strconv.FormatInt(q.Message.MessageID, 10)),
 		Token: token, Action: action, Owner: true, Confirmed: confirmed})
 	if err != nil {
 		log.Printf("telegram-bot: hand a press to the hub: %v", err)

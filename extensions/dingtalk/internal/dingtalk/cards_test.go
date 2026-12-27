@@ -56,7 +56,7 @@ func (r *rig) edit(id, text string) {
 }
 
 // answers has the hub answer every press with status and text.
-func (h *memHub) answers(status, text string, err error) {
+func (h *memHub) answers(status wire.ChannelPressStatus, text string, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.answer = func(wire.ChannelPressParams) (wire.ChannelPressResult, error) {
@@ -191,7 +191,7 @@ func TestPressIsAnsweredFirst(t *testing.T) {
 	if a := r.f.AckOf("p1"); a["code"] != float64(200) || a["data"] != `{"response":null}` {
 		t.Errorf("answered %v", a)
 	}
-	if got, want := r.hub.presses()[0], (wire.ChannelPressParams{MessageID: id, Token: cardToken, Action: "allow", Owner: true}); got != want {
+	if got, want := r.hub.presses()[0], (wire.ChannelPressParams{MessageID: wire.ChannelMessageID(id), Token: cardToken, Action: "allow", Owner: true}); got != want {
 		t.Errorf("handed over %+v, want %+v", got, want)
 	}
 	r.f.PushMessage(t, "f1", dm("m-1", ownerID, ownerNick, "hello", r.f)) // a message does not wait for the press
@@ -275,7 +275,7 @@ func TestPressesThatAreRefused(t *testing.T) {
 
 func TestPressShowsWhatBecameOfIt(t *testing.T) {
 	for name, c := range map[string]struct {
-		status  string
+		status  wire.ChannelPressStatus
 		err     error
 		buttons int
 	}{
@@ -399,7 +399,7 @@ func TestTheEndStays(t *testing.T) {
 	if c := r.f.Card(id); c.Text() != "Answered in the app" || c.Title() != "" || len(c.Buttons()) != 0 {
 		t.Errorf("the end became %+v", c)
 	}
-	if got := r.hub.presses(); len(got) != 2 || got[1].MessageID != res.MessageID {
+	if got := r.hub.presses(); len(got) != 2 || got[1].MessageID != wire.ChannelMessageID(res.MessageID) {
 		t.Errorf("handed over %+v", got)
 	}
 }
@@ -496,7 +496,7 @@ func TestAChannelWithButtons(t *testing.T) {
 	}
 	f.PressCard(t, "p1", sent.MessageID, ownerID, "allow")
 	apitest.Eventually(t, "the result", func() bool { return f.Card(sent.MessageID).Title() == "Allowed" })
-	if want := (wire.ChannelPressParams{Contribution: ID, MessageID: sent.MessageID, Token: cardToken, Action: "allow", Owner: true}); pressed != want {
+	if want := (wire.ChannelPressParams{Contribution: ID, MessageID: wire.ChannelMessageID(sent.MessageID), Token: cardToken, Action: "allow", Owner: true}); pressed != want {
 		t.Errorf("the hub got %+v, want %+v", pressed, want)
 	}
 	if err := h.Call(ext.ChannelNamespace+".edit", wire.ChannelEditParams{Contribution: ID, MessageID: sent.MessageID, Text: "Allowed"}, nil); err != nil {

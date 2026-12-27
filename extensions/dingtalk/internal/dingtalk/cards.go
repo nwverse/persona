@@ -222,7 +222,7 @@ func (b *Bot) press(ctx context.Context, q queuedPress) {
 		return
 	}
 	// Once: a press without an answer may have counted.
-	res, err := b.opt.Hub.Press(ctx, wire.ChannelPressParams{MessageID: q.p.Card, Token: token, Action: action, Owner: true, Confirmed: confirmed})
+	res, err := b.opt.Hub.Press(ctx, wire.ChannelPressParams{MessageID: wire.ChannelMessageID(q.p.Card), Token: token, Action: action, Owner: true, Confirmed: confirmed})
 	if err != nil {
 		log.Printf("dingtalk: handing a press to the hub: %v", err)
 		res = wire.ChannelPressResult{Status: wire.ChannelPressStatusRefused, Text: t(b.lang(), "chat.press_failed")}

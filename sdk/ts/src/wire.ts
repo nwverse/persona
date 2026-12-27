@@ -9178,8 +9178,32 @@ export interface ChannelSendResult {
  * again with confirmed counts. over: the question is over or never had this button; take the buttons off and leave
  * the text. refused: it did not count now; the buttons stay.
  */
-export type ChannelPressStatus = "answered" | "processing" | "confirm" | "over" | "refused" | (string & {});
-export const CHANNEL_PRESS_STATUSES = ["answered", "processing", "confirm", "over", "refused"] as const;
+export type ChannelPressStatus = "answered" | "processing" | "confirm" | "over" | "refused";
+export const CHANNEL_PRESS_STATUSES: readonly ChannelPressStatus[] = ["answered", "processing", "confirm", "over", "refused"];
+
+/** A ChannelPressStatus this app does not know, kept as it came. */
+export interface UnknownChannelPressStatus {
+  unknown: string;
+}
+
+/** A raw ChannelPressStatus: one this app knows, or UnknownChannelPressStatus with the raw value. */
+export function parseChannelPressStatus(raw: string): ChannelPressStatus | UnknownChannelPressStatus {
+  const known = CHANNEL_PRESS_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChannelPressStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An ID: ChannelMessageID.
+ */
+export type ChannelMessageID = string & { readonly __brand: "ChannelMessageID" };
+/** A ChannelMessageID from its raw string. */
+export function channelMessageID(raw: string): ChannelMessageID {
+  return raw as ChannelMessageID;
+}
 
 /**
  * channel.press (capabilities.asks buttons): the owner pressed a button of a question (ChannelAsk). The program only
@@ -9188,7 +9212,7 @@ export const CHANNEL_PRESS_STATUSES = ["answered", "processing", "confirm", "ove
 export interface ChannelPressParams {
   contribution: string;
   /** The message the button is on (ChannelSendResult.message_id). */
-  message_id: string;
+  message_id: ChannelMessageID;
   /** ChannelAsk.token of that message. */
   token: string;
   /** The id of the action pressed. */
@@ -13834,6 +13858,28 @@ export type MemoryErrorCode = "not_ready" | "failed" | (string & {});
 export const MEMORY_ERROR_CODES = ["not_ready", "failed"] as const;
 
 /**
+ * The authoritative platform caller scene controlling access to life and health memories. Empty or unrecognized
+ * scenes fail closed to work_space.
+ */
+export type MemoryCallerScene = "owner_main" | "owner_leader" | "owner_private_space" | "work_space" | "dev_agent_handoff" | "outward" | "lockscreen_push" | "third_party_ext";
+export const MEMORY_CALLER_SCENES: readonly MemoryCallerScene[] = ["owner_main", "owner_leader", "owner_private_space", "work_space", "dev_agent_handoff", "outward", "lockscreen_push", "third_party_ext"];
+
+/** A MemoryCallerScene this app does not know, kept as it came. */
+export interface UnknownMemoryCallerScene {
+  unknown: string;
+}
+
+/** A raw MemoryCallerScene: one this app knows, or UnknownMemoryCallerScene with the raw value. */
+export function parseMemoryCallerScene(raw: string): MemoryCallerScene | UnknownMemoryCallerScene {
+  const known = MEMORY_CALLER_SCENES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryCallerScene = { unknown: raw };
+  return unknown;
+}
+
+/**
  * memory.entries: one page of the contribution's entries, most important first (standing ones first, then by rank,
  * then newest). Read-only: answering changes nothing in the program's state.
  */
@@ -13850,6 +13896,10 @@ export interface MemoryEntriesParams {
   query?: string;
   projects?: string[];
   layers?: string[];
+  /** The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync. */
+  caller_scene?: MemoryCallerScene;
+  /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */
+  authorized_tiers?: string[];
   /** The previous page's after, to read on; empty for the first page. */
   after?: string;
 }
@@ -14690,6 +14740,10 @@ export interface MemoryRecallParams {
   domain?: MemoryBriefDomain;
   space?: string;
   is_owner_private_space?: boolean;
+  /** The authoritative platform caller scene controlling access to life and health memories. */
+  caller_scene?: MemoryCallerScene;
+  /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */
+  authorized_tiers?: string[];
   projects?: string[];
   query?: string;
   task_type?: MemoryRecallTaskType;

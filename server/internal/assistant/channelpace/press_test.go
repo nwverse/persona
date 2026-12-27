@@ -149,7 +149,7 @@ func (c *pressChat) pressToken(t *testing.T, token, button string, confirmed boo
 	if r.Text == "" {
 		t.Errorf("%s: %s without a word", button, r.Status)
 	}
-	return r.Status
+	return string(r.Status)
 }
 
 func permission(id string) proto.Interaction {
@@ -535,7 +535,7 @@ func TestWhatAChatWithButtonsIsNotAsked(t *testing.T) {
 			chat.ask(t)
 			want(t, "asked", chat.sent > 0, c.asked)
 			chat.asks = nil
-			want(t, "press", chat.pressToken(t, channel.AskToken(buttonChat, "ix_1", chat.now), "allow", false) == wire.ChannelPressStatusAnswered, c.asked)
+			want(t, "press", chat.pressToken(t, channel.AskToken(buttonChat, "ix_1", chat.now), "allow", false) == string(wire.ChannelPressStatusAnswered), c.asked)
 		})
 	}
 }

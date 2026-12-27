@@ -218,7 +218,7 @@ func rapidPresses(t *testing.T, rt *rapid.T) {
 				synctest.Wait()
 			}
 		}
-		got := channelpace.Press(ctx, chat, in).Status
+		got := string(channelpace.Press(ctx, chat, in).Status)
 		chat.between = nil
 		synctest.Wait()
 		if ran && strings.HasPrefix(during, "end") && a.state == "up" {

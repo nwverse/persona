@@ -173,14 +173,16 @@
     "ChannelPressStatus": {
       "description": "What became of a press. answered: it counted. processing: it was taken and its result is not known yet; channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action pressed again with confirmed counts. over: the question is over or never had this button; take the buttons off and leave the text. refused: it did not count now; the buttons stay.",
       "type": "string",
+      "x-enum": "closed",
       "enum": ["answered", "processing", "confirm", "over", "refused"]
     },
+    "ChannelMessageID": {"type": "string", "x-id": "ChannelMessageID"},
     "ChannelPressParams": {
       "description": "channel.press (capabilities.asks buttons): the owner pressed a button of a question (ChannelAsk). The program only reports it; the hub decides whether it counts. Send it once: a press that got no answer may have counted.",
       "type": "object",
       "properties": {
         "contribution": {"type": "string"},
-        "message_id": {"type": "string", "minLength": 1, "description": "The message the button is on (ChannelSendResult.message_id)."},
+        "message_id": {"type": "string", "x-id": "ChannelMessageID", "minLength": 1, "description": "The message the button is on (ChannelSendResult.message_id)."},
         "token": {"type": "string", "minLength": 1, "maxLength": 64, "description": "ChannelAsk.token of that message."},
         "action": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "description": "The id of the action pressed."},
         "owner": {"type": "boolean", "description": "The program's word that the chat app named the bound owner as the one who pressed, in the chat they bound. The hub refuses a press without it."},

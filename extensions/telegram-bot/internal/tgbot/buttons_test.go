@@ -142,7 +142,7 @@ func TestOnlyTheOwnersPressCounts(t *testing.T) {
 
 func TestPressShowsWhatBecameOfIt(t *testing.T) {
 	for name, c := range map[string]struct {
-		status       string
+		status       wire.ChannelPressStatus
 		err          error
 		alert, plain bool // a window; the buttons taken off
 	}{

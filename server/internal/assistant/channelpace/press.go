@@ -43,7 +43,7 @@ func PressCall(ctx context.Context, p PressPort, decode func(any) error) (any, e
 // now. The question's message is the ending's to change (InteractionEnded), whoever answered it.
 func Press(ctx context.Context, p PressPort, in assistantwire.ChannelPress) wire.ChannelPressResult {
 	l := p.BotLang(ctx)
-	say := func(status, text string) wire.ChannelPressResult {
+	say := func(status wire.ChannelPressStatus, text string) wire.ChannelPressResult {
 		return wire.ChannelPressResult{Status: status, Text: text}
 	}
 	over := say(wire.ChannelPressStatusOver, i18n.T(l, "channel-asks.press_gone"))
