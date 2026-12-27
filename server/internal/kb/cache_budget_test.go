@@ -94,6 +94,7 @@ func TestFindCacheIdleReclaimsColdTextsKnownAndWalk(t *testing.T) {
 			c.admit(newFindText(fileStat{path: name}, "Example"))
 		}
 		c.entries(nil, func() map[string]Entry { return map[string]Entry{"notes": {}} })
+		c.walkMu.Lock()
 		c.beginWalkLocked()
 		l := &dirListing{stat: fileStat{path: "docs"}, ents: []dirEnt{{rel: "notes.md"}}}
 		l.bytes = dirListingBytes("docs", l)
@@ -102,6 +103,7 @@ func TestFindCacheIdleReclaimsColdTextsKnownAndWalk(t *testing.T) {
 		c.scratch[0] = c.walk.files
 		c.walked = true
 		c.accountWalkLocked()
+		c.walkMu.Unlock()
 		advance := func(d time.Duration) { <-time.After(d); synctest.Wait() }
 		advance(15 * time.Minute)
 		c.mu.Lock()
@@ -109,19 +111,37 @@ func TestFindCacheIdleReclaimsColdTextsKnownAndWalk(t *testing.T) {
 		c.mu.Unlock()
 		c.walkMu.Lock()
 		c.beginWalkLocked()
-		if c.keepDir("docs", l) {
+		missed := c.keepDir("docs", l)
+		c.walkMu.Unlock()
+		if missed {
 			t.Fatal("active listing missed")
 		}
-		c.walkMu.Unlock()
 		advance(16 * time.Minute)
-		if c.texts["hot"] == nil || c.texts["cold"] != nil || c.known != nil || c.walk == nil || len(c.dirs) != 1 {
+		// Wait covers callbacks that already ran. Use the owner locks to
+		// order these reads before the next expiry as fake time advances.
+		c.mu.Lock()
+		onlyHot := c.texts["hot"] != nil && c.texts["cold"] == nil && c.known == nil
+		textBytes := int64(c.bytes)
+		c.mu.Unlock()
+		c.walkMu.Lock()
+		activeWalk := c.walk != nil && len(c.dirs) == 1
+		walkBytes := c.dirBytes + c.walkBytes
+		c.walkMu.Unlock()
+		if !onlyHot || !activeWalk {
 			t.Fatal("idle expiry did not distinguish active and cold entries")
 		}
-		if b.used.Load() != int64(c.bytes)+c.dirBytes+c.walkBytes {
+		if b.used.Load() != textBytes+walkBytes {
 			t.Fatal("incorrect partial refund")
 		}
 		advance(15 * time.Minute)
-		if c.texts != nil || c.oldest != nil || c.newest != nil || c.walked || c.dirs != nil || c.walk != nil || c.scratch[0] != nil || c.textTimer != nil || c.dirTimer != nil || b.used.Load() != 0 {
+		c.mu.Lock()
+		textsReleased := c.texts == nil && c.oldest == nil && c.newest == nil && c.textTimer == nil && c.bytes == 0
+		c.mu.Unlock()
+		c.walkMu.Lock()
+		walkReleased := !c.walked && c.dirs == nil && c.walk == nil && c.scratch[0] == nil && c.scratch[1] == nil &&
+			c.dirTimer == nil && c.dirBytes == 0 && c.walkBytes == 0
+		c.walkMu.Unlock()
+		if !textsReleased || !walkReleased || b.used.Load() != 0 {
 			t.Fatal("idle state or budget remained pinned")
 		}
 	})

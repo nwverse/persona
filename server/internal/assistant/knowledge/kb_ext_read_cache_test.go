@@ -299,8 +299,11 @@ func TestKBExtReadCacheByteBoundEvictsLRU(t *testing.T) {
 	}
 	r.put(k3, 1, now.Add(time.Minute), 500, "v3")
 
-	if r.bytes > r.maxBytes {
-		t.Fatalf("cache bytes %d exceeded cap %d", r.bytes, r.maxBytes)
+	r.mu.Lock()
+	retained := r.bytes
+	r.mu.Unlock()
+	if retained > r.maxBytes {
+		t.Fatalf("cache bytes %d exceeded cap %d", retained, r.maxBytes)
 	}
 	if _, ok := r.get(k2, 1, now); ok {
 		t.Fatal("expected LRU entry k2 to be evicted")
@@ -575,17 +578,27 @@ func TestKBGetRetainsOnlyChargedJSONAndExpiresWhileIdle(t *testing.T) {
 		want := costKBGetCached(shared) + int64(len(key.method)+len(key.params))
 		r.maxBytes = want - 1
 		r.put(key, 1, time.Now().Add(kbExtReadCacheTTL), costKBGetCached(shared), shared)
-		if len(r.entries) != 0 {
+		r.mu.Lock()
+		count := len(r.entries)
+		r.mu.Unlock()
+		if count != 0 {
 			t.Fatal("oversized buffer admitted")
 		}
 		r.maxBytes = want
 		r.put(key, 1, time.Now().Add(kbExtReadCacheTTL), costKBGetCached(shared), shared)
-		if r.bytes != want || r.entries[key].value != shared {
+		r.mu.Lock()
+		entry := r.entries[key]
+		retained := r.bytes == want && entry != nil && entry.value == shared
+		r.mu.Unlock()
+		if !retained {
 			t.Fatal("retained value or charge differs from the shared payload")
 		}
 		<-time.After(kbExtReadCacheTTL)
 		synctest.Wait()
-		if r.bytes != 0 || r.entries != nil || r.expiry != nil {
+		r.mu.Lock()
+		released := r.bytes == 0 && r.entries == nil && r.expiry == nil
+		r.mu.Unlock()
+		if !released {
 			t.Fatal("expired data or timer retained without readers")
 		}
 	})
