@@ -2144,6 +2144,49 @@ export async function loadFeed(conversation: string, { main = false } = {}) {
   }
 }
 
+/** One bounded read for timeline verdicts of cards the store already holds but that predate the incremental
+ *  watermark (the Today briefing is dated at local midnight, so a live push's `since` watermark skips it). The read
+ *  starts just before the oldest such card and merges the rows with their verdicts; it never advances the normal
+ *  watermark, so live incremental reads keep their own window. Verdicts are best-effort: on failure the cards stay
+ *  visible until a later read supplies them. */
+export async function loadFeedVerdicts(conversation: string, ats: readonly string[]): Promise<void> {
+  if (deletedConversationID(conversation) || ats.length === 0) return;
+  const epoch = feedGeneration();
+  const scope = conversationDeletionScope();
+  const oldest = ats.map((at) => Date.parse(at)).filter((n) => Number.isFinite(n)).sort((a, b) => a - b)[0];
+  if (oldest === undefined) return;
+  const before = new Date(oldest - 1).toISOString();
+  const endpoint = feedEndpoint(conversation);
+  const { assistant, sessions } = getState();
+  const session = Object.values(sessions).flat().find((s) => s.session_id === conversation);
+  const owner = conversationManager(conversation) ?? session?.manager ?? managerHeaderFor(endpoint);
+  const tail = feedReads.get(conversation);
+  let manager = tail?.manager ?? owner;
+  if (!manager) {
+    const roster = currentRoster();
+    const onAssistantPage = Boolean(assistant?.main === conversation || assistant?.conversations?.some((c) => c.session_id === conversation));
+    manager = (onAssistantPage && assistant ? assistant.manager : undefined)
+      ?? roster?.default
+      ?? (roster?.managers.length === 1 ? roster.managers[0].id : undefined);
+  }
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; page < FEED_PAGES; page++) {
+      const query = cursor ? `?cursor=${enc(cursor)}&snapshot=0` : `?paginate=1&since=${enc(before)}`;
+      const res = await api<FeedPage>(
+        endpoint + query + feedMetaQuery(manager),
+        { headers: tail ? stampedHeaders(tail.manager) : itemHeaders(owner) },
+      );
+      if (!canApplyFeed(conversation, scope, epoch)) return;
+      applyFeedPage(conversation, res, feedRevision, manager, {});
+      if (typeof res.next_cursor !== "string" || !res.next_cursor || res.next_cursor === cursor) break;
+      cursor = res.next_cursor;
+    }
+  } catch {
+    // keep the cards visible until the next read
+  }
+}
+
 /** One bounded feed traversal. New hubs return a snapshot cursor; older hubs retain the timestamp fallback. */
 export async function loadBeforeClearFeed(conversation: string, signal: AbortSignal) {
   await readFeedPages(conversation, { beforeClear: true, signal });
