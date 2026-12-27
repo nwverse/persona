@@ -87,17 +87,10 @@ func (c *Curator) ensurePeopleNames(ctx context.Context, forceRefresh bool) (map
 	b, inDay := stage1ReadBudgetOf(ctx)
 	w := c.whoC()
 	w.mu.Lock()
-	if !forceRefresh {
-		if inDay && w.listedDay == b.day {
-			names := w.names
-			w.mu.Unlock()
-			return names, nil
-		}
-		if !inDay && w.listed {
-			names := w.names
-			w.mu.Unlock()
-			return names, nil
-		}
+	if !forceRefresh && ((inDay && w.listedDay == b.day) || (!inDay && w.listed)) {
+		names := w.names
+		w.mu.Unlock()
+		return names, nil
 	}
 	w.mu.Unlock()
 
@@ -128,13 +121,15 @@ func (c *Curator) ensurePeopleNames(ctx context.Context, forceRefresh bool) (map
 	for _, e := range es {
 		names[e.ID] = e.Name
 	}
-	w.mu.Lock()
-	w.names = names
-	w.listed = true
-	if inDay {
-		w.listedDay = b.day
+	if inDay || !forceRefresh {
+		w.mu.Lock()
+		w.names = names
+		w.listed = true
+		if inDay {
+			w.listedDay = b.day
+		}
+		w.mu.Unlock()
 	}
-	w.mu.Unlock()
 	return names, nil
 }
 

@@ -620,6 +620,18 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
+		st.Lock()
+		if st.S.Cursors == nil {
+			st.S.Cursors = map[string]string{}
+		}
+		if st.S.Cursors[contactsCursor] == "" {
+			st.S.Cursors[contactsCursor] = "2026-12-22"
+			if err := st.Save(); err != nil {
+				st.Unlock()
+				t.Fatal(err)
+			}
+		}
+		st.Unlock()
 		hub := startPagedKBHub(t, srv)
 		cs := convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC)
 		hh := &hubapi.HTTP{Base: todoSrv.URL, Token: "tok", Client: todoSrv.Client()}
