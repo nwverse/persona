@@ -166,9 +166,8 @@ describe("proxy authentication and request ownership", () => {
     }
   });
 
-  it("dispatches cancelable persona:edge-auth-expired only when a current auth context does not reload", async () => {
-    const events: Event[] = [];
-    const onExpired = (ev: Event) => { events.push(ev); };
+  it("delegates edge-auth expiry notification to reloadForSignIn without duplicating persona:edge-auth-expired", async () => {
+    const onExpired = vi.fn();
     window.addEventListener("persona:edge-auth-expired", onExpired);
     try {
       edge.reload.mockReturnValueOnce(false);
@@ -176,15 +175,14 @@ describe("proxy authentication and request ownership", () => {
       answer(proxy("redirect"));
       expect(await suppressed).toBeInstanceOf(Error);
       expect(edge.reload).toHaveBeenCalledTimes(1);
-      expect(events).toHaveLength(1);
-      expect(events[0]!.cancelable).toBe(true);
+      expect(onExpired).not.toHaveBeenCalled();
 
       edge.reload.mockReturnValueOnce(true);
       const reloaded = ownedDelete();
       answer(proxy("redirect"));
       expect(await reloaded).toBeInstanceOf(Error);
       expect(edge.reload).toHaveBeenCalledTimes(2);
-      expect(events).toHaveLength(1);
+      expect(onExpired).not.toHaveBeenCalled();
     } finally {
       window.removeEventListener("persona:edge-auth-expired", onExpired);
     }
