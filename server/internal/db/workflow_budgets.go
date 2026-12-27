@@ -397,7 +397,7 @@ func (d *DB) LoadSpendCapWindow(ctx context.Context, window string, periodStart 
 
 // SpendCapWriter subscribes before reading the binding so a renewal racing a failed write
 // cannot be missed. A notification is only a hint. The write still checks the epoch in Postgres.
-func (d *DB) SpendCapWriter() (int64, time.Time, <-chan struct{}) {
+func (d *DB) SpendCapWriter() (epoch, takeBackFrom int64, expires time.Time, renewed <-chan struct{}) {
 	ch := d.writerRenewed.Load()
 	for ch == nil {
 		next := make(chan struct{})
@@ -409,12 +409,12 @@ func (d *DB) SpendCapWriter() (int64, time.Time, <-chan struct{}) {
 	}
 	l := d.writerLease.Load()
 	if l == nil {
-		return 0, time.Time{}, *ch
+		return 0, 0, time.Time{}, *ch
 	}
 	if l.Probation {
-		return l.Epoch, time.Time{}, *ch
+		return l.Epoch, 0, time.Time{}, *ch
 	}
-	return l.Epoch, l.ExpiresAt, *ch
+	return l.Epoch, l.takeBackFrom, l.ExpiresAt, *ch
 }
 
 func (d *DB) UpsertSpendCapWindow(ctx context.Context, u assistantwire.SpendingCapWindowUsage) error {

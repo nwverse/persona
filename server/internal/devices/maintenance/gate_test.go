@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -71,20 +72,19 @@ func TestPoolPressureAndFailedRollupKeepInputs(t *testing.T) {
 		var gate maintenance.Gate
 		store := &pools{make(chan db.PoolStat)}
 		pressure := db.PoolStat{Role: db.PoolBackground.String(), MaxConns: 5, Acquired: 5}
-		var rolls, prunes, warnings int
-		go gate.Run(ctx, store, 0, time.Minute, func(string, ...any) { warnings++ },
+		var rolls, prunes, warnings atomic.Int64
+		go gate.Run(ctx, store, 0, time.Minute, func(string, ...any) { warnings.Add(1) },
 			maintenance.OlderThan("rollup", time.Hour, func(context.Context, time.Time) (int64, error) {
-				rolls++
-				if rolls == 1 {
+				if rolls.Add(1) == 1 {
 					return 0, errors.New("rollup unavailable")
 				}
 				return 1, nil
 			}),
 			maintenance.OlderThan("prune", time.Hour, func(context.Context, time.Time) (int64, error) {
-				prunes++
+				prunes.Add(1)
 				return 1, nil
 			}))
-		pass := func(after time.Duration, wantRolls, wantPrunes int) {
+		pass := func(after time.Duration, wantRolls, wantPrunes int64) {
 			t.Helper()
 			start := time.Now()
 			select {
@@ -93,16 +93,17 @@ func TestPoolPressureAndFailedRollupKeepInputs(t *testing.T) {
 				t.Fatal("maintenance did not check pressure")
 			}
 			synctest.Wait()
-			if time.Since(start) != after || rolls != wantRolls || prunes != wantPrunes {
-				t.Fatalf("after %v: rollups and prunes = %d, %d, want %d, %d after %v", time.Since(start), rolls, prunes, wantRolls, wantPrunes, after)
+			gotRolls, gotPrunes := rolls.Load(), prunes.Load()
+			if time.Since(start) != after || gotRolls != wantRolls || gotPrunes != wantPrunes {
+				t.Fatalf("after %v: rollups and prunes = %d, %d, want %d, %d after %v", time.Since(start), gotRolls, gotPrunes, wantRolls, wantPrunes, after)
 			}
 		}
 		pass(0, 0, 0)
 		for range 12 {
 			pass(5*time.Second, 0, 0)
 		}
-		if warnings != 1 {
-			t.Fatalf("deferral warnings = %d", warnings)
+		if got := warnings.Load(); got != 1 {
+			t.Fatalf("deferral warnings = %d", got)
 		}
 		pressure.Acquired = 4
 		pass(5*time.Second, 0, 0)
@@ -112,6 +113,64 @@ func TestPoolPressureAndFailedRollupKeepInputs(t *testing.T) {
 		pass(5*time.Second, 1, 0)
 		pass(time.Minute, 2, 1)
 		cancel()
+		synctest.Wait()
+	})
+}
+
+func TestUsageWritesDuringRollup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var gate maintenance.Gate
+		rolling := make(chan struct{})
+		writes, saved := make(chan string, 1), make(chan string, 1)
+		go maintenance.RunUsage(ctx, &gate, nil, time.Minute, nil, writes, func(w string) { saved <- w },
+			maintenance.OlderThan("rollup", time.Hour, func(ctx context.Context, _ time.Time) (int64, error) {
+				close(rolling)
+				<-ctx.Done()
+				return 0, ctx.Err()
+			}))
+		<-rolling
+		writes <- "sample"
+		synctest.Wait()
+		select {
+		case got := <-saved:
+			if got != "sample" {
+				t.Fatalf("unexpected write %q", got)
+			}
+		default:
+			t.Fatal("usage write blocked by rollup")
+		}
+	})
+}
+
+func TestEmptyMaintenanceAndNilLogger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var gate maintenance.Gate
+		emptyDone := make(chan struct{})
+		go func() {
+			gate.Run(ctx, nil, 0, time.Minute, nil)
+			close(emptyDone)
+		}()
+		select {
+		case <-emptyDone:
+		case <-time.After(time.Second):
+			t.Fatal("empty maintenance did not return")
+		}
+		store := &pools{make(chan db.PoolStat)}
+		failed := make(chan struct{})
+		go gate.Run(ctx, store, 0, 5*time.Second, nil, maintenance.OlderThan("rollup", time.Hour,
+			func(context.Context, time.Time) (int64, error) {
+				close(failed)
+				return 0, errors.New("rollup failed")
+			}))
+		for range 2 {
+			store.background <- db.PoolStat{Waiting: 1}
+		}
+		store.background <- db.PoolStat{}
+		<-failed
 		synctest.Wait()
 	})
 }

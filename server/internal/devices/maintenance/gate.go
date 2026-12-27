@@ -27,9 +27,33 @@ func OlderThan(name string, age time.Duration, run func(context.Context, time.Ti
 	return Step{name, age, run}
 }
 
+// RunUsage keeps ordered writes independent of the periodic rollup and prune group.
+func RunUsage[T any](ctx context.Context, gate *Gate, store any, every time.Duration, logf func(string, ...any), writes <-chan T, save func(T), steps ...Step) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go gate.Run(ctx, store, every, every, logf, steps...)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case w, ok := <-writes:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			save(w)
+		}
+	}
+}
+
 // Run owns one group's timer. A missed turn retries off the minute boundary with a fresh cutoff.
 // No tick queues another worker while a previous pass is running.
 func (g *Gate) Run(ctx context.Context, store any, first, every time.Duration, logf func(string, ...any), steps ...Step) {
+	if len(steps) == 0 {
+		return
+	}
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
 	timer := time.NewTimer(first)
 	defer timer.Stop()
 	var deferred time.Time
@@ -56,6 +80,9 @@ func (g *Gate) Run(ctx context.Context, store any, first, every time.Duration, l
 }
 
 func (g *Gate) try(ctx context.Context, store any, now time.Time, logf func(string, ...any), steps []Step) bool {
+	if len(steps) == 0 {
+		return true
+	}
 	if !g.slot.TryLock() {
 		return false
 	}
@@ -73,7 +100,7 @@ func (g *Gate) try(ctx context.Context, store any, now time.Time, logf func(stri
 			break
 		}
 		if _, err := step.run(ctx, now.Add(-step.age)); err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && logf != nil {
 				logf("%s: %v", step.name, err)
 			}
 			break // Never prune input that failed to roll up.

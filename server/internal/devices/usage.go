@@ -195,23 +195,17 @@ func (d *Devices) usageLoop(ctx context.Context) {
 		keep = usageHistoryKeep
 	}
 	steps = append(steps, maintenance.OlderThan("usage prune", keep, st.PruneUsage))
-	go d.tidy.Run(ctx, st, metricsTidyEach, metricsTidyEach, d.logf, steps...)
 	active := map[string]time.Time{} // when each machine's last write came
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case w := <-d.usageWrites:
-			writes := []usageWrite{w}
-			if _, ok := st.(usageBatchStore); ok {
-				writes = d.gatherUsage(ctx, w, active)
-			}
+	maintenance.RunUsage(ctx, &d.tidy, st, metricsTidyEach, d.logf, d.usageWrites, func(w usageWrite) {
+		writes := []usageWrite{w}
+		if _, ok := st.(usageBatchStore); ok {
+			writes = d.gatherUsage(ctx, w, active)
 			if ctx.Err() != nil { // stopping: as with what is queued, the nodes' next whole window (a reconnect) writes them
 				return
 			}
-			d.saveUsage(ctx, st, writes)
 		}
-	}
+		d.saveUsage(ctx, st, writes)
+	}, steps...)
 }
 
 // gatherUsage is first, what is queued after it, and, while another machine wrote lately (active), the writes that

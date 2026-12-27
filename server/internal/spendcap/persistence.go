@@ -27,7 +27,7 @@ type WindowStore interface {
 }
 
 type leasedWindowStore interface {
-	SpendCapWriter() (epoch int64, expires time.Time, renewed <-chan struct{})
+	SpendCapWriter() (epoch, takeBackFrom int64, expires time.Time, renewed <-chan struct{})
 	UpsertSpendCapWindowAtEpoch(context.Context, assistantwire.SpendingCapWindowUsage, int64) error
 }
 
@@ -348,17 +348,23 @@ func (l *Limiter) flushLocked(ctx context.Context, automatic bool) error {
 	l.mu.Lock()
 	storeGen := l.storeGen
 	writer, _ := l.windowStore.(leasedWindowStore)
-	var epoch int64
+	var epoch, takeBackFrom int64
 	var expires time.Time
 	var renewed <-chan struct{}
 	if writer != nil && l.leaseLost != nil {
-		epoch, expires, renewed = writer.SpendCapWriter()
+		epoch, takeBackFrom, expires, renewed = writer.SpendCapWriter()
 	}
 	if l.windowStore == nil {
 		l.mu.Unlock()
 		return nil
 	}
 	if retry := l.leaseRetry; retry.epoch != 0 {
+		// A verified handover rollback returns control to the same parent
+		// under a fresh epoch. A takeover has no such continuity.
+		if !retry.superseded && takeBackFrom == retry.epoch && epoch > retry.epoch && !expires.IsZero() {
+			retry.epoch, retry.expires = epoch, time.Time{}
+			l.leaseRetry = retry
+		}
 		if retry.superseded || epoch != retry.epoch {
 			// A successor owns the durable baseline. Never replay this process's totals into it.
 			if epoch == 0 && !retry.superseded {
@@ -374,7 +380,8 @@ func (l *Limiter) flushLocked(ctx context.Context, automatic bool) error {
 			}
 			return err
 		}
-		if automatic && (!expires.After(retry.expires) || !expires.After(l.now())) {
+		// Compare database timestamps only. Postgres checks expiry on every write.
+		if automatic && (!expires.After(retry.expires) || expires.IsZero()) {
 			l.waitForLeaseLocked(renewed)
 			l.mu.Unlock()
 			return nil
@@ -589,7 +596,7 @@ func (l *Limiter) maybePersist(ctx context.Context, force bool) {
 		l.persistMu.Lock()
 	} else if !l.persistMu.TryLock() {
 		l.mu.Lock()
-		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() {
+		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() && !l.leaseWaitingLocked() {
 			l.scheduleTrailingPersistLocked(l.now(), false)
 		}
 		l.mu.Unlock()
@@ -622,7 +629,7 @@ func (l *Limiter) maybePersist(ctx context.Context, force bool) {
 			logf("spendcap: persist windows: %v", err)
 		}
 		l.mu.Lock()
-		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() {
+		if !l.persistClosed && l.windowStore != nil && l.hasDirtyLocked() && l.leaseRetry.epoch == 0 {
 			l.scheduleTrailingPersistLocked(l.now(), true)
 		}
 		l.mu.Unlock()

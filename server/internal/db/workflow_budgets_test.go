@@ -435,7 +435,7 @@ func TestSpendCapWriterRenewalAndEpochPin(t *testing.T) {
 		t.Fatalf("acquire: %v", err)
 	}
 	d.SetWriterLease(l)
-	epoch, expiry, signal := d.SpendCapWriter()
+	epoch, _, expiry, signal := d.SpendCapWriter()
 	waitForWriterLeaseExpiry(t, ctx, d, expiry)
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	u := assistantwire.SpendingCapWindowUsage{Window: assistantwire.SpendingCapWindowDaily, PeriodStart: start, ResetsAt: start.AddDate(0, 0, 1), Calls: 2}
@@ -458,6 +458,9 @@ func TestSpendCapWriterRenewalAndEpochPin(t *testing.T) {
 		t.Fatalf("takeover: %v", err)
 	}
 	d.SetWriterLease(next)
+	if _, from, _, _ := d.SpendCapWriter(); from != 0 {
+		t.Fatal("ordinary takeover must not resume the prior writer")
+	}
 	u.Calls = 1
 	if err := d.UpsertSpendCapWindowAtEpoch(ctx, u, epoch); !errors.Is(err, ErrWriterLeaseLost) {
 		t.Fatalf("stale epoch write: %v", err)
