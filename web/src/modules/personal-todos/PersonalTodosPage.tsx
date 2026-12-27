@@ -16,7 +16,8 @@ import type { TodoBoardDue } from "../../lib/todo-board-wire";
 import { useDueBoundary } from "../../features/tasks/due-groups";
 import type { CalendarSlot } from "../../views/TodoCalendar";
 import { SearchField } from "../../ui/SearchField";
-import { Empty, Field, Segmented, fieldClass, inputClass, textareaClass } from "../../views/assistant/parts";
+import { Field, Segmented, fieldClass, inputClass, textareaClass } from "../../views/assistant/parts";
+import { Empty } from "../../views/assistant/empty";
 import {
   PERSONAL_TODO_SECTION_MAX,
   buildDueFields,

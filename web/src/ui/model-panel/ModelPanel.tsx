@@ -16,6 +16,7 @@ import {
   engineChoices,
   engineSetup,
   levelSetup,
+  matchingFavoriteUid,
   panelSections,
   rowBlock,
   rowCustomizable,
@@ -136,8 +137,8 @@ const EDGE = 8;
 const COLUMNS_QUERY = "(min-width: 768px)";
 /** The columns' body height: their rows are one line each, so the same list needs less room. */
 const COLUMNS_BODY = 352;
-/** A star just saved stays filled this long on the row it was saved from. */
-const STAR_FLASH_MS = 700;
+/** Deduplicated recent setups shown after all favorites in the dedicated "Recent and favorites" tab. */
+const SAVED_SIDE_RECENT_CAP = 3;
 
 interface Geometry {
   left: number;
@@ -215,6 +216,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   );
   const sections = useMemo(() => launcherSections(input), [input]);
   const quick = useMemo(() => quickPicks(input), [input]);
+  const savedRows = useMemo(() => quickPicks(input, { recentCap: SAVED_SIDE_RECENT_CAP }), [input]);
   const found = useMemo(() => (searching ? launcherSearch(input) : []), [input, searching]);
   const presetSections = useMemo(() => panelSections({ ...input, view: { kind: "all" } }).filter((s) => s.kind === "presets"), [input]);
   const modelFirst = useMemo(
@@ -267,10 +269,11 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     return products.flatMap(provider => byId.get(provider.id) ?? []);
   }, [products, sections]);
   useEffect(() => {
-    if (side !== SAVED_SIDE && !shownProviders.some((p) => p.id === side)) {
+    const emptySaved = side === SAVED_SIDE && savedRows.length === 0 && presetSections.length === 0;
+    if (emptySaved || (side !== SAVED_SIDE && !shownProviders.some((p) => p.id === side))) {
       setSide(state.current?.provider ?? visibleProviders.find((p) => !p.notLoggedIn)?.id ?? visibleProviders[0]?.id ?? shownProviders.find((p) => !p.notLoggedIn)?.id ?? shownProviders[0]?.id ?? SAVED_SIDE);
     }
-  }, [side, shownProviders, visibleProviders, state.current?.provider]);
+  }, [side, savedRows.length, presetSections.length, shownProviders, visibleProviders, state.current?.provider]);
   const canHideLauncher = useCallback(
     (p: PanelProvider) => Boolean(machineId) && p.id !== state.current?.provider && (Boolean(p.unavailable || p.locked) || visibleProviders.length > 1),
     [machineId, state.current?.provider, visibleProviders.length],
@@ -320,10 +323,10 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
           ? found
           : columns
             ? side === SAVED_SIDE
-              ? [...quick, ...presetSections.flatMap((s) => s.rows)]
+              ? [...savedRows, ...presetSections.flatMap((s) => s.rows)]
               : (sideSection?.rows ?? [])
             : [...quick, ...presetSections.flatMap((s) => s.rows), ...visibleSections.filter((s) => expanded.has(s.provider!.id)).flatMap((s) => s.rows)],
-    [modelFirst, searching, found, quick, presetSections, visibleSections, expanded, columns, side, sideSection],
+    [modelFirst, searching, found, quick, savedRows, presetSections, visibleSections, expanded, columns, side, sideSection],
   );
   const levelRow = columns
     ? (rows.find((r) => r.key === selectedKey) ?? rows.find((r) => r.current) ?? (modelFirst ? modelFirst.rows[0] : undefined))
@@ -387,7 +390,6 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     el: HTMLElement;
     keyboard: boolean;
   } | null>(null);
-  const [flash, setFlash] = useState("");
   const closeFly = useCallback(() => setFly(null), []);
   const mounted = useRef(true);
   const activeMachine = useRef(machineId);
@@ -404,12 +406,6 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   useEffect(() => {
     if (fly && (held || !flyRow || !fly.el.isConnected)) setFly(null);
   }, [fly, flyRow, held]);
-
-  useEffect(() => {
-    if (!flash) return;
-    const timer = setTimeout(() => setFlash(""), STAR_FLASH_MS);
-    return () => clearTimeout(timer);
-  }, [flash]);
 
   // ── where it sits ──
   const [geo, setGeo] = useState<Geometry | null>(null);
@@ -679,13 +675,13 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   }
 
   const star = async (row: PanelRow) => {
-    if (row.kind === "favorite" && row.favorite) store.removeFavorite(row.favorite.uid);
-    else if (row.kind === "recent" && row.starredUid) store.removeFavorite(row.starredUid);
-    else {
-      if (legacySaved(row) && !await confirmSaved(row)) return;
-      store.addFavorite(row.setup);
-      setFlash(row.key);
+    const removeUid = row.kind === "favorite" ? row.favorite?.uid : row.starredUid;
+    if (removeUid) {
+      store.removeFavorite(removeUid);
+      return;
     }
+    if (legacySaved(row) && !await confirmSaved(row)) return;
+    store.addFavorite(row.setup);
   };
 
   const applyLive = async (row: PanelRow, patch: PanelOverride): Promise<boolean> => {
@@ -872,7 +868,11 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     if (modelFirst && !columns && row.kind === "model") {
       const q = isAgyAccount(row.provider.id) ? undefined : weeklyQuota(quotas?.[row.provider.id]);
       const via = q ? `${name} · ${q.remaining}%` : name;
-      return { text: row.model.description ? `${via} · ${row.model.description}` : via };
+      const detail = row.model.description
+        ?.split(/\s*·\s*/)
+        .filter((part) => part.trim().toLowerCase() !== name.trim().toLowerCase())
+        .join(" · ");
+      return { text: detail ? `${via} · ${detail}` : via };
     }
     if (row.kind === "model" && row.model.providerDefault && row.model.description) {
       return { text: searching ? `${name} · ${row.model.description}` : row.model.description };
@@ -897,7 +897,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
 
   const renderRow = (row: PanelRow) => {
     const customizable = rowCustomizable(row, state, live);
-    const removes = row.kind === "favorite" || (row.kind === "recent" && Boolean(row.starredUid));
+    const removes = row.kind === "favorite" || Boolean(row.starredUid);
     const two = second(row);
     const stack = row.accounts ?? (stackKey === row.key && needsAccount(row) ? [row] : undefined);
     const first = stack?.find(item => item.provider.id === row.provider.id) ?? stack?.[0];
@@ -919,7 +919,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
         blocked={rowBlock(row.provider, state, row.current, row.model)}
         customizable={customizable}
         flyoutOpen={fly?.key === row.key}
-        starred={removes || flash === row.key}
+        starred={removes}
         starRemoves={removes}
         frozen={picking}
         onPick={() => void pick(row)}
@@ -1122,6 +1122,17 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     animation: geo ? "model-panel-morph var(--model-panel-morph) var(--model-panel-ease) backwards" : undefined,
   };
 
+  const flySetup = flyRow
+    ? (applying?.key === flyRow.key && applying.patch.effort !== undefined ? { ...flyRow.setup, effort: applying.patch.effort } : flyRow.setup)
+    : undefined;
+  const flyStarred = Boolean(
+    flyRow &&
+      (flyRow.kind === "favorite" ||
+        (applying?.key === flyRow.key && flySetup
+          ? matchingFavoriteUid(store.favorites, flyRow.model.variants ? { ...flyRow.model, efforts: [] } : flyRow.model, flySetup, true)
+          : flyRow.starredUid)),
+  );
+
   return createPortal(
     <>
       {/* under a dialog's backdrop (z-40) while one asks about the pick, above the page otherwise */}
@@ -1175,7 +1186,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
             {columns && !modelFirst && (
               routingMode === "axes" ? (
                 <>
-                  <AxisColumn axis="runtime" title={t("ui-modelpanel.axis_runtime")} options={axisRuntimes} selected={sideEntry?.runtime} frozen={picking} saved={quick.length > 0 || presetSections.length > 0} savedOn={side === SAVED_SIDE} onSaved={() => chooseSide(SAVED_SIDE)} onSelect={chooseRuntime} />
+                  <AxisColumn axis="runtime" title={t("ui-modelpanel.axis_runtime")} options={axisRuntimes} selected={sideEntry?.runtime} frozen={picking} saved={savedRows.length > 0 || presetSections.length > 0} savedOn={side === SAVED_SIDE} onSaved={() => chooseSide(SAVED_SIDE)} onSelect={chooseRuntime} />
                   <AxisColumn axis="channel" title={t("ui-modelpanel.axis_channel")} options={axisChannels} selected={sideEntry?.channel} frozen={picking} onSelect={chooseChannel} />
                 </>
               ) : (
@@ -1185,7 +1196,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                   state={state}
                   quotas={quotas}
                   side={side}
-                  saved={quick.length > 0 || presetSections.length > 0}
+                  saved={savedRows.length > 0 || presetSections.length > 0}
                   frozen={picking}
                   onSide={chooseSide}
                   canHide={machineId ? canHideLauncher : undefined}
@@ -1262,9 +1273,9 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                     </>
                   ) : side === SAVED_SIDE ? (
                     <>
-                      {quick.length > 0 && (
+                      {savedRows.length > 0 && (
                         <div role="group" aria-label={t("ui-modelpanel.quick_picks")} data-panel-quick className="relative">
-                          {quick.map(renderRow)}
+                          {savedRows.map(renderRow)}
                         </div>
                       )}
                       {presetSections.map((s) => (
@@ -1418,9 +1429,9 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
           rowEl={fly.el}
           panelEl={panel.current}
           row={flyRow}
-          setup={applying?.key === flyRow.key && applying.patch.effort !== undefined ? { ...flyRow.setup, effort: applying.patch.effort } : flyRow.setup}
+          setup={flySetup ?? flyRow.setup}
           mode={flyMode(flyRow)}
-          starred={flyRow.kind === "favorite" || flash === flyRow.key}
+          starred={flyStarred}
           disabled={picking || Boolean(applying)}
           focusOnOpen={fly.keyboard}
           reposition={sections}

@@ -96,7 +96,8 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 // bridgeHost drives a real t3codeBridge over an in-process net.Pipe RPC peer without *Node or RuntimeHost.
 type bridgeHost struct {
-	peer *rpc.Peer
+	peer   *rpc.Peer
+	bridge *t3codeBridge
 
 	mu        sync.Mutex
 	helloCaps map[string]bool
@@ -184,6 +185,7 @@ func startBridgeHost(t *testing.T, f *fakeT3Code, resolve func(context.Context, 
 	}()
 
 	b := newT3CodeBridge(newT3CodeMCP(st.mcpEndpoint, f.token), bridgeEnd, t.Logf)
+	h.bridge = b
 	b.settings = st.settings
 	b.stateDB = st.stateDB
 	bridgeDone := make(chan struct{})
@@ -286,15 +288,21 @@ type fakeT3Code struct {
 	noPairing     bool     // `t3 auth pairing create` is not there (a T3 Code without the sign-in for MCP clients)
 
 	// Steer sends through MCP t3_thread_send (t3codebridge_calls.go).
-	mcpSends          []string // "<mcp|full> <thread> <mode> <message>"
-	threadSendHandler func(w http.ResponseWriter, id json.RawMessage, args map[string]any, fullAccess bool) bool
-	pictureStatus     string // status answered by t3_thread_send_attachments ("starting" when "")
+	mcpSends            []string // "<mcp|full> <thread> <mode> <message>"
+	threadSendHandler   func(w http.ResponseWriter, id json.RawMessage, args map[string]any, fullAccess bool) bool
+	threadLaunchHandler func(w http.ResponseWriter, id json.RawMessage, args map[string]any, fullAccess bool) bool
+	pictureStatus       string // status answered by t3_thread_send_attachments ("starting" when "")
 
 	// Titles (t3codebridge_titles.go).
 	namesNot bool              // t3_thread_launch takes no generateTitle and `t3 thread start` no --generate-title (T3 Code 0.1.11)
 	titles   []string          // "<cli|mcp|full> <title> [generate]" of each start, the title it was launched with
 	updates  []string          // "<mcp|full> <thread> <action> [<title>]" of each t3_thread_update
 	started  map[string]string // thread -> the runtime mode it was launched in, for threads not listed yet
+
+	// Linked worktrees (t3codebridge_worktree.go).
+	projects            []map[string]any // what t3_project_list answers (default demo projects when nil)
+	noWorkspaceStrategy bool             // t3_thread_launch omits workspaceStrategy (an older T3 Code server)
+	workspaceStrategies []string         // "<how> <project> <type> <worktreePath>" of each t3_thread_launch with workspaceStrategy
 
 	// Queued messages (t3codebridge_queue.go): each thread's queue in T3 Code's send order, and the cancels, sends and
 	// interrupts in the order T3 Code got them ("cancel <how> <thread> <run>", "send <thread> <text>",
@@ -562,9 +570,20 @@ func (f *fakeT3Code) serve(w http.ResponseWriter, r *http.Request) {
 	switch msg.Params.Name {
 	case "t3_project_list":
 		f.mu.Lock()
-		projects := []map[string]any{
-			{"id": "proj-1", "title": "Demo App", "workspaceRoot": "/code/demo", "defaultModelSelection": f.defaultOf("proj-1")},
-			{"id": "proj-2", "title": "Demo App Docs", "workspaceRoot": "/code/demo/docs", "defaultModelSelection": f.defaultOf("proj-2")},
+		var projects []map[string]any
+		if f.projects != nil {
+			projects = make([]map[string]any, len(f.projects))
+			for i, p := range f.projects {
+				projects[i] = maps.Clone(p)
+				if _, has := projects[i]["defaultModelSelection"]; !has {
+					projects[i]["defaultModelSelection"] = f.defaultOf(fmt.Sprint(p["id"]))
+				}
+			}
+		} else {
+			projects = []map[string]any{
+				{"id": "proj-1", "title": "Demo App", "workspaceRoot": "/code/demo", "defaultModelSelection": f.defaultOf("proj-1")},
+				{"id": "proj-2", "title": "Demo App Docs", "workspaceRoot": "/code/demo/docs", "defaultModelSelection": f.defaultOf("proj-2")},
+			}
 		}
 		f.mu.Unlock()
 		writeT3Tool(w, msg.ID, map[string]any{"projects": projects, "nextCursor": nil})
@@ -760,6 +779,9 @@ func (f *fakeT3Code) pictureTool(w http.ResponseWriter, id json.RawMessage, tool
 			writeT3Tool(w, id, map[string]any{"threadId": tid, "messageId": "msg-1", "runId": "run-3", "status": cmp.Or(f.pictureStatus, "starting")})
 		}
 	case "t3_thread_launch":
+		if h := f.threadLaunchHandler; h != nil && h(w, id, args, fullAccess) {
+			return
+		}
 		// As T3 Code: a thread starts in the mode asked, else the project's default (full access) held to the caller's
 		// ceiling; a mode above that ceiling is refused, as is one the provider does not run.
 		var pics []string
@@ -809,6 +831,16 @@ func (f *fakeT3Code) pictureTool(w http.ResponseWriter, id json.RawMessage, tool
 		if _, takes := args["generateTitle"]; takes && f.namesNot {
 			writeT3Failure(w, id, "invalid_request", "Unknown argument generateTitle.")
 			return
+		}
+		if wsRaw, hasWS := args["workspaceStrategy"]; hasWS {
+			if f.noWorkspaceStrategy {
+				writeT3Failure(w, id, "invalid_request", "Unknown argument workspaceStrategy.")
+				return
+			}
+			ws, _ := wsRaw.(map[string]any)
+			f.workspaceStrategies = append(f.workspaceStrategies, strings.Join([]string{
+				how, fmt.Sprint(args["projectId"]), fmt.Sprint(ws["type"]), fmt.Sprint(ws["worktreePath"]),
+			}, " "))
 		}
 		f.titles = append(f.titles, strings.Join(slices.DeleteFunc([]string{how, fmt.Sprint(args["title"]),
 			map[bool]string{true: "generate"}[args["generateTitle"] == true]}, func(s string) bool { return s == "" }), " "))
@@ -987,15 +1019,19 @@ func writeT3Failure(w http.ResponseWriter, id json.RawMessage, code, message str
 }
 
 // toolList answers tools/list: the tools the bridge reads the arguments of, t3_thread_launch's with generateTitle unless
-// the server is older (namesNot).
+// the server is older (namesNot), and workspaceStrategy unless noWorkspaceStrategy is set.
 func (f *fakeT3Code) toolList(w http.ResponseWriter, id json.RawMessage) {
 	f.mu.Lock()
 	names := !f.namesNot
+	workspace := !f.noWorkspaceStrategy
 	f.mu.Unlock()
 	launch := map[string]any{"projectId": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"},
 		"message": map[string]any{"type": "string"}}
 	if names {
 		launch["generateTitle"] = map[string]any{"type": "boolean"}
+	}
+	if workspace {
+		launch["workspaceStrategy"] = map[string]any{"type": "object"}
 	}
 	writeT3Result(w, id, map[string]any{"tools": []map[string]any{
 		{"name": "t3_thread_list", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},

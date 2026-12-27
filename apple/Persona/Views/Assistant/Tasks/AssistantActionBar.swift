@@ -255,7 +255,11 @@ nonisolated enum AssistantEntries {
 
     /// Whether an open task awaits optional owner verification (`user_check`) with no urgent owner decision.
     static func isCalmUserCheck(_ todo: TodoItem) -> Bool {
-        todo.effectiveDoneAt == nil && todo.reviewState == .userCheck && !userCheckEscalates(todo)
+        guard todo.effectiveDoneAt == nil, !userCheckEscalates(todo) else { return false }
+        if todo.reviewState == .userCheck { return true }
+        // Cold Core list or failed detail read: `pending_review` already files the row in the calm verify bucket
+        // (`CoreTaskViewBuilder`), before supervision/ask load. Loaded supervision of another state keeps its own route.
+        return todo.reviewState == nil && todo.corePhase == "pending_review"
     }
 
     /// The task waits for the user's decision or review (the web's `taskAwaitsDecision`): an open task's ask, or its
@@ -264,12 +268,30 @@ nonisolated enum AssistantEntries {
     /// calm `verify` bucket unless they carry an urgent owner decision (`userCheckEscalates`). A finished task never waits,
     /// whatever ask it still carries: the hub's To-dos triage files it with the finished ones, and its row here has
     /// nothing to answer (`TodoItem.openAsk` is nil once it is done), so it would keep the badge up for good (#12974).
-    static func awaitsDecision(_ todo: TodoItem, now: Date) -> Bool {
+    static func awaitsDecision(_ todo: TodoItem, now: Date, view: TodoSummary? = nil) -> Bool {
         guard todo.effectiveDoneAt == nil else { return false }
         if todo.reviewState == .userCheck { return userCheckEscalates(todo) }
         if openAsk(todo) != nil { return true }
         let state = todo.supervision?.state
-        return state == "needs_user" || (state == "pending_review" && !supervisorReviewing(todo, now: now))
+        if state == "needs_user" || (state == "pending_review" && !supervisorReviewing(todo, now: now)) { return true }
+        // #42750: the Core summary's waiting scalars (or its derived view) carry the decision before detail catches up.
+        return coreAwaitsDecision(todo, view: view)
+    }
+
+    /// The narrow Core summary itself says the task waits on its owner, before the rich detail (`ask`, `supervision`)
+    /// has arrived. The list can keep `updated_at` frozen while `phase`/`ask_pending`/`needs` advance on a supervisor
+    /// review (#42750), and the derived Needs-You view carries the same placement once the list is merged.
+    static func coreAwaitsDecision(_ todo: TodoItem, view: TodoSummary? = nil) -> Bool {
+        guard todo.effectiveDoneAt == nil, !todo.isCancelled else { return false }
+        if todo.corePhase == "needs_you" { return true }
+        // `pending_review` is the calm verify/supervisor-review placement. The narrow `ask_pending` scalar can be set
+        // before the authoritative ask/supervision detail arrives, so honour the phase before that scalar (#43128).
+        // A derived Needs-You view (a live runtime card) still wins; the verify placement is not Needs You.
+        if todo.corePhase == "pending_review" {
+            return view?.section == .needsYou
+        }
+        if todo.askPending == true { return true }
+        return view?.section == .needsYou
     }
 
     /// The main conversation names only a current owner question or acceptance, never a supervisor's pending review
@@ -282,7 +304,8 @@ nonisolated enum AssistantEntries {
             let hasQuestions = !(ask.question ?? "").isEmpty || !(ask.options ?? []).isEmpty
             if hasQuestions || ask.outcome == "decide" || (ask.outcome ?? "").isEmpty || !(ask.whyOwner ?? "").isEmpty { return true }
         }
-        return todo.reviewState == .needsUser
+        // #42750: a supervisor-raised decision is visible in the narrow Core summary before its ask detail lands.
+        return todo.reviewState == .needsUser || coreAwaitsDecision(todo)
     }
 
     /// The task's row among the tasks in progress says its supervisor is reviewing it: nothing of it runs or asks, and
@@ -426,7 +449,7 @@ nonisolated enum AssistantEntries {
             if briefingHeld, status != .working, status != .waiting { listed(); continue }
             let legacyWaits = briefingHeld ? false : status == .failed ? bucket == .open && !supervised
                 : !isSuperseded && todo.effectiveDoneAt == nil && (status == .needsYou || status == .interrupted) && !held
-            let legacyDecision = !briefingHeld && !isSuperseded && awaitsDecision(todo, now: now)
+            let legacyDecision = !briefingHeld && !isSuperseded && awaitsDecision(todo, now: now, view: views[todo.id])
             let userCheck = isCalmUserCheck(todo)
             let waits = !directAttention && legacyWaits
             let decision = briefingHeld ? false : directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision

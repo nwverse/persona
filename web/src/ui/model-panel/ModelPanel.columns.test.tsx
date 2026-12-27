@@ -1088,4 +1088,116 @@ describe("direct API provider visual distinction", () => {
     act(() => currentRow.click());
     expect(onToggle).toHaveBeenCalledTimes(1);
   });
+
+  it("shows all favorites without 3-item truncation in Recent & favorites and toggles stars on folded/model rows", async () => {
+    const many: PanelProvider = {
+      id: "claude",
+      name: "Claude Code",
+      engine: "claude",
+      models: [
+        { id: "m1", name: "Model 1", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m2", name: "Model 2", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m3", name: "Model 3", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m4", name: "Model 4", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m5", name: "Model 5", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m6", name: "Model 6", efforts: ["low", "high"], defaultEffort: "high" },
+        { id: "m7", name: "Model 7", efforts: ["low", "high"], defaultEffort: "high" },
+      ],
+    };
+    localStorage.setItem(
+      panelStoreKey("assistant", "favorites"),
+      JSON.stringify([
+        { uid: "f1", provider: "claude", model: "m1" },
+        { uid: "f2", provider: "claude", model: "m2" },
+        { uid: "f3", provider: "claude", model: "m3" },
+        { uid: "f4", provider: "claude", model: "m4" },
+      ]),
+    );
+    localStorage.setItem(
+      panelStoreKey("assistant", "recent"),
+      JSON.stringify([
+        { provider: "claude", model: "m2" },
+        { provider: "claude", model: "m5" },
+        { provider: "claude", model: "m6" },
+        { provider: "claude", model: "m7" },
+        { provider: "agy", model: "gemini-4-neon-low" },
+      ]),
+    );
+    act(() =>
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[agy, many]}
+          state={{ current: { provider: "agy", model: "gemini-4-neon-xhigh" }, recommended: ["agy"] }}
+          scope="assistant"
+          machineId="studio"
+          onPick={vi.fn(async () => true)}
+        />,
+      ),
+    );
+    await flush();
+
+    // Star a folded AGY variant row directly and verify persistent highlight + toggle
+    const agyRow = rows()[0];
+    const agyStar = () => agyRow.querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+    expect(agyStar().getAttribute("aria-label")).toBe("加入收藏");
+    act(() => agyStar().click());
+    expect(agyStar().getAttribute("aria-label")).toBe("取消收藏");
+    expect(agyStar().getAttribute("aria-pressed")).toBe("true");
+    expect(agyStar().querySelector("svg.fill-current")).not.toBeNull();
+
+    // Open the left "Recent and favorites" tab: all 5 favorites appear, plus at most 3 deduplicated recent rows
+    act(() => sides().find((b) => b.dataset.panelSide === "\nsaved")!.click());
+    await flush();
+    const saved = [...document.body.querySelectorAll<HTMLElement>("[data-panel-quick] [data-panel-row]")];
+    expect(saved.map((r) => r.dataset.panelRow)).toEqual([
+      "fav:f1",
+      "fav:f2",
+      "fav:f3",
+      "fav:f4",
+      expect.stringMatching(/^fav:/),
+      "recent:1",
+      "recent:2",
+      "recent:3",
+    ]);
+
+    // Switch back to agy and unfavorite from the folded row itself
+    act(() => side("agy").click());
+    await flush();
+    const agyStarAgain = () => rows()[0].querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+    expect(agyStarAgain().getAttribute("aria-label")).toBe("取消收藏");
+    act(() => agyStarAgain().click());
+    expect(agyStarAgain().getAttribute("aria-label")).toBe("加入收藏");
+    expect(agyStarAgain().getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("persists favorite star state on model-first rows with explicit runtime/channel routes", async () => {
+    const model = "claude-opus-5-5";
+    const native = { ...claude, unavailable: undefined, isDefault: true, models: [{ id: "opus", resolved: model, name: "Opus 5.5", efforts: ["low", "high"] }] };
+    const spec = { runtime: "claude", channel: "relay", model, effort: "high" };
+    act(() =>
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[native]}
+          state={{ current: null, recommended: [] }}
+          scope="assistant"
+          initialView="models"
+          onPick={vi.fn(async () => true)}
+          recommended={[{ model, effort: "high", spec, verdict: { spec, level: "allowed", recommended: true } }]}
+        />,
+      ),
+    );
+    await flush();
+    const modelRow = () => rows().find((r) => r.dataset.panelRow === "model:claude\nopus")!;
+    const starBtn = () => modelRow().querySelector<HTMLButtonElement>('button[aria-label="加入收藏"], button[aria-label="取消收藏"]')!;
+    expect(starBtn().getAttribute("aria-label")).toBe("加入收藏");
+    act(() => starBtn().click());
+    expect(starBtn().getAttribute("aria-label")).toBe("取消收藏");
+    expect(starBtn().getAttribute("aria-pressed")).toBe("true");
+    act(() => starBtn().click());
+    expect(starBtn().getAttribute("aria-label")).toBe("加入收藏");
+  });
 });

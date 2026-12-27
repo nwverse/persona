@@ -111,10 +111,6 @@ func (h *attentionHost) PublishSessions(machine string) {
 	h.published = append(h.published, machine)
 }
 
-func (h *attentionHost) SettingsMainRoute(context.Context) (session, machine string) {
-	return "conv1", "server"
-}
-
 func attentionTranscript(t0 time.Time, promoted, laterInput bool) []proto.Item {
 	items := []proto.Item{
 		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Fix the example", TS: t0},
@@ -618,8 +614,7 @@ func attentionTestDB(t *testing.T) *db.DB {
 // silent round clears only its own unread mark; an earlier visible round remains
 // unread until seen_at reaches that round's end.
 func (c *Component) decorateMainConversationAttention(row *proto.Session) {
-	mainSession, mainMachine := c.host.SettingsMainRoute(context.Background())
-	c.decorateMainConversationAttentionForRoute(row, mainSession, mainMachine)
+	c.decorateMainConversationAttentionForRoute(row, "conv1", "server") // the main conversation these tests use
 }
 
 func (c *Component) decorateMainConversationAttentionForRoute(row *proto.Session, mainSession, mainMachine string) {

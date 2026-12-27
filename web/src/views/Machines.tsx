@@ -20,7 +20,8 @@ import { ENGINE_SECTION_ID } from "./machines/engine-anchor";
 import { openNewAgent } from "../lib/new-agent";
 import { stateCount } from "../lib/state-labels";
 import { activityOf } from "../lib/format";
-import { hubLabel, routeText } from "../lib/mesh";
+import { hubLabel } from "../lib/mesh";
+import { routeText } from "../lib/hub-route";
 import { machineDeployment } from "../lib/machine-deploy";
 import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
@@ -38,7 +39,7 @@ import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } fro
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { NARROW, useMedia } from "../ui/media-query";
-import { Empty } from "./assistant/parts";
+import { Empty } from "./assistant/empty";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 import type { PendingComputer } from "./machines/AddComputer";
 import {

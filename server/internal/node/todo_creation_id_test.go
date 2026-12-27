@@ -1,21 +1,10 @@
 package node
 
 import (
-	"slices"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestTodoCreationIDCapabilityAnnounced(t *testing.T) {
-	if !slices.Contains(nodeproto.Announced, nodeproto.TodoCreationID) {
-		t.Fatalf("nodeproto.Announced does not contain %q", nodeproto.TodoCreationID)
-	}
-	if slices.Contains(nodeproto.Required, nodeproto.TodoCreationID) {
-		t.Fatalf("%q must be optional, not in nodeproto.Required", nodeproto.TodoCreationID)
-	}
-}
 
 func TestDecorateStateSeparatesTodoCreationIDFromShareCreationID(t *testing.T) {
 	n := &Node{state: newState()}

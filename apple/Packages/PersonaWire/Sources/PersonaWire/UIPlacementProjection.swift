@@ -11,6 +11,13 @@ public enum AppleUIPlacementScope: String, CaseIterable, Sendable {
         }
     }
 
+    public var wireHost: UIPlacementHost {
+        switch self {
+        case .iPhone, .iPad: .ios
+        case .mac: .macos
+        }
+    }
+
     fileprivate var layers: [UIPlacementScope] {
         [UIPlacementScope("global"), UIPlacementScope(self == .iPhone ? "compact" : "regular"), UIPlacementScope(rawValue)]
     }
@@ -32,20 +39,28 @@ public struct UIPlacementRegion: Sendable {
     let entryVariants: [UIPlacementID: Set<UIPlacementEntryVariantID>]
     let defaultOrder: [UIPlacementID]
     let protectedEntries: Set<UIPlacementID>
+    public let released: [UIPlacementResolvedEntry]
+    public let defaultCountRule: UIPlacementCountRule
     private let acceptsEntry: @Sendable (UIPlacementID) -> Bool
 
     public init(id: UIPlacementRegionID, entries: Set<UIPlacementID>, variants: Set<UIPlacementVariantID> = [],
-                entryVariants: [UIPlacementID: Set<UIPlacementEntryVariantID>] = [:]) {
+                entryVariants: [UIPlacementID: Set<UIPlacementEntryVariantID>] = [:],
+                released: [UIPlacementResolvedEntry] = [],
+                defaultCountRule: UIPlacementCountRule = .none) {
         self.id = id
         self.entries = entries
         self.variants = variants
         self.entryVariants = entryVariants
         defaultOrder = []
         protectedEntries = []
+        self.released = released
+        self.defaultCountRule = defaultCountRule
         acceptsEntry = { entries.contains($0) }
     }
 
-    public init(id: UIPlacementRegionID, defaultOrder: [UIPlacementID], protectedEntries: Set<UIPlacementID>) {
+    public init(id: UIPlacementRegionID, defaultOrder: [UIPlacementID], protectedEntries: Set<UIPlacementID>,
+                released: [UIPlacementResolvedEntry] = [],
+                defaultCountRule: UIPlacementCountRule = .none) {
         self.id = id
         self.defaultOrder = defaultOrder
         self.protectedEntries = protectedEntries
@@ -53,6 +68,8 @@ public struct UIPlacementRegion: Sendable {
         self.entries = entries
         variants = []
         entryVariants = [:]
+        self.released = released
+        self.defaultCountRule = defaultCountRule
         acceptsEntry = { entries.contains($0) }
     }
 
@@ -63,6 +80,8 @@ public struct UIPlacementRegion: Sendable {
         entryVariants = [:]
         defaultOrder = []
         protectedEntries = []
+        released = []
+        defaultCountRule = .none
         self.acceptsEntry = acceptsEntry
     }
 
@@ -79,6 +98,20 @@ public struct UIPlacementProjection: Equatable, Sendable {
         public let slot: UIPlacementSlotID?
         public let variant: UIPlacementEntryVariantID?
         public let deviceVisibility: UIPlacementVisibility?
+        public let source: UIPlacementResolvedSource?
+
+        public init(id: UIPlacementID, visibility: UIPlacementVisibility, group: String? = nil,
+                    slot: UIPlacementSlotID? = nil, variant: UIPlacementEntryVariantID? = nil,
+                    deviceVisibility: UIPlacementVisibility? = nil,
+                    source: UIPlacementResolvedSource? = nil) {
+            self.id = id
+            self.visibility = visibility
+            self.group = group
+            self.slot = slot
+            self.variant = variant
+            self.deviceVisibility = deviceVisibility
+            self.source = source
+        }
     }
 
     public let entries: [Entry]
@@ -87,6 +120,9 @@ public struct UIPlacementProjection: Equatable, Sendable {
     public let pinnedDeviceEntries: [UIPlacementID]
     public let limit: Int?
     public let variant: UIPlacementVariantID?
+    public let countRule: UIPlacementCountRule?
+    public let indent: UIPlacementIndent?
+    public let mount: UIPlacementMountID?
 
     public func visibility(of id: UIPlacementID) -> UIPlacementVisibility? {
         entries.first { $0.id == id }?.visibility
@@ -95,6 +131,148 @@ public struct UIPlacementProjection: Equatable, Sendable {
     /// The explicit visibility choice written for this device scope.
     public func deviceVisibility(of id: UIPlacementID) -> UIPlacementVisibility? {
         entries.first { $0.id == id }?.deviceVisibility
+    }
+
+    /// Consumes a server-resolved region (`resolved`) directly without re-running inheritance or ordering.
+    public init(resolved: UIPlacementResolvedBucket, layout: UIPlacementLayout? = nil,
+                recommendation: UIPlacementRecommendation? = nil,
+                scope: AppleUIPlacementScope, region: UIPlacementRegion, entryPresentation: Bool = true) {
+        entryChoices = entryPresentation ? (recommendation?.entryChoices ?? []).filter {
+            $0.scope.rawValue == scope.rawValue && $0.regionId == region.id
+        } : []
+        let localOverrides = layout.map {
+            Self.combine(scope.buckets($0.overrides, in: region.id).filter { $0.scope.rawValue == scope.rawValue })
+        } ?? []
+        let bindingGroups: [UIPlacementID: String] = recommendation.map { rec in
+            Dictionary(
+                Self.combine(scope.buckets(rec.baseline, in: region.id)).compactMap { entry in
+                    entry.binding?.group.map { (entry.id, $0) }
+                },
+                uniquingKeysWith: { _, newer in newer }
+            )
+        } ?? [:]
+        entries = resolved.entries.compactMap { entry in
+            guard region.contains(entry.id) else { return nil }
+            if case .unknown = entry.visibility { return nil }
+            let deviceVisibility = localOverrides.first { $0.id == entry.id }?.visibility
+            return Entry(
+                id: entry.id,
+                visibility: region.protectedEntries.contains(entry.id) ? .pinned : entry.visibility,
+                group: bindingGroups[entry.id],
+                slot: entryPresentation ? entry.slot : nil,
+                variant: entryPresentation ? entry.variant : nil,
+                deviceVisibility: deviceVisibility,
+                source: entry.source
+            )
+        }
+        pinnedDeviceEntries = entries.compactMap { $0.deviceVisibility == .pinned ? $0.id : nil }
+        limit = resolved.limit
+        variant = resolved.variant.flatMap { region.variants.isEmpty || region.variants.contains($0) ? $0 : nil }
+        countRule = resolved.countRule
+        indent = resolved.indent
+        mount = resolved.mount
+    }
+
+    /// Offline and legacy-server fallback: merges a region's released constants with an optional `effective` bucket
+    /// when server `resolved` is absent. Unadopted entries keep their released order and visibility; adopted bound
+    /// entries permute only within their own occupied slots, and unbound dormant choices never activate.
+    public static func mergeReleasedWithEffective(
+        released: [UIPlacementResolvedEntry],
+        effective: UIPlacementBucket?,
+        overrides: [UIPlacementBucket] = [],
+        scope: AppleUIPlacementScope,
+        region: UIPlacementRegion,
+        countRule: UIPlacementCountRule? = nil,
+        entryPresentation: Bool = true
+    ) -> UIPlacementResolvedBucket {
+        let overrideIDs = Set(Self.combine(overrides).compactMap { entry -> UIPlacementID? in
+            (entry.visibility != nil || entry.slot != nil || entry.variant != nil) ? entry.id : nil
+        })
+        let boundEffective = (effective?.entries ?? []).filter { entry in
+            region.contains(entry.id) && scope.implements(entry)
+        }
+        let boundByID = Dictionary(uniqueKeysWithValues: boundEffective.map { ($0.id, $0) })
+
+        var baseOrder: [UIPlacementID] = []
+        var mergedByID: [UIPlacementID: UIPlacementResolvedEntry] = [:]
+        for item in released where region.contains(item.id) {
+            if mergedByID[item.id] == nil { baseOrder.append(item.id) }
+            if let eff = boundByID[item.id] {
+                let visibility: UIPlacementVisibility
+                if let v = eff.visibility, case .unknown = v {
+                    visibility = item.visibility
+                } else {
+                    visibility = eff.visibility ?? item.visibility
+                }
+                mergedByID[item.id] = UIPlacementResolvedEntry(
+                    id: item.id,
+                    visibility: region.protectedEntries.contains(item.id) ? .pinned : visibility,
+                    slot: entryPresentation ? (eff.slot ?? item.slot) : nil,
+                    variant: entryPresentation ? (eff.variant ?? item.variant) : nil,
+                    source: overrideIDs.contains(item.id) ? .override : .adopted
+                )
+            } else {
+                mergedByID[item.id] = UIPlacementResolvedEntry(
+                    id: item.id,
+                    visibility: region.protectedEntries.contains(item.id) ? .pinned : item.visibility,
+                    slot: entryPresentation ? item.slot : nil,
+                    variant: entryPresentation ? item.variant : nil,
+                    source: .released
+                )
+            }
+        }
+        for eff in boundEffective where mergedByID[eff.id] == nil {
+            guard let visibility = eff.visibility else { continue }
+            if case .unknown = visibility { continue }
+            baseOrder.append(eff.id)
+            mergedByID[eff.id] = UIPlacementResolvedEntry(
+                id: eff.id,
+                visibility: region.protectedEntries.contains(eff.id) ? .pinned : visibility,
+                slot: entryPresentation ? eff.slot : nil,
+                variant: entryPresentation ? eff.variant : nil,
+                source: overrideIDs.contains(eff.id) ? .override : .adopted
+            )
+        }
+
+        // Permute only positions occupied by bound effective entries; unadopted released entries stay in place.
+        let adoptedRankingSource = (effective?.order?.isEmpty == false ? effective?.order : nil) ?? boundEffective.map(\.id)
+        var seen = Set<UIPlacementID>()
+        let rankedAdopted = adoptedRankingSource.filter { boundByID[$0] != nil && seen.insert($0).inserted }
+        if !rankedAdopted.isEmpty {
+            let participating = Set(rankedAdopted)
+            var next = rankedAdopted.makeIterator()
+            for idx in baseOrder.indices where participating.contains(baseOrder[idx]) {
+                if let replacement = next.next() { baseOrder[idx] = replacement }
+            }
+        }
+
+        return UIPlacementResolvedBucket(
+            scope: UIPlacementScope(scope.rawValue),
+            regionId: region.id,
+            mount: nil,
+            countRule: countRule ?? region.defaultCountRule,
+            limit: effective?.limit,
+            variant: effective?.variant,
+            indent: effective?.indent,
+            entries: baseOrder.compactMap { mergedByID[$0] }
+        )
+    }
+
+    /// Builds a scoped `UIPlacementBucket` from `layout`'s baseline + overrides when the server omitted `effective`
+    /// (for example on a PATCH receipt immediate preview or an older Hub).
+    static func effectiveBucket(from layout: UIPlacementLayout, scope: AppleUIPlacementScope,
+                                region: UIPlacementRegion) -> UIPlacementBucket {
+        let accepted = scope.buckets(layout.baseline, in: region.id) + scope.buckets(layout.overrides, in: region.id)
+        let entries = Self.combine(accepted)
+        return UIPlacementBucket(
+            scope: UIPlacementScope(scope.rawValue),
+            regionId: region.id,
+            entries: entries,
+            order: entries.map(\.id),
+            limit: accepted.reversed().lazy.compactMap(\.limit).first,
+            variant: accepted.reversed().lazy.compactMap(\.variant).first,
+            indent: accepted.reversed().lazy.compactMap(\.indent).first
+        )
     }
 
     public init(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
@@ -118,6 +296,9 @@ public struct UIPlacementProjection: Equatable, Sendable {
         pinnedDeviceEntries = entries.compactMap { $0.deviceVisibility == .pinned ? $0.id : nil }
         limit = accepted.reversed().lazy.compactMap(\.limit).first
         variant = accepted.reversed().lazy.compactMap(\.variant).first(where: region.variants.contains)
+        countRule = region.defaultCountRule
+        indent = accepted.reversed().lazy.compactMap(\.indent).first
+        mount = nil
     }
 
     struct EditEntry: Equatable, Sendable {

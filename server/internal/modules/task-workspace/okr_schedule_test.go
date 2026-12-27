@@ -134,6 +134,7 @@ func (p *fakeSchedulePort) AuthorizeCollector(_ context.Context, key string, spe
 		AllowManual: spec.AllowManual,
 		Consumer:    okrCollectionSlot,
 		Generation:  cur.Generation,
+		Manifest:    spec.Manifest,
 	}
 	p.tasks[key] = cur
 	p.authorized[key] = spec
@@ -230,7 +231,7 @@ func reconcileFixture(t *testing.T, status okrwire.CycleStatus) (*okrStore, *fak
 	s, _, b := collectionStore(t, status)
 	port := newFakeSchedulePort()
 	lister := &reconcileDirectionLister{dirs: []modapi.WorkspaceDirection{{
-		ID: modapi.WorkspaceDirectionID(b.Direction), TenureID: modapi.WorkspaceTenureID(b.Tenure),
+		ID: modapi.WorkspaceDirectionID(b.Direction), TenureID: testScopeTenure,
 	}}}
 	s.directions = lister
 	s.directionLister = lister
@@ -249,7 +250,7 @@ func TestReconcileBindsBeforeArming(t *testing.T) {
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	cur, err := port.Inspect(ctx, key)
 	if err != nil || !cur.Enabled {
 		t.Fatalf("task not armed: %+v err=%v", cur, err)
@@ -276,14 +277,14 @@ func TestReconcileBindsBeforeArming(t *testing.T) {
 
 // TestProofRestampPreservesBindingSortKey guards the authorization CAS: the
 // proof update must keep the "b/" sort index so reconcileCollections still
-// discovers the binding and does not disarm its task as an unknown tenure.
+// discovers the binding and does not disarm its task as an unknown direction.
 func TestProofRestampPreservesBindingSortKey(t *testing.T) {
 	ctx := t.Context()
 	s, port, _, _ := reconcileFixture(t, okrwire.CycleStatusActive)
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey("direction", "term")
+	key := directionCollectionKey("direction")
 	record, err := s.get(ctx, okrStateCollection, key)
 	if err != nil || record == nil {
 		t.Fatalf("binding missing before proof restamp: %v", err)
@@ -298,11 +299,12 @@ func TestProofRestampPreservesBindingSortKey(t *testing.T) {
 	}
 
 	// Production re-authorization re-stamps the proof through the CAS path.
-	view, err := s.activeCollectionCycle(ctx, binding.Direction, binding.Tenure)
+	view, err := s.activeCollectionCycle(ctx, binding.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.stampCollectionProof(ctx, binding, view); err != nil {
+	manifest := testApprovedManifestFor(t, view.snapshot.Measurement)
+	if err := s.stampCollectionProof(ctx, binding, view, manifest); err != nil {
 		t.Fatalf("stamp proof: %v", err)
 	}
 
@@ -340,7 +342,7 @@ func TestReconcileDoesNotArmWithoutGrant(t *testing.T) {
 	ctx := t.Context()
 	s, port, _, b := reconcileFixture(t, okrwire.CycleStatusActive)
 	if _, err := s.setControls(ctx, okrwire.ControlsPatch{
-		DirectionID: okrwire.DirectionID(b.Direction), TenureID: okrwire.TenureID(b.Tenure),
+		DirectionID: okrwire.DirectionID(b.Direction), TenureID: testScopeTenure,
 		CollectionAuthorized: okrBool(false),
 	}); err != nil {
 		t.Fatal(err)
@@ -348,7 +350,7 @@ func TestReconcileDoesNotArmWithoutGrant(t *testing.T) {
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	cur, err := port.Inspect(ctx, key)
 	if err != nil || cur.Enabled {
 		t.Fatalf("task armed without collection grant: %+v err=%v", cur, err)
@@ -361,7 +363,7 @@ func TestReconcileRetiresEndedTenureByExactIdentity(t *testing.T) {
 	if err := s.reconcileCollections(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	taskID := port.tasks[key].TaskID
 
 	ended := lister.dirs[0]
@@ -374,7 +376,7 @@ func TestReconcileRetiresEndedTenureByExactIdentity(t *testing.T) {
 		t.Fatalf("retirements = %+v, want exact %s/%s", port.retired, key, taskID)
 	}
 	if port.enabled[key] {
-		t.Fatal("ended tenure task stayed enabled")
+		t.Fatal("ended direction task stayed enabled")
 	}
 }
 
@@ -387,7 +389,7 @@ func TestReconcileContinuesAfterPartialFailure(t *testing.T) {
 	if _, err := s.saveCycle(ctx, okrCycleRequest(string(other.ID), string(other.TenureID), "other-cycle", okrwire.CycleStatusActive)); err != nil {
 		t.Fatal(err)
 	}
-	otherKey := collectionKey(string(other.ID), string(other.TenureID))
+	otherKey := directionCollectionKey(string(other.ID))
 	port.ensureErrs[otherKey] = errors.New("store unavailable")
 
 	err := s.reconcileCollections(ctx)
@@ -397,10 +399,10 @@ func TestReconcileContinuesAfterPartialFailure(t *testing.T) {
 	if !errors.Is(err, port.ensureErrs[otherKey]) {
 		t.Fatalf("unexpected join: %v", err)
 	}
-	// The healthy tenure was still bound and armed.
-	key := collectionKey(b.Direction, b.Tenure)
+	// The healthy direction was still bound and armed.
+	key := directionCollectionKey(b.Direction)
 	cur, inspectErr := port.Inspect(ctx, key)
 	if inspectErr != nil || !cur.Enabled {
-		t.Fatalf("healthy tenure not reconciled: %+v %v", cur, inspectErr)
+		t.Fatalf("healthy direction not reconciled: %+v %v", cur, inspectErr)
 	}
 }

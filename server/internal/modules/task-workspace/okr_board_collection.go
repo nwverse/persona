@@ -11,8 +11,8 @@ import (
 
 // A separate sort range on existing receipts provides a bounded point-in-time
 // lookup. Neither a manual import nor a successful schedule attempt can enter it.
-func boundReceiptPrefix(b collectionBinding, cycle string) []byte {
-	return []byte("qb/" + okrIDHash(b.Direction) + "/" + okrIDHash(b.Tenure) + "/" + okrIDHash(cycle) + "/" + okrIDHash(b.Task) + "/" + strconv.FormatUint(b.Generation, 10) + "/")
+func boundReceiptPrefix(b collectionBinding, scopeTenure, cycle string) []byte {
+	return []byte("qb/" + okrIDHash(b.Direction) + "/" + okrIDHash(scopeTenure) + "/" + okrIDHash(cycle) + "/" + okrIDHash(b.Task) + "/" + strconv.FormatUint(b.Generation, 10) + "/")
 }
 
 func boundReceiptTenurePrefix(direction, tenure string) []byte {
@@ -83,7 +83,7 @@ type collectionCoverageReport struct {
 
 // collectionCoverage reads the retained per-run source evidence for a cycle and
 // compares the measured series union with the binding's population manifest.
-func (s *okrStore) collectionCoverage(ctx context.Context, b collectionBinding, cycleID string) (collectionCoverageReport, error) {
+func (s *okrStore) collectionCoverage(ctx context.Context, b collectionBinding, scopeTenure, cycleID string) (collectionCoverageReport, error) {
 	report := collectionCoverageReport{
 		CycleID:           cycleID,
 		Status:            collectionCoverageUnverified,
@@ -102,8 +102,8 @@ func (s *okrStore) collectionCoverage(ctx context.Context, b collectionBinding, 
 	report.PopulationTotal = len(manifest)
 	measured := make(map[string]bool, len(manifest))
 	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc,
-		okrSourceEvidencePrefix(b.Direction, b.Tenure, cycleID),
-		okrPrefixEnd(okrSourceEvidencePrefix(b.Direction, b.Tenure, cycleID)))
+		okrSourceEvidencePrefix(b.Direction, scopeTenure, cycleID),
+		okrPrefixEnd(okrSourceEvidencePrefix(b.Direction, scopeTenure, cycleID)))
 	if err != nil {
 		return report, err
 	}
@@ -167,7 +167,7 @@ func (s *okrStore) boardCollection(ctx context.Context, board okrwire.Board, ptr
 		view.ManualRequestID = okrwire.ManualRequestID(latest.RequestID)
 		view.ManualUpdatedAt = latest.UpdatedAt
 	}
-	record, err := s.get(ctx, okrStateCollection, collectionKey(direction, tenure))
+	record, err := s.get(ctx, okrStateCollection, directionCollectionKey(direction))
 	if err != nil {
 		return view
 	}
@@ -176,25 +176,25 @@ func (s *okrStore) boardCollection(ctx context.Context, board okrwire.Board, ptr
 		return view
 	}
 	binding, err := okrDecode[collectionBinding](record)
-	if err != nil || binding.Direction != direction || binding.Tenure != tenure {
+	if err != nil || binding.Direction != direction || binding.Tenure != "" {
 		return view
 	}
 	live, err := s.checkCollectionOwner(ctx, binding, true)
 	if err != nil {
 		return view
 	}
-	// A missing or stale source proof means the binding's review scope no
-	// longer matches the live cycle. Keep the binding recoverable through the
-	// existing owner authorization action, but expose no run timing or manual
-	// capability until authorization stamps the current proof again. The
-	// scheduler and artifact gates still reject execution fail-closed.
-	if err := binding.Proof.verify(*board.Cycle); err != nil {
+	// A missing or stale source proof or unapproved manifest means the
+	// binding's review scope no longer matches the live cycle's measurement
+	// definition. Keep the binding recoverable through owner authorization,
+	// but expose no run timing or manual capability until re-approved.
+	if !live.Collector.Approved || live.Collector.Manifest == "" ||
+		binding.Proof.verify(*board.Cycle, live.Collector.Manifest) != nil {
 		view.State = okrwire.BindingLive
 		view.ManualAllowed = false
 		return view
 	}
 
-	prefix := boundReceiptPrefix(binding, string(cycle.ID))
+	prefix := boundReceiptPrefix(binding, tenure, string(cycle.ID))
 	page, err := s.scanPage(ctx, modapi.RecordScanQuery{
 		Collection: modapi.RecordCollection(okrStateCollection), Order: modapi.RecordScanSortDesc,
 		Lower: prefix, Upper: okrPrefixEnd(prefix), Limit: 1,

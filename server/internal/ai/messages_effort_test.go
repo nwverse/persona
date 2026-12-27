@@ -66,7 +66,7 @@ func TestMessagesApplyReasoningEffortOffByModel(t *testing.T) {
 func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 	const unsupportedNone = `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported value: 'none' is not supported with the 'gpt-6-astra' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
 
-	t.Run("strips thinking on unsupported none 400, succeeds, and remembers for next call", func(t *testing.T) {
+	t.Run("falls back to lowest listed effort on unsupported none 400, succeeds, and remembers for next call", func(t *testing.T) {
 		var requests []map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]any
@@ -95,8 +95,8 @@ func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 				t.Fatalf("call %d: reply=%+v err=%v", i+1, reply, err)
 			}
 		}
-		// Call 1: attempt 1 with thinking.disabled -> 400, attempt 2 without thinking -> 200.
-		// Call 2: cached rejection -> 1 request without thinking -> 200.
+		// Call 1: attempt 1 with thinking.disabled -> 400 (listing low..max), attempt 2 with effort=low -> 200.
+		// Call 2: cached fallback -> 1 request with effort=low -> 200.
 		if len(requests) != 3 {
 			t.Fatalf("requests = %d, want 3: %v", len(requests), requests)
 		}
@@ -107,8 +107,8 @@ func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 			if _, ok := requests[idx]["thinking"]; ok {
 				t.Fatalf("request %d unexpectedly sent thinking: %v", idx+1, requests[idx])
 			}
-			if _, ok := requests[idx]["output_config"]; ok {
-				t.Fatalf("request %d unexpectedly sent output_config: %v", idx+1, requests[idx])
+			if oc, _ := requests[idx]["output_config"].(map[string]any); oc["effort"] != "low" {
+				t.Fatalf("request %d output_config = %v, want effort=low", idx+1, requests[idx]["output_config"])
 			}
 		}
 
@@ -125,6 +125,48 @@ func TestMessagesEffortRejectionRetryAndCache(t *testing.T) {
 		}
 		if oc, _ := requests[3]["output_config"].(map[string]any); oc["effort"] != "high" {
 			t.Fatalf("explicit high effort was suppressed by off-only rejection: %v", requests[3])
+		}
+	})
+
+	t.Run("strips thinking without output_config when rejection lists no supported values", func(t *testing.T) {
+		var requests []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			requests = append(requests, body)
+			if body["thinking"] != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: 'disabled' is not supported"}}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}`)
+		}))
+		defer srv.Close()
+
+		client := New(Config{API: "messages", BaseURL: srv.URL, APIKey: "example-key", Model: "claude-haiku-5-5"})
+		for i := range 2 {
+			reply, err := client.Chat(context.Background(), Request{
+				System:          "sys",
+				Messages:        []Message{{Role: RoleUser, Content: "ping"}},
+				MaxTokens:       64,
+				DisableThinking: true,
+			})
+			if err != nil || reply.Text != "ok" {
+				t.Fatalf("call %d: reply=%+v err=%v", i+1, reply, err)
+			}
+		}
+		if len(requests) != 3 {
+			t.Fatalf("requests = %d, want 3: %v", len(requests), requests)
+		}
+		for _, idx := range []int{1, 2} {
+			if _, ok := requests[idx]["thinking"]; ok {
+				t.Fatalf("request %d unexpectedly sent thinking: %v", idx+1, requests[idx])
+			}
+			if _, ok := requests[idx]["output_config"]; ok {
+				t.Fatalf("request %d unexpectedly sent output_config: %v", idx+1, requests[idx])
+			}
 		}
 	})
 

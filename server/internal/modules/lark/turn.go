@@ -398,7 +398,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				}
 			}
 			if err != nil {
-				if s.unreachable(err) {
+				if s.h.Unreachable(err) {
 					return err // nothing went out: the ending is tried again later, under the same key
 				}
 				s.logf("bots: the run's quiet ending: %v", err)
@@ -425,7 +425,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 				if ferr := s.botUpdateAnswerCard(ctx, card, s.foldedProgressCard(l, steps)); ferr != nil {
 					s.logf("bots: fold the progress card: %v", ferr)
 				}
-			} else if s.unreachable(err) {
+			} else if s.h.Unreachable(err) {
 				delivery.AllRefused = false
 				return err // nothing is confirmed: the whole answer is tried again later, under the same key
 			} else {
@@ -456,7 +456,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		}
 		delivery.AllRefused = delivery.AllRefused && s.h.AnswerDefinitelyRejected(err)
 		if err != nil {
-			if i == 0 && s.unreachable(err) {
+			if i == 0 && s.h.Unreachable(err) {
 				return err // nothing went out: the whole answer is tried again later
 			}
 			s.logf("bots: answer: %v", err)
@@ -507,7 +507,7 @@ func (f feishuSink) holdRead(ctx context.Context, r *channel.Run, cards []botAns
 		list[i], fallbacks[i], keys[i] = ac.card, ac.fallback, readAnswerKey(r.ID, r.WaitFrom(), i)
 	}
 	if err := s.holdRead(ctx, r, list, fallbacks, keys, quiet); err != nil {
-		if s.unreachable(err) || errors.Is(err, errHeldStore) {
+		if s.h.Unreachable(err) || errors.Is(err, errHeldStore) {
 			return err
 		}
 		s.logf("bots: hold a /read's answer: %v", err)

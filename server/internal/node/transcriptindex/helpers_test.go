@@ -3,10 +3,16 @@ package transcriptindex
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/transcript/diskindex"
+	"pgregory.net/rapid"
 )
 
 func diskindexMetaForTest(tb testing.TB, ino uint64, size int64, at time.Time) diskindex.Meta {
@@ -82,4 +88,189 @@ func TestFlightGroupInvalidateThenInvalidateCancelCancelsDetachedWorker(t *testi
 	if !errors.Is(got.err, context.Canceled) || got.val != "" {
 		t.Fatalf("detached invalidated flight returned (%q, %v), want (\"\", context.Canceled)", got.val, got.err)
 	}
+}
+
+func TestFlightGroupNilAndPanicRecovery(t *testing.T) {
+	var fg FlightGroup[string, string]
+	// Nil match functions must be safe no-ops.
+	fg.Invalidate(nil)
+	fg.InvalidateCancel(nil)
+
+	// Nil fn must return an error instead of panicking inside a goroutine.
+	if v, err := fg.Do(t.Context(), "k-nil", time.Second, nil, nil); err == nil || v != "" {
+		t.Fatalf("Do(nil fn) = (%q, %v), want error", v, err)
+	}
+
+	// Nil FlightGroup falls back to direct execution instead of panicking.
+	var nilFG *FlightGroup[string, string]
+	if v, err := nilFG.Do(t.Context(), "k", time.Second, nil, func(_ context.Context) (string, error) {
+		return "direct", nil
+	}); err != nil || v != "direct" {
+		t.Fatalf("nil FlightGroup.Do = (%q, %v), want (\"direct\", nil)", v, err)
+	}
+
+	// A panicking worker must deliver an error (not (zero, nil)) and clean up the flight.
+	v, err := fg.Do(t.Context(), "k-panic", time.Second, nil, func(_ context.Context) (string, error) {
+		panic("worker crash")
+	})
+	if err == nil || !strings.Contains(err.Error(), "worker crash") || v != "" {
+		t.Fatalf("panicking Do = (%q, %v), want panic error", v, err)
+	}
+	if w := fg.Waiters("k-panic"); w != 0 {
+		t.Fatalf("Waiters after panic = %d, want 0", w)
+	}
+	// Subsequent flight on the same key works normally.
+	if v, err := fg.Do(t.Context(), "k-panic", time.Second, nil, func(_ context.Context) (string, error) {
+		return "recovered", nil
+	}); err != nil || v != "recovered" {
+		t.Fatalf("Do after panic = (%q, %v), want (\"recovered\", nil)", v, err)
+	}
+}
+
+func TestAgyScreenErrorBookBoundsAndDefaultCleanPath(t *testing.T) {
+	var book AgyScreenErrorBook
+	step := AgyScreenErrorStep("conv-1", 1, "err", time.Now())
+
+	// Negative maxConvs and non-positive maxKept must not panic or bump version.
+	if added := book.Record("k1", 1, false, true, step, 3, 0, -5); added {
+		t.Fatal("Record with maxKept=0 reported added=true")
+	}
+	if steps, ver := book.Steps("k1"); len(steps) != 0 || ver != 0 {
+		t.Fatalf("Steps after maxKept=0 = (%d, %d), want (0, 0)", len(steps), ver)
+	}
+	if added := book.Record("k1", 1, false, true, step, 3, -2, -5); added {
+		t.Fatal("Record with maxKept=-2 reported added=true")
+	}
+
+	// Default(dir) must share the same *Store for equivalent uncleaned paths.
+	dir := filepath.Join(t.TempDir(), "cache")
+	s1, err := Default(dir)
+	if err != nil {
+		t.Fatalf("Default(dir): %v", err)
+	}
+	s2, err := Default(dir + string(filepath.Separator) + ".")
+	if err != nil {
+		t.Fatalf("Default(dir/.): %v", err)
+	}
+	if s1 != s2 {
+		t.Fatal("Default returned distinct *Store instances for equivalent uncleaned paths")
+	}
+}
+
+func TestRapidAgyScreenErrorBookCapAndVersionOracle(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		var book AgyScreenErrorBook
+		maxConvs := rapid.IntRange(-2, 4).Draw(rt, "maxConvs")
+		maxKept := rapid.IntRange(-2, 4).Draw(rt, "maxKept")
+		steps := rapid.IntRange(1, 25).Draw(rt, "ops")
+		for i := range steps {
+			key := rapid.SampledFrom([]string{"c1", "c2", "c3", "c4", "c5"}).Draw(rt, "key")
+			seq := rapid.IntRange(1, 10).Draw(rt, "seq")
+			st := AgyScreenErrorStep(key, seq, "err", time.Unix(int64(i+1), 0))
+			added := book.Record(key, seq, false, true, st, 2, maxKept, maxConvs)
+			gotSteps, ver := book.Steps(key)
+			if maxKept <= 0 {
+				if added || len(gotSteps) != 0 || ver != 0 {
+					rt.Fatalf("maxKept=%d added=%v len=%d ver=%d", maxKept, added, len(gotSteps), ver)
+				}
+			} else if len(gotSteps) > maxKept {
+				rt.Fatalf("len(steps)=%d exceeds maxKept=%d", len(gotSteps), maxKept)
+			}
+		}
+	})
+}
+
+func TestProbeAgyMetaFilesTraversalAndNilGuards(t *testing.T) {
+	dir := t.TempDir()
+	// Create a valid logs tree at <dir>/.system_generated/logs/transcript.jsonl so ".." would resolve if unguarded.
+	escapedLogs := filepath.Join(dir, ".system_generated", "logs")
+	if err := os.MkdirAll(escapedLogs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "brain"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	escapedFile := filepath.Join(escapedLogs, "transcript.jsonl")
+	if err := os.WriteFile(escapedFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctime := func(os.FileInfo) time.Time { return time.Unix(1_700_000_000, 0) }
+	for _, bad := range []string{"", ".", "..", "../", "a/b", `a\b`} {
+		got := ProbeAgyMetaFiles(dir, bad, escapedFile, escapedFile, escapedFile, ctime)
+		if got.File() != nil || got.ConversationMissing() {
+			t.Fatalf("ProbeAgyMetaFiles(conv=%q) unexpectedly probed outside brain/: %+v", bad, got)
+		}
+	}
+	// Nil fileChangeTime must not panic.
+	if got := ProbeAgyMetaFiles(dir, "valid-conv", escapedFile, escapedFile, escapedFile, nil); got.File() != nil {
+		t.Fatalf("ProbeAgyMetaFiles(nil fileChangeTime) = %+v, want empty", got)
+	}
+
+	// Nil callbacks in Matches must return false without panicking.
+	info, err := os.Stat(escapedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dirs AgyMetaDirs
+	for i := range dirs {
+		dirs[i] = info
+	}
+	if dirs.Matches(dirs, nil) {
+		t.Fatal("AgyMetaDirs.Matches(nil fileChangeTime) = true, want false")
+	}
+	mf := AgyMetaFiles{file: info, path: escapedFile}
+	if mf.Matches(escapedFile, info, nil) {
+		t.Fatal("AgyMetaFiles.Matches(nil sameFile) = true, want false")
+	}
+	if mf.Matches(escapedFile, nil, os.SameFile) {
+		t.Fatal("AgyMetaFiles.Matches(nil info) = true, want false")
+	}
+
+	// Nil/zero Store and nil AgyScreenErrorBook must not panic.
+	for _, st := range []*Store{nil, {}} {
+		if st.Dir() != "" {
+			t.Fatalf("uninitialized Store.Dir = %q, want empty", st.Dir())
+		}
+		if err := st.Save("k", diskindex.Meta{}, []byte("x")); err == nil {
+			t.Fatal("uninitialized Store.Save returned nil error")
+		}
+		if _, _, ok := st.Load("k"); ok {
+			t.Fatal("uninitialized Store.Load returned hit")
+		}
+		st.Delete("k")
+	}
+
+	var nilBook *AgyScreenErrorBook
+	if !nilBook.Due("k", 1, 10) {
+		t.Fatal("nil AgyScreenErrorBook.Due = false, want true")
+	}
+	if nilBook.Record("k", 1, false, true, AgyScreenErrorStep("c", 1, "e", time.Now()), 3, 4, 8) {
+		t.Fatal("nil AgyScreenErrorBook.Record = true, want false")
+	}
+	if steps, ver := nilBook.Steps("k"); steps != nil || ver != 0 {
+		t.Fatalf("nil AgyScreenErrorBook.Steps = (%v, %d), want (nil, 0)", steps, ver)
+	}
+	var ev agytranscript.AgyTurnEvidence
+	if _, ver := nilBook.TurnWithScreenErrors("k", ev); ver != 0 {
+		t.Fatalf("nil AgyScreenErrorBook.TurnWithScreenErrors ver = %d, want 0", ver)
+	}
+}
+
+func TestRapidProbeAgyMetaFilesRejectsUnsafeConversation(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("ProbeAgyMetaFiles is unix-only")
+	}
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "brain"), 0o700)
+	_ = os.MkdirAll(filepath.Join(dir, ".system_generated", "logs"), 0o700)
+	p := filepath.Join(dir, ".system_generated", "logs", "transcript.jsonl")
+	_ = os.WriteFile(p, []byte("{}\n"), 0o600)
+	ctime := func(os.FileInfo) time.Time { return time.Unix(1_700_000_000, 0) }
+	rapid.Check(t, func(rt *rapid.T) {
+		conv := rapid.SampledFrom([]string{"", ".", "..", "../logs", "a/b", `a\b`, "a/../b"}).Draw(rt, "conv")
+		got := ProbeAgyMetaFiles(dir, conv, p, p, p, ctime)
+		if got.File() != nil || got.ConversationMissing() {
+			rt.Fatalf("unsafe conversation %q was not rejected: %+v", conv, got)
+		}
+	})
 }

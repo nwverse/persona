@@ -334,8 +334,8 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 		t.Fatal("missing merged discussion", out, err)
 	}
 	n.state.update(id, func(v *sessionState) bool { v.CompactInstructions = ""; return true })
-	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
-		t.Fatal("disabled instructions emitted text")
+	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out == nil {
+		t.Fatal("discussion profile without instructions lost hook ledger", out, err)
 	}
 	n.state.update(id, func(v *sessionState) bool {
 		v.CompactProfile = compaction.Delivery()
@@ -345,6 +345,34 @@ func TestCompactIdleRequiresDiscussionCheckpoint(t *testing.T) {
 	if out, err = n.handleHookWithResult(t.Context(), req, owns, nil); err != nil || out != nil {
 		t.Fatal("delivery emitted discussion data", out, err)
 	}
+}
+
+func TestDiscussionCompactionWithEmptyInstructions(t *testing.T) {
+	n := assistantNode(t)
+	const id = "11111111-2222-3333-4444-555555555556"
+	n.dir = t.TempDir()
+	n.state.put(id, sessionState{Launcher: "claude", CompactProfile: compaction.Discussion(), CompactInstructions: ""})
+	n.setPath(id, writeRefusalTranscript(t, n, id, `{"type":"user","sessionId":"`+id+`","message":{"content":"Check guide.md:42?"}}`))
+	proc, _ := reapTestProc(id, 2*assistantIdleTimeout)
+	buf := &stdinBuf{}
+	proc.stdin = buf
+	n.processes.Register(id, "", proc)
+
+	t.Run("preCompact", func(t *testing.T) {
+		req := sockRequest{Input: json.RawMessage(`{"hook_event_name":"PreCompact","session_id":"` + id + `"}`)}
+		owns := func(session string) bool { return session == id }
+		out, err := n.handleHookWithResult(t.Context(), req, owns, nil)
+		if block, ok := out.(string); err != nil || !ok || !strings.Contains(block, "guide.md:42") || !strings.Contains(compaction.Load(n.dir, id), "guide.md:42") {
+			t.Fatalf("PreCompact with empty instructions lost discussion ledger: out=%#v err=%v", out, err)
+		}
+	})
+
+	t.Run("compactIdle", func(t *testing.T) {
+		n.compactIdle(proc)
+		if !strings.Contains(buf.String(), `"content":"/compact"`) {
+			t.Fatalf("idle compact with empty instructions did not send bare /compact: %q", buf.String())
+		}
+	})
 }
 
 // Compacting a meeting's room whose process is not running (#8253: the hub compacts long meetings' rooms) starts it as

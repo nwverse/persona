@@ -552,6 +552,13 @@ step's creation time for completion. Cron iterations and heartbeat messages leav
   previous turn. Verify the active continuation, desktop process, and recent activity in that turn before sending
   stored assistant text. Stopped turns can remain indexed as running. At the live preview limit, keep the newest
   text. The completed transcript uses the ordinary append path (#33662).
+- Paginated Codex Desktop histories (continuations created by message edit/revert and rolloutless paginated chats)
+  must project completed items of a trailing `inProgress` turn incrementally in place rather than dropping the open
+  turn or rewriting multi-megabyte projections every second. Record an open-turn prefix cursor (highest projected item
+  ordinal, count, and digest) plus any immediately preceding unsettled turn in `<file>.mark` so new items and turn
+  completion append without rotating the file inode, while edits, earlier insertions, deletions, or rollbacks fail
+  closed to a full rewrite before any byte is written. Keep continuation lineage resolution fail-closed when the
+  continuation rollout is missing so abandoned pre-revert turns never leak (#42359).
 
 ## Antigravity can defer task completions until the next turn (#25468)
 
@@ -567,6 +574,16 @@ after the input. The CLI shows `⚠ <message>` and `Error ID: <conversation>-<st
 503 capacity retries are exported as `API error (attempt N)` steps. A turn with nothing after its input is therefore not
 proof that the model returned nothing: read the screen's `Error ID` block before calling it empty, and accept it only for
 the pane's own conversation and an index after the input.
+
+## A message missing from Antigravity's export can still be in the conversation (#42471)
+
+A message that is cut within some 20 ms of being sent never gets into `transcript.jsonl` or `transcript_full.jsonl`, and its
+request is answered `cancelled`. It looks as if Antigravity never took it. It did: `conversations/<id>.db` has it as a step
+(`step_type` 14), the export skips that step number, and the next request to the model carries it. Sending it again makes the
+model read it twice. So never conclude from the export alone that a message was not read, and check such a rule against the
+real program: a fake that writes only what the test tells it to agrees with any theory. The CLI runs without a sign-in and
+without a network: an empty `HOME` with `{"modelProvider":"gemini"}` in `.gemini/antigravity-cli/settings.json`, any
+`GEMINI_API_KEY`, `GOOGLE_GEMINI_BASE_URL` at a small local stand-in for the model, all under `sandbox-exec`.
 
 ## Antigravity's live steps and its export do not line up step for step (#35542)
 

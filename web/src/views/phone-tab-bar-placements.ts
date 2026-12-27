@@ -2,8 +2,7 @@
 // Assistant, Agents, and Settings remain host-protected and always reachable; optional tabs
 // (`core/navigation.phone-messages`, `core/navigation.phone-external-chats`) honor `web:compact` visibility, order, and Limit (default 4).
 import type { PublicPlacements } from "../lib/ui-placements-client";
-import { releasedMobileTabBarSpec } from "../lib/ui-placements-released";
-import { resolveRegionPlacements } from "../lib/ui-placements-resolve";
+import { resolveRegionPlacements, type ReleasedRegionSpec } from "../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../lib/ui-placements-registry";
 import type { UIPlacementVisibility } from "../lib/ui-placements-wire";
 
@@ -19,6 +18,20 @@ export const mobileTabBarPlacementBinding = {
     [PHONE_EXTERNAL_CHATS_TAB]: { defaultVisibility: "pinned" as UIPlacementVisibility },
   },
 } as const;
+
+export type MobileTabBarEntryID = keyof typeof mobileTabBarPlacementBinding.entries;
+
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedMobileTabBarSpec(): ReleasedRegionSpec<MobileTabBarEntryID> {
+  return {
+    regionId: MOBILE_TAB_BAR_REGION,
+    countRule: "protected_total",
+    entries: [
+      { id: PHONE_MESSAGES_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_MESSAGES_TAB].defaultVisibility },
+      { id: PHONE_EXTERNAL_CHATS_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_EXTERNAL_CHATS_TAB].defaultVisibility },
+    ],
+  };
+}
 
 export type OptionalPhoneTab = "messages" | "external";
 

@@ -5,7 +5,7 @@
 // first screen carries for every lazy page.
 import { useEffect, useId, useMemo, useRef, type ReactNode } from "react";
 import { t } from "../i18n";
-import { pickerChatAgents } from "../lib/workspace-chat";
+import { pickerChatAgents } from "../lib/workspace-chat-picker";
 import { useStore } from "../lib/store";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import { PHONE, useMedia } from "../lib/viewport";

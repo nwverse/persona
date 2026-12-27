@@ -121,9 +121,11 @@ const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");
 const { setRoute } = await import("../../lib/feed");
-const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, sendToSession, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { acceptOutgoing, checkOutbox, FAILED_RETENTION_MS, keepFailed, keepOutgoing, outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, SENT_GRACE_MS, startOutboxRechecks } = await import("../../lib/outbox");
+const { sendToSession } = await import("../../lib/outbox-ask");
 const { setToken } = await import("../../lib/api");
 const { ApiError, credentialOwner } = await import("../../lib/api");
+const { chooseManager } = await import("../../lib/manager-choice");
 const { configureMessageFeedback, receiveMessageSend, resetMessageFeedback } = await import("../../lib/message-send");
 configureMessageFeedback({ getSession, send, onHubEvent, subscribe, receiptsAllowed: () => true }); // injected trusted transport
 const { SESSIONS_LOOKUP_FEATURE } = await import("../../lib/runtime-list");
@@ -337,6 +339,9 @@ describe("the working chat's outgoing queue", () => {
       if (String(input).endsWith("/messages")) {
         bodies.push(JSON.parse(String(init?.body)));
         return new Promise<Response>((resolve) => replies.push(resolve));
+      }
+      if (String(input).includes("/sessions?")) {
+        return Promise.resolve(json({ sessions: [captured.session], remove: [], total: 1, has_more: false, revision: "fresh" }));
       }
       if (String(input).endsWith("/queue")) return Promise.resolve(editQueue(JSON.parse(String(init?.body)).keep));
       return Promise.resolve(json({}));
@@ -627,7 +632,7 @@ describe("the working chat's outgoing queue", () => {
     expect(host.querySelector("[data-user-bubble]")).toBeNull();
   });
 
-  it("pulls a local follow-up back to the draft before its POST starts", async () => {
+  it.each(["edit", "delete"])("takes a local follow-up out before its POST starts, for good (%s)", async (how) => {
     await open();
     const { onDraftEvent } = await import("../../lib/drafts");
     const restore = vi.fn();
@@ -636,9 +641,9 @@ describe("the working chat's outgoing queue", () => {
     const second = sendFromBox({ text: "Pull this back", images: [photos[0]] });
     try {
       await flush();
-      act(() => rows()[1].querySelector<HTMLButtonElement>("[data-queue-edit]")!.click()); await flush();
+      act(() => rows()[1].querySelector<HTMLButtonElement>(`[data-queue-${how}]`)!.click()); await flush();
       expect(rows()).toHaveLength(1);
-      expect(restore.mock.calls.map(([event]) => event)).toEqual([
+      expect(restore.mock.calls.map(([event]) => event)).toEqual(how === "delete" ? [] : [
         { type: "append", text: "Pull this back" },
         { type: "image", image: { name: "photo-1.png", ...photos[0] } },
       ]);
@@ -646,6 +651,8 @@ describe("the working chat's outgoing queue", () => {
       await act(async () => { await second; });
       expect(bodies.map((b) => b.text)).toEqual(["First"]);
       expect(editQueue).not.toHaveBeenCalled();
+      await flush();
+      expect(host.querySelector("[data-outbox]")).toBeNull();
     } finally {
       off();
     }
@@ -665,6 +672,60 @@ describe("the working chat's outgoing queue", () => {
     expect(rows()).toEqual([]);
     expect(host.querySelector("[data-user-bubble], [data-outbox]")).toBeNull();
     expect(localStorage.getItem(`outbox-msg:hub/c1/${bodies[0].client_msg_id}`)).toBeNull();
+  });
+
+  it.each(["delete", "edit"])("honors %s pressed during a POST though another assistant is chosen before its answer", async (how) => {
+    await open();
+    editQueue.mockReturnValue(json({ queue: ["Remove this"] }));
+    const sent = sendFromBox({ text: "Remove this", images: [] });
+    await flush();
+    act(() => rows()[0].querySelector<HTMLButtonElement>(`[data-queue-${how}]`)!.click()); await flush();
+    try {
+      act(() => chooseManager("another")); await flush();
+      await finish(0, sent, json({ ok: true, queued: true }));
+      await pushQueue(["Remove this"]);
+      expect(editQueue).toHaveBeenCalledExactlyOnceWith([]);
+      await pushQueue([]);
+      expect(rows()).toEqual([]);
+      expect(host.querySelector("[data-user-bubble], [data-outbox]")).toBeNull();
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  // The queue update can come later than the 4 s the panel waits for it. Then nobody asked the server for anything.
+  it.each((["stays", "another assistant is chosen"] as const).flatMap((who) => ["delete", "edit"].map((how) => [who, how] as const)))(
+    "never says that a queued message was taken back when nothing was asked of the server (%s, %s)", async (who, how) => {
+    await open();
+    const sent = sendFromBox({ text: "Remove this", images: [] });
+    await flush();
+    vi.mocked(toast).mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      if (who !== "stays") await act(async () => { chooseManager("another"); await vi.advanceTimersByTimeAsync(10); });
+      await act(async () => { replies[0](json({ ok: true, queued: true })); await vi.advanceTimersByTimeAsync(50); await sent; });
+      await act(async () => { rows()[0].querySelector<HTMLButtonElement>(`[data-queue-${how}]`)!.click(); await vi.advanceTimersByTimeAsync(5_000); });
+      expect(editQueue).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenLastCalledWith(t("chat-queuepanel.withdraw_retry"), "error");
+      expect(rows()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("shows a queued message that was refused after another assistant was chosen", async () => {
+    await open();
+    const sent = sendFromBox({ text: "Queue this", images: [] });
+    await flush();
+    try {
+      act(() => chooseManager("another")); await flush();
+      await finish(0, sent, json({ error: "Refused", delivered: "none" }, 400));
+      expect(rows()).toEqual([]);
+      expect(host.querySelector("[data-outbox]")?.textContent).toContain("Queue this");
+    } finally {
+      act(() => chooseManager(null));
+    }
   });
 
   it.each(["idle", "send now", "Codex steer"])("keeps direct sends in the transcript (%s)", async (mode) => {
@@ -702,6 +763,49 @@ describe("the working chat's outgoing queue", () => {
     expect(rows()).toEqual([]);
     expect(host.querySelector("[data-outbox]")).toBeNull();
     expect(host.querySelector('[data-user-bubble][data-send-state="failed"]')?.textContent).toContain(text);
+  });
+
+  it("deletes two identical queued messages with a late old-queue push and restores no ghost bubble on reload", async () => {
+    await open({ ...working, capabilities: { send: true, queue_edit: true } });
+    editQueue.mockImplementation(() => json({ queue: captured.session!.queued }));
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const sent = sendFromBox({ text: "SS", images: [] });
+      await flush();
+      await finish(i, sent, json({ ok: true, queued: true }));
+      ids.push(bodies[i].client_msg_id);
+    }
+    await pushQueue(["SS", "SS"]);
+    expect(rows()).toHaveLength(2);
+
+    const deleteAt = async (i: number) => {
+      const btn = rows()[i].querySelector<HTMLButtonElement>("[data-queue-delete]")!;
+      expect(btn.disabled).toBe(false);
+      act(() => btn.click());
+      await flush();
+    };
+    await deleteAt(1); // second identical row
+    await pushQueue(["SS"]); // edit push
+    await pushQueue(["SS", "SS"]); // late copy of the pre-edit shape
+    await pushQueue(["SS"]); // confirmed shape restores the surviving row id
+    expect(rows()).toHaveLength(1);
+    await deleteAt(0); // surviving row, must carry its real client id
+    await pushQueue([]);
+    const keptKeys = Object.keys(localStorage).filter((k) => k.startsWith("outbox-msg:"));
+    expect(keptKeys).toHaveLength(0);
+    expect(rows()).toHaveLength(0);
+    expect(getState().outbox[outboxKey("hub", "c1")] ?? []).toEqual([]);
+
+    // Reload: a fresh ChatView remount restores durable outbox entries; both ids were discarded.
+    act(() => root.unmount());
+    const host2 = document.createElement("div");
+    document.body.append(host2);
+    root = createRoot(host2);
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(host2.querySelectorAll("[data-outbox]")).toHaveLength(0);
+    expect(host2.querySelector("[data-queue-panel]")).toBeNull();
+    host2.remove();
   });
 });
 
@@ -996,7 +1100,7 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     expect(bodies).toHaveLength(1);
   });
 
-  it("shows as sent once its line reaches the transcript, without the hub tying it, so nothing asks to send it again", async () => {
+  it("shows as sent once the hub ties its line to it, so nothing asks to send it again; the same words alone leave it", async () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     let sending!: Promise<boolean>;
@@ -1007,7 +1111,12 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     await flush();
     expect(failed()?.textContent).toContain("前端页面上也有多次显示发送失败"); // in doubt, until the transcript says
 
-    transcript.items = [{ id: "line-1", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() }];
+    const line = { id: "line-1", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() };
+    transcript.items = [line]; // it may as well have been typed at the computer
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(failed()).not.toBeNull();
+    transcript.items = [{ ...line, client_msg_id: bodies[0].client_msg_id }];
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     expect(failed()).toBeNull();
@@ -1017,7 +1126,7 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     expect(bodies).toHaveLength(1);
   });
 
-  it("shows as sent when its line arrived before the answer did", async () => {
+  it("shows as sent when its line arrived before the answer did, once the receipt says it went in", async () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     let sending!: Promise<boolean>;
@@ -1029,6 +1138,11 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
 
     answer(inDoubt());
     await act(async () => void (await sending));
+    await flush();
+    expect(failed()).not.toBeNull();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(String(input).includes("/ops/")
+      ? json({ id: bodies[0].client_msg_id, kind: "message", target: { path: "/api/v1/sessions/hub/c1/messages" }, state: "done" }) : json({}))));
+    await returnToTab();
     await flush();
     expect(failed()).toBeNull();
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
@@ -1064,10 +1178,25 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     expect(toast).toHaveBeenCalledWith(t("lib-outbox.still_held"), "info");
     expect(bodies).toHaveLength(1);
 
-    // approved there: its line reaches the transcript and the bubble goes, nothing sent again
-    transcript.items = [{ id: "line-held", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() }];
+    // the same words typed at the computer are not it: still waiting, and nowhere else says so
+    const typed = { id: "line-typed", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() };
+    transcript.items = [typed];
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
+    await act(async () => action(t("chat-outboxbubbles.check"))!.click());
+    await flush();
+    expect(toast).toHaveBeenLastCalledWith(t("lib-outbox.still_held"), "info");
+    expect(failed()).not.toBeNull();
+
+    // approved there, too late for the hub to tie the line (two hours): it is signed as Persona's. Check says it is
+    // delivered and the bubble goes, nothing sent again
+    transcript.items = [typed, { ...typed, id: "line-held", seq: 2, from: "Persona", ts: new Date(Date.now() + 3 * 3_600_000).toISOString() }];
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(failed()).not.toBeNull();
+    await act(async () => action(t("chat-outboxbubbles.check"))!.click());
+    await flush();
+    expect(toast).toHaveBeenLastCalledWith(t("lib-answered.held_delivered"), "ok");
     expect(failed()).toBeNull();
     expect(bodies).toHaveLength(1);
   });

@@ -15,7 +15,7 @@ Inspired by the commands of the same name in moshi-hook. Like `personad hook`, a
 They never touch the hub token and need no network configuration: if node is connected to the hub they work; if not, they follow the exit codes below.
 
 A resident node (Persona Link, the Mac's launchd node, a service node) still answers while its manager is away, in standby:
-`notify` is kept in `~/.persona/node-spool.jsonl` and sent when the manager is back (the command exits 0 at once; see `--strict` below).
+`notify` is kept in `~/.persona/node-spool.jsonl` and sent when the manager is back (the command exits 0 at once; see `--strict` below). In the first minute after a drop, while the connection may still be resumed, the node keeps the notification itself and answers the same.
 `ask` is told to retry during the hold (10 minutes after the manager was last connected) and gets its card if the manager is back within `nodeclient.ResumeWait` (2 minutes);
 past either, the phone counts as unreachable (exit code 4). Details: `../protocol/protocol.md` ("When the manager is away (resident nodes)").
 
@@ -153,7 +153,7 @@ Human-readable diagnostics after the `personad ask: ` / `personad notify: ` pref
 - On exit code 4 or "Hand back to computer", if stdin is a real terminal (not `/dev/null` or a pipe) and `--require-remote` is not set, it falls back to asking in the terminal: a numbered list of options (type the number or the option text),
   or `[y/N]` without options. EOF counts as deny, and Ctrl-C / SIGTERM at that question exits 130. A timeout or a denial is an answer, so neither falls back to the terminal.
 - Without `--strict`, a failure only writes one line to stderr, `Not sent: <reason>` (localized), and the exit code stays 0, so a `set -e` script is never broken by a notification.
-  A queued notification (`{"queued":true}`, a resident node in standby) writes nothing and exits 0; with `--strict` it writes `Not sent: <reason>` and exits 1, because nothing was sent yet.
+  A queued notification (`{"queued":true}`) writes nothing and exits 0; with `--strict` it writes `Not sent: <reason>` and exits 1, because nothing was sent yet.
 - Under default-on push grading, plain `personad notify` omits `push_level` (hub default `P1`, held as `ln_p1_held`). `--error` marks the alert `⚠️ ` / `time-sensitive` and defaults `push_level` to `P0` so failure alerts deliver unless overridden. `--push-level P0|P1|P2` explicitly sets the grading urgency and always takes precedence over `--error`.
 - The "confirmation" of `--strict` means it was handed to push or a capable WebSocket connection (`{"sent":true}`), not that the phone displayed it: notification delivery has no receipt anyway (see `../protocol/protocol.md` ("Notifications over the persistent connection (ws_notify)")).
 
@@ -333,7 +333,7 @@ node's replies for `ask` / `notify`:
 
 - `ask`: `{"status":"answered|denied|dismissed|timeout|unavailable|invalid","answer":"…","error":"…","retry":true}`.
   `retry` means node is exiting (hub or node restart) or is in standby within the hold; the command reconnects to the next node with the same `attempt`, for at most `nodeclient.ResumeWait` (2 minutes), exactly like hook.
-- `notify`: `{"sent":true|false,"reason":"muted|no_device|filtered","queued":true,"error":"…"}` (the reason describes hub-side suppression; `queued` means a resident node in standby kept it and sends it when its manager is back).
+- `notify`: `{"sent":true|false,"reason":"muted|no_device|filtered","queued":true,"error":"…"}` (the reason describes hub-side suppression; `queued` means a resident node kept it and sends it later: in standby, with its connection lost, while the manager cannot reach the hub, or after 15 seconds without an answer).
 - `decision.*`: `OutsideDecisionReply` (`decision`, `inserted`, and on refusal `code` / `error`). Decision requests omit the resumable `attempt`; retry a lost raise with the same stable `ref`.
 
 An old node doesn't know `ask` / `notify` / `decision.*` (replies `{"error":"unknown kind"}`), and the command treats that as unreachable. With a new node and an old hub, the `notify` request fails with unknown method and is likewise treated as not sent; a decision request is unavailable. Direction commands map the same old-node reply to `unavailable` (exit 4).

@@ -160,7 +160,8 @@ export function backgroundActivityPlacementVisibility(
   const serverResolved = findResolvedRegion(read.resolved, harmonyPlacementScope(formFactor), messageProcessBlocksRegion);
   if (serverResolved) {
     const entry = serverResolved.entries.find((candidate) => candidate.id === BACKGROUND_ACTIVITY_PLACEMENT_ID);
-    if (entry) return entry.visibility;
+    // Only an adopted or overridden entry governs folding; an unadopted `released` entry preserves legacy fallback.
+    return entry && entry.source !== 'released' ? entry.visibility : undefined;
   }
   const projection = projectUIPlacements(read.layout, read.recommendation, backgroundActivityRegion, formFactor);
   return entryIn(projection, BACKGROUND_ACTIVITY_PLACEMENT_ID)?.visibility;

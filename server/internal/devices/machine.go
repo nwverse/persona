@@ -1784,6 +1784,9 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 	if err != nil {
 		if ctx.Err() != nil { // the node's connection ended (ctx is its): the hub's part ends too
 			_ = m.d.opts.Hub.Notify(devicewire.EventRequestEnd, devicewire.RequestEnd{MachineID: m.cfg.ID, Request: key})
+			if errors.Is(err, ctx.Err()) && !errors.Is(err, rpc.ErrNotSent) { // the wait for the answer ended: the hub may have it
+				err = fmt.Errorf("%w: %w", rpc.ErrDropped, err)
+			}
 		}
 		return nil, err
 	}

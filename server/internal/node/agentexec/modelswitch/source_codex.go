@@ -75,7 +75,7 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	role := "main"
 	switch {
 	case isMain:
-	case origin == originInbox:
+	case origin == OriginInbox:
 		role = "background"
 	case strict:
 		role = "routine"
@@ -85,15 +85,12 @@ func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	return modelhttp.Source{Role: role}
 }
 
-// originInbox is the inbox origin class whose tools differ from ordinary chat.
-const originInbox = "inbox"
-
-// OriginInbox is the inbox origin class used by assistant-package callers.
-const OriginInbox = originInbox
+// OriginInbox is the inbox origin class whose tools differ from ordinary chat.
+const OriginInbox = "inbox"
 
 // AssistantOriginToolPolicy is the only origin distinction that changes a process's built-in tools.
 func AssistantOriginToolPolicy(origin string) string {
-	if origin == originInbox {
+	if origin == OriginInbox {
 		return origin
 	}
 	return ""

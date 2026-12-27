@@ -1,4 +1,4 @@
-//go:build !persona_without_health && !persona_core_only
+//go:build !persona_without_task_workspace && !persona_core_only
 
 package all
 

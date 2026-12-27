@@ -709,6 +709,25 @@ func (d *DB) MarkFeedSent(ctx context.Context, kind, ref string, at time.Time, p
 	return scanFeed(rows)
 }
 
+// unsentFeedByRefsSQL is UnsentFeedByRefs's query. Its WHERE matches the partial index assistant_feed_unsent
+// (migrations/0392), so filing and reopen broadcasts never scan the whole feed.
+const unsentFeedByRefsSQL = `SELECT ` + feedColumns + ` FROM assistant_feed
+	WHERE kind = $1 AND ref = ANY($2) AND NOT body ? 'sent_at'
+	ORDER BY at ASC, id ASC`
+
+// UnsentFeedByRefs returns the items of kind about any of refs that have no sent_at yet, oldest first,
+// through assistant_feed_unsent.
+func (d *DB) UnsentFeedByRefs(ctx context.Context, kind string, refs []string) ([]FeedRow, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, unsentFeedByRefsSQL, kind, refs)
+	if err != nil {
+		return nil, err
+	}
+	return scanFeed(rows)
+}
+
 // feedByRefSQL is FeedByRef's query. Its WHERE matches the partial index assistant_feed_unsent (migrations/0392), as
 // markFeedSentSQL's does: only a message card ever gets sent_at, so for every other kind the predicate leaves nothing
 // out, and a to-do's history is read off the index instead of the whole feed, which is never pruned.

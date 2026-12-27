@@ -10,7 +10,7 @@ import type { Item } from "../../lib/types";
 import { t } from "../../i18n";
 import { Button, Dialog, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { Empty } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { composing } from "../../lib/send-history";
 import { useFoldSearch } from "./useFoldSearch";
 

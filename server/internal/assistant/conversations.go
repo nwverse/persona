@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile/relayrows"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
@@ -279,7 +280,7 @@ type relayState struct {
 	Fanout map[string]map[string]time.Time `json:"fanout,omitempty"`
 	// KeptNotes: kept messages whose senders are still to be told (keptwatch, #22428); an older version drops them.
 	KeptNotes []keptwatch.Note `json:"kept_notes,omitempty"`
-	// SetupNotified records setup failure codes already reported once to the owner per conversation.
+	// SetupNotified: by conversation, the setup failures its owner was told of once, and the senders told of each.
 	SetupNotified map[string][]string `json:"setup_notified,omitempty"`
 	// ConsumedConclusions durably remembers consumed routine_done OnceIDs when schedule marker persistence fails.
 	ConsumedConclusions map[string]time.Time `json:"consumed_conclusions,omitempty"`
@@ -523,6 +524,8 @@ func (s *Service) userSpoke(id string, clientMsgID ...string) {
 		return
 	}
 	b.ownerSpokeLocked(id, time.Now(), clientMsgID...)
+	b.holdsLocked(&b.st).RetryNow(id)
+	delete(b.msgBackoff, id)
 	delete(b.st.Hops, id)
 	delete(b.st.Handed, id)       // the owner is in it again: what they ask for there starts as they ask (relay_lead_hold.go)
 	b.roundsFrom[id] = time.Now() // the owner is in it again: its round trips count from here (#10400)
@@ -811,6 +814,7 @@ func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error)
 	now := time.Now().UTC()
 	metaOf := func(m relayMsg) reconcile.WakeMeta { return relayWakeMeta(to, m, b.doubted) }
 	applyAdmit := func(rs *relayState) {
+		supervisequeue.Left(b.holdsLocked(rs), to, rs.Queue[to], b.sentByLocked(to), false) // however the earlier ones left
 		item := msg
 		item.QueuedAt, item.Depth = now, len(rs.Queue[to])+1
 		pinHead := b.draining[to] || len(rs.Queue[to]) > 0 && isRelayHeadPinned(rs.Queue[to][0])
@@ -974,7 +978,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	autonomy.PutContentTaint(params, msg.ContentTaint)
 	relaypriority.ApplyRelayInterject(params, msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()),
 		msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals))
-	if err := s.models().ApplyRelay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), s.supervisionRoleOf(ctx, to).IsLeader() || s.isTaskConversation(ctx, machine, to) || s.startedByTask(to), params); err != nil {
+	if err := s.models().Relay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), s.supervisionRoleOf(ctx, to).IsLeader() || s.isTaskConversation(ctx, machine, to) || s.startedByTask(to), params, s.resolveLogicalSendModel); err != nil {
 		return superviseRoundReply{}, false, err
 	}
 	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
@@ -1108,6 +1112,7 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 			s.parkedDueDelivered(ctx, signals)
 			s.todoReadyTold(ctx, signals)
 			s.parentCloseoutTold(ctx, signals)
+			s.noteToldSignals(ctx, to, msg, signals)
 		}
 		if !s.shouldHoldSupervisionPushes(ctx, to, msg) {
 			s.noteReportTurn(to)
@@ -1135,6 +1140,7 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 	s.noteHandedOver(to, msg)     // and a lead it went into waits for the owner before writable work (relay_lead_hold.go)
 	now := time.Now().UTC()
 	b := &s.relays
+	var told []string
 	b.mu.Lock()
 	if s.relayLocked(ctx) {
 		hp := relayHop{Hop: msg.Hop, At: now, From: msg.From} // a request: its first message back is the answer (hopLocked)
@@ -1146,9 +1152,15 @@ func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg re
 			}
 		}
 		b.st.Hops[to] = hp
+		queue := b.st.Queue[to]
+		if !settleLater {
+			queue = append([]relayMsg{msg}, queue...) // it went in with a tool's result, and is off the queue already
+		}
+		told, _ = supervisequeue.Took(b.holdsLocked(&b.st), to, relayMsgID(to, msg), queue, b.sentByLocked(to), false)
 		s.saveRelayBestEffortLocked()
 	}
 	b.mu.Unlock()
+	s.tellRelayResumed(ctx, to, told)
 }
 
 // --- the tools (definitions in prompts/mcp/assistant) ---
@@ -1859,7 +1871,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 			return fmt.Sprintf("%q is running: the message is queued (%d waiting) for a tool result or delivery after the turn.%s", name, n, back), nil
 		}
 		s.drainRelays(c.MachineID, []proto.Session{c}) // deliver eligible messages after the current turn
-		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s", name, n, back), nil
+		return fmt.Sprintf("%q has messages waiting: the message is queued (%d waiting) and goes in after them.%s%s", name, n, s.behindHeld(c.SessionID, self), back), nil
 	}
 	msg.Interject = interject
 	kept, err := s.tryDirectRelayWithHold(ctx, c.MachineID, c.SessionID, &msg)
@@ -1878,7 +1890,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	}
 	f := relayFailureOf(err)
 	msg.InterruptAttempted = msg.InterruptAttempted || supervisequeue.IsSteerTimeout(err) // persisted for retry; watcher armed in sendRelay (#33624 Q5/Q6)
-	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && f != supervisequeue.FailureOriginUnavailable && !(interject && f == relayFailedBusy) {
+	if !msg.DeliveryQueued && f != relayFailedInDoubt && !supervisequeue.Paced(f) && f != supervisequeue.FailureOriginUnavailable {
 		return "", err
 	}
 	if !interject && msg.TriedAt.IsZero() && !errors.Is(err, safetyrefusal.ErrWaits) { // waiting is no failure
@@ -1911,7 +1923,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		s.holdConversationInTurn(ctx, c.MachineID, c.SessionID, msg)
 		s.drainIfIdle(ctx, c.MachineID, c.SessionID)
 	} else {
-		s.scheduleQueuedRetry(c.MachineID, c.SessionID, err)
+		s.scheduleQueuedRetry(c.MachineID, c.SessionID, err, self) // the answer below tells self
 	}
 	return fmt.Sprintf("%q could not take the message now (%v): it is queued (%d waiting) and goes in once it can.%s", name, err, n, back), nil
 }
@@ -1958,12 +1970,12 @@ func (s *Service) knownSpace(ctx context.Context, self string) (string, error) {
 	return space, nil
 }
 func (s *Service) crossSpaceDenied(ctx context.Context, callerSpace, targetSpace string) bool {
-	return targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DenyMainRead
+	return targetSpace != "" && targetSpace != callerSpace && s.trackPolicy(ctx, targetSpace).DeniesMainRead()
 }
 func (s *Service) confirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
-	ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, targetMachine, targetSession, false, tool, text, summary, args)
+	ok, outcome, err := s.outboundGate().ConfirmTo(ctx, machine, self, targetMachine, targetSession, false, tool, text, summary, args)
 	if err == nil && !ok {
-		return errors.New(outboundNotDone(outcome, "The user declined on the phone: "+nothing+".", nothing))
+		return errors.New(outboundonce.NotDone(outcome, "The user declined on the phone: "+nothing+".", nothing))
 	}
 	return err
 }
@@ -1997,7 +2009,7 @@ func (h borrowHost) MainCaller(ctx context.Context, self string) (string, bool) 
 	return machine, machine != "" && err == nil && !guest
 }
 func (h borrowHost) Isolated(ctx context.Context, space string) bool {
-	return h.s.trackPolicy(ctx, space).DenyMainRead
+	return h.s.trackPolicy(ctx, space).DeniesMainRead()
 }
 func (h borrowHost) Conversations(ctx context.Context, space string) []proto.Session {
 	list, _ := h.s.conversations(ctx, false, space)

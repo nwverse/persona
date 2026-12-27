@@ -14807,6 +14807,154 @@
     {
       "name": "conversation_layout_compact_restore",
       "value": "ほかのデバイスのバックグラウンド表示設定も含め、前回まとめて変更した設定をすべて元に戻します。"
+    },
+    {
+      "name": "timeline_class_today_briefing",
+      "value": "今日のブリーフィング"
+    },
+    {
+      "name": "timeline_class_active_task_card",
+      "value": "進行中タスクカード"
+    },
+    {
+      "name": "timeline_class_answered_receipt",
+      "value": "回答済みレシート"
+    },
+    {
+      "name": "timeline_class_draft_suggestion",
+      "value": "下書き提案"
+    },
+    {
+      "name": "timeline_class_dynamic_view_report",
+      "value": "ダイナミックビューレポート"
+    },
+    {
+      "name": "timeline_class_compaction_recap",
+      "value": "圧縮サマリー"
+    },
+    {
+      "name": "timeline_class_mode_change",
+      "value": "モード切り替え"
+    },
+    {
+      "name": "timeline_class_device_handoff",
+      "value": "デバイス引き継ぎ"
+    },
+    {
+      "name": "timeline_editor_position_inside",
+      "value": "タイムラインに折りたたむ"
+    },
+    {
+      "name": "timeline_editor_position_outside",
+      "value": "個別に表示"
+    },
+    {
+      "name": "timeline_editor_disclosure",
+      "value": "初期状態"
+    },
+    {
+      "name": "timeline_editor_disclosure_collapsed",
+      "value": "折りたたみ"
+    },
+    {
+      "name": "timeline_editor_disclosure_expanded",
+      "value": "展開"
+    },
+    {
+      "name": "timeline_editor_grouping",
+      "value": "グループ化"
+    },
+    {
+      "name": "timeline_editor_grouping_adjacent",
+      "value": "連続項目をまとめる"
+    },
+    {
+      "name": "timeline_editor_grouping_same_class",
+      "value": "同じ種類をまとめる"
+    },
+    {
+      "name": "timeline_editor_grouping_single",
+      "value": "1件ずつ表示"
+    },
+    {
+      "name": "timeline_editor_style",
+      "value": "スタイル"
+    },
+    {
+      "name": "timeline_editor_style_compact",
+      "value": "コンパクト"
+    },
+    {
+      "name": "timeline_editor_style_card",
+      "value": "カード"
+    },
+    {
+      "name": "timeline_takeover_title",
+      "value": "共通タイムライン折りたたみを有効化"
+    },
+    {
+      "name": "timeline_takeover_all_assistants_notice",
+      "value": "すべてのアシスタントに適用されます。最初にタイムラインを編集すると、すべてのアシスタントで共通の折りたたみルールが使われます。"
+    },
+    {
+      "name": "timeline_takeover_inactive_heading",
+      "value": "保存済みの未適用設定"
+    },
+    {
+      "name": "timeline_takeover_keep_inactive",
+      "value": "保存済みの未適用設定を引き継ぐ"
+    },
+    {
+      "name": "timeline_takeover_confirm",
+      "value": "すべてのアシスタントに適用"
+    },
+    {
+      "name": "timeline_scope_global",
+      "value": "すべてのデバイス"
+    },
+    {
+      "name": "timeline_scope_compact",
+      "value": "すべての小画面"
+    },
+    {
+      "name": "timeline_scope_regular",
+      "value": "すべての大画面"
+    },
+    {
+      "name": "timeline_scope_harmony_compact",
+      "value": "HarmonyOS スマホ"
+    },
+    {
+      "name": "timeline_scope_harmony_regular",
+      "value": "HarmonyOS タブレット"
+    },
+    {
+      "name": "timeline_scope_android_compact",
+      "value": "Android スマホ"
+    },
+    {
+      "name": "timeline_scope_android_regular",
+      "value": "Android タブレット"
+    },
+    {
+      "name": "timeline_scope_ios_compact",
+      "value": "iPhone"
+    },
+    {
+      "name": "timeline_scope_ios_regular",
+      "value": "iPad"
+    },
+    {
+      "name": "timeline_scope_macos",
+      "value": "Mac"
+    },
+    {
+      "name": "timeline_scope_web_compact",
+      "value": "Web モバイル"
+    },
+    {
+      "name": "timeline_scope_web_regular",
+      "value": "Web デスクトップ"
     }
   ]
 }

@@ -40,7 +40,7 @@ func TestDispatchScheduleNeverWritesOrOpensWork(t *testing.T) {
 
 	occurrence := func(b collectionBinding) modapi.ScheduleOccurrence {
 		return modapi.ScheduleOccurrence{
-			OwnerKey: collectionKey(b.Direction, b.Tenure),
+			OwnerKey: directionCollectionKey(b.Direction),
 			TaskID:   modapi.OwnedScheduleID(b.Task),
 			RunID:    "run-1",
 		}
@@ -54,7 +54,7 @@ func TestDispatchScheduleNeverWritesOrOpensWork(t *testing.T) {
 		if records.commits != 0 {
 			t.Fatalf("dispatch committed %d batches", records.commits)
 		}
-		rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 		if err != nil || len(rows) != 0 {
 			t.Fatalf("dispatch wrote observations: %d err=%v", len(rows), err)
 		}
@@ -67,7 +67,7 @@ func TestDispatchScheduleNeverWritesOrOpensWork(t *testing.T) {
 		{"grant revoked", func(s *okrStore, f *collectionFixture, b collectionBinding) {
 			_, err := s.setControls(ctx, okrwire.ControlsPatch{
 				DirectionID:          okrwire.DirectionID(b.Direction),
-				TenureID:             okrwire.TenureID(b.Tenure),
+				TenureID:             testScopeTenure,
 				CollectionAuthorized: okrBool(false),
 			})
 			if err != nil {
@@ -77,8 +77,8 @@ func TestDispatchScheduleNeverWritesOrOpensWork(t *testing.T) {
 		{"direction ended", func(s *okrStore, f *collectionFixture, b collectionBinding) {
 			f.seat.EndedAt = time.Unix(10, 0)
 		}},
-		{"tenure changed", func(s *okrStore, f *collectionFixture, b collectionBinding) {
-			f.seat.TenureID = modapi.WorkspaceTenureID("next-term")
+		{"no active lead", func(s *okrStore, f *collectionFixture, b collectionBinding) {
+			f.seat.TenureID = ""
 		}},
 		{"task identity changed", func(s *okrStore, f *collectionFixture, b collectionBinding) {
 			f.schedule.TaskID = modapi.OwnedScheduleID("replacement")

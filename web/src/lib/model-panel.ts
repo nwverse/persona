@@ -12,7 +12,7 @@ import { isCurrentModel } from "./model-switch";
 import { familyBlocks, type PanelBlock } from "./model-families";
 import type { ModelGroupRule } from "./model-group-rules";
 import type { SpeedOption } from "./session-speed";
-import { defaultVariant, groupVariants, variantName } from "./model-variant-groups";
+import { defaultVariant, groupVariants, variantName } from "./model-variant-list";
 import { isAgyAccount, modelKey } from "./agy-account-group";
 
 export function speedLabel({ id, name }: SpeedOption): string {
@@ -325,6 +325,24 @@ export function copySetup(copy: PanelConfig, model: PanelModel, listed: boolean)
   return cleanSetup({ ...copy, provider: copy.provider, model: model.id, effort: takes(model, copy.effort), speed: takesSpeed(model, copy.speed ?? "standard") });
 }
 
+/** The favorite matching `setup` for `model`, across aliases, folded effort variants and legacy machine-unscoped AGY entries. */
+export function matchingFavoriteUid(
+  favorites: readonly PanelFavorite[],
+  model: PanelModel,
+  setup: PanelConfig,
+  listed = true,
+): string | undefined {
+  const norm = copySetup(setup, model, listed);
+  const stripMachine = (c: PanelConfig): PanelConfig => ({ ...c, machineId: undefined });
+  return favorites.find((f) => {
+    if (f.provider !== norm.provider || !isCurrentModel(model, f.model)) return false;
+    const saved = copySetup(f, model, listed);
+    if (sameSetup(saved, norm)) return true;
+    // A row's own setup has no machineId, while AGY favorites in store are already filtered to the active machine (or legacy unscoped).
+    return Boolean(f.machineId !== norm.machineId && (!f.machineId || !norm.machineId) && sameSetup(stripMachine(saved), stripMachine(norm)));
+  })?.uid;
+}
+
 /** The effort a setup runs at: its own, else the model's default (the triple and the slider show this). */
 export const shownEffort = (setup: PanelConfig, model: Pick<PanelModel, "defaultEffort">) => setup.effort || model.defaultEffort || "";
 
@@ -465,14 +483,16 @@ export function waitingLevel(row: Pick<PanelRow, "provider" | "model"> | undefin
 /** A provider's model rows (the search applied): one row per model, a model's levels folded into one (#12315). A
  *  folded row's pick sends its level's own ID and no effort beside it (the ID is the level, as an Agent's pick of one
  *  already does, lib/session-panel.ts pickPlan); the model that runs now keeps what runs. */
-function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, overrides: PanelOverrides): PanelRow[] {
+function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, overrides: PanelOverrides, favorites: readonly PanelFavorite[]): PanelRow[] {
   return variantGroups(models).map((levels) => {
     if (levels.length === 1) {
       const m = levels[0];
       const override = overrides[overrideKey(p.id, m.id)];
       const current = runsNow(p, m, state.current);
       const waits = !current && isCurrentModel(m, waitingOn(p, state)?.model);
-      return { key: `model:${p.id}\n${m.id}`, kind: "model" as const, provider: p, model: m, setup: rowSetup(p, m, state, override), current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
+      const setup = rowSetup(p, m, state, override);
+      const starredUid = matchingFavoriteUid(favorites, m, setup, true);
+      return { key: `model:${p.id}\n${m.id}`, kind: "model" as const, provider: p, model: m, setup, ...(starredUid ? { starredUid } : {}), current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
     }
     const base = variantBase(levels[0])!;
     const override = overrides[overrideKey(p.id, base)];
@@ -480,8 +500,9 @@ function modelRows(p: PanelProvider, models: PanelModel[], state: PanelState, ov
     const model = foldVariants(levels, chosen);
     const current = levels.some((m) => runsNow(p, m, state.current));
     const setup = rowSetup(p, { ...chosen, efforts: [] }, state, override);
+    const starredUid = matchingFavoriteUid(favorites, { ...chosen, efforts: [] }, setup, true);
     const waits = !current && levels.some((m) => isCurrentModel(m, waitingOn(p, state)?.model));
-    return { key: `model:${p.id}\n${base}`, kind: "model" as const, provider: p, model, setup, current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
+    return { key: `model:${p.id}\n${base}`, kind: "model" as const, provider: p, model, setup, ...(starredUid ? { starredUid } : {}), current, customized: Boolean(override), ...(waits ? { waiting: true } : {}) };
   });
 }
 
@@ -519,7 +540,7 @@ export interface PanelRow {
   setup: PanelConfig;
   /** A favorite row's favorite. */
   favorite?: PanelFavorite;
-  /** The favorite with the same setup (a recent row's star). */
+  /** The favorite with the same setup (a model or recent row's star). */
   starredUid?: string;
   /** It runs now: the selected fill. */
   current: boolean;
@@ -618,10 +639,10 @@ export function panelSections({ providers, state, view: chosen, query, favorites
       const r = resolveCopy(providers, c);
       if (!r) continue;
       const setup = copySetup(c, r.model, r.listed);
-      const starred = favorites.find((f) => f.provider === setup.provider && isCurrentModel(r.model, f.model) && sameSetup(copySetup(f, r.model, r.listed), setup));
+      const starredUid = matchingFavoriteUid(favorites, r.model, setup, r.listed);
       const now = state.current;
       const current = Boolean(now) && runsNow(r.provider, r.model, now) && (setup.effort || "") === (now?.effort || "") && (setup.speed || "standard") === (now?.speed || "standard");
-      rows.push({ key: `recent:${i}`, kind: "recent", provider: r.provider, model: r.model, setup, starredUid: starred?.uid, current, customized: false });
+      rows.push({ key: `recent:${i}`, kind: "recent", provider: r.provider, model: r.model, setup, starredUid, current, customized: false });
     }
     return rows.length ? [{ key: "recent", kind: "recent", rows }] : [];
   }
@@ -651,7 +672,7 @@ export function panelSections({ providers, state, view: chosen, query, favorites
     if (p.models === null) continue;
     const models = p.models.filter(model => matchesQuery(p, model, q)
       || (isAgyAccount(p.id) && !model.providerDefault && accountMatches.has(modelKey({ model }))));
-    groups.set(p.id, modelRows(p, models, state, overrides));
+    groups.set(p.id, modelRows(p, models, state, overrides, favorites));
   }
 
   if (view.kind === "all" && !state.starting && promote) {

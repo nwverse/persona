@@ -21,7 +21,7 @@ import { SpeedMark } from "./SpeedMark";
 // the row's small square buttons, shown under the pointer, on keyboard focus and always without hover
 const REVEAL = "opacity-0 group-hover/row:opacity-100 group-focus-visible/row:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100";
 
-function RowButton({ icon, label, onClick, className, filled, disabled, ...rest }: { icon: IconName; label: string; onClick: (e: MouseEvent<HTMLButtonElement>) => void; className: string; filled?: boolean; disabled?: boolean } & Pick<ButtonHTMLAttributes<HTMLButtonElement>, "aria-expanded" | "aria-haspopup">) {
+function RowButton({ icon, label, onClick, className, filled, disabled, ...rest }: { icon: IconName; label: string; onClick: (e: MouseEvent<HTMLButtonElement>) => void; className: string; filled?: boolean; disabled?: boolean } & Pick<ButtonHTMLAttributes<HTMLButtonElement>, "aria-expanded" | "aria-haspopup" | "aria-pressed">) {
   return (
     <button
       type="button"
@@ -68,9 +68,9 @@ interface RowProps {
   blocked?: { reason: string };
   customizable: boolean;
   flyoutOpen: boolean;
-  /** The star is filled: a favorite, a recent setup saved as one, or one just saved. */
+  /** The star is filled: a favorite, or a model/recent setup already saved as one. */
   starred: boolean;
-  /** The star removes (a favorite's own row, a recent row saved as one) rather than saves a copy. */
+  /** The star removes (a favorite's own row, or a model/recent row saved as one) rather than saves a copy. */
   starRemoves: boolean;
   /** Everything waits (a pick is on its way). */
   frozen?: boolean;
@@ -203,6 +203,7 @@ export function Row({ row, stack, second, describes, asButton, dense, showPrice,
           <RowButton
             icon="star"
             filled={starred}
+            aria-pressed={starred}
             disabled={starOff}
             label={starRemoves ? t("ui-modelpanel.remove_favorite") : t("ui-modelpanel.save_favorite")}
             onClick={onStar}

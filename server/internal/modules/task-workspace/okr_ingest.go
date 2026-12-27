@@ -223,25 +223,35 @@ func isFiniteNumber(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0)
 }
 
-// resolveFactContract obtains the versioned FactSpec for a structured_report schema from an optional
-// manager-provided contract provider. When no provider is wired the report is rejected rather than reduced
-// under an unknown contract.
+// resolveFactContract parses the authoritative versioned FactSpec directly from
+// the direction's owner-approved owned-schedule Manifest. No second mutable
+// contract copy or test-only provider exists; an unapproved or missing manifest
+// fails closed.
 func (s *okrStore) resolveFactContract(ctx context.Context, direction, schemaVersion string) (okrwire.FactSpec, error) {
-	provider, ok := s.directions.(okrFactContractProvider)
-	if !ok {
-		return okrwire.FactSpec{}, okrInvalidf("structured report schema %q has no registered fact contract", schemaVersion)
+	if s.schedules == nil {
+		return okrwire.FactSpec{}, okrInvalidf("structured report schema %q has no approved measurement definition", schemaVersion)
 	}
-	spec, found, err := provider.FactContract(ctx, direction, schemaVersion)
+	live, err := s.schedules.Inspect(ctx, directionCollectionKey(direction))
 	if err != nil {
+		if errors.Is(err, modapi.ErrScheduleNotEligible) || errors.Is(err, modapi.ErrScheduleUnavailable) || errors.Is(err, errOKRForbidden) {
+			return okrwire.FactSpec{}, okrInvalidf("structured report schema %q has no approved measurement definition", schemaVersion)
+		}
 		return okrwire.FactSpec{}, err
 	}
-	if !found {
-		return okrwire.FactSpec{}, okrInvalidf("unknown structured report schema %q for direction %q", schemaVersion, direction)
+	if !live.Approved || !live.Collector.Approved || live.Collector.Manifest == "" {
+		return okrwire.FactSpec{}, okrInvalidf("structured report schema %q has no approved measurement definition", schemaVersion)
 	}
-	if err := okr.ValidateFactSpec(spec); err != nil {
+	manifest, err := okr.ParseMeasurementManifest(live.Collector.Manifest)
+	if err != nil {
+		return okrwire.FactSpec{}, okrInvalidf("approved measurement manifest is invalid: %v", err)
+	}
+	if manifest.FactSpec.Version != schemaVersion {
+		return okrwire.FactSpec{}, okrInvalidf("structured report schema %q does not match approved measurement version %q", schemaVersion, manifest.FactSpec.Version)
+	}
+	if err := okr.ValidateFactSpec(manifest.FactSpec); err != nil {
 		return okrwire.FactSpec{}, okrInvalidf("%v", err)
 	}
-	return spec, nil
+	return manifest.FactSpec, nil
 }
 
 // okrStructuredSeries selects the authoritative series for a reduced metric: its primary series when present,
@@ -523,7 +533,7 @@ func (s *okrStore) ingestArtifactWithAdmission(
 		receiptSort := []byte("q/" + okrIDHash(direction) + "/" + okrIDHash(tenure))
 		if ticket != nil {
 			receipt.BoundMeasuredAt = in.MeasuredAt
-			receiptSort = append(boundReceiptPrefix(ticket.binding, cycleID), okrTimeKey(in.MeasuredAt)...)
+			receiptSort = append(boundReceiptPrefix(ticket.binding, tenure, cycleID), okrTimeKey(in.MeasuredAt)...)
 		}
 		receiptData, err := okrEncode(receipt)
 		if err != nil {
@@ -641,7 +651,7 @@ func (s *okrStore) ingestArtifactWithAdmission(
 			if current != *ticket || current.cycle != cycleID || controlsRev != ticket.controlsRev || revisionOf(cycleRecord) != ticket.cycleRev {
 				return okrwire.ArtifactIngestResult{}, errOKRForbidden
 			}
-			ops = append(ops, okrStateCheck(okrActiveKey(direction, tenure), ticket.pointerRev), okrStateCheck(collectionKey(direction, tenure), ticket.bindingRev))
+			ops = append(ops, okrStateCheck(okrActiveKey(direction, tenure), ticket.pointerRev), okrStateCheck(directionCollectionKey(direction), ticket.bindingRev))
 			if admission != nil {
 				ops = append(ops, modapi.RecordOperation{
 					Op:         modapi.RecordOpPut,
@@ -663,11 +673,11 @@ func (s *okrStore) ingestArtifactWithAdmission(
 		req := modapi.RecordCommitRequest{RequestID: requestID, Ops: ops}
 		if ticket != nil {
 			req.Ownership = &modapi.RecordOwnershipFence{
-				OwnerKey:   collectionKey(ticket.binding.Direction, ticket.binding.Tenure),
+				OwnerKey:   directionCollectionKey(ticket.binding.Direction),
 				TaskID:     modapi.OwnedScheduleID(ticket.binding.Task),
 				Generation: ticket.binding.Generation,
 				Activation: ticket.activation,
-				TenureID:   modapi.WorkspaceTenureID(ticket.binding.Tenure),
+				TenureID:   "",
 			}
 		}
 		if err := s.commitRequest(ctx, req); err != nil {

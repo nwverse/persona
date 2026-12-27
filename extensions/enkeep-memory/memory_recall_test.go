@@ -63,6 +63,7 @@ func TestMemoryRPC_RecallTurnOpenEndToEnd(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-recall-1", Trigger: "turn_open",
@@ -114,6 +115,7 @@ func TestMemoryRPC_RecallToolErrorAndAntiRepeat(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	call := func() *memsrc.RecallResponse {
 		raw, _ := json.Marshal(memsrc.RecallRequest{
@@ -144,6 +146,7 @@ func TestMemoryRPC_RecallMissRetryWritesContentFreeFeedback(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-miss-1", Trigger: "miss_retry",
@@ -441,14 +444,15 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 	c.Cfg.StanceLayer = curate.StanceLayerOn
 	c.Publish()
 
-	// Pre-populate a startup state-only index (IncludesSidecars == false), matching
-	// what recallCatalogDataForState builds if it races Publish.
+	// Pre-populate a state-only index (IncludesSidecars == false). Querying it
+	// must serve without triggering a rebuild; publish/startup triggers the
+	// background upgrade to sidecars + live inverted index.
 	snap := c.Live.Snapshot()
 	stateOnlyIdx := BuildRecallIndexFromState(snap.State, nil, memsrc.DefaultRecallIndexOptions())
 	if stateOnlyIdx.IncludesSidecars() {
 		t.Fatal("state-only index must report IncludesSidecars=false")
 	}
-	a.recallIndex.Store(stateOnlyIdx)
+	a.recallIndex.Store(&recallIndexBundle{hot: stateOnlyIdx})
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-upgrade-1", Trigger: "turn_open",
@@ -466,10 +470,15 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected RPC to upgrade state-only cache and return st:st-rpc-1, got %+v", resp.Items)
+		t.Fatalf("expected RPC to serve st:st-rpc-1 while state-only bundle is installed, got %+v", resp.Items)
 	}
-	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() {
-		t.Fatal("cached index should now report IncludesSidecars=true")
+	if cur := a.recallIndex.Load(); cur == nil || cur.IncludesSidecars() {
+		t.Fatal("memory.recall must not trigger a background sidecar rebuild on the query path")
+	}
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() || cur.live == nil {
+		t.Fatal("cached index should now report IncludesSidecars=true with live inverted index installed after publish/startup build")
 	}
 }
 
@@ -516,6 +525,7 @@ func TestMemoryRPC_LiveQueryLookupFindsOverflowEntriesWithPrivacyWall(t *testing
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	// Work query must never see the life entry or health entry.
 	rawWork, _ := json.Marshal(memsrc.RecallRequest{
@@ -677,6 +687,8 @@ func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
 		}
 	}
 	in := RecallProjectionInputs{State: &store.State{Entries: entries}}
+	derived := buildRecallSnapshotDerived(in, recallSnapshotKey{state: in.State})
+	inv := buildRecallLiveIndexCtx(context.Background(), in.State, derived.entityNames, derived.excluded, 1, 0, 1)
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.NowDay = "2026-12-25"
 	req := memsrc.RecallRequest{
@@ -690,7 +702,7 @@ func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
-		items, stats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
+		items, stats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, derived, req, opts)
 		if len(items) == 0 || stats == nil || stats.TotalDocs == 0 {
 			b.Fatalf("expected non-empty matches and corpus stats, got items=%d stats=%+v", len(items), stats)
 		}
@@ -1359,6 +1371,7 @@ func TestReviewR1_Regressions_StanceLayerAndExpiredGraph(t *testing.T) {
 		defer a.Close()
 		a.dataDir = dir
 		a.c = c
+		a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 		raw, _ := json.Marshal(memsrc.RecallRequest{
 			Contribution: memorySourceID, SessionID: sess, Trigger: "turn_open",
 			Domain: memsrc.WireDomainGeneral, Query: "prismtrade decision principle",
@@ -1559,6 +1572,7 @@ func TestReviewR1_Regressions_ConcurrentClusterEvidenceAndCancellation(t *testin
 	defer a.Close()
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()

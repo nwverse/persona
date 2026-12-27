@@ -26,8 +26,8 @@ type mergeCollectionRequest struct {
 }
 
 // An event may have multiple observations of the same delivery, but it must
-// resolve to one tenure before any eligibility lookup. Never pick the first
-// eligible direction out of an ambiguous set.
+// resolve to one direction and live tenure before any eligibility lookup. Never
+// pick the first eligible direction out of an ambiguous set.
 func uniqueMergeCandidate(all []mergeCollectionCandidate) (mergeCollectionCandidate, bool) {
 	var none mergeCollectionCandidate
 	if len(all) == 0 {
@@ -46,8 +46,9 @@ func uniqueMergeCandidate(all []mergeCollectionCandidate) (mergeCollectionCandid
 	return first, true
 }
 
-// prepareMergeCollection does no writes. The scheduler must atomically admit
-// the resulting key for the bound task and recheck its grant at dispatch.
+// prepareMergeCollection does no writes. It resolves the direction's
+// authoritative OKR scope through the same resolveTenure rule as the default
+// board and checks the direction-owned binding, live lead match and event grant.
 // A prepared request never counts as an execution or a measurement.
 func (s *okrStore) prepareMergeCollection(ctx context.Context, candidates []mergeCollectionCandidate) (mergeCollectionRequest, error) {
 	var none mergeCollectionRequest
@@ -55,15 +56,32 @@ func (s *okrStore) prepareMergeCollection(ctx context.Context, candidates []merg
 	if !ok || match.proof.MergedAt.After(s.now()) {
 		return none, modapi.ErrScheduleNotEligible
 	}
-	direction, tenure := string(match.direction), string(match.tenure)
-	ticket, err := s.admitCollection(ctx, direction, tenure)
+	direction := string(match.direction)
+	if s.directions == nil {
+		return none, modapi.ErrScheduleNotEligible
+	}
+	dir, err := s.directions.Direction(ctx, match.direction)
+	if err != nil || dir.ID != match.direction || !dir.EndedAt.IsZero() || dir.TenureID == "" || dir.TenureID != match.tenure {
+		return none, modapi.ErrScheduleNotEligible
+	}
+	scopeTenure, err := s.resolveTenure(ctx, direction, "")
+	if err != nil {
+		return none, err
+	}
+	ticket, view, err := s.admitCollectionWithCycle(ctx, direction, scopeTenure)
 	if err != nil {
 		if errors.Is(err, errOKRForbidden) || errors.Is(err, modapi.ErrScheduleUnavailable) {
 			return none, modapi.ErrScheduleNotEligible
 		}
 		return none, err
 	}
-	snapshot, row, err := s.cycle(ctx, direction, tenure, ticket.cycle)
+	if err := s.verifyCollectionProof(ticket, view); err != nil {
+		if errors.Is(err, errOKRForbidden) {
+			return none, modapi.ErrScheduleNotEligible
+		}
+		return none, err
+	}
+	snapshot, row, err := s.cycle(ctx, direction, scopeTenure, ticket.cycle)
 	if err != nil {
 		return none, err
 	}
@@ -71,7 +89,7 @@ func (s *okrStore) prepareMergeCollection(ctx context.Context, candidates []merg
 	if row == nil || revisionOf(row) != ticket.cycleRev || when.Before(snapshot.Cycle.PeriodStart) || !when.Before(snapshot.Cycle.PeriodEnd) {
 		return none, errMergeEventWindowClosed
 	}
-	key := collectionKey(direction, tenure)
+	key := directionCollectionKey(direction)
 	live, err := s.schedules.Inspect(ctx, key)
 	if err != nil {
 		if errors.Is(err, modapi.ErrScheduleUnavailable) || errors.Is(err, errOKRForbidden) {

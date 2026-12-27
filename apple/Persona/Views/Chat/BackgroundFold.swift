@@ -21,6 +21,43 @@ nonisolated enum BackgroundFoldCategory: String, CaseIterable, Hashable, Sendabl
         self = BackgroundFoldCategory(rawValue: kind) ?? .notice
     }
 
+    /// Maps a client background-fold category onto its configurable timeline class, or nil when unknown/unmapped.
+    var timelineClass: TimelineEntryClass? {
+        switch self {
+        case .supervision: .supervision
+        case .conversation: .conversationRelay
+        case .patrol: .patrolFollowup
+        case .scheduledTask: .scheduledTask
+        case .internalReview: .settledDispatch
+        case .settledApproval: .settledApproval
+        case .extensionKind: .extensionInfo
+        case .notice: .taskDoneNotice
+        case .autoForward: .inboxAutoForward
+        case .autoRouted: .settledDispatch
+        case .autoSection: .autoRollover
+        }
+    }
+
+    init?(timelineClass: TimelineEntryClass) {
+        switch timelineClass {
+        case .supervision: self = .supervision
+        case .conversationRelay: self = .conversation
+        case .patrolFollowup: self = .patrol
+        case .scheduledTask: self = .scheduledTask
+        case .settledDispatch: self = .internalReview
+        case .settledApproval: self = .settledApproval
+        case .inboxAutoForward: self = .autoForward
+        case .extensionInfo: self = .extensionKind
+        case .taskDoneNotice: self = .notice
+        case .autoRollover: self = .autoSection
+        case .todayBriefing, .activeTaskCard, .answeredReceipt, .draftSuggestion, .dynamicViewReport,
+             .compactionRecap, .modeChange, .deviceHandoff:
+            self = .notice
+        case .protected, .unknownValue, .unknown:
+            return nil
+        }
+    }
+
     var title: String {
         switch self {
         case .supervision: String(localized: "Supervision [Background Fold]")

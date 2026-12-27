@@ -619,12 +619,17 @@ func (s stubClaimedWorkoutExt) CommitClaimedWorkout(context.Context, []byte, str
 // Health authority port is omitted at construction time.
 func TestWorkoutsExplicitPorts(t *testing.T) {
 	ctx := t.Context()
-	ext := stubClaimedWorkoutExt{receiptFound: true, commitDup: true}
+	var ext any
+	current := func() any { return ext }
 	var authority workouts.AuthorityPort = workoutsHost{workoutsPorts: workoutsPorts{
 		HealthClaimed:         func(context.Context) bool { return true },
 		HealthWorkoutsBlocked: func(context.Context) bool { return true },
-		HealthExtensions:      ext,
+		HealthExtensions:      current,
 	}}
+	if _, err := authority.ClaimedWorkoutReceipt(ctx, "w-1"); err == nil {
+		t.Fatal("receipt lookup succeeded before extensions were bound")
+	}
+	ext = stubClaimedWorkoutExt{receiptFound: true, commitDup: true}
 	if !authority.HealthClaimed(ctx) || !authority.HealthWorkoutsBlocked(ctx) {
 		t.Fatal("workoutsHost did not delegate authority booleans")
 	}
@@ -659,7 +664,7 @@ func TestWorkoutsExplicitPorts(t *testing.T) {
 			},
 			HealthClaimed:         func(context.Context) bool { return true },
 			HealthWorkoutsBlocked: func(context.Context) bool { return blocked },
-			HealthExtensions:      ext,
+			HealthExtensions:      current,
 			LockedSchedule:        func(context.Context) (*schedule.Schedule, error) { return nil, nil },
 			SaveLocked:            func(*schedule.Schedule, []schedule.Task) error { return nil },
 		}
@@ -956,16 +961,14 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	t.Run("NewConvAttention", func(t *testing.T) {
 		var published string
 		full := ConvAttentionPorts{
-			NodeLayer:         func() bool { return true },
-			PublishSessions:   func(m string) { published = m },
-			SettingsMainRoute: func(context.Context) (string, string) { return "s1", "m1" },
+			NodeLayer:       func() bool { return true },
+			PublishSessions: func(m string) { published = m },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewConvAttention(nil, nonNilSessions, full) })
 		assertMissingPortPanic(t, "SessionLookup", func() { NewConvAttention(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[ConvAttentionPorts]{
 			{"NodeLayer", func(p *ConvAttentionPorts) { p.NodeLayer = nil }},
 			{"PublishSessions", func(p *ConvAttentionPorts) { p.PublishSessions = nil }},
-			{"SettingsMainRoute", func(p *ConvAttentionPorts) { p.SettingsMainRoute = nil }},
 		}, func(p ConvAttentionPorts) { NewConvAttention(nonNilBase, nonNilSessions, p) })
 		if NewConvAttention(nonNilBase, nonNilSessions, full) == nil {
 			t.Fatal("NewConvAttention returned nil")
@@ -1252,7 +1255,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			Tool:             func(context.Context, assistantwire.ToolCall) proto.ToolResult { return proto.ToolResult{} },
 			ModuleRuntime:    func() *modruntime.Runtime { return nil },
 			Models:           func() *models.Component { return nil },
-			Schedule:         func() *schedule.Component { return nil },
+			WakeSchedule:     func() {},
 			ActiveSupervisor: func(context.Context, string) (supervisionstore.Record, bool) { return supervisionstore.Record{}, false },
 			SupervisionRoleOf: func(context.Context, string) supervisionrole.Role {
 				var zero supervisionrole.Role
@@ -1347,7 +1350,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"Tool", func(p *LogicalHistoryPorts) { p.Tool = nil }},
 			{"ModuleRuntime", func(p *LogicalHistoryPorts) { p.ModuleRuntime = nil }},
 			{"Models", func(p *LogicalHistoryPorts) { p.Models = nil }},
-			{"Schedule", func(p *LogicalHistoryPorts) { p.Schedule = nil }},
+			{"WakeSchedule", func(p *LogicalHistoryPorts) { p.WakeSchedule = nil }},
 			{"ActiveSupervisor", func(p *LogicalHistoryPorts) { p.ActiveSupervisor = nil }},
 			{"SupervisionRoleOf", func(p *LogicalHistoryPorts) { p.SupervisionRoleOf = nil }},
 			{"SupervisionRuntimeRefusal", func(p *LogicalHistoryPorts) { p.SupervisionRuntimeRefusal = nil }},

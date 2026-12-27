@@ -42,6 +42,18 @@ func PrepareReviewChecks(raw []assistantwire.ReviewCheck, returnedCriteria []db.
 	return checks, nil
 }
 
+// CleanCheckArtifacts replaces each check's artifacts with what clean makes of them, and names the check it refuses.
+func CleanCheckArtifacts(checks []assistantwire.ReviewCheck, clean func([]assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error)) error {
+	for i := range checks {
+		artifacts, err := clean(checks[i].Artifacts)
+		if err != nil {
+			return fmt.Errorf("checks[%d].%w", i+1, err)
+		}
+		checks[i].Artifacts = artifacts
+	}
+	return nil
+}
+
 func DeliveryPRs(links []repository.TaskLink, stage []string, excluded map[string]bool, key func(string) string, isReview func(string) bool) []string {
 	candidates := make([]string, 0, len(links)+len(stage))
 	for _, raw := range stage {

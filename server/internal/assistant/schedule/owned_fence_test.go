@@ -370,3 +370,111 @@ func TestRetireRemovedOwnedModules(t *testing.T) {
 	// Retiring again is an idempotent no-op.
 	RetireRemovedOwnedModules(t.Context(), func() *Component { return h.c }, t.Logf)(removed)
 }
+
+func TestOwnedFenceDirectionScopedSurvivesLeadRotationAndRejectsMismatchedTenure(t *testing.T) {
+	c, _, _ := newBusyScheduleHarness(t, "unused")
+	rt := &modruntime.Runtime{}
+	info := modapi.Info{
+		ID:        "task-workspace",
+		API:       modapi.API,
+		Origin:    modapi.OriginBuiltin,
+		Feature:   "module.task-workspace",
+		HotReload: true,
+		Schedules: []string{fenceSlot},
+	}
+	rt.Load([]modapi.Module{fenceModule{info: info, consumer: fenceConsumer{}}}, nil, modapi.Ports{}, nil, nil, t.Logf)
+
+	// Direction-owned task: empty owner.Tenure.
+	dirKey := "b/dir-1"
+	dirSpec := modapi.OwnedTaskSpec{
+		Slot:         fenceSlot,
+		Key:          dirKey,
+		Direction:    "dir-1",
+		Tenure:       "",
+		Title:        "Direction collection",
+		Repeat:       RepeatInterval,
+		EveryMinutes: 60,
+	}
+	dirTask, err := c.EnsureOwnedTask(t.Context(), "task-workspace", dirSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetOwnedTaskEnabled(t.Context(), "task-workspace", dirKey, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tenure-owned task: non-empty owner.Tenure.
+	tenureKey := "b/dir-1/tenure-1"
+	tenureTask, err := c.EnsureOwnedTask(t.Context(), "task-workspace", ownedSpec(tenureKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetOwnedTaskEnabled(t.Context(), "task-workspace", tenureKey, true); err != nil {
+		t.Fatal(err)
+	}
+
+	dirs := &fenceDirections{dir: modapi.WorkspaceDirection{
+		ID:       modapi.WorkspaceDirectionID("dir-1"),
+		TenureID: modapi.WorkspaceTenureID("tenure-1"),
+	}}
+	records := &fenceRecords{}
+	backend := NewOwnedRecordBackend(NewOwnedServices(func() *Component { return c }, rt, dirs), records)
+	space := modapi.RecordSpace{ModuleID: "task-workspace"}
+	activation := rt.Current().Activation("task-workspace")
+
+	dirFence := func(tenure modapi.WorkspaceTenureID) *modapi.RecordOwnershipFence {
+		return &modapi.RecordOwnershipFence{
+			OwnerKey:   dirKey,
+			TaskID:     modapi.OwnedScheduleID(dirTask.ID),
+			Generation: dirTask.Owner.Generation,
+			Activation: activation,
+			TenureID:   tenure,
+		}
+	}
+
+	// Both empty succeeds under initial lead and survives lead rotation.
+	if _, err := backend.CommitRecords(t.Context(), space, modapi.RecordCommitRequest{Ownership: dirFence("")}); err != nil {
+		t.Fatalf("direction-scoped commit under tenure-1: %v", err)
+	}
+	dirs.dir.TenureID = "tenure-2"
+	if _, err := backend.CommitRecords(t.Context(), space, modapi.RecordCommitRequest{Ownership: dirFence("")}); err != nil {
+		t.Fatalf("direction-scoped commit after lead rotation to tenure-2: %v", err)
+	}
+	if records.calls != 2 {
+		t.Fatalf("inner commits = %d, want 2", records.calls)
+	}
+
+	// One empty, one non-empty MUST be rejected both ways.
+	if _, err := backend.CommitRecords(t.Context(), space, modapi.RecordCommitRequest{Ownership: dirFence("tenure-2")}); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("empty owner.Tenure + non-empty fence.TenureID err = %v, want ErrScheduleNotEligible", err)
+	}
+	tenureFenceEmpty := &modapi.RecordOwnershipFence{
+		OwnerKey:   tenureKey,
+		TaskID:     modapi.OwnedScheduleID(tenureTask.ID),
+		Generation: tenureTask.Owner.Generation,
+		Activation: activation,
+		TenureID:   "",
+	}
+	if _, err := backend.CommitRecords(t.Context(), space, modapi.RecordCommitRequest{Ownership: tenureFenceEmpty}); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("non-empty owner.Tenure + empty fence.TenureID err = %v, want ErrScheduleNotEligible", err)
+	}
+
+	// Direction-scoped task still fails closed when direction has no lead, ends, or vanishes.
+	dirs.dir.TenureID = ""
+	if _, err := backend.CommitRecords(t.Context(), space, modapi.RecordCommitRequest{Ownership: dirFence("")}); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("no active lead err = %v, want ErrScheduleNotEligible", err)
+	}
+	dirs.dir.TenureID = "tenure-2"
+	dirs.dir.EndedAt = time.Unix(100, 0)
+	if _, err := backend.CommitRecords(t.Context(), space, modapi.RecordCommitRequest{Ownership: dirFence("")}); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("ended direction err = %v, want ErrScheduleNotEligible", err)
+	}
+	dirs.dir.EndedAt = time.Time{}
+	dirs.err = errors.New("not found")
+	if _, err := backend.CommitRecords(t.Context(), space, modapi.RecordCommitRequest{Ownership: dirFence("")}); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("missing direction err = %v, want ErrScheduleNotEligible", err)
+	}
+	if records.calls != 2 {
+		t.Fatalf("rejected commits reached inner store: %d", records.calls)
+	}
+}

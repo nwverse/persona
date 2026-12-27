@@ -165,14 +165,10 @@ func (s *Service) directionNameRoutes() {
 
 // directionOf is a copy of direction id's record, nil when it has none or the records cannot be read.
 func (s *Service) directionOf(id string) *direction {
-	b := &s.directions
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.directionsLocked(context.Background()) || b.m[id] == nil {
-		return nil
+	if d, ok, loaded := s.directionSnapshot(context.Background(), id); loaded && ok {
+		return &d
 	}
-	cp := *b.m[id]
-	return &cp
+	return nil
 }
 
 // directionSessionNames uses the same canonical resolver as the tree without opening
@@ -311,7 +307,7 @@ func (s *Service) activeConversationLineIDs(ctx context.Context, cfg Settings, b
 		if s.isArchived(id) {
 			return false
 		}
-		if sp, known := s.conversationSpace(ctx, id); !known || s.privateSupervisor(ctx, sp) || s.trackPolicy(ctx, sp).DenyMainRead {
+		if sp, known := s.conversationSpace(ctx, id); !known || s.privateSupervisor(ctx, sp) || s.trackPolicy(ctx, sp).DeniesMainRead() {
 			return false
 		}
 		return true

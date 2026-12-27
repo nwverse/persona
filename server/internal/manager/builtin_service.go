@@ -711,11 +711,11 @@ func (w *binaryWatch) confirmedReplacement(ctx context.Context) bool {
 	if err != nil || filepath.Dir(w.path) != bin {
 		return true
 	}
-	pending := update.PendingPath(filepath.Join(w.hostDataDir, "update"))
-	if _, err := os.Lstat(pending); !errors.Is(err, os.ErrNotExist) {
+	updateDir := filepath.Join(w.hostDataDir, "update")
+	if update.HasPendingRecovery(updateDir) { // not confirmed, or claimed by the Edge or watchdog that goes back
 		return false
 	}
-	if _, err := os.Lstat(update.DevelopmentAdoptionPath(filepath.Dir(pending))); !errors.Is(err, os.ErrNotExist) {
+	if update.AdoptionUnresolved(updateDir) {
 		return false
 	}
 	control := filepath.Join(w.hostDataDir, "run", "hub-edge.sock")

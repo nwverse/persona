@@ -870,7 +870,11 @@ export interface RepositoryProviderItem {
   name: string;
   /**
    * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-   * not an IP address, and not a host the built-in GitHub and GitLab read.
+   * not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+   * from the official market (the hub checks its signature). config:<field> is the host of the https address the user
+   * writes in configuration field <field> (format uri, no default, also in permissions.network): one that is reserved
+   * or that another extension claims is not saved, and changing the address deletes the extension's secrets and
+   * switches it off until the user turns it on again. Hubs before it refuse the manifest.
    */
   hosts: string[];
   /**
@@ -8933,8 +8937,8 @@ export type ChannelState = "connected" | "not_connected" | "error" | (string & {
 export const CHANNEL_STATES = ["connected", "not_connected", "error"] as const;
 
 /**
- * What a message the hub sends is: the turn's answer, a note of the hub's own, a question (asks: text), a push the
- * owner did not ask for.
+ * What a message the hub sends is: the turn's answer, a note of the hub's own, a question (asks: text or buttons), a
+ * push the owner did not ask for.
  */
 export type ChannelSendKind = "answer" | "note" | "ask" | "push" | (string & {});
 export const CHANNEL_SEND_KINDS = ["answer", "note", "ask", "push"] as const;
@@ -9140,6 +9144,22 @@ export interface ChannelSendParams {
    * MB each. text may then be empty. They belong to this ref: sent once with it, like the text.
    */
   images?: ChannelBlob[];
+  /**
+   * The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
+   * in full, so it still reads without them.
+   */
+  ask?: ChannelAsk;
+}
+
+/**
+ * The buttons of a question: the program draws actions in this order under the message and decides nothing about
+ * them. A title may be a shortened option; text has it in full. An action with confirm asks the owner to confirm with
+ * that sentence before it counts.
+ */
+export interface ChannelAsk {
+  /** The hub's name for this card, opaque to the program. It only matches a press to its card and grants nothing. */
+  token: string;
+  actions: MessagingAction[];
 }
 
 /**
@@ -9158,7 +9178,8 @@ export interface ChannelTypingParams {
 }
 
 /**
- * channel.edit (capabilities.progress): replace the text of a message sent before.
+ * channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a message sent before. On a
+ * message sent with ask it also removes the buttons: the question is over and text says how it ended.
  */
 export interface ChannelEditParams {
   contribution: string;
@@ -13663,6 +13684,12 @@ export interface RepoPRStatusParams {
 }
 
 /**
+ * Whether an open pull request is still a draft or ready to be reviewed and merged.
+ */
+export type RepoPRReadiness = "draft" | "ready" | (string & {});
+export const REPO_PRREADINESSES = ["draft", "ready"] as const;
+
+/**
  * The pull request's state; the rest when the source says it. A value that breaks its rule is dropped, a state
  * outside the enum fails the answer.
  */
@@ -13680,6 +13707,13 @@ export interface RepoPRStatusResult {
   author?: string;
   /** Whether the account the program uses opened it; left out when it cannot tell. */
   viewer_is_author?: boolean;
+  /**
+   * Whether an open request is a draft; left out when the source does not say, which leaves it unknown. Dropped on
+   * one that is closed or merged.
+   */
+  readiness?: RepoPRReadiness;
+  /** When it merged, an RFC 3339 time (merged only). */
+  merged_at?: string;
 }
 
 /**

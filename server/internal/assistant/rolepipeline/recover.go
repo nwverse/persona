@@ -135,6 +135,8 @@ type RecoverHost interface {
 	ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) error
 	Lang(ctx context.Context) string
 	TaskFacts(ctx context.Context, todoID string) TaskFacts
+	// Supervisor is the conversation that supervises the task now and can be told of it, "" for none.
+	Supervisor(ctx context.Context, todoID string) string
 	RetryStart(ctx context.Context, todoID string, failedAt time.Time) (bool, error)
 	Redispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	NudgeReceipt(ctx context.Context, todoID string, op assistantwire.RolePipelineRecoveryOp, now time.Time) error
@@ -167,8 +169,7 @@ func activeStateOf(p *assistantwire.RolePipeline) assistantwire.RolePipelineStat
 }
 
 func clearBlocked(p *assistantwire.RolePipeline) {
-	p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote = false, "", ""
-	p.Supervisor, p.HandoffNotifiedAt = "", time.Time{}
+	endHandoff(p)
 	p.ReceiptNudge = nil
 }
 
@@ -369,7 +370,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 			retainSeats(p, p.Stages[p.Current].VerifySeats)
 		}
 		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		endHandoff(p)
 		if FinalPassed(p) {
 			p.PersonalTurn = nil
 			p.State = assistantwire.RolePipelineCompleted
@@ -391,6 +392,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 			}
 			p.PersonalTurn = nil
 		}
+		result.EffectKey = autoHandOverEffect(p, key)
 		p.HandoffPriorState = activeStateOf(p)
 		p.HandedOffToSupervisor = true
 		p.Supervisor = facts.SupervisorSession
@@ -713,6 +715,8 @@ func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, 
 		}
 		if stale && (len(op.RetiredSeats) == 0 || !op.SeatsReleasedAt.IsZero()) {
 			op.Pending, op.Stale = false, true
+		} else if !stale && autoHandOverOp(op) {
+			deferHandOver(op, now)
 		}
 		return nil
 	})
@@ -923,7 +927,15 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		if !p.HandedOffToSupervisor || p.Supervisor == "" || p.Supervisor != op.Supervisor {
 			return errRecoveryStale
 		}
-		return host.NotifySupervisor(ctx, todoID, p, op.EffectKey, op.Note, op.At)
+		if autoHandOverOp(&op) {
+			if taskFactsClosed(facts) || host.Supervisor(ctx, todoID) != op.Supervisor {
+				return errRecoveryStale // handOverNotStarted looks who has it now
+			}
+			if factsBlockAuto(facts) {
+				return ErrConflict // something of the owner's came up before the message went out
+			}
+		}
+		return host.NotifySupervisor(ctx, todoID, p, op.EffectKey, op.Note, firstTried(p, op))
 	case assistantwire.RolePipelineRecoveryActionSkipReview:
 		return host.SkipReview(ctx, todoID, p, now)
 	default:
@@ -1109,7 +1121,7 @@ func SkipReviewAllowed(p *assistantwire.RolePipeline) bool {
 }
 
 // ReconcileRecovery resumes or abandons pending recovery operations on startup and during the periodic sweep. An
-// operation whose lease is still live is left to its owner.
+// operation whose lease is still live is left to its owner. A stage that did not start goes to the supervisor here.
 func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now time.Time) error {
 	p, err := host.Load(ctx, todoID)
 	if err != nil || p == nil {
@@ -1169,6 +1181,9 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 		if _, _, err := finishRecoveryOp(ctx, host, todoID, op.Key, claimed, now, host.Lang(ctx), false); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if mayHandOver(p) {
+		errs = append(errs, handOverNotStarted(ctx, host, todoID, p, now))
 	}
 	return errors.Join(errs...)
 }

@@ -184,6 +184,12 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(props["sender_id"]["type"], "string")
         self.assertEqual(props["sender_id"]["minLength"], 1)
         self.assertEqual(props["sender_id"]["maxLength"], 200)
+        import re
+        sender_re = re.compile(props["sender_id"]["pattern"])
+        self.assertIsNotNone(sender_re.fullmatch("*"))
+        self.assertIsNotNone(sender_re.fullmatch("u_trusted_1"))
+        for bad_sender in ("", "ou_*", "*123", "**", "bad id", " * "):
+            self.assertIsNone(sender_re.fullmatch(bad_sender), bad_sender)
         self.assertEqual([choice["const"] for choice in props["scope"]["oneOf"]], ["chat", "dm", "group", "all"])
         self.assertEqual(props["chat_id"]["type"], "string")
         self.assertEqual(props["chat_id"]["maxLength"], 200)
@@ -199,6 +205,7 @@ class ManifestTest(unittest.TestCase):
                 self.assertTrue(labels["title"])
                 self.assertTrue(labels["description"])
                 self.assertEqual(set(labels["properties"]), set(props))
+                self.assertIn("*", labels["properties"]["sender_id"]["description"])
                 self.assertTrue(labels["properties"]["allow_bot"]["title"])
                 self.assertTrue(labels["properties"]["allow_bot"]["description"])
         import sys

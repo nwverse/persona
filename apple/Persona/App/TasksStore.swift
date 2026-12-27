@@ -68,6 +68,10 @@ final class TasksStore {
     var error: String?
 
     private var earlierFeeds: [String: [FeedItem]] = [:]
+    /// Authoritative feed `timeline_entries` display metadata per conversation, kept in session memory only.
+    private(set) var feedTimelineEntries: [String: [TimelineEntryMeta]] = [:]
+    /// Monotonic version per conversation bumped whenever `feedTimelineEntries` changes.
+    private(set) var feedTimelineEntriesVersion: [String: Int] = [:]
     @ObservationIgnored private var earlierCursors: [String: String] = [:]
     @ObservationIgnored private var feedFloors: [String: Date] = [:]
     @ObservationIgnored private var awaitingFeedFloor: Set<String> = []
@@ -136,6 +140,8 @@ final class TasksStore {
         feedAPIs = [:]
         feedCursors = [:]
         earlierFeeds = [:]
+        feedTimelineEntries = [:]
+        feedTimelineEntriesVersion = [:]
         earlierCursors = [:]
         awaitingFeedFloor = []
         feedFloors = [:]
@@ -209,7 +215,9 @@ final class TasksStore {
                 let writes = messageWrites
                 let res: APIClient.FeedResponse
                 do {
-                    res = try await api.feed(conversation: conversation, since: since, cursor: cursor)
+                    let wantTimelineMeta = AppModel.shared.historySupportsFoldClasses(for: api.group)
+                    res = try await api.feed(conversation: conversation, since: since, cursor: cursor,
+                                             timelineMeta: wantTimelineMeta)
                 } catch let error as APIError where error.status == 400 && cursor != nil {
                     guard !Task.isCancelled, generation == ticket, feedWindows[conversation] == window else { return }
                     // A cursor from before a remote clear is invalid at the hub. Read a fresh window.
@@ -244,6 +252,7 @@ final class TasksStore {
                 }
                 for item in items { viewStore.receive(item, group: api.group) }
                 for (id, plan) in res.plans ?? [:] where plan.conversation == conversation && plans[id] != plan { plans[id] = plan }
+                recordTimelineEntries(res.timelineEntries, for: conversation)
                 merge(items, into: conversation)
                 if let next = res.nextCursor {
                     guard !next.isEmpty else {
@@ -292,6 +301,8 @@ final class TasksStore {
     private func resetFeedContents(_ conversation: String, group: String) {
         feeds[conversation] = []
         earlierFeeds[conversation] = nil
+        feedTimelineEntries[conversation] = nil
+        feedTimelineEntriesVersion[conversation, default: 0] &+= 1
         earlierCursors[conversation] = nil
         feedCursors[conversation] = nil
         feedRecoveryPending.remove(conversation)
@@ -305,13 +316,16 @@ final class TasksStore {
         if cursor == "" { return }
         var seenCursors: Set<String> = []
         for _ in 0..<FeedPaging.maxPages {
-            let res = try await api.feed(conversation: conversation, cursor: cursor, beforeClear: true)
+            let wantTimelineMeta = AppModel.shared.historySupportsFoldClasses(for: api.group)
+            let res = try await api.feed(conversation: conversation, cursor: cursor,
+                                         beforeClear: true, timelineMeta: wantTimelineMeta)
             try Task.checkCancellation()
             guard generation == ticket, feedWindows[conversation] == window else { return }
             guard let floor = res.clearFloorAt, !awaitingFeedFloor.contains(conversation), floor == feedFloors[conversation] else {
                 throw EarlierFeedError.windowChanged
             }
             receiveSnapshot(res, conversation: conversation, group: api.group)
+            recordTimelineEntries(res.timelineEntries, for: conversation)
             let items = res.items.filter { $0.conversation == conversation }
             for item in items { viewStore.receive(item, group: api.group) }
             for (id, plan) in res.plans ?? [:] where plan.conversation == conversation && plans[id] != plan { plans[id] = plan }
@@ -417,6 +431,54 @@ final class TasksStore {
         let current = feeds[conversation] ?? []
         guard includeBeforeClear else { return current }
         return (earlierFeeds[conversation] ?? []) + current
+    }
+
+    func timelineEntries(for conversation: String) -> [TimelineEntryMeta] {
+        feedTimelineEntries[conversation] ?? []
+    }
+
+    func timelineEntriesVersion(for conversation: String) -> Int {
+        feedTimelineEntriesVersion[conversation] ?? 0
+    }
+
+    /// Re-fetches the conversation's feed with `timeline_meta=1` when a timeline policy activates after feed rows
+    /// were already cached without display metadata.
+    func refreshTimelineMeta(_ conversation: String, api injected: APIClient? = nil) {
+        guard let api = injected ?? feedAPIs[conversation] ?? AppModel.shared.api,
+              AppModel.shared.historySupportsFoldClasses(for: api.group) else { return }
+        let window = feedWindows[conversation]
+        let ticket = generation
+        Task {
+            var cursor: String?
+            var seenCursors: Set<String> = []
+            var collected: [TimelineEntryMeta] = []
+            for _ in 0..<FeedPaging.maxPages {
+                guard let res = try? await api.feed(conversation: conversation, since: nil, cursor: cursor,
+                                                    timelineMeta: true),
+                      !Task.isCancelled, generation == ticket, feedWindows[conversation] == window else { return }
+                if let entries = res.timelineEntries { collected.append(contentsOf: entries) }
+                guard let next = res.nextCursor, !next.isEmpty, next != cursor, seenCursors.insert(next).inserted else {
+                    break
+                }
+                cursor = next
+            }
+            recordTimelineEntries(collected, for: conversation, replace: true)
+        }
+    }
+
+    private func recordTimelineEntries(_ entries: [TimelineEntryMeta]?, for conversation: String, replace: Bool = false) {
+        let incoming = entries ?? []
+        if !replace && incoming.isEmpty { return }
+        var byID: [TimelineEntryID: TimelineEntryMeta] = replace ? [:] : Dictionary(
+            (feedTimelineEntries[conversation] ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { _, newer in newer }
+        )
+        for entry in incoming { byID[entry.id] = entry }
+        let sorted = byID.values.sorted { $0.id.rawValue < $1.id.rawValue }
+        if sorted != (feedTimelineEntries[conversation] ?? []) {
+            feedTimelineEntries[conversation] = sorted
+            feedTimelineEntriesVersion[conversation, default: 0] &+= 1
+        }
     }
 
     /// The tasks belonging to the conversation (by origin, current supervisor, or direction), newest first.

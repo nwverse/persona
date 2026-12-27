@@ -6,7 +6,8 @@ import { formatDate, t } from "../../../i18n";
 import { navigate } from "../../../lib/router";
 import { listRecordings, recordingsForSpace, recordingName, type SpaceRecordingRow } from "../../../lib/space-entries";
 import { Button } from "../../../ui/atoms";
-import { Empty, IconTile, Tag } from "../../assistant/parts";
+import { IconTile, Tag } from "../../assistant/parts";
+import { Empty } from "../../assistant/empty";
 import { recordingKindLabel, recordingStateLabel } from "./labels";
 import { PanelError, PanelLoading } from "./EntryBits";
 

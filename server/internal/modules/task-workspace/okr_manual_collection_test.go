@@ -21,7 +21,7 @@ func manualFixture(t *testing.T) (*okrStore, *fakeSchedulePort, collectionBindin
 	if err := s.reconcileCollections(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	cur, err := port.Inspect(t.Context(), key)
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +29,7 @@ func manualFixture(t *testing.T) (*okrStore, *fakeSchedulePort, collectionBindin
 	if !cur.Enabled {
 		t.Fatal("task not armed by reconcile")
 	}
-	view, err := s.authorizeCollection(t.Context(), b.Direction, b.Tenure)
+	view, err := s.authorizeCollection(t.Context(), b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatalf("authorize collection: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestManualRunCommitsReceiptAndRequestAtomically(t *testing.T) {
 	s, port, b := manualFixture(t)
 	port.runPayload = manualPayload(t, s)
 
-	result, err := s.runCollection(ctx, b.Direction, b.Tenure, "request-1")
+	result, err := s.runCollection(ctx, b.Direction, testScopeTenure, "request-1")
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestManualRunCommitsReceiptAndRequestAtomically(t *testing.T) {
 		t.Fatalf("core runs = %+v", port.runCalls)
 	}
 
-	request, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, "request-1")
+	request, err := s.loadManualRequest(ctx, b.Direction, testScopeTenure, "request-1")
 	if err != nil || request == nil {
 		t.Fatalf("request record missing: %v", err)
 	}
@@ -94,17 +94,17 @@ func TestManualRunCommitsReceiptAndRequestAtomically(t *testing.T) {
 		t.Fatalf("request = %+v", request)
 	}
 
-	measured, err := s.latestBoundMeasuredAt(ctx, b.Direction, b.Tenure)
+	measured, err := s.latestBoundMeasuredAt(ctx, b.Direction, testScopeTenure)
 	if err != nil || !measured.Equal(result.LastMeasuredAt) {
 		t.Fatalf("ledger measured=%v err=%v", measured, err)
 	}
-	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(rows) == 0 {
 		t.Fatalf("observations=%d err=%v", len(rows), err)
 	}
 
 	board, err := s.board(ctx, okrwire.DirectionQuery{
-		DirectionID: okrwire.DirectionID(b.Direction), TenureID: okrwire.TenureID(b.Tenure),
+		DirectionID: okrwire.DirectionID(b.Direction), TenureID: testScopeTenure,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -126,14 +126,14 @@ func TestManualRunSameRequestReplaysWithoutSecondExecution(t *testing.T) {
 	s, port, b := manualFixture(t)
 	port.runPayload = manualPayload(t, s)
 
-	first, err := s.runCollection(ctx, b.Direction, b.Tenure, "idem-1")
+	first, err := s.runCollection(ctx, b.Direction, testScopeTenure, "idem-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.State != modapi.ManualStateCommitted {
 		t.Fatalf("first = %+v", first)
 	}
-	second, err := s.runCollection(ctx, b.Direction, b.Tenure, "idem-1")
+	second, err := s.runCollection(ctx, b.Direction, testScopeTenure, "idem-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestManualRunCoalescesConcurrentDifferentIdentity(t *testing.T) {
 	var firstErr error
 	go func() {
 		defer close(done)
-		first, firstErr = s.runCollection(context.Background(), b.Direction, b.Tenure, "click-a")
+		first, firstErr = s.runCollection(context.Background(), b.Direction, testScopeTenure, "click-a")
 	}()
 	select {
 	case <-port.holdAfterDispatch:
@@ -167,7 +167,7 @@ func TestManualRunCoalescesConcurrentDifferentIdentity(t *testing.T) {
 
 	// A second click with a different id joins the in-flight admission and
 	// must not start another core execution.
-	second, err := s.runCollection(ctx, b.Direction, b.Tenure, "click-b")
+	second, err := s.runCollection(ctx, b.Direction, testScopeTenure, "click-b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestManualRunCoalescesConcurrentDifferentIdentity(t *testing.T) {
 	if len(port.runCalls) != 1 {
 		t.Fatalf("second click started core run %d", len(port.runCalls))
 	}
-	if req, loadErr := s.loadManualRequest(ctx, b.Direction, b.Tenure, "click-b"); loadErr != nil {
+	if req, loadErr := s.loadManualRequest(ctx, b.Direction, testScopeTenure, "click-b"); loadErr != nil {
 		t.Fatal(loadErr)
 	} else if req != nil {
 		t.Fatal("coalesced request id must not be persisted")
@@ -202,14 +202,14 @@ func TestManualRunBusyClosesAdmissionFailed(t *testing.T) {
 	s, port, b := manualFixture(t)
 	port.busy = true
 
-	result, err := s.runCollection(ctx, b.Direction, b.Tenure, "busy-1")
+	result, err := s.runCollection(ctx, b.Direction, testScopeTenure, "busy-1")
 	if err != nil {
 		t.Fatalf("busy must be a structured result, got %v", err)
 	}
 	if result.State != modapi.ManualStateFailed || result.Reason != okrManualBusyReason {
 		t.Fatalf("result = %+v", result)
 	}
-	request, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, "busy-1")
+	request, err := s.loadManualRequest(ctx, b.Direction, testScopeTenure, "busy-1")
 	if err != nil || request == nil || request.State != modapi.ManualStateFailed ||
 		request.Reason != okrManualBusyReason {
 		t.Fatalf("persisted request = %+v err=%v", request, err)
@@ -222,14 +222,14 @@ func TestManualRunUnknownIsNeverRetriedUnderSameIdentity(t *testing.T) {
 	port.runErr = modapi.ErrScheduleUnavailable
 	port.runUnknown = true
 
-	result, err := s.runCollection(ctx, b.Direction, b.Tenure, "unknown-1")
+	result, err := s.runCollection(ctx, b.Direction, testScopeTenure, "unknown-1")
 	if err != nil {
 		t.Fatalf("unknown outcome must be structured: %v", err)
 	}
 	if result.State != modapi.ManualStateUnknown {
 		t.Fatalf("result = %+v", result)
 	}
-	request, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, "unknown-1")
+	request, err := s.loadManualRequest(ctx, b.Direction, testScopeTenure, "unknown-1")
 	if err != nil || request == nil || request.State != modapi.ManualStateUnknown {
 		t.Fatalf("request = %+v err=%v", request, err)
 	}
@@ -237,7 +237,7 @@ func TestManualRunUnknownIsNeverRetriedUnderSameIdentity(t *testing.T) {
 	// Replaying the same identity returns the unknown state without another
 	// node execution.
 	runsAfterFirst := len(port.runCalls)
-	replay, err := s.runCollection(ctx, b.Direction, b.Tenure, "unknown-1")
+	replay, err := s.runCollection(ctx, b.Direction, testScopeTenure, "unknown-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,19 +249,19 @@ func TestManualRunUnknownIsNeverRetriedUnderSameIdentity(t *testing.T) {
 func TestManualRunRejectsUnauthorizedCollector(t *testing.T) {
 	ctx := t.Context()
 	s, port, b := manualFixture(t)
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	cur := port.tasks[key]
 	cur.Collector.AllowManual = false
 	port.tasks[key] = cur
 
-	_, err := s.runCollection(ctx, b.Direction, b.Tenure, "denied-1")
+	_, err := s.runCollection(ctx, b.Direction, testScopeTenure, "denied-1")
 	if !errors.Is(err, errOKRForbidden) {
 		t.Fatalf("manual run after scope change: %v", err)
 	}
 	if len(port.runCalls) != 0 {
 		t.Fatal("unauthorized run reached the executor")
 	}
-	if req, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, "denied-1"); err != nil {
+	if req, err := s.loadManualRequest(ctx, b.Direction, testScopeTenure, "denied-1"); err != nil {
 		t.Fatal(err)
 	} else if req != nil {
 		t.Fatal("request persisted before authorization gate")
@@ -270,16 +270,17 @@ func TestManualRunRejectsUnauthorizedCollector(t *testing.T) {
 
 func TestManualRunRejectsStaleAuthority(t *testing.T) {
 	ctx := t.Context()
-	for _, change := range []string{"grant", "disabled", "ended", "tenure"} {
+	for _, change := range []string{"grant", "disabled", "ended", "no_lead", "wrong_tenure"} {
 		t.Run(change, func(t *testing.T) {
 			s, port, lister, b := reconcileFixture(t, okrwire.CycleStatusActive)
 			if err := s.reconcileCollections(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.authorizeCollection(ctx, b.Direction, b.Tenure); err != nil {
+			if _, err := s.authorizeCollection(ctx, b.Direction, testScopeTenure); err != nil {
 				t.Fatal(err)
 			}
-			key := collectionKey(b.Direction, b.Tenure)
+			key := directionCollectionKey(b.Direction)
+			requestedTenure := testScopeTenure
 			switch change {
 			case "grant":
 				cur := port.tasks[key]
@@ -291,12 +292,14 @@ func TestManualRunRejectsStaleAuthority(t *testing.T) {
 				ended := lister.dirs[0]
 				ended.EndedAt = time.Unix(100, 0).UTC()
 				lister.dirs[0] = ended
-			case "tenure":
+			case "no_lead":
 				changed := lister.dirs[0]
-				changed.TenureID = "next-term"
+				changed.TenureID = ""
 				lister.dirs[0] = changed
+			case "wrong_tenure":
+				requestedTenure = "stale-other-term"
 			}
-			_, err := s.runCollection(ctx, b.Direction, b.Tenure, "stale-1")
+			_, err := s.runCollection(ctx, b.Direction, requestedTenure, "stale-1")
 			if !errors.Is(err, errOKRForbidden) {
 				t.Fatalf("change %q accepted run: %v", change, err)
 			}
@@ -311,7 +314,7 @@ func TestManualRunUnloadedSchedulePortFailsClosed(t *testing.T) {
 	ctx := t.Context()
 	s, _, b := manualFixture(t)
 	s.owned = nil
-	_, err := s.runCollection(ctx, b.Direction, b.Tenure, "unloaded-1")
+	_, err := s.runCollection(ctx, b.Direction, testScopeTenure, "unloaded-1")
 	if !errors.Is(err, modapi.ErrScheduleUnavailable) {
 		t.Fatalf("unloaded port: %v", err)
 	}
@@ -326,7 +329,7 @@ func TestManualRevocationAtLedgerCommitLeavesNoMeasurement(t *testing.T) {
 		revoked = true
 		_, err := s.setControls(ctx, okrwire.ControlsPatch{
 			DirectionID:          okrwire.DirectionID(b.Direction),
-			TenureID:             okrwire.TenureID(b.Tenure),
+			TenureID:             testScopeTenure,
 			CollectionAuthorized: okrBool(false),
 		})
 		if err != nil {
@@ -334,18 +337,18 @@ func TestManualRevocationAtLedgerCommitLeavesNoMeasurement(t *testing.T) {
 		}
 	}}
 
-	result, runErr := s.runCollection(ctx, b.Direction, b.Tenure, "revoke-1")
+	result, runErr := s.runCollection(ctx, b.Direction, testScopeTenure, "revoke-1")
 	if !revoked || runErr != nil {
 		t.Fatalf("revoked=%t err=%v", revoked, runErr)
 	}
 	if result.State != modapi.ManualStateFailed || result.Reason != "not_eligible" {
 		t.Fatalf("result = %+v", result)
 	}
-	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("revoked ledger wrote %d observations: %v", len(rows), err)
 	}
-	request, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, "revoke-1")
+	request, err := s.loadManualRequest(ctx, b.Direction, testScopeTenure, "revoke-1")
 	if err != nil || request == nil {
 		t.Fatalf("request missing after revoked commit: %v", err)
 	}
@@ -358,24 +361,24 @@ func TestManualLateArtifactAfterRevocationIsRejected(t *testing.T) {
 	ctx := t.Context()
 	s, port, b := manualFixture(t)
 	port.runPayload = manualPayload(t, s)
-	if _, err := s.runCollection(ctx, b.Direction, b.Tenure, "late-1"); err != nil {
+	if _, err := s.runCollection(ctx, b.Direction, testScopeTenure, "late-1"); err != nil {
 		t.Fatal(err)
 	}
-	before, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	before, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := s.setControls(ctx, okrwire.ControlsPatch{
 		DirectionID:          okrwire.DirectionID(b.Direction),
-		TenureID:             okrwire.TenureID(b.Tenure),
+		TenureID:             testScopeTenure,
 		CollectionAuthorized: okrBool(false),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	payload := manualPayload(t, s)
 	occurrence := modapi.ScheduleOccurrence{
-		OwnerKey:  collectionKey(b.Direction, b.Tenure),
+		OwnerKey:  directionCollectionKey(b.Direction),
 		TaskID:    modapi.OwnedScheduleID(b.Task),
 		RunID:     "run-late",
 		RequestID: "late-1",
@@ -384,7 +387,7 @@ func TestManualLateArtifactAfterRevocationIsRejected(t *testing.T) {
 	if !errors.Is(err, modapi.ErrScheduleNotEligible) && !errors.Is(err, errOKRForbidden) {
 		t.Fatalf("late artifact: %v", err)
 	}
-	after, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	after, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(after) != len(before) {
 		t.Fatalf("late artifact wrote %d vs %d observations: %v", len(after), len(before), err)
 	}
@@ -397,7 +400,7 @@ func TestManualBoardHidesExecutionUntilAuthorized(t *testing.T) {
 		t.Fatal(err)
 	}
 	board, err := s.board(ctx, okrwire.DirectionQuery{
-		DirectionID: okrwire.DirectionID(b.Direction), TenureID: okrwire.TenureID(b.Tenure),
+		DirectionID: okrwire.DirectionID(b.Direction), TenureID: testScopeTenure,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -409,11 +412,11 @@ func TestManualBoardHidesExecutionUntilAuthorized(t *testing.T) {
 		t.Fatalf("manual state leaked: %+v", board.CollectionBinding)
 	}
 
-	if _, err := s.authorizeCollection(ctx, b.Direction, b.Tenure); err != nil {
+	if _, err := s.authorizeCollection(ctx, b.Direction, testScopeTenure); err != nil {
 		t.Fatal(err)
 	}
 	board, err = s.board(ctx, okrwire.DirectionQuery{
-		DirectionID: okrwire.DirectionID(b.Direction), TenureID: okrwire.TenureID(b.Tenure),
+		DirectionID: okrwire.DirectionID(b.Direction), TenureID: testScopeTenure,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -454,7 +457,7 @@ func TestManualEvidenceCommitsAtomicallyWithReceiptAndAdmission(t *testing.T) {
 	runID := "run-" + requestID
 	request := manualCollectionRequest{
 		DirectionID: b.Direction,
-		TenureID:    b.Tenure,
+		TenureID:    testScopeTenure,
 		RequestID:   requestID,
 		State:       modapi.ManualStateAccepted,
 		UpdatedAt:   s.now().UTC(),
@@ -463,7 +466,7 @@ func TestManualEvidenceCommitsAtomicallyWithReceiptAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	occurrence := modapi.ScheduleOccurrence{
-		OwnerKey:  collectionKey(b.Direction, b.Tenure),
+		OwnerKey:  directionCollectionKey(b.Direction),
 		TaskID:    modapi.OwnedScheduleID(stored.Task),
 		RunID:     modapi.ScheduleRunID(runID),
 		RequestID: modapi.ManualRequestID(requestID),
@@ -472,7 +475,7 @@ func TestManualEvidenceCommitsAtomicallyWithReceiptAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rollupKey := okrRollupKey(b.Direction, b.Tenure, "cycle", "primary")
+	rollupKey := okrRollupKey(b.Direction, testScopeTenure, "cycle", "primary")
 	beforeRollup, err := s.get(ctx, okrRollupCollection, rollupKey)
 	if err != nil || beforeRollup == nil {
 		t.Fatalf("baseline rollup missing: %v", err)
@@ -485,11 +488,11 @@ func TestManualEvidenceCommitsAtomicallyWithReceiptAndAdmission(t *testing.T) {
 		t.Fatalf("injected batch failure: %v", err)
 	}
 
-	current, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, requestID)
+	current, err := s.loadManualRequest(ctx, b.Direction, testScopeTenure, requestID)
 	if err != nil || current == nil || current.State != modapi.ManualStateExecution {
 		t.Fatalf("admission should remain execution after batch rollback: %+v err=%v", current, err)
 	}
-	if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 0 {
+	if rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle"); err != nil || len(rows) != 0 {
 		t.Fatalf("rollback left observations: %d err=%v", len(rows), err)
 	}
 	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 0 {
@@ -510,11 +513,11 @@ func TestManualEvidenceCommitsAtomicallyWithReceiptAndAdmission(t *testing.T) {
 	if err := s.DispatchArtifact(ctx, occurrence, payload); err != nil {
 		t.Fatalf("retry after rolled-back batch failed: %v", err)
 	}
-	current, err = s.loadManualRequest(ctx, b.Direction, b.Tenure, requestID)
+	current, err = s.loadManualRequest(ctx, b.Direction, testScopeTenure, requestID)
 	if err != nil || current == nil || current.State != modapi.ManualStateCommitted || current.RunID != runID {
 		t.Fatalf("admission not committed atomically: %+v err=%v", current, err)
 	}
-	if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 1 {
+	if rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle"); err != nil || len(rows) != 1 {
 		t.Fatalf("observations after retry: %d err=%v", len(rows), err)
 	}
 	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {

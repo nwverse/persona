@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -45,7 +46,7 @@ const (
 
 // scopeRisk are the risky words text adds that were not part of the work as known: the words of a step only the owner
 // decides (ownerOnlyWords) that text names to be done (not after a negation) and known does not, and the supervisor's
-// own steps (the rest of riskyWords) that known holds off (names only after a negation).
+// own steps (the rest of cardpolicy.RiskyWords) that known holds off (names only after a negation).
 func scopeRisk(text, known string) []string {
 	text, known = strings.ToLower(text), strings.ToLower(known)
 	var out []string
@@ -80,7 +81,7 @@ func addedDeliverySteps(floor string, before, after assistantwire.CompletionMode
 	return steps
 }
 
-// ownerOnlyWords are the risky words (riskyWords) naming a step only the owner decides: speaking for them to other people (3), spending their money (4), deleting
+// ownerOnlyWords are the risky words (cardpolicy.RiskyWords) naming a step only the owner decides: speaking for them to other people (3), spending their money (4), deleting
 // what is theirs (5). Merging, pushing, releasing and deploying work the owner ordered belong to the supervisor: a
 // deploy with a backup and an automatic rollback is reversible, so it is not the owner's, and a task's scope may add
 // it without asking anyone.
@@ -271,12 +272,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 			"spending their money or deleting what is theirs), and neither the brief, the owner's request nor their recorded "+
 			"decisions and standing authorizations say it: it was not applied. %s", strings.Join(words, ", "), s.ownerStepRoute(ctx, c.By))
 	}
-	scopes := 0
-	for _, e := range brief.Log {
-		if e.Kind == briefEventScope || e.Kind == briefEventEstimate {
-			scopes++
-		}
-	}
+	scopes := brief.history.Scopes + records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
 	scopeLimit := briefLogMax
 	if s.modelLedOrchestration(ctx) {
 		scopeLimit = briefLogMaxModelLed
@@ -569,12 +565,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
 	}
 	if s.modelLedOrchestration(ctx) {
-		scopes := 0
-		for _, e := range brief.Log {
-			if e.Kind == briefEventScope || e.Kind == briefEventEstimate {
-				scopes++
-			}
-		}
+		scopes := brief.history.Scopes + records.ScopeChanges(brief.Log, func(e BriefEvent) string { return e.Kind })
 		if scopes > briefLogMax {
 			fmt.Fprintf(&b, " Note: this task has %d scope updates (hard limit %d); consider splitting into a new task if goals diverged.", scopes, briefLogMaxModelLed)
 		}

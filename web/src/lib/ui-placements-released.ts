@@ -1,6 +1,8 @@
 // Centralized released-default specs for Web runtime placement resolution (#28869).
 // Temporarily references each region's existing constants until catalog task C lands generated constants.
-// Each builder is pure and exported individually so Vite tree-shakes lazy-page specs off FIRST_SCREEN_BUDGET.
+// Only regions the first screen draws: a region file that imports this one shares its chunk with every region named here,
+// used or not. On-demand regions (selection toolbar, Agents history, phone tab bar, sidebar conversation menu,
+// sidebar hover card) each keep their own spec.
 import type { UIPlacementFormFactor } from "./ui-placements-projection";
 import {
   releasedSpecFromDefaults,
@@ -8,12 +10,6 @@ import {
   type ReleasedRegionSpec,
 } from "./ui-placements-resolve";
 import type { UIPlacementVisibility } from "./ui-placements-wire";
-import {
-  AGENTS_HISTORY_DEFAULTS,
-  AGENTS_HISTORY_ENTRY_IDS,
-  AGENTS_HISTORY_REGION,
-  type AgentsHistoryEntryID,
-} from "../views/agents/agents-history-placements";
 import {
   COMPOSER_ACTIONS_DEFAULTS,
   COMPOSER_ACTIONS_ENTRY_IDS,
@@ -58,21 +54,29 @@ import {
   type MessageProcessBlockID,
 } from "../views/chat/message-process-blocks-placements";
 import {
-  SELECTION_TOOLBAR_DEFAULTS,
-  SELECTION_TOOLBAR_ENTRY_IDS,
-  SELECTION_TOOLBAR_REGION,
-  type SelectionToolbarEntryID,
-} from "../views/chat/selection-toolbar-placements";
-import {
-  MOBILE_TAB_BAR_REGION,
-  PHONE_EXTERNAL_CHATS_TAB,
-  PHONE_MESSAGES_TAB,
-  mobileTabBarPlacementBinding,
-} from "../views/phone-tab-bar-placements";
+  CONVERSATION_ACTION_IDS,
+  CONVERSATION_SECTION_IDS,
+  NAV_FULLSCREEN,
+  NAV_OPEN_SPLIT,
+  NAV_SEARCH_CHATS,
+  NAV_SIDEBAR_SPACES,
+  NAV_SIDEBAR_USAGE,
+  NAV_THEME,
+  SIDEBAR_AGENTS_REGION,
+  SIDEBAR_CONVERSATIONS_REGION,
+  SIDEBAR_FOOTER_REGION,
+  SIDEBAR_HEADER_REGION,
+  sidebarAgentsPlacementBinding,
+  sidebarConversationsPlacementBinding,
+  sidebarHeaderPlacementBinding,
+  type SidebarAgentsEntryID,
+  type SidebarConversationsEntryID,
+  type SidebarFooterEntryID,
+  type SidebarHeaderEntryID,
+} from "../views/sidebar-placements";
 
 export type MessageMoreEntryID = keyof typeof messageMorePlacementBinding.entries;
 export type MessageMoreMount = "desktop" | "context" | "side";
-export type MobileTabBarEntryID = keyof typeof mobileTabBarPlacementBinding.entries;
 
 export function releasedConversationHeaderSpec(
   order: readonly ConversationHeaderEntryID[],
@@ -197,32 +201,52 @@ export function releasedBackgroundActivitySpec(): ReleasedRegionSpec<typeof MESS
     }],
   };
 }
-
-export function releasedMobileTabBarSpec(): ReleasedRegionSpec<MobileTabBarEntryID> {
+export function releasedSidebarHeaderSpec(): ReleasedRegionSpec<SidebarHeaderEntryID> {
   return {
-    regionId: MOBILE_TAB_BAR_REGION,
-    countRule: "protected_total",
+    regionId: SIDEBAR_HEADER_REGION,
+    countRule: "overflow",
     entries: [
-      { id: PHONE_MESSAGES_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_MESSAGES_TAB].defaultVisibility },
-      { id: PHONE_EXTERNAL_CHATS_TAB, visibility: mobileTabBarPlacementBinding.entries[PHONE_EXTERNAL_CHATS_TAB].defaultVisibility },
+      { id: NAV_SEARCH_CHATS, visibility: sidebarHeaderPlacementBinding.entries[NAV_SEARCH_CHATS].defaultVisibility, variant: "icon" },
+      { id: NAV_OPEN_SPLIT, visibility: sidebarHeaderPlacementBinding.entries[NAV_OPEN_SPLIT].defaultVisibility, variant: "icon" },
+      { id: NAV_THEME, visibility: sidebarHeaderPlacementBinding.entries[NAV_THEME].defaultVisibility, variant: "icon" },
+      { id: NAV_FULLSCREEN, visibility: sidebarHeaderPlacementBinding.entries[NAV_FULLSCREEN].defaultVisibility, variant: "icon" },
     ],
   };
 }
 
-export function releasedSelectionToolbarSpec(): ReleasedRegionSpec<SelectionToolbarEntryID> {
-  return releasedSpecFromDefaults(
-    SELECTION_TOOLBAR_REGION,
-    "truncate",
-    SELECTION_TOOLBAR_ENTRY_IDS,
-    SELECTION_TOOLBAR_DEFAULTS,
-  );
+export function releasedSidebarConversationsSpec(): ReleasedRegionSpec<SidebarConversationsEntryID> {
+  const entries = (Object.entries(sidebarConversationsPlacementBinding.entries) as [
+    SidebarConversationsEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarConversationsEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: SIDEBAR_CONVERSATIONS_REGION,
+    countRule: "content",
+    entries,
+    orderGroups: [CONVERSATION_ACTION_IDS, CONVERSATION_SECTION_IDS],
+  };
 }
 
-export function releasedAgentsHistorySpec(): ReleasedRegionSpec<AgentsHistoryEntryID> {
-  return releasedSpecFromDefaults(
-    AGENTS_HISTORY_REGION,
-    "none",
-    AGENTS_HISTORY_ENTRY_IDS,
-    AGENTS_HISTORY_DEFAULTS,
-  );
+export function releasedSidebarAgentsSpec(): ReleasedRegionSpec<SidebarAgentsEntryID> {
+  // On Web, all 9 sidebar-agents entries shipped visible before adoption (including mark-all-seen & archives).
+  const ids = Object.keys(sidebarAgentsPlacementBinding.entries) as readonly SidebarAgentsEntryID[];
+  return {
+    regionId: SIDEBAR_AGENTS_REGION,
+    countRule: "none",
+    entries: ids.map((id) => ({ id, visibility: "pinned" })),
+  };
+}
+
+export function releasedSidebarFooterSpec(): ReleasedRegionSpec<SidebarFooterEntryID> {
+  return {
+    regionId: SIDEBAR_FOOTER_REGION,
+    countRule: "none",
+    entries: [
+      { id: NAV_SIDEBAR_SPACES, visibility: "pinned", variant: "icon-label" },
+      { id: NAV_SIDEBAR_USAGE, visibility: "pinned", variant: "summary" },
+    ],
+  };
 }

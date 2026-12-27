@@ -1,6 +1,6 @@
 # Token usage
 
-A navigation page and an overview card for how many tokens each of your computers runs, kept for 400 days — longer than the hub, which holds about a week.
+A navigation page and an overview card show how many tokens each computer used. The extension keeps up to 400 days of records.
 
 The page has three tabs:
 
@@ -27,10 +27,30 @@ Usage is kept for 400 calendar days in one compact JSON file in the extension's 
 
 Budgets and the record of sent alerts live in a second file in the same directory. The assistant and the extension take the same directory lock before reading and updating this file, so simultaneous changes preserve each other. Read-only queries still use the last complete snapshot. Invalid or unsupported files are left untouched.
 
+If the budget file contains unknown fields or more than one limit for the same model and period, budget edits and alerts pause. Keep a copy of the file before repairing it. Restore a compatible file with one limit per scope. The next read picks up the correction without a restart.
+
 ## Budgets and alerts
 
 A budget alerts through `POST /api/v1/notify` (the `notify` scope) at 80% and at 100%, each once per day. A model whose current hour is more than five times its average for that same hour over the past seven days alerts once that day too. Alerts already sent are remembered, so the same one is not sent again the same day.
 
 ## The assistant
+
+Ask the Claude assistant “Which model used the most tokens this month, and how many did I use in total?”
+One `usage_summary` call with `{"range":"month_to_date","group_by":"model"}` returns the total
+`token_count` and the ranked models with their own counts, including cache reads and writes.
+Use `usage_top` with `{"range":"month_to_date","dim":"model","n":3}` for a short list.
+
+Both tools report inclusive dates from the first of the month through today in the stored time zone.
+They count only synchronized records. The initial pull covers up to a week, so earlier days may be missing.
+The dates describe the query window and do not guarantee complete history. This range omits `before`
+because the preceding equal number of days can span two months.
+
+The computer running the assistant needs a `token-usage` command that advertises `month_to_date`
+in `tools/list` and reads the extension's data directory. An older command may only offer
+`today`, `7d` and `30d`. The last 30 days can include last month's activity or miss the first day of a 31-day month.
+
+Omit `model` to target the global budget. For a single model, pass its name in `model`.
+Unknown fields and null arguments return a tool error before any budget changes.
+Omit `group_by` for all summary groups. The ranking size `n` defaults to 8 and accepts 1 through 50.
 
 `token-usage mcp` serves five tools on stdio: `usage_summary`, `usage_top` and `budget_status` are read-only and run without asking; `budget_set` and `budget_delete` change a budget. The skill `skills/token-usage` tells the assistant when to use them. The server needs the `token-usage` binary on `PATH` or in `~/bin`, or `PERSONA_TOKEN_USAGE_BIN` pointing at it.

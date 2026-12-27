@@ -41,33 +41,36 @@ type ControlsState struct {
 // CycleSnapshot is one complete version of a cycle and its metric and series definitions. Revision is the
 // application-level optimistic version; it increases on every successful save.
 type CycleSnapshot struct {
-	Cycle     Cycle          `json:"cycle"`
-	Metrics   []MetricSpec   `json:"metrics"`
-	Series    []MetricSeries `json:"series,omitempty"`
-	Revision  uint64         `json:"revision"`
-	UpdatedAt time.Time      `json:"updated_at"`
+	Cycle       Cycle                  `json:"cycle"`
+	Metrics     []MetricSpec           `json:"metrics"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
+	Revision    uint64                 `json:"revision"`
+	UpdatedAt   time.Time              `json:"updated_at"`
 }
 
-// CycleInput accepts metric and series definitions either beside a nested cycle object or inside it.
+// CycleInput accepts metric, series and measurement definitions either beside a nested cycle object or inside it.
 type CycleInput struct {
 	Cycle
-	Metrics []MetricSpec   `json:"metrics,omitempty"`
-	Series  []MetricSeries `json:"series,omitempty"`
+	Metrics     []MetricSpec           `json:"metrics,omitempty"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
 }
 
 // CycleSaveRequest creates or replaces a cycle definition. A zero ExpectedRevision creates a new cycle; a nonzero
 // value must equal the current CycleSnapshot.Revision. DirectionID comes from the HTTP path and is required for MCP.
 //
 // The anonymous Cycle fields accept a flat request. NestedCycle accepts {"cycle": {...}}; CycleInput also allows
-// metrics and series inside that object.
+// metrics, series and measurement inside that object.
 type CycleSaveRequest struct {
 	DirectionID      DirectionID `json:"direction_id,omitempty"`
 	TenureID         TenureID    `json:"tenure_id,omitempty"`
 	ExpectedRevision uint64      `json:"expected_revision,omitempty"`
 	Cycle
-	NestedCycle *CycleInput    `json:"cycle,omitempty"`
-	Metrics     []MetricSpec   `json:"metrics,omitempty"`
-	Series      []MetricSeries `json:"series,omitempty"`
+	NestedCycle *CycleInput            `json:"cycle,omitempty"`
+	Metrics     []MetricSpec           `json:"metrics,omitempty"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
 }
 
 // Normalize merges the two accepted request shapes and returns the cycle definition to persist.
@@ -88,6 +91,14 @@ func (r CycleSaveRequest) Normalize() (Cycle, []MetricSpec, []MetricSeries, uint
 		expected = cycle.Revision
 	}
 	return cycle, metrics, series, expected
+}
+
+// NormalizeMeasurement returns the optional measurement definition in either accepted request shape.
+func (r CycleSaveRequest) NormalizeMeasurement() *MeasurementDefinition {
+	if r.NestedCycle != nil && r.NestedCycle.Measurement != nil {
+		return r.NestedCycle.Measurement
+	}
+	return r.Measurement
 }
 
 // CycleSaveResult returns the saved version.

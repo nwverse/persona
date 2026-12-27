@@ -198,3 +198,55 @@ func TestBotSessionsFixtures(t *testing.T) {
 		}
 	}
 }
+
+// orcaBotQuestionRow is the runtime.sessions row the Orca bridge sends for a bot's Home Chat whose last words are a plain
+// question. TestOrcaIsolatedBots (internal/node/agentexec/termhost/orcahost) checks the real one: its bot mark, and the
+// fields the state is settled by.
+const orcaBotQuestionRow = `{
+	"agent": "grok",
+	"agent_label": "Grok",
+	"bot": {"id": "11111111-1111-4111-8111-111111111111", "name": "Помощник", "home": true},
+	"capabilities": {
+		"permission_modes": ["default", "bypassPermissions"],
+		"queue_edit": false,
+		"queue_send_now": false,
+		"rewind": false
+	},
+	"cwd": "/home/user/.orca/bots/bot",
+	"last_text": "The branch is clean. Should I merge it today?",
+	"rev": 1767323045000,
+	"session_id": "orca_home_1",
+	"space_id": "folder:bot",
+	"space_name": "Помощник",
+	"status": "done",
+	"title": "Помощник",
+	"updated_at": "2026-01-02T03:04:05Z"
+}`
+
+// A bot's Home Chat that ends on a question settles to idle and awaits no reply, even when every last text is read as a
+// question. A card on the same chat needs the owner, with no unseen result behind it (#42034).
+func TestOrcaBotQuestionRowAwaitsNoReply(t *testing.T) {
+	var sess proto.Session
+	if err := json.Unmarshal([]byte(orcaBotQuestionRow), &sess); err != nil {
+		t.Fatalf("unmarshal the Orca row: %v", err)
+	}
+	if b := sess.Bot(); b == nil || *b != (proto.BotRef{ID: "11111111-1111-4111-8111-111111111111", Name: "Помощник", Home: true}) {
+		t.Fatalf("decoded proto.Session.Bot() = %+v", b)
+	}
+	sess.State = fleetstate.AgentState(sess, time.Time{})
+	fleetstate.DecorateAwaits(&sess, fleetstate.AskTextFunc(func(_, lastText string) string { return lastText }))
+	if sess.State != proto.StateIdle || sess.AwaitsReply || sess.Asks != "" {
+		t.Errorf("question settled wrong: state=%q awaits=%v asks=%q", sess.State, sess.AwaitsReply, sess.Asks)
+	}
+	if rows := fleetstate.AwaitingReplyRows([]proto.Session{sess}); len(rows) != 0 {
+		t.Errorf("bot entered AwaitingReplyRows: %+v", rows)
+	}
+	withCard := sess
+	withCard.PendingInteractions = 1
+	if got := fleetstate.AgentState(withCard, time.Time{}); got != proto.StateNeedsYou {
+		t.Errorf("state with a card = %q, want %q", got, proto.StateNeedsYou)
+	}
+	if fleetstate.PendingUnseenResult(&withCard, false, false) {
+		t.Error("a card on a bot's chat left an unseen result behind it")
+	}
+}

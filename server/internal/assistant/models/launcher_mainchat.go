@@ -383,9 +383,9 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		_, err := c.ExternalTarget(ctx, machine, name)
 		return "", err // never swap an explicit external selection
 	}
-	r := c.MainChatFitState(ctx, machine, name, false)
+	r, removed := c.fitOrRemoved(ctx, machine, name)
 	wait, fallbacks := c.LauncherRecovery(ctx, machine, name)
-	recovered := r.Fit == MainChatGone && r.Transient && wait > 0
+	recovered := r.Fit == MainChatGone && r.Transient && wait > 0 && !removed
 	if r.Fit != MainChatFits && sid != "" {
 		if switching, _ := c.conversationMoving(machine, sid); switching {
 			return "", nil // the message waits for the switch in the queue
@@ -424,11 +424,35 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	}
 	d, _ := c.host.Device(ctx, machine)
 	where := textfmt.FirstNonEmpty(d.Name, machine)
+	follows := !picked
+	// One that follows the default comes here when the message names a model: that goes to the default as it is set. The
+	// conversation may already run what stands in for it.
+	if from, known := c.host.Session(ctx, machine, sid); removed && known && (follows || from.Launcher == name) && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
+		t := c.sideTurn(ctx, machine, purpose, from, params)
+		if follows {
+			t.byDefault = true
+			t.askedModel, _ = params["model"].(string)
+		}
+		if follows = t.byDefault; follows || len(fallbacks) == 0 {
+			next, left, err := c.removedInstead(ctx, t, i18n.Args{"launcher": name, "machine": where})
+			if err != nil {
+				return "", err
+			}
+			if next != nil {
+				clear(params)
+				maps.Copy(params, next)
+				return "", nil
+			}
+			if left != "" && left != name && len(fallbacks) == 0 {
+				return "", i18n.Err("assistant-start.launcher_substitute_leaves_profile", i18n.Args{"launcher": name, "machine": where, "to": left})
+			}
+		}
+	}
 	if len(fallbacks) == 0 {
 		if r.refusal != nil {
 			return "", r.refusal
 		}
-		return "", noSubstitute(i18n.Args{"launcher": name, "machine": where}, sid != "" && picked)
+		return "", noSubstitute(i18n.Args{"launcher": name, "machine": where}, sid != "" && !follows)
 	}
 	launchers := r.Launchers
 	if !recovered && launchers == nil {
@@ -459,7 +483,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 			kind = AssistantKind(proto.SessionEngineAgent(from)) // a deleted launcher left nothing else to tell it by
 		}
 	}
-	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher)
+	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher, follows)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -470,7 +494,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		if r.refusal != nil {
 			return "", r.refusal
 		}
-		return "", noSubstitute(i18n.Args{"launcher": name, "machine": where}, sid != "" && picked)
+		return "", noSubstitute(i18n.Args{"launcher": name, "machine": where}, sid != "" && !follows)
 	}
 	return c.runInstead(ctx, machine, purpose, name, to, picked, params)
 }
@@ -544,14 +568,15 @@ func WithLauncherNote(ctx context.Context) (context.Context, *string) {
 // candidate must currently run Assistant on the machine, have the same agent kind, and have no failed health check.
 // In particular, plain claude is not implicitly preferred or eligible. "" when no approved substitute fits.
 func (c *Component) MainChatInstead(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string) string {
-	to, _ := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, names, "")
+	to, _ := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, names, "", true)
 	return to
 }
 
 // mainChatInsteadFrom is MainChatInstead for a conversation whose session runs on from ("" for a new one): a substitute
-// that would move it out of from's managed private profile (LeavesPrivateProfile) is passed over for the next, as the
-// node would refuse every message on it (assistant_launcher_profile_switch). left is the first one passed over so.
-func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string, from string) (to, left string) {
+// that would move it out of from's managed private profile (autoLeavesProfile, follows as there) is passed over for the
+// next, as the node would refuse every message on it (assistant_launcher_profile_switch). left is the first one passed
+// over so.
+func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Device, name, kind string, launchers []assistantwire.ConfiguredLauncher, names []string, from string, follows bool) (to, left string) {
 	if kind == "" {
 		return "", "" // a disappeared launcher's kind is unknown: no substitute can be proven to be the same agent
 	}
@@ -570,7 +595,7 @@ func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Dev
 		if _, bad := c.LauncherUnusable(ctx, d.ID, n); bad {
 			continue
 		}
-		if c.LeavesPrivateProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}) {
+		if c.autoLeavesProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}, follows) {
 			left = cmp.Or(left, n)
 			continue
 		}

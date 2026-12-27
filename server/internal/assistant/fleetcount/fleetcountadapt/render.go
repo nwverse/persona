@@ -54,6 +54,7 @@ func (r *liveRows) VisitCard(slot.Slot, fleetcount.Why) {} // the Live Activity 
 func (r *liveRows) VisitCardUnder(slot.Slot)            {} // nor a row's further cards
 
 func (r *liveRows) VisitTotal(total fleetcount.RowCount) { r.total = total.Wire() }
+func (r *liveRows) VisitBotHomes(fleetcount.RowCount)    {}
 
 // row is one waiting agent, by the card that stands for it (nil: the dialog in its terminal).
 func (r *liveRows) row(s *seat, ix *proto.Interaction) {
@@ -163,6 +164,7 @@ func (r *linkRows) VisitCard(slot.Slot, fleetcount.Why) {} // Persona Link lists
 func (r *linkRows) VisitCardUnder(slot.Slot)            {} // nor a row's further cards
 
 func (r *linkRows) VisitTotal(total fleetcount.RowCount) { r.total = total.Wire() }
+func (r *linkRows) VisitBotHomes(fleetcount.RowCount)    {}
 
 func (r *linkRows) rings(why fleetcount.Why) bool {
 	why.Accept(&r.f.why)
