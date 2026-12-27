@@ -114,6 +114,7 @@ test "secondary section writes exact IDs and restores its region" {
                           "feedback": "", "hasOverride": true,
                           "actions": [["id": "core/agents.directory-filters", "visibility": "pinned", "status": "ready"]]]])
     expect(!element("placement-core/agents.directory-filters").exists)
+    scroll(300)
     tap("layout-region-core/agents.directory-actions")
     scroll(300)
     select("placement-core/agents.directory-filters", 1)
@@ -135,6 +136,7 @@ test "the direction badge has only Show and Hide in Conversation Rows" {
          "status": "ready", "feedback": "", "hasOverride": false, "available": true,
          "actions": [["id": "core/navigation.conversation-row-direction-badge", "visibility": "hidden",
                       "allowsMore": false, "available": true, "unavailableReason": "", "status": "ready"]]]])
+    scroll(300)
     tap("layout-region-core/navigation.sidebar-conversations")
     scroll(300)
     expect(element("direction-badge-preview").exists)
@@ -159,6 +161,7 @@ test "the direction badge disables controls and explains the prerequisite when o
          "actions": [["id": "core/navigation.conversation-row-direction-badge", "visibility": "hidden",
                       "allowsMore": false, "available": false,
                       "unavailableReason": "Layout.DirectionBadgeUnavailable", "status": "ready"]]]])
+    scroll(300)
     tap("layout-region-core/navigation.sidebar-conversations")
     scroll(300)
     expect(element("placement-core/navigation.conversation-row-direction-badge").disabled)
