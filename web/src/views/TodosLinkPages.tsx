@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useMemo, useRef, type ReactNode } from "react";
+import { Suspense, useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { useExternalRead } from "../features/external-sources/useExternalRead";
 import { resolveTargetTasksCapability, type TargetTasksCapability } from "../features/tasks/target-capability";
 import { isTaskConversationUnavailableError, isTasksContractsUnavailableError } from "../features/tasks/errors";
@@ -6,7 +6,7 @@ import { taskConversationFilterEnabled } from "../features/tasks/conversation-fi
 import { readLegacyTaskDetail } from "../features/tasks/todo-reads";
 import type { TaskSummary } from "../features/tasks/types";
 import { t } from "../i18n";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { lazyPage } from "../lib/lazy-page";
 import { stampedHeaders, useChosenManager } from "../lib/manager-choice";
 import { useRoster } from "../lib/managers";
@@ -114,58 +114,66 @@ export function ScopedTasksPage({ route, onToggleSidebar }: SidebarProps & { rou
   return <TodoLinkList route={route} manager={manager} onToggleSidebar={onToggleSidebar} />;
 }
 
-/** Core list envelope for a saved conversation/direction link (one bounded page, no cursor walk). */
-type ScopedTasksAnswer = { tasks?: TaskSummary[] };
+type LinkPageData = { rows: Todo[]; more?: (signal: AbortSignal) => Promise<LinkPageData> };
+type CursorPage = { next_cursor?: string; has_more?: boolean };
 
-/**
- * The saved-link list read: Core `/tasks` when the target manager accepts the conversation filter, otherwise the
- * legacy `/todos` projection. A conversation read never merges Personal To-dos items: they carry no conversation
- * relation, so doing so would show unrelated personal work on the conversation's page. The direction filter stays
- * client-side as before; the conversation tie check is needed only when the legacy server did not apply it.
- */
+/** A plain saved list reads one page on demand. Calendar and conversation filters
+ * need the complete scoped set, since older managers only filter locally. */
 function useTodoLinkRows({ route, manager, relatedRead }: { route: TasksRoute | TodosRoute; manager: string; relatedRead: boolean }) {
   const roster = useRoster();
   const entry = roster?.managers.find((item) => item.id === manager);
   const contracts = entry?.tasks_contracts_v1;
   const { conversation, direction } = route;
-  return useCallback(async (signal: AbortSignal): Promise<Todo[]> => {
+  const calendar = route.name === "todos" && route.view === "calendar";
+  return useCallback(async (signal: AbortSignal): Promise<LinkPageData> => {
     const headers = stampedHeaders(manager);
     const core = conversation
       ? taskConversationFilterEnabled(getState().features, entry?.online, entry?.tasks_conversation_filter_v1) && contracts !== false
       : contracts === true;
-    const filterRows = (rows: Todo[], serverConversationFilter: boolean) => rows.filter((row) => {
-      if (conversation && !serverConversationFilter && !taskInConversation(row, conversation) &&
-          row.conversation_id !== conversation) return false;
-      return !direction || (row.effective_direction_id || row.direction_id) === direction;
-    });
-    if (core) {
-      const rows: Todo[] = [];
-      let cursor: string | undefined;
-      try {
-        // The legacy scoped read was unpaged; walk the Core keyset pages (200 at a time, bounded) so a busy
-        // conversation does not silently lose older tasks. Every page repeats the scope and owner_rows projection
-        // the cursor binds; owner_rows keeps standalone concerns and expired asks that the pure default omits.
-        for (let page = 0; page < 10; page += 1) {
-          const query: Record<string, string> = { limit: "200", include: "owner_rows" };
-          if (conversation) query.related_conversation_id = conversation;
-          if (cursor) query.cursor = cursor;
-          const answer = await api<ScopedTasksAnswer & { next_cursor?: string }>("/tasks", { headers, query, signal });
-          for (const summary of answer.tasks ?? []) rows.push(taskSummaryToTodo(summary));
-          cursor = answer.next_cursor || undefined;
-          if (!cursor) break;
-        }
-        return filterRows(rows, Boolean(conversation));
-      } catch (error) {
-        // Only a first-page capability refusal may replay the whole read at /todos. A later-page failure or any
-        // business/transport error surfaces through the page's retry state rather than silently truncating the list.
-        if (rows.length > 0 || !(isPreHandlerRouteAbsent(error) || isTasksContractsUnavailableError(error) ||
+    const load = async (useCore: boolean, cursor: string, seen: Set<string>, signal: AbortSignal): Promise<LinkPageData> => {
+      const query: Record<string, string> = useCore ? { limit: "200", include: "owner_rows" } : { fields: "list", limit: "50" };
+      if (conversation) query.related_conversation_id = conversation;
+      if (cursor) query.cursor = cursor;
+      let page: CursorPage;
+      let rows: Todo[];
+      if (useCore) {
+        try {
+          const answer = await api<CursorPage & { tasks?: TaskSummary[] }>("/tasks", { headers, query, signal });
+          page = answer;
+          rows = (answer.tasks ?? []).map((task) => taskSummaryToTodo(task));
+        } catch (error) {
+          if (cursor || !(isPreHandlerRouteAbsent(error) || isTasksContractsUnavailableError(error) ||
               isTaskConversationUnavailableError(error))) throw error;
+          return load(false, "", seen, signal);
+        }
+      } else {
+        const read = () => api<CursorPage & { todos?: Todo[] }>("/todos", { headers, query, signal });
+        const answer = await read().catch((error: unknown) => {
+          if (cursor || !(error instanceof ApiError && error.status === 501 && error.code === "todos_pagination_unsupported")) throw error;
+          delete query.limit;
+          return read();
+        });
+        page = answer;
+        rows = answer.todos ?? [];
       }
+      const next = page.next_cursor;
+      if ((!next && page.has_more) || (next && seen.has(next))) throw new Error("incomplete_todo_list");
+      const more = next ? (signal: AbortSignal) => load(useCore, next, new Set(seen).add(next), signal) : undefined;
+      return { rows: rows.filter((row) => {
+        if (conversation && !useCore && !relatedRead && !taskInConversation(row, conversation) &&
+            row.conversation_id !== conversation) return false;
+        return !direction || (row.effective_direction_id || row.direction_id) === direction;
+      }), more };
+    };
+    let page = await load(core, "", new Set(), signal);
+    if (!calendar && !conversation && !direction) return page;
+    const rows = [...page.rows];
+    while (page.more) {
+      page = await page.more(signal);
+      rows.push(...page.rows);
     }
-    const query = { fields: "list", ...(conversation && { related_conversation_id: conversation }) };
-    const { todos } = await api<{ todos: Todo[] }>("/todos", { headers, query, signal });
-    return filterRows(todos ?? [], relatedRead);
-  }, [manager, conversation, direction, relatedRead, contracts, entry?.online, entry?.tasks_conversation_filter_v1]);
+    return { rows };
+  }, [manager, conversation, direction, calendar, relatedRead, contracts, entry?.online, entry?.tasks_conversation_filter_v1]);
 }
 
 /** Core's flat task list has no conversation filter on older Managers. On a capable one the saved conversation page
@@ -183,6 +191,7 @@ function TodoLinkList({ route, manager, onToggleSidebar }: SidebarProps & { rout
     readFrom.current = getState().todos;
     return readRows(signal);
   }, [readRows]);
+  const reread = useCallback(async (signal: AbortSignal) => (await read(signal)).rows, [read]);
   const list = useExternalRead(read);
   if (list.loading) return <PageLoading />;
   if (list.error) {
@@ -190,11 +199,11 @@ function TodoLinkList({ route, manager, onToggleSidebar }: SidebarProps & { rout
     return <TodosLinkNotice status={todosLinkFailure(failure)} retry={list.retry} onToggleSidebar={onToggleSidebar} />;
   }
   const calendar = route.name === "todos" && route.view === "calendar";
-  const rows = list.data ?? [];
+  const rows = list.data?.rows ?? [];
   if (conversation && !calendar) {
     return (
       <Suspense fallback={<PageLoading />}>
-        <RelatedTasksPage route={{ ...route, conversation }} manager={manager} rows={rows} reread={read} readFrom={readFrom.current} onToggleSidebar={onToggleSidebar} />
+        <RelatedTasksPage route={{ ...route, conversation }} manager={manager} rows={rows} reread={reread} readFrom={readFrom.current} onToggleSidebar={onToggleSidebar} />
       </Suspense>
     );
   }
@@ -202,24 +211,41 @@ function TodoLinkList({ route, manager, onToggleSidebar }: SidebarProps & { rout
   return (
     <LinkPage title={t(route.name === "todos" ? "sidebar.nav_todos" : "sidebar.nav_tasks")} onToggleSidebar={onToggleSidebar}>
       {route.name === "todos" && <p className="px-4 pb-2 text-meta text-ink-3">{t("todos-split.legacy_readonly")}</p>}
-      {visible.length ? (
+      {visible.length || list.data?.more ? (
         <ul className="w-full max-w-3xl self-center overflow-y-auto px-4">
-          {visible.map((row) => {
-            const link = { ...route, id: row.id, manager };
-            return (
-              <li key={row.id} className="border-b border-line">
-                <a href={href(link)} onClick={(e) => onLinkClick(e, link)}
-                  className="touch-hit flex items-center gap-2 rounded-control px-2 text-sm text-ink hover:bg-hover">
-                  <span className="min-w-0 break-words">{row.title}</span>
-                  {row.done_at && <span className="shrink-0 text-meta text-ink-3">{t("tasks-core.filter_done")}</span>}
-                </a>
-              </li>
-            );
-          })}
+          <LinkRows route={route} manager={manager} page={{ rows: visible, more: list.data?.more }} />
         </ul>
       ) : <Empty icon="target" title={t("todos.empty_title")} />}
     </LinkPage>
   );
+}
+
+function LinkRows({ route, manager, page }: { route: TasksRoute | TodosRoute; manager: string; page: LinkPageData }) {
+  const [requested, setRequested] = useState<LinkPageData["more"]>();
+  const next = useExternalRead(requested && requested === page.more ? requested : null);
+  return <>
+    {page.rows.map((row) => {
+      const link = { ...route, id: row.id, manager };
+      return (
+        <li key={row.id} className="border-b border-line">
+          <a href={href(link)} onClick={(e) => onLinkClick(e, link)}
+            className="touch-hit flex items-center gap-2 rounded-control px-2 text-sm text-ink hover:bg-hover">
+            <span className="min-w-0 break-words">{row.title}</span>
+            {row.done_at && <span className="shrink-0 text-meta text-ink-3">{t("tasks-core.filter_done")}</span>}
+          </a>
+        </li>
+      );
+    })}
+    {next.data ? <LinkRows route={route} manager={manager} page={next.data} /> : page.more && (
+      <li>
+        {next.error != null && <span role="alert">{t("tasks-core.load_more_failed")}</span>}
+        <Button className="touch-hit" disabled={next.loading}
+          onClick={() => next.error != null ? next.retry() : setRequested(() => page.more)}>
+          {t(next.error != null ? "tasks-core.retry" : "tasks-core.load_more")}
+        </Button>
+      </li>
+    )}
+  </>;
 }
 
 function rowsInCalendar(rows: Todo[], route: TodosRoute) {
