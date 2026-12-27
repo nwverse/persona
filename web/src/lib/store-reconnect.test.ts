@@ -507,6 +507,18 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     expect(fetched(fetcher)).not.toContain("/api/v1/todos");
   });
 
+  it("does not assume a legacy hub when hello precedes manager registration", async () => {
+    mainPending = true;
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    held["/assistant"][0]({ main: "main", tasks_kernel: true });
+    await settle();
+    expect(fetched(fetcher)).toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
   it("bounds the wait for an older hub and drops a deferred read at logout", async () => {
     mainPending = true;
     holdFetch(["/assistant"]);

@@ -1665,7 +1665,8 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       // took an empty list for a hub without desktop_unregister and closed this socket, so a desktop app with system
       // notifications off never got a live update after loading. Also: a hub that came back may serve a new web build
       // (lib/new-version.ts).
-      finishTaskDiscovery?.(true);
+      // A restarting manager can send hello before its task contract is advertised.
+      if (taskDomainBackboneEnabled(features, state.assistant?.tasks_kernel)) finishTaskDiscovery?.(true);
       helloHooks.forEach((f) => f());
       void refreshAgentsDisplay();
       back();
