@@ -56,26 +56,27 @@ func TestReadCindySQLiteMessagesPagesFullHistoryWithStableCursors(t *testing.T) 
 		)
 	}
 	// Also add a rewound newest row and another session's row that must be excluded.
+	// Note: rewound row gets seq 522 in ordered (total 522, rewound 1 -> history "cindy:sess-1.r1").
 	sql.WriteString("INSERT INTO messages (id, session_id, role, content, tool_use_id, created_at, rewind_at) VALUES ('rewound', 'sess-1', 'user', 'dropped', '', 1700009999000, 1700009999500);\n")
 	sql.WriteString("INSERT INTO messages (id, session_id, role, content, tool_use_id, created_at, rewind_at) VALUES ('other', 'sess-2', 'user', 'other', '', 1700009999000, NULL);\n")
 	sql.WriteString("COMMIT;\n")
 	runSQL(sql.String())
 
 	b := newCindyBridge(&cindyEndpoint{DBPath: dbPath}, nil, nil)
-	fetch := func(limit int, before *int) ([]proto.Item, int, bool) {
+	fetch := func(limit int, before *int) ([]proto.Item, int, bool, string) {
 		t.Helper()
 		raw, err := b.sessionItems(context.Background(), "sess-1", limit, before)
 		if err != nil {
 			t.Fatalf("sessionItems: %v", err)
 		}
 		page := raw.(agentjson.Object)
-		return page["items"].([]proto.Item), page["to_seq"].(int), page["has_more"].(bool)
+		return page["items"].([]proto.Item), page["to_seq"].(int), page["has_more"].(bool), page["history"].(string)
 	}
 
-	// Page 1 (latest 200): m-321..m-520 at stable seq 322..521, has_more=true, to_seq=521.
-	p1, to1, more1 := fetch(200, nil)
-	if len(p1) != 200 || to1 != 521 || !more1 {
-		t.Fatalf("page1: len=%d to_seq=%d has_more=%v, want 200/521/true", len(p1), to1, more1)
+	// Page 1 (latest 200): m-321..m-520 at stable seq 322..521, has_more=true, to_seq=522, history=cindy:sess-1.r1.
+	p1, to1, more1, hist1 := fetch(200, nil)
+	if len(p1) != 200 || to1 != 522 || !more1 || hist1 != "cindy:sess-1.r1" {
+		t.Fatalf("page1: len=%d to_seq=%d has_more=%v history=%q, want 200/522/true/cindy:sess-1.r1", len(p1), to1, more1, hist1)
 	}
 	if p1[0].ID != "m-321" || p1[0].Seq != 322 || p1[199].ID != "m-520" || p1[199].Seq != 521 {
 		t.Fatalf("page1 bounds: first=(%s,%d) last=(%s,%d)", p1[0].ID, p1[0].Seq, p1[199].ID, p1[199].Seq)
@@ -95,29 +96,32 @@ func TestReadCindySQLiteMessagesPagesFullHistoryWithStableCursors(t *testing.T) 
 
 	// Page 2 using the pre-append cursor before_seq=322 must still return m-121..m-320 at seq 122..321.
 	cursor2 := p1[0].Seq
-	p2, to2, more2 := fetch(200, &cursor2)
-	if len(p2) != 200 || to2 != 526 || !more2 {
-		t.Fatalf("page2: len=%d to_seq=%d has_more=%v, want 200/526/true", len(p2), to2, more2)
+	p2, to2, more2, hist2 := fetch(200, &cursor2)
+	if len(p2) != 200 || to2 != 527 || !more2 || hist2 != "cindy:sess-1.r1" {
+		t.Fatalf("page2: len=%d to_seq=%d has_more=%v history=%q, want 200/527/true/cindy:sess-1.r1", len(p2), to2, more2, hist2)
 	}
 	if p2[0].ID != "m-121" || p2[0].Seq != 122 || p2[199].ID != "m-320" || p2[199].Seq != 321 {
 		t.Fatalf("page2 bounds: first=(%s,%d) last=(%s,%d)", p2[0].ID, p2[0].Seq, p2[199].ID, p2[199].Seq)
 	}
 
-	// Page 3 reaches all the way back to m-001 (seq 2), skipping leading system row at seq 1, with has_more=false.
+	// Rewind an earlier message (m-010 at seq 11): later messages must keep their exact seqs and history bumps to .r2.
+	runSQL("UPDATE messages SET rewind_at = 1700010000000 WHERE session_id = 'sess-1' AND id = 'm-010';\n")
+
+	// Page 3 reaches all the way back to m-001 (seq 2), skipping rewound m-010 (seq 11) and system row (seq 1), with has_more=false.
 	cursor3 := p2[0].Seq
-	p3, to3, more3 := fetch(200, &cursor3)
-	if len(p3) != 120 || to3 != 526 || more3 {
-		t.Fatalf("page3: len=%d to_seq=%d has_more=%v, want 120/526/false", len(p3), to3, more3)
+	p3, to3, more3, hist3 := fetch(200, &cursor3)
+	if len(p3) != 119 || to3 != 527 || more3 || hist3 != "cindy:sess-1.r2" {
+		t.Fatalf("page3: len=%d to_seq=%d has_more=%v history=%q, want 119/527/false/cindy:sess-1.r2", len(p3), to3, more3, hist3)
 	}
-	if p3[0].ID != "m-001" || p3[0].Seq != 2 || p3[119].ID != "m-120" || p3[119].Seq != 121 {
-		t.Fatalf("page3 bounds: first=(%s,%d) last=(%s,%d)", p3[0].ID, p3[0].Seq, p3[119].ID, p3[119].Seq)
+	if p3[0].ID != "m-001" || p3[0].Seq != 2 || p3[len(p3)-1].ID != "m-120" || p3[len(p3)-1].Seq != 121 {
+		t.Fatalf("page3 bounds: first=(%s,%d) last=(%s,%d)", p3[0].ID, p3[0].Seq, p3[len(p3)-1].ID, p3[len(p3)-1].Seq)
 	}
 
-	// Cursor before the first visible message returns an empty non-nil slice and still preserves to_seq.
+	// Cursor before the first visible message returns an empty non-nil slice and still preserves to_seq and history.
 	cursor4 := p3[0].Seq
-	p4, to4, more4 := fetch(200, &cursor4)
-	if p4 == nil || len(p4) != 0 || to4 != 526 || more4 {
-		t.Fatalf("page4: items=%#v to_seq=%d has_more=%v, want []/526/false", p4, to4, more4)
+	p4, to4, more4, hist4 := fetch(200, &cursor4)
+	if p4 == nil || len(p4) != 0 || to4 != 527 || more4 || hist4 != "cindy:sess-1.r2" {
+		t.Fatalf("page4: items=%#v to_seq=%d has_more=%v history=%q, want []/527/false/cindy:sess-1.r2", p4, to4, more4, hist4)
 	}
 }
 
@@ -211,6 +215,10 @@ func TestParseCindyTimeNormalizesEpochsAndStrings(t *testing.T) {
 		{name: "numeric string seconds", raw: json.RawMessage(`"1700000000"`), fallbackMs: fallback, wantMs: 1700000000000},
 		{name: "numeric string millis", raw: json.RawMessage(`" 1700000000456 "`), fallbackMs: fallback, wantMs: 1700000000456},
 		{name: "padded rfc3339", raw: json.RawMessage(`" 2023-11-14T22:13:20.789Z "`), fallbackMs: fallback, wantMs: 1700000000789},
+		{name: "max rfc3339 ms accepted", raw: json.RawMessage(`253402300799999`), fallbackMs: fallback, wantMs: 253402300799999},
+		{name: "year 10000 int falls back", raw: json.RawMessage(`253402300800000`), fallbackMs: fallback, wantMs: fallback},
+		{name: "year 10000 string falls back", raw: json.RawMessage(`"253402300800000"`), fallbackMs: fallback, wantMs: fallback},
+		{name: "year 10000 float falls back", raw: json.RawMessage(`253402300800000.0`), fallbackMs: fallback, wantMs: fallback},
 		{name: "huge float falls back", raw: json.RawMessage(`1e20`), fallbackMs: fallback, wantMs: fallback},
 		{name: "huge int falls back", raw: json.RawMessage(`9223372036854775807`), fallbackMs: fallback, wantMs: fallback},
 		{name: "fallback unix seconds normalized", raw: json.RawMessage(`null`), fallbackMs: 1700000005, wantMs: 1700000005000},
@@ -221,6 +229,9 @@ func TestParseCindyTimeNormalizesEpochsAndStrings(t *testing.T) {
 			if gotMs != tc.wantMs || !gotTime.Equal(time.UnixMilli(tc.wantMs).UTC()) {
 				t.Fatalf("parseCindyTime(%s, %d) = (%v, %d), want (%v, %d)",
 					tc.raw, tc.fallbackMs, gotTime, gotMs, time.UnixMilli(tc.wantMs).UTC(), tc.wantMs)
+			}
+			if _, err := json.Marshal(gotTime); err != nil {
+				t.Fatalf("parseCindyTime(%s, %d) returned non-JSON-marshalable time %v: %v", tc.raw, tc.fallbackMs, gotTime, err)
 			}
 		})
 	}
@@ -267,13 +278,16 @@ func TestCindySessionHelpersProperty(t *testing.T) {
 				rt.Fatalf("sec=%d: num=(%v,%d) str=(%v,%d) want=%d", sec, tNum, msNum, tStr, msStr, wantMs)
 			}
 		} else {
-			ms := rapid.Int64Range(100_000_000_000, 8_640_000_000_000_000).Draw(rt, "ms")
+			ms := rapid.Int64Range(100_000_000_000, maxCindyEpochMs).Draw(rt, "ms")
 			numRaw := json.RawMessage(strconv.FormatInt(ms, 10))
 			strRaw, _ := json.Marshal(strconv.FormatInt(ms, 10))
 			tNum, msNum := parseCindyTime(numRaw, 0)
 			tStr, msStr := parseCindyTime(strRaw, 0)
 			if msNum != ms || msStr != ms || !tNum.Equal(tStr) {
 				rt.Fatalf("ms=%d: num=(%v,%d) str=(%v,%d)", ms, tNum, msNum, tStr, msStr)
+			}
+			if _, err := json.Marshal(tNum); err != nil {
+				rt.Fatalf("ms=%d produced non-JSON-marshalable time %v: %v", ms, tNum, err)
 			}
 		}
 	})

@@ -66,7 +66,9 @@ func cindyPersonaSessionID(r cindyDBRow) (sid, transcript string) {
 	return "", ""
 }
 
-const maxCindyEpochMs = 8_640_000_000_000_000
+// maxCindyEpochMs is 9999-12-31T23:59:59.999Z, the upper bound of RFC 3339
+// timestamps accepted by Go's time.Time.MarshalJSON.
+const maxCindyEpochMs = 253_402_300_799_999
 
 func cindyEpochIntMillis(n int64) (int64, bool) {
 	if n <= 0 {
@@ -215,6 +217,7 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 	}
 	var msgs []cindyMessageRow
 	toSeq := 0
+	rewound := 0
 	hasMore := false
 	fromSQLite := false
 	if b.writable() {
@@ -229,7 +232,7 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 		toSeq = len(msgs)
 	} else if b.ep != nil && b.ep.DBPath != "" {
 		fromSQLite = true
-		msgs, toSeq, hasMore, _ = readCindySQLiteMessages(ctx, b.ep.DBPath, cindyID, limit, beforeSeq)
+		msgs, toSeq, rewound, hasMore, _ = readCindySQLiteMessages(ctx, b.ep.DBPath, cindyID, limit, beforeSeq)
 	}
 	items := make([]proto.Item, 0, len(msgs))
 	for i, m := range msgs {
@@ -271,11 +274,15 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 			hasMore = true
 		}
 	}
+	history := "cindy:" + cindyID
+	if rewound > 0 {
+		history = fmt.Sprintf("cindy:%s.r%d", cindyID, rewound)
+	}
 	return agentjson.Object{
 		"items":    items,
 		"to_seq":   toSeq,
 		"has_more": hasMore,
-		"history":  "cindy:" + cindyID,
+		"history":  history,
 	}, nil
 }
 
@@ -351,13 +358,13 @@ func readCindySQLiteSessions(ctx context.Context, dbPath string) ([]cindyDBRow, 
 	return rows, nil
 }
 
-func readCindySQLiteMessages(ctx context.Context, dbPath, sessionID string, limit int, beforeSeq *int) ([]cindyMessageRow, int, bool, error) {
+func readCindySQLiteMessages(ctx context.Context, dbPath, sessionID string, limit int, beforeSeq *int) ([]cindyMessageRow, int, int, bool, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 200
 	}
 	sqlite, err := exec.LookPath("sqlite3")
 	if err != nil || strings.ContainsAny(sessionID, "'\"\x00") {
-		return nil, 0, false, err
+		return nil, 0, 0, false, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -367,36 +374,38 @@ func readCindySQLiteMessages(ctx context.Context, dbPath, sessionID string, limi
 	}
 	q := fmt.Sprintf(`WITH ordered AS (`+
 		`SELECT id, role, COALESCE(content, '') AS content, COALESCE(tool_use_id, '') AS toolUseId, `+
-		`COALESCE(created_at, 0) AS createdAt, `+
+		`COALESCE(created_at, 0) AS createdAt, rewind_at, `+
 		`ROW_NUMBER() OVER (ORDER BY COALESCE(created_at, 0) ASC, rowid ASC) AS seq `+
-		`FROM messages WHERE session_id = '%s' AND rewind_at IS NULL`+
+		`FROM messages WHERE session_id = '%s'`+
 		`), page AS (`+
 		`SELECT id, role, content, toolUseId, createdAt, seq FROM ordered `+
-		`WHERE role IN ('user', 'assistant', 'tool_use', 'tool_result', 'error')%s `+
+		`WHERE rewind_at IS NULL AND role IN ('user', 'assistant', 'tool_use', 'tool_result', 'error')%s `+
 		`ORDER BY seq DESC LIMIT %d`+
 		`) `+
 		`SELECT '' AS id, '__meta__' AS role, '' AS content, '' AS toolUseId, 0 AS createdAt, 0 AS seq, `+
-		`(SELECT COUNT(*) FROM ordered) AS total `+
+		`(SELECT COUNT(*) FROM ordered) AS total, `+
+		`(SELECT COALESCE(SUM(CASE WHEN rewind_at IS NOT NULL THEN 1 ELSE 0 END), 0) FROM ordered) AS rewound `+
 		`UNION ALL `+
-		`SELECT id, role, content, toolUseId, createdAt, seq, 0 AS total FROM page `+
+		`SELECT id, role, content, toolUseId, createdAt, seq, 0 AS total, 0 AS rewound FROM page `+
 		`ORDER BY seq ASC`, sessionID, beforeClause, limit+1)
 	out, err := exec.CommandContext(cctx, sqlite, "-readonly", "-bail", "-json", "-cmd", ".timeout 2000", dbPath, q).Output()
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
-		return nil, 0, false, err
+		return nil, 0, 0, false, err
 	}
 	var rawRows []struct {
 		cindyMessageRow
-		Seq   int `json:"seq"`
-		Total int `json:"total"`
+		Seq     int `json:"seq"`
+		Total   int `json:"total"`
+		Rewound int `json:"rewound"`
 	}
 	if err := json.Unmarshal(out, &rawRows); err != nil {
-		return nil, 0, false, err
+		return nil, 0, 0, false, err
 	}
-	total := 0
+	total, rewound := 0, 0
 	msgs := make([]cindyMessageRow, 0, len(rawRows))
 	for _, r := range rawRows {
 		if r.Seq == 0 && r.Role == "__meta__" {
-			total = r.Total
+			total, rewound = r.Total, r.Rewound
 			continue
 		}
 		row := r.cindyMessageRow
@@ -408,5 +417,5 @@ func readCindySQLiteMessages(ctx context.Context, dbPath, sessionID string, limi
 		hasMore = true
 		msgs = msgs[len(msgs)-limit:]
 	}
-	return msgs, total, hasMore, nil
+	return msgs, total, rewound, hasMore, nil
 }
