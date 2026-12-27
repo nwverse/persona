@@ -152,6 +152,32 @@ func TestClassifyEntryOwn_StrictHealthGuardrailSensitiveCatsRemovedAndHints(t *t
 		t.Fatalf("slimmed guardrail-exempt entry with concrete private hint = %q, want %q", got, PrivacyOwnerLife)
 	}
 
+	// R2-MF-2: ActEdit (e.User.Text / e.Shown()) must be scanned alongside original e.Text; editing back keeps stricter tier.
+	editedToHealth := &Entry{
+		ID: "edit-1", Facet: World, Domain: Work, Text: "daily checklist",
+		User: &UserEdit{Text: "每天早上记录静息心率和血压"},
+	}
+	if got, _ := ClassifyEntryOwn(editedToHealth, 0, nil); got != PrivacyOwnerHealth {
+		t.Fatalf("R2-MF-2 editedToHealth (unsealed) = %q, want %q", got, PrivacyOwnerHealth)
+	}
+	editedToHealth.SealFullTextPrivacyHints()
+	editedToHealth.Text, editedToHealth.User.Text = "", ""
+	if got, _ := ClassifyEntryOwn(editedToHealth, 0, nil); got != PrivacyOwnerHealth {
+		t.Fatalf("R2-MF-2 editedToHealth (sealed+slimmed) = %q, want %q", got, PrivacyOwnerHealth)
+	}
+	editedBackToPlain := &Entry{
+		ID: "edit-2", Facet: World, Domain: Work, Text: "每天早上记录静息心率和血压",
+		User: &UserEdit{Text: "ordinary sprint checklist"},
+	}
+	if got, _ := ClassifyEntryOwn(editedBackToPlain, 0, nil); got != PrivacyOwnerHealth {
+		t.Fatalf("R2-MF-2 editedBackToPlain (stricter of orig/shown) = %q, want %q", got, PrivacyOwnerHealth)
+	}
+	editedBackToPlain.SealFullTextPrivacyHints()
+	editedBackToPlain.Text, editedBackToPlain.User.Text = "", ""
+	if got, _ := ClassifyEntryOwn(editedBackToPlain, 0, nil); got != PrivacyOwnerHealth {
+		t.Fatalf("R2-MF-2 editedBackToPlain (sealed+slimmed) = %q, want %q", got, PrivacyOwnerHealth)
+	}
+
 	// L6: domain=life/health with empty categories + mixed-case/whitespace explicit space map (bug #1).
 	if got, _ := ClassifyEntryOwn(&Entry{ID: "w-l6-1", Facet: World, Domain: Life, Text: "personal errands"}, 1, explicit); got != PrivacyOwnerLife {
 		t.Fatalf("L6 domain=life empty cats = %q, want %q", got, PrivacyOwnerLife)
@@ -241,5 +267,23 @@ func TestResolveDerivedTier_ThreeSources_L2_L5_O4_O5(t *testing.T) {
 	unbackedFactTier, _ := ClassifyPersonExportTiers([]string{"e-work"}, nil, true, lookup)
 	if unbackedFactTier != PrivacyOwnerLife {
 		t.Fatalf("unbackedFact=true FactPrivacyTier = %q, want %q", unbackedFactTier, PrivacyOwnerLife)
+	}
+
+	// §1.5 fail-closed: nil lookup must never return work_or_general (even for user-owned rules or empty factIDs).
+	for _, mode := range []DerivedMode{DerivedStrict, DerivedWorkMethod, DerivedRuleAuto, DerivedRuleUserOwned} {
+		if got, reason, _ := ResolveDerivedTier(PrivacyWorkOrGeneral, "work", mode, []string{"e-work"}, "", "", nil, nil); got != PrivacyOwnerLife || reason != "index_unavailable" {
+			t.Fatalf("nil lookup mode=%d = (%q, %q), want (owner_life, index_unavailable)", mode, got, reason)
+		}
+		if got, _, _ := ResolveDerivedTier(PrivacyOwnerHealth, "cat:health", mode, nil, "", "", nil, nil); got != PrivacyOwnerHealth {
+			t.Fatalf("nil lookup own-health mode=%d = %q, want owner_health", mode, got)
+		}
+	}
+	if got, _, _ := ResolveDerivedTier(PrivacyWorkOrGeneral, "work", DerivedStrict, nil, "cl-1", "lr-h", nil, func(string) (PrivacyTier, SourceKind) {
+		return PrivacyOwnerHealth, SourceNormal
+	}); got != PrivacyOwnerHealth {
+		t.Fatalf("nil lookup with own-health LedgerRef = %q, want owner_health", got)
+	}
+	if ft, pt := ClassifyPersonExportTiers(nil, nil, false, nil); ft != PrivacyOwnerLife || pt != PrivacyOwnerLife {
+		t.Fatalf("ClassifyPersonExportTiers(nil lookup) = (%q, %q), want (owner_life, owner_life)", ft, pt)
 	}
 }

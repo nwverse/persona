@@ -39,7 +39,6 @@ type RefreshOptions struct {
 	SkipModel          bool
 	Force              bool
 	ApplicabilityMerge string
-	RuleLookup         entry.PrivacyLookup
 }
 
 type synthInClaim struct {
@@ -110,19 +109,20 @@ func RefreshWithFingerprint(ctx context.Context, st *store.State, dir string, o 
 		Existing:           existing,
 		RejectedLineages:   o.RejectedLineages,
 		ApplicabilityMerge: o.ApplicabilityMerge,
-		RuleLookup:         o.RuleLookup,
 	})
 
 	needsHydrate := needsQuoteHydration(existing, base)
 	// A portrait saved under another applicability_merge mode keeps guardrail
 	// source spaces differently: it is rebuilt, never returned as is.
 	if existing == nil || existing.PreserveGuardrailOrigin == base.PreserveGuardrailOrigin {
-		reuse := (!o.Force && !needsHydrate && existing != nil && existing.BasisHash == base.BasisHash && (existing.Mode == ModeModel || o.SkipModel || o.Model == nil)) ||
-			(!needsHydrate && existing != nil && existing.Mode == ModeModel && existing.DeterministicBasisHash == base.BasisHash && (o.SkipModel || o.Model == nil))
-		if reuse {
-			if idx := st.PrivacyIndex(); idx != nil {
-				existing, _ = CloneWithPrivacyTiers(existing, idx.Lookup, o.RuleLookup, st.DomainRelabelVersion, idx.Explicit)
+		if !o.Force && !needsHydrate && existing != nil && existing.BasisHash == base.BasisHash {
+			if existing.Mode == ModeModel || o.SkipModel || o.Model == nil {
+				return existing, existingFP, false, nil
 			}
+		}
+		// A model portrait already merged with this very deterministic basis: nothing new to keep.
+		if !needsHydrate && existing != nil && existing.Mode == ModeModel && existing.DeterministicBasisHash == base.BasisHash &&
+			(o.SkipModel || o.Model == nil) {
 			return existing, existingFP, false, nil
 		}
 	}
@@ -149,9 +149,6 @@ func RefreshWithFingerprint(ctx context.Context, st *store.State, dir string, o 
 
 	if out.PreserveGuardrailOrigin != base.PreserveGuardrailOrigin {
 		out.PreserveGuardrailOrigin = base.PreserveGuardrailOrigin // kept from a portrait saved under another mode
-	}
-	if idx := st.PrivacyIndex(); out != base && idx != nil {
-		out, _ = CloneWithPrivacyTiers(out, idx.Lookup, o.RuleLookup, st.DomainRelabelVersion, idx.Explicit)
 	}
 	raw, dev, ino, err := SaveBytes(dir, out)
 	if err != nil {

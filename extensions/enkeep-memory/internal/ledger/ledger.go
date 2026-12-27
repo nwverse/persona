@@ -260,8 +260,7 @@ type LedgerRule struct {
 
 	// v0.7 (omitempty; ignored by 0.6 readers): up to MaxBoundClasses depth-1 classes the rule rests on in place of an
 	// abstract umbrella entry, each checked against the rule's wording on its own (BindClasses).
-	BoundClasses []string          `json:"bound_classes,omitempty"`
-	PrivacyTier  entry.PrivacyTier `json:"-"`
+	BoundClasses []string `json:"bound_classes,omitempty"`
 }
 
 func ComputeRulePrivacyTier(r *LedgerRule, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (entry.PrivacyTier, string) {
@@ -282,11 +281,11 @@ func RulePrivacyLookup(s *State, lookup entry.PrivacyLookup, relabelVer int, exp
 		return nil
 	}
 	return func(id string) (entry.PrivacyTier, entry.SourceKind) {
-		if r := s.Rules[entry.BaseEntryID(id)]; r != nil {
+		if r := s.Resolve(entry.BaseEntryID(id)); r != nil {
 			t, _ := ComputeRulePrivacyTier(r, lookup, relabelVer, explicit)
 			return t, entry.SourceNormal
 		}
-		return entry.PrivacyUnset, entry.SourceMissing
+		return entry.PrivacyOwnerLife, entry.SourceMissing
 	}
 }
 

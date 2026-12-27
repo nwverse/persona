@@ -139,9 +139,8 @@ type Pattern struct {
 	Created         string   `json:"created"`
 	UpdatedAt       string   `json:"updated_at"`
 	// Principle v2 shadow fields (empty under overview_principle_v2=off).
-	ContrastQuoteRef string            `json:"contrast_quote_ref,omitempty"`
-	SubSituations    []string          `json:"sub_situations,omitempty"`
-	PrivacyTier      entry.PrivacyTier `json:"-"`
+	ContrastQuoteRef string   `json:"contrast_quote_ref,omitempty"`
+	SubSituations    []string `json:"sub_situations,omitempty"`
 }
 
 func ComputePatternPrivacyTier(p *Pattern, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (entry.PrivacyTier, string, bool) {
@@ -413,33 +412,6 @@ func (h *Holder) Snapshot() *State {
 	h.snap.RLock()
 	defer h.snap.RUnlock()
 	return h.snap.s
-}
-
-func (h *Holder) SwapPrivacyTiers(lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) bool {
-	if h == nil || lookup == nil {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	prev := h.Snapshot()
-	if prev == nil || len(prev.Patterns) == 0 {
-		return false
-	}
-	cp, changed := *prev, false
-	cp.Patterns = make(map[string]*Pattern, len(prev.Patterns))
-	for id, p := range prev.Patterns {
-		if p != nil {
-			pc := *p
-			pc.PrivacyTier, _, _ = ComputePatternPrivacyTier(p, lookup, relabelVer, explicit)
-			changed, cp.Patterns[id] = changed || pc.PrivacyTier != p.PrivacyTier, &pc
-		}
-	}
-	if changed {
-		h.snap.Lock()
-		h.snap.s = &cp
-		h.snap.Unlock()
-	}
-	return changed
 }
 
 // Update changes a copy of the state with f and, when f says it changed something, enforces

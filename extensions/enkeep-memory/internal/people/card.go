@@ -1818,7 +1818,14 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 	if c.Contact != nil {
 		noteDay(c.Contact.Last)
 	}
-	unbackedAdvice := strings.TrimSpace(c.Advice) != "" && c.AdviceID == ""
+	unbackedFact := strings.TrimSpace(c.Advice) != "" && strings.TrimSpace(c.AdviceID) == ""
+	addFactID := func(id string) {
+		if strings.TrimSpace(id) == "" {
+			unbackedFact = true
+		} else {
+			factIDs = append(factIDs, id)
+		}
+	}
 	if c.AdviceID != "" {
 		addEvID(c.AdviceID)
 		factIDs = append(factIDs, c.AdviceID)
@@ -1845,6 +1852,9 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 		if !slices.Contains(exp.ReportedMentions, entryLine) {
 			exp.ReportedMentions = append(exp.ReportedMentions, entryLine)
 		}
+		if strings.TrimSpace(l.ID) != "" {
+			privateIDs = append(privateIDs, l.ID)
+		}
 	}
 
 	for _, l := range c.Parts[SecFacts] {
@@ -1854,7 +1864,7 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 		if l.Pending {
 			continue
 		}
-		factIDs = append(factIDs, l.ID)
+		addFactID(l.ID)
 		exp.Facts = append(exp.Facts, formatLineWithReported(l.Text, l))
 	}
 	for _, l := range c.Parts[SecCollab] {
@@ -1872,7 +1882,7 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 			}
 			exp.Inferred = append(exp.Inferred, formatLineWithReported(txt+"（仅供参考）", l))
 		} else {
-			factIDs = append(factIDs, l.ID)
+			addFactID(l.ID)
 			exp.Facts = append(exp.Facts, formatLineWithReported(l.Text, l))
 		}
 	}
@@ -1917,7 +1927,7 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 		if l.Commitment == nil || l.Commitment.Done != "" {
 			continue
 		}
-		factIDs = append(factIDs, l.ID)
+		addFactID(l.ID)
 		prefix := "对方答应用户："
 		if l.Direction == "user_owes" {
 			prefix = "用户答应对方："
@@ -1931,9 +1941,7 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 
 	sort.Strings(exp.EvidenceIDs)
 	exp.UpdatedAt = latest
-	if lookup != nil {
-		exp.FactPrivacyTier, exp.PrivatePrivacyTier = entry.ClassifyPersonExportTiers(factIDs, privateIDs, unbackedAdvice, lookup)
-	}
+	exp.FactPrivacyTier, exp.PrivatePrivacyTier = entry.ClassifyPersonExportTiers(factIDs, privateIDs, unbackedFact, lookup)
 	return exp
 }
 

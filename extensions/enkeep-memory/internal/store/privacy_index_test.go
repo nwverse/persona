@@ -150,9 +150,18 @@ func TestPrivacyIndex_GraphClosure_ThreeSources_Cycles_AndHotOverride(t *testing
 		}
 	}
 
-	// Verify 3-source semantics: missing vs tombstone work vs tombstone health.
-	if got, kind := idx.Lookup("does-not-exist"); kind != entry.SourceMissing || got != entry.PrivacyUnset {
-		t.Errorf("Lookup(missing) = (%q, %d), want (unset, SourceMissing)", got, kind)
+	// Verify 3-source semantics: missing/nil/empty fail closed to owner_life, vs tombstone work vs tombstone health.
+	if got, kind := idx.Lookup("does-not-exist"); kind != entry.SourceMissing || got != entry.PrivacyOwnerLife {
+		t.Errorf("Lookup(missing) = (%q, %d), want (owner_life, SourceMissing)", got, kind)
+	}
+	if got, kind := (*PrivacyIndex)(nil).Lookup("any"); kind != entry.SourceMissing || got != entry.PrivacyOwnerLife {
+		t.Errorf("nil PrivacyIndex.Lookup = (%q, %d), want (owner_life, SourceMissing)", got, kind)
+	}
+	if got, kind := (&PrivacyIndex{}).Lookup("any"); kind != entry.SourceMissing || got != entry.PrivacyOwnerLife {
+		t.Errorf("empty PrivacyIndex.Lookup = (%q, %d), want (owner_life, SourceMissing)", got, kind)
+	}
+	if (&State{}).PrivacyLookup() != nil || (&State{privacyIdx: &PrivacyIndex{}}).PrivacyLookup() != nil {
+		t.Errorf("State.PrivacyLookup() must return nil when index is nil or empty")
 	}
 	for _, id := range []string{"wrong-entry", "deleted-entry"} {
 		if got, kind := idx.Lookup(id); kind != entry.SourceTombstone || got != entry.PrivacyWorkOrGeneral {
@@ -436,5 +445,244 @@ func TestPrivacyIndex_Scale83kRealColdSegmentJSONPerformanceAndMemory(t *testing
 	}
 	if residentDelta >= 3<<20 {
 		t.Errorf("resident heap delta = %.2f MiB, want < 3 MiB", float64(residentDelta)/(1<<20))
+	}
+}
+
+func TestPrivacyIndex_DiskCorruption_Staleness_RefreshFailure_AndInMemorySaves(t *testing.T) {
+	dir := t.TempDir()
+	coldDir := filepath.Join(dir, ColdDirName)
+	if err := os.MkdirAll(coldDir, 0o700); err != nil {
+		t.Fatalf("mkdir cold: %v", err)
+	}
+	writeColdSeg := func(gen uint64, entries []*entry.Entry) {
+		var buf bytes.Buffer
+		h := sha256.New()
+		for _, e := range entries {
+			b, err := json.Marshal(e)
+			if err != nil {
+				t.Fatalf("marshal cold: %v", err)
+			}
+			b = append(b, '\n')
+			buf.Write(b)
+			h.Write(b)
+		}
+		segName := fmt.Sprintf("entries-gen-%d.seg", gen)
+		if err := os.WriteFile(filepath.Join(coldDir, segName), buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write seg: %v", err)
+		}
+		man := &ColdManifest{
+			Version:    1,
+			Generation: gen,
+			Segments: []ColdSegment{{
+				Kind: coldKindEntries, File: segName, Records: len(entries),
+				Bytes: int64(buf.Len()), SHA256: hex.EncodeToString(h.Sum(nil)),
+			}},
+		}
+		mb, _ := json.Marshal(man)
+		if err := os.WriteFile(filepath.Join(coldDir, ColdManifestName), mb, 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+	}
+
+	writeColdSeg(1, []*entry.Entry{
+		{ID: "c-health", Facet: entry.World, Domain: entry.Health, Text: "clinic record"},
+		{ID: "c-work", Facet: entry.Workflow, Domain: entry.Work, OriginSpace: "sp-a", Text: "deploy checklist"},
+	})
+	st, err := OpenWithOptions(dir, OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenWithOptions initial: %v", err)
+	}
+	st.NoEvents = true
+	st.S.DomainRelabelVersion = 1
+	st.PutNewEntry(&entry.Entry{ID: "h-work", Facet: entry.Workflow, Domain: entry.Work, Text: "hot work"})
+	if err := st.Save(); err != nil {
+		t.Fatalf("st.Save: %v", err)
+	}
+	if _, err := st.EnsurePrivacyIndex(nil); err != nil {
+		t.Fatalf("EnsurePrivacyIndex: %v", err)
+	}
+	binPath := filepath.Join(dir, PrivacyIndexFilename)
+	goodRaw, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read privacy-index.bin: %v", err)
+	}
+	if _, err := LoadColdPrivacyIndex(dir); err != nil {
+		t.Fatalf("LoadColdPrivacyIndex(good): %v", err)
+	}
+
+	// 1a. Same-length byte flip inside Special (flip T byte 3->1) MUST be rejected by checksum and recomputed on Open.
+	flipped := append([]byte(nil), goodRaw...)
+	flipped[len(flipped)-10] ^= 0x02 // corrupt Special T byte while preserving total file size
+	if err := os.WriteFile(binPath, flipped, 0o600); err != nil {
+		t.Fatalf("write flipped: %v", err)
+	}
+	if _, err := LoadColdPrivacyIndex(dir); err == nil {
+		t.Fatalf("LoadColdPrivacyIndex accepted same-length byte-flipped file")
+	}
+	reopened, err := OpenWithOptions(dir, OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenWithOptions after flip: %v", err)
+	}
+	if got, _ := reopened.S.PrivacyLookup()("c-health"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("after same-length corruption recovery c-health = %q, want owner_health", got)
+	}
+
+	// 1b. Out-of-range SourceKind (K=99 and K=0) WITH valid recomputed checksum MUST be rejected.
+	for _, badK := range []byte{0, 99} {
+		forged := append([]byte(nil), goodRaw...)
+		// Special entry layout: 16B hash + 1B T + 1B K; last byte before 8-byte checksum is Special[0].K (NR==0).
+		forged[len(forged)-9] = badK
+		sum := sha256.Sum256(forged[:len(forged)-8])
+		copy(forged[len(forged)-8:], sum[:8])
+		if err := os.WriteFile(binPath, forged, 0o600); err != nil {
+			t.Fatalf("write badK=%d: %v", badK, err)
+		}
+		if _, err := LoadColdPrivacyIndex(dir); err == nil {
+			t.Fatalf("LoadColdPrivacyIndex accepted invalid SourceKind K=%d", badK)
+		}
+	}
+
+	// 1c. Truncation and unknown format version MUST be rejected and recomputed.
+	if err := os.WriteFile(binPath, goodRaw[:len(goodRaw)-4], 0o600); err != nil {
+		t.Fatalf("write truncated: %v", err)
+	}
+	if _, err := LoadColdPrivacyIndex(dir); err == nil {
+		t.Fatalf("LoadColdPrivacyIndex accepted truncated file")
+	}
+	badVer := append([]byte(nil), goodRaw...)
+	badVer[4] = 99 // Ver little-endian low byte
+	vsum := sha256.Sum256(badVer[:len(badVer)-8])
+	copy(badVer[len(badVer)-8:], vsum[:8])
+	if err := os.WriteFile(binPath, badVer, 0o600); err != nil {
+		t.Fatalf("write badVer: %v", err)
+	}
+	if _, err := LoadColdPrivacyIndex(dir); err == nil {
+		t.Fatalf("LoadColdPrivacyIndex accepted unknown version")
+	}
+
+	// 1d. Stale ColdGeneration / RelabelVersion / SpaceDomainsHash triggers recompute.
+	if err := os.WriteFile(binPath, goodRaw, 0o600); err != nil {
+		t.Fatalf("restore goodRaw: %v", err)
+	}
+	writeColdSeg(2, []*entry.Entry{
+		{ID: "c-health", Facet: entry.World, Domain: entry.Health, Text: "clinic record"},
+		{ID: "c-work", Facet: entry.Workflow, Domain: entry.Life, OriginSpace: "sp-a", Text: "now life"},
+	})
+	stGen2, err := OpenWithOptions(dir, OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenWithOptions gen2: %v", err)
+	}
+	if got, _ := stGen2.S.PrivacyLookup()("c-work"); got != entry.PrivacyOwnerLife {
+		t.Fatalf("after ColdGeneration bump c-work = %q, want owner_life", got)
+	}
+	if _, err := stGen2.EnsurePrivacyIndex(map[string]string{"sp-a": entry.Health}); err != nil {
+		t.Fatalf("EnsurePrivacyIndex explicit health: %v", err)
+	}
+	if got, _ := stGen2.S.PrivacyLookup()("c-work"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("after SpaceDomainsHash change c-work = %q, want owner_health", got)
+	}
+
+	// 1e. Refresh failure MUST clear s.S.privacyIdx (fail-closed) instead of keeping stale index.
+	stFail := &Store{
+		S: &State{
+			DomainRelabelVersion: 1,
+			Entries:              map[string]*entry.Entry{"h-work": {ID: "h-work", Facet: entry.Workflow, Domain: entry.Work}},
+			coldStore:            &stubColdStore{gen: 10, entries: []*entry.Entry{{ID: "c-1", Facet: entry.World, Domain: entry.Work}}},
+		},
+	}
+	if err := stFail.refreshPrivacyIndexLocked(); err != nil || stFail.S.PrivacyIndex() == nil {
+		t.Fatalf("initial refresh failed: err=%v idx=%v", err, stFail.S.PrivacyIndex())
+	}
+	stFail.S.coldStore = &stubColdStore{
+		gen: 11,
+		stream: func(func(*entry.Entry) error) error {
+			return fmt.Errorf("injected cold read error")
+		},
+	}
+	if err := stFail.refreshPrivacyIndexLocked(); err == nil {
+		t.Fatalf("expected refreshPrivacyIndexLocked error on cold failure")
+	}
+	if stFail.S.PrivacyIndex() != nil || stFail.S.PrivacyLookup() != nil {
+		t.Fatalf("refresh failure left stale privacyIdx non-nil (must fail closed)")
+	}
+	if got, kind := stFail.S.PrivacyIndex().Lookup("h-work"); got != entry.PrivacyOwnerLife || kind != entry.SourceMissing {
+		t.Fatalf("nil privacyIdx Lookup = (%q, %d), want (owner_life, SourceMissing)", got, kind)
+	}
+
+	// Non-must-fix #2: In-memory store (Dir == "") refreshes privacy index on PrepareDetachedSave & SaveHotStateOnly.
+	memSt, err := Open("")
+	if err != nil {
+		t.Fatalf("Open memory store: %v", err)
+	}
+	memSt.PutNewEntry(&entry.Entry{ID: "m-1", Facet: entry.Workflow, Domain: entry.Work, Text: "mem work"})
+	if snap, err := memSt.PrepareDetachedSave(); err != nil || snap != nil {
+		t.Fatalf("PrepareDetachedSave mem = (%v, %v), want (nil, nil)", snap, err)
+	}
+	if got, _ := memSt.S.PrivacyLookup()("m-1"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("in-memory PrepareDetachedSave m-1 = %q, want work_or_general", got)
+	}
+	memSt.MutateEntry("m-1").Domain = entry.Health
+	if saved, err := memSt.SaveHotStateOnly(); err != nil || !saved {
+		t.Fatalf("SaveHotStateOnly mem = (%v, %v), want (true, nil)", saved, err)
+	}
+	if got, _ := memSt.S.PrivacyLookup()("m-1"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("in-memory SaveHotStateOnly m-1 = %q, want owner_health", got)
+	}
+}
+
+func TestStorePrivacyIndex_PostSaveDehydrateServeParity(t *testing.T) {
+	dir := buildLazyTestSplitStore(t, nil)
+	slimSt, err := OpenWithOptions(dir, OpenOptions{
+		LazyEvidence: true, LazyLedgers: true, LazyMemberSummary: true, SlimServeEntries: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions slim: %v", err)
+	}
+	slimSt.NoEvents = true
+	slimSt.S.DomainRelabelVersion = 0
+	slimSt.PutNewEntry(&entry.Entry{
+		ID: "e-orig-health", Facet: entry.Tools, Domain: entry.Work,
+		Text: "sync worker", Why: "never drop blood pressure readings",
+	})
+	slimSt.PutNewEntry(&entry.Entry{
+		ID: "e-user-edit-health", Facet: entry.Workflow, Domain: entry.Work,
+		Text: "ordinary checklist", User: &entry.UserEdit{Text: "每天记录静息心率和血氧"},
+		Why: "stale sensor cache",
+	})
+	slimSt.PutNewEntry(&entry.Entry{
+		ID: "e-guardrail-concrete", Facet: entry.Interaction, Domain: entry.Work,
+		GuardrailExempt: true, Categories: []entry.Category{{Name: entry.CatFinance, By: entry.ByModel}},
+		Text: "my salary mortgage figure stays private", Why: "personal finance context",
+	})
+	slimSt.PutNewEntry(&entry.Entry{
+		ID: "e-work-plain", Facet: entry.Workflow, Domain: entry.Work,
+		Text: "run unit tests before merge", Why: "catch regressions early",
+	})
+	if err := slimSt.Save(); err != nil {
+		t.Fatalf("slimSt.Save: %v", err)
+	}
+	// Post-save dehydration strips Why on split-sidecar entries while preserving sealed privacy hints.
+	if slimSt.S.Entries["e-orig-health"].Why != "" {
+		t.Fatalf("expected post-save serve dehydration to strip Why, got %q", slimSt.S.Entries["e-orig-health"].Why)
+	}
+	if slimSt.S.Entries["e-user-edit-health"].Why != "" {
+		t.Fatalf("expected post-save serve dehydration to strip Why on e-user-edit-health, got %q", slimSt.S.Entries["e-user-edit-health"].Why)
+	}
+	fullSt, err := OpenWithOptions(dir, OpenOptions{SlimServeEntries: false})
+	if err != nil {
+		t.Fatalf("OpenWithOptions full: %v", err)
+	}
+	want := map[string]entry.PrivacyTier{
+		"e-orig-health":        entry.PrivacyOwnerHealth,
+		"e-user-edit-health":   entry.PrivacyOwnerHealth,
+		"e-guardrail-concrete": entry.PrivacyOwnerLife,
+		"e-work-plain":         entry.PrivacyWorkOrGeneral,
+	}
+	for id, w := range want {
+		stTier, stKind := slimSt.S.PrivacyLookup()(id)
+		ftTier, ftKind := fullSt.S.PrivacyLookup()(id)
+		if stTier != w || stTier != ftTier || stKind != ftKind {
+			t.Errorf("%s: slim=(%q,%d) full=(%q,%d) want=%q", id, stTier, stKind, ftTier, ftKind, w)
+		}
 	}
 }

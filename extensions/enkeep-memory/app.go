@@ -495,7 +495,6 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		a.seedPortraitAtStart(st.S, st.Dir)
 	}
 	a.openWirePlaces(st.Dir, st.S)
-	a.syncDerivedPrivacyTiers(st.S)
 	if !claimsRecovered && (a.readOnly || a.startupSidecarsFresh(st.Dir)) {
 		a.markNextPublishStartup()
 	}
@@ -3395,7 +3394,6 @@ func (a *app) seedPortraitAtStart(st *store.State, dir string) {
 		LedgerItems:        a.ledgerResidentItems(st),
 		RejectedLineages:   a.sharedRejectedLineages(),
 		ApplicabilityMerge: a.applicabilityMergeMode(),
-		RuleLookup:         a.rulePrivacyLookup(st, a.ledgerSnapshot()),
 	})
 	if pt.ConfirmedCount > 0 || pt.ProposedCount > 0 || pt.SensitiveCount > 0 || pt.BioOverview != "" {
 		if err := a.saveAndSetPortrait(dir, pt, true); err != nil {
@@ -3426,7 +3424,6 @@ func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool)
 			log.Printf("enkeep-memory: portrait shadow snapshot not written: %v", serr)
 		}
 	}
-	pt = a.withPortraitPrivacyTiers(pt)
 	a.swapPortraitLocked(pt, dir, fp, hasFP)
 	a.portraitIOMu.Unlock()
 	if notify {
@@ -3648,7 +3645,7 @@ func (a *app) reloadPortraitFromDiskLocked(dir string) bool {
 		log.Printf("enkeep-memory: portrait reload: %v", perr)
 		return false
 	}
-	return a.commitPortraitIfSeqLocked(startSeq, a.withPortraitPrivacyTiers(pt), dir, fp, true)
+	return a.commitPortraitIfSeqLocked(startSeq, pt, dir, fp, true)
 }
 
 func (a *app) portraitLoadedSnapshot() *portrait.Portrait {
@@ -3806,7 +3803,6 @@ func (a *app) portraitSnapshot(st *store.State) *portrait.Portrait {
 		LedgerItems:        a.ledgerResidentItems(st),
 		RejectedLineages:   a.sharedRejectedLineages(),
 		ApplicabilityMerge: a.applicabilityMergeMode(),
-		RuleLookup:         a.rulePrivacyLookup(st, a.ledgerSnapshot()),
 	})
 }
 
@@ -3877,7 +3873,6 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 		RejectedLineages:   a.sharedRejectedLineages(),
 		SkipModel:          true,
 		ApplicabilityMerge: appMerge,
-		RuleLookup:         a.rulePrivacyLookup(st, ledSnap),
 	})
 	if err != nil {
 		a.portraitIOMu.Unlock()

@@ -136,10 +136,14 @@ func IsHealthTag(s string) bool {
 	return low != "" && slices.ContainsFunc(healthTags, func(kw string) bool { return strings.Contains(low, kw) })
 }
 
+func (e *Entry) privacyScanTexts() []string {
+	return []string{e.Text, e.Shown(), e.Situation, e.Choice, e.Why, e.Object, e.Pitfall, e.Fix}
+}
+
 func (e *Entry) SealFullTextPrivacyHints() {
 	if e != nil {
 		e.privacyHints = privHintSealed
-		if slices.ContainsFunc([]string{e.Text, e.Situation, e.Choice, e.Why, e.Object, e.Pitfall, e.Fix}, MatchesLegacyHealthText) {
+		if slices.ContainsFunc(e.privacyScanTexts(), MatchesLegacyHealthText) {
 			e.privacyHints |= privHintLegacyHealth
 		}
 		if IsGuardrailExempt(e) && !CanExemptGuardrailTexts(e.PayloadTexts()...) {
@@ -201,7 +205,7 @@ func ClassifyEntryOwn(e *Entry, relabelVer int, explicit map[string]string) (Pri
 	}
 	addCat(e.Sensitive, false)
 	if !sealed {
-		texts = []string{e.Text, e.Situation, e.Choice, e.Why, e.Object, e.Pitfall, e.Fix}
+		texts = e.privacyScanTexts()
 	}
 	tier, reason := ClassifyOwnMeta(e.Domain, "", e.OriginSpace, cats, explicit, exempt, relabelVer, texts...)
 	if relabelVer < 1 && !exempt && tier != PrivacyOwnerHealth && (e.privacyHints&privHintLegacyHealth != 0) {
@@ -246,14 +250,14 @@ func ResolveDerivedTier(own PrivacyTier, ownReason string, mode DerivedMode, ids
 			record(rt, rk)
 		}
 	}
+	if lookup == nil {
+		return MaxPrivacyTier(own, PrivacyOwnerLife), "index_unavailable", false
+	}
 	usable := 0
 	for _, raw := range ids {
 		if id := BaseEntryID(raw); id != "" && !strings.HasPrefix(id, "syn:") && id != skipA && id != skipB {
-			if usable++; lookup != nil {
-				record(lookup(id))
-			} else {
-				hasMissing = true
-			}
+			usable++
+			record(lookup(id))
 		}
 	}
 	switch {
@@ -280,6 +284,9 @@ func ResolveDerivedTier(own PrivacyTier, ownReason string, mode DerivedMode, ids
 }
 
 func ClassifyPersonExportTiers(factIDs, privateIDs []string, unbackedFact bool, lookup PrivacyLookup) (PrivacyTier, PrivacyTier) {
+	if lookup == nil {
+		return PrivacyOwnerLife, PrivacyOwnerLife
+	}
 	agg := func(base PrivacyTier, ids []string) PrivacyTier {
 		if len(ids) > 0 {
 			base, _, _ = ResolveDerivedTier(base, string(base), DerivedStrict, ids, "", "", lookup, nil)

@@ -53,34 +53,14 @@ func TestOverviewPrivacyTier_O2_CoveredIDs_PolesRejected_AndImmutableSwap(t *tes
 		}
 	}
 
-	// Immutable SwapPrivacyTiers: never mutates previous snapshot pointer, skips no-op, omits JSON field.
-	dir := t.TempDir()
-	h, err := Open(dir)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
+	// Fail-closed when lookup is nil (index unavailable) and JSON omits any privacy tier field.
+	if got, _, _ := ComputePatternPrivacyTier(&Pattern{ID: "ov:nil", Facet: string(entry.Workflow), EvidenceIDs: []string{"cold-work"}}, nil, 1, nil); got != entry.PrivacyOwnerLife {
+		t.Fatalf("nil lookup pattern = %q, want owner_life", got)
 	}
-	if err := h.Update(func(s *State) (bool, error) {
-		s.Patterns["ov:swap"] = &Pattern{ID: "ov:swap", Facet: string(entry.Workflow), Lifecycle: Core, EvidenceIDs: []string{"cold-work"}, Text: "verify"}
-		return true, nil
-	}); err != nil {
-		t.Fatalf("Update: %v", err)
+	if got, _, _ := ComputePatternPrivacyTier(&Pattern{ID: "ov:nil-h", Facet: string(entry.Workflow), Categories: []string{"health"}}, nil, 1, nil); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("nil lookup own-health pattern = %q, want owner_health", got)
 	}
-	snap0 := h.Snapshot()
-	oldPtr := snap0.Patterns["ov:swap"]
-	if !h.SwapPrivacyTiers(lookup, 1, nil) {
-		t.Fatalf("first SwapPrivacyTiers expected changed=true")
-	}
-	if oldPtr.PrivacyTier != entry.PrivacyUnset {
-		t.Fatalf("SwapPrivacyTiers mutated previous snapshot pattern in place!")
-	}
-	snap1 := h.Snapshot()
-	if snap1 == snap0 || snap1.Patterns["ov:swap"].PrivacyTier != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("snap1 tier = %q, want work_or_general", snap1.Patterns["ov:swap"].PrivacyTier)
-	}
-	if h.SwapPrivacyTiers(lookup, 1, nil) || h.Snapshot() != snap1 {
-		t.Fatalf("no-op SwapPrivacyTiers must return false and preserve snapshot pointer")
-	}
-	raw, err := json.Marshal(snap1.Patterns["ov:swap"])
+	raw, err := json.Marshal(&Pattern{ID: "ov:json", Facet: string(entry.Workflow), Lifecycle: Core, EvidenceIDs: []string{"cold-work"}, Text: "verify"})
 	if err != nil {
 		t.Fatalf("json.Marshal: %v", err)
 	}

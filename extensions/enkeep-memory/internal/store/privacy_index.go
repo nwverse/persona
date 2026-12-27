@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -92,7 +93,7 @@ func (c *ColdPrivacyIndex) Save(dir string) error {
 		return nil
 	}
 	var buf bytes.Buffer
-	buf.Grow(40 + len(c.SpaceDomainsHash) + (len(c.Known)+len(c.RelMembers))*16 + len(c.Special)*18 + len(c.RelNodes)*41)
+	buf.Grow(48 + len(c.SpaceDomainsHash) + (len(c.Known)+len(c.RelMembers))*16 + len(c.Special)*18 + len(c.RelNodes)*41)
 	_ = binary.Write(&buf, binary.LittleEndian, coldBinHdr{[4]byte{'E', 'K', 'P', 'I'}, uint32(c.Version), uint32(c.RelabelVersion), uint32(len(c.SpaceDomainsHash)), uint32(len(c.Known)), uint32(len(c.RelMembers)), uint32(len(c.Special)), uint32(len(c.RelNodes)), c.ColdGeneration})
 	buf.WriteString(c.SpaceDomainsHash)
 	for _, hs := range [][]idHash128{c.Known, c.RelMembers} {
@@ -102,6 +103,8 @@ func (c *ColdPrivacyIndex) Save(dir string) error {
 	}
 	_ = binary.Write(&buf, binary.LittleEndian, c.Special)
 	_ = binary.Write(&buf, binary.LittleEndian, c.RelNodes)
+	sum := sha256.Sum256(buf.Bytes())
+	buf.Write(sum[:8])
 	return writeAtomic(filepath.Join(dir, PrivacyIndexFilename), buf.Bytes())
 }
 func LoadColdPrivacyIndex(dir string) (*ColdPrivacyIndex, error) {
@@ -110,19 +113,26 @@ func LoadColdPrivacyIndex(dir string) (*ColdPrivacyIndex, error) {
 		return nil, err
 	}
 	var h coldBinHdr
-	if len(raw) < 40 || binary.Read(bytes.NewReader(raw[:40]), binary.LittleEndian, &h) != nil || string(h.Magic[:]) != "EKPI" || int(h.Ver) != PrivacyIndexVersion || 40+uint64(h.FPLen)+(uint64(h.NK)+uint64(h.NM))*16+uint64(h.NS)*18+uint64(h.NR)*41 != uint64(len(raw)) {
+	if len(raw) < 48 {
 		return nil, fmt.Errorf("invalid cold privacy index")
 	}
-	c := &ColdPrivacyIndex{Version: PrivacyIndexVersion, RelabelVersion: int(int32(h.RV)), ColdGeneration: h.Gen, SpaceDomainsHash: string(raw[40 : 40+h.FPLen]), Known: make([]idHash128, h.NK), RelMembers: make([]idHash128, h.NM), Special: make([]hashEntry, h.NS), RelNodes: make([]coldRelNode, h.NR)}
+	payload, sum := raw[:len(raw)-8], raw[len(raw)-8:]
+	want := sha256.Sum256(payload)
+	if !bytes.Equal(sum, want[:8]) || binary.Read(bytes.NewReader(payload[:40]), binary.LittleEndian, &h) != nil || string(h.Magic[:]) != "EKPI" || int(h.Ver) != PrivacyIndexVersion || 40+uint64(h.FPLen)+(uint64(h.NK)+uint64(h.NM))*16+uint64(h.NS)*18+uint64(h.NR)*41 != uint64(len(payload)) {
+		return nil, fmt.Errorf("invalid cold privacy index")
+	}
+	c := &ColdPrivacyIndex{Version: PrivacyIndexVersion, RelabelVersion: int(int32(h.RV)), ColdGeneration: h.Gen, SpaceDomainsHash: string(payload[40 : 40+h.FPLen]), Known: make([]idHash128, h.NK), RelMembers: make([]idHash128, h.NM), Special: make([]hashEntry, h.NS), RelNodes: make([]coldRelNode, h.NR)}
 	o := int(40 + h.FPLen)
 	for _, hs := range [][]idHash128{c.Known, c.RelMembers} {
 		for i := range hs {
-			o += copy(hs[i][:], raw[o:o+16])
+			o += copy(hs[i][:], payload[o:o+16])
 		}
 	}
-	r := bytes.NewReader(raw[o:])
+	r := bytes.NewReader(payload[o:])
 	if binary.Read(r, binary.LittleEndian, c.Special) != nil || binary.Read(r, binary.LittleEndian, c.RelNodes) != nil ||
-		slices.ContainsFunc(c.Special, func(s hashEntry) bool { return s.T >= 4 }) ||
+		slices.ContainsFunc(c.Special, func(s hashEntry) bool {
+			return s.T >= 4 || (s.K != byte(entry.SourceNormal) && s.K != byte(entry.SourceTombstone))
+		}) ||
 		slices.ContainsFunc(c.RelNodes, func(n coldRelNode) bool { return uint64(n.Start)+uint64(n.Len) > uint64(h.NM) }) {
 		return nil, fmt.Errorf("corrupt cold privacy index")
 	}
@@ -205,6 +215,9 @@ type privRelNode struct {
 	members   []idHash128
 }
 
+func (idx *PrivacyIndex) Empty() bool {
+	return idx == nil || (len(idx.hotKnown) == 0 && len(idx.special) == 0 && (idx.cold == nil || (len(idx.cold.Known) == 0 && len(idx.cold.Special) == 0)))
+}
 func (idx *PrivacyIndex) lookupHash(h idHash128) (entry.PrivacyTier, entry.SourceKind) {
 	if tk, ok := idx.special[h]; ok {
 		return tk.T, tk.K
@@ -212,13 +225,13 @@ func (idx *PrivacyIndex) lookupHash(h idHash128) (entry.PrivacyTier, entry.Sourc
 	if hasSortedHash(idx.hotKnown, h) || (idx.cold != nil && hasSortedHash(idx.cold.Known, h)) {
 		return entry.PrivacyWorkOrGeneral, entry.SourceNormal
 	}
-	return entry.PrivacyUnset, entry.SourceMissing
+	return entry.PrivacyOwnerLife, entry.SourceMissing
 }
 func (idx *PrivacyIndex) Lookup(rawID string) (entry.PrivacyTier, entry.SourceKind) {
-	if id := entry.BaseEntryID(rawID); idx != nil && id != "" {
+	if id := entry.BaseEntryID(rawID); !idx.Empty() && id != "" {
 		return idx.lookupHash(hashEntryID(id))
 	}
-	return entry.PrivacyUnset, entry.SourceMissing
+	return entry.PrivacyOwnerLife, entry.SourceMissing
 }
 
 func BuildPrivacyIndexFromCold(st *State, cold *ColdPrivacyIndex, explicit map[string]string) *PrivacyIndex {
@@ -369,6 +382,9 @@ func (s *Store) refreshPrivacyIndexLocked() error {
 		if loaded, err := LoadColdPrivacyIndex(s.Dir); s.Dir != "" && err == nil && loaded.Matches(rv, cg, fp) {
 			s.coldPrivacyIdx = loaded
 		} else if built, err := BuildColdPrivacyIndex(s.S, exp); err != nil {
+			s.coldPrivacyIdx = nil
+			s.S.privacyIdx = nil
+			log.Printf("enkeep-memory: privacy index refresh failed: %v", err)
 			return err
 		} else {
 			s.coldPrivacyIdx = built

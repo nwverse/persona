@@ -6,9 +6,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-func TestLedgerPrivacyTier_L2_O4_BoundClasses_Guardrail_AndImmutableSwap(t *testing.T) {
+func TestLedgerPrivacyTier_L2_O4_BoundClasses_Guardrail_AndReadTimeExport(t *testing.T) {
 	type rec struct {
 		t entry.PrivacyTier
 		k entry.SourceKind
@@ -23,7 +24,7 @@ func TestLedgerPrivacyTier_L2_O4_BoundClasses_Guardrail_AndImmutableSwap(t *test
 		if r, ok := recs[id]; ok {
 			return r.t, r.k
 		}
-		return entry.PrivacyUnset, entry.SourceMissing
+		return entry.PrivacyOwnerLife, entry.SourceMissing
 	}
 
 	cases := []struct {
@@ -53,45 +54,80 @@ func TestLedgerPrivacyTier_L2_O4_BoundClasses_Guardrail_AndImmutableSwap(t *test
 		}
 	}
 
-	// Immutable SwapPrivacyTiers: must not mutate old snapshot, skips swap when unchanged, swaps on change, omits JSON field.
-	dir := t.TempDir()
-	h, err := Open(dir)
+	// Non-must-fix #1: RulePrivacyLookup follows MergedInto via State.Resolve.
+	ls := NewState()
+	ls.Rules["lr-old"] = &LedgerRule{ID: "lr-old", Status: StatusRetired, Origin: "extracted", MergedInto: "lr-target", EvidenceIDs: []string{"e-work"}, Text: "old shell"}
+	ls.Rules["lr-target"] = &LedgerRule{ID: "lr-target", Status: StatusActive, Origin: "extracted", EvidenceIDs: []string{"e-work", "e-health"}, Text: "canonical target"}
+	rl := RulePrivacyLookup(ls, lookup, 1, nil)
+	if got, rk := rl("lr-old"); rk != entry.SourceNormal || got != entry.PrivacyOwnerHealth {
+		t.Fatalf("RulePrivacyLookup(merged lr-old) = (%q, %d), want (owner_health, SourceNormal)", got, rk)
+	}
+	if got, rk := rl("lr-absent"); rk != entry.SourceMissing || got != entry.PrivacyOwnerLife {
+		t.Fatalf("RulePrivacyLookup(missing) = (%q, %d), want (owner_life, SourceMissing)", got, rk)
+	}
+
+	// Group 3: ResidentItems / toResidentItemWithBatch computes PrivacyTier on read from State.PrivacyIndex()
+	// and fails closed to owner_life when index is nil or empty (never work_or_general or unset).
+	st, err := store.Open(t.TempDir())
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("store.Open: %v", err)
 	}
-	if err := h.Update(func(s *State) (bool, error) {
-		s.Rules["lr-swap"] = &LedgerRule{ID: "lr-swap", Status: StatusActive, Origin: "extracted", EvidenceIDs: []string{"e-work"}, Text: "check outputs"}
-		return true, nil
-	}); err != nil {
-		t.Fatalf("Update: %v", err)
+	st.S.DomainRelabelVersion = 1
+	st.PutNewEntry(&entry.Entry{
+		ID: "e-w", Facet: entry.Workflow, Grain: entry.Action, Status: entry.Stable, Domain: entry.Work,
+		Text: "run targeted checks before commit", Count: 3, Last: "2026-12-20",
+		Evidence: []entry.Evidence{{Source: entry.SrcAssistant, Ref: "c/1", Day: "2026-12-20", Who: entry.WhoSelf, Quote: "check first"}},
+	})
+	st.PutNewEntry(&entry.Entry{
+		ID: "e-h", Facet: entry.World, Grain: entry.Action, Status: entry.Stable, Domain: entry.Health,
+		Text: "annual blood pressure review", Count: 2, Last: "2026-12-20",
+	})
+	if err := st.Save(); err != nil {
+		t.Fatalf("st.Save: %v", err)
 	}
-	snap0 := h.Snapshot()
-	oldRulePtr := snap0.Rules["lr-swap"]
-	if oldRulePtr.PrivacyTier != entry.PrivacyUnset {
-		t.Fatalf("initial rule PrivacyTier = %q, want unset", oldRulePtr.PrivacyTier)
+
+	expState := NewState()
+	expState.Rules["lr-res-work"] = &LedgerRule{
+		ID: "lr-res-work", Kind: entry.LedgerKindGuardrail, Status: StatusHard, Origin: "extracted",
+		ConfirmedBy: "user", EvidenceIDs: []string{"e-w"}, EvidenceCount: 3, LastEvidenceAt: "2026-12-20",
+		Text: "always run checks before commit",
 	}
-	if !h.SwapPrivacyTiers(lookup, 1, nil) {
-		t.Fatalf("first SwapPrivacyTiers expected changed=true")
+	expState.Rules["lr-res-health"] = &LedgerRule{
+		ID: "lr-res-health", Kind: entry.LedgerKindGuardrail, Status: StatusHard, Origin: "extracted",
+		ConfirmedBy: "user", EvidenceIDs: []string{"e-w", "e-h"}, EvidenceCount: 3, LastEvidenceAt: "2026-12-20",
+		Text: "track recovery rhythm carefully",
 	}
-	if oldRulePtr.PrivacyTier != entry.PrivacyUnset {
-		t.Fatalf("SwapPrivacyTiers mutated previous snapshot rule in place!")
+	items := expState.ExportResidentWithPolicy(st.S, "2026-12-26", DefaultPolicy())
+	byID := map[string]entry.ResidentLedgerItem{}
+	for _, it := range items {
+		byID[it.ID] = it
 	}
-	snap1 := h.Snapshot()
-	if snap1 == snap0 || snap1.Rules["lr-swap"].PrivacyTier != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("snap1 rule tier = %q, want work_or_general on new snapshot", snap1.Rules["lr-swap"].PrivacyTier)
+	if byID["lr-res-work"].PrivacyTier != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("ResidentLedgerItem lr-res-work = %q, want work_or_general", byID["lr-res-work"].PrivacyTier)
 	}
-	if h.SwapPrivacyTiers(lookup, 1, nil) {
-		t.Fatalf("second identical SwapPrivacyTiers expected changed=false")
+	if byID["lr-res-health"].PrivacyTier != entry.PrivacyOwnerHealth {
+		t.Fatalf("ResidentLedgerItem lr-res-health = %q, want owner_health", byID["lr-res-health"].PrivacyTier)
 	}
-	if h.Snapshot() != snap1 {
-		t.Fatalf("no-op SwapPrivacyTiers must keep identical snapshot pointer")
-	}
-	// JSON serialization must omit PrivacyTier completely.
-	raw, err := json.Marshal(snap1.Rules["lr-swap"])
+	raw, err := json.Marshal(byID["lr-res-work"])
 	if err != nil {
 		t.Fatalf("json.Marshal: %v", err)
 	}
 	if strings.Contains(string(raw), "privacy_tier") || strings.Contains(string(raw), "PrivacyTier") {
-		t.Fatalf("LedgerRule JSON must not contain PrivacyTier: %s", string(raw))
+		t.Fatalf("ResidentLedgerItem JSON must not contain PrivacyTier: %s", string(raw))
+	}
+
+	// Fail-closed when State has nil PrivacyIndex or empty PrivacyIndex (even for user-confirmed rule).
+	nilIdxState := &store.State{DomainRelabelVersion: 1, Entries: st.S.Entries}
+	for _, it := range expState.ExportResidentWithPolicy(nilIdxState, "2026-12-26", DefaultPolicy()) {
+		if it.PrivacyTier != entry.PrivacyOwnerLife {
+			t.Fatalf("nil-index ResidentLedgerItem %s = %q, want owner_life", it.ID, it.PrivacyTier)
+		}
+	}
+	emptySt, _ := store.Open("")
+	_ = emptySt.Save()
+	for _, it := range expState.ExportResidentWithPolicy(emptySt.S, "2026-12-26", DefaultPolicy()) {
+		if it.PrivacyTier != entry.PrivacyOwnerLife {
+			t.Fatalf("empty-index ResidentLedgerItem %s = %q, want owner_life", it.ID, it.PrivacyTier)
+		}
 	}
 }

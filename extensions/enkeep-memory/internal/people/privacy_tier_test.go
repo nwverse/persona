@@ -43,6 +43,9 @@ func TestExportPersonPortraitWithPrivacy_O5_Commitments_Pending_UnbackedAdvice(t
 	}
 
 	base := ExportPersonPortrait(card, "en")
+	if base.FactPrivacyTier != entry.PrivacyOwnerLife || base.PrivatePrivacyTier != entry.PrivacyOwnerLife {
+		t.Fatalf("nil-lookup ExportPersonPortrait = (%q, %q), want (owner_life, owner_life)", base.FactPrivacyTier, base.PrivatePrivacyTier)
+	}
 	got := ExportPersonPortraitWithPrivacy(card, "en", lookup)
 
 	// O5 + Bug #3: pending fact and completed commitment do NOT taint FactPrivacyTier; PrivatePrivacyTier gets health.
@@ -54,10 +57,11 @@ func TestExportPersonPortraitWithPrivacy_O5_Commitments_Pending_UnbackedAdvice(t
 	}
 
 	// Clearing json:"-" tier fields leaves struct identical (including EvidenceIDs!) to ExportPersonPortrait.
-	gotCopy := got
+	gotCopy, baseCopy := got, base
 	gotCopy.FactPrivacyTier, gotCopy.PrivatePrivacyTier = "", ""
-	if !reflect.DeepEqual(gotCopy, base) {
-		t.Fatalf("ExportPersonPortraitWithPrivacy altered export fields:\n got=%+v\nwant=%+v", gotCopy, base)
+	baseCopy.FactPrivacyTier, baseCopy.PrivatePrivacyTier = "", ""
+	if !reflect.DeepEqual(gotCopy, baseCopy) {
+		t.Fatalf("ExportPersonPortraitWithPrivacy altered export fields:\n got=%+v\nwant=%+v", gotCopy, baseCopy)
 	}
 	raw, err := json.Marshal(got)
 	if err != nil {
@@ -104,5 +108,68 @@ func TestExportPersonPortraitWithPrivacy_O5_Commitments_Pending_UnbackedAdvice(t
 	}
 	if gotWork := ExportPersonPortraitWithPrivacy(workOnlyCard, "en", lookup); gotWork.FactPrivacyTier != entry.PrivacyWorkOrGeneral || gotWork.PrivatePrivacyTier != entry.PrivacyOwnerLife {
 		t.Fatalf("workOnlyCard tiers = (%q, %q), want (work_or_general, owner_life)", gotWork.FactPrivacyTier, gotWork.PrivatePrivacyTier)
+	}
+
+	// Group 4 + R2-MF-3: PortraitSummaryID health elevates PrivatePrivacyTier while Facts stay work.
+	summaryHealthCard := &Card{
+		Person:            "person:sum-health",
+		Name:              "Riley",
+		PortraitSummaryID: "p-health-inf",
+		Parts: map[string][]Line{
+			SecFacts: {{ID: "p-work-fact", Text: "Backend engineer", Last: "2026-12-20"}},
+		},
+	}
+	if got := ExportPersonPortraitWithPrivacy(summaryHealthCard, "en", lookup); got.FactPrivacyTier != entry.PrivacyWorkOrGeneral || got.PrivatePrivacyTier != entry.PrivacyOwnerHealth {
+		t.Fatalf("PortraitSummaryID health tiers = (%q, %q), want (work_or_general, owner_health)", got.FactPrivacyTier, got.PrivatePrivacyTier)
+	}
+
+	// R2-MF-3: Pending reported fact written into ReportedMentions must elevate PrivatePrivacyTier to health.
+	pendingReportedCard := &Card{
+		Person: "person:pend-rep",
+		Name:   "Casey",
+		Parts: map[string][]Line{
+			SecFacts: {
+				{ID: "p-work-fact", Text: "Tech lead", Last: "2026-12-20"},
+				{ID: "p-health-inf", Text: "Hospital visit rumor", Last: "2026-12-20", Pending: true, Reported: 1, ReportedBy: []string{"Bob"}},
+			},
+		},
+	}
+	if got := ExportPersonPortraitWithPrivacy(pendingReportedCard, "en", lookup); len(got.ReportedMentions) != 1 || got.FactPrivacyTier != entry.PrivacyWorkOrGeneral || got.PrivatePrivacyTier != entry.PrivacyOwnerHealth {
+		t.Fatalf("pending reported health = (mentions=%d, fact=%q, priv=%q), want (1, work_or_general, owner_health)", len(got.ReportedMentions), got.FactPrivacyTier, got.PrivatePrivacyTier)
+	}
+
+	// R2-MF-3: Completed reported commitment written into ReportedMentions must elevate PrivatePrivacyTier to health.
+	doneReportedCommCard := &Card{
+		Person: "person:done-rep",
+		Name:   "Morgan",
+		Parts: map[string][]Line{
+			SecFacts: {{ID: "p-work-fact", Text: "Ops lead", Last: "2026-12-20"}},
+			SecCommitments: {{
+				ID: "p-health-c", Text: "Clinic pickup", Last: "2026-12-19",
+				Reported: 1, ReportedBy: []string{"Bob"},
+				Commitment: &entry.Commitment{What: "clinic pickup", Done: "2026-12-20"},
+			}},
+		},
+	}
+	if got := ExportPersonPortraitWithPrivacy(doneReportedCommCard, "en", lookup); len(got.ReportedMentions) != 1 || got.FactPrivacyTier != entry.PrivacyWorkOrGeneral || got.PrivatePrivacyTier != entry.PrivacyOwnerHealth {
+		t.Fatalf("completed reported health commitment = (mentions=%d, fact=%q, priv=%q), want (1, work_or_general, owner_health)", len(got.ReportedMentions), got.FactPrivacyTier, got.PrivatePrivacyTier)
+	}
+
+	// R2-MF-3: Unbacked fact/collab/commitment line (ID == "") alongside work fact must fail closed to owner_life.
+	for name, parts := range map[string]map[string][]Line{
+		"SecFacts": {SecFacts: {{ID: "p-work-fact", Text: "Backend"}, {ID: "", Text: "Unbacked fact"}}},
+		"SecCollab": {
+			SecFacts:  {{ID: "p-work-fact", Text: "Backend"}},
+			SecCollab: {{ID: "", Text: "Unbacked collab fact"}},
+		},
+		"SecCommitments": {
+			SecFacts:       {{ID: "p-work-fact", Text: "Backend"}},
+			SecCommitments: {{ID: "", Text: "Unbacked promise", Commitment: &entry.Commitment{What: "deliver doc"}}},
+		},
+	} {
+		c := &Card{Person: "person:unbacked-" + name, Name: name, Parts: parts}
+		if got := ExportPersonPortraitWithPrivacy(c, "en", lookup); got.FactPrivacyTier != entry.PrivacyOwnerLife {
+			t.Fatalf("unbacked %s FactPrivacyTier = %q, want owner_life", name, got.FactPrivacyTier)
+		}
 	}
 }

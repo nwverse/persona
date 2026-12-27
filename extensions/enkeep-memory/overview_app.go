@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
@@ -352,7 +351,6 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 			return
 		}
 	}
-	a.syncDerivedPrivacyTiers(st)
 	a.syncWirePlaceIndexForState(st)
 	if a.isClosed() {
 		return
@@ -381,49 +379,6 @@ func (a *app) reloadOverviewChanged() bool {
 		return true
 	}
 	return false
-}
-
-func (a *app) rulePrivacyLookup(st *store.State, ls *ledger.State) entry.PrivacyLookup {
-	if idx := st.PrivacyIndex(); idx != nil {
-		return ledger.RulePrivacyLookup(ls, idx.Lookup, st.DomainRelabelVersion, idx.Explicit)
-	}
-	return nil
-}
-func (a *app) withPortraitPrivacyTiers(pt *portrait.Portrait) *portrait.Portrait {
-	if a != nil && a.c != nil && a.c.Live != nil && pt != nil {
-		if snap := a.c.Live.Snapshot(); snap != nil && snap.State.PrivacyIndex() != nil {
-			idx := snap.State.PrivacyIndex()
-			pt, _ = portrait.CloneWithPrivacyTiers(pt, idx.Lookup, a.rulePrivacyLookup(snap.State, a.ledgerSnapshot()), snap.State.DomainRelabelVersion, idx.Explicit)
-		}
-	}
-	return pt
-}
-func (a *app) syncDerivedPrivacyTiers(st *store.State) {
-	if st == nil && a != nil && a.c != nil && a.c.Live != nil {
-		if snap := a.c.Live.Snapshot(); snap != nil {
-			st = snap.State
-		}
-	}
-	idx := st.PrivacyIndex()
-	if a == nil || idx == nil {
-		return
-	}
-	rv := st.DomainRelabelVersion
-	if h := a.ledgerHolder(); h != nil && h.SwapPrivacyTiers(idx.Lookup, rv, idx.Explicit) {
-		a.invalidateMemoryCaches("rule_update")
-	}
-	if a.ov != nil && a.ov.SwapPrivacyTiers(idx.Lookup, rv, idx.Explicit) {
-		a.invalidateMemoryCaches("curate")
-	}
-	a.portraitMu.Lock()
-	next, changed := portrait.CloneWithPrivacyTiers(a.portraitSnap, idx.Lookup, a.rulePrivacyLookup(st, a.ledgerSnapshot()), rv, idx.Explicit)
-	if changed {
-		a.portraitSnap, a.portraitSeq = next, a.portraitSeq+1
-	}
-	a.portraitMu.Unlock()
-	if changed {
-		a.invalidateMemoryCaches("portrait")
-	}
 }
 
 // DrainPublish flushes any debounced or in-flight async onPublish refresh and waits for it to finish.

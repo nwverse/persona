@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/analogy"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
@@ -103,41 +104,83 @@ func TestAppPrivacyIndex_Startup_UserEdits_SlimParity_AndConcurrentRace(t *testi
 	}
 	defer a.Close()
 
-	// Startup must populate PrivacyIndex and all derived snapshots BEFORE read paths observe them.
-	stSnap := a.c.Live.Snapshot().State
-	if stSnap.PrivacyIndex() == nil {
-		t.Fatalf("startup State.PrivacyIndex() is nil")
+	// Helper: compute derived tiers on read from the CURRENT snapshots (no stored PrivacyTier fields).
+	ruleTierNow := func(stSnap *store.State, ls *ledger.State, id string) entry.PrivacyTier {
+		if ls == nil || ls.Rules[id] == nil {
+			return entry.PrivacyUnset
+		}
+		var exp map[string]string
+		if idx := stSnap.PrivacyIndex(); idx != nil {
+			exp = idx.Explicit
+		}
+		rv := 0
+		if stSnap != nil {
+			rv = stSnap.DomainRelabelVersion
+		}
+		t, _ := ledger.ComputeRulePrivacyTier(ls.Rules[id], stSnap.PrivacyLookup(), rv, exp)
+		return t
 	}
-	if got, _ := stSnap.PrivacyLookup()("e-slim-health"); got != entry.PrivacyOwnerHealth {
-		t.Fatalf("startup slimmed e-slim-health = %q, want owner_health", got)
+	patTierNow := func(stSnap *store.State, os *overview.State, id string) entry.PrivacyTier {
+		if os == nil || os.Patterns[id] == nil {
+			return entry.PrivacyUnset
+		}
+		var exp map[string]string
+		if idx := stSnap.PrivacyIndex(); idx != nil {
+			exp = idx.Explicit
+		}
+		rv := 0
+		if stSnap != nil {
+			rv = stSnap.DomainRelabelVersion
+		}
+		t, _, _ := overview.ComputePatternPrivacyTier(os.Patterns[id], stSnap.PrivacyLookup(), rv, exp)
+		return t
 	}
-	ledSnap0 := a.ledgerSnapshot()
-	if ledSnap0.Rules["lr-1"].PrivacyTier != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("startup lr-1 PrivacyTier = %q, want work_or_general", ledSnap0.Rules["lr-1"].PrivacyTier)
-	}
-	ovSnap0 := a.ov.Snapshot()
-	if ovSnap0.Patterns["ov-1"].PrivacyTier != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("startup ov-1 PrivacyTier = %q, want work_or_general", ovSnap0.Patterns["ov-1"].PrivacyTier)
-	}
-	findClaimTier := func(p *portrait.Portrait, ref string) entry.PrivacyTier {
+	claimTierNow := func(stSnap *store.State, ls *ledger.State, p *portrait.Portrait, ref string) entry.PrivacyTier {
 		if p == nil {
 			return entry.PrivacyUnset
 		}
+		var exp map[string]string
+		if idx := stSnap.PrivacyIndex(); idx != nil {
+			exp = idx.Explicit
+		}
+		rv := 0
+		if stSnap != nil {
+			rv = stSnap.DomainRelabelVersion
+		}
+		rl := ledger.RulePrivacyLookup(ls, stSnap.PrivacyLookup(), rv, exp)
 		for _, sec := range p.Sections {
 			for _, cl := range sec.Claims {
 				if cl.ID == ref || cl.LedgerRef == ref {
-					return cl.PrivacyTier
+					t, _ := portrait.ComputeClaimPrivacyTier(cl, stSnap.PrivacyLookup(), rl, rv, exp)
+					return t
 				}
 			}
 		}
 		return entry.PrivacyUnset
 	}
+
+	// Startup must populate PrivacyIndex and read-time derived tiers match immediately.
+	stSnap0 := a.c.Live.Snapshot().State
+	if stSnap0.PrivacyIndex() == nil {
+		t.Fatalf("startup State.PrivacyIndex() is nil")
+	}
+	if got, _ := stSnap0.PrivacyLookup()("e-slim-health"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("startup slimmed e-slim-health = %q, want owner_health", got)
+	}
+	ledSnap0 := a.ledgerSnapshot()
+	if got := ruleTierNow(stSnap0, ledSnap0, "lr-1"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("startup lr-1 tier = %q, want work_or_general", got)
+	}
+	ovSnap0 := a.ov.Snapshot()
+	if got := patTierNow(stSnap0, ovSnap0, "ov-1"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("startup ov-1 tier = %q, want work_or_general", got)
+	}
 	ptSnap0 := a.portraitLoadedSnapshot()
-	if got := findClaimTier(ptSnap0, "lr-1"); got != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("startup cl-1/lr-1 PrivacyTier = %q, want work_or_general", got)
+	if got := claimTierNow(stSnap0, ledSnap0, ptSnap0, "lr-1"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("startup cl-1/lr-1 tier = %q, want work_or_general", got)
 	}
 
-	// Concurrent readers holding snapshots while hot entry is reclassified and derived tiers refresh.
+	// Concurrent readers computing read-time tiers while hot entry is reclassified.
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
@@ -149,16 +192,15 @@ func TestAppPrivacyIndex_Startup_UserEdits_SlimParity_AndConcurrentRace(t *testi
 				case <-stop:
 					return
 				default:
-					if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil && snap.State.PrivacyLookup() != nil {
-						_, _ = snap.State.PrivacyLookup()("e-work")
+					if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+						if lk := snap.State.PrivacyLookup(); lk != nil {
+							_, _ = lk("e-work")
+						}
+						ls := a.ledgerSnapshot()
+						_ = ruleTierNow(snap.State, ls, "lr-1")
+						_ = patTierNow(snap.State, a.ov.Snapshot(), "ov-1")
+						_ = claimTierNow(snap.State, ls, a.portraitLoadedSnapshot(), "lr-1")
 					}
-					if ls := a.ledgerSnapshot(); ls != nil && ls.Rules["lr-1"] != nil {
-						_ = ls.Rules["lr-1"].PrivacyTier
-					}
-					if os := a.ov.Snapshot(); os != nil && os.Patterns["ov-1"] != nil {
-						_ = os.Patterns["ov-1"].PrivacyTier
-					}
-					_ = findClaimTier(a.portraitLoadedSnapshot(), "lr-1")
 				}
 			}
 		}()
@@ -197,32 +239,146 @@ func TestAppPrivacyIndex_Startup_UserEdits_SlimParity_AndConcurrentRace(t *testi
 	close(stop)
 	wg.Wait()
 
-	// Verify old snapshot pointers were NEVER mutated in place.
-	if ledSnap0.Rules["lr-1"].PrivacyTier != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("old ledger snapshot mutated in place: %q", ledSnap0.Rules["lr-1"].PrivacyTier)
+	// Old snapshot pointer stSnap0 must keep its original PrivacyIndex (CoW immutability).
+	if got := ruleTierNow(stSnap0, ledSnap0, "lr-1"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("old store snapshot mutated in place: lr-1=%q", got)
 	}
-	if ovSnap0.Patterns["ov-1"].PrivacyTier != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("old overview snapshot mutated in place: %q", ovSnap0.Patterns["ov-1"].PrivacyTier)
-	}
-	if got := findClaimTier(ptSnap0, "lr-1"); got != entry.PrivacyWorkOrGeneral {
-		t.Fatalf("old portrait snapshot mutated in place: %q", got)
+	if got := patTierNow(stSnap0, ovSnap0, "ov-1"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("old store snapshot mutated in place: ov-1=%q", got)
 	}
 
-	// Verify all live snapshots updated to owner_health.
-	if got, _ := a.c.Live.Snapshot().State.PrivacyLookup()("e-work"); got != entry.PrivacyOwnerHealth {
+	// Current live snapshots immediately compute owner_health on read.
+	stNow := a.c.Live.Snapshot().State
+	if got, _ := stNow.PrivacyLookup()("e-work"); got != entry.PrivacyOwnerHealth {
 		t.Fatalf("updated e-work = %q, want owner_health", got)
 	}
-	if got := a.ledgerSnapshot().Rules["lr-1"].PrivacyTier; got != entry.PrivacyOwnerHealth {
+	if got := ruleTierNow(stNow, a.ledgerSnapshot(), "lr-1"); got != entry.PrivacyOwnerHealth {
 		t.Fatalf("updated lr-1 = %q, want owner_health", got)
 	}
-	if got := a.ledgerSnapshot().Rules["lr-auto"].PrivacyTier; got != entry.PrivacyOwnerHealth {
+	if got := ruleTierNow(stNow, a.ledgerSnapshot(), "lr-auto"); got != entry.PrivacyOwnerHealth {
 		t.Fatalf("updated lr-auto = %q, want owner_health", got)
 	}
-	if got := a.ov.Snapshot().Patterns["ov-1"].PrivacyTier; got != entry.PrivacyOwnerHealth {
+	if got := patTierNow(stNow, a.ov.Snapshot(), "ov-1"); got != entry.PrivacyOwnerHealth {
 		t.Fatalf("updated ov-1 = %q, want owner_health", got)
 	}
-	if got := findClaimTier(a.portraitLoadedSnapshot(), "lr-1"); got != entry.PrivacyOwnerHealth {
+	if got := claimTierNow(stNow, a.ledgerSnapshot(), a.portraitLoadedSnapshot(), "lr-1"); got != entry.PrivacyOwnerHealth {
 		t.Fatalf("updated lr-1 portrait claim = %q, want owner_health", got)
+	}
+
+	// Group 5 (rework-ruling-round2.md §3): every write & reload path produces the right tier on the NEXT read
+	// without needing any Publish() or syncDerivedPrivacyTiers call.
+	// 5a. User ActEdit (R2-MF-2): plain work entry edited to health text -> next read is owner_health;
+	// editing an originally-health entry back to plain text keeps stricter owner_health.
+	a.c.St.Lock()
+	a.c.St.PutNewEntry(&entry.Entry{
+		ID: "e-edit-plain", Facet: entry.Workflow, Grain: entry.Action, Status: entry.Stable, Domain: entry.Work,
+		Text: "daily checklist", Count: 2, Last: "2026-12-20",
+	})
+	a.c.St.PutNewEntry(&entry.Entry{
+		ID: "e-edit-orig-health", Facet: entry.Workflow, Grain: entry.Action, Status: entry.Stable, Domain: entry.Work,
+		Text: "每天早上记录血压和心率", Count: 2, Last: "2026-12-20",
+	})
+	a.c.St.PutNewEntry(&entry.Entry{
+		ID: "e-clean-work", Facet: entry.Workflow, Grain: entry.Action, Status: entry.Stable, Domain: entry.Work,
+		Text: "keep diffs focused", Count: 3, Last: "2026-12-20",
+	})
+	if err := a.c.St.Save(); err != nil {
+		a.c.St.Unlock()
+		t.Fatalf("Save group 5 entries: %v", err)
+	}
+	a.c.Publish()
+	a.c.St.Unlock()
+	a.c.St.Lock()
+	if err := a.c.UserAct("e-edit-plain", curate.ActEdit, "每天早上记录静息心率和血压"); err != nil {
+		a.c.St.Unlock()
+		t.Fatalf("UserAct ActEdit to health: %v", err)
+	}
+	if err := a.c.UserAct("e-edit-orig-health", curate.ActEdit, "ordinary sprint checklist"); err != nil {
+		a.c.St.Unlock()
+		t.Fatalf("UserAct ActEdit back to plain: %v", err)
+	}
+	if err := a.c.St.Save(); err != nil {
+		a.c.St.Unlock()
+		t.Fatalf("Save after ActEdit: %v", err)
+	}
+	a.c.Publish()
+	a.c.St.Unlock()
+	stEdit := a.c.Live.Snapshot().State
+	if got, _ := stEdit.PrivacyLookup()("e-edit-plain"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("5a ActEdit e-edit-plain = %q, want owner_health", got)
+	}
+	if got, _ := stEdit.PrivacyLookup()("e-edit-orig-health"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("5a ActEdit back e-edit-orig-health = %q, want owner_health", got)
+	}
+
+	// 5b. Appending health evidence to an existing work rule (no Publish()!) -> next read is owner_health.
+	h := a.ledgerHolder()
+	if err := h.Update(func(ls *ledger.State) (bool, error) {
+		ls.Rules["lr-append"] = &ledger.LedgerRule{
+			ID: "lr-append", Kind: entry.LedgerKindGuardrail, Status: ledger.StatusHard, Origin: "extracted",
+			ConfirmedBy: "user", EvidenceIDs: []string{"e-clean-work"}, EvidenceCount: 2, LastEvidenceAt: "2026-12-20",
+			Text: "keep diffs focused",
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("5b seed lr-append: %v", err)
+	}
+	if got := ruleTierNow(stEdit, a.ledgerSnapshot(), "lr-append"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("5b initial lr-append = %q, want work_or_general", got)
+	}
+	if err := h.Update(func(ls *ledger.State) (bool, error) {
+		ls.Rules["lr-append"].EvidenceIDs = append(ls.Rules["lr-append"].EvidenceIDs, "e-edit-plain")
+		return true, nil
+	}); err != nil {
+		t.Fatalf("5b append health evidence: %v", err)
+	}
+	if got := ruleTierNow(stEdit, a.ledgerSnapshot(), "lr-append"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("5b after append health evidence lr-append = %q, want owner_health", got)
+	}
+	resItems := a.ledgerResidentItems(stEdit)
+	for _, it := range resItems {
+		if it.ID == "lr-append" && it.PrivacyTier != entry.PrivacyOwnerHealth {
+			t.Fatalf("5b ResidentLedgerItem lr-append = %q, want owner_health", it.PrivacyTier)
+		}
+	}
+
+	// 5c. Overview commit (new *overview.State, no Publish()!) -> next read gets exact tier.
+	a.c.Model = nil
+	nextOv := &overview.State{
+		Patterns: map[string]*overview.Pattern{
+			"ov-commit-work":   {ID: "ov-commit-work", Facet: string(entry.Workflow), Lifecycle: overview.Core, EvidenceIDs: []string{"e-clean-work"}, Text: "keep diffs focused"},
+			"ov-commit-health": {ID: "ov-commit-health", Facet: string(entry.Workflow), Lifecycle: overview.Core, EvidenceIDs: []string{"e-clean-work", "e-edit-plain"}, Text: "check metrics"},
+		},
+	}
+	if err := a.commit(context.Background(), nextOv); err != nil {
+		t.Fatalf("5c overview commit: %v", err)
+	}
+	if got := patTierNow(stEdit, a.ov.Snapshot(), "ov-commit-work"); got != entry.PrivacyWorkOrGeneral {
+		t.Fatalf("5c ov-commit-work = %q, want work_or_general", got)
+	}
+	if got := patTierNow(stEdit, a.ov.Snapshot(), "ov-commit-health"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("5c ov-commit-health = %q, want owner_health", got)
+	}
+
+	// 5d. Ledger disk Reload (external write to ledger-state.json, no Publish()!) -> next read gets right tier.
+	diskLed := ledger.NewState()
+	diskLed.Rules["lr-reloaded"] = &ledger.LedgerRule{
+		ID: "lr-reloaded", Kind: entry.LedgerKindGuardrail, Status: ledger.StatusHard, Origin: "extracted",
+		ConfirmedBy: "user", EvidenceIDs: []string{"e-edit-plain"}, EvidenceCount: 2, LastEvidenceAt: "2026-12-20",
+		Text: "reloaded rule",
+	}
+	diskBytes, err := json.Marshal(diskLed)
+	if err != nil {
+		t.Fatalf("5d marshal diskLed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ledger.File), diskBytes, 0o600); err != nil {
+		t.Fatalf("5d write ledger-state.json: %v", err)
+	}
+	if err := h.Reload(); err != nil {
+		t.Fatalf("5d h.Reload: %v", err)
+	}
+	if got := ruleTierNow(stEdit, a.ledgerSnapshot(), "lr-reloaded"); got != entry.PrivacyOwnerHealth {
+		t.Fatalf("5d reloaded lr-reloaded = %q, want owner_health", got)
 	}
 }
 
@@ -432,7 +588,6 @@ func TestPrivacyStatsGauge(t *testing.T) {
 			Now:         fixedNow,
 			Lang:        "zh",
 			LedgerItems: a.ledgerResidentItems(stSnap),
-			RuleLookup:  a.rulePrivacyLookup(stSnap, a.ledgerSnapshot()),
 		}), nil)
 		addExit("people.ExportPersonPortraits", exportPersonPortraitsFromStateWithClaims(
 			stSnap, "2026-12-26", 52, "zh", true, sharedClaimsInput{}, nil,
@@ -704,7 +859,8 @@ func TestPrivacyStatsGauge(t *testing.T) {
 
 	// Portrait claims.
 	ruleLookup := ledger.RulePrivacyLookup(ledSnap, fullIdx.Lookup, rv, explicit)
-	if pt, perr := portrait.Load(snapDir); perr == nil && pt != nil {
+	pt, perr := portrait.Load(snapDir)
+	if perr == nil && pt != nil {
 		for _, sec := range pt.Sections {
 			for _, cl := range sec.Claims {
 				tier, reason := portrait.ComputeClaimPrivacyTier(cl, fullIdx.Lookup, ruleLookup, rv, explicit)
@@ -722,6 +878,45 @@ func TestPrivacyStatsGauge(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// Benchmark pure read-time derived privacy computation across ALL rules, overview patterns, and portrait claims (§1.6).
+	benchDerived := func() (rulesDur, patsDur, ptDur time.Duration, nRules, nPats, nClaims int) {
+		t0 := time.Now()
+		for _, r := range ledSnap.Rules {
+			if r != nil {
+				nRules++
+				_, _ = ledger.ComputeRulePrivacyTier(r, fullIdx.Lookup, rv, explicit)
+			}
+		}
+		rulesDur = time.Since(t0)
+		t1 := time.Now()
+		for _, p := range ovSnap.Patterns {
+			if p != nil {
+				nPats++
+				_, _, _ = overview.ComputePatternPrivacyTier(p, fullIdx.Lookup, rv, explicit)
+			}
+		}
+		patsDur = time.Since(t1)
+		t2 := time.Now()
+		rl := ledger.RulePrivacyLookup(ledSnap, fullIdx.Lookup, rv, explicit)
+		if pt != nil {
+			for _, sec := range pt.Sections {
+				for _, cl := range sec.Claims {
+					nClaims++
+					_, _ = portrait.ComputeClaimPrivacyTier(cl, fullIdx.Lookup, rl, rv, explicit)
+				}
+			}
+		}
+		ptDur = time.Since(t2)
+		return
+	}
+	rDur1, pDur1, cDur1, nR, nP, nC := benchDerived()
+	var sumR, sumP, sumC time.Duration
+	const benchRuns = 10
+	for i := 0; i < benchRuns; i++ {
+		rd, pd, cd, _, _, _ := benchDerived()
+		sumR, sumP, sumC = sumR+rd, sumP+pd, sumC+cd
 	}
 
 	// Person portraits (attach fullIdx to fullSt.S via EnsurePrivacyIndex; hash person names to keep output de-identified).
@@ -760,16 +955,25 @@ func TestPrivacyStatsGauge(t *testing.T) {
 		residentDelta = int64(wAfter.HeapAlloc - wBefore.HeapAlloc)
 	}
 	summary := map[string]any{
-		"cold_build_ms":        coldDur.Milliseconds(),
-		"cold_peak_mib":        float64(coldPeakDelta) / (1 << 20),
-		"warm_load_ms":         warmDur.Milliseconds(),
-		"warm_load_cold_ms":    loadColdDur.Milliseconds(),
-		"warm_overlay_ms":      overlayDur.Milliseconds(),
-		"resident_mib":         float64(residentDelta) / (1 << 20),
-		"slim_diffs":           len(slimDiffs),
-		"by_kind":              byKind,
-		"watch_groups":         watchGroups,
-		"dropped_active_rules": fiveEngRules,
+		"cold_build_ms":                coldDur.Milliseconds(),
+		"cold_peak_mib":                float64(coldPeakDelta) / (1 << 20),
+		"warm_load_ms":                 warmDur.Milliseconds(),
+		"warm_load_cold_ms":            loadColdDur.Milliseconds(),
+		"warm_overlay_ms":              overlayDur.Milliseconds(),
+		"resident_mib":                 float64(residentDelta) / (1 << 20),
+		"slim_diffs":                   len(slimDiffs),
+		"derived_compute_counts":       map[string]int{"rules": nR, "patterns": nP, "portrait_claims": nC},
+		"derived_compute_rules_ms":     float64(rDur1.Microseconds()) / 1000.0,
+		"derived_compute_patterns_ms":  float64(pDur1.Microseconds()) / 1000.0,
+		"derived_compute_portrait_ms":  float64(cDur1.Microseconds()) / 1000.0,
+		"derived_compute_total_ms":     float64((rDur1 + pDur1 + cDur1).Microseconds()) / 1000.0,
+		"derived_compute_rules_avg_ms": float64(sumR.Microseconds()) / (1000.0 * benchRuns),
+		"derived_compute_pats_avg_ms":  float64(sumP.Microseconds()) / (1000.0 * benchRuns),
+		"derived_compute_pt_avg_ms":    float64(sumC.Microseconds()) / (1000.0 * benchRuns),
+		"derived_compute_total_avg_ms": float64((sumR + sumP + sumC).Microseconds()) / (1000.0 * benchRuns),
+		"by_kind":                      byKind,
+		"watch_groups":                 watchGroups,
+		"dropped_active_rules":         fiveEngRules,
 	}
 	sumJSON, _ := json.MarshalIndent(summary, "", "  ")
 	fmt.Printf("PRIVACY_STATS_SUMMARY:\n%s\n", string(sumJSON))

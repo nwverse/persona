@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -75,33 +74,6 @@ func (h *Holder) Snapshot() *State {
 		return NewState()
 	}
 	return h.snap.s
-}
-
-func (h *Holder) SwapPrivacyTiers(lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) bool {
-	if h == nil || lookup == nil {
-		return false
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	prev := h.Snapshot()
-	if prev == nil || len(prev.Rules) == 0 {
-		return false
-	}
-	cp, changed := *prev, false
-	cp.Rules = make(map[string]*LedgerRule, len(prev.Rules))
-	for id, r := range prev.Rules {
-		if r != nil {
-			rc := *r
-			rc.PrivacyTier, _ = ComputeRulePrivacyTier(r, lookup, relabelVer, explicit)
-			changed, cp.Rules[id] = changed || rc.PrivacyTier != r.PrivacyTier, &rc
-		}
-	}
-	if changed {
-		h.snap.Lock()
-		h.snap.s = &cp
-		h.snap.Unlock()
-	}
-	return changed
 }
 
 // Reload refreshes the holder's in-memory snapshot from ledger-state.json on disk.

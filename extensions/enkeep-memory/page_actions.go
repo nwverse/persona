@@ -361,7 +361,6 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 					return pt.RemoveLineageTombstone(retiredRef, retiredEvIDs, retiredText) > 0, nil
 				})
 			}
-			a.syncDerivedPrivacyTiers(nil)
 			a.invalidateMemoryCaches("rule_update")
 			a.warmMemoryPoolAsync()
 			switch verb {

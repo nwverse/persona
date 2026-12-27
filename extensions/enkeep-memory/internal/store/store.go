@@ -571,7 +571,7 @@ func (s *State) PrivacyIndex() *PrivacyIndex {
 	return nil
 }
 func (s *State) PrivacyLookup() entry.PrivacyLookup {
-	if s != nil && s.privacyIdx != nil {
+	if s != nil && !s.privacyIdx.Empty() {
 		return s.privacyIdx.Lookup
 	}
 	return nil
@@ -1392,7 +1392,7 @@ func (s *Store) SaveHotStateOnly() (bool, error) {
 		return false, nil
 	}
 	if s.Dir == "" {
-		return true, nil
+		return true, s.refreshPrivacyIndexLocked()
 	}
 	if s.fenced() {
 		return false, nil
