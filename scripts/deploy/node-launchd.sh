@@ -38,6 +38,12 @@ if [ "$(uname -s)" = Linux ]; then
         TARGET_FILE="$UNIT_FILE.d/90-persona-compat.conf"
         mkdir -p "$(dirname "$TARGET_FILE")"
       fi
+      # OOMPolicy= exists for services from systemd 243; omit on older releases.
+      OOM_POLICY_LINE="OOMPolicy=continue"
+      _sd_ver=$(systemctl --version 2>/dev/null | awk 'NR==1 && $1=="systemd" { print $2 }' || true)
+      if [ -n "$_sd_ver" ] && [ "$_sd_ver" -gt 0 ] 2>/dev/null && [ "$_sd_ver" -lt 243 ]; then
+        OOM_POLICY_LINE=""
+      fi
       cat > "$TARGET_FILE" <<UN
 [Unit]
 Description=Persona resident node (docs/server/server.md)
@@ -52,6 +58,11 @@ Environment=$(systemd_quote "$_PERSONA_LEGACY_HOME_KEY=$ROOT")
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
 Restart=always
 RestartSec=10
+${OOM_POLICY_LINE:+$OOM_POLICY_LINE
+}MemoryLow=512M
+CPUWeight=1000
+IOWeight=1000
+OOMScoreAdjust=100
 StandardError=append:${ROOT//%/%%}/node-attach.log
 
 [Install]
