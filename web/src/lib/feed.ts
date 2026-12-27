@@ -2803,9 +2803,10 @@ function weaveLegacyFeedRows(rows: DisplayLine[], legacyCards: readonly FeedItem
     let tailStart = merged.length;
     while (tailStart > 0 && merged[tailStart - 1]?.kind === "feed") tailStart--;
     const projectedTail = merged.splice(tailStart);
-    const tail = [...projectedTail.map((row) => (row as { kind: "feed"; item: FeedItem }).item), ...sorted.slice(next)]
-      .sort(compareFeedTime);
-    for (const item of tail) merged.push({ kind: "feed", id: "feed-" + item.id, item });
+    const tailItems: FeedItem[] = projectedTail.map((row) => (row as { kind: "feed"; item: FeedItem }).item);
+    for (let index = next; index < sorted.length; index++) tailItems.push(sorted[index]);
+    tailItems.sort(compareFeedTime);
+    for (const item of tailItems) merged.push({ kind: "feed", id: "feed-" + item.id, item });
   }
   return merged;
 }
