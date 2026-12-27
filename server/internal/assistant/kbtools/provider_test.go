@@ -146,3 +146,24 @@ func TestSceneFiltersSensitiveLiveAndCachedEntries(t *testing.T) {
 		t.Error("owner result lost")
 	}
 }
+
+func TestReadSceneFiltersProviderOnColdAndWarmCache(t *testing.T) {
+	r := &kbtoolstest.SceneReader{Scene: []extmgr.MemorySourceRead{{
+		Extension: "sample", Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "private", Domain: "health", Text: "private sample", Status: "active"},
+			{ID: "work", Domain: "work", Text: "work sample", Status: "active"},
+		}}},
+	}}}
+	owner := memoryapp.Scene{}.WithCallerScene(wire.MemoryCallerSceneOwnerMain)
+	work := memoryapp.Scene{}.WithCallerScene(wire.MemoryCallerSceneWorkSpace)
+	pool := kbtools.ReadScene(t.Context(), r, owner, false, memoryapp.Merged{})
+	if len(pool.Entries()) != 2 {
+		t.Fatal("owner did not receive both records")
+	}
+	for _, cached := range []memoryapp.Merged{{}, pool} {
+		got := kbtools.ReadScene(t.Context(), r, work, false, cached).Entries()
+		if len(got) != 1 || got[0].ID() != "work" {
+			t.Fatalf("work scene received unexpected records: %v", got)
+		}
+	}
+}

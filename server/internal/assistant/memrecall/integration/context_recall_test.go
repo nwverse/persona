@@ -812,8 +812,8 @@ func TestUnifiedRecallQueryPrivacy(t *testing.T) {
 			if calls := f.ext.snapshotCalls(); len(calls) != tc.want || tc.want == 1 && calls[0].Query != tc.query {
 				t.Errorf("MemoryRecall calls = %d, want %d with original query", len(calls), tc.want)
 			}
-			if !tc.entriesOnly && tc.want == 0 && strings.Contains(tc.query, "service-alpha") && !strings.Contains(got, "service-alpha listens on port 9090") {
-				t.Error("local entity candidate missing")
+			if strings.Contains(got, "service-alpha listens on port 9090") {
+				t.Error("non-space conversation included a legacy entity")
 			}
 		})
 	}
