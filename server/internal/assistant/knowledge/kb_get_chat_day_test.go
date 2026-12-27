@@ -23,12 +23,10 @@ func newChatDayTestEngine(t *testing.T) *kb.Engine {
 	return &kb.Engine{Store: st}
 }
 
-func seedChatDayMessages(t *testing.T, e *kb.Engine, chatID string, msgs []kb.Message) {
+func seedChatDayMessages(t *testing.T, e *kb.Engine, chatID string, msgs []kb.Line) {
 	t.Helper()
-	for _, m := range msgs {
-		if err := e.Store.Append(chatID, m); err != nil {
-			t.Fatalf("append chat %s at %v: %v", chatID, m.At, err)
-		}
+	if err := e.Store.AppendMessages(&kb.Chat{ID: chatID, Name: chatID}, msgs); err != nil {
+		t.Fatalf("append chat %s: %v", chatID, err)
 	}
 }
 
@@ -51,7 +49,7 @@ func TestKBGetChatDayReadsHistoryAndAdjacentDays(t *testing.T) {
 	dRecent := recentDay.Format("2006-01-02")
 	dEmptyBetween := now.AddDate(0, 0, -35).Format("2006-01-02")
 
-	seedChatDayMessages(t, e, "team-chat", []kb.Message{
+	seedChatDayMessages(t, e, "team-chat", []kb.Line{
 		{At: oldDay1, Sender: "Alice", Text: "OLD_DAY1_ALPHA"},
 		{At: oldDay2, Sender: "Bob", Text: "OLD_DAY2_LINE1\nOLD_DAY2_CONT"},
 		{At: oldDay2.Add(5 * time.Minute), Sender: "Carol", Text: "OLD_DAY2_SECOND"},
@@ -125,7 +123,7 @@ func TestKBGetChatDayReadsHistoryAndAdjacentDays(t *testing.T) {
 func TestKBGetChatDayValidationAndAuthorization(t *testing.T) {
 	e := newChatDayTestEngine(t)
 	oldDay := time.Date(2025, 2, 10, 9, 0, 0, 0, time.UTC)
-	seedChatDayMessages(t, e, "private-chat", []kb.Message{
+	seedChatDayMessages(t, e, "private-chat", []kb.Line{
 		{At: oldDay, Sender: "Alice", Text: "SECRET_CHAT_TOKEN"},
 	})
 
@@ -177,12 +175,12 @@ func TestKBGetChatDayPaginationAndCaps(t *testing.T) {
 	targetDay := time.Date(2025, 3, 10, 9, 0, 0, 0, time.UTC)
 	nextDay := time.Date(2025, 3, 20, 9, 0, 0, 0, time.UTC)
 
-	msgs := []kb.Message{
+	msgs := []kb.Line{
 		{At: prevDay, Sender: "Alice", Text: "PREV_MARKER"},
 		{At: nextDay, Sender: "Alice", Text: "NEXT_MARKER"},
 	}
 	for i := 0; i < 40; i++ {
-		msgs = append(msgs, kb.Message{
+		msgs = append(msgs, kb.Line{
 			At:     targetDay.Add(time.Duration(i) * time.Minute),
 			Sender: "Alice",
 			Text:   fmt.Sprintf("DAY_MSG_%02d %s", i, strings.Repeat("a", 80)),

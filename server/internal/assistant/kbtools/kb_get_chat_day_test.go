@@ -13,22 +13,23 @@ import (
 
 func TestKBGetToolChatDayPathAndPrecedence(t *testing.T) {
 	h := newHost(t)
+	if _, err := h.e.Store.Rezone(time.UTC); err != nil {
+		t.Fatal(err)
+	}
 	c := New(h)
 	ctx := context.Background()
 
 	day1 := time.Date(2025, 1, 10, 9, 0, 0, 0, time.UTC)
 	day2 := time.Date(2025, 1, 20, 9, 0, 0, 0, time.UTC)
-	for _, m := range []kb.Message{
+	if err := h.e.Store.AppendMessages(&kb.Chat{ID: "hist-chat", Name: "History Chat"}, []kb.Line{
 		{At: day1, Sender: "Alice", Text: "HISTORICAL_JAN_10"},
 		{At: day2, Sender: "Bob", Text: "HISTORICAL_JAN_20"},
-	} {
-		if err := h.e.Store.Append("hist-chat", m); err != nil {
-			t.Fatal(err)
-		}
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	// Single-day path from kb_search opens that day directly.
-	out, err := c.Call(ctx, "kb_get", json.RawMessage(`{"id":"chats/hist-chat/messages/2025-01-10.md"}`))
+	out, err := c.Tool(ctx, "kb_get", json.RawMessage(`{"id":"chats/hist-chat/messages/2025-01-10.md"}`))
 	if err != nil {
 		t.Fatalf("single-day path in id: %v", err)
 	}
@@ -40,7 +41,7 @@ func TestKBGetToolChatDayPathAndPrecedence(t *testing.T) {
 	}
 
 	// Explicit day takes precedence over a conflicting path date.
-	override, err := c.Call(ctx, "kb_get", json.RawMessage(`{"path":"chats/hist-chat/messages/2025-01-10.md","day":"2025-01-20"}`))
+	override, err := c.Tool(ctx, "kb_get", json.RawMessage(`{"path":"chats/hist-chat/messages/2025-01-10.md","day":"2025-01-20"}`))
 	if err != nil {
 		t.Fatalf("explicit day override: %v", err)
 	}
@@ -57,15 +58,14 @@ func TestKBGetToolChatDayPathAndPrecedence(t *testing.T) {
 		`{"id":"chats/hist-chat/messages/2025-01-10.md"}`,
 		`{"kind":"chats","id":"hist-chat","day":"2025-01-10"}`,
 	} {
-		got, err := c.Call(scopedCtx, "kb_get", json.RawMessage(payload))
+		got, err := c.Tool(scopedCtx, "kb_get", json.RawMessage(payload))
 		if !errors.Is(err, kb.ErrNotFound) || got != "" {
 			t.Fatalf("scoped guest %s returned got=%q err=%v; want ErrNotFound", payload, got, err)
 		}
 	}
 
 	// Outward reader cannot access a sensitive chat via day or single-day path.
-	sensTrue := true
-	if _, err := h.e.ApplyUser(kb.KindChat, "hist-chat", kb.UserUpdate{Sensitive: &sensTrue}); err != nil {
+	if _, err := h.e.ApplyUser(kb.KindChat, "hist-chat", kb.UserUpdate{SensitiveCategories: []string{"private"}}); err != nil {
 		t.Fatal(err)
 	}
 	h.outward = true
@@ -73,7 +73,7 @@ func TestKBGetToolChatDayPathAndPrecedence(t *testing.T) {
 		`{"id":"chats/hist-chat/messages/2025-01-10.md"}`,
 		`{"kind":"chats","id":"hist-chat","day":"2025-01-10"}`,
 	} {
-		got, err := c.Call(ctx, "kb_get", json.RawMessage(payload))
+		got, err := c.Tool(ctx, "kb_get", json.RawMessage(payload))
 		if !errors.Is(err, kb.ErrNotFound) || got != "" {
 			t.Fatalf("outward sensitive chat %s returned got=%q err=%v; want ErrNotFound", payload, got, err)
 		}
