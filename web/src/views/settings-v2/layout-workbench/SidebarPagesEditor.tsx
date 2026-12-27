@@ -4,6 +4,7 @@
 import { useState } from "react";
 import { t } from "../../../i18n";
 import { isProtectedNavPage } from "../../../lib/sidebar-display";
+import { isBuiltInSidebarPage } from "../../../lib/sidebar-pages";
 import { Icon } from "../../../ui/icons";
 import { MORE_GROUP } from "../../SidebarPageList";
 import { SIDEBAR_PAGE_MANAGEMENT, type WorkbenchManagementLink } from "../interface-layout-catalog";
@@ -406,10 +407,11 @@ export function SidebarPagesEditor({
                   const isPending = pendingOmissionKeys.has(page.k);
                   const omittedEntry = sharedOmittedByKey.get(page.k);
                   const isOmitted = Boolean(omittedEntry);
+                  const canToggleHide = isBuiltInSidebarPage(page.k) || sidebarVisibilitySupported;
                   const canDrag = !isOmitted;
                   const rowChoices = [
                     ...navGroupOptions,
-                    ...(isOmitted || (sidebarVisibilitySupported && !isProtected)
+                    ...(isOmitted || (canToggleHide && !isProtected)
                       ? [{ id: OMITTED_DESTINATION, label: t("settings-ui-layout.nav_dest_omit") }]
                       : []),
                   ];
@@ -549,7 +551,7 @@ export function SidebarPagesEditor({
                                 <Icon name="lock" size={11} />
                                 <span>{t("settings-ui-layout.nav_protected_short")}</span>
                               </span>
-                            ) : sidebarVisibilitySupported ? (
+                            ) : canToggleHide ? (
                               <button
                                 type="button"
                                 className="uil-nav-omit-btn"
