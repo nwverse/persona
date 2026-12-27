@@ -9,6 +9,20 @@ description: 用户的家庭管家：家里的库存（食材、调味、日用�
 
 The sixteen tools are available after installation. `household_status`, `household_list`, `household_meal_suggest`, `household_import_preview`, `household_import_list` and `household_advise` are reads. Import preview holds a temporary draft for 24 hours and keeps formal records unchanged. Persona shows a confirmation card before each of the ten writes.
 
+### Reconcile a stock count
+
+- Use `household_list` to verify exact item IDs and units. Only use physical counts the owner supplies. Zero is valid. Never guess a conversion or treat a pending purchase as a delivery.
+- Call `household_status` with `stocktake` alone. Supply 1–24 distinct `counts` with `item_id`, the exact `unit` (omit only if absent) and absolute `quantity`. Compare to today's estimate, distinguish the first count from zero and highlight rows requiring review.
+- Explain the proposed date, replacement quantities and remaining restock findings in the owner's language. A count changes neither expiry dates nor daily use. It does not receive, create or cancel purchases.
+- With approval use `household_save` with `stocktake` alone. Include the original `counts`, `revision` and 1–12 `selected_ids` with `can_record` true. Review a shorter selection if the confirmation is too long. Recheck current records after a stale or uncertain save.
+
+### Share recurring chores
+
+- For a division of chores use `household_status` with `roster` as the only argument. Inside `roster` provide `days` (1–14 including today) and `people` (1–8). Each person needs a distinct short `name`, `daily_minutes` and any `days_off` as local YYYY-MM-DD dates in the period. Use the owner's actual availability. Do not infer it from contacts, calendars or names. The usual empty status call still gives the overview.
+- Report existing work separately from proposed minutes. Mention unknown durations, undated chores, overloaded days, owners outside this group and gaps. Explain that overdue chores occur once today in the estimate. Each repeating chore keeps one suggested owner for the entire window. If `search_limited` is true, the search considered only part of the possible combinations.
+- For an explicit save request, present every selected chore and person. Explain that saved owners persist after the window and future repeats keep the owner. Only after approval, use `household_save` with `roster` alone. Include the same days and people in the same order, `revision` and up to twelve `assignments` containing `chore_id` and `person` copied from `suggested_owner`. Never supply ordinary record-edit fields with a roster. An assignment never completes a chore or sends a message.
+- If an approval is stale or the result is unclear, read the current records again. Never silently replace an owner or resubmit changed dates under an earlier approval.
+
 ### Fill open meals
 
 - Use `household_meal_suggest` with `menu` alone to propose meals from measured recipes. Supply up to seven distinct `slots` with `date` and `slot` (breakfast, lunch, dinner or snack) within the next 14 days. Optional `recipe_ids` restrict the choices, `max_minutes` excludes slow or untimed recipes and `max_per_recipe` allows repeats beyond the default of one.

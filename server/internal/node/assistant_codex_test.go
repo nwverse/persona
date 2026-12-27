@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -939,8 +939,7 @@ func TestResolveAssistantKey(t *testing.T) {
 }
 
 func codexSandboxPolicy(mode, memDir string) map[string]any {
-	_, sandbox := codexTurnPayload(codex.PolicyFor(mode).Turn(memDir))
-	return sandbox
+	return codexapptest.SandboxPolicy(mode, memDir)
 }
 
 func TestModeFromCodex(t *testing.T) {
@@ -1521,4 +1520,20 @@ func TestVisitorCodexRejectsUnsafeThread(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexPrimaryMemoryStart(t *testing.T) {
+	codexapptest.CheckPrimaryMemory(t, func(t *testing.T, off bool, dir string) any {
+		n := codexTestNode(t)
+		withFakeHub(t, n)
+		cwd := filepath.Join(n.home, ".persona", "assistant")
+		n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true, AutoMemoryOff: off}, time.Now().Add(time.Hour))
+		_, c, f := newFakeCodex(t, n, cwd)
+		c.memDir = dir
+		f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}}
+		if err := c.start(t.Context(), "", cwd, false); err != nil {
+			t.Fatal(err)
+		}
+		return f.sent("thread/start")[0]
+	})
 }

@@ -483,7 +483,7 @@ approval. Older nodes keep their ordinary per-command confirmations. No approval
   - `health_items` only while the default manager names it in its hello: ordered health items and revisions (see "Health items"). Extension reports cannot enable it.
   - `navigation_tabs` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): navigation's `tabs`, the pages pinned to a phone's tab bar (see "Navigation", #24479). Without it a client keeps its pins on the device.
   - `navigation_sidebar_visibility_v1` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): atomic `PATCH /api/v1/navigation` (`omit_page` / `restore_page`) and `sidebar_omitted` on `GET` / `PUT /api/v1/navigation` (#28869).
-  - `navigation_sidebar_visibility_v2` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): opt-in visibility for built-in sidebar pages (including the sidebar `settings` row) via `sidebar_enabled` on `GET` / `PUT /api/v1/navigation` and `enable_page` / `disable_page` on `PATCH /api/v1/navigation` (#44362). Without `sidebar_enabled` entries, all built-in pages stay hidden from the sidebar and More by default on both fresh and upgraded accounts while direct routes, quick search, and host Settings entry points stay reachable.
+  - `navigation_sidebar_visibility_v2` only while the default manager names it in its `manager.hello` capabilities (an extension's report cannot add it): opt-in visibility for built-in sidebar pages (including the sidebar `settings` row) via `sidebar_enabled` on `GET` / `PUT /api/v1/navigation` and `enable_page` / `disable_page` on `PATCH /api/v1/navigation` (#44362). The hub answers with its default list until the user changes it (see Navigation); a built-in page not in the list stays hidden while direct routes, quick search, and host Settings entry points stay reachable.
   - `ui_placements_v1` when the Hub can route placement edits and the connected public layout owner supports them.
     The full-access WebSocket hello supplies `ui_placements_owner` even when the owner is away. The capability
     comes and goes with the owner: follow `features_changed` instead of keeping the hello's answer. Each connected
@@ -541,9 +541,9 @@ approval. Older nodes keep their ordinary per-command confirmations. No approval
     layout of both templates. The batch-exclusive `switch_template` operation on PATCH chooses one for every browser of
     the owner; a stale revision returns 409, and `custom` is refused when the owner's own choices equal a template.
     While a template is on, `layout`, `effective` and `resolved` describe what it shows at `web:*`, and the stored
-    choices wait unchanged. The first write to a `web:*` scope, from any client, turns what is shown into the custom
-    arrangement and leaves a protected undo for the whole row. Writes to other scopes keep the template on. Other hosts
-    are unaffected.
+    choices wait unchanged. The first edit that changes the Web arrangement turns the edited template into Custom
+    and leaves a protected undo for the whole row. The same negotiated reads can include
+    `web_template.has_previous_custom` for [Web layout recovery](#optional-ui-placements). Other hosts are unaffected.
   - `health_intake` only while the default manager is connected and names it in its `manager.hello` capabilities (an extension's report cannot add it): built-in water and protein records, daily totals, undo markers and the changes feed (see "Health intake"). Clients check this feature before offering intake controls; an older hub may refuse a watch request with 403 rather than 404.
   - `health_strength` only while the default manager names it in its `manager.hello`: strength exercises, sets, drafts, managed cards and pages under the reserved `-health-intake` id (see "Strength training"). Extension reports cannot enable it. It follows the Health module, independently of whether the owner added strength training.
   - `message_reactions` advertises the assistant message reaction routes. Clients keep reactions hidden on older hubs or a 404 from an older manager. The separate `module.message-reactions` flag announces the assistant's reaction tool.
@@ -6266,12 +6266,12 @@ The foundation shared by the file page and the various previews (spreadsheets, O
 
 ### Pictures in a message
 
-A message carries its pictures inline (`images: [{mime, data}]`, base64) on three routes: `POST /api/v1/sessions/{mid}/{sid}/messages`,
+A message carries its pictures inline (`images: [{mime, data, original_path?}]`, base64) on three routes: `POST /api/v1/sessions/{mid}/{sid}/messages`,
 `POST /api/v1/sessions` (a new Agent's first message) and `POST /api/v1/assistant/conversations` (a new assistant conversation's).
 All three are held to the limits the hub publishes in hello's `image_limits` (#12973, `proto.HubImageLimits`):
 
 ```json
-"image_limits": {"request_bytes": 33554432, "image_bytes": 3750000, "max_side": 1600, "per_message": 20}
+"image_limits": {"request_bytes": 33554432, "image_bytes": 3750000, "max_side": 2000, "per_message": 20}
 ```
 
 - `request_bytes`: the body limit of the three routes (over it, 413 `too_large`). A client counts the pictures' base64, the text and some
@@ -6279,8 +6279,20 @@ All three are held to the limits the hub publishes in hello's `image_limits` (#1
 - `image_bytes`: what one picture's decoded bytes should stay under, 5,000,000 bytes of base64: the lowest per-image limit among the
   Claude platforms (Amazon Bedrock; the Claude API takes 10 MB). A client compresses or scales a larger picture again. The hub does not
   refuse one: older web clients send originals of up to 8 MB, and the runtimes scale pictures down themselves.
-- `max_side`: the long side a client scales a picture down to (JPEG, quality 0.75). A picture already within it and within
-  `image_bytes` may go as it is.
+- `max_side`: the long side a client scales a picture down to for the model (default 2000 px, staying within Claude's per-side cap for
+  conversations with more than 20 images; web steps JPEG quality `0.85 → 0.75 → 0.6 → 1280 px @ 0.6` and aims for ~1.1 MB decoded so
+  transcripts keep every inline picture under `transcript.maxImageLen`). A picture already within `max_side` and the transcript byte
+  target may go untouched as it is.
+- `original_path` (optional on each image item, `proto.Image.OriginalPath`): when a client downscales, re-encodes, slices, or marks up a
+  picture for the model, it may first upload the untouched full-resolution original to the conversation's computer with
+  `POST /api/v1/machines/{mid}/files?dest=attachment` (`~/.persona/uploads/YYYY-MM-DD/`) and pass the returned path as `original_path`.
+  The node validates every `original_path` with `pathguard` and restricts it to the node's controlled attachment directories (`uploads/`
+  and health `reports/`); invalid, missing, or out-of-bounds paths are silently ignored. Validated originals are recorded in the
+  message's `<attached_images>` block as `original[<index>]:<path>` metadata lines (0-based index matching `images[]`, no space after
+  the colon) and surfaced back on `Item.image.original_path` (including `lazy_images` placeholders) when transcripts are read. Chat
+  bubbles continue showing fast thumbnails/previews, while full-screen viewing, Copy, Download, and Open in New Tab prefer
+  `original_path` and fall back automatically to the inline/transcript image if the file is gone, the computer is offline, or access is
+  restricted.
 - `per_message`: the pictures one message may carry. The hub refuses more on all three routes with 413 `images_over_limit` before
   anything reaches a computer. Only the message's own pictures count, never those earlier in its conversation.
 - `agents` (absent today): complete sets for the sessions whose `agent` needs other limits. A client uses `agents[session.agent]`
@@ -6324,7 +6336,7 @@ yet. The numbers are constants on both (`LongImageSlicing` in `android/feature/c
 
 ```json
 {"error": "This message has 21 pictures; a message holds up to 20.", "code": "images_over_limit", "retryable": false, "delivered": "none",
- "limit": {"request_bytes": 33554432, "image_bytes": 3750000, "max_side": 1600, "per_message": 20}, "got": {"images": 21}}
+ "limit": {"request_bytes": 33554432, "image_bytes": 3750000, "max_side": 2000, "per_message": 20}, "got": {"images": 21}}
 ```
 
 `error` is in the request's language. How the numbers were chosen (checked 2026-11-22):
@@ -7940,7 +7952,7 @@ Since 2026-11-04 computers are connected by the manager that carries them (curre
   `pending` are machine ids awaiting the user's confirmation (sorted); the manager tells their Persona Link (`pending` in `endpoints`, [link.md](../operations/link.md) ("Pending confirmation")). `mesh` (only to the carrier) is `{member?, center_name?, settle_until?, hubs:{hub_id:{name, reachable, rtt_ms}}, members:[{hub_id, machines:[{id, cfg, kind, avail?, rtt_ms?}]}], path_switch_ms}`. When it changes (a computer added in the admin UI, the linked group, the hub's addresses and name), the hub sends `devices.config` with the same params (coalesced over 200 milliseconds).
 - Manager → hub:
   - Event `devices.state {machines:[{machine, config, info, connected?, connected_at?, warm_until?, derived?, paths?}], absorbed?:{entry id: machine id}, entries?:[{id, cfg, kind, avail?, rtt_ms?}], own_list?}`: `own_list`, the manager holds `entries` as its own list in its `manager.json` (the hub then moves those machines out of `hub.json`);
-    all machines, in the App's list order. `machine` is what the App sees (with the monitoring `system`, minus `computer`, `browser` which the hub adds; its `online` also counts the warm start after a manager restart). `connected` means the node is really connected right now and calls reach it (this is what the hub's self-update waits on and what node updates are sent to); a change in `connected_at` means the node reconnected; before `warm_until` it is a warm start. `entries` are the manager's own entries, every one it was handed (absorbed ones too), each with its entry as the manager has it (`cfg`; older managers leave it out): the hub's mesh record lists them by how each one's own manager reaches it, and the hub keeps what each manager has from them ([managers.md](../assistant/managers.md) ("What the hub keeps of each manager")). Sent only on change (coalesced over 50 milliseconds; a change to `last_seen` alone doesn't count), and in full once after each handshake.
+    all machines, in the App's list order. `machine` is what the App sees (with the monitoring `system`, minus `computer`, `browser` which the hub adds; its `online` also counts the warm start after a manager restart). `connected` means a call would reach the node now (the manager's `reachable()`; it stays true during the warm start while that waits for the node to reconnect), and node updates are sent to a connected machine. Whether the node is really back is `connected` together with a zero `warm_until`, which is what the hub's self-update confirmation requires; a change in `connected_at` means the node reconnected; before `warm_until` it is a warm start. `entries` are the manager's own entries, every one it was handed (absorbed ones too), each with its entry as the manager has it (`cfg`; older managers leave it out): the hub's mesh record lists them by how each one's own manager reaches it, and the hub keeps what each manager has from them ([managers.md](../assistant/managers.md) ("What the hub keeps of each manager")). Sent only on change (coalesced over 50 milliseconds; a change to `last_seen` alone doesn't count), and in full once after each handshake.
   - Event `devices.desktops {desktops:[{machine_id, since, ttl_ms, notifies}]}`: the manager's computers whose Persona Link says you are at them ([link.md](../operations/link.md) "Presence"), all of them, only computers in active mode (a passive connector cannot send confirmations back: no desktop yet), known to get the "Needs you" summary as it is (none while the hub cannot say which computers wait to be confirmed) and keeping up with the summary (its link took one and no send failed since); sent by one task, in order, a run of requests making one: for every presence a Persona Link says (about once a minute while active), when a delivery may change which computers count, after a `devices.state` when the list changed, and in full, as it is then, after the full `devices.state` each handshake sends (another report may reach the hub before that state: the hub drops the entry of a computer it does not yet have as this manager's, and the full one after the state brings it back). Apart from `devices.state` so a renewal doesn't resend the apps' machine list. `ttl_ms` is what is left of the presence when sent; the hub counts it on its own clock from when it takes it, at most 240000 (twice the presence TTL), so neither clock's drift stretches it; `since` is only for showing. The hub counts one of the sender's own computers as a desktop while that time runs and `notifies` holds (a mesh member's computer doesn't count yet); older hubs ignore it.
   - Event `devices.event {machine_id, event, params}`: the node one-way events the App needs, as is and in order (`session.items`, `terminal.frame`, `stream.data`, `sessions.revs`, `hook.event`…); `state.put`, `sessions.changed`, `codex.interactions`, `interaction.dismiss` / `cancel`, `usage`, `metrics`, `session.mode_set`, `session.mode_restart`, `session.mode_observed` are handled by the manager itself and not forwarded ("Computer events" above).
   - Call `devices.request {machine_id, method, params, request}` → the hub's answer: things the node needs the hub to answer (`notify`); `request` is a key the manager gives.
@@ -8490,6 +8502,11 @@ across the manager, with its usual conversation visibility rules. A page holds u
 evidence stay together. Plans without feed entries can still appear in `plans`. Merge items by feed ID across reads.
 An item already in the first page's `items` is represented there. A historical page can revisit an item from the
 pending set. Pending status and plan and task projections reflect current state when each page is served.
+
+Add `timeline_meta=1` to a history page or feed read from a manager with `assistant_timeline_v1` to get
+`timeline_entries`: one class, `eligibility` and `lock_reason` per round or feed item
+(`schema/wire/assistant-timeline.schema.json`). A client never puts a `locked_outside` entry in a background group.
+Live pushes carry none. `spec/fixtures/background-fold/cases.json` has rounds with the lock and mark they get.
 
 Add `plans=ref` to any feed read to omit `body.plan` from a plan item when the same response's `plans` contains
 its `ref` for the same conversation. This applies to both `items` and `pending_items`. Clients read the plan by
@@ -9927,10 +9944,10 @@ every device of theirs follows it.
   left out until stored; `[]` is every pin taken off. It is a field of its own, not one of `pages`: every app writes `pages` whole
   and keeps only the fields it knows, so a field inside it would be dropped by the next reorder anywhere. An app that kept pins
   of its own while the hub had no `navigation_tabs` PUTs them once the hub has it and the answer has none.
-- `sidebar_omitted` (`navigation_sidebar_visibility_v1`) and `sidebar_enabled` (`navigation_sidebar_visibility_v2`, #44362) are stored independently from `pages` under `navigation.sidebar_omitted` and `navigation.sidebar_enabled`, so legacy `PUT /api/v1/navigation` writes of `pages` never overwrite visibility choices.
-  - Under `navigation_sidebar_visibility_v2`, **all built-in sidebar pages — including the sidebar `settings` row — are hidden from the sidebar and More by default** on both fresh and upgraded accounts. A built-in page is shown in the sidebar / More only when explicitly listed in `sidebar_enabled` (and not listed in `sidebar_omitted`). Extension pages (`p:<extension>/<page>`) remain shown by default unless listed in `sidebar_omitted`.
+- `sidebar_omitted` (`navigation_sidebar_visibility_v1`) and `sidebar_enabled` (`navigation_sidebar_visibility_v2`, #44362) are stored independently from `pages` under `navigation.sidebar_omitted` and `navigation.sidebar_pages_enabled`, so legacy `PUT /api/v1/navigation` writes of `pages` never overwrite visibility choices.
+  - Under `navigation_sidebar_visibility_v2`, **`home`, `inbox`, `todos`, `tasks`, `personal-todos`, `kb`, `machines`, `routines` and `settings` are shown by default** on both fresh and upgraded accounts: until the user changes the list, `sidebar_enabled` is that default plus any page enabled earlier under `navigation.sidebar_enabled` (written while every built-in page started hidden; now read only). A built-in page is shown in the sidebar / More only when listed in `sidebar_enabled` (and not listed in `sidebar_omitted`). Extension pages (`p:<extension>/<page>`) remain shown by default unless listed in `sidebar_omitted`.
   - `PATCH /api/v1/navigation` accepts `{"op":"enable_page"|"disable_page","page":"<key>"}` (updating `sidebar_enabled`) and `{"op":"omit_page"|"restore_page","page":"<key>"}` (updating `sidebar_omitted`). Canonical aliases (`knowledge` -> `kb`, `schedules` -> `routines`) are normalized on both read and write. `settings` is accepted as an ordinary page key on both fields; clients must keep Settings reachable outside the sidebar (assistant switcher menu, `⌘,` / `⌘K`, mobile tab bar).
-  - Resetting visibility writes `PUT /api/v1/navigation {"sidebar_enabled": [], "sidebar_omitted": []}` (or omits unchanged fields), returning to all built-in pages hidden and extension pages shown. Shared cross-client contract fixtures live in `spec/fixtures/navigation/sidebar-default-hidden.json` and `spec/fixtures/ui-placements/behavior.json`.
+  - Resetting visibility writes `PUT /api/v1/navigation {"sidebar_enabled": [], "sidebar_omitted": []}` (or omits unchanged fields), returning to the default built-in pages and extension pages shown; the answer carries the default list. Hiding every page one by one through `PATCH` keeps `[]`. Shared cross-client contract fixtures live in `spec/fixtures/navigation/sidebar-default-hidden.json` and `spec/fixtures/ui-placements/behavior.json`.
 - `PUT` `{start?, pages?, sidebar_omitted?, sidebar_enabled?, overview?, tabs?}` (at least one) changes only the fields it carries and pushes only those, so an app with an unsent
   change of another field keeps it. It requires `full` (an `answer` credential gets 403; extension tokens never reach it,
   `extwire.RouteScopes` does not list it); and broadcasts `{"type":"navigation","start"?:"<page>","pages"?:{…},"sidebar_omitted"?:[…],"sidebar_enabled"?:[…],"overview"?:[…],"tabs"?:[…]}`.
@@ -10020,6 +10037,21 @@ the current Manager cannot serve the contract.
   `adopt_recommendation` also checks the preview revision and recommendation digest inside the transaction.
   A success returns a `UIPlacementReceipt` with the committed layout and emits `ui_placements_changed`.
   A 409 `UIPlacementRejection` directs the client to reread. An absent row also needs a GET before a PATCH can succeed.
+- Web layout recovery (#45093) uses the public owner's existing template negotiation. When a Web edit on Standard
+  or Compact displaces a different Custom arrangement, the same transaction saves its accepted baseline and overrides
+  for both `web:regular` and `web:compact`. This includes writes from older clients and `apply_plan`. Switching alone,
+  writing the displayed value, recreating the same Custom or editing Custom again leaves the saved copy alone.
+  Only the next replacement supersedes it. The revision-bound `protected_undo` restores the entire pre-edit row,
+  including the previous recovery state.
+- Only `?templates=1` and `?templates=layouts` can return `web_template.has_previous_custom: true`. Omission means
+  recovery is unavailable. The saved buckets stay on the server. Send `{"op":"swap_custom","revision":"r5"}` as
+  the sole PATCH operation with the same revision on the patch. It exchanges the two Web arrangements, activates
+  Custom and invalidates both widths. Repeating it at the new revision switches back. Other client scopes, the
+  timeline and the independent background activity fold stay current. A stale revision returns 409 with
+  `reread: true`. Reread without replaying the swap. A missing copy or mixed batch returns 400.
+  The [Web-only contract](../../schema/wire/ui-placement-recovery.schema.json) extends the shared patch and template
+  state. An older server using `settingshape.Preserving` retains the unknown top-level `previous_web_custom` member
+  on writes but cannot create or exchange it.
 - The private region `core/composer.saved-prompts` recommends `saved-prompt/fill_draft/<prompt-id>` for each prompt in the
   source Manager's library, in saved order. The recommendation binds Web, Android, HarmonyOS, iOS and macOS and
   defaults to More. Its only action is to fill an editable draft. Sending takes a separate user action. The layout
@@ -10036,7 +10068,7 @@ the current Manager cannot serve the contract.
 
 | Tag | Written by | Meaning / display |
 | --- | --- | --- |
-| `<attached_images>` one path per line `</attached_images>` | node (images sent from the phone), Android composer (photos it uploaded), Space Pro composer (headset camera photos it uploaded) | images attached to the message; square thumbnails above the bubble. Only lines starting with `/` or `~` are photos. For Claude Code the node adds a `path:<path>` line after each path (Claude Code turns a line that is only an image path into `[Image #n]` and drops it, so its transcript keeps only the `path:` lines; nodes before #4361 wrote `path: <path>`, and readers take both); `path:` lines are for the agent and never shown |
+| `<attached_images>` one path per line `</attached_images>` | node (images sent from the phone, validated original-image metadata), Android composer (photos it uploaded), Space Pro composer (headset camera photos it uploaded) | images attached to the message; square thumbnails above the bubble. Only lines starting with `/` or `~` are photos. For Claude Code the node adds a `path:<path>` line after each path (Claude Code turns a line that is only an image path into `[Image #n]` and drops it, so its transcript keeps only the `path:` lines; nodes before #4361 wrote `path: <path>`, and readers take both); `path:` lines are for the agent and never shown. Optional `original[<index>]:<path>` lines (no space after `:`) record node-validated full-resolution original paths for the corresponding 0-based `images[]` entry; they are never drawn as duplicate photo thumbnails and are stripped from shares and echoes |
 | `<persona-context kind="context\|edit\|doc\|instructions" title="…" url="…">text</persona-context>` | phone (text selected in a link card), hub (Lark /agent instructions and context) | not written by the user: all blocks gather into one "Context · N items" row beside the bubble (with one block, "Context · title"), collapsed by default; expanding shows a title list, each opening the body and link. Attributes may be in any order or omitted (`url` is often absent); attributes a reader has no field for are kept and never drawn, so a block can carry ids for the model (the subscription pages' Set Up with the assistant, docs/extensions/subscriptions.md "Pages"); only text outside the tags is user-written |
 | Rename (#3182): tags are moving from `<persona-context>` to `<persona-context>`, with attributes unchanged | | readers (hub, node, web, Android, Apple, DSH) accept both names, with mixed opening / closing tags allowed; closing tags of either name are stripped from block bodies. Attribute-free live snapshots and run instructions already write only `<persona-context>` (written and stripped by the same node, never seen by the App); blocks with attributes (hub templates, the three clients) still write `<persona-context>`, to switch once Apps that recognize the new name are widespread: old Apps only recognize `persona-context` and show an entire `<persona-context …>` block as body text |
 | `<persona-context kind="workspace" title="…" url="" machine="<machine id>" cwd="<folder>" branch="…">` | web and the iPhone/iPad shell composer (a workspace picked in the assistant's @ menu, #5594 / #2599) | shown like the other blocks. Before the assistant gets it, the manager replaces the block (same tag, `branch` dropped) with where to dispatch by default, knowledge-base projects and recent Agents in that folder (docs/assistant/assistant.md "Workspace mentions"); a block naming an unknown computer is passed on as written |

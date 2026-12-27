@@ -624,4 +624,108 @@ extension APIClient {
         let r: R = try await get("/api/v1/kb-search", query: ["q": q])
         return r.hits
     }
+
+    /// Project lessons learned from accepted tasks (`GET /api/v1/kb/projects/{id}/lessons`).
+    func kbProjectLessons(_ projectID: String) async throws -> KBProjectLessonsList {
+        try await get("/api/v1/kb/projects/\(Self.kbID(projectID))/lessons")
+    }
+
+    /// Updates a single project lesson's text (`PUT /api/v1/kb/projects/{id}/lessons/{lessonID}`).
+    func kbUpdateProjectLesson(projectID: String, lessonID: String, text: String) async throws -> KBProjectLessonsList {
+        struct Body: Encodable { var text: String }
+        let data = try await request("PUT", "/api/v1/kb/projects/\(Self.kbID(projectID))/lessons/\(Self.kbID(lessonID))", body: Body(text: text))
+        return try JSON.decoder.decode(KBProjectLessonsList.self, from: data)
+    }
+
+    /// Deletes a single project lesson (`DELETE /api/v1/kb/projects/{id}/lessons/{lessonID}`).
+    func kbDeleteProjectLesson(projectID: String, lessonID: String) async throws -> KBProjectLessonsList {
+        let data = try await request("DELETE", "/api/v1/kb/projects/\(Self.kbID(projectID))/lessons/\(Self.kbID(lessonID))")
+        return try JSON.decoder.decode(KBProjectLessonsList.self, from: data)
+    }
+
+    /// Effective project memory (`GET /api/v1/kb/projects/{id}/memory`).
+    func kbProjectMemory(_ projectID: String) async throws -> KBProjectMemoryList {
+        try await get("/api/v1/kb/projects/\(Self.kbID(projectID))/memory")
+    }
+
+    /// Retires one project memory record (`DELETE /api/v1/kb/projects/{id}/memory/{recordID}`).
+    /// An empty reason sends no body; the hub also accepts an empty JSON object or reason field.
+    func kbRetireProjectMemory(projectID: String, recordID: String, reason: String) async throws -> KBProjectMemoryRetireResponse {
+        let path = "/api/v1/kb/projects/\(Self.kbID(projectID))/memory/\(Self.kbID(recordID))"
+        let data: Data
+        if reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            data = try await request("DELETE", path)
+        } else {
+            struct Body: Encodable { var reason: String }
+            data = try await request("DELETE", path, body: Body(reason: reason))
+        }
+        return try JSON.decoder.decode(KBProjectMemoryRetireResponse.self, from: data)
+    }
+}
+
+/// Source task reference attached to a project lesson (`sources` array in `GET /api/v1/kb/projects/{id}/lessons`).
+nonisolated struct KBProjectLessonSource: Codable, Hashable, Sendable {
+    var todoID: String
+    var title: String?
+
+    enum CodingKeys: String, CodingKey {
+        case todoID = "todo_id"
+        case title
+    }
+}
+
+/// One durable lesson Persona learned for a project (`GET /api/v1/kb/projects/{id}/lessons`).
+nonisolated struct KBProjectLesson: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var kind: String
+    var text: String
+    var seen: Int
+    var firstSeenAt: String?
+    var lastSeenAt: String?
+    var stale: Bool
+    var edited: Bool
+    var sources: [KBProjectLessonSource]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, text, seen, stale, edited, sources
+        case firstSeenAt = "first_seen_at"
+        case lastSeenAt = "last_seen_at"
+    }
+}
+
+/// Response from `GET/PUT/DELETE /api/v1/kb/projects/{id}/lessons`.
+nonisolated struct KBProjectLessonsList: Codable, Hashable, Sendable {
+    var enabled: Bool
+    var lessons: [KBProjectLesson]
+}
+
+/// One effective outcome, decision or pitfall in `GET /api/v1/kb/projects/{id}/memory`.
+nonisolated struct KBProjectMemoryRecord: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var type: String
+    var text: String
+    var recordedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, text
+        case recordedAt = "recorded_at"
+    }
+}
+
+/// Response from `GET /api/v1/kb/projects/{id}/memory`.
+nonisolated struct KBProjectMemoryList: Decodable, Sendable {
+    var records: [KBProjectMemoryRecord]
+}
+
+/// Response from `DELETE /api/v1/kb/projects/{id}/memory/{record}`.
+nonisolated struct KBProjectMemoryRetireResponse: Decodable, Sendable {
+    var status: String?
+    var records: [KBProjectMemoryRecord]?
+}
+
+extension KBEntry {
+    /// Canonical Persona deep link to a Knowledge Base entry (`persona://kb/<kind>/<encoded-id>`).
+    nonisolated static func deepLinkURL(kind: String, id: String) -> String {
+        "persona://kb/\(kind)/\(APIClient.kbID(id))"
+    }
 }

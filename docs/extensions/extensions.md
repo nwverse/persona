@@ -1838,6 +1838,97 @@ The contribution (extension point `memory_sources`, version 1, namespace `memory
 | --- | --- | --- |
 | `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Read-only: answering changes nothing in the program's state. |
 
+**Host configuration for scoped recall.** Without a primary in `extension_memory_engines` in `manager.json`, the
+manager discovers enabled memory sources as usual. Selecting a primary switches reads to scoped engines
+in primary and supplemental order. The owner can read the installation time and approved permission digest in the
+`memory_installation` object of the extension's existing detail response.
+
+```json
+{
+  "extension_memory_engines": {
+    "max_bytes": 4096,
+    "primary": {
+      "extension": "example-memory",
+      "contribution": "memory",
+      "dataset": "notes",
+      "installed_at": "2026-01-01T00:00:00Z",
+      "permissions_digest": "<approved permissions digest>",
+      "spaces": [""],
+      "max_bytes": 2048,
+      "timeout_ms": 150
+    }
+  }
+}
+```
+
+An empty space string grants the unpartitioned space. A configured source contributes only to scoped recall, with
+tagged records from the requested space. `share_query` permits sending query text and project coordinates, and
+`allow_remote` permits a remote provider. Both default to false. The manager skips legacy reads even if
+a scoped engine is unavailable or fails to confirm its dataset. Only the primary can request
+`write: true` for the existing optional `ledger_feedback` method. The manager verifies its declared method and each
+event's space before dispatch. A missing writer leaves feedback unavailable. The budgets count complete entry text in
+bytes per source and across the assembly.
+
+The manager can experimentally negotiate a dataset-scoped read on the existing RPC when the initialized program
+advertises the matching contribution and read version. Go programs opt in with `Program.WithScopedMemory`. Programs that omit it keep v1. Each provider
+has its own timeout and backoff. Disabling or removing an installation withdraws its results, and reinstalling or
+changing the approved permissions requires a matching grant. Restart the manager after editing its configuration.
+Remove the primary to resume automatic discovery. Supplemental bindings apply only with a primary.
+
+**Experimental primary archive retain.** The manager may also deliver committed knowledge-base source events to the
+primary memory contribution. This requires `primary.write: true`, its pinned installation and permissions, an explicit
+`owner_id` (an opaque namespace agreed with the engine), the main space in `spaces` (`""`), and
+`"assistant_only"` in `write_visibility`. The contribution must declare `retain` in its `memory_sources.methods`.
+The Go SDK defines the retain, receipt and forget envelopes in `sdk/go/ext/memory.go`. Legacy readers and supplemental
+providers receive no retain calls. Existing ledger feedback grants remain valid without the additional retain fields.
+
+The owner can also grant `"shared_with_workers"` alongside `"assistant_only"` in `write_visibility`.
+In the main conversation, ask to share the exact non-sensitive wording with dispatched workers.
+The `memory_remember` tool requires explicit `visibility: "shared_with_workers"` and a successful sensitivity check.
+Omitting visibility creates a private document or makes the revised document private again.
+With `assistant.agent_memory_search` enabled, authenticated workers on live non-sensitive projects can call
+`kb_agent_search(scope="memory")`. Every source must still match a shared document and its content digest.
+Ordinary projects, topics, chat archives and private documents cannot grant access.
+
+The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
+`assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current
+extension trust and all sensitive category grants before delivering a segment. The `memory.retain` request
+uses `contract_version: 2`, `contribution`, `owner_id`, `space_id: "main"`, `dataset_id`, `operation_id`, a versioned
+`source` reference (`source_id`, `segment`, `source_revision`), `scope`, `visibility`, `categories`, `content` and the
+source timestamp. The segment identity includes the archive stream and source epoch. The durable event position is
+the increasing revision and every retry uses the same operation ID. Categories are explicit even when empty.
+
+The event log keeps references. The checkpoint for an enabled writer stages the reference, size and ordered line
+digests of one bounded segment (up to 1 MiB) before dispatch. Chat text remains in the original archive. The consumer
+can reconstruct the exact attempted segment after an append or late arrival while its lines are still retained.
+A complete reply settles that segment. An async writer can return `submitted` with a provider operation ID.
+The manager records the operation before advancing the checkpoint. A separate lane checks `memory.receipt`
+and retries failed jobs under current grants. Unacknowledged requests keep the checkpoint and back off.
+Replay checks the current archive identity, retained material, category grants and purge
+epoch. Deleting a source removes its staged retry metadata as well, including for a stopped writer. A dataset with an
+outstanding deletion receipt cannot receive retain calls. Source collection and compression continue independently.
+Disabling the writer stops the consumer and keeps its checkpoint. Restart the manager after editing the configuration.
+Source events cover live chat archives, explicit `memory_remember` documents, and project or chat summaries directly
+edited through `kb_update` in the owner's main space. Summary events identify the file revision, and the checkpoint
+keeps only its reference and size. The consumer reloads the file and its current classification before dispatch.
+Superseded, deleted, and sensitive summaries are skipped. Later revisions of a summary use the same provider document
+identity. Existing durable receipts can be replayed under the current grant.
+
+Deleting a connector hides its own archive during cleanup. Only registered archive writers owe deletion
+receipts. A new installation or a reader that received no archive inherits no such obligation. The writer
+receives `memory.forget` with a versioned source coordinate and purge ID. It owns document mapping and
+verification. Both deletion and a separate readback must return the matching ID and zero remaining copies.
+
+If a previously used writer cannot verify deletion, its dataset stays isolated. After independently erasing
+the copies and verifying cleanup, the owner may set `confirm_clean_purge` on the exact pinned engine binding
+to the purge ID returned by deletion, then restart the manager. Remove that field after recovery.
+This confirmation applies only to that deletion after local cleanup. It cannot release future purges.
+Forgetting one local memory file leaves unrelated providers available.
+
+`kb_search` validates the primary provider's semantic matches against the caller's space, the requested source kind,
+and source sensitivity. A retained match is dropped once its local
+document or entity is deleted. It packs deduplicated matches in the provider's relevance order within a 6 KiB JSON budget.
+
 Each entry (`MemoryEntry`):
 
 | Field | Meaning |
@@ -3398,8 +3489,8 @@ For extensions installed from an extension marketplace (source `market:<marketpl
 
 ### Built-ins moving to the marketplace
 
-A built-in that opted in (`StandardExtension.AutoHandoff`) is replaced by its official marketplace package without asking when it has a saved installation, is on, and the package asks for no more than the owner approved.
-Nothing is installed silently and no permission is added: anything else leaves the built-in as it is. `ExtensionView.market_handoff` says where each built-in stands (#38391). It is omitted for an extension that is not built in, so also once the package took over.
+A built-in that opted in (`StandardExtension.AutoHandoff`) is replaced by its official marketplace package without asking when it is on and the package asks for no more than the built-in was granted. That includes one the owner never changed, on a new hub as on an old one (#44896): it runs already, and its package continues it.
+No function that is off is switched on, none that was uninstalled comes back, and no permission is added: anything else leaves the built-in as it is. `ExtensionView.market_handoff` says where each built-in stands (#38391). It is omitted for an extension that is not built in, so also once the package took over.
 
 With a marketplace version on offer it is that version's `upgrade.state`, except that a built-in whose own permission waits always says `needs_permission`. Without one it is one of:
 
@@ -3407,7 +3498,7 @@ With a marketplace version on offer it is that version's `upgrade.state`, except
 | --- | --- |
 | `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` on the server approves it, and the move follows by itself unless the package asks for still more. Confirming the package itself (`upgrade`, or the list below) settles it too |
 | `disabled` | It is switched off, whether or not it was ever saved. It moves after it is switched on |
-| `not_saved` | It is on and runs as compiled in, or was uninstalled: there is no saved installation to continue. The owner's first change saves one, or they confirm its package in the list below |
+| `not_saved` | It is on, but there is no installation to continue without asking: it has no saved row and an earlier uninstall left settings in its place, or it has no install time of its own. The owner's first change saves one, or they confirm its package in the list below. One that was simply never changed does not wait here |
 | `module_off` | The module it belongs to is switched off. No list shows the extension, so only `GET …/-/upgrades` reports it |
 | `hub_json` | The voice extension taken over from an entry written in `hub.json`: its settings are changed there only |
 | `manual` | It moves only when the owner installs the official package |
@@ -3416,7 +3507,7 @@ With a marketplace version on offer it is that version's `upgrade.state`, except
 | `incompatible` | The marketplace lists a package that cannot take this built-in's place |
 | `blocked` | Its saved installation cannot be verified: an identity conflict, a failed migration, or a row that changed |
 
-A client shows an unknown value as "built in". Code: `server/internal/extmgr/extension_autohandoff_rules.go` (`autoHandoffHold`, the same rule that decides the move).
+A client shows an unknown value as "built in". Code: `server/internal/extmgr/autohandoff` (`Hold`, the same rule that decides the move).
 
 **The owner is told once.** While the official marketplace lists the package of a built-in that waits for its own permission, the owner gets the notice of a version that asks for more ("More permissions" above): once per package version, not again after a restart, and never while the built-in or its auto-upgrade is off.
 The version is offered as `upgrade` with `needs_permission`, so the extension's page has its confirmation. A package that cannot take over before the built-in's permission is approved (GitHub, Mail and Recording check the saved grant) is not offered; the notice still goes out, and the list below names the command to run.
@@ -3426,7 +3517,15 @@ The version is offered as `upgrade` with `needs_permission`, so the extension's 
 - Each line has `id`, `name`, `reason` and `ready`. A ready one also has `market`, `version`, `permissions`, `added_permissions` and `permissions_digest`. One that is not ready has `detail`: the marketplace cannot be read (try again later), does not list it, has a package that cannot take its place, or has one whose installation involves other extensions, which the owner installs from its marketplace page. It keeps running either way.
 - Reading the list downloads, installs, grants and saves nothing. A switched-off built-in is never in it.
 - Confirming uses the marketplace's own `POST …/-/catalog/preview` and `POST …/{id}/-/upgrade`, one line after another. The client installs a preview only when it takes over the built-in, has the digest that was listed and brings no other extension. One that fails leaves its feature as it was and does not stop the others.
-- A built-in that was never saved is saved as it stands when a valid confirmation arrives, just before its package goes in (`saveConfirmedBuiltin`; the marketplace page's own upgrade too). The package then continues that installation. Without a row it would start as a new one, and Mail would no longer see the accounts added before.
+- A built-in that was never saved is saved as it stands just before its package goes in, when a valid confirmation arrives (`saveConfirmedBuiltin`; the marketplace page's own upgrade too) or when the hub moves it by itself (`saveUnchangedBuiltin`, after the package was downloaded and checked). The hub's own save is refused when the built-in changed meanwhile, so one switched off on the way stays off. The package then continues that installation. Without a row it would start as a new one, and Mail would no longer see the accounts added before. If the move fails, the built-in keeps running and only that row stays.
+
+**A build without the built-in (#44896).** The row its built-in left is set aside at start: nothing runs, and its settings, secrets and data stay. When the owner had it on, the official package takes the row over by itself, in the same look as any automatic upgrade and only once the marketplace was read; offline it waits.
+
+- It needs what any automatic move needs: automatic upgrades on for it, the assistant idle, and a package that fits the built-in and asks for nothing more than the row was granted. `Registry.AutoAdoptPlan` checks the row, its switch and the permissions again as it commits.
+- One that asks for more stays paused. The owner is told once and confirms it by installing the package from its marketplace page, which continues the same row.
+- A row that is off stays off, also one an uninstall left. One with settings an earlier uninstall left waits for the owner. A hub with no row gets nothing.
+- No list shows a paused row, so `GET …/-/upgrades` has it in `upgrades` with its `state` once the marketplace lists the package: `incompatible` when the package cannot take its place.
+- There is no older program to go back to: a package that does not start stays installed and shows its error, like one the owner installed.
 
 **What an update would pause.** A release names the standard built-ins it carries (`builtin_extensions`, [hub-update.md](../operations/hub-update.md#4-version-manifest)). With `?carried=<ids, comma-separated>` the same route adds `pauses`: the built-ins in use that are not among them. The web lists them in the update's confirmation. It is a reminder: when the list cannot be read the update starts as before, and automatic updates do not wait for it. Code: `server/internal/extmgr/extension_handoff_review.go`.
 

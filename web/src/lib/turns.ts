@@ -8,6 +8,7 @@ import { splitInlineTrailer } from "./inline-mentions";
 import { t } from "../i18n";
 import { errorSignature, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
 import { foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
+import { roundLocked, type RoundLocks } from "./background-fold";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
@@ -42,7 +43,7 @@ import { isNoopReviewReceipt, parseInternalCardReview, REVIEW_CLOSURE_TOOL_BARE_
 import { sameValue, stabilizeById } from "./stable-lines";
 import { attachedAgentNotices, taskCalls } from "./task-association";
 import { addUsage, countUsage, itemUsage, markFirstUsage, type TurnUsage } from "./turn-usage";
-import type { Botmux, Injected, Item, MessageSource, ModelRefusal, Session, TokenUsage } from "./types";
+import type { Botmux, Injected, Item, MessageSource, ModelRefusal, Session, TokenUsage, TurnMemoryInjection } from "./types";
 
 export type Step =
   | { kind: "tool"; id: string; use: Item; result?: Item; images: Item[] }
@@ -173,6 +174,8 @@ export interface Segment {
   usage?: TurnUsage;
   /** First observed streaming time-to-first-token (ms) in this exchange (proto.Item.TTFTMS, #12542). */
   ttftMs?: number;
+  /** Sanitized reference memories automatically injected into this turn's model context (main and direction chats). */
+  memoryInjections?: TurnMemoryInjection[];
 }
 
 function blockPart(id: string) {
@@ -884,6 +887,9 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       observe(it);
       lastUserEntry = entry;
       cur.user!.client_msg_id ??= it.client_msg_id || undefined;
+      if (it.memory_injections?.length) {
+        cur.memoryInjections = cur.memoryInjections ? [...cur.memoryInjections, ...it.memory_injections] : it.memory_injections;
+      }
       if (it.before_compact) cur.user!.beforeCompact = true;
       if (it.retired_segment) cur.user!.retiredSegment = true;
       if (it.kind === "image") cur.user!.images.push(it);
@@ -1798,6 +1804,8 @@ export interface ChatLinesOptions {
   confirmingEmpty?: boolean;
   /** Active pending approval/decision/plan IDs so live cards stay fail-visible while settled approval rounds collapse. */
   activePending?: ActivePendingSignals;
+  /** Rounds the hub locked outside every background group (`timeline_entries`); absent from an older hub. */
+  roundLocks?: RoundLocks;
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
@@ -2017,6 +2025,9 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     }
     const hasUnresolvedTool = detachMain && (opts.needsYou === true || opts.live === true || opts.statusUnknown === true) &&
       round.ordered.some((i) => i.kind === "tool_use" && (!i.tool_use_id || !pairedByUseId.has(i.id)));
+    // The hub's verdict on the round wins over the rules below, whichever fold setting is on (#45094). Activity moved to
+    // Notifications keeps its own rule: it also takes away replies the hub locks as the owner's.
+    const locked = !detachMain && roundLocked(round.ordered, opts.roundLocks);
     const waitingOnOwner = hasUnresolvedTool ||
       opts.needsYou === true && (round.waiting === true || round.ordered.at(-1) === tailItem || round.ordered.at(-1) === source);
     let disposition = supervisionDisposition(round.ordered, roundResults, round.live || waitingOnOwner, effectiveFullFold, opts.activePending, detachMain);
@@ -2034,7 +2045,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     const roundCut = round.lines.some((line) => line.kind === "apiError" || line.kind === "segment" && line.seg.cut);
     // An absorbed round's final reply is the owner's answer, and in non-detach full-fold a running live tail stays fail-visible until settled.
     // A formal reply is for the owner whoever started the round, so its end never takes the reply away (#38608).
-    const answersOwner = (!detachMain && round.live && fullFold) || (round.absorbed && !round.live && roundAnswered) ||
+    const answersOwner = locked || (!detachMain && round.live && fullFold) || (round.absorbed && !round.live && roundAnswered) ||
       !detachMain && !round.live && hasVisibleFormalReply(round.ordered, roundResults, roundAmbiguous);
     const needsAttention = (attentionReply !== undefined && round.ordered.some((i) => i.id === attentionReply)) ||
       (detachMain && opts.latestReplyNeedsAttention === true && (round.latest === true || Boolean(tailItem && round.ordered.some((i) => i.id === tailItem.id))));

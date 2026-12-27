@@ -24,7 +24,7 @@ The official `persona-office` skill creates Word, PowerPoint and Excel files fro
 
 ## Commands
 
-The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the path with forward slashes there, `C:/…`, since Git Bash eats backslashes), with the same commands and flags as `personad office`:
+The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the path with forward slashes there, `C:/…`, since Git Bash eats backslashes). Use this bundled command for the features below. An older `personad office` may have fewer options.
 
 | Command | What it does |
 | --- | --- |
@@ -32,9 +32,157 @@ The program is `<skill dir>/bin/office` (`bin/office.exe` on Windows; write the 
 | `office pptx <file.md> [-o out.pptx] [--title T]` | 16:9 presentation |
 | `office xlsx <file.json\|file.csv> [-o out.xlsx]` | Excel workbook; formulas are computed into the file so previews show them |
 | `office check <file.docx\|.xlsx\|.pptx>` | Reads the structure back: title, sheets, slide titles, tables, formula counts |
+| `office notes-template talk.md` | Print an empty JSON speaker script with one row per slide |
+| `office pptx talk.md --speaker-notes talk.notes.json` | Include the selected speaker notes in a newly generated deck |
+| `office notes deck.pptx` | Locate speaker notes without displaying the text |
 | `office compare old.xlsx new.xlsx` | Compare saved worksheet data, formulas and visibility |
 
 Without `-o` the output goes next to the input. After writing it prints JSON with `file` (the absolute path), `bytes` and `check`. It never writes over its input, `-o` can only name a file of the same kind, and a failed write leaves the earlier file as it was. Exit codes: 0 success, 1 failure (one line on stderr), 2 bad usage. What the Markdown, JSON and CSV may contain is in `SKILL.md`.
+
+## Review a Word file before sharing
+
+From Office 1.4, ask “Are comments or earlier versions of the wording
+still inside this document?” Run `office review report.docx`. It reads
+the file locally and leaves it unchanged. The default report gives
+categories, counts, part numbers and paragraph positions. It omits
+document text, reviewer names, dates, paths and relationship targets.
+
+- `tracking` reports the stored setting for future edits. Turning off
+  tracking does not remove earlier revisions. A true setting alone does
+  not count as a finding.
+- Insertions, deletions, move sources and destinations, and property
+  changes count saved markup elements. A single edit in Word can span
+  several of them. Deleted text outside a deletion or move is reported
+  separately.
+- A comment row groups a body, document references and range marks by
+  numeric ID. Check bodies without references, IDs without a body,
+  extra references after the first, and ranges with missing or repeated
+  ends. An unreferenced body can be a reply. The check does not infer
+  whether a discussion is resolved.
+- Hidden runs count directly marked runs containing stored text. A run
+  with several hiding properties counts once. Inherited styles and the
+  appearance of text in a particular viewer are outside the check.
+
+The scan includes the main document, headers, footers, footnotes, endnotes,
+comments and settings. It checks standard members even when detached, plus
+supported internal parts declared in the content types or main document
+relationships. Paragraphs count from one in each part in XML order,
+including text boxes. A finding outside a paragraph has no paragraph number.
+
+Use `--section comments`, `--section changes` or `--section hidden` to narrow
+the list. `has_findings` and totals still refer to the whole scan. Use
+`--excerpts` only when the text itself is needed. Excerpts stop at 120
+characters and can contain private wording. Keep the same file, section
+and excerpt option when passing `--offset` with `next_offset` and
+`--revision` with the returned revision. The default page size is 20.
+Use `--limit` for 1–100 rows.
+
+The normal archive and XML limits apply, with at most 256 supported parts
+and 10,000 findings. Check failures produce no partial report. A completed
+scan cannot certify a document safe to share. Check metadata, embedded
+files, images, unsupported markup and the final rendering separately.
+
+### Review stored field instructions
+
+Office 1.5 includes Word fields in the default review. Use
+`office review report.docx --section fields` to list them separately.
+A field can display a page number, date, link or value from another source.
+The report looks only at the stored instruction. It never follows the
+destination or updates the displayed result.
+
+A simple field stores its instruction on one element. A complex field can
+span multiple runs or paragraphs. Its instruction ends at the separator
+before the displayed result, or at the end marker. Nested fields have their
+own entries. Unattached instruction text counts as an incomplete field.
+Unmatched markers are counted separately. A deleted instruction can appear
+both as a field and as an edit. A hidden instruction can also be part of
+a hidden run. These overlapping counts describe different aspects of the
+same content.
+
+The default report gives broad categories such as page, date, reference
+or external content. An ordinary page number can produce a finding. A
+category is a prompt to inspect the field, never a safety verdict.
+Adding `--excerpts` can reveal a stored address, property name or other
+private text. Do this only when you need to check the wording. Excerpts
+for a deletion stop at the end of that deletion even if its enclosing
+hidden run contains more text.
+
+## Write a presentation with speaker notes
+
+From Office 1.8, keep the text for the audience in Markdown and put speaking
+cues in a separate JSON file. The ordinary `pptx` command still creates a deck
+without notes.
+
+1. Finalize the Markdown and local pictures. Run `office notes-template talk.md`.
+   Save the printed JSON in a new private file such as `talk.notes.json`. The
+   command itself writes no file. The template follows the real slide boundaries
+   and contains empty rows, with no titles or body text.
+2. Edit only the `text` values in `slides`. For example, a row could become
+   `{"slide":2,"text":"Pause for questions.\nShow the sample."}`.
+   Use one-based positions. Leave other rows blank or omit them. Each newline
+   starts a paragraph. Links and Markdown remain plain text.
+3. Run `office pptx talk.md --speaker-notes talk.notes.json -o speaker.pptx`.
+   The program checks the source revision, writes native notes pages and reads
+   each full note back before replacing the output. The result reports
+   `speaker_note_pages` without quoting your script. Inspect positions with
+   `office notes speaker.pptx`.
+
+**Notes travel with the deck.** Anyone receiving the file can inspect them.
+To make a separate audience copy, run `office pptx talk.md -o audience.pptx`.
+On systems with Unix permissions, new decks with notes are owner-only.
+Replacing a writable regular output preserves its previous permissions.
+
+A change to the Markdown or an included image invalidates the template.
+Regenerate it and check assignments before copying cues across. Changing the
+output name leaves the template usable. The JSON file must contain a nonempty
+note and fit in 2 MiB. Each page permits 8,000 Unicode code points and 200
+paragraphs, with 128,000 code points and 4,096 paragraphs across the script.
+Duplicate positions, invalid XML characters and unknown fields stop the write.
+
+## Find PowerPoint speaker notes
+
+From Office 1.7, ask “Which slides still have speaker notes?” Use the extension's
+`office notes deck.pptx` command. It reads the presentation locally without editing
+it or opening external links. The default JSON contains no titles, notes text,
+relationship targets or file paths.
+
+The report follows the presentation's slide order, including hidden pages. A
+[notes slide](https://learn.microsoft.com/en-us/office/open-xml/presentation/working-with-notes-slides)
+is a separate part. Its file number can differ from the slide position.
+
+- `slides_with_notes_part` includes linked pages that are blank or contain only a template.
+  `slides_with_text` counts slides with nonempty paragraphs in notes shapes, including
+  grouped text boxes. Each slide lists its one-based position, hidden status, paragraph
+  count and number of non-whitespace Unicode code points.
+- `hidden_slides_with_text` counts the subset skipped by the default show.
+  `unlinked_notes_parts` and `unlinked_parts_with_text` report detached parts found in
+  the conventional notes directory or declared by a notes content type override.
+  Detached text has no reliable position and is never included in an excerpt.
+- `template_paragraphs` counts text in header, footer, date, slide number and slide
+  image placeholders. `other_text_nodes` counts other nonempty DrawingML text nodes
+  outside recognized notes runs, including tables. `pictures` counts picture elements.
+  These three totals include detached parts. Images are never decoded or transcribed.
+
+Use `office notes deck.pptx --slide 3` for just the third row. Totals still cover the deck.
+To read one page, run `office notes deck.pptx --slide 3 --text --revision ID` with the
+`revision` from the inventory. The optional revision check rejects a changed file.
+`--text` requires a single slide. The excerpt joins formatting runs, normalizes spaces,
+separates paragraphs with newlines and stops at 1,024 code points. `clipped` signals
+omitted text. Counts always cover the full page.
+
+The reader shares the Office archive and XML limits. Ambiguous links, contradictory
+backlinks or damaged parts stop the report. This is a text inventory. It cannot rule
+out private content in images, comments, notes masters or embedded files.
+
+## Hidden PowerPoint slides
+
+From Office 1.6.0, `office check deck.pptx` marks a slide with `"hidden": true` when it
+is hidden from the default slide show. If the second of three slides is hidden, the
+report still contains three entries in file order. Only the second has the marker.
+
+The slide and its title stay in the file, and the raw report still contains the title.
+The check does not change the presentation or predict which slides a custom show will
+play. Ordinary slides and older versions omit the marker.
 
 ## Compare two Excel files
 

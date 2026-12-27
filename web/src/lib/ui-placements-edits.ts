@@ -1,15 +1,14 @@
+import type { UIPlacementSwapCustom } from "./ui-placement-recovery-wire";
 import { ApiError, HubTimeoutError, isNetworkFailure } from "./api";
 import { acceptedPlacementOrder, scopeLayers } from "./ui-placements-projection";
 import { effectiveUIPlacements } from "./ui-placements-effective";
 import type { PublicPlacementPatchResult, PublicPlacementReadOnlyReason, PublicPlacements } from "./ui-placements-client";
 import {
-  uIPlacementPresetID,
   type UIPlacementAdoptRecommendation, type UIPlacementAdoptTimelineBaseline, type UIPlacementApplyPlan,
   type UIPlacementBucket,
   type UIPlacementClearTimelineOverride, type UIPlacementConfirmation,
   type UIPlacementID,
   type UIPlacementLeaf, type UIPlacementOp, type UIPlacementPlan, type UIPlacementPlanChange, type UIPlacementPlanChangeState,
-  type UIPlacementPresetID,
   type UIPlacementRegionID,
   type UIPlacementRevision, type UIPlacementScope, type UIPlacementSetTimelinePosition,
   type UIPlacementSetTimelineScene, type UIPlacementSwitchTemplate, type UIPlacementTakeOverTimeline, type UIPlacementTarget,
@@ -18,6 +17,8 @@ import {
   type UIPlacementTimelineLeaf, type UIPlacementTimelinePlanChange, type UIPlacementTimelinePosition, type UIPlacementTimelineStyle,
   type UIPlacementUndoGroupedAdoption,
 } from "./ui-placements-wire";
+
+export type WebPlacementOp = UIPlacementOp | UIPlacementSwapCustom;
 
 type LocalTarget = Omit<UIPlacementTarget, "scope"> & { scope?: UIPlacementScope };
 type ScopedEdit<Op extends UIPlacementOp> =
@@ -32,9 +33,9 @@ type ScopedEdit<Op extends UIPlacementOp> =
           : never;
 
 /** The writer supplies the selected scope to every target or timeline op in the atomic batch that omits an explicit scope. */
-export type UIPlacementEdit = ScopedEdit<UIPlacementOp>;
+export type UIPlacementEdit = ScopedEdit<UIPlacementOp> | UIPlacementSwapCustom;
 
-export function scopePlacementEdit(edit: UIPlacementEdit, scope: UIPlacementScope): UIPlacementOp {
+export function scopePlacementEdit(edit: UIPlacementEdit, scope: UIPlacementScope): WebPlacementOp {
   if (edit.op === "adopt_recommendation") {
     return {
       ...edit,
@@ -67,8 +68,7 @@ export function patchConflict(error: unknown): PatchConflictReason | undefined {
 export async function resolveConflict(
   initial: Extract<PublicPlacementPatchResult, { status: "conflict" }>,
   base: PublicPlacements,
-  scoped: readonly UIPlacementOp[],
-  presetId: UIPlacementPresetID | undefined,
+  scoped: readonly WebPlacementOp[],
   isCurrent: () => boolean,
   getReadOnly: () => PublicPlacementReadOnlyReason | undefined,
   readLatest: () => Promise<PublicPlacements | undefined>,
@@ -94,7 +94,6 @@ export async function resolveConflict(
     if (ro || !latest) return { status: "read_only", reason: ro ?? "not_ready" };
     if (
       replays > 0 ||
-      Boolean(presetId) ||
       result.reason === "outcome_unknown" ||
       result.reason === "recommendation_conflict" ||
       result.reason === "plan_conflict" ||
@@ -530,7 +529,7 @@ function observedTimelineLeaf(state: PublicPlacements, edit: TimelineLeafEdit): 
   };
 }
 
-export function canReplayPlacementEdits(previous: PublicPlacements, latest: PublicPlacements, operations: readonly UIPlacementOp[]) {
+export function canReplayPlacementEdits(previous: PublicPlacements, latest: PublicPlacements, operations: readonly WebPlacementOp[]) {
   return operations.every((edit) => {
     if (
       edit.op === "adopt_recommendation" ||
@@ -538,7 +537,8 @@ export function canReplayPlacementEdits(previous: PublicPlacements, latest: Publ
       edit.op === "adopt_timeline_baseline" ||
       edit.op === "apply_plan" ||
       edit.op === "take_over_timeline" ||
-      edit.op === "switch_template"
+      edit.op === "switch_template" ||
+      edit.op === "swap_custom"
     ) {
       return false;
     }
@@ -595,5 +595,3 @@ export function chunkPlacementOperations(
   if (current.length) batches.push(current);
   return batches;
 }
-
-export const COMPACT_FOCUS_PRESET_ID = uIPlacementPresetID("compact_focus");

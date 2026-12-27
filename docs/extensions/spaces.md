@@ -9,6 +9,120 @@ A board organizes records. A conversation space carries its own chat and instruc
 
 [Templates](../../extensions/spaces/internal/templates) · [Board and progress examples](../../extensions/spaces/internal/ui/ui_test.go)
 
+## Import browser bookmarks
+
+Use a browser's bookmark export to add selected articles to a space
+created from the reading template. Export an HTML file in the Netscape
+bookmark format. Keep the original until you have checked the imported
+clips. The importer never opens links, reads a browser profile or downloads
+icons. It ignores scripts, icons and bookmark descriptions.
+
+### Review before saving
+
+Choose the reading space and preview the file. Check the title, website,
+folder and row number for each bookmark you want. Titles and folders can
+contain private information. The preview omits the full address. When
+labels are similar, check the original file before deciding.
+
+- A new row can be added as an unread clip. Its title and folder path
+  become the title and source. An empty title uses the website name.
+- An existing link keeps its current title, notes and reading status.
+- A repeated row points to the first occurrence in this export. Select
+  the first eligible occurrence.
+- Unsupported addresses, credentials in the address, ambiguous links and
+  oversized labels are skipped. An incomplete folder or link stops the
+  preview. A failed selection saves nothing.
+
+Matching ignores host and scheme case, a default port and the difference
+between a bare host and its trailing slash. HTTP and HTTPS stay separate.
+Path case, escaped separators, query order and distinct fragments matter.
+Saving keeps the full address. Review query strings and access links
+before adding anything to a shared space.
+
+### Keep the export on your computer
+
+Run the local command with the Spaces data directory that owns your
+reading space. Obtain its exact ID from the space schema. Replace the
+placeholders with the values from your own preview.
+
+```sh
+spaces bookmarks preview --space SPACE_ID < bookmarks.html
+spaces bookmarks preview --space SPACE_ID --revision PREVIEW --offset 12 < bookmarks.html
+spaces bookmarks apply --space SPACE_ID --revision PREVIEW --select 1,3 < bookmarks.html
+```
+
+The commands also accept `--data DIR`. The input must be UTF-8 and at most
+1 MiB with up to 2,000 links and 24 folder levels. An individual HTML
+token, including embedded icon data, must fit in 256 KiB. Split larger
+exports into smaller folders before importing.
+
+The Assistant tools `bookmark_preview` and `bookmark_apply` accept the
+supplied export as `html` and the exact `space_id`. Sending the entire file
+to Assistant can reveal private bookmarks. Use the local command for
+sensitive exports. The preview returns up to twelve rows and the full
+counts. Continue with `revision` and `next_offset` as `offset`. Apply the
+same input with `revision` and 1–25 distinct new `rows`. After a save or
+any change to the export or target clips, review a fresh preview. You can
+edit or remove individual clips later in Spaces.
+
+## Plan a project
+
+Start with the project template. Link tasks to one goal, enter the work
+in hours and mark which tasks depend on others. Ask Assistant “What can
+I start now? Can I finish by Friday if I have three hours a day? What
+would change with four hours?”
+
+### Read the plan
+
+The default plan starts today and uses four hours per weekday. Set the
+start date, working weekdays and days off to match your actual availability.
+Spaces uses the Persona server's local date. It does not look up meetings
+or book calendar events. A task in progress still uses its full recorded
+estimate. Update that estimate if only part of the work remains.
+
+A completed prerequisite frees the next task. A canceled prerequisite or
+one still open outside this goal needs a decision. If a set of tasks forms
+a loop, the review identifies those tasks separately from others waiting
+on the loop. Resolve the links and ask again. Independent tasks can still
+have dates. The plan withholds the overall finish while any open work has
+no finish date.
+
+The longest chain is the time needed along one sequence of dependent tasks
+among the work that can be planned. For example, after one hour of outlining,
+a draft needs three hours and diagrams need two. Publishing takes half an
+hour and needs both. The longest chain takes four and a half hours. Doing
+everything yourself takes six and a half hours. The calendar plans one
+person's work and lets several tasks share a day.
+
+When several tasks could start, Spaces considers the earliest deadline
+on each task or any task waiting on it. Ties favor the longer remaining
+chain, then the task ID. A started task continues until finished. This
+order provides an estimate. A missed deadline is a reason to review the
+plan, even when another order might fit.
+
+### Keep dates you choose
+
+Ask Assistant to fill selected blank due dates. Check each proposed date
+before confirming. An existing deadline stays in place even when the plan
+misses it. The comparison budget never supplies dates to save. To try that
+budget instead, request a new plan. After a save, edit or clear a task's
+date in Spaces as usual. Adding deadlines can change the order next time.
+
+Use `project_plan` with `goal_id`. Optional `start` is a local YYYY-MM-DD
+date from today onward. Both `daily_minutes` and `compare_minutes` accept
+1–720 minutes. Use different values to compare two budgets. The `weekdays`
+list runs from Monday (1) to Sunday (7). Set up to 60 distinct `days_off`
+within the 366 calendar days from the start. Positive estimates of up to
+10,000 hours must resolve to whole minutes. A goal can have up to 300 open
+tasks and 3,000 prerequisite links in this calculation.
+
+The `section` can be `tasks`, `ready`, `review`, `chain`, `late` or `days`.
+Pages hold up to eight rows. Use `next_offset` and `revision` with the
+same calendar for more rows. `project_fill_dates` accepts up to twelve
+`dates` entries. Each needs the selected `task_id` and its exact proposed
+`due` date from the primary plan. A change to the local day, plan or calendar
+requires another preview. No dates are saved if any selection fails.
+
 ## Plan subscription spending
 
 Start from the subscription template. Ask “What could renew in the next
@@ -99,6 +213,67 @@ or ask Assistant. Your dates and time fields stay available. Upgrading never run
   conversion. Trips with different budget and cost units need matching units before setup.
 - **Packing** counts each linked item once. Only checked items count as packed. Check or
   uncheck one on the page, or open it to change the item itself.
+
+### Find time for an activity
+
+On a trip with its itinerary enabled, ask “When could I fit in 90 minutes at
+the museum on Friday or Saturday? I prefer to start at 11 in the morning.”
+Specify a destination time zone if you will be away from the trip's usual zone.
+
+Spaces checks the saved itinerary. It does not check opening hours, tickets,
+traffic or real travel times. The default search runs from 09:00 to 18:00
+on each selected date. Both the start and the finish must fit inside that
+day's window. You can compare up to 14 consecutive dates within the trip's
+saved departure and return dates.
+
+- Each timed plan reserves the saved connection allowance before and after
+  the plan. A train arriving at 10:30 and another plan starting at 13:30
+  leave 11:15–12:45 for an activity with a 45-minute connection allowance.
+  Overlapping reservations count once. A reservation just beyond midnight
+  can still need transfer time inside the search window.
+- Plans marked as parallel, such as a hotel stay, leave the time available.
+  A date-only plan blocks every date it covers, including its last date.
+  An undated or invalid nonparallel plan needs review before Spaces can
+  establish availability. Check the suggested records in the itinerary.
+- Each day lists its total free minutes, longest continuous opening and
+  number of matches. A skipped or repeated local time can make a requested
+  window ambiguous. Check the affected date and use an explicit offset
+  for a repeated clock time, such as `01:15-04:00`.
+- Each matching opening supplies one start and finish. Without a preference,
+  the search proposes the earliest fitting start. With a preference, it
+  proposes the closest fitting start in each opening, then ranks the results
+  by the distance from the preferred local start and breaks ties by time.
+  A clock change can make the printed times look shorter or longer than the
+  elapsed duration.
+
+**Save an activity.** Give it a title and optionally a place. Confirm the
+date, local times, zone and location. Spaces rechecks that choice and adds
+one plan. Existing bookings, prices and packing records stay intact. The
+new plan has no recorded price. No ticket is purchased or calendar updated.
+If the save reply is lost, check the trip before trying again.
+
+For direct tool calls, `trip_openings` accepts a search such as
+
+```json
+{
+  "trip_id": "e2",
+  "from": "2026-04-03",
+  "through": "2026-04-04",
+  "zone": "Europe/Paris",
+  "earliest": "09:00",
+  "latest": "18:00",
+  "preferred": "11:00",
+  "minutes": 90,
+  "title": "Museum"
+}
+```
+
+Use the ID of an existing trip. Omit `through` for a single date and omit
+`title` for a search without save proposals. Continue with `next_offset` as
+`offset` and the same `revision`. To save, call `trip_add_activity` with the
+original search and the chosen option's `preview`. Omit paging arguments.
+Changing the title, place or search requires a fresh preview. The preview
+also changes after an itinerary edit, so a replay cannot duplicate a plan.
 
 ### Share trip costs
 

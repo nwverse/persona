@@ -1372,7 +1372,13 @@ func (s *Service) activateDeferredTaskStart(ctx context.Context, t *PlanTask, mi
 	if d == nil {
 		return nil
 	}
-	return taskapp.ActivateCompanion(ctx, mid, sid, d.text, d.clientMsgID, d.permissionMode, d.images, t.Readonly, taskStartTimeout, s.call)
+	if err := taskapp.ActivateCompanion(d.carried.dispatch.Bind(ctx), mid, sid, d.text, d.clientMsgID, d.permissionMode, d.images, t.Readonly, taskStartTimeout, s.call); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskStartTimeout)
+	defer cancel()
+	s.noteHandOffMemory(ctx, t.Supervisor, t.TodoID, d.carried)
+	return nil
 }
 
 // deferBlockedTaskStart returns a known-unsent start to a retryable queue.
@@ -2757,7 +2763,7 @@ func (s *Service) prepareRolePlanStart(ctx context.Context, t *PlanTask, stage a
 	t.Tier, t.Launcher, t.Channel, t.Model, t.Effort, t.Speed = strings.TrimPrefix(string(stage.Role), "@"), "", "", "", "", ""
 	t.callerPick, t.Resolved = nil, nil
 	if stage.ReadOnly {
-		t.Readonly, t.Permission, t.Capability = true, "plan", "readonly"
+		t.Readonly, t.Permission, t.Capability, t.CallerPermission = true, "plan", "readonly", nil
 	}
 	if stage.Worktree && !t.usesPreparedWorkspace() && (t.Workspace == nil || t.Workspace.Mode != workspaceNew) {
 		t.Workspace = &TaskWorkspace{Mode: workspaceNew}

@@ -68,9 +68,9 @@ type pending struct {
 	// it ends the interaction unless the hook claims it again in time.
 	orphaned *time.Timer
 	// checkedAt / checking bound transcript reads for a plan answered outside Persona.
-	checkedAt  time.Time
-	checking   bool
-	receivedAt time.Time // hub receive time; skew fallback for node-stamped CreatedAt (fleetstate.EffectiveWaitAt)
+	checkedAt               time.Time
+	checking                bool
+	receivedAt, nativeHeard time.Time // nativeHeard: when a listing first brought a Codex card, zero once restored from the store. receivedAt: hub receive time; skew fallback for node-stamped CreatedAt (fleetstate.EffectiveWaitAt)
 	// answeredBy is who resolved it (Resolution.AnsweredBy), so the hub can say the assistant answered, with why
 	// (Resolution.Reason) and its answers then (a question's: never a secret).
 	answeredBy, answeredReason string
@@ -80,7 +80,7 @@ type pending struct {
 	// answerDelivery is guarded by fleet.mu and projected onto copies of ix.
 	answerIntent                   *db.CodexQuestionIntent
 	nativeTerminalOnly             bool
-	nativeCanSkip                  bool
+	nativeCanSkip, nativeUnlisted  bool // nativeUnlisted: the node's latest listing left the question out
 	nativeSourceUnknown            bool
 	answerDelivery                 proto.AnswerDelivery
 	answerWaitReason               string
@@ -2218,6 +2218,7 @@ func (s *Service) pendingIx(id string) (proto.Interaction, bool) {
 func (s *Service) expireLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
+	_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
 	for {
 		select {
 		case <-ctx.Done():
@@ -2238,7 +2239,9 @@ func (s *Service) expireLoop(ctx context.Context) {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
 		s.expireLocalInteractions(time.Now())
-		s.questionTimeoutTick(time.Now()) // Agents' questions nobody answered in time go on (ask_timeout.go)
+		_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger when the start could not
+		s.endDepartedCodexQuestions("")          // also after a restart, and after an end that could not be saved
+		s.questionTimeoutTick(time.Now())        // Agents' questions nobody answered in time go on (ask_timeout.go)
 	}
 }
 

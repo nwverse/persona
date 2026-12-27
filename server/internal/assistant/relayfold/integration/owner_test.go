@@ -1,7 +1,9 @@
 package integration_test
 
 import (
-	"encoding/json"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,8 +122,37 @@ func TestOwnerWords(t *testing.T) {
 	}
 }
 
-// Every send ends without an answer and the transcript cannot be read, for three hours: what is tried, what arrives and
-// what the owner is told.
+// A card handed over is only ever answered "queued", each send takes over ten minutes and no line of it shows. It leaves
+// the queue after the tries an unconfirmed message gets, and it is no approval result: the owner is not told of one.
+func TestUnconfirmedCardIsNoApprovalResult(t *testing.T) {
+	r := newRig(t)
+	routedCard.prep(r)
+	var sends atomic.Int64
+	r.node.later = true
+	r.node.onSend = func(to, _ string) bool {
+		if to == "conv_main" {
+			sends.Add(1)
+			r.clock.Advance(11 * time.Minute)
+		}
+		return true
+	}
+	r.start()
+	routedCard.send(r)
+	r.recover("conv_main", 5*time.Minute)
+	if left := len(r.queued("conv_main")); left != 0 || sends.Load() != 4 {
+		t.Fatalf("sent %d time(s), still queued %d; want 4 and 0", sends.Load(), left)
+	}
+	r.node.set(func() {
+		for _, p := range r.node.pushes {
+			if strings.HasPrefix(p.Notification.ID, "approval_unconfirmed_") {
+				t.Errorf("the owner was told of an approval result: %+v", p)
+			}
+		}
+	})
+}
+
+// Every send ends without an answer and the transcript cannot be read, for three hours: an approval result is sent at
+// most twice, then it leaves the queue and the owner is told that it may not have arrived.
 func TestNeverConfirmed(t *testing.T) {
 	needsRunner(t)
 	for _, taken := range []bool{true, false} {
@@ -143,8 +174,10 @@ func TestNeverConfirmed(t *testing.T) {
 			for range 3 * 60 {
 				r.pass(time.Minute)
 			}
-			head, _ := json.Marshal(r.queued("side"))
-			t.Logf("NOTE TestNeverConfirmed/%s: in 3h tried or asked %d times, arrived %d, pushes %d, queue %s", name, tries, r.node.arrived("side", mark), len(r.node.pushes), head)
+			r.judge("approval result never confirmed/"+name, onceOrShown, r.node.arrived("side", mark), fmt.Sprintf("in 3h tried %d times, pushes %d", tries, len(r.node.pushes)))
+			if left := len(r.queued("side")); left != 0 || tries > 2 || !taken && len(r.node.pushes) != 1 {
+				t.Errorf("tried %d times, still queued %d, the owner was told %d time(s)", tries, left, len(r.node.pushes))
+			}
 		})
 	}
 }

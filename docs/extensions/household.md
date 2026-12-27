@@ -9,6 +9,121 @@ time zone. The daily notification becomes eligible after that time.
 
 [Reminder preferences](../../extensions/household/persona-extension.json)
 
+## Count household stock
+
+Ask Assistant “I counted 1.25 kg of flour and no tea bags. How does that
+compare with our records?” Choose the exact items and check the saved
+units first. No shopping or stock changes occur during the comparison.
+
+The report compares each **physical quantity** with today's estimate on the
+household server. For example, if you last counted 2 kg three days ago and
+recorded daily use of 0.2 kg, the estimate is 1.4 kg. A physical count of
+1.25 kg is 0.15 kg lower. A first count has no previous estimate or difference.
+A count of zero is a recorded quantity.
+
+- Check the previous count date, estimated quantity, observed quantity and
+  difference. A matching estimate can still be worth recording on a new day.
+  An identical count already recorded today needs no further change.
+- Review the findings before and after the count. Expiry dates still apply.
+  Pending purchases are counted separately and never added to the estimate.
+  `would_restock` means the existing restock rule would suggest a purchase
+  after this count and there is no open purchase for the item.
+- A missing item, a different unit or a count dated in the future needs
+  review. The comparison never converts units or subtracts purchases.
+
+**Save a selection.** The confirmation lists each selected item, ID and
+change. Saving sets the observed quantities and count date together. Daily
+use continues from that day. Locations, daily rates, thresholds, expiry
+dates, recipes and purchases stay as they were. To receive an order, use
+the purchase flow separately. If a reviewed quantity or the local day
+changes, check the counts again.
+
+For a preview, call `household_status` with `stocktake` alone. For example,
+
+```json
+{
+  "stocktake": {
+    "counts": [
+      {"item_id": "e2", "unit": "kg", "quantity": 1.25},
+      {"item_id": "e3", "quantity": 0}
+    ]
+  }
+}
+```
+
+Replace the example IDs with exact values from `household_list`. Supply
+one entry per item, up to 24 items. Omit `unit` only for a unitless item.
+Use ordinary decimal notation from 0 to 1,000,000 with at most three decimal
+places. The estimate and difference can show up to nine decimal places.
+
+After confirmation, call `household_save` with `stocktake` alone. Repeat the
+original `counts` in order, and include the preview's `revision` and a list
+of 1–12 distinct `selected_ids` inside `stocktake`. Select only rows marked
+`can_record`. Shorten the selection if the confirmation cannot show every
+line. The normal host request receipt protects retries, including after a
+restart. If the result is uncertain, read current quantities before trying
+another request.
+
+## Share recurring chores
+
+Ask Assistant to divide the coming week's chores among the people at home.
+Give a short name, the minutes each person can spare per day and dates they
+are away. For example, “Alex has 30 minutes a day except Wednesday. Sam has
+20 minutes a day. Who can take the remaining chores this week?”
+
+The estimate starts today on the Persona server. You can choose 1–14 days
+and 1–8 people, each with 1–720 minutes available on a normal day. A day
+off gives that person zero available minutes. Names and availability belong
+to this request. No calendar, messages or contacts are read.
+
+### Check the load
+
+Each scheduled chore appears once with its estimated dates. The number of
+occurrences counts those dates. A job that is three days overdue appears
+once today. If it repeats every two days and is completed today, its next
+estimated dates are two and four days from now. Real future dates continue
+to depend on when someone marks it done. Fractional intervals and durations
+round up to whole days and minutes respectively.
+
+Work already assigned to a listed person uses their available minutes
+first. A job with no known duration leaves that person's affected day
+unavailable for more work. An existing job on a day off can show an
+overload. Chores belonging to someone outside the group stay assigned.
+Undated chores are counted separately without a time estimate.
+
+For an unassigned recurring chore, the same person must have room on
+every estimated date. A 25-minute Wednesday chore cannot go to either
+person in the example above. A 15-minute daily chore can go to Sam if
+the rest of Sam's schedule allows it.
+
+The planner favors assigning more distinct chores, then covering more
+occurrences. For a tie it favors sharing the load relative to each person's
+available time, including existing work. It retains up to 32 partial plans
+at each step. When the search is limited, another combination may fit
+better. Try a shorter interval or adjust availability. The preview accepts
+up to 48 scheduled chore records. A longer list or an oversized preview
+requires a shorter period.
+
+### Save selected responsibilities
+
+Review each proposed owner before confirming. Saving changes only the
+responsible person on each selected chore. The assignment **continues
+after the preview period** and remains on future repeats. Change or clear
+it later by editing that chore. Due dates and completion history stay
+unchanged. Household contacts nobody.
+
+The `household_status` read takes `roster` alone. Set `days` and `people`.
+Each entry uses `name`, `daily_minutes` and optional `days_off`. Reported
+minutes combine all occurrences in the window. `complete` describes scheduled
+work only. `can_assign` means at least one assignment can be saved, even if
+other work needs attention.
+
+For a selected save, `household_save` takes `roster` alone, with the original
+period and people, the preview's `revision` and 1–12 `assignments`. Each
+entry needs `chore_id` and the exact proposed `person`. The calculation is
+checked again at save time. A stale preview or an invalid pair saves
+nothing. The ordinary status and single-record save calls are unchanged.
+
 ## Fill open meals from the pantry
 
 Ask Assistant “Can we plan three dinners from what we already have?

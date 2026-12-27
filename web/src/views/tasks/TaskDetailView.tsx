@@ -2073,7 +2073,11 @@ export function TaskDetailView({
   );
   const stageBar = showStageBar && (
     <div className="task-detail-stage-wrap" data-testid="task-detail-stage-bar">
-      <TodoStageBar stage={task.stage} stageKind={task.stage_kind} done={terminal} />
+      <TodoStageBar
+        stage={task.stage}
+        stageKind={task.stage_kind}
+        done={terminal || task.stage_done}
+      />
     </div>
   );
   const hasQuickAddRow =

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // The sidebar folds (#2524): to a rail of icons with its button or ⌘⌥B / Ctrl+Alt+B (kept across reloads), and each of
 // its blocks under its title: Pages, Agents, and the groups inside Agents, each fold kept in this browser.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
@@ -100,6 +101,8 @@ describe("folding the whole sidebar", () => {
     setPageShown("home", true);
     setPageShown("inbox", true);
     setPageShown("todos", true);
+    // #45073 keeps the everyday pages in the list by default; tuck the pages used now and then under More explicitly
+    for (const k of ["routines", "kb", "machines", "settings"]) setPageShown(k, false);
     act(() => root.render(<SidebarRail route={{ name: "settings" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const links = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
@@ -643,6 +646,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("is drawn while the first load is out, before the hub answers", async () => {
+    showFullSidebar(); // the rows below it: History, which starts hidden
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();

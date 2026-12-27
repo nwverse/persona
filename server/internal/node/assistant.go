@@ -410,8 +410,8 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (assistant 
 	var hasState bool
 	if n.state != nil {
 		if st, hasState = n.state.get(id); hasState {
-			if (st.RuntimeAssistant && st.Pane == "") || n.roomStateIn(st, pass) {
-				return true, ""
+			if ((st.RuntimeAssistant || len(st.Guest) > 0 && pass.guestDirs().ext(n, st.Cwd)) && st.Pane == "") || n.roomStateIn(st, pass) {
+				return true, "" // a guest by its directory and the tools its record names: a revoked one has none (assistant_guest.go)
 			}
 			if cwd := n.resolvedCodexAssistantDir(id, st, pass); cwd != "" {
 				if st.Cwd == "" {
@@ -1503,7 +1503,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if guest != nil || visitor || !hasInput || execution.Public {
 		snapc <- contextAnswer{} // guests, visitors and public mentions get no owner state; empty starts leave it for the first real message
 	} else {
-		go func(id, cwd, query string) { snapc <- n.assistantContextForCwd(id, cwd, query) }(id, cwd, text)
+		go func(id, cwd, query, clientMsgID string) {
+			snapc <- n.assistantContextForCwd(id, cwd, query, clientMsgID)
+		}(id, cwd, text, clientID)
 	}
 	if id == "" { // a new app-server conversation: the server picks the thread ID
 		if err := preDeliveryErr(); err != nil {
@@ -2079,7 +2081,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		answer := <-snapc
 		timing.Mark("context_received", true)
 		if n.contextOlder(id, answer) { // an overlapping send went first with a newer read (assistant_context.go)
-			answer = n.assistantContextForCwd(id, cwd, text)
+			answer = n.assistantContextForCwd(id, cwd, text, clientID)
 		}
 		live, commit = n.turnContext(id, answer)
 		text, commit = p.supervisionInput(text, ctx.Value(supervisionDeliveryKey{}) == true && recovery == nil, commit)
@@ -2157,8 +2159,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	for _, img := range images {
 		content = append(content, map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": img.Mime, "data": img.Data}})
 	}
-	if strings.TrimSpace(text) != "" || len(images) == 0 {
-		content = append(content, map[string]any{"type": "text", "text": text})
+	wireText := n.attachOriginalImageNotes(text, images)
+	if strings.TrimSpace(wireText) != "" || len(images) == 0 {
+		content = append(content, map[string]any{"type": "text", "text": wireText})
 	}
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
@@ -2924,22 +2927,15 @@ func (n *Node) recoverAssistantTasks(send func(id, text string) error) {
 }
 
 func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text string) error, attempted map[string]bool) {
-	n.state.mu.Lock()
-	lost := map[string]sessionState{}
-	for id, st := range n.state.Sessions {
-		if len(st.Tasks) > 0 && !attempted[id] {
-			lost[id] = st
-		}
-		if len(st.RewindHeld) > 0 {
-			go n.sendHeld(context.WithoutCancel(ctx), id)
-		}
+	lost, held := n.state.interruptedWork()
+	for _, id := range held {
+		go n.sendHeld(context.WithoutCancel(ctx), id)
 	}
-	n.state.mu.Unlock()
 	for id, st := range lost {
 		if ctx.Err() != nil {
 			return
 		}
-		if n.resolvedCodexAssistantDir(id, st, nil) == "" {
+		if attempted[id] || n.resolvedCodexAssistantDir(id, st, nil) == "" {
 			continue
 		}
 		tasks := st.Tasks

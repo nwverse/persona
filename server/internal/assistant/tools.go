@@ -6,9 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
-	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"os"
 	"slices"
 	"sort"
@@ -40,9 +37,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
+	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
@@ -57,7 +58,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
@@ -66,7 +66,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"github.com/nwverse/persona/server/internal/assistant/views"
+	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -93,13 +93,11 @@ import (
 // that app (AppTool).
 
 // archguard freezes toolNames. New tools belong in a module's mcp_tools
-// or an extension's contributes.mcp_tools (docs/architecture/core-and-modules.md "Slots").
-var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "notify_user", "supervision_finish", "schedule_followup", "schedule_routine", "schedule_state_set", "schedule_run_quiet", "delete_routine", "list_followups",
-	"cancel_followup", "list_places", "save_place", "machines_list", "machine_redeploy", "agents_list", "agent_read", "agent_send", "agent_modes", "agent_switch", "agents_switch", "agent_interrupt", "agent_start", "agent_supervise", "agent_transfer", "agent_archive", "agent_unarchive", "agent_autoname", "agent_autoname_receipt", "interaction_answer", "ask_escalate", "inbox_suggest", "inbox_draft",
+// or an extension's contributes.mcp_tools (docs/architecture/core-and-modules.md "Slots"). The packages that answer
+// their own tools name them too: assembly.ToolNames is the whole list.
+var toolNames = []string{"resource_status", "ask_user", "ask_user_withdraw", "notify_user", "supervision_finish",
+	"list_places", "save_place", "agents_list", "agent_read", "agent_send", "agent_modes", "agent_switch", "agents_switch", "agent_interrupt", "agent_start", "agent_supervise", "agent_transfer", "agent_archive", "agent_unarchive", "agent_autoname", "agent_autoname_receipt", "interaction_answer", "ask_escalate", "inbox_suggest", "inbox_draft",
 	"inbox_folders", "inbox_move", "inbox_post", "inbox_replay", "message_send", "kb_search", "kb_list", "kb_get", "kb_update", "persona_settings", "secret_run", "skill_import",
-	"model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback", "model_profile_capture",
-	"model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import",
-	"repositories_list", "repository_get", "repository_add", "view_show", "view_update", "view_get", views.PageToolName,
 	"conversations_list", "conversations_switch", "conversation_read", "conversation_rename", "conversation_archive", "conversation_unarchive",
 	"conversation_tags_set", source.ToolName,
 	"conversation_new", "conversation_send", "task_plan", "task_plan_withdraw", "task_review", "task_scope", "task_decided", "task_start_screen", "task_start_keys", "task_retry",
@@ -112,11 +110,14 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if s.storeFn.Load() != nil {
 		cfg = s.settings(ctx)
 	}
-	tools := prompts.WireAssistantTools(toolNames, prompts.AssistantWireToolOptions{
+	tools := prompts.WireAssistantTools(assembly.ToolNames(toolNames), prompts.AssistantWireToolOptions{
 		Lang: s.toolLanguage(ctx), CollaborationRoles: cfg.collaborationRolesOn(),
 		WorkspaceFork: cfg.workspaceCheckpointRewindOn(), ExecutionPools: s.poolsOn(),
 		CoveredByTask: coveredByTaskOn(cfg), ActiveMemoryRecall: memrecall.ActiveRecallEnabled(os.Getenv),
 	})
+	if s.knowledge.MemoryRetainConfigured() {
+		tools = append(tools, toolsNamed([]string{"memory_remember"})...)
+	}
 	tools = append(tools, toolsNamed(actionbatchhost.Tools())...)
 	// The history importer's tools are listed while its module is in the build and switched on. The importer's own
 	// readiness is not a listing gate: a module that is on but not started yet still owns these names, and a call
@@ -217,7 +218,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 		}
 	}
 	// A model's call says which conversation asked (task_brief.go callerOrigin); the hub's own runTool calls do not.
-	ctx = withToolCaller(ctx, call.MachineID, call.SessionID)
+	ctx = kbtools.WithMemoryPersonal(withToolCaller(ctx, call.MachineID, call.SessionID), s.canReadPersonalMemory(ctx, call.MachineID, call.SessionID))
 	outward := s.outwardReader(ctx, call.MachineID, call.SessionID)
 	if outward {
 		ctx = requestrole.WithVisitor(withOutwardReader(ctx), s.visitor(ctx, call.MachineID, call.SessionID)) // and a visitor's, whose tree
@@ -257,7 +258,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	// What is said in a space stays there (docs/assistant/health.md "How directories and memory are isolated"): a space
 	// whose policy says so writes nothing to the knowledge base, nor changes or starts what is imported into it
 	// (kb_history_status only reads).
-	if name == "kb_update" || name == "kb_relations" || strings.HasPrefix(name, "kb_history_") && name != "kb_history_status" {
+	if name == "memory_remember" && !s.knowledge.MemoryRetainConfigured() {
+		return "", errors.New("memory writer unavailable")
+	}
+	if name == "kb_update" || name == "memory_remember" || name == "kb_relations" || strings.HasPrefix(name, "kb_history_") && name != "kb_history_status" {
 		if err := s.borrow().KBWrite(ctx, self); err != nil { // a turn that holds a private space's borrow (#29609)
 			return "", err
 		}
@@ -287,10 +291,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolSpaceStateUpdate(ctx, machine, self, args)
 	case "health_intake", "health_strength":
 		return s.healthTell().Tool(ctx, healthhost.ToolCall{Name: name, Machine: machine, Session: self, Args: args})
-	case "repository_add":
-		return s.toolRepositoryAdd(ctx, machine, self, args)
-	case "repositories_list", "repository_get":
-		return s.toolRepositories(ctx, name, args)
 	case "supervision_finish":
 		return s.toolSupervisionFinish(ctx, self, args)
 	case "ask_user":
@@ -304,21 +304,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.fleet.batchDelivery.Propose(ctx, s.lang(ctx), machine, self, args, s.devs, s.nodeCall, s.waitInteraction)
 	case ownerActionPrepareTool:
 		return s.toolOwnerActionPrepare(ctx, machine, self, args)
-	case "view_show", "view_update", "view_get":
-		return s.viewsComp().ToolView(ctx, machine, self, name, args)
-	case views.PageToolName: // Dashboards (views/pages_tool.go)
-		return s.viewsComp().ToolPage(ctx, machine, self, args)
 	case "task_plan":
 		return s.toolTaskPlanFrom(ctx, machine, self, args)
 	case "task_plan_withdraw":
 		return s.toolTaskPlanWithdraw(ctx, self, args) // tasks_start.go
-	case "model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback", "model_profile_capture",
-		"model_profile_deactivate", "model_profile_clear":
-		return s.toolModelProfile(ctx, machine, self, name, args)
-	case "model_probe":
-		return s.models().ToolModelProbe(ctx, args)
-	case "launcher_import":
-		return s.toolLauncherImport(ctx, ToolCall{MachineID: machine, SessionID: self}, args)
 	case "task_start_screen": // a failed start's kept tab (start_remedy.go)
 		return s.toolTaskStartScreen(ctx, self, args)
 	case "task_start_keys":
@@ -376,10 +365,18 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", errors.New("remote knowledge folders are only available in private sessions")
 		}
 		return s.knowledge.FolderTool(ctx, name, args)
-	case "kb_search", "kb_list", "kb_get", "kb_update", "kb_graph", "kb_relations":
+	case "kb_search", "kb_list", "kb_get", "kb_update", "memory_remember", "kb_graph", "kb_relations":
 		space, spaceKnown := s.selfSpace(ctx, self)
 		_, guest, guestErr := s.guestOf(ctx, machine, self)
 		policy := s.trackPolicy(ctx, space)
+		if guest && guestErr == nil && name == "kb_search" {
+			ctx = kbtools.WithGuestMemory(ctx, self)
+		} else if name == "memory_remember" && spaceKnown && space == "" && guestErr == nil && !guest && s.isMain(ctx, self) && s.canReadPersonalMemory(ctx, machine, self) {
+			ctx = kbtools.WithGlobalRuleCheck(ctx, s.rulebooks().ApprovedGlobalRule)
+		} else if (name == "kb_search" || name == "memory_remember") && !guest && guestErr == nil && !s.isMain(ctx, self) && memoryapp.SceneConfigured(s.memoryExtension) && s.isLeader(ctx, self) {
+			project, _ := s.leaderBoundProject(ctx, self)
+			ctx = kbtools.WithMemoryProject(ctx, project)
+		}
 		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.DeniesKBWrite(),
 			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DeniesMainRead() }})
 		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic
@@ -526,85 +523,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolConversationNew(ctx, self, args)
 	case "conversation_send":
 		return s.toolConversationSend(ctx, self, args)
-	case "schedule_state_set":
-		return s.schedule().ToolScheduleStateSet(ctx, machine, self, args)
-	case schedule.ScheduleRunQuietTool:
-		return s.schedule().ToolScheduleRunQuiet(ctx, machine, self, args)
-	case "list_followups":
-		callerSpace, scope, err := s.resolveListScopeJSON(ctx, self, args)
-		if err != nil {
-			return "", err
-		}
-		return s.schedule().DescribeScheduleScope(ctx, callerSpace, scope), nil
-	case "schedule_routine", "schedule_followup":
-		// A conversation the policy limits may not change the schedule: new or changed tasks could alter its own
-		// class or open another run.
-		if err := s.dispatchScheduleGuard(ctx, machine, self); err != nil {
-			return "", err
-		}
-		if name == "schedule_routine" {
-			if s.sotaToolSurfaceOn(ctx) && s.toolFoldingScene(ctx, machine, self, true, s.isGuest(ctx, machine, self), nil).SupportsSOTASurface() {
-				return s.schedule().ToolSOTARoutine(ctx, machine, self, args, s.toolVisibilityDecision(ctx, machine, self, false).Allows("schedule_followup"))
-			}
-			return s.schedule().ToolScheduleRoutine(ctx, machine, self, args)
-		}
-		return s.schedule().ToolScheduleFollowup(ctx, machine, self, args)
-	case "delete_routine", "cancel_followup":
-		// A conversation the policy limits may not delete its own scheduled task either (dispatch_policy.go).
-		if err := s.dispatchScheduleGuard(ctx, machine, self); err != nil {
-			return "", err
-		}
-		var a struct{ ID string }
-		_ = json.Unmarshal(args, &a)
-		space, _ := s.knownSpace(ctx, self)
-		if err := s.schedule().ScheduleTaskAccess(ctx, machine, self, space, a.ID, name, args); err != nil {
-			return "", err
-		}
-		if task, ok := s.pageRoutineTask(ctx, a.ID); ok && task.PageID != "" {
-			if st, hasStore := s.viewsComp().PageStore(); hasStore {
-				if caller, err := s.viewsComp().PageCallerOf(ctx, machine, self, false); err != nil {
-					return "", err
-				} else if _, err := s.viewsComp().WritablePage(ctx, st, caller, task.PageID); err != nil {
-					return "", err
-				}
-			}
-		}
-		ok, err := s.schedule().DeleteTaskFrom(ctx, a.ID, self) // this conversation may ask for it again (scheduleOwn)
-		if err != nil {
-			return "", err
-		}
-		if !ok {
-			return "", fmt.Errorf("no task %q", a.ID)
-		}
-		if name == "delete_routine" {
-			return "Deleted.", nil
-		}
-		return "Cancelled.", nil
-	case "machines_list":
-		var a struct {
-			Detail    string `json:"detail"`
-			MachineID string `json:"machine_id"`
-		}
-		if len(args) > 0 {
-			if err := json.Unmarshal(args, &a); err != nil {
-				return "", fmt.Errorf("invalid machines_list arguments: %w", err)
-			}
-		}
-		switch detail := strings.TrimSpace(a.Detail); detail {
-		case "":
-			return s.toolMachinesList(ctx)
-		case "launch":
-			catalog := s.models().LaunchCatalog(ctx, strings.TrimSpace(a.MachineID))
-			out, err := json.Marshal(struct {
-				Detail    string                               `json:"detail"`
-				Computers []assistantwire.LaunchCatalogMachine `json:"computers"`
-			}{Detail: "launch", Computers: catalog})
-			return string(out), err
-		default:
-			return "", fmt.Errorf("unsupported machines_list detail %q (supported: \"launch\")", detail)
-		}
-	case "machine_redeploy":
-		return s.toolMachineRedeploy(ctx, machine, args)
 	case "agents_list":
 		var a struct {
 			State    string `json:"state"`
@@ -1317,24 +1235,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if a.Pool != "" {
 			tmp := PlanTask{
-				Pool:       a.Pool,
-				Machine:    strings.TrimSpace(a.Machine),
-				Cwd:        strings.TrimSpace(a.Cwd), // a project route matches the directory (applyTaskPool)
-				Launcher:   strings.TrimSpace(a.Launcher),
-				Model:      strings.TrimSpace(a.Model),
-				Effort:     strings.TrimSpace(a.Effort),
-				Speed:      strings.TrimSpace(a.Speed),
-				Permission: a.PermissionMode,
+				Pool: a.Pool, Machine: strings.TrimSpace(a.Machine), Cwd: strings.TrimSpace(a.Cwd), // a project route matches the directory (applyTaskPool)
+				Launcher: strings.TrimSpace(a.Launcher), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort), Speed: strings.TrimSpace(a.Speed), Permission: a.PermissionMode,
 			}
 			if err := s.applyTaskPool(ctx, &tmp); err != nil {
 				return "", fmt.Errorf("%w; no agent was started", err)
 			}
-			a.Machine = tmp.Machine
-			a.Launcher = tmp.Launcher
-			a.Model = tmp.Model
-			a.Effort = tmp.Effort
-			a.Speed = tmp.Speed
-			a.PermissionMode = tmp.Permission
+			a.Machine, a.Launcher, a.Model, a.Effort, a.Speed, a.PermissionMode = tmp.Machine, tmp.Launcher, tmp.Model, tmp.Effort, tmp.Speed, tmp.Permission
 		}
 		dispatch := PlanTask{Cwd: a.Cwd, Machine: a.Machine, Workspace: a.Workspace}
 		if err := s.normalizeDispatchWorkspace(ctx, machine, self, &dispatch); err != nil {
@@ -1395,10 +1302,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Launcher: strings.TrimSpace(a.Launcher), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort),
 			Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability), LegacyPermissionMode: a.PermissionMode,
 		}
+		targetReadonly := false
 		var confirmed *PlanTask
 		if targetTodo.ID != "" && !dispatchcap.ReadonlyIntent(false, draftIn.LegacyPermissionMode, draftIn.Capability) {
-			confirmed, err = s.confirmedExecution(ctx, targetTodo)
-			if err != nil {
+			ro, roErr := todoHasReadonlyHistory(ctx, s, targetTodo)
+			targetReadonly = ro || roErr != nil
+			if confirmed, err = s.confirmedExecution(ctx, targetTodo); err != nil {
 				return "", err
 			}
 			if confirmed != nil && string(a.TodoID) == targetTodo.ID && draftIn.Capability == "" && draftIn.LegacyPermissionMode == "" {
@@ -1410,7 +1319,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		ctx = context.WithValue(ctx, placementKey{}, decision)
 		var fit models.StartAgent
 		req := models.LaunchResolveReq{
-			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
+			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && !targetReadonly && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
 		}
 		resolved, tierChoice, err := s.models().ResolveLaunch(ctx, req)
 		// Resolve a failed default on the actual destination before confirmation.

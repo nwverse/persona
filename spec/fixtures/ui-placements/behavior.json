@@ -47,7 +47,8 @@
       {"region_id": "core/navigation.sidebar-header", "id": "core/navigation.theme", "variants": ["icon", "icon-label"], "visibilities": ["pinned", "more", "hidden"]},
       {"region_id": "core/navigation.sidebar-header", "id": "core/navigation.fullscreen", "variants": ["icon", "icon-label"], "visibilities": ["pinned", "more", "hidden"]},
       {"region_id": "core/navigation.sidebar-footer", "id": "core/navigation.sidebar-spaces", "variants": ["icon-label", "icon", "icon-badge"], "visibilities": ["pinned", "hidden"]},
-      {"region_id": "core/navigation.sidebar-footer", "id": "core/navigation.sidebar-usage", "variants": ["summary", "compact", "icon"], "visibilities": ["pinned", "hidden"]}
+      {"region_id": "core/navigation.sidebar-footer", "id": "core/navigation.sidebar-usage", "variants": ["summary", "compact", "icon"], "visibilities": ["pinned", "hidden"]},
+      {"region_id": "core/composer.trailing-actions", "id": "core/composer.quota-ring", "variants": [], "visibilities": ["pinned", "hidden"]}
     ],
     "hidden": ["core/composer.follow-up-mode"],
     "overflow": ["core/composer.attach-local", "core/composer.attach-plan", "core/composer.reference-file", "core/composer.reference-session", "core/composer.reference-skill"]
@@ -153,14 +154,14 @@
   },
   "sidebar": {
     "initial": {
-      "pages": {"order": ["home", "inbox", "kb", "settings"], "shown": ["home", "inbox"], "hidden": ["kb"]},
+      "pages": {"order": ["home", "inbox", "kb", "settings"], "shown": ["home", "inbox"], "hidden": ["kb", "settings"]},
       "sidebar_omitted": ["inbox"],
       "sidebar_enabled": ["home", "kb", "settings"]
     },
     "settings_omittable": true,
-    "legacy": {"pages": {"order": ["kb", "home", "settings"], "shown": ["kb"], "hidden": ["home"]}},
+    "legacy": {"pages": {"order": ["kb", "home", "settings"], "shown": ["kb"], "hidden": ["home", "settings"]}},
     "expected": {
-      "pages": {"order": ["kb", "inbox", "home", "settings"], "shown": ["kb", "inbox"], "hidden": ["home"]},
+      "pages": {"order": ["kb", "inbox", "home", "settings"], "shown": ["kb", "inbox"], "hidden": ["home", "settings"]},
       "sidebar_omitted": ["inbox"],
       "sidebar_enabled": ["home", "kb", "settings"]
     },
