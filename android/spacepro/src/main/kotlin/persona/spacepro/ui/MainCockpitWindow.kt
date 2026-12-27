@@ -2417,7 +2417,7 @@ private fun SidebarSectionHeader(text: String) {
 internal fun workspaceBadgeMeta(state: SpatialUiState, destination: HubWebDestination): String? = when (destination) {
     HubWebDestination.Inbox -> state.hubParity.openInboxCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Todos -> state.hubParity.openTodosCount.takeIf { it > 0 }?.toString()
-    HubWebDestination.TokenUsage -> state.hubParity.tokenUsage.todayTokens.takeIf { it > 0L }?.let(::formatCompactTokens)
+    HubWebDestination.TokenUsage -> state.hubParity.tokenUsage.sampleOn()?.total?.takeIf { it > 0L }?.let(::formatCompactTokens)
     HubWebDestination.Machines -> state.onlineMachineCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Extensions -> state.hubParity.enabledExtensionsCount.takeIf { it > 0 }?.toString()
     HubWebDestination.Knowledge, HubWebDestination.Settings, HubWebDestination.Overview -> null

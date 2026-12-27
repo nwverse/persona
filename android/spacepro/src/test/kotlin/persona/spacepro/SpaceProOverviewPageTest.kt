@@ -42,6 +42,7 @@ import persona.spacepro.state.currentOverviewLink
 import persona.spacepro.state.dueOnOverviewDay
 import persona.spacepro.state.overviewTitle
 import persona.spacepro.state.showingOverview
+import persona.spacepro.ui.workspaceBadgeMeta
 
 class SpaceProOverviewPageTest {
     private val time = Instant.parse("2026-12-26T16:05:00Z")
@@ -107,6 +108,10 @@ class SpaceProOverviewPageTest {
         assertEquals(500L, glance.tokensYesterday)
         assertEquals(0L, parity.tokenUsage.sampleOn(day.today.minusDays(3))?.total)
         assertNull(parity.tokenUsage.sampleOn(day.today))
+        val previousDayOnly = parity.tokenUsage.copy(recentDays = listOf(
+            UsageDay(date = LocalDate.now().minusDays(1).toString(), output = 500),
+        ))
+        assertNull(workspaceBadgeMeta(ui.copy(hubParity = parity.copy(tokenUsage = previousDayOnly)), HubWebDestination.TokenUsage))
         assertEquals(day.dueToday, parity.todos.filter { it.dueOnOverviewDay(day.today, zone) })
     }
 

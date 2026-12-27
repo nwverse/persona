@@ -608,7 +608,7 @@ private fun TokenUsageSummaryStrip(usage: TokenUsageSummary) {
     ) {
         UsageMetricPill(
             label = stringResource(R.string.spacepro_web_token_today),
-            value = formatCompactTokens(usage.todayTokens),
+            value = usage.sampleOn()?.total?.let(::formatCompactTokens) ?: stringResource(R.string.spacepro_overview_no_data),
             accent = palette.unreadText,
         )
         UsageMetricPill(

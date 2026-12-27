@@ -443,7 +443,7 @@ data class TokenUsageSummary(
     val projectUsage: UsageProjects? = null,
 ) {
     /** A missing local day is different from a measured zero, even if an older sample is available. */
-    internal fun sampleOn(day: java.time.LocalDate): UsageDay? {
+    internal fun sampleOn(day: java.time.LocalDate = java.time.LocalDate.now()): UsageDay? {
         val date = day.toString()
         return recentDays.lastOrNull { it.date == date }
     }

@@ -36,7 +36,6 @@ import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
-import java.time.LocalDate
 import persona.core.contracts.Machine
 import persona.core.contracts.api.HubExtension
 import persona.core.contracts.api.SubscriptionSummaryLine
@@ -326,7 +325,7 @@ internal fun SpatialTokenUsageWorkbench(
     val palette = LocalSpatialPalette.current
     var range by rememberSaveable { mutableStateOf(UsageWorkbenchRange.Days7) }
     val model = remember(usage, range) { SpatialUsageExtensionsModel.summarizeUsage(usage, range) }
-    val today = usage.sampleOn(LocalDate.now())
+    val today = usage.sampleOn()
 
     Column(
         modifier = modifier,
