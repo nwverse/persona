@@ -10,10 +10,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compaction"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's live snapshot (the time, agents waiting, unread chats, today's meetings…) goes at the start of each
@@ -55,7 +55,14 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	if c.ViewErrors != "" {
 		block = strings.TrimSpace(block + "\n" + c.ViewErrors)
 	}
+	scope := id
+	if c.clientMsgID != "" {
+		scope, _, _, _ = n.runtimeEchoOrigin(id)
+	}
 	return block, func() {
+		if c.clientMsgID != "" {
+			n.echoes.memories.Record(scope, c.clientMsgID, c.MemoryInjections, time.Now())
+		}
 		n.state.update(id, func(v *sessionState) bool {
 			changed := false
 			if c.Recovery != "" && c.RecoveryID != "" && v.RecoveryPending == c.RecoveryID {
@@ -164,6 +171,8 @@ func (n *Node) toolsAtStart(id string, tools []string, eligible, space bool) str
 
 // contextAnswer is the hub's assistant.context answer (assistantwire.ContextResult).
 type contextAnswer struct {
+	clientMsgID      string
+	MemoryInjections proto.TurnMemoryInjections `json:"memory_injections,omitempty"`
 	// Local request provenance: intentionally empty guest/public input must never trigger a context fetch.
 	requested           bool
 	requestedRecoveryID string
@@ -223,16 +232,11 @@ func (n *Node) assistantContextForCwd(id, cwd, query string, clientMsgID ...stri
 		}
 		params["query"] = q
 	}
-	var raw json.RawMessage
-	if err := n.peer.Call(ctx, "assistant.context", params, &raw); err != nil {
+	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {
 		n.logger.Printf("assistant context: %v", err)
 		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		n.logger.Printf("assistant context decode: %v", err)
-		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
-	}
-	echomatch.RememberContextMemories(cid, raw)
+	res.clientMsgID = cid
 	if res.CompactInstructions != nil {
 		n.state.update(id, func(v *sessionState) bool {
 			if v.CompactProfile == res.CompactProfile && v.CompactInstructions == *res.CompactInstructions {

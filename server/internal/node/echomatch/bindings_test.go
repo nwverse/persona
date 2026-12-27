@@ -73,15 +73,21 @@ func TestApplyMemoryInjections(t *testing.T) {
 }
 
 func TestRecordedTurnMemoriesStoreAndOverlay(t *testing.T) {
-	var st turnMemoryStore
+	var st TurnMemories
 	now := time.Now()
-	st.rememberContext("c-live", json.RawMessage(`{"text":"snap","memory_injections":[{"summary":"Use targeted tests","source":"local_kb"}]}`), now)
-
+	var env struct {
+		Memories proto.TurnMemoryInjections `json:"memory_injections"`
+	}
+	if err := json.Unmarshal([]byte(`{"text":"snap","memory_injections":[{"summary":"Use targeted tests","source":"local_kb"}]}`), &env); err != nil {
+		t.Fatal(err)
+	}
+	st.Record("first", "c-live", env.Memories, now)
+	env.Memories[0].Summary = "changed"
 	page := []proto.Item{
 		{ID: "u1#0", Role: "user", Kind: proto.KindText, ClientMsgID: "c-live", Text: "status?"},
 		{ID: "a1#0", Role: "assistant", Kind: proto.KindText, Text: "ok"},
 	}
-	got := st.apply(page, now.Add(time.Second))
+	got := st.Apply("first", page, now.Add(time.Second))
 	if len(got[0].MemoryInjections) != 1 || got[0].MemoryInjections[0].Summary != "Use targeted tests" || got[0].MemoryInjections[0].Source != proto.MemoryInjectionSourceLocalKB {
 		t.Fatalf("unexpected overlaid memories: %+v", got[0].MemoryInjections)
 	}
@@ -89,9 +95,33 @@ func TestRecordedTurnMemoriesStoreAndOverlay(t *testing.T) {
 		t.Fatal("mutated input slice")
 	}
 	// Empty re-read clears stale memories for that client_msg_id.
-	st.rememberContext("c-live", json.RawMessage(`{"text":"snap"}`), now.Add(2*time.Second))
-	cleared := st.apply(page, now.Add(3*time.Second))
+	st.Record("first", "c-live", nil, now.Add(2*time.Second))
+	cleared := st.Apply("first", page, now.Add(3*time.Second))
 	if &cleared[0] != &page[0] || len(cleared[0].MemoryInjections) != 0 {
 		t.Fatalf("expected cleared entry to leave page untouched: %+v", cleared[0].MemoryInjections)
+	}
+}
+
+func TestTurnMemoriesDoNotCrossSessions(t *testing.T) {
+	var st TurnMemories
+	now := time.Now()
+	page := []proto.Item{{Role: "user", Kind: proto.KindText, ClientMsgID: "reused"}}
+	st.Record("first", "reused", proto.TurnMemoryInjections{{Summary: "first session"}}, now)
+	if got := st.Apply("second", page, now); len(got[0].MemoryInjections) != 0 {
+		t.Fatal("a second session with the same client message ID received private memory")
+	}
+	st.Record("second", "reused", proto.TurnMemoryInjections{{Summary: "second session"}}, now)
+	for _, scope := range []string{"first", "second"} {
+		got := st.Apply(scope, page, now)
+		if len(got[0].MemoryInjections) != 1 || got[0].MemoryInjections[0].Summary != scope+" session" {
+			t.Fatal(scope)
+		}
+	}
+	if got := st.Apply("first", page, now.Add(turnMemoryTTL+time.Second)); len(got[0].MemoryInjections) != 0 {
+		t.Fatal("expired memory retained")
+	}
+	page[0].Withdrawn = true
+	if got := st.Apply("second", page, now); len(got[0].MemoryInjections) != 0 {
+		t.Fatal("withdrawn message annotated")
 	}
 }

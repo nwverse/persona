@@ -128,7 +128,7 @@ func ApplyMemoryInjections(items []proto.Item, byClientMsgID map[string][]proto.
 	var out []proto.Item
 	var attached map[string]bool
 	for i, it := range items {
-		if it.Role != "user" || it.Kind != proto.KindText || it.ClientMsgID == "" || len(it.MemoryInjections) > 0 {
+		if !eligibleMemoryItem(it) {
 			continue
 		}
 		mem := byClientMsgID[it.ClientMsgID]
