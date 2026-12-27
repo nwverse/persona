@@ -13,8 +13,8 @@ import (
 func TestFourLabelRoundTrip(t *testing.T) {
 	f, e := newFake(t)
 	var info struct{ Version string }
-	if json.Unmarshal(manifest, &info) != nil || info.Version != version || version != "0.1.19" || program(nil).Version != version {
-		t.Fatal(info, version)
+	if json.Unmarshal(manifest, &info) != nil || info.Version == "" || program(nil).Version != info.Version {
+		t.Fatal(info, program(nil).Version)
 	}
 	call := func(method string, p map[string]any) any {
 		t.Helper()
