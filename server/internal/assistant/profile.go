@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
@@ -1294,7 +1295,7 @@ func (s *Service) profile(ctx context.Context, tasks []TaskView, todos *TodoRepo
 			if d := s.logicalHistory().PhysicalDevices(); d != nil {
 				canon = d.Canonical
 			}
-			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), convs, placed), rows, s.isArchived, canon)
+			p.Keep = logicalrow.ResolveKeep(keptSessions(v, tasks, todos.Links, s.leadSessions(ctx, v), convs, placed), rows, s.archive().Has, canon)
 		}
 	}
 	return p
@@ -1891,10 +1892,10 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 			return deleted, err
 		},
 		func(ctx context.Context) (map[string]bool, error) {
-			rows, err := s.archiveSnapshot(ctx)
-			archived := make(map[string]bool, len(rows))
-			for id, row := range rows {
-				archived[id] = row != nil
+			now, err := s.archive().Snapshot(ctx)
+			archived := map[string]bool{}
+			for id := range now.Machines() {
+				archived[id] = true
 			}
 			return archived, err
 		},
@@ -1984,6 +1985,7 @@ func (s *Service) profileRoutes() {
 				return
 			}
 			ctx := withCachedDevices(r.Context())
+			ctx = fleetinventory.ProfileSeedContext(ctx, fullRole(r), r.Header.Get(assistantwire.ExtensionHeader), space)
 			if !fullRole(r) || r.Header.Get(assistantwire.ExtensionHeader) != "" || space != "" {
 				cfg.PinnedConversations = nil
 			} else {

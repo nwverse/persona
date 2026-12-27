@@ -45,7 +45,7 @@ struct ConversationLayoutSettingsPage: View {
                         .font(Theme.Font.label)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("layout-recommendation-plan-failed")
-                    Button("Try Again") { reader.retryRecommendationPlan() }
+                    Button("Try Again") { retry(reader) }
                         .accessibilityIdentifier("layout-recommendation-plan-retry")
                 }
                 if let undoNotice {
@@ -153,6 +153,10 @@ struct ConversationLayoutSettingsPage: View {
 
     private func expand() {
         showRecommendationSheet = true
+    }
+
+    private func retry(_ reader: UIPlacementReader) {
+        reader.retryRecommendationPlan()
     }
 
     private func recommendationUpdateRow(plan: UIPlacementPlan) -> some View {

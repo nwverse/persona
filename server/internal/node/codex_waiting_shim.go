@@ -112,6 +112,9 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 		if codexstart.SignInScreen(text) { // no input box comes before someone signs in (codex_start.go)
 			return codexNotLoggedIn()
 		}
+		if screen.CodexHooksReview(text) {
+			return codexHooksReview(ctx)
+		}
 		if n.answerCodexStartDialog(ctx, pane, text) {
 			continue
 		}
@@ -157,7 +160,7 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 		excluded = p.id
 	}
 	w := panes.NewWait(id, pane, cwd, began, false, excluded)
-	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier}
+	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier, DispatchReadonly: execution.EnforceReadonly}
 	st.OrcaBackendWorkspace = localws.LaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
 	if mode == proto.ModeBypass { // as a start with a message keeps it (codex_start.go), for the thread to take
 		st.AppMode = mode

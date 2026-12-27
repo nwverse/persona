@@ -6912,7 +6912,9 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   a crashed node without a result returns `start_outcome_unknown` and cannot authorize another launch. The node refuses expired
   keys after 48 hours, even after pruning the receipt. `start.status` can read the recorded identity using the key.
   The node records how far it has pruned so a missing receipt in that range remains an unknown outcome. An explicit
-  Retry can renew an expired key after the computer confirms the previous start never happened (`retry_safe`) or its Agent is gone.
+  Retry can renew an expired key after the computer confirms the previous start never happened (`retry_safe`) or its Agent is gone:
+  it lists the session as stopped, or answers that it has no such session. An offline row alone is no proof, since a
+  disconnected runtime's Agents may run on. A Retry of an unkeyed start takes the same proof before it starts a new Agent.
   If the previous Agent is still present, Retry can reconnect it to the to-do.
   The same key travels as `op_id` on planned starts so an older manager can still reconcile on a capable node. A manager that
   knows a launch is keyed refuses to replay it on a node that lacks the capability. Unkeyed starts keep their existing behavior.
@@ -7255,6 +7257,7 @@ hub → node requests:
 | `panes.home` | `{reuse, cwd}` → `{pane, terminal, tab_id}` (capability `pane_home_space`; an older node answers it as an unknown method): a shell in the computer's home space, the workspace labelled `Persona ~/` on its own classic herdr server (never herdr's own `~`, its name for a workspace opened in the home folder), which `panes.list` marks `role: "home"`. Calls take turns; each looks at herdr afresh, then makes the space when it is missing (`workspace.create` in the home folder, label `Persona ~/`, no focus, first tab `shell`). `reuse` answers with the space's highest-numbered tab of plain shells only, else opens one; without it a new `shell` tab opens in `cwd` (checked as `panes.new` checks it) or the home folder. Refusals: `engine_missing` (herdr not answering), `home_space_unavailable` (no classic herdr host). Its panes get no `persona_tab` mark. `space.rename` and `worktree.rename` refuse the home space `home_space_rename`, and give `Persona ~` to any other workspace renamed `Persona ~/` ([terminal.md](../integrations/terminal.md) "Home space") |
 | `panes.close` / `panes.split` / `panes.agent` / `panes.git` / `tabs.close` / `tabs.rename` | node menu actions, params as in the REST above. The pane / tab must be one the host lists (if not, take a snapshot first and check again); the directory is the pane's own. Closing an Agent's pane goes through `session.close` (asks it to exit first). `panes.agent` reuses the whole new-Agent launch flow (same launcher command, wait for the session to be ready, bind); on failure the pane is not closed |
 | `panes.close_finished` | `{panes?, preview?}`: "Close finished terminals", as the REST above (`node/stopped.go`) |
+| `worktree.project_groups` | Full-device project group inventory and updates, including empty groups. See "Managing workspace project groups (#43899)". |
 | `claude.auth_status` | `{name, purpose?, config_dir?, conversation?}` (launcher; empty means `claude`) → `{state: logged_in\|not_logged_in\|unknown, auth_method?, api_provider?, key_source?, version?, reason?}` (#4048, #14424): runs `claude auth status --json` with the same command and the same `--settings` used to open a chat; sends no model request. Without assistant fields it checks the launcher's machine-default command (`launcherCommand`); with `purpose: "assistant"` (and optional `config_dir` / `conversation`) it checks the resolved assistant Claude profile (`assistantAuthProfile`, read-only: the scoped node's profile, the wrapper's own `CLAUDE_CONFIG_DIR`, the conversation's recorded/transcript profile unless it belongs to another launcher's private profile, else the new-conversation profile — `config_dir` such as `"legacy"` or Persona's private `<data dir>/profiles/<launcher>`). Older nodes ignore the extra fields. `auth_method` is Claude Code's `authMethod` (`claude.ai`, `api_key`, `api_key_helper`, `oauth_token`, `third_party`, `none`); `key_source` is only the variable name (`ANTHROPIC_API_KEY`); email, organization and keys are never returned. `reason` for `unknown`: `old_claude` (before 2.1.41 there's no `claude auth`; not run), `not_claude` (the launcher runs Codex / a runtime), `unreadable` (status can't be read: claude not found, the launcher swallowed the arguments), `timeout` (20 seconds). A name that isn't a launcher on this computer errors without running; old nodes return `unknown method` |
 | `node.doctor` / `node.doctor.fix` | `{fix?: bool, preflight?: bool, locale?: string}` / `{}` → the same `DoctorReport` shape as `personad node doctor --json` (#2429): checks run inside the node process. Absent `locale` preserves the canonical zh-Hans report byte for byte, including for the assistant's readiness; an explicit supported locale words only human `detail` / `hint` / human `items` in that language, leaving names, statuses, states, fixed identifiers, order and machine items unchanged. Older nodes ignore `locale`. `node.doctor` without `fix` writes nothing; `fix` (or `node.doctor.fix`) only rewrites files Persona itself generated (`writeGeneratedConfig`) and then checks again; never the LaunchAgent (#5944). `preflight: false` leaves the `path-access` check out (the assistant's readiness passes it without a locale: it only reads `claude-version`; older nodes ignore it). The hub's GET never passes `fix` and forwards `locale` only from an explicit `Accept-Language` |
 | `machine.diagnose` | `{sections?: ["processes","disk","tools"]}` → `Diagnosis` without `machine_id` (see `GET /api/v1/machines/{mid}/diagnosis`): process groups from `/proc/<pid>/stat` (Linux, CPU over two readings half a second apart) or `ps -axo pid=,rss=,pcpu=,comm=` (macOS), names only; the home directory's folders and the cache catalog sized within 20 s on one filesystem without following links (`partial` when cut short); the tool catalog's versions, probed at most every 10 minutes. An unknown section is refused with code `bad_request`. Capability `machine_diagnose` |
@@ -8007,7 +8010,7 @@ Ordinary requests exchange one question and one final answer per connection, one
 - `{"kind":"mcp.opening_list","input":{"opening_list":"…"},"session_id":"…","assistant":true}` → `{"opening_list":"…","pinned":true}`: before its first list, an owner conversation's `personad mcp` offers the document it is about to advertise and advertises the one it gets back. The first one offered is kept until a compaction. Without `pinned` (a conversation without a record, any other caller, or an old node's `unknown kind`) the server keeps its own list and goes on sending `notifications/tools/list_changed`.
 - `{"kind":"mcp.call","name":"…","args":{},"session_id":"…"}` → `{"content":[…],"is_error":false}` (any out-of-band `tool_views` on the hub's `ToolResult` are stripped and tracked by the node before replying to the MCP client, and likewise on `cli.call` and runtime `mcp.call`, so `tool_views` never enter model context).
 - A `personad mcp` call with a progress token adds `"wait_updates":true`. A new node whose authenticated hub currently announces `mcp_wait_v1` generates an opaque `call_id`, forwards both fields on its manager `mcp.call`, and may write `{"wait_kind":"unknown|approval|answer|computer"}` lines before the same final `ToolResult`. The local interim line contains no other field. Without the opt-in or current hub feature there are no interim lines; an old MCP client therefore never has to parse them. An old hub, manager or upstream node likewise produces no updates, which the MCP client presents as `Still waiting`. A different case is a new upstream path delegating `computer.call` to an old target node: the manager deliberately publishes `unknown` for that RPC, then restores the preceding state. The node removes the call before its synchronized final write, so a late `mcp.wait` cannot produce a line after that answer.
-- `{"kind":"cli.call","name":"…","args":{},"pane":"…","codex_thread_id":"…"}` → the same tool result, with `error_kind` (`personad tool`, `internal/toolcli`). The node, not the caller, says whose call it is (`node/clicall.go`): an Agent's own tool (`callerTools`: `task_spawn`, `assistantwire.AgentToolNames`, dispatch, a task leader's `task_plan` / `task_review`) goes to the manager's `mcp.call` as the Agent the Codex thread names, else the pane's, else the T3 Code thread whose row names the live claude above the caller as its transcript, that claude a child of the T3 server (`claudeCallerSession`), with `assistant: false`, as `mcp.call` resolves it (#12096); any other tool, and an Agent tool that names no known session, only from a process the node runs for the assistant (or its descendant) and only for its signed-in connectors' tools. `session_id` and `assistant` in the request are never read.
+- `{"kind":"cli.call","name":"…","args":{},"pane":"…","codex_thread_id":"…"}` → the same tool result, with `error_kind` (`personad tool`, `internal/toolcli`). The node, not the caller, says whose call it is (`node/clicall.go`): an Agent's own tool (`callerTools`: `task_spawn`, `assistantwire.AgentToolNames`, dispatch, a task leader's `task_plan` / `task_review`) goes to the manager's `mcp.call` as the T3 Code thread whose row claims the caller's outermost `CODEX_THREAD_ID` when the caller descends from the running T3 server's `codex app-server` (`t3codeCodexThreadOf`), else the Agent the Codex thread names, else the pane's, else the T3 Code thread whose row names the live claude above the caller as its transcript, that claude launched by the T3 server (`claudeCallerSession`), with `assistant: false`, as `mcp.call` resolves it (#12096); any other tool, and an Agent tool that names no known session, only from a process the node runs for the assistant (or its descendant) and only for its signed-in connectors' tools. `session_id` and `assistant` in the request are never read.
 - `{"kind":"ask","input":{"question","options?","timeout_seconds?","cwd?"},"pane":"…","attempt":"…","resume":…}`
   → `{"status":"answered|denied|dismissed|timeout|unavailable|invalid","answer?","error?"}`, or `{"retry":true}` (`personad ask`; with options it gives a `question` card, without options a `permission` card, `../integrations/script-cli.md`)
 - `{"kind":"notify","input":{"title","body?","silent?","error?"},"pane":"…"}` → `{"sent":true|false,"reason?","error?"}` (`personad notify`)
@@ -9454,6 +9457,30 @@ A lesson taught again, corrected or deleted since the page read it answers `409`
 the list as it is now (`enabled`, `lessons`); one that is not there `404`. `403 kb_read_only` while the knowledge base is
 read-only, `409` for a reference-only project.
 
+### Project memory (#33599)
+
+The effective outcomes, decisions and pitfalls of a project's `memory.jsonl` (the records `kb_get section=memory` lists
+for the model), for the owner's project page. Full credentials only, exactly like the project lessons routes: the routes
+are not in `extwire.RouteScopes`, so an extension's token is turned away at the hub, and a device without full access gets
+`403`. `{id}` is the project's slug, name or alias (`404` when there is no live project, including one deleted to trash
+or merged away); `{record}` is a record's `id` from the list. Retirement appends a `memory_retired` tombstone that names
+the target through `supersedes_id`, so the record stops reaching snapshots and dispatches without a read-side change; the
+tombstone keeps a snapshot of the original text and the optional `reason` (one line, at most 500 characters).
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/v1/kb/projects/{id}/memory` | The effective records, newest first: `{"records": [{"id", "type", "text", "recorded_at?"}]}`; `type` is `outcome`, `decision` or `pitfall` |
+| DELETE | `/api/v1/kb/projects/{id}/memory/{record}` | Retire one record; the body `{"reason": "…"}` is optional. Answers `200` with `{"status", "record", "records"}` |
+
+The DELETE `status` is `created` (a new tombstone; `record` is it), `already` (a tombstone already names the id; `record`
+is that tombstone), `tombstone` (the id is itself a `memory_retired` tombstone), or `hidden` (the record is already hidden
+by a newer `supersedes_id`; `record` is `null`). The call is idempotent: a repeat writes no second line and emits no new
+change event. `records` is the effective list after the request. A lesson id is refused with `400` (lessons use the lessons
+route above); an unknown record answers `404`, `403 kb_read_only` while the knowledge base is read-only, and `409` for a
+reference-only project. Every newly written tombstone fans out the same project `memory` change notification as the
+`kb.changed` event (`what: "memory"`) used by settlement and `kb_update retire_memory`, so prompt and read caches invalidate
+immediately; an idempotent no-op emits nothing.
+
 ### Recording sync (#3235)
 
 After transcription, recordings from the phone (including ones the watch sends back to the phone) are synced into the knowledge base's `recordings` through these endpoints ([recording.md](../apple/recording.md), [knowledge.md](../assistant/knowledge.md) ("Recordings")). Only the transcript text is sent, never audio.
@@ -10258,6 +10285,35 @@ Each `workspaces.list` / `GET /api/v1/workspaces` workspace may carry `parent_so
 
 `POST /machines/{mid}/worktree/rename` is a full-device node action: `{workspace_id, name, kind?, locale?}` changes a listed worktree's display name through its host (its refusals in `locale`, which the hub fills in). It does not rename its branch, directory or Agents. The name is a trimmed single line of at most 80 characters. Orca uses `worktree.set` with only `displayName`; Paseo sets the workspace's title (runtime ↔ node `workspace.rename`, #6297); Agent tab names use `terminal.rename` instead. Missing or foreign targets are refused.
 
+
+### Managing workspace project groups (#43899)
+
+People using Agents on Web and Android can opt into **Manage project groups** in the worktree actions layout.
+`POST /api/v1/machines/{mid}/worktree/project-groups` relays `worktree.project_groups` to that computer.
+Only full devices may call it. Session-scoped nodes refuse it. Every request names the source `kind` (currently
+`orca`), a local `workspace_id` from its catalog, an `op` and optionally `locale`. The workspace selects the
+host inventory. A project move can target any eligible project listed in that inventory.
+
+| Operation | Additional request fields |
+| --- | --- |
+| `list` | None. Require a successful list before offering changes. |
+| `create` | `revision`, `name`, optional `parent_id` for a nested group |
+| `rename` | `revision`, `group_id`, `name` |
+| `move` | `revision`, `project_id`, destination `group_id` |
+| `ungroup` | `revision`, `project_id` |
+| `delete` | `revision`, `group_id`, `confirm: true` after showing the impact |
+
+A success returns a fresh `revision`, ordered `groups` and `projects` arrays and optionally `changed_group_id`.
+The node, Web and Android share `schema/wire/project-groups.schema.json` (#44000). Group, project and
+workspace IDs have separate types and stay strings on the wire.
+Groups have `id`, editable `name`, display breadcrumb `path`, optional `parent_id`, `project_count` and `can_delete`.
+Projects have `id`, `name`, folder `path` and optional `group_id`. Only IDs select targets. Names are trimmed,
+nonempty and at most 120 Unicode code points, without control characters.
+
+The server checks a fresh inventory against the opaque revision the user saw. Delete is available for eligible
+leaf groups and leaves their ordinary Git projects ungrouped. If the catalog changes or an answer is lost,
+refresh before another attempt. Never replay a write automatically. Older hubs and nodes do not recognize
+this dedicated action and cannot mistake it for a worktree mutation.
 
 ### Orca worktree composer and removal
 

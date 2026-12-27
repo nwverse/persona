@@ -224,7 +224,7 @@ struct LayoutRecommendationSheet: View {
                                 .font(Theme.Font.label)
                                 .foregroundStyle(.secondary)
                                 .accessibilityIdentifier("layout-recommendation-plan-failed")
-                            Button("Try Again") { reader.retryRecommendationPlan() }
+                            Button("Try Again") { retry() }
                                 .accessibilityIdentifier("layout-recommendation-plan-retry")
                         }
                     }
@@ -356,6 +356,10 @@ struct LayoutRecommendationSheet: View {
                 break
             }
         }
+    }
+
+    private func retry() {
+        reader.retryRecommendationPlan()
     }
 }
 #endif
