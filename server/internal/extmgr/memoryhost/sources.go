@@ -722,7 +722,7 @@ func (t *Tracker) readScene(ctx context.Context, hp Runtime, gen uint64, caller 
 	if old := hp.MemorySignals().legacy.Load(); old != nil && *old == gen {
 		return false
 	}
-	p.Contribution = r.Contribution
+	memoryrpc.PrepareSceneParams(&p, r.Contribution)
 	r.Pages, r.Err = readMemoryQuery(ctx, caller, &p, b, &r.Drops)
 	if t.procGeneration(hp) != gen {
 		r.Pages = nil

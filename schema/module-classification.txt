@@ -249,6 +249,7 @@ go server/internal/assistant/convwork/convworkadapt core
 go server/internal/assistant/convwork/convworkapply core
 go server/internal/assistant/custody core
 go server/internal/assistant/custody/custodyadapt core
+go server/internal/assistant/custody/delegation core
 go server/internal/assistant/dbpools core
 go server/internal/assistant/dbpools/pooltest core
 go server/internal/assistant/decisionbrief core
@@ -781,6 +782,7 @@ go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/nodecallback core
+go server/internal/extmgr/owneraction core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
@@ -920,6 +922,7 @@ go server/internal/node/agentexec/agy/agyfulltext core
 go server/internal/node/agentexec/agy/agygeminidir core
 go server/internal/node/agentexec/agy/agyinput core
 go server/internal/node/agentexec/agy/agyplan core
+go server/internal/node/agentexec/agy/agyprocs core
 go server/internal/node/agentexec/agy/filelinks core
 go server/internal/node/agentexec/agy/panebind core
 go server/internal/node/agentexec/agy/profile core

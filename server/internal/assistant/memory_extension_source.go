@@ -161,6 +161,7 @@ func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensio
 func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch) memoryExtensionBatch {
 	c, ok := s.memoryExtension.(*memoryExtensionCache)
 	if !ok {
+		pool.Entries = scene.FilterEntries(pool.Entries)
 		return pool
 	}
 	cached := memoryapp.CachedPool(pool.Entries, pool.Tagged, pool.Names, pool.StandingBytes, pool.Drops, pool.SourceGeneration)

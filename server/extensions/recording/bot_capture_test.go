@@ -1,6 +1,7 @@
 package recordingext
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -20,8 +21,10 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/recording/audioport"
 	"github.com/nwverse/persona/server/extensions/recording/kbport"
+	"github.com/nwverse/persona/server/extensions/recording/sessionport"
 	"github.com/nwverse/persona/server/extensions/recording/transcribeport"
 )
 
@@ -30,12 +33,17 @@ const botMeeting = "0f8fad5b-d9cb-469f-a165-70867728950e"
 // captureHost is the host behind the bridge socket as a bot's meeting needs it: any number of recordings, the seconds
 // of audio it holds for each and the owner's reminder settings. It counts what is read of each recording.
 type captureHost struct {
-	mu        sync.Mutex
-	recs      map[kbdoc.DomainID]*hostRecord
-	reads     map[string]int
-	lists     int
-	audio     map[string]float64
-	reminders []string
+	mu                 sync.Mutex
+	recs               map[kbdoc.DomainID]*hostRecord
+	reads              map[string]int
+	lists              int
+	audio              map[string]float64
+	transcribesNothing bool // its chosen service is not there
+	textDays           int
+	reminders          []string
+	language           string                       // the owner's, "ja" when empty
+	delivered          []sessionport.DeliverRequest // every notice, as the host gets it
+	answers            func(slot string) string     // the model's, by slot; outside mu, as it may take its time
 }
 
 type hostRecord struct {
@@ -79,12 +87,28 @@ func (h *captureHost) start(t *testing.T) *runtimeApp {
 }
 
 func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.answers != nil && strings.HasSuffix(r.URL.Path, "/session/assigned-model") {
+		var in struct {
+			Slot string `json:"slot"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": h.answers(in.Slot), "model": "m", "stop_reason": "end_turn"})
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	answer := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	refuse := func(status int, code kbdoc.ErrorCode) {
 		w.WriteHeader(status)
 		answer(map[string]any{"error": code, "message": "no"})
+	}
+	if r.URL.Path == transcribeport.PathInfo {
+		if h.transcribesNothing {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		answer(wire.TranscriptionInfo{Protocol: wire.TranscriptionProtocol, Features: []string{wire.TranscriptionLive}})
+		return
 	}
 	if r.URL.Path == audioport.PathState || r.URL.Path == audioport.PathSync {
 		held := int64(h.audio[r.URL.Query().Get("id")] * audioRate)
@@ -110,10 +134,18 @@ func (h *captureHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rec := h.recs[id]
 	switch strings.TrimPrefix(r.URL.Path, "/recording/kbdoc") {
 	case "/session/policy-snapshot":
-		answer(map[string]any{"guard": map[string]any{"quiet_seconds": 1200, "limit_seconds": 10800, "auto_end": false}})
+		answer(map[string]any{"guard": map[string]any{"quiet_seconds": 1200, "limit_seconds": 10800, "auto_end": false},
+			"owner": map[string]any{"text_days": h.textDays, "language": cmp.Or(h.language, "ja")}})
 	case "/session/deliver":
 		h.reminders = append(h.reminders, in.Key)
-		answer(map[string]any{"accepted": true, "results": []map[string]string{{"destination": "phone", "state": "sent"}}})
+		var notice sessionport.DeliverRequest
+		_ = json.Unmarshal(body, &notice)
+		h.delivered = append(h.delivered, notice)
+		results := []map[string]string{}
+		for _, to := range notice.Destinations {
+			results = append(results, map[string]string{"destination": to, "state": "sent"})
+		}
+		answer(map[string]any{"accepted": true, "results": results})
 	case "/list":
 		h.lists++
 		page := kbdoc.ListPage{}

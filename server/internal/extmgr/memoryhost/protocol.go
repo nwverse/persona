@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/negotiation"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -133,7 +134,7 @@ func readMemoryEngine(ctx context.Context, caller Caller, capabilities negotiati
 		b.CallTimeout = min(b.CallTimeout, time.Duration(n.DeadlineMS)*time.Millisecond)
 	}
 	p := scene.MemoryEntriesParams
-	p.Contribution = binding.Contribution
+	memoryrpc.PrepareSceneParams(&p, binding.Contribution)
 	if !binding.ShareQuery {
 		p.Query, p.Projects = "", nil
 	}
