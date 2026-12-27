@@ -686,9 +686,11 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 	defer func() { e.finishItemMerges(merges) }()
 	for _, kind := range []string{KindDoc, KindMeeting, KindEvent} {
 		items := st.Items(kind)
+		byID := map[string]*Item{}
 		byKey := map[string][]*Item{}
 		byName := map[string][]*Item{}
 		for _, it := range items {
+			byID[it.ID] = it
 			if it.CanonicalKey == "" {
 				continue
 			}
@@ -697,9 +699,40 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 				byName[name] = append(byName[name], it)
 			}
 		}
-		for _, hollow := range items {
-			if !itemIsHollow(hollow) {
+		removedIDs := map[string]bool{}
+		redirectedTo := map[string]string{}
+		resolveTarget := func(id string) *Item {
+			seen := map[string]bool{}
+			for {
+				next, ok := redirectedTo[id]
+				if !ok || seen[next] {
+					break
+				}
+				seen[id] = true
+				id = next
+			}
+			if removedIDs[id] {
+				return nil
+			}
+			return byID[id]
+		}
+
+		// Converge hollow canonical duplicates first so legacy stubs resolve directly to the live survivor.
+		var hollowCanon, hollowLegacy []*Item
+		for _, it := range items {
+			if !itemIsHollow(it) {
 				continue
+			}
+			if it.CanonicalKey != "" {
+				hollowCanon = append(hollowCanon, it)
+			} else {
+				hollowLegacy = append(hollowLegacy, it)
+			}
+		}
+
+		reconcileOne := func(hollow *Item) error {
+			if removedIDs[hollow.ID] {
+				return nil
 			}
 			var matches []*Item
 			if hollow.CanonicalKey != "" {
@@ -708,25 +741,30 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 				seen := map[string]bool{}
 				for name := range itemNameSet(hollow) {
 					for _, canonical := range byName[name] {
-						if !seen[canonical.ID] {
-							seen[canonical.ID] = true
-							matches = append(matches, canonical)
+						live := resolveTarget(canonical.ID)
+						if live == nil || seen[live.ID] {
+							continue
 						}
+						seen[live.ID] = true
+						matches = append(matches, live)
 					}
 				}
 			}
 			var candidates []*Item
+			seenCand := map[string]bool{}
 			keys := map[string]bool{}
 			for _, canonical := range matches {
-				if canonical.ID == hollow.ID || canonical.CanonicalKey == "" ||
-					!canonicalPairCompatible(canonical, hollow) {
+				live := resolveTarget(canonical.ID)
+				if live == nil || live.ID == hollow.ID || seenCand[live.ID] || live.CanonicalKey == "" ||
+					!canonicalPairCompatible(live, hollow) {
 					continue
 				}
-				candidates = append(candidates, canonical)
-				keys[canonical.CanonicalKey] = true
+				seenCand[live.ID] = true
+				candidates = append(candidates, live)
+				keys[live.CanonicalKey] = true
 			}
 			if len(candidates) == 0 || len(keys) != 1 {
-				continue // no match, or an ambiguous alias pointing at different canonical entities
+				return nil // no match, or an ambiguous alias pointing at different canonical entities
 			}
 			slices.SortStableFunc(candidates, func(a, b *Item) int {
 				if preferCanonicalSurvivor(a, b) {
@@ -737,13 +775,37 @@ func (e *Engine) ReconcileItemAliases() (int, error) {
 				}
 				return 0
 			})
-			merged, didRemove, err := e.convergeHollowPair(hollow.Kind, candidates[0].ID, hollow.ID)
+			target := candidates[0]
+			if hollow.CanonicalKey != "" && !preferCanonicalSurvivor(target, hollow) {
+				return nil // hollow is itself the preferred survivor for this canonical key
+			}
+			merged, didRemove, err := e.convergeHollowPair(hollow.Kind, target.ID, hollow.ID)
 			if err != nil {
-				return removed, err
+				return err
 			}
 			if didRemove {
 				removed++
-				merges = append(merges, itemRedirect{kind: hollow.Kind, from: hollow.ID, to: candidates[0].ID, survivor: merged})
+				removedIDs[hollow.ID] = true
+				redirectedTo[hollow.ID] = target.ID
+				if merged != nil {
+					byID[target.ID] = merged
+					for name := range itemNameSet(merged) {
+						byName[name] = append(byName[name], merged)
+					}
+				}
+				merges = append(merges, itemRedirect{kind: hollow.Kind, from: hollow.ID, to: target.ID, survivor: merged})
+			}
+			return nil
+		}
+
+		for _, hollow := range hollowCanon {
+			if err := reconcileOne(hollow); err != nil {
+				return removed, err
+			}
+		}
+		for _, hollow := range hollowLegacy {
+			if err := reconcileOne(hollow); err != nil {
+				return removed, err
 			}
 		}
 	}
@@ -779,15 +841,52 @@ type itemRedirect struct {
 	survivor       *Item
 }
 
+// flattenItemRedirects collapses chained redirects (a -> b, b -> c) into direct links to the final survivor
+// so project retargeting and link restoration never point at a removed intermediate ID.
+func flattenItemRedirects(merges []itemRedirect) []itemRedirect {
+	if len(merges) == 0 {
+		return nil
+	}
+	nextOf := make(map[string]itemRedirect, len(merges))
+	for _, m := range merges {
+		nextOf[m.kind+"/"+SafeID(m.from)] = m
+	}
+	out := make([]itemRedirect, 0, len(merges))
+	for _, m := range merges {
+		cur := m
+		seen := map[string]bool{cur.kind + "/" + SafeID(cur.from): true}
+		for {
+			toKey := cur.kind + "/" + SafeID(cur.to)
+			if seen[toKey] {
+				break
+			}
+			nxt, ok := nextOf[toKey]
+			if !ok {
+				break
+			}
+			seen[toKey] = true
+			cur.to = nxt.to
+			if nxt.survivor != nil {
+				cur.survivor = nxt.survivor
+			}
+		}
+		if SafeID(cur.from) != SafeID(cur.to) {
+			out = append(out, cur)
+		}
+	}
+	return out
+}
+
 // finishItemMerges migrates all project references in one pass and only then restores missing project links.
 // The order matters: a migrated exclusion must be visible before ensureProjectItemLinks can add the survivor.
 func (e *Engine) finishItemMerges(merges []itemRedirect) {
-	if len(merges) == 0 {
+	flat := flattenItemRedirects(merges)
+	if len(flat) == 0 {
 		return
 	}
-	e.retargetMergedItemReferencesBatch(merges)
+	e.retargetMergedItemReferencesBatch(flat)
 	latest := map[string]*Item{}
-	for _, merge := range merges {
+	for _, merge := range flat {
 		if merge.survivor != nil {
 			latest[merge.kind+"/"+merge.to] = merge.survivor
 		}
