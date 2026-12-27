@@ -1387,16 +1387,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		targetReadonly := false
 		var confirmed *PlanTask
 		if targetTodo.ID != "" && !dispatchcap.ReadonlyIntent(false, draftIn.LegacyPermissionMode, draftIn.Capability) {
-			if st, roErr := s.readonlyReportStage(ctx, targetTodo.ID); roErr != nil || st.Readonly || st.ReadonlyOrigin {
-				targetReadonly = true
-			} else if targetTodo.PlanID != "" || targetTodo.Origin != "" {
-				if p, idx, pErr := s.currentPlanAssignment(ctx, targetTodo); pErr == nil {
-					prior := p.Tasks[idx]
-					targetReadonly = taskapp.IsReadonlyTask(prior.Readonly, cmp.Or(prior.StartPermission, prior.Permission), prior.Capability)
-				} else if !errors.Is(pErr, errTaskNotInPlan) {
-					targetReadonly = true
-				}
-			}
+			ro, roErr := todoHasReadonlyHistory(ctx, s, targetTodo)
+			targetReadonly = ro || roErr != nil
 			if confirmed, err = s.confirmedExecution(ctx, targetTodo); err != nil {
 				return "", err
 			}
