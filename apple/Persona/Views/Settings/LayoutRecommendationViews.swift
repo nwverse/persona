@@ -220,7 +220,7 @@ struct LayoutRecommendationSheet: View {
                             }
                             .accessibilityIdentifier("layout-recommendation-plan-loading")
                         } else if reader.recommendationPlanStatus == .failed {
-                            Text("Layout settings are temporarily unavailable.")
+                            Text("Couldn't load recommended layout updates.")
                                 .font(Theme.Font.label)
                                 .foregroundStyle(.secondary)
                                 .accessibilityIdentifier("layout-recommendation-plan-failed")

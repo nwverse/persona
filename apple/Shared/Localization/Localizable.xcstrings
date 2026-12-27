@@ -342019,6 +342019,29 @@
         }
       }
     },
+    "Couldn't load recommended layout updates.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load recommended layout updates."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "おすすめレイアウトの更新を読み込めませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推荐布局更新加载失败。"
+          }
+        }
+      }
+    },
     "Invalid photo arguments; nothing will be changed.": {
       "extractionState": "manual",
       "localizations": {

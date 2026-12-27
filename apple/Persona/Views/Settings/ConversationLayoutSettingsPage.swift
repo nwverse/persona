@@ -41,7 +41,7 @@ struct ConversationLayoutSettingsPage: View {
                         .accessibilityIdentifier("layout-recommendation-retry")
                 } else if let reader, let editor, editor.status == .ready,
                           reader.planSupported, reader.recommendationPlanStatus == .failed {
-                    Text("Layout settings are temporarily unavailable.")
+                    Text("Couldn't load recommended layout updates.")
                         .font(Theme.Font.label)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("layout-recommendation-plan-failed")
