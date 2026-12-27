@@ -314,6 +314,38 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	return collectMainFacts(ctx, e, query, e.SearchTieredHits)
 }
 
+// Search incident logs by component when the product is stated separately.
+// Keep the full question for summary lookup and final evidence ranking.
+// i18n-ignore: temporal clauses in incident queries.
+var incidentComponent = lazyre.New(`^([A-Za-z][A-Za-z0-9_-]{2,}) +([\p{Han}]{4,16}?)(?:之前|上次|此前|当时|最近|以前).*(?:原因|故障|卡住|失败|出错|阻塞|超时|异常)`)
+
+func mentionsSubject(text, subject string) bool {
+	for _, name := range strings.FieldsFunc(text, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+	}) {
+		if strings.EqualFold(name, subject) {
+			return true
+		}
+	}
+	return false
+}
+
+func logMatchesSubject(ctx context.Context, e *kb.Engine, id, subject, text string) bool {
+	if mentionsSubject(text, subject) {
+		return true
+	}
+	for line := range strings.SplitSeq(e.Store.Summary(kb.KindProject, id), "\n") {
+		if ctx.Err() != nil {
+			return false
+		}
+		if len(line) <= memoryapp.HandoffFactMax && mentionsSubject(line, subject) &&
+			memoryQueryAllowed(line) && !kb.AutomatedStatus(line) {
+			return true
+		}
+	}
+	return false
+}
+
 func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search func(context.Context, string, int, func(string) bool) []kb.Hit) []memoryapp.Entry {
 	if !memoryapp.HasFactSubject(query) {
 		return nil
@@ -345,9 +377,13 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 		logCtx, cancel = context.WithDeadline(ctx, deadline.Add(-75*time.Millisecond))
 		defer cancel()
 	}
+	logQuery, subject := query, ""
+	if parts := incidentComponent.FindStringSubmatch(query); len(parts) == 3 && memoryapp.HasFactAnchor(parts[2]) {
+		logQuery, subject = parts[2], strings.ToLower(parts[1])
+	}
 	logs := readMainBranch(logCtx, func() []kb.Hit {
-		return search(logCtx, query, candidates-used, func(path string) bool {
-			return skip(path) || projectSummary(path)
+		return search(logCtx, logQuery, candidates-used, func(path string) bool {
+			return skip(path) || projectSummary(path) || subject != "" && !strings.HasPrefix(path, kb.KindProject+"/")
 		})
 	})
 	hits = append(hits, (<-logs)...)
@@ -375,6 +411,10 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 		if text == "" || len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
 			continue
 		}
+		if subject != "" && !projectSummary(hit.Path) && (kind != kb.KindProject ||
+			!strings.Contains(text, logQuery) || !logMatchesSubject(ctx, e, id, subject, text)) {
+			continue
+		}
 		key := fmt.Sprintf("archive-%x", sha256.Sum256([]byte(hit.Path+"\x00"+text)))
 		entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, SourceRef: hit.Path, Layer: "fact", Status: "active"})
 		if ok {
@@ -383,6 +423,10 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 	}
 	return out
 }
+
+// A title supplies scope only for a whole-project decision request.
+// i18n-ignore: standalone decision intent after an exact project name.
+var decisionOverview = lazyre.New(`(?i)^(?:(?:的|目前|最近|最新|当前|最终|现在|主要|关键)*(?:决定|决策|结论|怎么定的?|如何定的?|定了什么)|(?:(?:latest|recent|current|key) )?(?:decisions|conclusions))[?？。!！]*$`)
 
 // Consult a bounded set of current projects, preferring explicitly named
 // projects. Dispatch resolves retirements and superseded rows before selection.
@@ -411,12 +455,17 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 		if p.Mode == "reference-only" || !searchEntityVisible(e, kb.KindProject, p.Slug) || e.ArchiveHidden(kb.KindProject, p.Slug) {
 			continue
 		}
+		suffix, prefix := strings.CutPrefix(lower, strings.ToLower(p.Name))
+		overview := prefix && memoryapp.HasFactSubject(p.Name) && decisionOverview.MatchString(strings.TrimSpace(suffix))
 		records, _ := e.ProjectMemoryForDispatch(p.Slug, 0, 32, 0)
 		for _, r := range records.Decisions {
 			if r.Verification != kb.ProjectMemoryAccepted || r.ID == "" || strings.TrimSpace(r.Decision) == "" {
 				continue
 			}
 			text := strings.TrimSpace(r.Question + " " + r.Decision + " " + r.Reason)
+			if overview {
+				text = p.Name + " — " + text
+			}
 			if anchor != "" && !strings.Contains(strings.ToLower(text), strings.ToLower(anchor)) {
 				continue
 			}

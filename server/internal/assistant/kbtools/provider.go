@@ -25,6 +25,7 @@ func SceneQueryAllowed(query, space string) bool {
 }
 
 func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration() uint64 }, scene memoryapp.Scene, auto bool, pool memoryapp.Merged) memoryapp.Merged {
+	pool = pool.ForScene(scene)
 	reader, ok := provider.(interface {
 		MemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams) []extmgr.MemorySourceRead
 	})

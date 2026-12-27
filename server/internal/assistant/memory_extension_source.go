@@ -159,9 +159,9 @@ func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensio
 
 // Scene reads are bounded separately from the asynchronous full pool refresh.
 func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch) memoryExtensionBatch {
-	pool.Entries = scene.FilterEntries(pool.Entries)
 	c, ok := s.memoryExtension.(*memoryExtensionCache)
 	if !ok {
+		pool.Entries = scene.FilterEntries(pool.Entries)
 		return pool
 	}
 	cached := memoryapp.CachedPool(pool.Entries, pool.Tagged, pool.Names, pool.StandingBytes, pool.Drops, pool.SourceGeneration)
