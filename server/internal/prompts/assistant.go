@@ -1245,9 +1245,6 @@ func RenderRelay(r Relay) string { return render("assistant/relay", r) }
 // RenderRefused is passed into a running Codex turn when a tool call was refused (assistant/refused).
 func RenderRefused(reason string) string { return render("assistant/refused", reason) }
 
-// RenderPlanAlerted follows a plan that the user is pushed although its task is quiet (assistant/plan_alerted).
-func RenderPlanAlerted() string { return render("assistant/plan_alerted", nil) }
-
 // CodexMemory tells the Codex assistant about the memory it shares with Claude (assistant/codex_memory).
 type CodexMemory struct {
 	Dir                 string

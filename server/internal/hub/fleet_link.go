@@ -1181,7 +1181,10 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 
 // ---- the pushes the manager decided on ----
 
-var errNoPendingCard = &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
+// errNoPendingCard refuses a push for a card that is not pending, or not the caller's.
+func errNoPendingCard() error {
+	return &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
+}
 
 // deliverPush is deliverPushFrom the assistant the hub starts.
 func (h *Hub) deliverPush(n assistantwire.Notification) error {
@@ -1237,7 +1240,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		ix, ok := h.pendingInteraction(n.Interaction.ID)
 		if !ok || cmp.Or(ix.Manager, assistantwire.AssistantID) != from ||
 			ix.Kind == proto.IxScreen && !n.Interaction.CreatedAt.IsZero() && !ix.CreatedAt.Equal(n.Interaction.CreatedAt) {
-			return nil, errNoPendingCard
+			return nil, errNoPendingCard()
 		}
 		o := h.notifyInteractionFor(from, n.ID, ix, n.Subtitle, n.LinkCovered, n.Level, n.RelatedKey, n.Depth, n.Track, n.GateClass)
 		return &o, nil
@@ -1252,7 +1255,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		wants := pushWants{}
 		if n.ForCard { // in the place of a card's own push, which the devices' settings for cards take, and nothing once it is over
 			if ix, pending := h.pendingInteraction(n.CardID); !pending || cmp.Or(ix.Manager, assistantwire.AssistantID) != from {
-				return nil, errNoPendingCard
+				return nil, errNoPendingCard()
 			}
 			wants.Kind = "input"
 		}
