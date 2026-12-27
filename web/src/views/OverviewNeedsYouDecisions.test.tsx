@@ -345,7 +345,7 @@ describe("OverviewNeedsYouDecisions", () => {
     const checkedAt = "2026-12-04T11:00:00Z";
     const todo: Todo = {
       id: "todo_ask_checked", title: "Send the draft?", created_at: at, updated_at: at,
-      ask: { outcome: "decide", asked_at: at, verdict: "Send the draft?", options: [{ label: "Send now", leads_to: "" }] },
+      ask: { outcome: "decide", asked_at: at, verdict: "Send the draft?", options: [{ label: "Send now", leads_to: "" }, { label: "Hold", leads_to: "" }] },
       view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
       freshness: "current", freshness_reason: "source_valid", freshness_checked_at: checkedAt,
     };
@@ -353,6 +353,7 @@ describe("OverviewNeedsYouDecisions", () => {
     expect(host.querySelector("[data-overview-decision-age]")?.getAttribute("title")).toBe(at);
     expect(host.querySelector("[data-overview-decision-check]")?.textContent).toContain(t("assistant-decisionrow.still_needed"));
     expect(host.querySelector("[data-overview-decision-check] time")?.getAttribute("datetime")).toBe(checkedAt);
+    expect([...host.querySelectorAll("button")].some((button) => button.textContent?.includes("Send now"))).toBe(true);
     for (const [reason, label] of [
       ["source_unknown", "assistant-decisionrow.could_not_verify"],
       ["source_superseded", "assistant-decisionrow.newer_outcome"],
