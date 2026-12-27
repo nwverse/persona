@@ -30,6 +30,10 @@
   a write. Test the same approval against a reopened store. A pending purchase
   can reduce the shopping gap without increasing the stock available to cook.
 
+- Excel stores sheet visibility on the workbook entry (#44288). Two entries pointing at the
+  same worksheet part can have different states. Test both hidden states next to a visible
+  entry and a namespaced lookalike attribute. The first row can still contain private data.
+
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
@@ -441,3 +445,10 @@ certificate validation. Verify that a wrong pin fails and that the correct pin d
 - A GitHub secondary limit can arrive as HTTP 403 with only a message in the response body.
   Classify the response locally, keep the thread eligible for retry and pass the retry delay through
   the snapshot error. Never forward the upstream message, which may echo credentials.
+
+## What the assistant hands out before the extensions are attached
+
+`assistant.New` runs first, `SetExtensions` after it (`main.go`). A port made during `New`, such as the recording
+bridge, that copies `s.trans` or another field `SetExtensions` fills keeps the empty value for good: the settings said
+the speech extension was ready while every meeting fell back to the device. Pass a function that reads the field at each
+use, and test in that order: make the service, take the port, then attach the extensions.

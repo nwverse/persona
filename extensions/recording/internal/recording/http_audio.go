@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/audioport"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/capturelive"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/kbport"
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 )
 
@@ -41,6 +44,9 @@ func (a *recordingAPI) registerAudioRoutes() {
 }
 
 func (a *recordingAPI) handleDayAudioComplete(w http.ResponseWriter, r *http.Request) {
+	if !requireFullCaller(w, r) {
+		return
+	}
 	result, err := a.app.kb.DayAudioSeal(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeDayAudioError(w, err)
@@ -88,6 +94,8 @@ func writeDayAudioError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusGone, "expired", "recording has expired")
 	case "kb_read_only":
 		writeAPIError(w, http.StatusForbidden, "kb_read_only", "knowledge base is read-only")
+	case "kb_disabled":
+		writeAPIError(w, http.StatusServiceUnavailable, "kb_disabled", "the knowledge base is off")
 	default:
 		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "day-audio state is unavailable")
 	}
@@ -336,6 +344,9 @@ func audioAt(v string) (float64, bool) {
 // ---- PUT /{id}/audio ----
 
 func (a *recordingAPI) handleAudioPut(w http.ResponseWriter, r *http.Request) {
+	if !requireFullCaller(w, r) {
+		return
+	}
 	if a.app.audio == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "audio storage is unavailable")
 		return
@@ -648,7 +659,7 @@ func audioStateRefusalCode(state *audioRecordState, err error, stoppedFirst bool
 			return "recording_deleted"
 		case errors.Is(err, docwriter.ErrNotFound):
 			return "recording_not_found"
-		case errors.Is(err, docwriter.ErrReadOnly), strings.Contains(strings.ToLower(err.Error()), "read-only"):
+		case errors.Is(err, docwriter.ErrReadOnly), kbport.AsError(err) != nil && kbport.AsError(err).Code() == kbport.CodeReadOnly:
 			return "kb_read_only"
 		}
 		return "hub_failed"
@@ -702,6 +713,25 @@ func (app *runtimeApp) stopPhoneAudio(id, code string) {
 	}
 }
 
+// dropPhones closes the phones' sockets as a dropped link does, each once the frame it is storing is stored: a phone
+// connects again by itself and sends on from the end of the stored audio.
+func (app *runtimeApp) dropPhones() {
+	app.phoneMu.Lock()
+	ids := slices.Collect(maps.Keys(app.phones))
+	app.phoneMu.Unlock()
+	for _, id := range ids {
+		unlock := app.lockPhoneID(id)
+		app.phoneMu.Lock()
+		p := app.phones[id]
+		app.phoneMu.Unlock()
+		if p != nil {
+			p.markStopped("hub_failed") // which a phone tries again after, should it still be told
+			p.closeNow()
+		}
+		unlock()
+	}
+}
+
 // checkPhoneStopped re-reads the recording after a kb.changed event and stops
 // an attached phone socket if the recording reached a refusal state (for
 // example a stop written by the old writer or another process).
@@ -734,6 +764,9 @@ func (app *runtimeApp) checkPhoneStopped(ctx context.Context, id string) {
 }
 
 func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request) {
+	if !requireFullCaller(w, r) {
+		return
+	}
 	if a.app.audio == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "audio storage is unavailable")
 		return
@@ -830,6 +863,9 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 		if writer, ok := a.app.docs.(audioTranscriptionWriter); ok && writer != nil {
 			_ = writer.MergeTranscriptionTimeline(ctx, id, &tl)
 		}
+		if a.app.capture != nil {
+			a.app.capture.TimelineTold(ctx, id, tl, false)
+		}
 	}
 	if state.transcription != nil && state.transcription.Problem != "" {
 		_ = p.writeJSON(map[string]any{"type": "problem", "code": state.transcription.Problem})
@@ -889,13 +925,6 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 	}()
 
 	pos := fromSamples
-	var openFrom *float64
-	openText := ""
-	mergeTimeline := func(tl *docwriter.MeetingTimeline) {
-		if writer, ok := a.app.docs.(audioTranscriptionWriter); ok && writer != nil {
-			_ = writer.MergeTranscriptionTimeline(ctx, id, tl)
-		}
-	}
 	for {
 		typ, raw, err := conn.Read(ctx)
 		if err != nil {
@@ -990,31 +1019,15 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 			}
 			pos = seekAudioSample(at)
 		case "role":
-			if hasAt {
-				mergeTimeline(&docwriter.MeetingTimeline{Roles: []docwriter.TimelineRole{{At: at, Attendance: f.Attendance}}})
+			if writer, ok := a.app.docs.(audioTranscriptionWriter); hasAt && ok && writer != nil {
+				_ = writer.MergeTranscriptionTimeline(ctx, id, &docwriter.MeetingTimeline{Roles: []docwriter.TimelineRole{{At: at, Attendance: f.Attendance}}})
+			}
+			if f.Attendance == "off" && a.app.capture != nil {
+				a.app.capture.ClearInterim(id)
 			}
 		case "speaking":
-			if hasAt && f.On != nil {
-				if *f.On {
-					if openFrom != nil && at > *openFrom+1.0/audioRate {
-						mergeTimeline(&docwriter.MeetingTimeline{Speaking: []docwriter.SpokenSpan{{Start: *openFrom, End: at, Text: openText}}})
-						openFrom = nil
-					}
-					if openFrom == nil {
-						openFrom = &at
-						openText = f.Text
-						if a.app.capture != nil {
-							a.app.capture.ClearInterim(id)
-						}
-					}
-				} else if openFrom != nil {
-					if f.Text != "" {
-						openText = f.Text
-					}
-					mergeTimeline(&docwriter.MeetingTimeline{Speaking: []docwriter.SpokenSpan{{Start: *openFrom, End: max(at, *openFrom), Text: openText}}})
-					openFrom = nil
-					openText = ""
-				}
+			if hasAt && f.On != nil && a.app.capture != nil {
+				a.app.capture.Speaking(ctx, id, p, *f.On, at, f.Text)
 			}
 		case "end":
 			if !hasAt {
@@ -1068,6 +1081,9 @@ func (app *runtimeApp) hasAttachedPhone(id string) bool {
 }
 
 func (a *recordingAPI) detachPhone(id string, p *phoneAudioSocket) {
+	if a.app.capture != nil {
+		a.app.capture.SpeakerGone(id, p)
+	}
 	a.app.phoneMu.Lock()
 	if a.app.phones[id] == p {
 		delete(a.app.phones, id)

@@ -232,6 +232,7 @@ go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
 go server/internal/assistant/conversation/archive core
 go server/internal/assistant/conversation/mainchat core
+go server/internal/assistant/conversation/relay core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
@@ -493,6 +494,7 @@ go server/internal/assistant/reconcile/integration core
 go server/internal/assistant/reconcile/relayrows core
 go server/internal/assistant/reconcile/relayrows/integration core
 go server/internal/assistant/relayfold core
+go server/internal/assistant/relayfold/integration core
 go server/internal/assistant/relaypriority core
 go server/internal/assistant/relaypriority/integration core
 go server/internal/assistant/remoteimagehttp core
@@ -779,14 +781,17 @@ go server/internal/extmgr/aggregatecursor core
 go server/internal/extmgr/channelcall core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/guestdm core
+go server/internal/extmgr/healthclaim core
 go server/internal/extmgr/hostmodule core
 go server/internal/extmgr/inboxsettings core
+go server/internal/extmgr/jobrelay core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/owneraction core
+go server/internal/extmgr/procdrain core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
@@ -1373,6 +1378,7 @@ web web/src/pages/direction-outline core
 web web/src/pages/related-tasks core
 web web/src/pages/rewind core
 web web/src/pages/staged-new-agent core
+web web/src/pages/workspace-project-groups core
 web web/src/sharing core
 web web/src/showcase core
 web web/src/showcase/images core

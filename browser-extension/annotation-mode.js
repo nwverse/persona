@@ -22,6 +22,36 @@
   let lastTarget = null;
   let lastKind = "element";
   let lastRect = null;
+  let captureSeq = 0;
+  let releaseActiveCapture = null;
+  let composerSeq = 0;
+  let composerSending = false;
+  let barModeBtn = null;
+  let barCancelBtn = null;
+  const captureHideCounts = new WeakMap();
+
+  function setBarSending(disabled) {
+    if (barModeBtn) barModeBtn.disabled = disabled;
+    if (barCancelBtn) barCancelBtn.disabled = disabled;
+  }
+
+  function hideHostForCapture(targetHost) {
+    if (!targetHost) return () => {};
+    captureHideCounts.set(targetHost, (captureHideCounts.get(targetHost) || 0) + 1);
+    targetHost.style.setProperty("visibility", "hidden", "important");
+    let restored = false;
+    return () => {
+      if (restored) return;
+      restored = true;
+      const remaining = (captureHideCounts.get(targetHost) || 1) - 1;
+      if (remaining <= 0) {
+        captureHideCounts.delete(targetHost);
+        targetHost.style.removeProperty("visibility");
+      } else {
+        captureHideCounts.set(targetHost, remaining);
+      }
+    };
+  }
 
   function i18n(key, fallback) {
     try {
@@ -80,6 +110,7 @@
   function removeHost() {
     composerDestination?.dispose();
     composerDestination = null;
+    shadow?.querySelector(".composer")?.remove();
     host?.remove();
     host = null;
     shadow = null;
@@ -185,7 +216,7 @@
   }
 
   function onMove(e) {
-    if (spaceDown) return;
+    if (composerSending || spaceDown) return;
     // Never retarget the highlight onto our own bar/composer/shadow nodes.
     if (e.composedPath?.().some((n) => n === host || (shadow && n.getRootNode && n.getRootNode() === shadow))) return;
     if (mode === "region") {
@@ -206,14 +237,14 @@
 
   function onWheel(e) {
     // Alt + wheel = walk the DOM tree without moving the pointer (Atlas/DevTools-like).
-    if (mode !== "inspect" || !e.altKey || spaceDown) return;
+    if (composerSending || mode !== "inspect" || !e.altKey || spaceDown) return;
     e.preventDefault();
     e.stopPropagation();
     navigateTree(e.deltaY < 0 ? "parent" : "child");
   }
 
   function onDown(e) {
-    if (spaceDown || e.button !== 0) return;
+    if (composerSending || spaceDown || e.button !== 0) return;
     if (e.composedPath().some((n) => n === host)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -221,7 +252,7 @@
   }
 
   function onUp(e) {
-    if (spaceDown || e.button !== 0) return;
+    if (composerSending || spaceDown || e.button !== 0) return;
     if (e.composedPath().some((n) => n === host)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -274,7 +305,7 @@
   }
 
   function onKeyDown(e) {
-    if (e.isComposing || e.keyCode === 229 || eventInsideComposer(e)) return;
+    if (composerSending || e.isComposing || e.keyCode === 229 || eventInsideComposer(e)) return;
     if (e.code === "Space") {
       e.preventDefault();
       spaceDown = true;
@@ -342,6 +373,7 @@
   }
 
   function setMode(next) {
+    if (composerSending) return;
     mode = next === "region" ? "region" : "inspect";
     setHit(null);
     setBadge("", null);
@@ -374,6 +406,7 @@
     const modeBtn = document.createElement("button");
     modeBtn.type = "button";
     modeBtn.className = "ghost mode-toggle";
+    barModeBtn = modeBtn;
     // mousedown inside the bar must not start a page pick/drag.
     modeBtn.addEventListener("mousedown", (e) => e.stopPropagation());
     modeBtn.addEventListener("click", (e) => {
@@ -384,6 +417,7 @@
     const cancel = document.createElement("button");
     cancel.className = "ghost";
     cancel.textContent = i18n("annotationCancel", "Exit");
+    barCancelBtn = cancel;
     cancel.addEventListener("mousedown", (e) => e.stopPropagation());
     cancel.addEventListener("click", stopAnnotation);
     bar.appendChild(cancel);
@@ -403,8 +437,9 @@
     return true;
   }
 
-  function stopAnnotation() {
+  function stopAnnotation(event) {
     if (!active) return;
+    if (event && composerSending) return;
     active = false;
     spaceDown = false;
     document.removeEventListener("mousemove", onMove, true);
@@ -420,6 +455,13 @@
     currentEl = null;
     picked = [];
     drag = null;
+    composerSeq += 1;
+    composerSending = false;
+    barModeBtn = null;
+    barCancelBtn = null;
+    captureSeq += 1;
+    releaseActiveCapture?.();
+    releaseActiveCapture = null;
     removeHost();
   }
 
@@ -498,20 +540,35 @@
     const geometry = viewport();
     const hasRect = Boolean(rect) && Number.isFinite(rect.x) && Number.isFinite(rect.y);
     const hasCropRect = hasRect && Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width > 0 && rect.height > 0;
-    const shotPromise = !hasCropRect ? Promise.resolve(null) : (async () => {
+    const seq = ++captureSeq;
+    const prevRelease = releaseActiveCapture;
+    releaseActiveCapture = null;
+    const shotPromise = !hasCropRect ? (prevRelease?.(), Promise.resolve(null)) : (() => {
       const currentHost = host;
       const restoreDrafts = globalThis.PersonaDrafts.hideForCapture();
-      if (currentHost) currentHost.style.setProperty("visibility", "hidden", "important");
-      try {
-        await new Promise((r) => setTimeout(r, 60));
-        if (host !== currentHost || document.hidden || geometry !== viewport()) return null;
-        const full = await requestScreenshot();
-        if (host !== currentHost || document.hidden || geometry !== viewport()) return null;
-        return await cropScreenshot(full, rect);
-      } finally {
+      const restoreHost = hideHostForCapture(currentHost);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        if (releaseActiveCapture === release) releaseActiveCapture = null;
         restoreDrafts();
-        currentHost?.style.removeProperty("visibility");
-      }
+        restoreHost();
+      };
+      releaseActiveCapture = release;
+      // Release the superseded capture's hide lease only after acquiring the new one so overlays never flicker visible.
+      prevRelease?.();
+      return (async () => {
+        try {
+          await new Promise((r) => setTimeout(r, 60));
+          if (seq !== captureSeq || host !== currentHost || document.hidden || geometry !== viewport()) return null;
+          const full = await requestScreenshot();
+          if (seq !== captureSeq || host !== currentHost || document.hidden || geometry !== viewport()) return null;
+          return await cropScreenshot(full, rect);
+        } finally {
+          release();
+        }
+      })();
     })();
     const origin = hasRect ? { x: rect.x + scrollX, y: rect.y + scrollY } : null;
     const anchor = {
@@ -527,6 +584,9 @@
 
   function openComposer({ rect = lastRect, target, targets, anchor, kind, shotPromise, capturedUrl }) {
     // Replace any prior composer.
+    const seq = ++composerSeq;
+    composerSending = false;
+    setBarSending(false);
     shadow?.querySelector(".composer")?.remove();
     const box = document.createElement("div");
     box.className = "composer";
@@ -598,21 +658,46 @@
       focusComposer();
     }
 
-    box.querySelector(".cancel").addEventListener("click", () => { box.remove(); stopAnnotation(); });
+    const cancelBtn = box.querySelector(".cancel");
+    box.querySelector(".cancel").addEventListener("click", () => {
+      if (composerSending) return;
+      box.remove();
+      stopAnnotation();
+    });
     const sender = drafts.sender();
     const sendBtn = box.querySelector(".send");
     const addBtn = box.querySelector(".draft");
     const image = () => resolvedShot ? [{ mime: resolvedShot.mime, data: base64FromDataUrl(resolvedShot.dataUrl) }] : [];
     const error = (message) => { err.hidden = false; err.textContent = message; };
+    const failPageChanged = () => {
+      composerSending = false;
+      setBarSending(false);
+      if (cancelBtn) cancelBtn.disabled = false;
+      destination.setDisabled(true);
+      sendBtn.disabled = addBtn.disabled = true;
+      ta.disabled = false;
+      error(i18n("annotationSendFailed", "Couldn't send annotation"));
+    };
     addBtn.textContent = i18n("draftAdd", "Add to drafts");
     addBtn.addEventListener("click", (event) => {
-      if (!event.isTrusted || sender.locked() || sendBtn.disabled || location.href !== capturedUrl) return;
+      if (!event.isTrusted || composerSending || sender.locked() || sendBtn.disabled) return;
+      if (location.href !== capturedUrl) {
+        failPageChanged();
+        return;
+      }
       const failed = drafts.add({ kind, target, targets: list, comment: ta.value }, anchor, image);
       if (failed) error(failed);
       else stopAnnotation();
     });
     async function submit() {
-      if (sendBtn.disabled || location.href !== capturedUrl) return;
+      if (composerSending || sendBtn.disabled) return;
+      if (location.href !== capturedUrl) {
+        failPageChanged();
+        return;
+      }
+      composerSending = true;
+      setBarSending(true);
+      if (cancelBtn) cancelBtn.disabled = true;
       destination.setDisabled(true);
       sendBtn.disabled = addBtn.disabled = ta.disabled = true;
       err.hidden = true;
@@ -621,16 +706,28 @@
       if (!sender.locked()) {
         try { await shotPromise; } catch { /* retain the note without an image */ }
       }
-      if (!box.isConnected || location.href !== capturedUrl) return;
-      const res = await sender.send(() => ({
-        text: logic().formatAnnotationMessage({ title: document.title, url: capturedUrl, comment: note, target, targets: list, kind }),
-        images: image(),
-      }), picked);
-      if (!box.isConnected) return;
+      if (seq !== composerSeq || !box.isConnected) return;
+      if (location.href !== capturedUrl) {
+        failPageChanged();
+        return;
+      }
+      let res;
+      try {
+        res = await sender.send(() => ({
+          text: logic().formatAnnotationMessage({ title: document.title, url: capturedUrl, comment: note, target, targets: list, kind }),
+          images: image(),
+        }), picked);
+      } catch (caught) {
+        res = { ok: false, error: caught?.message || "" };
+      }
+      if (seq !== composerSeq || !box.isConnected) return;
+      composerSending = false;
+      setBarSending(false);
       if (res?.ok) {
         stopAnnotation();
-        globalThis.__personaAnnotationSent();
+        globalThis.__personaAnnotationSent?.();
       } else {
+        if (cancelBtn) cancelBtn.disabled = false;
         sendBtn.disabled = false;
         sendBtn.textContent = i18n("popoverRetry", "Retry");
         const locked = sender.locked();
@@ -643,7 +740,7 @@
     ta.addEventListener("keydown", (e) => {
       if (!e.isTrusted || e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); void submit(); }
-      if (e.key === "Escape") stopAnnotation();
+      if (e.key === "Escape" && !composerSending) stopAnnotation();
     });
   }
 

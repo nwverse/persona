@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 )
 
 // speakRealtimeRefused is a bot's word that the meeting's live audio was refused
@@ -35,6 +37,7 @@ type feedConn struct {
 	// lineNext is the live log position after the last one this feed knows: the
 	// ready frame's next, or a line it was sent. End flushes only what follows.
 	lineNext int
+	speech   feedSpeech
 }
 
 // handleFeed implements GET /capture/recordings/{id}/feed.
@@ -81,7 +84,15 @@ func (s *Service) handleFeed(w http.ResponseWriter, r *http.Request, id string) 
 		s.feedMu.Lock()
 		delete(s.feeds, f)
 		s.feedMu.Unlock()
+		s.SpeakerGone(id, f)
+		f.saySpeech(func(sp *feedSpeech) { *sp = feedSpeech{} })
 	}()
+	// Asked once EndFeeds knows this feed: a stop stored before is seen here, and a later one tells the feed itself.
+	if s.stopped != nil && s.stopped(ctx, id) {
+		_ = f.writeEvent(feedEvent{Type: "error", Code: codeRecordingStopped, Fatal: true})
+		_ = conn.Close(websocket.StatusNormalClosure, codeRecordingStopped)
+		return
+	}
 
 	// The feed starts with the ready frame carrying the resume offset. The
 	// Core client treats "ready" as the first event and updates its position.
@@ -146,8 +157,11 @@ func (f *feedConn) handleFrame(frame feedFrame) bool {
 		f.mu.Lock()
 		f.started = true
 		f.mu.Unlock()
-		// Timeline is accepted but the live runtime applies it through the
-		// transcription pipeline; no frame is required in reply beyond ready.
+		// No frame is required in reply beyond ready.
+		if tl, ok := docwriter.ParseTimeline(frame.Timeline); ok {
+			f.s.joinTimeline(f.ctx, f.id, tl)
+			f.s.TimelineTold(f.ctx, f.id, tl, false)
+		}
 		return true
 	case "seek":
 		if frame.At == nil || !finiteTime(*frame.At) {
@@ -165,18 +179,27 @@ func (f *feedConn) handleFrame(frame feedFrame) bool {
 				st.attendance = frame.Attendance
 			}
 			f.s.recMu.Unlock()
+			f.s.joinTimeline(f.ctx, f.id, docwriter.MeetingTimeline{Roles: []docwriter.TimelineRole{{At: *frame.At, Attendance: frame.Attendance}}})
+			if frame.Attendance == "off" {
+				f.s.ClearInterim(f.id)
+			}
 		}
 		return true
 	case "speaking":
-		// Speaking spans feed the echo/timeline pipeline; acknowledgement is
-		// not part of the feed protocol (the client never waits on it).
+		// Acknowledgement is not part of the feed protocol (the client never
+		// waits on it).
+		if frame.At != nil && finiteTime(*frame.At) && frame.On != nil {
+			f.s.Speaking(f.ctx, f.id, f, *frame.On, *frame.At, frame.Text)
+		}
 		return true
 	case "speak_unavailable":
+		f.saySpeech(func(sp *feedSpeech) { sp.why = frame.Reason })
 		if frame.Reason == speakRealtimeRefused {
 			f.s.fallBackNow(f.id)
 		}
 		return true
 	case "can_speak":
+		f.saySpeech(func(sp *feedSpeech) { sp.can = frame.On != nil && *frame.On })
 		return true
 	case "end":
 		return f.handleEnd(frame)

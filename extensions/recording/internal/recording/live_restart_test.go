@@ -27,6 +27,7 @@ type speechHost struct {
 	mu     sync.Mutex
 	refuse bool
 	last   string // what a job says between end and done
+	asked  string // what a job says when it is told to finish its sentences
 	jobs   chan *speechJob
 }
 
@@ -100,6 +101,14 @@ func (h *speechHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				j.frame(wire.TranscriptionFrame{Type: wire.TFReady, Features: []string{wire.TranscriptionLive, wire.TranscriptionExactTimes}})
 				h.jobs <- j
 			}
+		case wire.TFFlush:
+			h.mu.Lock()
+			if h.asked != "" {
+				j.say(at-1, at, h.asked)
+			}
+			h.asked = ""
+			h.mu.Unlock()
+			j.frame(wire.TranscriptionFrame{Type: wire.TFFlushed, At: wire.F(at)})
 		case wire.TFEnd:
 			h.mu.Lock()
 			last := h.last
@@ -424,6 +433,37 @@ func TestADrainKeepsTheLastSentence(t *testing.T) {
 			case <-job.gone:
 			case <-time.After(5 * time.Second):
 				t.Fatal("the connection was not closed")
+			}
+			wantStored(t, host, "live.json", "the last words")
+		})
+	}
+}
+
+// Before a restart, or when the hub stops, the process ends whoever is connected. So the drain keeps the last sentence,
+// drops a bot's feed and is done, long before its limit; a package replacement still waits for the bot.
+func TestADrainBeforeTheProcessEndsDropsABot(t *testing.T) {
+	for reason, ends := range map[string]bool{drainRestart: true, drainShutdown: true, "package_replace": false} {
+		t.Run(reason, func(t *testing.T) {
+			host, speech := newCaptureHost(t), newSpeechHost(t)
+			speech.set(false, "the last words")
+			app := host.start(t)
+			upload(t, app, botMeeting, phoneSays(1))
+			hear(app, 0)
+			speech.job(t)
+			feed := dialCapture(t, app, "/capture/recordings/"+botMeeting+"/feed")
+			if _, _, err := feed.Read(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			g := newRecordingGateway()
+			g.app.Store(app)
+			limit := 10 * time.Second
+			if !ends {
+				limit = time.Second
+			}
+			from := time.Now()
+			_, err := g.drainRPC(t.Context(), wire.DrainParams{Action: wire.DrainActionDrain, Reason: reason, TimeoutMS: int(limit.Milliseconds())})
+			if (err == nil) != ends || ends && time.Since(from) > limit/2 {
+				t.Errorf("drain = %v after %v", err, time.Since(from))
 			}
 			wantStored(t, host, "live.json", "the last words")
 		})

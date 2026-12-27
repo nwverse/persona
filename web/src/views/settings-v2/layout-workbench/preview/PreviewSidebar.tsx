@@ -9,18 +9,23 @@ import {
   isProtectedNavPage,
   resetSidebarRowDisplay,
   restoreSidebarRowDisplay,
+  setLocalEnabledNavPage,
   setNavPageHidden,
   useHiddenNavPages,
+  useLocalEnabledNavPages,
   useSidebarRowDisplay,
 } from "../../../../lib/sidebar-display";
 import {
+  isBuiltInSidebarPage,
   pageKey as canonicalPageKey,
   projectLegacyHealthOmitted,
+  readSidebarEnabled,
   readSidebarOmitted,
+  useSidebarEnabled,
   useSidebarOmitted,
   useSidebarPrefs,
 } from "../../../../lib/sidebar-pages";
-import { hasSidebarVisibility, patchSidebarVisibility } from "../../../../lib/start-page";
+import { hasSidebarVisibility, hasSidebarVisibilityV2, patchSidebarEnabled, patchSidebarVisibility } from "../../../../lib/start-page";
 import { useStore } from "../../../../lib/store";
 import { AssistantAvatar } from "../../../../ui/AssistantAvatar";
 import { IconButton, Menu, SidebarFoldChevron, cx, toast, useMenu } from "../../../../ui/atoms";
@@ -148,23 +153,36 @@ export function PreviewSidebar({
   const allSidebarPages = useAllSidebarPages();
   const sidebarPrefs = useSidebarPrefs();
   const localHiddenPages = useHiddenNavPages();
+  const localEnabledPages = useLocalEnabledNavPages();
   const localRowDisplay = useSidebarRowDisplay();
   const sharedOmittedPages = useSidebarOmitted();
-  const sidebarVisibilitySupported = useStore((s) => hasSidebarVisibility(s.features));
+  const sharedEnabledPages = useSidebarEnabled();
+  const sidebarVisibilitySupported = useStore((s) => s.conn === "online" && hasSidebarVisibility(s.features));
+  const sidebarVisibilityV2Supported = useStore((s) => s.conn === "online" && hasSidebarVisibilityV2(s.features));
+  const negotiatedVisibilityV2 = useStore((s) => hasSidebarVisibilityV2(s.features));
+  const effectiveEnabledPages = useMemo(
+    () => (negotiatedVisibilityV2 ? sharedEnabledPages : readSidebarEnabled([...localEnabledPages])),
+    [negotiatedVisibilityV2, sharedEnabledPages, localEnabledPages],
+  );
   const orthogonalPins = useStore((s) => conversationPinsOrthogonal(s.assistant));
+
+  const projectedSharedOmitted = useMemo(() => {
+    const pageKeys = allSidebarPages.map((page) => page.k);
+    return projectLegacyHealthOmitted(pageKeys, sidebarPrefs, sharedOmittedPages) ?? sharedOmittedPages;
+  }, [allSidebarPages, sidebarPrefs, sharedOmittedPages]);
 
   const previewHiddenNavPages = useMemo<PreviewHiddenNavEntry[]>(() => {
     const pageKeys = allSidebarPages.map((page) => page.k);
     const rawLocal = localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages;
     const canonicalLocal = projectLegacyHealthOmitted(pageKeys, sidebarPrefs, rawLocal) ?? rawLocal;
-    const projectedShared = projectLegacyHealthOmitted(pageKeys, sidebarPrefs, sharedOmittedPages) ?? sharedOmittedPages;
-    if (!canonicalLocal.size && !projectedShared.size) return [];
+    const projectedShared = projectedSharedOmitted;
     const byKey = new Map(allSidebarPages.map((page) => [page.k, page]));
     const orderedKeys: string[] = [];
     const seen = new Set<string>();
     for (const page of allSidebarPages) {
       if (isProtectedNavPage(page.k)) continue;
-      if (projectedShared.has(page.k) || canonicalLocal.has(page.k)) {
+      const defaultHiddenBuiltIn = isBuiltInSidebarPage(page.k) && !effectiveEnabledPages.has(page.k);
+      if (defaultHiddenBuiltIn || projectedShared.has(page.k) || canonicalLocal.has(page.k)) {
         orderedKeys.push(page.k);
         seen.add(page.k);
       }
@@ -176,15 +194,15 @@ export function PreviewSidebar({
       }
     }
     return orderedKeys.map((key) => {
-      const inShared = projectedShared.has(key);
-      const inLocal = canonicalLocal.has(key);
+      const inShared = projectedShared.has(key) || (isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key) && negotiatedVisibilityV2);
+      const inLocal = canonicalLocal.has(key) || (isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key) && !negotiatedVisibilityV2);
       const source: SidebarMaskSource = inShared && inLocal ? "both" : inShared ? "shared" : "local";
       return {
         page: byKey.get(key) ?? { k: key, to: { name: "persona" }, icon: "layers", label: key },
         source,
       };
     });
-  }, [allSidebarPages, sidebarPrefs, localHiddenPages, sharedOmittedPages]);
+  }, [allSidebarPages, sidebarPrefs, localHiddenPages, projectedSharedOmitted, effectiveEnabledPages, negotiatedVisibilityV2]);
 
   const setRestorePending = (key: string, pending: boolean) => {
     setPendingRestoreKeys((prev) => {
@@ -211,14 +229,41 @@ export function PreviewSidebar({
 
   const handlePreviewRestoreNav = async (entry: PreviewHiddenNavEntry) => {
     const key = entry.page.k;
+    const builtInDefaultHidden = isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key);
     if (entry.source === "local" || (entry.source === "both" && !sidebarVisibilitySupported)) {
       const cleared = clearLocalPageKey(key);
+      if (builtInDefaultHidden) setLocalEnabledNavPage(key, true);
       toast(t("settings-ui-layout.nav_local_restore_page_done", { name: entry.page.label }), "ok", {
         label: t("settings-ui-layout.nav_local_clear_undo"),
         run: () => {
+          if (builtInDefaultHidden) setLocalEnabledNavPage(key, false);
           for (const raw of cleared) setNavPageHidden(raw, true);
         },
       });
+      return;
+    }
+    if (builtInDefaultHidden && sidebarVisibilityV2Supported) {
+      setRestorePending(key, true);
+      try {
+        const res = await patchSidebarEnabled("enable_page", key);
+        if (res === "unsupported") {
+          toast(t("settings-ui-layout.nav_omit_error_unsupported"), "info");
+          return;
+        }
+        if (projectedSharedOmitted.has(key) && sidebarVisibilitySupported) {
+          const omitRes = await patchSidebarVisibility("restore_page", key);
+          if (omitRes === "unsupported") {
+            toast(t("settings-ui-layout.nav_omit_error_unsupported"), "info");
+            return;
+          }
+        }
+        toast(t("settings-ui-layout.nav_restored_done", { name: entry.page.label }), "ok");
+      } catch (err) {
+        const serverMsg = err instanceof ApiError && typeof err.body?.error === "string" ? err.body.error.trim() : "";
+        toast(serverMsg || t("settings-ui-layout.nav_omit_error_generic"), "error");
+      } finally {
+        setRestorePending(key, false);
+      }
       return;
     }
     if (!sidebarVisibilitySupported) return;
@@ -231,6 +276,7 @@ export function PreviewSidebar({
       }
       if (entry.source === "both") {
         clearLocalPageKey(key);
+        if (builtInDefaultHidden) setLocalEnabledNavPage(key, true);
       }
       toast(t("settings-ui-layout.nav_restored_done", { name: entry.page.label }), "ok");
     } catch (err) {

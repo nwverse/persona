@@ -2,9 +2,14 @@
 // edits only Settings and its layout editor make (ordering and moving pages, turning a page on, the user's groups,
 // putting back a reset). It loads with them; the sidebar itself reads lib/sidebar-pages.ts.
 
-import { sidebarPageEnabled } from "./sidebar-eligibility";
-import { keepAbsent, listed, listedPages, placePage, save } from "./sidebar-pages";
+import { t } from "../i18n";
+import { toast } from "../ui/atoms";
+import { isBuiltInSidebarPage, sidebarPageEnabled } from "./sidebar-eligibility";
+import { hasSidebarVisibilityV2, setLocalEnabledNavPage } from "./sidebar-display";
+import { chosen, getSidebarPrefs, keepAbsent, listed, listedPages, placePage, save } from "./sidebar-pages";
 import type { PageGroup, SidebarPageLike, SidebarPrefs } from "./sidebar-pages";
+import { patchSidebarEnabled } from "./start-page";
+import { getState } from "./store";
 
 /** Whether each page is in the sidebar list rather than waiting under More: explicit hidden/shown choices win, then a
  *  page assigned to a valid group stays in the list, then `TOP_PAGES`, then extension pages whose manifest names an
@@ -16,9 +21,24 @@ export function inList(pages: readonly SidebarPageLike[], prefs: SidebarPrefs): 
 
 /** A page the user has just turned on in Settings (Messages, Starred, the workflow board, a feature module's page)
  *  goes in the list on top, where they see it, unless they already put it somewhere (under More or in a group):
- *  their own placement wins (the owner, 2026-12-01). */
+ *  their own placement wins (the owner, 2026-12-01). Also enables the built-in page under opt-in visibility (#44362). */
 export function showTurnedOnPage(k: string) {
   save((p) => p.shown.includes(k) || p.hidden.includes(k) || p.assign?.[k] !== undefined ? p : { ...p, shown: [...p.shown, k] });
+  if (isBuiltInSidebarPage(k)) {
+    const state = getState();
+    if (state.conn === "online" && hasSidebarVisibilityV2(state.features)) {
+      void patchSidebarEnabled("enable_page", k).then(
+        (res) => {
+          if (res !== "saved") toast(t("sidebar-display.save_failed"), "error");
+        },
+        () => {
+          toast(t("sidebar-display.save_failed"), "error");
+        },
+      );
+    } else {
+      setLocalEnabledNavPage(k, true);
+    }
+  }
 }
 
 /** The whole order, as the list now has it (`keys`: every page there is now); a page not there now keeps its place. */
@@ -36,6 +56,13 @@ export function movePage(keys: readonly string[], k: string, by: -1 | 1) {
 
 /** Puts back choices as they were (a removed group's Undo). */
 export const restoreSidebarPrefs = (p: SidebarPrefs) => save(() => p);
+
+/** Restores `before` after a reset unless a newer arrangement has already replaced the defaults. */
+export function undoSidebarPrefsReset(before: SidebarPrefs): boolean {
+  if (chosen(getSidebarPrefs())) return false;
+  restoreSidebarPrefs(before);
+  return true;
+}
 
 /** Fill the saved slots of the visible groups. Groups from other assistants keep their slots and metadata. */
 function withPageGroups(p: SidebarPrefs, visible: PageGroup[]): SidebarPrefs {
