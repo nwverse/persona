@@ -243,9 +243,9 @@ check, never permission to take it.
 
 Why the rules exist, in this repository's own code:
 
-- **One type plays three roles.** `InboxItem` (`server/internal/assistant/inbox.go`) is the wire shape, the stored row
+- **One type plays three roles.** `InboxItem` (`server/internal/assistant/inbox/record/item.go`) is the wire shape, the stored row
   and the domain type at once, with exported, json-tagged fields (`awk '/^type InboxItem struct/,/^}/'
-  server/internal/assistant/inbox.go`), so callers decide from its fields:
+  server/internal/assistant/inbox/record/item.go`), so callers decide from its fields:
   `git grep -nE '\.(DoneAt|DoneBy) = ' -- 'server/internal/assistant/*.go' ':!*_test.go'` lists writes of an item's or
   a to-do's done state, each with its own meaning.
 - **Validating constructors are skipped.** `sessionhistory` validates input in `Parse`, yet
@@ -1375,6 +1375,9 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   `Node.handleMethod` supplies its `Admission`, after route epoch fencing, alias and thread resolution, identity
   checks and route selection. Use `Admission.SessionID()` for the resolved target. Ordinary dispatch cannot call
   this handler. Session methods with specialized handling remain in the switch until migrated.
+- `session.start` and `session.start.work` leave `Node.handleMethod` right after the shared decode. `prepareSessionStart`
+  (`server/internal/node/start_op.go`) checks the visitor and reserved sessions, takes the route lease, resolves
+  aliases, identity, route and owner, and fetches the launcher's key, in that order. `startSession` then starts it.
 - The name lists in `server/internal/node/node_methods.go` also drive the registration guard and switch freeze.
   `session.*`, `terminal.*`, `assistant.send`, `assistant.answer_again`, `assistant.permissions.reset` and
   `codex.answer` are protected. Neither table accepts a delivery alias or a dedicated dispatcher's namespace.
@@ -2041,6 +2044,15 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   (`todo_scope.go`, the work domain's until it has a package), the spaces' policies and records (`track_registry.go`,
   `conversation_space.go`), the caller's space and machine, and the category tagging (`info_use.go`). Archguard's
   `TestOutboundRulesStayWithTheirOwners` keeps the decisions out of the root by name, and the adapter without a branch.
+- **The Inbox's item record** is `assistant/inbox/record` (#43790): `InboxItem` with the types it stores, how the list and
+  the item's own page show it, and every decision that reads or changes that one row only. It takes no lock and does no
+  storage: the inbox's book, still in the root, holds the items, and calls the record under its lock. The exported
+  fields are the stored ones. What only this process knows of an item stays unexported and is used through operations
+  named for their meaning (`runtime.go`), because undoing a failed write copies the exported fields by reflection and
+  must leave the rest alone. The root keeps same-name aliases in `aliases_inbox.go`, a file that only shrinks. What
+  stays in the root needs more than the row: `authorizeExternalReview` reads the caller and `keepToldOthers` uses the
+  task package. Archguard's `TestInboxRecordStaysWithItsOwner` keeps the moved names out of the root, and locks,
+  storage and goroutines out of the record.
 - **Guests and visitors**: `guest.go` has what the root knows of a guest, an outward reader and a visitor whatever the
   channel (the walk back to a visitor's root is `requestrole.VisitorTree`); `larkx_dm.go` is the Lark private-DM
   adapter in one block, which tells two facts of its own (`visitorGuest`, `visitorKept`). `guest.go` imports nothing of
@@ -2055,6 +2067,19 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   the lock that orders changes; the archive's lock is innermost and is not held while the store writes.
   `conversations.go` adapts the root's providers. Archguard's `TestConversationArchiveHasOneOwner` lists who else may
   name the row and who may stage an edit. Pins read the archive through the owner (`convpins`).
+- **Delivery between conversations** is moving to `assistant/conversation/relay` (#43445), one group of operations at a
+  time. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
+  order, what is put back when a save fails. The feature a message comes from decides its words, its identity and how
+  long it is worth sending. What such a feature keeps beside the queue in `relayState` (the wake cap and the notes of
+  `keptwatch`, the conclusions of `scheduledrun`, the failures of `deploymentwake`, the cards' wakes, supervision's
+  pending signals, the conversations a conversation opened) is saved in the same write and not interpreted.
+  Two operations are there. `Receiver.Wake` moves quiet messages into the queue at their time: with rows of their own,
+  the queue is saved first and the rows are deleted after it, so a stop in between repeats a message and never loses
+  one, and the wake done again finds the message queued and only deletes the rows. `Receiver.Release` moves all of them
+  when the owner asks: queue, rows and wakes in one transaction. Which messages are due and how several become one is
+  `keptwatch`'s (`move.go`). The state and its lock are still the root's; `relayReceiver` in `conversation_fanout.go`
+  lends them to the package, and moves with them last. Archguard's `TestRelayStateAccess` lists every root function
+  that touches them, by field and by type, so that an alias counts too.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -3147,6 +3172,15 @@ does not count, so the ratchets measure state, not only files:
   `node_interface_escapes.txt`. The list only loses lines.
 - **Catch-all packages**: `nodekit` and `runtimeextras` hold no domain. Their non-test files are counted in
   `node_globals.txt` and only fall.
+- **Branches of a session operation**: `TestSessionOperationBranchesOnlyShrink`
+  (`server/internal/archguard/session_op_branches_test.go`) counts where starting, sending to, interrupting and closing a
+  session compare something with one CLI, launcher or terminal host, or call into one CLI's package. The counts are in
+  `session_op_branches.txt` and only fall. A CLI joins an operation through `agentexec`'s interface for it (`Starter`,
+  `Sender`, `Interrupter`, `Stopper`): the connection that runs the session holds the driver, and the node looks up the
+  session's owner, not its CLI. `session.interrupt` works this way for plugins and Codex app-servers (`turnOwner`,
+  `sessionexec.InterruptReply`). The check reads `handleMethod`, the functions its own code was split into (a start's
+  `prepareSessionStart` and `startSession`, listed in the test) and one level of calls below an operation's branch; its
+  comment says what it does not see.
 
 With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
 node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.

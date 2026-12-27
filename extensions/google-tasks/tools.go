@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -99,21 +98,13 @@ func isWriteAction(name string) bool {
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
+	return decodeStrictJSONObject(raw, maxArgsBytes, out)
 }
 
 func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw json.RawMessage) (string, error) {
+	if r == nil {
+		return "", errors.New("missing UI request")
+	}
 	if name != "gtasks_list" {
 		return "", fmt.Errorf("no tool %s", name)
 	}
@@ -158,20 +149,30 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		}
 	}
 
+	cli := a.snapshotClient()
+	if cli == nil {
+		return "", errNotConfigured
+	}
+
 	var b strings.Builder
 	var lists []taskList
+	var listsMore bool
 	needLists := in.Mode == "lists" || in.Mode == "both" || in.TaskListID == "*"
 	if needLists {
 		var err error
-		lists, err = a.cachedLists(ctx)
+		lists, listsMore, err = a.cachedListsWithMoreFor(ctx, cli)
 		if err != nil {
 			return "", err
 		}
 	}
 	if in.Mode == "lists" || in.Mode == "both" {
-		fmt.Fprintf(&b, "Google Tasks lists (%d):\n", len(lists))
+		if listsMore {
+			fmt.Fprintf(&b, "Google Tasks lists (%d, truncated; more lists exist upstream):\n", len(lists))
+		} else {
+			fmt.Fprintf(&b, "Google Tasks lists (%d):\n", len(lists))
+		}
 		for _, l := range lists {
-			fmt.Fprintf(&b, "- %s (id: %s)\n", l.Title, l.ID)
+			fmt.Fprintf(&b, "- %s (id: %s)\n", sanitizeSingleLine(l.Title), l.ID)
 		}
 		if in.Mode == "lists" {
 			return b.String(), nil
@@ -186,16 +187,41 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 	showCompleted := in.Status == "completed" || in.Status == "all"
 	listNames := map[string]string{}
 	for _, l := range lists {
-		listNames[l.ID] = l.Title
+		listNames[l.ID] = sanitizeSingleLine(l.Title)
 	}
 
 	var allItems []task
+	var (
+		scannedListCount  int
+		totalValidLists   int
+		omittedLists      int
+		listScanTruncated bool
+		tasksTruncated    bool
+	)
 	if in.TaskListID == "*" {
+		validLists := make([]taskList, 0, len(lists))
 		for _, l := range lists {
-			items, err := a.client.listTasks(ctx, l.ID, showCompleted, 2)
-			a.record(err)
+			if validID(l.ID) != nil {
+				continue
+			}
+			validLists = append(validLists, l)
+		}
+		totalValidLists = len(validLists)
+		scanLists := validLists
+		if len(scanLists) > maxPageLists {
+			omittedLists = len(scanLists) - maxPageLists
+			scanLists = scanLists[:maxPageLists]
+		}
+		scannedListCount = len(scanLists)
+		listScanTruncated = omittedLists > 0 || listsMore
+		for _, l := range scanLists {
+			items, more, err := cli.listTasksWithMore(ctx, l.ID, showCompleted, 2)
+			a.recordFor(cli, err)
 			if err != nil {
 				return "", err
+			}
+			if more {
+				tasksTruncated = true
 			}
 			allItems = append(allItems, items...)
 		}
@@ -204,19 +230,44 @@ func (a *app) callTool(ctx context.Context, r *ext.UIRequest, name string, raw j
 		if listID == "" {
 			listID = a.defaultListID()
 		}
-		items, err := a.client.listTasks(ctx, listID, showCompleted, 2)
-		a.record(err)
+		if err := validID(listID); err != nil {
+			return "", err
+		}
+		items, more, err := cli.listTasksWithMore(ctx, listID, showCompleted, 2)
+		a.recordFor(cli, err)
 		if err != nil {
 			return "", err
 		}
+		tasksTruncated = more
 		allItems = items
 	}
 
 	filtered := filterTasks(allItems, in.View, in.Status, in.Query, now)
+	totalFiltered := len(filtered)
 	if len(filtered) > in.Limit {
 		filtered = filtered[:in.Limit]
 	}
-	fmt.Fprintf(&b, "Google Tasks (%s/%s): %d shown (due is date-only YYYY-MM-DD).\n", in.View, in.Status, len(filtered))
+	limitTruncated := totalFiltered > len(filtered)
+	if listScanTruncated || tasksTruncated || limitTruncated {
+		fmt.Fprintf(&b, "Google Tasks (%s/%s): %d shown (partial/truncated; due is date-only YYYY-MM-DD).\n", in.View, in.Status, len(filtered))
+	} else {
+		fmt.Fprintf(&b, "Google Tasks (%s/%s): %d shown (due is date-only YYYY-MM-DD).\n", in.View, in.Status, len(filtered))
+	}
+	if listScanTruncated {
+		if omittedLists > 0 && listsMore {
+			fmt.Fprintf(&b, "Note: truncated scan — scanned %d of %d+ task lists (%d+ omitted; upstream list pagination truncated). Query omitted lists directly with tasklist_id.\n", scannedListCount, totalValidLists, omittedLists)
+		} else if omittedLists > 0 {
+			fmt.Fprintf(&b, "Note: truncated scan — scanned %d of %d task lists (%d omitted). Query omitted lists directly with tasklist_id (use mode=\"lists\" to list IDs).\n", scannedListCount, totalValidLists, omittedLists)
+		} else {
+			fmt.Fprintf(&b, "Note: truncated scan — upstream task list pagination stopped at %d task lists; additional lists were omitted.\n", scannedListCount)
+		}
+	}
+	if tasksTruncated {
+		b.WriteString("Note: truncated task pagination — one or more scanned lists exceeded the 2-page scan limit.\n")
+	}
+	if limitTruncated {
+		fmt.Fprintf(&b, "Note: output truncated by limit — showing %d of %d matching tasks.\n", len(filtered), totalFiltered)
+	}
 	for _, item := range filtered {
 		b.WriteString(formatTask(item, listNames))
 	}
@@ -229,9 +280,9 @@ func formatTask(item task, listNames map[string]string) string {
 	if item.Status == "completed" {
 		mark = "[x]"
 	}
-	fmt.Fprintf(&b, "- %s %s\n  id: %s | list: %s", mark, item.Title, item.ID, item.TaskListID)
+	fmt.Fprintf(&b, "- %s %s\n  id: %s | list: %s", mark, sanitizeSingleLine(item.Title), item.ID, item.TaskListID)
 	if name, ok := listNames[item.TaskListID]; ok && name != "" {
-		fmt.Fprintf(&b, " (%s)", name)
+		fmt.Fprintf(&b, " (%s)", sanitizeSingleLine(name))
 	}
 	if d := dueDate(item.Due); d != "" {
 		fmt.Fprintf(&b, " | due: %s", d)
@@ -240,8 +291,8 @@ func formatTask(item task, listNames map[string]string) string {
 		fmt.Fprintf(&b, " | parent: %s", item.Parent)
 	}
 	b.WriteString("\n")
-	if strings.TrimSpace(item.Notes) != "" {
-		fmt.Fprintf(&b, "  notes: %s\n", clipText(strings.ReplaceAll(item.Notes, "\n", " "), 200))
+	if notes := sanitizeSingleLine(item.Notes); notes != "" {
+		fmt.Fprintf(&b, "  notes: %s\n", clipText(notes, 200))
 	}
 	return b.String()
 }

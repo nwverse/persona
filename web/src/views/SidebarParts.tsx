@@ -13,7 +13,7 @@ import { enabledNavItems, moduleOn, useModuleStates } from "../core/module-host"
 import { NAV_PAGES, extensionNavKey, sidebarActiveKey, sidebarRoute } from "../lib/persona-nav";
 import { handoffFrom, sidebarPageOf } from "../lib/handoff";
 import { arrangeSections, projectLegacyHealthOmitted, readSidebarEnabled, readSidebarOmitted, useSidebarEnabled, useSidebarOmitted, useSidebarPrefs } from "../lib/sidebar-pages";
-import { useHiddenNavPages, useLocalEnabledNavPages, useSyncedSidebarVisibility, useSyncedSidebarVisibilityV2 } from "../lib/sidebar-display";
+import { useHiddenNavPages, useLocalEnabledNavPages, useNegotiatedSidebarVisibilityV2, useSyncedSidebarVisibility, useSyncedSidebarVisibilityV2 } from "../lib/sidebar-display";
 import { useStartPageCheck } from "../lib/start-page";
 import { useExtensionSlot } from "../lib/extension-slots";
 import type { UIPlace } from "../lib/extension-ui-slots";
@@ -243,7 +243,7 @@ export function useNavPages(readInboxBadge = true) {
   const sidePanels = useMemo(() => sidePanelPlaces.map((p) => ({ ...p, ...(slotManager ? { manager: slotManager } : {}) })), [sidePanelPlaces, slotManager]);
   // Colored sidebar icons (#10822): a built-in page's color, an extension's page the one its manifest names; none otherwise
   const colored = useSidebarIconMode() === "colored";
-  // off unless turned on in Settings › General › Agent (#2475); null until the hub answered
+  // off unless turned on in Settings › Capabilities › Agents (#2475); null until the hub answered
   const board = useWorkspaceBoardSetting().enabled;
   const stars = useStarredCount(useStore((s) => s.features.includes("starred_messages")));
   useModuleStates();
@@ -270,8 +270,9 @@ export function useNavPages(readInboxBadge = true) {
   const localEnabled = useLocalEnabledNavPages();
   const sharedEnabled = useSidebarEnabled();
   const syncedVisibilityV2 = useSyncedSidebarVisibilityV2();
+  const negotiatedVisibilityV2 = useNegotiatedSidebarVisibilityV2();
   const rawHiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
-  const enabledBuiltInPages = syncedVisibilityV2 ? sharedEnabled : readSidebarEnabled([...localEnabled]);
+  const enabledBuiltInPages = negotiatedVisibilityV2 ? sharedEnabled : readSidebarEnabled([...localEnabled]);
   const prefs = useSidebarPrefs();
   const hiddenNavPages = projectLegacyHealthOmitted(all.map((p) => p.k), prefs, rawHiddenNavPages) ?? rawHiddenNavPages;
   const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages, enabledBuiltInPages);
