@@ -46,7 +46,8 @@ contents. The transcript and editor share a readable center column when the wind
 For people supervising Agents, a collapsed group keeps the sessions that need a reply visible. A session can have
 several requests. The group describes sessions, while the row and Approvals tab use the same actionable request count
 as Overview. Choosing a session through the Needs you filter opens Approvals if it has an actionable request.
-Normal selection opens Chat. Answering a question or a screen prompt stages the choices in the current review.
+Normal selection opens Chat. Answering a question or a screen prompt stages the choices in the current window.
+Changing tabs or advancing to a different request keeps the unsent answer while the same request is still pending.
 Review all questions and use Send to submit. A secret prompt stays on the computer.
 
 - **Inspect work.** One disclosure groups intermediate narration and actions. Opening a saved fold requests just

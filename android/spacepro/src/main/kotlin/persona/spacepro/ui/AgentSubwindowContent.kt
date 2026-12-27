@@ -113,8 +113,9 @@ private val SilentSubwindowMeter: StateFlow<VoiceMeterFrame> = MutableStateFlow(
  * and crisp 6DoF tactile confirmation on explicit approval/answer submission.
  */
 @Composable
-fun CompanionSubwindowContent(
+internal fun CompanionSubwindowContent(
     state: SpatialUiState,
+    drafts: SpatialAnswerDrafts,
     voiceMeterFlow: StateFlow<VoiceMeterFrame> = SilentSubwindowMeter,
     mode: SubwindowMode,
     onClose: () -> Unit,
@@ -275,6 +276,7 @@ fun CompanionSubwindowContent(
         when (mode) {
             is SubwindowMode.AgentInspector -> AgentInspectorSubwindow(
                 state = state,
+                drafts = drafts,
                 voiceMeterFlow = voiceMeterFlow,
                 mode = mode,
                 onSwitchTab = onSwitchTab,
@@ -331,6 +333,7 @@ fun CompanionSubwindowContent(
             }
             is SubwindowMode.NeedsYouReviewer -> NeedsYouSubwindow(
                 state = state,
+                drafts = drafts,
                 focusedId = mode.interactionId,
                 onMarkPlanRead = onMarkPlanRead,
                 onResolveInteraction = onResolveInteraction,
@@ -344,6 +347,7 @@ fun CompanionSubwindowContent(
 @Composable
 private fun ColumnScope.AgentInspectorSubwindow(
     state: SpatialUiState,
+    drafts: SpatialAnswerDrafts,
     voiceMeterFlow: StateFlow<VoiceMeterFrame>,
     mode: SubwindowMode.AgentInspector,
     onSwitchTab: (SubwindowTab) -> Unit,
@@ -477,6 +481,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
                     }
                     PendingApprovalList(
                         state = state,
+                        drafts = drafts,
                         interactions = sessionCards,
                         onMarkPlanRead = onMarkPlanRead,
                         onResolve = onResolveInteraction,
@@ -976,6 +981,7 @@ fun LiveTerminalPanel(
 @Composable
 private fun NeedsYouSubwindow(
     state: SpatialUiState,
+    drafts: SpatialAnswerDrafts,
     focusedId: String?,
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
@@ -987,7 +993,9 @@ private fun NeedsYouSubwindow(
     }
     PendingApprovalList(
         state = state,
+        drafts = drafts,
         interactions = ordered,
+        focusedOccurrence = ordered.firstOrNull()?.takeIf { it.id == focusedId }?.let(SessionReviewPresentation::occurrenceKey),
         onMarkPlanRead = onMarkPlanRead,
         onResolve = onResolveInteraction,
         onQuickReply = onSendQuickPrompt,
@@ -995,15 +1003,15 @@ private fun NeedsYouSubwindow(
 }
 
 @Composable
-fun PendingApprovalList(
+internal fun PendingApprovalList(
     state: SpatialUiState,
+    drafts: SpatialAnswerDrafts,
     interactions: List<Interaction>,
     onMarkPlanRead: (String) -> Unit,
     onResolve: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onQuickReply: ((SessionKey, String) -> Unit)? = null,
+    focusedOccurrence: String? = null,
 ) {
-    val drafts = remember(state.machineTelemetry.hubGeneration) { SpatialAnswerDrafts() }
-    LaunchedEffect(drafts, interactions) { drafts.retain(interactions) }
     val confirmHaptic = rememberSpatialConfirmHaptic()
     if (interactions.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(SpatialTokens.WindowContentInset), contentAlignment = Alignment.Center) {
@@ -1015,7 +1023,14 @@ fun PendingApprovalList(
         }
         return
     }
+    val listState = rememberLazyListState()
+    // A stable lazy key otherwise keeps the old question on screen after the reviewer moves it down.
+    // Do not move the user's reading position when only card contents or the queue length change.
+    LaunchedEffect(listState, focusedOccurrence) {
+        if (focusedOccurrence != null) listState.scrollToItem(0)
+    }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize().padding(
             start = SpatialTokens.GapRelaxed,
             end = SpatialTokens.GapRelaxed,

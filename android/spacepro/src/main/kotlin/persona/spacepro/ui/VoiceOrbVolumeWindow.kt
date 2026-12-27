@@ -207,7 +207,7 @@ fun VoiceOrbVolumeWindow(
                         prompts.forEach { (label, prompt) ->
                             val text = stringResource(prompt)
                             Button(
-                                onClick = { controller.dispatchQuickVoicePrompt(context, text, panel) },
+                                onClick = { controller.dispatchQuickVoicePrompt(text, panel) },
                                 modifier = Modifier.spatialHitTarget(),
                                 size = ButtonDefaults.Regular,
                                 colors = ButtonDefaults.buttonColors(

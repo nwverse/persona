@@ -3757,8 +3757,18 @@ class SpatialAppController(
         connectionCoordinator.cancelDeferredColdStartVoice()
         dictationCoordinator.interruptVoiceOrAssistant()
     }
-    internal fun dispatchQuickVoicePrompt(context: Context, prompt: String, panel: SpatialOrbPanel) {
-        if (panel.canUsePrompts && panel == state.value.toSpatialOrbPanel()) dispatchQuickVoicePrompt(context, prompt)
+    internal fun dispatchQuickVoicePrompt(prompt: String, panel: SpatialOrbPanel) {
+        val target = panel.recipient ?: return
+        synchronized(runtime.hubStorageLock) {
+            if (!panel.canUsePrompts || runtime.lifecycleGen != panel.hubGeneration ||
+                state.value.toSpatialOrbPanel() != panel
+            ) return
+            val result = messageSendCoordinator.submitMessage(
+                target, prompt, withComposer = false, expectedHubGen = panel.hubGeneration,
+            )
+            if (result != SubmitResult.Sent) return
+        }
+        sessionStreamCoordinator.navigateToAssistantForVoice(panel.hubGeneration)
     }
 
     fun dispatchQuickVoicePrompt(context: Context, prompt: String) {

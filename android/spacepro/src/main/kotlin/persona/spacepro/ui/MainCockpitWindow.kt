@@ -125,6 +125,7 @@ private fun CockpitContent(
     val palette = LocalSpatialPalette.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val hubGen = state.machineTelemetry.hubGeneration
+    val answerDrafts = rememberSpatialAnswerDrafts(state)
     val photoActions = remember(controller, context, hubGen) {
         PhotoComposerActions(
             onAttach = { key ->
@@ -955,6 +956,7 @@ private fun CockpitContent(
                                 if (mode is SubwindowMode.AgentInspector || mode is SubwindowMode.TerminalPane) {
                                     CockpitDetail(
                                         state = state,
+                                        answerDrafts = answerDrafts,
                                         controller = controller,
                                         mode = mode,
                                         photoActions = photoActions,
@@ -1668,13 +1670,13 @@ private fun CockpitContent(
             )
         }
 
-        if (state.subwindowMode is SubwindowMode.NeedsYouReviewer) {
+        if (!switching && state.subwindowMode is SubwindowMode.NeedsYouReviewer) {
             Subwindow(
                 followViewpoints = setOf(ViewPoint.Front, ViewPoint.Right),
                 placement = SubwindowPlacement.Right,
             ) {
                 Box(modifier = cockpitSemantics) {
-                    CockpitDetail(state, controller, state.subwindowMode, photoActions, onClose = {
+                    CockpitDetail(state, controller, state.subwindowMode, photoActions, answerDrafts, onClose = {
                         controller.closeNeedsYouReviewer(hubGen)
                     })
                 }
@@ -1748,6 +1750,7 @@ private fun CockpitDetail(
     controller: SpatialAppController,
     mode: SubwindowMode,
     photoActions: PhotoComposerActions,
+    answerDrafts: SpatialAnswerDrafts,
     terminalPaneCallbacks: TerminalPaneCallbacks = TerminalPaneCallbacks(),
     onClose: () -> Unit,
 ) {
@@ -1757,6 +1760,7 @@ private fun CockpitDetail(
     val detailCaptureToken = state.voiceState.captureToken.takeIf { it > 0L }
     CompanionSubwindowContent(
         state = state,
+        drafts = answerDrafts,
         voiceMeterFlow = controller.voiceMeter,
         mode = mode,
         onClose = onClose,

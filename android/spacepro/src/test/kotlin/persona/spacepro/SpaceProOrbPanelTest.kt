@@ -46,6 +46,29 @@ class SpaceProOrbPanelTest {
         }
     }
 
+    @Test fun quickPromptCannotFollowASelectionChangeOrReplaceADraft() = runTest {
+        val transport = Transport()
+        val controller = SpatialAppController(backgroundScope)
+        controller.installLiveTransportsForTest(HubScope("hub", "gen"), transport, null, sessions = listOf(first, other))
+        controller.mutateStateForTest { it.copy(selectedAssistantSessionKey = first.key) }
+        val shown = controller.state.value.toSpatialOrbPanel()
+        assertTrue(shown.canUsePrompts)
+        controller.mutateStateForTest { it.copy(selectedAssistantSessionKey = other.key) }
+        controller.dispatchQuickVoicePrompt("First request", shown)
+        runCurrent()
+        assertTrue(transport.sent.isEmpty())
+        controller.updateDraft(other.key, "Keep these words")
+        val current = controller.state.value.toSpatialOrbPanel()
+        controller.dispatchQuickVoicePrompt("Second request", current)
+        runCurrent()
+        assertEquals(other.key, transport.sent.single().session)
+        assertEquals("Keep these words", controller.state.value.drafts[other.key])
+        val _ = controller.advanceLifecycleGenForTest()
+        controller.dispatchQuickVoicePrompt("Old request", current)
+        runCurrent()
+        assertEquals(1, transport.sent.size)
+    }
+
     @Test fun partialAndLateFinalWordsNeverTurnTheStopTargetIntoSend() {
         for (words in listOf("", "Start planning", "Start planning a much longer trip")) {
             val listening = ready.copy(

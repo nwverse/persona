@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -46,8 +47,18 @@ import persona.core.domain.answer.requestCommand
 import persona.core.domain.tasks.SessionReviewPresentation
 import persona.spacepro.R
 import persona.spacepro.state.SpatialAnswerForm
+import persona.spacepro.state.SpatialUiState
 
-/** A lazy row can leave composition during review. Keep its unsent answers only in this list and hub. */
+/** Keep unsent choices through inspector tab changes and review interruptions, isolated by window and server. */
+@Composable
+internal fun rememberSpatialAnswerDrafts(state: SpatialUiState): SpatialAnswerDrafts {
+    val drafts = remember(state.machineTelemetry.hubGeneration) { SpatialAnswerDrafts() }
+    val pending = state.actionableInteractions
+    LaunchedEffect(drafts, pending) { drafts.retain(pending) }
+    return drafts
+}
+
+
 internal class SpatialAnswerDrafts {
     private val drafts = mutableStateMapOf<String, Pair<SpatialAnswerForm, AnswerDraft>>()
 
@@ -55,7 +66,7 @@ internal class SpatialAnswerDrafts {
         drafts[form.occurrence]?.takeIf { it.first.matches(form.request) }?.second ?: form.initial
 
     fun save(form: SpatialAnswerForm, draft: AnswerDraft) {
-        if (form.request.secret != true) drafts[form.occurrence] = form to draft
+        if (form.request.secret != true && form.request.fields.orEmpty().none { it.secret }) drafts[form.occurrence] = form to draft
     }
 
     fun retain(interactions: List<Interaction>) {

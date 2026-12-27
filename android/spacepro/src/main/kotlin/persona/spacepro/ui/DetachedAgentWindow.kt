@@ -94,6 +94,7 @@ fun DetachedAgentWindow(
     }
     val slice by sliceFlow.collectAsState(initial = initialSlice)
     val state = remember(slice) { slice.toScopedUiState() }
+    val answerDrafts = rememberSpatialAnswerDrafts(state)
     val palette = LocalSpatialPalette.current
     val context = LocalContext.current
     val hostView = LocalView.current
@@ -619,6 +620,7 @@ fun DetachedAgentWindow(
                     Box(modifier = Modifier.weight(0.45f).fillMaxWidth()) {
                         PendingApprovalList(
                             state = state,
+                            drafts = answerDrafts,
                             interactions = pendingForSession,
                             onMarkPlanRead = { id ->
                                 activeAttachGen?.let { gen ->
