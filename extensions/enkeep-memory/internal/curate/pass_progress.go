@@ -29,6 +29,11 @@ const (
 	// multi-source backfills while preventing an unbounded stall.
 	DefaultStage1AggregateReadTimeout = 20 * time.Minute
 
+	// DefaultStage1OptionalSourceTimeout is the 10m fallback ceiling for one optional
+	// Stage-1 source (e.g., paginated to-dos with per-item hydration); a source may
+	// issue many requests and individual HTTP calls already enforce a 60s timeout.
+	DefaultStage1OptionalSourceTimeout = 10 * time.Minute
+
 	// stage1MaxConsecutiveTimeouts aborts Stage 1 immediately when consecutive
 	// per-unit reads time out rather than waiting the full per-call budget on
 	// every remaining item.
@@ -502,7 +507,14 @@ func (c *Curator) runStage1CallMode(ctx context.Context, kind string, alwaysComm
 	if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
 		return budget.parentCtx.Err()
 	}
-	callCtx, cancel := context.WithTimeout(ctx, budget.timeout)
+	timeout := budget.timeout
+	if optional {
+		timeout = DefaultStage1OptionalSourceTimeout
+		if c != nil && c.Stage1OptionalSourceTimeout > 0 {
+			timeout = c.Stage1OptionalSourceTimeout
+		}
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	start := time.Now()

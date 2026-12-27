@@ -212,6 +212,7 @@ type aggFakeHubAPI struct {
 	delayPerSource time.Duration
 	hangSource     string // "todos" | "agents" | "memory" | "ledger"
 	onAgents       func()
+	todosFn        func(context.Context, time.Time) ([]hubapi.Todo, error)
 	mu             sync.Mutex
 	called         []string
 	hangElapsed    time.Duration
@@ -263,10 +264,18 @@ func (h *aggFakeHubAPI) Interactions(ctx context.Context, _ hubapi.InteractionsQ
 	return nil, nil
 }
 
-func (h *aggFakeHubAPI) Todos(ctx context.Context, _ time.Time) ([]hubapi.Todo, error) {
+func (h *aggFakeHubAPI) Todos(ctx context.Context, since time.Time) ([]hubapi.Todo, error) {
+	if h.todosFn != nil {
+		h.record("todos")
+		return h.todosFn(ctx, since)
+	}
 	if err := h.waitOrHang(ctx, "todos"); err != nil {
 		return nil, err
 	}
+	return nil, nil
+}
+
+func (h *aggFakeHubAPI) TodoDecisions(context.Context, string) ([]hubapi.Decision, error) {
 	return nil, nil
 }
 
@@ -453,13 +462,15 @@ func TestDailyStage1RequiredKBRPCHangReportsExactRPC(t *testing.T) {
 }
 
 // TestDailyStage1SkippableSourceHangSkipsAndRecords verifies that a hanging
-// optional source times out at the per-call budget, is skipped and recorded in
+// optional source times out at the optional-source fallback ceiling (not the
+// per-RPC timeout or the aggregate cap), is skipped and recorded in
 // State.Sources, and lets the day finish cleanly.
 func TestDailyStage1SkippableSourceHangSkipsAndRecords(t *testing.T) {
 	const day = "2026-12-20"
 	srv := baseChatServer(day)
 	hapi := &aggFakeHubAPI{hangSource: "todos"}
-	c, st, _, _, logs, logMu := newAggTestCurator(t, day, srv, &aggFakeConvReader{}, hapi, 45*time.Millisecond, 5*time.Second)
+	c, st, _, _, logs, logMu := newAggTestCurator(t, day, srv, &aggFakeConvReader{}, hapi, 40*time.Millisecond, 5*time.Second)
+	c.Stage1OptionalSourceTimeout = 100 * time.Millisecond
 
 	if _, err := c.RunDaily(context.Background(), day, false); err != nil {
 		t.Fatalf("RunDaily failed when skippable todos hung: %v", err)
@@ -467,8 +478,8 @@ func TestDailyStage1SkippableSourceHangSkipsAndRecords(t *testing.T) {
 	hapi.mu.Lock()
 	hangElapsed := hapi.hangElapsed
 	hapi.mu.Unlock()
-	if hangElapsed == 0 || hangElapsed > 1*time.Second {
-		t.Fatalf("skippable hang waited %v (want ~45ms per-call timeout, << 5s aggregate cap)", hangElapsed)
+	if hangElapsed < 80*time.Millisecond || hangElapsed > 1*time.Second {
+		t.Fatalf("skippable hang waited %v (want ~100ms optional-source ceiling, > 40ms per-RPC and << 5s aggregate)", hangElapsed)
 	}
 	st.Lock()
 	todoStatus := st.S.Sources["S5/todos"]
@@ -481,6 +492,77 @@ func TestDailyStage1SkippableSourceHangSkipsAndRecords(t *testing.T) {
 	logMu.Unlock()
 	if !strings.Contains(joined, "kind=todos") || !strings.Contains(joined, "skipped=true") {
 		t.Fatalf("expected skipped timeout log for todos, got:\n%s", joined)
+	}
+}
+
+// TestDailyStage1OptionalMultiRequestSourcePreservesAllEntriesBeyondPerRPCTimeout
+// verifies that an optional source issuing multiple short requests whose total
+// duration exceeds Stage1ReadTimeout (120s in prod) but stays within
+// Stage1OptionalSourceTimeout (10m in prod) preserves every entry without skipping.
+func TestDailyStage1OptionalMultiRequestSourcePreservesAllEntriesBeyondPerRPCTimeout(t *testing.T) {
+	const day = "2026-12-20"
+	dayStart, _ := time.Parse("2006-01-02", day)
+	srv := baseChatServer(day)
+	titles := []string{
+		"Garden watering checklist alpha",
+		"Garden watering checklist beta",
+		"Garden watering checklist gamma",
+		"Garden watering checklist delta",
+	}
+	hapi := &aggFakeHubAPI{
+		todosFn: func(ctx context.Context, _ time.Time) ([]hubapi.Todo, error) {
+			out := make([]hubapi.Todo, 0, len(titles))
+			for i, title := range titles {
+				// Simulate paginated list + serial per-item hydration: 4 x 35ms = 140ms > 60ms per-RPC timeout.
+				select {
+				case <-time.After(35 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				at := dayStart.Add(time.Duration(9+i) * time.Hour)
+				out = append(out, hubapi.Todo{
+					ID:      fmt.Sprintf("todo-%d", i+1),
+					Title:   title,
+					Created: at,
+					Updated: at,
+				})
+			}
+			return out, nil
+		},
+	}
+	c, st, _, cm, logs, logMu := newAggTestCurator(t, day, srv, &aggFakeConvReader{}, hapi, 60*time.Millisecond, 3*time.Second)
+	c.Stage1OptionalSourceTimeout = 600 * time.Millisecond
+
+	if _, err := c.RunDaily(context.Background(), day, false); err != nil {
+		t.Fatalf("RunDaily failed: %v", err)
+	}
+	st.Lock()
+	todoStatus := st.S.Sources["S5/todos"]
+	st.Unlock()
+	if todoStatus == nil || !todoStatus.Available || todoStatus.Missing != "" || todoStatus.Units != len(titles) {
+		t.Fatalf("S5/todos status = %+v, want Available=true Missing=\"\" Units=%d", todoStatus, len(titles))
+	}
+	cm.mu.Lock()
+	var allModelText strings.Builder
+	for _, r := range cm.requests {
+		allModelText.WriteString(r.User)
+		allModelText.WriteByte('\n')
+	}
+	cm.mu.Unlock()
+	blob := allModelText.String()
+	for _, title := range titles {
+		if !strings.Contains(blob, title) {
+			t.Errorf("todo entry %q missing from model input (dropped by premature timeout?)", title)
+		}
+	}
+	logMu.Lock()
+	joined := strings.Join(*logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "source=todos count=4") {
+		t.Errorf("missing stage1 read log for all 4 todos:\n%s", joined)
+	}
+	if strings.Contains(joined, "kind=todos") && strings.Contains(joined, "skipped=true") {
+		t.Errorf("todos unexpectedly timed out and skipped:\n%s", joined)
 	}
 }
 
