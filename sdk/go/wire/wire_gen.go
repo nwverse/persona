@@ -13925,8 +13925,8 @@ type MemoryTensionBriefParams struct {
 	Space               string               `json:"space,omitempty"`
 	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
 	// The authoritative platform caller scene controlling access to life and health memories.
-	CallerScene json.RawMessage `json:"caller_scene,omitempty"`
-	Projects    []string        `json:"projects,omitempty"`
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	Projects    []string          `json:"projects,omitempty"`
 	// The current question or fork, not an entire conversation transcript.
 	CurrentFork         string                     `json:"current_fork"`
 	TensionPoles        []string                   `json:"tension_poles,omitempty"`

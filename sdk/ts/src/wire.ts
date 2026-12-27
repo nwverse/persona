@@ -14420,7 +14420,7 @@ export interface MemoryTensionBriefParams {
   space?: string;
   is_owner_private_space?: boolean;
   /** The authoritative platform caller scene controlling access to life and health memories. */
-  caller_scene?: unknown;
+  caller_scene?: MemoryCallerScene;
   projects?: string[];
   /** The current question or fork, not an entire conversation transcript. */
   current_fork: string;
