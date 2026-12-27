@@ -163,6 +163,10 @@ func parseExport(source string) ([]bookmark, error) {
 			}
 			continue
 		}
+		oneLink := false
+		if kind == html.StartTagToken {
+			oneLink = singleHref(decoder.Raw())
+		}
 		tok := decoder.Token()
 		if len(ignore) > 0 {
 			if kind == html.EndTagToken && tok.Data == ignore[len(ignore)-1] {
@@ -195,6 +199,9 @@ func parseExport(source string) ([]bookmark, error) {
 			}
 			if err := r.start(tok); err != nil {
 				return nil, err
+			}
+			if tok.Data == "a" && !oneLink {
+				r.badHref = true
 			}
 		case html.EndTagToken:
 			if err := r.end(tok.Data); err != nil {

@@ -110,3 +110,33 @@ func TestBookmarkImportRefusesEditedOrUnrelatedSchemas(t *testing.T) {
 		t.Fatal("accepted incompatible URL field")
 	}
 }
+
+func TestBookmarkAttributeNamesAndValuesAreNotInterchangeable(t *testing.T) {
+	b, sp := reading(t, false)
+	html := export(`
+        <DT><A TITLE="literal href='test'" HREF="https://example.org/a">Quoted</A>
+        <DT><a HREF=https://example.org/b?href=inner data-href="ignored">Bare</a>
+        <DT><a href='https://example.org/c' TITLE='a > b' HreF="https://example.org/d">Ambiguous</a>
+        <DT><a href="https://example.org/e" href>Duplicate empty</a>
+        <DT><a data-label="&quot; href=&quot;" href = "https://example.org/f">Entity</a>
+        <DT><a href='https://example.org/g' HREF='https://example.org/g'>Repeated</a>`)
+	p, err := bookmarks.Preview(b, sp.ID, html, "", 0)
+	if err != nil || p.Total != 6 || p.New != 3 || p.Rejected != 3 {
+		t.Fatal(p, err)
+	}
+	for i, row := range p.Rows {
+		switch i + 1 {
+		case 1, 2, 5:
+			if row.Result != bookmarks.New {
+				t.Fatal(row)
+			}
+		default:
+			if row.Result != bookmarks.Rejected || row.Reason != "invalid_link" || row.Title != "" {
+				t.Fatal(row)
+			}
+		}
+	}
+	if _, err := bookmarks.Apply(b, sp.ID, html, p.Revision, []int{1, 3}, at); err == nil || len(sp.Entities) != 0 {
+		t.Fatal("ambiguous anchor accepted")
+	}
+}
