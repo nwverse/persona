@@ -85,7 +85,9 @@ struct ModuleOffPage: View {
 }
 
 /// Resolves a missing extension in the official marketplace catalog and displays the existing install page
-/// (`MarketExtensionDetailView`) in place, falling back to `ExtensionMarketView` when no exact official entry matches.
+/// (`MarketExtensionDetailView`) in place with the original explanation line preserved at the top,
+/// falling back to `ExtensionMarketView` (with the explanation) only when the catalog read succeeded with no
+/// official match, or showing only the explanation when the catalog could not be read.
 struct MissingExtensionInstallHost: View {
     @Environment(AppModel.self) private var model
     var extensionID: String
@@ -95,11 +97,12 @@ struct MissingExtensionInstallHost: View {
     @State private var catalog: ExtensionCatalog?
     @State private var loaded = false
 
-    private var destination: SettingsPage? {
-        MissingExtensionInstallRoute.destination(
+    private var presentation: MissingExtensionInstallPresentation {
+        MissingExtensionInstallRoute.presentation(
             extensionID: extensionID,
             features: model.hubFeatures,
             catalog: catalog,
+            line: line,
             manager: manager
         )
     }
@@ -108,31 +111,37 @@ struct MissingExtensionInstallHost: View {
         Group {
             if !loaded {
                 SettingsForm {
+                    Section {
+                        Text(line).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("module-off-line")
+                    }
                     Section { ProgressView() }
                 }
                 .themedPage()
                 .detailTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
-            } else if case .marketExtension(let market, let id, let targetManager) = destination {
-                MarketExtensionDetailView(market: market, id: id, manager: targetManager)
-            } else if case .pluginMarketFor(let targetManager) = destination {
-                ExtensionMarketView(manager: targetManager)
-            } else if case .pluginMarket = destination {
-                ExtensionMarketView()
             } else {
-                SettingsForm {
-                    Section {
-                        Text(line).foregroundStyle(.secondary)
-                            .accessibilityIdentifier("module-off-line")
+                switch presentation {
+                case .marketExtension(let market, let id, let targetManager, let notice):
+                    MarketExtensionDetailView(market: market, id: id, manager: targetManager, notice: notice)
+                case .pluginMarket(let targetManager, let notice):
+                    ExtensionMarketView(manager: targetManager, notice: notice)
+                case .noticeOnly(let notice):
+                    SettingsForm {
+                        Section {
+                            Text(notice).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("module-off-line")
+                        }
                     }
+                    .themedPage()
+                    .detailTitle(title)
+                    .navigationBarTitleDisplayMode(.inline)
                 }
-                .themedPage()
-                .detailTitle(title)
-                .navigationBarTitleDisplayMode(.inline)
             }
         }
         .task(id: "\(extensionID)|\(manager ?? "")") {
             loaded = false
+            catalog = nil
             defer { loaded = true }
             guard model.hubFeatures.hasExtensionFeature("manager") else { return }
             let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)

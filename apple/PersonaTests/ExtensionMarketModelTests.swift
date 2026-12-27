@@ -478,6 +478,55 @@ struct ExtensionViewModelTests {
             MissingExtensionInstallRoute.destination(extensionID: "mail", features: withoutMarket, catalog: catalog)
                 == nil
         )
+        // Catalog read failure offers no marketplace route so the page stays on the explanation line.
+        #expect(
+            MissingExtensionInstallRoute.destination(extensionID: "mail", features: withMarket, catalog: nil)
+                == nil
+        )
+    }
+
+    @Test func missingExtensionPresentationPreservesExplanationAcrossMatchFailureAndNoMatch() throws {
+        let json = #"""
+        {"markets":[
+            {"id":"official","spec":"github:nwverse/persona-extensions","name":"Official","official":true,"has_token":false}
+        ],
+        "extensions":[
+            {"market":"official","id":"mail","name":"Mail","version":"1.0.0"}
+        ]}
+        """#
+        let catalog = try JSON.decoder.decode(ExtensionCatalog.self, from: Data(json.utf8))
+        let withMarket: Set<String> = ["modules", "extension_manager"]
+        let withoutMarket: Set<String> = ["modules"]
+        let mailOffLine = MailModule.settingsOffLine
+        let connectorMissingLine = "The hub doesn't have this connector"
+
+        // 1. Module off + catalog has official match -> install page keeps explanation line at top.
+        let matched = MissingExtensionInstallRoute.presentation(
+            extensionID: "mail", features: withMarket, catalog: catalog, line: mailOffLine, manager: "work"
+        )
+        #expect(matched == .marketExtension(market: "official", id: "mail", manager: "work", notice: mailOffLine))
+        #expect(matched.notice == mailOffLine)
+
+        // 2. Module off + catalog read failed (nil) -> stays on explanation line only, never switches to market list.
+        let readFailed = MissingExtensionInstallRoute.presentation(
+            extensionID: "mail", features: withMarket, catalog: nil, line: mailOffLine, manager: "work"
+        )
+        #expect(readFailed == .noticeOnly(notice: mailOffLine))
+        #expect(readFailed.notice == mailOffLine)
+
+        // 3. Module off + catalog succeeded without official match -> market list keeps explanation line at top.
+        let noMatch = MissingExtensionInstallRoute.presentation(
+            extensionID: "recording", features: withMarket, catalog: catalog, line: connectorMissingLine, manager: "work"
+        )
+        #expect(noMatch == .pluginMarket(manager: "work", notice: connectorMissingLine))
+        #expect(noMatch.notice == connectorMissingLine)
+
+        // Hub without extension_manager keeps explanation line only.
+        #expect(
+            MissingExtensionInstallRoute.presentation(
+                extensionID: "mail", features: withoutMarket, catalog: catalog, line: mailOffLine
+            ) == .noticeOnly(notice: mailOffLine)
+        )
     }
 
     @Test func explicitManagerRoutesCatalogPreviewInstallAndOperationsToThatAssistant() async throws {

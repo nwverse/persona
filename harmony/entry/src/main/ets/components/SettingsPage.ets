@@ -1,5 +1,6 @@
 import { SelectiveBackgroundUnreadRow } from './PhoneAgentSettingsPage';
 import {
+  finalizeConnectorDetailLoad,
   findOfficialMarketInstallEntry,
   hasExtensionManagerFeature,
   resolveConnectorDetailOutcome
@@ -361,20 +362,20 @@ export struct SettingsPage {
       }
     }
     else if (page === 'connector_detail') {
-      this.connectorsListLoaded = !this.management.error;
-      this.management.openConnector(row);
-      const outcome = resolveConnectorDetailOutcome({
-        allowed: this.connectorAllowed(row.id),
-        loading: this.management.loading,
-        error: this.management.error,
-        loaded: this.connectorsListLoaded,
-        found: !!this.selectedConnector()
-      });
-      if (outcome === 'not_installed' && hasExtensionManagerFeature(owner.features)) {
+      const result = finalizeConnectorDetailLoad(
+        this.management.error,
+        () => this.management.openConnector(row),
+        (err: string) => { this.management.error = err; },
+        this.connectorAllowed(row.id),
+        this.management.loading,
+        () => !!this.selectedConnector()
+      );
+      this.connectorsListLoaded = result.loaded;
+      if (result.outcome === 'not_installed' && hasExtensionManagerFeature(owner.features)) {
         await this.openMissingConnectorCatalogInPlace(owner, row.id, current);
         return;
       }
-      if (outcome === 'ready') {
+      if (result.outcome === 'ready') {
         const norm = row.id.trim().toLowerCase();
         if (norm === 'mail' || norm.startsWith('mail:')) {
           void this.loadMailSettings(owner);

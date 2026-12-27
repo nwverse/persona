@@ -7,11 +7,21 @@ import PersonaWire
 struct ExtensionMarketView: View {
     @State private var page: ExtensionMarketModel
     @State private var tokenFor: ExtensionMarket?
+    private let notice: String?
 
-    init(manager: String? = nil) { _page = State(initialValue: ExtensionMarketModel(manager: manager)) }
+    init(manager: String? = nil, notice: String? = nil) {
+        _page = State(initialValue: ExtensionMarketModel(manager: manager))
+        self.notice = notice
+    }
 
     var body: some View {
         SettingsForm {
+            if let notice, !notice.isEmpty {
+                Section {
+                    Text(notice).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("module-off-line")
+                }
+            }
             // Laid out as Knowledge's kind chips under its search field: a compact section whose row has no inset of its own,
             // so the chips sit right under the search field and line up with the cards below.
             if page.markets.count > 1 {
@@ -213,11 +223,21 @@ struct MarketExtensionDetailView: View {
     @State private var confirmPurgeRetained = false
     /// The install ended waiting for a sign-in: the extension's page opens over this one.
     @State private var openSignIn = false
+    private let notice: String?
 
-    init(market: String, id: String, manager: String? = nil) { _page = State(initialValue: MarketExtensionModel(market: market, id: id, manager: manager)) }
+    init(market: String, id: String, manager: String? = nil, notice: String? = nil) {
+        _page = State(initialValue: MarketExtensionModel(market: market, id: id, manager: manager))
+        self.notice = notice
+    }
 
     var body: some View {
         SettingsForm {
+            if let notice, !notice.isEmpty {
+                Section {
+                    Text(notice).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("module-off-line")
+                }
+            }
             if let p = page.item {
                 header(p)
                 if let op = page.operation {

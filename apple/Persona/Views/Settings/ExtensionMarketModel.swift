@@ -171,16 +171,55 @@ nonisolated struct ExtensionCatalog: Decodable, Sendable {
     }
 }
 
+/// How `MissingExtensionInstallHost` displays a page whose module is off or whose connector is absent.
+/// Keeps the original explanation line visible in every outcome because clients cannot tell a disabled
+/// built-in module apart from an uninstalled extension.
+enum MissingExtensionInstallPresentation: Equatable {
+    /// Show only the original explanation line (no extension market on hub, or catalog read failed).
+    case noticeOnly(notice: String)
+    /// Show the original explanation line above the official marketplace install page.
+    case marketExtension(market: String, id: String, manager: String?, notice: String)
+    /// Show the original explanation line above the marketplace list (catalog read succeeded with no official match).
+    case pluginMarket(manager: String?, notice: String)
+
+    var notice: String {
+        switch self {
+        case .noticeOnly(let notice),
+             .marketExtension(_, _, _, let notice),
+             .pluginMarket(_, let notice):
+            notice
+        }
+    }
+}
+
 /// Resolves the existing marketplace destination for an entry whose backing extension is not installed.
 enum MissingExtensionInstallRoute {
     static func destination(extensionID: String, features: Set<String>, catalog: ExtensionCatalog?, manager: String? = nil) -> SettingsPage? {
-        guard features.hasExtensionFeature("manager") else { return nil }
+        guard features.hasExtensionFeature("manager"), let catalog else { return nil }
         let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
         let owner = trimmed?.isEmpty == false ? trimmed : nil
-        if let item = catalog?.officialInstallItem(id: extensionID) {
+        if let item = catalog.officialInstallItem(id: extensionID) {
             return .marketExtension(market: item.market, id: item.pluginID, manager: owner)
         }
         return owner.map { .pluginMarketFor(manager: $0) } ?? .pluginMarket
+    }
+
+    static func presentation(
+        extensionID: String,
+        features: Set<String>,
+        catalog: ExtensionCatalog?,
+        line: String,
+        manager: String? = nil
+    ) -> MissingExtensionInstallPresentation {
+        guard features.hasExtensionFeature("manager"), let catalog else {
+            return .noticeOnly(notice: line)
+        }
+        let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = trimmed?.isEmpty == false ? trimmed : nil
+        if let item = catalog.officialInstallItem(id: extensionID) {
+            return .marketExtension(market: item.market, id: item.pluginID, manager: owner, notice: line)
+        }
+        return .pluginMarket(manager: owner, notice: line)
     }
 }
 

@@ -151,6 +151,12 @@ export interface ConnectorDetailOutcomeInput {
   found: boolean;
 }
 
+export interface ConnectorDetailPostLoad {
+  loaded: boolean;
+  restoredError: string;
+  outcome: ConnectorDetailOutcome;
+}
+
 /**
  * Classifies connector detail display so module-off keeps read-only notice, failed connector list reads keep
  * their error, and only a successful read that truly omits the connector is treated as not installed.
@@ -160,6 +166,34 @@ export function resolveConnectorDetailOutcome(input: ConnectorDetailOutcomeInput
   if (input.error.trim().length > 0) return 'load_error';
   if (!input.loading && input.loaded && !input.found) return 'not_installed';
   return 'ready';
+}
+
+/**
+ * Runs the connector-detail post-load sequence without letting `ManagementModel.openConnector` wipe out an
+ * earlier connector-list read error, then classifies the page outcome.
+ */
+export function finalizeConnectorDetailLoad(
+  loadError: string,
+  openConnector: () => void,
+  restoreError: (err: string) => void,
+  allowed: boolean,
+  loading: boolean,
+  found: () => boolean,
+): ConnectorDetailPostLoad {
+  const loaded = loadError.trim().length === 0;
+  openConnector();
+  const restoredError = loaded ? '' : loadError;
+  if (!loaded) {
+    restoreError(restoredError);
+  }
+  const outcome = resolveConnectorDetailOutcome({
+    allowed,
+    loading,
+    error: restoredError,
+    loaded,
+    found: found(),
+  });
+  return { loaded, restoredError, outcome };
 }
 
 /**
