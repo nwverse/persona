@@ -5,33 +5,47 @@
 import { readFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { socketDir } from '../../runtime-sdk/lib/identity.js'
 
-/** The node's local socket and the launch key beside it. */
-export function nodeSocketPath(env = process.env) {
-  return join(socketDir(homedir(), env), 'node.sock')
+/** Ordered candidate node sockets: isolated run/sock/node.sock first on Windows, then legacy node.sock. */
+export function nodeSocketPaths(env = process.env, platform = process.platform) {
+  const dir = socketDir(homedir(), env)
+  return platform === 'win32'
+    ? [join(dir, 'run', 'sock', 'node.sock'), join(dir, 'node.sock')]
+    : [join(dir, 'node.sock')]
 }
 
-function readLaunchKey(socket) {
+/** The node's primary local socket path. */
+export function nodeSocketPath(env = process.env, platform = process.platform) {
+  return nodeSocketPaths(env, platform)[0]
+}
+
+function readKeyIn(dir) {
   try {
-    const k = readFileSync(join(dirname(socket), 'launch.key'), 'utf8').trim()
+    const k = readFileSync(join(dir, 'launch.key'), 'utf8').trim()
     return /^[0-9a-f]{64}$/i.test(k) ? k : ''
   } catch {
     return ''
   }
 }
 
-/**
- * Ask the node for the providers (one request, one JSON line back). null when there is nothing to ask (no node, no
- * launch key this process can read: a sandbox that hides the data directory) or the node refused; never throws.
- */
-export function askPersonaProviders({ socket = nodeSocketPath(), timeoutMs = 30000, log = () => {} } = {}) {
-  const key = readLaunchKey(socket)
-  if (!key) return Promise.resolve(null)
+function readLaunchKey(socket) {
+  const dir = dirname(socket)
+  const direct = readKeyIn(dir)
+  if (direct) return direct
+  // On Windows, node.sock lives under <dataDir>\run\sock\node.sock while launch.key stays in <dataDir>.
+  if (basename(dir).toLowerCase() === 'sock' && basename(dirname(dir)).toLowerCase() === 'run') {
+    return readKeyIn(dirname(dirname(dir)))
+  }
+  return ''
+}
+
+function askOneSocket(socket, key, timeoutMs, log) {
   return new Promise((resolve) => {
     let buf = ''
     let done = false
+    let connected = false
     const parseAnswer = (line) => {
       if (!line) return null
       let answer = null
@@ -39,27 +53,28 @@ export function askPersonaProviders({ socket = nodeSocketPath(), timeoutMs = 300
       if (answer?.error) { log(`persona providers: ${answer.error}`); return null }
       return Array.isArray(answer?.providers) ? answer : null
     }
-    const finish = (v) => {
+    const finish = (value, timedOut = false) => {
       if (done) return
       done = true
       clearTimeout(timer)
       conn?.destroy()
-      resolve(v)
+      resolve({ connected, timedOut, value })
     }
     let conn
     try {
       conn = createConnection(socket)
     } catch {
-      resolve(null)
+      resolve({ connected: false, timedOut: false, value: null })
       return
     }
     conn.setEncoding('utf8')
-    const timer = setTimeout(() => { log('persona providers: the node did not answer in time'); finish(null) }, timeoutMs)
+    const timer = setTimeout(() => { log('persona providers: the node did not answer in time'); finish(null, true) }, timeoutMs)
     timer.unref?.()
     conn.on('error', () => finish(null))
     conn.on('end', () => finish(parseAnswer(buf.trim())))
     conn.on('close', () => finish(parseAnswer(buf.trim())))
     conn.on('connect', () => {
+      connected = true
       try {
         conn.write(JSON.stringify({ kind: 'launcher.pi', launch_key: key }) + '\n')
       } catch {
@@ -73,6 +88,23 @@ export function askPersonaProviders({ socket = nodeSocketPath(), timeoutMs = 300
       finish(parseAnswer(buf.slice(0, nl)))
     })
   })
+}
+
+/**
+ * Ask the node for the providers (one request, one JSON line back). null when there is nothing to ask (no node, no
+ * launch key this process can read: a sandbox that hides the data directory) or the node refused; never throws.
+ */
+export async function askPersonaProviders({ socket, env = process.env, platform = process.platform, timeoutMs = 30000, log = () => {} } = {}) {
+  const candidates = socket !== undefined ? (socket ? [socket] : []) : nodeSocketPaths(env, platform)
+  const deadline = Date.now() + timeoutMs
+  for (const candidate of candidates) {
+    const key = readLaunchKey(candidate)
+    if (!key) continue
+    const remaining = Math.max(1, deadline - Date.now())
+    const res = await askOneSocket(candidate, key, remaining, log)
+    if (res.connected || res.timedOut || res.value !== null || Date.now() >= deadline) return res.value
+  }
+  return null
 }
 
 function readJSON(path) {

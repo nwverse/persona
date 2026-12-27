@@ -5,7 +5,7 @@ import { createServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  applyPersonaDefault, argvPicksModel, askPersonaProviders, piAgentDir, providerConfig, registerPersonaProviders, usePersonaProviders, userPiConfig,
+  applyPersonaDefault, argvPicksModel, askPersonaProviders, nodeSocketPath, nodeSocketPaths, piAgentDir, providerConfig, registerPersonaProviders, usePersonaProviders, userPiConfig,
 } from '../lib/providers.js'
 
 const KEY = 'a'.repeat(64)
@@ -271,4 +271,63 @@ test('applyPersonaDefault honors session workspace .pi/settings.json and applies
     false,
   )
   assert.equal(sameModel.pi.thinking, undefined)
+})
+
+test('nodeSocketPath and askPersonaProviders resolve Windows run/sock/node.sock, top-level launch.key, and legacy fallback', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pp-win-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const env = { PERSONA_HOME: dir }
+  const primary = join(dir, 'run', 'sock', 'node.sock')
+  const legacy = join(dir, 'node.sock')
+
+  assert.equal(nodeSocketPath(env, 'darwin'), legacy)
+  assert.equal(nodeSocketPath(env, 'win32'), primary)
+  assert.deepEqual(nodeSocketPaths(env, 'darwin'), [legacy])
+  assert.deepEqual(nodeSocketPaths(env, 'win32'), [primary, legacy])
+
+  // Top-level launch.key only (never inside run/sock).
+  writeFileSync(join(dir, 'launch.key'), KEY + '\n', { mode: 0o600 })
+
+  const serve = async (socketPath, reply) => {
+    const asked = []
+    const server = createServer((c) => {
+      let buf = ''
+      c.on('data', (d) => {
+        buf += d
+        if (!buf.includes('\n')) return
+        const req = JSON.parse(buf.slice(0, buf.indexOf('\n')))
+        asked.push(req)
+        c.end(JSON.stringify(req.kind === 'launcher.pi' && req.launch_key === KEY ? reply : { error: 'refused' }) + '\n')
+      })
+    })
+    await new Promise((r) => server.listen(socketPath, r))
+    t.after(() => server.close())
+    return { server, asked }
+  }
+
+  // 1. Rolling-upgrade fallback: primary run/sock/node.sock absent -> falls back to legacy node.sock.
+  const legacySrv = await serve(legacy, answer())
+  const fromLegacy = await askPersonaProviders({ env, platform: 'win32' })
+  assert.equal(fromLegacy?.providers.length, 2)
+  assert.equal(legacySrv.asked.length, 1)
+
+  // 2. Primary isolated socket present + top-level launch.key -> uses primary directly.
+  mkdirSync(join(dir, 'run', 'sock'), { recursive: true })
+  const primarySrv = await serve(primary, answer())
+  const fromPrimaryDirect = await askPersonaProviders({ socket: primary })
+  assert.equal(fromPrimaryDirect?.providers.length, 2)
+  assert.equal(primarySrv.asked.length, 1)
+  const fromPrimaryEnv = await askPersonaProviders({ env, platform: 'win32' })
+  assert.equal(fromPrimaryEnv?.providers.length, 2)
+  assert.equal(primarySrv.asked.length, 2)
+  assert.equal(legacySrv.asked.length, 1, 'must not touch legacy socket when primary succeeds')
+
+  // 3. Primary socket connected and refused -> must NOT fall back to legacy socket.
+  await new Promise((r) => primarySrv.server.close(r))
+  rmSync(primary, { force: true })
+  const refusingPrimary = await serve(primary, { error: 'refused' })
+  const refused = await askPersonaProviders({ env, platform: 'win32' })
+  assert.equal(refused, null)
+  assert.equal(refusingPrimary.asked.length, 1)
+  assert.equal(legacySrv.asked.length, 1, 'must not fall back to legacy socket after primary refusal')
 })
