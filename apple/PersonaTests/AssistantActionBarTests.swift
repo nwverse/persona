@@ -1,5 +1,8 @@
 import SwiftUI
 import Testing
+#if canImport(UIKit)
+import UIKit
+#endif
 @testable import Persona
 import PersonaWire
 
@@ -1156,4 +1159,78 @@ struct AssistantActionBarTests {
         // 5. Space conversations keep the default manager even while a secondary manager is picked.
         #expect(model.assistantShown(for: spaceConv.key)?.manager == "assistant")
     }
+
+    #if os(iOS)
+    @Test func openNeedsYouTrayWithExpandedDecisionAndRetryActionsLaysOutWithoutStackOverflow() throws {
+        // Regression test for physical iPhone Duo Debug crash in
+        // `AssistantActionBar.tray -> row -> entry -> opening -> actions` (`decodeMangledType` stack overflow).
+        let decisionTodo = try JSON.decoder.decode(TodoItem.self, from: Data("""
+        {
+          "id": "todo-decision-stack",
+          "title": "Choose deployment strategy",
+          "origin": "main-conv",
+          "asks": [{
+            "id": "ask-1",
+            "title": "Choose deployment strategy",
+            "verdict": "Needs owner decision",
+            "options": [
+              {"id": "opt-a", "label": "Keep open"},
+              {"id": "opt-b", "label": "Merge after green"}
+            ]
+          }]
+        }
+        """.utf8))
+        let failedTodo = try JSON.decoder.decode(TodoItem.self, from: Data("""
+        {
+          "id": "todo-failed-stack",
+          "title": "Retryable background task",
+          "origin": "main-conv",
+          "start_error": "Network timed out"
+        }
+        """.utf8))
+        var content = ActionTrayContent(
+            AssistantEntries.Result(
+                needsYou: [
+                    .task(id: decisionTodo.id, status: .needsYou, agents: 0),
+                    .task(id: failedTodo.id, status: .failed, agents: 0),
+                ]
+            ),
+            asks: []
+        )
+        content.summary = nil
+
+        var open: ActionTray? = .needsYou
+        var listHeight: CGFloat = 240
+        var removing: TodoItem? = nil
+        var acceptAllConfirmation: AcceptAllVerifications.Request? = nil
+        var expanded: Set<String> = ["task:\(decisionTodo.id)", "task:\(failedTodo.id)"]
+        var drawn: Set<String> = ["task:\(decisionTodo.id)", "task:\(failedTodo.id)"]
+        var planChoices: [String: PlanChoices] = [:]
+
+        let view = ActionTrayPanelView(
+            tray: .needsYou,
+            content: content,
+            conversation: "main-conv",
+            key: nil,
+            dock: nil,
+            pipelineActiveCount: 0,
+            pipelineNeedsCount: 0,
+            open: Binding(get: { open }, set: { open = $0 }),
+            listHeight: Binding(get: { listHeight }, set: { listHeight = $0 }),
+            removing: Binding(get: { removing }, set: { removing = $0 }),
+            acceptAllConfirmation: Binding(get: { acceptAllConfirmation }, set: { acceptAllConfirmation = $0 }),
+            acceptingAll: nil,
+            expanded: Binding(get: { expanded }, set: { expanded = $0 }),
+            drawn: Binding(get: { drawn }, set: { drawn = $0 }),
+            planChoices: Binding(get: { planChoices }, set: { planChoices = $0 })
+        )
+        .environment(AppModel.shared)
+
+        let host = UIHostingController(rootView: view)
+        host.view.frame = CGRect(x: 0, y: 0, width: 640, height: 420)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        #expect(host.view.bounds.width == 640)
+    }
+    #endif
 }

@@ -264,9 +264,7 @@ struct DuoSplitMasterHeader<Leading: View, Trailing: View>: View {
     var body: some View {
         HStack(spacing: Theme.Space.s) {
             if split?.isFirstPage == false {
-                DuoGlassCircleButton(symbol: Theme.Icon.back, label: String(localized: "Back"), id: "duo-split-back") {
-                    dismiss()
-                }
+                DuoGlassCircleButton(symbol: Theme.Icon.back, label: String(localized: "Back"), id: "duo-split-back", action: goBack)
             } else if split?.listHidden == true && !leadingRail {
                 DuoGlassCircleButton(symbol: Theme.Icon.sidebar, label: String(localized: "Show Sidebar"), id: "sidebar-show-button") {
                     showList?.show()
@@ -288,6 +286,10 @@ struct DuoSplitMasterHeader<Leading: View, Trailing: View>: View {
             DuoColumnTopFog(surfaceColor: surfaceColor, solid: Theme.Size.tapTarget, fade: Theme.Space.l)
         }
         .accessibilityIdentifier("duo-split-master-header")
+    }
+
+    private func goBack() {
+        dismiss()
     }
 }
 
@@ -311,9 +313,7 @@ struct DuoColumnSearchField: View {
                     .submitLabel(.search)
                     .autocorrectionDisabled()
                 if !text.isEmpty {
-                    Button {
-                        text = ""
-                    } label: {
+                    Button(action: cancel) {
                         ThemedIcon(Theme.Icon.clear)
                             .foregroundStyle(.tertiary)
                     }
@@ -325,7 +325,7 @@ struct DuoColumnSearchField: View {
             .scaledFrame(height: Theme.Size.wellL)
             .background(Theme.Fill.chip, in: .capsule)
             if let onClose {
-                Button(String(localized: "Cancel")) {
+                Button(String(localized: "Cancel"), role: .cancel) {
                     text = ""
                     focused = false
                     onClose()
@@ -340,6 +340,10 @@ struct DuoColumnSearchField: View {
             if text.isEmpty { focused = true }
         }
         .accessibilityIdentifier("duo-column-search-field")
+    }
+
+    private func cancel() {
+        text = ""
     }
 }
 

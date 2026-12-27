@@ -123,7 +123,7 @@ struct InboxLinkTaskSheet: View {
                         Label(error, systemImage: Theme.Icon.error)
                             .font(Theme.Font.caption)
                             .foregroundStyle(Theme.danger)
-                        Button(String(localized: "Try Again")) { Task { await load() } }
+                        Button(String(localized: "Try Again"), action: retry)
                     }
                 } else if filtered.isEmpty {
                     Section {
@@ -172,6 +172,10 @@ struct InboxLinkTaskSheet: View {
             .task { await load() }
         }
         .accessibilityIdentifier("inbox.linkTaskSheet")
+    }
+
+    private func retry() {
+        Task { await load() }
     }
 
     private func load() async {

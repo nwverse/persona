@@ -1259,12 +1259,10 @@ struct QuestionForm: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 if truncates {
-                    Button(expanded ? String(localized: "Show less") : String(localized: "Show full preview")) {
-                        withAnimation(Theme.Motion.standard) { expanded.toggle() }
-                    }
-                    .font(Theme.Font.labelStrong)
-                    .foregroundStyle(Theme.accent)
-                    .buttonStyle(.plain)
+                    Button(expanded ? String(localized: "Show less") : String(localized: "Show full preview"), action: toggleExpanded)
+                        .font(Theme.Font.labelStrong)
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
                 }
             }
             .padding(Theme.Space.s)
@@ -1272,6 +1270,10 @@ struct QuestionForm: View {
             .background(Theme.pageBackground.opacity(0.7), in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).strokeBorder(Theme.cardStroke, lineWidth: Theme.Size.hairline))
             .accessibilityIdentifier("question-option-preview")
+        }
+
+        private func toggleExpanded() {
+            withAnimation(Theme.Motion.standard) { expanded.toggle() }
         }
     }
 

@@ -482,7 +482,7 @@ struct InboxPage: View {
                             historyControl
                         } trailing: {
                             if picked != nil {
-                                Button(String(localized: "Cancel")) {
+                                Button(String(localized: "Cancel"), role: .cancel) {
                                     withAnimation(Theme.Motion.standard) { picked = nil }
                                 }
                                 .font(Theme.Font.secondaryMedium)

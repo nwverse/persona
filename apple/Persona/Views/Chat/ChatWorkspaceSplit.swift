@@ -404,10 +404,9 @@ struct ChatWorkspaceSplit<Chat: View, ChatHeader: View, Workspace: View>: View {
                 DuoGlassCircleButton(
                     symbol: Theme.Icon.close,
                     label: String(localized: "Close Workspace"),
-                    id: "workspace-split-close"
-                ) {
-                    withAnimation(Theme.Motion.standard) { pane = .chat }
-                }
+                    id: "workspace-split-close",
+                    action: close
+                )
             }
         }
         .padding(.horizontal, Theme.Space.m)
@@ -418,6 +417,10 @@ struct ChatWorkspaceSplit<Chat: View, ChatHeader: View, Workspace: View>: View {
             DuoColumnTopFog(surfaceColor: Theme.pageBackground, solid: nil, fade: Theme.Space.l, opaqueSolid: true)
         }
         .accessibilityIdentifier("workspace-split-header")
+    }
+
+    private func close() {
+        withAnimation(Theme.Motion.standard) { pane = .chat }
     }
 
     private var tabPanes: [SessionPane] {
@@ -719,9 +722,7 @@ struct ContextInspectorSheet: View {
                             }
                             .contentShape(.rect)
                             .onTapGesture {
-                                withAnimation(Theme.Motion.standard) {
-                                    expandedItemID = expandedItemID == entry.id ? nil : entry.id
-                                }
+                                toggleExpanded(entry.id)
                             }
                         }
                     }
@@ -735,6 +736,12 @@ struct ContextInspectorSheet: View {
         }
         .presentationBackground(Theme.groupedPage)
         .accessibilityIdentifier("context-inspector-sheet")
+    }
+
+    private func toggleExpanded(_ id: String) {
+        withAnimation(Theme.Motion.standard) {
+            expandedItemID = expandedItemID == id ? nil : id
+        }
     }
 
     private func bucketTitle(_ kind: ContextBucket.Kind) -> String {

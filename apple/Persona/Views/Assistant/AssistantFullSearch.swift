@@ -311,15 +311,7 @@ struct AssistantFullSearch: View {
     @ViewBuilder private var settingsQuickRow: some View {
         let title = String(localized: "Settings")
         if showsSettingsQuickRow {
-            Button {
-                Haptics.tap()
-                if let onOpenSettings {
-                    onOpenSettings()
-                } else {
-                    dismiss()
-                    model.selectedTab = .settings
-                }
-            } label: {
+            Button(action: openSettings) {
                 HStack(spacing: Theme.Space.m) {
                     ThemedIcon(Theme.Icon.settings)
                         .font(Theme.Font.body)
@@ -336,6 +328,16 @@ struct AssistantFullSearch: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("full-search-place-settings")
+        }
+    }
+
+    private func openSettings() {
+        Haptics.tap()
+        if let onOpenSettings {
+            onOpenSettings()
+        } else {
+            dismiss()
+            model.selectedTab = .settings
         }
     }
 
