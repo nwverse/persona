@@ -225,7 +225,7 @@ func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) Eviden
 	orig, rel := strings.ToLower(strings.TrimSpace(hint.FirstMsgOrigin)), strings.ToLower(strings.TrimSpace(hint.FirstMsgRelay))
 	if hint.ByPersona || orig == "notice" || rel == "persona" || rel == "persona_strong" ||
 		isManagedSessionClass(hint.SessionClass) || ev.Authority == AuthAutomatedDispatch ||
-		(hint.SessionClass != SessionDirectHuman && (ev.SessionClass == SessionDispatchedTask || ev.SessionClass == SessionScheduled)) {
+		(hint.SessionClass != SessionDirectHuman && isManagedSessionClass(ev.SessionClass)) {
 		cls := hint.SessionClass
 		if cls == "" {
 			cls = ev.SessionClass

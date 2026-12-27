@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"slices"
 	"sort"
-	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -40,11 +39,11 @@ func RecomputeProvenanceCacheForSessions(ls *State, st *store.State, changedSess
 
 func resolveMergedLiveEntry(st *store.State, e *entry.Entry) *entry.Entry {
 	for step := 0; step < 8 && st != nil && e != nil && !e.Live() && e.MergedInto != ""; step++ {
-		if next := st.Entries[e.MergedInto]; next != nil {
-			e = next
-		} else {
-			break
+		next := st.Entries[e.MergedInto]
+		if next == nil {
+			return nil
 		}
+		e = next
 	}
 	return e
 }
@@ -122,8 +121,7 @@ func ruleTouchesAffected(r *LedgerRule, st *store.State, backingIdx *backingEntr
 			return true
 		}
 		return slices.ContainsFunc(st.EntryEvidence(e), func(ev entry.Evidence) bool {
-			ref := strings.TrimSpace(ev.Ref)
-			return strings.HasPrefix(ref, "agents/") && changedSessions[strings.TrimPrefix(ref, "agents/")]
+			return changedSessions[store.SeenSessionKeyFromRef(ev.Ref)]
 		})
 	}
 	if slices.ContainsFunc(slices.Concat(r.EvidenceIDs, r.ViolationIDs, r.BoundClasses), check) {
@@ -184,11 +182,12 @@ func ensureProvenanceCache(ls *State, st *store.State, force bool, changedSessio
 
 		probe := *r
 		probe.HydratedWeeks, probe.HydratedSceneTypes, probe.PromotionBasis = nil, nil, nil
-		var missEv, missBound bool
+		var missEv, missBound, missViol bool
 		probe.EvidenceIDs, missEv = resolveRuleIDs(st, r.EvidenceIDs)
 		probe.BoundClasses, missBound = resolveRuleIDs(st, r.BoundClasses)
+		probe.ViolationIDs, missViol = resolveRuleIDs(st, r.ViolationIDs)
 		resolvedRoots := backingEntriesForRuleWithIndex(&probe, st, backingIdx)
-		if st != nil && (missEv || missBound || len(resolvedRoots) == 0) && len(r.EvidenceIDs)+len(r.BoundClasses) > 0 && (len(oldWeeks) > 0 || len(oldScenes) > 0) {
+		if st != nil && (missEv || missBound || missViol || len(resolvedRoots) == 0) && len(r.EvidenceIDs)+len(r.BoundClasses)+len(r.ViolationIDs) > 0 && (len(oldWeeks) > 0 || len(oldScenes) > 0) {
 			rep.PreservedUnresolvableIDs = append(rep.PreservedUnresolvableIDs, id)
 			continue
 		}

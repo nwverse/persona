@@ -95,4 +95,11 @@ func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
 	if !strings.Contains(resSender.Messages[1].Text, "其他会话:") {
 		t.Fatalf("M4.6: SenderKind=bot with empty Origin misattributed: %+v", resSender.Messages[1])
 	}
+
+	// R2-N4: Origin="human_direct" with SenderKind="bot" must be rejected (not owner).
+	r.msgs["c-user"] = []Turn{{At: at, User: true, Text: "Bot spoofing human_direct", Origin: "human_direct", SenderKind: "bot"}}
+	resSpoof, err := src.Day(ctx, "persona-c-user", "2026-12-20")
+	if err != nil || len(resSpoof.Messages) != 1 || !strings.Contains(resSpoof.Messages[0].Text, "其他会话:") {
+		t.Fatalf("R2-N4: Origin=human_direct + SenderKind=bot misattributed to owner: %+v (err=%v)", resSpoof, err)
+	}
 }

@@ -413,7 +413,7 @@ func IsUntrustedAgentEvidence(ev Evidence) bool {
 // IsUntrustedAgentEvidenceWithHint resolves ev with its persisted SessionQuoteHint via the unified provenance predicate.
 func IsUntrustedAgentEvidenceWithHint(ev Evidence, hint SessionQuoteHint) bool {
 	p := ResolveEvidenceSessionProvenance(ev, hint)
-	if p.Managed || p.Unverified {
+	if p.Unverified || (p.Managed && (p.Class != SessionMetaDev || hint.ByPersona || ev.Authority == AuthAutomatedDispatch)) {
 		return true
 	}
 	if ev.Authority == AuthUserConfirmedSeed || ev.Authority == AuthDirectSelfCorrection {

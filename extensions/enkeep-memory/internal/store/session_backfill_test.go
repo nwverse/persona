@@ -426,4 +426,94 @@ func TestStateEntryIsUntrustedAgentOnlyRespectsQuoteHintM5(t *testing.T) {
 	if st.EntryIsUntrustedAgentOnly(restoredE) {
 		t.Fatal("M5: restored personal flow entry must be trusted via QuoteHint")
 	}
+
+	// R2-N4: ApplySessionBackfillJournal restores ByPersona changes accurately in both directions.
+	stBP := &State{
+		SeenSessions: map[string]*SeenSession{
+			"host-a/ses-bp": {ByPersona: false, SessionClass: entry.SessionDirectHuman},
+		},
+	}
+	jBP := SessionBackfillJournal{
+		VersionFrom: 0, VersionTo: 2,
+		Entries: []SessionBackfillJournalEntry{{
+			SessionID: "host-a/ses-bp",
+			Before:    SeenSessionSnapshot{ByPersona: false, SessionClass: entry.SessionDirectHuman},
+			After:     SeenSessionSnapshot{ByPersona: true, SessionClass: entry.SessionDispatchedTask, SessionClassReason: "by_persona"},
+		}},
+	}
+	FinalizeSessionBackfillJournal(&jBP)
+	if _, err := ApplySessionBackfillJournal(stBP, jBP, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if !stBP.SeenSessions["host-a/ses-bp"].ByPersona {
+		t.Fatal("R2-N4: forward replay did not restore ByPersona=true")
+	}
+	if _, err := ApplySessionBackfillJournal(stBP, jBP, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if stBP.SeenSessions["host-a/ses-bp"].ByPersona {
+		t.Fatal("R2-N4: rollback did not restore ByPersona=false")
+	}
+}
+
+// R2-M2: in serve mode (LazyEvidence + LazyLedgers, SeenSessions unloaded, only quoteHints warmed),
+// EntryIsUntrustedAgentOnly reflects QuoteHints accurately with strictly zero disk reads.
+func TestServeModeLazyUntrustedAgentOnlyZeroDiskReadsR2M2(t *testing.T) {
+	dir := t.TempDir()
+	stStore, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stStore.S.SeenSessions = map[string]*SeenSession{
+		"host-a/ses-revoked":  {SessionClass: "", SessionClassReason: entry.ReasonRevokedUnverifiedLegacy},
+		"host-a/ses-restored": {SessionClass: entry.SessionDirectHuman, SessionClassReason: "legacy_personal_flow_space"},
+	}
+	stStore.S.Entries = map[string]*entry.Entry{
+		"e-rev": {
+			ID: "e-rev", Facet: entry.Persona, Grain: entry.Action, Status: entry.Stable, Text: "Revoked lazy entry",
+			Evidence: []entry.Evidence{
+				{Source: entry.SrcAgent, Ref: "agents/host-a/ses-revoked", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Quote: "q1"},
+				{Source: entry.SrcAgent, Ref: "agents/host-a/ses-revoked", Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthDirectSelfStatement, Quote: "q2"},
+			},
+		},
+		"e-res": {
+			ID: "e-res", Facet: entry.Persona, Grain: entry.Action, Status: entry.Stable, Text: "Restored lazy entry",
+			Evidence: []entry.Evidence{
+				{Source: entry.SrcAgent, Ref: "agents/host-a/ses-restored", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionMetaDev, Authority: entry.AuthDirectSelfStatement, Quote: "q3"},
+				{Source: entry.SrcAgent, Ref: "agents/host-a/ses-restored", Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionMetaDev, Authority: entry.AuthDirectSelfStatement, Quote: "q4"},
+			},
+		},
+	}
+	if err := stStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stStore.MigrateToSplit(SplitMigrateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	stStore.Close()
+
+	serveStore, err := OpenWithOptions(dir, OpenOptions{
+		LazyEvidence: true, LazyLedgers: true, LazyMemberSummary: true, SlimServeEntries: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serveStore.Close()
+
+	if len(serveStore.S.SeenSessions) != 0 {
+		t.Fatalf("R2-M2: expected unloaded SeenSessions in serve mode, got %d", len(serveStore.S.SeenSessions))
+	}
+	if len(serveStore.S.evLazy) == 0 {
+		t.Fatal("R2-M2: expected evLazy populated in serve mode")
+	}
+	readsBefore := serveStore.S.EvidenceDiskReads()
+	if !serveStore.S.EntryIsUntrustedAgentOnly(serveStore.S.Entries["e-rev"]) {
+		t.Fatal("R2-M2: serve mode lazy revoked entry must be untrusted via precomputed quoteHints bit")
+	}
+	if serveStore.S.EntryIsUntrustedAgentOnly(serveStore.S.Entries["e-res"]) {
+		t.Fatal("R2-M2: serve mode lazy restored personal-flow entry must be trusted")
+	}
+	if readsAfter := serveStore.S.EvidenceDiskReads(); readsAfter != readsBefore {
+		t.Fatalf("R2-M2: EntryIsUntrustedAgentOnly triggered disk reads: before=%d after=%d", readsBefore, readsAfter)
+	}
 }

@@ -400,12 +400,13 @@ func TestSessionBackfillCLIExclusiveLockAndCrashRecoveryM2(t *testing.T) {
 	wantPostState, _ := os.ReadFile(filepath.Join(refDir, "state.json"))
 	wantPostLedger, _ := os.ReadFile(filepath.Join(refDir, ledger.File))
 
-	// 3. Test BOTH crash boundaries ("after_journal" and "after_state") with BOTH recovery modes (re-run apply and rollback).
-	for _, crashStep := range []string{"after_journal", "after_state"} {
+	// 3. Test ALL THREE crash boundaries ("after_journal", "after_state", "after_ledger") with BOTH recovery modes.
+	for _, crashStep := range []string{"after_journal", "after_state", "after_ledger"} {
 		for _, mode := range []string{"rerun", "rollback"} {
 			t.Run(crashStep+"_"+mode, func(t *testing.T) {
 				dir := setupBackfillCLIFixture(t)
 				jp := filepath.Join(dir, "j.json")
+				pendJP := pendingJournalPath(jp)
 				sessionBackfillTestHook = func(step string) error {
 					if step == crashStep {
 						return os.ErrDeadlineExceeded
@@ -417,9 +418,12 @@ func TestSessionBackfillCLIExclusiveLockAndCrashRecoveryM2(t *testing.T) {
 				if err == nil {
 					t.Fatalf("expected simulated crash at %s", crashStep)
 				}
-				jBytesBefore, err := os.ReadFile(jp)
+				jBytesBefore, err := os.ReadFile(pendJP)
 				if err != nil {
-					t.Fatalf("journal missing after crash at %s: %v", crashStep, err)
+					t.Fatalf("pending journal missing after crash at %s: %v", crashStep, err)
+				}
+				if _, err := os.Stat(jp); err == nil {
+					t.Fatalf("final journal must not exist before completion at %s", crashStep)
 				}
 
 				if mode == "rerun" {
@@ -428,7 +432,13 @@ func TestSessionBackfillCLIExclusiveLockAndCrashRecoveryM2(t *testing.T) {
 					}
 					gotState, _ := os.ReadFile(filepath.Join(dir, "state.json"))
 					gotLedger, _ := os.ReadFile(filepath.Join(dir, ledger.File))
-					jBytesAfter, _ := os.ReadFile(jp)
+					jBytesAfter, err := os.ReadFile(jp)
+					if err != nil {
+						t.Fatalf("final journal missing after re-run from %s: %v", crashStep, err)
+					}
+					if _, err := os.Stat(pendJP); err == nil {
+						t.Fatalf("pending journal still exists after re-run from %s", crashStep)
+					}
 					if !bytes.Equal(gotState, wantPostState) || !bytes.Equal(gotLedger, wantPostLedger) {
 						t.Fatalf("re-run after %s did not match uninterrupted apply byte-for-byte", crashStep)
 					}
@@ -436,11 +446,21 @@ func TestSessionBackfillCLIExclusiveLockAndCrashRecoveryM2(t *testing.T) {
 						t.Fatalf("re-run after %s overwrote existing journal", crashStep)
 					}
 				} else {
-					if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RollbackPath: jp}); err != nil {
+					rbArg := pendJP
+					if crashStep == "after_ledger" {
+						rbArg = jp // verify rollback also accepts the final name when only .pending.json exists
+					}
+					if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RollbackPath: rbArg}); err != nil {
 						t.Fatalf("rollback after %s failed: %v", crashStep, err)
 					}
 					gotState, _ := os.ReadFile(filepath.Join(dir, "state.json"))
 					gotLedger, _ := os.ReadFile(filepath.Join(dir, ledger.File))
+					if _, err := os.Stat(pendJP); err == nil {
+						t.Fatalf("pending journal not finalized after rollback from %s", crashStep)
+					}
+					if _, err := os.Stat(jp); err != nil {
+						t.Fatalf("final journal missing after rollback from %s: %v", crashStep, err)
+					}
 					if !bytes.Equal(gotState, origState) || !bytes.Equal(gotLedger, origLedger) {
 						t.Fatalf("rollback after %s did not match pre-backfill state byte-for-byte", crashStep)
 					}
@@ -534,5 +554,99 @@ func TestSessionBackfillCLIStrictRulesRealRollbackDryRunAndRecallM5M6(t *testing
 	src := recallSourceFromEntryWithLookup(stRecall, eRev, nil, nil)
 	if slices.Contains(src.SessionClasses, string(entry.SessionDirectHuman)) {
 		t.Fatalf("M5: recall source leaked revoked direct_human: %+v", src.SessionClasses)
+	}
+}
+
+// R2-M3 & R2-N2: apply(rules_v1) -> rollback -> apply(rules_v2) must NEVER replay the old
+// completed journal; multiple .pending.json files error out listing names; rule conflict on
+// rollback preserves state SessionBackfillVersion.
+func TestSessionBackfillPendingJournalRollbackRulesV2AndMultiPendingR2M3(t *testing.T) {
+	dir := t.TempDir()
+	stStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stStore.S.SeenSessions = map[string]*store.SeenSession{
+		"host-a/enkeep.ses_personal": {Cwd: "/home/demo/spaces/personal-notes", SessionClass: entry.SessionCodingAgent},
+	}
+	if err := stStore.Save(); err != nil {
+		t.Fatal(err)
+	}
+	stStore.Close()
+
+	rulesV1 := filepath.Join(dir, "rules-v1.json")
+	rulesV2 := filepath.Join(dir, "rules-v2.json")
+	if err := os.WriteFile(rulesV1, []byte(`{"version":1,"personal_flow_path_patterns":["/spaces/personal-"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rulesV2, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Apply with rules_v1 (default journal location inside stateDir) -> finalized .json.
+	rep1, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RulesPath: rulesV1})
+	if err != nil {
+		t.Fatalf("apply rules_v1: %v", err)
+	}
+	if strings.HasSuffix(rep1.JournalPath, ".pending.json") || rep1.JournalPath == "" {
+		t.Fatalf("R2-M3: expected finalized journal path, got %q", rep1.JournalPath)
+	}
+	j1Bytes, _ := os.ReadFile(rep1.JournalPath)
+	if bytes.Contains(j1Bytes, []byte("\n  \"")) {
+		t.Fatalf("R2-N1: expected compact journal JSON, got indented output")
+	}
+
+	// 2. Rollback rules_v1 -> state restored, journal remains as completed .json.
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RollbackPath: rep1.JournalPath}); err != nil {
+		t.Fatalf("rollback rules_v1: %v", err)
+	}
+
+	// 3. Re-run apply with rules_v2 (empty rules): MUST NOT replay old journal!
+	rep2, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RulesPath: rulesV2})
+	if err != nil {
+		t.Fatalf("apply rules_v2: %v", err)
+	}
+	if rep2.Replayed != nil {
+		t.Fatalf("R2-M3: completed rolled-back journal was erroneously replayed: %+v", rep2.Replayed)
+	}
+	stAfter, err := store.LoadHotReadOnly(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stAfter.SeenSessions["host-a/enkeep.ses_personal"].SessionClass; got != entry.SessionCodingAgent {
+		t.Fatalf("R2-M3: rules_v2 run leaked rules_v1 classification: got %q, want coding_agent", got)
+	}
+
+	// 4. Multiple .pending.json files in stateDir must fail non-zero and list both filenames.
+	pA := filepath.Join(dir, "session-backfill-journal-a.pending.json")
+	pB := filepath.Join(dir, "session-backfill-journal-b.pending.json")
+	_ = os.WriteFile(pA, []byte("{}"), 0o600)
+	_ = os.WriteFile(pB, []byte("{}"), 0o600)
+	_, err = RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dir, RulesPath: rulesV2})
+	if err == nil || !strings.Contains(err.Error(), "session-backfill-journal-a.pending.json") || !strings.Contains(err.Error(), "session-backfill-journal-b.pending.json") {
+		t.Fatalf("R2-M3: multiple pending journals must fail listing both names, got: %v", err)
+	}
+	_ = os.Remove(pA)
+	_ = os.Remove(pB)
+
+	// 5. R2-N2: ledger rule conflict on rollback must prevent state.SessionBackfillVersion downgrade.
+	dirC := setupBackfillCLIFixture(t)
+	jpC := filepath.Join(dirC, "jc.json")
+	if _, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dirC, JournalPath: jpC}); err != nil {
+		t.Fatal(err)
+	}
+	lsC, _ := ledger.LoadState(dirC)
+	lsC.Rules["lr-1"].HydratedWeeks = []string{"2026-W52"} // online modification creates rule conflict
+	_ = ledger.SaveState(dirC, lsC)
+	rbC, err := RunSessionBackfillCLI(SessionBackfillCLIOptions{StateDir: dirC, RollbackPath: jpC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rbC.Rollback.RulesSkippedConflict != 1 {
+		t.Fatalf("R2-N2: expected 1 rule conflict, got %+v", rbC.Rollback)
+	}
+	stC, _ := store.LoadHotReadOnly(filepath.Join(dirC, "state.json"))
+	if stC.SessionBackfillVersion != store.CurrentSessionBackfillVersion {
+		t.Fatalf("R2-N2: SessionBackfillVersion downgraded to %d despite rule conflict", stC.SessionBackfillVersion)
 	}
 }

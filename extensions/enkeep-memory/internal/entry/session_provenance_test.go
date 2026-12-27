@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Required test #4: when local session-provenance-rules.json is missing or invalid,
@@ -64,6 +65,16 @@ func TestProvenanceRulesMissingOrInvalidFailClosed(t *testing.T) {
 	}
 	if c, r := ClassifySessionStructural(SessionStructuralInput{SessionID: "h/s2", Cwd: "/custom-ws/app"}, rules); c != SessionCodingAgent || r != "dev_repo_path" {
 		t.Fatalf("custom dev repo rule = (%q, %q), want (coding_agent, dev_repo_path)", c, r)
+	}
+	// R2-N4: modifying the rules file on disk hot-reloads on the next Current() call.
+	updatedJSON := `{"version":1,"worktree_ops_path_patterns":["/custom-ops/","/hot-reloaded-ops/"],"dev_repo_path_patterns":["/custom-ws/"]}`
+	if err := os.WriteFile(rulesPath, []byte(updatedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(rulesPath, future, future)
+	if c, r := ClassifySessionStructural(SessionStructuralInput{SessionID: "h/s3", Cwd: "/hot-reloaded-ops/job"}, loader.Current()); c != SessionDispatchedTask || r != "worktree_ops_path" {
+		t.Fatalf("R2-N4: hot-reloaded rules not applied: (%q, %q)", c, r)
 	}
 }
 
@@ -141,5 +152,26 @@ func TestUnifiedEvidenceSessionProvenanceM4M5(t *testing.T) {
 	}
 	if sc := SceneTypeOfEvidenceWithHint(restoredEv, restoredHint); sc != SceneHumanSession {
 		t.Fatalf("M5: restored scene = %q, want %q", sc, SceneHumanSession)
+	}
+
+	// R2-M4: SessionMetaDev must be classified as managed/automated/excluded both with hint and with empty hint.
+	metaEv := Evidence{Source: SrcAgent, Ref: "agents/host-a/ses-meta", Day: "2026-12-20", Who: WhoSelf, Role: "user", SessionClass: SessionMetaDev, Authority: AuthDirectSelfStatement, Quote: "Meta dev quote"}
+	for name, hint := range map[string]SessionQuoteHint{
+		"empty_hint": {},
+		"meta_hint":  {SessionClass: SessionMetaDev, StickyBy: "worktree_meta_dev"},
+	} {
+		p := ResolveEvidenceSessionProvenance(metaEv, hint)
+		if !p.Managed || p.Class != SessionMetaDev {
+			t.Fatalf("R2-M4 (%s): provenance = %+v, want Managed=true Class=meta_dev", name, p)
+		}
+		if got := ClassifyOwnerQuote(metaEv, hint, ProfileDefault); got != OwnerQuoteAutomated {
+			t.Fatalf("R2-M4 (%s): ClassifyOwnerQuote = %q, want automated", name, got)
+		}
+		if !IsAutomatedOwnerQuote(metaEv, hint, ProfileDefault) || !IsExcludedOwnerQuote(metaEv, hint, ProfileDefault) {
+			t.Fatalf("R2-M4 (%s): meta_dev must be automated and excluded", name)
+		}
+		if sc := SceneTypeOfEvidenceWithHint(metaEv, hint); sc != "" {
+			t.Fatalf("R2-M4 (%s): SceneTypeOfEvidenceWithHint = %q, want empty", name, sc)
+		}
 	}
 }

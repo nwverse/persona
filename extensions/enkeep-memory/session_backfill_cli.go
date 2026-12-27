@@ -37,6 +37,13 @@ type SessionBackfillCLIReport struct {
 // sessionBackfillTestHook lets tests simulate process kills between write steps.
 var sessionBackfillTestHook func(step string) error
 
+func runBackfillHook(step string) error {
+	if sessionBackfillTestHook != nil {
+		return sessionBackfillTestHook(step)
+	}
+	return nil
+}
+
 func sessionBackfillCmd(args []string) error {
 	fs := flag.NewFlagSet("session-backfill", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "state directory holding state.json (and optional ledger-state.json)")
@@ -80,36 +87,65 @@ func applyJournalToStates(st *store.State, ls *ledger.State, path string, revers
 		rb.RulesRestored, rb.RulesAlreadyRolledBack, rb.RulesSkippedConflict, rb.RulesSkippedMissing,
 			rb.ConflictRuleIDs, rb.MissingRuleIDs = ledger.ApplyProvenanceCacheJournal(ls, journal, reverse, dryRun)
 	}
+	if !dryRun && rb.RulesSkippedConflict > 0 {
+		st.SessionBackfillVersion, st.ProvenanceCacheVersion = stVerBefore, stCacheBefore
+	}
 	stDirty := !dryRun && (rb.Restored > 0 || rb.EntriesRestored > 0 || st.SessionBackfillVersion != stVerBefore || st.ProvenanceCacheVersion != stCacheBefore)
 	lsDirty := !dryRun && ls != nil && (rb.RulesRestored > 0 || ls.ProvenanceCacheVersion != lsCacheBefore)
 	return rb, stDirty, lsDirty, nil
 }
 
-func findExistingJournal(stateDir, explicit string) string {
+func pendingJournalPath(p string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(p, ".pending.json"), ".json") + ".pending.json"
+}
+
+func finalJournalPath(p string) string {
+	if strings.HasSuffix(p, ".pending.json") {
+		return strings.TrimSuffix(p, ".pending.json") + ".json"
+	}
+	return p
+}
+
+func pathExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+func findPendingJournal(stateDir, explicit string) (string, error) {
+	cands, _ := filepath.Glob(filepath.Join(stateDir, "*.pending.json"))
 	if explicit != "" {
-		if _, err := os.Stat(explicit); err == nil {
-			return explicit
+		cands = append(cands, pendingJournalPath(explicit))
+	}
+	seen, found := map[string]bool{}, []string(nil)
+	for _, p := range cands {
+		p = filepath.Clean(p)
+		if !seen[p] && pathExists(p) {
+			seen[p], found = true, append(found, p)
 		}
-		return ""
 	}
-	if m, _ := filepath.Glob(filepath.Join(stateDir, "session-backfill-journal-*.json")); len(m) > 0 {
-		sort.Strings(m)
-		return m[len(m)-1]
+	sort.Strings(found)
+	if len(found) > 1 {
+		names := make([]string, len(found))
+		for i, p := range found {
+			names[i] = filepath.Base(p)
+		}
+		return "", fmt.Errorf("multiple pending journals found: %s", strings.Join(names, ", "))
 	}
-	return ""
+	if len(found) == 1 {
+		return found[0], nil
+	}
+	return "", nil
 }
 
 func uniqueJournalPath(stateDir, explicit string) string {
-	base := explicit
+	base := finalJournalPath(explicit)
 	if base == "" {
 		base = filepath.Join(stateDir, "session-backfill-journal-"+time.Now().UTC().Format("20060102T150405Z")+".json")
 	}
-	if _, err := os.Stat(base); err != nil {
+	free := func(p string) bool { return !pathExists(p) && !pathExists(pendingJournalPath(p)) }
+	if free(base) {
 		return base
 	}
 	ext := filepath.Ext(base)
 	for i := 2; ; i++ {
-		if cand := fmt.Sprintf("%s-%d%s", strings.TrimSuffix(base, ext), i, ext); func() bool { _, err := os.Stat(cand); return err != nil }() {
+		if cand := fmt.Sprintf("%s-%d%s", strings.TrimSuffix(base, ext), i, ext); free(cand) {
 			return cand
 		}
 	}
@@ -181,23 +217,34 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 	}
 
 	var stateDirty, ledgerDirty bool
+	var finalizePending []string
 	if opts.RollbackPath != "" {
-		rb, stD, lsD, rerr := applyJournalToStates(st, ls, opts.RollbackPath, true, opts.DryRun)
+		rbPath := opts.RollbackPath
+		if !pathExists(rbPath) && pathExists(pendingJournalPath(rbPath)) {
+			rbPath = pendingJournalPath(rbPath)
+		}
+		rb, stD, lsD, rerr := applyJournalToStates(st, ls, rbPath, true, opts.DryRun)
 		if rerr != nil {
 			return cliRep, rerr
 		}
 		cliRep.Rollback, stateDirty, ledgerDirty = &rb, stD, lsD
+		if !opts.DryRun && strings.HasSuffix(rbPath, ".pending.json") {
+			finalizePending = append(finalizePending, rbPath)
+		}
 	} else {
 		if !opts.DryRun {
-			if existing := findExistingJournal(opts.StateDir, opts.JournalPath); existing != "" {
-				rb, stD, lsD, rerr := applyJournalToStates(st, ls, existing, false, false)
+			pending, perr := findPendingJournal(opts.StateDir, opts.JournalPath)
+			if perr != nil {
+				return cliRep, perr
+			}
+			if pending != "" {
+				rb, stD, lsD, rerr := applyJournalToStates(st, ls, pending, false, false)
 				if rerr != nil {
 					return cliRep, rerr
 				}
 				stateDirty, ledgerDirty = stD, lsD
-				if stD || lsD || rb.SkippedConflict > 0 || rb.EntriesSkippedConflict > 0 || rb.RulesSkippedConflict > 0 {
-					cliRep.Replayed, cliRep.JournalPath = &rb, existing
-				}
+				finalizePending = append(finalizePending, pending)
+				cliRep.Replayed, cliRep.JournalPath = &rb, pending
 			}
 		}
 
@@ -205,7 +252,7 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 		if ls != nil {
 			lsCacheFrom = ls.ProvenanceCacheVersion
 		}
-		// DryRun operates on a detached store.Load copy (never saved), so both dry-run and apply
+		// DryRun operates on a detached store.LoadHotReadOnly copy (never saved), so both dry-run and apply
 		// execute the exact same in-memory computation and report identical real counts.
 		bfRep := store.BackfillSeenSessions(st, store.SessionBackfillOptions{
 			DryRun: false, Observations: observations, Rules: rules,
@@ -244,19 +291,19 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 			}
 			bfRep.Journal.EntryChanges, bfRep.Journal.RuleChanges = entryChanges, ruleChanges
 			store.FinalizeSessionBackfillJournal(bfRep.Journal)
-			jp := uniqueJournalPath(opts.StateDir, opts.JournalPath)
-			jraw, err := json.MarshalIndent(bfRep.Journal, "", "  ")
+			finalJP := uniqueJournalPath(opts.StateDir, opts.JournalPath)
+			pendJP := pendingJournalPath(finalJP)
+			jraw, err := json.Marshal(bfRep.Journal)
 			if err != nil {
 				return cliRep, fmt.Errorf("marshal journal: %w", err)
 			}
-			if err := writeFileAtomic0600(jp, append(jraw, '\n')); err != nil {
+			if err := writeFileAtomic0600(pendJP, append(jraw, '\n')); err != nil {
 				return cliRep, fmt.Errorf("write journal: %w", err)
 			}
-			cliRep.JournalPath = jp
-			if sessionBackfillTestHook != nil {
-				if err := sessionBackfillTestHook("after_journal"); err != nil {
-					return cliRep, err
-				}
+			finalizePending = append(finalizePending, pendJP)
+			cliRep.JournalPath = finalJP
+			if err := runBackfillHook("after_journal"); err != nil {
+				return cliRep, err
 			}
 		}
 	}
@@ -265,15 +312,28 @@ func RunSessionBackfillCLI(opts SessionBackfillCLIOptions) (SessionBackfillCLIRe
 		if err := stStore.Save(); err != nil {
 			return cliRep, fmt.Errorf("save state: %w", err)
 		}
-		if sessionBackfillTestHook != nil {
-			if err := sessionBackfillTestHook("after_state"); err != nil {
-				return cliRep, err
-			}
+		if err := runBackfillHook("after_state"); err != nil {
+			return cliRep, err
 		}
 	}
 	if ledgerDirty {
 		if err := ledger.SaveState(opts.StateDir, ls); err != nil {
 			return cliRep, fmt.Errorf("save ledger state: %w", err)
+		}
+	}
+	if !opts.DryRun && len(finalizePending) > 0 {
+		if err := runBackfillHook("after_ledger"); err != nil {
+			return cliRep, err
+		}
+		for _, p := range finalizePending {
+			dst := finalJournalPath(p)
+			if pathExists(dst) {
+				dst = uniqueJournalPath("", dst)
+			}
+			if err := os.Rename(p, dst); err != nil {
+				return cliRep, fmt.Errorf("finalize journal: %w", err)
+			}
+			cliRep.JournalPath = dst
 		}
 	}
 

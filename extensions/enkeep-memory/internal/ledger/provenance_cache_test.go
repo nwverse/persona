@@ -154,4 +154,30 @@ func TestSelectiveLedgerRecomputeMergedIntoAndPreservationM1(t *testing.T) {
 	if miss != 1 || !slices.Equal(missIDs, []string{"r-merged"}) {
 		t.Fatalf("missing rule rollback = (%d, %v), want (1, [r-merged])", miss, missIDs)
 	}
+
+	// R2-N2: @-suffixed ev.Ref matches changedSessions; retired MergedInto targeting cold/missing
+	// entry preserves original rule provenance instead of zeroing.
+	st.Entries["leaf-at"] = &entry.Entry{
+		ID: "leaf-at", Facet: entry.Judgement, Grain: entry.Action, Status: entry.Stable,
+		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/ses-changed@m1", Day: "2026-12-02", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman}},
+	}
+	st.Entries["cls-cold-merge"] = &entry.Entry{
+		ID: "cls-cold-merge", Facet: entry.Judgement, Grain: entry.Class, Status: entry.Retired, MergedInto: "cold-target-not-in-hot",
+	}
+	ls2 := NewState()
+	ls2.Rules["r-at"] = &LedgerRule{
+		ID: "r-at", Kind: KindRule, Status: StatusActive, Text: "At suffix rule",
+		EvidenceIDs: []string{"leaf-at"}, HydratedWeeks: []string{"2026-W49"}, HydratedSceneTypes: []string{entry.SceneHumanSession},
+	}
+	ls2.Rules["r-cold-merge"] = &LedgerRule{
+		ID: "r-cold-merge", Kind: KindRule, Status: StatusActive, Text: "Cold merge target rule",
+		EvidenceIDs: []string{"leaf-at", "cls-cold-merge"}, HydratedWeeks: []string{"2026-W40"}, HydratedSceneTypes: []string{entry.SceneAssistantChat},
+	}
+	rep2, _ := RecomputeProvenanceCacheForSessions(ls2, st, changed, map[string]bool{})
+	if len(ls2.Rules["r-at"].HydratedWeeks) != 0 {
+		t.Fatalf("R2-N2: @-suffixed ev.Ref did not trigger rule recompute: %v", ls2.Rules["r-at"].HydratedWeeks)
+	}
+	if !slices.Equal(ls2.Rules["r-cold-merge"].HydratedWeeks, []string{"2026-W40"}) || !slices.Contains(rep2.PreservedUnresolvableIDs, "r-cold-merge") {
+		t.Fatalf("R2-N2: cold MergedInto target was zeroed instead of preserved: weeks=%v preserved=%v", ls2.Rules["r-cold-merge"].HydratedWeeks, rep2.PreservedUnresolvableIDs)
+	}
 }

@@ -142,7 +142,7 @@ type lazyEvidenceMeta struct {
 	allReported    bool   // true when len(ev) > 0 and every row is Reported or AuthReportedByOther
 }
 
-func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence) lazyEvidenceMeta {
+func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence, lookup entry.SessionHintLookup) lazyEvidenceMeta {
 	meta := lazyEvidenceMeta{
 		ptr:            e,
 		count:          len(ev),
@@ -175,7 +175,7 @@ func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence) lazyEvidenceMeta 
 		if entry.IsDirectSelfAuthorityEvidence(row) {
 			meta.flags |= lazyEvHasDirectSelfAuth
 		}
-		if !entry.IsUntrustedAgentEvidence(row) {
+		if !entry.IsUntrustedAgentEvidenceWithHint(row, entry.LookupSessionHint(lookup, row.Ref)) {
 			allUntrusted = false
 		}
 		if entry.IsDirectSelfCorrectionEvidence(row) {
@@ -1700,24 +1700,15 @@ func (s *State) EntryScore(e *entry.Entry) int {
 	return entry.Score(e)
 }
 
-// EntryIsUntrustedAgentOnly reports entry.IsUntrustedAgentOnly(e) respecting SeenSessions QuoteHints.
+// EntryIsUntrustedAgentOnly reports entry.IsUntrustedAgentOnly(e) in O(1) without reading disk.
+// For lazy entries, lazyEvAllUntrustedAgent is precomputed with QuoteHintLookup when evLazy is built
+// or dehydrated; mid-run session class changes take effect on the next evLazy build/dehydration.
 func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 	if e == nil {
 		return false
 	}
 	if s != nil {
 		if meta, lazy := entryIsLazy(e, s.evLazy); lazy {
-			if meta.flags&lazyEvAllS3S4 != 0 && len(s.SeenSessions) > 0 {
-				evs := s.EntryEvidence(e)
-				allUntrusted := len(evs) > 0
-				for _, ev := range evs {
-					if !entry.IsUntrustedAgentEvidenceWithHint(ev, s.QuoteHint(ev.Ref)) {
-						allUntrusted = false
-						break
-					}
-				}
-				return entry.IsUntrustedAgentOnlyWithFlag(e, len(evs) > 0, allUntrusted)
-			}
 			return entry.IsUntrustedAgentOnlyWithFlag(e, meta.count > 0, meta.flags&lazyEvAllUntrustedAgent != 0)
 		}
 		return entry.IsUntrustedAgentOnlyWithLookup(e, s.QuoteHintLookup())

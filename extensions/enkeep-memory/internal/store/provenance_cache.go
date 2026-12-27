@@ -47,9 +47,6 @@ func (s *Store) EnsureProvenanceCacheLocked() ProvenanceCacheReport {
 	if s == nil || s.S == nil {
 		return ProvenanceCacheReport{Skipped: true}
 	}
-	if s.S.ProvenanceCacheVersion >= CurrentProvenanceCacheVersion {
-		return ProvenanceCacheReport{Skipped: true, VersionFrom: s.S.ProvenanceCacheVersion, VersionTo: s.S.ProvenanceCacheVersion}
-	}
 	rep, _, _ := ensureProvenanceCacheWithMutator(s.S, false, func(id string) *entry.Entry { return s.MutateEntry(id) }, nil)
 	return rep
 }
@@ -73,14 +70,6 @@ func applyEntryProvenanceJSON(e *entry.Entry, raw json.RawMessage) {
 	}
 }
 
-func refInSessions(ref string, changed map[string]bool) bool {
-	r := strings.TrimSpace(ref)
-	if at := strings.LastIndexByte(r, '@'); at >= 0 {
-		r = r[:at]
-	}
-	return strings.HasPrefix(r, "agents/") && changed[strings.TrimPrefix(r, "agents/")]
-}
-
 func AffectedEntriesForSessions(st *State, changed map[string]bool) map[string]bool {
 	affected := map[string]bool{}
 	if st == nil || len(changed) == 0 {
@@ -90,21 +79,17 @@ func AffectedEntriesForSessions(st *State, changed map[string]bool) map[string]b
 		if e == nil {
 			continue
 		}
-		for _, ev := range st.EntryEvidence(e) {
-			if refInSessions(ev.Ref, changed) {
-				affected[id] = true
-				break
-			}
+		if slices.ContainsFunc(st.EntryEvidence(e), func(ev entry.Evidence) bool { return changed[SeenSessionKeyFromRef(ev.Ref)] }) {
+			affected[id] = true
+			continue
 		}
-		if !affected[id] {
-			if ms := st.MemberSummaryOf(e); ms != nil {
-				if raw, err := json.Marshal(ms); err == nil {
-					s := string(raw)
-					for sid := range changed {
-						if strings.Contains(s, "agents/"+sid) {
-							affected[id] = true
-							break
-						}
+		if ms := st.MemberSummaryOf(e); ms != nil {
+			if raw, err := json.Marshal(ms); err == nil {
+				s := string(raw)
+				for sid := range changed {
+					if strings.Contains(s, "agents/"+sid) {
+						affected[id] = true
+						break
 					}
 				}
 			}
@@ -116,11 +101,8 @@ func AffectedEntriesForSessions(st *State, changed map[string]bool) map[string]b
 			if e == nil || affected[id] {
 				continue
 			}
-			for _, refID := range slices.Concat(e.Members, e.Counters, []string{e.MergedInto}) {
-				if refID != "" && affected[refID] {
-					affected[id], added = true, true
-					break
-				}
+			if slices.ContainsFunc(slices.Concat(e.Members, e.Counters, []string{e.MergedInto}), func(r string) bool { return r != "" && affected[r] }) {
+				affected[id], added = true, true
 			}
 		}
 		if !added {
@@ -200,6 +182,42 @@ func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id stri
 		}
 	}
 
+	targetOf := func(id string, e *entry.Entry) *entry.Entry {
+		if mutate != nil {
+			return mutate(id)
+		}
+		return e
+	}
+	recomputed := make(map[string]bool, len(ids))
+	var collectMember func(mid string, probe *entry.Entry, seen map[string]bool) bool
+	collectMember = func(mid string, probe *entry.Entry, seen map[string]bool) bool {
+		if mid == "" || seen[mid] {
+			return false
+		}
+		seen[mid] = true
+		m := resolveMemberEntry(lookup, mid)
+		if m == nil {
+			return true
+		}
+		if recomputed[m.ID] && st.Entries[m.ID] == m && len(m.Members) > 0 {
+			mw, ms := st.EntryObservedProvenance(m)
+			probe.ObservedUserWeeks = mergeUniqueSorted(probe.ObservedUserWeeks, mw)
+			probe.ObservedSceneTypes = mergeUniqueSorted(probe.ObservedSceneTypes, ms)
+			return false
+		}
+		mEv := st.EntryEvidence(m)
+		entry.AccumulateObservedProvenance(probe, mEv, hints)
+		unresolvable := false
+		for _, sub := range m.Members {
+			unresolvable = collectMember(sub, probe, seen) || unresolvable
+		}
+		if len(mEv) == 0 && len(m.Members) == 0 {
+			mw, ms := st.EntryObservedProvenance(m)
+			return len(mw) > 0 || len(ms) > 0
+		}
+		return unresolvable
+	}
+
 	hasSummary := false
 	for _, id := range ids {
 		e := st.Entries[id]
@@ -217,19 +235,11 @@ func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id stri
 		probe := &entry.Entry{}
 		entry.AccumulateObservedProvenance(probe, ownEv, hints)
 		missingMember := false
+		seenMembers := map[string]bool{id: true}
 		for _, mid := range e.Members {
-			if mid == "" {
-				continue
-			}
-			m := resolveMemberEntry(lookup, mid)
-			if m == nil {
+			if collectMember(mid, probe, seenMembers) {
 				missingMember = true
-				continue
 			}
-			entry.AccumulateObservedProvenance(probe, st.EntryEvidence(m), hints)
-			mw, ms := st.EntryObservedProvenance(m)
-			probe.ObservedUserWeeks = mergeUniqueSorted(probe.ObservedUserWeeks, mw)
-			probe.ObservedSceneTypes = mergeUniqueSorted(probe.ObservedSceneTypes, ms)
 		}
 		sort.Strings(probe.ObservedUserWeeks)
 		sort.Strings(probe.ObservedSceneTypes)
@@ -237,12 +247,10 @@ func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id stri
 			rep.PreservedUnresolvableIDs = append(rep.PreservedUnresolvableIDs, id)
 			continue
 		}
+		recomputed[id] = true
 		if !slices.Equal(oldWeeks, probe.ObservedUserWeeks) || !slices.Equal(oldScenes, probe.ObservedSceneTypes) {
 			recordBefore(id, e)
-			target := e
-			if mutate != nil {
-				target = mutate(id)
-			}
+			target := targetOf(id, e)
 			target.ObservedUserWeeks, target.ObservedSceneTypes = probe.ObservedUserWeeks, probe.ObservedSceneTypes
 			rep.EntriesUpdated++
 			rep.WeeksRemoved += countRemovedStrings(oldWeeks, probe.ObservedUserWeeks)
@@ -269,10 +277,7 @@ func ensureProvenanceCacheWithMutator(st *State, force bool, mutate func(id stri
 				continue
 			}
 			recordBefore(id, e)
-			target := e
-			if mutate != nil {
-				target = mutate(id)
-			}
+			target := targetOf(id, e)
 			if st.coldStore != nil || allSummaryMembersResolvable(lookup, e) {
 				if ms := buildEntryMemberSummaryWith(st, hot, e, getAllMerges, lookup); ms != nil && !ms.IsEmpty() {
 					internMemberSummary(ms)
@@ -328,17 +333,10 @@ func allSummaryMembersResolvable(lookup func(string) *entry.Entry, root *entry.E
 }
 
 func isAutomatedSummaryRef(st *State, ref string) bool {
-	if ref = strings.TrimSpace(ref); ref == "" {
+	if SeenSessionKeyFromRef(ref) == "" {
 		return false
 	}
-	if at := strings.LastIndexByte(ref, '@'); at >= 0 {
-		ref = ref[:at]
-	}
-	ev := entry.Evidence{Ref: ref}
-	if strings.HasPrefix(ref, "agents/") {
-		ev.Source = entry.SrcAgent
-	}
-	p := entry.ResolveEvidenceSessionProvenance(ev, st.QuoteHint(ref))
+	p := entry.ResolveEvidenceSessionProvenance(entry.Evidence{Source: entry.SrcAgent, Ref: ref}, st.QuoteHint(ref))
 	return p.Managed || p.Unverified
 }
 
