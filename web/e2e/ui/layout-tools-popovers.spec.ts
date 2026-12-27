@@ -186,7 +186,10 @@ test.describe("Interface Layout tools menu popovers and dialogs", () => {
       await page.getByTestId("uil-history-trigger").click();
 
       const popover = page.getByTestId("uil-history-popover");
+      const restoreBtn = popover.locator("[data-history-restore]").first();
       await expect(popover).toBeVisible();
+      await expect(popover.locator(".uil-history-list")).toBeVisible();
+      await expect(restoreBtn).toBeVisible();
       await maybeSaveShot(page, `history-${c.label}`);
 
       const metrics = await popover.evaluate((el) => {
@@ -221,7 +224,6 @@ test.describe("Interface Layout tools menu popovers and dialogs", () => {
       expect(metrics.listTop, `${c.label}: history list must sit below header`).not.toBeNull();
       expect(metrics.listTop!).toBeGreaterThanOrEqual(metrics.headerBottom! - 2);
 
-      const restoreBtn = popover.locator("[data-history-restore]").first();
       await expectInsideViewport(restoreBtn);
       expect(metrics.hitMatchesButton, `${c.label}: Restore button center must be unobstructed and hit-testable`).toBe(true);
 
