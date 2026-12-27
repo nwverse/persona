@@ -4,12 +4,16 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -124,5 +128,181 @@ func BenchmarkSaveInbox(b *testing.B) {
 				s.saveInbox(ctx, items)
 			}
 		})
+	}
+}
+
+// Moving an item of the history back while its source's data is being deleted waits for the deletion and finds nothing:
+// a row read before the deletion ended would come back to life in memory, and the next save would store it again.
+func TestInboxHistoryDoesNotComeBackFromASourceBeingDeleted(t *testing.T) {
+	st, old := newInboxMemStore(), time.Now().Add(-20*24*time.Hour)
+	raw, _ := json.Marshal(&InboxItem{ID: "example:old", Source: "example", UpdatedAt: old, DoneAt: &old, DoneBy: "user"})
+	if err := st.PutInboxItem(t.Context(), "example:old", raw, old, &old); err != nil {
+		t.Fatal(err)
+	}
+	var s *Service
+	restored := make(chan struct{})
+	over := &inboxOver{inboxMemStore: st, deleteInboxSource: func(ctx context.Context, source string, ids []string) ([]string, error) {
+		go func() {
+			defer close(restored)
+			s.restoreInbox(context.WithoutCancel(ctx), []string{"example:old"})
+		}()
+		select {
+		case <-restored:
+			t.Error("the history was read back in the middle of the deletion")
+		case <-time.After(100 * time.Millisecond): // it waits
+		}
+		return st.DeleteInboxSource(ctx, source, ids)
+	}}
+	s = New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return over }, Logf: testLogf(t)})
+	if err := s.inboxReady(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.InboxForget(t.Context(), "example"); err != nil || n != 1 {
+		t.Fatalf("forget: %d %v", n, err)
+	}
+	<-restored
+	if it, ok := s.inboxItemCopy("example:old"); ok || st.rows["example:old"] != nil {
+		t.Fatalf("a deleted item came back: %+v, stored %s", it, st.rows["example:old"])
+	}
+}
+
+// Once the database refuses a manager that lost the writer lease, what it changes is given back, announced to nobody and
+// tells no conversation, and the row stays the new writer's.
+func TestInboxSaveAfterTheWriterLeaseIsLost(t *testing.T) {
+	ctx, database := t.Context(), managerDB(t)
+	mine, err := database.AcquireManagerWriterLease(ctx, "leaving", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database.SetWriterLease(mine)
+	database.SetWriterFenceMode(db.WriterFenceModeEnforce) // the default only counts such a write
+	f, in, st := newFakeHub().withMachine(), newFakeInbox(), repositorystore.New(database)
+	f.inbox = in
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
+	h := &inboxHub{Service: s, f: f, in: in}
+	if err := s.inboxReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitNeedsYouIdle(t, s)
+	it := filingItem(h, "item")
+	filingConversation(h, it, "filing-session")
+	it.Agent.Pending, it.Agent.Wake = nil, false // it is owed nothing
+	if failed := s.saveInbox(ctx, []*InboxItem{it}); len(failed) != 0 {
+		t.Fatalf("save with the lease: %v", failed)
+	}
+	row := func() (raw string) {
+		if err := database.InboxItems(ctx, time.Time{}, func(b []byte) error { raw = string(b); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	before, stored, told := stateOf(h, it), row(), len(in.changes())
+	if _, err := database.TakeoverManagerWriterLease(ctx, "arriving", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.setInboxDone(ctx, it.ID, true, false); err != errInboxNotPersisted {
+		t.Errorf("filing without the lease: %v", err)
+	}
+	s.inbox.mu.Lock()
+	w := beginWrite(it)
+	it.Title = "Changed"
+	s.inbox.settle(w)
+	s.inbox.mu.Unlock()
+	if failed := s.saveWrites(ctx, []*inboxWrite{w}, "a change"); !failed[it.ID] || !w.undone {
+		t.Errorf("a change without the lease: failed %v, undone %v", failed, w.undone)
+	}
+	s.deliverNotes(ctx, it)
+	if got := stateOf(h, it); got != before || row() != stored || changedAfter(h, told, it.ID) || len(f.sentToAgents()) != 0 {
+		t.Errorf("without the lease:\nitem   %s\nbefore %s\nrow    %s\nbefore %s\nannounced %v, told %v", got, before, row(), stored,
+			changedAfter(h, told, it.ID), f.sentToAgents())
+	}
+}
+
+// Changes, filings whose rows fail now and then, and rounds that move the same items: whatever order they come in,
+// memory ends as the rows are, and no failed filing leaves its mark.
+func TestInboxSavesFilingsAndRoundsInterleave(t *testing.T) {
+	const threads, turns = 3, 60
+	now := time.Now().Add(-time.Hour)
+	at := func(i, n int) connector.InboxThing {
+		x := thing(fmt.Sprintf("m%d", n), now.Add(time.Duration(n)*time.Second))
+		x.Thread, x.Tier = fmt.Sprintf("example-org/example-repo#%d", i), TierFYI
+		return x
+	}
+	first := make([]connector.InboxThing, threads)
+	for i := range first {
+		first[i] = at(i, 0)
+	}
+	h, st, c := roundHub(t, false, first...)
+	h.round(t, roundPoll)
+	items := make([]*InboxItem, threads)
+	for i := range items {
+		items[i] = itemOf(h, "example", first[i].Thread)
+	}
+	type failing struct{}
+	inner := st.inboxBatchMemStore.inboxMemStore
+	over := &inboxOver{inboxMemStore: inner, putInboxItem: func(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error {
+		if ctx.Value(failing{}) != nil {
+			return errMuteStoreDown
+		}
+		return inner.PutInboxItem(ctx, id, data, updatedAt, doneAt)
+	}}
+	h.Service.setStore(func() Store { return over })
+	var all sync.WaitGroup
+	all.Go(func() {
+		for n := range turns {
+			it := items[n%threads]
+			h.Service.inbox.mu.Lock()
+			w := beginWrite(it)
+			it.Summary = fmt.Sprintf("changed %d", n)
+			h.Service.inbox.settle(w)
+			h.Service.inbox.mu.Unlock()
+			h.Service.saveWrites(t.Context(), []*inboxWrite{w}, "a change")
+		}
+	})
+	all.Go(func() {
+		for n := range turns {
+			ctx := t.Context()
+			if n%2 == 1 {
+				ctx = context.WithValue(ctx, failing{}, true)
+			}
+			_, err := h.Service.setInboxDone(ctx, items[n%threads].ID, true, false)
+			if (err != nil) != (n%2 == 1) {
+				t.Errorf("filing %d: %v", n, err)
+			}
+			if _, err := h.Service.setInboxDone(t.Context(), items[n%threads].ID, false, false); err != nil {
+				t.Errorf("reopening %d: %v", n, err)
+			}
+		}
+	})
+	all.Go(func() {
+		for n := range turns {
+			things := make([]connector.InboxThing, threads)
+			for i := range things {
+				things[i] = at(i, n+1)
+			}
+			c.things = things
+			h.round(t, roundPoll)
+		}
+	})
+	all.Wait()
+	WaitInbox(h.Service)
+	live := map[string]string{}
+	h.Service.inbox.mu.Lock()
+	for id, it := range h.Service.inbox.items {
+		live[id] = string(mustJSON(it))
+		if h.Service.inbox.filing[id] != nil {
+			t.Errorf("%s still has a filing under way", id)
+		}
+	}
+	h.Service.inbox.mu.Unlock()
+	inner.imu.Lock()
+	defer inner.imu.Unlock()
+	if len(inner.rows) != len(live) || len(live) < threads {
+		t.Errorf("%d rows, %d items", len(inner.rows), len(live))
+	}
+	for id, raw := range live {
+		if string(inner.rows[id]) != raw {
+			t.Errorf("%s\nmemory %s\nrow    %s", id, raw, inner.rows[id])
+		}
 	}
 }
