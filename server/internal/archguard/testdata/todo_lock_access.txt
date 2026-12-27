@@ -8,6 +8,10 @@
 # (run from server/). That drops the entries that are gone. It never adds one: a new direct locker is growth the guard
 # rejects, not a line to bless.
 #
+# The merge-base check compares only the total number of lines, not each name. When a function is renamed, its receiver
+# changes, or the same lock use moves to another function, rename that line to the new function name by hand; the count
+# must stay at or below the merge-base count. A genuinely new locker adds a line and is rejected.
+#
 # Reduce the list by moving each lock/unlock into a todoBook or todo-owner operation that takes mu itself, then delete
 # the function's line. The end state is one owner for the todo book and its lock; direct lockers outside that owner are
 # the sites that owner cannot order. Reflection/unsafe field access and locking inside subpackages are not visible to

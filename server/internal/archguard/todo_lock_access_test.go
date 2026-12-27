@@ -34,8 +34,13 @@ import (
 //     but the subpackage's own locking is outside the assistant root package this guard scans;
 //   - _test.go files, which take the lock as test setup rather than product behavior (the relay guard excludes them too).
 //
+// The list is exact against the code: an unlisted locker and a stale entry are each reported by name. Against the merge
+// base it compares only the total count, as the relay guard does: a function rename, a receiver change or the lock moving
+// to another function keeps the count, so the list may carry the new name as long as its number of entries does not grow.
+//
 // TODO_LOCK_ACCESS_UPDATE=1 removes the accesses that are gone from the list. It never adds one: a new locker is a new
-// operation to fold away, not a line to bless.
+// operation to fold away, not a line to bless. When a function is renamed or the lock moves, edit that line to the new
+// function name by hand; the count must not rise.
 const (
 	todoLockList   = "todo_lock_access.txt"
 	todoLockUpdate = "TODO_LOCK_ACCESS_UPDATE"
@@ -100,18 +105,9 @@ func parseTodoLockAccess(text string) (listed []string, problems []string) {
 	return listed, problems
 }
 
-// todoLockGrowth is the listed accesses absent from the merge-base list: the entries the list added.
-func todoLockGrowth(listed, base []string) []string {
-	var added []string
-	for _, access := range listed {
-		if _, ok := slices.BinarySearch(base, access); !ok {
-			added = append(added, access)
-		}
-	}
-	return added
-}
-
-// judgeTodoLockAccess holds the accesses there are to the list, and the list to the one at the merge base (nil without one).
+// judgeTodoLockAccess holds the accesses there are to the list, and the list's size to the one at the merge base
+// (nil without one). The two per-entry checks are exact; the base check compares only the total count, like the relay
+// guard, so a rename or a lock moving to another function keeps the count and passes once the list carries the new name.
 func judgeTodoLockAccess(now, listed, base []string) (failures []string) {
 	for _, access := range now {
 		if _, ok := slices.BinarySearch(listed, access); !ok {
@@ -123,10 +119,8 @@ func judgeTodoLockAccess(now, listed, base []string) (failures []string) {
 			failures = append(failures, "is listed and takes the lock no more, take it off: "+access)
 		}
 	}
-	if base != nil {
-		for _, access := range todoLockGrowth(listed, base) {
-			failures = append(failures, "adds a todo-lock access the merge base did not list: "+access)
-		}
+	if base != nil && len(listed) > len(base) {
+		failures = append(failures, fmt.Sprintf("testdata/%s lists %d functions, %d at the merge base: the count only gets fewer", todoLockList, len(listed), len(base)))
 	}
 	return failures
 }
@@ -197,7 +191,8 @@ func TestTodoLockAccess(t *testing.T) {
 	}
 	for _, failure := range slices.Concat(problems, judgeTodoLockAccess(now, allowed, base)) {
 		t.Error(guardDiagnostic(t.Name(), failure+". WHY "+todoLockWhy,
-			"fold the lock into a todoBook or todo-owner operation that takes mu itself, then remove the function from testdata/"+todoLockList))
+			"fold the lock into a todoBook or todo-owner operation that takes mu itself and remove the function from testdata/"+todoLockList+
+				"; if the function was renamed or the lock moved, rename its line to the new function and keep the total count at or below the merge base"))
 	}
 	t.Logf("%d functions take the todo book lock, %d accesses", strings.Count(formatRelayAccess(now), "\n"), len(now))
 }
@@ -279,7 +274,8 @@ func TestTodoLockAccessListOnlyShrinks(t *testing.T) {
 		{"one gone, still listed", "g: mu", "f: mu\ng: mu", base, 1},
 		{"another function", "f: mu\ng: mu\nh: mu", "f: mu\ng: mu", base, 1},
 		{"listed grows past the merge base", "f: mu\ng: mu\nh: mu", "f: mu\ng: mu\nh: mu", base, 1},
-		{"listed replaces a base entry", "f: mu\nh: mu", "f: mu\nh: mu", base, 1},
+		// A rename or a lock moving to another function keeps the count: the list carries the new name and passes.
+		{"renamed or moved, same count", "f: mu\nh: mu", "f: mu\nh: mu", base, 0},
 		{"base absent, exact match", "f: mu", "f: mu", nil, 0},
 	} {
 		if got := judgeTodoLockAccess(list(tc.now), list(tc.listed), tc.base); len(got) != tc.failures {
