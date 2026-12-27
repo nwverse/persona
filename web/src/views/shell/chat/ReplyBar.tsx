@@ -845,43 +845,32 @@ export function SideBarExtraButton({
   if (id === "core/message.rewind-code") {
     if (!canRewindCode || !rewind || !messageId) return null;
     const checkpoint = chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null;
+    const usesDialog = Boolean(checkpoint && rewind.checkpointPreview);
     const label = checkpoint ? t("rewind.code_checkpoint_and_conversation") : t("rewind.code_and_conversation");
-    if (checkpoint && rewind.checkpointPreview) {
-      return (
-        // projected code-rewind shortcut opening checkpoint diff preview dialog
+    return (
+      <>
+        {/* projected code-rewind shortcut with confirmation dialog or popover */}
         <button
           type="button"
           data-ui-placement={id}
           aria-label={label}
           title={rewindBlockText || label}
+          aria-haspopup={usesDialog ? "dialog" : "menu"}
+          aria-expanded={usesDialog ? undefined : Boolean(confirmAnchor)}
           disabled={Boolean(rewindBlockText)}
-          onClick={() => {
-            countUse("core/message.rewind-code");
-            rewind.checkpointPreview?.(messageId, rewindText, checkpoint);
+          onClick={(e) => {
+            if (checkpoint && rewind.checkpointPreview) {
+              countUse("core/message.rewind-code");
+              rewind.checkpointPreview(messageId, rewindText, checkpoint);
+              return;
+            }
+            setConfirmAnchor(confirmAnchor ? null : e.currentTarget);
           }}
           className="flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-red disabled:opacity-50"
         >
           <Icon name="undo" size={14} />
         </button>
-      );
-    }
-    return (
-      <>
-        {/* projected code-rewind shortcut with confirmation popover */}
-        <button
-          type="button"
-          data-ui-placement={id}
-          aria-label={label}
-          title={rewindBlockText || label}
-          aria-haspopup="menu"
-          aria-expanded={Boolean(confirmAnchor)}
-          disabled={Boolean(rewindBlockText)}
-          onClick={(e) => setConfirmAnchor(confirmAnchor ? null : e.currentTarget)}
-          className="flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-red disabled:opacity-50"
-        >
-          <Icon name="undo" size={14} />
-        </button>
-        {confirmAnchor && (
+        {!usesDialog && confirmAnchor && (
           // confirmation menu for destructive projected code rewind
           <Menu
             anchor={confirmAnchor}
