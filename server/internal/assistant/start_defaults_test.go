@@ -1099,33 +1099,62 @@ func TestStartDefaultsRefusedDefaultGoalLeavesNoNote(t *testing.T) {
 	}
 }
 
-func TestCodexTerminalFallbackPublishedBeforeStart(t *testing.T) {
-	ctx := context.Background()
-	s, f := defaultsHub(t)
-	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-	task := defaultsTask()
-	task.Launcher, task.Effort, task.Permission, task.TodoID = "cx", "high", "default", "todo_effort"
-	putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "owner"}})
-
-	var checked bool
-	f.onStart = func(f *fakeHub, params map[string]any) {
-		if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
-			f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
-			return
+// assertNoFeedNotice fails when a start wrote a line of its own into one of the conversations.
+func assertNoFeedNotice(t *testing.T, s *Service, conversations ...string) {
+	t.Helper()
+	for _, conv := range conversations {
+		items, err := s.rawFeed(t.Context(), conv, time.Time{})
+		if err != nil {
+			t.Fatal(err)
 		}
-		f.failStart = nil
-		// The fake node holds its mutex while invoking onStart.
-		if params["codex_effort_fallback"] != proto.CodexFallbackAnnounced || !slices.Contains(f.events, "assistant_feed") {
-			t.Error("missing pre-start feed event")
+		if i := slices.IndexFunc(items, func(it FeedItem) bool { return it.Kind == feedNotice }); i >= 0 {
+			t.Fatalf("%s: unexpected feed notice: %+v", conv, items[i])
 		}
+	}
+}
 
-		checked = true
-	}
-	if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
-		t.Fatal(err)
-	}
-	if !checked || len(startsOf(f)) != 2 {
-		t.Fatal("expected one preflight refusal followed by the announced start")
+// The terminal fallback is said once on the task that can ask for approval, never in a conversation.
+func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
+	for _, tc := range []struct {
+		permission string
+		readonly   bool
+		starts     int
+		noted      bool
+	}{
+		{permission: "default", starts: 2, noted: true},
+		{permission: "plan", starts: 1},
+		{permission: "plan", readonly: true, starts: 1},
+	} {
+		t.Run(fmt.Sprintf("%s readonly=%v", tc.permission, tc.readonly), func(t *testing.T) {
+			s, f := defaultsHub(t)
+			f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
+			task := defaultsTask()
+			task.Launcher, task.Effort, task.Permission, task.Readonly, task.TodoID = "cx", "high", tc.permission, tc.readonly, "todo_effort"
+			putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
+			f.onStart = func(f *fakeHub, params map[string]any) {
+				f.failStart = nil
+				if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
+					f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
+				}
+			}
+			// The second start is a retry of the same task: it adds no second note.
+			for range 2 {
+				if _, _, err := s.startTaskAgent(t.Context(), &task, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if starts := startsOf(f); len(starts) != 2*tc.starts {
+				t.Fatalf("got %d starts, want %d: %v", len(starts), 2*tc.starts, starts)
+			}
+			want := 0
+			if tc.noted {
+				want = 1
+			}
+			if got := strings.Count(task.Why, i18n.T(s.lang(t.Context()), codexRouteNoticeKey)); got != want {
+				t.Fatalf("task notes the terminal %d times, want %d: %q", got, want, task.Why)
+			}
+			assertNoFeedNotice(t, s, "owner", "supervisor")
+		})
 	}
 }
 
@@ -1151,17 +1180,7 @@ func TestCodexTerminalFallbackBypassPermissionsSkipsNotice(t *testing.T) {
 		if len(starts) != 1 || starts[0]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
 			t.Fatalf("expected single announced start under bypassPermissions, got %v", starts)
 		}
-		for _, conv := range []string{"owner", "supervisor"} {
-			items, err := s.rawFeed(ctx, conv, time.Time{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, item := range items {
-				if item.Kind == feedNotice {
-					t.Fatalf("%s: unexpected feed notice under bypassPermissions: %+v", conv, item)
-				}
-			}
-		}
+		assertNoFeedNotice(t, s, "owner", "supervisor")
 	})
 
 	t.Run("agent_start", func(t *testing.T) {
@@ -1183,63 +1202,8 @@ func TestCodexTerminalFallbackBypassPermissionsSkipsNotice(t *testing.T) {
 		if len(starts) != 1 || starts[0]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
 			t.Fatalf("expected single announced start under bypassPermissions, got %v", starts)
 		}
-		items, err := s.rawFeed(ctx, "owner", time.Time{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, item := range items {
-			if item.Kind == feedNotice {
-				t.Fatalf("unexpected feed notice under bypassPermissions: %+v", item)
-			}
-		}
+		assertNoFeedNotice(t, s, "owner")
 	})
-}
-
-func TestCodexTerminalFallbackNoticeDeduplicatedPerConversationAndTodo(t *testing.T) {
-	ctx := t.Context()
-	s, _ := newTaskService(t)
-	at := time.Now().UTC().Add(-time.Minute)
-	todo := Todo{
-		ID: "todo_dedup", Origin: "task_owner", CreatedAt: at, UpdatedAt: at,
-		Supervision: &Supervision{Supervisor: "task_supervisor"},
-	}
-	putTodo(s, todo)
-
-	runStart := func() {
-		t.Helper()
-		params := map[string]any{"effort": "high", "permission_mode": "default"}
-		calls := 0
-		err := s.startWithCodexRouteNotice(ctx, todo.ID, "codex", params, func() error {
-			calls++
-			if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
-				return &rpc.Error{Code: proto.CodeCodexEffortTerminal}
-			}
-			return nil
-		})
-		if err != nil || calls != 2 {
-			t.Fatalf("calls=%d err=%v", calls, err)
-		}
-	}
-
-	// Simulate an initial start followed by a retry/continuation on the same todo.
-	runStart()
-	runStart()
-
-	for _, conv := range []string{"task_owner", "task_supervisor"} {
-		items, err := s.rawFeed(ctx, conv, time.Time{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var notices []FeedItem
-		for _, item := range items {
-			if item.Kind == feedNotice && item.Ref == todo.ID {
-				notices = append(notices, item)
-			}
-		}
-		if len(notices) != 1 {
-			t.Fatalf("%s: expected 1 deduplicated codex notice, got %d (%+v)", conv, len(notices), notices)
-		}
-	}
 }
 
 func TestAgentStartCodexFallbackKeepsPlacement(t *testing.T) {
@@ -1251,11 +1215,15 @@ func TestAgentStartCodexFallbackKeepsPlacement(t *testing.T) {
 			f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
 		}
 	}
-	_, err := s.runTool(t.Context(), "server", "owner", "agent_start", json.RawMessage(
+	answer, err := s.runTool(t.Context(), "server", "owner", "agent_start", json.RawMessage(
 		`{"machine":"box","cwd":"/Users/me/code","launcher":"cx","effort":"high","prompt":"Check the build"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.Count(answer, "approvals and questions wait there") != 1 {
+		t.Fatalf("the caller should hear of the terminal once: %q", answer)
+	}
+	assertNoFeedNotice(t, s, "owner")
 	if starts := startsOf(f); len(starts) != 2 || starts[1]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
 		t.Fatalf("expected the announced retry, got %v", starts)
 	}
@@ -1266,7 +1234,7 @@ func TestAgentStartCodexFallbackKeepsPlacement(t *testing.T) {
 	}
 }
 
-func TestCodexFallbackNoticeKeepsAgentResult(t *testing.T) {
+func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	ctx := t.Context()
 	s, f := newTaskService(t)
 	at := time.Now().UTC().Add(-time.Minute)
@@ -1276,31 +1244,18 @@ func TestCodexFallbackNoticeKeepsAgentResult(t *testing.T) {
 	putTodo(s, todo)
 	params := map[string]any{"effort": "high"}
 	calls := 0
-	err := s.startWithCodexRouteNotice(ctx, todo.ID, "codex", params, func() error {
+	asks := 0
+	err := s.startWithCodexRoute(todo.ID, "codex", params, func() error {
 		calls++
 		if calls == 1 {
 			return &rpc.Error{Code: proto.CodeCodexEffortTerminal}
 		}
-		for _, conversation := range []string{todo.Origin, todo.Supervision.Supervisor} {
-			items, err := s.rawFeed(ctx, conversation, time.Time{})
-			if err != nil {
-				return err
-			}
-			cards, err := s.taskCards(ctx, items, nil)
-			if err != nil {
-				return err
-			}
-			var notice noticeBody
-			if len(items) != 1 || items[0].Kind != feedNotice || items[0].Ref != todo.ID ||
-				json.Unmarshal(items[0].Body, &notice) != nil || !strings.Contains(notice.Text, "Codex") || len(cards) != 0 {
-				t.Errorf("%s: expected a system notice and no report card, got items %+v and cards %+v", conversation, items, cards)
-			}
-		}
 		return nil
-	})
-	if calls != 2 || err != nil {
-		t.Fatalf("starts=%d, err=%v", calls, err)
+	}, func() { asks++ })
+	if calls != 2 || asks != 1 || err != nil {
+		t.Fatalf("starts=%d, asks=%d, err=%v", calls, asks, err)
 	}
+	assertNoFeedNotice(t, s, todo.Origin, todo.Supervision.Supervisor)
 	if got, _ := s.todoNow(todo.ID); got.Supervision.Progress != nil {
 		t.Errorf("startup notice became Agent progress: %+v", got.Supervision.Progress)
 	}
@@ -1387,7 +1342,7 @@ func TestLegacyCodexFallbackProgressIgnored(t *testing.T) {
 	}
 }
 
-func TestLegacyCodexFallbackReportReadsAsNotice(t *testing.T) {
+func TestStoredCodexFallbackRowsLeaveConversation(t *testing.T) {
 	for _, lang := range i18n.Langs {
 		t.Run(string(lang), func(t *testing.T) {
 			ctx := t.Context()
@@ -1395,7 +1350,16 @@ func TestLegacyCodexFallbackReportReadsAsNotice(t *testing.T) {
 			todo := Todo{ID: "todo_effort", Origin: "owner"}
 			putTodo(s, todo)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
-			legacy, err := s.appendFeed(ctx, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text})
+			if _, err := s.appendFeed(ctx, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.appendFeed(ctx, todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.appendFeedOnce(ctx, "feed_codex_effort_0011", todo.Origin, feedNotice, todo.ID, noticeBody{Text: "An earlier wording"}); err != nil {
+				t.Fatal(err)
+			}
+			other, err := s.appendFeed(ctx, todo.Origin, feedNotice, todo.ID, noticeBody{Text: "The task moved to another computer."})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1408,9 +1372,8 @@ func TestLegacyCodexFallbackReportReadsAsNotice(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(items) != 2 || items[0].ID != legacy.ID || items[0].Kind != feedNotice ||
-					items[1].ID != done.ID || items[1].Kind != feedReport {
-					t.Errorf("expected startup notice and real report, got %+v", items)
+				if len(items) != 2 || items[0].ID != other.ID || items[1].ID != done.ID {
+					t.Errorf("expected the other notice and the real report only, got %+v", items)
 				}
 				cards, err := s.taskCards(ctx, items, nil)
 				if err != nil || len(cards) != 1 || cards[0].ReportID != done.ID {

@@ -1027,7 +1027,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.spawnedSubagent || ctx.Value(taskSpawnLaunchKey{}) != nil {
 		noticeTodoID = ""
 	}
-	start := func() error { return s.startWithCodexRouteNotice(ctx, noticeTodoID, fit.Agent, params, callNode) }
+	asksInTerminal := false
+	start := func() error {
+		return s.startWithCodexRoute(noticeTodoID, fit.Agent, params, callNode, func() { asksInTerminal = true })
+	}
 	sentAt := time.Now()
 	err = start()
 	// Extras the agent it landed on cannot have (ultracode #3596, a start goal: start_defaults.go) are each dropped
@@ -1250,6 +1253,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		t.noteWhy(i18n.T(s.lang(ctx), "assistant-tasks.ultracode_skipped", i18n.Args{"reason": skipped}))
 	}
+	if asksInTerminal {
+		t.noteWhy(i18n.T(s.lang(ctx), codexRouteNoticeKey))
+	}
 	if res.ReadonlyReportChannelVerified != nil {
 		t.verifiedReportChannel = *res.ReadonlyReportChannelVerified
 	}
@@ -1305,50 +1311,37 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 	}
 }
 
-// A typed pre-launch refusal is safe to retry once the task's conversations have
-// the fallback notice. Never replay an uncertain start.
-// Under bypassPermissions approvals never go to the terminal, so announce the
-// fallback up front without writing a chat notice. Worker-spawned subagents pass
-// an empty todoID so they never emit duplicate parent-task notices.
-func (s *Service) startWithCodexRouteNotice(ctx context.Context, todoID, agent string, params map[string]any, start func() error) error {
+// startWithCodexRoute runs start, calling asksInTerminal once when Codex falls back to a terminal its approvals and
+// questions wait in, for the caller to note on the task. It never writes to a conversation: a row per task buries the
+// reports. Read-only and bypassPermissions starts never ask for approval and worker-spawned subagents (an empty todoID)
+// are their parent's business. A typed pre-launch refusal is safe to retry; never replay an uncertain start.
+func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]any, start func() error, asksInTerminal func()) error {
 	effort, _ := params["effort"].(string)
 	if agent != "codex" || effort == "" || params["codex_effort_fallback"] == proto.CodexFallbackAnnounced {
 		return start()
 	}
-	if mode, _ := params["permission_mode"].(string); strings.TrimSpace(mode) == "bypassPermissions" {
+	mode, _ := params["permission_mode"].(string)
+	mode = strings.TrimSpace(mode)
+	if mode == proto.ModeBypass {
 		params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
 		return start()
 	}
-	if todoID == "" {
+	// Without the parameter the node picks the same route and falls back in one call.
+	if todoID == "" || mode == proto.ModePlan || params["enforce_readonly"] == true {
 		return start()
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackNotify
-	err := start()
-	if !refusedWith(err, proto.CodeCodexEffortTerminal) {
+	if err := start(); !refusedWith(err, proto.CodeCodexEffortTerminal) {
 		return err
-	}
-	task, ok := s.todoNow(todoID)
-	if !ok || task.DoneAt != nil {
+	} else if task, ok := s.todoNow(todoID); !ok || task.DoneAt != nil {
 		return err
-	}
-	notice := noticeBody{Text: i18n.T(s.lang(ctx), codexRouteNoticeKey)}
-	if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(task.Origin, todoID), task.Origin, feedNotice, todoID, notice); err != nil {
-		return err
-	}
-	if v := task.Supervision; v != nil && v.Supervisor != "" && v.Supervisor != task.Origin {
-		if _, err := s.appendFeedOnce(ctx, codexRouteNoticeFeedID(v.Supervisor, todoID), v.Supervisor, feedNotice, todoID, notice); err != nil {
-			return err
-		}
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
+	asksInTerminal()
 	return start()
 }
 
 const codexRouteNoticeKey = taskapp.CodexRouteNoticeKey
-
-func codexRouteNoticeFeedID(conversation, todoID string) string {
-	return taskapp.CodexRouteNoticeFeedID(conversation, todoID)
-}
 
 func isCodexRouteProgress(p *TaskProgress) bool {
 	return p != nil && taskapp.IsCodexRouteProgress(p.Kind, p.Text)

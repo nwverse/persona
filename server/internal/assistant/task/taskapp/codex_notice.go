@@ -1,9 +1,7 @@
 package taskapp
 
 import (
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -13,10 +11,22 @@ import (
 // CodexRouteNoticeKey is the i18n key for the Codex effort terminal fallback notice.
 const CodexRouteNoticeKey = "assistant-tasks.codex_effort_terminal"
 
-// CodexRouteNoticeFeedID returns the deterministic deduplication feed ID for a Codex route notice.
-func CodexRouteNoticeFeedID(conversation, todoID string) string {
-	sum := sha256.Sum256([]byte(conversation + "\x00" + todoID))
-	return fmt.Sprintf("feed_codex_effort_%x", sum[:16])
+// codexRouteFeedPrefix starts the feed ID of the notices earlier hubs stored, one per conversation and to-do.
+const codexRouteFeedPrefix = "feed_codex_effort_"
+
+// IsCodexRouteFeed reports whether a stored feed item is a Codex terminal fallback notice an earlier hub wrote, as a
+// notice or as a progress report. The hub no longer writes any, and conversations leave the stored ones out.
+func IsCodexRouteFeed(id, kind, ref string, body json.RawMessage) bool {
+	if kind != "notice" {
+		return IsLegacyCodexReportFeed(kind, ref, body)
+	}
+	if strings.HasPrefix(id, codexRouteFeedPrefix) {
+		return true
+	}
+	var notice struct {
+		Text string `json:"text"`
+	}
+	return ref != "" && json.Unmarshal(body, &notice) == nil && IsCodexRouteNoticeText(notice.Text)
 }
 
 // IsCodexRouteNoticeText reports whether text matches the hub's Codex terminal
