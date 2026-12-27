@@ -477,7 +477,6 @@ func (c *Card) Raw() *CardPayload { return &CardPayload{Type: "raw", Data: c} }
 // --- Markdown ---
 
 var (
-	fenceRe  = lazyre.New("(?s)```.*?(?:```|$)|~~~.*?(?:~~~|$)")
 	inlineRe = lazyre.New("`[^`\n]+`")
 	// A list item's line: its indentation, its marker ("- ", "* ", "+ ", "1. ", "1) ") and what follows it.
 	listItemRe = lazyre.New(`^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+\S`)
@@ -492,16 +491,8 @@ var (
 // flanking failures are repaired and special bare/explicit HTTP(S) URLs are protected; and a list is nested the way
 // cards nest it (listIndent). The assistant's persona-card charts are written as numbers first (PersonaCards).
 func CardMarkdown(s string) string {
-	s = listIndent(repairStrongPunctuation(protectMarkdownURLs(rewriteAlerts(PersonaCards(s)))))
-	var b strings.Builder
-	last := 0
-	for _, loc := range fenceRe.FindAllStringIndex(s, -1) {
-		b.WriteString(cardProse(s[last:loc[0]]))
-		b.WriteString(s[loc[0]:loc[1]])
-		last = loc[1]
-	}
-	b.WriteString(cardProse(s[last:]))
-	return b.String()
+	s = repairStrongPunctuation(protectMarkdownURLs(rewriteAlerts(PersonaCards(s))))
+	return listIndent(transformMarkdownLines(s, false, cardProse))
 }
 
 // listIndent rewrites a list's indentation for cards: one nesting level is four leading spaces there (Lark's Markdown
@@ -516,19 +507,12 @@ func CardMarkdown(s string) string {
 func listIndent(s string) string {
 	lines := strings.Split(s, "\n")
 	var levels []int // the indent width of each open nesting level, outermost first
-	fence := ""
+	tracker := newMarkdownBlockTracker()
 	for i, line := range lines {
+		if tracker.step(line) {
+			continue
+		}
 		t := strings.TrimSpace(line)
-		if fence != "" { // inside code: as written
-			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if f := fenceMarker(t); f != "" {
-			fence = f
-			continue
-		}
 		m := listItemRe.FindStringSubmatchIndex(line)
 		if m == nil {
 			if t != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
@@ -576,44 +560,44 @@ func alertTitle(kind string) string {
 	}
 }
 
-// rewriteAlerts converts GitHub Flavored Alert blockquote markers outside fenced code blocks into bold labels
-// that Feishu CardKit Markdown renders cleanly instead of showing raw `[!WARNING]` tokens.
+// rewriteAlerts converts GitHub Flavored Alert blockquote markers outside fenced and indented code blocks into bold
+// labels that Feishu CardKit Markdown renders cleanly instead of showing raw `[!WARNING]` tokens.
 func rewriteAlerts(s string) string {
-	lines := strings.Split(s, "\n")
-	fence := ""
-	for i, line := range lines {
-		t := strings.TrimSpace(line)
-		if fence != "" {
-			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if f := fenceMarker(t); f != "" {
-			fence = f
-			continue
-		}
-		m := alertLineRe.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		label := m[1] + "**" + alertTitle(m[2]) + ":**"
-		if rest := strings.TrimSpace(m[3]); rest != "" {
-			lines[i] = label + " " + rest
-		} else {
-			lines[i] = label
-		}
+	if !strings.Contains(s, "[!") {
+		return s
 	}
-	return strings.Join(lines, "\n")
+	return transformMarkdownLines(s, false, rewriteAlertLine)
+}
+
+func rewriteAlertLine(line string) string {
+	m := alertLineRe.FindStringSubmatch(line)
+	if m == nil {
+		return line
+	}
+	label := m[1] + "**" + alertTitle(m[2]) + ":**"
+	if rest := strings.TrimSpace(m[3]); rest != "" {
+		return label + " " + rest
+	}
+	return label
 }
 
 func cardProse(s string) string {
 	var b strings.Builder
 	last := 0
-	for _, loc := range inlineRe.FindAllStringIndex(s, -1) {
-		b.WriteString(proseText(s[last:loc[0]]))
-		b.WriteString(s[loc[0]:loc[1]])
-		last = loc[1]
+	for i := 0; i < len(s); {
+		if s[i] == '`' && !escapedAt(s[:i]) {
+			if end := scanInlineCode(s, i); end > i {
+				b.WriteString(proseText(s[last:i]))
+				b.WriteString(s[i:end])
+				i, last = end, end
+				continue
+			}
+			for i < len(s) && s[i] == '`' {
+				i++
+			}
+			continue
+		}
+		i++
 	}
 	b.WriteString(proseText(s[last:]))
 	return b.String()
@@ -647,7 +631,7 @@ func proseText(s string) string {
 			s = s[1:]
 			continue
 		}
-		if strings.HasSuffix(b.String(), "](") { // [text](<address>): only the address goes in
+		if strings.HasSuffix(strings.TrimRight(b.String(), " \t"), "](") { // [text](<address>): only the address goes in
 			b.WriteString(linkAddress(m[1]))
 		} else {
 			b.WriteString("[" + labelEscaper.Replace(m[1]) + "](" + linkAddress(m[1]) + ")")

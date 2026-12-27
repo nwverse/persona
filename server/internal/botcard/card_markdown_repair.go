@@ -1,6 +1,7 @@
 package botcard
 
 import (
+	"math"
 	"net/url"
 	"strings"
 	"unicode"
@@ -58,53 +59,179 @@ func protectMarkdownURLs(s string) string {
 // transformMarkdownProseLines applies fn to each line outside fenced code blocks, indented code blocks, and reference
 // link definitions.
 func transformMarkdownProseLines(s string, fn func(string) string) string {
-	lines := strings.Split(s, "\n")
-	var (
-		fenceChar      byte
-		fenceLen       int
-		inList         bool
-		prevBlank      = true
-		inIndentedCode bool
-	)
-	for i, line := range lines {
-		if fenceChar != 0 {
-			if isClosingFence(line, fenceChar, fenceLen) {
-				fenceChar = 0
-				fenceLen = 0
-			}
-			prevBlank = false
-			continue
-		}
-		if ch, n := openingFence(line); ch != 0 {
-			fenceChar = ch
-			fenceLen = n
-			inIndentedCode = false
-			prevBlank = false
-			continue
+	return transformMarkdownLines(s, true, fn)
+}
+
+type markdownBlockTracker struct {
+	fenceChar      byte
+	fenceLen       int
+	fenceMaxClose  int
+	fenceMinIndent int
+	listCols       []int // content columns of open containing list items, outermost first
+	prevBlank      bool
+	inIndentedCode bool
+}
+
+func newMarkdownBlockTracker() markdownBlockTracker {
+	return markdownBlockTracker{prevBlank: true}
+}
+
+// step advances CommonMark code-block and list-container state for line and reports whether line is a code-block line
+// (fence delimiter, fenced code body, or indented code body) that prose transforms must leave untouched.
+func (t *markdownBlockTracker) step(line string) bool {
+	if t.fenceChar != 0 {
+		if isClosingFenceAt(line, t.fenceChar, t.fenceLen, t.fenceMaxClose) {
+			t.fenceChar = 0
+			t.fenceLen = 0
+			t.fenceMaxClose = 0
+			t.fenceMinIndent = 0
+			t.prevBlank = false
+			return true
 		}
 		if strings.TrimSpace(line) == "" {
-			prevBlank = true
-			continue
+			t.prevBlank = true
+			return true
 		}
-		indent := leadingIndentColumns(line)
-		if inIndentedCode {
-			if indent >= 4 {
-				prevBlank = false
-				continue
+		if t.fenceMinIndent > 0 && leadingIndentColumns(line) < t.fenceMinIndent {
+			// A non-blank line outdented past the containing list item's content column ends that list item and
+			// closes any unclosed fenced code block inside it; fall through to process this line normally.
+			t.fenceChar = 0
+			t.fenceLen = 0
+			t.fenceMaxClose = 0
+			t.fenceMinIndent = 0
+		} else {
+			t.prevBlank = false
+			return true
+		}
+	}
+
+	if strings.TrimSpace(line) == "" {
+		t.prevBlank = true
+		return false
+	}
+
+	indent := leadingIndentColumns(line)
+	for len(t.listCols) > 0 && indent < t.listCols[len(t.listCols)-1] {
+		t.listCols = t.listCols[:len(t.listCols)-1]
+	}
+	inList := len(t.listCols) > 0
+
+	maxOpenIndent := 3
+	if inList {
+		maxOpenIndent = math.MaxInt
+	}
+	if ch, n, indentCols := openingFenceAt(line, maxOpenIndent); ch != 0 {
+		t.fenceChar = ch
+		t.fenceLen = n
+		if inList {
+			t.fenceMaxClose = indentCols + 3
+			t.fenceMinIndent = t.listCols[len(t.listCols)-1]
+		} else {
+			t.fenceMaxClose = 3
+			t.fenceMinIndent = 0
+		}
+		t.inIndentedCode = false
+		t.prevBlank = false
+		return true
+	}
+
+	if t.inIndentedCode {
+		if indent >= 4 {
+			t.prevBlank = false
+			return true
+		}
+		t.inIndentedCode = false
+	} else if indent >= 4 && t.prevBlank && !inList {
+		t.inIndentedCode = true
+		t.prevBlank = false
+		return true
+	}
+
+	if contentCol, ok := listItemContentCol(line); ok && (inList || indent <= 3) {
+		t.listCols = append(t.listCols, contentCol)
+	}
+	t.prevBlank = false
+	return false
+}
+
+// listItemContentCol returns the CommonMark content column for a bullet or ordered list item line.
+func listItemContentCol(line string) (int, bool) {
+	idx, markerCol := leadingIndentPos(line)
+	if idx >= len(line) {
+		return 0, false
+	}
+	var afterMarker, markerWidth int
+	switch line[idx] {
+	case '-', '*', '+':
+		if (line[idx] == '-' || line[idx] == '*') && isThematicBreak(line[idx:]) {
+			return 0, false
+		}
+		afterMarker = idx + 1
+		markerWidth = 1
+	default:
+		digits := 0
+		for idx+digits < len(line) && line[idx+digits] >= '0' && line[idx+digits] <= '9' && digits < 9 {
+			digits++
+		}
+		if digits == 0 || idx+digits >= len(line) || (line[idx+digits] != '.' && line[idx+digits] != ')') {
+			return 0, false
+		}
+		afterMarker = idx + digits + 1
+		markerWidth = digits + 1
+	}
+	markerEndCol := markerCol + markerWidth
+	if afterMarker >= len(line) || line[afterMarker] == '\r' {
+		return markerEndCol + 1, true
+	}
+	if line[afterMarker] != ' ' && line[afterMarker] != '\t' {
+		return 0, false
+	}
+	col := markerEndCol
+	pos := afterMarker
+	for pos < len(line) {
+		switch line[pos] {
+		case ' ':
+			col++
+			pos++
+		case '\t':
+			col += 4 - (col % 4)
+			pos++
+		default:
+			if line[pos] == '\r' || col-markerEndCol >= 5 {
+				return markerEndCol + 1, true
 			}
-			inIndentedCode = false
-		} else if indent >= 4 && prevBlank && !inList {
-			inIndentedCode = true
-			prevBlank = false
+			return col, true
+		}
+	}
+	return markerEndCol + 1, true
+}
+
+func isThematicBreak(rest string) bool {
+	if len(rest) == 0 {
+		return false
+	}
+	ch := rest[0]
+	count := 0
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case ch:
+			count++
+		case ' ', '\t', '\r':
+		default:
+			return false
+		}
+	}
+	return count >= 3
+}
+
+func transformMarkdownLines(s string, skipRefDefs bool, fn func(string) string) string {
+	lines := strings.Split(s, "\n")
+	tracker := newMarkdownBlockTracker()
+	for i, line := range lines {
+		if tracker.step(line) || strings.TrimSpace(line) == "" {
 			continue
 		}
-		if listItemRe.MatchString(line) {
-			inList = true
-		} else if indent == 0 {
-			inList = false
-		}
-		prevBlank = false
-		if isRefLinkDefLine(line) {
+		if skipRefDefs && isRefLinkDefLine(line) {
 			continue
 		}
 		lines[i] = fn(line)
@@ -112,57 +239,60 @@ func transformMarkdownProseLines(s string, fn func(string) string) string {
 	return strings.Join(lines, "\n")
 }
 
-func leadingIndentColumns(line string) int {
-	cols := 0
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
+func leadingIndentPos(line string) (idx, cols int) {
+	for idx < len(line) {
+		switch line[idx] {
 		case ' ':
 			cols++
+			idx++
 		case '\t':
 			cols += 4 - (cols % 4)
+			idx++
 		default:
-			return cols
+			return idx, cols
 		}
 	}
+	return idx, cols
+}
+
+func leadingIndentColumns(line string) int {
+	_, cols := leadingIndentPos(line)
 	return cols
 }
 
-func openingFence(line string) (byte, int) {
-	spaces := 0
-	for spaces < len(line) && spaces < 3 && line[spaces] == ' ' {
-		spaces++
+func openingFenceAt(line string, maxIndent int) (byte, int, int) {
+	idx, cols := leadingIndentPos(line)
+	if cols > maxIndent || idx >= len(line) {
+		return 0, 0, 0
 	}
-	if spaces >= len(line) {
-		return 0, 0
-	}
-	ch := line[spaces]
+	ch := line[idx]
 	if ch != '`' && ch != '~' {
-		return 0, 0
+		return 0, 0, 0
 	}
-	j := spaces
+	j := idx
 	for j < len(line) && line[j] == ch {
 		j++
 	}
-	n := j - spaces
+	n := j - idx
 	if n < 3 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	if ch == '`' && strings.IndexByte(line[j:], '`') >= 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
-	return ch, n
+	return ch, n, cols
 }
 
-func isClosingFence(line string, ch byte, minLen int) bool {
-	spaces := 0
-	for spaces < len(line) && spaces < 3 && line[spaces] == ' ' {
-		spaces++
+func isClosingFenceAt(line string, ch byte, minLen, maxIndent int) bool {
+	idx, cols := leadingIndentPos(line)
+	if cols > maxIndent || idx >= len(line) {
+		return false
 	}
-	j := spaces
+	j := idx
 	for j < len(line) && line[j] == ch {
 		j++
 	}
-	if j-spaces < minLen {
+	if j-idx < minLen {
 		return false
 	}
 	for k := j; k < len(line); k++ {
@@ -331,10 +461,12 @@ func scanLinkParens(line string, openParen int) int {
 	depth := 0
 	var quote byte
 	inAngle := false
+	beforeDest := true
 	seenSpace := false
 	for i := openParen; i < len(line); i++ {
 		ch := line[i]
 		if ch == '\\' && i+1 < len(line) {
+			beforeDest = false
 			i++
 			continue
 		}
@@ -350,16 +482,22 @@ func scanLinkParens(line string, openParen int) int {
 			}
 			continue
 		}
-		if i == openParen+1 && ch == '<' {
-			inAngle = true
-			continue
+		if i > openParen && beforeDest {
+			if ch == ' ' || ch == '\t' {
+				continue
+			}
+			beforeDest = false
+			if ch == '<' {
+				inAngle = true
+				continue
+			}
 		}
 		if seenSpace && (ch == '"' || ch == '\'') {
 			quote = ch
 			continue
 		}
 		if ch == ' ' || ch == '\t' {
-			if i > openParen+1 {
+			if i > openParen {
 				seenSpace = true
 			}
 			continue
@@ -837,7 +975,7 @@ func trimBareURL(u, prefix string) string {
 		switch {
 		case strings.HasSuffix(t, "**") && strings.Count(prefix, "**")%2 == 1:
 			t = strings.TrimSuffix(t, "**")
-		case strings.HasSuffix(t, "*") && !strings.HasSuffix(t, "**") && strings.HasSuffix(prefix, "*") && !strings.HasSuffix(prefix, "**"):
+		case strings.HasSuffix(t, "*") && !strings.HasSuffix(t, "**") && hasOddSingleStar(prefix):
 			t = strings.TrimSuffix(t, "*")
 		case strings.HasSuffix(t, "~~") && strings.Count(prefix, "~~")%2 == 1:
 			t = strings.TrimSuffix(t, "~~")
@@ -856,6 +994,31 @@ func trimBareURL(u, prefix string) string {
 		}
 		u = t
 	}
+}
+
+// hasOddSingleStar reports whether prefix has an unmatched single-`*` emphasis opener
+// (unescaped prose `*` runs of odd length such as `*` or `***` flip parity, while `**` does not).
+func hasOddSingleStar(prefix string) bool {
+	odd := false
+	for i := 0; i < len(prefix); {
+		if end, kind := nextNonProseSpan(prefix, i); kind != nonProseNone {
+			i = end
+			continue
+		}
+		if prefix[i] == '*' && !escapedAt(prefix[:i]) {
+			j := i
+			for j < len(prefix) && prefix[j] == '*' {
+				j++
+			}
+			if (j-i)%2 == 1 {
+				odd = !odd
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return odd
 }
 
 func validBareHTTPURL(u string) bool {

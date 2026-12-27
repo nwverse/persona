@@ -179,7 +179,12 @@ export struct ComputerScreenPage {
 
   @Monitor('model.connected') connectionChanged(): void { if (!this.model.connected) this.dismissForOwnerChange(); }
 
-  @Monitor('model.features') featuresChanged(): void { if (this.isVisible()) this.screen.endIfModuleOff(); }
+  /** A hello and a roster update can each bring the module switch. */
+  @Monitor('model.features', 'model.managers') modulesChanged(): void {
+    if (!this.isVisible()) return;
+    this.screen.endIfModuleOff();
+    this.screen.offerAfterModuleOn();
+  }
 
   @Monitor('model.machines') machinesChanged(): void {
     const machine: ResourceRow | undefined = this.model.machines.find((candidate: ResourceRow) => this.sameMachine(candidate));

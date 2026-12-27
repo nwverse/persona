@@ -232,7 +232,7 @@ describe("the hub's choice", () => {
     // the laptop chooses Today
     const laptop = await load();
     await laptop.hello();
-    const { saveStartPage } = await import("./start-page");
+    const { saveStartPage } = await import("./start-page-choice");
     await saveStartPage(TODAY);
     expect(puts).toEqual([{ start: TODAY }]);
     laptop.store.disconnect();
@@ -430,7 +430,7 @@ describe("a hub without the route", () => {
     const { hello, startPage, startPageSynced } = await load();
     await hello();
     expect(startPageSynced()).toBe(false);
-    const { saveStartPage } = await import("./start-page");
+    const { saveStartPage } = await import("./start-page-choice");
     await saveStartPage("inbox");
     expect(startPage()).toBe("inbox");
     expect(localStorage.getItem("persona.startPage")).toBe("inbox");
@@ -447,13 +447,14 @@ describe("a hub without the route", () => {
     const { hello, startPage } = await load();
     await hello();
     vi.mocked(fetch).mockImplementationOnce(async () => Response.json({ error: "database down" }, { status: 503 }));
-    const { saveStartPage } = await import("./start-page");
+    const { saveStartPage } = await import("./start-page-choice");
     await saveStartPage("kb");
     expect(startPage()).toBe("inbox");
   });
 
   it("maps legacy saved 'health' start page to standalone p:health/home and waits for extension places", async () => {
-    const { resolveStartPageKey, startRoute, startPageGone } = await import("./start-page");
+    const { startRoute, startPageGone } = await import("./start-page");
+    const { resolveStartPageKey } = await import("./start-page-choice");
     expect(startRoute("health")).toEqual({ name: "extension", extension: "health", ui: "home" });
     expect(resolveStartPageKey("health", (k) => k === "p:health/home")).toBe("p:health/home");
     expect(resolveStartPageKey("health", () => false)).toBe("health");
@@ -464,9 +465,8 @@ describe("a hub without the route", () => {
 
   it("clears legacy 'health' omission when restoring 'p:health/home' via patchSidebarVisibility", async () => {
     const client = await load();
-    features = ["navigation_sidebar_visibility_v1"];
     hub = { sidebar_omitted: ["health"] };
-    await client.hello();
+    await client.hello({ features: ["navigation_sidebar_visibility_v1"] });
     const ops: Array<{ op: string; page: string }> = [];
     vi.mocked(fetch).mockImplementation(async (_url, init) => {
       const body = JSON.parse(String((init as RequestInit).body)) as { op: string; page: string };

@@ -499,6 +499,15 @@ export class ComputerScreen {
     return this.moduleOff();
   }
 
+  /** Once its hub allows screen sharing again, an ended screen can be connected anew. Only the user's press does. */
+  offerAfterModuleOn(): void {
+    const parent: ClientModel | undefined = this.parent, row: ResourceRow | undefined = this.row;
+    if (!this.visible || !parent || !row || !this.moduleOff()) return;
+    // A screen opened while the module was off never got an owner.
+    const allowed: boolean = this.owner ? this.owner.screenShareModuleAllowed() : parent.screenShareAllowedFor(row);
+    if (allowed) this.messageKey = 'computer_screen_connection_lost';
+  }
+
   validateOwner(): boolean {
     if (!this.visible) return false;
     if (!this.owner) {

@@ -66,7 +66,7 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 	busPrev, busRelease := s.t.busGate.Reserve()
 	s.handleInTurn(turn, func() {
 		defer busRelease()
-		if botcard.WaitInboundBus(s.h.RunCtx(), &s.t.busGate, s.h, busPrev, busRelease, s.timing("bus_ready_wait"), s.fbot().clock, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID, s.logf) {
+		if botcard.WaitInboundBus(s.h.RunCtx(), &s.t.busGate, s.h.Host, busPrev, busRelease, s.timing("bus_ready_wait"), s.fbot().clock, ev.Message.ChatID, ev.Message.ThreadID, ev.Message.MessageID, s.logf) {
 			return
 		}
 		if p.From == FeishuFromElsewhere {

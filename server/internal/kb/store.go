@@ -301,9 +301,10 @@ type Store struct {
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
 	applyMu     sync.Mutex
 
-	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
-	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery
-	meetMu     sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
+	recMu          sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
+	journalVersion uint64       // guarded by recFilesMu
+	recFilesMu     sync.RWMutex // acquire before metaMu for recording snapshots and recovery
+	meetMu         sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
 	// Two more locks sit between meetMu and recFilesMu and are the recording module's own
 	// (internal/modules/recording/writers, storeState): the live log's (liveMu, a live log's read-modify-write) and,
 	// after it, each hub-mode recording's audio mutex (audioRec.mu); an audio append holds recFilesMu for reading.
@@ -390,6 +391,9 @@ type Store struct {
 	indexWritten   uint64 // requests covered by the last successful render, under indexMu
 	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
 	mutationVersion atomic.Uint64
+	// countsVersion advances only on mutations that can change EntryCounts (entity creation, deletion,
+	// live/visibility status transitions, topic point-emptiness flips, and meeting/recording updates).
+	countsVersion atomic.Uint64
 	// chatFactsIdx and sources keep chat scalar facts and the project source catalog across calls
 	// (source_catalog_cache.go). Lock order: metaMu, then sources.mu (held across a build), then chatFactsIdx.mu and
 	// meta.mu, both leaves.
@@ -408,6 +412,21 @@ func (s *Store) MutationVersion() uint64 {
 func (s *Store) bumpMutationVersion() {
 	if s != nil {
 		s.mutationVersion.Add(1)
+	}
+}
+
+// CountsVersion returns a monotonic counter that advances whenever an in-process store mutation
+// can change Engine.EntryCounts (creation, removal, visibility/status transitions, or meeting/recording updates).
+func (s *Store) CountsVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.countsVersion.Load()
+}
+
+func (s *Store) bumpCountsVersion() {
+	if s != nil {
+		s.countsVersion.Add(1)
 	}
 }
 

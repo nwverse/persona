@@ -63,7 +63,7 @@ type threadEvent struct {
 }
 
 // threadPoster holds what is waiting to be said, by todo (one per layer). Its clock and timer are the core's
-// (Host.PostNow, Host.PostLater), which tests replace.
+// (Start.PostNow, Start.PostLater), which tests replace.
 type threadPoster struct {
 	mu    sync.Mutex
 	sent  uint64 // lines sent so far: part of each line's key

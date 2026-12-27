@@ -129,14 +129,16 @@ export function projectLegacyHealthPrefs(keys: readonly string[], prefs: Sidebar
 }
 
 /** Project a legacy built-in "health" sidebar omission onto standalone "p:health/home" at read time so upgraded users
- *  who previously hid Health do not see the replacement extension page reappear unexpectedly. If the user has an
- *  explicit "p:health/home" placement (shown or hidden) or already omits "p:health/home", the explicit state wins. */
+ *  who previously hid Health do not see the replacement extension page reappear unexpectedly (nor see a duplicate
+ *  dormant "health" row once "p:health/home" is installed). If the user has an explicit "p:health/home" placement
+ *  (shown or hidden) or already omits "p:health/home", the explicit state wins. */
 export function projectLegacyHealthOmitted(keys: readonly string[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): ReadonlySet<string> | undefined {
-  if (!omitted?.size || !omitted.has(LEGACY_HEALTH_PAGE_KEY) || omitted.has(HEALTH_EXTENSION_PAGE_KEY)) return omitted;
+  if (!omitted?.size || !omitted.has(LEGACY_HEALTH_PAGE_KEY)) return omitted;
   if (!keys.includes(HEALTH_EXTENSION_PAGE_KEY) || keys.includes(LEGACY_HEALTH_PAGE_KEY)) return omitted;
-  if (prefs.shown.includes(HEALTH_EXTENSION_PAGE_KEY) || prefs.hidden.includes(HEALTH_EXTENSION_PAGE_KEY)) return omitted;
   const next = new Set(omitted);
-  next.add(HEALTH_EXTENSION_PAGE_KEY);
+  next.delete(LEGACY_HEALTH_PAGE_KEY);
+  const hasExplicit = prefs.shown.includes(HEALTH_EXTENSION_PAGE_KEY) || prefs.hidden.includes(HEALTH_EXTENSION_PAGE_KEY);
+  if (!hasExplicit) next.add(HEALTH_EXTENSION_PAGE_KEY);
   return next;
 }
 

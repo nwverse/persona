@@ -83,7 +83,7 @@ func (c *ctx) itinerary() *wire.View {
 		choices = append(choices, wire.Choice{Value: tab, Title: c.tr(tab)})
 	}
 	top := wire.Section{Items: []wire.Component{
-		{Type: wire.ComponentHeader, Title: r.Title, Subtitle: parts(r.Destination, dateRange(r.Start, r.End))},
+		{Type: wire.ComponentHeader, Title: r.Title, Subtitle: cut(parts(r.Destination, dateRange(r.Start, r.End)), maxText)},
 		{Type: wire.ComponentSegmented, Name: "trip_tab", Value: j.Tab, Choices: choices, Action: &wire.Action{ID: "itinerary"}},
 	}}
 	if j.Undo != "" {
@@ -98,6 +98,9 @@ func (c *ctx) itinerary() *wire.View {
 		c.packing(v, r)
 	case "costs":
 		c.costs(v, r)
+		if t.CostsVisible() {
+			c.sharedCosts(v, t)
+		}
 	case "review":
 		issues := slices.DeleteFunc(r.Plans, func(p travel.Plan) bool { return !p.NeedsReview() })
 		if r.Totals.DateOnly > 0 {

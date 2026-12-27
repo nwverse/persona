@@ -34,6 +34,9 @@ const (
 	maxMeetingTextRunes = 8000
 	maxAskQuestionRunes = 1000
 	heardSeconds        = livealgo.HeardSeconds
+
+	handoffSendWait = 90 * time.Second // an Agent whose tools start cold is waited for
+	roomSendWait    = 2 * time.Minute  // a stopped conversation is resumed first
 )
 
 type attendanceRequest struct {
@@ -516,7 +519,9 @@ func (a *recordingAPI) awaitHeard(ctx context.Context, id string, ask docwriter.
 }
 
 func (a *recordingAPI) answerOneAsk(ctx context.Context, id string, ask docwriter.LiveAsk, state *docwriter.RecordingState) docwriter.LiveAsk {
-	if state.RoomMeeting && state.Room != nil && state.Room.State == "ready" && state.Room.SessionID != "" && a.app.sessions != nil {
+	// Anyone in an online meeting can ask through its captions. The room may have read earlier meetings, so such a
+	// question never goes there.
+	if !ask.Captions && state.RoomMeeting && state.Room != nil && state.Room.State == "ready" && state.Room.SessionID != "" && a.app.sessions != nil {
 		text := ask.Question
 		var heard []docwriter.LiveSegment
 		if ask.QuestionSource == "heard" {
@@ -563,13 +568,15 @@ func (a *recordingAPI) answerOneAsk(ctx context.Context, id string, ask docwrite
 		}); err != nil {
 			return failedAsk(ask, meetingroom.AskErrorModelError)
 		}
-		res, err := a.app.sessions.SendBound(ctx, sessionport.SendBoundRequest{
+		sendCtx, cancel := context.WithTimeout(ctx, roomSendWait)
+		res, err := a.app.sessions.SendBound(sendCtx, sessionport.SendBoundRequest{
 			DomainRef:       sessionport.DomainRef{RecordingID: id},
 			Target:          sessionport.SessionRef{MachineID: state.Room.MachineID, SessionID: state.Room.SessionID},
 			Mode:            sessionport.BoundModeRoom,
 			ClientMessageID: msgID,
 			Text:            text,
 		})
+		cancel()
 		if err != nil || res.State != sessionport.BoundDeliverySent {
 			return failedAsk(ask, meetingroom.AskErrorModelError)
 		}
@@ -578,7 +585,7 @@ func (a *recordingAPI) answerOneAsk(ctx context.Context, id string, ask docwrite
 		return a.waitRoomTurn(ctx, id, ask, state, msgID)
 	}
 	out := a.answerAskFromMaterial(ctx, id, ask, state)
-	if state.RoomMeeting && out.Via == "" {
+	if state.RoomMeeting && (out.Via == "" || ask.Captions) {
 		out.Via = "material"
 	}
 	return out
@@ -648,14 +655,14 @@ func (a *recordingAPI) finishRoomAskResult(ctx context.Context, id string, ask d
 		return failedAsk(ask, meetingroom.AskErrorModelError)
 	}
 	answer := livealgo.PlainAnswer(livealgo.StripMarkdown(res.Text))
-	if answer == "" || ask.Captions && strings.Trim(strings.TrimSpace(answer), " .。") == roomNoAnswer {
+	if answer == "" {
 		return failedAsk(ask, meetingroom.AskErrorNoAnswer)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	ask.State, ask.Answer, ask.Error = "answered", answer, ""
 	ask.Sources = make([]docwriter.AskSource, 0, len(res.Sources))
 	for _, src := range res.Sources {
-		ask.Sources = append(ask.Sources, docwriter.AskSource{Kind: src.Kind, ID: src.ID, Name: src.Name, When: src.When})
+		ask.Sources = append(ask.Sources, docwriter.AskSource{Kind: src.Kind, ID: src.ID, Name: src.Name, When: src.When, Start: src.Start, End: src.End})
 	}
 	ask.AnsweredAt = &now
 	if ask.Via == "" {
@@ -663,8 +670,6 @@ func (a *recordingAPI) finishRoomAskResult(ctx context.Context, id string, ask d
 	}
 	return ask
 }
-
-const roomNoAnswer = "NO_ANSWER"
 
 func (a *recordingAPI) answerAskFromMaterial(ctx context.Context, id string, ask docwriter.LiveAsk, state *docwriter.RecordingState) docwriter.LiveAsk {
 	failed := func(why string) docwriter.LiveAsk {
@@ -694,9 +699,15 @@ func (a *recordingAPI) answerAskFromMaterial(ctx context.Context, id string, ask
 		}
 		question = strings.Join(texts, " ")
 	}
+	var earlier []meetingprompts.Earlier
+	var sources []docwriter.AskSource
+	earlierKnown := false
+	if !ask.Captions {
+		earlier, sources, earlierKnown = a.app.earlierMeetings(ctx, id, question)
+	}
 	in := meetingprompts.InputData{
 		Title: oneLineText(meetingName(state.Meta, a.app.zone)), Language: oneLineText(state.Meta.Language),
-		EarlierAvailable: false, Question: oneLineText(question),
+		EarlierAvailable: earlierKnown, Earlier: earlier, Question: oneLineText(question),
 	}
 	if c := state.Meta.Calendar; c != nil {
 		in.Calendar = &meetingprompts.Calendar{Title: oneLineText(c.Title), Location: oneLineText(c.Location)}
@@ -714,6 +725,9 @@ func (a *recordingAPI) answerAskFromMaterial(ctx context.Context, id string, ask
 		in.Photos = askMaterialPhotos(photos)
 	}
 	for _, q := range live.Asks {
+		if ask.Captions && !q.Captions {
+			continue // what the owner was told may come from an earlier meeting
+		}
 		if q.State == "answered" && !strings.EqualFold(q.ID, ask.ID) {
 			in.Asks = append(in.Asks, meetingprompts.QA{Question: oneLineText(q.Question), Answer: oneLineText(q.Answer)})
 		}
@@ -729,7 +743,7 @@ func (a *recordingAPI) answerAskFromMaterial(ctx context.Context, id string, ask
 	system := meetingprompts.RenderSystem(meetingprompts.SystemData{
 		Owner: cmp.Or(a.app.owner.get().Name, "Owner"), Assistant: "Persona",
 		Today:    time.Now().In(a.app.zoneOr()).Format("2006-01-02 (Monday)"),
-		Language: ask.Lang, EarlierAvailable: false, Captions: ask.Captions,
+		Language: ask.Lang, EarlierAvailable: earlierKnown, Captions: ask.Captions,
 	})
 	user := meetingprompts.RenderInput(in)
 	if a.app.sessions == nil {
@@ -740,7 +754,7 @@ func (a *recordingAPI) answerAskFromMaterial(ctx context.Context, id string, ask
 	res, err := a.app.sessions.AssignedModel(tctx, sessionport.ModelSlotAnswer, sessionport.ModelCompleteInput{
 		System:    system,
 		Messages:  []sessionport.ModelMessage{{Role: wire.ModelRoleUser, Content: user}},
-		MaxTokens: 1024,
+		MaxTokens: 1024, TimeoutSeconds: limitSeconds(a.app.askTimeoutOr()),
 	})
 	if err != nil {
 		return failed(askErrorOf(tctx, err))
@@ -772,7 +786,7 @@ func (a *recordingAPI) answerAskFromMaterial(ctx context.Context, id string, ask
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	ask.State, ask.Answer, ask.Error = "answered", answer, ""
-	ask.Sources = []docwriter.AskSource{}
+	ask.Sources = earlierSources(earlier, sources, out.Sources)
 	ask.AnsweredAt = &now
 	return ask
 }
@@ -1235,7 +1249,7 @@ func (a *recordingAPI) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	if a.app.sessions == nil {
 		rec.State, rec.Problem = "failed", "unavailable"
 	} else {
-		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), handoffSendWait)
 		res, err := a.app.sessions.SendBound(ctx, sessionport.SendBoundRequest{
 			DomainRef:       sessionport.DomainRef{RecordingID: id},
 			Target:          sessionport.SessionRef{MachineID: parsed.Machine, SessionID: parsed.Session},
@@ -1314,11 +1328,10 @@ func (a *recordingAPI) handleKeep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kept := false
-	meta := state.Meta
-	if a.app.rooms != nil && meta != nil && !meta.Complete && meta.EndedAt.IsZero() && !meta.Stopped() && !meta.Trimmed() &&
-		state.AttendanceRole != "off" {
-		in := a.app.guardInput(r.Context(), id, state)
-		kept = a.app.rooms.KeepGuard(id, body.Reason, time.Now(), a.app.guardKeepOr(), in.EdgeSeconds)
+	if a.app.rooms != nil && guarded(state) {
+		if in, err := a.app.guardInput(r.Context(), id, state); err == nil {
+			kept = a.app.rooms.KeepGuard(id, body.Reason, time.Now(), a.app.guardKeepOr(), in.EdgeSeconds)
+		}
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Kept bool `json:"kept"`

@@ -257,15 +257,26 @@ describe("legacy 'health' sidebar preferences projection (#41609)", () => {
     // An explicit placement for p:health/home overrides the legacy omission fallback.
     const explicitlyShown = arrangeSections(pages, { ...NONE, shown: ["p:health/home"] }, omitted);
     expect(explicitlyShown.sections.flatMap((s) => s.pages).map((p) => p.k)).toContain("p:health/home");
-    expect(projectLegacyHealthOmitted(["home", "p:health/home"], NONE, omitted)?.has("p:health/home")).toBe(true);
+    const projected = projectLegacyHealthOmitted(["home", "p:health/home"], NONE, omitted);
+    expect(projected?.has("p:health/home")).toBe(true);
+    expect(projected?.has("health")).toBe(false);
+    const projectedExplicit = projectLegacyHealthOmitted(["home", "p:health/home"], { ...NONE, shown: ["p:health/home"] }, omitted);
+    expect(projectedExplicit?.has("p:health/home")).toBe(false);
+    expect(projectedExplicit?.has("health")).toBe(false);
 
-    // Local hidden-pages toggle/restore for p:health/home clears legacy "health" cleanly.
+    // Local hidden-pages toggle/restore and explicit hide for p:health/home clear legacy "health" cleanly.
     resetHiddenNavPages();
     setNavPageHidden("health", true);
     expect(getHiddenNavPages().has("health")).toBe(true);
     toggleNavPageHidden("p:health/home");
     expect(getHiddenNavPages().has("health")).toBe(false);
     expect(getHiddenNavPages().has("p:health/home")).toBe(false);
+
+    // Explicit currentlyHidden=false (e.g. checkbox shown via explicit prefs.shown) hides p:health/home on first click and clears stale "health".
+    setNavPageHidden("health", true);
+    toggleNavPageHidden("p:health/home", false);
+    expect(getHiddenNavPages().has("p:health/home")).toBe(true);
+    expect(getHiddenNavPages().has("health")).toBe(false);
     resetHiddenNavPages();
   });
 });

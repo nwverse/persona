@@ -238,6 +238,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			resp = n.launcherEnvFor(req)
+		case readonlyreport.ReissueKind:
+			resp = n.reissueReadonlyReportsFor(ctx, c, req)
 		case "launcher.pi": // pi's Persona extension: the providers pi can use here (pi_providers.go)
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
 				resp = map[string]any{"error": asideScriptRefusal}
@@ -377,10 +379,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					}
 				}
 				res.ToolVisibility = nil // decision metadata stays between the manager and node
-				resp = assistantwire.MCPLocalToolsReply{
+				reply := assistantwire.MCPLocalToolsReply{
 					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool), Space: assistant && !guest && !visitor && assistantSpace(callerCwd) != spaceMain,
 				}
+				if assistant && !guest && !visitor && req.ToolSet == "" {
+					reply.OpeningList, _ = n.openingTools(session, rt, "")
+				}
+				resp = reply
 			}
+		case "mcp.opening_list":
+			resp = n.offerOpeningTools(ctx, c, req)
 		case nodeclient.ReportSubmit:
 			resp = n.submitWorkerReport(ctx, c, req)
 		case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)

@@ -205,22 +205,20 @@ export function isNavPageHidden(key: string): boolean {
 export function setNavPageHidden(key: string, hidden: boolean) {
   if (!key || PROTECTED_NAV_PAGES.has(key)) return;
   const cur = getHiddenNavPages();
-  const clearLegacyHealth = !hidden && key === "p:health/home" && cur.has("health");
+  const clearLegacyHealth = key === "p:health/home" && cur.has("health");
   if (cur.has(key) === hidden && !clearLegacyHealth) return;
   const next = new Set(cur);
   if (hidden) next.add(key);
-  else {
-    next.delete(key);
-    if (clearLegacyHealth) next.delete("health");
-  }
+  else next.delete(key);
+  if (clearLegacyHealth) next.delete("health");
   saveHiddenNavPages(next);
 }
 
-export function toggleNavPageHidden(key: string) {
+export function toggleNavPageHidden(key: string, currentlyHidden?: boolean) {
   if (!key || PROTECTED_NAV_PAGES.has(key)) return;
   const cur = getHiddenNavPages();
-  const currentlyHidden = cur.has(key) || (key === "p:health/home" && cur.has("health"));
-  setNavPageHidden(key, !currentlyHidden);
+  const isHidden = currentlyHidden ?? (cur.has(key) || (key === "p:health/home" && cur.has("health")));
+  setNavPageHidden(key, !isHidden);
 }
 
 export function restoreHiddenNavPages(keys: readonly string[]) {

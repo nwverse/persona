@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
@@ -364,32 +363,8 @@ func (h *Manager) extensionWriteApprovalText(ctx context.Context, id string) (st
 		extensionDisplayName(p), p.Record.ID, state), nil
 }
 
-// writeApprovalInstallGeneration identifies one concrete installed generation of p so an approval card shown for an
-// earlier installation cannot apply across an uninstall/reinstall or package upgrade.
-func writeApprovalInstallGeneration(p *extension.Extension) string {
-	if p == nil {
-		return ""
-	}
-	installedAt := ""
-	if !p.Record.InstalledAt.IsZero() {
-		installedAt = p.Record.InstalledAt.UTC().Format(time.RFC3339Nano)
-	}
-	updatedAt := ""
-	if !p.Record.UpdatedAt.IsZero() {
-		updatedAt = p.Record.UpdatedAt.UTC().Format(time.RFC3339Nano)
-	}
-	return strings.Join([]string{
-		p.Record.StorageKey(),
-		p.Record.Source,
-		p.Record.Version,
-		p.Record.PackageDigest,
-		installedAt,
-		updatedAt,
-	}, "\x00")
-}
-
 // setExtensionWriteApproval validates a skip_write_approval toggle before showing an owner-only confirmation card,
-// and persists the choice through setWriteApproval with assistant audit attribution after explicit owner approval.
+// and persists the choice through setWriteApprovalForGeneration with assistant audit attribution after explicit owner approval.
 func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title string, v json.RawMessage) (*selfChange, error) {
 	skip, err := parseExtensionBoolValue(v)
 	if err != nil {
@@ -431,18 +406,11 @@ func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title strin
 		proposalDigest: settingProposalDigest(
 			key,
 			"set",
-			expectedGeneration+"\x00"+strconv.FormatBool(before),
-			expectedGeneration+"\x00"+strconv.FormatBool(skip),
+			expectedGeneration+"|"+strconv.FormatBool(before),
+			expectedGeneration+"|"+strconv.FormatBool(skip),
 		),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
-			live := h.extensions.reg.Snapshot(id)
-			if live == nil || live.ReadOnly() || live.Record.Source == extension.SourceDev || !hasSkippableWriteTools(live) || writeApprovalInstallGeneration(live) != expectedGeneration {
-				return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", key, approval.ErrStale)
-			}
-			if h.extensions.skipWriteApproval(ctx, live) != before {
-				return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", key, approval.ErrStale)
-			}
-			if err := h.extensions.setWriteApproval(ctx, live, skip, actorAssistant); err != nil {
+			if err := h.extensions.setWriteApprovalForGeneration(ctx, id, expectedGeneration, before, skip, actorAssistant, key); err != nil {
 				return "", err
 			}
 			if skip {
@@ -719,6 +687,9 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 	if len(lines) == 0 {
 		return &selfChange{summary: ss(l, "no_change", i18n.Args{"title": title})}, nil
 	}
+	if h.extensions.reg.RepositoryAddressMoves(context.Background(), p, raw) { // said before it is approved, not only after
+		lines = append(lines, i18n.T(l, "extension-status.repository_address_warning"))
+	}
 	patchedBefore := map[string]json.RawMessage{}
 	patchedAfter := map[string]json.RawMessage{}
 	for k := range patch {
@@ -776,6 +747,9 @@ func (h *Manager) setExtensionSettings(id, title string, v json.RawMessage) (*se
 				return "", settingsError(err)
 			}
 			out := title + " updated; " + extensionDisplayName(p) + " restarts with them."
+			if now := reg.Snapshot(id); p.Record.Enabled && now != nil && !now.Record.Enabled {
+				out = title + " updated; " + extensionDisplayName(p) + " is switched off because its repository address changed. The user enters the secret for the new address, checks the permissions and switches it on in Settings › Extensions."
+			}
 			if len(cleared) > 0 {
 				out += " Secrets bound to the old settings were deleted: " + strings.Join(cleared, ", ") + "."
 			}

@@ -1664,6 +1664,12 @@ model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receip
 from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
 `created_at`, one clock at the hub, and it no longer counts as on its way.
 
+The other way round, the same words in the chat are no answer to a send (#41269). Three places matched by words, each with
+its own book, and dropped a message whose send was refused or lost because somebody had typed "Continue" at the computer
+just before. Two fixes that each covered the case a review had named opened others. What worked was a table first: every
+answer × receipt × what the chat holds × when it was sent, run on the old code (1,488 cells, 40 seconds), then one rule read
+off the table, then the same cells again to see that none that was right went wrong.
+
 An item marked `queued` is that copy: the owner's message, absorbed by the running turn. What still waits is
 `Session.queued`. Skipping `queued` items left the bubble under its own message for good. And the two ends of a reload:
 
@@ -1987,6 +1993,15 @@ The public layout carrier may differ from the assistant on screen. Match placeme
 Hub scope and public owner from the authenticated socket hello, before page-event routing checks the displayed
 assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
 current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
+
+## The hello's features are a snapshot (#42743)
+
+After a hub restart a page can reconnect before the assistant does. Its hello then lacks every capability that depends on
+a connected manager, and the layout page stayed read-only for hours on a healthy hub. Do not treat a missing feature as
+final: `features_changed` replaces the list on the same connection. It repeats every feature, so compare what a reader
+depends on before resetting anything: the same placements must not end an edit or be read again. When the owner leaves,
+keep the layout on screen and only lock it, or each assistant restart would flash the bundled layout. In a test, push the
+hello first and the capability second. A fixture whose first hello already has the feature cannot show this.
 
 ## Cache the main page without trusting old identity (#5025)
 
@@ -2685,3 +2700,19 @@ history from IndexedDB, or a reader without the hub has nothing to scroll throug
   the group and click its `data-row` action; selecting the first button only opens the group and never calls the bridge.
 - Give each synthetic desktop run an empty Persona home as well as a fresh Electron profile. An installed local
   Link service must not control the absent-Link assertion or be probed by the smoke driver.
+
+## The layout workbench: notices take no space, single edits undo through the adoption (#42754)
+
+- A notice in the document flow above a canvas moves it, and in fullscreen its `ResizeObserver` turns the lost height into
+  another zoom. Workbench notices live in one fixed place in the toolbar row (`WorkbenchNotices.tsx`). Add new ones there.
+  `useStageScale` ignores a height change that comes without a window resize.
+- The first edit of a recommended control also adopts it. Clearing the edited setting leaves the control adopted, so only
+  `undo_grouped_adoption` at the revision that edit returned restores it. Once another write voids that marker, say so.
+- A protected undo marker does not say whether one edit or a bulk adoption made it, and native clients show both. The
+  page hides only the markers its own single edits made, which the call site declares with `singleEdit`. The layout can
+  be reread before the PATCH answers, so a new marker is not judged while a single edit is in flight.
+- Never disable every control for the length of a save. `usePlacementSaveQueue` sends edits one at a time, moves each
+  adoption to the revision the previous save returned, and marks only the control being saved.
+- An undo's "before" is the layout the edit was made on: with every edit already sent, even if it is not reread yet, and
+  without the edit's own preview. Public edits take it from `editBase`, never from `displaySnapshot`, which also shows an
+  indent still being adjusted. Private edits have no preview, so theirs comes from the save queue (`unread`).

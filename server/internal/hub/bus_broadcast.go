@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/memtrim"
@@ -43,7 +44,7 @@ var managerMessageTypes = map[string]bool{
 	"saved_agent_searches": true, "assistant_feed": true, "assistant_saved_prompts": true, "assistant_starred": true, "assistant_message_reactions": true, "assistant_schedule": true, "assistant_view": true, "assistant_view_action": true,
 	"assistant_view_block": true, "agents.triage": true, "direction_offer": true, "directions": true, "interaction_reanswered": true, "kb_selection": true, "launcher_health": true,
 	"model_profile": true, "navigation": true, "task_plan": true, "todos": true, "workspace_board": true, "workspace_board_settings": true, "conversation_topics": true,
-	"resources": true, "meeting_live": true, "urgent_call": true, "health_intake": true, "health_strength": true,
+	"resources": true, "urgent_call": true, "health_intake": true, "health_strength": true,
 	"health_items": true, "assistant_pages": true, "assistant_labs_seen": true, "assistant_settings": true, "assistant_notifications": true, "assistant_watches": true,
 	"timeline_highlights": true, "ui_placements_changed": true,
 	"assistant_tray":        true, // a conversation's tray changed (assistant conversation_tray.go, #25810)
@@ -82,6 +83,7 @@ var hubMessageTypes = map[string]bool{
 	"assistant_surface_stream":                 true, // hub-validated stream protocol 2 relay (surface_stream.go)
 	string(extwire.EventWebBundleGrantRevoked): true,
 	string(proto.BroadcastResyncEventType):     true,
+	taskcaps.FeaturesChanged:                   true, // the hello's features again, when they change (hello.go)
 }
 
 type managerBroadcast struct {
@@ -763,6 +765,9 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 			res.Body = localized
 			w.Header().Del("Content-Length")
 		}
+	}
+	if op, ok := w.(*clientOpWriter); ok {
+		op.managerAnswered = true
 	}
 	w.WriteHeader(res.Status)
 	_, _ = w.Write(res.Body)

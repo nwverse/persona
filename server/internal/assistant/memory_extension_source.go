@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Memory-extension source (#13586): extmgr reads memory_sources, memoryapp validates and merges the pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
@@ -172,6 +173,7 @@ func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensio
 
 // Scene reads are bounded separately from the asynchronous full pool refresh.
 func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch) memoryExtensionBatch {
+	pool.Entries = scene.FilterEntries(pool.Entries)
 	c, ok := s.memoryExtension.(*memoryExtensionCache)
 	if !ok {
 		return pool
@@ -195,10 +197,11 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	b, _ := memoryExtensionMerge(reads)
 	// A cold cache has no trust decision yet.
 	if pool.Entries == nil && pool.Names == nil && pool.Drops == nil && pool.StandingBytes == 0 {
+		b.Entries = scene.FilterEntries(b.Entries)
 		return b
 	}
 	b.Tagged = b.Tagged && pool.Tagged
-	b.Entries = memoryapp.Combine(b.Entries, pool.Entries)
+	b.Entries = scene.Combine(b.Entries, pool.Entries)
 	b.StandingBytes = max(b.StandingBytes, pool.StandingBytes)
 	b.Drops = memoryapp.MergeDrops(b.Drops, pool.Drops)
 	b.Names = memoryapp.MergeIDs(b.Names, pool.Names)
@@ -336,11 +339,7 @@ func (s *Service) inboxMemoryContext(ctx context.Context, query string) []prompt
 		return nil
 	}
 	s.journalMemory(ctx, "", "background", "inbox", entries)
-	lines := make([]string, 0, len(entries))
-	for _, e := range entries {
-		lines = append(lines, "- "+oneLine(prompts.ContextBody(e.Text)))
-	}
-	return []prompts.ExtensionContext{{Name: oneLine(strings.Join(b.Names, ", ")), Text: strings.Join(lines, "\n")}}
+	return memoryapp.RenderInboxContext(entries, b.Names)
 }
 
 // recalledMemory is one of the memory extension's entries as a recall returns it.
@@ -443,4 +442,14 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 		out = append(out, recalledMemory{ID: p.ID(), Text: p.Text(), Extension: p.Extension()})
 	}
 	return out
+}
+
+func (s *Service) recallExtensionMemoryByQuery(ctx context.Context, machine, session, project string, q memrecall.Query) ([]proto.AssistantEntry, string) {
+	if !s.canReadPersonalMemory(ctx, machine, session) {
+		return nil, ""
+	}
+	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
+	return memoryapp.RecallByQuery(ctx, memrecall.ActiveRecallEnabled(os.Getenv), s.memoryRecallCaller(), &s.live.turnRecall, f.Scene, session, project, q, s.recallOwnership(ctx, machine, session, f), func(err error) bool {
+		return errors.Is(err, extmgr.ErrMemoryMethodUndeclared) || errors.Is(err, extmgr.ErrMemoryMethodUnknown) || errors.Is(err, extmgr.ErrMemoryProviderMissing)
+	}, normalizeMemoryLine)
 }

@@ -84,8 +84,9 @@ type PlanTask struct {
 	schedulerForceAudited bool
 	startPlanCreatedAt    time.Time
 	startAllowOverlap     bool
-	handedOver            func(Todo) bool // of its Agent's link (todoAgentLinkMode): only for a to-do the owner hands on by hand (#39784)
-	noRecommendation      bool            // a resumed session cannot move to another computer
+	stopped               taskapp.AgentLinks // kept through queueing and retries, never supplied by a plan editor
+	handedOver            func(Todo) bool    // of its Agent's link (todoAgentLinkMode): only for a to-do the owner hands on by hand (#39784)
+	noRecommendation      bool               // a resumed session cannot move to another computer
 	// prepareSpaceFirst marks an ordinary Space task bound to another computer before its managed workspace is made.
 	prepareSpaceFirst bool
 	shareDelegation   *devicewire.ShareDelegationRequest
@@ -625,7 +626,7 @@ func newTasksState() tasksState {
 		reachMax:             agentReachMax,
 		overlapCache:         map[string]planOverlapCache{},
 		overlapRefresh:       map[string]uint64{},
-		turns: turnsState{again: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
+		turns: turnsState{again: map[string]bool{}, unnoted: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
 			retry: map[turnRecoveryKey]turnRetry{}}}
 }
 
@@ -714,6 +715,7 @@ func (s *Service) conversationPlans(ctx context.Context, conversation string, de
 
 // storedPlanTask keeps the dispatch guard and admission failure provenance out of client plans.
 type storedPlanTask struct {
+	Stopped           taskapp.AgentLinks    `json:"stopped_links,omitempty"`
 	ActionKey         string                `json:"dispatch_action_key,omitempty"`
 	ConfirmedWorktree *permconfirm.Worktree `json:"confirmed_worktree,omitempty"`
 	PlanTask
@@ -728,7 +730,8 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 		stored = make([]storedPlanTask, len(tasks))
 		for i, task := range tasks {
 			task.Prerequisites = nil
-			stored[i] = storedPlanTask{ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task, Run: task.run, AutomaticStartFailed: task.automaticStartFailed, StartAttempt: task.startAttempt}
+			stored[i] = storedPlanTask{ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task,
+				Run: task.run, AutomaticStartFailed: task.automaticStartFailed, StartAttempt: task.startAttempt, Stopped: task.stopped}
 		}
 	}
 	raw, _ := json.Marshal(stored)
@@ -743,6 +746,7 @@ func planFromRow(row db.TaskPlanRow) *TaskPlan {
 		p.Tasks = make([]PlanTask, len(stored))
 		for i, task := range stored {
 			p.Tasks[i] = task.PlanTask
+			p.Tasks[i].stopped = task.Stopped
 			p.Tasks[i].confirmedWorktree = task.ConfirmedWorktree
 			p.Tasks[i].dispatchActionKey, p.Tasks[i].run = task.ActionKey, task.Run
 			p.Tasks[i].automaticStartFailed = task.AutomaticStartFailed
@@ -868,12 +872,14 @@ func (s *Service) patchPlanTaskOptsChecked(ctx context.Context, planID string, i
 			return nil, err
 		}
 		task.confirmedWorktree = task.ConfirmedWorktree
+		task.stopped = task.Stopped
 		task.dispatchActionKey, task.run, task.startAttempt = task.ActionKey, task.Run, task.StartAttempt
 		if err := change(&task.PlanTask); err != nil {
 			return nil, err
 		}
 		s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
 		task.ConfirmedWorktree = task.confirmedWorktree
+		task.Stopped = task.stopped
 		task.ActionKey, task.Run, task.StartAttempt = task.dispatchActionKey, task.run, task.startAttempt
 		return json.Marshal(task)
 	}
@@ -1128,18 +1134,12 @@ func (s *Service) previewRolePlan(ctx context.Context, t PlanTask) (*assistantwi
 	if t.RolePipeline == nil || !t.RolePipeline.Enabled || !s.rolePipelineOn(ctx) {
 		return nil, nil
 	}
-	roles := s.collaborationRoles(ctx)
-	if roles == nil {
-		// Defer validation to Start. An unavailable catalog cannot prove read-only intent.
-		return nil, nil
-	}
-	in, _ := rolepipeline.StartRequest(t.RolePipeline, roles, dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability))
-	return rolepipeline.Normalize("plan", t.Title, in, maxReworkRoundsOf(s.settings(ctx)), time.Now(), roles)
+	return rolepipeline.PreviewPlan(t.RolePipeline, t.Title, dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability), maxReworkRoundsOf(s.settings(ctx)), time.Now(), s.collaborationRoles(ctx))
 }
 
 func (s *Service) pureReadOnlyRolePipeline(ctx context.Context, t PlanTask) bool {
 	p, err := s.previewRolePlan(ctx, t)
-	return err == nil && p != nil && !slices.ContainsFunc(p.Stages, func(st assistantwire.RolePipelineStage) bool { return !st.ReadOnly || st.Worktree })
+	return err == nil && rolepipeline.PureReadOnly(p)
 }
 
 // planAutoStartReasons gives each task's reason in plan order, or nil if the whole plan must wait. A scheduled
