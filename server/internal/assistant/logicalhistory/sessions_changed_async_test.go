@@ -149,15 +149,16 @@ func TestSessionsChangedProjectionsKeepEventOrder(t *testing.T) {
 	}
 
 	wp.releaseProjection()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if calls := wp.callsNow(); len(calls) == 2 {
-			if calls[0] != "server" || calls[1] != "server" {
-				t.Fatalf("projection order changed: %v", calls)
-			}
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-wp.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("queued projections did not both run: %v", wp.callsNow())
 	}
-	t.Fatalf("queued projections did not both run: %v", wp.callsNow())
+	if calls := wp.callsNow(); len(calls) == 2 {
+		if calls[0] != "server" || calls[1] != "server" {
+			t.Fatalf("projection order changed: %v", calls)
+		}
+	} else {
+		t.Fatalf("queued projections did not both run: %v", calls)
+	}
 }
