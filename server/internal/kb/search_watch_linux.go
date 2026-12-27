@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"os"
 	"strings"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -102,18 +101,4 @@ func (w *searchWatch) drain(dirty map[string]bool) bool {
 		}
 	}
 	return false
-}
-
-// Directory notifications cannot cover edits through another hard link,
-// symlinks or the contents of an existing nested archive.
-func watchableEntryFile(f entryFile) bool {
-	info, err := os.Lstat(f.path)
-	if os.IsNotExist(err) {
-		return f.stamp.size == -1
-	}
-	if err != nil || f.dir || !info.Mode().IsRegular() || stampOf(info) != f.stamp {
-		return false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && st.Nlink == 1
 }

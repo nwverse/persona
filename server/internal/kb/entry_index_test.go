@@ -169,7 +169,6 @@ func TestRankedPagesReuseAndRefresh(t *testing.T) {
 		}
 		Rank(want)
 		var first *entrySelection
-		var stream *searchWatch
 		for i := range want {
 			page, tags, total, err := e.ListPage(t.Context(), KindPerson, "all", false, nil, time.Time{}, time.Time{}, i, 1, nil)
 			if err != nil || total != len(want) || len(page) != 1 || !reflect.DeepEqual(page[0], want[i]) || len(tags) == 0 || tags[0] != "all" {
@@ -182,20 +181,14 @@ func TestRankedPagesReuseAndRefresh(t *testing.T) {
 				if previous != nil && &previous[0] == &idx.ranked[0] {
 					t.Fatal("mutation retained stale ranking")
 				}
-				previous, first, stream = idx.ranked, idx.selection.Load(), idx.watch
+				previous, first = idx.ranked, idx.selection.Load()
 			}
-			if &previous[0] != &idx.ranked[0] || first == nil || first != idx.selection.Load() || stream != idx.watch {
+			if &previous[0] != &idx.ranked[0] || first == nil || first != idx.selection.Load() {
 				t.Fatal("unchanged page rebuilt the snapshot")
 			}
 		}
 	}
 	check()
-	if probe := newSearchWatch(s.Dir); probe != nil {
-		probe.close()
-		if idx.watch == nil {
-			t.Fatal("local directory was not watched")
-		}
-	}
 	put("d", 30)
 	check()
 	put("a", 50)
@@ -228,7 +221,7 @@ func TestRankedPagesReuseAndRefresh(t *testing.T) {
 		}
 	}
 	s.SetEntryIndexCacheBytes(1)
-	if idx.watch != nil || idx.selection != nil || idx.ranked != nil {
+	if idx.selection != nil || idx.ranked != nil {
 		t.Fatal("evicted rows pinned by page cache")
 	}
 }
@@ -280,27 +273,119 @@ func BenchmarkRankedPeoplePage(b *testing.B) {
 		}
 	}
 	read(b, 0)
-	// Leave room for all rows but no watch in the validation case.
-	s.metaMu.Lock()
-	s.peopleList.dropWatch()
-	rowBytes := s.peopleList.bytes
-	s.metaMu.Unlock()
-	for _, mode := range []string{"validated", "cached"} {
+	for _, mode := range []string{"selection-miss", "selection-hit"} {
 		b.Run(mode, func(b *testing.B) {
-			if mode == "validated" {
-				s.SetEntryIndexCacheBytes(rowBytes)
-			} else {
-				s.SetEntryIndexCacheBytes(0)
-			}
 			read(b, 0)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if mode == "validated" {
+				if mode == "selection-miss" {
 					s.peopleList.selection.Store(nil)
 				}
 				read(b, 16*(i%32))
 			}
 		})
+	}
+}
+
+func TestProjectSelectionTracksInputsOnly(t *testing.T) {
+	e := testEngine(t, nil)
+	s := e.Store
+	for _, id := range []string{"alpha", "beta"} {
+		if err := s.PutProject(&Project{Slug: id, Name: id, OneLine: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx := &s.projectList
+	read := func(offset int) *entrySelection {
+		t.Helper()
+		page, _, total, err := e.ListPage(t.Context(), KindProject, "", false, nil, time.Time{}, time.Time{}, offset, 1, nil)
+		if err != nil || total != 2 || len(page) != 1 {
+			t.Fatalf("page %v total %d err %v", page, total, err)
+		}
+		v := idx.selection.Load()
+		if v == nil || v.rows[offset].ID != page[0].ID {
+			t.Fatal("missing project selection")
+		}
+		return v
+	}
+	first := read(0)
+	if read(1) != first {
+		t.Fatal("project page rebuilt the selection")
+	}
+	version := s.MutationVersion()
+	if err := s.PutPerson(&Person{ID: "unrelated", Name: "Unrelated"}); err != nil {
+		t.Fatal(err)
+	}
+	if version == s.MutationVersion() || read(0) != first {
+		t.Fatal("unrelated write should advance the store version and preserve project pages")
+	}
+	version = s.MutationVersion()
+	if err := os.WriteFile(s.path(KindProject, "alpha", "summary.md"), []byte("New project evidence"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	second := read(0)
+	if second == first || read(1) != second {
+		t.Fatal("external summary edit did not replace the selection exactly once")
+	}
+	if err := os.WriteFile(s.entityPath(KindProject, "alpha"), []byte(`{"slug":"alpha","name":"Edited","importance":"P0"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	third := read(0)
+	if third == second || third.rows[0].Name != "Edited" || version != s.MutationVersion() {
+		t.Fatal("external metadata edit did not refresh project ranking")
+	}
+}
+
+func TestSelectionTimeZonesAndPageBounds(t *testing.T) {
+	e := testEngine(t, nil)
+	s := e.Store
+	cutoff, err := time.Parse(time.RFC3339, "2025-01-01T08:00:00+08:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		if err := s.PutPerson(&Person{ID: id, Name: id, LastSeen: cutoff, Tagging: Tagging{Tags: []string{id}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(tag string, offset, limit int, want string, total int) {
+		t.Helper()
+		// Force distinct pointers even on platforms that intern whole-hour zones.
+		at := cutoff.In(time.FixedZone("offset", 8*60*60))
+		page, _, got, err := e.ListPage(t.Context(), KindPerson, tag, false, nil, at, at, offset, limit, nil)
+		var ids string
+		for _, row := range page {
+			ids += row.ID
+		}
+		if err != nil || got != total || ids != want {
+			t.Fatalf("offset %d limit %d: ids %q total %d err %v", offset, limit, ids, got, err)
+		}
+	}
+	read("", 0, 1, "a", 3)
+	idx := &s.peopleList
+	first := idx.selection.Load()
+	read("", 1, 1, "b", 3)
+	read("", -1, 2, "ab", 3)
+	read("", 1, -1, "", 3)
+	read("", 99, 99, "", 3)
+	read("", 1, 99, "bc", 3)
+	if first == nil || idx.selection.Load() != first {
+		t.Fatal("equivalent offsets missed the cached timestamps")
+	}
+	read("a", 0, 3, "a", 1)
+	if rows := idx.selection.Load().rows; len(rows) != 1 || cap(rows) != 1 {
+		t.Fatal("sparse selection retained spare capacity")
+	}
+	rowBytes := idx.bytes
+	s.SetEntryIndexCacheBytes(rowBytes + 1)
+	read("", 0, 3, "abc", 3)
+	if !idx.complete || idx.bytes > rowBytes+1 {
+		t.Fatal("ranking should fit just above the row budget")
+	}
+	s.SetEntryIndexCacheBytes(rowBytes - 1)
+	read("", 1, 2, "bc", 3)
+	if idx.complete || idx.selection != nil || idx.ranked != nil {
+		t.Fatal("partial ranking served from cache")
 	}
 }

@@ -34,8 +34,6 @@ type entryIndex struct {
 	budget       *entryIndexBudget
 	ranked       []*Entry
 	selection    *atomic.Pointer[entrySelection]
-	watch        *searchWatch
-	version      uint64
 	complete     bool // true only when every live ID is retained in rows and ranked
 	catalog      []entryFile
 	catalogBytes int64
@@ -108,9 +106,6 @@ func (s *Store) trimEntryCatalogsLocked(total int64) {
 func (idx *entryIndex) evictEntryRowsToLocked(rowBudget int64) {
 	if rowBudget < 0 {
 		rowBudget = 0
-	}
-	if idx.bytes > rowBudget {
-		idx.dropWatch()
 	}
 	if idx.evictRowsLocked(rowBudget) {
 		idx.selection = nil
@@ -357,47 +352,6 @@ func (s *Store) projectInputs(row *indexedEntry, p *Project) {
 	}
 }
 
-func (idx *entryIndex) dropWatch() {
-	if idx.watch != nil {
-		idx.bytes -= int64(idx.watch.bytes)
-		idx.watch.close()
-		idx.watch = nil
-	}
-}
-
-// metaMu owns this private event stream. Cross-directory evidence and
-// unsupported filesystems keep the ordinary per-file validation path.
-func (s *Store) watchRanking(ctx context.Context, idx *entryIndex, w *searchWatch, root string, version uint64) {
-	if w == nil || !idx.complete || len(idx.rows) == 0 || idx.catalog != nil {
-		return
-	}
-	other := s.otherEntryIndex(idx)
-	room := idx.byteLimit() - idx.bytes - other.bytes - other.catalogBytes
-	for id, row := range idx.rows {
-		dir := filepath.Join(root, id)
-		if row.usesCatalog || ctx.Err() != nil || int64(w.bytes) > room || !w.add(dir, id) {
-			return
-		}
-		for _, f := range row.files {
-			if filepath.Dir(f.path) != dir || !watchableEntryFile(f) {
-				return
-			}
-		}
-	}
-	if int64(w.bytes) > room || version != s.MutationVersion() || !w.drain(make(map[string]bool)) || w.change != 0 {
-		return
-	}
-	// An optional watch must never displace rows or another catalog.
-	base := idx.bytes + other.bytes + other.catalogBytes
-	want := base + int64(w.bytes)
-	if s.entryBudget.charge.reserve(cacheIndex, want) < want {
-		s.entryBudget.charge.reserve(cacheIndex, base)
-		return
-	}
-	idx.watch, idx.version = w, version
-	idx.bytes += int64(w.bytes)
-}
-
 func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, error) {
 	rows, _, err := e.entryRanking(ctx, kind)
 	return rows, err
@@ -416,36 +370,11 @@ func (e *Engine) entryRanking(ctx context.Context, kind string) ([]*Entry, *atom
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	zone, version := s.Zone(), s.MutationVersion()
-	var dirty map[string]bool
-	if idx.watch != nil {
-		dirty = make(map[string]bool)
-		if idx.watch.drain(dirty) && idx.watch.change == 0 && idx.version == version && idx.zone == zone {
-			return idx.ranked, idx.selection, nil
-		}
-		idx.dropWatch()
-		s.accountEntryIndexesLocked()
-	}
-	// Watch membership before enumeration. Install row watches only for a
-	// complete ranking, then verify every input to close the setup window.
-	root := filepath.Join(s.Dir, kind)
-	var w *searchWatch
-	if idx.bytes < idx.byteLimit() && idx.catalog == nil {
-		w = newSearchWatch(root)
-	}
-	if w != nil && !w.add(root, kind) {
-		w.close()
-		w = nil
-	}
-	defer func() {
-		if w != nil && idx.watch != w {
-			w.close()
-		}
-	}()
 	ids, err := s.entityIDs(kind)
 	if err != nil {
 		return nil, nil, err
 	}
+	zone := s.Zone()
 	var catalog []entryFile
 	var catalogChanged bool
 	if idx.catalog != nil {
@@ -470,7 +399,7 @@ func (e *Engine) entryRanking(ctx context.Context, kind string) ([]*Entry, *atom
 			return nil, nil, err
 		}
 		old := idx.rows[id]
-		if old != nil && !dirty[id+"/meta.json"] && zone == idx.zone && !(old.usesCatalog && catalogChanged) && filesCurrent(old.files) {
+		if old != nil && zone == idx.zone && !(old.usesCatalog && catalogChanged) && filesCurrent(old.files) {
 			usesCatalog = usesCatalog || old.usesCatalog
 			continue
 		}
@@ -505,7 +434,6 @@ func (e *Engine) entryRanking(ctx context.Context, kind string) ([]*Entry, *atom
 		return nil, nil, err
 	}
 	if len(changes) == 0 && len(ids) == len(idx.rows) && idx.complete && zone == idx.zone {
-		s.watchRanking(ctx, idx, w, root, version)
 		return idx.ranked, idx.selection, nil
 	}
 	if idx.rows == nil {
@@ -581,7 +509,6 @@ func (e *Engine) entryRanking(ctx context.Context, kind string) ([]*Entry, *atom
 		idx.ranked = nil
 	}
 	s.accountEntryIndexesLocked()
-	s.watchRanking(ctx, idx, w, root, version)
 	return ranked, idx.selection, nil
 }
 
@@ -663,7 +590,8 @@ type entrySelection struct {
 }
 
 func (v *entrySelection) matches(tag string, since, observed time.Time, hide func(bool, string) bool) bool {
-	if v == nil || v.tag != tag || v.since != since || v.observed != observed {
+	if v == nil || v.tag != tag || !v.since.Equal(since) || v.since.IsZero() != since.IsZero() ||
+		!v.observed.Equal(observed) || v.observed.IsZero() != observed.IsZero() {
 		return false
 	}
 	// Never retain a grant or call its predicate under metaMu.
@@ -745,6 +673,12 @@ func (e *Engine) ListPage(ctx context.Context, kind, tag string, untitled bool, 
 	}
 	tags := rankedTags(counts, 30)
 	if selection != nil {
+		// Clip limits appends but retains the backing array. Copy sparse
+		// matches so a narrow filter does not pin a full directory of slots.
+		if len(selection.rows)*2 < cap(selection.rows) {
+			selection.rows = slices.Clone(selection.rows)
+		}
+		selection.rows = slices.Clip(selection.rows)
 		selection.tags = slices.Clone(tags)
 		cache.Store(selection)
 	}
