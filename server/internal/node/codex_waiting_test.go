@@ -439,6 +439,52 @@ func TestCodexWaitingRowGoesWithCodex(t *testing.T) {
 	}
 }
 
+func TestCodexWaitingRowRevokesPriorGrant(t *testing.T) {
+	for _, tc := range []struct{ name, token string }{
+		{"empty", ""},
+		{"unregistered", "unregistered"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const pane = "w1:p2"
+			n, f, _, cwd := codexWaitNode(t)
+			// codexWaitNode has no peer disconnect channel; suppress the 1h watcher goroutine.
+			n.codexWaitLooking = true
+			prior := bindReadonlyReport(t, n, pane, "old")
+			if g, ok := n.readonlyRegistry().Grant(prior); !ok || g.Pane() != pane || g.Session() != "old" {
+				t.Fatal("prior grant was not bound")
+			}
+			// Check the grant registry when refreshHosts calls session.snapshot (after AddWait
+			// released n.mu, before refreshHosts can prune), and also fail the snapshot fallbacks
+			// so refreshHosts cannot mask a stale grant left behind by AddWait.
+			var sawPriorBeforeRefresh bool
+			var snapshotCalls int
+			offline := herdrFail{Code: "unavailable", Message: "offline"}
+			f.handle("session.snapshot", func(map[string]any) any {
+				snapshotCalls++
+				if n.readonlyRegistry().Has(prior) {
+					sawPriorBeforeRefresh = true
+				}
+				return offline
+			})
+			f.reply("workspace.list", offline)
+			f.reply("agent.list", offline)
+			n.openCodexWait(context.Background(), pane, cwd, "codex", "", modelExecution{}, time.Now(), tc.token)
+			if snapshotCalls == 0 {
+				t.Fatal("expected openCodexWait to invoke refreshHosts")
+			}
+			if sawPriorBeforeRefresh {
+				t.Fatal("prior grant was still active after AddWait released n.mu before refreshHosts")
+			}
+			if w := n.codexWaitOf(pane); w == nil || boundTo(n, pane) != w.ID() {
+				t.Fatal("waiting row did not take the pane")
+			}
+			if n.readonlyRegistry().Has(prior) {
+				t.Fatal("prior grant survived the new waiting row")
+			}
+		})
+	}
+}
+
 // A rename that finds the row's pane gone ends the row with the pane's binding and grant. A Codex opened in a pane of
 // that id later is then another one, listed under a row of its own.
 func TestCodexWaitingRowGoesWithItsLostPane(t *testing.T) {
