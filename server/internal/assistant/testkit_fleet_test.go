@@ -238,42 +238,6 @@ func (d *fleetDevs) Summary(id string) (devices.Summary, bool) {
 		Online: !n.away, Reachable: !n.away}, true
 }
 
-// SessionDeltaRevision reports the fake's single fixed delta revision.
-func (d *fleetDevs) SessionDeltaRevision(id string) (uint64, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.machines[id] == nil {
-		return 0, false
-	}
-	return 2, true
-}
-
-// SessionDeltaUntil bounds the fake's delta to the event snapshot. The test fixture has one
-// full revision at 2 and no incremental ring, so every non-zero lower bound means the list.
-func (d *fleetDevs) SessionDeltaUntil(id string, since, until uint64) (devices.SessionDelta, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.machines[id] == nil {
-		return devices.NewFullSessionDelta(0), false
-	}
-	if since == 0 {
-		return devices.NewFullSessionDelta(2), true
-	}
-	return devices.NewPatchSessionDelta(2, nil, nil, false), true
-}
-
-// SessionListSnapshotState binds a projection to the list and connection known at arrival.
-func (d *fleetDevs) SessionListSnapshotState(id string) ([]proto.Session, bool, bool, bool, time.Time, *byte, uint64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := d.machines[id]
-	if n == nil {
-		return nil, false, false, false, time.Time{}, nil, 0
-	}
-	list := append([]proto.Session(nil), n.sessions...)
-	return list, true, !n.unlisted, !n.away && !n.unlisted && n.shownUntil.IsZero() && !n.incomplete, n.connected, n.generation, 2
-}
-
 // Shown is the node's shownUntil and unlisted, as the devices say them.
 func (d *fleetDevs) Shown(id string) (devices.Shown, bool) {
 	d.mu.Lock()
@@ -1138,16 +1102,8 @@ func (ft *fleetTest) pushesOf(kind string, n int, wait time.Duration) []Notifica
 	}
 }
 
-// endFleetQueue ends s's fleet queue (inOrder) when a synctest bubble's test ends, once the rest has settled: it lives
-// as long as the Service, and a bubble's goroutines must all end with its test.
-func endFleetQueue(t *testing.T, s *Service) {
-	t.Cleanup(func() {
-		synctest.Wait()
-		q := &s.fleet.q
-		q.once.Do(func() { q.ch = make(chan func()) }) // never started: none may start now
-		close(q.ch)
-	})
-}
+// The event worker exits on idle. Wait for the bubble's remaining activity.
+func endFleetQueue(t *testing.T, _ *Service) { t.Cleanup(synctest.Wait) }
 
 // fleetBubble runs fn on a newFleetTestNoStore in a synctest bubble, where the finished push's delay and the windows
 // pushesOf waits pass on the bubble's clock: a window that is to see no push ends only once nothing in the bubble can

@@ -584,11 +584,15 @@ func (c *Component) ResolvePlaceholderSpaces(ctx context.Context, machine string
 }
 
 func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool) (proto.Session, bool) {
+	return d.logicalRowFrom(c, resolveSpace, d.Devices.Session)
+}
+
+func (d *logicalDevices) logicalRowFrom(c *db.LogicalConversation, resolveSpace bool, lookup func(string, string) (proto.Session, bool)) (proto.Session, bool) {
 	a, ok := c.Active()
 	if !ok {
 		return proto.Session{}, false
 	}
-	row, found := d.Devices.Session(a.MachineID, a.SessionID)
+	row, found := lookup(a.MachineID, a.SessionID)
 	logicalrow.ApplyIdentity(&row, found, c, a.MachineID, d.Devices.Canonical(a.MachineID), d.s.w.PhysicalSameMachine(a.MachineID, c.MachineID))
 	if resolveSpace && row.LogicalPlaceholder {
 		if sp, known := d.s.LogicalConversationSpace(context.Background(), c); known && sp != "" {
@@ -678,6 +682,9 @@ func (d *logicalDevices) sessionDelta(machine string, sinceRev, untilRev uint64)
 	if untilRev != 0 {
 		if src, ok := d.Devices.(sessionDeltaUntilSource); ok {
 			delta, found = src.SessionDeltaUntil(machine, sinceRev, untilRev)
+		}
+		if !found {
+			return devices.NewFullSessionDelta(untilRev), true
 		}
 	}
 	if !found {
@@ -771,18 +778,14 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 }
 
 func (d *logicalDevices) projectSessionsState(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
-	return d.projectSessionsStateFromPhysical(dst, machine, nil, true, true, rows, index, segments)
+	return d.projectSessionsStateFromPhysical(dst, machine, nil, rows, index, segments)
 }
 
-func (d *logicalDevices) projectSessionsFromList(dst []proto.Session, machine string, physical []proto.Session, listed, complete bool, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
-	return d.projectSessionsStateFromPhysical(dst, machine, physical, listed, complete, rows, index, segments)
-}
-
-func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, machine string, physicalOverride []proto.Session, overrideListed, overrideComplete bool, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
+func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, machine string, event *sessionListEvent, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool, bool) {
 	now := time.Now()
 	fleetVer := fleetinventory.FleetSessionsVersion(d.Devices)
 	var cacheKey projectionCacheKey
-	if physicalOverride == nil && fleetVer != 0 {
+	if event == nil && fleetVer != 0 {
 		if indexVer := d.s.logical.index.CurrentVersion(rows); indexVer != 0 {
 			cacheKey = projectionCacheKey{
 				machine:   machine,
@@ -801,25 +804,15 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 	}
 	out, known, listed, complete := dst, false, true, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
-	if physicalOverride != nil {
-		physical := append([]proto.Session(nil), physicalOverride...)
-		known, listed, complete = true, overrideListed, overrideComplete
-		out = append(dst, physical...)
-		aliases := d.s.w.PhysicalAliases(machine)
-		lookup := conversationhistory.IndexLookup(index, func(string) []string { return aliases })
-		filtered := out[:0]
-		for _, sess := range physical {
-			if c, err := lookup(machine, sess.SessionID); err != nil {
-				complete = false
-				filtered = append(filtered, sess)
-			} else if c == nil {
-				filtered = append(filtered, sess)
-			}
-		}
-		out = filtered
-	} else if d.Devices.Canonical(machine) == machine {
+	fromEvent := event != nil && d.sameMachine(machine, event.machine)
+	if fromEvent || d.Devices.Canonical(machine) == machine {
 		var physical []proto.Session
-		physical, known, listed, complete = fleetinventory.SnapshotDeviceSessionsState(d.Devices, dst, machine)
+		if fromEvent {
+			physical = append(dst, event.list...)
+			known, listed, complete = event.known, event.listed, event.complete
+		} else {
+			physical, known, listed, complete = fleetinventory.SnapshotDeviceSessionsState(d.Devices, dst, machine)
+		}
 		// Keep the caller's prefix, and compact only the owned copy of this machine's rows.
 		out = physical[:len(dst)]
 		aliases := d.s.w.PhysicalAliases(machine)
@@ -844,6 +837,19 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 	}
 	sourceListed, sourceComplete := listed, complete
 	start := len(out)
+	lookup := d.Devices.Session
+	if event != nil {
+		lookup = func(m, id string) (proto.Session, bool) {
+			if d.sameMachine(m, event.machine) {
+				i, found := event.byID[id]
+				if !found {
+					return proto.Session{}, false
+				}
+				return event.list[i], true
+			}
+			return d.Devices.Session(m, id)
+		}
+	}
 	checkedMachines := map[string]bool{machine: true}
 	var segMap map[string]*byte
 	needSegs := segments != nil || fleetVer != 0
@@ -876,7 +882,7 @@ func (d *logicalDevices) projectSessionsStateFromPhysical(dst []proto.Session, m
 					}
 				}
 			}
-			if row, ok := d.logicalRow(c, false); ok {
+			if row, ok := d.logicalRowFrom(c, false, lookup); ok {
 				out = append(out, row)
 				known = true
 			}

@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -14,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
-	"github.com/petermattis/goid"
 )
 
 // What a conversation writes, for the channels that follow its turn (docs/extensions/channels.md): the manager follows it
@@ -23,56 +20,11 @@ import (
 // events were its (assistant_channels.go there). The assistant's conversations' answers that carry a view
 // (```persona-view) are handed over too, followed or not.
 
-// fleetQueue runs what the nodes' events start for the assistant one at a time, in the order they came.
 type fleetQueue struct {
-	once     sync.Once
-	ch       chan func()
-	lists    coalesce.Latest[string, DeviceSessions] // the session lists waiting for SessionsChanged: the newest per machine
-	worker   atomic.Int64
-	deferMu  sync.Mutex
-	deferred []func()
+	lists coalesce.Latest[string, DeviceSessions]
 }
 
-// inOrder runs fn after what came before it (on the queue's own goroutine). A callback already running on the queue
-// can schedule follow-up work without blocking on the full channel: the queue runs the collected callbacks after the
-// current task and before the next queued task, preserving the parent implementation's order.
-func (s *Service) inOrder(fn func()) {
-	q := &s.fleet.q
-	q.once.Do(func() {
-		q.ch = make(chan func(), 4096)
-		go func() {
-			q.worker.Store(goid.Get())
-			for f := range q.ch {
-				q.run(f)
-			}
-		}()
-	})
-	if q.worker.Load() == goid.Get() {
-		// Collect callbacks produced by the running task. They run after it returns and before the next channel task,
-		// so a full channel cannot deadlock the only consumer and the parent implementation's FIFO order is preserved.
-		q.deferMu.Lock()
-		q.deferred = append(q.deferred, fn)
-		q.deferMu.Unlock()
-		return
-	}
-	q.ch <- fn
-}
-
-func (q *fleetQueue) run(fn func()) {
-	fn()
-	for {
-		q.deferMu.Lock()
-		next := q.deferred
-		q.deferred = nil
-		q.deferMu.Unlock()
-		if len(next) == 0 {
-			return
-		}
-		for _, f := range next {
-			f()
-		}
-	}
-}
+func (s *Service) inOrder(fn func()) { s.logicalHistory().InOrder(fn) }
 
 // follow has the manager follow machine's session (or stop): device.call session.follow / session.unfollow. The mark
 // is what the manager wants whatever the devices answer (the items a reconnect's watch brings are for the channels

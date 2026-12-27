@@ -137,9 +137,7 @@ type Component struct {
 	replyMarksOn        OwnerSettingFunc
 	replyMarks          replyMarkBook
 	contexts            contextbudget.Book // each conversation's last assistant.context answer
-	// sessionLists keeps every event-bound list waiting for projection in arrival order. The projection must retain
-	// working/done boundaries instead of coalescing them to the newest list.
-	sessionLists sessionListQueue
+	events              eventQueue
 }
 
 // New is logical history on h and the write port w, with empty books. A history-only test may pass a nil w.

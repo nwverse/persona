@@ -5,77 +5,131 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type sessionListEvent struct {
 	machine    string
 	list       []proto.Session
+	byID       map[string]int
 	conn       time.Time
 	generation *byte
 	at         time.Time
 	revision   uint64
+	known      bool
 	listed     bool
 	complete   bool
 }
 
-// sessionListQueue keeps every event for a machine in arrival order with one drain task per machine. While a drain is
-// running, its follow-up drain is appended to the fleet queue's in-order callbacks instead of sending to the shared
-// channel. This preserves working/done boundaries and cannot deadlock a full queue.
-type sessionListQueue struct {
-	mu        sync.Mutex
-	pending   map[string][]sessionListEvent
-	scheduled map[string]bool
-	wg        sync.WaitGroup
+// A projection keeps its callbacks local until all affected roots have been updated.
+// The collector is only valid during the synchronous call to SetSessionsFromNode.
+type Projection struct {
+	at       time.Time
+	revision uint64
+	full     bool
+	after    func(func())
+	current  func() bool
 }
 
-func (q *sessionListQueue) Put(event sessionListEvent, enqueue func(func()), handle func(sessionListEvent)) {
-	q.mu.Lock()
-	if q.pending == nil {
-		q.pending = map[string][]sessionListEvent{}
-		q.scheduled = map[string]bool{}
+// Current checks the connection again after potentially slow reads.
+func (p Projection) Current() bool { return p.current == nil || p.current() }
+
+func FullProjection() Projection { return Projection{full: true} }
+
+// Begin selects the event clock and callback destination. Direct callers
+// outside the queue still schedule callbacks through the ordinary FIFO.
+func (p Projection) Begin(enqueue func(func())) (time.Time, func(func()), bool) {
+	if p.after == nil {
+		return time.Now(), enqueue, false
 	}
-	machine := event.machine
-	q.pending[machine] = append(q.pending[machine], event)
-	q.wg.Add(1)
-	if q.scheduled[machine] {
-		q.mu.Unlock()
-		return
-	}
-	q.scheduled[machine] = true
-	q.mu.Unlock()
-	// The first send comes from the device event worker. Hand it to a sender goroutine so a full fleet channel cannot
-	// block the node reader; the scheduled flag keeps later events in the same FIFO drain. Once the drain runs on the
-	// fleet worker, follow-up drains use its worker-only in-order callback path, which cannot self-block on a full
-	// channel.
-	go enqueue(func() { q.drain(machine, enqueue, handle) })
+	return p.at, p.after, true
 }
 
-func (q *sessionListQueue) drain(machine string, enqueue func(func()), handle func(sessionListEvent)) {
-	q.mu.Lock()
-	events := q.pending[machine]
-	if len(events) == 0 {
-		q.scheduled[machine] = false
-		q.mu.Unlock()
-		return
-	}
-	event := events[0]
-	q.pending[machine] = events[1:]
-	q.mu.Unlock()
+type orderedTask struct {
+	run     func()
+	list    *sessionListEvent
+	refresh bool
+}
 
-	handle(event)
-	q.wg.Done()
+// The same lock orders every admission and the empty-to-running transition.
+// No producer waits for a channel slot. Only the worker removes tasks.
+type eventQueue struct {
+	mu      sync.Mutex
+	running bool
+	pending []orderedTask
+}
 
+func (s *Component) InOrder(fn func()) {
+	s.events.put(orderedTask{run: fn})
+}
+
+func (q *eventQueue) put(task orderedTask) {
 	q.mu.Lock()
-	if len(q.pending[machine]) == 0 {
-		q.scheduled[machine] = false
-		q.mu.Unlock()
-		return
+	defer q.mu.Unlock()
+	if n := len(q.pending); n > 0 && task.list != nil {
+		tail := &q.pending[n-1]
+		if tail.list != nil && sameTurn(tail.list, task.list) {
+			// The first observation owns the edge, its revision and arrival time.
+			// Only the following refresh can be replaced by another refresh.
+			task.refresh = true
+			if tail.refresh {
+				*tail = task
+				return
+			}
+		}
 	}
-	q.mu.Unlock()
-	// The fleet queue recognizes this call as running on its worker and runs the next drain after handle returns,
-	// before any task already waiting in the channel.
-	enqueue(func() { q.drain(machine, enqueue, handle) })
+	q.pending = append(q.pending, task)
+	if !q.running {
+		q.running = true
+		go q.drain()
+	}
+}
+
+func (q *eventQueue) drain() {
+	for {
+		q.mu.Lock()
+		if len(q.pending) == 0 {
+			q.running = false
+			q.pending = nil
+			q.mu.Unlock()
+			return
+		}
+		task := q.pending[0]
+		q.pending[0] = orderedTask{}
+		q.pending = q.pending[1:]
+		q.mu.Unlock()
+		task.run()
+	}
+}
+
+// Compare the inputs to turn classification. Text, display metadata and revision
+// can advance within one turn. A missing or reordered row is a barrier.
+func sameTurn(a, b *sessionListEvent) bool {
+	if a.machine != b.machine || a.generation != b.generation || !a.conn.Equal(b.conn) ||
+		a.known != b.known || a.listed != b.listed || a.complete != b.complete || len(a.list) != len(b.list) {
+		return false
+	}
+	for i := range a.list {
+		x, y := &a.list[i], &b.list[i]
+		if x.SessionID != y.SessionID || x.MachineID != y.MachineID || x.Status != y.Status ||
+			x.State != y.State || x.Assistant != y.Assistant || x.Starting != y.Starting ||
+			x.Archived != y.Archived || x.IsDeleted() != y.IsDeleted() || x.WokeByTask != y.WokeByTask ||
+			todoruntime.BackgroundRunning(*x) != todoruntime.BackgroundRunning(*y) ||
+			x.BackgroundWorking != y.BackgroundWorking || x.BackgroundWaiting != y.BackgroundWaiting ||
+			x.AwaitsReply != y.AwaitsReply || x.TurnError != y.TurnError || x.TurnErrorKind != y.TurnErrorKind ||
+			x.TurnErrorResumes != y.TurnErrorResumes || x.TurnErrorAfterWork != y.TurnErrorAfterWork ||
+			x.GoalTurn() != y.GoalTurn() || (x.Loop == nil) != (y.Loop == nil) ||
+			len(x.Queued) != len(y.Queued) || x.QueuedRelayed != y.QueuedRelayed ||
+			x.PendingInteractions != y.PendingInteractions || !x.StateSince.Equal(y.StateSince) ||
+			roundbind.IsStandaloneCompactionRow(x.Compaction, x.Status, x.UpdatedAt) != roundbind.IsStandaloneCompactionRow(y.Compaction, y.Status, y.UpdatedAt) ||
+			taskapp.ProvenStoppedRow(*x) != taskapp.ProvenStoppedRow(*y) {
+			return false
+		}
+	}
+	return true
 }
 
 // currentConnection reports the connection identity and whether this connection has supplied a list.
@@ -95,17 +149,5 @@ func currentConnection(devs ports.Devices, machine string) (time.Time, *byte, bo
 
 func sameConnection(event sessionListEvent, devs ports.Devices, machine string) bool {
 	conn, generation, _, _ := currentConnection(devs, machine)
-	if !event.conn.Equal(conn) && (!event.conn.IsZero() || !conn.IsZero()) {
-		return false
-	}
-	if event.generation != nil && generation != nil && event.generation != generation {
-		return false
-	}
-	return true
+	return event.conn.Equal(conn) && event.generation == generation
 }
-
-// Wait blocks until every queued event has been projected. Tests use it instead of sleeping.
-func (q *sessionListQueue) Wait() { q.wg.Wait() }
-
-// WaitSessionLists synchronizes tests with the asynchronous session-list projection.
-func (s *Component) WaitSessionLists() { s.sessionLists.Wait() }

@@ -1600,17 +1600,6 @@ func (d *Devices) SessionDeltaUntil(id string, sinceRev, untilRev uint64) (Sessi
 	return m.sessionDeltaBetweenLocked(sinceRev, untilRev), true
 }
 
-// SessionDeltaRevision returns the machine's current session delta revision.
-func (d *Devices) SessionDeltaRevision(id string) (uint64, bool) {
-	m := d.machineByID(id)
-	if m == nil {
-		return 0, false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.deltaRevision, true
-}
-
 // SessionListSnapshotState reads the list, connection identity and delta revision under one machine lock. The list is
 // copied into a new slice, so the caller can bind a projection to exactly this event snapshot.
 func (d *Devices) SessionListSnapshotState(id string) (list []proto.Session, found, listed, complete bool, connectedAt time.Time, generation *byte, deltaRevision uint64) {

@@ -33,6 +33,11 @@ func (d *deltaFakeDevices) Sessions(machine string) ([]proto.Session, bool) {
 	return rows, ok
 }
 
+func (d *deltaFakeDevices) Summary(id string) (devices.Summary, bool) {
+	_, ok := d.byMachine[id]
+	return devices.Summary{Reachable: ok}, ok
+}
+
 func (d *deltaFakeDevices) ConnectedAt(string) time.Time { return time.Time{} }
 
 func (d *deltaFakeDevices) Shown(string) (devices.Shown, bool) {
@@ -53,7 +58,11 @@ func (w *nodeDeltaWritePort) PhysicalAliases(m string) []string { return []strin
 func (w *nodeDeltaWritePort) SetSessions(string, []proto.Session) {
 	w.fullCalls++
 }
-func (w *nodeDeltaWritePort) SetSessionsFromNode(string, []proto.Session, time.Time, uint64) {
+func (w *nodeDeltaWritePort) SetSessionsFromNode(_ string, _ []proto.Session, p Projection) {
+	if p.full {
+		w.fullCalls++
+		return
+	}
 	w.fromNodeCalls++
 }
 

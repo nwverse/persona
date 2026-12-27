@@ -1304,7 +1304,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 				return assistantwire.FeedItem{}, false, nil
 			},
 			SetSessions:          func(m string, _ []proto.Session) { setMachine = m },
-			SetSessionsFromNode:  func(string, []proto.Session, time.Time, uint64) {},
+			SetSessionsFromNode:  func(string, []proto.Session, logicalhistory.Projection) {},
 			InOrder:              func(func()) {},
 			ForgetSearchRefusals: func() {},
 			PhysicalCall: func(context.Context, logicalhistory.PhysicalBasis, int64, *logicalhistory.HeldLease, string, string, any) (json.RawMessage, error) {
@@ -1400,7 +1400,7 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			t.Fatal("NewLogicalHistory returned nil without optional SetSessionsFromNode")
 		}
 		h := logicalHistoryHost{Base: nonNilBase, Routes: nonNilRoutes, logicalHistoryPorts: noNodeSetter}
-		h.SetSessionsFromNode("m-fallback", nil, time.Time{}, 0)
+		h.SetSessionsFromNode("m-fallback", nil, logicalhistory.Projection{})
 		if setMachine != "m-fallback" {
 			t.Fatalf("SetSessionsFromNode fallback saw %q, want m-fallback", setMachine)
 		}
