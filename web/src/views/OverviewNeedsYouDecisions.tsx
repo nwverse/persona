@@ -129,12 +129,12 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
       data-decision-freshness={recheck ? "recheck" : "current"}
       className={cx(
         "group/row flex min-w-0 flex-col rounded-card transition-colors duration-150 hover:bg-hover/60",
-        recheck ? "bg-field/60" : "bg-surface shadow-card",
+        recheck || todo.quiet ? "bg-field/60" : "bg-surface shadow-card",
       )}
     >
       <a href={href(to)} onClick={(e) => onLinkClick(e, to)} className="flex min-w-0 items-start gap-2.5 px-3 py-2.5">
         <span className="mt-1 flex w-4 shrink-0 justify-center">
-          <StatusMark state={answered || recheck ? "idle" : "needs_you"} finished={Boolean(answered)} />
+          <StatusMark state={answered || recheck || todo.quiet ? "idle" : "needs_you"} finished={Boolean(answered)} />
         </span>
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center gap-1.5">
@@ -167,7 +167,7 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
             </span>
           )}
         </span>
-        {!answered && !recheck && (
+        {!answered && !recheck && !todo.quiet && (
           <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-field px-1.5 text-submeta font-medium whitespace-nowrap text-status-needs-ink">
             {t("assistant-tasks.review_needs_user")}
           </span>
@@ -253,14 +253,14 @@ export function DecisionRevalidationGroup({ todos, interactions = [] }: { todos:
   if (todos.length === 0) return null;
   const panelId = "overview-decision-recheck-panel";
   return (
-    <div data-overview-recheck-group className="rounded-card border border-line bg-field/40 px-3 py-2.5">
+    <div data-overview-recheck-group className="rounded-card border border-line bg-field/40 px-3">
       <button
         type="button"
         data-overview-recheck-toggle
         aria-expanded={open}
         aria-controls={panelId}
         onClick={() => setOpen((value) => !value)}
-        className="flex w-full min-w-0 items-center gap-2 text-left"
+        className="flex min-h-11 w-full min-w-0 items-center gap-2 text-left"
       >
         <Icon name="clock" size={14} stroke={2.1} className="shrink-0 text-ink-3" />
         <span className="min-w-0 flex-1 truncate text-label font-medium text-ink-2">{t("overview-morning.decision_recheck_title")}</span>
@@ -274,7 +274,7 @@ export function DecisionRevalidationGroup({ todos, interactions = [] }: { todos:
         <Icon name="chevron" size={14} stroke={2.2} className={cx("shrink-0 text-ink-3 transition-transform duration-150", open && "rotate-180")} />
       </button>
       {open && <p className="mt-1.5 pl-6 text-submeta leading-relaxed text-ink-3">{t("overview-morning.decision_recheck_hint")}</p>}
-      <div id={panelId} hidden={!open} className="mt-2">
+      <div id={panelId} hidden={!open} className="mt-2 pb-2.5">
         <div className="flex flex-col gap-1.5">
           {todos.map((todo) => (
             <OverviewDecisionRow key={todo.id} todo={todo} interactions={interactions} recheck />
