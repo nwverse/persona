@@ -196,7 +196,7 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 		startParams.Orchestrator = &orch
 	}
 	if sl := c.stopLossChecker(); sl != nil {
-		if err := sl.CheckStopLossStart(cctx, strings.TrimSpace(string(in.ParentTodoID)), mid, launch.Launcher, launch.Model); err != nil {
+		if err := sl.CheckStopLossStart(cctx, src.Todo, mid, launch.Launcher, launch.Model); err != nil {
 			return out, newAPIError(http.StatusConflict, proto.CodeStopLossBlocked, err)
 		}
 	}
@@ -352,6 +352,7 @@ func (c *Component) Resolve(ctx context.Context, machine, session string, in ass
 						return out, err
 					}
 				} else {
+					c.releaseResolution(cctx, *claimed, token)
 					return out, err
 				}
 			}
@@ -394,6 +395,8 @@ func (c *Component) Resolve(ctx context.Context, machine, session string, in ass
 						return out, newAPIError(http.StatusConflict, "fork_already_adopted", errors.New("the candidate was already adopted"))
 					}
 				}
+			} else {
+				c.releaseResolution(cctx, *claimed, token)
 			}
 			return out, err
 		}
@@ -424,6 +427,8 @@ func (c *Component) discardSibling(ctx context.Context, sib assistantwire.Checkp
 			if fresh, lookupErr := c.lookupFork(ctx, string(claimed.ID)); lookupErr == nil && fresh != nil && fresh.State == assistantwire.CheckpointForkDiscarded {
 				return *fresh, true
 			}
+		} else {
+			c.releaseResolution(ctx, *claimed, token)
 		}
 		c.host.Logf("checkpoint fork: mark sibling %s discarded: %v", shortID(string(claimed.ID)), err)
 		return assistantwire.CheckpointFork{}, false

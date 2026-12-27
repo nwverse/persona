@@ -696,6 +696,7 @@ type durableStore struct {
 	byID          map[string]assistantwire.CheckpointFork
 	claims        map[string]storeClaim
 	insertBarrier *sync.WaitGroup
+	failUpdate    map[string]error
 }
 
 type storeClaim struct {
@@ -817,6 +818,10 @@ func (s *durableStore) PutCheckpointFork(_ context.Context, rec assistantwire.Ch
 	current, ok := s.byID[string(rec.ID)]
 	if !ok || current.Revision != expectedRevision {
 		return nil, db.ErrCheckpointForkConflict
+	}
+	if err := s.failUpdate[string(rec.ID)]; err != nil {
+		delete(s.failUpdate, string(rec.ID))
+		return nil, err
 	}
 	rec.Revision = current.Revision + 1
 	s.byID[string(rec.ID)] = rec
@@ -1039,4 +1044,107 @@ func TestConcurrentForkIdempotencyReturnsWinnerSession(t *testing.T) {
 	if len(discards) != 1 || strings.Contains(discards[0].Raw, first.Fork.WorktreePath) {
 		t.Fatalf("lost candidate discards = %+v, winner worktree = %s", discards, first.Fork.WorktreePath)
 	}
+}
+
+func TestResolveReleasesClaimOnTransientPutError(t *testing.T) {
+	t.Run("adopt", func(t *testing.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, _ := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		created, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1})
+		if err != nil {
+			t.Fatalf("Fork: %v", err)
+		}
+		store.mu.Lock()
+		store.failUpdate[string(created.Fork.ID)] = errors.New("transient store failure")
+		store.mu.Unlock()
+
+		if _, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveAdopt,
+		}); err == nil {
+			t.Fatal("first adopt succeeded despite transient put error")
+		}
+		// Immediate retry must succeed rather than hitting 409 checkpoint_fork_conflict for 10 minutes.
+		got, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveAdopt,
+		})
+		if err != nil {
+			t.Fatalf("retry adopt after transient put error failed: %v", err)
+		}
+		if got.Fork.State != assistantwire.CheckpointForkAdopted {
+			t.Fatalf("adopted state = %q, want %q", got.Fork.State, assistantwire.CheckpointForkAdopted)
+		}
+	})
+
+	t.Run("discard", func(t *testing.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, _ := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		created, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1})
+		if err != nil {
+			t.Fatalf("Fork: %v", err)
+		}
+		store.mu.Lock()
+		store.failUpdate[string(created.Fork.ID)] = errors.New("transient store failure")
+		store.mu.Unlock()
+
+		if _, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveDiscard,
+		}); err == nil {
+			t.Fatal("first discard succeeded despite transient put error")
+		}
+		got, err := comp.Resolve(t.Context(), "mac", string(created.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveDiscard,
+		})
+		if err != nil {
+			t.Fatalf("retry discard after transient put error failed: %v", err)
+		}
+		if got.Fork.State != assistantwire.CheckpointForkDiscarded {
+			t.Fatalf("discarded state = %q, want %q", got.Fork.State, assistantwire.CheckpointForkDiscarded)
+		}
+	})
+
+	t.Run("discard_sibling", func(t *testing.T) {
+		store := &durableStore{MemStore: &platformtest.MemStore{}, failUpdate: map[string]error{}}
+		h, _ := fixture(t, 1)
+		h.SetStore(store)
+		comp := New(h)
+
+		first, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1, Title: "one"})
+		if err != nil {
+			t.Fatalf("first Fork: %v", err)
+		}
+		second, err := comp.Fork(t.Context(), "mac", "s1", assistantwire.CheckpointForkRequest{Turn: 1, Title: "two"})
+		if err != nil {
+			t.Fatalf("second Fork: %v", err)
+		}
+		store.mu.Lock()
+		store.failUpdate[string(second.Fork.ID)] = errors.New("transient sibling store failure")
+		store.mu.Unlock()
+
+		adopted, err := comp.Resolve(t.Context(), "mac", string(first.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action:          assistantwire.CheckpointForkResolveAdopt,
+			DiscardSiblings: true,
+		})
+		if err != nil {
+			t.Fatalf("adopt with discard_siblings: %v", err)
+		}
+		if adopted.Fork.State != assistantwire.CheckpointForkAdopted {
+			t.Fatalf("adopted state = %q", adopted.Fork.State)
+		}
+		// Retrying discard on the sibling whose putFork failed transiently must succeed immediately.
+		got, err := comp.Resolve(t.Context(), "mac", string(second.Fork.CandidateSessionID), assistantwire.CheckpointForkResolveRequest{
+			Action: assistantwire.CheckpointForkResolveDiscard,
+		})
+		if err != nil {
+			t.Fatalf("retry discard on sibling failed: %v", err)
+		}
+		if got.Fork.State != assistantwire.CheckpointForkDiscarded {
+			t.Fatalf("sibling state = %q, want %q", got.Fork.State, assistantwire.CheckpointForkDiscarded)
+		}
+	})
 }
