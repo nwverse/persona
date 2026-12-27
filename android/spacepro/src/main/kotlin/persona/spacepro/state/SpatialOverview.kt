@@ -26,11 +26,13 @@ data class SpatialOverviewLink(
     val origin: PrimaryDestination,
     val hubGeneration: Long,
     val itemId: String? = null,
+    val todayOnly: Boolean = false,
 ) {
     internal fun accepts(ui: SpatialUiState, target: HubWebDestination?, currentHub: Long): Boolean {
         if (!ui.showingOverview || ui.workspaceMode.requiresPairingForReview ||
             origin != ui.primaryDestination || hubGeneration != currentHub || destination != target
         ) return false
+        if (todayOnly) return target == HubWebDestination.Todos && itemId == null
         return when (target) {
             HubWebDestination.Todos -> itemId == null || ui.hubParity.todos.any { it.id == itemId }
             HubWebDestination.Inbox -> itemId == null || ui.hubParity.inboxItems.any { it.id == itemId && !it.done }
@@ -69,6 +71,9 @@ internal fun Interaction.overviewTitle(session: Session?): String? {
     return sequenceOf(taskTitle, sessionTitle, session?.title).mapNotNull { it?.substringBefore('\n')?.trim() }
         .firstOrNull { it.isNotBlank() && it != sessionId && it != machineId && it != cwd }
 }
+
+internal fun Todo.dueOnOverviewDay(today: LocalDate, zone: ZoneId): Boolean =
+    !isCancelled && !isDone && !quiet && OverviewGlance.dueDay(this, zone) == today
 
 /** Each section uses the shared Android rules or an existing headset projection. No local status inference. */
 internal class SpatialOverview(
@@ -114,7 +119,6 @@ internal class SpatialOverview(
                 open.filterNot { it.id in decisionIds }, today, zone, max = open.size,
                 sessionLookup = ui.sessionByKey::get,
             )
-            val usage = parity.tokenUsage.recentDays.associateBy { it.date }
             val active = overview.active.filterNot {
                 when (it) {
                     is OverviewActiveItem.Agent -> it.session.key in waiting
@@ -141,8 +145,8 @@ internal class SpatialOverview(
                 overdueBacklog = follow.moreOverdue,
                 computers = ui.deduplicatedMachines,
                 // Keep real calendar gaps, including an unreported current day, distinct from a reported zero.
-                dailyTokens = (6 downTo 0).map { usage[today.minusDays(it.toLong()).toString()]?.total },
-                dueToday = open.filter { OverviewGlance.dueDay(it, zone) == today },
+                dailyTokens = (6 downTo 0).map { parity.tokenUsage.sampleOn(today.minusDays(it.toLong()))?.total },
+                dueToday = open.filter { it.dueOnOverviewDay(today, zone) },
             )
         }
     }

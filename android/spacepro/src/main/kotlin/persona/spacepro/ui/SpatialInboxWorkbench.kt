@@ -195,7 +195,7 @@ internal fun SpatialInboxWorkbench(
         if (visible.isEmpty()) {
             WorkbenchEmptyCard(
                 message = stringResource(
-                    if (inboxState.folderFilter.isNotEmpty()) R.string.spacepro_inbox_empty_folder
+                    if (effectiveFolder.isNotEmpty()) R.string.spacepro_inbox_empty_folder
                     else if (filter == InboxWorkbenchFilter.Done) R.string.spacepro_inbox_empty_done
                     else R.string.spacepro_inbox_empty_open,
                 ),

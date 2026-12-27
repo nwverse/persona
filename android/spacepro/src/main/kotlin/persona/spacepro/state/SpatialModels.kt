@@ -97,6 +97,7 @@ sealed interface SubwindowMode {
         val sessionKey: SessionKey,
         val tab: SubwindowTab = SubwindowTab.Terminal,
         val returnWebDestination: HubWebDestination? = null,
+        val returnPrimaryDestination: PrimaryDestination = PrimaryDestination.Assistant,
     ) : SubwindowMode
     data class TerminalPane(
         val paneKey: SessionKey,
@@ -440,7 +441,13 @@ data class TokenUsageSummary(
     val activeWindowsCount: Int = 0,
     val hourlyUsage: UsageHours? = null,
     val projectUsage: UsageProjects? = null,
-)
+) {
+    /** A missing local day is different from a measured zero, even if an older sample is available. */
+    internal fun sampleOn(day: java.time.LocalDate): UsageDay? {
+        val date = day.toString()
+        return recentDays.lastOrNull { it.date == date }
+    }
+}
 
 data class HubParitySnapshot(
     val inboxItems: List<InboxItemSummary> = emptyList(),

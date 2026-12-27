@@ -3,6 +3,7 @@ package persona.spacepro.state
 import android.content.Context
 import android.net.Network
 import android.view.View
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1585,7 +1586,10 @@ class SpatialAppController(
                         destination == HubWebDestination.Overview -> it.currentOverviewLink?.origin ?: it.primaryDestination
                         else -> it.primaryDestination
                     },
-                    overviewLink = overviewLink,
+                    overviewLink = overviewLink ?: it.currentOverviewLink?.takeIf { link ->
+                        link.destination == destination && link.hubGeneration == capturedHubGen &&
+                            it.forceWebParity != forceWeb && !it.workspaceMode.requiresPairingForReview
+                    },
                     activeWebDestination = destination,
                     forceWebParity = forceWeb,
                     settingsOpen = false,
@@ -1637,6 +1641,30 @@ class SpatialAppController(
             returnWebDestination = HubWebDestination.Overview,
             canProceedLocked = { _state.value.canOpenOverviewAgent(key) },
         )
+    }
+
+    /** Only explicit refresh retries the live roster, sessions and questions. A successful snapshot refreshes parity. */
+    internal suspend fun refreshOverview(expectedHubGen: Long): Boolean {
+        val live = synchronized(runtime.hubStorageLock) {
+            val current = _state.value
+            if (expectedHubGen != runtime.lifecycleGen || !current.showingOverview) return false
+            when (val mode = current.workspaceMode) {
+                WorkspaceMode.Demo -> false
+                WorkspaceMode.Unpaired -> return false
+                is WorkspaceMode.Live -> if (mode.connectionState == ConnectionState.Online) true else return false
+            }
+        }
+        refreshKnowledge(expectedHubGen = expectedHubGen)
+        if (!live) {
+            refreshHubParity(automatic = true, expectedHubGen = expectedHubGen)
+            return true
+        }
+        val result = CompletableDeferred<Boolean>()
+        val refresh = snapshotRefreshOverrideForTest ?: connectionCoordinator::requestLiveSnapshotRefresh
+        refresh(expectedHubGen) { result.complete(it) }
+        val success = result.await()
+        if (!success) refreshHubParity(automatic = true, expectedHubGen = expectedHubGen)
+        return success
     }
 
     // ---- Knowledge, Files, and Hub Parity Workbenches ----
@@ -2111,7 +2139,8 @@ class SpatialAppController(
         }
     }
     fun setInboxItemDone(itemId: String, done: Boolean) = parityCoordinator.setInboxItemDone(itemId, done)
-    fun loadInboxThread(itemId: String, feedId: String? = null) = parityCoordinator.loadInboxThread(itemId, feedId)
+    fun loadInboxThread(itemId: String, feedId: String? = null, expectedHubGen: Long? = null) =
+        parityCoordinator.loadInboxThread(itemId, feedId, expectedHubGen)
     fun replyToInboxItem(itemId: String, feedId: String? = null, text: String) =
         parityCoordinator.replyToInboxItem(itemId, feedId, text)
     fun loadInboxDoneHistory(limit: Int = 30) = parityCoordinator.loadInboxDoneHistory(limit)

@@ -1811,7 +1811,7 @@ internal class SpatialParityCoordinator(
     }
 
     /** Loads recent messages and checked mail reply metadata for an expanded Inbox item, fenced by per-item sequence. */
-    fun loadInboxThread(itemId: String, feedId: String? = null) {
+    fun loadInboxThread(itemId: String, feedId: String? = null, expectedHubGen: Long? = null) {
         if (itemId.isBlank()) return
         val hubGen: Long
         val transport: InboxAssistantTransport?
@@ -1821,6 +1821,7 @@ internal class SpatialParityCoordinator(
         val seq: Long
         synchronized(hubStorageLock) {
             hubGen = currentGenLocked()
+            if (expectedHubGen != null && hubGen != expectedHubGen) return
             transport = activeInboxTransportLocked()
             isDemo = activeDemoHubLocked() != null && activeLiveConnectionLocked() == null
             activeScope = activeScopeLocked() ?: defaultScope

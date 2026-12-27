@@ -1480,7 +1480,9 @@ private fun CockpitContent(
                                             controller.openHubWebDestination(null, expectedHubGen = hubGen)
                                             controller.startQuickAgentSession(machineId = machineId, expectedHubGen = hubGen)
                                         },
-                                        onLoadInboxThread = controller::loadInboxThread,
+                                        onLoadInboxThread = { itemId, feedId ->
+                                            controller.loadInboxThread(itemId, feedId, expectedHubGen = hubGen)
+                                        },
                                         onReplyInboxItem = controller::replyToInboxItem,
                                         onLoadInboxDoneHistory = controller::loadInboxDoneHistory,
                                         onAnswerTodoAsk = controller::answerTodoAsk,
@@ -2425,11 +2427,12 @@ internal fun workspaceBadgeMeta(state: SpatialUiState, destination: HubWebDestin
 internal fun CountPill(
     count: Int,
     accent: androidx.compose.ui.graphics.Color,
+    fillAlpha: Float = 0.22f,
 ) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(SpatialTokens.PillRadius))
-            .background(accent.copy(alpha = 0.22f))
+            .background(accent.copy(alpha = fillAlpha))
             .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {

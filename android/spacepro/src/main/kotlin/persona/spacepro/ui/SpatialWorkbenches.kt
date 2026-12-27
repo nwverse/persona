@@ -267,6 +267,7 @@ fun SpatialWorkbenchPane(
             HubWebDestination.Todos -> SpatialTodosWorkbench(
                 todos = state.hubParity.todos,
                 focusTodoId = state.currentOverviewLink?.itemId,
+                focusToday = state.currentOverviewLink?.todayOnly == true,
                 sessions = state.sessions,
                 secondOpinions = state.secondOpinions,
                 mutatingIds = state.mutatingTodoIds,

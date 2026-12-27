@@ -273,6 +273,8 @@ independently.
 - The tiles open Computers, Usage, Knowledge and To-dos. The ring shows the online fraction. Each bar in Usage
   corresponds to a calendar day, ending today. A missing day never inherits the previous day's total. Knowledge
   reports only the displayed category or filter. Today's tasks are open to-dos due on the headset's local day.
+  The tile opens that same set. **All tasks** returns to the regular filters. A new quick task has no due date,
+  so adding one also reveals the open list.
 - **Needs you** uses the same actionable requests as the floating toolbar. Select a specific row to review that
   occurrence in the right window. No choice is submitted by opening it. Sensitive requests omit their source
   titles. To-do decisions and sessions awaiting attention without a card appear separately.
@@ -280,9 +282,11 @@ independently.
   The headset lists unread Inbox summaries separately because these compact records do not carry all of the
   phone's triage fields. Upcoming and completed work use the same local-day rules as the companion.
 - Select a pending or completed to-do, Inbox entry or Agent to open its existing view. Back returns to the
-  overview and restores the scroll position. A new server generation starts a separate visit.
+  overview and restores the scroll position. Back again restores the original home, even after opening an
+  Agent or switching a workbench between native and web. A new server generation starts a separate visit.
 - The page reuses live session updates and the workbench refresh. If a companion is already refreshing the same
-  data it remains the single periodic reader. Offline and incomplete snapshots are identified. The page never
+  data it remains the single periodic reader. Explicit refresh also retries the live computer, session and
+  request snapshot. Offline and incomplete snapshots are identified. The page never
   expands work, writes a decision or changes a connection on its own.
 
 ## Overview glance window (#21529)

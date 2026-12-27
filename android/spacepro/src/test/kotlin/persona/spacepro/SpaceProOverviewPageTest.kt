@@ -3,12 +3,15 @@ package persona.spacepro
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Interaction
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -22,6 +25,7 @@ import persona.core.domain.tasks.OverviewUnreadItem
 import persona.spacepro.state.HubParitySnapshot
 import persona.spacepro.state.HubWebDestination
 import persona.spacepro.state.InboxItemSummary
+import persona.spacepro.state.OverviewGlance
 import persona.spacepro.state.PrimaryDestination
 import persona.spacepro.state.SpatialAgentLifecycleState
 import persona.spacepro.state.SpatialAppController
@@ -35,6 +39,7 @@ import persona.spacepro.state.TokenUsageSummary
 import persona.spacepro.state.WorkspaceMode
 import persona.spacepro.state.canOpenOverviewAgent
 import persona.spacepro.state.currentOverviewLink
+import persona.spacepro.state.dueOnOverviewDay
 import persona.spacepro.state.overviewTitle
 import persona.spacepro.state.showingOverview
 
@@ -97,6 +102,36 @@ class SpaceProOverviewPageTest {
         assertEquals(listOf(open.id, later.id), day.followUps.map { it.id })
         assertEquals(listOf(null, null, null, 0L, null, 500L, null), day.dailyTokens)
         assertEquals(500L, SpatialOverview.from(ui, time, ZoneId.of("UTC")).dailyTokens.last())
+        val glance = OverviewGlance.from(ui, time, zone)
+        assertNull(glance.tokensToday)
+        assertEquals(500L, glance.tokensYesterday)
+        assertEquals(0L, parity.tokenUsage.sampleOn(day.today.minusDays(3))?.total)
+        assertNull(parity.tokenUsage.sampleOn(day.today))
+        assertEquals(day.dueToday, parity.todos.filter { it.dueOnOverviewDay(day.today, zone) })
+    }
+
+    @Test fun yesterdayNeverPresentsFailedAgentLaunchesAsSuccess() {
+        val yesterday = LocalDate.of(2026, 12, 26)
+        val done = todo.copy(doneAt = "2026-12-26T11:00:00Z")
+        val failed = done.copy(id = "first", startError = "failed", failedStartSuperseded = false)
+        val superseded = failed.copy(id = "old", failedStartSuperseded = true)
+        val followUp = failed.copy(id = "retry", failedStartSuperseded = null)
+        val rows = OverviewGlance.doneYesterday(listOf(done, failed, superseded, followUp), yesterday.plusDays(1), zone)
+        assertEquals(listOf(done.id), rows.map { it.id })
+    }
+
+    @Test fun mailReadOnAnotherClientRemainsOpenButDoesNotCountAsUnread() {
+        val items = SpatialAppController.parseInboxItems(JsonCodec.parseToJsonElement(
+            """{"items":[{"id":"seen","read":true},{"id":"new","read":false},{"id":"older"},
+                {"id":"explicit","unread":false},{"id":"closed","done":true,"read":false}]}""",
+        ).jsonObject)
+        assertFalse(items.first { it.id == "seen" }.done)
+        val ui = page.copy(hubParity = page.hubParity.copy(inboxItems = items))
+        assertEquals(setOf("new", "older"), SpatialOverview.from(ui, time, zone).inbox.map { it.id }.toSet())
+        val controller = SpatialAppController()
+        controller.seedTestStateForTest(ui)
+        controller.loadInboxThread("new", "feed", expectedHubGen = controller.currentLifecycleGenForTest() - 1)
+        assertTrue(controller.state.value.inboxThreads.isEmpty())
     }
 
     @Test fun decisionsAndInboxUseTheirOwnIdentities() {
@@ -124,6 +159,10 @@ class SpaceProOverviewPageTest {
         val link = SpatialOverviewLink(HubWebDestination.Todos, PrimaryDestination.Agents, gen, todo.id)
         controller.openHubWebDestination(link.destination, expectedHubGen = gen, overviewLink = link)
         assertEquals(link, controller.state.value.currentOverviewLink)
+        for (web in listOf(true, false)) {
+            controller.openHubWebDestination(link.destination, forceWeb = web, expectedHubGen = gen)
+            assertEquals(link, controller.state.value.currentOverviewLink)
+        }
         assertTrue(controller.handleBackNavigation())
         assertTrue(controller.state.value.showingOverview)
         assertEquals(PrimaryDestination.Agents, controller.state.value.primaryDestination)
@@ -131,6 +170,51 @@ class SpaceProOverviewPageTest {
         assertFalse(controller.state.value.showingOverview)
         assertEquals(original.drafts, controller.state.value.drafts)
         assertFalse(controller.handleBackNavigation())
+    }
+
+    @Test fun theTodayCardAndSpecificItemsCannotSelectEachOthersScope() {
+        val controller = SpatialAppController()
+        controller.seedTestStateForTest(page)
+        val gen = controller.currentLifecycleGenForTest()
+        val today = SpatialOverviewLink(HubWebDestination.Todos, page.primaryDestination, gen, todayOnly = true)
+        assertFalse(today.copy(itemId = todo.id).accepts(page, today.destination, gen))
+        assertFalse(today.copy(destination = HubWebDestination.Inbox).accepts(page, HubWebDestination.Inbox, gen))
+        controller.openHubWebDestination(today.destination, expectedHubGen = gen, overviewLink = today)
+        assertEquals(today, controller.state.value.currentOverviewLink)
+        assertTrue(controller.handleBackNavigation())
+        assertTrue(controller.state.value.showingOverview)
+    }
+
+    @Test fun closingAnAgentReturnsToOverviewAndThenTheOriginalHome() {
+        for (origin in PrimaryDestination.entries) {
+            val controller = SpatialAppController()
+            controller.seedTestStateForTest(page.copy(primaryDestination = origin))
+            controller.openOverviewAgent(work.key, controller.currentLifecycleGenForTest())
+            assertEquals(PrimaryDestination.Agents, controller.state.value.primaryDestination)
+            assertTrue(controller.handleBackNavigation())
+            assertTrue(controller.state.value.showingOverview)
+            assertEquals(origin, controller.state.value.primaryDestination)
+            assertTrue(controller.handleBackNavigation())
+            assertFalse(controller.state.value.showingOverview)
+            assertEquals(origin, controller.state.value.primaryDestination)
+        }
+    }
+
+    @Test fun manualRefreshRetriesTheLiveRosterOnlyOnTheCurrentServer() = runBlocking {
+        val controller = SpatialAppController()
+        val live = page.copy(workspaceMode = WorkspaceMode.Live("https://hub.example", "hub", ConnectionState.Online))
+        controller.seedTestStateForTest(live)
+        val gen = controller.currentLifecycleGenForTest()
+        val calls = mutableListOf<Long>()
+        controller.snapshotRefreshOverrideForTest = { expected, done ->
+            calls += expected
+            done?.invoke(true)
+        }
+        assertFalse(controller.refreshOverview(gen - 1))
+        assertTrue(controller.refreshOverview(gen))
+        controller.seedTestStateForTest(live.copy(activeWebDestination = null))
+        assertFalse(controller.refreshOverview(gen))
+        assertEquals(listOf(gen), calls)
     }
 
     @Test fun attentionWithoutAnAnswerableCardIsSeparateFromTheReviewQueue() {

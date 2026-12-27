@@ -28,6 +28,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +59,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import persona.core.contracts.Interaction
 import persona.core.contracts.SessionKey
@@ -114,10 +116,13 @@ internal fun SpatialOverviewPage(state: SpatialUiState, controller: SpatialAppCo
     val connected = (state.workspaceMode as? WorkspaceMode.Live)?.connectionState?.let { it == ConnectionState.Online } ?: true
     val companionRefreshes = state.overviewWindowOpen && !state.overviewExcludedByFocus
     var now by remember(generation) { mutableStateOf(Instant.now()) }
+    val scope = rememberCoroutineScope()
+    var refreshing by remember(generation, connected) { mutableStateOf(false) }
+    var snapshotFailed by remember(generation, connected) { mutableStateOf(false) }
     LaunchedEffect(generation, connected, companionRefreshes) {
         while (true) {
             now = Instant.now()
-            if (connected && !companionRefreshes && !controller.state.value.hubParity.loading) {
+            if (connected && !companionRefreshes && !refreshing && !controller.state.value.hubParity.loading) {
                 controller.refreshHubParity(automatic = true, expectedHubGen = generation)
             }
             delay(REFRESH_INTERVAL_MS)
@@ -144,7 +149,7 @@ internal fun SpatialOverviewPage(state: SpatialUiState, controller: SpatialAppCo
         }
         return
     }
-    val actions = remember(controller, generation, state.primaryDestination) {
+    val actions = remember(controller, generation, state.primaryDestination, connected, scope) {
         val origin = state.primaryDestination
         OverviewActions(
             navigate = { destination, itemId ->
@@ -153,24 +158,39 @@ internal fun SpatialOverviewPage(state: SpatialUiState, controller: SpatialAppCo
                     overviewLink = SpatialOverviewLink(destination, origin, generation, itemId),
                 )
             },
+            openToday = {
+                controller.openHubWebDestination(
+                    HubWebDestination.Todos, expectedHubGen = generation,
+                    overviewLink = SpatialOverviewLink(HubWebDestination.Todos, origin, generation, todayOnly = true),
+                )
+            },
             agent = { controller.openOverviewAgent(it, generation) },
             review = { controller.openOverviewRequest(it, generation) },
             refresh = {
-                now = Instant.now()
-                controller.refreshHubParity(automatic = true, expectedHubGen = generation)
-                controller.refreshKnowledge(expectedHubGen = generation)
+                if (!refreshing) {
+                    refreshing = true
+                    now = Instant.now()
+                    scope.launch {
+                        try {
+                            snapshotFailed = !controller.refreshOverview(generation)
+                        } finally {
+                            refreshing = false
+                        }
+                    }
+                }
             },
         )
     }
     key(generation) {
         SpatialInterface {
-            OverviewBody(page, state, connected, now, zone, actions)
+            OverviewBody(page, state, connected, now, zone, actions, refreshing, snapshotFailed)
         }
     }
 }
 
 internal class OverviewActions(
     val navigate: (HubWebDestination, String?) -> Unit,
+    val openToday: () -> Unit,
     val agent: (SessionKey) -> Unit,
     val review: (Interaction) -> Unit,
     val refresh: () -> Unit,
@@ -184,6 +204,8 @@ internal fun OverviewBody(
     now: Instant,
     zone: ZoneId,
     actions: OverviewActions,
+    refreshing: Boolean = false,
+    snapshotFailed: Boolean = false,
 ) {
     val palette = LocalSpatialPalette.current
     val locale = LocalConfiguration.current.locales[0]
@@ -197,7 +219,7 @@ internal fun OverviewBody(
         OverviewGreetingBucket.Afternoon -> R.string.spacepro_overview_afternoon
         OverviewGreetingBucket.Evening -> R.string.spacepro_overview_evening
     }
-    val loading = state.hubParity.loading
+    val loading = refreshing || state.hubParity.loading
     BoxWithConstraints(
         Modifier.fillMaxSize().padding(horizontal = SpatialTokens.WindowContentInset),
     ) {
@@ -225,6 +247,7 @@ internal fun OverviewBody(
                 val status = when {
                     !connected -> R.string.spacepro_overview_offline_saved
                     loading -> R.string.spacepro_overview_loading
+                    snapshotFailed -> R.string.spacepro_overview_partial
                     state.workspaceMode == WorkspaceMode.Demo -> R.string.spacepro_demo_badge
                     state.hubParity.overviewData == OverviewData.Awaiting -> R.string.spacepro_overview_loading
                     state.hubParity.overviewData == OverviewData.Incomplete -> R.string.spacepro_overview_partial
@@ -273,12 +296,14 @@ private fun OverviewTiles(page: SpatialOverview, state: SpatialUiState, four: Bo
     val knowledge = state.knowledge
     val count = knowledge.entries.size
     val knowledgeLabel = when {
-        knowledge.loading && count == 0 -> stringResource(R.string.spacepro_overview_no_data)
-        count == 0 -> stringResource(R.string.spacepro_overview_knowledge_open)
+        knowledge.loading -> stringResource(R.string.spacepro_overview_no_data)
+        knowledge.error != null || count == 0 -> stringResource(R.string.spacepro_overview_knowledge_open)
         knowledge.selectedTag != null -> stringResource(R.string.spacepro_overview_knowledge_scope,
             stringResource(R.string.spacepro_overview_knowledge_filtered), count)
         else -> stringResource(R.string.spacepro_overview_knowledge_scope, knowledgeKindLabel(knowledge.selectedKind), count)
     }
+    val hasAgenda = page.dueToday.isNotEmpty() ||
+        state.workspaceMode == WorkspaceMode.Demo || state.hubParity.overviewData == OverviewData.Current
     val tiles = listOf(
         SummaryTile(R.drawable.ic_spacepro_screen, stringResource(R.string.spacepro_overview_computers),
             if (page.computers.isEmpty()) stringResource(R.string.spacepro_overview_computers_none)
@@ -292,8 +317,7 @@ private fun OverviewTiles(page: SpatialOverview, state: SpatialUiState, four: Bo
         SummaryTile(R.drawable.ic_spacepro_todos, stringResource(R.string.spacepro_overview_day),
             when {
                 page.dueToday.isNotEmpty() -> stringResource(R.string.spacepro_overview_due_count, page.dueToday.size)
-                state.workspaceMode == WorkspaceMode.Demo || state.hubParity.overviewData == OverviewData.Current ->
-                    stringResource(R.string.spacepro_overview_due_none)
+                hasAgenda -> stringResource(R.string.spacepro_overview_due_none)
                 else -> stringResource(R.string.spacepro_overview_all_tasks)
             }, palette.strongAccentInk, HubWebDestination.Todos),
     )
@@ -309,7 +333,10 @@ private fun OverviewTiles(page: SpatialOverview, state: SpatialUiState, four: Bo
                         .clip(shape).background(palette.selectedSurface)
                         .border(SpatialTokens.Hairline, palette.subtleBorder, shape)
                         .spatialAdaptiveHover(SpatialTokens.CardRadius)
-                        .clickable(role = Role.Button) { actions.navigate(tile.destination, null) }
+                        .clickable(role = Role.Button) {
+                            if (tile.destination == HubWebDestination.Todos && hasAgenda) actions.openToday()
+                            else actions.navigate(tile.destination, null)
+                        }
                         .padding(SpatialTokens.GapMin),
                     verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy, Alignment.CenterVertically),
                 ) {
@@ -553,7 +580,7 @@ private fun <T> Section(
                 text = title, style = spatialSubtitleStyle().copy(fontWeight = FontWeight.SemiBold),
                 color = palette.primaryInk, modifier = Modifier.semantics { heading() }.weight(1f),
             )
-            if (entries.isNotEmpty()) CountPill(entries.size, tone)
+            if (entries.isNotEmpty()) CountPill(entries.size, tone, fillAlpha = 0.10f)
         }
         if (entries.isEmpty() && empty != null) {
             Text(

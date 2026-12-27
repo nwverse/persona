@@ -10,6 +10,8 @@ import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.parseTime
 import persona.core.contracts.state
 import persona.core.domain.tasks.SessionReviewPresentation
+import persona.core.domain.tasks.isClosedForHistory
+import persona.core.domain.tasks.isSupersededFailedStart
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -89,8 +91,8 @@ data class OverviewGlance(
     /** Open overdue to-dos the list has no place for (beyond [MAX_OVERDUE], or overdue longer than [STALE_AFTER_DAYS]). */
     val moreOverdueCount: Int,
     val computers: List<GlanceComputer>,
-    val tokensToday: Long,
-    val tokensYesterday: Long,
+    val tokensToday: Long?,
+    val tokensYesterday: Long?,
     val needsYouCount: Int,
     val review: GlanceReview? = null,
 ) {
@@ -129,18 +131,18 @@ data class OverviewGlance(
                     machineLoads = if (slice.metricsUnsupported) emptyMap() else slice.machineLoads,
                     machineMetrics = if (slice.metricsUnsupported) emptyMap() else slice.machineMetrics,
                 ),
-                tokensToday = slice.tokenUsage.recentDays.firstOrNull { it.date == today.toString() }?.total ?: 0L,
-                tokensYesterday = slice.tokenUsage.recentDays.firstOrNull { it.date == today.minusDays(1).toString() }?.total ?: 0L,
+                tokensToday = slice.tokenUsage.sampleOn(today)?.total,
+                tokensYesterday = slice.tokenUsage.sampleOn(today.minusDays(1))?.total,
                 needsYouCount = slice.needsYouCount,
                 review = slice.review.takeIf { slice.connected && !slice.focusExcluded },
             )
         }
 
-        /** To-dos closed yesterday in [zone], newest first; a cancelled one was not done. */
+        /** A stored completion timestamp alone can also represent a cancelled or failed launch. */
         fun doneYesterday(todos: List<Todo>, today: LocalDate, zone: ZoneId): List<GlanceDone> {
             val yesterday = today.minusDays(1)
             return todos.asSequence()
-                .filter { !it.isCancelled }
+                .filter { !it.isCancelled && it.isClosedForHistory() && !it.isSupersededFailedStart() }
                 .mapNotNull { todo -> todo.done?.let { at -> todo to at } }
                 .filter { (_, at) -> at.atZone(zone).toLocalDate() == yesterday }
                 .sortedByDescending { (_, at) -> at }

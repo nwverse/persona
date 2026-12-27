@@ -1327,6 +1327,10 @@ visible peers only. Test both window sizes and a menu with an unranked navigatio
 - A clicked request can be anywhere in the queue. Revalidate the displayed occurrence under the hub lock.
   Calling Next would open the oldest request or its successor, even if the user selected a different row.
 - A usage series may end yesterday. Align points by local calendar date and preserve missing days.
+- Capture the original home before an Agent inspector takes over. The next Back must still return to Agents
+  if the user opened Overview there. Fence an automatic Inbox thread load before selecting the server transport.
+- A read Inbox item can remain open. A failed launch can have a completion timestamp. Use the read flag and
+  shared closed-history rules before counting either on the morning page.
 
 ## Space Pro window ownership and delayed input (#43970)
 

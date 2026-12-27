@@ -7,7 +7,7 @@
     <string name="spacepro_overview_afternoon">Good afternoon</string>
     <string name="spacepro_overview_evening">Good evening</string>
     <string name="spacepro_overview_day">Today’s tasks</string>
-    <string name="spacepro_overview_all_tasks">View to-dos</string>
+    <string name="spacepro_overview_all_tasks">All tasks</string>
     <string name="spacepro_overview_today_usage">Tokens today</string>
     <string name="spacepro_overview_open_usage">View usage</string>
     <string name="spacepro_overview_week">Last 7 days</string>
