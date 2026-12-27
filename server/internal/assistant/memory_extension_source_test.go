@@ -514,7 +514,7 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 	if got := queryIDs("qa-main", `{"tag":"deploy"}`); !slices.Contains(got, "qa-beta") {
 		t.Fatalf("main recall unexpectedly excluded qa-beta: %v", got)
 	}
-	// Only standing is seeded here. Unconfigured non-space turns never inject legacy entities.
+	// Main Context seeds only standing memory. Ack and RecoveryOnly preserve the turn generation.
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "check proj-alpha"})
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Ack: []assistantwire.ViewErrorReceipt{{ItemID: "v1"}}})
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", RecoveryOnly: true, RecoveryID: "r1"})
@@ -743,7 +743,8 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 	if err := s.tagConversation(t.Context(), "qa-main", infoCategories, infoTaggedByModel, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := query(); len(got) != len(cards) {
+	// Tagging a conversation does not grant access to health memory.
+	if got := query(); len(got) != len(cards)-1 || slices.Contains(got, "portrait:cat:health:example") {
 		t.Fatalf("granted categories: %v", got)
 	}
 	if got := s.standingMemorySection(t.Context(), "qa-machine", "qa-main"); strings.Contains(got, "restricted") {
