@@ -53,6 +53,23 @@ func (s *Store) ProjectFactCheck(slug string) func(string) (time.Time, bool) {
 			obsolete = append(obsolete, choice)
 		}
 	}
+	logs := map[string]kbwire.DurableSourceRef{}
+	if len(obsolete) > 0 {
+		// Only a published row may claim a key. An unpublished duplicate
+		// must not shadow an older, independently authorized row.
+		err := s.visitProjectLogsLocked(slug, "", "", func(m kbwire.RetainMaterial) bool {
+			key := normalize(m.Content)
+			if _, seen := logs[key]; key != "" && !seen {
+				if known, err := s.matchSourceRef(m.Ref, true); err == nil && known {
+					logs[key] = m.Ref
+				}
+			}
+			return true
+		})
+		if err != nil {
+			return deny
+		}
+	}
 	summary := normalize(s.Summary(KindProject, slug))
 	return func(text string) (time.Time, bool) {
 		key := normalize(text)
@@ -70,14 +87,9 @@ func (s *Store) ProjectFactCheck(slug string) func(string) (time.Time, bool) {
 				return time.Time{}, false
 			}
 		}
-		if key != "" && strings.Contains(summary, key) {
-			return time.Time{}, true
+		if ref, ok := logs[key]; ok {
+			return ref.ObservedAt, true
 		}
-		m, err := s.projectLogMaterialLocked(slug, "", "")
-		if err != nil || m.Ref.SourceID == "" || normalize(m.Content) != key {
-			return time.Time{}, false
-		}
-		known, err := s.matchSourceRef(m.Ref, true)
-		return m.Ref.ObservedAt, known && err == nil
+		return time.Time{}, key != "" && strings.Contains(summary, key)
 	}
 }

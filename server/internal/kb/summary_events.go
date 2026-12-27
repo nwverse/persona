@@ -187,13 +187,24 @@ func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.Retain
 }
 
 func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.SourceRevision) (kbwire.RetainMaterial, error) {
+	var found kbwire.RetainMaterial
+	err := s.visitProjectLogsLocked(id, tail, revision, func(m kbwire.RetainMaterial) bool {
+		found = m
+		return false
+	})
+	return found, err
+}
+
+// visitProjectLogsLocked visits matching rows newest first, using the same
+// revision and legacy receipt rules for snapshot and single-row reads.
+func (s *Store) visitProjectLogsLocked(id, tail string, revision kbwire.SourceRevision, visit func(kbwire.RetainMaterial) bool) error {
 	p, ok, err := s.ProjectStrict(id)
 	if err != nil || !ok || p.Slug != id || !p.Live() || p.Status == "ignored" || p.referenceOnly() || p.LocalOnly {
-		return kbwire.RetainMaterial{}, err
+		return err
 	}
 	raw, exists, err := readRegularFileStrict(s.path(KindProject, id, "log.md"))
 	if err != nil || !exists {
-		return kbwire.RetainMaterial{}, err
+		return err
 	}
 	lines := bytes.Split(raw, []byte{'\n'})
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -224,14 +235,17 @@ func (s *Store) projectLogMaterialLocked(id, tail string, revision kbwire.Source
 			legacy := ref
 			legacy.SourceRevision = kbwire.SourceRevision("log-" + sourceDigest(lines[i]))
 			if known, err := s.matchSourceRef(legacy, true); err != nil {
-				return kbwire.RetainMaterial{}, err
+				return err
 			} else if known {
 				ref = legacy
 			}
 		}
-		return kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceSummary, Categories: p.SensitiveCategories, Content: body, Context: kbwire.RetainContext("Project timeline", p.Name)}, nil
+		m := kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceSummary, Categories: p.SensitiveCategories, Content: body, Context: kbwire.RetainContext("Project timeline", p.Name)}
+		if !visit(m) {
+			break
+		}
 	}
-	return kbwire.RetainMaterial{}, nil
+	return nil
 }
 
 // PublishAcceptedDecisions publishes only this authorized settlement. Repeating

@@ -159,3 +159,45 @@ func TestDecisionSlugBeyondRecent(t *testing.T) {
 		t.Error("missing named project")
 	}
 }
+
+func TestRecentFactSubjectSwitchBack(t *testing.T) {
+	const query = "那归档和索引算在里面吗"                                                                                                  // i18n-ignore: query fixture
+	asks := []string{"Orchard storage", "Review build", "Other branch", "Review release", "回到 Orchard 存储设计", "归档数据的保留范围", query} // i18n-ignore: query fixture
+	if got := recentFactSubject(asks, query); got != "Orchard "+asks[5] {
+		t.Errorf("lost recent subject: %q", got)
+	}
+	asks[5] = "Boreal archive limits"
+	if recentFactSubject(asks, query) != "" {
+		t.Error("crossed topic boundary")
+	}
+	asks[5] = "归档数据的保留范围" // i18n-ignore: query fixture
+	asks[0] = "redis_pwd"
+	if recentFactSubject(asks, query) != "" {
+		t.Error("ignored credential in history")
+	}
+}
+
+func TestChineseAuthHeaderBase64(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard"}}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewWithSync(h, workerWriter{nil, true})
+	ctx := WithMemoryProject(WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil }), "orchard")
+	for i, s := range []string{"认证头：YWJjZGVmZ2hpamtsbW5vcA==", "认证头用 Base64 编码", "鉴权头 YWJjZGVmZ2hpamtsbW5vcA==", "认\u200b证头: QWJjZGVmZ2hp"} { // i18n-ignore: synthetic credential fixtures
+		if memoryQueryAllowed(s) {
+			t.Errorf("query %d allowed", i)
+		}
+		for _, a := range []rememberArgs{{Text: s, Visibility: "shared"}, {Text: "Archive policy", Title: s, Visibility: "shared"}} {
+			raw, _ := json.Marshal(a)
+			if _, err := c.Tool(ctx, "memory_remember", raw); err == nil {
+				t.Errorf("shared fixture %d", i)
+			}
+		}
+	}
+	for _, s := range []string{"Token 用量统计", "base64 image conversion", "token usage"} { // i18n-ignore: usage metrics
+		if !memoryQueryAllowed(s) {
+			t.Error("blocked metric or encoding")
+		}
+	}
+}

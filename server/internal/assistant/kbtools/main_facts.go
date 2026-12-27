@@ -29,7 +29,7 @@ const mainFactTimeout = memoryapp.MainReadTimeout
 var factFiller = lazyre.New(`^(?:(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|哈喽|早安|(?:早上|上午|下午|晚上)好|晚安|辛苦你?了?|谢谢你?|拜拜|回见|周末愉快|(?:晚点|回头|下次)再聊|(?:good)?(?:morning|afternoon|evening|night)|(?:thanks|thankyou)(?:alot|somuch)?|gotit|soundsgood|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|巡检(播报|通知|报告|结果)?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)[呀啊啦哦呢吧]*)+$`)
 
 // i18n-ignore: matches credential requests in the original user query.
-var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access|master|encryption|signing|ssh|certificate)key|(api|signing|auth)secret|(access|refresh|bearer|api|auth|login|登录|鉴权)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
+var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|认证头|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access|master|encryption|signing|ssh|certificate)key|(api|signing|auth)secret|(access|refresh|bearer|api|auth|login|登录|鉴权)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
 
 // Punctuation is folded to spaces before matching. Keep boundaries around
 // the complete label, including when every letter was separated.
@@ -405,6 +405,11 @@ func recentFactSubject(asks []string, query string) string {
 			return latest
 		}
 		if !dependent {
+			// A scope refinement can omit the name in the previous turn.
+			// Carry only that identifier, never the earlier request.
+			if first != "" && last == "" {
+				return first + " " + latest
+			}
 			return ""
 		}
 		if first != "" {
