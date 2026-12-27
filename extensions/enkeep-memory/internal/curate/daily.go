@@ -143,10 +143,11 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 		usage.attachJournal(c.St, c.now, c.logf)
 		c.St.Unlock()
 	}
+	commitStarted := false
 	if cp.hasCompleted(DailyStageS5) {
 		run, err = c.resumeDailyStance(ctx, day, cp, usage)
 	} else {
-		run, err = c.runDaily(ctx, day, dry, priorRefusalRetries, cp, usage)
+		run, err = c.runDaily(ctx, day, dry, priorRefusalRetries, cp, usage, &commitStarted)
 	}
 	if ctx.Err() != nil && err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// A call that failed because the pass was stopped is the stop, not a failure of the day.
@@ -194,7 +195,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 			if relTelemetry != nil {
 				relTelemetry()
 			}
-			if pause != nil || noted > 0 || !c.snapshotMatchesDiskLocked() {
+			if pause != nil || noted > 0 || commitStarted || c.St.LastReloadSwappedSplit() || c.St.LastReloadReplayedHistory() > 0 || c.Live == nil || c.Live.Snapshot() == nil {
 				c.Publish()
 			}
 		}
@@ -220,7 +221,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 }
 
 // runDaily is RunDailyWithPriorRefusals' pass; cp is nil for a dry run or when the checkpoint cannot be kept.
-func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefusalRetries int, cp *dailyCheckpoint, usage *bufferedUsage) (*store.Run, error) {
+func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefusalRetries int, cp *dailyCheckpoint, usage *bufferedUsage, commitStarted *bool) (*store.Run, error) {
 	live := c.Live
 	if dry {
 		live = nil // a trial on the curator's copy is not the curator's run
@@ -1313,6 +1314,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	c.dailyCommitting.Store(true)
 	defer c.dailyCommitting.Store(false)
 	cp.setCommitting(true)
+	if commitStarted != nil {
+		*commitStarted = true
+	}
 	err = c.St.CommitTxn()
 	// What the pass kept beside the state (the exits, the profile summary, the ledger, the day's events, the signals
 	// side ledger) goes to the disk right after state.json and before the commit publishes: the pages and the

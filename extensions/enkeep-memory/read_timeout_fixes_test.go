@@ -73,6 +73,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	a.memCacheMu.Unlock()
 
 	cfg := curate.Defaults()
+	cfg.ClaimsRead = "on"
 	cfg.WireApplicability = true
 	a.c = &curate.Curator{St: st, Cfg: cfg, Loc: time.UTC, Live: &curate.Live{}, Lang: "en"}
 	a.c.OnPublish = a.onPublish
@@ -119,18 +120,37 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 			{Source: entry.SrcChat, Ref: "chats/persona-conv-alpha", Day: "2026-12-25"},
 		},
 	}
+	st.S.Entries["e-alpha-sess"] = &entry.Entry{
+		ID: "e-alpha-sess", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Count: 3,
+		Text:     "Keep alpha session rules aligned",
+		First:    "2026-12-01", Last: "2026-12-25",
+		Scopes:   []entry.Scope{{Kind: "task", Name: "agents/host-a/sess-alpha"}},
+		Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/sess-alpha", Day: "2026-12-24"}},
+	}
+	st.S.Entries["e-alpha-conv"] = &entry.Entry{
+		ID: "e-alpha-conv", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Count: 3,
+		Text:     "Keep alpha conversation rules aligned",
+		First:    "2026-12-01", Last: "2026-12-25",
+		Scopes:   []entry.Scope{{Kind: "task", Name: "chats/persona-conv-alpha"}},
+		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/persona-conv-alpha", Day: "2026-12-25"}},
+	}
 	a.openWirePlaces(dir, st.S)
 	a.c.Publish()
 	st.Unlock()
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
 
+	warmRead := func(label string) {
+		t.Helper()
+		if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 50, AsOfDay: "2026-12-25"}); err != nil {
+			t.Fatalf("%s memoryPage: %v", label, err)
+		}
+	}
+
 	// Run initial refresh so session/conv sidecar is populated, then warm page cache.
 	a.scheduleWirePlacesRefresh("init", false)
 	a.waitWirePlacesIdle(t)
-	if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 50, AsOfDay: "2026-12-25"}); err != nil {
-		t.Fatalf("warm memoryPage: %v", err)
-	}
+	warmRead("initial warm")
 
 	genBefore := a.memCacheGeneration()
 	idxBefore := a.wirePlaceIndexSnapshot()
@@ -159,9 +179,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	if a.memCacheGeneration() != genBefore {
 		t.Fatalf("unrelated place changes invalidated memCache: gen %d -> %d", genBefore, a.memCacheGeneration())
 	}
-	if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 50, AsOfDay: "2026-12-25"}); err != nil {
-		t.Fatalf("post-unrelated memoryPage: %v", err)
-	}
+	warmRead("post-unrelated")
 	fastAfter, _, baseAfter := memsrc.PagePoolCacheStats()
 	if fastAfter <= fastBefore || baseAfter != baseBefore {
 		t.Fatalf("expected warm fast-path hit after unrelated place swap: fast %d->%d base %d->%d", fastBefore, fastAfter, baseBefore, baseAfter)
@@ -193,7 +211,9 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 		t.Fatalf("new entry conv lookup failed: (%+v, %v)", conv, ok)
 	}
 
-	// 3. Modifying referenced project, referenced session, and referenced conversation each invalidates.
+	// 3. Modifying referenced project, referenced session, and referenced conversation each invalidates
+	//    after the active index has observed those lookups on a read.
+	warmRead("before-proj-change")
 	genP := a.memCacheGeneration()
 	fetchMu.Lock()
 	curProjs[0] = entry.KBProject{ID: "proj-alpha-renamed", Name: "Alpha", Dirs: []string{"host-a:/work/alpha"}}
@@ -204,6 +224,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 		t.Fatal("modifying referenced project did not invalidate memCache")
 	}
 
+	warmRead("before-sess-change")
 	genS := a.memCacheGeneration()
 	sessFetcher.mu.Lock()
 	sessFetcher.data["sess-alpha"] = memsrc.WireSessionPlace{Found: true, Space: "work", Project: "proj-alpha-v3"}
@@ -217,6 +238,7 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 		t.Fatalf("expected updated session project proj-alpha-v3, got %+v", sp)
 	}
 
+	warmRead("before-conv-change")
 	genC := a.memCacheGeneration()
 	fetchMu.Lock()
 	curConvs[0] = convsrc.ConversationPlace{ID: "conv-alpha", Space: "work", Project: "proj-alpha-v4"}
@@ -352,9 +374,14 @@ func TestWarmPoolWithExitQuarantineAndPostRecallCatalogZeroSecondaryBuild(t *tes
 }
 
 // TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill verifies
-// all five withdrawal entry groups (mark_wrong, delete/forget, sensitive/quarantine,
-// ledger retire/pause, contact/portrait reject) immediately exclude withdrawn
-// entries on the next read and never allow an in-flight build to backfill them.
+// all five withdrawal entry groups via their real entry points:
+//  1. mark_wrong
+//  2. delete/forget
+//  3. sensitive category addition + same-snapshot ExitQuarantine toggle
+//  4. ledger retire + ledger pause (demote) via v4Action
+//  5. contact removal (people:remove:) + portrait rejection (portrait:reject:) via v4Action
+// plus an end-to-end in-flight pool build invalidated via invalidateMemoryCaches
+// (ensuring ClearPagePoolCache() prevents stale backfill).
 func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testing.T) {
 	memsrc.ClearPagePoolCache()
 	t.Cleanup(memsrc.ClearPagePoolCache)
@@ -374,14 +401,23 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 			ID: "w-quarantine", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
 			Text: "WITHDRAWN_QUARANTINE_TEXT", Count: 5, First: "2026-12-01", Last: day,
 		},
+		"w-sens": {
+			ID: "w-sens", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+			Text: "WITHDRAWN_SENSITIVE_TEXT", Count: 5, First: "2026-12-01", Last: day,
+		},
 		"w-contact": {
 			ID: "w-contact", Facet: entry.People, Person: "person:synth-reject", Part: entry.PartFact,
 			Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
-			Text: "WITHDRAWN_CONTACT_TEXT", Count: 5, First: "2026-12-01", Last: day,
+			Text: "Contact collaboration pattern", Count: 5, First: "2026-12-01", Last: day,
 		},
 		"w-keep": {
 			ID: "w-keep", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
 			Text: "KEEP_THIS_ENTRY", Count: 5, First: "2026-12-01", Last: day,
+		},
+	}
+	st.S.Contacts = map[string]*entry.Contact{
+		"person:synth-reject": {
+			Person: "person:synth-reject", Name: "SYNTH_REMOVED_CONTACT_NAME", Manual: "added",
 		},
 	}
 	a.c.Live = &curate.Live{}
@@ -398,12 +434,18 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 	a.DrainPublish()
 	a.waitRecallIndexBuild()
 
-	// Seed a ledger rule and a portrait claim to withdraw as well.
+	// Seed ledger rules (one to retire, one to pause/demote) and a persisted portrait claim.
 	led := a.ensureLedger()
 	if err := led.Update(func(ls *ledger.State) (bool, error) {
 		ls.Rules["r-retire"] = &ledger.LedgerRule{
 			ID: "r-retire", Kind: ledger.KindGuardrail, Scope: "global",
-			Text: "WITHDRAWN_LEDGER_RULE", Status: ledger.StatusActive,
+			Text: "WITHDRAWN_LEDGER_RETIRE_RULE", Status: ledger.StatusActive,
+			Origin: ledger.OriginSeedConfirmed, GuardrailExempt: true, EvidenceCount: 3,
+			FirstSeen: "2026-12-01", LastEvidenceAt: day,
+		}
+		ls.Rules["r-pause"] = &ledger.LedgerRule{
+			ID: "r-pause", Kind: ledger.KindGuardrail, Scope: "global",
+			Text: "WITHDRAWN_LEDGER_PAUSE_RULE", Status: ledger.StatusActive,
 			Origin: ledger.OriginSeedConfirmed, GuardrailExempt: true, EvidenceCount: 3,
 			FirstSeen: "2026-12-01", LastEvidenceAt: day,
 		}
@@ -420,21 +462,37 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 			ID: "pc-reject", Text: "WITHDRAWN_PORTRAIT_CLAIM", SourceKind: portrait.SourceSelfStatement, Status: entry.PortraitStatusConfirmed,
 		}},
 	}}
+	if err := portrait.Save(st.Dir, pt); err != nil {
+		t.Fatalf("portrait.Save: %v", err)
+	}
 	a.setPortrait(pt)
 	a.invalidateMemoryCaches("curate")
 
-	readAllText := func() string {
+	readAll := func() ([]wire.MemoryEntry, string) {
 		res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192})
 		if err != nil {
 			t.Fatalf("memoryPage: %v", err)
 		}
 		b, _ := json.Marshal(res.Entries)
-		return string(b)
+		return res.Entries, string(b)
+	}
+	readAllText := func() string {
+		_, s := readAll()
+		return s
 	}
 
 	// Warm initial cache and confirm target strings exist before withdrawal.
 	initial := readAllText()
-	for _, needle := range []string{"WITHDRAWN_MARK_WRONG_TEXT", "WITHDRAWN_DELETE_TEXT", "WITHDRAWN_QUARANTINE_TEXT"} {
+	for _, needle := range []string{
+		"WITHDRAWN_MARK_WRONG_TEXT",
+		"WITHDRAWN_DELETE_TEXT",
+		"WITHDRAWN_QUARANTINE_TEXT",
+		"WITHDRAWN_SENSITIVE_TEXT",
+		"SYNTH_REMOVED_CONTACT_NAME",
+		"WITHDRAWN_LEDGER_RETIRE_RULE",
+		"WITHDRAWN_LEDGER_PAUSE_RULE",
+		"WITHDRAWN_PORTRAIT_CLAIM",
+	} {
 		if !strings.Contains(initial, needle) {
 			t.Fatalf("pre-withdrawal read missing %s", needle)
 		}
@@ -466,46 +524,113 @@ func TestAllFiveWithdrawalEntriesImmediateZeroLeakAndNoInFlightBackfill(t *testi
 		t.Fatal("deleted entry leaked on immediate read")
 	}
 
-	// 3. sensitive category / exit quarantine
-	qBody := `{"version":1,"ids":["w-quarantine"]}`
-	if err := os.WriteFile(filepath.Join(st.Dir, "exit-quarantine.json"), []byte(qBody), 0o600); err != nil {
+	// 3a. same-snapshot ExitQuarantine toggle ON then OFF (without Publish / snapshot change).
+	qPath := filepath.Join(st.Dir, "exit-quarantine.json")
+	snapBeforeQ := a.c.Live.Snapshot()
+	if err := os.WriteFile(qPath, []byte(`{"version":1,"ids":["w-quarantine"]}`), 0o600); err != nil {
 		t.Fatalf("write quarantine: %v", err)
 	}
 	if strings.Contains(readAllText(), "WITHDRAWN_QUARANTINE_TEXT") {
-		t.Fatal("quarantined entry leaked on immediate read")
+		t.Fatal("quarantined entry leaked on same-snapshot immediate read")
+	}
+	if a.c.Live.Snapshot() != snapBeforeQ {
+		t.Fatal("expected same live snapshot across ExitQuarantine toggle")
+	}
+	if err := os.Remove(qPath); err != nil {
+		t.Fatalf("remove quarantine: %v", err)
+	}
+	if !strings.Contains(readAllText(), "WITHDRAWN_QUARANTINE_TEXT") {
+		t.Fatal("unquarantined entry did not return on same-snapshot read")
 	}
 
-	// 4. ledger retire / pause
-	if err := led.Update(func(ls *ledger.State) (bool, error) {
-		ls.Rules["r-retire"].Status = ledger.StatusRetired
-		return true, nil
-	}); err != nil {
-		t.Fatalf("retire ledger rule: %v", err)
-	}
-	a.invalidateMemoryCaches("ledger")
-	if strings.Contains(readAllText(), "WITHDRAWN_LEDGER_RULE") {
-		t.Fatal("retired ledger rule leaked on immediate read")
-	}
-
-	// 5. contact / portrait reject
+	// 3b. sensitive category addition -> immediate read reflects sensitive category.
 	st.Lock()
-	if err := a.c.UserAct("w-contact", curate.ActWrong, "reject contact"); err != nil {
-		st.Unlock()
-		t.Fatalf("reject contact: %v", err)
-	}
+	st.S.Entries["w-sens"].Sensitive = "health"
 	_ = st.Save()
 	a.c.Publish()
 	st.Unlock()
-	pt2 := portrait.New("en")
-	pt2.Day = day
-	pt2.GeneratedAt = day + "T09:00:00Z"
-	a.setPortrait(pt2)
-	a.invalidateMemoryCaches("portrait")
+	entriesAfterSens, _ := readAll()
+	var sawSensCat bool
+	for _, it := range entriesAfterSens {
+		if it.ID == "w-sens" {
+			for _, c := range it.Categories {
+				if c == "health" {
+					sawSensCat = true
+				}
+			}
+		}
+	}
+	if !sawSensCat {
+		t.Fatal("sensitive category addition did not take effect on immediate read")
+	}
+
+	// 4. ledger retire + pause (demote) through real v4Action entry points.
+	if _, handled, err := a.v4Action(context.Background(), &page{}, "ledger:retire:r-retire", nil, trOf("en", "en")); !handled || err != nil {
+		t.Fatalf("v4Action ledger:retire: handled=%t err=%v", handled, err)
+	}
+	if strings.Contains(readAllText(), "WITHDRAWN_LEDGER_RETIRE_RULE") {
+		t.Fatal("retired ledger rule leaked on immediate read")
+	}
+	if _, handled, err := a.v4Action(context.Background(), &page{}, "ledger:demote:r-pause", nil, trOf("en", "en")); !handled || err != nil {
+		t.Fatalf("v4Action ledger:demote: handled=%t err=%v", handled, err)
+	}
+	if strings.Contains(readAllText(), "WITHDRAWN_LEDGER_PAUSE_RULE") {
+		t.Fatal("paused/demoted ledger rule leaked on immediate read")
+	}
+
+	// 5. contact removal (people:remove:) and portrait rejection (portrait:reject:) through real v4Action entry points.
+	if _, handled, err := a.v4Action(context.Background(), &page{}, "people:remove:person:synth-reject", nil, trOf("en", "en")); !handled || err != nil {
+		t.Fatalf("v4Action people:remove: handled=%t err=%v", handled, err)
+	}
+	if strings.Contains(readAllText(), "SYNTH_REMOVED_CONTACT_NAME") {
+		t.Fatal("removed contact name leaked on immediate read")
+	}
+	if _, handled, err := a.v4Action(context.Background(), &page{}, "portrait:reject:pc-reject", nil, trOf("en", "en")); !handled || err != nil {
+		t.Fatalf("v4Action portrait:reject: handled=%t err=%v", handled, err)
+	}
 	afterAll := readAllText()
-	if strings.Contains(afterAll, "WITHDRAWN_CONTACT_TEXT") || strings.Contains(afterAll, "WITHDRAWN_PORTRAIT_CLAIM") {
-		t.Fatal("rejected contact or portrait claim leaked on immediate read")
+	if strings.Contains(afterAll, "WITHDRAWN_PORTRAIT_CLAIM") {
+		t.Fatal("rejected portrait claim leaked on immediate read")
 	}
 	if !strings.Contains(afterAll, "KEEP_THIS_ENTRY") {
 		t.Fatal("non-withdrawn entry unexpectedly disappeared")
+	}
+
+	// 6. End-to-end in-flight backfill protection via app.invalidateMemoryCaches (guards ClearPagePoolCache call).
+	memsrc.ClearPagePoolCache()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	restore := memsrc.SetStandingBuildHooksForTest(func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}, nil)
+	defer restore()
+
+	inFlightErr := make(chan error, 1)
+	go func() {
+		_, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192})
+		inFlightErr <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("in-flight memoryPage did not reach standing build hook")
+	}
+	a.invalidateMemoryCaches("rule_update")
+	close(release)
+	if err := <-inFlightErr; err != nil {
+		t.Fatalf("in-flight memoryPage error: %v", err)
+	}
+	_, _, baseBefore := memsrc.PagePoolCacheStats()
+	if _, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, AsOfDay: day, ResidentBytes: 8192}); err != nil {
+		t.Fatalf("post-invalidation memoryPage error: %v", err)
+	}
+	_, _, baseAfter := memsrc.PagePoolCacheStats()
+	if baseAfter != baseBefore+1 {
+		t.Fatalf("in-flight build backfilled pagePoolCache across invalidateMemoryCaches: base builds %d -> %d, want +1", baseBefore, baseAfter)
 	}
 }

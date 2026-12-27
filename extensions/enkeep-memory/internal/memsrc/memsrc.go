@@ -3616,7 +3616,7 @@ type poolRoomView struct {
 	wireState         *wirePoolState
 	unifiedMeta       *unifiedRecallMeta // sparse immutable unified-line delta for warm pagination
 	selfCardWireCache atomic.Pointer[[]selfCardWireCacheEntry]
-	selfCardWireSF    poolSFGroup[selfCardWireCacheKey, *wirePoolState]
+	selfCardWireSF    poolSFGroup[selfCardWireBuildKey, *wirePoolState]
 }
 
 type poolFastKey struct {
@@ -3884,6 +3884,7 @@ type poolViewBuildKey struct {
 	nonMainVerified bool
 	unifiedKey      string
 	wireAppKey      string
+	placeVer        string
 	activeSrcKey    string
 	wantUnifiedMeta bool
 	catalogKey      string
@@ -4121,7 +4122,7 @@ func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *pr
 	// phases share one bounded read/member cache and still release cleanly on early ctx cancel.
 	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
 	waitStart := time.Now()
-	pair, err := poolViewSF.DoCtxRetained(ctx, poolViewBuildKey{st: st, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta, catalogKey: catalogKey, quarantineKey: qKey}, retainReadCaches, func() poolPair {
+	pair, err := poolViewSF.DoCtxRetained(ctx, poolViewBuildKey{st: st, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, placeVer: wireFoldPlaceVersion(wireOpts), activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta, catalogKey: catalogKey, quarantineKey: qKey}, retainReadCaches, func() poolPair {
 		// Re-check cache in case another singleflight build just installed it.
 		pagePoolCache.mu.RLock()
 		curGen := pagePoolCache.gen
@@ -4196,7 +4197,7 @@ func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *pr
 		}
 
 		pagePoolCache.mu.Lock()
-		if pagePoolCache.gen == curGen {
+		if pagePoolCache.gen == curGen && (bgWireOpts == nil || bgWireOpts.PlaceIndex.Cacheable()) {
 			if pagePoolCache.st != st {
 				pagePoolCache.st = st
 				pagePoolCache.bases = nil
@@ -7574,9 +7575,10 @@ type standingCacheEntry struct {
 }
 
 type standingBuildKey struct {
-	gen uint64
-	st  *store.State
-	key string
+	gen      uint64
+	st       *store.State
+	key      string
+	placeVer string
 }
 
 // standingCache keeps up to maxStandingCacheSlots standing sets for the active
@@ -7673,7 +7675,7 @@ func standingSet(ctx context.Context, st *store.State, extras []Extra, room int,
 
 	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
 	waitStart := time.Now()
-	res, err := standingSF.DoCtxRetained(ctx, standingBuildKey{gen: startGen, st: st, key: key}, retainReadCaches, func() standingCacheEntry {
+	res, err := standingSF.DoCtxRetained(ctx, standingBuildKey{gen: startGen, st: st, key: key, placeVer: wireFoldPlaceVersion(wireOpts)}, retainReadCaches, func() standingCacheEntry {
 		standingCache.mu.RLock()
 		coldBuild := standingCache.st != st || len(standingCache.slots) == 0
 		if standingCache.gen == startGen {
@@ -7707,7 +7709,7 @@ func standingSet(ctx context.Context, st *store.State, extras []Extra, room int,
 
 		entry := standingCacheEntry{key: key, set: set, preAudit: preAudit}
 		standingCache.mu.Lock()
-		if standingCache.gen == startGen {
+		if standingCache.gen == startGen && (bgWireOpts == nil || bgWireOpts.PlaceIndex.Cacheable()) {
 			if standingCache.st != st {
 				standingCache.st = st
 				standingCache.slots = nil

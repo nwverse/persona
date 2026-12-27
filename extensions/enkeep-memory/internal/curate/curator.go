@@ -148,8 +148,6 @@ type Curator struct {
 	forgottenEpoch map[string]uint64
 	authReadEpoch  map[string]uint64
 	hooksMu        sync.RWMutex
-	publishedSig   [3]int64
-	hasPublished   bool
 	// cfgMu is a leaf lock protecting concurrent reads and hot-reload updates to Cfg.
 	// Invariants:
 	//   - Never acquire any other lock or invoke external callbacks while holding cfgMu.

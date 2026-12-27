@@ -311,13 +311,16 @@ func (s *Store) ReloadFromDiskLocked() error {
 	s.histStageSize, s.histStageBase = fresh.histStageSize, fresh.histStageBase
 	s.histStageMu.Unlock()
 	s.saveMu.Lock()
+	swappedSplit := false
 	if s.split != nil && fresh.split != nil && s.split.man != nil && fresh.split.man != nil &&
 		s.split.man.Seq == fresh.split.man.Seq && s.split.man.Evidence == fresh.split.man.Evidence &&
 		s.split.man.HotEntries == fresh.split.man.HotEntries && s.split.man.MemberSummaries == fresh.split.man.MemberSummaries {
 		s.S.evSidecar, s.S.hotSidecar, s.S.msSidecar = s.split.ev, s.split.hot, s.split.ms
-	} else {
+	} else if s.split != nil || fresh.split != nil {
 		s.split, fresh.split = fresh.split, s.split
+		swappedSplit = true
 	}
+	s.lastReloadSwappedSplit = swappedSplit
 	if fresh.split != nil {
 		if fresh.split.ev != nil {
 			_ = fresh.split.ev.Close()
@@ -375,19 +378,4 @@ func (s *Store) TxnReloads() int64 {
 }
 
 func (s *Store) LastReloadReplayedHistory() int { return s.lastReloadHist }
-
-func (s *Store) DiskCommitSigLocked() (sig [3]int64) {
-	if s == nil || s.Dir == "" {
-		return sig
-	}
-	if fi, err := os.Stat(filepath.Join(s.Dir, "state.json")); err == nil {
-		sig[0], sig[1] = fi.ModTime().UnixNano(), fi.Size()
-	}
-	s.saveMu.Lock()
-	sig[2] = int64(s.lastSavedSeq)
-	if s.split != nil && s.split.man != nil {
-		sig[2] = int64(s.split.man.Seq)
-	}
-	s.saveMu.Unlock()
-	return sig
-}
+func (s *Store) LastReloadSwappedSplit() bool   { return s != nil && s.lastReloadSwappedSplit }

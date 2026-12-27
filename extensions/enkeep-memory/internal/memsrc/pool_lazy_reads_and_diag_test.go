@@ -1,13 +1,16 @@
 package memsrc
 
 import (
+	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -235,69 +238,577 @@ func TestSynthetic25KPoolZeroBaseDiskReadsAndExactParity(t *testing.T) {
 		lazyElapsed.Milliseconds(), evDelta, msDelta, lazyCounts.Entries, lazyCounts.Standing, joinedLogs)
 }
 
-// TestWirePlaceIndexImpactFingerprintCoversProjectsSessionsConversations ensures
-// ImpactVersion ignores unrelated projects/sessions/conversations while changing
-// whenever any referenced project, session, or conversation changes.
-func TestWirePlaceIndexImpactFingerprintCoversProjectsSessionsConversations(t *testing.T) {
-	st := &store.State{Entries: map[string]*entry.Entry{
-		"e-1": {
-			ID: "e-1", Facet: entry.Work, Status: entry.Stable,
-			Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "orchard-alpha"}},
+// TestTimezoneCrossDayMaxDirectOwnerQuoteFallback verifies that when an entry
+// has a direct owner quote dated asOfDay+1 (ahead by 1 day due to timezone
+// skew) AND an older direct owner quote inside the 7-day correction window,
+// serve-mode dehydration falls back to disk and still awards the correction
+// bonus (catching any bug where negative age skips disk fallback).
+func TestTimezoneCrossDayMaxDirectOwnerQuoteFallback(t *testing.T) {
+	asOfDay := "2026-12-25"
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	st.Lock()
+	st.S.Entries = map[string]*entry.Entry{
+		"corr-tz-ahead": {
+			ID: "corr-tz-ahead", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+			Type: "correction", Text: "Timezone ahead correction", Count: 2, First: "2026-12-23", Last: "2026-12-26",
 			Evidence: []entry.Evidence{
-				{Source: entry.SrcAgent, Ref: "agents/node-a/sess-ref", Day: "2026-12-20"},
-				{Source: entry.SrcChat, Ref: "chats/persona-conv-ref", Day: "2026-12-21"},
+				{Source: entry.SrcChat, Ref: "chats/c1", Day: "2026-12-23", Who: entry.WhoSelf, Role: "user", Quote: "in-window quote"},
+				{Source: entry.SrcChat, Ref: "chats/c2", Day: "2026-12-26", Who: entry.WhoSelf, Role: "user", Quote: "tz-ahead quote"},
 			},
 		},
-	}}
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("Save: %v", err)
+	}
+	if _, err := st.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		st.Unlock()
+		t.Fatalf("MigrateToSplit: %v", err)
+	}
+	st.Unlock()
+	_ = st.Close()
+
+	st, err = store.OpenWithOptions(dir, store.OpenOptions{LazyEvidence: true, LazyMemberSummary: true, SlimServeEntries: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions serve: %v", err)
+	}
+	defer st.Close()
+
+	if hasCand, maxDay, lazy := st.S.EntryMaxDirectOwnerQuoteDay(st.S.Entries["corr-tz-ahead"]); !lazy || !hasCand || maxDay != "2026-12-26" {
+		t.Fatalf("expected lazy MaxDirectOwnerQuoteDay=2026-12-26, got (cand=%t, day=%q, lazy=%t)", hasCand, maxDay, lazy)
+	}
+	ev0 := st.S.EvidenceDiskReads()
+	bonus, ok := recentExplicitCorrectionRecallResolved(st.S, st.S.Entries["corr-tz-ahead"], asOfDay, true)
+	wantBonus := recentCorrectionMaxBonus * (recentCorrectionWindowDays - 2) / recentCorrectionWindowDays
+	if !ok || bonus != wantBonus {
+		t.Fatalf("timezone cross-day correction: got (bonus=%d, ok=%t), want (%d, true)", bonus, ok, wantBonus)
+	}
+	if st.S.EvidenceDiskReads() <= ev0 {
+		t.Fatal("expected timezone cross-day correction to fall back to disk evidence")
+	}
+}
+
+func observedKeyCounts(idx *WirePlaceIndex) (projects, sessions, conversations int) {
+	if idx == nil || idx.tracker == nil {
+		return 0, 0, 0
+	}
+	t := idx.tracker
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.owner != idx {
+		return 0, 0, 0
+	}
+	return len(t.proj), len(t.sess), len(t.conv)
+}
+
+// TestWirePlaceIndexObservedLookupReconcileAndMisses verifies:
+//  1. All three lookup functions (lookupSession, lookupConversation, LookupKBProject)
+//     record hits, misses (including misses on empty maps), and poisoned ambiguous keys.
+//  2. Reconcile keeps ImpactVersion unchanged (returns false) when unrelated places
+//     are added, while flipping ImpactVersion (returns true) whenever any recorded
+//     hit, miss, or poisoned key changes result.
+//  3. A -> B -> A revert never reuses A's ImpactVersion (monotonic sequence).
+func TestWirePlaceIndexObservedLookupReconcileAndMisses(t *testing.T) {
+	// 1. Misses on completely empty maps MUST be recorded so adding a matching
+	//    key later triggers Reconcile() == true.
+	empty := BuildWirePlaceIndex(nil, nil, nil, nil)
+	empty.Reconcile(nil)
+	if _, ok := empty.lookupSession("sess-late"); ok {
+		t.Fatal("expected miss on empty Sessions")
+	}
+	if _, ok := empty.lookupConversation("conv-late"); ok {
+		t.Fatal("expected miss on empty Conversations")
+	}
+	if _, ok := empty.LookupKBProject("proj-late"); ok {
+		t.Fatal("expected miss on empty projectKeys")
+	}
+	pk, sk, ck := observedKeyCounts(empty)
+	if pk != 1 || sk != 1 || ck != 1 {
+		t.Fatalf("empty-map miss recording counts = (%d,%d,%d), want (1,1,1)", pk, sk, ck)
+	}
+	// Adding unrelated entries does not change any recorded miss.
+	unrel := BuildWirePlaceIndex(
+		[]entry.KBProject{{ID: "proj-other", Name: "Other"}}, nil,
+		map[string]WireSessionPlace{"sess-other": {Found: true, Space: "work"}},
+		map[string]WireConversationPlace{"conv-other": {Space: "work"}},
+	)
+	if unrel.Reconcile(empty) {
+		t.Fatal("unrelated additions changed ImpactVersion after empty-map misses")
+	}
+	if unrel.EffectiveVersion() != empty.EffectiveVersion() {
+		t.Fatalf("EffectiveVersion changed on unrelated add: %s -> %s", empty.EffectiveVersion(), unrel.EffectiveVersion())
+	}
+
+	// Each of the 3 recorded misses turning into a hit MUST invalidate.
+	t.Run("session_miss_to_hit", func(t *testing.T) {
+		a := BuildWirePlaceIndex(nil, nil, nil, nil)
+		a.Reconcile(nil)
+		_, _ = a.lookupSession("sess-late")
+		b := BuildWirePlaceIndex(nil, nil, map[string]WireSessionPlace{"sess-late": {Found: true, Space: "work"}}, nil)
+		if !b.Reconcile(a) {
+			t.Fatal("session miss -> hit did not trigger Reconcile=true")
+		}
+	})
+	t.Run("conversation_miss_to_hit", func(t *testing.T) {
+		a := BuildWirePlaceIndex(nil, nil, nil, nil)
+		a.Reconcile(nil)
+		_, _ = a.lookupConversation("conv-late")
+		b := BuildWirePlaceIndex(nil, nil, nil, map[string]WireConversationPlace{"conv-late": {Space: "work"}})
+		if !b.Reconcile(a) {
+			t.Fatal("conversation miss -> hit did not trigger Reconcile=true")
+		}
+	})
+	t.Run("project_miss_to_hit_and_poisoned_ambiguity", func(t *testing.T) {
+		a := BuildWirePlaceIndex(nil, nil, nil, nil)
+		a.Reconcile(nil)
+		_, _ = a.LookupKBProject("shared-dir")
+		b := BuildWirePlaceIndex([]entry.KBProject{{ID: "p1", Name: "P1", Dirs: []string{"/w/shared-dir"}}}, nil, nil, nil)
+		if !b.Reconcile(a) {
+			t.Fatal("project miss -> hit did not trigger Reconcile=true")
+		}
+		if slug, ok := b.LookupKBProject("shared-dir"); !ok || slug != "p1" {
+			t.Fatalf("expected p1, got (%q, %t)", slug, ok)
+		}
+		// Poisoning shared-dir by adding a second project with the same dir basename must invalidate.
+		c := BuildWirePlaceIndex([]entry.KBProject{
+			{ID: "p1", Name: "P1", Dirs: []string{"/w/shared-dir"}},
+			{ID: "p2", Name: "P2", Dirs: []string{"/x/shared-dir"}},
+		}, nil, nil, nil)
+		if !c.Reconcile(b) {
+			t.Fatal("poisoning a previously unique project key did not trigger Reconcile=true")
+		}
+		if slug, ok := c.LookupKBProject("shared-dir"); ok || slug != "" {
+			t.Fatalf("expected poisoned lookup to miss, got (%q, %t)", slug, ok)
+		}
+		// Resolving ambiguity back to p1 (A -> B -> A revert) must invalidate AND use a fresh monotonic version.
+		d := BuildWirePlaceIndex([]entry.KBProject{{ID: "p1", Name: "P1", Dirs: []string{"/w/shared-dir"}}}, nil, nil, nil)
+		if !d.Reconcile(c) {
+			t.Fatal("un-poisoning a previously ambiguous project key did not trigger Reconcile=true")
+		}
+		if d.EffectiveVersion() == b.EffectiveVersion() || d.EffectiveVersion() == c.EffectiveVersion() {
+			t.Fatalf("A->B->A revert collided ImpactVersion: b=%s c=%s d=%s", b.EffectiveVersion(), c.EffectiveVersion(), d.EffectiveVersion())
+		}
+	})
+
+	// 2. Recorded hits on all 3 lookup functions: unrelated changes keep version,
+	//    modifying any of the 3 recorded keys invalidates.
 	projs := []entry.KBProject{{ID: "orchard-alpha", Name: "Orchard Alpha", Dirs: []string{"node-a:/work/alpha"}}}
-	sess := map[string]WireSessionPlace{
-		"sess-ref": {Found: true, LogicalID: "conv-logical-1", Space: "work", Project: "orchard-alpha"},
-	}
-	convs := map[string]WireConversationPlace{
-		"conv-ref":       {Space: "work", Project: "orchard-alpha"},
-		"conv-logical-1": {Space: "work", Project: "orchard-alpha"},
-	}
-	base := BuildWirePlaceIndex(projs, nil, sess, convs).WithImpactState(st, "", nil)
+	sess := map[string]WireSessionPlace{"sess-ref": {Found: true, LogicalID: "conv-logical-1", Space: "work", Project: "orchard-alpha"}}
+	convs := map[string]WireConversationPlace{"conv-ref": {Space: "work", Project: "orchard-alpha"}}
 
-	// Add unrelated project, session, and conversation -> Version MUST change, ImpactVersion MUST stay equal.
-	projsUnrel := append(append([]entry.KBProject(nil), projs...), entry.KBProject{ID: "unrelated-p", Name: "Unrelated P"})
-	sessUnrel := map[string]WireSessionPlace{
-		"sess-ref":       sess["sess-ref"],
-		"sess-unrelated": {Found: true, Space: "personal", Project: "unrelated-p"},
-	}
-	convsUnrel := map[string]WireConversationPlace{
-		"conv-ref":       convs["conv-ref"],
-		"conv-logical-1": convs["conv-logical-1"],
-		"conv-unrelated": {Space: "personal", Project: "unrelated-p"},
-	}
-	withUnrel := BuildWirePlaceIndex(projsUnrel, nil, sessUnrel, convsUnrel).WithImpactState(st, "", nil)
-	if withUnrel.Version == base.Version {
-		t.Fatal("expected full Version to change when unrelated places were added")
-	}
-	if withUnrel.EffectiveVersion() != base.EffectiveVersion() {
-		t.Fatalf("unrelated project/session/conv changed ImpactVersion: %s -> %s", base.EffectiveVersion(), withUnrel.EffectiveVersion())
+	t.Run("hit_changes_invalidate_each_of_three", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			build func() *WirePlaceIndex
+		}{
+			{
+				name: "project_changed",
+				build: func() *WirePlaceIndex {
+					return BuildWirePlaceIndex([]entry.KBProject{{ID: "orchard-alpha-v2", Name: "Orchard Alpha", Dirs: []string{"node-a:/work/alpha"}}}, nil, sess, convs)
+				},
+			},
+			{
+				name: "session_changed",
+				build: func() *WirePlaceIndex {
+					return BuildWirePlaceIndex(projs, nil, map[string]WireSessionPlace{"sess-ref": {Found: true, Space: "work", Project: "orchard-beta"}}, convs)
+				},
+			},
+			{
+				name: "conversation_changed",
+				build: func() *WirePlaceIndex {
+					return BuildWirePlaceIndex(projs, nil, sess, map[string]WireConversationPlace{"conv-ref": {Space: "work", Project: "orchard-gamma"}})
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base := BuildWirePlaceIndex(projs, nil, sess, convs)
+				base.Reconcile(nil)
+				_, _ = base.LookupKBProject("orchard-alpha")
+				_, _ = base.lookupSession("sess-ref")
+				_, _ = base.lookupConversation("conv-ref")
+				next := tc.build()
+				if !next.Reconcile(base) {
+					t.Fatalf("%s: expected Reconcile=true", tc.name)
+				}
+				if next.EffectiveVersion() == base.EffectiveVersion() {
+					t.Fatalf("%s: EffectiveVersion stayed %s", tc.name, base.EffectiveVersion())
+				}
+			})
+		}
+	})
+}
+
+// TestWirePlaceIndexInFlightStaleBuildNeverBackfillsThreeCaches verifies that
+// when idx2 supersedes idx1 mid-flight while inheriting idx1's ImpactVersion
+// (previously observed keys matched), an in-flight build still using idx1 that
+// subsequently queries a key differing in idx2 neither pollutes idx2's tracker
+// nor writes stale results into pagePoolCache, standingCache, or selfCardWireCache.
+func TestWirePlaceIndexInFlightStaleBuildNeverBackfillsThreeCaches(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	asOf := "2026-12-25"
+	st := &store.State{
+		Exits: &entry.Exits{Projects: []entry.KBProject{{ID: "proj-known", Name: "Known"}}},
+		Entries: map[string]*entry.Entry{
+			"e-inflight": {
+				ID: "e-inflight", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+				Text: "Verify in-flight place index isolation", Count: 4, First: "2026-12-01", Last: asOf,
+				Scopes:   []entry.Scope{{Kind: entry.ScopeProject, Name: "proj-late"}},
+				Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/persona-c1", Day: asOf, Who: entry.WhoSelf, Role: "user", Quote: "check isolation"}},
+			},
+		},
 	}
 
-	// Modify referenced project -> ImpactVersion MUST change.
-	projsMod := []entry.KBProject{{ID: "orchard-alpha-v2", Name: "Orchard Alpha", Dirs: []string{"node-a:/work/alpha"}}}
-	if got := BuildWirePlaceIndex(projsMod, nil, sess, convs).WithImpactState(st, "", nil); got.EffectiveVersion() == base.EffectiveVersion() {
-		t.Fatal("referenced project change did not change ImpactVersion")
+	idx1 := BuildWirePlaceIndex([]entry.KBProject{{ID: "proj-known", Name: "Known"}}, nil, nil, nil)
+	idx1.Reconcile(nil)
+	// Warm one unrelated key on idx1 so idx2.Reconcile(idx1) sees all recorded keys identical
+	// and reuses idx1's ImpactVersion (while proj-late was NOT queried yet on idx1).
+	_, _ = idx1.LookupKBProject("proj-known")
+	idx2 := BuildWirePlaceIndex([]entry.KBProject{
+		{ID: "proj-known", Name: "Known"},
+		{ID: "proj-late", Name: "Late"},
+	}, nil, nil, nil)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	restore := SetStandingBuildHooksForTest(func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}, nil)
+	defer restore()
+
+	src := synthAppClaimsSource(st, []string{"proj-known", "proj-late"}, nil, nil)
+	mkParams := func(idx *WirePlaceIndex) Params {
+		return Params{
+			Contribution:      "enkeep-memory",
+			Limit:             50,
+			ResidentBytes:     ApplicabilityMaxResidentBytes,
+			AsOfDay:           asOf,
+			StandingProfile:   StandingProfileApplicability,
+			UnifiedLine:       true,
+			ClaimsSource:      src,
+			WireApplicability: true,
+			WireSource:        src,
+			WirePlaceIndex:    idx,
+			WireBase:          WireReadingBase{KnownProjects: []string{"proj-known", "proj-late"}, MainSpaceNames: []string{"main"}},
+		}
 	}
-	// Modify referenced session -> ImpactVersion MUST change.
-	sessMod := map[string]WireSessionPlace{
-		"sess-ref": {Found: true, LogicalID: "conv-logical-1", Space: "work", Project: "orchard-beta"},
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := HubPageWith(st, nil, nil, mkParams(idx1))
+		done <- err
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("in-flight HubPageWith(idx1) did not enter standing build hook")
 	}
-	if got := BuildWirePlaceIndex(projs, nil, sessMod, convs).WithImpactState(st, "", nil); got.EffectiveVersion() == base.EffectiveVersion() {
-		t.Fatal("referenced session change did not change ImpactVersion")
+
+	// Supersede idx1 with idx2 mid-flight: idx2 inherits idx1's ImpactVersion!
+	if changed := idx2.Reconcile(idx1); changed {
+		close(release)
+		t.Fatal("expected idx2.Reconcile(idx1) to return false (reusing ImpactVersion)")
 	}
-	// Modify referenced conversation -> ImpactVersion MUST change.
-	convsMod := map[string]WireConversationPlace{
-		"conv-ref":       {Space: "work", Project: "orchard-gamma"},
-		"conv-logical-1": convs["conv-logical-1"],
+	if idx2.EffectiveVersion() != idx1.EffectiveVersion() {
+		close(release)
+		t.Fatalf("expected idx2 to reuse ImpactVersion %s, got %s", idx1.EffectiveVersion(), idx2.EffectiveVersion())
 	}
-	if got := BuildWirePlaceIndex(projs, nil, sess, convsMod).WithImpactState(st, "", nil); got.EffectiveVersion() == base.EffectiveVersion() {
-		t.Fatal("referenced conversation change did not change ImpactVersion")
+	if idx1.Cacheable() {
+		close(release)
+		t.Fatal("expected superseded idx1.Cacheable() == false")
 	}
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight HubPageWith(idx1): %v", err)
+	}
+
+	// 1. Neither pagePoolCache nor standingCache may contain idx1's stale result.
+	pagePoolCache.mu.RLock()
+	poolBases := len(pagePoolCache.bases)
+	pagePoolCache.mu.RUnlock()
+	if poolBases != 0 {
+		t.Fatalf("superseded idx1 backfilled pagePoolCache: bases=%d, want 0", poolBases)
+	}
+	standingCache.mu.RLock()
+	standingSlots := len(standingCache.slots)
+	standingCache.mu.RUnlock()
+	if standingSlots != 0 {
+		t.Fatalf("superseded idx1 backfilled standingCache: slots=%d, want 0", standingSlots)
+	}
+
+	// 2. idx2's tracker must NOT have been polluted with idx1's stale ("proj-late" -> miss) lookup!
+	idx2Check := BuildWirePlaceIndex([]entry.KBProject{
+		{ID: "proj-known", Name: "Known"},
+		{ID: "proj-late", Name: "Late"},
+		{ID: "proj-extra", Name: "Extra"},
+	}, nil, nil, nil)
+	if idx2Check.Reconcile(idx2) {
+		t.Fatal("superseded idx1 polluted idx2 tracker with stale lookup result")
+	}
+
+	// 3. Subsequent read with idx2Check populates caches cleanly with proj-late aligned.
+	res2, _, err := HubPageWith(st, nil, nil, mkParams(idx2Check))
+	if err != nil {
+		t.Fatalf("HubPageWith(idx2Check): %v", err)
+	}
+	if len(res2.Entries) == 0 {
+		t.Fatal("expected HubPageWith(idx2Check) to return e-inflight")
+	}
+	if slug, ok := idx2Check.LookupKBProject("proj-late"); !ok || slug != "proj-late" {
+		t.Fatalf("expected proj-late to resolve on idx2Check, got (%q, %t)", slug, ok)
+	}
+
+	// 4. selfCardWireCache must also refuse installing a superseded idxA build.
+	idxA := BuildWirePlaceIndex([]entry.KBProject{{ID: "proj-known", Name: "Known"}}, nil, nil, nil)
+	idxA.Reconcile(nil)
+	idxB := BuildWirePlaceIndex([]entry.KBProject{{ID: "proj-known", Name: "Known"}, {ID: "proj-late", Name: "Late"}}, nil, nil, nil)
+	v := &poolRoomView{}
+	ck := selfCardWireCacheKey{selfCardHash: "sc-1", wireAppKey: "wa:" + idxA.EffectiveVersion()}
+	ws, err := v.getOrBuildSelfCardWireStateCtx(context.Background(), ck, idxA, func() *wirePoolState {
+		_ = idxB.Reconcile(idxA) // supersede idxA mid-build while reusing ImpactVersion
+		return &wirePoolState{}
+	})
+	if err != nil || ws == nil {
+		t.Fatalf("getOrBuildSelfCardWireStateCtx: ws=%v err=%v", ws, err)
+	}
+	if _, cached := v.lookupSelfCardWireState(ck); cached {
+		t.Fatal("superseded idxA backfilled selfCardWireCache")
+	}
+}
+
+// TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion verifies that
+// observed-lookup recording catches coordinate changes across:
+//   - cold-tier entries
+//   - dehydrated lazy historical evidence
+//   - derived content (person:fact / person:portrait)
+//   - user-grade exclusion (WireNoSendUnalignedUserExclusion) withdrawal on conflict
+func TestWirePlaceObservedLookupCoversColdLazyDerivedAndUserExclusion(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+	// Case A: Cold-tier entry + dehydrated lazy historical evidence + derived person:fact
+	//         whose referenced session changes project -> Reconcile MUST invalidate.
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	st.Lock()
+	st.S.Exits = &entry.Exits{Projects: []entry.KBProject{
+		{ID: "proj-a", Name: "Alpha"},
+		{ID: "proj-b", Name: "Beta"},
+	}}
+	st.S.Entries = map[string]*entry.Entry{
+		"e-lazy-hist": {
+			ID: "e-lazy-hist", Facet: entry.Work, Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+			Text: "Lazy historical rule", Count: 3, First: "2026-06-01", Last: "2026-12-20",
+			Scopes: []entry.Scope{{Kind: "task", Name: "agents/node-1/sess-hist"}},
+			Evidence: []entry.Evidence{
+				{Source: entry.SrcAgent, Ref: "agents/node-1/sess-hist", Day: "2026-06-01", Who: entry.WhoSelf, Role: "user", Quote: "hist"},
+				{Source: entry.SrcChat, Ref: "chats/c-cur", Day: "2026-12-20", Who: entry.WhoSelf, Role: "user", Quote: "cur"},
+			},
+		},
+		"e-derived-person": {
+			ID: "e-derived-person", Facet: entry.People, Person: "person:alex", Part: entry.PartFact,
+			Grain: entry.Class, Status: entry.Stable, Origin: entry.Behavior,
+			Text: "Alex leads orchard alpha reviews", Count: 3, First: "2026-12-01", Last: "2026-12-20",
+			Scopes:   []entry.Scope{{Kind: "task", Name: "agents/node-1/sess-person"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/node-1/sess-person", Day: "2026-12-20", Who: entry.WhoSelf, Role: "user"}},
+		},
+		"e-cold-old": {
+			ID: "e-cold-old", Facet: entry.Work, Grain: entry.Event, Status: entry.Active, Origin: entry.Behavior,
+			Text: "Cold tier historical observation", Count: 1, First: "2025-01-01", Last: "2025-01-01",
+			Scopes:   []entry.Scope{{Kind: "task", Name: "agents/node-1/sess-cold"}},
+			Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/node-1/sess-cold", Day: "2025-01-01", Who: entry.WhoSelf, Role: "user"}},
+		},
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("Save: %v", err)
+	}
+	_, _ = st.Retier(time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC))
+	if _, err := st.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		st.Unlock()
+		t.Fatalf("MigrateToSplit: %v", err)
+	}
+	st.Unlock()
+	_ = st.Close()
+
+	serveSt, err := store.OpenWithOptions(dir, store.OpenOptions{LazyEvidence: true, LazyMemberSummary: true, SlimServeEntries: true})
+	if err != nil {
+		t.Fatalf("OpenWithOptions serve: %v", err)
+	}
+	defer serveSt.Close()
+
+	baseSess := map[string]WireSessionPlace{
+		"sess-hist":   {Found: true, Space: "work", Project: "proj-a"},
+		"sess-person": {Found: true, Space: "work", Project: "proj-a"},
+		"sess-cold":   {Found: true, Space: "work", Project: "proj-a"},
+	}
+	projs := serveSt.S.Exits.Projects
+
+	// Exercise real alignment on lazy historical, derived person:fact, and cold-tier session IDs.
+	for _, tc := range []struct {
+		name      string
+		entryID   string
+		taskRef   string
+		mutateKey string
+	}{
+		{"lazy_historical_evidence", "e-lazy-hist", "agents/node-1/sess-hist", "sess-hist"},
+		{"derived_person_fact", "e-derived-person", "agents/node-1/sess-person", "sess-person"},
+		{"cold_tier_entry", "e-cold-old", "agents/node-1/sess-cold", "sess-cold"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx1 := BuildWirePlaceIndex(projs, nil, baseSess, nil)
+			idx1.Reconcile(nil)
+			var audit WireApplicabilityAudit
+			res := finalizeAlignedWire(tc.entryID, settle.WireApplicability{
+				Where: settle.WireWhere{
+					Mode:   settle.WireModeOnly,
+					Places: []settle.WirePlace{{Kind: settle.WirePlaceTask, ID: tc.taskRef}},
+				},
+				Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+				When: settle.WireWhen{Mode: settle.WireModeUnstated},
+			}, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx1}, &audit)
+			if res.NoSend || res.Where == nil || len(res.Where.Places) != 1 || res.Where.Places[0].ID != "proj-a" {
+				t.Fatalf("%s: expected aligned proj-a, got res=%+v", tc.name, res)
+			}
+			// Mutate the session's project from proj-a -> proj-b.
+			modSess := make(map[string]WireSessionPlace, len(baseSess))
+			for k, v := range baseSess {
+				modSess[k] = v
+			}
+			modSess[tc.mutateKey] = WireSessionPlace{Found: true, Space: "work", Project: "proj-b"}
+			idx2 := BuildWirePlaceIndex(projs, nil, modSess, nil)
+			if !idx2.Reconcile(idx1) {
+				t.Fatalf("%s: changing %s project did not invalidate via Reconcile", tc.name, tc.mutateKey)
+			}
+		})
+	}
+
+	// Case B: User-grade exclusion withdrawal on coordinate conflict (poisoned project key -> NoSend).
+	t.Run("user_grade_exclusion_withdrawn_on_coordinate_conflict", func(t *testing.T) {
+		idx1 := BuildWirePlaceIndex([]entry.KBProject{
+			{ID: "proj-a", Name: "Alpha", Dirs: []string{"/work/shared-repo"}},
+		}, nil, nil, nil)
+		idx1.Reconcile(nil)
+		app := settle.WireApplicability{
+			Where: settle.WireWhere{
+				Mode:     settle.WireModeAny,
+				Excluded: []settle.WirePlace{{Kind: settle.WirePlaceProject, ID: "shared-repo"}},
+			},
+			Who:  settle.WireWho{Mode: settle.WireModeUnstated},
+			When: settle.WireWhen{Mode: settle.WireModeUnstated},
+		}
+		var audit1 WireApplicabilityAudit
+		res1 := finalizeAlignedWire("e-user-excl", app, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx1}, &audit1)
+		if res1.NoSend || res1.Where == nil || len(res1.Where.Excluded) != 1 || res1.Where.Excluded[0].ID != "proj-a" {
+			t.Fatalf("initial aligned exclusion failed: res=%+v audit=%+v", res1, audit1)
+		}
+		// Introduce a second project with conflicting dir basename -> shared-repo becomes poisoned -> must invalidate & NoSend!
+		idx2 := BuildWirePlaceIndex([]entry.KBProject{
+			{ID: "proj-a", Name: "Alpha", Dirs: []string{"/work/shared-repo"}},
+			{ID: "proj-b", Name: "Beta", Dirs: []string{"/other/shared-repo"}},
+		}, nil, nil, nil)
+		if !idx2.Reconcile(idx1) {
+			t.Fatal("coordinate conflict on user-grade excluded project did not invalidate")
+		}
+		var audit2 WireApplicabilityAudit
+		res2 := finalizeAlignedWire("e-user-excl", app, nil, false, WireFoldOptions{Now: now, PlaceIndex: idx2}, &audit2)
+		if !res2.NoSend || audit2.NoSendReasons[WireNoSendUnalignedUserExclusion] != 1 {
+			t.Fatalf("expected user-grade exclusion withdrawal (%s) on conflict, got res=%+v audit=%+v",
+				WireNoSendUnalignedUserExclusion, res2, audit2)
+		}
+	})
+}
+
+// TestSynthetic25KObservedTrackerMemoryAndKeys measures the number of distinct
+// observed lookup keys and incremental memory held by wirePlaceTracker on a
+// 25,000-entry synthetic store with WireApplicability enabled.
+func TestSynthetic25KObservedTrackerMemoryAndKeys(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	asOf := "2026-12-25"
+	entries := buildSynthetic25KEntries(asOf, false)
+	projs := make([]entry.KBProject, 0, 20)
+	knownProjs := make([]string, 0, 20)
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("proj-%02d", i)
+		projs = append(projs, entry.KBProject{ID: id, Name: fmt.Sprintf("Project %02d", i)})
+		knownProjs = append(knownProjs, id)
+	}
+	convs := make(map[string]WireConversationPlace, 40)
+	for i := 0; i < 40; i++ {
+		convs[fmt.Sprintf("c-%d", i)] = WireConversationPlace{Space: "work", Project: fmt.Sprintf("proj-%02d", i%20)}
+	}
+	i := 0
+	for _, e := range entries {
+		if i%4 == 0 {
+			e.Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: fmt.Sprintf("proj-%02d", i%20)}}
+		} else if i%4 == 1 {
+			e.Scopes = []entry.Scope{{Kind: "task", Name: fmt.Sprintf("chats/persona-c-%d", i%40)}}
+		}
+		i++
+	}
+	st := &store.State{
+		Entries: entries,
+		Exits:   &entry.Exits{Projects: projs},
+	}
+	idx := BuildWirePlaceIndex(projs, nil, nil, convs)
+	idx.Reconcile(nil)
+	src := synthAppClaimsSource(st, knownProjs, nil, nil)
+
+	runtime.GC()
+	var mBefore runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+	t0 := time.Now()
+	_, _, err := HubPageWith(st, nil, nil, Params{
+		Contribution:      "enkeep-memory",
+		Limit:             200,
+		ResidentBytes:     ApplicabilityMaxResidentBytes,
+		AsOfDay:           asOf,
+		StandingProfile:   StandingProfileApplicability,
+		UnifiedLine:       true,
+		ClaimsSource:      src,
+		WireApplicability: true,
+		WireSource:        src,
+		WirePlaceIndex:    idx,
+		WireBase:          WireReadingBase{KnownProjects: knownProjs, MainSpaceNames: []string{"main"}},
+	})
+	elapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("25K WireApplicability HubPageWith: %v", err)
+	}
+	pk, sk, ck := observedKeyCounts(idx)
+	// Verify Reconcile cost on unrelated refresh is sub-millisecond and returns false.
+	idxUnrel := BuildWirePlaceIndex(append(projs, entry.KBProject{ID: "proj-unrel", Name: "Unrel"}), nil, nil, convs)
+	rt0 := time.Now()
+	changed := idxUnrel.Reconcile(idx)
+	reconcileUs := time.Since(rt0).Microseconds()
+	if changed {
+		t.Fatal("unrelated project addition unexpectedly invalidated 25K tracker")
+	}
+	runtime.GC()
+	var mAfter runtime.MemStats
+	runtime.ReadMemStats(&mAfter)
+	var heapDelta int64
+	if mAfter.HeapAlloc > mBefore.HeapAlloc {
+		heapDelta = int64(mAfter.HeapAlloc - mBefore.HeapAlloc)
+	}
+	t.Logf("SYNTH25K_TRACKER elapsed_ms=%d reconcile_us=%d tracked_proj=%d tracked_sess=%d tracked_conv=%d total_keys=%d heap_delta_bytes=%d",
+		elapsed.Milliseconds(), reconcileUs, pk, sk, ck, pk+sk+ck, heapDelta)
 }
 
 // TestPoolBuildInFlightInvalidationDoesNotBackfill verifies that an in-flight

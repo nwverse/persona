@@ -206,7 +206,7 @@ func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence) lazyEvidenceMeta 
 			} else if _, err := time.Parse("2006-01-02", row.Day[:10]); err != nil {
 				meta.flags |= lazyEvDirectOwnerQuoteBadDay
 			} else if row.Day[:10] > meta.maxOwnerDay {
-				meta.maxOwnerDay = row.Day[:10]
+				meta.maxOwnerDay = strings.Clone(row.Day[:10])
 			}
 		}
 		y := evidenceYearPrefix(row.Day)

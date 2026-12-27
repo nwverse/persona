@@ -47,14 +47,8 @@ func (c *Curator) DailyDrainEstimateMS() int64 {
 // ErrDailyInFlight is what a write that cannot wait for the daily pass's commit returns meanwhile.
 var ErrDailyInFlight = errors.New("the daily pass is writing the memory; try again after it")
 
-func (c *Curator) snapshotMatchesDiskLocked() bool {
-	if c == nil || c.St == nil || c.Live == nil || !c.hasPublished || c.Live.Snapshot() == nil || c.St.LastReloadReplayedHistory() > 0 {
-		return false
-	}
-	sig := c.St.DiskCommitSigLocked()
-	return sig[0] != 0 && sig == c.publishedSig
-}
-
+// reloadIfPoisonedLocked reads the store again when a stopped daily pass left memory the disk does not hold, and
+// publishes the committed state. Call it with c.St's lock held.
 func (c *Curator) reloadIfPoisonedLocked() error { return c.reloadIfPoisoned(true) }
 
 func (c *Curator) reloadIfPoisoned(publish bool) error {
@@ -66,7 +60,7 @@ func (c *Curator) reloadIfPoisoned(publish bool) error {
 		return err
 	}
 	c.logf("store: state read again from the disk after a daily pass stopped before its commit")
-	if publish && !c.snapshotMatchesDiskLocked() {
+	if publish {
 		c.Publish()
 	}
 	return nil

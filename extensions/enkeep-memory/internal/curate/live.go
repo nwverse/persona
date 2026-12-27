@@ -211,8 +211,6 @@ func (c *Curator) Publish() {
 	c.Live.snap = s
 	c.Live.mu.Unlock()
 	if c.St != nil {
-		c.publishedSig = c.St.DiskCommitSigLocked()
-		c.hasPublished = true
 		c.St.LiveDelta().ClearOverlayCache()
 	}
 	if c.OnPublish != nil {

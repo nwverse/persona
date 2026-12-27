@@ -817,7 +817,7 @@ func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFu
 				a.reclaimAfterRecallIndexBuild()
 				a.recallBuildMu.Lock()
 			}
-			if !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && !a.recallBuildPending && a.recallBuildWarmPool != nil {
+			if !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && !draining && !a.recallBuildPending && a.recallBuildWarmPool != nil {
 				warmSt := a.recallBuildWarmPool
 				a.recallBuildWarmPool = nil
 				a.recallBuildMu.Unlock()
