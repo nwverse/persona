@@ -49,8 +49,9 @@ var (
 // GapError is the explicit signal that events were not retained for a
 // subscriber. From and To are delivery sequence numbers, both inclusive.
 type GapError struct {
-	from, to uint64
-	topics   []string
+	from, to      uint64
+	topics        []string
+	unknownTopics bool
 }
 
 // From is the first sequence number that is no longer retained.
@@ -73,11 +74,17 @@ func (e *GapError) clone() *GapError {
 	if e == nil {
 		return nil
 	}
-	return &GapError{from: e.from, to: e.to, topics: append([]string(nil), e.topics...)}
+	return &GapError{
+		from:          e.from,
+		to:            e.to,
+		topics:        append([]string(nil), e.topics...),
+		unknownTopics: e.unknownTopics,
+	}
 }
 
 func (e *GapError) addTopic(topic string) {
 	if topic == "" {
+		e.unknownTopics = true
 		return
 	}
 	for _, existing := range e.topics {
@@ -329,6 +336,9 @@ func (st *startingSub) drainLocked() int {
 		moved++
 	}
 	if st.dropped > 0 && s.gap != nil {
+		if len(st.topics) == 0 {
+			s.gap.unknownTopics = true
+		}
 		for _, topic := range st.topics {
 			s.gap.addTopic(topic)
 		}
@@ -560,7 +570,7 @@ func (s *subscription) rebuildGap() {
 		i++
 	}
 	if start <= s.floor {
-		s.gap = &GapError{from: start, to: s.floor}
+		s.gap = &GapError{from: start, to: s.floor, unknownTopics: true}
 	}
 }
 
@@ -879,19 +889,26 @@ func gapParams(gap *GapError, topics []string) map[string]any {
 }
 
 // gapTopicsAllowed filters gap.topics through the subscription guard and reports
-// whether any relevant topic remains permitted for delivery.
+// whether any relevant topic remains permitted for delivery. When part of the
+// gap has unknown topics (for example a range reconstructed after a restart and
+// widened by over-capacity pending evictions), revoking only the known topics
+// falls back to checking all configured topics so allowed missing events still
+// trigger resynchronization without leaking revoked topic names.
 func (b *Bus) gapTopicsAllowed(s *subscription, gap *GapError) ([]string, bool) {
 	if s.cfg.guard == nil {
 		return gap.topics, true
 	}
-	if len(gap.topics) > 0 {
-		var allowed []string
-		for _, topic := range gap.topics {
-			if b.guard(s, topic) == nil {
-				allowed = append(allowed, topic)
-			}
+	var allowed []string
+	for _, topic := range gap.topics {
+		if b.guard(s, topic) == nil {
+			allowed = append(allowed, topic)
 		}
-		return allowed, len(allowed) > 0
+	}
+	if len(allowed) > 0 {
+		return allowed, true
+	}
+	if len(gap.topics) > 0 && !gap.unknownTopics {
+		return nil, false
 	}
 	if len(s.cfg.topics) == 0 {
 		return nil, b.guard(s, "") == nil

@@ -3147,6 +3147,54 @@ func TestDeliverGapDropsWhenRevokedOrStale(t *testing.T) {
 		}
 	})
 
+	t.Run("restored unknown gap widened by revoked pending trim still delivers for allowed topic", func(t *testing.T) {
+		store := NewMemoryStore()
+		// Persisted state has an unreported gap 1..2 whose topics are unknown, plus
+		// two retained pending records (seq 3 on topicA, seq 4 on topicB).
+		// Restoring with queue capacity 1 trims seq 3 (topicA) into the existing gap,
+		// leaving gap 1..3 with known topic [topicA] plus unknown range 1..2.
+		// Even when topicA is revoked, topicB remains allowed so event.gap must still
+		// be delivered (without leaking revoked topicA in params["topics"]).
+		state := Subscription{
+			id: "example/gap-partial-unknown", extension: "example", topics: []string{topicA, topicB}, durable: true,
+			nextSeq: 5, delivered: 0, floor: 2,
+			pending: []Record{
+				{seq: 3, topic: topicA, payload: json.RawMessage(`{"n":3}`)},
+				{seq: 4, topic: topicB, payload: json.RawMessage(`{"n":4}`)},
+			},
+		}
+		if err := store.Save(t.Context(), state); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recorder{}
+		sub := durableSubscriber("example/gap-partial-unknown", "example", []string{topicA, topicB}, rec).
+			WithQueue(1).
+			WithGuard(func(topic string) error {
+				if topic == topicA {
+					return ErrRevoked
+				}
+				return nil
+			})
+		bus := New(store)
+		defer bus.Close()
+		if err := bus.Subscribe(t.Context(), sub); !errors.Is(err, ErrGap) {
+			t.Fatalf("Subscribe() error = %v, want ErrGap", err)
+		}
+		waitFor(t, "gap and retained allowed event delivered", func() bool {
+			return delivered(t, store, "example/gap-partial-unknown") == 4
+		})
+		events := rec.snapshot()
+		if len(events) != 2 || events[0].event != "event.gap" || events[1].event != "event."+topicB {
+			t.Fatalf("events = %+v, want [event.gap, event.%s]", events, topicB)
+		}
+		if events[0].params["from"] != 1 || events[0].params["to"] != 3 {
+			t.Fatalf("gap range = %v..%v, want 1..3", events[0].params["from"], events[0].params["to"])
+		}
+		if _, leaked := events[0].params["topics"]; leaked {
+			t.Fatalf("revoked topic leaked in gap params: %+v", events[0].params)
+		}
+	})
+
 	t.Run("activate ErrRevoked drops gap instead of spinning", func(t *testing.T) {
 		store := NewMemoryStore()
 		state := Subscription{
