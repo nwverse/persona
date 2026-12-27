@@ -282,8 +282,10 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			replayLauncher = t.verifiableAttemptLauncher()
 		}
 		defer func() { t.MachinePolicy = policy }()
-	} else {
-		t.Why = taskapp.DropCodexRouteNote(t.Why) // an earlier attempt's route; this one may not be Codex
+	}
+	// An earlier attempt's route: this one may not be Codex. Only a keyed start is replayed as it was.
+	if why := taskapp.DropCodexRouteNote(t.Why); t.startAttempt == nil && why != t.Why {
+		s.saveTaskWhy(ctx, t, why)
 	}
 	p := newPlacement(t.Machine, "enforce")
 	if prev := t.Placement; prev != nil && prev.isPending() && (prev.TaskID == "" && t.Reroute != nil || prev.ReasonKey == placementReasonExtension || prev.ReasonKey == placementReasonFallback) {
@@ -1031,10 +1033,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	start := func() error {
 		return s.startWithCodexRoute(noticeTodoID, fit.Agent, params, callNode, func() {
-			t.noteWhy(i18n.T(s.lang(ctx), codexRouteNoticeKey))
-			if t.planID != "" { // before the retry: a start that never answers keeps it
-				patchSettlementTask(s, ctx, t.planID, t.planIndex, *t, "note the terminal", func(pt *PlanTask) { pt.Why = t.Why })
-			}
+			s.saveTaskWhy(ctx, t, placementrank.AppendWhyNote(t.Why, i18n.T(s.lang(ctx), taskapp.CodexRouteNoticeKey)))
 		})
 	}
 	sentAt := time.Now()
@@ -1315,10 +1314,9 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 }
 
 // startWithCodexRoute runs start, calling asksInTerminal once when Codex falls back to a terminal its approvals and
-// questions wait in, for the caller to note on the task. It never writes to a conversation: a row per task buries the
-// reports. plan and bypassPermissions starts never ask for approval (enforce_readonly under another mode still can) and
-// worker-spawned subagents (an empty todoID) are their parent's business. A typed pre-launch refusal is safe to retry;
-// never replay an uncertain start.
+// questions wait in: a note for the task, never a conversation row. plan and bypassPermissions starts never ask
+// (enforce_readonly under another mode can); worker-spawned subagents (an empty todoID) are their parent's business.
+// A typed pre-launch refusal is safe to retry; never replay an uncertain start.
 func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]any, start func() error, asksInTerminal func()) error {
 	effort, _ := params["effort"].(string)
 	if agent != "codex" || effort == "" || params["codex_effort_fallback"] == proto.CodexFallbackAnnounced {
@@ -1335,9 +1333,8 @@ func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]an
 		return start()
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackNotify
-	if err := start(); !refusedWith(err, proto.CodeCodexEffortTerminal) {
-		return err
-	} else if task, ok := s.todoNow(todoID); !ok || task.DoneAt != nil {
+	err := start()
+	if task, ok := s.todoNow(todoID); !refusedWith(err, proto.CodeCodexEffortTerminal) || !ok || task.DoneAt != nil {
 		return err
 	}
 	params["codex_effort_fallback"] = proto.CodexFallbackAnnounced
@@ -1345,7 +1342,13 @@ func (s *Service) startWithCodexRoute(todoID, agent string, params map[string]an
 	return start()
 }
 
-const codexRouteNoticeKey = taskapp.CodexRouteNoticeKey
+// saveTaskWhy sets t's reason line, on its stored card too: a settlement may never come, or see no change to save.
+func (s *Service) saveTaskWhy(ctx context.Context, t *PlanTask, why string) {
+	t.Why = why
+	if t.planID != "" {
+		patchSettlementTask(s, ctx, t.planID, t.planIndex, *t, "save the reason line", func(pt *PlanTask) { pt.Why = why })
+	}
+}
 
 func isCodexRouteProgress(p *TaskProgress) bool {
 	return p != nil && taskapp.IsCodexRouteProgress(p.Kind, p.Text)

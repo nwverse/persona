@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1113,42 +1114,50 @@ func assertNoFeedNotice(t *testing.T, s *Service, conversations ...string) {
 	}
 }
 
+// codexFallsBack gives box a Codex launcher cx whose effort needs the terminal: a start that wants to be told of it is
+// refused, and any other answers with failure (nil: it starts).
+func codexFallsBack(f *fakeHub, failure error) {
+	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
+	f.onStart = func(f *fakeHub, params map[string]any) {
+		f.failStart = failure
+		if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
+			f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
+		}
+	}
+}
+
 // The terminal fallback is said once on the task that can ask for approval, never in a conversation.
 func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 	for _, tc := range []struct {
 		name, permission, readonlyMode string
 		readonly                       bool
 		starts, notes                  int
+		fallback                       any // what the start that ran said of the fallback
 	}{
-		{name: "default", permission: "default", starts: 2, notes: 1},
+		{name: "default", permission: "default", starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 		{name: "plan", permission: "plan", starts: 1},
+		{name: "bypassPermissions", permission: "bypassPermissions", starts: 1, fallback: proto.CodexFallbackAnnounced},
 		{name: "read-only sandbox", readonly: true, readonlyMode: readonlySandbox, starts: 1},
 		// Instructions only: the launcher's own approval policy stays, so Codex can still ask.
-		{name: "read-only prompt", readonly: true, readonlyMode: readonlyPrompt, starts: 2, notes: 1},
+		{name: "read-only prompt", readonly: true, readonlyMode: readonlyPrompt, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
 			setSettings(t, s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
-			note := i18n.T(s.lang(t.Context()), codexRouteNoticeKey)
-			f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
+			note := i18n.T(s.lang(t.Context()), taskapp.CodexRouteNoticeKey)
+			codexFallsBack(f, nil)
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.Readonly, task.TodoID = "cx", "high", tc.permission, tc.readonly, "todo_effort"
 			task.normalizeReadonlyPermission(tc.readonlyMode)
 			putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
-			f.onStart = func(f *fakeHub, params map[string]any) {
-				f.failStart = nil
-				if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
-					f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
-				}
-			}
 			// The second start is a retry of the same task: it adds no second note.
 			for range 2 {
 				if _, _, err := s.startTaskAgent(t.Context(), &task, false); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if starts := startsOf(f); len(starts) != 2*tc.starts {
-				t.Fatalf("got %d starts, want %d: %v", len(starts), 2*tc.starts, starts)
+			if starts := startsOf(f); len(starts) != 2*tc.starts || starts[len(starts)-1]["codex_effort_fallback"] != tc.fallback {
+				t.Fatalf("want %d starts, the last with fallback %v: %v", 2*tc.starts, tc.fallback, starts)
 			}
 			if got := strings.Count(task.Why, note); got != tc.notes {
 				t.Fatalf("task notes the terminal %d times, want %d: %q", got, tc.notes, task.Why)
@@ -1168,84 +1177,73 @@ func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 	}
 }
 
-// A start whose answer never comes still leaves the terminal on the task.
-func TestCodexTerminalFallbackNoteSurvivesUnansweredStart(t *testing.T) {
-	s, f := defaultsHub(t)
-	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-	task := defaultsTask()
-	task.Launcher, task.Effort, task.Permission, task.TodoID = "cx", "high", "default", "todo_unanswered"
-	putTodo(s, Todo{ID: task.TodoID, Origin: "owner"})
-	f.onStart = func(f *fakeHub, params map[string]any) {
-		f.failStart = &rpc.Error{Code: proto.CodeStartOutcomeUnknown}
-		if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
-			f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
-		}
-	}
-	if _, _, err := s.startTaskAgent(t.Context(), &task, false); err == nil {
-		t.Fatal("the unanswered start reported success")
-	}
-	if !strings.Contains(task.Why, i18n.T(s.lang(t.Context()), codexRouteNoticeKey)) {
-		t.Fatalf("the task lost the terminal: %q", task.Why)
+// The stored card follows each attempt's route: it keeps the terminal when the start fails or never answers, and drops
+// it for the next one, whether that is a plain retry or waited for its computer.
+func TestCodexTerminalFallbackNoteFollowsStoredCard(t *testing.T) {
+	for _, reconnect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reconnect=%v", reconnect), func(t *testing.T) {
+			ctx := t.Context()
+			s, f := defaultsHub(t)
+			failure := &rpc.Error{Code: "terminal_not_ready"}
+			if reconnect {
+				failure.Code = proto.CodeStartOutcomeUnknown
+			}
+			codexFallsBack(f, failure)
+			task := defaultsTask()
+			task.Launcher, task.Effort, task.Permission, task.TodoID, task.Why = "cx", "high", "default", "todo_card", "Least busy"
+			putTodo(s, Todo{ID: task.TodoID, Origin: "owner"})
+			if err := s.savePlan(ctx, &TaskPlan{ID: "plan_card", Conversation: "owner", State: planStarted, Tasks: []PlanTask{task}}); err != nil {
+				t.Fatal(err)
+			}
+			task.planID = "plan_card"
+			stored := func() string {
+				t.Helper()
+				p, err := s.loadPlan(ctx, "plan_card")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p.Tasks[0].Why
+			}
+			if _, _, err := s.startTaskAgent(ctx, &task, false); err == nil {
+				t.Fatal("the failed start reported success")
+			}
+			if got := stored(); !strings.Contains(got, i18n.T(s.lang(ctx), taskapp.CodexRouteNoticeKey)) {
+				t.Fatalf("the stored card lost the terminal: %q", got)
+			}
+			// The shared daemon takes the next one, so nothing waits in a terminal.
+			f.onStart = func(f *fakeHub, _ map[string]any) { f.failStart = nil }
+			if reconnect {
+				task.reconnectReplay = true
+				task.Queue = &TaskQueue{QueuedAt: time.Now().UTC(), ReconnectMachine: "box"}
+			}
+			_, _, err := s.startTaskAgent(ctx, &task, false)
+			if err != nil && !reconnect {
+				t.Fatal(err)
+			}
+			if got := stored(); got != "Least busy" {
+				t.Fatalf("the stored card says %q (start: %v)", got, err)
+			}
+		})
 	}
 }
 
-func TestCodexTerminalFallbackBypassPermissionsSkipsNotice(t *testing.T) {
-	t.Run("startTaskAgent", func(t *testing.T) {
-		ctx := t.Context()
-		s, f := defaultsHub(t)
-		f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-		task := defaultsTask()
-		task.Launcher, task.Effort, task.Permission, task.TodoID = "cx", "high", "bypassPermissions", "todo_bypass"
-		putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
-
-		f.onStart = func(f *fakeHub, params map[string]any) {
-			f.failStart = nil
-			if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
-				f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
-			}
-		}
-		if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
-			t.Fatal(err)
-		}
-		starts := startsOf(f)
-		if len(starts) != 1 || starts[0]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
-			t.Fatalf("expected single announced start under bypassPermissions, got %v", starts)
-		}
-		assertNoFeedNotice(t, s, "owner", "supervisor")
-	})
-
-	t.Run("agent_start", func(t *testing.T) {
-		ctx := t.Context()
-		s, f := launcherFitHub(t)
-		f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-		f.onStart = func(f *fakeHub, params map[string]any) {
-			f.failStart = nil
-			if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
-				f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
-			}
-		}
-		_, err := s.runTool(ctx, "server", "owner", "agent_start", json.RawMessage(
-			`{"machine":"box","cwd":"/Users/me/code","launcher":"cx","effort":"high","permission_mode":"bypassPermissions","prompt":"Check the build"}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		starts := startsOf(f)
-		if len(starts) != 1 || starts[0]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
-			t.Fatalf("expected single announced start under bypassPermissions, got %v", starts)
-		}
-		assertNoFeedNotice(t, s, "owner")
-	})
+func TestAgentStartCodexBypassPermissionsSaysNothing(t *testing.T) {
+	s, f := launcherFitHub(t)
+	codexFallsBack(f, nil)
+	answer, err := s.runTool(t.Context(), "server", "owner", "agent_start", json.RawMessage(
+		`{"machine":"box","cwd":"/Users/me/code","launcher":"cx","effort":"high","permission_mode":"bypassPermissions","prompt":"Check the build"}`))
+	if err != nil || strings.Contains(answer, "approvals and questions wait there") {
+		t.Fatalf("answer %q, err %v", answer, err)
+	}
+	if starts := startsOf(f); len(starts) != 1 || starts[0]["codex_effort_fallback"] != proto.CodexFallbackAnnounced {
+		t.Fatalf("expected single announced start under bypassPermissions, got %v", starts)
+	}
+	assertNoFeedNotice(t, s, "owner")
 }
 
 func TestAgentStartCodexFallbackKeepsPlacement(t *testing.T) {
 	s, f := launcherFitHub(t)
-	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-	f.onStart = func(f *fakeHub, params map[string]any) {
-		f.failStart = nil
-		if params["codex_effort_fallback"] == proto.CodexFallbackNotify {
-			f.failStart = &rpc.Error{Code: proto.CodeCodexEffortTerminal}
-		}
-	}
+	codexFallsBack(f, nil)
 	answer, err := s.runTool(t.Context(), "server", "owner", "agent_start", json.RawMessage(
 		`{"machine":"box","cwd":"/Users/me/code","launcher":"cx","effort":"high","prompt":"Check the build"}`))
 	if err != nil {
