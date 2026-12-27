@@ -166,7 +166,7 @@ struct TimelineLayoutEntryRow: View {
                 Spacer(minLength: Theme.Space.s)
                 ThemedIcon(Theme.Icon.disclosure)
                     .font(Theme.Font.captionStrong)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Color(uiColor: .tertiaryLabel))
                     .accessibilityHidden(true)
             }
             .contentShape(.rect)
