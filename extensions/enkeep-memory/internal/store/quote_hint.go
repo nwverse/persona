@@ -17,16 +17,17 @@ type S3SessionReadIssue struct {
 	EmptyReason string
 }
 
-// SeenSessionKeyFromRef extracts the State.SeenSessions map key ("<machine>/<session>")
-// from an agent evidence ref ("agents/<machine>/<session>"), returning "" for
-// non-agent refs.
+// SeenSessionKeyFromRef extracts the State.SeenSessions map key from an agent
+// ref ("agents/<machine>/<session>") or assistant chat ref ("chats/persona-<id>").
 func SeenSessionKeyFromRef(ref string) string {
 	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return ""
-	}
-	id, ok := strings.CutPrefix(ref, "agents/")
-	if !ok {
+	var id string
+	switch {
+	case strings.HasPrefix(ref, "agents/"):
+		id = strings.TrimPrefix(ref, "agents/")
+	case strings.HasPrefix(ref, "chats/persona-"):
+		id = strings.TrimPrefix(ref, "chats/")
+	default:
 		return ""
 	}
 	if i := strings.IndexAny(id, "@#"); i >= 0 {
@@ -35,10 +36,38 @@ func SeenSessionKeyFromRef(ref string) string {
 	return strings.TrimSpace(id)
 }
 
-// QuoteHint resolves read-only session-level provenance metadata for ref from
-// s.SeenSessions (or the lightweight immutable quote-hint projection when SeenSessions
-// is unloaded in serve mode). Returns a zero SessionQuoteHint when s is nil, ref does
-// not refer to an agent session, or the session is absent.
+func seenSessionUUID(key string) string {
+	if id, ok := strings.CutPrefix(key, "persona-"); ok {
+		return strings.TrimSpace(id)
+	}
+	if i := strings.LastIndexByte(key, '/'); i >= 0 {
+		return strings.TrimSpace(key[i+1:])
+	}
+	return strings.TrimSpace(key)
+}
+
+func mergeStrongerQuoteHint(prev, next entry.SessionQuoteHint) entry.SessionQuoteHint {
+	if isZeroSessionQuoteHint(prev) {
+		return next
+	}
+	if isZeroSessionQuoteHint(next) {
+		return prev
+	}
+	out := prev
+	out.ByPersona = prev.ByPersona || next.ByPersona
+	out.FirstMsgOrigin = entry.StrongerFirstMsgOrigin(prev.FirstMsgOrigin, next.FirstMsgOrigin)
+	out.FirstMsgRelay = entry.StrongerFirstMsgRelay(prev.FirstMsgRelay, next.FirstMsgRelay)
+	if out.Cwd == "" {
+		out.Cwd = next.Cwd
+	}
+	if pr, nr := entry.SessionClassStrength(prev.SessionClass), entry.SessionClassStrength(next.SessionClass); nr > pr || (nr == pr && out.StickyBy == "" && next.StickyBy != "") {
+		out.SessionClass, out.StickyBy = next.SessionClass, next.StickyBy
+	}
+	return out
+}
+
+// QuoteHint resolves session provenance for ref from SeenSessions or quoteHints,
+// also merging stronger same-UUID marks for chats/persona-<id>.
 func (s *State) QuoteHint(ref string) entry.SessionQuoteHint {
 	if s == nil {
 		return entry.SessionQuoteHint{}
@@ -47,17 +76,49 @@ func (s *State) QuoteHint(ref string) entry.SessionQuoteHint {
 	if key == "" {
 		return entry.SessionQuoteHint{}
 	}
+	uid := ""
+	if strings.HasPrefix(key, "persona-") {
+		uid = seenSessionUUID(key)
+	}
+	var out entry.SessionQuoteHint
 	if len(s.SeenSessions) > 0 {
-		ss := s.SeenSessions[key]
-		if ss == nil {
-			return entry.SessionQuoteHint{}
+		out = sessionQuoteHintOf(s.SeenSessions[key])
+		for k, ss := range s.SeenSessions {
+			if uid != "" && k != key && ss != nil && seenSessionUUID(k) == uid {
+				out = mergeStrongerQuoteHint(out, sessionQuoteHintOf(ss))
+			}
 		}
-		return sessionQuoteHintOf(ss)
+		return out
 	}
-	if len(s.quoteHints) > 0 {
-		return s.quoteHints[key]
+	out = s.quoteHints[key]
+	for k, h := range s.quoteHints {
+		if uid != "" && k != key && seenSessionUUID(k) == uid {
+			out = mergeStrongerQuoteHint(out, h)
+		}
 	}
-	return entry.SessionQuoteHint{}
+	return out
+}
+
+// RecordNonUserAssistantSession records a non-user/non-channel Hub assistant
+// origin in SeenSessions without overwriting stronger existing marks.
+func (s *State) RecordNonUserAssistantSession(ref, origin string) {
+	orig := strings.ToLower(strings.TrimSpace(origin))
+	key := SeenSessionKeyFromRef(ref)
+	if s == nil || orig == "" || orig == "user" || orig == "channel" || !strings.HasPrefix(key, "persona-") {
+		return
+	}
+	if ex := s.QuoteHint(ref); ex.ByPersona || entry.SessionClassStrength(ex.SessionClass) >= entry.SessionClassStrength(entry.SessionDispatchedTask) {
+		return
+	}
+	if s.SeenSessions == nil {
+		s.SeenSessions = map[string]*SeenSession{}
+	}
+	ss := s.SeenSessions[key]
+	if ss == nil {
+		ss = &SeenSession{}
+		s.SeenSessions[key] = ss
+	}
+	ss.SessionClass, ss.SessionClassReason = entry.SessionDispatchedTask, "hub_conv_origin:"+orig
 }
 
 func sessionQuoteHintOf(ss *SeenSession) entry.SessionQuoteHint {

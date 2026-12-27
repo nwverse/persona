@@ -363,14 +363,16 @@ func TestDirectUserEvidenceHardRuleTreatedEqualAndRejectsAutomated(t *testing.T)
 				Last: "2026-12-05",
 				Evidence: []entry.Evidence{
 					{
-						Source: entry.SrcAssistant, Ref: "chats/main-a", Day: "2026-12-02", N: 1,
+						Source: entry.SrcAssistant, Ref: "chats/persona-main-a", Day: "2026-12-02", N: 1,
 						Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection,
-						Quote: "Stop blindly agreeing with everything I say.",
+						SessionClass: entry.SessionDirectHuman,
+						Quote:        "Stop blindly agreeing with everything I say.",
 					},
 					{
-						Source: entry.SrcAssistant, Ref: "chats/main-b", Day: "2026-12-05", N: 2,
+						Source: entry.SrcAssistant, Ref: "chats/persona-main-b", Day: "2026-12-05", N: 2,
 						Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection,
-						Quote: "Give me an independent view, do not flatter.",
+						SessionClass: entry.SessionDirectHuman,
+						Quote:        "Give me an independent view, do not flatter.",
 					},
 				},
 			},

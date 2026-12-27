@@ -63,7 +63,7 @@ func (s *Source) isDirectOwnerTurn(chat string, t Turn) bool {
 	s.mu.Lock()
 	c, ok := s.known[chat]
 	s.mu.Unlock()
-	return !ok || c.Origin == "" || UserOrigin(c.Origin)
+	return ok && strings.TrimSpace(c.Origin) != "" && UserOrigin(c.Origin)
 }
 
 // Session is one conversation.
@@ -132,7 +132,13 @@ func (s *Source) Get(ctx context.Context, kind, id string) (wire.KBDetail, error
 	if !ok {
 		c = Conversation{ID: strings.TrimPrefix(id, Prefix)}
 	}
-	meta, _ := json.Marshal(map[string]any{"id": id, "source": "persona", "kind": "assistant", "name": s.name(c), "mine": true})
+	m := map[string]any{"id": id, "source": "persona", "kind": "assistant", "name": s.name(c), "mine": true}
+	if ok {
+		if orig := strings.ToLower(strings.TrimSpace(c.Origin)); orig != "" {
+			m["tags"] = []string{"hub_origin:" + orig}
+		}
+	}
+	meta, _ := json.Marshal(m)
 	return wire.KBDetail{Kind: kind, ID: id, Meta: meta}, nil
 }
 

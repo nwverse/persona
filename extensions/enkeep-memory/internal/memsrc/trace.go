@@ -435,8 +435,21 @@ func hasVerifiedDirectOwnerEvidenceDays(st *store.State, ids []string, lookup fu
 		for _, ev := range st.EntryEvidence(e) {
 			if (ev.Source != entry.SrcAssistant && ev.Source != entry.SrcAsk && ev.Source != entry.SrcRecording) ||
 				strings.HasPrefix(strings.TrimSpace(ev.Ref), "agents/") ||
-				ev.Authority != entry.AuthDirectSelfCorrection ||
-				entry.ClassifyOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileStrict) != entry.OwnerQuoteDirect {
+				ev.Authority != entry.AuthDirectSelfCorrection {
+				continue
+			}
+			if r := strings.TrimSpace(ev.Role); r != "" && !strings.EqualFold(r, "user") {
+				continue
+			}
+			hint := st.QuoteHint(ev.Ref)
+			prov := entry.ResolveEvidenceSessionProvenance(ev, hint)
+			if prov.Managed || prov.Unverified {
+				continue
+			}
+			if ev.Source == entry.SrcAssistant && ev.SessionClass != entry.SessionDirectHuman {
+				continue
+			}
+			if entry.ClassifyOwnerQuote(ev, hint, entry.ProfileStrict) != entry.OwnerQuoteDirect {
 				continue
 			}
 			if day := clipDay(ev.Day); day != "" {

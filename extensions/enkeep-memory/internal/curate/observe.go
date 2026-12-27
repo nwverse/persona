@@ -511,9 +511,14 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 	src := unitCode(u)
 	origin := unitOrigin(u.Ref)
 	st := c.state()
+	if st != nil && strings.HasPrefix(u.Ref, "chats/persona-") {
+		if orig := provenance.TagValue(u.Meta.Tags, "hub_origin:"); orig != "" {
+			st.RecordNonUserAssistantSession(u.Ref, orig)
+		}
+	}
 	sessionCls := UnitSessionClass(u, st)
 	hint := st.QuoteHint(u.Ref)
-	if !sessionCls.Valid() && hint.SessionClass.Valid() {
+	if !sessionCls.Valid() && hint.SessionClass.Valid() && (src != entry.SrcAssistant || hint.SessionClass != entry.SessionDirectHuman) {
 		sessionCls = hint.SessionClass
 	}
 	hintAutomated := hint.ByPersona ||
@@ -546,7 +551,20 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 			lineBody = w.All[e.N].Body
 		}
 		relayed := strings.HasPrefix(lineBody, relay.RelayedMark)
+		nonOwnerSpeaker := e.Speaker == srcs.SpeakerPersona || e.Speaker == srcs.SpeakerTest ||
+			e.Speaker == srcs.SpeakerOther || e.Speaker == "粘贴材料" || e.Speaker == "转达待核"
+		if nonOwnerSpeaker {
+			x.Who = ""
+			if x.Role == "" || x.Role == voice.RoleUser {
+				x.Role = voice.RoleOther
+			}
+			if x.SessionClass == entry.SessionDirectHuman {
+				x.SessionClass = ""
+			}
+		}
 		switch {
+		case nonOwnerSpeaker:
+			x.Authority = entry.AuthAutomatedDispatch
 		case origin == entry.SelfReport:
 			x.Authority = entry.AuthDirectSelfStatement
 		case entry.IsAssistantNote(origin):
@@ -556,8 +574,6 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 		case x.Reported:
 			x.Authority = entry.AuthReportedByOther
 			x.ReportedBy = reportedSpeakerName(k, e)
-		case e.Speaker == srcs.SpeakerPersona || e.Speaker == srcs.SpeakerTest:
-			x.Authority = entry.AuthAutomatedDispatch
 		case e.who == entry.WhoSelf && (e.Role == voice.RoleUser || e.Role == ""):
 			// A recording unit (source S11) is speech-to-text. Even a first-person line
 			// carrying an explicit correction mark or a correction cue ("not A, but B",
