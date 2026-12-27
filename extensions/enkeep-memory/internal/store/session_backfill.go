@@ -354,7 +354,8 @@ func applySessionBackfillOne(sid string, ss *SeenSession, obs SessionBackfillObs
 	case nextRank >= 2 && (nextRank > prevRank || (nextRank == prevRank && ss.SessionClassReason == "")):
 		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 	case cls == entry.SessionDirectHuman && structReason == "legacy_personal_flow_space" &&
-		prevRank < entry.SessionClassStrength(entry.SessionDispatchedTask) && (ss.SessionClass != entry.SessionDirectHuman || ss.SessionClassReason == ""):
+		(prevRank < entry.SessionClassStrength(entry.SessionMetaDev) || (ss.SessionClass == entry.SessionMetaDev && ss.SessionClassReason == "")) &&
+		(ss.SessionClass != entry.SessionDirectHuman || ss.SessionClassReason == ""):
 		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason
 	case isLegacyUnverifiedDH:
 		ss.SessionClass, ss.SessionClassReason, reason = cls, structReason, structReason

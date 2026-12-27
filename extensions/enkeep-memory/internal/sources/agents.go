@@ -218,21 +218,6 @@ func NormalizeExplicitOverrideReason(reason string) string {
 	return ReasonExplicitOverride + ":" + r
 }
 
-// IsStrongSessionReason reports whether reason is a strong sticky signal
-// allowed to lock SessionClass across subsequent reads.
-func IsStrongSessionReason(reason string) bool {
-	if IsProtectedCorrectionReason(reason) {
-		return true
-	}
-	switch strings.TrimSpace(reason) {
-	case ReasonByPersona, ReasonPlatformRegistry, ReasonFirstMsgNotice,
-		ReasonFirstMsgRelayStrong, ReasonScheduledTitle, ReasonScheduledLines,
-		"scheduled_path", "worktree_ops_path", "worktree_meta_dev", "dispatch_title":
-		return true
-	}
-	return false
-}
-
 // IsWeakSessionReason reports whether reason is a non-sticky secondary heuristic.
 func IsWeakSessionReason(reason string) bool {
 	switch strings.TrimSpace(reason) {

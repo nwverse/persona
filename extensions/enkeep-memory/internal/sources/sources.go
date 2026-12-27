@@ -318,11 +318,7 @@ func MergeSessionClass(prev, next store.SeenSession, meta SessionMergeMeta) (sto
 	merged.FirstMsgRelay = entry.StrongerFirstMsgRelay(prev.FirstMsgRelay, firstRelay)
 	merged.ByPersona = prev.ByPersona || next.ByPersona
 	if IsWeakSessionReason(next.SessionClassReason) {
-		// Weak signals never stick and never overwrite an existing class.
-		if !prev.SessionClass.Valid() {
-			merged.SessionClass = ""
-			merged.SessionClassReason = ""
-		}
+		// Weak signals never stick and never overwrite an existing class or revocation marker.
 		return merged, nil
 	}
 

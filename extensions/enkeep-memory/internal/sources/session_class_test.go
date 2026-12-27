@@ -300,17 +300,9 @@ func TestMergeSessionClassExplicitAutomatedOverrideNotRevertedByPlatformExit2(t 
 	}
 }
 
-// M4 (#1-#5): cross-day managed session turn 2+ stays non-owner via s.seen; agentEntries preserves Cwd;
-// CloneForFast preserves ProvenanceRules; IsStrongSessionReason covers new structural reasons;
-// unknown live S3 persists revoked_unverified_legacy through MergeSessionClass.
+// M4: cross-day managed session turn 2+ stays non-owner via s.seen; agentEntries preserves Cwd;
+// CloneForFast preserves ProvenanceRules; unknown live S3 persists revoked_unverified_legacy through MergeSessionClass.
 func TestLiveCollectionManagedCrossDayCloneAndFailClosedM4(t *testing.T) {
-	// M4.4: new structural reason codes are strong sticky reasons.
-	for _, r := range []string{"scheduled_path", "worktree_ops_path", "worktree_meta_dev", "dispatch_title"} {
-		if !IsStrongSessionReason(r) {
-			t.Fatalf("M4.4: IsStrongSessionReason(%q) = false, want true", r)
-		}
-	}
-
 	// M4.5: unknown live S3 session persists revoked_unverified_legacy through MergeSessionClass.
 	initSeen := seenOfWithRules(hubapi.Session{Machine: "host-a", ID: "ses-unknown", Title: "Misc chat", Cwd: "/unmapped/dir"}, time.UTC, nil)
 	if initSeen.SessionClass != "" || initSeen.SessionClassReason != entry.ReasonRevokedUnverifiedLegacy {
@@ -506,7 +498,43 @@ func TestTranscriptRewritePreservesProvenanceAndManagedTurns(t *testing.T) {
 
 // Property-based table-driven verification of MergeSessionClass evidence-strength lattice
 // across diverse observation orders (from-start, incremental, rewrite, rerun, restart).
+// Uses an independent rank oracle (not production helpers) so any break in the lattice fails.
 func TestMergeSessionClassStrengthLatticeProperties(t *testing.T) {
+	wantClassRank := func(c entry.SessionClass) int {
+		switch c {
+		case entry.SessionScheduled:
+			return 4
+		case entry.SessionDispatchedTask:
+			return 3
+		case entry.SessionMetaDev:
+			return 2
+		case entry.SessionDirectHuman, entry.SessionCodingAgent:
+			return 1
+		default:
+			return 0
+		}
+	}
+	wantOriginRank := func(v string) int {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "notice":
+			return 2
+		case "":
+			return 0
+		default:
+			return 1
+		}
+	}
+	wantRelayRank := func(v string) int {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case relay.RelayPersonaStrong, relay.Persona:
+			return 2
+		case relay.RelayPersonaWeak:
+			return 1
+		default:
+			return 0
+		}
+	}
+
 	type step struct {
 		name      string
 		next      store.SeenSession
@@ -520,6 +548,7 @@ func TestMergeSessionClassStrengthLatticeProperties(t *testing.T) {
 	obsWeak := step{name: "weak_relay", next: store.SeenSession{SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonWeakRelay, FirstMsgOrigin: "user", FirstMsgRelay: relay.RelayPersonaWeak}, fromStart: true}
 	obsMeta := step{name: "meta_dev", next: store.SeenSession{SessionClass: entry.SessionMetaDev, SessionClassReason: ReasonMetaDev, FirstMsgOrigin: "user"}, fromStart: false, managed: true}
 	obsNotice := step{name: "notice_disp", next: store.SeenSession{SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonFirstMsgNotice, FirstMsgOrigin: "notice", FirstMsgRelay: relay.RelayPersonaStrong}, fromStart: false, managed: true}
+	obsPersonaRelay := step{name: "persona_disp", next: store.SeenSession{SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonFirstMsgRelayStrong, FirstMsgOrigin: "user", FirstMsgRelay: relay.Persona}, fromStart: false, managed: true}
 	obsByPersona := step{name: "by_persona", next: store.SeenSession{ByPersona: true, SessionClass: entry.SessionDispatchedTask, SessionClassReason: ReasonByPersona}, fromStart: false, managed: true}
 	obsSched := step{name: "scheduled", next: store.SeenSession{SessionClass: entry.SessionScheduled, SessionClassReason: ReasonScheduledTitle, FirstMsgOrigin: "notice"}, fromStart: false, managed: true}
 
@@ -527,6 +556,8 @@ func TestMergeSessionClassStrengthLatticeProperties(t *testing.T) {
 		name  string
 		steps []step
 	}{
+		{"ascending_coding_to_scheduled", []step{obsEmpty, obsPlainUser, obsWeak, obsMeta, obsNotice, obsSched}},
+		{"ascending_human_and_legacy_persona_to_scheduled", []step{obsEmpty, obsFullHuman, obsWeak, obsPersonaRelay, obsSched}},
 		{"meta_then_rewritten_rerun_and_human", []step{obsMeta, obsPlainUser, obsFullHuman, obsEmpty, obsWeak}},
 		{"coding_then_meta_then_coding", []step{obsPlainUser, obsMeta, obsPlainUser, obsIncUser}},
 		{"weak_then_notice_then_user_empty", []step{obsWeak, obsPlainUser, obsNotice, obsPlainUser, obsFullHuman, obsEmpty}},
@@ -566,18 +597,22 @@ func TestMergeSessionClassStrengthLatticeProperties(t *testing.T) {
 				if repeated != next {
 					t.Fatalf("step %d (%s) not idempotent:\nfirst =%+v\nsecond=%+v", i, stp.name, next, repeated)
 				}
-				// Invariant 2: once managed, never reverts to non-managed or loses stronger class/origin/relay.
+				// Invariant 2: once managed, never reverts to non-managed.
 				if seenManaged && !isManagedState(next) {
 					t.Fatalf("step %d (%s) reverted managed session to non-managed: prev=%+v next=%+v", i, stp.name, cur, next)
 				}
-				if entry.SessionClassStrength(next.SessionClass) < entry.SessionClassStrength(cur.SessionClass) {
-					t.Fatalf("step %d (%s) downgraded SessionClass: %q -> %q", i, stp.name, cur.SessionClass, next.SessionClass)
+				// Independent oracle: result must never be weaker than previous state OR new evidence.
+				if wantClassRank(next.SessionClass) < wantClassRank(cur.SessionClass) {
+					t.Fatalf("step %d (%s) weakened SessionClass vs prev: %q -> %q", i, stp.name, cur.SessionClass, next.SessionClass)
 				}
-				if entry.StrongerFirstMsgOrigin(cur.FirstMsgOrigin, next.FirstMsgOrigin) != next.FirstMsgOrigin {
-					t.Fatalf("step %d (%s) downgraded FirstMsgOrigin: %q -> %q", i, stp.name, cur.FirstMsgOrigin, next.FirstMsgOrigin)
+				if !IsWeakSessionReason(stp.next.SessionClassReason) && wantClassRank(next.SessionClass) < wantClassRank(stp.next.SessionClass) {
+					t.Fatalf("step %d (%s) failed to absorb stronger SessionClass: prev=%q input=%q got=%q", i, stp.name, cur.SessionClass, stp.next.SessionClass, next.SessionClass)
 				}
-				if entry.StrongerFirstMsgRelay(cur.FirstMsgRelay, next.FirstMsgRelay) != next.FirstMsgRelay {
-					t.Fatalf("step %d (%s) downgraded FirstMsgRelay: %q -> %q", i, stp.name, cur.FirstMsgRelay, next.FirstMsgRelay)
+				if wantOriginRank(next.FirstMsgOrigin) < wantOriginRank(cur.FirstMsgOrigin) || wantOriginRank(next.FirstMsgOrigin) < wantOriginRank(stp.next.FirstMsgOrigin) {
+					t.Fatalf("step %d (%s) FirstMsgOrigin weaker than prev/input: prev=%q input=%q got=%q", i, stp.name, cur.FirstMsgOrigin, stp.next.FirstMsgOrigin, next.FirstMsgOrigin)
+				}
+				if wantRelayRank(next.FirstMsgRelay) < wantRelayRank(cur.FirstMsgRelay) || wantRelayRank(next.FirstMsgRelay) < wantRelayRank(stp.next.FirstMsgRelay) {
+					t.Fatalf("step %d (%s) FirstMsgRelay weaker than prev/input: prev=%q input=%q got=%q", i, stp.name, cur.FirstMsgRelay, stp.next.FirstMsgRelay, next.FirstMsgRelay)
 				}
 				cur = next
 				if stp.managed {
@@ -589,6 +624,13 @@ func TestMergeSessionClassStrengthLatticeProperties(t *testing.T) {
 				t.Fatalf("sequence had managed evidence but final state is not managed: %+v", cur)
 			}
 		})
+	}
+
+	// Weak reason on an already-revoked unverified session must preserve revoked_unverified_legacy.
+	revoked := store.SeenSession{SessionClassReason: entry.ReasonRevokedUnverifiedLegacy}
+	gotRevoked, _ := MergeSessionClass(revoked, obsWeak.next, SessionMergeMeta{SessionID: "host-a/revoked", FirstMsgOrigin: "user", FirstMsgRelay: relay.RelayPersonaWeak})
+	if gotRevoked.SessionClass != "" || gotRevoked.SessionClassReason != entry.ReasonRevokedUnverifiedLegacy {
+		t.Fatalf("weak reason erased revocation marker: %+v", gotRevoked)
 	}
 
 	// Same-tier swap (direct_human <-> coding_agent) happens only on FromStart==true.

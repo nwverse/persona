@@ -307,6 +307,23 @@ func TestBackfillPersonalFlowUnstructuredVsStructural(t *testing.T) {
 				Cwd:          "/home/demo/spaces/personal-notes",
 				SessionClass: entry.SessionMetaDev,
 			},
+			"host-a/enkeep.ses_flow_persisted_disp": {
+				Title:        "Reading notes discussion",
+				Cwd:          "/home/demo/spaces/personal-notes",
+				SessionClass: entry.SessionDispatchedTask,
+			},
+			"host-a/enkeep.ses_flow_meta_reason": {
+				Title:              "Reading notes discussion",
+				Cwd:                "/home/demo/spaces/personal-notes",
+				SessionClass:       entry.SessionMetaDev,
+				SessionClassReason: "meta_dev",
+			},
+			"host-a/enkeep.ses_flow_wt_meta_reason": {
+				Title:              "Reading notes discussion",
+				Cwd:                "/home/demo/spaces/personal-notes",
+				SessionClass:       entry.SessionMetaDev,
+				SessionClassReason: "worktree_meta_dev",
+			},
 		},
 	}
 
@@ -329,6 +346,15 @@ func TestBackfillPersonalFlowUnstructuredVsStructural(t *testing.T) {
 	}
 	if ss := st.SeenSessions["host-a/enkeep.ses_flow_cron"]; ss.SessionClass != entry.SessionScheduled || ss.SessionClassReason != "scheduled_title" {
 		t.Fatalf("scheduled-title personal flow session not blocked: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/enkeep.ses_flow_persisted_disp"]; ss.SessionClass != entry.SessionDispatchedTask {
+		t.Fatalf("persisted dispatched_task downgraded by personal flow rule: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/enkeep.ses_flow_meta_reason"]; ss.SessionClass != entry.SessionMetaDev || ss.SessionClassReason != "meta_dev" {
+		t.Fatalf("structured meta_dev (reason=meta_dev) downgraded by personal flow rule: %+v", ss)
+	}
+	if ss := st.SeenSessions["host-a/enkeep.ses_flow_wt_meta_reason"]; ss.SessionClass != entry.SessionMetaDev || ss.SessionClassReason != "worktree_meta_dev" {
+		t.Fatalf("structured meta_dev (reason=worktree_meta_dev) downgraded by personal flow rule: %+v", ss)
 	}
 }
 
