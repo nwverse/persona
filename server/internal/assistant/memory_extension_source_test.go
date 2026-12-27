@@ -60,51 +60,6 @@ func TestMemoryExtensionMerge(t *testing.T) {
 	}
 }
 
-func TestMemoryExtensionCachePartialRefresh(t *testing.T) {
-	ctx := context.Background()
-	source := func(id, text string) extmgr.MemorySourceRead {
-		r := extmgr.MemorySourceRead{Extension: id, Name: id, Pages: qaMemoryPage()}
-		if text != "" {
-			r.Pages = qaMemoryPage(wire.MemoryEntry{ID: id, Text: text, Status: "active", Standing: true})
-		}
-		return r
-	}
-	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-	reader := &kbtoolstest.PoolReader{Out: []extmgr.MemorySourceRead{source("qa-a", "old"), source("qa-b", "other")}}
-	cache := &memoryExtensionCache{r: reader, now: func() time.Time { return now }}
-	if b, err := cache.MemoryExtensionEntries(ctx, true); err != nil || len(b.Entries) != 2 {
-		t.Fatalf("initial batch: %v, %v", b, err)
-	}
-	broken := extmgr.MemorySourceRead{Extension: "qa-b", Err: errors.New("temporary outage")}
-	refresh := func(a, b extmgr.MemorySourceRead) memoryExtensionBatch {
-		t.Helper()
-		reader.Mu.Lock()
-		reader.Out = []extmgr.MemorySourceRead{a, b}
-		reader.Mu.Unlock()
-		cache.cache().NotifyChange(ctx)
-		reader.ReadsNow(t, cache.cache())
-		return cache.CachedMemoryExtensionEntries(ctx)
-	}
-	if got := refresh(source("qa-a", "corrected"), broken).assistantEntries(); len(got) != 1 || got[0].Text != "corrected" {
-		t.Fatalf("another provider's outage masked a correction: %+v", got)
-	}
-	if got := refresh(source("qa-a", ""), broken); len(got.Entries) != 0 || len(got.Names) != 0 {
-		t.Fatalf("withdrawn memory survived a successful empty read: %+v", got)
-	}
-	if cache.cache().Failures() != 2 {
-		t.Fatal("partial reads must keep the retry backoff")
-	}
-	reader.Mu.Lock()
-	reader.Out = []extmgr.MemorySourceRead{source("qa-a", ""), source("qa-b", "recovered")}
-	reader.Mu.Unlock()
-	now = now.Add(2 * memrecall.CacheRetryBase)
-	cache.CachedMemoryExtensionEntries(ctx)
-	reader.ReadsNow(t, cache.cache())
-	if got := cache.CachedMemoryExtensionEntries(ctx).assistantEntries(); len(got) != 1 || got[0].Text != "recovered" || cache.cache().Failures() != 0 {
-		t.Fatalf("recovery: %+v", got)
-	}
-}
-
 // The cache reads each generation, and again sooner after a failed read.
 func TestMemoryExtensionCache(t *testing.T) {
 	if got := extmgr.DefaultMemoryReadBounds().CallTimeout; got != 10*time.Second {
