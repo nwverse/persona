@@ -263,8 +263,9 @@ type Machine struct {
 	// changes.
 	localNote string
 	// dialTailcat replaces dialing the node over tailcat, probeDirect checking that ssh works (tests).
-	dialTailcat func(context.Context) (net.Conn, error)
-	probeDirect func(context.Context) error
+	dialTailcat  func(context.Context) (net.Conn, error)
+	resetTailcat func()
+	probeDirect  func(context.Context) error
 	// dialNode replaces every way to the node with a connection to an in-process one (tests).
 	dialNode func(context.Context) (net.Conn, error)
 
@@ -596,7 +597,7 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 		return m.dialService(ctx)
 	}
 	if via == "tailcat" {
-		dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		c, err := m.tailcatDial(dctx)
 		if err != nil {

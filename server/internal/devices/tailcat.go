@@ -155,11 +155,12 @@ func (m *Machine) tailcatDial(ctx context.Context) (net.Conn, error) {
 
 // tailcatReset starts a new tunnel next time: the node may have moved networks or restarted.
 func (m *Machine) tailcatReset() {
-	if m.dialTailcat != nil {
-		return
-	}
-	if d, _ := m.d.tailcatClient(); d != nil {
-		d.Reset(m.cfg.TailcatAddr)
+	if m.resetTailcat != nil {
+		m.resetTailcat()
+	} else if m.dialTailcat == nil {
+		if d, _ := m.d.tailcatClient(); d != nil {
+			d.Reset(m.cfg.TailcatAddr)
+		}
 	}
 }
 
@@ -190,7 +191,8 @@ func (m *Machine) watchTailcat(ctx context.Context, c *nodeConn) {
 			return
 		case <-check.C:
 			activity := c.pipe().activity // a resume brings another (resume.go)
-			if peer.Lost() || activity == nil || activity.idle() < m.timings.checkEvery || m.ping(ctx, peer) || activity.idle() < m.timings.checkEvery {
+			if peer.Lost() || activity == nil || activity.idle() < m.timings.checkEvery || m.ping(ctx, peer, activity) ||
+				c.pipe().activity != activity || peer.Lost() {
 				misses = 0
 				go m.updatePath(ctx, p, rev)
 				continue
@@ -199,17 +201,15 @@ func (m *Machine) watchTailcat(ctx context.Context, c *nodeConn) {
 				return
 			}
 			if misses++; misses >= 2 {
+				m.tailcatReset()
 				if peer.Lose(errors.New("tailcat: no answer to two pings")) { // the node keeps the connection (resume.go)
 					m.d.logf("[%s] tailcat: no answer to two pings, resuming on a new transport", m.cfg.ID)
 					misses = 0
 					continue
 				}
 				m.d.logf("[%s] tailcat: no answer to two pings, reconnecting", m.cfg.ID)
-				m.tailcatReset()
 				peer.Close(errors.New("tailcat 连接没有回应（那台电脑睡眠或断网了？）"))
-				if activity != nil {
-					_ = activity.Close() // what fails a write stuck on the dead connection (connectVia may be in one)
-				}
+				_ = activity.Close() // what fails a write stuck on the dead connection (connectVia may be in one)
 				return
 			}
 		case <-probeTick.C:
@@ -236,7 +236,8 @@ func (m *Machine) watchTailcat(ctx context.Context, c *nodeConn) {
 }
 
 // ping asks the node for an answer within a check, without waiting on a ping stuck behind a write.
-func (m *Machine) ping(ctx context.Context, peer *rpc.Peer) bool {
+func (m *Machine) ping(ctx context.Context, peer *rpc.Peer, activity *activityConn) bool {
+	reads := activity.reads.Load() // the ping's own write cannot prove the node is alive
 	pctx, cancel := context.WithTimeout(ctx, min(20*time.Second, m.timings.checkEvery))
 	defer cancel()
 	answer := make(chan error, 1)
@@ -247,9 +248,9 @@ func (m *Machine) ping(ctx context.Context, peer *rpc.Peer) bool {
 	select {
 	case err := <-answer:
 		var answered *rpc.Error // an old node without ping says "unknown method": it answered
-		return err == nil || errors.As(err, &answered)
+		return err == nil || errors.As(err, &answered) || activity.reads.Load() != reads
 	case <-pctx.Done():
-		return false
+		return activity.reads.Load() != reads
 	}
 }
 
@@ -257,8 +258,9 @@ func (m *Machine) ping(ctx context.Context, peer *rpc.Peer) bool {
 // out (writes are split so a big one on a slow link shows progress while it lasts).
 type activityConn struct {
 	net.Conn
-	now  func() time.Time // nil: time.Now
-	last atomic.Int64     // unix nanoseconds
+	now   func() time.Time // nil: time.Now
+	last  atomic.Int64     // unix nanoseconds
+	reads atomic.Uint64
 }
 
 const activityChunk = 32 << 10
@@ -277,6 +279,7 @@ func (c *activityConn) idle() time.Duration { return c.clock().Sub(time.Unix(0, 
 func (c *activityConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
+		c.reads.Add(1)
 		c.touch()
 	}
 	return n, err

@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -379,4 +381,85 @@ func TestBusyConnectionIsKept(t *testing.T) {
 	if !m.snapshot().Online {
 		t.Fatal("offline while the node was sending")
 	}
+}
+
+// Model one cached registration per server lifetime. A stale dial gets no
+// reply until its deadline, even if the replacement is already serving.
+func TestTailcatRegistrationAfterLoss(t *testing.T) {
+	for _, planned := range []bool{true, false} {
+		t.Run(map[bool]string{true: "restart", false: "missed heartbeats"}[planned], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := newTestDevices(t)
+				m := newMachine(d, MachineConfig{ID: "probe", Kind: "tailcat", TailcatAddr: "tc-test"})
+				m.timings.checkEvery = 21 * time.Second // longer than the ping deadline
+				n := &residentNode{}
+				connected, resumed := make(chan struct{}, 2), make(chan struct{}, 2)
+				d.opts.OnConnected = func(string) { connected <- struct{}{} }
+				d.opts.OnResumed = func(string) { resumed <- struct{}{} }
+				var registered atomic.Bool
+				m.resetTailcat = func() { registered.Store(false) }
+				m.dialTailcat = func(ctx context.Context) (net.Conn, error) {
+					if registered.Swap(true) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return n.dial(ctx)
+				}
+				d.addEntry(m)
+				runMachine(t, m)
+				<-connected
+				synctest.Wait()
+				start := time.Now()
+				ready, limit := resumed, 65*time.Second
+				if planned {
+					ready, limit = connected, 5*time.Second
+					watch := newNodeDeployWatch("", "")
+					defer m.setDeployWatch(watch)()
+					n.mu.Lock()
+					peer := n.peer
+					n.mu.Unlock()
+					if err := peer.Notify(nodeproto.EventRestarting, nil); err != nil {
+						t.Fatal(err)
+					}
+					<-watch.handover
+					peer.Close(net.ErrClosed)
+					n.cut()
+				} else {
+					n.die()
+				}
+				select {
+				case <-ready:
+				case <-time.After(limit):
+					t.Fatal("no recovery on first dial")
+				}
+				if err := m.call(t.Context(), "ping", nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				attempts, fresh := n.counts()
+				if attempts != 2 || (fresh == 2) != planned || time.Since(start) >= limit {
+					t.Fatalf("recovery took %s, transports=%d fresh=%d", time.Since(start), attempts, fresh)
+				}
+			})
+		})
+	}
+}
+
+func TestTailcatDialBudgets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newTestDevices(t)
+		m := newMachine(d, MachineConfig{ID: "probe", Kind: "tailcat", TailcatAddr: "tc-test"})
+		m.dialTailcat = func(ctx context.Context) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }
+		resets := 0
+		m.resetTailcat = func() { resets++ }
+		start := time.Now()
+		_, err := m.openPipe(t.Context(), cfgPath(m), "tailcat")
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 15*time.Second || resets != 1 {
+			t.Fatalf("initial dial %s, resets=%d: %v", time.Since(start), resets, err)
+		}
+		start = time.Now()
+		err = m.tryResume(&nodeConn{ctx: t.Context()}, cfgPath(m), "tailcat", nil)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 10*time.Second || resets != 2 {
+			t.Fatalf("resume dial %s, resets=%d: %v", time.Since(start), resets, err)
+		}
+	})
 }

@@ -352,6 +352,26 @@ func Call(w http.ResponseWriter, err error) {
 	CallStatus(w, callStatus(err), err)
 }
 
+// RestartNotSent accepts legacy bare refusals and explicit non-delivery. Conflicting
+// receipts must go through reconciliation before another write is safe.
+func RestartNotSent(re *rpc.Error) bool {
+	if re.Code != nodeproto.CodeRestarting {
+		return false
+	}
+	if len(re.Data) == 0 {
+		return true
+	}
+	var receipt *struct {
+		proto.SessionSendReceipt
+		Delivered json.RawMessage `json:"delivered"`
+	}
+	if json.Unmarshal(re.Data, &receipt) != nil || receipt == nil {
+		return false
+	}
+	return (len(receipt.Delivered) == 0 || string(receipt.Delivered) == `"none"`) &&
+		!receipt.OK && !receipt.Queued && !receipt.Held && !receipt.Waits && !receipt.Compact && !receipt.Compacted && !receipt.Duplicate
+}
+
 // IsNodeBusyRefusal reports whether code is one of the 7 transient node/runtime busy refusal codes
 // that reject a send before delivery and can be retried once the target settles.
 func IsNodeBusyRefusal(code string) bool {
@@ -435,13 +455,15 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	case hasRPC && IsNodeBusyRefusal(re.Code):
 		status := http.StatusConflict
 		body := CallStatusBody(w, status, err)
-		if body["delivered"] != "unknown" {
-			body["delivered"] = "none"
-		}
-		if r, ok := data["retryable"].(bool); ok {
+		if re.Code == nodeproto.CodeRestarting && !RestartNotSent(re) {
+			body["delivered"], body["retryable"] = "unknown", false
+		} else if r, ok := data["retryable"].(bool); ok {
 			body["retryable"] = r
 		} else {
 			body["retryable"] = body["delivered"] != "unknown"
+		}
+		if body["delivered"] != "unknown" {
+			body["delivered"] = "none"
 		}
 		if reason, _ := body["reason"].(string); bridgeReasonKeys[reason] != "" {
 			detail, _ := body["detail"].(string)

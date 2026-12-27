@@ -219,41 +219,28 @@ func (m *Machine) tryResume(c *nodeConn, p *nodePath, via string, moveCause erro
 	}
 	tctx, cancel := context.WithTimeout(c.ctx, resumeTryWait)
 	defer cancel()
-	type opened struct {
-		l   *nodePipe
-		err error
+	// Network dials must finish (including any cache reset) before the next attempt.
+	// An SSH or local child instead needs its command context throughout the session.
+	dialCtx := tctx
+	if via == "ssh" || via == "local" {
+		dialCtx = c.ctx
 	}
-	ch := make(chan opened, 1)
-	go func() {
-		l, err := m.openPipe(c.ctx, p, via)
-		ch <- opened{l, err}
-	}()
-	var o opened
-	select {
-	case o = <-ch:
-	case <-tctx.Done():
-		go func() { // let the late one go once it is there
-			if o := <-ch; o.l != nil {
-				o.l.close()
-			}
-		}()
-		return tctx.Err()
-	}
-	if o.err != nil {
-		return o.err
+	l, err := m.openPipe(dialCtx, p, via)
+	if err != nil {
+		return err
 	}
 	if c.revoked.Load() || m.d.isMachineRevoked(m) {
-		o.l.close()
+		l.close()
 		return errMachineRevoked
 	}
-	prev := c.pipeNow.Swap(o.l) // in use from the moment it may be: a loss right after the resume cuts this one
-	if err := c.peer.Resume(tctx, o.l.r, o.l.w); err != nil {
-		c.pipeNow.CompareAndSwap(o.l, prev)
-		o.l.close()
+	prev := c.pipeNow.Swap(l) // in use from the moment it may be: a loss right after the resume cuts this one
+	if err := c.peer.Resume(tctx, l.r, l.w); err != nil {
+		c.pipeNow.CompareAndSwap(l, prev)
+		l.close()
 		return err
 	}
 	if err := m.moveRoute(c, p, via, moveCause); err != nil {
-		o.l.close()
+		l.close()
 		return err
 	}
 	return nil

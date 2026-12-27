@@ -1136,6 +1136,28 @@ func TestHeldAcrossARestart(t *testing.T) {
 	}
 }
 
+func TestRestartRefusalDeliveryEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		data string
+		safe bool
+	}{
+		{"", true}, {`{}`, true}, {`{"delivered":"none"}`, true},
+		{`{"delivered":"yes"}`, false}, {`{"delivered":"unknown"}`, false},
+		{`{"delivered":"later"}`, false}, {`{"queued":true}`, false},
+		{`{"ok":true,"delivered":"none"}`, false}, {`{"delivered":1}`, false},
+		{`null`, false}, {`{`, false},
+	} {
+		err := fmt.Errorf("send: %w", &rpc.Error{Code: nodeproto.CodeRestarting, Data: json.RawMessage(tc.data)})
+		want := heldUnclear
+		if tc.safe {
+			want = heldNotSent
+		}
+		if got, _ := heldOutcomeOf(err); got != want || heldMayHold(err) != tc.safe || restartingError(err) != tc.safe {
+			t.Errorf("restart %q: outcome %v, hold %v, retry %v", tc.data, got, heldMayHold(err), restartingError(err))
+		}
+	}
+}
+
 // What a delivery's error says it did: only what surely wrote nothing goes again by itself; the node's coded refusal
 // fails it with its words; everything else may have arrived.
 func TestHeldOutcomeOf(t *testing.T) {

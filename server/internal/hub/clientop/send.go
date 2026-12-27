@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -74,13 +75,13 @@ func ValidateSendControls(p map[string]any, allowMigrate bool) (status int, code
 }
 
 // KeepableConflictCode reports whether a 409 send refusal should be handed to assistant.keep_undelivered so the
-// owner's message is retained safely rather than dropped on the floor (busy, compacting, or Antigravity sign-in
+// owner's message is retained safely rather than dropped on the floor (busy, compacting, restarting, or Antigravity sign-in
 // required; #10194, #33481).
 func KeepableConflictCode(status int, code string) bool {
 	if status != http.StatusConflict {
 		return false
 	}
-	return code == assistantwire.CodeConversationBusy ||
+	return code == nodeproto.CodeRestarting || code == assistantwire.CodeConversationBusy ||
 		code == assistantwire.CodeConversationCompacting ||
 		proto.IsAgySignInRefusal(code)
 }
@@ -310,6 +311,9 @@ func SendOutcome(err error) string {
 	var re *rpc.Error
 	notSent := errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)
 	if errors.As(err, &re) { // the node answered: it marks failures after typing began
+		if re.Code == nodeproto.CodeRestarting && !apierr.RestartNotSent(re) {
+			return db.SendStateUnknown
+		}
 		var d struct {
 			Delivered string `json:"delivered"`
 		}

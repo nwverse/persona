@@ -213,6 +213,10 @@ func (m *Machine) run(ctx context.Context) {
 		if errors.Is(err, rpc.ErrFrame) {
 			m.noteFrameFailure(err)
 		}
+		if connVia == "tailcat" {
+			// A replacement server needs a fresh peer registration even on a planned restart.
+			connPath.src.tailcatReset()
+		}
 		// Peer.Close preserves the first cause: a later reconnect cannot hide a real failure.
 		m.d.pathEndedWithResume(connPath, true, err, routeLasted, planned || conn.restarting.Load() || conn.revoked.Load() || errors.Is(conn.peer.Err(), errReconnect), conn.resumeExpired.Load())
 		conn.close()
