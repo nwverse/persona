@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,7 +32,7 @@ type scanLanes struct {
 	turn  int
 }
 
-func (l *scanLanes) next(batch []scanCandidate) []scanCandidate {
+func (l *scanLanes) next(batch []*scanCandidate) []*scanCandidate {
 	for idle := 0; idle < len(l.lanes) && len(batch) < scanBatch; {
 		i := l.turn
 		l.turn = (i + 1) % len(l.lanes)
@@ -39,7 +40,7 @@ func (l *scanLanes) next(batch []scanCandidate) []scanCandidate {
 			idle++
 			continue
 		}
-		batch = append(batch, l.lanes[i][0])
+		batch = append(batch, &l.lanes[i][0])
 		l.lanes[i] = l.lanes[i][1:]
 		idle = 0
 	}
@@ -62,7 +63,7 @@ func (view *viewSelection) readOrder() []int {
 	for _, lane := range l.lanes[1:] {
 		sortByTime(lane)
 	}
-	var batch []scanCandidate
+	var batch []*scanCandidate
 	order := make([]int, 0, len(view.selected))
 	for len(order) < len(view.selected) {
 		batch = l.next(batch[:0])
@@ -198,7 +199,7 @@ func (p *searchPlan) scan(order searchOrder, extraDirs []string) {
 	start = time.Now()
 	defer s.stats.scanDone(start)
 	lanes := s.lanes(order, extra)
-	batch := make([]scanCandidate, 0, min(scanBatch, len(order.files)+len(order.days)+len(order.moments)+len(extra)))
+	batch := make([]*scanCandidate, 0, min(scanBatch, len(order.files)+len(order.days)+len(order.moments)+len(extra)))
 	for !s.stopped() {
 		batch = lanes.next(batch[:0])
 		if len(batch) == 0 {
@@ -210,19 +211,20 @@ func (p *searchPlan) scan(order searchOrder, extraDirs []string) {
 
 // Use one worker group across a batch. Merge the results in input order
 // before issuing another group so no worker observes a changing cutoff.
-func (p *searchPlan) scanBatch(batch []scanCandidate) {
+func (p *searchPlan) scanBatch(batch []*scanCandidate) {
 	s := p.stages[0]
 	workers := min(scanWorkers, runtime.GOMAXPROCS(0))
 	var group [scanWorkers]*scanCandidate
 	var texts [scanWorkers]*findText
 	var countOnly [scanWorkers]bool
 	read := func(i int) { texts[i], countOnly[i] = s.readCandidate(group[i]) }
+	var pending sync.WaitGroup
 	var skipDate string
 	sampledDay := false
 	for len(batch) > 0 && !s.stopped() {
 		n, days := 0, 0
 		for len(batch) > 0 && n < workers {
-			c := &batch[0]
+			c := batch[0]
 			d := c.d
 			if d.day {
 				if d.name == skipDate {
@@ -261,7 +263,15 @@ func (p *searchPlan) scanBatch(batch []scanCandidate) {
 			group[n] = c
 			n++
 		}
-		each(n, workers, read)
+		// n is already bounded by workers. Use the caller for one read
+		// and reuse the barrier instead of creating a scheduler per group.
+		for i := 1; i < n; i++ {
+			pending.Go(func() { read(i) })
+		}
+		if n > 0 {
+			read(0)
+		}
+		pending.Wait()
 		sampledDay = sampledDay || days > 0
 		for i, t := range texts[:n] {
 			if t == nil {
@@ -359,7 +369,15 @@ func (p *searchPlan) refresh(order searchOrder) {
 	if v != u.directory || u.changed || revision == u.revision {
 		return
 	}
+	p.refreshDelta(order, u, dirty, revision)
+}
+
+// An observed revision must either be covered or explicitly reported as
+// incomplete, even when the parent deadline has not fired yet.
+func (p *searchPlan) refreshDelta(order searchOrder, u *directoryUse, dirty map[string]bool, revision uint64) {
+	s := p.stages[0]
 	if deadline, ok := s.ctx.Deadline(); ok && time.Until(deadline) < ForegroundSearchBudget/2 {
+		s.stats.noteInterrupted()
 		return
 	}
 	var delta searchOrder

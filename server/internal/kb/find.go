@@ -280,7 +280,7 @@ func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int
 	ctx = contextWithSearchStats(ctx, runStats)
 	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(runStats, 0, 0, reason, cause)
 		return nil, reason, cause
 	}

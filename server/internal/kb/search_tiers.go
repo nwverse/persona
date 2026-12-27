@@ -259,11 +259,11 @@ type searchPlan struct {
 }
 
 func (s *tieredScan) plan(report searchReport, alias *aliasQuery) *searchPlan {
-	p := &searchPlan{}
+	p := &searchPlan{stages: make([]*tieredScan, 0, 5)}
 	add := func(ws []string, mode, reported int, aliases *aliasQuery) {
 		stage := *s
 		stage.ws, stage.mode, stage.reportMode, stage.alias = ws, mode, reported, aliases
-		stage.buckets = make(map[bucketKey]*searchBucket)
+		stage.buckets = nil
 		if c := s.coverage; c != nil {
 			stage.coverage = &searchCoverage{maxCount: c.maxCount, ids: []string{}, outward: c.outward}
 		}
@@ -418,6 +418,9 @@ func (s *tieredScan) evaluate(d *scanDocument, rank bool) {
 	key := bucketKey{h.kind, h.Layer}
 	b := s.buckets[key]
 	if b == nil {
+		if s.buckets == nil {
+			s.buckets = make(map[bucketKey]*searchBucket)
+		}
 		b = &searchBucket{counts: make(map[string]int)}
 		s.buckets[key] = b
 	}
@@ -736,7 +739,7 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 	ctx = contextWithSearchStats(ctx, stats)
 	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(stats, 0, 0, reason, cause)
 		return nil, reason, cause, err
 	}

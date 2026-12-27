@@ -558,7 +558,7 @@ func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string,
 	ctx = contextWithSearchStats(ctx, stats)
 	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(stats, 0, 0, reason, cause)
 		return nil, reason, cause, err
 	}
@@ -716,7 +716,7 @@ func (e *Engine) SearchKindFilteredContextOutcome(ctx context.Context, query, ki
 	ctx = contextWithSearchStats(ctx, stats)
 	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(stats, 0, 0, reason, cause)
 		return nil, reason, cause, err
 	}

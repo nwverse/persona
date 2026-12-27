@@ -193,8 +193,7 @@ type findCache struct {
 	dirBytes   int64 // under walkMu: estimated bytes held by dirs
 	walked     bool
 	walk       *dirWalk
-	ranked     *rankedDirectory
-	walkBytes  int64        // under walkMu: walk, scratch and watched directory order
+	walkBytes  int64        // under walkMu: retained pointer arrays in walk and scratch
 	scratch    [2][]*dirEnt // the files and days a walk gathers, reused by the next one
 	// staleChecked says whether this walkGen was scanned for listings from an older walk. Once none remain,
 	// same-generation eviction can take any key without another map-wide search for a stale one.
@@ -275,10 +274,6 @@ func (c *findCache) expireDirs() {
 }
 
 func (c *findCache) dropWalkLocked() {
-	if c.ranked != nil {
-		c.ranked.watch.close()
-		c.ranked = nil
-	}
 	c.walk, c.walked, c.walkBytes = nil, false, 0
 	c.scratch = [2][]*dirEnt{}
 }
@@ -301,9 +296,6 @@ func (c *findCache) accountWalkLocked() {
 		return
 	}
 	n := findWalkFixedBytes
-	if c.ranked != nil {
-		n += c.ranked.bytes
-	}
 	adding := func(entries []*dirEnt) { n += int64(cap(entries)) * 8 }
 	if w := c.walk; w != nil {
 		adding(w.files)

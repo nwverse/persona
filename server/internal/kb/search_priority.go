@@ -194,7 +194,12 @@ func (e *Engine) beginSearchContext(ctx context.Context) (context.Context, func(
 	queue, stop := context.WithTimeout(ctx, min(searchQueueBudget, budget))
 	admitted := g.acquire(queue, nil)
 	stats.waitSlotDone(start)
-	err := queue.Err()
+	// A parent deadline or cancellation takes precedence over the local
+	// queue timer. Return the parent on failure so callers can distinguish them.
+	err := ctx.Err()
+	if err == nil {
+		err = queue.Err()
+	}
 	stop()
 	lease.held.Store(admitted)
 	if err != nil {

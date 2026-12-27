@@ -149,11 +149,14 @@ func (s *searchRunStats) noteInterrupted() {
 }
 
 // classifySearchAdmission explains a failure to acquire a scan slot. Only observed context errors become a cause.
-func classifySearchAdmission(err error) (reason, cause string) {
+func classifySearchAdmission(parent context.Context, err error) (reason, cause string) {
 	switch {
 	case errors.Is(err, context.Canceled):
 		return kbwire.SearchStopCanceled, kbwire.SearchCauseCanceled
 	case errors.Is(err, context.DeadlineExceeded):
+		if parent.Err() != nil {
+			return kbwire.SearchStopIncomplete, kbwire.SearchCauseDeadline
+		}
 		return kbwire.SearchStopQueueTimeout, kbwire.SearchCauseDeadline
 	default:
 		return kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown

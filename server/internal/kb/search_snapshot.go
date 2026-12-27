@@ -363,7 +363,6 @@ func allowDirectory(ctx context.Context) bool {
 type directoryUseKey struct{}
 
 type directoryUse struct {
-	checkWalk func() bool
 	directory *searchDirectory
 	revision  uint64
 	changed   bool
@@ -383,9 +382,6 @@ func recordDirectoryUse(ctx context.Context, v *searchDirectory, revision uint64
 }
 
 func (u *directoryUse) stale(store *Store) bool {
-	if u.checkWalk != nil && !u.checkWalk() {
-		return true
-	}
 	if u.directory == nil {
 		return false
 	}
