@@ -69,7 +69,7 @@ func TestKBGetToolChatDayPathAndPrecedence(t *testing.T) {
 	}
 
 	// Outward reader cannot access a sensitive chat via day or single-day path.
-	if _, err := h.e.ApplyUser(kb.KindChat, "hist-chat", kb.UserUpdate{SensitiveCategories: []string{"private"}}); err != nil {
+	if _, err := h.e.ApplyUser(kb.KindChat, "hist-chat", kb.UserUpdate{SensitiveCategories: []string{"finance"}}); err != nil {
 		t.Fatal(err)
 	}
 	h.outward = true
