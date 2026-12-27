@@ -4,115 +4,100 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"slices"
-	"sort"
 	"strings"
 )
 
-const (
-	General = "general"
-	Health  = "health"
-)
-
-// PrivacyTier is the closed privacy tier computed once at store/derivation boundaries.
-// Zero value (PrivacyUnset) always fails closed.
-type PrivacyTier string
-
-const (
-	PrivacyUnset         PrivacyTier = ""
-	PrivacyWorkOrGeneral PrivacyTier = "work_or_general"
-	PrivacyOwnerLife     PrivacyTier = "owner_life"
-	PrivacyOwnerHealth   PrivacyTier = "owner_health"
-)
-
-func (t PrivacyTier) rank() int {
-	switch t {
-	case PrivacyWorkOrGeneral:
-		return 1
-	case PrivacyOwnerLife:
-		return 2
-	case PrivacyOwnerHealth:
-		return 3
+type (
+	PrivacyTier   string
+	SourceKind    uint8
+	InjectMode    uint8
+	DerivedMode   uint8
+	PrivacyLookup func(id string) (tier PrivacyTier, kind SourceKind)
+	SceneRequest  struct {
+		CallerScene, Space, Domain string
+		AuthorizedTiers            []string
+		Mode                       InjectMode
 	}
-	return 0
-}
+)
 
-func (t PrivacyTier) Valid() bool { return t.rank() > 0 }
+const (
+	General, Health                                               = "general", "health"
+	PrivacyUnset, PrivacyWorkOrGeneral                            = PrivacyTier(""), PrivacyTier("work_or_general")
+	PrivacyOwnerLife, PrivacyOwnerHealth                          = PrivacyTier("owner_life"), PrivacyTier("owner_health")
+	SourceMissing, SourceNormal, SourceTombstone                  = SourceKind(0), SourceKind(1), SourceKind(2)
+	InjectOnDemand, InjectStanding                                = InjectMode(0), InjectMode(1)
+	DerivedStrict, DerivedWorkMethod                              = DerivedMode(0), DerivedMode(1)
+	DerivedRuleAuto, DerivedRuleUserOwned                         = DerivedMode(2), DerivedMode(3)
+	SceneOwnerMain, SceneOwnerLeader                              = "owner_main", "owner_leader"
+	SceneOwnerPrivateSpace, SceneWorkSpace                        = "owner_private_space", "work_space"
+	SceneDevAgentHandoff, SceneOutward                            = "dev_agent_handoff", "outward"
+	SceneLockscreenPush, SceneThirdPartyExt                       = "lockscreen_push", "third_party_ext"
+	privHintLegacyHealth, privHintConcretePrivate, privHintSealed = uint8(1), uint8(2), uint8(4)
+)
+
+var (
+	tierRank       = map[PrivacyTier]uint8{PrivacyWorkOrGeneral: 1, PrivacyOwnerLife: 2, PrivacyOwnerHealth: 3}
+	spaceDomainMap = map[string]string{Work: Work, "workspace": Work, Life: Life, "personal": Life, Health: Health}
+	domainToTier   = map[string]PrivacyTier{Health: PrivacyOwnerHealth, Life: PrivacyOwnerLife}
+	standingScenes = []string{SceneOwnerMain, SceneOwnerLeader, SceneOwnerPrivateSpace, SceneWorkSpace, SceneDevAgentHandoff}
+	lifeDims       = []string{PortraitDimNonWorkInterests, PortraitDimEmotionStress, PortraitDimRelationshipsFamily, PortraitDimFinanceLegal}
+	healthTags     = []string{"health", "medical", "clinical", "symptom", "diagnos", "健康", "医疗"}                                                                                                                                                                                                                                                                      // i18n-ignore
+	lifeCats       = strings.Fields("finance relationships relationship emotion legal_id legal family personal life spouse wife husband parent child sibling brother sister relative friend alumni family_of spouse_of wife_of husband_of parent_of child_of sibling_of brother_of sister_of relative_of friend_of alumni_of personal_of 财务 金融 关系 情感 情绪 证件 家庭 生活 私人") // i18n-ignore
+	healthMarkers  = []string{"apple health", "blood pressure", "heart rate", "resting heart", "blood oxygen", "medication", "prescription", "clinic visit", "medical record", "sleep stage", "biometric", "diagnosis", "心率", "血氧", "血压", "医疗", "医院", "吃药", "睡眠分期", "慢性病"}                                                                                            // i18n-ignore
+	healthReplacer = strings.NewReplacer("-", " ", "_", " ")
+)
+
+func (t PrivacyTier) Valid() bool { return tierRank[t] > 0 }
+func NormalizeSpaceDomain(raw string) string {
+	return spaceDomainMap[strings.ToLower(strings.TrimSpace(raw))]
+}
+func BaseEntryID(raw string) string {
+	s, _, _ := strings.Cut(strings.TrimSpace(raw), "@")
+	return strings.TrimSpace(s)
+}
 func MaxPrivacyTier(a, b PrivacyTier) PrivacyTier {
-	if a.rank() >= b.rank() {
+	if tierRank[a] >= tierRank[b] {
 		return a
 	}
 	return b
 }
-
-// PrivacyLookup resolves an ID to its precomputed tier; ok=false means missing, deleted, or wrong.
-type PrivacyLookup func(id string) (tier PrivacyTier, ok bool)
-
-const (
-	SceneOwnerMain         = "owner_main"
-	SceneOwnerLeader       = "owner_leader"
-	SceneOwnerPrivateSpace = "owner_private_space"
-	SceneWorkSpace         = "work_space"
-	SceneDevAgentHandoff   = "dev_agent_handoff"
-	SceneOutward           = "outward"
-	SceneLockscreenPush    = "lockscreen_push"
-	SceneThirdPartyExt     = "third_party_ext"
-)
-
-type InjectMode uint8
-
-const (
-	InjectOnDemand InjectMode = iota
-	InjectStanding
-)
-
-type SceneRequest struct {
-	CallerScene, Space, Domain string
-	AuthorizedTiers            []string
-	Mode                       InjectMode
+func IsUnknownBackingEntry(e *Entry) bool {
+	return e == nil || e.Deleted || (len(e.Verdicts) > 0 && e.Verdicts[len(e.Verdicts)-1].Mark == "wrong")
+}
+func (e *Entry) ClearFullTextPrivacyHints() {
+	if e != nil {
+		e.privacyHints = 0
+	}
 }
 
-// AllowInScene is the single exit predicate. Non-health same-space readback is allowed
-// on demand in SceneWorkSpace when originSpace matches req.Space.
+// AllowInScene is the single exit predicate; empty and unknown CallerScene always fail closed.
 func AllowInScene(tier PrivacyTier, originSpace string, req SceneRequest) bool {
 	if !tier.Valid() {
 		return false
 	}
 	scene := strings.ToLower(strings.TrimSpace(req.CallerScene))
 	if req.Mode == InjectStanding {
-		return scene != SceneThirdPartyExt && tier == PrivacyWorkOrGeneral
-	}
-	if tier == PrivacyWorkOrGeneral {
-		return true
+		return tier == PrivacyWorkOrGeneral && slices.Contains(standingScenes, scene)
 	}
 	switch scene {
 	case SceneOwnerMain, SceneOwnerLeader:
 		return true
 	case SceneOwnerPrivateSpace:
-		return tier == PrivacyOwnerLife || strings.EqualFold(strings.TrimSpace(req.Domain), Health) || strings.EqualFold(strings.TrimSpace(req.Space), Health)
+		return tier != PrivacyOwnerHealth || strings.EqualFold(strings.TrimSpace(req.Domain), Health) || strings.EqualFold(strings.TrimSpace(req.Space), Health)
 	case SceneWorkSpace:
-		return tier == PrivacyOwnerLife && req.Space != "" && originSpace != "" && strings.EqualFold(strings.TrimSpace(req.Space), strings.TrimSpace(originSpace))
+		rs, os := strings.TrimSpace(req.Space), strings.TrimSpace(originSpace)
+		return tier == PrivacyWorkOrGeneral || (tier == PrivacyOwnerLife && rs != "" && os != "" && strings.EqualFold(rs, os))
+	case SceneDevAgentHandoff, SceneOutward, SceneLockscreenPush:
+		return tier == PrivacyWorkOrGeneral
 	case SceneThirdPartyExt:
 		want := Life
 		if tier == PrivacyOwnerHealth {
 			want = Health
 		}
-		return slices.ContainsFunc(req.AuthorizedTiers, func(s string) bool { return strings.EqualFold(strings.TrimSpace(s), want) })
+		return tier == PrivacyWorkOrGeneral || slices.ContainsFunc(req.AuthorizedTiers, func(s string) bool { return strings.EqualFold(strings.TrimSpace(s), want) })
 	}
 	return false
 }
-
-func NormalizeSpaceDomain(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case Work, "workspace":
-		return Work
-	case Life, "personal":
-		return Life
-	case Health:
-		return Health
-	}
-	return ""
-}
-
 func SpaceDomainsFingerprint(domains map[string]string) string {
 	var pairs []string
 	for k, v := range domains {
@@ -123,131 +108,107 @@ func SpaceDomainsFingerprint(domains map[string]string) string {
 	if len(pairs) == 0 {
 		return ""
 	}
-	sort.Strings(pairs)
-	h := sha256.Sum256([]byte(strings.Join(pairs, "\n")))
+	slices.Sort(pairs)
+	h := sha256.Sum256([]byte(strings.Join(slices.Compact(pairs), "\n")))
 	return hex.EncodeToString(h[:8])
 }
-
-// ExplicitSpaceDomainTier maps an origin space to its monotonic privacy elevation.
-// Built-in "health" yields health; explicit "work" or unset "" never downgrades content.
 func ExplicitSpaceDomainTier(space string, explicit map[string]string) PrivacyTier {
-	sp := strings.ToLower(strings.TrimSpace(space))
-	if sp == Health || NormalizeSpaceDomain(explicit[sp]) == Health {
+	if sp := strings.ToLower(strings.TrimSpace(space)); sp == Health {
 		return PrivacyOwnerHealth
-	}
-	if NormalizeSpaceDomain(explicit[sp]) == Life {
-		return PrivacyOwnerLife
+	} else if sp != "" {
+		for k, v := range explicit {
+			if strings.EqualFold(strings.TrimSpace(k), sp) {
+				return domainToTier[NormalizeSpaceDomain(v)]
+			}
+		}
 	}
 	return PrivacyUnset
 }
-
-var (
-	healthTags         = strings.Fields("health medical clinical medical_clinic symptom diagnos health_lifestyle 健康 医疗")                                                                                                                                                                                                                                                  // i18n-ignore
-	lifeCats           = strings.Fields("finance relationships relationship emotion legal_id legal family personal life spouse wife husband parent child sibling brother sister relative friend alumni family_of spouse_of wife_of husband_of parent_of child_of sibling_of brother_of sister_of relative_of friend_of alumni_of personal_of 财务 金融 关系 情感 情绪 证件 家庭 生活 私人") // i18n-ignore
-	healthASCIIMarkers = []string{"apple health", "blood pressure", "heart rate", "resting heart", "blood oxygen", "medication", "prescription", "clinic visit", "medical record", "sleep stage", "biometric", "diagnosis"}
-	healthCJKMarkers   = strings.Fields("心率 血氧 血压 医疗 医院 吃药 睡眠分期 慢性病") // i18n-ignore
-	healthReplacer     = strings.NewReplacer("-", " ", "_", " ")
-)
-
 func MatchesLegacyHealthText(hay string) bool {
 	if len(hay) < 6 {
 		return false
 	}
-	if slices.ContainsFunc(healthCJKMarkers, func(kw string) bool { return strings.Contains(hay, kw) }) {
-		return true
-	}
 	low := healthReplacer.Replace(strings.ToLower(hay))
-	return slices.ContainsFunc(healthASCIIMarkers, func(kw string) bool { return strings.Contains(low, kw) })
+	return slices.ContainsFunc(healthMarkers, func(kw string) bool { return strings.Contains(low, kw) })
 }
-
 func IsHealthTag(s string) bool {
-	return slices.Contains(healthTags, strings.ToLower(strings.TrimSpace(s)))
-}
-func IsKnownPublicDomain(raw string) bool {
-	d := strings.ToLower(strings.TrimSpace(raw))
-	return d == "" || d == Work || d == General || d == "workspace"
-}
-func BaseEntryID(raw string) string {
-	s, _, _ := strings.Cut(strings.TrimSpace(raw), "@")
-	return strings.TrimSpace(s)
-}
-func IsUnknownBackingEntry(e *Entry) bool {
-	return e == nil || e.Deleted || (len(e.Verdicts) > 0 && e.Verdicts[len(e.Verdicts)-1].Mark == "wrong")
+	low := strings.ToLower(strings.TrimSpace(s))
+	return low != "" && slices.ContainsFunc(healthTags, func(kw string) bool { return strings.Contains(low, kw) })
 }
 
-// ClassifyOwnMeta computes an item's own (non-graph) tier and reason; health is strict across all facets.
+func (e *Entry) SealFullTextPrivacyHints() {
+	if e != nil {
+		e.privacyHints = privHintSealed
+		if slices.ContainsFunc([]string{e.Text, e.Situation, e.Choice, e.Why, e.Object, e.Pitfall, e.Fix}, MatchesLegacyHealthText) {
+			e.privacyHints |= privHintLegacyHealth
+		}
+		if IsGuardrailExempt(e) && !CanExemptGuardrailTexts(e.PayloadTexts()...) {
+			e.privacyHints |= privHintConcretePrivate
+		}
+	}
+}
+
 func ClassifyOwnMeta(dom, dim, originSpace string, cats []string, explicit map[string]string, guardrailExempt bool, relabelVer int, texts ...string) (PrivacyTier, string) {
 	tier, reason := PrivacyWorkOrGeneral, "work"
-	switch d := strings.ToLower(strings.TrimSpace(dim)); d {
-	case PortraitDimHealthLifestyle:
-		return PrivacyOwnerHealth, "portrait_dim:health"
-	case PortraitDimNonWorkInterests, PortraitDimEmotionStress, PortraitDimRelationshipsFamily, PortraitDimFinanceLegal:
-		tier, reason = PrivacyOwnerLife, "portrait_dim:"+d
+	bump := func(t PrivacyTier, r string) {
+		if tierRank[t] > tierRank[tier] {
+			tier, reason = t, r
+		}
 	}
-	if d := strings.ToLower(strings.TrimSpace(dom)); !IsKnownPublicDomain(d) {
+	if d := strings.ToLower(strings.TrimSpace(dim)); d == PortraitDimHealthLifestyle {
+		return PrivacyOwnerHealth, "portrait_dim:health"
+	} else if slices.Contains(lifeDims, d) {
+		bump(PrivacyOwnerLife, "portrait_dim:"+d)
+	}
+	if d := strings.ToLower(strings.TrimSpace(dom)); d != "" && d != Work && d != General && d != "workspace" {
 		if IsHealthTag(d) {
 			return PrivacyOwnerHealth, "domain:health"
 		}
-		if tier == PrivacyWorkOrGeneral {
-			tier, reason = PrivacyOwnerLife, "domain:"+d
-		}
+		bump(PrivacyOwnerLife, "domain:"+d)
 	}
 	for _, raw := range cats {
 		if c := strings.ToLower(strings.TrimSpace(raw)); IsHealthTag(c) {
 			return PrivacyOwnerHealth, "cat:health"
-		} else if c != "" && (CategoryOf(c) != "" || slices.Contains(lifeCats, c)) && tier == PrivacyWorkOrGeneral {
-			tier, reason = PrivacyOwnerLife, "cat:"+c
+		} else if c != "" && (CategoryOf(c) != "" || slices.Contains(lifeCats, c)) {
+			bump(PrivacyOwnerLife, "cat:"+c)
 		}
 	}
-	if st := ExplicitSpaceDomainTier(originSpace, explicit); st == PrivacyOwnerHealth {
-		return PrivacyOwnerHealth, "space_domain:health"
-	} else if st == PrivacyOwnerLife && tier == PrivacyWorkOrGeneral {
-		tier, reason = PrivacyOwnerLife, "space_domain:life"
+	if st := ExplicitSpaceDomainTier(originSpace, explicit); st.Valid() {
+		bump(st, "space_domain:"+strings.TrimPrefix(string(st), "owner_"))
 	}
-	if relabelVer < 1 && !guardrailExempt && slices.ContainsFunc(texts, MatchesLegacyHealthText) {
+	if tier != PrivacyOwnerHealth && relabelVer < 1 && !guardrailExempt && slices.ContainsFunc(texts, MatchesLegacyHealthText) {
 		return PrivacyOwnerHealth, "legacy_health_text"
 	}
 	return tier, reason
 }
-
 func ClassifyEntryOwn(e *Entry, relabelVer int, explicit map[string]string) (PrivacyTier, string) {
 	if e == nil {
 		return PrivacyUnset, "nil_entry"
 	}
-	exempt := IsGuardrailExempt(e) && CanExemptGuardrail(e)
-	var cats []string
-	addCat := func(raw string) {
-		if canon := CategoryOf(raw); canon != "" {
-			raw = canon
-		} else {
-			raw = strings.TrimSpace(raw)
+	sealed := e.privacyHints&privHintSealed != 0
+	exempt := IsGuardrailExempt(e) && (e.privacyHints&privHintConcretePrivate == 0) && (sealed || CanExemptGuardrail(e))
+	var cats, texts []string
+	addCat := func(raw string, force bool) {
+		if c := CategoryOf(raw); c != "" {
+			raw = c
 		}
-		if raw != "" && !slices.Contains(e.CatsRemoved, raw) && !slices.Contains(cats, raw) {
-			cats = append(cats, raw)
+		if c := strings.TrimSpace(raw); c != "" && (!exempt || force || IsHealthTag(c)) && !slices.Contains(e.CatsRemoved, c) {
+			cats = append(cats, c)
 		}
 	}
 	for _, c := range e.Categories {
-		if !exempt || c.By == ByUser {
-			addCat(c.Name)
-		}
+		addCat(c.Name, c.By == ByUser)
 	}
-	if !exempt {
-		addCat(e.Sensitive)
+	addCat(e.Sensitive, false)
+	if !sealed {
+		texts = []string{e.Text, e.Situation, e.Choice, e.Why, e.Object, e.Pitfall, e.Fix}
 	}
-	return ClassifyOwnMeta(e.Domain, "", e.OriginSpace, cats, explicit, exempt, relabelVer,
-		e.Text, e.Situation, e.Choice, e.Why, e.Object, e.Pitfall, e.Fix)
+	tier, reason := ClassifyOwnMeta(e.Domain, "", e.OriginSpace, cats, explicit, exempt, relabelVer, texts...)
+	if relabelVer < 1 && !exempt && tier != PrivacyOwnerHealth && (e.privacyHints&privHintLegacyHealth != 0) {
+		return PrivacyOwnerHealth, "legacy_health_text"
+	}
+	return tier, reason
 }
-
-type DerivedMode uint8
-
-const (
-	DerivedStrict DerivedMode = iota
-	DerivedWorkMethod
-	DerivedRuleAuto
-	DerivedRuleUserOwned
-)
-
-// ResolveDerivedTier resolves a derived item's tier from own metadata and backing IDs.
 func ResolveDerivedTier(own PrivacyTier, ownReason string, mode DerivedMode, ids []string, skipA, skipB string, lookup, ruleLookup PrivacyLookup) (PrivacyTier, string, bool) {
 	if !own.Valid() {
 		own, ownReason = PrivacyWorkOrGeneral, "work"
@@ -255,72 +216,79 @@ func ResolveDerivedTier(own PrivacyTier, ownReason string, mode DerivedMode, ids
 	if own == PrivacyOwnerHealth {
 		return own, ownReason, false
 	}
-	resolvedRule := false
-	if skipB != "" && ruleLookup != nil {
-		if rt, ok := ruleLookup(skipB); ok && rt.Valid() {
-			resolvedRule = true
-			if rt.rank() > own.rank() {
+	var resolvedRule, hasMissing, hasTomb, hasWork, hasLife, hasHealth bool
+	record := func(t PrivacyTier, rk SourceKind) {
+		if rk == SourceMissing || (rk == SourceNormal && !t.Valid()) {
+			hasMissing = true
+		} else if t == PrivacyOwnerHealth {
+			hasHealth = true
+		} else if t == PrivacyOwnerLife {
+			hasLife = true
+		} else if rk == SourceTombstone {
+			hasTomb = true
+		} else {
+			hasWork = true
+		}
+	}
+	if skipB != "" {
+		rt, rk := PrivacyUnset, SourceMissing
+		if ruleLookup != nil {
+			rt, rk = ruleLookup(skipB)
+		}
+		if rk == SourceNormal && rt.Valid() {
+			if resolvedRule = true; tierRank[rt] > tierRank[own] {
 				own, ownReason = rt, "ledger_ref:"+string(rt)
 			}
 			if own == PrivacyOwnerHealth {
 				return own, ownReason, false
 			}
+		} else {
+			record(rt, rk)
 		}
 	}
-	var usable int
-	var hasWork, hasLife, hasHealth, hasUnknown bool
+	usable := 0
 	for _, raw := range ids {
-		id := BaseEntryID(raw)
-		if id == "" || strings.HasPrefix(id, "syn:") || id == skipA || id == skipB {
-			continue
-		}
-		usable++
-		if lookup == nil {
-			hasUnknown = true
-			continue
-		}
-		switch t, ok := lookup(id); {
-		case !ok || !t.Valid():
-			hasUnknown = true
-		case t == PrivacyOwnerHealth:
-			hasHealth = true
-		case t == PrivacyOwnerLife:
-			hasLife = true
-		default:
-			hasWork = true
+		if id := BaseEntryID(raw); id != "" && !strings.HasPrefix(id, "syn:") && id != skipA && id != skipB {
+			if usable++; lookup != nil {
+				record(lookup(id))
+			} else {
+				hasMissing = true
+			}
 		}
 	}
 	switch {
 	case hasHealth:
 		return PrivacyOwnerHealth, "backing:health", false
+	case hasMissing && mode != DerivedRuleUserOwned:
+		return MaxPrivacyTier(own, PrivacyOwnerLife), "backing:unknown", false
 	case usable == 0 && (resolvedRule || mode == DerivedRuleUserOwned):
 		return own, ownReason, false
+	case usable == 0 && hasTomb:
+		return MaxPrivacyTier(own, PrivacyOwnerLife), "backing:tombstone", false
 	case usable == 0:
 		return MaxPrivacyTier(own, PrivacyOwnerLife), "unbacked", false
-	case (mode == DerivedRuleAuto || mode == DerivedRuleUserOwned) && hasWork:
-		if own == PrivacyWorkOrGeneral && hasLife {
-			return PrivacyWorkOrGeneral, "rule_mixed_work_life", false
-		}
-		return own, ownReason, false
-	case hasUnknown:
-		return MaxPrivacyTier(own, PrivacyOwnerLife), "backing:unknown", false
-	case hasLife && mode == DerivedWorkMethod && hasWork && own == PrivacyWorkOrGeneral:
+	case hasWork && hasLife && own == PrivacyWorkOrGeneral && (mode == DerivedRuleAuto || mode == DerivedRuleUserOwned):
+		return PrivacyWorkOrGeneral, "rule_mixed_work_life", false
+	case hasWork && hasLife && own == PrivacyWorkOrGeneral && mode == DerivedWorkMethod:
 		return PrivacyWorkOrGeneral, "work_method_mixed_work_life", true
-	case hasLife:
+	case hasLife && (!hasWork || own == PrivacyWorkOrGeneral):
 		return MaxPrivacyTier(own, PrivacyOwnerLife), "backing:life", false
+	case !hasWork && hasTomb && mode != DerivedRuleUserOwned:
+		return MaxPrivacyTier(own, PrivacyOwnerLife), "backing:tombstone", false
 	}
 	return own, ownReason, false
 }
 
-// ClassifyPersonExportTiers computes FactPrivacyTier and PrivatePrivacyTier independently.
-// Private person evaluations (person:portrait:*) never drop below owner_life.
-func ClassifyPersonExportTiers(factIDs, privateIDs []string, lookup PrivacyLookup) (factTier, privateTier PrivacyTier) {
+func ClassifyPersonExportTiers(factIDs, privateIDs []string, unbackedFact bool, lookup PrivacyLookup) (PrivacyTier, PrivacyTier) {
 	agg := func(base PrivacyTier, ids []string) PrivacyTier {
-		if len(ids) == 0 {
-			return base
+		if len(ids) > 0 {
+			base, _, _ = ResolveDerivedTier(base, string(base), DerivedStrict, ids, "", "", lookup, nil)
 		}
-		t, _, _ := ResolveDerivedTier(base, string(base), DerivedStrict, ids, "", "", lookup, nil)
-		return t
+		return base
 	}
-	return agg(PrivacyWorkOrGeneral, factIDs), agg(PrivacyOwnerLife, privateIDs)
+	fb := PrivacyWorkOrGeneral
+	if unbackedFact {
+		fb = PrivacyOwnerLife
+	}
+	return agg(fb, factIDs), agg(PrivacyOwnerLife, privateIDs)
 }

@@ -455,6 +455,7 @@ func (s *Store) finishSaveLocked(p *SaveSnapshot) error {
 	s.markFastSeenSyncedAfterSaveLocked(p.fastSeenGen, p.seq)
 	s.ensureClaimsWrittenMarkerLocked()
 	s.onLedgersSavedLocked(p)
+	_ = s.refreshPrivacyIndexLocked()
 	if p.hasDone {
 		if s.BeforeDoneFlushHook != nil {
 			if err := s.BeforeDoneFlushHook(); err != nil {

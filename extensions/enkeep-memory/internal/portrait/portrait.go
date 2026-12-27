@@ -233,25 +233,32 @@ type PortraitClaim struct {
 	UpdatedAt       string          `json:"updated_at"`
 	// LedgerRef links this claim to its backing ledger rule ID (omitempty for 0.5.4 compatibility).
 	LedgerRef   string            `json:"ledger_ref,omitempty"`
-	PrivacyTier entry.PrivacyTier `json:"privacy_tier,omitempty"`
+	PrivacyTier entry.PrivacyTier `json:"-"`
 }
 
-// ComputeClaimPrivacyTier computes c's tier and reason from dimension, metadata, backing entries, and linked rule.
 func ComputeClaimPrivacyTier(c PortraitClaim, lookup, ruleLookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (entry.PrivacyTier, string) {
-	own, ownReason := entry.ClassifyOwnMeta("", c.Dimension, c.OriginSpace, c.Categories, explicit, c.GuardrailExempt, relabelVer, c.Shown())
+	exempt := c.GuardrailExempt && entry.CanExemptGuardrailTexts(c.Shown())
+	own, ownReason := entry.ClassifyOwnMeta("", c.Dimension, c.OriginSpace, c.Categories, explicit, exempt, relabelVer, c.Shown())
 	t, reason, _ := entry.ResolveDerivedTier(own, ownReason, entry.DerivedStrict, c.EvidenceIDs, c.ID, c.LedgerRef, lookup, ruleLookup)
 	return t, reason
 }
-
-func StampPrivacyTiers(p *Portrait, lookup, ruleLookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) {
-	if p == nil {
-		return
+func CloneWithPrivacyTiers(p *Portrait, lookup, ruleLookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (*Portrait, bool) {
+	if p == nil || lookup == nil {
+		return p, false
 	}
-	for i := range p.Sections {
-		for j := range p.Sections[i].Claims {
-			p.Sections[i].Claims[j].PrivacyTier, _ = ComputeClaimPrivacyTier(p.Sections[i].Claims[j], lookup, ruleLookup, relabelVer, explicit)
+	cp, changed := *p, false
+	cp.Sections = slices.Clone(p.Sections)
+	for i := range cp.Sections {
+		cp.Sections[i].Claims = slices.Clone(cp.Sections[i].Claims)
+		for j := range cp.Sections[i].Claims {
+			t, _ := ComputeClaimPrivacyTier(cp.Sections[i].Claims[j], lookup, ruleLookup, relabelVer, explicit)
+			changed, cp.Sections[i].Claims[j].PrivacyTier = changed || cp.Sections[i].Claims[j].PrivacyTier != t, t
 		}
 	}
+	if !changed {
+		return p, false
+	}
+	return &cp, true
 }
 
 // Shown returns the user's edited wording when set, otherwise Text.

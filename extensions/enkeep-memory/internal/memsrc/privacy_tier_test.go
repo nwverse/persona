@@ -8,10 +8,13 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
-func TestCompileSelfCardSurface_O3AtlasWorkTierAndWireJSONUnchanged(t *testing.T) {
+func TestCompileSelfCardSurface_O3_SelfCardAndAtlasWorkTierAndWireJSONUnchanged(t *testing.T) {
+	slotIn := selfCardTestSlotInput("career.employer",
+		selfCardTestCurrent("career.employer", "Storage Systems Lab", "current role", "2026-12", entry.ChannelTyped, true))
 	surf := CompileSelfCardSurface(SurfaceCompileInput{
-		AsOfDay: "2026-12-27",
-		Lang:    "en",
+		AsOfDay:    "2026-12-27",
+		Lang:       "en",
+		SlotInputs: []SelfCardSlotInput{slotIn},
 		Atlas: AtlasInput{
 			Lang: "en",
 			Timeline: []AtlasTimelineRow{
@@ -22,7 +25,7 @@ func TestCompileSelfCardSurface_O3AtlasWorkTierAndWireJSONUnchanged(t *testing.T
 			},
 		},
 	})
-	var atlasCount int
+	var selfCardCount, atlasCount int
 	for _, e := range surf.Entries {
 		if strings.HasPrefix(e.ID, "w2:atlas:") || strings.HasPrefix(e.ID, "w2:selfcard:") {
 			if e.PrivacyTier != entry.PrivacyWorkOrGeneral {
@@ -36,9 +39,15 @@ func TestCompileSelfCardSurface_O3AtlasWorkTierAndWireJSONUnchanged(t *testing.T
 				t.Errorf("wire JSON for %s must omit PrivacyTier: %s", e.ID, string(raw))
 			}
 		}
+		if strings.HasPrefix(e.ID, "w2:selfcard:") {
+			selfCardCount++
+		}
 		if strings.HasPrefix(e.ID, "w2:atlas:") {
 			atlasCount++
 		}
+	}
+	if selfCardCount == 0 {
+		t.Fatalf("expected at least one w2:selfcard:* entry in compiled surface")
 	}
 	if atlasCount == 0 {
 		t.Fatalf("expected at least one w2:atlas:* entry in compiled surface")

@@ -565,21 +565,16 @@ type State struct {
 }
 
 func (s *State) PrivacyIndex() *PrivacyIndex {
-	if s == nil {
-		return nil
-	}
-	return s.privacyIdx
-}
-func (s *State) SetPrivacyIndex(idx *PrivacyIndex) {
 	if s != nil {
-		s.privacyIdx = idx
+		return s.privacyIdx
 	}
+	return nil
 }
-func (s *State) ColdGeneration() uint64 {
-	if s != nil && s.coldStore != nil && s.coldStore.Manifest() != nil {
-		return s.coldStore.Manifest().Generation
+func (s *State) PrivacyLookup() entry.PrivacyLookup {
+	if s != nil && s.privacyIdx != nil {
+		return s.privacyIdx.Lookup
 	}
-	return 0
+	return nil
 }
 
 // IsProjection reports whether s is an immutable CoW snapshot returned by Store.ReadProjection.
@@ -902,6 +897,8 @@ type Store struct {
 	txnEvents              bool
 	txnItemsStaged         atomic.Bool
 	txnDone                []*Done
+	coldPrivacyIdx         *ColdPrivacyIndex
+	privacyExplicit        map[string]string
 	// doneJournal notes the keys PutDone writes while doneJournalOn (guarded by doneMu).
 	doneJournal   []string
 	doneJournalOn bool
@@ -999,7 +996,7 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 		return nil, err
 	}
 	cleanupOrphanTemps(dir)
-	st := &Store{Dir: dir, Now: time.Now, openOpts: opts}
+	st := &Store{Dir: dir, Now: time.Now, openOpts: opts, privacyExplicit: maps.Clone(opts.PrivacyExplicit)}
 	if err := st.loadStateLocked(); err != nil {
 		return nil, err
 	}
@@ -1018,6 +1015,9 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 		st.coldLoaded = true // nothing cold: every entry is in state.json
 	}
 	st.replayHistoryStageLocked()
+	if err := st.refreshPrivacyIndexLocked(); err != nil {
+		return nil, err
+	}
 	return st, nil
 }
 
@@ -1357,8 +1357,11 @@ func (s *Store) LockWithin(d time.Duration) bool {
 // Save writes the state atomically using true field-by-field streaming JSON encoding (avoiding whole-state buffers).
 // Call it with the lock held.
 func (s *Store) Save() error {
-	if s.Dir == "" || s.fenced() {
+	if s.fenced() {
 		return nil
+	}
+	if s.Dir == "" {
+		return s.refreshPrivacyIndexLocked()
 	}
 	if s.NeedsColdRetier() {
 		// Re-tier at a coldRefs==0 commit boundary whenever:

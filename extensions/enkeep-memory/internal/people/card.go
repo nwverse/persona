@@ -247,7 +247,8 @@ type Input struct {
 	ClaimsBase settle.ClaimsContext
 	// ClaimsAudit (optional) collects count- and ID-only counts of entries
 	// withheld from person cards by ClaimsSource.
-	ClaimsAudit *ClaimsFilterAudit
+	ClaimsAudit   *ClaimsFilterAudit
+	PrivacyLookup entry.PrivacyLookup
 }
 
 func (in Input) quoteOf(ev entry.Evidence) string {
@@ -1774,9 +1775,6 @@ func formatLineWithReported(text string, l Line) string {
 func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 	return ExportPersonPortraitWithPrivacy(c, lang, nil)
 }
-
-// ExportPersonPortraitWithPrivacy builds a dual-channel person export and computes
-// FactPrivacyTier and PrivatePrivacyTier independently when lookup is provided.
 func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyLookup) entry.PersonPortraitExport {
 	if c == nil {
 		return entry.PersonPortraitExport{}
@@ -1811,12 +1809,6 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 			exp.EvidenceIDs = append(exp.EvidenceIDs, id)
 		}
 	}
-	addPartID := func(dst *[]string, id string) {
-		addEvID(id)
-		if id != "" {
-			*dst = append(*dst, id)
-		}
-	}
 	latest := ""
 	noteDay := func(day string) {
 		if len(day) >= 10 && day[:10] > latest {
@@ -1826,11 +1818,14 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 	if c.Contact != nil {
 		noteDay(c.Contact.Last)
 	}
+	unbackedAdvice := strings.TrimSpace(c.Advice) != "" && c.AdviceID == ""
 	if c.AdviceID != "" {
-		addPartID(&factIDs, c.AdviceID)
+		addEvID(c.AdviceID)
+		factIDs = append(factIDs, c.AdviceID)
 	}
 	if c.PortraitSummaryID != "" {
-		addPartID(&privateIDs, c.PortraitSummaryID)
+		addEvID(c.PortraitSummaryID)
+		privateIDs = append(privateIDs, c.PortraitSummaryID)
 	}
 
 	addReportedMention := func(l Line) {
@@ -1853,42 +1848,42 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 	}
 
 	for _, l := range c.Parts[SecFacts] {
-		addPartID(&factIDs, l.ID)
+		addEvID(l.ID)
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Pending {
 			continue
 		}
+		factIDs = append(factIDs, l.ID)
 		exp.Facts = append(exp.Facts, formatLineWithReported(l.Text, l))
 	}
 	for _, l := range c.Parts[SecCollab] {
-		if l.Inferred {
-			addPartID(&privateIDs, l.ID)
-		} else {
-			addPartID(&factIDs, l.ID)
-		}
+		addEvID(l.ID)
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Pending {
 			continue
 		}
 		if l.Inferred {
+			privateIDs = append(privateIDs, l.ID)
 			txt := l.Text
 			if l.Dim != "" {
 				txt = l.Dim + "：" + txt
 			}
 			exp.Inferred = append(exp.Inferred, formatLineWithReported(txt+"（仅供参考）", l))
 		} else {
+			factIDs = append(factIDs, l.ID)
 			exp.Facts = append(exp.Facts, formatLineWithReported(l.Text, l))
 		}
 	}
 	for _, l := range c.Parts[SecInferred] {
-		addPartID(&privateIDs, l.ID)
+		addEvID(l.ID)
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Pending {
 			continue
 		}
+		privateIDs = append(privateIDs, l.ID)
 		txt := l.Text
 		if l.Dim != "" {
 			txt = l.Dim + "：" + txt
@@ -1897,11 +1892,12 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 		exp.Inferred = append(exp.Inferred, formatLineWithReported(txt, l))
 	}
 	for _, l := range c.Parts[SecUserEval] {
-		addPartID(&privateIDs, l.ID)
+		addEvID(l.ID)
 		noteDay(l.Last)
 		if l.Pending {
 			continue
 		}
+		privateIDs = append(privateIDs, l.ID)
 		if len(l.Quotes) > 0 {
 			for _, q := range l.Quotes {
 				line := "「" + strings.TrimSpace(q.Text) + "」"
@@ -1915,12 +1911,13 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 		}
 	}
 	for _, l := range c.Parts[SecCommitments] {
-		addPartID(&factIDs, l.ID)
+		addEvID(l.ID)
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Commitment == nil || l.Commitment.Done != "" {
 			continue
 		}
+		factIDs = append(factIDs, l.ID)
 		prefix := "对方答应用户："
 		if l.Direction == "user_owes" {
 			prefix = "用户答应对方："
@@ -1935,7 +1932,7 @@ func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyL
 	sort.Strings(exp.EvidenceIDs)
 	exp.UpdatedAt = latest
 	if lookup != nil {
-		exp.FactPrivacyTier, exp.PrivatePrivacyTier = entry.ClassifyPersonExportTiers(factIDs, privateIDs, lookup)
+		exp.FactPrivacyTier, exp.PrivatePrivacyTier = entry.ClassifyPersonExportTiers(factIDs, privateIDs, unbackedAdvice, lookup)
 	}
 	return exp
 }
@@ -1965,7 +1962,7 @@ func ExportPersonPortraitsWithIndex(idx *CardIndex, focusLimit int, lang string)
 		if card.PortraitTier == "" {
 			card.PortraitTier = entry.PortraitTierFocus
 		}
-		exp := ExportPersonPortrait(card, lang)
+		exp := ExportPersonPortraitWithPrivacy(card, lang, idx.in.PrivacyLookup)
 		if exp.PortraitTier == "" {
 			exp.PortraitTier = entry.PortraitTierFocus
 		}

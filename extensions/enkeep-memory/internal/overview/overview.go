@@ -141,28 +141,23 @@ type Pattern struct {
 	// Principle v2 shadow fields (empty under overview_principle_v2=off).
 	ContrastQuoteRef string            `json:"contrast_quote_ref,omitempty"`
 	SubSituations    []string          `json:"sub_situations,omitempty"`
-	PrivacyTier      entry.PrivacyTier `json:"privacy_tier,omitempty"`
+	PrivacyTier      entry.PrivacyTier `json:"-"`
 }
 
-// ComputePatternPrivacyTier computes p's tier, reason, and whether work-method mixed work+life kept it work.
 func ComputePatternPrivacyTier(p *Pattern, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (entry.PrivacyTier, string, bool) {
 	if p == nil {
 		return entry.PrivacyUnset, "nil_pattern", false
 	}
-	own, ownReason := entry.ClassifyOwnMeta("", "", p.OriginSpace, p.Categories, explicit, false, relabelVer, p.Text, p.Situation, p.Choice, p.Exception)
+	texts := []string{p.Text, p.Situation, p.Choice, p.Rejected, p.Exception}
+	for _, pole := range p.Poles {
+		texts = append(texts, pole.When, pole.Choice)
+	}
+	own, ownReason := entry.ClassifyOwnMeta("", "", p.OriginSpace, p.Categories, explicit, false, relabelVer, texts...)
 	mode := entry.DerivedStrict
 	if entry.IsWorkMethodFacet(entry.Facet(p.Facet)) {
 		mode = entry.DerivedWorkMethod
 	}
 	return entry.ResolveDerivedTier(own, ownReason, mode, append(slices.Clone(p.EvidenceIDs), p.CoveredIDs...), "", "", lookup, nil)
-}
-
-func StampPrivacyTiers(patterns []*Pattern, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) {
-	for _, p := range patterns {
-		if p != nil {
-			p.PrivacyTier, _, _ = ComputePatternPrivacyTier(p, lookup, relabelVer, explicit)
-		}
-	}
 }
 
 // KindOf returns the pattern's L1 kind (profile_core, principle, contract, or ops_runbook), inferring from Facet for
@@ -418,6 +413,33 @@ func (h *Holder) Snapshot() *State {
 	h.snap.RLock()
 	defer h.snap.RUnlock()
 	return h.snap.s
+}
+
+func (h *Holder) SwapPrivacyTiers(lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) bool {
+	if h == nil || lookup == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	prev := h.Snapshot()
+	if prev == nil || len(prev.Patterns) == 0 {
+		return false
+	}
+	cp, changed := *prev, false
+	cp.Patterns = make(map[string]*Pattern, len(prev.Patterns))
+	for id, p := range prev.Patterns {
+		if p != nil {
+			pc := *p
+			pc.PrivacyTier, _, _ = ComputePatternPrivacyTier(p, lookup, relabelVer, explicit)
+			changed, cp.Patterns[id] = changed || pc.PrivacyTier != p.PrivacyTier, &pc
+		}
+	}
+	if changed {
+		h.snap.Lock()
+		h.snap.s = &cp
+		h.snap.Unlock()
+	}
+	return changed
 }
 
 // Update changes a copy of the state with f and, when f says it changed something, enforces

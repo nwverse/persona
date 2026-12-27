@@ -480,7 +480,7 @@ type ResidentLedgerItem struct {
 	LastEvidenceAt  string       `json:"last_evidence_at,omitempty"`  // YYYY-MM-DD or RFC 3339
 	LastViolationAt string       `json:"last_violation_at,omitempty"` // YYYY-MM-DD or RFC 3339
 	UserEdited      bool         `json:"user_edited,omitempty"`       // T0 user-edited wording lock
-	PrivacyTier     PrivacyTier  `json:"privacy_tier,omitempty"`      // precomputed scene privacy tier
+	PrivacyTier     PrivacyTier  `json:"-"`                           // in-memory scene privacy tier computed per publish snapshot
 
 	// v0.6 standing qualification, Band 0 hot-slot, conflict, and ranking metadata (all omitempty).
 	StandingDisqualified bool    `json:"standing_disqualified,omitempty"` // legacy StatusActive failing the automatic standing promotion gate (stays recall/hot-slot only)
@@ -608,25 +608,26 @@ type PortraitExportView struct {
 // objective Facts/Commitments/Advice feed person:fact:<id> (general), while PortraitSummary, Inferred,
 // UserEvals, and attributed ReportedMentions feed person:portrait:<id> (relationships scene-gated).
 type PersonPortraitExport struct {
-	Person             string         `json:"person"` // "person:<id>"
-	Name               string         `json:"name"`
-	Aliases            []string       `json:"aliases,omitempty"`
-	DerivedAliases     []DerivedAlias `json:"derived_aliases,omitempty"` // read-only graph aliases for Subjects matching only
-	PortraitTier       string         `json:"portrait_tier,omitempty"`   // focus | standard | normal | excluded
-	LocalOnly          bool           `json:"local_only,omitempty"`
-	Subjects           []string       `json:"subjects,omitempty"`
-	PortraitSummary    string         `json:"portrait_summary,omitempty"`
-	Facts              []string       `json:"facts,omitempty"`
-	Commitments        []string       `json:"commitments,omitempty"`
-	Advice             string         `json:"advice,omitempty"`
-	Inferred           []string       `json:"inferred,omitempty"`
-	UserEvals          []string       `json:"user_evals,omitempty"`
-	ReportedMentions   []string       `json:"reported_mentions,omitempty"` // carries explicit speaker attribution
-	EvidenceIDs        []string       `json:"evidence_ids,omitempty"`
-	OriginSpace        string         `json:"origin_space,omitempty"`
-	UpdatedAt          string         `json:"updated_at,omitempty"`
-	FactPrivacyTier    PrivacyTier    `json:"fact_privacy_tier,omitempty"`
-	PrivatePrivacyTier PrivacyTier    `json:"private_privacy_tier,omitempty"`
+	Person           string         `json:"person"` // "person:<id>"
+	Name             string         `json:"name"`
+	Aliases          []string       `json:"aliases,omitempty"`
+	DerivedAliases   []DerivedAlias `json:"derived_aliases,omitempty"` // read-only graph aliases for Subjects matching only
+	PortraitTier     string         `json:"portrait_tier,omitempty"`   // focus | standard | normal | excluded
+	LocalOnly        bool           `json:"local_only,omitempty"`
+	Subjects         []string       `json:"subjects,omitempty"`
+	PortraitSummary  string         `json:"portrait_summary,omitempty"`
+	Facts            []string       `json:"facts,omitempty"`
+	Commitments      []string       `json:"commitments,omitempty"`
+	Advice           string         `json:"advice,omitempty"`
+	Inferred         []string       `json:"inferred,omitempty"`
+	UserEvals        []string       `json:"user_evals,omitempty"`
+	ReportedMentions []string       `json:"reported_mentions,omitempty"` // carries explicit speaker attribution
+	EvidenceIDs      []string       `json:"evidence_ids,omitempty"`
+	OriginSpace      string         `json:"origin_space,omitempty"`
+	UpdatedAt        string         `json:"updated_at,omitempty"`
+
+	FactPrivacyTier    PrivacyTier `json:"-"`
+	PrivatePrivacyTier PrivacyTier `json:"-"`
 }
 
 // ExitTrace disposition and exclusion reason constants.
