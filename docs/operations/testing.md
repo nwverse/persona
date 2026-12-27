@@ -1271,7 +1271,7 @@ instead (#10714):
 
 ```sh
 python3 scripts/heavy_slot.py run --kind xcode|gradle|go|web -- <command> [<argument>...]
-python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
+python3 scripts/heavy_slot.py status    # every kind's slots, who holds them and who waits, for how long
 ```
 
 - **Who takes one**: `scripts/app/sim.sh` for its xcodebuild (`xcode`), `scripts/app/android.sh` for every Gradle build
@@ -1309,9 +1309,15 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
   inside Go's ten-minute timeout.
 - **Waiting**: one line on stderr when it starts to wait and one when it gets a slot. After `PERSONA_HEAVY_SLOT_TIMEOUT`
   seconds (default 2700, 45 minutes) it gives up with one line and exit 124, without running the command.
-- **Nested calls never wait**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`). A call
-  of the same kind inside it runs at once; one of another kind takes a free slot or runs without one, and never counts
-  towards the total again. Nothing waits for a slot while it holds one, so slots cannot deadlock.
+- **Order**: calls of one kind get their slots first come, first served. A call takes the kind's next number, a
+  `<kind>.ticket.<n>` file in the slot directory that it keeps locked until it has a slot or gives up, and tries for a
+  slot only when no lower number is locked. A waiter that dies, even by SIGKILL, loses its lock and so its place. A
+  suspended one (Ctrl-Z) keeps it and holds up those behind it. With a total, the first in line of each kind compete for
+  it. A worktree whose script is older than the tickets still takes any slot it finds free, ahead of the queue; the slot
+  counts hold for both, the order only among newer ones, so merge `main` into a worktree that builds often.
+- **Nested calls never wait or queue**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`).
+  A call of the same kind inside it runs at once; one of another kind takes a free slot or runs without one, and never
+  counts towards the total again. Nothing waits for a slot while it holds one, so slots cannot deadlock.
 - **Signals and exit status**: TERM, HUP, INT, QUIT, USR1 and USR2 sent to the helper reach the command, a signal the
   caller ignores stays ignored, and the helper exits with the command's status (dying by the same signal when it did).
 - **Off**: `PERSONA_HEAVY_SLOTS=0` makes the helper exec the command, which then runs exactly as without it: the same

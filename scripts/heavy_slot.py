@@ -6,7 +6,13 @@
 
 run takes one of the kind's slots (an exclusive fcntl.flock on <dir>/<kind>.<n>.lock), runs the command as its child
 and gives the slot back when the child exits. When every slot is busy it waits, printing one line when it starts to
-wait, one when it gets a slot and one when it gives up. status lists every kind's slots and who holds them.
+wait, one when it gets a slot and one when it gives up. status lists every kind's slots, who holds them and who
+waits.
+
+Calls of one kind get their slots in the order they came. Each takes the next number, a <dir>/<kind>.ticket.<n> file it
+keeps locked until it has a slot or gives up, and tries for a slot only when no lower number is locked. The kernel drops
+the lock of a waiter that dies, even by SIGKILL, and the next in line deletes its file. A version of this script from
+before the tickets takes any slot it finds free; it locks the same slot files, so the counts hold for both.
 
   PERSONA_HEAVY_SLOTS=0           off: run execs the command, so it runs exactly as without the helper
   PERSONA_HEAVY_SLOTS_<KIND>=<n>  that kind's slot count (0: no limit for that kind); the default comes from the
@@ -23,10 +29,10 @@ stripped; a variable that is set wins. Every field is optional, a whole number, 
 
 go_partitions_max reaches a command in a go slot as PERSONA_GO_TEST_PARTITIONS_MAX (scripts/test/go_partitions.py).
 
-A call inside a held slot never waits (PERSONA_HEAVY_SLOT_HELD names the held kinds and their holders' pids): of the
-same kind it runs at once, the outer slot covers it; of another kind it takes a free slot of that kind if there is one
-and runs anyway if not. It never counts against the total: the outer call does. A call that needs both a slot of its
-kind and one of the total takes both or neither, so no process holds one slot while it waits for another and slots
+A call inside a held slot never waits or queues (PERSONA_HEAVY_SLOT_HELD names the held kinds and their holders' pids):
+of the same kind it runs at once, the outer slot covers it; of another kind it takes a free slot of that kind if there
+is one and runs anyway if not. It never counts against the total: the outer call does. A call that needs both a slot of
+its kind and one of the total takes both or neither, so no process holds one slot while it waits for another and slots
 cannot deadlock.
 
 The child is in the helper's process group and gets the helper's signal dispositions. TERM, HUP, INT, QUIT, USR1 and
@@ -173,6 +179,10 @@ def slot_path(directory, kind, index):
     return os.path.join(directory, f"{kind}.{index}.lock")
 
 
+def ticket_path(directory, kind, number):
+    return os.path.join(directory, f"{kind}.ticket.{number}")
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -208,31 +218,99 @@ def try_lock(fd):
     return True
 
 
-def acquire(directory, kind, limits, timeout):
+def locked_by(path):
+    """The record of the process that has this slot or ticket locked ({} when unreadable); None when nobody has."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        # Shared, so that two processes looking at once do not take each other for the owner.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return None  # closing the descriptor releases the probe's lock
+    except BlockingIOError:
+        try:
+            return json.loads(os.pread(fd, 4096, 0).decode() or "{}")
+        except (OSError, ValueError):
+            return {}
+    finally:
+        os.close(fd)
+
+
+def tickets(directory, kind):
+    """The numbers of the kind's ticket files in order, those of waiters that are gone included."""
+    prefix = f"{kind}.ticket."
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    return sorted(int(name[len(prefix):]) for name in names
+                  if name.startswith(prefix) and name[len(prefix):].isdigit())
+
+
+def join_queue(directory, kind, command):
+    """(number, descriptor) of a new ticket behind every other of the kind; closing the descriptor leaves the queue."""
+    with open(os.path.join(directory, f"{kind}.queue.lock"), "a") as gate:
+        # Held only while taking a number: whoever sees a ticket below its own knows it was locked from the start.
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        number = max(tickets(directory, kind), default=0) + 1
+        fd = os.open(ticket_path(directory, kind, number), os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    record_holder(fd, kind, command)
+    return number, fd
+
+
+def first_in_line(directory, kind, number):
+    for earlier in tickets(directory, kind):
+        if earlier >= number:
+            break
+        path = ticket_path(directory, kind, earlier)
+        if locked_by(path) is not None:
+            return False
+        try:
+            os.unlink(path)  # its owner got a slot, gave up or died
+        except FileNotFoundError:
+            pass
+    return True
+
+
+def take_slots(slots):
+    """(one locked descriptor of every limit, None), or (None, the name of the limit that is full) with none locked."""
+    taken = []
+    for name, fds in slots.items():
+        fd = next((fd for fd in fds if try_lock(fd)), None)
+        if fd is None:
+            for other in taken:  # all or nothing: waiting with one slot held could deadlock
+                fcntl.flock(other, fcntl.LOCK_UN)
+            return None, name
+        taken.append(fd)
+    return taken, None
+
+
+def acquire(directory, kind, limits, timeout, command, nested):
     """(descriptors, seconds waited, None) with one slot of every limit ({name: slot count}) held, or (None, seconds
-    waited, the name of the limit that was full) when they did not all come free in time."""
+    waited, the name of the limit that was full) when they did not all come free in time. A nested call tries once,
+    past the queue."""
     slots = {name: [] for name in limits}
     held = []
+    ticket = None
     start = time.monotonic()
     announced = False
     try:
         for name, count in limits.items():
             for index in range(count):
                 slots[name].append(os.open(slot_path(directory, name, index), os.O_RDWR | os.O_CREAT, 0o600))
+        if not nested:
+            number, ticket = join_queue(directory, kind, command)
         while True:
-            taken, full = [], None
-            for name, fds in slots.items():
-                fd = next((fd for fd in fds if try_lock(fd)), None)
-                if fd is None:
-                    full = name
-                    break
-                taken.append(fd)
-            if full is None:
+            if nested or first_in_line(directory, kind, number):
+                taken, full = take_slots(slots)
+            else:
+                taken, full = None, next(iter(limits))
+            if taken:
                 held = taken
                 return held, (time.monotonic() - start if announced else 0.0), None
-            for fd in taken:  # all or nothing: waiting with one slot held could deadlock
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            left = start + timeout - time.monotonic()
+            left = start + (0 if nested else timeout) - time.monotonic()
             if left <= 0:
                 return None, time.monotonic() - start, full
             if not announced:
@@ -242,6 +320,8 @@ def acquire(directory, kind, limits, timeout):
             # Jitter keeps waiters that started together from polling in step.
             time.sleep(min(left, POLL_SECONDS * random.uniform(0.8, 1.2)))
     finally:
+        if ticket is not None:
+            os.close(ticket)
         for fds in slots.values():
             for fd in fds:
                 if fd not in held:
@@ -249,7 +329,8 @@ def acquire(directory, kind, limits, timeout):
 
 
 def record_holder(fd, kind, command):
-    """The holder's pid, start and command in the lock file, for status; a free slot's stale record is never read."""
+    """The pid, start and command of a slot's holder or a waiter in its locked file, for status; the stale record of a
+    file nobody has locked is never read."""
     try:
         record = {"pid": os.getpid(), "kind": kind, "since": time.time(), "cwd": os.getcwd(),
                   "command": shlex.join(command)[:300]}
@@ -403,7 +484,7 @@ def run(kind, command, env=None):
         return exec_command(command)  # the caller's slot of this kind covers it
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
-        fds, waited, full = acquire(directory, kind, limits, 0 if held else timeout)
+        fds, waited, full = acquire(directory, kind, limits, timeout, command, bool(held))
     except OSError as error:
         note(f"cannot use the slot directory {directory} ({error.strerror}): running without a slot")
         return exec_command(command)
@@ -439,35 +520,32 @@ def status(env=None):
     print(f"slots in {directory} ({cores()} cores)")
     for kind in (TOTAL, *CORES_PER_SLOT):
         count = slot_count(kind, env, config)
-        if count == 0:
-            if kind != TOTAL:
-                print(f"{kind}: no limit (its slot count is 0)")
-            continue
-        holders = []
-        for index in range(count):
-            path = slot_path(directory, kind, index)
-            try:
-                fd = os.open(path, os.O_RDONLY)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                continue
-            try:
-                if try_lock(fd):
-                    continue  # free; closing the descriptor below releases the probe's lock
-                try:
-                    record = json.loads(os.pread(fd, 4096, 0).decode() or "{}")
-                except (OSError, ValueError):
-                    record = {}
-                since = record.get("since")
-                age = duration(time.time() - since) if isinstance(since, (int, float)) else "?"
-                holders.append(f"  slot {index}: pid {record.get('pid', '?')}, {age}, {record.get('command', '?')}")
-            finally:
-                os.close(fd)
-        print(f"{kind}: {len(holders)} of {count} busy")
-        for line in holders:
+        holders = locked_lines((f"slot {index}", slot_path(directory, kind, index)) for index in range(count))
+        # A kind without a limit of its own still queues for the total.
+        waiters = locked_lines(("waiting", ticket_path(directory, kind, number)) for number in tickets(directory, kind))
+        queue = f", {len(waiters)} waiting" if waiters else ""
+        if count:
+            print(f"{kind}: {len(holders)} of {count} busy{queue}")
+        elif kind != TOTAL:
+            print(f"{kind}: no limit (its slot count is 0){queue}")
+        for line in holders + waiters:
             print(line)
     return 0
+
+
+def locked_lines(files):
+    """A status line for each (label, path) some process has locked: its pid, for how long, and its command."""
+    lines = []
+    for label, path in files:
+        try:
+            record = locked_by(path)
+        except OSError:
+            continue
+        if record is not None:
+            since = record.get("since")
+            age = duration(time.time() - since) if isinstance(since, (int, float)) else "?"
+            lines.append(f"  {label}: pid {record.get('pid', '?')}, {age}, {record.get('command', '?')}")
+    return lines
 
 
 class Parser(argparse.ArgumentParser):
@@ -490,7 +568,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="action", required=True)
     runner = commands.add_parser("run", help="run -- <command> [<argument>...] in a slot of its kind")
     runner.add_argument("--kind", required=True, choices=sorted(CORES_PER_SLOT))
-    commands.add_parser("status", help="list the slots and their holders")
+    commands.add_parser("status", help="list the slots, their holders and who waits")
     args = parser.parse_args(argv)
     try:
         if args.action == "status":

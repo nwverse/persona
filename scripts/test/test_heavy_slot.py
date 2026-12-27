@@ -163,6 +163,60 @@ class HeavySlotTests(unittest.TestCase):
         self.assertIn(f"A start go:{first.pid}", self.log_text())
         self.assertIn(f"B start go:{second.pid}", self.log_text())
 
+    def start_waiter(self, kind, name):
+        """Start a command that finds every slot taken; return once it is in the queue."""
+        err = self.tmp / f"{name}.err"
+        with err.open("w") as stderr:
+            proc = self.spawn(kind, *self.holder(name), stderr=stderr)
+        self.wait_for(lambda: "waiting" in err.read_text(), f"{name} never waited")
+        return proc
+
+    def test_waiters_get_the_slot_in_the_order_they_came(self):
+        # Waiters that each retried on their own got it in a random order: 1 in 720 runs of these six was in order.
+        self.start_holder("go", "A")
+        waiters = [self.start_waiter("go", name) for name in "BCDEFG"]
+        self.release.touch()
+        for proc in waiters:
+            self.assertEqual(0, proc.wait(timeout=20))
+        self.assertEqual([f"{name} {event}" for name in "ABCDEFG" for event in ("start", "end")], self.events())
+        # Each waiter deleted the tickets before its own; they do not pile up.
+        self.assertEqual(1, len(heavy_slot.tickets(self.slots, "go")))
+
+    def test_a_killed_waiter_does_not_hold_up_the_ones_behind_it(self):
+        self.start_holder("go", "A")
+        waiters = {name: self.start_waiter("go", name) for name in "BCDE"}
+        for name in "BD":  # the first in line, and one in the middle
+            proc = waiters.pop(name)
+            proc.kill()
+            self.assertEqual(-signal.SIGKILL, proc.wait(timeout=20))
+            self.procs.remove(proc)
+            proc.stdout.close()
+        self.release.touch()
+        for proc in waiters.values():
+            self.assertEqual(0, proc.wait(timeout=20))
+        self.assertEqual(["A start", "A end", "C start", "C end", "E start", "E end"], self.events())
+
+    def test_a_nested_call_does_not_queue(self):
+        # A web waiter is in line while the web slot is free: a new call stays behind it, a nested one takes it.
+        self.slots.mkdir()
+        _, ticket = heavy_slot.join_queue(self.slots, "web", ["waiter"])
+        self.addCleanup(os.close, ticket)
+        no_wait = {"PERSONA_HEAVY_SLOT_TIMEOUT": "0"}
+        self.assertEqual(124, self.run_helper("web", "true", env=no_wait)[0])
+        code, _, err = self.run_helper("go", *self.command("web", *self.holder("B")), env=no_wait)
+        self.assertEqual((0, ""), (code, err))
+        self.assertRegex(self.log_text(), r"^B start go:\d+,web:\d+\n")
+
+    def test_a_slot_taken_without_a_ticket_still_counts(self):
+        # As a version of the script from before the tickets takes it, in another worktree.
+        self.slots.mkdir()
+        with (self.slots / "go.0.lock").open("w") as slot:
+            self.assertTrue(heavy_slot.try_lock(slot.fileno()))
+            waiter = self.start_waiter("go", "B")
+            self.assertEqual([], self.events())
+        self.assertEqual(0, waiter.wait(timeout=20))
+        self.assertEqual(["B start", "B end"], self.events())
+
     def test_commands_of_different_kinds_do_not_wait_for_each_other(self):
         self.start_holder("go", "A")
         code, _, err = self.run_helper("web", *self.holder("B"))
@@ -413,6 +467,16 @@ class HeavySlotTests(unittest.TestCase):
         self.assertIn(f"slot 0: pid {holder.pid}, ", done.stdout)
         self.assertIn("web: 0 of 1 busy", done.stdout)
         self.assertNotIn("total", done.stdout)  # no total by default
+
+    def test_status_lists_the_waiters_in_order(self):
+        self.start_holder("go", "A")
+        first, second = self.start_waiter("go", "B"), self.start_waiter("go", "C")
+        done = subprocess.run([sys.executable, str(HELPER), "status"], env=self.env, capture_output=True, text=True,
+                              timeout=30)
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertRegex(done.stdout, rf"go: 1 of 1 busy, 2 waiting\n  slot 0: .*\n"
+                                      rf"  waiting: pid {first.pid}, \d+s, .* B -\n"
+                                      rf"  waiting: pid {second.pid}, \d+s, .* C -\n")
 
     def test_status_shows_the_total_when_there_is_one(self):
         self.env["PERSONA_HEAVY_SLOTS_TOTAL"] = "2"
