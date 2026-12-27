@@ -53,11 +53,11 @@ func Entry(id string) string {
 const SelectedEntries = `SELECT COALESCE((
 	SELECT CASE WHEN value = ` + marker + ` THEN
 		(SELECT jsonb_object_agg(member,payload) FROM setting_map_entries
-		 WHERE setting_key=settings.key AND member = ANY($2::text[]))
+		 WHERE setting_key=$1 AND member = ANY($2::text[]))
 	ELSE
 		(SELECT jsonb_object_agg(e.key,e.value)
 		 FROM jsonb_each(NULLIF(settings.value,'null'::jsonb)) e
-		 JOIN unnest($2::text[]) requested(id) ON requested.id=e.key)
+		 WHERE e.key IN (SELECT unnest($2::text[])))
 	END FROM settings WHERE key=$1
 ), '{}'::jsonb)`
 
