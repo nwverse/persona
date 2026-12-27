@@ -435,7 +435,11 @@ func TestPrivacyIndex_Scale83kRealColdSegmentJSONPerformanceAndMemory(t *testing
 		buildDur, float64(buildHeapDelta)/(1<<20), warmDur, float64(residentDelta)/(1<<20))
 
 	if buildDur >= 3*time.Second {
-		t.Errorf("cold build took %v, want < 3s", buildDur)
+		if raceEnabled {
+			t.Logf("note: cold build took %v under -race (non-race limit < 3s)", buildDur)
+		} else {
+			t.Errorf("cold build took %v, want < 3s", buildDur)
+		}
 	}
 	if buildHeapDelta >= 15<<20 {
 		t.Errorf("cold build heap delta = %.2f MiB, want < 15 MiB", float64(buildHeapDelta)/(1<<20))
