@@ -100,8 +100,8 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 		t.Capability = "readonly"
 		return nil
 	}
-	stage := s.todoStages(ctx)[id]
-	readonly := stage.Readonly || stage.ReadonlyOrigin
+	stage, stageErr := s.readonlyReportStage(ctx, id)
+	readonly := stageErr != nil || stage.Readonly || stage.ReadonlyOrigin
 	if !readonly && (todo.PlanID != "" || todo.Origin != "") {
 		if plan, at, err := s.currentPlanAssignment(ctx, todo); err == nil {
 			prior := plan.Tasks[at]

@@ -1317,24 +1317,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if a.Pool != "" {
 			tmp := PlanTask{
-				Pool:       a.Pool,
-				Machine:    strings.TrimSpace(a.Machine),
-				Cwd:        strings.TrimSpace(a.Cwd), // a project route matches the directory (applyTaskPool)
-				Launcher:   strings.TrimSpace(a.Launcher),
-				Model:      strings.TrimSpace(a.Model),
-				Effort:     strings.TrimSpace(a.Effort),
-				Speed:      strings.TrimSpace(a.Speed),
-				Permission: a.PermissionMode,
+				Pool: a.Pool, Machine: strings.TrimSpace(a.Machine), Cwd: strings.TrimSpace(a.Cwd), // a project route matches the directory (applyTaskPool)
+				Launcher: strings.TrimSpace(a.Launcher), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort), Speed: strings.TrimSpace(a.Speed), Permission: a.PermissionMode,
 			}
 			if err := s.applyTaskPool(ctx, &tmp); err != nil {
 				return "", fmt.Errorf("%w; no agent was started", err)
 			}
-			a.Machine = tmp.Machine
-			a.Launcher = tmp.Launcher
-			a.Model = tmp.Model
-			a.Effort = tmp.Effort
-			a.Speed = tmp.Speed
-			a.PermissionMode = tmp.Permission
+			a.Machine, a.Launcher, a.Model, a.Effort, a.Speed, a.PermissionMode = tmp.Machine, tmp.Launcher, tmp.Model, tmp.Effort, tmp.Speed, tmp.Permission
 		}
 		dispatch := PlanTask{Cwd: a.Cwd, Machine: a.Machine, Workspace: a.Workspace}
 		if err := s.normalizeDispatchWorkspace(ctx, machine, self, &dispatch); err != nil {
@@ -1395,10 +1384,20 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Launcher: strings.TrimSpace(a.Launcher), Model: strings.TrimSpace(a.Model), Effort: strings.TrimSpace(a.Effort),
 			Speed: strings.TrimSpace(a.Speed), Capability: strings.TrimSpace(a.Capability), LegacyPermissionMode: a.PermissionMode,
 		}
+		targetReadonly := false
 		var confirmed *PlanTask
 		if targetTodo.ID != "" && !dispatchcap.ReadonlyIntent(false, draftIn.LegacyPermissionMode, draftIn.Capability) {
-			confirmed, err = s.confirmedExecution(ctx, targetTodo)
-			if err != nil {
+			if st, roErr := s.readonlyReportStage(ctx, targetTodo.ID); roErr != nil || st.Readonly || st.ReadonlyOrigin {
+				targetReadonly = true
+			} else if targetTodo.PlanID != "" || targetTodo.Origin != "" {
+				if p, idx, pErr := s.currentPlanAssignment(ctx, targetTodo); pErr == nil {
+					prior := p.Tasks[idx]
+					targetReadonly = taskapp.IsReadonlyTask(prior.Readonly, cmp.Or(prior.StartPermission, prior.Permission), prior.Capability)
+				} else if !errors.Is(pErr, errTaskNotInPlan) {
+					targetReadonly = true
+				}
+			}
+			if confirmed, err = s.confirmedExecution(ctx, targetTodo); err != nil {
 				return "", err
 			}
 			if confirmed != nil && string(a.TodoID) == targetTodo.ID && draftIn.Capability == "" && draftIn.LegacyPermissionMode == "" {
@@ -1410,7 +1409,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		ctx = context.WithValue(ctx, placementKey{}, decision)
 		var fit models.StartAgent
 		req := models.LaunchResolveReq{
-			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
+			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && !targetReadonly && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
 		}
 		resolved, tierChoice, err := s.models().ResolveLaunch(ctx, req)
 		// Resolve a failed default on the actual destination before confirmation.
