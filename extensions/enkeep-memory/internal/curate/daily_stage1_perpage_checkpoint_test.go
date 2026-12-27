@@ -31,27 +31,27 @@ import (
 )
 
 type pagedKBServer struct {
-	pages          int
-	pageDelay      time.Duration
-	hangPage       int // 1-based page index that blocks until release; 0 = none
-	peopleHang     bool
-	peopleEntries  []wire.KBEntry
-	recentEntries  []wire.KBEntry
-	details        map[string]wire.KBDetail
-	dayMsgs        map[string][]wire.KBDayMessage
-	convs          []map[string]any
-	convMsgs       map[string][]wire.AssistantMessage
-	convMsgPages   int
-	convMsgDelay   time.Duration
-	convHangPage   int
-	failProjects   atomic.Bool
-	onPeopleList   func()
-	recentCalls    atomic.Int32
-	listPeopleCnt  atomic.Int32
-	convListCalls  atomic.Int32
-	convMsgCalls   map[string]int
-	mu             sync.Mutex
-	release        chan struct{}
+	pages         int
+	pageDelay     time.Duration
+	hangPage      int // 1-based page index that blocks until release; 0 = none
+	peopleHang    bool
+	peopleEntries []wire.KBEntry
+	recentEntries []wire.KBEntry
+	details       map[string]wire.KBDetail
+	dayMsgs       map[string][]wire.KBDayMessage
+	convs         []map[string]any
+	convMsgs      map[string][]wire.AssistantMessage
+	convMsgPages  int
+	convMsgDelay  time.Duration
+	convHangPage  int
+	failProjects  atomic.Bool
+	onPeopleList  func()
+	recentCalls   atomic.Int32
+	listPeopleCnt atomic.Int32
+	convListCalls atomic.Int32
+	convMsgCalls  map[string]int
+	mu            sync.Mutex
+	release       chan struct{}
 }
 
 func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
