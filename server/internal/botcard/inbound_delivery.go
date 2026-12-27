@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -18,7 +19,7 @@ import (
 var (
 	// ErrDeviceInventoryUnavailable reports a transient failure reading the machine inventory
 	// (such as a hub bus disconnect or RPC timeout), distinct from a missing machine configuration.
-	ErrDeviceInventoryUnavailable = errors.New("device inventory unavailable")
+	ErrDeviceInventoryUnavailable = apierr.ErrDeviceInventoryUnavailable
 	// ErrNoAssistantMachine reports that no configured assistant machine exists in a confirmed inventory.
 	ErrNoAssistantMachine = errors.New("no assistant machine")
 )
@@ -66,9 +67,6 @@ func IsInboundTransient(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, ErrDeviceInventoryUnavailable) || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
 	if errors.Is(err, ErrNoAssistantMachine) {
 		return false
 	}
@@ -76,9 +74,16 @@ func IsInboundTransient(err error) bool {
 	if errors.As(err, &safe) {
 		return false
 	}
+	decision := apierr.ClassifyDeliveryError(err)
+	if decision == apierr.DeliveryNotReachedTransient || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if decision == apierr.DeliveryInDoubt {
+		return false
+	}
 	low := strings.ToLower(err.Error())
 	for i, code := range httpstatus.Codes(low) {
-		if code == "503" && (strings.HasSuffix(low[:i], "http ") || strings.HasPrefix(low[i+3:], " service")) {
+		if (code == "503" || code == "502") && (strings.HasSuffix(low[:i], "http ") || strings.HasPrefix(low[i+3:], " service")) {
 			return true
 		}
 	}
@@ -106,15 +111,10 @@ func IsInboundNotDelivered(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, ErrDeviceInventoryUnavailable) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
+	if apierr.ClassifyDeliveryError(err) == apierr.DeliveryNotReachedTransient {
 		return true
 	}
-	var re *rpc.Error
-	if errors.As(err, &re) && (re.Code == "stale_connection" || re.Code == assistantwire.CodeTryAgain) {
-		return true
-	}
-	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "not connected to the hub") || strings.Contains(low, "hub stopping")
+	return err == rpc.ErrNotWritten
 }
 
 // ClassifyInboundFailure maps an inbound chat delivery failure to safe user-facing copy, an internal

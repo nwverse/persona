@@ -412,6 +412,11 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 		attachCallUserMessage(l, machineOfWriter(w), status, code, src, body)
 	}
 	switch {
+	case hasRPC && (re.Code == "node_reconnecting" || re.Code == "machine_offline" || re.Code == "no_device") && ClassifyDeliveryError(err) == DeliveryInDoubt:
+		status := callStatus(err)
+		body := CallStatusBody(w, status, err)
+		body["delivered"], body["retryable"] = "unknown", false
+		return status, body
 	case errors.Is(err, ErrReconnecting), errors.Is(err, rpc.ErrSuspended),
 		hasRPC && re.Code == "node_reconnecting",
 		hasRPC && re.Code == "" && (re.Message == ErrReconnecting.Error() || re.Message == rpc.ErrSuspended.Error()):
@@ -435,13 +440,13 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	case hasRPC && IsNodeBusyRefusal(re.Code):
 		status := http.StatusConflict
 		body := CallStatusBody(w, status, err)
-		if body["delivered"] != "unknown" {
-			body["delivered"] = "none"
-		}
-		if r, ok := data["retryable"].(bool); ok {
-			body["retryable"] = r
+		if ClassifyDeliveryError(err) == DeliveryInDoubt {
+			body["delivered"], body["retryable"] = "unknown", false
 		} else {
-			body["retryable"] = body["delivered"] != "unknown"
+			body["delivered"], body["retryable"] = "none", true
+			if r, ok := data["retryable"].(bool); ok {
+				body["retryable"] = r
+			}
 		}
 		if reason, _ := body["reason"].(string); bridgeReasonKeys[reason] != "" {
 			detail, _ := body["detail"].(string)

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 )
@@ -70,4 +72,32 @@ func TestLoadPendingReadFailureDoesNotMarkLoaded(t *testing.T) {
 	if h.loaded || h.markedLoad != 0 || len(h.launched) != 0 {
 		t.Fatalf("failed load changed state: loaded=%v marks=%d launched=%v", h.loaded, h.markedLoad, h.launched)
 	}
+}
+
+type recoveryHost struct {
+	pendingHost
+	channelpace.NoticeHost
+}
+
+func (*recoveryHost) Lock()              {}
+func (*recoveryHost) Unlock()            {}
+func (*recoveryHost) SweepTryLock() bool { return false }
+
+func TestAdmissionFallbackRescansOnlyInactiveRows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var recovery channelpace.Recovery
+		h := &recoveryHost{}
+		recovery.Recover(t.Context(), h)
+		h.rows = []channelpace.PendingRow{channelpace.NewPendingRow(1, "chat", "topic", 1), channelpace.NewPendingRow(2, "chat", "topic", 1)}
+		h.active = map[int64]bool{1: true}
+		recovery.Recover(t.Context(), h)
+		if h.reads != 1 {
+			t.Fatal("early rescan")
+		}
+		<-time.After(15 * time.Second)
+		recovery.Recover(t.Context(), h)
+		if !reflect.DeepEqual(h.launched, []int64{2}) {
+			t.Fatalf("launched %v", h.launched)
+		}
+	})
 }

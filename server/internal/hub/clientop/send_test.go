@@ -23,6 +23,7 @@ func TestKeepableConflictAndLauncher(t *testing.T) {
 	for _, code := range []string{
 		assistantwire.CodeConversationBusy,
 		assistantwire.CodeConversationCompacting,
+		"node_restarting", "runtime_away", "handover",
 		proto.CodeAgyNotLoggedIn,
 		"auth_required", // Older Antigravity nodes still send this code.
 	} {

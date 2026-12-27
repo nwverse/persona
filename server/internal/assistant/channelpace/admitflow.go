@@ -218,6 +218,10 @@ func LoadPending(ctx context.Context, h PendingHost) error {
 	if h.AdmissionsLoaded() {
 		return nil
 	}
+	return scanPending(ctx, h)
+}
+
+func scanPending(ctx context.Context, h PendingHost) error {
 	rows, err := h.PendingRows(ctx)
 	if err != nil {
 		return err
@@ -234,11 +238,19 @@ func LoadPending(ctx context.Context, h PendingHost) error {
 
 // Recover restores pending admissions and then sweeps undelivered notices. It
 // bounds the whole pass and mirrors the root recoverChannelAdmissions ordering.
-func Recover(ctx context.Context, h RecoveryHost) {
+func (r *Recovery) Recover(ctx context.Context, h RecoveryHost) {
 	ctx, cancel := context.WithTimeout(ctx, RecoverTimeout)
 	defer cancel()
 	h.Lock()
-	err := LoadPending(ctx, h)
+	// Admissions use the initial load barrier. Periodic recovery must also
+	// discover accepted rows left without an active worker after that load.
+	var err error
+	if now := time.Now(); !h.AdmissionsLoaded() || !now.Before(r.nextScan) {
+		err = scanPending(ctx, h)
+		if err == nil {
+			r.nextScan = now.Add(15 * time.Second)
+		}
+	}
 	h.Unlock()
 	if err != nil {
 		h.Logf("channels: restore admissions: %v", err)

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"maps"
+	"time"
 )
 
 type channelAdmissionStore interface {
@@ -27,8 +28,9 @@ type channelAdmissionStore interface {
 var errChannelAdmissionChanged = errors.New("the channel admission changed")
 
 type channelAdmissionPayload struct {
-	Message channel.Message
-	Action  string
+	AcceptedAt time.Time `json:"accepted_at,omitzero"`
+	Message    channel.Message
+	Action     string
 }
 type channelAdmission struct {
 	store       channelAdmissionStore
@@ -111,7 +113,7 @@ func (h *admissionHost) ResolveBinding(ctx context.Context, id string, m channel
 }
 func (h *admissionHost) Insert(ctx context.Context, id string, m channel.Message, action string, nextSeen []string, b channelpace.Binding) (int64, channelpace.Reservation, error) {
 	c := &h.s.chans
-	payload, err := json.Marshal(channelAdmissionPayload{Message: m, Action: action})
+	payload, err := json.Marshal(channelAdmissionPayload{Message: m, Action: action, AcceptedAt: time.Now().UTC()})
 	if err != nil {
 		return 0, channelpace.Reservation{}, err
 	}
@@ -188,7 +190,7 @@ func (s *Service) recoverChannelAdmissions(ctx context.Context) {
 	if !ok {
 		return
 	}
-	channelpace.Recover(ctx, &admissionHost{channelPorts: channelPorts{s: s}, st: st})
+	s.chans.recovery.Recover(ctx, &admissionHost{channelPorts: channelPorts{s: s}, st: st})
 }
 func (a channelAdmission) run(s *Service) {
 	ctx := s.runCtx()
@@ -200,8 +202,8 @@ func (a channelAdmission) run(s *Service) {
 		c.mu.Unlock()
 	}()
 	delivery := channelDelivery{store: a.store, sequence: a.seq, key: a.reservation.Key()}
-	loop := channelpace.NewDeliveryLoop()
-	loop.Run(ctx, a.reservation.Prev(),
+	delivery.loop = c.recovery.NewDeliveryLoop()
+	delivery.loop.Run(ctx, a.reservation.Prev(),
 		func(ctx context.Context) error { return s.deliverChannelAdmission(ctx, &delivery) },
 		func(err error) bool { return errors.Is(err, errChannelAdmissionChanged) },
 		func(err error) { s.logf("channels: deliver admission %d: %v", a.seq, err) },

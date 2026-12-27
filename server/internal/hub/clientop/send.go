@@ -80,9 +80,7 @@ func KeepableConflictCode(status int, code string) bool {
 	if status != http.StatusConflict {
 		return false
 	}
-	return code == assistantwire.CodeConversationBusy ||
-		code == assistantwire.CodeConversationCompacting ||
-		proto.IsAgySignInRefusal(code)
+	return apierr.IsNodeBusyRefusal(code) || proto.IsAgySignInRefusal(code)
 }
 
 // KeepLauncher extracts the launcher name from a refused send's JSON error body, falling back to the kept message's
@@ -310,11 +308,10 @@ func SendOutcome(err error) string {
 	var re *rpc.Error
 	notSent := errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)
 	if errors.As(err, &re) { // the node answered: it marks failures after typing began
-		var d struct {
-			Delivered string `json:"delivered"`
+		if len(re.Data) > 0 && apierr.ClassifyDeliveryError(err) == apierr.DeliveryInDoubt {
+			return db.SendStateUnknown
 		}
-		_ = json.Unmarshal(re.Data, &d)
-		if d.Delivered == db.SendStateUnknown || (re.Code == devicewire.CodeDeadline || re.Code == rpc.CodeLimitExceeded) && !notSent && d.Delivered != "none" {
+		if (re.Code == devicewire.CodeDeadline || re.Code == rpc.CodeLimitExceeded) && !notSent && parseDeliveryMeta(re).Delivered != "none" {
 			return db.SendStateUnknown
 		}
 		return ""

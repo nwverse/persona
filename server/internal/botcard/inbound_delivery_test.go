@@ -534,3 +534,16 @@ func TestRapidInboundDeliveryInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestInboundNodeRefusalNeedsProofBeforeRetry(t *testing.T) {
+	for _, code := range []string{"node_restarting", "machine_offline", "node_reconnecting", "busy", "conversation_busy", "compacting"} {
+		err := &rpc.Error{Code: code}
+		if !IsInboundTransient(err) || !IsInboundNotDelivered(err) {
+			t.Errorf("temporary refusal %s did not retry", code)
+		}
+		err.Data = []byte(`{"delivered":"unknown"}`)
+		if IsInboundNotDelivered(err) || IsInboundTransient(err) {
+			t.Errorf("ambiguous %s allowed replay", code)
+		}
+	}
+}
