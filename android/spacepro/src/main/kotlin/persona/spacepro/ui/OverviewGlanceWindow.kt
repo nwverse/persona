@@ -62,8 +62,8 @@ private const val OVERVIEW_REFRESH_MS = 60_000L
 @Composable
 fun OverviewGlanceWindow(
     controller: SpatialAppController,
-    bundleFocusEpoch: Long? = null,
     modifier: Modifier = Modifier,
+    bundleFocusEpoch: Long? = null,
 ) {
     val initialSlice = remember(controller, bundleFocusEpoch) {
         controller.state.value.toOverviewWindowSlice(bundleFocusEpoch)

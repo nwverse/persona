@@ -131,8 +131,8 @@ internal fun SpatialStarredRecallStrip(
     actions: StarredMessageActions,
     drawerOpen: Boolean,
     onDrawerChange: (Boolean) -> Unit,
-    maxDrawerHeight: Dp = 220.dp,
     modifier: Modifier = Modifier,
+    maxDrawerHeight: Dp = 220.dp,
 ) {
     val palette = LocalSpatialPalette.current
     val reduceMotion = LocalSpatialReduceMotion.current

@@ -558,41 +558,40 @@ fun ConversationPane(
         var starsOpen by remember(hubGen, session.key) { mutableStateOf(false) }
         val boardOpen = state.swarmBoard.isOpenFor(session)
         val compactHeader = !starsOpen && !boardOpen && maxWidth >= SpatialTokens.CompactThreadWidth
+        val inset = if (maxWidth < SpatialTokens.WideThreadWidth) SpatialTokens.CardInset else SpatialTokens.WindowContentInset
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(
-                    start = SpatialTokens.WindowContentInset,
-                    end = SpatialTokens.WindowContentInset,
-                    bottom = SpatialTokens.WindowContentInset,
-                ),
+                .padding(start = inset, end = inset, bottom = inset),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             if (starredActions != null || swarmBoardActions != null) {
-                FlowRow(
-                    modifier = Modifier.widthIn(max = SpatialTokens.ReadingWidth).fillMaxWidth()
-                        .align(Alignment.CenterHorizontally),
-                    maxItemsInEachRow = if (compactHeader) 2 else 1,
-                    horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
-                    verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
-                ) {
-                    if (starredActions != null) {
-                        SpatialStarredRecallStrip(
-                            starredState = state.starredMessages,
-                            actions = starredActions,
-                            drawerOpen = starsOpen,
-                            onDrawerChange = { starsOpen = it },
-                            maxDrawerHeight = starredDrawerMaxHeight,
-                        )
-                    }
-                    if (swarmBoardActions != null) {
-                        SpatialSwarmBoardStripAndPanel(
-                            session = session,
-                            swarmState = state.swarmBoard,
-                            actions = swarmBoardActions,
-                            maxPanelHeight = swarmPanelMaxHeight,
-                            modifier = if (compactHeader) Modifier.weight(1f) else Modifier,
-                        )
+                SpatialInterface {
+                    FlowRow(
+                        modifier = Modifier.widthIn(max = SpatialTokens.ReadingWidth).fillMaxWidth()
+                            .align(Alignment.CenterHorizontally),
+                        maxItemsInEachRow = if (compactHeader) 2 else 1,
+                        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+                        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+                    ) {
+                        if (starredActions != null) {
+                            SpatialStarredRecallStrip(
+                                starredState = state.starredMessages,
+                                actions = starredActions,
+                                drawerOpen = starsOpen,
+                                onDrawerChange = { starsOpen = it },
+                                maxDrawerHeight = starredDrawerMaxHeight,
+                            )
+                        }
+                        if (swarmBoardActions != null) {
+                            SpatialSwarmBoardStripAndPanel(
+                                session = session,
+                                swarmState = state.swarmBoard,
+                                actions = swarmBoardActions,
+                                maxPanelHeight = swarmPanelMaxHeight,
+                                modifier = if (compactHeader) Modifier.weight(1f) else Modifier,
+                            )
+                        }
                     }
                 }
             }

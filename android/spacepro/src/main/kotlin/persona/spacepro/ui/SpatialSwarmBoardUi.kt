@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -132,47 +133,60 @@ private fun SpatialSwarmBoardTriggerRow(
     val activeGreen = palette.swarmActiveGreenInk()
     val dotColor = if (working > 0 || active) activeGreen else PicoTheme.colorScheme.labelTertiary
 
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
             .background(palette.cardSurface)
-            .border(1.dp, palette.subtleBorder, RoundedCornerShape(SpatialTokens.ControlRadius))
-            .spatialCompactHitTarget()
+            .border(SpatialTokens.Hairline, palette.subtleBorder, RoundedCornerShape(SpatialTokens.ControlRadius))
+            .spatialHitTarget()
             .spatialAdaptiveHover(SpatialTokens.ControlRadius)
             .clickable(onClick = onOpen)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(horizontal = SpatialTokens.FieldPaddingHorizontal, vertical = SpatialTokens.CompactGap),
     ) {
-        Box(
-            modifier = Modifier
-                .size(10.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-        Text(
-            text = title,
-            style = spatialBodyStyle().copy(fontWeight = FontWeight.SemiBold),
-            color = PicoTheme.colorScheme.labelPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        Text(
-            text = subtitle,
-            style = spatialMetaStyle(),
-            color = if (working > 0 || active) activeGreen else PicoTheme.colorScheme.labelSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(modifier = Modifier.weight(1f))
-        Text(
-            text = stringResource(R.string.spacepro_swarm_open),
-            style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
-            color = palette.strongAccentInk,
-            maxLines = 1,
-        )
+        // The conversation occupies half of a detached window. Keep its action visible beside the summary.
+        val stack = maxWidth < SpatialTokens.CompactThreadWidth
+        val heading: @Composable (Modifier) -> Unit = { modifier ->
+            Text(
+                text = title,
+                style = spatialBodyStyle().copy(fontWeight = FontWeight.SemiBold),
+                color = palette.primaryInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = modifier,
+            )
+        }
+        val status: @Composable () -> Unit = {
+            Text(
+                text = subtitle,
+                style = spatialMetaStyle(),
+                color = if (working > 0 || active) activeGreen else palette.secondaryInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+        ) {
+            StatusDot(color = dotColor, size = SpatialTokens.StatusDotSize)
+            if (stack) {
+                Column(modifier = Modifier.weight(1f)) {
+                    heading(Modifier)
+                    status()
+                }
+            } else {
+                heading(Modifier.weight(1f))
+                status()
+            }
+            Text(
+                text = stringResource(R.string.spacepro_swarm_open),
+                style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
+                color = palette.strongAccentInk,
+                maxLines = 1,
+            )
+        }
     }
 }
 

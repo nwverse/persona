@@ -55,12 +55,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -94,6 +96,7 @@ import persona.spacepro.state.SpatialTypographyScale
  * - Micro-OLED typography: >= 17 sp Medium+ body, >= 14 sp Medium metadata.
  */
 object SpatialTokens {
+    const val InterfaceFontScaleCap = 1.35f
     val HitMin = 60.dp
     val CompactHitMin = 56.dp
     val GapMin = 16.dp
@@ -104,7 +107,8 @@ object SpatialTokens {
     val CardInset = 12.dp
     val CardRadius = 16.dp
     val OrnamentClearance = HitMin - CardInset
-    val CompactThreadWidth = 640.dp
+    val CompactThreadWidth = 380.dp
+    val WideThreadWidth = 640.dp
     val ControlRadius = 14.dp
     val PillRadius = 999.dp
     val MarkSize = 38.dp
@@ -511,6 +515,18 @@ internal object SpatialTerminalAnsiTokens {
     )
 
     fun forTheme(isDark: Boolean): LongArray = if (isDark) Dark else Light
+}
+
+/** Match the Android control scale without importing its incompatible phone Compose UI runtime. */
+internal fun Density.spatialInterfaceDensity(): Density =
+    if (fontScale <= SpatialTokens.InterfaceFontScaleCap) this else Density(density, SpatialTokens.InterfaceFontScaleCap)
+
+/** Apply only to navigation and controls. The transcript and editor keep the system reading scale. */
+@Composable
+internal fun SpatialInterface(content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    val controls = remember(density) { density.spatialInterfaceDensity() }
+    CompositionLocalProvider(LocalDensity provides controls, content = content)
 }
 
 val LocalSpatialPalette = staticCompositionLocalOf { SpatialPalettes.Light }

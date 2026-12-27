@@ -877,17 +877,19 @@ private fun CockpitContent(
                 enter = SpatialMotion.sidebarEnter(reduceMotion),
                 exit = SpatialMotion.sidebarExit(reduceMotion),
             ) {
-                CockpitContextPane(
-                    state = state,
-                    controller = controller,
-                    onOpenRemoteScreen = { machine ->
-                        controller.openRemoteScreenWindow(
-                            context,
-                            machine,
-                            expectedHubGen = state.machineTelemetry.hubGeneration,
-                        )
-                    },
-                )
+                SpatialInterface {
+                    CockpitContextPane(
+                        state = state,
+                        controller = controller,
+                        onOpenRemoteScreen = { machine ->
+                            controller.openRemoteScreenWindow(
+                                context,
+                                machine,
+                                expectedHubGen = state.machineTelemetry.hubGeneration,
+                            )
+                        },
+                    )
+                }
             }
 
             Column(
@@ -900,21 +902,23 @@ private fun CockpitContent(
                     // The floating toolbar straddles the window edge. Keep the editor and the last row above it.
                     .then(if (state.needsYouCount > 0) Modifier.padding(bottom = SpatialTokens.OrnamentClearance) else Modifier),
             ) {
-                if (activeSlot != MainContentSlot.Session && activeSlot != MainContentSlot.Connect) CockpitTitleBar(
-                    state = state,
-                    activeSlot = activeSlot,
-                    onCloseSettings = controller::closeSettings,
-                    onCloseWebDestination = {
-                        controller.openHubWebDestination(null, expectedHubGen = state.machineTelemetry.hubGeneration)
-                    },
-                    onExitDemo = controller::exitDemo,
-                    onOpenQuickSwitcher = {
-                        switcherOpenedByKeyboard = false
-                        controller.openQuickSwitcher()
-                    },
-                    onOverview = { controller.openOrRecallOverviewWindow(context) },
-                    onToggleSidebar = { controller.toggleSidebarCollapsed(context) },
-                )
+                if (activeSlot != MainContentSlot.Session && activeSlot != MainContentSlot.Connect) SpatialInterface {
+                    CockpitTitleBar(
+                        state = state,
+                        activeSlot = activeSlot,
+                        onCloseSettings = controller::closeSettings,
+                        onCloseWebDestination = {
+                            controller.openHubWebDestination(null, expectedHubGen = state.machineTelemetry.hubGeneration)
+                        },
+                        onExitDemo = controller::exitDemo,
+                        onOpenQuickSwitcher = {
+                            switcherOpenedByKeyboard = false
+                            controller.openQuickSwitcher()
+                        },
+                        onOverview = { controller.openOrRecallOverviewWindow(context) },
+                        onToggleSidebar = { controller.toggleSidebarCollapsed(context) },
+                    )
+                }
 
                 // Hub notices first; a photo problem (#21529) or permission receipt shows in the same strip.
                 val photoNoticeText = state.photoNotice?.let { stringResource(photoFailureTextRes(it)) }
@@ -1587,31 +1591,33 @@ private fun CockpitContent(
                                 )
                             }
 
-                            MainContentSlot.Agents -> AgentsPane(
-                                state = state,
-                                onSelectFilter = controller::selectAgentFilter,
-                                onInspectSession = { key ->
-                                    controller.openAgentInSubwindow(key, state.initialAgentTab(key), expectedHubGen = hubGen)
-                                },
-                                onPopOutSession = { key ->
-                                    controller.popOutAgentWindow(context, key, expectedHubGen = hubGen)
-                                },
-                                onOpenRemoteScreen = { machine ->
-                                    controller.openRemoteScreenWindow(context, machine, expectedHubGen = hubGen)
-                                },
-                                loadLaunchers = controller::quickAgentLaunchers,
-                                onStartQuickAgent = { machineId, launcher ->
-                                    controller.startQuickAgentSession(
-                                        machineId = machineId,
-                                        agent = launcher.agentType,
-                                        launcherName = launcher.name,
-                                        expectedHubGen = hubGen,
-                                    )
-                                },
-                                onOpenConnectionSettings = controller::openManualPairingSettings,
-                                onRefreshArchivedSessions = { controller.refreshArchivedAgentSessions() },
-                                onRestoreArchivedSession = controller::restoreArchivedAgentSession,
-                            )
+                            MainContentSlot.Agents -> SpatialInterface {
+                                AgentsPane(
+                                    state = state,
+                                    onSelectFilter = controller::selectAgentFilter,
+                                    onInspectSession = { key ->
+                                        controller.openAgentInSubwindow(key, state.initialAgentTab(key), expectedHubGen = hubGen)
+                                    },
+                                    onPopOutSession = { key ->
+                                        controller.popOutAgentWindow(context, key, expectedHubGen = hubGen)
+                                    },
+                                    onOpenRemoteScreen = { machine ->
+                                        controller.openRemoteScreenWindow(context, machine, expectedHubGen = hubGen)
+                                    },
+                                    loadLaunchers = controller::quickAgentLaunchers,
+                                    onStartQuickAgent = { machineId, launcher ->
+                                        controller.startQuickAgentSession(
+                                            machineId = machineId,
+                                            agent = launcher.agentType,
+                                            launcherName = launcher.name,
+                                            expectedHubGen = hubGen,
+                                        )
+                                    },
+                                    onOpenConnectionSettings = controller::openManualPairingSettings,
+                                    onRefreshArchivedSessions = { controller.refreshArchivedAgentSessions() },
+                                    onRestoreArchivedSession = controller::restoreArchivedAgentSession,
+                                )
+                            }
                         }
                     }
                 }

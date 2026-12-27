@@ -657,6 +657,7 @@ private fun AboutAndSpatialCard(
                     onClick = onLaunchSystemQr,
                     size = ButtonDefaults.Regular,
                     modifier = Modifier.spatialHitTarget(),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.controlFill, contentColor = palette.primaryInk),
                     leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_qr) },
                 ) {
                     Text(text = stringResource(R.string.spacepro_settings_hooks_launch_qr), style = spatialBodyStyle(), maxLines = 1)

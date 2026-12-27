@@ -4285,7 +4285,9 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 
 For people reading Assistant across a wide field of view, center the transcript and editor on the same reading
 column. Reuse the launcher mark at entry. On an empty account, explain how to start the first chat from the sidebar and allow
-people to reveal it from focus mode. Show local Sending, hub-confirmed Processing, queued custody and delivery separately. Keep intermediate
+people to reveal it from focus mode. On very large text settings, use the Android 1.35 scale cap for the sidebar,
+window title, Agent list and conversation controls. The message body and editor keep the chosen reading size.
+Show local Sending, hub-confirmed Processing, queued custody and delivery separately. Keep intermediate
 steps behind one disclosure and fetch saved details only on request. The header stays reachable while the opened
 body scrolls. Expanding in one window leaves the other windows alone.
 
