@@ -366,6 +366,32 @@ func TestEventEndTimeZonePrecedenceAndCrossAbbrevInference(t *testing.T) {
 		}
 	})
 
+	t.Run("matching header IANA zone and matching start abbrev disambiguate Manila PST (+08:00)", func(t *testing.T) {
+		manilaStart := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC) // 2026-12-21 09:00 PST (Asia/Manila, +08:00)
+		want := time.Date(2026, 12, 21, 2, 30, 0, 0, time.UTC)
+		cases := []struct {
+			name    string
+			content string
+		}{
+			{
+				name:    "with Asia/Manila header IANA zone",
+				content: "Start: 2026-12-21 09:00 PST (Asia/Manila)\nEnd: 2026-12-21 10:30 PST",
+			},
+			{
+				name:    "without IANA zone inferred from matching Start PST",
+				content: "Start: 2026-12-21 09:00 PST\nEnd: 2026-12-21 10:30 PST",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				it := &Item{Kind: KindEvent, ID: "ev-manila-pst", Title: "Manila sync", At: manilaStart, Content: tc.content}
+				if got := it.EffectiveEndAt(la); !got.Equal(want) {
+					t.Fatalf("EffectiveEndAt() = %v, want %v", got, want)
+				}
+			})
+		}
+	})
+
 	t.Run("zoneless End still inherits header IANA zone from Start", func(t *testing.T) {
 		it := &Item{
 			Kind:    KindEvent,

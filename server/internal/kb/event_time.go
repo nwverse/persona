@@ -363,11 +363,6 @@ func parseEventTimestamp(raw string, headerLoc *time.Location, startAt time.Time
 			}
 		}
 		if abbrev != "" {
-			if off, known := eventZoneAbbrevs[abbrev]; known {
-				if t, err := time.ParseInLocation(layout, base, time.FixedZone(abbrev, off)); err == nil {
-					return t, "", true
-				}
-			}
 			if headerLoc != nil {
 				if t, err := time.ParseInLocation(layout, base, headerLoc); err == nil {
 					if zname, _ := t.Zone(); zname == abbrev {
@@ -380,6 +375,11 @@ func parseEventTimestamp(raw string, headerLoc *time.Location, startAt time.Time
 					if t, err := time.ParseInLocation(layout, base, inferred); err == nil {
 						return t, "", true
 					}
+				}
+			}
+			if off, known := eventZoneAbbrevs[abbrev]; known {
+				if t, err := time.ParseInLocation(layout, base, time.FixedZone(abbrev, off)); err == nil {
+					return t, "", true
 				}
 			}
 			return time.Time{}, "", false
