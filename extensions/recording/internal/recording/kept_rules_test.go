@@ -93,16 +93,20 @@ func TestARenameSaysTheNameInEffect(t *testing.T) {
 
 // A knowledge base the owner made read-only or switched off is said so on every route: the phone stops sending to it,
 // where it would try again after a failure that passes.
+// The answers are what the host's writeRecordingKBDocError writes (TestTheBridgeSaysWhatTheOwnerSet there), and what it
+// wrote before it had the codes: the same for a read-only knowledge base as for a disk that failed.
 func TestTheOwnersKnowledgeSettingIsNotAFailure(t *testing.T) {
 	for name, tc := range map[string]struct {
-		host   [2]string
+		host   kbAnswer
+		old    bool
 		status int
 		code   string
 	}{
-		"read-only":                   {[2]string{"kb_read_only", "knowledge base is read-only"}, http.StatusForbidden, "kb_read_only"},
-		"read-only, of an older host": {[2]string{string(kbdoc.CodeUnavailable), "knowledge base is read-only or unavailable"}, http.StatusForbidden, "kb_read_only"},
-		"off":                         {[2]string{"kb_disabled", "knowledge base is off"}, http.StatusServiceUnavailable, "kb_disabled"},
-		"out of reach":                {[2]string{string(kbdoc.CodeUnavailable), "knowledge base is unavailable"}, http.StatusServiceUnavailable, "kb_unavailable"},
+		"read-only":                   {kbAnswer{403, `{"error":"kb_read_only","message":"knowledge base is read-only"}`, true}, false, http.StatusForbidden, "kb_read_only"},
+		"off":                         {kbAnswer{503, `{"error":"kb_disabled","message":"knowledge base is off"}`, false}, false, http.StatusServiceUnavailable, "kb_disabled"},
+		"out of reach":                {kbAnswer{503, `{"error":"kb_unavailable","message":"knowledge base is unavailable"}`, false}, false, http.StatusServiceUnavailable, "kb_unavailable"},
+		"an older host, read-only":    {kbAnswer{503, `{"error":"kb_unavailable","message":"knowledge base is read-only or unavailable"}`, true}, true, http.StatusServiceUnavailable, "kb_unavailable"},
+		"an older host, out of reach": {kbAnswer{503, `{"error":"kb_unavailable","message":"knowledge base is read-only or unavailable"}`, false}, true, http.StatusServiceUnavailable, "kb_unavailable"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			host := newCaptureHost(t)
@@ -119,7 +123,7 @@ func TestTheOwnersKnowledgeSettingIsNotAFailure(t *testing.T) {
 			send(t, app.api, http.MethodPost, recordingAPIPrefix+"/"+liveMeeting+"/photos",
 				map[string]any{"id": "a0000000-0000-4000-8000-000000000002", "at": 3, "mime": "image/jpeg", "data": raw.Bytes()})
 			host.mu.Lock()
-			host.ownerSet = tc.host
+			host.kbAnswer = tc.host
 			host.mu.Unlock()
 			for _, r := range [][3]string{
 				{http.MethodPut, "", `{"revision":2,"started_at":"2026-12-01T10:00:00Z","device":"phone","kind":"meeting"}`},
@@ -129,10 +133,16 @@ func TestTheOwnersKnowledgeSettingIsNotAFailure(t *testing.T) {
 				{http.MethodPost, "/ask", `{"id":"a0000000-0000-4000-8000-000000000001","question":"Why?"}`},
 				{http.MethodPut, "/private", `{"private":true}`},
 			} {
+				if tc.old && (r[1] == "/live" || r[1] == "/ask") {
+					continue // docwriter's live log still goes by an older host's words
+				}
 				wantAnswer(t, app, r[0], liveMeeting+r[1], r[2], tc.status, tc.code)
 			}
 			wantAnswer(t, app, http.MethodPost, day+"/segments", `{"base":1,"revision":2,"from":0,"segments":[{"start":1,"end":2,"text":"x"}]}`, tc.status, tc.code)
-			if tc.code == "kb_read_only" {
+			if !tc.old {
+				wantAnswer(t, app, http.MethodPost, day+"/audio/complete", nil, tc.status, tc.code)
+			}
+			if tc.host.reads {
 				wantAnswer(t, app, http.MethodGet, liveMeeting+"/live", nil, http.StatusOK, "")
 			}
 		})

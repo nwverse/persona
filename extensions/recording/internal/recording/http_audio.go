@@ -93,6 +93,8 @@ func writeDayAudioError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusGone, "expired", "recording has expired")
 	case "kb_read_only":
 		writeAPIError(w, http.StatusForbidden, "kb_read_only", "knowledge base is read-only")
+	case "kb_disabled":
+		writeAPIError(w, http.StatusServiceUnavailable, "kb_disabled", "the knowledge base is off")
 	default:
 		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "day-audio state is unavailable")
 	}
