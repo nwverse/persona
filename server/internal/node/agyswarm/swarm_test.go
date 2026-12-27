@@ -585,3 +585,38 @@ func TestRapidHasConversationRejectsInvalidIDs(t *testing.T) {
 		}
 	})
 }
+
+func TestRapidScanGateDeterministicTieEviction(t *testing.T) {
+	root := t.TempDir()
+	rapid.Check(t, func(rt *rapid.T) {
+		basePID := rapid.IntRange(100, 900).Draw(rt, "basePID")
+		t0 := time.Unix(1_700_000_000, 0)
+		var gate agyswarm.ScanGate
+		var mu sync.Mutex
+		var extra []string
+		// Fill all 64 slots at identical timestamp t0 with same-width keys "runtime-pid:DDD".
+		for i := 0; i < 64; i++ {
+			gate.ScanPID(&mu, &extra, root, basePID+i, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
+		}
+		// Pick the lexicographically smallest key among the 64 inserted PIDs.
+		smallestPID := basePID
+		smallestKey := fmt.Sprintf("runtime-pid:%d", basePID)
+		for i := 1; i < 64; i++ {
+			k := fmt.Sprintf("runtime-pid:%d", basePID+i)
+			if k < smallestKey {
+				smallestKey = k
+				smallestPID = basePID + i
+			}
+		}
+		// Insert a 65th PID at t0: must evict smallestKey deterministically and keep the next entry.
+		gate.ScanPID(&mu, &extra, root, basePID+64, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
+		evictedCalled := false
+		gate.ScanPID(&mu, &extra, root, smallestPID, func() time.Time { return t0.Add(time.Second) }, time.Minute, func(int) string {
+			evictedCalled = true
+			return ""
+		})
+		if !evictedCalled {
+			rt.Fatalf("expected %s to be deterministically evicted on tied timestamps", smallestKey)
+		}
+	})
+}
