@@ -113,7 +113,7 @@ func (h *Hub) routes() http.Handler {
 
 func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	if h.upd != nil {
-		updateprogram.RegisterRoutes(api, h.upd.routesDeps())
+		updateprogram.RegisterRoutes(api, h.upd.RoutesDeps())
 	}
 	api.HandleFunc("GET /api/v1/hub/errors/summary", h.hubErrorSummary)
 	api.HandleFunc("GET /api/v1/hub/traces", h.hubTraces)
@@ -795,14 +795,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 			params[k] = atoi(v)
 		}
 	}
-	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
-		params["after_seq"] = atoi(q.Get("after_seq"))
-	}
-	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background", "timeline_meta"} {
-		if q.Get(key) == "1" {
-			params[key] = true
-		}
-	}
+	sessioncache.ApplyItemsRPCParams(params, q)
 	if classes := q.Get("fold_classes"); classes != "" {
 		params["fold_classes"] = classes
 	}
@@ -1435,7 +1428,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		opID = replay.opID
 	}
 	canHold := replay == nil && !handoff && p.ResumeSessionID == "" && opID != "" &&
-		clientOpUUID.MatchString(opID) && personSent(r.Context()) && h.requestWants(r, proto.FeatureAgentStartHold)
+		clientop.IsUUID(opID) && personSent(r.Context()) && h.requestWants(r, proto.FeatureAgentStartHold)
 	if canHold && !m.isConnected() && h.tryHoldStart(r.Context(), w, r, m, orig, opID, true) {
 		return
 	}

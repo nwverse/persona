@@ -17,6 +17,7 @@ import { Relationships } from "./Relationships";
 import { RecordingReadOnlyDetail } from "./RecordingReadOnlyDetail";
 import { TopicPoints } from "./TopicPoints";
 import { ProjectLessons, ProjectLessonsView, projectLessonsDeps } from "./ProjectLessons";
+import { ProjectMemory, ProjectMemoryView, projectMemoryDeps } from "./ProjectMemory";
 import { ago, sessionPreview, sessionTitle, shortPath, stateOf, tabLabel } from "../../lib/format";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import {
@@ -64,7 +65,7 @@ import {
   subscribeRecordingDeleteCommitted,
   useRecordingDeleteVersion,
 } from "./recording-delete";
-import { askPersona } from "../../lib/outbox";
+import { askPersona } from "../../lib/outbox-ask";
 import { openNewAgent } from "../../lib/new-agent";
 import { DayDialog, MessageView, MomentDialog, TagEditor } from "./KBDialogs";
 import { ErrorBox } from "./KBList";
@@ -106,6 +107,8 @@ type EntryDetailProps = {
   query?: string;
   reloadKey: number;
   onToggleSidebar: () => void;
+  listCollapsed?: boolean;
+  onToggleList?: () => void;
   onBack: () => void;
   onOpen: (e: KBEntry) => void;
   onSaved: () => void;
@@ -125,11 +128,17 @@ export function EntryDetail(props: EntryDetailProps) {
   return <OwnedEntryDetail key={JSON.stringify([props.kind, props.id, owner, manager])} {...props} owner={owner} manager={manager} />;
 }
 
-function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack, onOpen, onSaved, owner, manager }: EntryDetailProps & { owner: string; manager: string }) {
+function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleList, onToggleSidebar, onBack, onOpen, onSaved, owner, manager }: EntryDetailProps & { owner: string; manager: string }) {
   const pilot = useProjectWorkspace() && kind === "projects";
   const tabId = useId();
   type Page = "overview" | "workspace" | "activity" | "related";
   const [tab, setTab] = useState<Page>("overview");
+  const listToggle = pilot && onToggleList && (
+    <span className="hidden @3xl:inline-flex">
+      <IconButton icon="sidebar" label={t(listCollapsed ? "knowledge-kbdetail.show_list" : "knowledge-kbdetail.hide_list")}
+        pressed={!listCollapsed} onClick={onToggleList} />
+    </span>
+  );
   // Keep editors mounted so a tab switch never discards an unsaved fact or relationship.
   const panel = (id: Page, children: ReactNode) => pilot
     ? <TabPanel idBase={tabId} id={id} hidden={tab !== id}><div className="flex flex-col gap-6">{children}</div></TabPanel>
@@ -212,6 +221,27 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack,
   useEffect(() => (failed ? onHubEvent("hello", () => setRetry((x) => x + 1)) : undefined), [failed]);
   const d = resp?.detail;
   const workspace = useProjectDesks(pilot && d ? id : "", auth, current);
+  // Project memory (#33599): the effective outcome/decision/pitfall records the owner can retire. The section
+  // reads itself and stays hidden on a hub without the route (404/405/501).
+  const projectCanonicalId = useRef(id);
+  projectCanonicalId.current = d?.id ?? id;
+  const memoryDeps = useMemo(() => {
+    const deps = projectMemoryDeps(id, auth, { canonicalId: () => projectCanonicalId.current });
+    if (pilot) deps.renderView = (props) => (
+      props.records.length > 0
+      || props.phase === "error"
+      // Retiring the last record empties the optimistic list; keep the disclosure and its confirm dialog mounted until
+      // the DELETE settles, so the busy state stays visible and a failure can roll back in place.
+      || props.retiring !== null
+      || props.retireBusy
+    ) ? (
+      <DisclosureSection header={t("knowledge-kbdetail.memory")} lazy chevron="end"
+        headerClassName="flex w-full items-center justify-between py-2 text-sm font-medium text-ink-2 hover:text-ink">
+        <ProjectMemoryView {...props} />
+      </DisclosureSection>
+    ) : null;
+    return deps;
+  }, [id, auth, pilot]);
 
   // Refresh projects, entries linking the deleted recording, or a reopened deleted recording once committed on the hub.
   useEffect(() => subscribeRecordingDeleteCommitted((event) => {
@@ -278,6 +308,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack,
       <div className="flex min-h-0 flex-1 flex-col">
         <header className="flex h-14 shrink-0 items-center gap-1.5 border-b border-line px-3 sm:px-4">
           <IconButton icon="sidebar" label={t("knowledge-kbdetail.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+          {listToggle}
           <IconButton icon="chevronLeft" label={t("knowledge-kbdetail.back")} onClick={onBack} className="@3xl:hidden" />
           <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink-2">{isKind(kind) ? kindTitle(kind) : t("app.title_kb")}</span>
         </header>
@@ -302,6 +333,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack,
       <div className="flex min-h-0 flex-1 flex-col">
         <header className="flex h-14 shrink-0 items-center gap-1.5 border-b border-line px-3 sm:px-4">
           <IconButton icon="sidebar" label={t("knowledge-kbdetail.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
+          {listToggle}
           <IconButton icon="chevronLeft" label={t("knowledge-kbdetail.back")} onClick={onBack} className="@3xl:hidden" />
           <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink-2">{kindTitle(kind)}</span>
           {pilot && d && <RenameProject project={id} name={e.name} auth={auth} current={current} onSaved={onSaved} />}
@@ -385,7 +417,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack,
             )}
 
             {d && (
-              <div className="mt-7 flex flex-col gap-6" style={{ animation: "fade-in 200ms ease-out both" }}>
+              <div className={cx("flex flex-col gap-6", pilot ? "mt-4" : "mt-7")} style={{ animation: "fade-in 200ms ease-out both" }}>
                 {parts.lead}
                 {facts && (
                   <section>
@@ -429,7 +461,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack,
                 )}
 
                 {!pilot && participants}
-                {pilot && panel("workspace", <ProjectWorkspace workspace={workspace} current={current} expanded />)}
+                {pilot && panel("workspace", tab === "workspace" && <ProjectWorkspace workspace={workspace} current={current} expanded />)}
                 {panel("activity", <>
                 {pilot && !log.length && <p className="text-sm text-ink-2">{t("knowledge-kbdetail.no_activity")}</p>}
                 {log.length > 0 && (
@@ -467,9 +499,10 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, onToggleSidebar, onBack,
                 )}
 
                 {d.kind === "projects" && <ProjectLessons key={id} deps={lessonsDeps} current={current} />}
+                {d.kind === "projects" && <ProjectMemory key={`${id}-memory`} deps={memoryDeps} current={current} />}
                 </>)}
                 {panel("overview", <>
-                {pilot && <ProjectWorkspace workspace={workspace} current={current} expanded={false} />}
+                {pilot && tab === "overview" && <ProjectWorkspace workspace={workspace} current={current} expanded={false} />}
                 {pilot && prof && (
                   <DisclosureSection header={t("knowledge-kbdetail.profile")} chevron="end" lazy
                     headerClassName="flex w-full items-center justify-between py-2 text-sm font-medium text-ink">

@@ -293,11 +293,10 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			head := r.st.Queue[old][0]
 			deferOcc = goneCardOccurrence{sampled: true, card: head.Card, at: head.At, routed: head.CardRouted, createdAt: head.CardCreatedAt}
 			if head.Card != "" && head.CardCreatedAt.IsZero() {
-				s.fleet.mu.Lock() // r.mu -> fleet.mu, the order drainHeldRelays already uses
-				if p := s.fleet.interactions[head.Card]; p != nil {
-					deferOcc.createdAt = p.ix.CreatedAt
+				// r.mu -> fleet.mu, the order drainHeldRelays already uses
+				if v, ok := s.fleet.cardView(head.Card); ok {
+					deferOcc.createdAt = v.Ix().CreatedAt
 				}
-				s.fleet.mu.Unlock()
 			}
 		}
 	}
@@ -635,7 +634,7 @@ func (s *Service) backgroundReviewerAvailable(ctx context.Context, cfg Settings,
 	if ownershipReviewProbeHook != nil {
 		ownershipReviewProbeHook()
 	}
-	if id == "" || id == cfg.Main || s.isArchived(id) {
+	if id == "" || id == cfg.Main || s.archive().Has(id) {
 		return false
 	}
 	if !s.backgroundOn(cfg) || slices.Contains(s.background.backgroundRetiredIDs(), id) {

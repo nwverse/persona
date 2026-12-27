@@ -106,7 +106,7 @@ describe("the single-Agent header menu", () => {
     openAgentMore();
     const children = labels().slice(top.length);
     expect(children).toEqual([
-      t("chat-chatview.share"), t("chat-chatview.export"), t("chat-chatview.files"), "Git", t("chat-chatview.link_todo"),
+      t("chat-chatview.share"), t("chat-chatview.export"), t("chat-chatview.files"), "Git", t("chat-chatview.locate_in_sidebar"), t("chat-chatview.link_todo"),
       t("chat-chatview.mute"), t("chat-chatview.session_info"), t("chat-chatview.copy_session_id"),
       t("chat-chatview.copy_folder"), t("chat-chatview.copy_resume_command"), t("chat-chatview.delete_chat"),
     ]);
@@ -245,9 +245,9 @@ describe("conversation tasks in the header", () => {
     expect(getPanel()).toMatchObject({ kind: "conversation-tasks", mid: "hub", sid: "c1" });
   });
 
-  it("folds the unloaded conversation's entry at 639 px in a desktop window", async () => {
-    media.phone = false;
-    media.headerWidth = 639;
+  it("folds the unloaded conversation's entry on a phone viewport while keeping desktop regular when a column narrows below 640 px", async () => {
+    media.phone = true;
+    media.headerWidth = 390;
     chooseManager(TASK_MANAGER);
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await flush();
@@ -257,6 +257,15 @@ describe("conversation tasks in the header", () => {
     act(() => tasksRow()!.click());
     await flush();
     expect(getPanel()).toEqual({ kind: "conversation-tasks", manager: TASK_MANAGER, mid: "mac", sid: "s1" });
+
+    // A narrow desktop chat column (e.g. side panel or split view open) stays in web:regular instead of flipping to phone.
+    act(() => { closePanel(); root.unmount(); });
+    root = createRoot(host);
+    media.phone = false;
+    media.headerWidth = 639;
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+    expect(tasksButton()).not.toBeNull();
   });
 
   it("offers only the toolbar button at 640 px before the session is loaded", async () => {

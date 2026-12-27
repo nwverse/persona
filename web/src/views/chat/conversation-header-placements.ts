@@ -5,8 +5,9 @@ import { onDemand } from "../../lib/on-demand";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
-import { releasedConversationHeaderSpec } from "../../lib/ui-placements-released";
+import { releasedConversationHeaderSpec } from "../ui-placements-released";
 import {
+  asReleasedBy,
   findResolvedRegion,
   resolveRegionPlacements,
   type ResolvedUIPlacementRegion,
@@ -129,11 +130,15 @@ function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFac
     case CONVERSATION_TASKS:
       return bundledConversationTasks(formFactor);
     case CONVERSATION_FILES:
-      return formFactor === "compact" ? "more" : "pinned";
     case CONVERSATION_LOCATE_IN_SIDEBAR:
+      return formFactor === "compact" ? "more" : "pinned";
     case CONVERSATION_SESSION_OVERVIEW:
-    case CONVERSATION_NEW_CHAT:
       return "pinned";
+    // A wide window has another way to each of these: the sidebar, the composer's branch and the session details.
+    case CONVERSATION_NEW_CHAT:
+    case CONVERSATION_GIT:
+    case CONVERSATION_COPY_SESSION_ID:
+      return formFactor === "compact" ? "more" : "hidden";
     case CONVERSATION_SHARE:
     case CONVERSATION_FIND:
     case CONVERSATION_KNOWLEDGE:
@@ -148,9 +153,7 @@ function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFac
     case CONVERSATION_NEW_MAIN:
     case CONVERSATION_PIN:
     case CONVERSATION_MUTE:
-    case CONVERSATION_GIT:
     case CONVERSATION_REVIEW_CHANGES:
-    case CONVERSATION_COPY_SESSION_ID:
     case CONVERSATION_DELETE:
     case CONVERSATION_MOVE_DIRECTION:
     case CONVERSATION_BACKGROUND_ACTIVITY:
@@ -198,6 +201,8 @@ export interface ChatHeaderAction extends HeaderMenuTrigger {
   attentionDot?: { title?: string; terminalWaits?: boolean };
   className?: string;
   overviewTrigger?: boolean;
+  /** Offered only at times: outside the toolbar's limit, so it never pushes a pinned button into More. */
+  transient?: boolean;
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
@@ -228,6 +233,8 @@ export interface ChatHeaderOfferedAction extends HeaderMenuTrigger {
   attentionDot?: { title?: string; terminalWaits?: boolean };
   className?: string;
   overviewTrigger?: boolean;
+  /** Offered only at times: outside the toolbar's limit, so it never pushes a pinned button into More. */
+  transient?: boolean;
   ariaDescription?: string;
   ariaControls?: string;
   badgeCount?: number;
@@ -246,6 +253,8 @@ export interface ProjectedHeaderFormFactor {
   entries: ProjectedHeaderEntry[];
   limit?: number;
   resolved?: ResolvedUIPlacementRegion;
+  /** What an older hub releases, when `entries` are not its final answer. */
+  released?: ResolvedUIPlacementRegion;
 }
 
 export type ProjectedConversationHeader = Record<UIPlacementFormFactor, ProjectedHeaderFormFactor>;
@@ -343,7 +352,7 @@ function toHeaderAction({ id, variant: _variant, ...action }: ChatHeaderOfferedA
 }
 
 export function resolveConversationHeaderPlacements(
-  logicalWidth: number,
+  widthOrFormFactor: number | UIPlacementFormFactor,
   offered: readonly ChatHeaderOfferedAction[],
   projected?: ProjectedConversationHeader,
 ): {
@@ -355,8 +364,10 @@ export function resolveConversationHeaderPlacements(
   /** Placement IDs explicitly projected or bundled as hidden (omitted from both toolbar and More). */
   hiddenIds: ReadonlySet<PlacementID>;
 } {
-  // Keep the original 640 px breakpoint on the header's layout box.
-  const compact = logicalWidth > 0 && logicalWidth < 640;
+  // Keep the 640 px breakpoint when a numeric width is passed directly; live hosts pass their viewport form factor.
+  const compact = typeof widthOrFormFactor === "string"
+    ? widthOrFormFactor === "compact"
+    : widthOrFormFactor > 0 && widthOrFormFactor < 640;
   const formFactor: UIPlacementFormFactor = compact ? "compact" : "regular";
   const offeredById = new Map<PlacementID, ChatHeaderAction>();
   for (const item of offered) {
@@ -365,17 +376,20 @@ export function resolveConversationHeaderPlacements(
     offeredById.set(item.id, toHeaderAction(item));
   }
   const bucket = projected?.[formFactor];
-  const applied = resolveRegionPlacements(
+  const resolve = (limit?: number) => resolveRegionPlacements(
     undefined,
     formFactor,
-    releasedConversationHeaderSpec(BUNDLED_HEADER_ORDER, bundledHeaderVisibility, formFactor),
+    asReleasedBy(releasedConversationHeaderSpec(BUNDLED_HEADER_ORDER, bundledHeaderVisibility, formFactor), bucket?.released),
     {
-      resolvedRegion: bucket?.resolved,
-      bucket: bucket ? { region_id: region, entries: bucket.entries, limit: bucket.limit } : undefined,
+      resolvedRegion: bucket?.resolved && limit !== undefined ? { ...bucket.resolved, limit } : bucket?.resolved,
+      bucket: bucket ? { region_id: region, entries: bucket.entries, limit: limit ?? bucket.limit } : undefined,
       entriesPreFiltered: true,
       isAvailable: (id) => offeredById.has(id),
     },
   );
+  let applied = resolve();
+  const transient = [...offeredById].filter(([id, action]) => action.transient && applied.byId.get(id)?.visibility === "pinned").length;
+  if (transient && applied.limit) applied = resolve(applied.limit + transient);
 
   const toolbar: ChatHeaderAction[] = applied.pinned.map((id) => {
     const action = offeredById.get(id)!;

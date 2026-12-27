@@ -31,6 +31,7 @@ import { resetSourceConversationsForTest } from "../../lib/messaging-sources";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset as resetStore } from "../../lib/store";
 import { NotificationsPage } from "./NotificationsPage";
+import { Toasts } from "../../ui/atoms";
 import { SettingsAdvancedReveal } from "../settings/SettingsParts";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
@@ -256,19 +257,20 @@ describe("Settings v2 NotificationsPage", () => {
     await act(async () => vi.dynamicImportSettled());
     await flush();
 
-    // Exactly 4 titled cards, zero untitled cards, zero outer footers.
+    // Exactly 5 titled cards, zero untitled cards, zero outer footers.
     const groups = [...host.querySelectorAll<HTMLElement>("[data-group]")];
-    expect(groups).toHaveLength(4);
+    expect(groups).toHaveLength(5);
     const titles = groups.map((g) => g.querySelector("[data-group-title]")?.textContent?.trim());
     expect(titles).toEqual([
       "Browser & Offline",
       "Sound & Quiet Hours",
       "Agent Alerts",
+      "Unread",
       "Message Sources",
     ]);
     expect(host.querySelectorAll("[data-group-footer]")).toHaveLength(0);
 
-    // SSOT right-rail TOC aligns 1:1 with the 4 cards.
+    // SSOT right-rail TOC aligns 1:1 with the 5 cards.
     const rail = host.querySelector('[data-settings-toc="rail"]');
     expect(rail).not.toBeNull();
     const tocItems = [...rail!.querySelectorAll("button")].map((b) => b.textContent?.trim());
@@ -367,6 +369,110 @@ describe("Settings v2 NotificationsPage", () => {
     expect(feishuSwitch.getAttribute("aria-checked")).toBe("true");
     await act(async () => feishuSwitch.click());
     expect(feishuSwitch.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("shows a retryable failure for messaging sources instead of the empty state when discovery fails", async () => {
+    let messagingFails = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.includes("/devices/") && url.includes("/prefs")) {
+          return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
+        }
+        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/assistant/urgent-call")) {
+          return json({ can_write: true, settings: { ring_computers: false } });
+        }
+        if (url.includes("/api/v1/messaging")) {
+          if (messagingFails) return json({ error: "gateway timeout" }, 502);
+          return json({
+            sources: [{ id: "feishu", name: "Feishu", capabilities: ["read", "send"] }],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    await renderNotifications();
+
+    const messagesGroup = host.querySelector<HTMLElement>('[data-settings-group="messages-sources"]')!;
+    expect(messagesGroup.textContent).toContain(t("settings-messages.sources_load_failed"));
+    expect(messagesGroup.textContent).not.toContain(t("settings-messages.sources_empty"));
+
+    messagingFails = false;
+    const retry = [...messagesGroup.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(t("settings-messages.sources_retry")),
+    )!;
+    expect(retry).toBeDefined();
+    await act(async () => retry.click());
+    await flush();
+
+    expect(host.querySelector('[data-messaging-source="feishu"]')).not.toBeNull();
+    expect(messagesGroup.textContent).not.toContain(t("settings-messages.sources_load_failed"));
+  });
+
+  it("rolls back the urgent-computers switch and shows a plain-language error when the save fails", async () => {
+    let resolvePut!: (response: Response) => void;
+    const putResponse = new Promise<Response>((resolve) => {
+      resolvePut = resolve;
+    });
+    const puts: { url: string; body: unknown }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const method = init?.method ?? "GET";
+        if (url.includes("/devices/") && url.includes("/prefs")) {
+          return json({ input: true, done: "long", quiet: { enabled: false, start: "23:00", end: "07:00" } });
+        }
+        if (url.includes("/push/ln-mode")) return json({ enabled: false });
+        if (url.includes("/assistant/urgent-call")) {
+          if (method === "PUT") {
+            puts.push({ url, body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body });
+            return putResponse;
+          }
+          return json({ can_write: true, settings: { ring_computers: false } });
+        }
+        if (url.includes("/api/v1/messaging")) return json({ sources: [] });
+        return json({});
+      }),
+    );
+
+    history.replaceState(null, "", "/settings?tab=notifications");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <>
+            <SettingsV2Shell onToggleSidebar={() => {}} />
+            <Toasts />
+          </>
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    await expandSoundQuiet();
+
+    const urgentSwitch = host.querySelector<HTMLButtonElement>(
+      '[data-settings-row="notify-urgent-computers"] [role="switch"]',
+    )!;
+    expect(urgentSwitch.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => urgentSwitch.click());
+    // Optimistic move while the request is in flight; the control is locked against a second toggle.
+    expect(urgentSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(urgentSwitch.disabled).toBe(true);
+    expect(puts.at(-1)?.body).toEqual(expect.objectContaining({ ring_computers: true }));
+
+    await act(async () => resolvePut(json({ error: "internal" }, 500)));
+    await flush();
+
+    // Failed save rolls the switch back and tells the user in plain language (no HTTP code).
+    expect(urgentSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(urgentSwitch.disabled).toBe(false);
+    expect(document.body.textContent).toContain("Couldn't save");
+    expect(document.body.textContent).not.toContain("HTTP 500");
   });
 
   it.each([
@@ -841,13 +947,14 @@ describe("Settings v2 NotificationsPage", () => {
     expect(extGroup).not.toBeNull();
     expect(extGroup.querySelector<HTMLElement>(":scope > .rounded-card")?.style.boxShadow).toContain("var(--accent)");
 
-    // 1:1 right-rail TOC includes Extension alerts alongside the 4 base cards
+    // 1:1 right-rail TOC includes Extension alerts alongside the 5 base cards
     const rail = host.querySelector('[data-settings-toc="rail"]')!;
     const tocItems = [...rail.querySelectorAll("button")].map((b) => b.textContent?.trim());
     expect(tocItems).toEqual([
       t("settings-v2.section_notify_browser"),
       t("settings-v2.section_notify_sound_quiet"),
       t("settings-v2.section_notify_agents"),
+      t("settings-manualread.group"),
       t("settings-notifications.extension_alerts_title"),
       t("settings-v2.section_notify_messages"),
     ]);
@@ -976,13 +1083,14 @@ describe("Settings v2 NotificationsPage", () => {
     const decayGroup = host.querySelector<HTMLElement>('[data-settings-group="attention-decay"]')!;
     expect(decayGroup).not.toBeNull();
 
-    // 1:1 right-rail TOC includes Auto-quiet reminders alongside the 4 base cards
+    // 1:1 right-rail TOC includes Auto-quiet reminders alongside the 5 base cards
     const rail = host.querySelector('[data-settings-toc="rail"]')!;
     const tocItems = [...rail.querySelectorAll("button")].map((b) => b.textContent?.trim());
     expect(tocItems).toEqual([
       t("settings-v2.section_notify_browser"),
       t("settings-v2.section_notify_sound_quiet"),
       t("settings-v2.section_notify_agents"),
+      t("settings-manualread.group"),
       t("settings-notifications.decay_title"),
       t("settings-v2.section_notify_messages"),
     ]);

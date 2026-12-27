@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +30,10 @@ const (
 	captureTokenEnv     = "PERSONA_RECORDING_CAPTURE_TOKEN"
 	recordingAPIPrefix  = "/api/v1/recordings"
 	authorizationScheme = "Bearer "
+
+	// The reasons the host gives a drain after which it stops this process.
+	drainRestart  = "restart"
+	drainShutdown = "manager_shutdown"
 )
 
 // Manifest is the embedded extension manifest, shared by both entrypoints.
@@ -64,8 +69,9 @@ func Program() ext.Program {
 					app.maintenance.kick()
 					var ev wire.KBChangedEvent
 					if json.Unmarshal(params, &ev) == nil && ev.Kind == "recordings" && ev.ID != "" {
-						app.queuePhotoForward(ev.ID)
+						app.kickRoom(ev.ID)
 						checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostEventWait)
+						app.stopIfGone(checkCtx, ev.ID) // first: the other waits for the frame a phone is sending
 						app.checkPhoneStopped(checkCtx, ev.ID)
 						cancel()
 					}
@@ -248,6 +254,22 @@ func (g *recordingGateway) drainRPC(ctx context.Context, req wire.DrainParams) (
 			app.capture.BeginQuiesce()
 		}
 		app.gate.beginQuiesce()
+		// The process stops after a restart's or the hub's drain, so nobody's connection is waited for. The phones' go
+		// first: what one sends from here on would be stored and not heard, and it sends it to the next run instead.
+		stopping := req.Reason == drainRestart || req.Reason == drainShutdown
+		// The live jobs end beside the rest, which a socket that stays open holds to the limit.
+		var live sync.WaitGroup
+		live.Go(func() {
+			if stopping {
+				app.dropPhones()
+			}
+			if app.capture != nil {
+				_ = app.capture.EndLiveTranscriptions(ctx) // Drain reports a run that did not end
+				if stopping {
+					app.capture.DropFeeds() // a bot does not send again: what it said until now is stored
+				}
+			}
+		})
 		var backgroundErr, finalErr, maintenanceErr, captureErr error
 		if app.background != nil {
 			backgroundErr = app.background.drain(ctx)
@@ -255,6 +277,7 @@ func (g *recordingGateway) drainRPC(ctx context.Context, req wire.DrainParams) (
 		finalErr = app.final.drain(ctx)
 		maintenanceErr = app.maintenance.drain(ctx)
 		gateErr := app.gate.drain(ctx)
+		live.Wait()
 		if app.capture != nil {
 			captureErr = app.capture.Drain(ctx)
 		}

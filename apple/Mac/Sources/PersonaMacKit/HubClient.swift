@@ -92,9 +92,20 @@ public final class HubClient {
     public var onIncompatibility: ((HubIncompatibility) -> Void)?
     /// Capabilities from the authenticated `hello`; absent features mean an older Hub's legacy routes.
     public private(set) var taskRouteFeatures = HubTaskRouteFeatures()
+    /// Raw capabilities announced by the latest authenticated `hello` or `features_changed` frame.
+    public private(set) var helloFeatures: Set<String> = []
     /// Managers named by the last hello/roster are not needed here; each call may name its own `X-Persona-Manager`.
     public func noteHello(features: [String]) {
+        helloFeatures = Set(features)
         taskRouteFeatures = HubTaskRouteFeatures(features: features)
+    }
+
+    public var supportsSidebarVisibilityV1: Bool {
+        helloFeatures.contains(NavigationSidebarVisibility.v1Feature)
+    }
+
+    public var supportsSidebarVisibilityV2: Bool {
+        helloFeatures.contains(NavigationSidebarVisibility.v2Feature)
     }
 
     public init(
@@ -174,22 +185,62 @@ public final class HubClient {
         case let .failure(error):
             throw error
         case let .plan(plan):
+            if method == .get && plan.path == "/api/v1/todos" && plan.responseShape != .none {
+                return try await legacyDirectory(manager, shape: plan.responseShape)
+            }
+            let answer: (data: Data, response: HTTPURLResponse)
             do {
-                let answer = try await send(try request(method, plan.path, body: body, manager: manager))
-                if plan.requiresOwnerRowsHonor, !HubTodoRoutePolicy.honorsOwnerRows(answer.response) {
-                    guard let fallbackPath = plan.fallbackPath else { throw HubError.badResponse }
-                    let legacy = try await send(try request(.get, fallbackPath, body: nil, manager: manager))
-                    return HubTodoRoutePolicy.convert(legacy.data, shape: plan.fallbackResponseShape)
-                }
-                return HubTodoRoutePolicy.convert(answer.data, shape: plan.responseShape)
+                answer = try await send(try request(method, plan.path, body: body, manager: manager))
             } catch let error as HubError {
-                guard let fallbackPath = plan.fallbackPath, HubTodoRoutePolicy.allowsTwinRetry(error) else {
-                    throw error
+                guard let fallbackPath = plan.fallbackPath, HubTodoRoutePolicy.allowsTwinRetry(error) else { throw error }
+                if method == .get && fallbackPath == "/api/v1/todos" {
+                    return try await legacyDirectory(manager, shape: plan.fallbackResponseShape)
                 }
                 let legacy = try await send(try request(method, fallbackPath, body: body, manager: manager))
                 return HubTodoRoutePolicy.convert(legacy.data, shape: plan.fallbackResponseShape)
             }
+            if plan.requiresOwnerRowsHonor, !HubTodoRoutePolicy.honorsOwnerRows(answer.response) {
+                guard plan.fallbackPath == "/api/v1/todos" else { throw HubError.badResponse }
+                return try await legacyDirectory(manager, shape: plan.fallbackResponseShape)
+            }
+            return HubTodoRoutePolicy.convert(answer.data, shape: plan.responseShape)
         }
+    }
+
+    // The Loom caller speaks Core cursors. Finish a scoped legacy snapshot here
+    // so a legacy cursor can never be replayed against the Core endpoint.
+    private func legacyDirectory(_ manager: String?, shape: HubResponseShape) async throws -> Data {
+        let path = "/api/v1/todos"
+        guard let manager, !manager.isEmpty else {
+            return HubTodoRoutePolicy.convert(try await call(request(.get, path)), shape: shape)
+        }
+        let data: Data
+        do {
+            data = try await call(request(.get, path + "?closed_limit=50", manager: manager))
+        } catch HubError.http(400, "invalid_todo_closed_limit", _) {
+            return HubTodoRoutePolicy.convert(try await call(request(.get, path, manager: manager)), shape: shape)
+        }
+        guard var root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var rows = root["todos"] as? [[String: Any]] else { throw HubError.badResponse }
+        var cursor = root.removeValue(forKey: "closed_next_cursor") as? String
+        var more = root.removeValue(forKey: "closed_has_more") as? Bool == true
+        var ids = Set(rows.compactMap { $0["id"] as? String })
+        var seen = Set<String>()
+        while more || cursor?.isEmpty == false {
+            guard let token = cursor, !token.isEmpty, seen.count < 100, seen.insert(token).inserted else { throw HubError.badResponse }
+            let next = path + "?limit=200&cursor=" + Self.queryValue(token)
+            let body = try await call(request(.get, next, manager: manager))
+            guard let page = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let tail = page["todos"] as? [[String: Any]] else { throw HubError.badResponse }
+            for row in tail {
+                guard let id = row["id"] as? String else { throw HubError.badResponse }
+                if ids.insert(id).inserted { rows.append(row) }
+            }
+            cursor = page["next_cursor"] as? String
+            more = page["has_more"] as? Bool == true
+        }
+        root["todos"] = rows
+        return HubTodoRoutePolicy.convert(try JSONSerialization.data(withJSONObject: root), shape: shape)
     }
 
     private func call(_ request: URLRequest) async throws -> Data {
@@ -218,19 +269,96 @@ public final class HubClient {
 
     public func get(_ path: String, manager: String? = nil) async throws -> Data { try await call(.get, path, manager: manager) }
 
+    public struct SidebarVisibilityState: Equatable, Sendable {
+        public let omitted: [String]
+        public let enabled: [String]
+
+        public init(omitted: [String] = [], enabled: [String] = []) {
+            self.omitted = omitted
+            self.enabled = enabled
+        }
+    }
+
     public func sidebarOmissions() async throws -> [String] {
+        try await sidebarVisibility().omitted
+    }
+
+    public func sidebarVisibility() async throws -> SidebarVisibilityState {
         let data = try await get("/api/v1/navigation")
         let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
-        return preferences.sidebarOmitted?.map(\.rawValue) ?? []
+        return SidebarVisibilityState(
+            omitted: preferences.sidebarOmitted?.map(\.rawValue) ?? [],
+            enabled: preferences.sidebarEnabled?.map(\.rawValue) ?? []
+        )
+    }
+
+    /// Applies one atomic `PATCH /api/v1/navigation` sidebar visibility edit (`enable_page`, `disable_page`,
+    /// `omit_page`, `restore_page`) without touching `pages`.
+    public func patchSidebarPage(
+        _ op: NavigationClient.SidebarUpdate.Operation,
+        page: String
+    ) async throws -> SidebarVisibilityState {
+        guard let edit = NavigationClient.SidebarUpdate(op, page: NavigationPageID(rawValue: page)) else {
+            throw HubError.badResponse
+        }
+        let body = try JSON.encoder.encode(edit)
+        let data = try await call(.patch, "/api/v1/navigation", body: body)
+        let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
+        return SidebarVisibilityState(
+            omitted: preferences.sidebarOmitted?.map(\.rawValue) ?? [],
+            enabled: preferences.sidebarEnabled?.map(\.rawValue) ?? []
+        )
+    }
+
+    /// Resets sidebar visibility via `PUT /api/v1/navigation {"sidebar_enabled": [], "sidebar_omitted": []}`
+    /// (or only `sidebar_omitted` on v1-only hubs) without touching `pages`.
+    public func resetSidebarVisibility(includeEnabled: Bool) async throws -> SidebarVisibilityState {
+        let update = NavigationClient.SidebarVisibilityUpdate(
+            sidebarEnabled: includeEnabled ? [] : nil,
+            sidebarOmitted: []
+        )
+        let body = try JSON.encoder.encode(update)
+        let data = try await call(.put, "/api/v1/navigation", body: body)
+        let preferences = try JSON.decoder.decode(NavigationPreferences.self, from: data)
+        return SidebarVisibilityState(
+            omitted: preferences.sidebarOmitted?.map(\.rawValue) ?? [],
+            enabled: preferences.sidebarEnabled?.map(\.rawValue) ?? []
+        )
     }
 
     public func placements(_ patch: UIPlacementPatch? = nil, hello: UIPlacementHello? = nil,
                            privateManager: UIPlacementManagerID? = nil) async throws -> Data {
         do {
             let body = try patch.map { try JSON.encoder.encode($0) }
-            let query = hello?.publicView.map { "?view=\($0)" } ?? ""
-            let path = try privateManager.map(UIPlacementHello.privatePath) ?? (UIPlacementHello.path + query)
+            let path: String
+            if let privateManager {
+                path = try UIPlacementHello.privatePath(privateManager)
+            } else {
+                var comps = URLComponents()
+                comps.path = UIPlacementHello.path
+                let items = UIPlacementHello.publicQuery(hello: hello, resolvedHost: .macos, isPatch: patch != nil)
+                    .sorted { $0.key < $1.key }
+                    .map { URLQueryItem(name: $0.key, value: $0.value) }
+                if !items.isEmpty { comps.queryItems = items }
+                guard let built = comps.string else { throw CocoaError(.coderInvalidValue) }
+                path = built
+            }
             return try await call(patch == nil ? .get : .patch, path, body: body)
+        } catch let HubError.http(status, code, _) {
+            throw UIPlacementReader.HTTPFailure(status: status, code: code)
+        }
+    }
+
+    public func placementPlan(scope: AppleUIPlacementScope, source: UIPlacementPlanSource,
+                              hello: UIPlacementHello?) async throws -> Data {
+        do {
+            var comps = URLComponents()
+            comps.path = UIPlacementHello.planPath
+            comps.queryItems = UIPlacementHello.planQuery(scope: scope, source: source, hello: hello)
+                .sorted { $0.key < $1.key }
+                .map { URLQueryItem(name: $0.key, value: $0.value) }
+            guard let path = comps.string else { throw CocoaError(.coderInvalidValue) }
+            return try await call(.get, path)
         } catch let HubError.http(status, code, _) {
             throw UIPlacementReader.HTTPFailure(status: status, code: code)
         }

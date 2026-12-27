@@ -669,12 +669,12 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 	if !taskapp.FindingsTakeoverEligible(true, true, sup, cfg.Main, s.isBackground(ctx, sup), s.isLeaderRef(sup)) {
 		return "", false
 	}
-	archived, archErr := s.archiveSnapshot(ctx)
+	archived, archErr := s.archive().Snapshot(ctx)
 	var d direction
 	if seat, _ := s.activeSupervisor(ctx, sup); seat.IsDirection() {
 		d, _, _ = s.directionSnapshot(ctx, sup)
 	}
-	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(archErr != nil, archErr == nil && archived[sup] != nil, d.Outside != nil, false, false, false); decided {
+	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(archErr != nil, archErr == nil && archived.Has(sup), d.Outside != nil, false, false, false); decided {
 		return origSup, allowed
 	}
 	machine := s.directionMachine(ctx, cfg, sup)
@@ -1063,6 +1063,9 @@ func (s *Service) investigationCloseErrorWithProbe(ctx context.Context, t Todo, 
 func (s *Service) closeGuardInputs(ctx context.Context, list []listedTodo) (context.Context, map[string]bool) {
 	seen, ids := map[string]bool{}, []string(nil)
 	for i := range list {
+		if list[i].historical != nil && list[i].closedForGood() {
+			continue
+		}
 		live, ok := s.todoNow(list[i].ID)
 		if !ok || live.closedForGood() || live.Supervision == nil || live.Supervision.Investigation.unreportedEmpty() {
 			continue
@@ -1092,6 +1095,9 @@ func (s *Service) closeGuardInputs(ctx context.Context, list []listedTodo) (cont
 	return lifecycleapi.PrefetchDecisions(ctx, s.todoDB(), ids, observeTodoListInput[map[string][]db.TodoDecisionRow], rejectTodoListCache), targets
 }
 func (s *Service) markCloseBlockers(ctx context.Context, f *projection.Facts, listed Todo, received map[string]bool) {
+	if listed.historical != nil && listed.closedForGood() {
+		return
+	}
 	live, ok := s.todoNow(listed.ID)
 	if !ok {
 		live = listed

@@ -297,15 +297,16 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 
 func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id string, endDirection bool) (bool, error) {
 	if s.isLeader(ctx, id) {
-		if err := s.repairDirectionLeaders(ctx); err != nil {
+		if err := s.repairDirectionLeaders(ctx); errors.Is(err, settings.ErrProfileConflict) {
+			return false, &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
+		} else if err != nil {
 			return false, err
 		}
 	}
 	// Writes still out on a node for it come back first, with no lock held (conversation_inflight.go).
 	s.conversationGuard.drain(ctx, id, conversationDeleteDrain)
 	// Main replacement and sending cannot race the eligibility check and commit.
-	s.main.mu.Lock()
-	defer s.main.mu.Unlock()
+	defer s.mainConversation().Hold().Release()
 	defer s.conversationGuard.HoldExclusive()()
 	if !validSessionID(id) || machine == "" {
 		return false, &rpc.Error{Code: "bad_request", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.invalid")}

@@ -177,6 +177,7 @@ checks, and projection parity on its own schedule. Domain endpoints serve both m
 | --- | --- |
 | `integrations_v2`, `expected_integrations_v2` | A GA manager returns `true` in the assistant profile and successful settings receipts, including `labs_seen`. It preserves the stored Labs preference for downgrade. The released Android switch can still send `false`. The manager rejects the entire request with `409 integrations_v2_graduated`, which the app handles as a save failure. A write of `true` expecting `false` returns `409 configuration_conflict`. A pre-GA manager still applies its saved Labs choice. A cold unreadable profile returns 503 and new plugin messages get `try_again` before a receipt is stored. |
 | `thread_mode`, `thread_idle_hours` | A GA manager applies the saved values. Partial writes from older clients preserve omitted fields. With no mode saved, thread-capable channels accept their opaque `thread` or complete topic coordinates. Split modes also accept opaque keys from older plugins when only those keys are available. During mixed-version rollout, the channel's actual owner must confirm that the two routing fields take effect before Web offers editing. |
+| `private_policy`, `group_policy`, `group_overrides` | Additive routing fields. A new hub projects the pair from `thread_mode` on GET so new Web clients render both selectors, while the stored legacy fields and revision hash stay unchanged until an explicit policy write. An old hub ignores unknown fields; its PUT keeps `thread_mode` and omits the new keys from GET. A policy write also stores the closest legacy `thread_mode` projection so old managers and clients keep routing. An explicit `thread_mode` write clears the policy fields. Overrides never apply to direct chats; unknown future policy values are rejected by the new hub and ignored by old clients. |
 | Channel `revision`, configuration `expected_revision` | Send the revision from the original draft when the selected assistant returns one. With the field omitted, channel writes use a snapshot captured before body decoding and extension writes use the revision of the selected record. Each save rechecks under its write lock. Changes made before the snapshot can be overwritten by a stale draft. A change after the snapshot returns `409 settings_moved`. Extension conflicts include `current` for editable records, and legacy writes preserve entry lists. |
 | Topic bindings in `channels` | The manager stores topic identity, aliases and generation in `thread_topics`. The same write projects aliases with a `SessionID` into `threads` for older managers. A pre-topic manager's write can drop identities, generations and unbound aliases. On roll-forward, settled bindings can be imported from `threads` with fresh identities. Queued receipts tied to missing identities fail without rerouting on recovery. Drain pending deliveries before rolling back to a manager that writes legacy-only bindings. |
 | `target_override` | Optional detail metadata. Clients can display `topics`, `groups_and_topics`, or `threads` as the precedence hint. Older clients can still edit the default target and follow `settings_url` to `settings/plugins/<id>` or `settings/connectors/feishu-bot`. |
@@ -476,6 +477,24 @@ local-socket line as before. An old manager ignores the optional fields and publ
 keeps `Still waiting`. An actually old MCP binary retains its historical lowercase `still waiting`. A new node never
 sends an interim line to a client that did not opt in.
 
+### Preserved original chat images (`original_path`)
+
+`proto.Image.OriginalPath` (`original_path`, omitted when empty) and `<attached_images>` metadata lines of the form
+`original[<index>]:<path>` are purely additive and keep the node protocol version and minimum at 1. All existing clients
+(Web, iOS, Android, Watch) strip `<attached_images>...</attached_images>` from visible message prose and only render
+lines starting with `/` or `~` as attached photo thumbnails, so `original[<index>]:<path>` lines never appear as stray
+text or duplicate thumbnails on older clients. Share projections (`assistantshare`, `transcript/share_user_input.go`)
+and echo matchers strip `<attached_images>` blocks, so local original paths never leak into public shares or break
+optimistic echo settlement.
+
+| Mix | What happens |
+|---|---|
+| New Web, older hub or node | Older hubs without `upload_attachment` cause Web to skip background original uploads and send only the model-sized inline image. If an older node receives `original_path`, its JSON decoder ignores the unknown field and delivers the inline image as before. |
+| New node, older client (iOS / Android / Watch / older Web) | Older clients ignore unknown `Item.image.original_path` and strip `original[<index>]:<path>` inside `<attached_images>` without rendering a second thumbnail; they keep viewing and downloading the inline/transcript image normally. When bare model paths and `original[<index>]:` lines coexist (e.g. Codex `local_image` or outside Claude sends), the node merges bare paths first inside a single `<attached_images>` block so iOS and Android's first-block scanner continues seeing every bare photo path. |
+| New Web, older transcript / deleted original / offline machine / restricted file | Old messages have no `original_path` and use the transcript image directly. If a preserved original file was deleted, the source computer is offline, or URL signing / download fails (403/404/503), `ImageViewer` and `AttachedPhotos` fall back to the compressed transcript image once without retry loops for viewing, Copy, Download, and Open in New Tab. |
+| Hub `image_limits.max_side` raised from 1600 to 2000 | Clients that read `hello.image_limits` adopt 2000 px automatically (within Claude's 2000 px cap for >20 images); older clients keep 1600 px and remain fully compatible. |
+
+
 Live updates use the existing `devices.notify` event `mcp.wait {call_id, kind}` and local interim lines
 `{"wait_kind":kind}`. Managers that accept hub-mediated approval relays declare `mcp_wait_v1` in `manager.hello`; the hub
 checks the current connection before each such relay. The optional UUID `call_id` on `computer.call` and `computer.elicit`
@@ -690,27 +709,39 @@ on a new transport, through the same relays:
 
 Nothing is stored: tokens live in each process's memory, so a restarted manager or node connects anew.
 
-### Conversation pins (#31269, #32533)
+### Conversation pins (#31269, #32533, unified in #44826)
 
 The hub removes client-supplied `X-Persona-Conversation-Pins` and sets it to `1` on full-device profile
-requests when it routes all three operations. Both capabilities use this same trusted signal. A manager
-with a revision-aware store advertises `conversation_pins_supported` for the routes it implements and
-`conversation_pins_orthogonal` when it allows direction leads in the pin list.
+requests when it routes the pin operations (`POST`/`PUT`/`DELETE /api/v1/assistant/conversations/{id}/pin` and
+legacy `POST /api/v1/assistant/directions/{id}/end-and-pin`). Both capabilities use this same trusted signal. A
+manager with a revision-aware store advertises `conversation_pins_supported` and `conversation_pins_orthogonal`
+together.
 
-- Without route support, clients disable pin writes. Cached pins and another manager's profile grant no access.
-- With route support alone, clients keep Directions, Pinned and Recent separate and offer pins only on ordinary chats.
-- With both flags, clients can pin or unpin a lead without ending the direction. Older clients still list leads in
-  Directions and omit duplicates from Pinned. Their `end-and-pin` request also works on an already pinned lead.
+- Without route support, clients disable pin writes (or fall back to legacy leader routes where supported). Cached pins and another manager's profile grant no access.
+- With route support alone (older intermediate managers), clients keep Directions, Pinned and Recent separate.
+- With both flags on a current (#44826) manager, `POST`/`PUT …/pin` atomically syncs `pinned_conversations` and
+  `assistant.leaders` (shared cap 100), and `DELETE …/pin` removes both without handing open tasks back to main
+  (active tasks stay under live side supervision). Current clients expose only instant **Pin** / **Unpin** and retire
+  manual direction-filing UI.
+- Older clients continue to interoperate during rolling upgrades: legacy `/directions/{id}/make`, `/start`, `/end`,
+  and `/end-and-pin` routes and read-only `direction_sessions` read paths remain live on the manager. Older clients
+  still list leads in Directions, omit duplicates from Pinned, and can call `end-and-pin` (including on an already
+  pinned lead, still handing open tasks back to main).
 - On rollback, never retry a failed conversion as `end` with a body flag or as separate end and pin calls.
+- Because #44826 raised `convpins.Limit` from 50 to 100 to match `leadersMost`, rolling back to an older manager with
+  more than 50 pins preserves the existing list while blocking additional manual pins until the count falls below 50.
 
 The first upgrade appends active lead chats without importing client-local IDs. Preserving writers carry the
 migration marker through unrelated edits. A manager that enforces mutual exclusion can still remove a lead's pin
 on a profile write during rollback. Re-upgrade respects the saved marker and never reapplies defaults to those
 directions. Archive and deletion records continue to hide inactive references.
 
-### Direction session filings (#11463, #11490)
+### Direction session filings (#11463, #11490; UI retired in #44826)
 
-Since #11463 the assistant manager's filing book (settings `assistant.direction_sessions`) keeps three fields per entry
+Client UI for manual direction filing (`Move to direction…`, 3-state `Direction…` dialogs/sheets) was retired in
+#44826, while the server retains the `assistant.direction_sessions` read paths (`GET /api/v1/assistant/directions/{id}`
+and `GET /api/v1/assistant/directions/tree` additive `sessions`) and write route for rolling-upgrade compatibility
+with older clients and existing filed data. Since #11463 the assistant manager's filing book (settings `assistant.direction_sessions`) keeps three fields per entry
 that a manager from before does not know: `parent` (a Codex sub-agent session's parent, for placement rule 1),
 `was` (the entry the write replaced, for its Undo) and `removed_at` (an entry taken out, kept seven days for its
 Undo). Every manager answers the filing route and keeps its own book: the hub relays a write to the manager the request

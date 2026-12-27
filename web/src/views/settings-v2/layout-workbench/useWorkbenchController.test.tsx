@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { initI18n } from "../../../i18n";
 import { chooseManager, resetManagerChoice } from "../../../lib/manager-choice";
-import { adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
+import { resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import * as client from "../../../lib/ui-placements-client";
 import {
   uIPlacementID,
@@ -13,6 +13,7 @@ import {
   uIPlacementRevision,
   uIPlacementScope,
   type UIPlacementBucket,
+  type UIPlacementPlan,
 } from "../../../lib/ui-placements-wire";
 import { COMPOSER_SAVED_PROMPTS_REGION, savedPromptPlacementID } from "../../chat/composer-saved-prompt-placements";
 import { captureLayoutHistoryPayload, layoutHistoryStore } from "../interface-layout-history";
@@ -207,9 +208,26 @@ describe("layout workbench controller", () => {
   it("leaves the shown layout alone while a bulk adoption is being saved", async () => {
     let finish!: (result: client.PublicPlacementPatchResult) => void;
     vi.spyOn(client, "patchPublicUIPlacements").mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
-    const shown = controller.layout.displaySnapshot;
-    const plan = controller.adoption.plansByRegion.get(region)!;
-    act(() => { void controller.adoption.confirmAdoption(plan, new Set(plan.changes.map((change) => change.key))); });
+    const shown = controller.layout.displaySnapshot!;
+    const plan: UIPlacementPlan = {
+      owner: shown.layout.owner,
+      revision: shown.layout.revision,
+      scope: regular,
+      source: { kind: "recommendation" },
+      plan_digest: "plan-digest-bulk",
+      changes: [
+        {
+          key: `${region}:${share}:binding`,
+          region_id: region,
+          id: share,
+          leaf: "binding",
+          write_scope: regular,
+          target: { visibility: "more" },
+          state: "new",
+        },
+      ],
+    };
+    act(() => { void controller.adoption.confirmServerPlan(plan, new Set(plan.changes.map((change) => change.key))); });
     expect(controller.status.busy).toBe(true);
     // The very same snapshot: a preview would drop what the server resolved for it.
     expect(controller.layout.displaySnapshot).toBe(shown);
@@ -230,25 +248,6 @@ describe("layout workbench controller", () => {
     expect(controller.status.conflictNotice).toBeTruthy();
     expect(controller.navigation.toolbar.historyOpen).toBe(true);
     expect(controller.history.historyEntries.map((entry) => entry.reason)).toEqual(["before_rollback", "before_restore"]);
-  });
-
-  it("captures restore history but stops before changing sidebar preferences when the public write fails", async () => {
-    act(() => adoptSidebarPrefs({ order: ["inbox", "home"], shown: [], hidden: [] }));
-    const before = getSidebarPrefs();
-    const patch = vi.spyOn(client, "patchPublicUIPlacements").mockResolvedValue({ status: "read_only", reason: "owner_changed" });
-    act(() => controller.restore.openRestoreDialog());
-    act(() => controller.restore.setRestoreIncludeSidebar(true));
-    await act(() => controller.restore.handleConfirmRestoreAll());
-    expect(patch).toHaveBeenCalledTimes(1);
-    expect(patch.mock.calls[0][0].operations).toHaveLength(2);
-    expect(controller.history.historyEntries[0]?.reason).toBe("before_restore");
-    expect(getSidebarPrefs()).toEqual(before);
-    expect(controller.navigation.toolbar.restoreOpen).toBe(true);
-    expect(controller.restore.restoringAll).toBe(false);
-    patch.mockResolvedValueOnce({ status: "saved", revision: uIPlacementRevision("second") });
-    await act(() => controller.restore.handleConfirmRestoreAll());
-    expect(getSidebarPrefs().order).toEqual([]);
-    expect(controller.navigation.toolbar.restoreOpen).toBe(false);
   });
 
   it("offers single-step undo for timeline position, scene, clear, and scope reset but not protected adoption", async () => {

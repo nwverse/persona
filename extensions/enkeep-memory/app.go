@@ -162,6 +162,7 @@ type app struct {
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
 	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
+	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
 	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
@@ -256,6 +257,7 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
@@ -1369,6 +1371,10 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelLongAbove = cfg.ModelLongAbove
 		cf.ModelTimeout = cfg.ModelTimeout
 		cf.ModelEffort = cfg.ModelEffort
+		cf.Sources = cfg.Sources
+		cf.FastIncludeAgents = cfg.FastIncludeAgents
+		cf.IncludeMachines = cfg.IncludeMachines
+		cf.ExcludeMachines = cfg.ExcludeMachines
 	})
 	if timezoneChanged {
 		a.readLoc.Store(readLoc)
@@ -1450,11 +1456,8 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		a.invalidateMemoryCaches("config")
 	}
 	publishRefresh := false
-	if refreshCfgChanged && a.c != nil && a.c.Live != nil && a.c.OnPublish != nil {
-		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-			a.onPublish(snap.State)
-			publishRefresh = true
-		}
+	if refreshCfgChanged {
+		publishRefresh = a.scheduleConfigPublishRefresh()
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
@@ -2200,7 +2203,7 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	}
 	var days []string
 	for d, st := range a.dailyBackoff {
-		if now.Before(st.nextTry) {
+		if now.Before(st.nextTry) || st.failures > 0 {
 			days = append(days, d)
 		}
 	}
@@ -2211,7 +2214,11 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	parts := make([]string, 0, len(days))
 	for _, d := range days {
 		st := a.dailyBackoff[d]
-		parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		if now.Before(st.nextTry) {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, retry_due)", d, st.failures))
+		}
 	}
 	return "Daily failure backoff: " + strings.Join(parts, "; ") + "."
 }

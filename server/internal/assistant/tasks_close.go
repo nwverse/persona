@@ -104,6 +104,8 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 		s.orphanWatch(ctx, time.Now())             // open to-dos whose agents are all gone (tasks_orphan.go)
 		if now := time.Now(); now.Sub(archived) >= autoArchiveEvery {
 			archived = now
+			s.todos.window.Schedule(ctx, now, s.sweepTodoHistory, s.logf)
+			s.agentPrefs().PruneExpiredSnoozes(ctx, now)
 			s.archiveClosedSessions(ctx, now) // closed sessions idle for days (agent_archive_auto.go)
 		}
 	}
@@ -297,18 +299,15 @@ func (s *Service) doneTaskAgentStillLinked(a doneTaskAgent) bool {
 
 // taskStartupScreenCards requires positive evidence of a startup screen and preserves work or sensitive cards.
 func (s *Service) taskStartupScreenCards(machine, session string) []string {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
 	var ids []string
-	for id, p := range s.fleet.interactions {
-		ix := p.ix
-		if ix.SessionID != session || !s.sameMachine(ix.MachineID, machine) {
+	for _, v := range s.fleet.sessionCardViews(session) {
+		if !s.sameMachine(v.MachineID(), machine) {
 			continue
 		}
-		if !idleclose.StartupScreenCard(ix, p.claimed, p.prepared != nil) {
+		if !idleclose.StartupScreenCard(v.Ix(), v.Claimed(), v.HasPrepared()) {
 			return nil
 		}
-		ids = append(ids, id)
+		ids = append(ids, v.ID())
 	}
 	return ids
 }

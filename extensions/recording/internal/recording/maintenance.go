@@ -19,15 +19,9 @@ const (
 	guardEveryDefault = 5 * time.Second
 )
 
-// roomStateTerminal reports room states that can no longer accept photos:
-// retries would only re-read forever without any chance of delivery.
-func roomStateTerminal(state string) bool {
-	return state == "ended" || state == "deleted"
-}
-
 // maintenanceLoop runs the periodic production work that has no HTTP caller:
 // the per-recording meeting guard (quiet/long reminders and unanswered
-// auto-end) and retries of queued room photo forwarding. It pauses for drain,
+// auto-end) and the looks at the meetings' rooms (room_loop.go). It pauses for drain,
 // waits for an in-flight round, and resumes with a rescan on the same instance.
 type maintenanceLoop struct {
 	app   *runtimeApp
@@ -62,7 +56,7 @@ func (l *maintenanceLoop) start(ctx context.Context) {
 		return
 	}
 	if l.app != nil {
-		l.app.markPhotoRescan()
+		l.app.rescanRooms()
 	}
 	l.kick()
 	go l.loop(ctx)
@@ -101,7 +95,7 @@ func (l *maintenanceLoop) run(ctx context.Context) {
 		l.app.capture.SweepIdleLiveTranscriptions(ctx, time.Now(), l.app.hasAttachedPhone, 0, 0)
 	}
 	l.app.runGuardChecks(ctx)
-	l.app.retryPendingPhotos(ctx)
+	l.app.runRoomLooks(ctx)
 }
 
 func (l *maintenanceLoop) finish() {
@@ -143,6 +137,7 @@ func (l *maintenanceLoop) resume() {
 	l.mu.Unlock()
 	if l.app != nil {
 		l.app.rescanGuard()
+		l.app.rescanRooms()
 	}
 	l.kick()
 }
@@ -281,10 +276,21 @@ func (a *runtimeApp) guardInput(ctx context.Context, id string, state *docwriter
 	if err != nil {
 		return in, err
 	}
+	hub, err := a.readHubTranscript(ctx, id)
+	if err != nil {
+		return in, err
+	}
 	for _, sg := range live.Segments {
-		if sg.Text != "" {
+		in.SpeechTo = max(in.SpeechTo, sg.End)
+		if sg.Source != "hub" { // those are counted below
 			in.SpeechSeq++
+		}
+	}
+	// What the hub heard while the role was off is speech too, Persona's echo is not.
+	for _, sg := range hub.Segments {
+		if !sg.Echo {
 			in.SpeechTo = max(in.SpeechTo, sg.End)
+			in.SpeechSeq++
 		}
 	}
 	if a.capture != nil {
@@ -343,7 +349,7 @@ func (a *runtimeApp) checkGuard(ctx context.Context, id string, policy meetingro
 	}
 	res := a.rooms.GuardCheck(id, in, policy, now)
 	for _, r := range res.Due {
-		a.deliverGuardReminder(ctx, id, r.Reason, r.Minutes, now)
+		a.deliverGuardReminder(ctx, id, noticeName(id, state), r.Reason, r.Minutes, now)
 	}
 	if res.AutoEnd {
 		at := now.UTC()
@@ -355,17 +361,14 @@ func (a *runtimeApp) checkGuard(ctx context.Context, id string, policy meetingro
 	return true
 }
 
-func (a *runtimeApp) deliverGuardReminder(ctx context.Context, id, reason string, minutes int, now time.Time) {
+func (a *runtimeApp) deliverGuardReminder(ctx context.Context, id, name, reason string, minutes int, now time.Time) {
 	a.phoneMu.Lock()
 	sock := a.phones[id]
 	a.phoneMu.Unlock()
 	if sock != nil {
 		_ = sock.writeJSON(map[string]any{"type": "reminder", "reason": reason, "minutes": minutes})
 	}
-	body := "Your meeting has been quiet."
-	if reason == meetingroom.ReminderLong {
-		body = "Your meeting has reached its recording limit."
-	}
+	title, body := a.noticeText(ctx).reminder(name, reason, minutes)
 	occurrence := meetingroom.ReminderKey(id, reason) + ":" + strconv.FormatInt(now.Unix(), 10)
 	_, _ = a.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverGuard,
@@ -374,7 +377,7 @@ func (a *runtimeApp) deliverGuardReminder(ctx context.Context, id, reason string
 		DomainRef:     sessionport.DomainRef{RecordingID: id},
 		RecordingID:   id,
 		Link:          "/meetings",
-		Title:         "Meeting reminder",
+		Title:         title,
 		Body:          body,
 	})
 }

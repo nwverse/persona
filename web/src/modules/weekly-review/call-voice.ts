@@ -4,7 +4,7 @@
 // pauses between what Persona says, so its own voice is never taken for the owner's, and a question goes to the call's
 // conversation as the owner's message, its answer read from the conversation's new items once it stops growing.
 import { api, sessionPath } from "../../lib/api";
-import { queueToSession } from "../../lib/outbox";
+import { queueToSession } from "../../lib/outbox-ask";
 import type { Item, ItemsPage } from "../../lib/types";
 import { HubDictationSession } from "../../views/chat/dictation-hub";
 import type { CallVoice } from "./call-walk";
@@ -83,13 +83,17 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
         timer = setTimeout(done, Math.min(20_000, Math.max(1200, text.length * 70)));
         return;
       }
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = lang;
-      const voice = synth.getVoices().find((v) => v.lang.toLowerCase().startsWith(lang.slice(0, 2).toLowerCase()));
-      if (voice) u.voice = voice;
-      u.onend = done;
-      u.onerror = done;
-      synth.speak(u);
+      try {
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = lang;
+        const voice = synth.getVoices().find((v) => v.lang.toLowerCase().startsWith(lang.slice(0, 2).toLowerCase()));
+        if (voice) u.voice = voice;
+        u.onend = done;
+        u.onerror = done;
+        synth.speak(u);
+      } catch {
+        done();
+      }
     });
 
   return {
@@ -172,7 +176,9 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
           finish(null);
         };
         hearing = cancelHearing;
-        void session.start();
+        void session.start().catch(() => {
+          if (!settled) cancelHearing();
+        });
       });
     },
 

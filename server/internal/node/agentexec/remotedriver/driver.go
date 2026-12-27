@@ -2,6 +2,7 @@ package remotedriver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -18,6 +19,7 @@ import (
 const (
 	methodStart      = "session.start"
 	methodSend       = "session.send"
+	methodSendUnseen = proto.MethodSessionSendUnseen
 	methodInterrupt  = "session.interrupt"
 	methodStop       = "session.close"
 	methodInvoke     = "driver.invoke"
@@ -32,7 +34,8 @@ const (
 
 // Driver implements the agentexec capability interfaces by translating each
 // call to one typed JSON-RPC request over a single Conn. One Driver is bound to
-// one hello'd connection; the W7-2c registry owns its lifetime.
+// one hello of one connection. The node's connection holds it until its next
+// hello or its end; the W7-2c registry only lists it.
 type Driver struct {
 	conn Conn
 	caps Capabilities
@@ -113,33 +116,17 @@ func (d *Driver) Start(ctx context.Context, plan agentexec.LaunchPlan, p agentex
 	return bindingFromSession(out.Session, plan), nil
 }
 
-// Send implements agentexec.Sender.
-func (d *Driver) Send(ctx context.Context, b agentexec.Binding, delivery agentexec.Delivery) (proto.MessageSendStatus, error) {
-	var out sendResultWire
-	wire := sendWire{
-		SessionID:   string(b.SessionID),
-		Text:        delivery.Text,
-		Images:      delivery.Images,
-		ClientMsgID: string(delivery.ClientMsgID),
+// Interrupt implements agentexec.Interrupter. Unlike the other calls it neither
+// checks the capability nor classifies the error: the node's callers each decide
+// what an undeclared interrupt means to them, and the manager reads the
+// runtime's error as it is. The Conn itself returns when ctx or the connection ends.
+func (d *Driver) Interrupt(ctx context.Context, b agentexec.Binding, req agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
+	wire := interruptWire{Interactive: req.Interactive, Reason: req.Reason, SessionID: string(b.SessionID), Source: req.Source}
+	var answer json.RawMessage
+	if err := d.conn.Call(ctx, methodInterrupt, wire, &answer); err != nil {
+		return 0, err
 	}
-	if err := d.call(ctx, CapSend, methodSend, wire, &out); err != nil {
-		return "", err
-	}
-	// A missing ok is a successful answer (older/simpler runtimes reply
-	// {queued:true} or another ok-less success object); only an explicit
-	// ok:false rejects the send.
-	if out.OK != nil && !*out.OK {
-		return proto.MessageSendFailed, newCallError(methodSend, fmt.Errorf("runtime rejected session.send"))
-	}
-	if out.Queued {
-		return proto.MessageSendProcessing, nil
-	}
-	return proto.MessageSendDelivered, nil
-}
-
-// Interrupt implements agentexec.Interrupter.
-func (d *Driver) Interrupt(ctx context.Context, b agentexec.Binding) error {
-	return d.call(ctx, CapInterrupt, methodInterrupt, sessionIDWire{SessionID: string(b.SessionID)}, &struct{}{})
+	return interruptOutcome(answer), nil
 }
 
 // Stop implements agentexec.Stopper.

@@ -196,6 +196,15 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 	topology := func(reason string) PreflightResult {
 		return PreflightResult{checks: []proto.HubUpgradeCheck{TopologyFinding(reason)}, problem: reason, plan: result.plan}
 	}
+	// Reading and recording the live databases returns ErrUnsupportedGeneration only when the Manager's receipts or
+	// tables are unknown, so the finding names that database.
+	refused := func(err error) PreflightResult {
+		result := topology("upgrade_database")
+		if errors.Is(err, db.ErrUnsupportedGeneration) {
+			result.checks[0].Affected = []proto.HubUpgradeAffected{proto.HubUpgradeAffectedManagerDatabase}
+		}
+		return result
+	}
 	activeHub := d.ActiveHub
 	if activeHub == nil && len(m.HubPreflight) == 0 && m.MinAppBuild <= 0 && m.MinClientProtocol <= 0 {
 		return result
@@ -249,7 +258,7 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 		databases, err := InspectHubDatabases(ctx, d.Config, activeHub, policy)
 		if err != nil {
 			logf("update: cannot select active databases: %v", err)
-			return topology("upgrade_database")
+			return refused(err)
 		}
 		result.plan = databases.plan
 		if reason := d.Topology(ctx, result.plan, databases.split); reason != "" {
@@ -257,7 +266,7 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 		}
 		for _, active := range databases.StartupTracks() {
 			if err := snapshot.RecordStartup(active.Track(), active.Generation(), active.Ledger()); err != nil {
-				return topology("upgrade_database")
+				return refused(err)
 			}
 		}
 		// Undeclared releases retain the baseline contract. A candidate declaring preflight must attest
@@ -315,7 +324,7 @@ func CandidatePreflight(ctx context.Context, r *update.Published, bin string, d 
 
 func stageHubPreflight(ctx context.Context, r *update.Published, dir string, d preflightDeps) (string, error) {
 	self, err := d.Self()
-	return StageCandidate(ctx, d.Client, r, err == nil && IsProgram(self, "persona-hub"), dir, updateDownloadLimit,
+	return StageCandidate(ctx, d.Client, r, err == nil && IsProgram(self, "persona-hub"), dir, UpdateDownloadLimit,
 		func() (string, error) { return d.InstallSource(r.Manifest) },
 		func(stage Stage) { d.SetCheckStage(ctx, stage, r.Manifest.Version) }, d.Logf)
 }
@@ -492,8 +501,8 @@ func IsProgram(p, name string) bool {
 	return strings.TrimSuffix(filepath.Base(p), filepath.Ext(p)) == name
 }
 
-// updateDownloadLimit is the candidate staging download bound (mirrors the root constant).
-const updateDownloadLimit = 10 * time.Minute
+// UpdateDownloadLimit bounds each download of a release.
+const UpdateDownloadLimit = 10 * time.Minute
 
 // Exported aliases to the unexported port/inventory shapes.
 type (

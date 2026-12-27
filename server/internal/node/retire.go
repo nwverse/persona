@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -1056,7 +1055,7 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 		return err
 	}
 	if len(paths) > 0 {
-		text = strings.TrimSpace(text) + "\n\n<attached_images>\n" + strings.Join(paths, "\n") + "\n</attached_images>"
+		text = n.attachSavedImages(text, paths, images)
 	}
 	ws, err := n.tabSpace(ctx, launch, st.Cwd, "")
 	if err != nil {
@@ -1081,13 +1080,13 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	var reportToken string
 	keepReports := false
-	if !st.Visitor && n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode) == "" {
+	if !st.Visitor && n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode, st.DispatchReadonly) == "" {
 		var err error
 		reportToken, err = n.issueReadonlyReports()
 		if err != nil {
 			return err
 		}
-		argv = append(argv, readonlyReportArgs(n.bin)...)
+		argv = insertBeforeDashDash(argv, readonlyReportArgs(n.bin))
 		defer func() {
 			if !keepReports {
 				n.readonlyRegistry().Revoke(reportToken)
@@ -1126,12 +1125,9 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	pane := created.Pane.String()
 	n.mu.Lock()
-	if n.codexStarting == nil {
-		n.codexStarting = map[string]bool{}
-	}
-	n.codexStarting[pane] = true // keep the resumed reporting grant live until Codex is observed
+	opening := n.panes.MarkStarting(pane) // keep the resumed reporting grant live until Codex is observed
 	n.mu.Unlock()
-	defer func() { n.mu.Lock(); delete(n.codexStarting, pane); n.mu.Unlock() }()
+	defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock() }()
 	if err := n.settleShell(ctx, pane); err != nil {
 		if adoptedPane(ctx) != nil {
 			return err

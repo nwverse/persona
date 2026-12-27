@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -25,7 +26,7 @@ func TestSidebarOmittedSurvivesLegacyWrites(t *testing.T) {
 	if code != http.StatusOK || !reflect.DeepEqual(got["sidebar_omitted"], want) || !reflect.DeepEqual(got["pages"], original) {
 		t.Fatalf("combined write: %d %v", code, got)
 	}
-	if sent := events.take(); len(sent) != 1 || !reflect.DeepEqual(sent[0], got) {
+	if sent := events.take(); len(sent) != 1 || !reflect.DeepEqual(sent[0], map[string]any{"pages": got["pages"], "sidebar_omitted": want}) {
 		t.Fatalf("combined event: %v", sent)
 	}
 	var legacy map[string]any
@@ -72,7 +73,7 @@ func TestSidebarOmittedProjectionAndReadFailure(t *testing.T) {
 	service, events := navigationService(t, store)
 	for _, method := range []string{"GET", "PUT"} {
 		code, got := navigationCall(t, service, method, `{"start":"home"}`, roleFull)
-		if code != http.StatusOK || !reflect.DeepEqual(got["sidebar_omitted"], []any{"routines", "p:example/settings"}) {
+		if code != http.StatusOK || !reflect.DeepEqual(got["sidebar_omitted"], []any{"settings", "routines", "p:example/settings"}) {
 			t.Fatalf("%s returned %d %v", method, code, got)
 		}
 	}
@@ -92,8 +93,9 @@ func TestSidebarOmittedRefusedWritesAreAtomic(t *testing.T) {
 	store := &platformtest.MemStore{}
 	service, events := navigationService(t, store)
 	for _, bad := range []string{
-		`{"pages":{"order":["home"]},"sidebar_omitted":["settings"]}`,
+		`{"pages":{"order":["home"]},"sidebar_omitted":[""]}`,
 		`{"sidebar_omitted":["p:bad"]}`,
+		`{"sidebar_enabled":["p:bad"]}`,
 		`{"sidebar_omitted":["inbox"],"pages":{"hidden":[""]}}`,
 	} {
 		if code, got := navigationCall(t, service, "PUT", bad, roleFull); code != http.StatusBadRequest {
@@ -122,9 +124,11 @@ func TestAtomicSidebarEdit(t *testing.T) {
 		body string
 		want []any
 	}{
-		{`{"op":"omit_page","page":"kb"}`, []any{"kb", "inbox"}},
-		{`{"op":"restore_page","page":"knowledge"}`, []any{"inbox"}},
+		{`{"op":"omit_page","page":"kb"}`, []any{"settings", "kb", "inbox"}},
+		{`{"op":"restore_page","page":"knowledge"}`, []any{"settings", "inbox"}},
+		{`{"op":"restore_page","page":"settings"}`, []any{"inbox"}},
 		{`{"op":"restore_page","page":"inbox"}`, []any{}},
+		{`{"op":"omit_page","page":"settings"}`, []any{"settings"}},
 	} {
 		code, got := navigationCall(t, service, "PATCH", step.body, roleFull)
 		if code != http.StatusOK || !reflect.DeepEqual(got, map[string]any{"sidebar_omitted": step.want}) {
@@ -135,7 +139,7 @@ func TestAtomicSidebarEdit(t *testing.T) {
 		}
 	}
 	before := store.Puts()
-	for _, bad := range []string{`{"op":"omit_page","page":"settings"}`, `{"op":"restore_page","page":""}`, `{"op":"delete","page":"inbox"}`} {
+	for _, bad := range []string{`{"op":"omit_page","page":"p:bad"}`, `{"op":"restore_page","page":""}`, `{"op":"enable_page","page":""}`, `{"op":"delete","page":"inbox"}`} {
 		if code, _ := navigationCall(t, service, "PATCH", bad, roleFull); code != http.StatusBadRequest {
 			t.Fatalf("%s: %d", bad, code)
 		}
@@ -150,6 +154,58 @@ func TestAtomicSidebarEdit(t *testing.T) {
 	}
 	if store.Puts() != before || len(events.take()) != 0 {
 		t.Fatal("rejected edit persisted or published a change")
+	}
+}
+
+// Built-in pages are shown by default on fresh and upgraded accounts. A list written while they were hidden by default
+// only adds to the default; hiding a page, down to the last one, is kept; an empty PUT restores the default.
+func TestSidebarEnabledDefaultLifecycle(t *testing.T) {
+	defaults := []any{"home", "inbox", "todos", "tasks", "personal-todos", "kb", "machines", "routines", "settings"}
+	for name, optedIn := range map[string]string{"fresh": "", "opted in to one": `["kb"]`, "opted in to another": `["starred","kb"]`, "reset while hidden": `[]`} {
+		t.Run(name, func(t *testing.T) {
+			store := &platformtest.MemStore{}
+			store.SetRaw(Key, []byte(`{"start":"inbox","pages":{"order":["home","inbox","settings"],"shown":["home","inbox"],"hidden":[]}}`))
+			want := defaults
+			if optedIn != "" {
+				store.SetRaw(sidebarOptInKey, []byte(optedIn))
+			}
+			if name == "opted in to another" {
+				want = append(slices.Clone(defaults), "starred")
+			}
+			service, events := navigationService(t, store)
+			code, got := navigationCall(t, service, "GET", "", roleFull)
+			if code != http.StatusOK || !reflect.DeepEqual(got["sidebar_enabled"], want) || got["start"] != "inbox" {
+				t.Fatalf("GET: %d %v", code, got)
+			}
+			left := slices.Clone(want)
+			for len(left) > 0 {
+				page := left[0].(string)
+				left = left[1:]
+				code, got = navigationCall(t, service, "PATCH", `{"op":"disable_page","page":"`+page+`"}`, roleFull)
+				if code != http.StatusOK || !reflect.DeepEqual(got, map[string]any{"sidebar_enabled": left}) {
+					t.Fatalf("hide %s: %d %v", page, code, got)
+				}
+				if sent := events.take(); len(sent) != 1 || !reflect.DeepEqual(sent[0], got) {
+					t.Fatalf("hide %s event: %v", page, sent)
+				}
+			}
+			if _, got = navigationCall(t, service, "GET", "", roleFull); !reflect.DeepEqual(got["sidebar_enabled"], []any{}) {
+				t.Fatalf("all hidden: %v", got)
+			}
+			if _, got = navigationCall(t, service, "PATCH", `{"op":"enable_page","page":"knowledge"}`, roleFull); !reflect.DeepEqual(got["sidebar_enabled"], []any{"kb"}) {
+				t.Fatalf("show one again: %v", got)
+			}
+			// a legacy PUT of pages changes no visibility
+			events.take()
+			_, got = navigationCall(t, service, "PUT", `{"pages":{"order":["home"],"shown":["home"],"hidden":[]}}`, roleFull)
+			if sent := events.take(); !reflect.DeepEqual(got["sidebar_enabled"], []any{"kb"}) || len(sent) != 1 || sent[0]["sidebar_enabled"] != nil {
+				t.Fatalf("legacy PUT: %v, sent %v", got, sent)
+			}
+			_, got = navigationCall(t, service, "PUT", `{"sidebar_enabled":[]}`, roleFull)
+			if sent := events.take(); !reflect.DeepEqual(got["sidebar_enabled"], defaults) || len(sent) != 1 || !reflect.DeepEqual(sent[0], map[string]any{"sidebar_enabled": defaults}) {
+				t.Fatalf("reset: %v, sent %v", got, sent)
+			}
+		})
 	}
 }
 

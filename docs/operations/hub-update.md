@@ -410,6 +410,11 @@ a late release response cannot overwrite a development selection or active insta
 
 Ordinary automatic/manual updates wait for the shared Hub idle check before backup and switching:
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
+A local runtime can report `capabilities.independent_turn` on a working session when it observes a turn
+that runs independently of Persona. The session still shows as working. An update can proceed only when the runtime
+confirms that observation again during the native idle check. A missing launch record alone cannot clear a blocker.
+Assistant turns, Persona launches, queued input, outstanding approvals and separate background work still hold the update.
+The companion, node and Hub must all support this check. Older versions continue to wait.
 Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
 running turns, blocked terminals and other approvals still do.
 A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
@@ -848,7 +853,7 @@ releases retain their separate publishing workflow.
   - Version manifest: `internal/update` (manifest, `CheckNext`, no downgrade `TestNoDowngrade`), `personad release manifest|check-next`;
     publish.sh publishes `latest.json` (sha256 of each file), and before publishing checks that the build number increases and that the live version's commit is an ancestor of this one.
     Step 1 originally had ed25519 signatures; after the user changed their mind, step 2 removed them (see "Security").
-- **Step 2 (hub update and rollback) done**: `hub/selfupdate.go` (check, download and verify, wait for idle and "Update Now", replace, confirm or roll back, bad versions, update history, node updating along),
+- **Step 2 (hub update and rollback) done**: `hub/updateprogram` (check, download and verify, wait for idle and "Update Now", replace, confirm or roll back, bad versions, update history, node updating along),
   `internal/update`'s download / replace / watchdog, `personad update-watch`; APIs in section 12.
 - **Step 3 (App) done**: `apple/Shared/HubUpdate.swift` (state, history, Skills, compatibility check `HubCompat`, which banner to show `HubNotice`),
   `Views/Settings/HubUpdateViews.swift` (Settings › hub, banner, Skills page); after an automatic update is installed or rolled back, the hub sends a regular notification. Section 10 has been rewritten as the current state.
@@ -986,27 +991,20 @@ its one footer line. The upload dialog reuses existing web patterns: LookUpload'
 check's progress in its place), ProviderImport's preview card and Cancel/primary footer, and `ErrorNotice` for a refused
 package.
 
-Curated synthetic captures, actually inspected in a browser (not production assets):
+Curated synthetic captures were visually inspected in a browser (not production assets; the historical review PNGs and
+manifest were removed from the repository under the screenshots-in-PR rule, #44845):
 
-| Capture | Light | Dark |
-| --- | --- | --- |
-| Desktop, standard text | [Light](../web/screenshots/skill-zip/preview-light.png) | [Dark, keyboard focus](../web/screenshots/skill-zip/preview-dark.png) |
-| 390 px, largest supported text setting | [Light](../web/screenshots/skill-zip/narrow-light-large.png) | [Dark, keyboard focus](../web/screenshots/skill-zip/narrow-dark-large.png) |
-| 390 px, Simplified Chinese | [Light](../web/screenshots/skill-zip/zh-preview.png) | [Dark](../web/screenshots/skill-zip/zh-preview-dark.png) |
-| 390 px, Japanese | [Light](../web/screenshots/skill-zip/ja-preview.png) | [Dark](../web/screenshots/skill-zip/ja-preview-dark.png) |
-| Skills group, Simplified Chinese | [Light](../web/screenshots/skill-zip/zh-group-light.png) | [Dark](../web/screenshots/skill-zip/zh-group-dark.png) |
-| Choosing a ZIP | [Light](../web/screenshots/skill-zip/zh-choose-light.png) | [Dark, a file dragged over](../web/screenshots/skill-zip/zh-drop-dark.png) |
-| Checking the ZIP | [Light](../web/screenshots/skill-zip/zh-checking-light.png) | [Dark](../web/screenshots/skill-zip/zh-checking-dark.png) |
-| Refused package | [Light](../web/screenshots/skill-zip/zh-refused-light.png) | [Dark](../web/screenshots/skill-zip/zh-refused-dark.png) |
-| Installed | [Light](../web/screenshots/skill-zip/zh-installed-light.png) | [Dark](../web/screenshots/skill-zip/zh-installed-dark.png) |
-| Undone, recovery retained | [Light](../web/screenshots/skill-zip/zh-undone-light.png) | [Dark](../web/screenshots/skill-zip/zh-undone-dark.png) |
-| Post-install Undo row, 390 px Large | [Light](../web/screenshots/skill-zip/zh-undo-row-light.png) | [Dark](../web/screenshots/skill-zip/zh-undo-row-dark.png) |
+- Desktop, standard text (light; dark with keyboard focus)
+- 390 px, largest supported text setting (light; dark with keyboard focus)
+- 390 px, Simplified Chinese and Japanese previews (light and dark)
+- Simplified Chinese flow states: Skills group, choosing a ZIP (light; dark with file dragged over), checking the ZIP,
+  refused package, installed, undone with recovery retained, and post-install Undo row at 390 px Large (light and dark)
 
-The 2026-11-15 capture run uses `web/e2e/skill-zip-visual.py` through Browser Use against the opt-in Go fixture above
-and Vite. Its 22 captures were opened and visually inspected by Codex: text and status marks remain readable in both
-appearances, the long install and recovery paths wrap, localized buttons stay on one line, and the dark preview has a
-visible keyboard focus ring. `docs/web/screenshots/skill-zip/verification.json` records the source commit, source and
-PNG hashes, viewport checks and inspection observations. The evidence commit changes no application source.
+The 2026-11-15 capture run used `web/e2e/skill-zip-visual.py` through Browser Use against the opt-in Go fixture above
+and Vite. Its 22 captures were opened and visually inspected: text and status marks remained readable in both
+appearances, the long install and recovery paths wrapped, localized buttons stayed on one line, and the dark preview had
+a visible keyboard focus ring. Re-running the script writes fresh captures and a `verification.json` report (source
+commit, hashes, viewport checks and inspection observations) to `PERSONA_SKILL_ZIP_SHOTS` outside the repository.
 
 All Skills actions use `touch-hit`: the drawn buttons remain 32 px tall while their targets expand to at least
 44 x 44 px on coarse-pointer devices. The browser run measures the pseudo-element's target bounds and hit-tests
@@ -1195,8 +1193,8 @@ The programs (`update.ProgramNames`): `persona-hub` and `persona-manager`, the h
   `target` stays `personad`, the release's main download and what the watchdog runs as `personad.prev`. A build that predates `run` (an older edge or watchdog) reads only `target` and brings the hub back as `personad hub run`, which serves the same hub; a `pending.json` an older build wrote has no `run` and goes back to `target` as before.
   A release without `persona-hub` for this platform leaves a hub run as `persona-hub` by hand on `personad` (which the update did replace), not on a `persona-hub` it did not.
 - **Which program a service runs** is its unit's (or agent's) to say: an update replaces the files and never edits a service. On Linux `hub setup` writes the hub's unit to run `persona-hub run` and the built-in manager's to run `persona-manager assistant` when each is beside `personad` and its build, and on a Mac the launchd agents by the same rules, but an agent that ran `personad` before stays on it ([../server/server.md](../server/server.md) ("Programs")). A unit it wrote earlier runs `personad` until setup runs again (the install command with `--hub` runs it), which moves the unit to the program and restarts it; `PERSONA_SPLIT_PROGRAMS=0` in setup's environment keeps it on `personad`, and the unit keeps the variable until setup runs again without it. A self-update alone never moves a hub between `personad` and `persona-hub`.
-- **A release without `persona-hub` or `persona-manager` for this platform** (`hub.unreplaced`) leaves that file as it was. That is fine while nothing runs it, and the update goes ahead.
-  It is not installed while a service runs that program, because the service would go on starting the old build beside the new `personad` (`hub/selfupdate_services.go`). A service here is one of:
+- **A release without `persona-hub` or `persona-manager` for this platform** (`unreplaced` in `hub/updateprogram/coordinator.go`) leaves that file as it was. That is fine while nothing runs it, and the update goes ahead.
+  It is not installed while a service runs that program, because the service would go on starting the old build beside the new `personad` (`hub/updateprogram/services.go`). A service here is one of:
   - A systemd unit whose `ExecStart` runs it: the last one in `[Service]`, drop-ins read after the unit, read as systemd and `hub-systemd.sh` read it. The user's units come from `~/.config/systemd/user`, `/etc/systemd/user`, `~/.local/share/systemd/user` and `/usr/lib/systemd/user`, the machine's from `/etc/systemd/system` and `/usr/lib/systemd/system`. A unit in an earlier directory shadows one by the same name in a later one, and drop-ins come from all of them. It counts when systemd says it is enabled (or static, generated…) or active; when `systemctl` cannot answer (no user manager to ask, say), every such unit counts.
   - A launchd agent or daemon (`~/Library/LaunchAgents`, `/Library/LaunchAgents`, `/Library/LaunchDaemons`; XML, or binary through `plutil`) whose program is it: `Program`, else `ProgramArguments[0]`. One that says `Disabled` does not count.
   - The systemd service the hub itself runs in, when it runs as `persona-hub` and that unit's own `ExecStart` is this `persona-hub` or `personad` (switched to `persona-hub` inside it). In any other service (a terminal multiplexer's, `systemd-run`'s) it was started by hand.
@@ -1265,7 +1263,7 @@ A hub with an update source offers its phones the Android app of the newest stab
 - **On the phone**: the app finds the version at launch or in the foreground. Settings shows the last check, its hub and the result: update available, up to date, no APK, check failed, or an incompatible package or signing key. The system still asks before installing an update.
 - **Security**: as for the hub's own binaries ("Security"), the publisher signs no manifest; the SHA-256 guards against a broken download. The phone itself refuses an APK signed with another key than the app it has.
 
-Code: `server/internal/update/android.go`, called from `server/internal/hub/selfupdate_check.go`.
+Code: `server/internal/update/android.go`, called from `server/internal/hub/updateprogram/coordinator_check.go`.
 
 ## 8. Updating (release build; automatic and manual use the same flow)
 

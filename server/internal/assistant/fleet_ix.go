@@ -80,11 +80,12 @@ type pending struct {
 	// answerDelivery is guarded by fleet.mu and projected onto copies of ix.
 	answerIntent                   *db.CodexQuestionIntent
 	nativeTerminalOnly             bool
-	nativeCanSkip                  bool
+	nativeCanSkip, nativeUnlisted  bool // nativeUnlisted: the node's latest listing left the question out
 	nativeSourceUnknown            bool
 	answerDelivery                 proto.AnswerDelivery
 	answerWaitReason               string
 	answerInterrupt, answerRecheck chan struct{}
+	answerSlot                     chan struct{} // held by a delivery attempt, or by a skip while it saves
 	answerInterruptRequested       bool
 	// claimed: an answer was taken for this hook-waited card (resolve). It stays in the map until await or
 	// finishInteraction ends it, but a second answer finds it no longer pending.
@@ -149,11 +150,15 @@ func snapshotActiveCardLocked(p *pending) fleetstate.ActiveCardView {
 	if p.prepared != nil {
 		waiting, terminal, durable, gen = p.prepared.Waiting, p.prepared.Terminal, p.prepared.Durable != nil, p.prepared.DecisionGen
 	}
-	return fleetstate.NewActiveCardView(
+	v := fleetstate.NewActiveCardView(
 		p.ix, p.displayInteraction(), p.receivedAt,
 		p.claimed, p.told, p.local != nil, p.codex,
 		p.prepared != nil, waiting, terminal, durable, gen,
-	)
+	).WithEnding(p.graceEnded, p.expired)
+	if p.route != nil {
+		v = v.WithRoute(p.route.todo, p.route.work, p.route.wakeInFlight)
+	}
+	return v
 }
 
 func (f *fleetBook) withLock(fn func()) { fleetstate.WithCards(&f.mu, fn) }
@@ -202,6 +207,54 @@ func (f *fleetBook) cardView(id string) (fleetstate.ActiveCardView, bool) {
 
 func (f *fleetBook) activeCardViews() []fleetstate.ActiveCardView {
 	return fleetstate.AllCardViews(&f.mu, &f.interactions, snapshotActiveCardLocked)
+}
+
+// WaitFacts are, at one moment, the ids of the cards session waits on and the state published for it on machine with
+// when it was entered (schedule.CardWaits); published is false when none was.
+func (f *fleetBook) WaitFacts(machine, session string) (cards []string, state string, at time.Time, published bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id, p := range f.interactions {
+		if p.ix.SessionID == session {
+			cards = append(cards, id)
+		}
+	}
+	mark, published := f.stateMarks.Get(machine, session)
+	return cards, mark.State(), mark.At(), published
+}
+
+// ManagerCardsOf is how many cards the fleet holds for machine's session id; only is false when one of them is not a
+// managerOwnedQuestion.
+func (f *fleetBook) ManagerCardsOf(machine, id string) (n int, only bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.interactions {
+		if p.ix.MachineID != machine || p.ix.SessionID != id {
+			continue
+		}
+		if !managerOwnedQuestion(p.ix) {
+			return 0, false
+		}
+		n++
+	}
+	return n, true
+}
+
+// sessionCardViews are the active cards of session, on whichever machine.
+func (f *fleetBook) sessionCardViews(session string) []fleetstate.ActiveCardView {
+	return fleetstate.CollectMatchingCards(&f.mu, &f.interactions, func(p *pending) (fleetstate.ActiveCardView, bool) {
+		if p == nil || p.ix.SessionID != session {
+			return fleetstate.ActiveCardView{}, false
+		}
+		return snapshotActiveCardLocked(p), true
+	})
+}
+
+// cardsOn are copies of the active cards raised on machine.
+func (f *fleetBook) cardsOn(machine string) []proto.Interaction {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return fleetinventory.CardsOn(machine, f.interactions, func(p *pending) proto.Interaction { return fleetstate.CloneInteraction(p.ix) })
 }
 
 func (f *fleetBook) hasCard(id string) bool { return fleetstate.HasCard(&f.mu, &f.interactions, id) }
@@ -448,6 +501,9 @@ func (s *Service) tellApps(ix proto.Interaction) proto.Interaction {
 	s.taskPlanApproval()
 	ix = s.withTask(ix)
 	s.markTold(ix)
+	if ix.MachineID != "" && ix.SessionID != "" {
+		_, _ = s.agentPrefs().ClearSnooze(context.Background(), ix.MachineID, ix.SessionID, nil, false)
+	}
 	s.tellCard(ix)
 	s.publishSessions(ix.MachineID)
 	s.fleetLive().LiveChanged(false) // whether it is told counts for Persona Link's summary, not for the list
@@ -1775,7 +1831,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		if cur != nil {
 			if handled, deliver, err := codexq.HandleQueuedResolve(ctx, codexq.NewPendingState(cur.ix, cur.codex, cur.nativeSourceUnknown,
 				cur.stopReminderLocked, &cur.answerDelivery, &cur.answerIntent, &cur.answerWaitReason, &cur.answerInterrupt, &cur.answerRecheck,
-				&cur.answerInterruptRequested), r, by, authorization != nil, s.persistNativeIntent); handled {
+				&cur.answerSlot, &cur.answerInterruptRequested), r, by, authorization != nil, s.persistNativeIntent); handled {
 				codexHandled, codexDeliver, codexErr, codexDeliverCard = true, deliver, err, cur
 				return
 			}
@@ -2183,6 +2239,7 @@ func (s *Service) pendingIx(id string) (proto.Interaction, bool) {
 func (s *Service) expireLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
+	_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
 	for {
 		select {
 		case <-ctx.Done():
@@ -2203,7 +2260,9 @@ func (s *Service) expireLoop(ctx context.Context) {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
 		s.expireLocalInteractions(time.Now())
-		s.questionTimeoutTick(time.Now()) // Agents' questions nobody answered in time go on (ask_timeout.go)
+		_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger when the start could not
+		s.endDepartedCodexQuestions("")          // also after a restart, and after an end that could not be saved
+		s.questionTimeoutTick(time.Now())        // Agents' questions nobody answered in time go on (ask_timeout.go)
 	}
 }
 
@@ -2353,7 +2412,7 @@ func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Inter
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
 	ix.PlanSelfEntered = false
-	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed = true, false, false // only a node's shell card carries the manager's read-only proof
+	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.RequiresReview = true, false, false, false // only a node's shell card carries the manager's read-only proof
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}

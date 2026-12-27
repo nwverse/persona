@@ -271,9 +271,16 @@ type View struct {
 	Target          *Target      `json:"target,omitempty"` // saved default destination, with the channel default when unset
 	ThreadMode      ThreadMode   `json:"thread_mode,omitempty"`
 	ThreadIdleHours int          `json:"thread_idle_hours,omitempty"`
-	Features        []Feature    `json:"features,omitempty"`
-	Revision        string       `json:"revision,omitempty"` // opaque version of the committed channel settings
-	Bind            Bind         `json:"bind"`
+	// PrivatePolicy and GroupPolicy are the orthogonal routing choices added alongside ThreadMode. Empty means the
+	// legacy thread_mode drives routing; older hubs ignore these unknown fields. channelroute.DisplayPolicy fills
+	// them for routing-capable channels so clients can tell a new hub from an older one; the stored prefs stay empty
+	// until an explicit policy write, keeping the legacy revision stable.
+	PrivatePolicy  PrivatePolicy   `json:"private_policy,omitzero"`
+	GroupPolicy    GroupPolicy     `json:"group_policy,omitzero"`
+	GroupOverrides []GroupOverride `json:"group_overrides,omitempty"`
+	Features       []Feature       `json:"features,omitempty"`
+	Revision       string          `json:"revision,omitempty"` // opaque version of the committed channel settings
+	Bind           Bind            `json:"bind"`
 	// Surfaces are the app channel's ends (iOS, Mac, …), for people.
 	Surfaces    []string  `json:"surfaces,omitempty"`
 	LastEventAt time.Time `json:"last_event_at,omitzero"`
@@ -471,6 +478,7 @@ const Namespace = "channel"
 // Methods the program calls on the hub, and the hub on the program.
 const (
 	MReceive = "receive" // program → hub: ReceiveParams
+	MPress   = "press"   // program → hub: wire.ChannelPressParams → wire.ChannelPressResult
 	MStatus  = "status"  // program → hub: StatusParams (a channel without a connector)
 	MSend    = "send"    // hub → program: SendParams → SendResult
 	MTyping  = "typing"  // hub → program: TypingParams
@@ -479,6 +487,9 @@ const (
 
 // CodeCannotSend: there is nowhere to send to yet (WeChat before the owner's first message).
 const CodeCannotSend = "cannot_send"
+
+// CodeNoButtons: the chat app took no buttons and nothing was sent: the question goes in text (ErrNoButtons here).
+const CodeNoButtons = wire.ChannelErrorCodeNoButtons
 
 // NormalizedModelOverride is a trimmed copy of o, or nil when o names nothing.
 func NormalizedModelOverride(o *wire.ChannelModelOverride) *wire.ChannelModelOverride {
@@ -607,6 +618,9 @@ func InPlugin(method string) string { return Namespace + "." + method }
 
 // ErrCannotSend is what a program's Send says when there is nowhere to send to yet: the hub hears cannot_send.
 var ErrCannotSend = errors.New("nowhere to send to yet")
+
+// ErrNoButtons is what a send of a question with buttons says when nothing was sent since the chat app takes none.
+var ErrNoButtons = errors.New("the chat app takes no buttons")
 
 // Transport is a channel program's connector, as the hub calls it: Send, and Typing / Edit when it can.
 type Transport interface {

@@ -17,6 +17,8 @@ import {
   normalizeConversationHeaderVariant,
   resolveConversationHeaderPlacements,
 } from "../../../../chat/conversation-header-placements";
+import { groupAssistantMenu } from "../../../../agent-menu-layout";
+import { arrangeMessageMenu } from "../../../../chat/message-menu-sections";
 import { normalizeTurnUsageVariant } from "../../../../chat/message-footer-placements";
 import { ModelPill } from "../../../../chat/ModelPill";
 import { TurnUsageDetails } from "../../../../chat/TurnUsageDetails";
@@ -96,6 +98,21 @@ const SAMPLE_SOURCES = [
 
 // Footer entries that are not shown inline on a normal short assistant reply in real ReplyBar
 // (edit/save-as-prompt are user-message-only, scroll-to-top is long-message-only, translate tucks into More until translated).
+/** The key each header action has in the chat's own menu (ChatView), which its sections go by. */
+const HEADER_MENU_KEYS: Readonly<Record<string, string>> = {
+  "core/conversation.files": "files", "core/conversation.share": "share", "core/conversation.find": "search",
+  "core/conversation.knowledge": "kb", "core/conversation.ask-on-side": "side-chat", "core/conversation.rename": "rename",
+  "core/conversation.export": "export", "core/conversation.archive": "archive", "core/conversation.terminal": "terminal",
+  "core/conversation.compact": "compact", "core/conversation.new-segment": "new-segment", "core/conversation.clear": "clear",
+  "core/conversation.new-main": "newmain", "core/conversation.pin": "pin", "core/conversation.mute": "mute",
+  "core/conversation.git": "git", "core/conversation.review-changes": "review", "core/conversation.copy-session-id": "sid",
+  "core/conversation.delete": "delete", "core/conversation.move-direction": "move-to-direction",
+  "core/conversation.background-activity": "background-activity",
+};
+
+/** The sample is a reply. Only the person's own messages offer these. */
+const USER_MESSAGE_ONLY = new Set(["core/message.edit", "core/message.save-as-prompt", "core/message.rewind-code"]);
+
 const NON_ASSISTANT_INLINE_FOOTER_IDS = new Set([
   "core/message.edit",
   "core/message.save-as-prompt",
@@ -176,16 +193,16 @@ export function ChatScene({
   const shown = (entry: ReturnType<typeof entryOf>) => isEntryShown(entry, showHidden);
 
   const header = resolveConversationHeaderPlacements(
-    chatLogicalWidth,
+    formFactor,
     chatHeaderRegion.items.flatMap(({ item }) => isHeaderPlacementID(item.id)
       ? [{ id: item.id, label: t(item.titleKey), icon: item.icon, onSelect: () => {} }]
       : []),
     chatHeaderRegion.headerPlacements,
   );
   const headerItem = (id: string) => entryOf(chatHeaderRegion, id)!;
-  const headerOverflowMenuItems: MenuItem[] = makeMenuItems(
+  const headerOverflowMenuItems: MenuItem[] = groupAssistantMenu(makeMenuItems(
     "core/conversation.header", header.overflow.map((action) => headerItem(action.key)), onSelectItem, headerMoreMenu.anchor,
-  );
+  ).map((item) => ({ ...item, key: HEADER_MENU_KEYS[item.key] ?? item.key })));
 
   const headerCompactStyle = chatHeaderRegion.variant === "compact";
   const headerStatusStyle = chatHeaderRegion.variant === "status";
@@ -220,10 +237,11 @@ export function ChatScene({
   const inlineReplies = showSideChatInline ? regularInlineReplies : [];
   const replyMoreEntries = [...new Map(
     [...replySplit.overflow, ...footerContextOverflow]
-      .filter((entry) => entry.item.id !== "core/message.turn-usage")
+      .filter((entry) => entry.item.id !== "core/message.turn-usage"
+        && (!USER_MESSAGE_ONLY.has(entry.item.id) || focusedItemId === entry.item.id))
       .map((entry) => [entry.item.id, entry]),
   ).values()];
-  const replyMoreItems = [
+  const replyMoreItems = arrangeMessageMenu([
     ...makeMenuItems(
       "core/message.footer",
       replyMoreEntries,
@@ -231,7 +249,7 @@ export function ChatScene({
       replyMoreMenu.anchor,
     ),
     ...makeMenuItems(messageMenu.region.id, replyMenuEntries, onSelectItem, replyMoreMenu.anchor),
-  ];
+  ], messageFooterRegion.items.map(({ item }) => item.id), ({ key }) => [key]);
   const sampleReplyTime = relativeTime(new Date(Date.now() - 60_000).toISOString(), Date.now()) || "1m";
 
   const selectionCandidates = selectionRegion.items.filter((e) => e.visibility !== "hidden" || showHidden);
@@ -442,7 +460,7 @@ export function ChatScene({
     );
     if (id === "core/composer.context-meter") return (
       <div key={id} {...attributes}>
-        <ContextMeter session={SAMPLE_SESSION} variant={meterVariant(variant)} open={false} />
+        <ContextMeter session={SAMPLE_SESSION} variant={meterVariant(variant)} inComposer={slot !== "bottom-bar"} open={false} />
       </div>
     );
     if (id === "core/composer.permission-mode") return (
@@ -472,7 +490,7 @@ export function ChatScene({
         {id === "core/composer.status-workspace" && (
           <>
             <Icon name="git" size={12} className="shrink-0" />
-            {variant !== "compact" && <span className="truncate">{variant === "branch" ? "main" : "persona · main"}</span>}
+            {variant !== "compact" && <span className={cx("truncate", slot !== "bottom-bar" && "@max-md/composer:hidden")}>{variant === "branch" ? "main" : "persona · main"}</span>}
           </>
         )}
         {id === "core/composer.status-quota" && (variant === "percent" ? "18%" : "5h 18%")}
@@ -523,6 +541,16 @@ export function ChatScene({
   );
   const verticalProcessBlocks = visibleProcessBlocks.filter(
     (e) => e.item.id !== "core/message.background-activity",
+  );
+  const answerBodyEntry = entryOf(messageProcessBlocksRegion, "core/message.answer-body");
+  const answerBody = (
+    <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
+      <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
+      <ul className="m-0 flex flex-col gap-1 pl-4">
+        <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
+        <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
+      </ul>
+    </div>
   );
 
   return (
@@ -723,7 +751,7 @@ export function ChatScene({
                   </span>
                 </button>
               )}
-              <div
+              {verticalProcessBlocks.length > 0 && <div
                 className="flex flex-col gap-2"
                 data-testid="uil-preview-process-blocks"
                 data-process-block-order={verticalProcessBlocks.map((e) => e.item.id).join(",")}
@@ -782,13 +810,7 @@ export function ChatScene({
                         data-ui-focused={focused ? "true" : undefined}
                         onClick={pickItem("core/message.process-blocks", id)}
                       >
-                        <div className="flex flex-col gap-1.5 text-meta leading-relaxed text-ink">
-                          <p className="m-0">{t("settings-ui-layout.sample_assistant_lead")}</p>
-                          <ul className="m-0 flex flex-col gap-1 pl-4">
-                            <li>{t("settings-ui-layout.sample_assistant_bullet_1")}</li>
-                            <li>{t("settings-ui-layout.sample_assistant_bullet_2")}</li>
-                          </ul>
-                        </div>
+                        {answerBody}
                       </div>
                     );
                   }
@@ -843,11 +865,13 @@ export function ChatScene({
                   }
                   return null;
                 })}
-              </div>
+              </div>}
             </PreviewZone>
+            {/* Advanced options off: a plain reply, so the message actions below keep their context. Not a control. */}
+            {!answerBodyEntry && <div data-testid="uil-preview-plain-reply">{answerBody}</div>}
 
             {/* Approval & Action Cards (host-protected surface using real WorkGroupHeaderView + Button atoms) */}
-            <PreviewZone
+            {!interactionRegion.leftOut && <PreviewZone
               regionId="core/conversation.interactive-cards"
               activeRegionId={activeRegionId}
               focusedItemId={focusedItemId}
@@ -900,7 +924,7 @@ export function ChatScene({
                   </span>
                 </div>
               </div>
-            </PreviewZone>
+            </PreviewZone>}
 
             {/* Assistant Reply Model Label + Real ReplyBar Footer */}
             <div className="flex flex-col gap-0.5">
@@ -938,6 +962,7 @@ export function ChatScene({
                 ))}
                 <PreviewZone
                   regionId={messageMenu.region.id}
+                  leftOut={messageMenu.leftOut}
                   activeRegionId={activeRegionId}
                   focusedItemId={focusedItemId}
                   onSelectZone={onSelectZone}
@@ -968,7 +993,7 @@ export function ChatScene({
                         className={cx(REPLY_BAR_BUTTON, "hover:text-ink")}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onSelectZone(messageMenu.region.id, null);
+                          onSelectZone(messageMenu.leftOut ? messageFooterRegion.region.id : messageMenu.region.id, null);
                           replyMoreMenu.open(e);
                         }}
                       />
@@ -1249,7 +1274,7 @@ export function ChatScene({
             )}
             <div className="flex items-center justify-between gap-2">
               <div
-                className="uil-composer-drop-slot relative flex min-w-0 flex-wrap items-center gap-1"
+                className={cx("uil-composer-drop-slot relative flex min-w-0 items-center gap-1", leftEligible && "flex-wrap")}
                 data-composer-slot="in-composer-left"
                 data-composer-drop-zone="in-composer-left"
                 data-drop-eligible={leftEligible ? "true" : undefined}
@@ -1312,7 +1337,7 @@ export function ChatScene({
 
               <div className="flex min-w-0 shrink items-center gap-1">
                 <div
-                  className="uil-composer-drop-slot flex min-w-0 shrink flex-wrap items-center gap-1"
+                  className={cx("uil-composer-drop-slot flex min-w-0 shrink items-center gap-1", rightEligible && "flex-wrap")}
                   data-composer-slot="in-composer-right"
                   data-composer-drop-zone="in-composer-right"
                   data-drop-eligible={rightEligible ? "true" : undefined}

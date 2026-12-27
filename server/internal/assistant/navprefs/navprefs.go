@@ -24,6 +24,10 @@ type Record struct {
 	// Pages is the sidebar's arrangement, as the web keeps it (web/src/lib/sidebar-pages.ts): a page's key as for Start.
 	Pages          *Pages   `json:"pages,omitempty"`
 	SidebarOmitted []string `json:"sidebar_omitted,omitzero"`
+	// SidebarEnabled lists the built-in pages (including `settings`) the user explicitly opted into showing in the
+	// sidebar / More list under `navigation_sidebar_visibility_v2`. Without a stored choice it is DefaultSidebarEnabled;
+	// a PUT with an empty list restores that default. Extension pages (`p:...`) keep their own omission/default rules.
+	SidebarEnabled []string `json:"sidebar_enabled,omitzero"`
 	// Overview is Overview's extension cards and its own sections as the user arranged them, as the web keeps it
 	// (web/src/lib/overview-cards.ts). An empty list explicitly restores the original defaults. Keep it distinct
 	// from a missing arrangement so reconnect cannot re-import an old layout or opt into newly added Core entries.
@@ -59,8 +63,8 @@ func CheckTabs(tabs []string) error {
 // Check says what a PUT's body is not of the shape the apps write, and that it carries a field at all: the manager
 // answers 400 with it (docs/protocol/protocol.md "Navigation").
 func (r Record) Check() error {
-	if !r.HasLegacyFields() && r.SidebarOmitted == nil {
-		return errors.New("start, pages, sidebar_omitted, overview or tabs is required")
+	if !r.HasLegacyFields() && r.SidebarOmitted == nil && r.SidebarEnabled == nil {
+		return errors.New("start, pages, sidebar_omitted, sidebar_enabled, overview or tabs is required")
 	}
 	if r.Start != nil && !ValidStartPage(*r.Start) {
 		return errors.New("start must be empty, a page's key or p:<extension>/<page>")
@@ -71,6 +75,9 @@ func (r Record) Check() error {
 		}
 	}
 	if err := checkSidebarOmitted(r.SidebarOmitted); err != nil {
+		return err
+	}
+	if err := checkSidebarEnabled(r.SidebarEnabled); err != nil {
 		return err
 	}
 	if r.Overview != nil {
@@ -103,6 +110,13 @@ func (r *Record) Apply(body Record) Record {
 	if body.SidebarOmitted != nil {
 		body.SidebarOmitted = ProjectSidebarOmitted(body.SidebarOmitted)
 		r.SidebarOmitted = body.SidebarOmitted
+	}
+	if body.SidebarEnabled != nil {
+		body.SidebarEnabled = ProjectSidebarEnabled(body.SidebarEnabled)
+		if len(body.SidebarEnabled) == 0 {
+			body.SidebarEnabled = DefaultSidebarEnabled()
+		}
+		r.SidebarEnabled = body.SidebarEnabled
 	}
 	if body.Overview != nil {
 		var stored []OverviewPlace

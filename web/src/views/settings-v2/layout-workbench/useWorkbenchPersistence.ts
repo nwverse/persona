@@ -12,6 +12,7 @@ import {
 import {
   buildUndoGroupedAdoptionEdit,
   chunkPlacementOperations,
+  MAX_UI_PLACEMENT_OPERATIONS,
   type UIPlacementEdit,
 } from "../../../lib/ui-placements-edits";
 import { effectiveUIPlacements } from "../../../lib/ui-placements-effective";
@@ -24,7 +25,6 @@ import {
   uIPlacementSlotID,
   uIPlacementVariantID,
   type UIPlacementID,
-  type UIPlacementPresetID,
   type UIPlacementRevision,
   type UIPlacementScope,
 } from "../../../lib/ui-placements-wire";
@@ -50,7 +50,7 @@ import { scopeLabelFor } from "./useWorkbenchNavigation";
 export interface PendingSingleEditUndo extends UndoToastItem {
   owner: LayoutHistoryOwner;
   changes?: readonly LayoutLeafChange[];
-  /** The edit also adopted the control. Only the server's protected undo of this revision takes that back. */
+  /** The edit also adopted the control or left a template. Only the server's protected undo of this revision takes that back. */
   adoptedRevision?: UIPlacementRevision;
   localUndo?: () => void;
 }
@@ -114,7 +114,8 @@ export function extractLeafChangesFromOps(
       op.op === "undo_grouped_adoption" ||
       op.op === "adopt_timeline_baseline" ||
       op.op === "apply_plan" ||
-      op.op === "take_over_timeline"
+      op.op === "take_over_timeline" ||
+      op.op === "switch_template"
     ) {
       continue;
     }
@@ -445,7 +446,6 @@ export function useWorkbenchPersistence(
       operations: readonly UIPlacementEdit[],
       opts?: {
         scope?: "global" | UIPlacementFormFactor | UIPlacementScope;
-        presetId?: UIPlacementPresetID;
         successToast?: string;
         skipHistory?: boolean;
         skipUndo?: boolean;
@@ -509,7 +509,6 @@ export function useWorkbenchPersistence(
               base: patchBase,
               formFactor,
               scope: opts?.scope !== undefined ? opts.scope : explicitPatchScope,
-              presetId: opts?.presetId,
               operations: batches[batchIndex]!,
             });
             if (sent.status !== "saved") return sent;
@@ -526,13 +525,17 @@ export function useWorkbenchPersistence(
         if (result.status === "saved") {
           setPendingPreviews((list) => list.map((item) =>
             item === preview ? { scope: item.scope, operations: item.operations, savedOver: snapshotRef.current } : item));
-          if (opts?.singleEdit) setSingleEditRevisions((known) => new Set(known).add(result.revision));
+          // The first edit on a template made that arrangement the person's own. Clearing the leaf again would leave it
+          // so, and lose the one kept before: only the server can put the template and that one back.
+          const leftTemplate = result.undoable && !opts?.skipUndo && leafChanges.length > 0
+            && operations.length <= MAX_UI_PLACEMENT_OPERATIONS && Boolean(snapshot.web_template && snapshot.web_template.mode !== "custom");
+          if (opts?.singleEdit || leftTemplate) setSingleEditRevisions((known) => new Set(known).add(result.revision));
           clearLegacyDisplayPrefs(operations);
           if (!opts?.skipHistory) {
             layoutHistoryStore.recordEdit(targetScope, preTargetPayload);
           }
           if (!opts?.skipUndo && leafChanges.length > 0) {
-            const adoptedRevision = opts?.singleEdit && adopts(operations) ? result.revision : undefined;
+            const adoptedRevision = leftTemplate || (opts?.singleEdit && adopts(operations)) ? result.revision : undefined;
             const candidate = buildSingleEditUndo(targetScope, patchOwner, leafChanges);
             if (adoptedRevision || candidate.operations.length > 0) {
               undoSeqRef.current += 1;
@@ -550,11 +553,26 @@ export function useWorkbenchPersistence(
           if (opts?.successToast) toast(opts.successToast, "ok");
         } else if (result.status === "conflict") {
           revertPreviews();
-          const msg = result.reason === "outcome_unknown"
-            ? t("settings-ui-layout.save_failed_reverted")
-            : opts?.conflictMessage ?? t("settings-ui-layout.conflict_refreshed");
+          const isPlanOrTakeover = operations.some(
+            (op) => op.op === "apply_plan" || op.op === "take_over_timeline",
+          );
+          const msg =
+            result.reason === "payload_too_large"
+              ? t("settings-ui-layout.plan_payload_too_large")
+              : result.reason === "plan_conflict"
+                ? t("settings-ui-layout.plan_expired_refreshed")
+                : result.reason === "outcome_unknown"
+                  ? t(
+                      isPlanOrTakeover
+                        ? "settings-ui-layout.plan_outcome_unknown"
+                        : "settings-ui-layout.save_failed_reverted",
+                    )
+                  : opts?.conflictMessage ?? t("settings-ui-layout.conflict_refreshed");
           setConflictNotice(msg);
-          toast(msg, result.reason === "outcome_unknown" ? "error" : "info");
+          toast(
+            msg,
+            result.reason === "outcome_unknown" || result.reason === "payload_too_large" ? "error" : "info",
+          );
         } else if (result.status === "read_only") {
           revertPreviews();
           toast(
@@ -730,7 +748,6 @@ export function useWorkbenchPersistence(
     if (!snapshot || readOnlyReason || protectedUndoing || saving) return null;
     const undoOp = buildUndoGroupedAdoptionEdit(snapshot);
     if (!undoOp) return null;
-    const isPresetUndo = Boolean(snapshot.protected_undo?.preset_id);
     setProtectedUndoing(true);
     setConflictNotice(null);
     setPendingPreviews([]);
@@ -743,17 +760,12 @@ export function useWorkbenchPersistence(
       });
       if (result.status === "saved") {
         setPendingUndo(null);
-        toast(
-          t(isPresetUndo ? "settings-ui-layout.protected_undo_preset_done" : "settings-ui-layout.protected_undo_done"),
-          "ok",
-        );
+        toast(t("settings-ui-layout.protected_undo_done"), "ok");
       } else if (result.status === "conflict") {
         const msg = t(
           result.reason === "outcome_unknown"
             ? "settings-ui-layout.save_failed_reverted"
-            : isPresetUndo
-              ? "settings-ui-layout.protected_undo_preset_conflict"
-              : "settings-ui-layout.protected_undo_conflict",
+            : "settings-ui-layout.protected_undo_conflict",
         );
         setConflictNotice(msg);
         toast(msg, result.reason === "outcome_unknown" ? "error" : "info");

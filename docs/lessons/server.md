@@ -1,5 +1,40 @@
 # Lessons: hub / node and networking
 
+## A marker that two kinds of install share cannot decide a changed default (2026-12-27, #39560)
+
+Recording and Health went from on to off by default, and an upgrade kept them on where the settings proved an older
+manager. Hubs first installed on v0.19.0 to v0.26.0 had recorded the opposite (`migrations.builtin_prior_manager=false`),
+the same as a new v0.27.0 install, so eight stable releases lost both modules without a notice. The comment called this a
+narrow window; nobody had listed the releases in it.
+
+- Before flipping a default, list the stable releases whose installs reach the new code, and upgrade a real install of
+  the newest one, used and unused. A fixture written from memory of the settings repeats the same assumption.
+- Where the settings cannot tell, ask the owner of the data whether there is any (`modruntime.SavedData`): read-only,
+  stopping at the first row or name, and before the knowledge base and the modules start.
+- Rows a migration seeds are not use: the strength exercise catalog exists on a hub nobody logged a set on.
+
+## `FOR UPDATE` locks no row that is not there yet (2026-12-27, #44300)
+
+`mergeLarkSyncIndex` read the stored rows with `SELECT … FOR UPDATE`, merged in Go and wrote with `ON CONFLICT DO UPDATE`.
+Two transactions adding the same new key both read nothing. The second then waited on the insert and replaced the first
+one's row, so its source was lost, and an older revision could go over a newer one. When a merge happens outside SQL,
+insert the missing rows first (`INSERT … ON CONFLICT DO NOTHING RETURNING`, in key order), then lock and merge: the second
+transaction waits at the insert and reads what the first wrote. Insert in one fixed order, or overlapping writers deadlock.
+Test it with a second transaction that `pg_blocking_pids` shows waiting, not with goroutines that may never meet
+(`TestLarkSyncIndexMergesConcurrentNewKeys`, `TestLarkSyncIndexOverlappingCommits`).
+
+## A sequence that was never used also has `last_value` 1 (2026-12-27, #44300)
+
+`SELECT setval(…) … WHERE last_value < $1` did not move a sequence nobody had used to 1: it already read 1, only with
+`is_called` false. The next value would have been 1 again. Compare with `last_value` and `is_called` together, and let a
+property test draw 0 as "never used" (`TestLarkSyncTakesBackASequenceOfAnyLength`).
+
+## A type that stands for a string in kept JSON needs `MarshalText`, not `MarshalJSON` (2026-12-27, #44300)
+
+A `MarshalJSON` that calls `json.Marshal` escapes `<`, `>` and `&` whatever the encoder around it was told, so records
+written with `SetEscapeHTML(false)` changed their bytes. The encoder writes the text of a `MarshalText` as it writes a
+string (`TestFailureIsKeptAsItsWords`). With `omitempty` such a struct is always written: use `omitzero`.
+
 ## Compare a thing with the last list that showed it, not with the last list (2026-12-25, #41280)
 
 To notice that a workspace got another name at its computer, the list before and the new one look enough. They are not
@@ -1032,6 +1067,11 @@ registered. A manager that connects in between reaches nobody. Compare again aft
 connection was last told so that only a real difference is sent. Read the state inside the merged push, not when the
 change is noticed, and never let two pushes overlap: otherwise an older list can go out last. State that ends by a clock,
 such as the held module flags, needs its own trigger because no bus event marks its end.
+
+Pushing a list also makes a bad one stick. `features()` cannot say that it failed: without the database it takes the
+built-in assistant for the default manager and leaves flags out. A client that only had its hello kept a good list through
+that. Push only a list `healthstatus.GoodList` trusts, and otherwise try again, since no event says that the database is
+back. List the inputs too: a machine's manager counts for the features every manager must have, so a move is a change.
 
 ## Authority handover must include the trusted keeper roster (#5228)
 
@@ -2141,6 +2181,19 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 
 ## Knowledge base (docs/assistant/knowledge.md)
 
+- Retained records can be absent from semantic search even when retention succeeds. The v2 `memory.entries`
+  request needs `include_assistant_only` when the hub verifies a personal `kb_search` caller in the main space.
+  Check both the JSON request and the returned records. Worker reads use the default scope. Personal search still
+  checks each record's origin space and current source sensitivity.
+
+- Archive retries hold immutable request content and recheck classification through the request frame write. A permanent
+  segment-level rejection must advance the checkpoint and leave a diagnostic without copying private content.
+- Keep the archive writer's scoped dataset separate from the legacy memory pool when clearing data. Save the exact
+  chat scope before local removal, then require independent extension readback for matching retained documents.
+- A pending deletion must stay resumable while its inputs move. The retain queue keeps passing a deleted chat's remaining
+  events, so a revision taken from the queue grows between retries and cannot be part of the deletion's identity. Bound
+  the engine's scan by the records it manages: a full scan of a shared bank can outlast the call timeout every time.
+
 - A saturated match counter says nothing about the rank of unread files (#33752). Check a late title and a
   missing-body document after the count fills, both with and without the index. Budget navigation rows in encoded
   bytes including line endings, reserving structured status before clipping free text.
@@ -2511,6 +2564,7 @@ and add that directory to image workflow PR paths.
 
 - Checking locks only before model calls misses corrections made during calls. Re-read metadata at actual persistence; manual writes lock touched fields by default, pipelines retain current pinned/field locks, and model waits don't hold write locks. Summaries persist field locks before body writes, preventing background writes between the steps. Clear old objects before refilling persistent values: omitted empty JSON associations don't clear old slices.
 - Source deletion must account for returning model calls. Old objects/summaries mustn't recreate entities whose metadata was deleted; discard stale project body if input associations changed, preventing forgotten sources from returning. Unlink existing reverse references too.
+- A mutable summary can change while an external delivery is pending. Stage only its reference, reread the exact current revision and classification on retry, and settle a superseded revision before delivering its replacement.
 - Declared extension permissions aren't grants: RPC and events check Granted. Explicitly list public kb methods; don't expose internal kb.forget / kb.posts_* wholesale. Read registry grant/subscription snapshots under its own lock to avoid async-event/toggle races.
 - A lock that doesn't say whose it is protects against the pipeline only (#6100): extension writes went through the same manual path as the user's and could overwrite user corrections. Attribute writes where the caller is known (the manager adds the extension id; never trust one in params), keep the holder next to the lock (`provenance`), and refuse rather than partially apply. Metadata fields the struct doesn't know are dropped on the next struct write: add new metadata to `Tagging` and to the background writes' preserved list together.
 - Owner raw handles and others' HMAC identity hints serve different purposes: encrypt separately, track sources, clean on source deletion, and exclude from ordinary metadata, search, and profile snapshots. Opaque IDs are case-sensitive; corrupted auxiliary ciphertext fails only owner reads, not the whole knowledge base.

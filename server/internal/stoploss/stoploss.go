@@ -499,7 +499,7 @@ func (c *Controller) TryHydrate(ctx context.Context, minInterval time.Duration) 
 	}
 	nowNs := c.now().UnixNano()
 	lastNs := c.hydrateRetryAt.Load()
-	if minInterval > 0 && lastNs > 0 && nowNs-lastNs < minInterval.Nanoseconds() {
+	if minInterval > 0 && lastNs > 0 && nowNs >= lastNs && nowNs-lastNs < minInterval.Nanoseconds() {
 		return false
 	}
 	if !c.hydrateRetryAt.CompareAndSwap(lastNs, nowNs) {
@@ -558,7 +558,11 @@ func (c *Controller) Activate(ctx context.Context, in proto.StopLossDirective, t
 		return proto.StopLossDirective{}, proto.StopLossSnapshot{}, errors.New("stoploss: nil controller")
 	}
 	if c.store != nil {
-		created, err := c.store.ActivateStopLossDirective(ctx, norm, ttl.Milliseconds())
+		ttlMillis := ttl.Milliseconds()
+		if ttl > 0 && ttlMillis == 0 {
+			ttlMillis = 1
+		}
+		created, err := c.store.ActivateStopLossDirective(ctx, norm, ttlMillis)
 		if err != nil {
 			return proto.StopLossDirective{}, proto.StopLossSnapshot{}, err
 		}
@@ -592,6 +596,9 @@ func (c *Controller) Activate(ctx context.Context, in proto.StopLossDirective, t
 	norm.ClearedBy = ""
 	if norm.ExpiresAt.IsZero() && ttl > 0 {
 		norm.ExpiresAt = now.Add(ttl)
+	}
+	if c.mem == nil {
+		c.mem = map[proto.StopLossDirectiveID]proto.StopLossDirective{}
 	}
 	c.mem[norm.ID] = norm
 	return norm, c.memSnapshotLocked(now), nil

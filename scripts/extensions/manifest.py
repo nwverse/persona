@@ -4,6 +4,7 @@
   scripts/manifest.py path <id>       the manifest's path
   scripts/manifest.py version <id>    its version
   scripts/manifest.py packaged <id>   the runtime manifest: without source-only "tags" and "replaces"
+  scripts/manifest.py platforms <id>  the platforms it is published for, one package each (none: one package for all)
   scripts/manifest.py ids             every extension in extensions/
   scripts/manifest.py check           every manifest is sound (what CI runs): id, version, tags, no retired files,
                                       its files and pack members are here, no reserved module feature names, no
@@ -753,7 +754,7 @@ def check_junk(id):
     def raise_error(e):
         raise e  # an unreadable tree must fail the check, not scan as clean
 
-    for d in PACKAGED_DIRS:
+    for d in (*PACKAGED_DIRS, "l10n"):
         top = os.path.join(root, d)
         if not os.path.isdir(top):
             continue  # most extensions have neither directory; os.walk's NotFound is not junk to report
@@ -805,15 +806,24 @@ def check():
         try:
             entry = catalog.source_entry(m)
             inventory.append(entry)
-            catalog.check_repository_hosts_floor(m)  # needs no published catalog, so it holds in every PR
+            # These two need no published catalog, so they hold in every PR.
+            catalog.check_repository_hosts_floor(m)
+            catalog.check_fields_floor(entry["manifest"])
             if catalog.CATALOG.exists():
                 prior_entry = previous.get(id)
                 try:
                     # Validate the deterministic target the publisher will use: an automatic patch
                     # keeps the tracked version, so the source version alone can be older than the
-                    # published one. History is not needed for the schema/floor checks here.
+                    # published one. When unchanged, validate the effective published version so an
+                    # automatic-patched compatibility release does not fail against its own baseline.
                     resolved = catalog.resolve_release(entry, prior_entry, None)
-                    target = resolved[1] if resolved is not None else entry["manifest"]
+                    if resolved is not None:
+                        target = resolved[1]
+                    elif prior_entry is not None:
+                        target = dict(entry["manifest"],
+                                      version=catalog.current_release(prior_entry)["manifest"]["version"])
+                    else:
+                        target = entry["manifest"]
                     catalog.check_source_release(target, prior_entry)
                 except ValueError as e:
                     bad.append("extensions/%s: %s" % (id, e))
@@ -856,6 +866,8 @@ if __name__ == "__main__":
     elif cmd == "packaged":
         override = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("PERSONA_PACKAGE_VERSION")
         sys.stdout.write(dumps(packaged(sys.argv[2], override or None)))
+    elif cmd == "platforms":
+        print(" ".join(catalog.package_platforms(load(sys.argv[2]))))
     elif cmd == "validate-version":
         if not catalog.valid_version(sys.argv[2]):
             sys.exit("invalid version %r: expected MAJOR.MINOR.PATCH" % sys.argv[2])

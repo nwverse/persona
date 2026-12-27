@@ -12,11 +12,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
-	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/recording/audioport"
 	"github.com/nwverse/persona/server/extensions/recording/capturelive"
-	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	"github.com/nwverse/persona/server/extensions/recording/kbport"
 	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/extensions/recording/meetingroom"
@@ -31,7 +29,6 @@ const (
 	purposeMeetingTitle   = "meeting.title"
 	purposeMeetingAnswer  = "meeting.answer"
 	purposeMeetingRoom    = "meeting.room"
-	liveProjectionFile    = "live.json"
 	hostEventWait         = 5 * time.Second
 )
 
@@ -86,10 +83,14 @@ type runtimeApp struct {
 	guardIDs     map[string]struct{}
 	guardScanned bool
 
-	// Photo forwarding retry bookkeeping.
-	photoMu      sync.Mutex
-	photoPending map[string]struct{}
-	photoRescan  bool
+	// The meetings a bot had open when this process started (openCaptures), nil until they were looked for.
+	capturesMu   sync.Mutex
+	captureIDs   []string
+	captureFound bool
+
+	live    liveEventQueue
+	looks   roomLooks
+	roomNow func() time.Time // nil: the real clock
 
 	// Tunables (zero uses the production defaults; tests may shorten them).
 	zone              *time.Location
@@ -166,18 +167,16 @@ func newRuntimeApp(hub *ext.Hub, token string) (*runtimeApp, error) {
 		return nil, err
 	}
 
-	store := &recordingKBStore{Client: kb}
 	app := &runtimeApp{
-		kb: kb, store: store, sessions: sessions, roomData: sessions, audio: audio, transcribe: transcribe,
+		kb: kb, store: kb, sessions: sessions, roomData: sessions, audio: audio, transcribe: transcribe,
 		hub: hub,
 		apiBroadcast: func(ctx context.Context, event string, payload any) error {
 			return hub.APIBroadcast(ctx, event, payload)
 		},
 		policySnapshot: sessions.PolicySnapshot,
 	}
-	store.onLiveLines = app.onLiveLines
 	notifier := summaryNotifier{app: app}
-	docs, summaries := summarywriter.NewWithDocs(store, &hostModel{sessions: sessions}, nil,
+	docs, summaries := summarywriter.NewWithDocs(kb, &hostModel{sessions: sessions}, app.uploadRules(),
 		summarywriter.WithNotifier(summarywriter.Notifier{
 			OnMinutesWritten:  notifier.OnMinutesWritten,
 			OnMinutesFailed:   notifier.OnMinutesFailed,
@@ -199,7 +198,7 @@ func newRuntimeApp(hub *ext.Hub, token string) (*runtimeApp, error) {
 		meetingroom.WithSettings(settings),
 		meetingroom.WithFollowupFinder(finder),
 		meetingroom.WithNotifier(&sessionMeetingNotifier{app: app}),
-		meetingroom.WithEventSink(publishMeetingEvent(hub)),
+		meetingroom.WithEventSink(app.meetingEvent),
 	)
 	app.rooms = rooms
 	capture, err := capturelive.New(
@@ -209,14 +208,20 @@ func newRuntimeApp(hub *ext.Hub, token string) (*runtimeApp, error) {
 		capturelive.WithDocWriter(captureDocs{docs, app}),
 		capturelive.WithOwnerAskedHandler(docs.MarkCaptureOwnerAsked),
 		capturelive.WithCaptionAskHandler(app.captionAsk),
-		capturelive.WithLiveEventSink(publishFeedEvent(hub)),
+		capturelive.WithLiveEventSink(app.captureEvent),
 		capturelive.WithLiveHints(app.liveHints),
-		capturelive.WithHubSegments(func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, error) {
+		capturelive.WithSpeechChanged(func(id string) {
+			app.publishLiveEvent(id, []string{meetingroom.PartRoom}, nil)
+			app.kickRoom(id) // the room is told why its answers are not said aloud, or that they are again
+		}),
+		capturelive.WithOpenCaptures(app.openCaptures),
+		capturelive.WithStopped(func(ctx context.Context, id string) bool {
+			st, err := app.recordingState(ctx, id)
+			return err == nil && st != nil && st.Meta != nil && st.Meta.Stopped()
+		}),
+		capturelive.WithHubSegments(func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, livealgo.TranscriptTiming, error) {
 			h, err := docs.ReadHubTranscript(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-			return algoSegments(h.Segments), nil
+			return algoSegments(h.Segments), livealgo.TranscriptTiming(h.Timing), err
 		}),
 	)
 	if err != nil {
@@ -348,117 +353,4 @@ func (a *runtimeApp) resumeAdmission() {
 	a.final.resume()
 	a.maintenance.resume()
 	a.gate.resume()
-}
-
-// recordingKBStore adds the controlled live-log projection to the eight Store
-// methods promoted from the bridge client. All other live fields (asks,
-// topics, highlights, explainer, explanations, private_asks and delivery markers)
-// are preserved as raw JSON, and writes retry cleanly on SHA CAS conflict.
-type recordingKBStore struct {
-	*kbport.Client
-	onLiveLines func(string)
-}
-
-func (s *recordingKBStore) SaveLiveProjection(ctx context.Context, id kbdoc.DomainID, segments []docwriter.Segment) error {
-	encodedSegments, err := json.Marshal(segments)
-	if err != nil {
-		return err
-	}
-	encodedBytes, err := json.Marshal(liveTextBytes(segments))
-	if err != nil {
-		return err
-	}
-	const maxAttempts = 8
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		found, raw, sha, err := s.AuxRead(ctx, string(id), liveProjectionFile)
-		if err != nil {
-			return err
-		}
-		top := make(map[string]json.RawMessage)
-		if found && len(raw) > 0 {
-			if err := json.Unmarshal(raw, &top); err != nil {
-				return err
-			}
-		}
-		top["segments"] = encodedSegments
-		top["bytes"] = encodedBytes
-		next, err := json.Marshal(top)
-		if err != nil {
-			return err
-		}
-		_, _, err = s.AuxWrite(ctx, string(id), liveProjectionFile, next, sha, !found)
-		if err == nil {
-			if s.onLiveLines != nil && len(segments) > 0 {
-				s.onLiveLines(string(id))
-			}
-			return nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if kbdoc.ErrorCodeOf(err) == kbdoc.CodeConflict || kbdoc.ErrorCodeOf(err) == kbdoc.CodeUnavailable {
-			continue
-		}
-		return err
-	}
-	return lastErr
-}
-
-func liveTextBytes(segments []docwriter.Segment) int {
-	total := 0
-	for _, segment := range segments {
-		total += len(segment.Text)
-	}
-	return total
-}
-
-type liveAPIEvent struct {
-	RecordingID string           `json:"recording_id"`
-	Changed     []string         `json:"changed,omitempty"`
-	Revs        map[string]int64 `json:"revs,omitempty"`
-}
-
-func publishMeetingEvent(hub *ext.Hub) meetingroom.EventSink {
-	return func(ev meetingroom.MeetingEvent) {
-		ctx, cancel := context.WithTimeout(context.Background(), hostEventWait)
-		defer cancel()
-		_ = hub.APIBroadcast(ctx, "meeting_live", liveAPIEvent{
-			RecordingID: ev.RecordingID, Changed: ev.Changed, Revs: ev.Revs,
-		})
-	}
-}
-
-type feedAPIEvent struct {
-	RecordingID string `json:"recording_id"`
-	capturelive.FeedEvent
-}
-
-func publishFeedEvent(hub *ext.Hub) func(string, capturelive.FeedEvent) {
-	return func(id string, ev capturelive.FeedEvent) {
-		ctx, cancel := context.WithTimeout(context.Background(), hostEventWait)
-		defer cancel()
-		_ = hub.APIBroadcast(ctx, "meeting_live", feedAPIEvent{RecordingID: id, FeedEvent: ev})
-	}
-}
-
-// publishLiveEvent announces that recording id's live-view parts changed with
-// their current revisions. It runs after the durable write it describes.
-func (a *runtimeApp) publishLiveEvent(id string, changed []string, revs map[string]int64) {
-	if a == nil || len(changed) == 0 {
-		return
-	}
-	broadcast := a.apiBroadcast
-	if broadcast == nil && a.hub != nil {
-		broadcast = a.hub.APIBroadcast
-	}
-	if broadcast == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), hostEventWait)
-	defer cancel()
-	_ = broadcast(ctx, "meeting_live", liveAPIEvent{
-		RecordingID: id, Changed: changed, Revs: revs,
-	})
 }
