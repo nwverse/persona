@@ -76,8 +76,8 @@ func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T)
 			},
 		},
 		SeenSessions: map[string]*store.SeenSession{
-			"host-a/" + managedUUID: {SessionClass: entry.SessionDispatchedTask, ByPersona: true, SessionClassReason: "by_persona"},
-			"persona-" + revokedUUID:  {SessionClass: "", SessionClassReason: entry.ReasonRevokedUnverifiedLegacy},
+			"host-a/" + managedUUID:  {SessionClass: entry.SessionDispatchedTask, ByPersona: true, SessionClassReason: "by_persona"},
+			"persona-" + revokedUUID: {SessionClass: "", SessionClassReason: entry.ReasonRevokedUnverifiedLegacy},
 			// Even if a legacy SeenSessions row had direct_human for userUUID, single-row non-owner marks must not count!
 			"persona-" + userUUID: {SessionClass: entry.SessionDirectHuman},
 		},
