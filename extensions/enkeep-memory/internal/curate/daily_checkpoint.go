@@ -313,8 +313,13 @@ func (cp *dailyCheckpoint) openStage1Sources(since, until time.Time, promptVersi
 		return nil
 	}
 	sc := &stage1SourceCache{
-		cp: cp, Day: cp.day, Since: since.UTC().Format(time.RFC3339), Until: until.UTC().Format(time.RFC3339),
-		PromptVersion: promptVersion, Ruleset: ruleset, Sources: map[string]json.RawMessage{},
+		cp:            cp,
+		Day:           cp.day,
+		Since:         since.UTC().Format(time.RFC3339),
+		Until:         until.UTC().Format(time.RFC3339),
+		PromptVersion: promptVersion,
+		Ruleset:       ruleset,
+		Sources:       map[string]json.RawMessage{},
 	}
 	path := filepath.Join(cp.dir, dailyStage1Sources)
 	if b, err := os.ReadFile(path); err == nil {

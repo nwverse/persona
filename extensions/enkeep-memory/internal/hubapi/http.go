@@ -930,7 +930,7 @@ func (h *HTTP) Todos(ctx context.Context, since time.Time) ([]Todo, error) {
 			continue
 		}
 		seen[task.ID] = true
-		if c, ok := cached[task.ID]; ok && c.Updated.Equal(task.Updated) {
+		if c, ok := cached[task.ID]; ok && !task.Updated.IsZero() && c.Updated.Equal(task.Updated) {
 			out = append(out, todoFromHub(c))
 			continue
 		}
@@ -944,7 +944,8 @@ func (h *HTTP) Todos(ctx context.Context, since time.Time) ([]Todo, error) {
 			continue
 		}
 		fresh[task.ID] = task
-		if dirty++; dirty >= 20 {
+		dirty++
+		if dirty >= 20 {
 			kbsrc.SaveSourceCheckpoint(ctx, "todos.details", fresh)
 			dirty = 0
 		}

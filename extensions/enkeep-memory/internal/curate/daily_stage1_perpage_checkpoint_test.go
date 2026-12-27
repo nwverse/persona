@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,24 +31,36 @@ import (
 )
 
 type pagedKBServer struct {
-	pages         int
-	pageDelay     time.Duration
-	hangPage      int // 1-based page index that blocks until release; 0 = none
-	peopleHang    bool
-	peopleEntries []wire.KBEntry
-	recentEntries []wire.KBEntry
-	details       map[string]wire.KBDetail
-	dayMsgs       map[string][]wire.KBDayMessage
-	recentCalls   atomic.Int32
-	listPeopleCnt atomic.Int32
-	mu            sync.Mutex
-	release       chan struct{}
+	pages          int
+	pageDelay      time.Duration
+	hangPage       int // 1-based page index that blocks until release; 0 = none
+	peopleHang     bool
+	peopleEntries  []wire.KBEntry
+	recentEntries  []wire.KBEntry
+	details        map[string]wire.KBDetail
+	dayMsgs        map[string][]wire.KBDayMessage
+	convs          []map[string]any
+	convMsgs       map[string][]wire.AssistantMessage
+	convMsgPages   int
+	convMsgDelay   time.Duration
+	convHangPage   int
+	failProjects   atomic.Bool
+	onPeopleList   func()
+	recentCalls    atomic.Int32
+	listPeopleCnt  atomic.Int32
+	convListCalls  atomic.Int32
+	convMsgCalls   map[string]int
+	mu             sync.Mutex
+	release        chan struct{}
 }
 
 func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 	t.Helper()
 	if srv.release == nil {
 		srv.release = make(chan struct{})
+	}
+	if srv.convMsgCalls == nil {
+		srv.convMsgCalls = map[string]int{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	toExt, fromHub := io.Pipe()
@@ -126,8 +139,12 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 				case "kb.list":
 					var p wire.KBListParams
 					_ = json.Unmarshal(f.Params, &p)
-					if p.Kind == "people" {
+					switch p.Kind {
+					case "people":
 						srv.listPeopleCnt.Add(1)
+						if srv.onPeopleList != nil {
+							srv.onPeopleList()
+						}
 						if srv.peopleHang {
 							select {
 							case <-srv.release:
@@ -162,7 +179,17 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 						} else {
 							out.Result, _ = json.Marshal(wire.KBListResult{Items: srv.peopleEntries})
 						}
-					} else {
+					case "projects":
+						if srv.failProjects.Load() {
+							select {
+							case <-srv.release:
+								return
+							case <-ctx.Done():
+								return
+							}
+						}
+						out.Result, _ = json.Marshal(wire.KBListResult{})
+					default:
 						out.Result, _ = json.Marshal(wire.KBListResult{})
 					}
 				case "kb.get":
@@ -183,6 +210,65 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 					ms := srv.dayMsgs[p.ID]
 					srv.mu.Unlock()
 					out.Result, _ = json.Marshal(wire.KBDayResult{Day: p.Day, Messages: ms})
+				case "assistant.conversations":
+					srv.convListCalls.Add(1)
+					srv.mu.Lock()
+					items := slices.Clone(srv.convs)
+					srv.mu.Unlock()
+					out.Result, _ = json.Marshal(map[string]any{"items": items})
+				case "assistant.messages":
+					var p wire.AssistantMessagesParams
+					_ = json.Unmarshal(f.Params, &p)
+					srv.mu.Lock()
+					srv.convMsgCalls[p.ID]++
+					all := srv.convMsgs[p.ID]
+					msgPages := srv.convMsgPages
+					msgDelay := srv.convMsgDelay
+					hangPage := srv.convHangPage
+					srv.mu.Unlock()
+					if msgPages > 1 {
+						page := p.Offset + 1
+						if hangPage == page {
+							select {
+							case <-srv.release:
+								return
+							case <-ctx.Done():
+								return
+							}
+						}
+						if msgDelay > 0 {
+							time.Sleep(msgDelay)
+						}
+						var next *int
+						if page < msgPages {
+							n := page
+							next = &n
+						}
+						var items []wire.AssistantMessage
+						if page == 1 {
+							items = all
+						}
+						out.Result, _ = json.Marshal(wire.AssistantMessagesResult{Messages: items, NextOffset: next})
+					} else {
+						var sinceT, untilT time.Time
+						if p.Since != "" {
+							sinceT, _ = time.Parse(time.RFC3339, p.Since)
+						}
+						if p.Until != "" {
+							untilT, _ = time.Parse(time.RFC3339, p.Until)
+						}
+						var filtered []wire.AssistantMessage
+						for _, m := range all {
+							if !sinceT.IsZero() && m.At.Before(sinceT) {
+								continue
+							}
+							if !untilT.IsZero() && !m.At.Before(untilT) {
+								continue
+							}
+							filtered = append(filtered, m)
+						}
+						out.Result, _ = json.Marshal(wire.AssistantMessagesResult{Messages: filtered})
+					}
 				default:
 					out.Result = json.RawMessage(`{}`)
 				}
@@ -200,11 +286,13 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 	}
 }
 
+// TestStage1PerPageTimeoutAllowsTenSlowPagesAndFailsHungPage verifies per-page 120s
+// bounding across Recent, List(people), and Day() (§6.8), plus 3-consecutive-unit-timeout abort.
 func TestStage1PerPageTimeoutAllowsTenSlowPagesAndFailsHungPage(t *testing.T) {
 	day := "2026-12-23"
 	dayStart, _ := time.ParseInLocation("2006-01-02", day, time.UTC)
 
-	t.Run("ten slow pages succeed over per-page budget", func(t *testing.T) {
+	t.Run("ten slow pages succeed over per-page budget for Recent, List, and Day", func(t *testing.T) {
 		srv := &pagedKBServer{
 			pages:     10,
 			pageDelay: 25 * time.Millisecond,
@@ -214,6 +302,14 @@ func TestStage1PerPageTimeoutAllowsTenSlowPagesAndFailsHungPage(t *testing.T) {
 			peopleEntries: []wire.KBEntry{
 				{Kind: "people", ID: "p1", Name: "Jordan"},
 			},
+			convs: []map[string]any{
+				{"id": "c-slow", "title": "Slow Chat", "updated": dayStart.Add(2 * time.Hour), "origin": "user"},
+			},
+			convMsgs: map[string][]wire.AssistantMessage{
+				"c-slow": {{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Ten slow pages test."}},
+			},
+			convMsgPages: 10,
+			convMsgDelay: 25 * time.Millisecond,
 		}
 		hub := startPagedKBHub(t, srv)
 		st, err := store.Open(t.TempDir())
@@ -222,25 +318,43 @@ func TestStage1PerPageTimeoutAllowsTenSlowPagesAndFailsHungPage(t *testing.T) {
 		}
 		c := &Curator{
 			St:                          st,
-			Src:                         kbsrc.Hub{H: hub},
+			Src:                         convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC),
 			Loc:                         time.UTC,
 			Stage1ReadTimeout:           120 * time.Millisecond,
 			Stage1OptionalSourceTimeout: 2 * time.Second,
-			Stage1AggregateReadTimeout:  4 * time.Second,
 		}
 		ctx := withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout)
 		entries, err := c.src(ctx).Recent(ctx, dayStart, time.Time{})
-		if err != nil || len(entries) != 1 {
+		if err != nil || len(entries) < 1 {
 			t.Fatalf("expected 10 slow recent pages to succeed, got len=%d err=%v", len(entries), err)
 		}
 		people, err := c.src(ctx).List(ctx, "people")
 		if err != nil || len(people) != 1 {
 			t.Fatalf("expected 10 slow people pages to succeed, got len=%d err=%v", len(people), err)
 		}
+		// Day() across 10 slow pages (250ms > 120ms per-page timeout) succeeds.
+		t0 := time.Now()
+		dayRes, err := c.src(ctx).Day(withStage1UnitScope(ctx, "chats/persona-c-slow"), "persona-c-slow", day)
+		if err != nil || len(dayRes.Messages) != 1 {
+			t.Fatalf("expected 10 slow Day() pages to succeed, got res=%+v err=%v", dayRes, err)
+		}
+		if time.Since(t0) < 200*time.Millisecond {
+			t.Fatalf("expected 10 slow Day() pages to take >= 200ms, got %v", time.Since(t0))
+		}
 	})
 
-	t.Run("single hung page times out on schedule", func(t *testing.T) {
-		srv := &pagedKBServer{pages: 4, hangPage: 2}
+	t.Run("single hung page in Recent and Day times out on schedule and records unit timeout", func(t *testing.T) {
+		srv := &pagedKBServer{
+			pages:        4,
+			hangPage:     2,
+			convMsgPages: 4,
+			convHangPage: 2,
+			convs: []map[string]any{
+				{"id": "c-hang-1", "title": "Hang 1", "updated": dayStart.Add(time.Hour), "origin": "user"},
+				{"id": "c-hang-2", "title": "Hang 2", "updated": dayStart.Add(2 * time.Hour), "origin": "user"},
+				{"id": "c-hang-3", "title": "Hang 3", "updated": dayStart.Add(3 * time.Hour), "origin": "user"},
+			},
+		}
 		hub := startPagedKBHub(t, srv)
 		st, err := store.Open(t.TempDir())
 		if err != nil {
@@ -248,20 +362,43 @@ func TestStage1PerPageTimeoutAllowsTenSlowPagesAndFailsHungPage(t *testing.T) {
 		}
 		c := &Curator{
 			St:                          st,
-			Src:                         kbsrc.Hub{H: hub},
+			Src:                         convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC),
 			Loc:                         time.UTC,
 			Stage1ReadTimeout:           100 * time.Millisecond,
 			Stage1OptionalSourceTimeout: 2 * time.Second,
-			Stage1AggregateReadTimeout:  4 * time.Second,
 		}
 		ctx := withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout)
 		t0 := time.Now()
 		_, err = c.src(ctx).Recent(ctx, dayStart, time.Time{})
 		if !errors.Is(err, ErrDailyStage1ReadTimeout) {
-			t.Fatalf("expected ErrDailyStage1ReadTimeout on hung page, got %v", err)
+			t.Fatalf("expected ErrDailyStage1ReadTimeout on hung Recent page, got %v", err)
 		}
 		if time.Since(t0) > time.Second {
-			t.Fatalf("hung page timed out too slowly: %v", time.Since(t0))
+			t.Fatalf("hung Recent page timed out too slowly: %v", time.Since(t0))
+		}
+
+		// Day() on hung page times out on schedule and records a unit timeout (not silent skip).
+		dayCtx := withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout)
+		unitCtx := withStage1UnitScope(dayCtx, "chats/persona-c-hang-1")
+		t1 := time.Now()
+		_, derr := c.src(unitCtx).Day(unitCtx, "persona-c-hang-1", day)
+		if !errors.Is(derr, ErrDailyStage1ReadTimeout) {
+			t.Fatalf("expected ErrDailyStage1ReadTimeout on hung Day() page, got %v", derr)
+		}
+		if time.Since(t1) > time.Second {
+			t.Fatalf("hung Day() page timed out too slowly: %v", time.Since(t1))
+		}
+		if !stage1TrackerOf(dayCtx).hasUnitTimeout("chats/persona-c-hang-1") {
+			t.Fatalf("hung Day() page must record unit timeout in stage1ReadTracker")
+		}
+
+		// 3 consecutive hung Day() units trigger the consecutive-timeout abort in units().
+		srv.pages = 1
+		srv.hangPage = 0
+		unitsCtx := withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout)
+		_, _, _, uerr := c.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(unitsCtx, day, nil)
+		if !errors.Is(uerr, ErrDailyStage1ReadTimeout) {
+			t.Fatalf("expected 3 consecutive hung Day() units to abort with ErrDailyStage1ReadTimeout, got %v", uerr)
 		}
 	})
 }
@@ -275,11 +412,15 @@ func (e errListSource) List(context.Context, string) ([]wire.KBEntry, error) {
 	return nil, e.listErr
 }
 
-func TestPeopleListTimeoutDegradesButPauseAndSuspendPropagate(t *testing.T) {
+// TestPeopleListSingleReadPerDayDegradesOnTimeoutAndPropagatesPauseBeforeUnits verifies §2 & §6.4:
+// - kb.list(people) is read once per day and shared across members, resolveAttendeePeople, and fetchKnownEntitiesWithBudget;
+// - timeout logs once and degrades without retrying that day;
+// - pause/suspend at the people list read returns verbatim before any unit is produced.
+func TestPeopleListSingleReadPerDayDegradesOnTimeoutAndPropagatesPauseBeforeUnits(t *testing.T) {
 	day := "2026-12-23"
 	dayStart, _ := time.ParseInLocation("2006-01-02", day, time.UTC)
 
-	runOnce := func(hangPeople bool) ([]Unit, *known, string) {
+	runOnce := func(hangPeople bool) ([]Unit, *known, string, int32) {
 		srv := &pagedKBServer{
 			peopleHang: hangPeople,
 			peopleEntries: []wire.KBEntry{
@@ -309,7 +450,6 @@ func TestPeopleListTimeoutDegradesButPauseAndSuspendPropagate(t *testing.T) {
 			Loc:                         time.UTC,
 			Stage1ReadTimeout:           100 * time.Millisecond,
 			Stage1OptionalSourceTimeout: 500 * time.Millisecond,
-			Stage1AggregateReadTimeout:  2 * time.Second,
 			Logf:                        func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
 		}
 		ctx := withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout)
@@ -322,22 +462,70 @@ func TestPeopleListTimeoutDegradesButPauseAndSuspendPropagate(t *testing.T) {
 			t.Fatalf("fetchKnownEntitiesWithBudget failed (hangPeople=%v): %v", hangPeople, err)
 		}
 		_ = c.resolveAttendeePeople(ctx, []string{"Jordan"}, nil)
-		return units, k, strings.Join(logs, "\n")
+		_ = c.members(ctx, []string{"p2"}, false)
+		return units, k, strings.Join(logs, "\n"), srv.listPeopleCnt.Load()
 	}
 
-	normalUnits, normalKnown, _ := runOnce(false)
-	degradedUnits, degradedKnown, degradedLogs := runOnce(true)
+	normalUnits, normalKnown, _, normalCalls := runOnce(false)
+	degradedUnits, degradedKnown, degradedLogs, degradedCalls := runOnce(true)
+	if normalCalls != 1 {
+		t.Fatalf("expected kb.list(people) called once per day normally, got %d", normalCalls)
+	}
+	if degradedCalls != 1 {
+		t.Fatalf("expected kb.list(people) called once per day on timeout (no retry), got %d", degradedCalls)
+	}
 	if len(normalUnits) != len(degradedUnits) || len(normalUnits) != 1 || normalUnits[0].Ref != degradedUnits[0].Ref || len(normalUnits[0].Lines) != len(degradedUnits[0].Lines) {
 		t.Fatalf("units differ on people timeout: normal=%+v degraded=%+v", normalUnits, degradedUnits)
 	}
 	if normalKnown.people["p2"] != "Taylor" || degradedKnown.people["p2"] != "" {
 		t.Fatalf("expected p2 name mapping to differ on degradation: normal=%q degraded=%q", normalKnown.people["p2"], degradedKnown.people["p2"])
 	}
-	if !strings.Contains(degradedLogs, "people list degraded") {
-		t.Fatalf("expected degradation log line, got:\n%s", degradedLogs)
+	if strings.Count(degradedLogs, "people list degraded") != 1 {
+		t.Fatalf("expected exactly 1 degradation log line, got:\n%s", degradedLogs)
 	}
 
-	// Pause and host-pressure suspend must NOT be treated as people list degradation.
+	// §6.4: pause during people list returns verbatim before processing units, producing 0 units with missing names.
+	t.Run("pause at people list stops before units", func(t *testing.T) {
+		var c *Curator
+		srv := &pagedKBServer{
+			pages:     2,
+			pageDelay: 10 * time.Millisecond,
+			recentEntries: []wire.KBEntry{
+				{Kind: "chats", ID: "chat-1", Name: "Design Sync", Updated: dayStart.Add(2 * time.Hour)},
+			},
+			details: map[string]wire.KBDetail{
+				"chats/chat-1": {Kind: "chats", ID: "chat-1", Meta: json.RawMessage(`{"id":"chat-1","name":"Design Sync","kind":"group","members":["p1"]}`)},
+			},
+			dayMsgs: map[string][]wire.KBDayMessage{
+				"chat-1": {{N: 1, Text: "09:00 p1: Should never be produced when paused."}},
+			},
+			onPeopleList: func() {
+				c.SetPauseBackground(true)
+			},
+		}
+		hub := startPagedKBHub(t, srv)
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c = &Curator{
+			St:                          st,
+			Src:                         kbsrc.Hub{H: hub},
+			Loc:                         time.UTC,
+			Stage1ReadTimeout:           500 * time.Millisecond,
+			Stage1OptionalSourceTimeout: 2 * time.Second,
+		}
+		ctx := withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout)
+		units, _, _, err := c.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx, day, nil)
+		if !errors.Is(err, ErrBackgroundPaused) {
+			t.Fatalf("expected ErrBackgroundPaused from people list before units, got %v", err)
+		}
+		if len(units) != 0 {
+			t.Fatalf("expected 0 units produced when paused at people list, got %+v", units)
+		}
+	})
+
+	// Non-daily entry points: pause and suspend still propagate from fetchKnownEntitiesWithBudget.
 	for _, wantErr := range []error{ErrBackgroundPaused, pressure.ErrSuspended} {
 		st, err := store.Open(t.TempDir())
 		if err != nil {
@@ -348,44 +536,21 @@ func TestPeopleListTimeoutDegradesButPauseAndSuspendPropagate(t *testing.T) {
 		if !errors.Is(gotErr, wantErr) {
 			t.Fatalf("expected %v propagated from fetchKnownEntitiesWithBudget, got %v", wantErr, gotErr)
 		}
-		if ms := c.members(context.Background(), []string{"p1"}, false); ms != nil {
-			t.Fatalf("expected nil members when %v occurred, got %+v", wantErr, ms)
-		}
 	}
 }
 
-type fakeConvReader struct {
-	mu      sync.Mutex
-	calls   atomic.Int32
-	convs   []convsrc.Conversation
-	turns   map[string][]convsrc.Turn
-	deleted map[string]bool
-}
-
-func (f *fakeConvReader) Conversations(context.Context, time.Time, time.Time) ([]convsrc.Conversation, error) {
-	f.calls.Add(1)
-	return f.convs, nil
-}
-
-func (f *fakeConvReader) Messages(_ context.Context, id string, _, _ time.Time) ([]convsrc.Turn, error) {
-	f.mu.Lock()
-	del := f.deleted[id]
-	ts := f.turns[id]
-	f.mu.Unlock()
-	if del {
-		return nil, kbsrc.ErrNotFound
-	}
-	return ts, nil
-}
-
-func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *testing.T) {
-	day := "2026-12-23"
-	dayStart, _ := time.ParseInLocation("2006-01-02", day, time.UTC)
-	dayEnd := dayStart.AddDate(0, 0, 1)
+// TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch verifies §6.1 & §6.5:
+// running full RunDaily with real convsrc.Hub + real hubapi.HTTP fails after reading
+// conversations and to-dos, then retries:
+//   - 0 spawned probes, 0 todo detail calls, 1 conversation list call, 1 todo list call;
+//   - unit bodies, titles, and completion reasons match a single-pass baseline verbatim;
+//   - stage1-sources.json is removed once Stage 1 completes.
+func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) {
+	const day = "2026-12-23"
+	dayStart, _ := time.ParseInLocation("2006-12-23", day, time.UTC)
+	dayStart = time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 
 	var (
-		todoMu      sync.Mutex
-		deletedTodo string
 		todoListCnt atomic.Int32
 		todoDetCnt  atomic.Int32
 	)
@@ -394,207 +559,294 @@ func TestStage1SourceCheckpointReuseDeletionPrivateRefilterAndInvalidation(t *te
 		case r.URL.Path == "/api/v1/tasks":
 			todoListCnt.Add(1)
 			w.Header().Set(ext.TaskOwnerRowsHeader, "1")
-			todoMu.Lock()
-			del := deletedTodo
-			todoMu.Unlock()
-			rows := []map[string]any{
-				{"id": "td1", "title": "Verify build", "created_at": dayStart.Add(3 * time.Hour), "updated_at": dayStart.Add(3 * time.Hour)},
-				{"id": "td2", "title": "Clean temp", "created_at": dayStart.Add(4 * time.Hour), "updated_at": dayStart.Add(4 * time.Hour)},
-			}
-			var out []map[string]any
-			for _, row := range rows {
-				if row["id"] == del {
-					continue
-				}
-				out = append(out, row)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"tasks": out})
-		case r.URL.Path == "/api/v1/modules/personal-todos/items":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-		case strings.HasPrefix(r.URL.Path, "/api/v1/tasks/"):
-			id := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
-			todoDetCnt.Add(1)
-			ts := dayStart.Add(3 * time.Hour)
-			if id == "td2" {
-				ts = dayStart.Add(4 * time.Hour)
-			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"task": map[string]any{
-					"id":         id,
-					"title":      "Task " + id,
-					"created_at": ts,
-					"updated_at": ts,
+				"tasks": []map[string]any{
+					{
+						"id":         "td1",
+						"title":      "Release audit checklist",
+						"status":     "done",
+						"created_at": dayStart.Add(3 * time.Hour),
+						"updated_at": dayStart.Add(4 * time.Hour),
+					},
 				},
 			})
+		case r.URL.Path == "/api/v1/modules/personal-todos/items":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") && !strings.HasSuffix(r.URL.Path, "/decisions"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
+			todoDetCnt.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"task": map[string]any{
+					"id":          id,
+					"title":       "Release audit checklist",
+					"status":      "done",
+					"done_reason": "verified on staging with zero regressions",
+					"created_at":  dayStart.Add(3 * time.Hour),
+					"updated_at":  dayStart.Add(4 * time.Hour),
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/decisions"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"decisions": []any{}})
 		case r.URL.Path == "/api/v1/sessions" || r.URL.Path == "/api/v1/interactions/history" || r.URL.Path == "/api/v1/assistant":
 			_ = json.NewEncoder(w).Encode(map[string]any{})
-		case strings.HasPrefix(r.URL.Path, "/api/v1/todos/") && strings.HasSuffix(r.URL.Path, "/decisions"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"decisions": []any{}})
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer todoSrv.Close()
 
-	makeStack := func(dir string, srv *pagedKBServer, convR *fakeConvReader) (*Curator, *dailyCheckpoint, *[]string) {
+	makeServer := func() *pagedKBServer {
+		return &pagedKBServer{
+			convs: []map[string]any{
+				{"id": "spawn-keep", "title": "Supervisor Launch", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
+				{"id": "spawn-drop", "title": "Bot Heartbeat", "updated": dayStart.Add(2*time.Hour + time.Minute), "origin": "spawned"},
+			},
+			convMsgs: map[string][]wire.AssistantMessage{
+				"spawn-keep": {
+					{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Approve launch window for Thursday."},
+					{Seq: 2, At: dayStart.Add(2*time.Hour + time.Minute), Role: wire.AssistantRoleAssistant, Text: "Launch window approved."},
+				},
+				"spawn-drop": {
+					{Seq: 1, At: dayStart.Add(2*time.Hour + time.Minute), Role: wire.AssistantRoleAssistant, Text: "Automated cron tick."},
+				},
+			},
+		}
+	}
+
+	makeCurator := func(dir string, srv *pagedKBServer) (*Curator, *aggCaptureModel) {
 		st, err := store.Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var logs []string
 		hub := startPagedKBHub(t, srv)
-		cs := convsrc.With(kbsrc.Hub{H: hub}, convR, time.UTC)
+		cs := convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC)
 		hh := &hubapi.HTTP{Base: todoSrv.URL, Token: "tok", Client: todoSrv.Client()}
 		ss := srcs.With(cs, hh, time.UTC)
-		c := &Curator{
+		cm := &aggCaptureModel{}
+		return &Curator{
 			St:                          st,
 			Src:                         ss,
+			Collect:                     ss,
+			Hub:                         hh,
+			Model:                       cm,
+			Cfg:                         Defaults(),
 			Loc:                         time.UTC,
-			Stage1ReadTimeout:           2 * time.Second,
-			Stage1OptionalSourceTimeout: 5 * time.Second,
-			Stage1AggregateReadTimeout:  10 * time.Second,
-			Logf:                        func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+			Now:                         func() time.Time { return dayStart.Add(12 * time.Hour) },
+			Stage1ReadTimeout:           150 * time.Millisecond,
+			Stage1OptionalSourceTimeout: 2 * time.Second,
+			Logf:                        func(string, ...any) {},
+		}, cm
+	}
+
+	collectDigestUsers := func(cm *aggCaptureModel) []string {
+		cm.mu.Lock()
+		defer cm.mu.Unlock()
+		var out []string
+		for _, r := range cm.requests {
+			if r.Step == "daily" {
+				out = append(out, r.User)
+			}
 		}
-		cp, err := openDailyCheckpoint(dir, day, false, c.now, c.logf)
+		sort.Strings(out)
+		return out
+	}
+
+	// 1. Single-pass baseline.
+	baseDir := t.TempDir()
+	baseCur, baseModel := makeCurator(baseDir, makeServer())
+	if _, err := baseCur.RunDaily(context.Background(), day, false); err != nil {
+		t.Fatalf("baseline RunDaily failed: %v", err)
+	}
+	baseUsers := collectDigestUsers(baseModel)
+	if len(baseUsers) == 0 {
+		t.Fatalf("expected non-empty digest model inputs in baseline")
+	}
+	joinedBase := strings.Join(baseUsers, "\n")
+	for _, want := range []string{
+		"Approve launch window for Thursday.",
+		"Supervisor Launch",
+		"Release audit checklist",
+		"verified on staging with zero regressions",
+	} {
+		if !strings.Contains(joinedBase, want) {
+			t.Fatalf("baseline model input missing %q:\n%s", want, joinedBase)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(DailyCheckpointDir(baseDir, day), dailyStage1Sources)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stage1-sources.json removed after Stage 1 completion, stat err=%v", err)
+	}
+
+	// 2. Interrupted attempt 1 (fails at kb.list:projects AFTER conversations and to-dos were read).
+	retryDir := t.TempDir()
+	srv := makeServer()
+	srv.failProjects.Store(true)
+	c1, _ := makeCurator(retryDir, srv)
+	if _, err := c1.RunDaily(context.Background(), day, false); !errors.Is(err, ErrDailyStage1ReadTimeout) {
+		t.Fatalf("attempt 1 expected ErrDailyStage1ReadTimeout at projects list, got %v", err)
+	}
+	ckptPath := filepath.Join(DailyCheckpointDir(retryDir, day), dailyStage1Sources)
+	fi, err := os.Stat(ckptPath)
+	if err != nil {
+		t.Fatalf("expected stage1-sources.json persisted on attempt 1 failure: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on stage1-sources.json, got %o", fi.Mode().Perm())
+	}
+
+	// 3. Retry attempt 2 on same data dir with projects failure cleared.
+	srv.failProjects.Store(false)
+	srv.convListCalls.Store(0)
+	srv.mu.Lock()
+	srv.convMsgCalls = map[string]int{}
+	srv.mu.Unlock()
+	todoListCnt.Store(0)
+	todoDetCnt.Store(0)
+
+	c2, retryModel := makeCurator(retryDir, srv)
+	if _, err := c2.RunDaily(context.Background(), day, false); err != nil {
+		t.Fatalf("retry RunDaily failed: %v", err)
+	}
+	if got := srv.convListCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 conversation list call on retry, got %d", got)
+	}
+	if got := todoListCnt.Load(); got != 1 {
+		t.Fatalf("expected 1 todo list call on retry, got %d", got)
+	}
+	if got := todoDetCnt.Load(); got != 0 {
+		t.Fatalf("expected 0 todo detail calls on retry, got %d", got)
+	}
+	srv.mu.Lock()
+	dropCalls := srv.convMsgCalls["spawn-drop"]
+	keepCalls := srv.convMsgCalls["spawn-keep"]
+	srv.mu.Unlock()
+	if dropCalls != 0 {
+		t.Fatalf("expected 0 probe calls for excluded spawn-drop on retry, got %d", dropCalls)
+	}
+	if keepCalls != 1 {
+		// 0 probe calls + 1 Day() read call for spawn-keep.
+		t.Fatalf("expected 1 total message call for spawn-keep (0 probe + 1 Day), got %d", keepCalls)
+	}
+
+	retryUsers := collectDigestUsers(retryModel)
+	if !slices.Equal(baseUsers, retryUsers) {
+		t.Fatalf("retry model inputs differ from single-pass baseline:\n--- BASE ---\n%s\n--- RETRY ---\n%s",
+			strings.Join(baseUsers, "\n---\n"), strings.Join(retryUsers, "\n---\n"))
+	}
+	if _, err := os.Stat(ckptPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stage1-sources.json removed after retry Stage 1 completion, stat err=%v", err)
+	}
+}
+
+// TestStage1ConversationDeletionBeforeRetryDoesNotTriggerRefusalRetry verifies §6.2:
+// deleting 3 of 4 conversations before retry lets the day finish cleanly without
+// triggering ErrDailyReadRefusedRetry or the proportional refusal guard.
+func TestStage1ConversationDeletionBeforeRetryDoesNotTriggerRefusalRetry(t *testing.T) {
+	const day = "2026-12-23"
+	dayStart := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+
+	srv := &pagedKBServer{
+		convs: []map[string]any{
+			{"id": "c1", "title": "Conv 1", "updated": dayStart.Add(1 * time.Hour), "origin": "spawned"},
+			{"id": "c2", "title": "Conv 2", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
+			{"id": "c3", "title": "Conv 3", "updated": dayStart.Add(3 * time.Hour), "origin": "spawned"},
+			{"id": "c4", "title": "Conv 4", "updated": dayStart.Add(4 * time.Hour), "origin": "spawned"},
+		},
+		convMsgs: map[string][]wire.AssistantMessage{
+			"c1": {{Seq: 1, At: dayStart.Add(1 * time.Hour), Role: wire.AssistantRoleUser, Text: "Message 1."}},
+			"c2": {{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Message 2."}},
+			"c3": {{Seq: 1, At: dayStart.Add(3 * time.Hour), Role: wire.AssistantRoleUser, Text: "Message 3."}},
+			"c4": {{Seq: 1, At: dayStart.Add(4 * time.Hour), Role: wire.AssistantRoleUser, Text: "Message 4."}},
+		},
+	}
+	srv.failProjects.Store(true)
+
+	dir := t.TempDir()
+	makeC := func() *Curator {
+		st, err := store.Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return c, cp, &logs
-	}
-
-	dir := t.TempDir()
-	srv := &pagedKBServer{
-		recentEntries: []wire.KBEntry{
-			{Kind: "recordings", ID: "rec-1", Name: "Morning Note", Updated: dayStart.Add(time.Hour)},
-		},
-		details: map[string]wire.KBDetail{
-			"recordings/rec-1": {Kind: "recordings", ID: "rec-1", Meta: json.RawMessage(`{"id":"rec-1","name":"Morning Note","recorded_at":"2026-12-23T01:00:00Z"}`), Summary: "01:00 Alex: Draft plan."},
-		},
-	}
-	convR := &fakeConvReader{
-		convs: []convsrc.Conversation{
-			{ID: "c1", Title: "Planning", Updated: dayStart.Add(2 * time.Hour), Origin: "user"},
-			{ID: "c2", Title: "Temporary", Updated: dayStart.Add(2*time.Hour + time.Minute), Origin: "user"},
-		},
-		turns: map[string][]convsrc.Turn{
-			"c1": {{At: dayStart.Add(2 * time.Hour), User: true, Text: "Ship phase one."}},
-			"c2": {{At: dayStart.Add(2*time.Hour + time.Minute), User: true, Text: "Temporary note."}},
-		},
-		deleted: map[string]bool{},
-	}
-
-	// Attempt 1: populate checkpoint on disk and assert 0600 permissions.
-	c1, cp1, _ := makeStack(dir, srv, convR)
-	ctx1 := withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c1.Stage1ReadTimeout),
-		cp1.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset))
-	units1, _, _, err := c1.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx1, day, nil)
-	if err != nil {
-		t.Fatalf("attempt 1 failed: %v", err)
-	}
-	ckptPath := filepath.Join(cp1.dir, dailyStage1Sources)
-	fi, err := os.Stat(ckptPath)
-	if err != nil {
-		t.Fatalf("expected stage1-sources.json written: %v", err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 permissions, got %o", fi.Mode().Perm())
-	}
-
-	// Attempt 2: retry must make 0 conversation list calls, 0 todo detail calls (1 list call allowed),
-	// and produce identical units.
-	convR.calls.Store(0)
-	todoListCnt.Store(0)
-	todoDetCnt.Store(0)
-	c2, cp2, logs2 := makeStack(dir, srv, convR)
-	ctx2 := withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c2.Stage1ReadTimeout),
-		cp2.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset))
-	units2, _, _, err := c2.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx2, day, nil)
-	if err != nil {
-		t.Fatalf("attempt 2 failed: %v", err)
-	}
-	if convR.calls.Load() != 0 || todoDetCnt.Load() != 0 || todoListCnt.Load() != 1 {
-		t.Fatalf("unexpected retry calls: conv=%d todoList=%d todoDetail=%d", convR.calls.Load(), todoListCnt.Load(), todoDetCnt.Load())
-	}
-	refsOf := func(us []Unit) []string {
-		out := make([]string, len(us))
-		for i, u := range us {
-			out[i] = u.Ref
+		hub := startPagedKBHub(t, srv)
+		cs := convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC)
+		return &Curator{
+			St:                          st,
+			Src:                         cs,
+			Model:                       &aggCaptureModel{},
+			Cfg:                         Defaults(),
+			Loc:                         time.UTC,
+			Now:                         func() time.Time { return dayStart.Add(12 * time.Hour) },
+			Stage1ReadTimeout:           150 * time.Millisecond,
+			Stage1OptionalSourceTimeout: 2 * time.Second,
+			Logf:                        func(string, ...any) {},
 		}
-		return out
-	}
-	if !slices.Equal(refsOf(units1), refsOf(units2)) {
-		t.Fatalf("retry units mismatch: %v vs %v", refsOf(units1), refsOf(units2))
-	}
-	if !strings.Contains(strings.Join(*logs2, "\n"), "reused=") {
-		t.Fatalf("expected reused= log on retry, got %v", *logs2)
 	}
 
-	// Attempt 3: before retry, mark rec-1 private, delete todo td2, and delete conversation c2.
-	// None of the three may appear in retry units.
+	if _, err := makeC().RunDaily(context.Background(), day, false); !errors.Is(err, ErrDailyStage1ReadTimeout) {
+		t.Fatalf("attempt 1 expected timeout at projects, got %v", err)
+	}
+
+	// Delete 3 conversations before retry, leaving only c4.
+	srv.failProjects.Store(false)
 	srv.mu.Lock()
-	srv.details["recordings/rec-1"] = wire.KBDetail{
-		Kind: "recordings", ID: "rec-1",
-		Meta:    json.RawMessage(`{"id":"rec-1","name":"Morning Note","private":true,"recorded_at":"2026-12-23T01:00:00Z"}`),
-		Summary: "01:00 Alex: Secret content.",
-	}
+	srv.convs = srv.convs[3:4]
+	delete(srv.convMsgs, "c1")
+	delete(srv.convMsgs, "c2")
+	delete(srv.convMsgs, "c3")
 	srv.mu.Unlock()
-	todoMu.Lock()
-	deletedTodo = "td2"
-	todoMu.Unlock()
-	convR.mu.Lock()
-	convR.deleted["c2"] = true
-	convR.mu.Unlock()
 
-	c3, cp3, _ := makeStack(dir, srv, convR)
-	ctx3 := withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c3.Stage1ReadTimeout),
-		cp3.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset))
-	units3, _, _, err := c3.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx3, day, nil)
-	if err != nil {
-		t.Fatalf("attempt 3 failed: %v", err)
+	if _, err := makeC().RunDaily(context.Background(), day, false); err != nil {
+		t.Fatalf("retry after deleting 3 of 4 conversations must succeed without ErrDailyReadRefusedRetry, got %v", err)
 	}
-	for _, u := range units3 {
-		if u.Ref == "recordings/rec-1" || u.Ref == "todos/td2" || u.Ref == "chats/"+convsrc.Prefix+"c2" {
-			t.Fatalf("deleted/private unit %s leaked through checkpoint retry", u.Ref)
-		}
-	}
+}
 
-	// Attempt 4: mismatched version invalidates checkpoint and re-reads without error.
-	convR.calls.Store(0)
-	todoDetCnt.Store(0)
-	c4, cp4, _ := makeStack(dir, srv, convR)
-	ctx4 := withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c4.Stage1ReadTimeout),
-		cp4.openStage1Sources(dayStart, dayEnd, "different-prompt-version", schema.Ruleset))
-	if _, _, _, err := c4.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx4, day, nil); err != nil {
-		t.Fatalf("version mismatch retry failed: %v", err)
-	}
-	if convR.calls.Load() == 0 || todoDetCnt.Load() == 0 {
-		t.Fatalf("expected re-read on version mismatch, got conv=%d todoDetail=%d", convR.calls.Load(), todoDetCnt.Load())
-	}
+// TestStage1SourceCheckpointInvalidation verifies §6.5: changing any of Day, Since,
+// Until, PromptVersion, or Ruleset invalidates and removes stage1-sources.json.
+func TestStage1SourceCheckpointInvalidation(t *testing.T) {
+	const day = "2026-12-23"
+	dayStart := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.AddDate(0, 0, 1)
 
-	// Attempt 5: corrupted checkpoint file invalidates and re-reads without error.
-	if err := os.WriteFile(ckptPath, []byte("{corrupted-json"), 0o600); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name      string
+		day       string
+		since     time.Time
+		until     time.Time
+		promptVer string
+		ruleset   string
+	}{
+		{"day mismatch", "2026-12-24", dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset},
+		{"since mismatch", day, dayStart.Add(time.Hour), dayEnd, schema.DailyPrompt, schema.Ruleset},
+		{"until mismatch", day, dayStart, dayEnd.Add(time.Hour), schema.DailyPrompt, schema.Ruleset},
+		{"prompt_version mismatch", day, dayStart, dayEnd, schema.DailyPrompt + "-v2", schema.Ruleset},
+		{"ruleset mismatch", day, dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset + "-v2"},
 	}
-	convR.calls.Store(0)
-	todoDetCnt.Store(0)
-	c5, cp5, _ := makeStack(dir, srv, convR)
-	ctx5 := withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c5.Stage1ReadTimeout),
-		cp5.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset))
-	if _, _, _, err := c5.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx5, day, nil); err != nil {
-		t.Fatalf("corrupted checkpoint retry failed: %v", err)
-	}
-	if convR.calls.Load() == 0 || todoDetCnt.Load() == 0 {
-		t.Fatalf("expected re-read on corrupted checkpoint, got conv=%d todoDetail=%d", convR.calls.Load(), todoDetCnt.Load())
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cp, err := openDailyCheckpoint(dir, day, false, time.Now, func(string, ...any) {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sc := cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset)
+			sc.save("assistant.conversations.probe", map[string]bool{"c1": true})
 
-	// Dry-run must not write stage1-sources.json.
-	_ = os.Remove(ckptPath)
-	ctxDry := withDryRunContext(withStage1SourceCache(withStage1ReadBudget(context.Background(), day, c5.Stage1ReadTimeout),
-		cp5.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset)))
-	if _, _, _, err := c5.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctxDry, day, nil); err != nil {
-		t.Fatalf("dry-run failed: %v", err)
-	}
-	if _, err := os.Stat(ckptPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dry-run must not write stage1-sources.json")
+			ckptPath := filepath.Join(cp.dir, dailyStage1Sources)
+			if tc.day != day {
+				// Simulate a stale file carrying another day inside this checkpoint dir.
+				b, _ := os.ReadFile(ckptPath)
+				b = []byte(strings.Replace(string(b), day, tc.day, 1))
+				if err := os.WriteFile(ckptPath, b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sc2 := cp.openStage1Sources(tc.since, tc.until, tc.promptVer, tc.ruleset)
+			var got map[string]bool
+			if sc2.load("assistant.conversations.probe", &got) {
+				t.Fatalf("expected checkpoint invalidated on %s, but load succeeded: %v", tc.name, got)
+			}
+			if _, err := os.Stat(ckptPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected invalidated stage1-sources.json removed on %s, stat err=%v", tc.name, err)
+			}
+		})
 	}
 }

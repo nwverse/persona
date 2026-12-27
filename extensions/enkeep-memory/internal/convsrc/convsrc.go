@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -128,7 +129,7 @@ func (s *Source) ClearProbeCache() {
 // Day reads one conversation's turns in the local day.
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	if !strings.HasPrefix(chat, Prefix) {
-		return s.Source.Day(ctx, chat, day)
+		return kbsrc.DayCall(ctx, s.Source, chat, day)
 	}
 	start, err := time.ParseInLocation("2006-01-02", day, s.Loc)
 	if err != nil {
@@ -139,12 +140,15 @@ func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, e
 	c, ok := s.known[chat]
 	s.mu.Unlock()
 	var ts []Turn
-	if ok && c.probed != nil && end.Equal(c.probedEnd) {
+	if ok && c.probed != nil && start.Equal(c.probedStart) && end.Equal(c.probedEnd) {
 		ts = c.probed
 	} else {
 		ts, err = s.R.Messages(ctx, strings.TrimPrefix(chat, Prefix), start, end)
 		if err != nil {
 			return wire.KBDayResult{}, err
+		}
+		if ok && c.unverified && !hasRealUserTurn(ts) {
+			return wire.KBDayResult{}, kbsrc.ErrNotFound
 		}
 	}
 	if len(ts) == 0 {
@@ -167,6 +171,9 @@ func (*Source) PerRPCBoundedRecent() {}
 // PerPageBoundedList marks Source as forwarding per-page bounded List calls.
 func (*Source) PerPageBoundedList() {}
 
+// PerPageBoundedDay marks Source as bounding each Day page individually via ReadHooks.
+func (*Source) PerPageBoundedDay() {}
+
 // Recent adds the conversations active in [since, until). A reader that cannot be read now is reported and left
 // out: the other sources still go through.
 func (s *Source) Recent(ctx context.Context, since, until time.Time) ([]wire.KBEntry, error) {
@@ -185,26 +192,19 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 		if err := kbsrc.CheckYield(ctx); err != nil {
 			return out, err
 		}
-		var cs []Conversation
-		if len(kinds) == 0 && kbsrc.LoadSourceCheckpoint(ctx, "assistant.conversations", &cs) {
-			kbsrc.Logf(ctx, "source=assistant.conversations cached=true count=%d", len(cs))
-		} else {
-			t0 := time.Now()
-			var pages int
-			cs, pages, err = kbsrc.RunSource(ctx, "assistant.conversations", false, func(c context.Context) ([]Conversation, error) {
-				return s.R.Conversations(c, since, until)
-			})
-			kbsrc.Logf(ctx, "source=assistant.conversations pages=%d count=%d elapsed=%.2fs", pages, len(cs), time.Since(t0).Seconds())
-			if err != nil {
-				if yErr := kbsrc.CheckYield(ctx); yErr != nil {
-					return out, yErr
-				}
-				s.logf("Persona conversations not read: %v", err)
-				return out, nil
+		t0 := time.Now()
+		cs, pages, cerr := kbsrc.RunSource(ctx, "assistant.conversations", false, func(c context.Context) ([]Conversation, error) {
+			return s.R.Conversations(c, since, until)
+		})
+		kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs", len(cs), pages, time.Since(t0).Seconds())
+		if cerr != nil {
+			if errors.Is(cerr, ErrAway) || kbsrc.IsYieldError(cerr) {
+				return out, cerr
 			}
-			if len(kinds) == 0 {
-				kbsrc.SaveSourceCheckpoint(ctx, "assistant.conversations", cs)
+			if yErr := kbsrc.CheckYield(ctx); yErr != nil {
+				return out, yErr
 			}
+			s.logf("Persona conversations not read: %v", cerr)
 		}
 		s.mu.Lock()
 		for _, c := range cs {

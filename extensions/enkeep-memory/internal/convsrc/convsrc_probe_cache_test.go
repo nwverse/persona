@@ -210,16 +210,55 @@ func TestSpawnedConversationProbeCachesOnDailyAndReadsMultiDayWithoutObservedUnt
 		t.Fatalf("expected Day after ClearProbeCache to re-read (total 2 calls), got %d", callsAfterClear)
 	}
 
-	// Verify content-free logs contain pages, list_elapsed, and probe_elapsed.
+	// Verify content-free logs contain count, pages, list_elapsed, and probe_elapsed.
 	joined := strings.Join(logs, "\n")
-	for _, want := range []string{"pages=", "list_elapsed=", "probe_elapsed="} {
+	for _, want := range []string{"source=assistant.conversations count=1 pages=", "list_elapsed=", "probe_elapsed="} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected log containing %q, got:\n%s", want, joined)
 		}
 	}
 
+	// Verify Minor #1: probed cache checks both start and end bounds.
+	st.mu.Lock()
+	st.msgCalls["spawn-today"] = 0
+	st.mu.Unlock()
+	if _, err := src.Recent(dailyCtx, dayStart, time.Time{}); err != nil {
+		t.Fatalf("re-probe Recent failed: %v", err)
+	}
+	if _, err := src.Day(dailyCtx, Prefix+"spawn-today", "2026-12-22"); err != kbsrc.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for different day start, got %v", err)
+	}
+	st.mu.Lock()
+	diffDayCalls := st.msgCalls["spawn-today"]
+	st.mu.Unlock()
+	if diffDayCalls != 2 {
+		t.Fatalf("different day start must not reuse probed cache (want 2 calls, got %d)", diffDayCalls)
+	}
+
+	// Verify §6.6: probe cache memory cap (> maxProbedBytes) falls back to re-reading in Day().
+	origMax := maxProbedBytes
+	maxProbedBytes = 64 // smaller than even one conversation's turns
+	t.Cleanup(func() { maxProbedBytes = origMax })
+	st.mu.Lock()
+	st.msgCalls["spawn-today"] = 0
+	st.mu.Unlock()
+	if _, err := src.Recent(dailyCtx, dayStart, time.Time{}); err != nil {
+		t.Fatalf("capped Recent failed: %v", err)
+	}
+	if _, err := src.Day(dailyCtx, Prefix+"spawn-today", "2026-12-23"); err != nil {
+		t.Fatalf("Day after cap fallback failed: %v", err)
+	}
+	st.mu.Lock()
+	cappedCalls := st.msgCalls["spawn-today"]
+	st.mu.Unlock()
+	if cappedCalls != 2 {
+		t.Fatalf("exceeding maxProbedBytes must fall back to Day re-read (want 2 calls, got %d)", cappedCalls)
+	}
+	maxProbedBytes = origMax
+
 	// Multi-day read (no ObservedUntil): next-day human turn MUST still be admitted,
-	// and probed turns MUST NOT be cached on Conversation so Day reads fresh from hub.
+	// and probed turns MUST NOT be cached on Conversation — assert on BOTH the first day
+	// and the last day (2026-12-24, whose end matches multi-day until).
 	st.mu.Lock()
 	st.msgCalls = map[string]int{}
 	st.mu.Unlock()
@@ -230,13 +269,196 @@ func TestSpawnedConversationProbeCachesOnDailyAndReadsMultiDayWithoutObservedUnt
 	if len(multiEntries) != 2 {
 		t.Fatalf("expected both conversations admitted in multi-day read, got %+v", multiEntries)
 	}
-	if _, err := src.Day(baseCtx, Prefix+"spawn-today", "2026-12-23"); err != nil {
-		t.Fatalf("Day after multi-day read failed: %v", err)
+	if _, err := src.Day(baseCtx, Prefix+"spawn-nextday", "2026-12-24"); err != nil {
+		t.Fatalf("last-day Day after multi-day read failed: %v", err)
 	}
 	st.mu.Lock()
-	multiCalls := st.msgCalls["spawn-today"]
+	lastDayCalls := st.msgCalls["spawn-nextday"]
 	st.mu.Unlock()
-	if multiCalls != 2 {
-		t.Fatalf("multi-day read without ObservedUntil must not cache probed turns (expected 2 calls, got %d)", multiCalls)
+	if lastDayCalls != 2 {
+		t.Fatalf("multi-day read without ObservedUntil must not cache probed turns on last day (expected 2 calls, got %d)", lastDayCalls)
 	}
+}
+
+func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
+	dayStart := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	dayEnd := dayStart.AddDate(0, 0, 1)
+
+	t.Run("pause propagates verbatim", func(t *testing.T) {
+		errPaused := fmt.Errorf("background paused")
+		st := &fakeConvHubState{
+			convs: []map[string]any{
+				{"id": "s1", "title": "Sup 1", "updated": dayStart.Add(time.Hour), "origin": "spawned"},
+			},
+		}
+		hub := startFakeConvHub(t, st)
+		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
+		var yieldCalls atomic.Int32
+		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
+			CheckYield: func(context.Context) error {
+				if yieldCalls.Add(1) >= 3 {
+					return errPaused
+				}
+				return nil
+			},
+		}), dayEnd)
+		_, err := src.Recent(ctx, dayStart, time.Time{})
+		if st.listCallCnt.Load() != 1 {
+			t.Fatalf("expected pause to trigger during probe after list, listCalls=%d", st.listCallCnt.Load())
+		}
+		if err == nil || !strings.Contains(err.Error(), errPaused.Error()) {
+			t.Fatalf("expected pause error propagated verbatim, got %v", err)
+		}
+	})
+
+	t.Run("suspend propagates verbatim", func(t *testing.T) {
+		errSuspended := fmt.Errorf("host pressure suspended")
+		st := &fakeConvHubState{
+			convs: []map[string]any{
+				{"id": "s1", "title": "Sup 1", "updated": dayStart.Add(time.Hour), "origin": "spawned"},
+			},
+		}
+		hub := startFakeConvHub(t, st)
+		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
+		var yieldCalls atomic.Int32
+		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
+			CheckYield: func(context.Context) error {
+				if yieldCalls.Add(1) >= 3 {
+					return errSuspended
+				}
+				return nil
+			},
+		}), dayEnd)
+		_, err := src.Recent(ctx, dayStart, time.Time{})
+		if st.listCallCnt.Load() != 1 {
+			t.Fatalf("expected suspend to trigger during probe after list, listCalls=%d", st.listCallCnt.Load())
+		}
+		if err == nil || !strings.Contains(err.Error(), errSuspended.Error()) {
+			t.Fatalf("expected suspend error propagated verbatim, got %v", err)
+		}
+	})
+
+	t.Run("single-page timeout leaves unverified without checkpoint and Day checks human turn", func(t *testing.T) {
+		st := &fakeConvHubState{
+			convs: []map[string]any{
+				{"id": "s-human", "title": "Has Human", "updated": dayStart.Add(time.Hour), "origin": "spawned"},
+				{"id": "s-bot", "title": "Bot Only", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
+			},
+			msgsByID: map[string][]wire.AssistantMessage{
+				"s-human": {{Seq: 1, At: dayStart.Add(time.Hour), Role: wire.AssistantRoleUser, Text: "Real human message."}},
+				"s-bot":   {{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleAssistant, Text: "Automated bot log."}},
+			},
+		}
+		hub := startFakeConvHub(t, st)
+		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
+
+		saved := map[string]json.RawMessage{}
+		var probePhase atomic.Bool
+		probePhase.Store(true)
+		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
+			RunRPC: func(c context.Context, kind string, _ bool, fn func(context.Context) error) error {
+				if kind == "assistant.messages" && probePhase.Load() {
+					return context.DeadlineExceeded
+				}
+				return fn(c)
+			},
+			LoadSource: func(key string, dst any) bool {
+				raw, ok := saved[key]
+				return ok && json.Unmarshal(raw, dst) == nil
+			},
+			SaveSource: func(key string, val any) {
+				raw, _ := json.Marshal(val)
+				saved[key] = raw
+			},
+		}), dayEnd)
+
+		entries, err := src.Recent(ctx, dayStart, time.Time{})
+		if err != nil {
+			t.Fatalf("Recent failed on probe timeout: %v", err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("timed-out probes must stay unverified in list (want 2), got %+v", entries)
+		}
+		if _, wrote := saved["assistant.conversations.probe"]; wrote {
+			t.Fatalf("timed-out probes must NOT write conclusions to checkpoint: %s", string(saved["assistant.conversations.probe"]))
+		}
+
+		// Now Day() runs without timeout: s-human succeeds, s-bot returns ErrNotFound (no unit).
+		probePhase.Store(false)
+		res, err := src.Day(ctx, Prefix+"s-human", "2026-12-23")
+		if err != nil || len(res.Messages) != 1 {
+			t.Fatalf("expected unverified s-human to succeed in Day(), got res=%+v err=%v", res, err)
+		}
+		if _, err := src.Day(ctx, Prefix+"s-bot", "2026-12-23"); err != kbsrc.ErrNotFound {
+			t.Fatalf("expected unverified bot-only conversation to return ErrNotFound in Day(), got %v", err)
+		}
+	})
+
+	t.Run("source ceiling hit mid-probe keeps user and unprobed conversations without extra probe RPCs", func(t *testing.T) {
+		st := &fakeConvHubState{
+			convs: []map[string]any{
+				{"id": "u-direct", "title": "Direct User Chat", "updated": dayStart.Add(time.Hour), "origin": "user"},
+				{"id": "s-slow", "title": "Slow Probe", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
+				{"id": "s-tail-human", "title": "Tail Unprobed Human", "updated": dayStart.Add(3 * time.Hour), "origin": "spawned"},
+				{"id": "s-tail-bot", "title": "Tail Unprobed Bot", "updated": dayStart.Add(4 * time.Hour), "origin": "spawned"},
+			},
+			msgsByID: map[string][]wire.AssistantMessage{
+				"u-direct":     {{Seq: 1, At: dayStart.Add(time.Hour), Role: wire.AssistantRoleUser, Text: "Direct user message."}},
+				"s-slow":       {{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Slow probe message."}},
+				"s-tail-human": {{Seq: 1, At: dayStart.Add(3 * time.Hour), Role: wire.AssistantRoleUser, Text: "Tail human message."}},
+				"s-tail-bot":   {{Seq: 1, At: dayStart.Add(4 * time.Hour), Role: wire.AssistantRoleAssistant, Text: "Tail bot message."}},
+			},
+		}
+		hub := startFakeConvHub(t, st)
+		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
+
+		// Source ceiling expires during the first spawned probe (s-slow).
+		var probeSlowOnce atomic.Bool
+		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
+			RunSource: func(c context.Context, _ string, _ bool, fn func(context.Context) error) error {
+				sctx, cancel := context.WithTimeout(c, 80*time.Millisecond)
+				defer cancel()
+				return fn(sctx)
+			},
+			RunRPC: func(c context.Context, kind string, _ bool, fn func(context.Context) error) error {
+				if kind == "assistant.messages" && probeSlowOnce.CompareAndSwap(false, true) {
+					select {
+					case <-time.After(120 * time.Millisecond):
+					case <-c.Done():
+						return c.Err()
+					}
+				}
+				return fn(c)
+			},
+		}), dayEnd)
+
+		entries, err := src.Recent(ctx, dayStart, time.Time{})
+		if err != nil {
+			t.Fatalf("Recent failed when source cap hit mid-probe: %v", err)
+		}
+		// All 4 conversations from this page must be kept (u-direct + 3 unverified spawned).
+		if len(entries) != 4 {
+			t.Fatalf("expected all 4 conversations kept on mid-probe source cap, got %d: %+v", len(entries), entries)
+		}
+		st.mu.Lock()
+		tailHumanProbeCalls := st.msgCalls["s-tail-human"]
+		tailBotProbeCalls := st.msgCalls["s-tail-bot"]
+		st.mu.Unlock()
+		if tailHumanProbeCalls != 0 || tailBotProbeCalls != 0 {
+			t.Fatalf("remaining unprobed conversations must NOT be probed after source cap, got calls human=%d bot=%d",
+				tailHumanProbeCalls, tailBotProbeCalls)
+		}
+
+		// Day() reads fresh without the expired source cap: u-direct & s-tail-human succeed, s-tail-bot returns ErrNotFound.
+		freshCtx := context.Background()
+		if res, err := src.Day(freshCtx, Prefix+"u-direct", "2026-12-23"); err != nil || len(res.Messages) != 1 {
+			t.Fatalf("Day(u-direct) failed: res=%+v err=%v", res, err)
+		}
+		if res, err := src.Day(freshCtx, Prefix+"s-tail-human", "2026-12-23"); err != nil || len(res.Messages) != 1 {
+			t.Fatalf("Day(s-tail-human) failed: res=%+v err=%v", res, err)
+		}
+		if _, err := src.Day(freshCtx, Prefix+"s-tail-bot", "2026-12-23"); err != kbsrc.ErrNotFound {
+			t.Fatalf("Day(s-tail-bot) expected ErrNotFound, got %v", err)
+		}
+	})
 }

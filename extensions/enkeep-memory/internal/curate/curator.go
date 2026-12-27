@@ -130,10 +130,7 @@ type Curator struct {
 	// Stage1ReadTimeout overrides the 120s per-call timeout on Stage-1 platform
 	// reads (0 uses DefaultStage1ReadTimeout).
 	Stage1ReadTimeout time.Duration
-	// Stage1AggregateReadTimeout overrides the 20m anti-hang safety ceiling for
-	// an aggregate Stage-1 Recent scan (0 uses DefaultStage1AggregateReadTimeout).
-	Stage1AggregateReadTimeout time.Duration
-	// Stage1OptionalSourceTimeout overrides the 10m fallback ceiling per optional Stage-1 source.
+	// Stage1OptionalSourceTimeout overrides the 10m fallback ceiling per multi-page Stage-1 source or unit Day read.
 	Stage1OptionalSourceTimeout time.Duration
 
 	// runMu strictly serializes primary background write passes (RunDaily, RunWeekly, RunSynth, Forget, Revalidate,
@@ -888,6 +885,11 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	}
 	if callErr != nil {
 		return nil, 0, fmt.Errorf("kb.recent: %w", callErr)
+	}
+	if _, ok := stage1ReadBudgetOf(ctx); ok {
+		if _, err := c.ensurePeopleNames(ctx, true); err != nil {
+			return nil, 0, err
+		}
 	}
 	tracker := stage1TrackerOf(ctx)
 	var out []Unit
@@ -2495,38 +2497,16 @@ func renderMetaEntity(d wire.KBDetail, loc *time.Location, attribute bool) ([]st
 
 func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing []string) []string {
 	out := slices.Clone(existing)
-	w := c.whoC()
-	w.mu.Lock()
-	needList := !w.listed
-	w.mu.Unlock()
-	if needList {
-		if src := c.src(ctx); src != nil {
-			if es, err := src.List(ctx, "people"); err == nil {
-				names := make(map[string]string, len(es))
-				for _, e := range es {
-					names[e.ID] = e.Name
-				}
-				w.mu.Lock()
-				w.names = names
-				w.listed = true
-				w.mu.Unlock()
-			} else if errors.Is(err, ErrBackgroundPaused) || errors.Is(err, pressure.ErrSuspended) {
-				return out
-			} else {
-				// Never cache failed people list reads.
-				c.logf("attendee people list degraded: using existing refs")
-				return out
-			}
-		}
+	names, err := c.ensurePeopleNames(ctx, false)
+	if err != nil || len(names) == 0 {
+		return out
 	}
-	w.mu.Lock()
 	byName := map[string][]string{}
-	for id, name := range w.names {
+	for id, name := range names {
 		if q := norm.Q(name); q != "" {
 			byName[q] = append(byName[q], id)
 		}
 	}
-	w.mu.Unlock()
 
 	for _, raw := range attendees {
 		clean := stripAttendeeTags(raw)

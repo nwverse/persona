@@ -132,6 +132,19 @@ type AggregateRecentSource interface{ PerRPCBoundedRecent() }
 // PerPageBoundedList marks a Source whose List bounds each page individually via ReadHooks.
 type PerPageBoundedList interface{ PerPageBoundedList() }
 
+// PerPageBoundedDay marks a Source whose Day bounds each page individually via ReadHooks.
+type PerPageBoundedDay interface{ PerPageBoundedDay() }
+
+// DayCall invokes src.Day, wrapping it in RunRPC when src does not bound pages itself.
+func DayCall(ctx context.Context, src Source, chat, day string) (wire.KBDayResult, error) {
+	if _, ok := src.(PerPageBoundedDay); ok {
+		return src.Day(ctx, chat, day)
+	}
+	return RunRPC(ctx, "kb.day", true, func(c context.Context) (wire.KBDayResult, error) {
+		return src.Day(c, chat, day)
+	})
+}
+
 // ReadHooks carries per-RPC/source bounding, pause/yield checks, checkpoints, and timing logs.
 type ReadHooks struct {
 	RunRPC     func(ctx context.Context, kind string, required bool, fn func(context.Context) error) error
@@ -175,7 +188,10 @@ func RunRPC[T any](ctx context.Context, kind string, required bool, fn func(cont
 func RunSource[T any](ctx context.Context, kind string, required bool, fn func(context.Context) (T, error)) (out T, pages int, err error) {
 	pctx := context.WithValue(ctx, pageCountKey{}, &pages)
 	if h := hooksOf(pctx); h.RunSource != nil {
-		err = h.RunSource(pctx, kind, required, func(c context.Context) error { out, err = fn(c); return err })
+		err = h.RunSource(pctx, kind, required, func(c context.Context) error {
+			out, err = fn(c)
+			return err
+		})
 		return out, pages, err
 	}
 	out, err = fn(pctx)
@@ -195,10 +211,24 @@ func SaveSourceCheckpoint(ctx context.Context, key string, val any) {
 	}
 }
 
+type yieldError struct{ err error }
+
+func (e yieldError) Error() string { return e.err.Error() }
+func (e yieldError) Unwrap() error { return e.err }
+
+// IsYieldError reports whether err came from a CheckYield hook (pause, suspend, or cancellation).
+func IsYieldError(err error) bool {
+	var y yieldError
+	return errors.As(err, &y)
+}
+
 // CheckYield checks pause, cancellation, and host-pressure yield via ReadHooks.
 func CheckYield(ctx context.Context) error {
 	if h := hooksOf(ctx); h.CheckYield != nil {
-		return h.CheckYield(ctx)
+		if err := h.CheckYield(ctx); err != nil {
+			return yieldError{err: err}
+		}
+		return nil
 	}
 	if ctx != nil {
 		return ctx.Err()
@@ -252,6 +282,9 @@ func (Hub) PerRPCBoundedRecent() {}
 // PerPageBoundedList marks Hub as bounding each List page individually via ReadHooks.
 func (Hub) PerPageBoundedList() {}
 
+// PerPageBoundedDay marks Hub as bounding Day calls via ReadHooks.
+func (Hub) PerPageBoundedDay() {}
+
 func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 	t0 := time.Now()
 	out, pages, err := RunSource(ctx, "kb.list:"+kind, kind != "people", func(c context.Context) (items []wire.KBEntry, err error) {
@@ -272,7 +305,7 @@ func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 			offset = *r.NextOffset
 		}
 	})
-	Logf(ctx, "source=kb.list:%s pages=%d count=%d elapsed=%.2fs", kind, pages, len(out), time.Since(t0).Seconds())
+	Logf(ctx, "source=kb.list:%s count=%d pages=%d elapsed=%.2fs", kind, len(out), pages, time.Since(t0).Seconds())
 	return out, err
 }
 
@@ -495,7 +528,9 @@ func invalidParams(err error) bool {
 }
 
 func (h Hub) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
-	r, err := h.H.KBDay(ctx, wire.KBDayParams{ID: chat, Day: day})
+	r, err := RunRPC(ctx, "kb.day", true, func(c context.Context) (wire.KBDayResult, error) {
+		return h.H.KBDay(c, wire.KBDayParams{ID: chat, Day: day})
+	})
 	return r, mapReadErr(err)
 }
 

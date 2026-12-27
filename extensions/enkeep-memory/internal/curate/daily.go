@@ -1702,23 +1702,17 @@ func (c *Curator) fetchKnownEntitiesWithBudget(ctx context.Context, k7, k7group 
 		if ctx.Err() != nil {
 			return k, ctx.Err()
 		}
-		es, listErr := c.src(ctx).List(ctx, "people")
-		if ctx.Err() != nil {
-			return k, ctx.Err()
+		_, inDay := stage1ReadBudgetOf(ctx)
+		names, perr := c.ensurePeopleNames(ctx, !inDay)
+		if perr != nil {
+			return k, perr
 		}
-		if errors.Is(listErr, ErrBackgroundPaused) || errors.Is(listErr, pressure.ErrSuspended) {
-			return k, listErr
-		}
-		if listErr != nil {
-			c.logf("daily people list degraded: using fetched details only")
-		} else {
-			for _, e := range es {
-				if ctx.Err() != nil {
-					return k, ctx.Err()
-				}
-				k.people[e.ID] = e.Name
-				index(e.Name, "people/"+e.ID)
+		for id, name := range names {
+			if ctx.Err() != nil {
+				return k, ctx.Err()
 			}
+			k.people[id] = name
+			index(name, "people/"+id)
 		}
 		if ctx.Err() != nil {
 			return k, ctx.Err()

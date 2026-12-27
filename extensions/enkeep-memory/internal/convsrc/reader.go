@@ -23,11 +23,13 @@ type Conversation struct {
 	Origin  string    // hub conversation origin: user, channel, extension, spawned, task…
 	Space   string    // assistant space slug ("": main space, "health", "finance"…)
 
-	probed    []Turn    // in-memory turns fetched during Stage-1 probing; omitted from JSON
-	probedEnd time.Time // exclusive upper bound of probed turns (from kbsrc.ObservedUntil)
+	probed      []Turn    // in-memory turns fetched during Stage-1 probing; omitted from JSON
+	probedStart time.Time // inclusive lower bound of probed turns
+	probedEnd   time.Time // exclusive upper bound of probed turns (from kbsrc.ObservedUntil)
+	unverified  bool      // probe timed out or errored; Day() checks hasRealUserTurn
 }
 
-const maxProbedBytes = 32 << 20
+var maxProbedBytes = 32 << 20
 
 // Reader is where the conversations come from: the hub (assistant.read, nwverse/persona#1292) or, offline, a copy of
 // the assistant's transcripts. Both give only words: the user's messages and the assistant's replies, in time order.
@@ -198,6 +200,17 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 	if hasObs && (probeUntil.IsZero() || probeUntil.After(obsUntil)) {
 		probeUntil = obsUntil
 	}
+	var probeCache map[string]bool
+	dirty := 0
+	if hasObs {
+		probeCache = make(map[string]bool)
+		_ = kbsrc.LoadSourceCheckpoint(ctx, "assistant.conversations.probe", &probeCache)
+		defer func() {
+			if dirty > 0 {
+				kbsrc.SaveSourceCheckpoint(ctx, "assistant.conversations.probe", probeCache)
+			}
+		}()
+	}
 	var (
 		out               []Conversation
 		listDur, probeDur time.Duration
@@ -223,17 +236,62 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 			}
 			space := firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
 			conv := Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space}
+			needProbe := false
 			switch {
 			case UserOrigin(c.Origin):
 				// User-opened main, channel, or space-extension conversation.
-			case c.Origin == "spawned", c.Origin == "task" && space != "":
+			case c.Origin == "spawned":
+				// Business supervisor conversation: admit only when genuine human RoleUser input exists.
+				needProbe = true
+			case c.Origin == "task":
+				// Space-scoped interactive task conversation (e.g. SPACE:health workout debriefs): require both
+				// an explicit space marker and genuine human interactive turns.
+				if space == "" {
+					continue
+				}
+				needProbe = true
+			default:
+				continue
+			}
+			if needProbe {
+				if hasObs {
+					if hasHuman, ok := probeCache[c.ID]; ok {
+						if !hasHuman {
+							continue
+						}
+						out = append(out, conv)
+						continue
+					}
+				}
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					conv.unverified = true
+					out = append(out, conv)
+					continue
+				}
 				tProbe := time.Now()
 				turns, err := h.Messages(ctx, c.ID, since, probeUntil)
 				probeDur += time.Since(tProbe)
-				if errors.Is(err, ErrAway) {
-					return out, err
+				if err != nil {
+					if errors.Is(err, ErrAway) || kbsrc.IsYieldError(err) || (ctx.Err() != nil && !errors.Is(err, context.DeadlineExceeded)) {
+						return out, err
+					}
+					if errors.Is(err, ErrReadRefused) {
+						continue
+					}
+					conv.unverified = true
+					out = append(out, conv)
+					continue
 				}
-				if err != nil || !hasRealUserTurn(turns) {
+				hasHuman := hasRealUserTurn(turns)
+				if hasObs {
+					probeCache[c.ID] = hasHuman
+					dirty++
+					if dirty >= 20 {
+						kbsrc.SaveSourceCheckpoint(ctx, "assistant.conversations.probe", probeCache)
+						dirty = 0
+					}
+				}
+				if !hasHuman {
 					continue
 				}
 				if hasObs {
@@ -242,14 +300,19 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 						est += len(t.Text) + 48
 					}
 					if probedBytes+est <= maxProbedBytes {
-						conv.probed, conv.probedEnd = turns, probeUntil
+						conv.probed = turns
+						conv.probedStart = since
+						conv.probedEnd = probeUntil
 						probedBytes += est
 					}
 				}
-			default:
-				continue
 			}
 			out = append(out, conv)
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			kbsrc.Logf(ctx, "source=assistant.conversations.detail list_elapsed=%.2fs probe_elapsed=%.2fs",
+				listDur.Seconds(), probeDur.Seconds())
+			return out, ctx.Err()
 		}
 		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
 			kbsrc.Logf(ctx, "source=assistant.conversations.detail list_elapsed=%.2fs probe_elapsed=%.2fs",
