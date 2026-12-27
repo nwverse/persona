@@ -8020,7 +8020,7 @@ Ordinary requests exchange one question and one final answer per connection, one
 - `{"kind":"mcp.opening_list","input":{"opening_list":"…"},"session_id":"…","assistant":true}` → `{"opening_list":"…","pinned":true}`: before its first list, an owner conversation's `personad mcp` offers the document it is about to advertise and advertises the one it gets back. The first one offered is kept until a compaction. Without `pinned` (a conversation without a record, any other caller, or an old node's `unknown kind`) the server keeps its own list and goes on sending `notifications/tools/list_changed`.
 - `{"kind":"mcp.call","name":"…","args":{},"session_id":"…"}` → `{"content":[…],"is_error":false}` (any out-of-band `tool_views` on the hub's `ToolResult` are stripped and tracked by the node before replying to the MCP client, and likewise on `cli.call` and runtime `mcp.call`, so `tool_views` never enter model context).
 - A `personad mcp` call with a progress token adds `"wait_updates":true`. A new node whose authenticated hub currently announces `mcp_wait_v1` generates an opaque `call_id`, forwards both fields on its manager `mcp.call`, and may write `{"wait_kind":"unknown|approval|answer|computer"}` lines before the same final `ToolResult`. The local interim line contains no other field. Without the opt-in or current hub feature there are no interim lines; an old MCP client therefore never has to parse them. An old hub, manager or upstream node likewise produces no updates, which the MCP client presents as `Still waiting`. A different case is a new upstream path delegating `computer.call` to an old target node: the manager deliberately publishes `unknown` for that RPC, then restores the preceding state. The node removes the call before its synchronized final write, so a late `mcp.wait` cannot produce a line after that answer.
-- `{"kind":"cli.call","name":"…","args":{},"pane":"…","codex_thread_id":"…"}` → the same tool result, with `error_kind` (`personad tool`, `internal/toolcli`). The node, not the caller, says whose call it is (`node/clicall.go`): an Agent's own tool (`callerTools`: `task_spawn`, `assistantwire.AgentToolNames`, dispatch, a task leader's `task_plan` / `task_review`) goes to the manager's `mcp.call` as the Agent the Codex thread names, else the pane's, else the T3 Code thread whose row names the live claude above the caller as its transcript, that claude a child of the T3 server (`claudeCallerSession`), with `assistant: false`, as `mcp.call` resolves it (#12096); any other tool, and an Agent tool that names no known session, only from a process the node runs for the assistant (or its descendant) and only for its signed-in connectors' tools. `session_id` and `assistant` in the request are never read.
+- `{"kind":"cli.call","name":"…","args":{},"pane":"…","codex_thread_id":"…"}` → the same tool result, with `error_kind` (`personad tool`, `internal/toolcli`). The node, not the caller, says whose call it is (`node/clicall.go`): an Agent's own tool (`callerTools`: `task_spawn`, `assistantwire.AgentToolNames`, dispatch, a task leader's `task_plan` / `task_review`) goes to the manager's `mcp.call` as the T3 Code thread whose row claims the caller's outermost `CODEX_THREAD_ID` when the caller descends from the running T3 server's `codex app-server` (`t3codeCodexThreadOf`), else the Agent the Codex thread names, else the pane's, else the T3 Code thread whose row names the live claude above the caller as its transcript, that claude launched by the T3 server (`claudeCallerSession`), with `assistant: false`, as `mcp.call` resolves it (#12096); any other tool, and an Agent tool that names no known session, only from a process the node runs for the assistant (or its descendant) and only for its signed-in connectors' tools. `session_id` and `assistant` in the request are never read.
 - `{"kind":"ask","input":{"question","options?","timeout_seconds?","cwd?"},"pane":"…","attempt":"…","resume":…}`
   → `{"status":"answered|denied|dismissed|timeout|unavailable|invalid","answer?","error?"}`, or `{"retry":true}` (`personad ask`; with options it gives a `question` card, without options a `permission` card, `../integrations/script-cli.md`)
 - `{"kind":"notify","input":{"title","body?","silent?","error?"},"pane":"…"}` → `{"sent":true|false,"reason?","error?"}` (`personad notify`)
@@ -9466,6 +9466,30 @@ taught, then the stale ones in the same order.
 A lesson taught again, corrected or deleted since the page read it answers `409` with `code: "lesson_changed"`, `error`, and
 the list as it is now (`enabled`, `lessons`); one that is not there `404`. `403 kb_read_only` while the knowledge base is
 read-only, `409` for a reference-only project.
+
+### Project memory (#33599)
+
+The effective outcomes, decisions and pitfalls of a project's `memory.jsonl` (the records `kb_get section=memory` lists
+for the model), for the owner's project page. Full credentials only, exactly like the project lessons routes: the routes
+are not in `extwire.RouteScopes`, so an extension's token is turned away at the hub, and a device without full access gets
+`403`. `{id}` is the project's slug, name or alias (`404` when there is no live project, including one deleted to trash
+or merged away); `{record}` is a record's `id` from the list. Retirement appends a `memory_retired` tombstone that names
+the target through `supersedes_id`, so the record stops reaching snapshots and dispatches without a read-side change; the
+tombstone keeps a snapshot of the original text and the optional `reason` (one line, at most 500 characters).
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/v1/kb/projects/{id}/memory` | The effective records, newest first: `{"records": [{"id", "type", "text", "recorded_at?"}]}`; `type` is `outcome`, `decision` or `pitfall` |
+| DELETE | `/api/v1/kb/projects/{id}/memory/{record}` | Retire one record; the body `{"reason": "…"}` is optional. Answers `200` with `{"status", "record", "records"}` |
+
+The DELETE `status` is `created` (a new tombstone; `record` is it), `already` (a tombstone already names the id; `record`
+is that tombstone), `tombstone` (the id is itself a `memory_retired` tombstone), or `hidden` (the record is already hidden
+by a newer `supersedes_id`; `record` is `null`). The call is idempotent: a repeat writes no second line and emits no new
+change event. `records` is the effective list after the request. A lesson id is refused with `400` (lessons use the lessons
+route above); an unknown record answers `404`, `403 kb_read_only` while the knowledge base is read-only, and `409` for a
+reference-only project. Every newly written tombstone fans out the same project `memory` change notification as the
+`kb.changed` event (`what: "memory"`) used by settlement and `kb_update retire_memory`, so prompt and read caches invalidate
+immediately; an idempotent no-op emits nothing.
 
 ### Recording sync (#3235)
 
