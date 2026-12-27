@@ -532,6 +532,16 @@ approval. Older nodes keep their ordinary per-command confirmations. No approval
     (with the same negotiated view parameters as public GET) and submit selected keys atomically in one
     batch-exclusive `apply_plan` operation on `PATCH /api/v1/navigation/placements`. Stale digests or keys return 409
     `plan_conflict` with `reread: true`; the Hub answers 503 `ui_placements_unavailable` when the owner cannot serve it.
+  - `ui_placements_templates_v1` only beside `ui_placements_entry_presentation_v1` and `ui_placements_v1`, while the same
+    live connection of the public layout owner names it in its `manager.hello` capabilities (#44011). It covers the two
+    built-in Web templates. `?templates=1` on the public entry-presentation GET adds `web_template` with the `mode` in
+    effect (`standard`, `compact` or `custom`) and `has_custom`; `?templates=layouts` also returns the effective Web
+    layout of both templates. The batch-exclusive `switch_template` operation on PATCH chooses one for every browser of
+    the owner; a stale revision returns 409, and `custom` is refused when the owner's own choices equal a template.
+    While a template is on, `layout`, `effective` and `resolved` describe what it shows at `web:*`, and the stored
+    choices wait unchanged. The first write to a `web:*` scope, from any client, turns what is shown into the custom
+    arrangement and leaves a protected undo for the whole row. Writes to other scopes keep the template on. Other hosts
+    are unaffected.
   - `health_intake` only while the default manager is connected and names it in its `manager.hello` capabilities (an extension's report cannot add it): built-in water and protein records, daily totals, undo markers and the changes feed (see "Health intake"). Clients check this feature before offering intake controls; an older hub may refuse a watch request with 403 rather than 404.
   - `health_strength` only while the default manager names it in its `manager.hello`: strength exercises, sets, drafts, managed cards and pages under the reserved `-health-intake` id (see "Strength training"). Extension reports cannot enable it. It follows the Health module, independently of whether the owner added strength training.
   - `message_reactions` advertises the assistant message reaction routes. Clients keep reactions hidden on older hubs or a 404 from an older manager. The separate `module.message-reactions` flag announces the assistant's reaction tool.
@@ -1925,6 +1935,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "always_keys":["tool:Bash"],  // node → hub: what "Always Allow" on an assistant chat's permission card lets through; the hub records it and answers the same card itself (docs/assistant/assistant.md "Always allow in this session"); not used by clients
  "always_honored":false,       // manager → clients: whether answering Always is kept; see "Always allow" below
  "can_clarify":true,           // manager → clients: this prepared assistant approval accepts owner questions; additive, absent on older managers
+ "requires_review":true,       // manager → clients: open the complete card before Allow; additive, absent or false keeps quick Allow
  "no_hand_back":true,          // manager → clients: no interactive computer terminal/UI can take this card back; clients hide "Leave to computer" (dismiss)
  "terminal_only":true,         // card to read: only the place that asked takes its answer; hub refuses /resolve with 409 terminal_only (a `screen` card without answer_in still takes a dismiss) and omits one-tap notification answers
  "answer_in":"orca",           // optional with terminal_only (#41220): names the app that takes the answer ("orca"), omitted when the agent's own terminal takes it
@@ -2118,6 +2129,12 @@ With `assistant.approval_mirror_main` in effect (default `true`), a non-private 
 ### Hand back to computer (`no_hand_back`)
 
 `no_hand_back:true` marks a card that has no interactive computer terminal or desktop UI to hand back to, where sending `{"dismiss":true}` would cancel or deny the call instead of leaving it to a terminal: manager-owned permission cards, headless assistant conversations (Claude `-p`, Codex app-server, AGY ACP, and command gates), and headless ACP companions such as Antigravity (`agy` and custom-runtime AGY instances), Grok (`grok` / `grok-chat`), and the builtin OpenCode companion (`opencode`, distinct from the `opencode-<pid>` TUI plugin). Only the manager sets `no_hand_back`; any value sent by a node is dropped. The field is additive and omitted when false: interactive terminal permission cards, UI/TUI-backed runtime hosts (such as Paseo, Orca, Cindy, DSH, Managed Agents, and `opencode-<pid>`), and older managers omit it, and clients hide "Leave to computer" / "Handle in Terminal on Computer" only when `no_hand_back` is `true`. Older clients ignore the field and keep their existing behavior.
+
+### Review before approval (`requires_review`)
+
+`requires_review:true` is an additive manager-to-client field on a permission card, mirrored in `card.requires_review` for the generated `PendingCard` shape. It means the owner must open the complete card before the client offers Allow: list rows, notifications, one-tap answers and other quick-Allow paths must only open the card. The full card remains the authority for every value Allow commits. Deny and dismissal keep their existing behavior unless another field changes them.
+
+The field is omitted or `false` on ordinary cards and on older managers. Clients that do not understand it ignore it and retain their existing quick-Allow behavior. The manager sets it on owner-owned `ix_tone_proposal_` cards because the proposal is a complete, potentially long tone-card change and its conversation scope must be checked before approval. Only the manager may set it; values supplied by nodes, runtimes or extensions are dropped.
 
 ### Card class and actions (`card`, #24104)
 

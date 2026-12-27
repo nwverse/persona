@@ -62,17 +62,26 @@ func (s *Service) setMemorySources(e any) {
 func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatch] {
 	c.once.Do(func() {
 		c.bc = memrecall.NewBatchCache(
-			func(ctx context.Context) (memoryExtensionBatch, bool) {
+			func(ctx context.Context) (memoryExtensionBatch, memrecall.ReadOutcome) {
 				generation := c.r.MemorySourcesGeneration()
-				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, extmgr.DefaultMemoryReadBounds()))
+				reads := c.r.MemorySourceReads(ctx, extmgr.DefaultMemoryReadBounds())
+				b, failed, dropped := memoryExtensionMergeReported(reads)
 				if generation != c.r.MemorySourcesGeneration() {
-					return memoryExtensionBatch{}, true
+					return memoryExtensionBatch{}, memrecall.ReadFailed
 				}
 				b.SourceGeneration = &generation
 				if len(dropped) > 0 && c.logf != nil {
 					c.logf("memory: ignored invalid applicability dimensions (entries kept): %s", memoryapp.FormatDrops(dropped))
 				}
-				return b, failed
+				if !failed {
+					return b, memrecall.ReadComplete
+				}
+				for _, r := range reads {
+					if r.Err == nil {
+						return b, memrecall.ReadPartial
+					}
+				}
+				return b, memrecall.ReadFailed
 			},
 			c.r.MemorySourcesGeneration,
 			func(b memoryExtensionBatch) bool { return len(b.Entries) > 0 },
