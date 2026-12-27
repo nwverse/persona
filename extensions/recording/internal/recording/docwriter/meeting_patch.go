@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/materialalgo"
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 )
 
@@ -41,6 +42,33 @@ type RecordingState = recordingState
 func (s *RecordingState) OpenCapture() bool {
 	return len(s.Capture) > 0 && string(s.Capture) != "null" &&
 		!s.Complete && s.Meta.EndedAt.IsZero() && !s.Stopped && !s.Trimmed
+}
+
+// captureInfo is what the final pass and the minutes read of meeting.json's capture.
+type captureInfo struct {
+	Kind         string   `json:"kind"`
+	Participants []string `json:"participants"`
+}
+
+func (s *RecordingState) capture() (c captureInfo) {
+	_ = json.Unmarshal(s.Capture, &c) // none, or a damaged one: it says nothing
+	return c
+}
+
+// FromBot reports whether a meeting bot recorded the meeting.
+func (s *RecordingState) FromBot() bool {
+	return s.Meta.Device == materialalgo.DeviceLark || s.capture().Kind != ""
+}
+
+// Joined is the people the meeting platform says joined, nil when it does not say.
+func (s *RecordingState) Joined() []string { return s.capture().Participants }
+
+// Spoken is what Persona said in the meeting, by its timeline.
+func (s *RecordingState) Spoken() []SpokenSpan {
+	if s.Transcription == nil || s.Transcription.Timeline == nil {
+		return nil
+	}
+	return s.Transcription.Timeline.Speaking
 }
 
 // ReadRecordingState reads meta.json and meeting.json once.
@@ -446,10 +474,13 @@ type hubTranscriptDoc struct {
 
 // hubReplay is how far a final pass that has not ended got: the sample it is
 // done to and the windows it finished. It sits beside the live transcript,
-// which stays the text shown until the final one replaces both.
+// which stays the text shown until the final one replaces both. The number of
+// tries that failed is here and not in meeting.json, of which the host stores
+// only the fields it knows.
 type hubReplay struct {
 	Done    int64             `json:"done"`
 	Windows []hubReplayWindow `json:"windows"`
+	Failed  int               `json:"failed,omitempty"` // tries that failed at the service, not those a restart cut off
 }
 
 // HubReplay is the exported alias of an unfinished final pass's progress.

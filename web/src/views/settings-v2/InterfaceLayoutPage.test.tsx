@@ -55,6 +55,7 @@ import {
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
+  UIPLACEMENT_TEMPLATES,
   uIPlacementSlotID,
   uIPlacementVariantID,
   type UIPlacementBucket,
@@ -358,6 +359,11 @@ function assertValidWireOp(op: UIPlacementOp) {
     expect(op.revision.length).toBeGreaterThan(0);
     return;
   }
+  if (op.op === "switch_template") {
+    expect(op.revision.length).toBeGreaterThan(0);
+    expect(UIPLACEMENT_TEMPLATES).toContain(op.template);
+    return;
+  }
   if (op.op === "adopt_timeline_baseline") {
     expect(op.revision.length).toBeGreaterThan(0);
     expect(op.recommendation_digest.length).toBeGreaterThan(0);
@@ -565,6 +571,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       ["core/navigation.sidebar-terminal", "pinned"],
       ["core/navigation.sidebar-agents-archives", "hidden"],
       ["core/navigation.sidebar-agents-mark-all-seen", "hidden"],
+      ["core/navigation.sidebar-agents-snoozed", "hidden"],
     ]);
     const sidebarFooterRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-footer")!;
     expect(sidebarFooterRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
@@ -1262,6 +1269,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("supports non-fullscreen Feed filters, fullscreen Figma portal + 340px inspector + Escape, FloatBar portal, and SettingsV2Shell return banner", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
     setRoster({
       default: "m-owner",
       managers: [{ id: "m-owner", name: "Nova", online: true, builtin: true } as Manager],
@@ -2236,6 +2244,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("edits and resets visibility in Region Quick-Edit and keeps the single-control popover mutually exclusive", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
+    adoptSidebarPrefs({ order: ["home", "inbox", "kb", "settings"], shown: ["home"], hidden: [] });
     const { patches, popover } = await openHeaderQuickEdit();
     await act(async () => {
       popover.querySelector<HTMLButtonElement>(`[data-rpop-vis="${CONVERSATION_TASKS}:hidden"]`)!.click();
@@ -2388,6 +2398,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       webEntry("core/agents.row-open-split", "more"),
       webEntry("core/agents.row-pin", "more"),
       webEntry("core/agents.row-select", "hidden"),
+      webEntry("core/agents.row-snooze", "hidden"),
       ...[
         "core/agents.row-rename",
         "core/agents.row-mute",
@@ -2534,12 +2545,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Message reactions add one opt-in footer entry.
     // Unadopted core/usage.task-outcomes entries (7 existing and 9 review controls) ship hidden in WEB_UI_PLACEMENTS_RELEASED.
     // The editor includes the bundled project groups entry even when the older recommendation omits it (#43899).
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("64");
+    // Agent session snooze (core/agents.row-snooze + core/navigation.sidebar-agents-snoozed, #44352) adds two opt-in hidden entries.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("66");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
-    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
+    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, Select, and Snooze are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/agents.row-select:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/agents.row-snooze:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
@@ -2660,14 +2673,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
         } as Manager,
       ],
     });
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "tasks", "settings", "kb", "routines", "machines"]));
     adoptSidebarPrefs({
       order: ["home", "inbox", "tasks", "settings", "kb", "routines", "machines"],
       groups: [{ id: "u:personal", title: "Personal" }],
-      assign: { settings: "", kb: "u:personal" },
+      assign: { tasks: "", settings: "", kb: "u:personal" },
       hidden: ["routines", "machines"],
     });
     setNavPageHidden("review-center", true);
-    setNavPageHidden("settings", true);
     // Clear any store-level setup calls (e.g. onDefaultManager listeners fired by setRoster above);
     // rendering InterfaceLayoutPage itself must trigger zero network fetches.
     fetchSpy.mockClear();
@@ -2680,7 +2693,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Zero network requests on pure preview render!
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // 1:1 nav parity: shows "tasks" instead of legacy "todos", preserves custom "Personal" group, hides "review-center", keeps protected "settings".
+    // 1:1 nav parity: shows "tasks" instead of legacy "todos", preserves custom "Personal" group, hides "review-center", shows enabled "settings".
     expect(host.querySelector('[data-ui-placement="nav:tasks"]')).not.toBeNull();
     expect(host.querySelector('[data-ui-placement="nav:todos"]')).toBeNull();
     expect(host.querySelector('[data-ui-placement="nav:review-center"]')).toBeNull();
@@ -2815,7 +2828,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const agentsPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(agentsPop).not.toBeNull();
     expect(agentsPop.dataset.popoverRegion).toBe("core/navigation.sidebar-agents");
-    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(9);
+    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(10); // with the Snoozed section (#44352)
 
     await act(async () => {
       agentsPop.querySelector<HTMLButtonElement>('[data-rpop-vis="core/navigation.sidebar-history:hidden"]')!.click();
@@ -5011,6 +5024,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       return Response.json(next);
     }, ["ui_placements_entry_presentation_v1"]);
 
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
+    adoptSidebarPrefs({ order: ["home", "inbox", "kb", "settings"], shown: ["home"], hidden: [] });
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(12);
 
@@ -5167,6 +5182,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     FakeSocket.last.push({ type: "hello", features: [UI_PLACEMENTS_FEATURE], ui_placements_owner: OWNER });
     await flush(10);
 
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home", "inbox", "kb", "settings"]));
+    adoptSidebarPrefs({ order: ["home", "inbox", "kb", "settings"], shown: ["home"], hidden: [] });
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(14);
 

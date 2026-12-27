@@ -1,3 +1,19 @@
+import type { WebContents } from "electron";
+import type { MultiHubShellAggregator } from "./multi-hub.js";
+
+/** Keep timers running for this Hub's call or recording, even when another Hub is foreground. */
+export function setHubViewLive(
+  shell: MultiHubShellAggregator,
+  key: string,
+  page: Pick<WebContents, "isDestroyed" | "getBackgroundThrottling" | "setBackgroundThrottling">,
+  value: unknown,
+): void {
+  shell.setLive(key, value);
+  if (page.isDestroyed()) return;
+  const allowThrottling = !shell.hubBusy(key);
+  if (page.getBackgroundThrottling() !== allowThrottling) page.setBackgroundThrottling(allowThrottling);
+}
+
 /** In-memory leases only: disposing a view must never clear its persistent session. */
 export interface HubViewLease {
   readonly key: string;
@@ -30,11 +46,15 @@ export class HubViewManager<T extends HubViewLease> {
     return count;
   }
 
+  private disposeSafely(view: T): void {
+    try { view.dispose(); } catch { /* Best-effort teardown of retiring views. */ }
+  }
+
   private evictUnusableBackground(): void {
     for (const view of this.views) {
       if (view !== this.foreground && !this.isUsable(view)) {
         this.pool.delete(view.key);
-        view.dispose();
+        this.disposeSafely(view);
       }
     }
   }
@@ -45,7 +65,7 @@ export class HubViewManager<T extends HubViewLease> {
       if (this.isUsable(cached)) return { view: cached, fresh: false };
       if (this.foreground !== cached) {
         this.pool.delete(key);
-        cached.dispose();
+        this.disposeSafely(cached);
       }
     }
     this.evictUnusableBackground();
@@ -74,11 +94,11 @@ export class HubViewManager<T extends HubViewLease> {
     this.pool.set(view.key, view); // insertion order is foreground-use order, never background activity
     this.foreground = view;
     view.setForeground(true);
-    for (const existing of retiring) existing.dispose();
+    for (const existing of retiring) this.disposeSafely(existing);
   }
 
   discard(candidate: { view: T; fresh: boolean }): void {
-    if (candidate.fresh && this.pool.get(candidate.view.key) !== candidate.view) candidate.view.dispose();
+    if (candidate.fresh && this.pool.get(candidate.view.key) !== candidate.view) this.disposeSafely(candidate.view);
   }
 
   forget(view: T): void {
@@ -89,7 +109,7 @@ export class HubViewManager<T extends HubViewLease> {
     const views = this.views;
     this.pool.clear();
     this.foreground = undefined;
-    for (const view of views) view.dispose();
+    for (const view of views) this.disposeSafely(view);
   }
 }
 

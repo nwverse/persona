@@ -42,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
+	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
@@ -51,7 +52,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
-	"github.com/nwverse/persona/server/internal/subscriptions"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -72,6 +72,8 @@ type Options struct {
 	BuiltinBootstraps    map[string]extension.BuiltinBootstrap
 	BuiltinModuleAliases []string
 	ModuleAliasesChanged func()
+	// EnableModule turns the owner's switch of one module on. A claim calls it for the module it claimed.
+	EnableModule func(ctx context.Context, id string) error
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
@@ -223,8 +225,8 @@ type Manager struct {
 	// ownerUITokens are the one-use owner tokens ui.action hands extensions granted assistant.entries.write
 	// (rulebook_tokens.go).
 	ownerUITokens ownerUITokens
-	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (inbox_sources.go).
-	inboxReads sourceReads
+	// inboxReads are each source's latest read by the Inbox, for the Inbox Sources pages (sourcesubs/builtin.go).
+	inboxReads sourcesubs.Reads
 	// errReports: the error reports' pipeline (error_reports.go).
 	errReports errorReports
 	// webSpans: each device's web spans this minute (web_telemetry.go).
@@ -321,9 +323,9 @@ type Manager struct {
 	// counts restarts through it because a held (effective-off) connector's replacement process does not initialize
 	// until the hold releases.
 	imessageRestartTrace func(id string)
-	subs                 *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
-	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
-	subsLive      atomic.Pointer[subscriptions.Service]
+	// subs are the source subscriptions (subscriptions.go); not running until Run. The connectors' events start before
+	// them (connectorChanged).
+	subs          sourcesubs.Entry
 	connectorsOff sync.Map // connector ID -> true for connectors that default to off
 	migrated      sync.Map
 	githubExt     githubExtREST
@@ -878,5 +880,6 @@ func (h *Manager) SyncModules(modules moduleswitch.Set) {
 		if (h.syncGitHubConnector() || mailChanged) && h.opts.MCPToolsChanged != nil {
 			h.opts.MCPToolsChanged()
 		}
+		h.notifyAssistantToolsNow() // the claimed module's tools come and go with its switch
 	}
 }

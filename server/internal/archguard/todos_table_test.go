@@ -27,9 +27,9 @@ var todosTableSQL = regexp.MustCompile(`\b(?:SELECT|INSERT|UPDATE|DELETE|FROM|JO
 var todosTableSeeds = []string{"scripts/fleetsoak"}
 
 // todosTableName is any mention of the table in a string of internal/db, SQL or not: a bare name handed to a catalog
-// query and a fragment of a FROM clause count too. A longer name (split-todos-storage) and an alias's column (has.todos)
-// are something else.
-var todosTableName = regexp.MustCompile(`(?:^|[^\w.\-/])todos(?:$|[^\w\-/])`)
+// query and a fragment of a FROM clause count too, in any case and with the public schema in front. A longer name
+// (split-todos-storage) and an alias's column (has.todos) are something else.
+var todosTableName = regexp.MustCompile(`(?i)(?:^|[^\w.\-/]|\bpublic\.)todos(?:$|[^\w\-/])`)
 
 // todosTableLiterals are the places in internal/db that must spell the name, each with the exact text it may use once.
 // The split changes what todosTable says. These have to keep meaning the table as it was before the split.
@@ -118,30 +118,19 @@ func joinedText(e ast.Expr) (string, bool) {
 // module, and each allowance in todosTableLiterals that nothing uses.
 func scanTodosTable(root string) (found, stale []string, err error) {
 	used := map[string]int{}
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		if d.IsDir() {
-			if d.Name() == "testdata" || slices.Contains(todosTableSeeds, rel) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || isMigrationStep(rel) {
-			return nil
-		}
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
-		if err != nil {
-			return err
-		}
-		for _, line := range todosTableQueries(fset, f, rel, used) {
+	under := func(path string) string {
+		rel, _ := filepath.Rel(root, path)
+		return filepath.ToSlash(rel)
+	}
+	// Every file is parsed: a query joined from several literals may hold the table's name in none of them.
+	err = sourceScan{root: root, mode: parser.SkipObjectResolution,
+		skip: func(path string, d fs.DirEntry) bool {
+			return d.Name() == "testdata" || slices.Contains(todosTableSeeds, under(path))
+		},
+		only: func(path string) bool { return !isMigrationStep(under(path)) },
+	}.each(func(f scannedFile) error {
+		rel := under(f.path)
+		for _, line := range todosTableQueries(f.fset, f.ast, rel, used) {
 			found = append(found, rel+":"+strconv.Itoa(line))
 		}
 		return nil
@@ -157,6 +146,7 @@ func scanTodosTable(root string) (found, stale []string, err error) {
 // TestTodosTableStaysInDB keeps the SQL of the to-do table in internal/db, and there one constant names the table, so
 // the storage split (#34278) has one layer and one name to change.
 func TestTodosTableStaysInDB(t *testing.T) {
+	t.Parallel()
 	found, stale, err := scanTodosTable(serverDir)
 	if err != nil {
 		t.Fatal(err)
@@ -189,13 +179,15 @@ func TestTodosTableGuardCatchesPlantedQueries(t *testing.T) {
 		"internal/db/query.go":      "package db\nconst q = `SELECT id FROM todos`\n",
 		"internal/db/part.go":       "package db\nconst q = `todos t`\n",
 		"internal/db/bare.go":       "package db\nvar q = columns(\"todos\", \"id\")\n",
+		"internal/db/upper.go":      "package db\nconst q = `SELECT id FROM TODOS`\n",
+		"internal/db/schema.go":     "package db\nconst q = `SELECT id FROM public.todos`\n",
 		"internal/db/column.go":     "package db\nvar q = `UPDATE ` + todosTable + ` SET title = '' WHERE todos.id = $1`\n",
 		"internal/db/sub/deep.go":   "package sub\nconst q = `SELECT id FROM todos`\n",
 		"internal/db/todo_table.go": "package db\nconst todosTable = \"todos\"\nconst again = \"todos\"\n",
 		"internal/db/managerdb.go":  "package db\nconst q = `SELECT to_regclass('todos') IS NOT NULL, (SELECT count(*) FROM todos)`\n",
 		"internal/db/step_x.go":     "package db\nconst q = `ALTER TABLE todos RENAME TO tasks`\n",
 		"internal/db/fine.go": "package db\n// FROM todos\ntype r struct { T []int `json:\"todos\"` }\n" +
-			"var q = `SELECT id FROM ` + todosTable + ` t WHERE has.todos`\nconst receipt = \"split-todos-storage\"\n",
+			"var q = `SELECT id FROM ` + todosTable + ` t WHERE has.todos AND NOT HAS.TODOS`\nconst receipt = \"split-todos-storage\"\n",
 		"internal/a/a_test.go":      "package a\nconst q = `SELECT id FROM todos`\n",
 		"internal/a/testdata/x.go":  "package a\nconst q = `SELECT id FROM todos`\n",
 		"scripts/fleetsoak/seed.go": "package main\nconst q = `INSERT INTO todos(id) VALUES ('a')`\n",
@@ -219,7 +211,8 @@ func TestTodosTableGuardCatchesPlantedQueries(t *testing.T) {
 	want := []string{"cmd/tool/main.go:2", "internal/a/catalog.go:2", "internal/a/insert.go:2", "internal/a/joined.go:3",
 		"internal/a/lines.go:2", "internal/a/list.go:2", "internal/a/nested.go:2", "internal/a/plain.go:2",
 		"internal/db/bare.go:2", "internal/db/column.go:2", "internal/db/managerdb.go:2", "internal/db/part.go:2",
-		"internal/db/query.go:2", "internal/db/sub/deep.go:2", "internal/db/todo_table.go:3"}
+		"internal/db/query.go:2", "internal/db/schema.go:2", "internal/db/sub/deep.go:2", "internal/db/todo_table.go:3",
+		"internal/db/upper.go:2"}
 	if !slices.Equal(got, want) {
 		t.Errorf("planted queries\n got %v\nwant %v", got, want)
 	} // The fixture has no layout query and no split fixture, so their allowances are unused.

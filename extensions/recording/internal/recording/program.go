@@ -29,6 +29,10 @@ const (
 	captureTokenEnv     = "PERSONA_RECORDING_CAPTURE_TOKEN"
 	recordingAPIPrefix  = "/api/v1/recordings"
 	authorizationScheme = "Bearer "
+
+	// The reasons the host gives a drain after which it stops this process.
+	drainRestart  = "restart"
+	drainShutdown = "manager_shutdown"
 )
 
 // ProgramWithManifest builds the recording extension program with the given packaged manifest bytes.
@@ -69,6 +73,7 @@ func ProgramWithManifest(manifestBytes []byte) ext.Program {
 					if json.Unmarshal(params, &ev) == nil && ev.Kind == "recordings" && ev.ID != "" {
 						app.kickRoom(ev.ID)
 						checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostEventWait)
+						app.stopIfGone(checkCtx, ev.ID) // first: the other waits for the frame a phone is sending
 						app.checkPhoneStopped(checkCtx, ev.ID)
 						cancel()
 					}
@@ -251,11 +256,22 @@ func (g *recordingGateway) drainRPC(ctx context.Context, req wire.DrainParams) (
 			app.capture.BeginQuiesce()
 		}
 		app.gate.beginQuiesce()
-		// The live jobs end beside the rest: a phone's socket outlives its job and may hold the gate to the limit.
+		// The process stops after a restart's or the hub's drain, so nobody's connection is waited for. The phones' go
+		// first: what one sends from here on would be stored and not heard, and it sends it to the next run instead.
+		stopping := req.Reason == drainRestart || req.Reason == drainShutdown
+		// The live jobs end beside the rest, which a socket that stays open holds to the limit.
 		var live sync.WaitGroup
-		if app.capture != nil {
-			live.Go(func() { _ = app.capture.EndLiveTranscriptions(ctx) }) // Drain reports a run that did not end
-		}
+		live.Go(func() {
+			if stopping {
+				app.dropPhones()
+			}
+			if app.capture != nil {
+				_ = app.capture.EndLiveTranscriptions(ctx) // Drain reports a run that did not end
+				if stopping {
+					app.capture.DropFeeds() // a bot does not send again: what it said until now is stored
+				}
+			}
+		})
 		var backgroundErr, finalErr, maintenanceErr, captureErr error
 		if app.background != nil {
 			backgroundErr = app.background.drain(ctx)

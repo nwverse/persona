@@ -143,10 +143,11 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 		usage.attachJournal(c.St, c.now, c.logf)
 		c.St.Unlock()
 	}
+	commitStarted := false
 	if cp.hasCompleted(DailyStageS5) {
 		run, err = c.resumeDailyStance(ctx, day, cp, usage)
 	} else {
-		run, err = c.runDaily(ctx, day, dry, priorRefusalRetries, cp, usage)
+		run, err = c.runDaily(ctx, day, dry, priorRefusalRetries, cp, usage, &commitStarted)
 	}
 	if ctx.Err() != nil && err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// A call that failed because the pass was stopped is the stop, not a failure of the day.
@@ -164,7 +165,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 		// pass was written), the calls it paid for are noted, and a pause leaves only its marker.
 		c.St.Lock()
 		poisoned := c.St.TxnPoisoned()
-		if rerr := c.reloadIfPoisonedLocked(); rerr != nil {
+		if rerr := c.reloadIfPoisoned(false); rerr != nil {
 			err = errors.Join(err, rerr)
 		} else {
 			noted, replayed := 0, false
@@ -194,7 +195,9 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 			if relTelemetry != nil {
 				relTelemetry()
 			}
-			c.Publish()
+			if pause != nil || noted > 0 || commitStarted || c.St.LastReloadSwappedSplit() || c.St.LastReloadReplayedHistory() > 0 || c.Live == nil || c.Live.Snapshot() == nil {
+				c.Publish()
+			}
 		}
 		c.St.Unlock()
 	} else if pause != nil {
@@ -218,7 +221,7 @@ func (c *Curator) RunDailyWithPriorRefusals(ctx context.Context, day string, dry
 }
 
 // runDaily is RunDailyWithPriorRefusals' pass; cp is nil for a dry run or when the checkpoint cannot be kept.
-func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefusalRetries int, cp *dailyCheckpoint, usage *bufferedUsage) (*store.Run, error) {
+func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefusalRetries int, cp *dailyCheckpoint, usage *bufferedUsage, commitStarted *bool) (*store.Run, error) {
 	live := c.Live
 	if dry {
 		live = nil // a trial on the curator's copy is not the curator's run
@@ -282,6 +285,17 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// lock released for every call to the knowledge base: ioCtx is this goroutine's own and never a worker's.
 	ioCtx := withStoreIO(ctx, sio)
 	s1Ctx := withStage1ReadBudget(ioCtx, day, c.stage1ReadTimeout())
+	if !dry && cp != nil {
+		if ds, perr := time.ParseInLocation("2006-01-02", day, c.loc()); perr == nil {
+			s1Ctx = withStage1SourceCache(s1Ctx, cp.openStage1Sources(ds, ds.AddDate(0, 0, 1), schema.DailyPrompt, schema.Ruleset))
+		}
+	}
+	clearProbe := func() {
+		if cl, ok := c.Src.(interface{ ClearProbeCache() }); ok {
+			cl.ClearProbeCache()
+		}
+	}
+	defer clearProbe()
 	prog := passProgressOf(ctx)
 	if prog != nil {
 		prog.EnterStage(DailyStageS1)
@@ -817,6 +831,10 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	cp.setRecordingByKind(run.RecordingByKind)
 	cp.complete(DailyStageS1)
+	if cp != nil {
+		_ = os.Remove(filepath.Join(cp.dir, dailyStage1Sources))
+	}
+	clearProbe()
 	if c.DailyStageHook != nil && !dry {
 		c.DailyStageHook(DailyStageS1)
 	}
@@ -1311,6 +1329,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	c.dailyCommitting.Store(true)
 	defer c.dailyCommitting.Store(false)
 	cp.setCommitting(true)
+	if commitStarted != nil {
+		*commitStarted = true
+	}
 	err = c.St.CommitTxn()
 	// What the pass kept beside the state (the exits, the profile summary, the ledger, the day's events, the signals
 	// side ledger) goes to the disk right after state.json and before the commit publishes: the pages and the
@@ -1687,21 +1708,17 @@ func (c *Curator) fetchKnownEntitiesWithBudget(ctx context.Context, k7, k7group 
 		if ctx.Err() != nil {
 			return k, ctx.Err()
 		}
-		es, listErr := c.src(ctx).List(ctx, "people")
-		if ctx.Err() != nil {
-			return k, ctx.Err()
+		_, inDay := stage1ReadBudgetOf(ctx)
+		names, perr := c.ensurePeopleNames(ctx, !inDay)
+		if perr != nil {
+			return k, perr
 		}
-		if errors.Is(listErr, ErrDailyStage1ReadTimeout) {
-			return k, listErr
-		}
-		if listErr == nil {
-			for _, e := range es {
-				if ctx.Err() != nil {
-					return k, ctx.Err()
-				}
-				k.people[e.ID] = e.Name
-				index(e.Name, "people/"+e.ID)
+		for id, name := range names {
+			if ctx.Err() != nil {
+				return k, ctx.Err()
 			}
+			k.people[id] = name
+			index(name, "people/"+id)
 		}
 		if ctx.Err() != nil {
 			return k, ctx.Err()
@@ -1736,6 +1753,10 @@ func (c *Curator) fetchKnownEntitiesWithBudget(ctx context.Context, k7, k7group 
 	w := c.whoC()
 	w.mu.Lock()
 	for id, p := range w.details {
+		if k.people[id] == "" && p.Name != "" {
+			k.people[id] = p.Name
+			index(p.Name, "people/"+id)
+		}
 		if k.people[id] == "" {
 			continue
 		}

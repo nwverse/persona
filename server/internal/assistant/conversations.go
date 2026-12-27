@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
@@ -546,7 +547,7 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 				}
 			}
 			if waiting >= relayQueueMax {
-				return relayAdmission{}, fmt.Errorf("not sent: %d messages to that conversation already wait for the rate (at most %d). Wait for them to go in, or put what you have together in one message", waiting, relayQueueMax)
+				return relayAdmission{}, relay.BacklogFull(waiting, relayQueueMax)
 			}
 			a.due, a.what = due, what
 		}
@@ -778,12 +779,14 @@ func (s *Service) queueRelayDurable(to string, msg relayMsg) (int, error) {
 	return n, nil
 }
 
-// queuedRelays are the texts waiting for a conversation (shown above its composer, like typed-ahead input); false
 func (s *Service) queuedRelays() (map[string][]string, bool) {
+	return s.queuedRelaysWith(context.Background())
+}
+func (s *Service) queuedRelaysWith(ctx context.Context) (map[string][]string, bool) {
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
+	if !s.relayLocked(ctx) {
 		return nil, false
 	}
 	if len(b.st.Queue) == 0 && len(b.st.Later) == 0 {
