@@ -23,6 +23,7 @@ vi.mock("./store", () => ({
   // the sidebar's placements (#29316) load ui-placements-client, which subscribes to these when it loads; no test sends one
   onUIPlacementMessage: () => () => {},
   onAppSocket: () => () => {},
+  subscribe: () => () => {},
 }));
 // The modules each test loads afresh (load(), the Settings row's), transformed and evaluated while the file is
 // collected, outside the test timeout (as highlight-lazy.test.tsx, #4955). Each test still resets and runs them again;
