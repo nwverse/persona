@@ -474,8 +474,14 @@ struct AssistantView: View {
         #endif
     }
 
-    /// The conversation with its top bar and the lift layer.
+    /// The conversation with its top bar and the lift layer. The open iPhone Duo upright has room for the bar beside the
+    /// status bar (#7682); the iPad keeps its bar where it is (#2564), and a compact page has the drawer's or the shell's.
     private var conversationPage: some View {
+        conversationWithBar
+            .readsStatusBarRow(enabled: phonePage && widthClass == .regular && shell == nil && !drawerPage)
+    }
+
+    private var conversationWithBar: some View {
         #if os(iOS)
         // On unfolded iPhone Duo in landscape (`split.sideBars == true`), the detail `NavigationStack`'s hidden bar
         // adds ~52 pt of phantom container top safe area, dropping the floating top bar well below the left sidebar
@@ -484,6 +490,7 @@ struct AssistantView: View {
         let pinDuoSideTop = widthClass == .regular && split?.sideBars == true
         #endif
         return buildRoot()
+            .modifier(TopExtraBesideStatusBar(extra: currentSpace == nil ? 0 : categoriesHeight))
         // No system bar: the top bar floats over the conversation with a fog under it (it scrolls beneath).
         .toolbarVisibility(.hidden, for: .navigationBar)
         .background { RootBarHidden(atRoot: atRoot, roots: embedded ? unified : nil) }
@@ -500,15 +507,15 @@ struct AssistantView: View {
                             newConversation: newFromTopBar,
                             openKnowledge: { if placesByValue { show(.knowledge) } else { showKnowledge = true } },
                             openProfile: { if placesByValue { show(.profile) } else { navPath.wrappedValue.append(AssistantProfileRootRoute()) } })
+            .modifier(BesideStatusBar())
             #if os(iOS)
             .liftBlur(host: liftHost)
             #endif
         }
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
-        .overlay(alignment: .top) { spaceCategories }
+        .overlay(alignment: .top) { spaceCategories.modifier(BesideStatusBar()) }
         .stackSegment()
         // The progress summary the hub pins is no longer drawn here (#25535): the capsule row's Summary entry opens it.
-        .environment(\.assistantTopExtra, currentSpace == nil ? 0 : categoriesHeight)
         #if os(iOS)
         .safeAreaPadding(.top, pinDuoSideTop ? Theme.Space.s : 0)
         .ignoresSafeArea(.container, edges: pinDuoSideTop ? .top : [])
