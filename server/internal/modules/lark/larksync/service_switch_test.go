@@ -471,7 +471,7 @@ func TestTheSyncGoesAndComesBack(t *testing.T) {
 // or the one after, and asking again ends as if nothing had happened.
 func TestTheSyncChangesHandsOnceWhereverTheHubEnds(t *testing.T) {
 	p := newPlatform(t)
-	ended, rested := map[string]int{}, 0
+	ended, rested, unused := map[string]int{}, 0, 0
 	rapid.Check(t, func(rt *rapid.T) {
 		p.messages, p.docs, p.n = map[string][]map[string]any{}, map[string]int{}, 0
 		syncreadtest.EmptyDocs(p.open)
@@ -485,7 +485,11 @@ func TestTheSyncChangesHandsOnceWhereverTheHubEnds(t *testing.T) {
 			stayed.look()
 			p.clk.Advance(rapid.SampledFrom([]time.Duration{5 * time.Minute, 20 * time.Minute, 26 * time.Hour}).Draw(rt, "wait"))
 		}
-		live()
+		if rapid.Bool().Draw(rt, "used before") {
+			live()
+		} else {
+			unused++ // the first message or document there ever is may be the extension's to store
+		}
 		for range rapid.IntRange(1, 4).Draw(rt, "switches") {
 			from, name, change := moved.owner(), "hand over", moved.svc.HandOver
 			if from == larksyncwire.OwnerExtension {
@@ -535,7 +539,10 @@ func TestTheSyncChangesHandsOnceWhereverTheHubEnds(t *testing.T) {
 	if rested == 0 {
 		t.Error("no case left the sync resting")
 	}
-	t.Logf("ended: %v, resting after %d", ended, rested)
+	if unused == 0 {
+		t.Error("no case began with a sync that never stored anything")
+	}
+	t.Logf("ended: %v, resting after %d, never used before %d", ended, rested, unused)
 }
 
 // What cannot be handed over stays, and goes on as before.
