@@ -144,7 +144,11 @@ func remote(raw string) (host, path, key string, ok bool) {
 		}
 	}
 	if n := len(segs); n > 0 {
-		segs[n-1] = strings.TrimSuffix(segs[n-1], ".git")
+		last := segs[n-1]
+		if len(last) >= len(".git") && strings.EqualFold(last[len(last)-len(".git"):], ".git") {
+			last = last[:len(last)-len(".git")]
+		}
+		segs[n-1] = last
 	}
 	if host == "dev.azure.com" && len(segs) == 4 && segs[0] == "v3" {
 		segs = []string{segs[1], segs[2], "_git", segs[3]}
@@ -223,12 +227,15 @@ func configRemote(config string) (name, rawURL string, read bool) {
 	sc := bufio.NewScanner(io.LimitReader(f, dirConfigMost))
 	sc.Buffer(make([]byte, 0, 4096), dirConfigMost)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\ufeff"))
 		if strings.HasPrefix(line, "[") {
 			section = ""
-			head := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "["), "]"))
-			if kind, sub, ok := strings.Cut(head, " "); ok && strings.EqualFold(kind, "remote") {
-				section = strings.Trim(strings.TrimSpace(sub), `"`)
+			head := strings.TrimSpace(strings.TrimPrefix(line, "["))
+			if end := strings.IndexByte(head, ']'); end >= 0 {
+			head = strings.TrimSpace(head[:end])
+			if fields := strings.Fields(head); len(fields) >= 2 && strings.EqualFold(fields[0], "remote") {
+				section = strings.Trim(strings.Join(fields[1:], " "), `"`)
+			}
 			}
 			continue
 		}
@@ -239,8 +246,14 @@ func configRemote(config string) (name, rawURL string, read bool) {
 		value = strings.TrimSpace(value)
 		if strings.HasPrefix(value, `"`) {
 			value, _, _ = strings.Cut(value[1:], `"`)
-		} else if fields := strings.Fields(value); len(fields) > 0 {
-			value = fields[0]
+		} else {
+			if i := strings.IndexAny(value, "#;"); i >= 0 {
+				value = value[:i]
+			}
+			value = strings.TrimSpace(value)
+			if fields := strings.Fields(value); len(fields) > 0 {
+				value = fields[0]
+			}
 		}
 		if _, seen := urls[section]; !seen && value != "" {
 			urls[section] = value
