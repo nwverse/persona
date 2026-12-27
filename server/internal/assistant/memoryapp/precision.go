@@ -87,7 +87,7 @@ func MainFactCandidates(query string, entries []Entry) []Entry {
 	if len(entries) == 0 || recallNumber.MatchString(query) {
 		return entries
 	}
-	terms := slices.DeleteFunc(sceneTerms(query), func(term string) bool { return memrecall.EntityStopwords[term] })
+	terms := slices.DeleteFunc(sceneTerms(mainQuestions.Replace(query)), func(term string) bool { return memrecall.EntityStopwords[term] })
 	if len(terms) < 2 {
 		return entries
 	}
@@ -148,7 +148,7 @@ func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= releva
 
 // Strip interrogatives before bigram extraction so fragments spanning
 // the question word and the object cannot count as independent evidence.
-var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪些", " ") // i18n-ignore: query vocabulary
+var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪款", " ", "哪些", " ") // i18n-ignore: query vocabulary
 
 // FuseMainFacts ranks direct, authorized evidence together. Require stronger
 // overlap for local text than for a provider's semantic shortlist.
@@ -213,7 +213,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 			if len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(recallNumber.FindAllString(text, -1), id) }) {
 				continue
 			}
-		} else if len(terms) >= 4 && len(seen) == 1 && !e.matchesRecallSubject(strings.ToLower(query)) && len(ids) == 0 {
+		} else if len(terms) >= 4 && len(seen) < 2 && !e.matchesRecallSubject(strings.ToLower(query)) && len(ids) == 0 {
 			continue
 		}
 		score := len(seen)

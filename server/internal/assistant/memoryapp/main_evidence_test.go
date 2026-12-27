@@ -62,3 +62,16 @@ func TestMainFactsAnswerBeforeProcess(t *testing.T) {
 		}
 	}
 }
+
+func TestMainFactsQuestionWordAlone(t *testing.T) {
+	const query = "山地果园采用哪种灌溉设备？" // i18n-ignore: synthetic query
+
+	row, ok, _ := FromWire(wire.MemoryEntry{ID: "one", SourceRef: "projects/example/summary.md", Text: "文档使用哪个格式归档？", Layer: "fact", Status: "active"}) // i18n-ignore: synthetic evidence
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	got := MainFactCandidates(query, []Entry{row})
+	if len(got) != 0 || len(FuseMainFacts(query, nil, []Entry{row})) != 0 {
+		t.Error("question word alone admitted unrelated evidence")
+	}
+}
