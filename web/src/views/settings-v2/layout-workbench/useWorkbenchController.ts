@@ -584,7 +584,9 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     return planCopyScopeDiff(snapshot, resolvedRegions, effectiveScope, pendingCopyTarget);
   }, [effectiveScope, pendingCopyTarget, resolvedRegions, snapshot]);
 
-  const useServerPlan = capabilities.planV1;
+  // Templates are how Web gets a new arrangement, and what nobody changed already follows Standard. Recommendations would
+  // offer to undo that, so they stay for native layouts and for a hub without templates.
+  const useServerPlan = capabilities.planV1 && !template.available;
   const serverPlanScopeSupported = useMemo(() => {
     const sep = effectiveScope.indexOf(":");
     if (sep <= 0) return false;

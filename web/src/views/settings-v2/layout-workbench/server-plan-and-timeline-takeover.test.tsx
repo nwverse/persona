@@ -506,18 +506,28 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
     expect(planFetches.every((q) => q.includes("source=recommendation"))).toBe(true);
   }, 30_000);
 
-  it("shows all-assistants preview and inactive choices on first timeline edit under v2, submits take_over_timeline, and hides legacy fold switches once adopted", async () => {
+  it.each([
+    { hub: "without templates", features: [], state: {} },
+    {
+      hub: "with templates, which offers no recommendations",
+      features: ["ui_placements_plan_v1", "ui_placements_resolved_v1", "ui_placements_templates_v1"],
+      state: { web_template: { mode: "standard" as const, has_custom: false } },
+    },
+  ])("shows all-assistants preview and inactive choices on first timeline edit under v2, submits take_over_timeline, and hides legacy fold switches once adopted: a hub $hub", async ({ features, state }) => {
     const inactiveOverrides: UIPlacementTimelineBucket[] = [
       {
         scope: uIPlacementScope("web:regular"),
         entries: [{ class_id: "mode_change", position: "inside" }],
       },
     ];
-    let currentSnap = makeBaseSnapshot({
-      revision: "r1",
-      adopted: false,
-      timelineOverrides: inactiveOverrides,
-    });
+    let currentSnap: PublicPlacements = {
+      ...makeBaseSnapshot({
+        revision: "r1",
+        adopted: false,
+        timelineOverrides: inactiveOverrides,
+      }),
+      ...state,
+    };
     const patchCalls: UIPlacementPatch[] = [];
 
     vi.stubGlobal(
@@ -530,7 +540,7 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
           if (method === "PATCH") {
             const patch = JSON.parse(String(init?.body)) as UIPlacementPatch;
             patchCalls.push(patch);
-            currentSnap = makeBaseSnapshot({ revision: "r2", adopted: true });
+            currentSnap = { ...makeBaseSnapshot({ revision: "r2", adopted: true }), ...state };
             return Response.json({ layout: currentSnap.layout });
           }
         }
@@ -556,6 +566,7 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
         "ui_placements_entry_presentation_v1",
         "ui_placements_timeline_v1",
         "ui_placements_timeline_v2",
+        ...features,
       ],
       ui_placements_owner: OWNER,
       roster: {
@@ -935,6 +946,63 @@ describe("server-driven plan UI, error handling, and timeline takeover (#42204 /
     expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click());
     await flush();
+  });
+
+  it.each(["standard", "compact", "custom"] as const)("offers no recommendations for Web on a hub with templates, showing %s, and still does for a native app", async (mode) => {
+    const recPlan = PLAN_FIXTURES[0]!.expected.plan;
+    const planScopes: (string | null)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = new URL(input, window.location.origin);
+        if (url.pathname === "/api/v1/navigation/placements/plan") {
+          const scope = url.searchParams.get("scope");
+          planScopes.push(scope);
+          return Response.json({ ...recPlan, scope });
+        }
+        if (url.pathname === "/api/v1/navigation/placements") {
+          return Response.json({
+            ...makeBaseSnapshot({ revision: recPlan.revision }),
+            web_template: { mode, has_custom: mode === "custom" },
+          });
+        }
+        return Response.json({});
+      }),
+    );
+    const editScope = async (scope: string) => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
+      await act(async () => host.querySelector<HTMLButtonElement>(`[data-scope-value="${scope}"]`)!.click());
+      await flush(16);
+    };
+    const offers = () => document.querySelectorAll(
+      '[data-testid="uil-overall-adopt-banner"], [data-testid="uil-overall-adopt-dialog"], [data-adopt-trigger]',
+    ).length;
+
+    connect();
+    MockSocket.last.onopen?.();
+    MockSocket.last.push({
+      type: "hello",
+      features: [
+        UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_plan_v1", "ui_placements_resolved_v1",
+        "ui_placements_templates_v1",
+      ],
+      ui_placements_owner: OWNER,
+    });
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await vi.waitFor(() => expect(host.querySelector(`[data-template-btn="${mode}"][aria-pressed="true"]`)).not.toBeNull());
+    await flush(16);
+    expect(offers()).toBe(0);
+    await editScope("web:compact");
+    expect(offers()).toBe(0);
+    expect(planScopes).toEqual([]);
+
+    await editScope("ios:compact");
+    await vi.waitFor(() => expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).not.toBeNull());
+    expect(planScopes).toEqual(["ios:compact"]);
+
+    await editScope("web:regular");
+    expect(offers()).toBe(0);
+    expect(planScopes).toEqual(["ios:compact"]);
   });
 
   it("filters unknown regions, controls, order IDs, and timeline classes from real server plans without leaking raw IDs or submitting them", async () => {

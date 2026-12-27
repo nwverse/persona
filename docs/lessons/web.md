@@ -2731,6 +2731,8 @@ history from IndexedDB, or a reader without the hub has nothing to scroll throug
   too. `ui-placements-untouched.test.ts` compares both answers for every area the templates touch.
 - A setting kept in this browser only counts while the layout is read-only. Do not let its default mask what the hub shows.
 - While Web shows a built-in template, nothing counts as the person's change. A custom arrangement counts from Standard.
+- Recommendation updates (`/plan`) are off while Web is edited on a hub with templates: they would offer to hide entries the
+  templates keep, or to turn Compact back into Standard. Native layouts and older hubs still get them.
 - The settings page keeps a `transform`, so a `position: fixed` dialog rendered inside it is centred on the whole page, off
   screen, although every DOM assertion passes. Mount it through the portal host in `InterfaceLayoutPage.tsx` and look at it.
 - Tests of a feature that starts hidden place it themselves with `web/src/test/placed-entries.ts`, so a later change of the
