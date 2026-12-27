@@ -303,18 +303,15 @@ func (d resumeBuildDeps) OmpKnownFile(id string) string { return d.n.ompKnownFil
 func (d resumeBuildDeps) LocalInvocation(program string, q func(string) string) string {
 	return localInvocation(program, q)
 }
-func (d resumeBuildDeps) CodexLauncher(name string, q func(string) string) string {
-	return d.n.herdrCodexLauncher(name, q)
-}
-func (d resumeBuildDeps) CodexReadonlyFlags(spec herdr.Launch, _ func(string) string) string {
-	if spec.Visitor {
-		return ""
+func (d resumeBuildDeps) CodexLauncher(spec herdr.Launch, q func(string) string) string {
+	prefix := ""
+	if !spec.Visitor {
+		argv, _ := d.n.codexArgv(spec.Launcher)
+		if d.n.readonlyReportsReasonOn(runtime.GOOS, spec.Launcher, argv, spec.Mode, spec.DispatchReadonly) == "" {
+			prefix = readonlyreport.HerdrRestoreFlag + " "
+		}
 	}
-	argv, _ := d.n.codexArgv(spec.Launcher)
-	if d.n.readonlyReportsReasonOn(runtime.GOOS, spec.Launcher, argv, spec.Mode, spec.DispatchReadonly) != "" {
-		return ""
-	}
-	return readonlyreport.HerdrRestoreFlag + " "
+	return prefix + d.n.herdrCodexLauncher(spec.Launcher, q)
 }
 func (d resumeBuildDeps) CodexTaskFlags(text string, q func(string) string) string {
 	return codexTaskFlags(text, q)

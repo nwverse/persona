@@ -12,11 +12,12 @@ type stubReadonlyCodexDeps struct {
 	readonlyFlags func(Launch) string
 }
 
-func (d stubReadonlyCodexDeps) CodexReadonlyFlags(spec Launch, _ func(string) string) string {
+func (d stubReadonlyCodexDeps) CodexLauncher(spec Launch, q func(string) string) string {
+	prefix := ""
 	if d.readonlyFlags != nil {
-		return d.readonlyFlags(spec)
+		prefix = d.readonlyFlags(spec)
 	}
-	return ""
+	return prefix + q(spec.Launcher)
 }
 
 func TestCodexBackfillModeAndAgentResumeReadonlyFlags(t *testing.T) {
