@@ -337,6 +337,65 @@ func TestReadTranscriptEndedCRLFAndShrunkFile(t *testing.T) {
 	if ended, ok := readTranscriptEnded(filepath.Join(dir, "missing.jsonl"), 0); ok || ended {
 		t.Fatalf("missing file = (%v, %v), want (false, false)", ended, ok)
 	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		eol := rapid.SampledFrom([]string{"\n", "\r\n"}).Draw(rt, "eol")
+		prefixCount := rapid.IntRange(0, 5).Draw(rt, "prefixCount")
+		largePrefix := rapid.Bool().Draw(rt, "largePrefix")
+		finalKind := rapid.SampledFrom([]string{"turn_ended", "assistant", "user", "truncated"}).Draw(rt, "finalKind")
+		trailingCount := rapid.IntRange(0, 4).Draw(rt, "trailingCount")
+		staleDelta := rapid.IntRange(0, 256).Draw(rt, "staleDelta")
+
+		var b strings.Builder
+		if largePrefix {
+			b.WriteString(`{"type":"assistant","text":"`)
+			b.WriteString(strings.Repeat("x", 9000))
+			b.WriteString(`"}`)
+			b.WriteString(eol)
+		}
+		for range prefixCount {
+			rec := rapid.SampledFrom([]string{
+				testTurnEnded,
+				`{"type":"assistant","text":"working"}`,
+				`{"type":"user","text":"hello"}`,
+			}).Draw(rt, "prefixRec")
+			b.WriteString(rec)
+			b.WriteString(eol)
+		}
+		var finalRec string
+		switch finalKind {
+		case "turn_ended":
+			finalRec = `{"type":"turn_ended","seq":1}`
+		case "assistant":
+			finalRec = `{"type":"assistant","text":"still running"}`
+		case "user":
+			finalRec = `{"type":"user","text":"next prompt"}`
+		case "truncated":
+			finalRec = `{"type":"turn_end`
+		}
+		b.WriteString(finalRec)
+		for range trailingCount {
+			b.WriteString(rapid.SampledFrom([]string{" ", "\t", "\r", "\n", "\r\n"}).Draw(rt, "trail"))
+		}
+
+		data := b.String()
+		p := filepath.Join(dir, "prop.jsonl")
+		if err := os.WriteFile(p, []byte(data), 0o600); err != nil {
+			rt.Fatal(err)
+		}
+		wantEnded := finalKind == "turn_ended"
+		// Exact size and moderately larger stale size (file shrunk after Stat while still within the tail window).
+		for _, sz := range []int64{int64(len(data)), int64(len(data) + staleDelta)} {
+			if ended, ok := readTranscriptEnded(p, sz); !ok || ended != wantEnded {
+				rt.Fatalf("readTranscriptEnded(size=%d, len=%d, final=%s) = (%v, %v), want (%v, true)",
+					sz, len(data), finalKind, ended, ok, wantEnded)
+			}
+		}
+		// Severely shrunk file (stale size more than tail window past EOF) must not panic and reports not ended.
+		if ended, ok := readTranscriptEnded(p, int64(len(data)+16<<10)); !ok || ended {
+			rt.Fatalf("severely shrunk readTranscriptEnded = (%v, %v), want (false, true)", ended, ok)
+		}
+	})
 }
 
 func TestNormalizeDefaultModeAndHasACPDiskSession(t *testing.T) {
