@@ -173,9 +173,12 @@ func TestAudioBridgeValidation(t *testing.T) {
 		t.Fatalf("oversized put: code %d, want 413", code)
 	}
 
-	// Bad read limit.
+	// Bad read limit (0 or sub-sample 1 byte).
 	if code, _, _ := h.unixHTTP(http.MethodGet, "/audio/read?id="+audioBridgeTestID+"&from=0&max_bytes=0", auth, nil, nil); code != http.StatusBadRequest {
 		t.Fatalf("max_bytes=0: code %d, want 400", code)
+	}
+	if code, _, _ := h.unixHTTP(http.MethodGet, "/audio/read?id="+audioBridgeTestID+"&from=0&max_bytes=1", auth, nil, nil); code != http.StatusBadRequest {
+		t.Fatalf("max_bytes=1: code %d, want 400", code)
 	}
 }
 
