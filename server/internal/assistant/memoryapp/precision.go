@@ -87,7 +87,7 @@ func MainFactCandidates(query string, entries []Entry) []Entry {
 	if len(entries) == 0 || recallNumber.MatchString(query) {
 		return entries
 	}
-	terms := slices.DeleteFunc(sceneTerms(query), func(term string) bool { return memrecall.EntityStopwords[term] })
+	terms := slices.DeleteFunc(sceneTerms(mainQuestions.Replace(query)), func(term string) bool { return memrecall.EntityStopwords[term] })
 	if len(terms) < 2 {
 		return entries
 	}
@@ -148,12 +148,14 @@ func HasFactSubject(query string) bool { return len(sceneTerms(query)) >= releva
 
 // Strip interrogatives before bigram extraction so fragments spanning
 // the question word and the object cannot count as independent evidence.
-var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪些", " ") // i18n-ignore: query vocabulary
+var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪款", " ", "哪些", " ") // i18n-ignore: query vocabulary
 
 // FuseMainFacts ranks direct, authorized evidence together. Require stronger
 // overlap for local text than for a provider's semantic shortlist.
 func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	requested := evidenceFor(query)
+	diagnosis := incidentQuestion.MatchString(query)
+	answers := map[string]bool{}
 	coverage := map[string]factCoverage{}
 	subject := mainQuestions.Replace(query)
 	terms := sceneTerms(subject)
@@ -211,7 +213,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 			if len(ids) > 0 && !slices.ContainsFunc(ids, func(id string) bool { return slices.Contains(recallNumber.FindAllString(text, -1), id) }) {
 				continue
 			}
-		} else if len(terms) >= 4 && len(seen) == 1 && !e.matchesRecallSubject(strings.ToLower(query)) && len(ids) == 0 {
+		} else if len(terms) >= 4 && len(seen) < 2 && !e.matchesRecallSubject(strings.ToLower(query)) && len(ids) == 0 {
 			continue
 		}
 		score := len(seen)
@@ -243,6 +245,11 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		if overlap.has(unbound) || overlap.has(bound) {
 			score += 5
 		}
+		// A verified operating rule or a recorded cause answers the request
+		// more directly than a progress note repeating every query term.
+		answers[e.ID()] = rule && overlap.has(browser|webPage) ||
+			diagnosis && isLocal && strings.HasSuffix(e.SourceRef(), "/log.md") &&
+				len(seen) >= 2 && incidentExplanation.MatchString(text)
 		coverage[e.ID()] = factCoverage{terms: seen, facets: overlap}
 		scores[e.ID()] = score
 		out = append(out, e)
@@ -253,6 +260,12 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 				return 1
 			}
 			return -1
+		}
+		if answers[a.ID()] != answers[b.ID()] {
+			if answers[a.ID()] {
+				return -1
+			}
+			return 1
 		}
 		return scores[b.ID()] - scores[a.ID()]
 	})

@@ -38,3 +38,40 @@ func TestMainFactsVerificationCoverage(t *testing.T) {
 		t.Error("missing verification evidence in rendered shortlist")
 	}
 }
+
+func TestMainFactsAnswerBeforeProcess(t *testing.T) {
+	for _, tc := range []struct{ query, source, answer string }{
+		{"Orchard archive import failure root cause", "projects/orchard/log.md", "Archive import failed due to a missing column."},
+		{"Atlas web prototype verification browser environment review", "owner:working-rules", "Use the isolated browser for web pages."},
+	} {
+		var rows []Entry
+		for i, text := range []string{tc.query + " discussion scheduled.", tc.query + " meeting moved.", tc.query + " request pending.", tc.answer} {
+			path := "projects/example/summary.md"
+			if text == tc.answer {
+				path = tc.source
+			}
+			row, ok, _ := FromWire(wire.MemoryEntry{ID: strconv.Itoa(i + 1), SourceRef: path, Text: text, Layer: "fact", Status: "active"})
+			if !ok {
+				t.Fatal("invalid fixture")
+			}
+			rows = append(rows, row)
+		}
+		got := FuseMainFacts(tc.query, rows, nil)
+		if len(got) == 0 || got[0].ID() != rows[3].ID() {
+			t.Errorf("missing direct answer for %s", tc.source)
+		}
+	}
+}
+
+func TestMainFactsQuestionWordAlone(t *testing.T) {
+	const query = "山地果园采用哪种灌溉设备？" // i18n-ignore: synthetic query
+
+	row, ok, _ := FromWire(wire.MemoryEntry{ID: "one", SourceRef: "projects/example/summary.md", Text: "文档使用哪个格式归档？", Layer: "fact", Status: "active"}) // i18n-ignore: synthetic evidence
+	if !ok {
+		t.Fatal("invalid fixture")
+	}
+	got := MainFactCandidates(query, []Entry{row})
+	if len(got) != 0 || len(FuseMainFacts(query, nil, []Entry{row})) != 0 {
+		t.Error("question word alone admitted unrelated evidence")
+	}
+}

@@ -187,6 +187,12 @@ func preferCoverage(rows []Entry, coverage map[string]factCoverage) {
 	}
 }
 
+// i18n-ignore: diagnostic intent and causal evidence in source text.
+var incidentQuestion = lazyre.New(`(?i)根因|原因|为何失败|为什么.{0,8}(?:卡住|失败|超时)|root cause|why .{0,40}(?:fail|stall|time out)`)
+
+// i18n-ignore: causal statements, not pending investigation labels.
+var incidentExplanation = lazyre.New(`(?i)原因是|根因是|由于|导致|引起|(?:冲突|故障|异常|超时).{0,24}(?:修复|解决|恢复)|due to|caused by|because`)
+
 var draftChange = lazyre.New(`(?i)草稿|\bdraft\b`)                   // i18n-ignore: query vocabulary
 var reviewTransition = lazyre.New(`(?i)合并|转正|\b(?:ready|merge)\b`) // i18n-ignore: query vocabulary
 
