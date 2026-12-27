@@ -1202,9 +1202,17 @@ struct ChatView: View {
         let replyModelAgent = liveModelState ? session?.agent : nil
         let activeModelFallback = liveModelState ? session?.modelFallback : nil
         let transcript = ChatScratch.Transcript(store, frozenCut: frozen != nil && branchView == nil ? cut : nil)
+        #if os(iOS)
+        let phoneProcess = ChatLines.usesPhoneProcess(style: style, reading: layout.reading, shellChat: shellChat,
+                                                       backgroundActivity: backgroundActivity, viewingChild: viewing != nil,
+                                                       inSpace: session?.inSpace == true, history: historyActive)
+        #else
+        let phoneProcess = false
+        #endif
         let key = ChatScratch.LinesKey(transcript: transcript,
                                        first: items.first?.id, live: branchView?.viewingHistory == true ? nil : (frozen == nil ? liveTurnID : frozen?.live), open: openWork,
-                                       runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed), feedEarliest: feedEarliest,
+                                       runs: openRuns, frozen: branchView != nil ? nil : frozen,
+                                       feed: ChatLines.feedKey(allFeed, phoneProcess: phoneProcess), feedEarliest: feedEarliest,
                                        holdUnanchoredFeed: feedWindow.holdUnanchored,
                                        streaming: branchView?.viewingHistory == true ? false : (drawsLive && (frozen.map { !$0.text.isEmpty } ?? liveShown)),
                                        minimalReplies: minimalReplies,
@@ -1235,6 +1243,7 @@ struct ChatView: View {
             blocks = scratch.frozenBlocks(in: store, cut: cut)
         }
         var builder = lineBuilder
+        builder.phoneProcess = phoneProcess
         builder.processLayout = key.processLayout
         builder.collaborationRoles = key.collaborationRoles
         builder.backgroundFoldStates = store.backgroundFoldStates
@@ -1312,15 +1321,10 @@ struct ChatView: View {
             } else {
                 // Dispatch links have no instruction list. Keep Persona's hand-offs as their own folded lines instead
                 // of hiding them as though a full task card still rendered them (#3711).
-                lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources)
-                lines = ChatLines.daySections(ChatLines.quickResults(lines))
-                if foldsBackground || activeTimelinePolicy != nil {
-                    lines = ChatLines.groupBackgroundActivity(lines, enabled: foldsBackground || activeTimelinePolicy != nil,
-                                                              open: openSupervision,
-                                                              openAll: Self.debugOpenSupervision,
-                                                              timelinePolicy: activeTimelinePolicy,
-                                                              timelineEntries: store.timelineEntries + TasksStore.shared.timelineEntries(for: shownKey.sessionID))
-                }
+                lines = builder.assistantTimeline(lines, feed: feed, earliest: feedEarliest,
+                                                  compactBackgroundSources: key.compactBackgroundSources,
+                                                  feedEntries: TasksStore.shared.timelineEntries(for: shownKey.sessionID),
+                                                  streaming: key.streaming)
             }
         }
         lines = ChatLines.sourceRuns(lines, compactBackgroundSources: key.compactBackgroundSources)
@@ -1334,7 +1338,10 @@ struct ChatView: View {
         }
         scratch.lines = lines
         if !lines.isEmpty, scratch.presentationActive { SDKOperations.chatLinesReady(shownKey, lines.count) } // #40918
-        scratch.reading.commit(lines, scope: scope, style: style, visible: scratch.visibleLines)
+        scratch.processParents = phoneProcess ? Dictionary(lines.compactMap { line in
+            line.processParentID.map { (line.id, $0) }
+        }, uniquingKeysWith: { first, _ in first }) : [:]
+        scratch.reading.commit(lines, scope: scope, style: style, visible: scratch.readingLines)
         scratch.planRowIDs = Dictionary(lines.compactMap { line in line.plan.map { ($0.callID, line.id) } },
                                         uniquingKeysWith: { _, newer in newer })
         scratch.liveReplyBefore = key.processLayout == nil ? nil : lines.last(where: \.liveReplyBefore)?.id
@@ -1484,6 +1491,12 @@ struct ChatView: View {
 
     private func isSupervisionOpen(_ id: String) -> Bool {
         openSupervision.contains(id) != Self.debugOpenSupervision
+    }
+
+    /// Jumping inside a record opens its enclosing work disclosure too. No automatic opening on receipt.
+    private func revealRecord(_ id: String) {
+        if let owner = ChatLines.processOwner(of: id, in: scratch.lines), !isOpen(owner) { flipWork(owner) }
+        if !isSupervisionOpen(id) { flipSupervision(id) }
     }
 
     private func flipSupervision(_ id: String) {
@@ -2135,7 +2148,7 @@ struct ChatView: View {
                          compaction: live ? model.liveCompaction(key) : nil,
                          retryLabel: live ? assistantRetryLabel : nil,
                          accepting: live && items.isEmpty && sendPhase == .processing && !status.isActive,
-                         minimal: minimalReplies,
+                         minimal: minimalReplies, hasRecords: !line.processRecords.isEmpty,
                          openTerminal: live && style == .dev && session?.canTerminal == true ? { openTerminal() } : nil) {
                     toggleWork(id, fromHeader: true)
                 }
@@ -2169,7 +2182,7 @@ struct ChatView: View {
                 .unfolding(stepUnfolding(id.components(separatedBy: "/run-")[0])) // a run's id is "<work line>/run-<first call>"
                 .modifier(WorkHeadReport(id: id, moved: workHeadMoved))
         case .workEnd(let group, let count, let files):
-            if AppStyle.current.usesBeautifulUI {
+            if AppStyle.current.usesBeautifulUI && !(count == 0 && line.processParentID != nil) {
                 // The foot of the open work line's card: the files it changed, then Collapse.
                 WorkEndView(count: count, files: files, pinKey: "work-end-" + group) { toggleWork(group, fromHeader: false) }
                     .equatable()
@@ -2179,7 +2192,11 @@ struct ChatView: View {
                 Button { toggleWork(group, fromHeader: false) } label: {
                     HStack(spacing: Theme.Space.sm) {
                         ThemedIcon(Theme.Icon.collapse).font(Theme.Font.labelStrong)
-                        Text("Collapse \(count) steps [Chat View 608bfc]").lineLimit(1).fixedSize()
+                        if count == 0 && line.processParentID != nil {
+                            Text("Collapse steps").lineLimit(1)
+                        } else {
+                            Text("Collapse \(count) steps [Chat View 608bfc]").lineLimit(1).fixedSize()
+                        }
                     }
                     .font(Theme.Font.caption)
                     .foregroundStyle(.secondary)
@@ -2347,8 +2364,8 @@ struct ChatView: View {
             return
         #endif
         case .line(let saved):
-            if lines.contains(where: { $0.id == saved }) {
-                id = saved
+            if let anchor = ChatLines.readingAnchor(saved, in: lines) {
+                id = anchor
             } else if store.backlogBuilt {
                 // Further up than what is loaded: a cold start has the last two turns (the cache, the hub's first
                 // page). Older pages until it shows, a few at most (#597); judged only on built lines, the page merges
@@ -3514,8 +3531,8 @@ struct ChatView: View {
         .environment(\.showsChildHarness, style != .assistant)
         .task(id: model.revealChild) {
             guard let reveal = model.revealChild,
-                  let target = ChildSessionLines.target(matching: reveal, in: currentLines()) else { return }
-            if let sid = target.supervisionID, !isSupervisionOpen(sid) { flipSupervision(sid) }
+                  let target = ChildSessionLines.target(matching: reveal, in: ChatLines.navigationLines(currentLines())) else { return }
+            if let sid = target.supervisionID { revealRecord(sid) }
             if !isOpen(target.groupID) { flipWork(target.groupID) }
         }
         .stackSegment()
@@ -3781,8 +3798,24 @@ struct ChatView: View {
     private func jumpToMessage(_ msg: String, hold: Duration = Theme.Quote.flashHold,
                                opening: ChatQuestionReadDisplay.Opening?, stillMatches: (() -> Bool)? = nil) -> Bool {
         var target: String?
-        for line in currentLines() {
+        var lines = currentLines()
+        if let record = ChatLines.processRecord(holding: msg, in: lines), stillMatches?() != false {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                if case .feed = record.content {
+                    if let owner = ChatLines.processOwner(of: record.id, in: lines), !isOpen(owner) { flipWork(owner) }
+                } else {
+                    revealRecord(record.id)
+                }
+            }
+            lines = currentLines()
+            if record.id == msg || record.id == "feed-" + msg { target = record.id }
+        }
+        for line in lines {
             switch line.content {
+            case .supervisionInput(let item) where item.id == msg && line.processParentID != nil:
+                target = line.id
             case .row, .recaps, .answerPart:
                 if line.holds(msg) {
                     target = line.id
@@ -3868,9 +3901,7 @@ struct ChatView: View {
                     if let step = holds(steps) {
                         var t = Transaction()
                         t.disablesAnimations = true
-                        if let sid = supervisionID, !isSupervisionOpen(sid) {
-                            withTransaction(t) { flipSupervision(sid) }
-                        }
+                        if let sid = supervisionID { withTransaction(t) { revealRecord(sid) } }
                         if !isOpen(wid, live: live) {
                             withTransaction(t) { flipWork(wid) }
                         }
@@ -3882,18 +3913,18 @@ struct ChatView: View {
                     }
                 case .row(.tools(let steps)):
                     if holds(steps) != nil {
-                        if let sid = supervisionID, !isSupervisionOpen(sid) {
+                        if let sid = supervisionID {
                             var t = Transaction()
                             t.disablesAnimations = true
-                            withTransaction(t) { flipSupervision(sid) }
+                            withTransaction(t) { revealRecord(sid) }
                         }
                         return (supervisionID, line.id)
                     }
                 case .collaboration(let activity) where activity.call.use.toolUseID == id:
-                    if let sid = supervisionID, !isSupervisionOpen(sid) {
+                    if let sid = supervisionID {
                         var t = Transaction()
                         t.disablesAnimations = true
-                        withTransaction(t) { flipSupervision(sid) }
+                        withTransaction(t) { revealRecord(sid) }
                     }
                     return (supervisionID, line.id)
                 case .supervision(let sid, let inner, _, _):
@@ -3908,7 +3939,7 @@ struct ChatView: View {
             }
             return nil
         }
-        guard let found = locate(in: currentLines()) else {
+        guard let found = locate(in: ChatLines.navigationLines(currentLines())) else {
             Haptics.attention()
             return
         }
@@ -4810,7 +4841,17 @@ struct ChatView: View {
                 }
         case .line(let line):
             Group {
-                if let openRecap, openRecap.line == line.id { recapInFlow(openRecap) } else { lineView(line) }
+                if let openRecap, openRecap.line == line.id {
+                    recapInFlow(openRecap)
+                } else if let slice = line.processSlice, let owner = line.processParentID {
+                    lineView(line)
+                        .padding(.leading, WorkCardSlice.contentLeading(typeSize))
+                        .padding(.trailing, WorkCardSlice.inset)
+                        .workStepSlice(slice)
+                        .unfolding(stepUnfolding(owner))
+                } else {
+                    lineView(line)
+                }
             }
                 .transformEnvironment(\.openFold) { open in
                     guard let parent = line.backgroundFoldParentID else { return }
@@ -6571,7 +6612,7 @@ struct ChatView: View {
             guard let callID = agent.toolUseID, !callID.isEmpty else { return false }
             return ChatLines.hasCallTarget(callID, in: lines)
         case .session(let childKey):
-            return ChildSessionLines.target(of: childKey, in: lines) != nil
+            return ChildSessionLines.target(of: childKey, in: ChatLines.navigationLines(lines)) != nil
         }
     }
 
@@ -6590,16 +6631,14 @@ struct ChatView: View {
     /// Expands the enclosing supervision/work group and `ChildSessionCard` for `childKey`, then scrolls the transcript
     /// directly to that real child card anchor.
     private func jumpToChildSession(_ childKey: SessionKey) {
-        guard let target = ChildSessionLines.target(of: childKey, in: currentLines()) else {
+        guard let target = ChildSessionLines.target(of: childKey, in: ChatLines.navigationLines(currentLines())) else {
             Haptics.attention()
             return
         }
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
-            if let sid = target.supervisionID, !isSupervisionOpen(sid) {
-                flipSupervision(sid)
-            }
+            if let sid = target.supervisionID { revealRecord(sid) }
             if !isOpen(target.groupID) {
                 flipWork(target.groupID)
             }
@@ -10300,6 +10339,12 @@ struct ChatLine: Identifiable {
     var liveReplyBefore = false
     /// A child revealed from a folded supervision/background round; still not a visible reply for model comparison.
     var inFoldedRound = false
+    /// Adjacent records belong to the disclosure, not its WorkItems, clock or tool count.
+    var processRecords: [ChatLine] = []
+    /// The visible anchor to return to when this detail is no longer expanded.
+    var processParentID: String?
+    /// Only the additional detail rows draw a slice here. Tool rows already draw their own.
+    var processSlice: WorkStepSlice?
     /// Owning text reply item id when this line is a companion HTML page of that reply (`ChatLines.flatLines`, #41874).
     var pageOwnerID: String?
     #if os(iOS)
@@ -10938,8 +10983,10 @@ struct WorkLine: View, Equatable {
         a.isEmpty == b.isEmpty && a.counts == b.counts && a.live == b.live && a.accepting == b.accepting && a.start == b.start && a.end == b.end
             && a.open == b.open && (a.openTerminal == nil) == (b.openTerminal == nil) && a.agents == b.agents && a.doing == b.doing
             && a.compaction == b.compaction && a.retryLabel == b.retryLabel && a.minimal == b.minimal
+            && a.hasRecords == b.hasRecords
     }
 
+    private let hasRecords: Bool
     private let isEmpty: Bool
     private let counts: WorkSummary
     let live: Bool
@@ -10963,19 +11010,22 @@ struct WorkLine: View, Equatable {
 
     init(items: [WorkItem], live: Bool, start: Date?, end: Date?, open: Bool, agents: AgentsWorking? = nil,
          compaction: SessionLiveCompactionPresentation? = nil, retryLabel: String? = nil,
-         accepting: Bool = false, minimal: Bool = false, openTerminal: (() -> Void)?, toggle: @escaping () -> Void) {
-        isEmpty = items.isEmpty
-        counts = WorkSummary(items, minimal: minimal)
+         accepting: Bool = false, minimal: Bool = false, hasRecords: Bool = false,
+         openTerminal: (() -> Void)?, toggle: @escaping () -> Void) {
+        self.hasRecords = hasRecords
+        isEmpty = items.isEmpty && !hasRecords
+        let compact = minimal || (items.isEmpty && hasRecords && !live)
+        counts = WorkSummary(items, minimal: compact)
         self.live = live
         self.accepting = accepting
-        self.start = minimal ? nil : start
-        self.end = minimal ? nil : end
+        self.start = compact ? nil : start
+        self.end = compact ? nil : end
         self.open = open
-        self.minimal = minimal
-        self.agents = live && !minimal ? agents : nil
+        self.minimal = compact
+        self.agents = live && !compact ? agents : nil
         self.retryLabel = retryLabel
-        self.compaction = live && !minimal ? compaction : nil
-        doing = live && !minimal && self.agents == nil ? WorkNow.of(items) : nil
+        self.compaction = live && !compact ? compaction : nil
+        doing = live && !compact && self.agents == nil ? WorkNow.of(items) : nil
         _shown = State(initialValue: doing)
         self.openTerminal = openTerminal
         self.toggle = toggle
@@ -10989,16 +11039,22 @@ struct WorkLine: View, Equatable {
             .task(id: doing) { await follow(doing) }
     }
 
-    private var compact: some View {
-        let summary = if let retryLabel {
+    var compactSummary: String {
+        if let retryLabel {
             retryLabel
         } else if live && counts.steps > 0 {
             String(localized: "Working · \(counts.steps) steps")
         } else if live {
             accepting ? String(localized: "Processing…") : String(localized: "Working…")
+        } else if hasRecords && counts.steps == 0 {
+            String(localized: "Work Steps")
         } else {
             String(localized: "Completed \(max(1, counts.steps)) steps")
         }
+    }
+
+    private var compact: some View {
+        let summary = compactSummary
         return Group {
             if live && isEmpty {
                 TypingIndicator(text: summary, compact: true)
@@ -11729,7 +11785,7 @@ final class ChatScratch {
         var runs: Set<String>
         var frozen: ChatView.Frozen?
         /// The assistant conversation's feed items (TasksStore): one more is a new line.
-        var feed: [String] = []
+        var feed: ChatLines.FeedKey = .cards([])
         /// Earliest loaded transcript timestamp while `hasMore` is true (clips historical feed cards).
         var feedEarliest: Date? = nil
         /// Withholds unanchored historical feed cards during cold load or unanchored reloads.
@@ -11802,8 +11858,12 @@ final class ChatScratch {
     var sessionPlan: (checklist: SessionChecklist?, plan: ChatPlan?)?
     var planRowIDs: [String: String] = [:]
     /// Rows on screen (for remembering where you left off), written by the list as it scrolls.
-    var visibleLines: [String] = [] { didSet { reading.updateVisible(visibleLines) } }
+    var visibleLines: [String] = [] { didSet { reading.updateVisible(readingLines) } }
     var reading = ChatReadingCheckpoint()
+    var processParents: [String: String] = [:]
+    var readingLines: [String] {
+        processParents.isEmpty ? visibleLines : visibleLines.map { processParents[$0] ?? $0 }
+    }
     var presentationActive = false
     /// Rows with any part on screen (`ChatView.mendBlankLanding`).
     var drawnLines: [String] = []

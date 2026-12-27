@@ -178,14 +178,19 @@ struct ChatLines {
         let placed = childPlaces.isEmpty ? built : ChildSessionLines.insert(built, places: childPlaces, sessions: childSessions, complete: historyComplete)
         let showTimeline = presentation != .backgroundActivity
         let showActivity = presentation != .timeline
-        // Agent chats and leader conversations keep their existing renderer; only Main needs a second projection and
-        // the receipt index used to find it. Do not scan another whole transcript for every other chat.
-        guard main else {
-            let grouped = Self.groupBackgroundActivity(placed, enabled: foldBackground || timelinePolicy != nil,
+        func timelineRows(_ rows: [ChatLine]) -> [ChatLine] {
+            guard showTimeline else { return [] }
+            // Keep each report at its own time until the phone has interleaved the feed. Opening a report
+            // must not turn its children into new inputs or move a receipt across the next exchange.
+            if phoneProcess { return unfold(rows, streaming: streaming, deferReports: true) }
+            let grouped = Self.groupBackgroundActivity(rows, enabled: foldBackground || timelinePolicy != nil,
                                                        open: openSupervision, openAll: openAllSupervision,
-                                                       timelinePolicy: timelinePolicy,
-                                                       timelineEntries: timelineEntries)
-            return Projection(timeline: showTimeline ? unfold(grouped, streaming: streaming) : [], activity: [], intervals: [])
+                                                       timelinePolicy: timelinePolicy, timelineEntries: timelineEntries)
+            return unfold(grouped, streaming: streaming)
+        }
+        // Only Main needs a second projection and the receipt index used to find it.
+        guard main else {
+            return Projection(timeline: timelineRows(placed), activity: [], intervals: [])
         }
         let all = blocks.flatMap(Self.transcriptItems)
         let results = all.reduce(into: [String: Item]()) { out, item in
@@ -213,13 +218,8 @@ struct ChatLines {
             activity.append(line)
             if let interval = Self.activityInterval(trace: trace, all: all) { intervals.append(interval) }
         }
-        let timelineGrouped = Self.groupBackgroundActivity(timeline, enabled: foldBackground || timelinePolicy != nil,
-                                                           open: openSupervision, openAll: openAllSupervision,
-                                                           timelinePolicy: timelinePolicy,
-                                                           timelineEntries: timelineEntries)
         let activityGrouped = Self.groupBackgroundActivity(activity, enabled: foldBackground, open: openSupervision, openAll: openAllSupervision)
-        return Projection(timeline: showTimeline ? unfold(timelineGrouped, streaming: streaming) : [],
-                          activity: showActivity ? unfold(activityGrouped) : [], intervals: intervals)
+        return Projection(timeline: timelineRows(timeline), activity: showActivity ? unfold(activityGrouped) : [], intervals: intervals)
     }
 
     /// The half-open timestamp span of one silent round in the loaded transcript.
@@ -264,6 +264,13 @@ struct ChatLines {
     var timelinePolicy: UIPlacementTimelinePolicy? = nil
     /// Authoritative server `timeline_entries` display metadata for the loaded conversation window.
     var timelineEntries: [TimelineEntryMeta] = []
+    var phoneProcess = false
+
+    /// The reading layout is installed only by the phone trial. An Assistant session visited in Agents is not that page.
+    static func usesPhoneProcess(style: ChatStyle, reading: Bool, shellChat: Bool, backgroundActivity: Bool,
+                                 viewingChild: Bool, inSpace: Bool, history: Bool) -> Bool {
+        style == .assistant && reading && shellChat && !backgroundActivity && !viewingChild && !inSpace && !history
+    }
 
     /// Whether a chat folds background rounds: an assistant chat that is the main conversation or one of the hub's
     /// leader conversations, with the switch on.
@@ -322,8 +329,10 @@ struct ChatLines {
         // A cleared stream can remain pending until its transcript item arrives, even after the turn stops.
         // Only the newest transcript owner matters; task/feed/day decorations do not begin another round.
         for line in lines.reversed() {
+            if line.processParentID != nil { continue }
             switch line.content {
             case .feed, .quick, .day: continue
+            case .work(_, let items, false, _, _) where items.isEmpty && !line.processRecords.isEmpty: continue
             case .supervision(let id, _, _, _): return open.contains(id) == openAll
             default: return false
             }
@@ -334,6 +343,9 @@ struct ChatLines {
     /// A round can cross recaps and compactions. Only the next actual input ends it.
     func lines(_ blocks: [ChatBlock], live liveID: String?, streaming: Bool = false) -> [ChatLine] {
         guard foldSupervision else { return flatLines(blocks, live: liveID, streaming: streaming) }
+        // Ordinary chats have no background-fold setting. The phone trial admits only conversation
+        // relays on this path; they still need the same completed-round evidence as a leader's relay.
+        let phoneRelays = phoneProcess && !main && !foldBackground && timelinePolicy == nil
         let all = blocks.flatMap(Self.transcriptItems)
         let lastAnswerID = latestReplyNeedsAttention ? all.last(where: Supervision.isAnswerText)?.id : nil
         let attentionReply = latestReplyNeedsAttention && foldRoutineRelayReplies ? lastAnswerID : nil
@@ -367,7 +379,7 @@ struct ChatLines {
             let supervisionVisible = Supervision.visible(evidence, results: results, live: running, showReply: showsReply,
                                                          needsAttention: needsAttention, replyFallback: !(main && source == nil),
                                                          keepsFormalReply: keepsFormalReply)
-            let policy = (foldBackground || timelinePolicy != nil)
+            let policy = (foldBackground || phoneProcess || timelinePolicy != nil)
                 ? BackgroundFoldPolicy.evaluate(evidence, results: results, source: source, pending: activePending)
                 : BackgroundFoldPolicy.Evaluation(failVisible: false, forceFold: false, category: nil)
             let attentionHere = lastAnswerID != nil && evidence.contains { $0.id == lastAnswerID }
@@ -396,9 +408,13 @@ struct ChatLines {
                     // fragments or disk-cached pages without metadata): keep the round independently visible.
                     visible = true
                 }
-            } else if foldBackground {
+            } else if foldBackground || (phoneRelays && source?.kind == "conversation") {
                 if running || policy.failVisible || attentionHere {
                     // Running live tail, active cards, owner signals and terminal errors stay expanded (fail-visible).
+                    visible = true
+                } else if phoneRelays, let meta = Self.matchingTimelineMeta(for: evidence, in: timelineEntries),
+                          meta.eligibility != .movable || meta.lockReason != nil || meta.classId != .conversationRelay {
+                    // A previously loaded protection still applies even without a custom timeline policy.
                     visible = true
                 } else {
                     // A formal reply is for the owner whoever started the round, so its end never takes it away
@@ -407,7 +423,7 @@ struct ChatLines {
                         || keepsFormalReply && Supervision.hasVisibleFormalReply(evidence, results: results)
                 }
             } else {
-                visible = supervisionVisible
+                visible = supervisionVisible || (phoneProcess && !running && (policy.failVisible || attentionHere))
             }
             if visible {
                 out += trace
@@ -457,14 +473,14 @@ struct ChatLines {
                         (Injected.of($0)?.isSupervision == true || (collaborationRoles && MessageSource.of($0)?.isCollaborationRole == true))
                 }) {
                     round = []
-                } else if foldBackground || timelinePolicy != nil {
+                } else if foldBackground || timelinePolicy != nil || phoneRelays {
                     // A turn can hold several inputs (a message queued while it ran joins it): each input decides
                     // where its own lines go, so a queued message of the user's never joins a background round.
                     for line in lines {
                         if let input = Self.inputStart(line) {
                             if source != nil, input.entry != entry { flush() }
                             if round == nil, let item = input.item, !turn.continued.contains(item.id),
-                               let s = Self.backgroundSource(item) {
+                               let s = Self.backgroundSource(item), !phoneRelays || s.kind == "conversation" {
                                 round = []
                                 source = s
                                 entry = item.entry
@@ -574,10 +590,53 @@ struct ChatLines {
         }
     }
 
+    /// Existing child and call locators know how to search a supervision record. Give them the record even
+    /// when its work header is closed, without inserting anything into the visible transcript.
+    static func navigationLines(_ lines: [ChatLine]) -> [ChatLine] {
+        guard lines.contains(where: { !$0.processRecords.isEmpty }) else { return lines }
+        var targets: [ChatLine] = []
+        for line in lines {
+            targets.append(line)
+            targets += line.processRecords
+        }
+        return targets
+    }
+
+    static func processOwner(of recordID: String, in lines: [ChatLine]) -> String? {
+        lines.first { $0.processRecords.contains { $0.id == recordID } }?.id
+    }
+
+    /// A quote can name an answer inside a closed report, or the feed row itself.
+    static func processRecord(holding message: String, in lines: [ChatLine]) -> ChatLine? {
+        for line in lines {
+            for record in line.processRecords {
+                if record.id == message || record.holds(message) { return record }
+                switch record.content {
+                case .feed(let item) where item.id == message: return record
+                case .supervision(_, let trace, _, _) where trace.contains(where: { child in
+                    guard case .work(_, let items, _, _, _) = child.content else { return false }
+                    return items.contains { if case .text(let text) = $0 { text.id == message } else { false } }
+                }): return record
+                default: break
+                }
+            }
+        }
+        return nil
+    }
+
+    /// A saved detail lands on its collapsed disclosure. A newly loaded page may have supplied an earlier
+    /// receipt (or real work) and replaced a record-only header without losing its original first member.
+    static func readingAnchor(_ saved: String, in lines: [ChatLine]) -> String? {
+        if lines.contains(where: { $0.id == saved }) { return saved }
+        let member = saved.hasPrefix("process-") ? String(saved.dropFirst("process-".count)) : saved
+        return processOwner(of: member, in: lines)
+    }
+
     /// Whether `id` (a tool_use_id) appears anywhere in `lines`, including inside folded work, supervision rounds
     /// and background groups.
     static func hasCallTarget(_ id: String, in lines: [ChatLine]) -> Bool {
         for line in lines {
+            if !line.processRecords.isEmpty, hasCallTarget(id, in: line.processRecords) { return true }
             switch line.content {
             case .work(_, let items, _, _, _):
                 for case .step(.call(let c)) in items where c.use.toolUseID == id { return true }
@@ -835,7 +894,7 @@ struct ChatLines {
                         out.append(.turnChanges(id: id, changes: changes))
                     }
                     if let workBelowReply { out.append(workBelowReply) }
-                    if processLayout != nil {
+                    if processLayout != nil || (phoneProcess && workBelowReply != nil) {
                         for index in processStart..<out.count { out[index].processExchange = anchor }
                     }
                     // Match the web: the model's final words precede the messages actually sent to Lark.
@@ -975,7 +1034,7 @@ struct ChatLines {
     }
 
     /// Open work lines get their steps as lines of their own and a Collapse line after the last.
-    func unfold(_ lines: [ChatLine], streaming: Bool = false) -> [ChatLine] {
+    func unfold(_ lines: [ChatLine], streaming: Bool = false, deferReports: Bool = false) -> [ChatLine] {
         var out: [ChatLine] = []
         out.reserveCapacity(lines.count)
         var index = lines.startIndex
@@ -989,6 +1048,14 @@ struct ChatLines {
                 continue
             }
             if case .row(.thinking) = line.content, processLayout?.shows(.thinking) == false { continue }
+            if deferReports {
+                switch line.content {
+                case .supervision, .backgroundFold:
+                    out.append(line)
+                    continue
+                default: break
+                }
+            }
             if case .supervision(let id, let trace, _, let source) = line.content {
                 out.append(line)
                 if openSupervision.contains(id) != defaultSupervisionOpen {
@@ -1028,14 +1095,26 @@ struct ChatLines {
         return out
     }
 
+    /// A page of background history bypasses `lines`, so reapply its prompt boundary before showing details.
+    private func reportDetail(_ line: ChatLine) -> ChatLine {
+        guard phoneProcess, case .row(.user(let item)) = line.content else { return line }
+        var detail = Self.hidingPrompt(line)
+        if MessageSource.of(item)?.kind == "scheduled_task" { detail.hidesPrompt = true }
+        if detail.hidesPrompt { detail.compactSourceLabel = nil }
+        return detail
+    }
+
     /// Expands one quiet or background round's trace when its header is open; a supervision round shows its raw input,
     /// a background round its source block (`hidesPrompt`).
     private func expandedRound(_ trace: [ChatLine], source: MessageSource?, activity: SupervisionActivity?,
                                streaming: Bool) -> [ChatLine] {
         let raw = trace.compactMap { child -> ChatLine? in
             if let input = activity, child.id == input.item.id { return nil }
-            if source == nil, case .row(.user(let item)) = child.content { return .supervisionInput(item) }
-            return child
+            let detail = reportDetail(child)
+            if source == nil, !(phoneProcess && detail.hidesPrompt), case .row(.user(let item)) = detail.content {
+                return .supervisionInput(item)
+            }
+            return detail
         }
         return unfold(raw, streaming: streaming).map { child in
             var child = child
@@ -1064,7 +1143,7 @@ struct ChatLines {
                 builder.historyComplete = true
                 let flat = Self.foldRecaps(Self.foldAPIErrors(builder.flatLines(blocks, live: nil, streaming: false)))
                 children += builder.unfold(flat, streaming: false).map { child in
-                    var child = child
+                    var child = reportDetail(child)
                     child.inFoldedRound = true
                     child.backgroundFoldParentID = fold.id
                     return child
@@ -1091,7 +1170,7 @@ struct ChatLines {
     }
 
     private var defaultSupervisionOpen: Bool {
-        openAllSupervision || timelinePolicy?.initialDisclosure == .expanded
+        openAllSupervision || (!phoneProcess && timelinePolicy?.initialDisclosure == .expanded)
     }
 
     /// Finds the authoritative transcript `TimelineEntryMeta` overlapping a candidate round's sequence span.
@@ -1636,9 +1715,15 @@ nonisolated struct ChangedFile: Hashable, Sendable {
 extension ChatLines {
     // MARK: The assistant's feed
 
-    /// What of the feed the cached lines depend on: each drawn item's id (the cards read the rest from the stores).
-    static func feedKey(_ feed: [FeedItem]) -> [String] {
-        feed.map(\.id)
+    /// The normal cards read their state from the stores. The phone trace also uses the kind, provenance,
+    /// timestamp and contents of a receipt. A push can replace those in place without changing the id.
+    enum FeedKey: Equatable {
+        case cards([String])
+        case phone([FeedItem])
+    }
+
+    static func feedKey(_ feed: [FeedItem], phoneProcess: Bool = false) -> FeedKey {
+        phoneProcess ? .phone(feed) : .cards(feed.map(\.id))
     }
 
     /// The feed items an assistant conversation draws (#8237, docs/assistant/unified-entry.md "Receipts"): a task's card
@@ -1714,6 +1799,193 @@ extension ChatLines {
         )
     }
 
+    /// Finish the same transcript projection for live updates and reloaded history. A phone disclosure is
+    /// assembled only after the silent-activity split and before opening any of its reports.
+    func assistantTimeline(_ lines: [ChatLine], feed: [FeedItem], earliest: Date? = nil,
+                           compactBackgroundSources: Bool = false, feedEntries: [TimelineEntryMeta] = [],
+                           streaming: Bool = false) -> [ChatLine] {
+        guard phoneProcess else {
+            let merged = Self.mergeFeed(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources)
+            let dated = Self.daySections(Self.quickResults(merged))
+            guard foldBackground || timelinePolicy != nil else { return dated }
+            return Self.groupBackgroundActivity(dated, enabled: true, open: openSupervision, openAll: openAllSupervision,
+                                                timelinePolicy: timelinePolicy, timelineEntries: timelineEntries + feedEntries)
+        }
+        let records = Set(feed.filter { isProcessRecord($0, entries: feedEntries) }.map(\.id))
+        let merged = Self.mergeFeed(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources,
+                                    processRecords: records)
+        let quick = Self.quickResults(merged)
+        if records.isEmpty, !quick.contains(where: { line in
+            switch line.content {
+            case .supervision, .backgroundGroup, .backgroundFold: true
+            default: false
+            }
+        }) { return Self.daySections(quick) }
+        return phoneWork(quick, records: records, streaming: streaming)
+    }
+
+    private func isProcessRecord(_ item: FeedItem, entries: [TimelineEntryMeta]) -> Bool {
+        guard item.kind == .answered || item.relayedAnswer || item.sentByPersona,
+              !item.failed, !item.turnInterrupted, !item.interrupted, item.receiptError?.isEmpty != false,
+              item.pendingCard == nil else { return false }
+        if let policy = timelinePolicy {
+            guard case .inside = policy.assess(Self.matchingFeedTimelineMeta(for: item, in: entries)) else { return false }
+        }
+        if let status = item.inboxForwardStatus, !["forwarded", "queued", "resumed"].contains(status) { return false }
+        if item.kind == .answered, item.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+           !item.answeredItems.contains(where: { !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) { return false }
+        let body = item.body
+        if let id = body?["interaction_id"]?.string, activePending?.interactionIDs.contains(id) == true { return false }
+        if let id = body?["tool_use_id"]?.string, activePending?.toolUseIDs.contains(id) == true { return false }
+        if let id = body?["plan_id"]?.string, activePending?.planIDs.contains(id) == true { return false }
+        if let state = body?["state"]?.string, ["pending", "blocked", "needs_user", "running"].contains(state) { return false }
+        if item.sentByPersona && body?["relay"]?.string == "answer" { return false }
+        if body?["owner_reference"] != nil { return false }
+        return !["still_running", "needs_user", "owner_action", "owner_quoted", "owner_subscribed", "owner_referenced"]
+            .contains { body?[$0]?.bool == true }
+    }
+
+    /// A real work header and its lazy rows are a unit, regardless of disclosure state. Only an uninterrupted
+    /// stretch of settled records can join it. In particular, a second work id belongs to another exchange.
+    private func phoneWork(_ lines: [ChatLine], records: Set<String>, streaming: Bool) -> [ChatLine] {
+        var out: [ChatLine] = []
+        var work: [ChatLine] = []
+        var reports: [ChatLine] = []
+        var afterAnswer = false
+        var day: Date?
+        let calendar = Calendar.current
+        func flush() {
+            defer { work = []; reports = []; afterAnswer = false }
+            guard let first = reports.first else { out += work; return }
+            let anchor = reports.first { openWork.contains("process-" + $0.id) } ?? first
+            var head = work.first ?? ChatLine.work(id: "process-" + anchor.id, items: [], live: false, start: nil, end: nil)
+            head.processRecords = reports
+            out.append(head)
+            guard isOpen(head.id, live: false) else { return }
+            out += processDetails(head, work: work.dropFirst(), streaming: streaming)
+        }
+        for (index, line) in lines.enumerated() {
+            if line.startsExchange || line.liveReplyBefore { flush() }
+            let at: Date?
+            switch line.content {
+            case .supervision, .backgroundFold, .backgroundGroup: at = Self.inputTime(line)
+            case .work where afterAnswer: at = nil // the answer already supplied this exchange's day
+            default: at = Self.time(line)
+            }
+            if let at {
+                let current = calendar.startOfDay(for: at)
+                if day != current {
+                    flush()
+                    out.append(.day(current))
+                    day = current
+                }
+            }
+            switch line.content {
+            case .row(let row) where row.isAnswer:
+                // In the minimal layout the work was explicitly moved below its answer. Only that same
+                // exchange's pre-answer receipts move with it; later receipts start a separate interval.
+                if let exchange = line.processExchange,
+                   let next = lines.dropFirst(index + 1).first(where: { candidate in
+                       if case .row(let part) = candidate.content, part.isAnswer, candidate.processExchange == exchange { return false }
+                       return true
+                   }), case .work(let id, _, _, _, _) = next.content, id == "w-" + exchange,
+                   work.isEmpty, reports.allSatisfy({ if case .feed = $0.content { true } else { false } }) {
+                    afterAnswer = true
+                } else {
+                    flush()
+                }
+                out.append(line)
+            case .work:
+                if !work.isEmpty { flush() }
+                work.append(line)
+            case .workStep(let id, _, _) where id == work.first?.id,
+                 .workEnd(let id, _, _) where id == work.first?.id,
+                 .agents(let id, _, _, false) where id == work.first?.id:
+                work.append(line)
+            case .toolRun where !work.isEmpty:
+                work.append(line)
+            case .feed(let item) where records.contains(item.id):
+                if afterAnswer { flush() }
+                reports.append(line)
+            case .supervision(_, _, false, _) where line.backgroundCategory != nil,
+                 .backgroundGroup(_, _, false, _):
+                if afterAnswer { flush() }
+                reports.append(line)
+            case .backgroundFold(let item):
+                let protected = item.isError == true || item.supervisionUser == true || item.fold?.supervisionUser == true
+                let outside = timelinePolicy.map { policy in
+                    policy.assess(Self.matchingTimelineMeta(for: [item], in: timelineEntries)).classId == nil
+                } ?? false
+                if afterAnswer || protected || outside { flush() }
+                if protected || outside {
+                    out += unfold([line], streaming: streaming)
+                } else {
+                    reports.append(line)
+                }
+            case .supervision, .backgroundGroup:
+                flush()
+                out += unfold([line], streaming: streaming)
+            default:
+                flush()
+                out.append(line)
+            }
+        }
+        flush()
+        return out
+    }
+
+    /// Insert a receipt by the start of the next step, not the end of the previous parallel call. Keep transcript
+    /// order on ties or when clocks are missing. The original rows still own their task links and nested disclosures.
+    private func processDetails(_ head: ChatLine, work: ArraySlice<ChatLine>, streaming: Bool) -> [ChatLine] {
+        var out: [ChatLine] = []
+        var pending = head.processRecords[...]
+        var footer = ChatLine.workEnd(group: head.id, count: 0, files: [])
+        func insertRecords(before time: Date? = nil) {
+            while let record = pending.first {
+                if let time, (Self.time(record) ?? Self.inputTime(record) ?? .distantFuture) >= time { break }
+                pending = pending.dropFirst()
+                var row = record
+                row.processSlice = WorkStepSlice(first: out.isEmpty)
+                row.inFoldedRound = true
+                out += unfold([row], streaming: streaming)
+            }
+        }
+        for line in work {
+            switch line.content {
+            case .workEnd:
+                footer = line
+                continue
+            case .workStep(_, let item, _):
+                let time: Date?
+                switch item {
+                case .step(let step): time = step.firstTS
+                case .text(let words): time = words.ts
+                }
+                if let time { insertRecords(before: time) }
+            case .toolRun(_, let calls, let open, _), .agents(_, let calls, _, let open):
+                if let time = calls.first?.use.ts { insertRecords(before: time) }
+                // A run isn't contiguous if a receipt landed between its calls. Already opened runs have
+                // individual rows immediately below; a closed run or grid needs those real calls here instead.
+                if let next = pending.first, let at = Self.time(next) ?? Self.inputTime(next),
+                   let last = calls.last?.use.ts, at < last {
+                    if !open {
+                        for call in calls {
+                            if let time = call.use.ts { insertRecords(before: time) }
+                            out.append(.workStep(group: head.id, item: .step(.call(call)), first: out.isEmpty))
+                        }
+                    }
+                    continue
+                }
+            default: break
+            }
+            out.append(line)
+        }
+        insertRecords()
+        out.append(footer)
+        for index in out.indices { out[index].processParentID = head.id }
+        return out
+    }
+
     /// The lines with what the hub added to an assistant conversation (docs/assistant/unified-entry.md) among them: an item
     /// goes at the end of the exchange it happened in — before the first message sent after it — so a plan card or a
     /// receipt follows the answer of its turn instead of splitting it; what came after the last message goes last.
@@ -1721,7 +1993,7 @@ extension ChatLines {
     /// (`loadedFrom`); older historical feed cards wait for the page that covers them instead of piling up above the
     /// newest window.
     static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil,
-                          compactBackgroundSources: Bool = false) -> [ChatLine] {
+                          compactBackgroundSources: Bool = false, processRecords: Set<String> = []) -> [ChatLine] {
         let window = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
         let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(window, in: lines) : window
         guard !shown.isEmpty else { return lines }
@@ -1733,6 +2005,23 @@ extension ChatLines {
                 while next < shown.count, shown[next].at < at {
                     out.append(.feed(shown[next]))
                     next += 1
+                }
+            } else if !processRecords.isEmpty, let at = time(line) {
+                // A real reply ends the time slot even when there were no tools. A hand-off or other card
+                // is not work: keep its order if a receipt follows it, otherwise keep its usual end slot.
+                switch line.content {
+                case .row(.assistant), .row(.page), .row(.notice), .apiError:
+                    var through = next
+                    var cursor = next
+                    while cursor < shown.count, shown[cursor].at < at {
+                        if processRecords.contains(shown[cursor].id) { through = cursor + 1 }
+                        cursor += 1
+                    }
+                    while next < through {
+                        out.append(.feed(shown[next]))
+                        next += 1
+                    }
+                default: break
                 }
             }
             out.append(line)
