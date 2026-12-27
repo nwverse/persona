@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The assistant's live snapshot (the time, agents waiting, unread chats, today's meetings…) goes at the start of each
@@ -174,6 +175,7 @@ type contextAnswer struct {
 	Revision            int64                        `json:"revision,omitempty"` // the hub's order of its snapshots (assistantwire.ContextResult)
 	ViewErrors          string                       `json:"view_errors"`
 	Receipts            json.RawMessage              `json:"view_error_receipts"`
+	MemoryInjections    []proto.TurnMemoryInjection  `json:"memory_injections,omitempty"`
 }
 
 // assistantContext asks the hub for the live snapshot (prompts.AssistantContext) and the view errors to report. The
@@ -191,7 +193,7 @@ func (n *Node) assistantContextFor(id, query string) contextAnswer {
 // assistantContextForCwd is assistantContextFor with the conversation's launch directory cwd (falling back to persisted
 // session state when cwd is empty) so a new space conversation gets its space context on the very first turn, before
 // assistant.send returns or sessions.changed publishes the session (#17557).
-func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
+func (n *Node) assistantContextForCwd(id, cwd, query string, clientMsgID ...string) contextAnswer {
 	if n.peer == nil {
 		return contextAnswer{}
 	}
@@ -200,6 +202,9 @@ func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 	st, _ := n.state.get(id)
 	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}
+	if len(clientMsgID) > 0 && strings.TrimSpace(clientMsgID[0]) != "" {
+		params["client_msg_id"] = strings.TrimSpace(clientMsgID[0])
+	}
 	if st.RecoveryPending != "" {
 		params["checkpoint"] = compaction.Recovery(n.dir, id, st.CompactProfile, st.DiscussionLedger)
 	}

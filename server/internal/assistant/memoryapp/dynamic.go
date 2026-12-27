@@ -251,28 +251,7 @@ func FactLine(text string) string {
 // MainFacts renders only policy-selected facts, in provider order. Charge
 // the actual prompt including the heading and skip oversized lines whole.
 func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
-	d := prompts.StandingMemory{Language: lang}
-	var sent []proto.AssistantEntry
-	var section string
-	for _, e := range entries {
-		id, key := ExtensionEntryIDPrefix+e.ID(), norm(e.record.Text)
-		if key == "" || dedup.Has(id, key) {
-			continue
-		}
-		line := FactLine(e.Guarded(lang))
-		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
-		next := prompts.RenderReferenceFacts(d)
-		if len(next) > HandoffFactMax {
-			d.Entries = d.Entries[:len(d.Entries)-1]
-			continue
-		}
-		section = next
-		dedup.Add(id, key)
-		sent = append(sent, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
-		if len(sent) == FactCount {
-			break
-		}
-	}
+	section, sent, _ := MainFactsWithInjections(entries, lang, dedup, norm)
 	return section, sent
 }
 

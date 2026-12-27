@@ -85,6 +85,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	leaderDirect := !background && !direct && s.leaderDirectOn(ctx, p.SessionID)
 	snapshot := ""
 	var revision int64
+	var injectedMemories []proto.TurnMemoryInjection
 	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
 	dedup := memrecall.NewTurnDedup()
 	if firstAfterClear {
@@ -113,7 +114,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		contextbudget.Step(ctx, "memory")
-		snapshot = s.longContext(ctx, p, snapshot, dedup, direct || leaderDirect, !background && mainKnown)
+		snapshot, injectedMemories = s.longContext(ctx, p, snapshot, dedup, direct || leaderDirect, !background && mainKnown)
 	}
 	s.beginRecallTurn(ctx, p, dedup)
 	contextbudget.Step(ctx, "directions")
@@ -164,6 +165,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	}
 	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 	res.Revision = revision
+	if len(injectedMemories) > 0 && assistantsettings.DefaultOn(s.settings(ctx).MemoryTurnDisplay) {
+		res.MemoryInjections = injectedMemories
+	}
 	return res
 }
 
@@ -778,7 +782,7 @@ func (s *Service) taskConversationContext(ctx context.Context, p ContextParams) 
 
 // longContext composes the main and direction profiles in delivery order.
 // Keep local sections outside the provider deadline, even after a timeout.
-func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup, direct, foreground bool) string {
+func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup, direct, foreground bool) (string, []proto.TurnMemoryInjection) {
 	machine, session := p.MachineID, p.SessionID
 	personal := s.canReadPersonalMemory(ctx, machine, session)
 	dynamic := personal && foreground && p.Query != "" && memoryapp.SceneConfigured(s.memoryExtension) && (s.isMain(ctx, session) || s.supervisionRoleOf(ctx, session).IsLeader())
@@ -804,20 +808,23 @@ func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot str
 			add(s.topics().Section(ctx, machine, session, ""))
 		}
 	}
+	var injected []proto.TurnMemoryInjection
 	if dynamic && readCtx.Err() == nil {
-		add(s.mainFactsSection(readCtx, p, snapshot, dedup))
+		var section string
+		section, injected = s.mainFactsSection(readCtx, p, snapshot, dedup)
+		add(section)
 	}
-	return snapshot
+	return snapshot, injected
 }
 
-func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup) string {
+func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup) (string, []proto.TurnMemoryInjection) {
 	if s.meetingHooks().JustMeNow(p.MachineID, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID) {
-		return ""
+		return "", nil
 	}
 	f := s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
 	leader := f.MemoryRole == "leader" && f.Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader && len(f.Topic) == 0
 	if (!f.MemoryMain && !leader) || f.Scene.InSpace() || !f.TopicKnown {
-		return ""
+		return "", nil
 	}
 	personal := kbtools.WithMemoryPersonal(ctx, true)
 	project := ""
@@ -834,19 +841,20 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 	}
 	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(personal, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag), kbtools.RecentMainTurns(s.recentTurns, p.MachineID, p.SessionID))
 	if len(facts) == 0 {
-		return ""
+		return "", nil
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, p.SessionID, memoryExtensionBatch{Entries: facts, Tagged: true}, f)
 	if leader {
 		if current, _ := s.leaderBoundProject(ctx, p.SessionID); current != project || !s.supervisionRoleOf(ctx, p.SessionID).IsLeader() {
-			return ""
+			return "", nil
 		}
 		visible = memoryapp.WithoutSnapshotFacts(snapshot, visible, normalizeMemoryLine)
 	}
-	section, sent := memoryapp.MainFacts(visible, f.MemoryLang, dedup, normalizeMemoryLine)
+	section, sent, injected := memoryapp.MainFactsWithInjections(visible, f.MemoryLang, dedup, normalizeMemoryLine)
 	contextbudget.TurnOnly(ctx, section)
 	s.journalMemory(ctx, p.SessionID, f.MemoryRole, "entity", sent, project)
-	return section
+	memoryapp.RecordTurnMemoryInjection(ctx, s.store(), s.logicalSessionRoot(ctx, p.SessionID), p.MachineID, p.SessionID, p.ClientMsgID, p.Query, injected, s.logf)
+	return section, injected
 }
 
 func (s *Service) conversationMemory(ctx, readCtx context.Context, p ContextParams, text string, dedup *memrecall.TurnDedup, personal bool) string {

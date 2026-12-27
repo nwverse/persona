@@ -281,6 +281,7 @@ type ContextParams struct {
 	MachineID       string             `json:"machine_id,omitempty"`
 	Cwd             string             `json:"cwd,omitempty"`
 	Query           string             `json:"query,omitempty"`
+	ClientMsgID     string             `json:"client_msg_id,omitempty"`
 	Ack             []ViewErrorReceipt `json:"ack,omitempty"`
 }
 
@@ -294,12 +295,13 @@ type ContextResult struct {
 	Recovery   string `json:"recovery,omitempty"`
 	// CompactInstructions is non-nil whenever the hub intentionally supplies an instruction, including the empty
 	// string of "default" and "none" modes. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648, #42266).
-	CompactProfile      CompactionProfile  `json:"compact_profile,omitzero"`
-	CompactInstructions *string            `json:"compact_instructions,omitempty"`
-	Text                string             `json:"text"`
-	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
-	ViewErrors          string             `json:"view_errors,omitempty"`
-	Receipts            []ViewErrorReceipt `json:"view_error_receipts,omitempty"`
+	CompactProfile      CompactionProfile           `json:"compact_profile,omitzero"`
+	CompactInstructions *string                     `json:"compact_instructions,omitempty"`
+	Text                string                      `json:"text"`
+	Revision            int64                       `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
+	ViewErrors          string                      `json:"view_errors,omitempty"`
+	Receipts            []ViewErrorReceipt          `json:"view_error_receipts,omitempty"`
+	MemoryInjections    []proto.TurnMemoryInjection `json:"memory_injections,omitempty"`
 }
 
 // ViewErrorReceipt names the reported errors of one reply as they were read: an ack whose digest no longer matches

@@ -47,3 +47,25 @@ func TestRestoredStartParts(t *testing.T) {
 		t.Fatal("a conflicting start affected another send")
 	}
 }
+
+func TestApplyMemoryInjections(t *testing.T) {
+	mem := []proto.TurnMemoryInjection{
+		{Summary: "Prefer concise replies", Source: proto.MemoryInjectionSourceLocalKB},
+	}
+	page := []proto.Item{
+		{ID: "u1#0", Role: "user", Kind: proto.KindImage, ClientMsgID: "c1"},
+		{ID: "u1#1", Role: "user", Kind: proto.KindText, ClientMsgID: "c1", Text: "hello"},
+		{ID: "u1#2", Role: "user", Kind: proto.KindText, ClientMsgID: "c1", Text: "extra"},
+		{ID: "a1#0", Role: "assistant", Kind: proto.KindText, ClientMsgID: "c1", Text: "hi"},
+	}
+	if &ApplyMemoryInjections(page, nil)[0] != &page[0] {
+		t.Fatal("empty map copied slice")
+	}
+	got := ApplyMemoryInjections(page, map[string][]proto.TurnMemoryInjection{"c1": mem})
+	if len(got[0].MemoryInjections) != 0 || len(got[1].MemoryInjections) != 1 || len(got[2].MemoryInjections) != 0 || len(got[3].MemoryInjections) != 0 {
+		t.Fatalf("unexpected memory injection placement: %+v", got)
+	}
+	if len(page[1].MemoryInjections) != 0 {
+		t.Fatal("mutated input slice")
+	}
+}
