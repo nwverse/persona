@@ -651,7 +651,7 @@ struct ChatView: View {
                    if let id = tasks.openAfterBoard { tasks.openAfterBoard = nil; tasks.detailTask = id }
                    if let key = tasks.openAgentAfterBoard { tasks.openAgentAfterBoard = nil; tasks.detailAgent = key }
                }) {
-            TaskBoardSheet(conversation: key.sessionID)
+            TaskBoardSheet(conversation: key.sessionID, key: key, itemManager: itemManager)
         }
         // A task's own detail: assigning detailTask must not be a dead link. iPhone dispatch links push a live Agent
         // directly; this is the starting/no-Agent fallback and the normal task detail.
@@ -1181,6 +1181,32 @@ struct ChatView: View {
             allFeed = []
         }
         let feedEarliest = feedWindow.earliest
+        // U7 causal ordering inputs: the loaded transcript items, the conversation's live timeline state and the
+        // clear floor mapping (wire clear_floor_seq + 1) with the current settled/error/has-more/before-clear flags.
+        let viewingBranchHistory = branchView?.viewingHistory == true
+        let u7Conversation = shownKey.sessionID
+        let u7Timeline: U7.LiveTimeline? = style == .assistant && branchView == nil
+            ? ChatTimelineU7Store.shared.timeline(for: u7Conversation) : nil
+        let u7ClearFloorSeq = store.clearFloorSeq ?? TasksStore.shared.feedClearFloorSeq(for: u7Conversation)
+        let u7BeforeClear = store.showingEarlierHistory && branchView == nil
+        let u7ClearFloor: Int64? = u7BeforeClear ? 0 : U7.clearFloorInclusive(u7ClearFloorSeq.map(Int64.init))
+        let u7HasMore = usesPublishedBlocks ? store.blocksWindow.hasMore : store.hasMore
+        let u7Error = style == .assistant
+            && ((session?.failureReason?.isEmpty == false) || (session?.turnError?.isEmpty == false))
+        let u7Settled: Bool = {
+            guard style == .assistant else { return false }
+            if viewingBranchHistory { return true }
+            let ready = store.blocksWindow.anchored || store.anchored || store.unanchoredFeedSettled
+            let working = shownRoundActive || status.isActive || !store.liveText.isEmpty
+                || !store.pending.isEmpty || !store.arriving.isEmpty
+            return ready && !working && !store.isRebuilding && !store.isReloadingHistory
+        }()
+        let u7Context: ChatLines.U7Context? = style == .assistant
+            ? ChatLines.U7Context(
+                items: Array(visibleItems), timeline: u7Timeline, settled: u7Settled, error: u7Error,
+                hasMore: u7HasMore, clearFloor: u7ClearFloor, beforeClear: u7BeforeClear
+            )
+            : nil
         let kids = model.childRows(shownKey)
         scratch.childRows = kids
         let modes = branchView?.viewingHistory == true ? [] : shownModes(until: frozen == nil ? nil : items[..<cut].last(where: { $0.ts != nil })?.ts ?? .distantPast)
@@ -1210,6 +1236,10 @@ struct ChatView: View {
                                        first: items.first?.id, live: branchView?.viewingHistory == true ? nil : (frozen == nil ? liveTurnID : frozen?.live), open: openWork,
                                        runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed), feedEarliest: feedEarliest,
                                        holdUnanchoredFeed: feedWindow.holdUnanchored,
+                                       feedCausal: ChatLines.causalFeedKey(allFeed),
+                                       feedClearFloor: u7ClearFloor, feedSettled: u7Settled, feedError: u7Error,
+                                       feedHasMore: u7HasMore, feedBeforeClear: u7BeforeClear,
+                                       feedU7Version: u7Timeline?.version ?? 0,
                                        streaming: branchView?.viewingHistory == true ? false : (drawsLive && (frozen.map { !$0.text.isEmpty } ?? liveShown)),
                                        minimalReplies: minimalReplies,
                                        quietAgents: quietSubagents, workflowCalls: workflowCalls,
@@ -1318,7 +1348,7 @@ struct ChatView: View {
             } else {
                 // Dispatch links have no instruction list. Keep Persona's hand-offs as their own folded lines instead
                 // of hiding them as though a full task card still rendered them (#3711).
-                lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources)
+                lines = ChatLines.mergeFeed(lines, feed, earliest: feedEarliest, compactBackgroundSources: key.compactBackgroundSources, u7: u7Context)
                 lines = ChatLines.daySections(ChatLines.quickResults(lines))
                 if foldsBackground || renderedTimelinePolicy != nil {
                     lines = ChatLines.groupBackgroundActivity(lines, enabled: foldsBackground || renderedTimelinePolicy != nil,
@@ -4149,7 +4179,7 @@ struct ChatView: View {
         // What waits for the owner, one card at a time behind To Decide (#12831): the conversation's own cards and its tasks'.
         let own = dockCards
         if !mentionOpen {
-            QuestionDock(own: own, conversation: conversation, room: footerRoom, state: dock, inCall: model.voice?.isLive(on: key) ?? false)
+            QuestionDock(own: own, conversation: conversation, key: key, itemManager: itemManager, room: footerRoom, state: dock, inCall: model.voice?.isLive(on: key) ?? false)
                 .environment(\.cardSources, cardSources)
                 .task(id: CardSourceInputs(cards: own.map(\.id), count: store.items.count, last: store.items.last?.id)) {
                     if !own.isEmpty { findCardSources() }
@@ -4161,7 +4191,7 @@ struct ChatView: View {
         if !usesShellComposer {
             DraftReader(key: key) { typed in
                 if let range = TaskMentionList.mention(in: typed) {
-                    TaskMentionList(conversation: conversation, query: String(typed[range].dropFirst())) { todo in
+                    TaskMentionList(conversation: conversation, key: key, itemManager: itemManager, query: String(typed[range].dropFirst())) { todo in
                         withAnimation(Theme.Motion.state) {
                             var draft = model.drafts[key] ?? ""
                             draft.removeSubrange(range)
@@ -4179,7 +4209,7 @@ struct ChatView: View {
             if !NativeTemplateStore.shared.plainMainChat {
                 // It steps aside with the cards while the @ list is open: above the keyboard they do not fit together.
                 if !mentionOpen {
-                    AssistantActionBar(conversation: conversation, key: key, computer: computerActivity, dock: dock, dockOwn: own)
+                    AssistantActionBar(conversation: conversation, key: key, itemManager: itemManager, computer: computerActivity, dock: dock, dockOwn: own)
                         .transition(.opacity)
                 }
                 // When using `ShellComposerBar`, task routing lives in `ComposerTopSlot` fused to the composer's top edge.
@@ -4541,7 +4571,7 @@ struct ChatView: View {
 
     @inline(never) private func composerField(openAssistantModel: (() -> Void)?) -> Composer {
         Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
-                 covered: link != nil, assistantChrome: style == .assistant && viewing == nil,
+                 covered: link != nil, assistantChrome: style == .assistant && viewing == nil, itemManager: itemManager,
                  onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { composerTyping = $0 }, pickMode: { requestMode($0) },
                  openAssistantModel: openAssistantModel, pickAgyAccount: { account in
                      exhaustedAccount = account
@@ -8106,6 +8136,7 @@ struct Composer: View, Equatable {
             && (a.onOpenSession == nil) == (b.onOpenSession == nil)
             && a.covered == b.covered
             && a.assistantChrome == b.assistantChrome
+            && a.itemManager == b.itemManager
             && (a.pickMode == nil) == (b.pickMode == nil)
             && (a.openAssistantModel == nil) == (b.openAssistantModel == nil)
     }
@@ -8139,6 +8170,8 @@ struct Composer: View, Equatable {
     /// top edge and arbitrates secondary advisory banners through `ComposerBannerCoordinator` while keeping all critical
     /// prompts visible.
     var assistantChrome = false
+    /// The manager this conversation was opened for before its session is listed (`ChatView.itemManager`).
+    var itemManager: String? = nil
     /// Glow While Replying (Settings › Appearance, off by default): the assistant's composer glows while its reply is
     /// being written (`working`), not while it waits on the user (`blocked`) and not in an Agent's chat.
     @StoredValue(ComposerGlowPrefs.enabledKey) private var glowEnabled = false
@@ -8662,6 +8695,7 @@ struct Composer: View, Equatable {
                              rolesOnly: !usesShellComposer, directions: directions, filter: filter,
                              // Persona's conversation: its tasks lead the list (they had a panel of their own above it).
                              tasks: filter == nil && assistantChrome && usesShellComposer ? key.sessionID : nil,
+                             itemManager: itemManager,
                              skills: filter == nil && usesShellComposer ? skillSource : nil)
     }
 
@@ -11746,6 +11780,17 @@ final class ChatScratch {
         var feedEarliest: Date? = nil
         /// Withholds unanchored historical feed cards during cold load or unanchored reloads.
         var holdUnanchoredFeed = false
+        /// U7 causal fields of the feed cards (anchor, turn, sequence, epoch and time).
+        var feedCausal: [String] = []
+        /// Inclusive U7 clear floor from the wire `clear_floor_seq + 1` (0 before clear or when absent).
+        var feedClearFloor: Int64? = nil
+        /// U7 settled fallback/error reveal flags, older-history continuation and before-clear view state.
+        var feedSettled = false
+        var feedError = false
+        var feedHasMore = false
+        var feedBeforeClear = false
+        /// Live U7 timeline version (rewind/deferred/settled-fallback state changes rebuild the lines).
+        var feedU7Version: Int = 0
         /// The running turn's next words are streaming (`ChatLines.lines`).
         var streaming = false
         var minimalReplies = false

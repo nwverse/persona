@@ -5,7 +5,7 @@ Persona supports PICO Space Pro (PICO OS 6 / Android 16 / B3110) through two coo
 1. **Native Spatial APK (`android/spacepro`)**: Kotlin + Jetpack Spatial Compose (PICO Spatial BOM `6.3.4`), `compileSdk = 37` (for the Android App Functions library), `targetSdk = 35` (so PICO OS 6 behaviour changes are not opted in), `arm64-v8a`, 16 KB ELF page alignment (`0x4000`), layered 3D launcher icon (`PXRC-Package-R1001`), and `android/spacepro/vibelab.yaml` publishing config.
 2. **WebSpatial React 2.0 (`web/`)**: Progressive spatial upgrade powered by `@webspatial/react-sdk@2.0.0` and `@webspatial/core-sdk@2.0.0` for PICO OS 6 Chromium M138 (`WebRouterActivity`), with zero static SDK weight on 2D browsers and automatic graceful fallback.
 
-A separate prototype, the Persona Spatial Cockpit (`pico/spatial-cockpit/README.md`), explores directional alerts, 3D status orbs and gaze-plus-pinch approvals for people running several Agents. It has its own Gradle build and does not change `android/spacepro`.
+A separate prototype, the Persona Spatial Cockpit (`native/pico-spatial-cockpit/README.md`), explores directional alerts, 3D status orbs and gaze-plus-pinch approvals for people running several Agents. It has its own Gradle build and does not change `android/spacepro`.
 
 ## Product positioning and spatial UX
 
@@ -66,7 +66,7 @@ Review all questions and use Send to submit. A secret prompt stays on the comput
 ## Connect a computer and open an Agent session
 
 Connect the headset to your computer with ADB, start the Persona hub and run
-`scripts/spacepro-auto-pair.sh --help` for the pairing options. A returning headset restores its saved connection. Open
+`scripts/app/spacepro-auto-pair.sh --help` for the pairing options. A returning headset restores its saved connection. Open
 **Agents** and choose a session on the connected computer to read its conversation. Start a new session to see the
 runtimes available on that computer. To switch hubs or recover a connection, open **Settings → Connection**.
 For hands-free input, grant microphone access when you open voice input.

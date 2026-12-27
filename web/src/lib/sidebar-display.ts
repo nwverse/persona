@@ -3,7 +3,7 @@
 //    machine badge, fork/origin icon, timestamp, and secondary status/count hints). Machine badge starts hidden.
 // 2. Per-entry visibility for primary navigation and More pages (built-in pages start hidden by default until explicitly
 //    enabled; installed extension nav_page entries start shown until hidden), chosen in Settings › Appearance
-//    (views/settings/SidebarNavVisibility.tsx). Settings stays reachable through AssistantSwitcherMenu, ⌘,/⌘K, and the
+//    (views/settings-v2/AppearancePagesCard.tsx). Settings stays reachable through AssistantSwitcherMenu, ⌘,/⌘K, and the
 //    mobile tab bar even when the sidebar Settings row is hidden. Hiding only removes the sidebar/More entry while
 //    keeping direct routes and ⌘K quick search reachable.
 //
@@ -21,7 +21,7 @@ export type SidebarRowDisplayKey = keyof SidebarRowDisplayPrefs;
 
 export type SidebarRowDisplayPrefs = {
   todoTag: boolean;
-  /** Direction indicator icon (`data-direction-indicator`), enabled by default on Web (#40229). */
+  /** Direction indicator icon (`data-direction-indicator`), hidden by default (#44011, #44826). */
   directionBadge: boolean;
   /** Execution-machine / host name capsule (`data-execution-machine`), hidden by default on Web (#40229). */
   machineBadge: boolean;
@@ -35,14 +35,23 @@ export type SidebarRowDisplayPrefs = {
 
 export const DEFAULT_ROW_DISPLAY: SidebarRowDisplayPrefs = Object.freeze({
   todoTag: true,
-  directionBadge: true,
+  directionBadge: false,
   machineBadge: false,
-  originMark: true,
+  originMark: false,
   timestamp: true,
   secondaryHints: true,
 });
 
 const ROW_KEYS = Object.keys(DEFAULT_ROW_DISPLAY) as SidebarRowDisplayKey[];
+
+/** Nothing held back by this browser: what a surface passes when the hub alone decides. */
+export const UNMASKED_ROW_DISPLAY: SidebarRowDisplayPrefs = Object.freeze({
+  todoTag: true, directionBadge: true, machineBadge: true, originMark: true, timestamp: true, secondaryHints: true,
+});
+
+/** How many details that show by default this browser hides. */
+export const maskedRowDetailCount = (prefs: SidebarRowDisplayPrefs): number =>
+  ROW_KEYS.filter((key) => DEFAULT_ROW_DISPLAY[key] && !prefs[key]).length;
 
 /** Navigation keys locked in the sidebar / More list. Empty since #44362: Settings stays reachable via AssistantSwitcherMenu, ⌘,/⌘K, and PhoneTabBar. */
 export const PROTECTED_NAV_PAGES: ReadonlySet<string> = new Set([]);

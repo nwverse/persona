@@ -290,9 +290,11 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     var space: String?
     /// Why an open plan waits and which tasks have a useful trust rule to remember (#17853); nil from an older hub.
     var start: PlanStartView?
+    /// The manager whose plan this is on a multi-manager hub; stamped from the feed owner or event envelope when absent.
+    var manager: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, conversation, tasks, state, suggestion, space, start
+        case id, conversation, tasks, state, suggestion, space, start, manager
         case createdAt = "created_at", updatedAt = "updated_at"
     }
 
@@ -504,12 +506,30 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     var todoWriteSeq: UInt64?
     var body: JSONValue?
     /// Item ID this feed entry is attributed after when projected inside a historical branch (`after_item_id`, #18238).
+    /// Also the U7 causal anchor: the transcript item after which the card renders (`docs/protocol/protocol.md`,
+    /// "Chat feed causal anchors").
     var afterItemID: String? = nil
+    /// Optional U7 causal turn identity (`turn_id`); nil from older hubs and legacy rows.
+    var turnID: String? = nil
+    /// Optional U7 positive per-conversation feed causal sequence (`causal_seq`); nil for legacy rows.
+    var causalSeq: Int? = nil
+    /// Optional U7 positive causal generation of the conversation that wrote the card (`causal_epoch`).
+    var causalEpoch: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, conversation, at, kind, ref, body
         case todoWriteSeq = "todo_write_seq"
         case afterItemID = "after_item_id"
+        case turnID = "turn_id", causalSeq = "causal_seq", causalEpoch = "causal_epoch"
+    }
+
+    /// Whether the hub supplied any optional U7 causal field on this card (older hubs omit all of them).
+    var hasCausalFields: Bool {
+        if let afterItemID, !afterItemID.isEmpty { return true }
+        if let turnID, !turnID.isEmpty { return true }
+        if let causalSeq, causalSeq > 0 { return true }
+        if let causalEpoch, causalEpoch > 0 { return true }
+        return false
     }
 
     /// A plan card carries the plan in its body: drawn even when the `task_plan` event for it was missed or raced.
@@ -1955,12 +1975,14 @@ nonisolated struct DockAgent: Hashable, Identifiable, Sendable {
     var todoID: String?
     var activity: AssistantTrayActivity
     var backgroundWaiting: Bool
+    /// The manager whose session this is on a multi-manager hub; nil for unstamped/default items.
+    var manager: String? = nil
 
     var id: SessionKey { key }
     var isWaiting: Bool { state == .needsYou }
 
     init(key: SessionKey, title: String, state: AgentState, since: Date? = nil, todoID: String? = nil,
-         activity: AssistantTrayActivity = .init(), backgroundWaiting: Bool = false) {
+         activity: AssistantTrayActivity = .init(), backgroundWaiting: Bool = false, manager: String? = nil) {
         self.key = key
         self.title = title
         self.state = state
@@ -1968,6 +1990,7 @@ nonisolated struct DockAgent: Hashable, Identifiable, Sendable {
         self.todoID = todoID
         self.activity = activity
         self.backgroundWaiting = backgroundWaiting
+        self.manager = manager
     }
 
     /// The agents going on in a session list (Persona's own conversations are not agents): waiting for the user
@@ -1984,7 +2007,8 @@ nonisolated struct DockAgent: Hashable, Identifiable, Sendable {
         }
         return going
             .map { DockAgent(key: $0.key, title: $0.displayTitle, state: $0.state, since: $0.stateSince, todoID: $0.todo?.id,
-                             activity: AssistantTrayActivity(sessions: [$0]), backgroundWaiting: $0.waitsToBeWoken) }
+                             activity: AssistantTrayActivity(sessions: [$0]), backgroundWaiting: $0.waitsToBeWoken,
+                             manager: $0.manager) }
             .sorted { a, b in
                 if a.state.priority != b.state.priority { return a.state.priority < b.state.priority }
                 if a.since != b.since { return (a.since ?? .distantPast) > (b.since ?? .distantPast) }
@@ -2194,6 +2218,8 @@ nonisolated extension APIClient {
         /// nil: legacy hub; empty: the frozen recovery window is complete.
         var nextCursor: String?
         var clearFloorAt: Date?
+        /// Exclusive lower bound of the conversation's clear floor (`clear_floor_seq`); nil when no clear floor is active.
+        var clearFloorSeq: Int?
         /// Authoritative per-entry display metadata returned when `timeline_meta=1` is requested.
         var timelineEntries: [TimelineEntryMeta]?
         /// The conversation's live task cards (full set on every read; nil on an older hub).
@@ -2202,6 +2228,7 @@ nonisolated extension APIClient {
         enum CodingKeys: String, CodingKey {
             case items, plans, views
             case nextCursor = "next_cursor", clearFloorAt = "clear_floor_at"
+            case clearFloorSeq = "clear_floor_seq"
             case viewActions = "view_actions"
             case viewBlocks = "view_blocks"
             case timelineEntries = "timeline_entries"

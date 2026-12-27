@@ -451,6 +451,7 @@ func TestSessionOperationBranchesOnlyShrink(t *testing.T) {
 	// Nothing loaded here imports the root, and it takes the longest: it is checked once, below.
 	root := listed[nodePackage]
 	delete(listed, nodePackage)
+	// checkFiles parses the syntax itself; the shared cache only supplies types here.
 	imp, err := sourceTypes.load(listed, map[string]bool{})
 	if err != nil {
 		t.Fatal(err)
