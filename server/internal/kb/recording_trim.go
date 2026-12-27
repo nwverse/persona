@@ -2,6 +2,8 @@ package kb
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"os"
 	"slices"
@@ -27,6 +29,10 @@ import (
 var trimKept = []string{"meta.json", "minutes.json", "minutes.md", meetingFile, photosFile, photosText, artifactsFile, artifactsText, photosDir,
 	kbdocAssetManifestName, kbdocAssetBlobDir, recapFile,
 	recapMarkdown}
+
+// errCitesUnread: which images the minutes of a trimmed recording cite cannot be told now, so every image stays until a
+// later pass can. Everything else of the trim is done.
+var errCitesUnread = errors.New("the images its minutes cite cannot be told, all stay for now")
 
 // ErrTranscriptExpired: the recording was trimmed; there is no transcript left to make minutes of.
 var ErrTranscriptExpired = recordingwire.ErrTranscriptExpired
@@ -115,6 +121,9 @@ func (s *Store) trimRecording(r *Recording, now time.Time) (changed, photos, art
 	}
 	if changed {
 		syncRecordingDir(dir)
+	}
+	if unread != nil {
+		unread = fmt.Errorf("%w: %w", errCitesUnread, unread)
 	}
 	return changed, photos, artifacts, unread
 }

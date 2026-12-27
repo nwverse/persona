@@ -128,6 +128,52 @@ func TestATrimThatCannotReadTheCitesKeepsTheImages(t *testing.T) {
 	}
 }
 
+// What was said goes with the transcript although it cannot be told which images the minutes cite: Persona's own words in
+// meeting.json too. The index and the clients hear of it once, and only the images wait for a later pass.
+func TestATrimThatCannotReadTheCitesClearsWhatWasSaid(t *testing.T) {
+	const id = "55555555-5555-4555-8555-555555555555"
+	start := time.Now().Add(-time.Hour)
+	for _, file := range []string{photosFile, artifactsFile} {
+		t.Run(file, func(t *testing.T) {
+			e, docs := assetMeeting(t, id, start)
+			if _, err := docs.UpdateBook(t.Context(), id, kbdoc.BookPatch{Book: kbdoc.BookMeeting, Data: []byte(
+				`{"transcription":{"mode":"hub","state":"final","timeline":{"speaking":[{"start":1,"end":2,"text":"SECRET"}]}}}`)}); err != nil {
+				t.Fatal(err)
+			}
+			said := func() bool {
+				t.Helper()
+				raw, err := os.ReadFile(e.Store.path(KindRecording, id, meetingFile))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return strings.Contains(string(raw), "SECRET")
+			}
+			if !said() {
+				t.Fatal("the fixture has no words in meeting.json")
+			}
+			indexed, told := 0, []string{}
+			e.Index = func(string, string, string, Tagging, string, time.Time) { indexed++ }
+			e.Changed = func(c Change) { told = append(told, c.What) }
+			e.ObserveChanges()
+			if err := os.WriteFile(e.Store.path(KindRecording, id, file), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				e.PruneRecordings(start.AddDate(0, 0, 30))
+			}
+			if said() {
+				t.Error("what Persona said is still in meeting.json")
+			}
+			if messages := slices.DeleteFunc(slices.Clone(told), func(w string) bool { return w != "messages" }); indexed != 1 || len(messages) != 1 {
+				t.Errorf("indexed %d times, told %q, want once", indexed, told)
+			}
+			if _, files := photosWithImage(t, e, id); files != 3 {
+				t.Errorf("%d image files left, want all 3", files)
+			}
+		})
+	}
+}
+
 // withoutPhoto2 is the change of the photos book that deletes photo 2.
 func withoutPhoto2(t *testing.T, docs *KBDoc, id string) kbdoc.BookPatch {
 	t.Helper()
@@ -148,15 +194,29 @@ func withoutPhoto2(t *testing.T, docs *KBDoc, id string) kbdoc.BookPatch {
 	return kbdoc.BookPatch{Book: kbdoc.BookPhotos, Revision: current.Revision, Data: raw}
 }
 
-// A photo the owner deletes leaves no image behind; the others stay.
+// A photo the owner deletes leaves no image behind, whichever way the change comes; the others stay.
 func TestADeletedPhotosImageGoes(t *testing.T) {
 	const id = "22222222-2222-4222-8222-222222222222"
-	e, docs := assetMeeting(t, id, time.Now().Add(-time.Hour))
-	if _, err := docs.UpdateBook(t.Context(), id, withoutPhoto2(t, docs, id)); err != nil {
-		t.Fatal(err)
-	}
-	if have, files := photosWithImage(t, e, id); !slices.Equal(have, []int{1, 3}) || files != 2 {
-		t.Errorf("images of %v in %d files, want those of 1 and 3", have, files)
+	for name, change := range map[string]func(e *Engine, docs *KBDoc, p kbdoc.BookPatch) error{
+		"the book": func(_ *Engine, docs *KBDoc, p kbdoc.BookPatch) error {
+			_, err := docs.UpdateBook(t.Context(), id, p)
+			return err
+		},
+		"a group of changes": func(e *Engine, docs *KBDoc, p kbdoc.BookPatch) error {
+			r, _ := e.Store.Recording(id)
+			_, err := docs.CommitDomain(t.Context(), kbdoc.Commit{DomainID: id, BaseRevision: kbdocToken(r), IdempotencyKey: "k", ReplaceBooks: []kbdoc.BookPatch{p}})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, docs := assetMeeting(t, id, time.Now().Add(-time.Hour))
+			if err := change(e, docs, withoutPhoto2(t, docs, id)); err != nil {
+				t.Fatal(err)
+			}
+			if have, files := photosWithImage(t, e, id); !slices.Equal(have, []int{1, 3}) || files != 2 {
+				t.Errorf("images of %v in %d files, want those of 1 and 3", have, files)
+			}
+		})
 	}
 }
 
