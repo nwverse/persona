@@ -54,6 +54,7 @@ type BuildDeps interface {
 	OmpKnownFile(id string) string
 	LocalInvocation(program string, q func(string) string) string
 	CodexLauncher(name string, q func(string) string) string
+	CodexReadonlyFlags(spec Launch, q func(string) string) string
 	CodexTaskFlags(text string, q func(string) string) string
 	WorkAgent(kind string) (name, program string, ok bool)
 	WorkAgentCommand(launcher, program, model, effort, mode string) string
@@ -236,6 +237,7 @@ func AgentResumeArgv(d BuildDeps, spec Launch, id string) (argv []string, ok boo
 	return ResumeArgv(d, func(q func(string) string) string {
 		if kind == "codex" {
 			return d.LocalInvocation(d.Bin(), q) + " codex-start --herdr-resume " +
+				d.CodexReadonlyFlags(spec, q) +
 				d.CodexLauncher(spec.Launcher, q) + d.CodexTaskFlags(spec.TaskInstructions, q) + " resume " + id
 		}
 		if _, program, ok := d.WorkAgent(kind); ok {

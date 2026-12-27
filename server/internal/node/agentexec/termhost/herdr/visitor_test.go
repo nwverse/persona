@@ -50,6 +50,7 @@ func (stubVisitorBuildDeps) LocalInvocation(program string, q func(string) strin
 	return q(program)
 }
 func (stubVisitorBuildDeps) CodexLauncher(name string, q func(string) string) string { return q(name) }
+func (stubVisitorBuildDeps) CodexReadonlyFlags(Launch, func(string) string) string   { return "" }
 func (stubVisitorBuildDeps) CodexTaskFlags(string, func(string) string) string       { return "" }
 func (stubVisitorBuildDeps) WorkAgent(string) (string, string, bool)                 { return "", "", false }
 func (stubVisitorBuildDeps) WorkAgentCommand(string, string, string, string, string) string {
