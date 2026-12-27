@@ -43,6 +43,7 @@ func (w *sessionsWakeWritePort) PhysicalSameMachine(a, b string) bool          {
 func (w *sessionsWakeWritePort) DeviceLayer() ports.Devices                    { return w.devs }
 func (w *sessionsWakeWritePort) SetSessions(string, []proto.Session)           { w.setSessions++ }
 func (w *sessionsWakeWritePort) HistoryWake()                                  { w.historyWakes++ }
+func (w *sessionsWakeWritePort) InOrder(fn func())                             { fn() }
 
 func TestSessionsChangedSkipsDirectHistoryWakeWhenNoSwitchPending(t *testing.T) {
 	base := platformtest.NewBase(t)

@@ -65,50 +65,16 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		if s.w.DeviceLayer() == nil {
 			return s.w.NodeEvent(machine, event, raw)
 		}
+		// The invalidation is in-memory and must be visible before the next reader; the index read and the
+		// projection below can wait on the database and node calls. Run them on the ordered InOrder queue:
+		// this event is handled on the device worker, whose stallWait closes the node connection when the
+		// projection holds it (#node-event-stall). At most one projection per machine waits, and it reads the
+		// newest device list when it runs, so a burst of whole lists only projects the newest.
 		s.logical.index.InvalidateCoalesced()
 		s.logical.projCache.Invalidate()
-		rows, index, err := s.ReadLogicalIndex(false, true)
-		if err != nil {
-			return false
-		}
-		hasPendingLogical := false
-		roots := map[string]bool{machine: true}
-		for _, c := range rows {
-			for _, seg := range c.Segments {
-				if s.w.PhysicalSameMachine(seg.MachineID, machine) {
-					roots[c.MachineID] = true
-					if c.Switch != nil || seg.ClosePending {
-						hasPendingLogical = true
-					}
-				}
-			}
-		}
-		// Project all affected roots from the same snapshot as the alias lookup.
-		sessions := s.w.DeviceLayer().Sessions
-		if d, ok := s.w.DeviceLayer().(*LogicalDevices); ok {
-			sessions = func(root string) ([]proto.Session, bool) {
-				list, known, _, _ := d.projectSessions(nil, root, rows, index, nil)
-				return list, known
-			}
-		}
-		delivered := false
-		type nodeSessionsSetter interface {
-			SetSessionsFromNode(machine string, list []proto.Session)
-		}
-		for root := range roots {
-			if list, known := sessions(root); known {
-				delivered = true
-				s.settleReplyMarks(root, list)
-				if setter, ok := s.w.(nodeSessionsSetter); ok && len(roots) == 1 && s.w.PhysicalSameMachine(root, machine) {
-					setter.SetSessionsFromNode(root, list)
-				} else {
-					s.w.SetSessions(root, list)
-				}
-			}
-		}
-		if hasPendingLogical || !delivered {
-			s.w.HistoryWake()
-		}
+		s.sessionLists.Put(machine, struct{}{}, s.w.InOrder, func(struct{}) {
+			s.projectSessionLists(machine)
+		})
 		return false
 	}
 	if event == "sessions.revs" {
@@ -199,6 +165,57 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		s.host.Hub().Tell(devicewire.EventNode, devicewire.NodeEvent{MachineID: c.MachineID, Event: event, Params: projected})
 	}
 	return false
+}
+
+// projectSessionLists projects the machine's current device list (and every logical root sharing a segment on it)
+// after a sessions.changed event. It runs on the ordered InOrder queue, off the device event worker.
+func (s *Component) projectSessionLists(machine string) {
+	// The projection runs later on the ordered queue; the device layer may be gone by then.
+	if s.w.DeviceLayer() == nil {
+		return
+	}
+	rows, index, err := s.ReadLogicalIndex(false, true)
+	if err != nil {
+		return
+	}
+	hasPendingLogical := false
+	roots := map[string]bool{machine: true}
+	for _, c := range rows {
+		for _, seg := range c.Segments {
+			if s.w.PhysicalSameMachine(seg.MachineID, machine) {
+				roots[c.MachineID] = true
+				if c.Switch != nil || seg.ClosePending {
+					hasPendingLogical = true
+				}
+			}
+		}
+	}
+	// Project all affected roots from the same snapshot as the alias lookup.
+	sessions := s.w.DeviceLayer().Sessions
+	if d, ok := s.w.DeviceLayer().(*LogicalDevices); ok {
+		sessions = func(root string) ([]proto.Session, bool) {
+			list, known, _, _ := d.projectSessions(nil, root, rows, index, nil)
+			return list, known
+		}
+	}
+	delivered := false
+	type nodeSessionsSetter interface {
+		SetSessionsFromNode(machine string, list []proto.Session)
+	}
+	for root := range roots {
+		if list, known := sessions(root); known {
+			delivered = true
+			s.settleReplyMarks(root, list)
+			if setter, ok := s.w.(nodeSessionsSetter); ok && len(roots) == 1 && s.w.PhysicalSameMachine(root, machine) {
+				setter.SetSessionsFromNode(root, list)
+			} else {
+				s.w.SetSessions(root, list)
+			}
+		}
+	}
+	if hasPendingLogical || !delivered {
+		s.w.HistoryWake()
+	}
 }
 
 func (c *Component) LogicalEmit(machine, event string, value any) {
