@@ -16,8 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -552,8 +554,8 @@ type assistantPrepareState struct {
 	// said them (assistant.prepare categories): its processes' PERSONA_CATEGORIES when categoriesKnown is true.
 	categories      string
 	categoriesKnown bool
-	// guidedReference is set only by a manager preparing slim guided instructions.
-	guidedReference string
+	// guidedReference is set only when slim guided instructions are active; supervisionReference always holds the latest main reference.
+	guidedReference, supervisionReference string
 	// direct: the manager's direct prompt profile for this directory (assistant.prepare prompt_profile, direct_prompt.go).
 	direct bool
 }
@@ -1078,6 +1080,41 @@ func (n *Node) verifiedCodexPaneCaller(ctx context.Context, line []int, reqPane,
 			return id
 		}
 	}
+	// HiShell denies other processes' environ. Classic herdr may report only
+	// the shell PID (tty_nr is zero), even with Codex running in the pane.
+	if osproc.IsHarmonyOS() && n.hosts != nil {
+		lookup, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return n.harmonyCodexCaller(reqPane, thread, claimed, func(pane string) bool {
+			h, ref, err := n.paneHost(pane)
+			classic, ok := h.(*herdrHost)
+			if err != nil || !ok {
+				return false
+			}
+			return classic.MatchesShellLineage(lookup, ref.ID, line, nodeLineage(), agentExecutableOnDisk("codex"), processExecPath)
+		})
+	}
+	return ""
+}
+
+// Restrict the fallback to a live Codex binding, never a cached pane, and
+// check again after the herdr RPC in case the pane changed hands.
+func (n *Node) harmonyCodexCaller(reqPane, thread, claimed string, verify func(string) bool) string {
+	for _, pane := range n.livePanes() {
+		if reqPane != "" && pane != reqPane {
+			continue
+		}
+		id := n.sessionOfPane(pane)
+		if id == "" || (claimed != "" && claimed != id) || !n.codexSessionMatchesThread(id, thread) || n.isAssistantSession(id) {
+			continue
+		}
+		n.mu.Lock()
+		codex := n.agents[id].Agent == "codex"
+		n.mu.Unlock()
+		if codex && verify(pane) && n.sessionOfPane(pane) == id {
+			return id
+		}
+	}
 	return ""
 }
 
@@ -1263,7 +1300,7 @@ func (n *Node) syncAssistantSkills(cwd string) error {
 			syncErr = errors.Join(syncErr, err)
 		}
 	}
-	n.writeCLIs(cwd, n.connectorCLIs(cwd))
+	nodeassistant.WriteCLIs(n.assistantBin(cwd), n.bin, n.connectorCLIs(cwd))
 	return syncErr
 }
 
@@ -1283,40 +1320,4 @@ func (n *Node) assistantBin(cwd string) string {
 		return filepath.Join(n.dir, "assistant-bin")
 	}
 	return filepath.Join(n.dir, "assistant-bins", fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
-}
-
-// cliMark is in every command line the node writes on the assistant's PATH: one it wrote and no longer has a
-// connector for goes, other files there (a plugin's gate commands) stay.
-const cliMark = "# a connector's command line, on the assistant's PATH while it is signed in (node/clicall.go)"
-
-// writeCLIs puts the signed-in connectors' command lines on the assistant's PATH (personad tool --cli <id>) and takes
-// away those whose connector is not, and the built-in Telegram's tg (personad tg) it wrote before Telegram became an
-// extension (#1704).
-func (n *Node) writeCLIs(cwd string, clis map[string]string) {
-	bin := n.assistantBin(cwd)
-	want := map[string]string{}
-	for name, id := range clis {
-		want[name] = "#!/bin/sh\n" + cliMark + "\nexec " + shellQuote(n.bin) + " tool --cli " + shellQuote(id) + " \"$@\"\n"
-	}
-	entries, _ := os.ReadDir(bin)
-	for _, e := range entries {
-		if _, keep := want[e.Name()]; keep {
-			continue
-		}
-		p := filepath.Join(bin, e.Name())
-		if b, err := os.ReadFile(p); err == nil && (strings.Contains(string(b), cliMark) || strings.Contains(string(b), "Telegram through the hub")) {
-			_ = os.Remove(p)
-		}
-	}
-	if len(want) == 0 {
-		return
-	}
-	_ = os.MkdirAll(bin, 0o755)
-	for name, wrapper := range want {
-		p := filepath.Join(bin, name)
-		if cur, err := os.ReadFile(p); err == nil && string(cur) == wrapper {
-			continue
-		}
-		_ = os.WriteFile(p, []byte(wrapper), 0o755)
-	}
 }

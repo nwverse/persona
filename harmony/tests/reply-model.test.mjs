@@ -20,7 +20,7 @@ test('the composer keeps the requested id, even after a gateway answers with ano
   assert.equal(sessionDisplayModel({model:'old'}), 'old');
 });
 
-import {catalogModelName, modelDisplayName, modelContextSize, sameModelId} from '../entry/src/main/ets/core/ModelDisplay.ts';
+import {catalogModelName, modelCompactDisplayName, modelDisplayName, modelContextSize, sameModelId} from '../entry/src/main/ets/core/ModelDisplay.ts';
 
 test('shared display, context and equivalence fixture', () => {
   for (const [id, name, size] of fixture.display) {
@@ -30,6 +30,10 @@ test('shared display, context and equivalence fixture', () => {
   for (const [a, b, same] of fixture.same) {
     assert.equal(sameModelId(a, b), same, a + ' / ' + b);
     assert.equal(sameModelId(b, a), same, b + ' / ' + a);
+  }
+  assert.ok(Array.isArray(fixture.compact) && fixture.compact.length > 0);
+  for (const [input, compact] of fixture.compact) {
+    assert.equal(modelCompactDisplayName(input), compact, input);
   }
   assert.equal(catalogModelName('gateway/model-a', 'Custom name (200K context)'), 'Custom name');
   assert.equal(catalogModelName('gateway/gpt-5.5', 'gpt-5.5'), 'GPT-5.5');
@@ -182,6 +186,23 @@ test('a stable row can change from a switch to a mismatch and back without stale
   assert.deepEqual([switched,rerouted,ordinary].map(v=>[v.rows[1].id,v.labels[0].switched,v.labels[0].mismatch]),
     [['visible-u1',true,false],['visible-u1',false,true],['visible-u1',false,false]]);
 });
+
+test('configured reported_models suppresses alias false positives while keeping real downgrades and model_switch isolation (#43195)',()=>{
+  const alias='gateway/team-model-alpha-cc', alias1m='gateway/team-model-alpha-cc[1m]', beta='gateway/team-model-beta-cc';
+  const alpha='model-alpha-20261118', downgrade='model-beta-20261118';
+  const session={requested_model:alias1m,reported_models:{[alias]:alpha}};
+  const matched=render([ask(1),say(2,alpha)],session);
+  assert.equal(matched.labels[0].mismatch,false);
+  assert.equal(matched.labels[0].answered,alpha);
+  assert.equal(matched.labels[0].picked,alias1m);
+  const downgraded=render([ask(1),say(2,downgrade)],session);
+  assert.equal(downgraded.labels[0].mismatch,true);
+  // After model_switch to another model, alpha's expected mapping must not suppress mismatch on beta.
+  const afterSwitch=render([ask(1),say(2,alpha),sw(3,beta),ask(4),say(5,alpha)],{requested_model:beta,reported_models:{[alias]:alpha}});
+  assert.equal(afterSwitch.labels[1].picked,beta);
+  assert.equal(afterSwitch.labels[1].mismatch,true);
+});
+
 
 test('a supervision request applies only to its reply even if the next answer uses the same model', () => {
   const helium = 'gemini-helium-medium', neon = 'gemini-4-neon-high';

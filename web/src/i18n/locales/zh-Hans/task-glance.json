@@ -39,6 +39,7 @@
   "cancelled": "已取消",
   "who_will": "将由 {who} 来做",
   "who_was": "原计划由 {who} 来做",
+  "who_with_effort": "{target} ({effort})",
   "machine_offline": "{machine}（没连上）",
   "more_agents": "另外 {count} 个 Agent 也在做",
   "checks": "验收",

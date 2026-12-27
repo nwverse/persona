@@ -26,6 +26,7 @@ import type { ChatLine } from "../../lib/turns";
 import type { Session, StatusMarkState } from "../../lib/types";
 import { cx, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { rowLoading } from "../../ui/row-loading";
 import { StatusMark } from "../../ui/StatusMark";
 import { ROLE_ACTIVITY_CHIP, ROLE_ACTIVITY_ROW, ROLE_ACTIVITY_SURFACE, RoleActivityContent } from "../chat/CollaborationHeader";
 import { t } from "../../i18n";
@@ -440,9 +441,9 @@ export interface GroupAssistantOptions {
   /** Live to-do rows used to verify a dispatched task/plan's real-time terminal settlement. Without them a dispatched
    *  strip cannot be proven settled and stays fail-visible (#36137). */
   todos?: readonly Todo[];
-  /** Ids anchoring a failed outbox bubble before them (`outbox.placeFailed` `before` keys). A fold run must not extend
-   *  across such an anchor, or the bubble is rendered before an earlier member and time order breaks. Applied to every
-   *  fold kind, not just reviews. */
+  /** Ids anchoring a failed bubble before them (`outbox.placeFailed` / `outbox.placeUndelivered` `before` keys). A
+   *  fold run must not extend across such an anchor, or the bubble is rendered before an earlier member and time order
+   *  breaks. Applied to every fold kind, not just reviews. */
   failedAnchorIds?: ReadonlySet<string>;
   /** Review segment ids that are fail-visible or unconfirmed after the projection cleared their marker (emptyResponse /
    *  cut) or sit next to an error line. They stay standalone with their retry/error affordances. */
@@ -653,7 +654,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
 
 export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedItem[]; renderOther?: (item: FeedItem) => React.ReactNode }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyHandoffFeedRunImpl items={items} renderOther={renderOther} />
     </Suspense>
   );
@@ -661,7 +662,7 @@ export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedIte
 
 export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyInboxForwardGroup items={items} groupKey={items[0]?.id} />
     </Suspense>
   );
@@ -669,7 +670,7 @@ export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
 
 export function InboxForwardFeedLine({ item, title, onOpenTask }: { item: FeedItem; title: string; onOpenTask?: () => void }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyInboxForwardLine item={item} title={title} onOpenTask={onOpenTask} />
     </Suspense>
   );

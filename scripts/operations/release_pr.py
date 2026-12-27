@@ -222,6 +222,7 @@ def next_build(current_build):
 
 
 POLICY_PATH = "server/internal/upgrade/testdata/release-policy.json"
+LEDGER_PATH = "server/internal/upgrade/testdata/release-ledger.json"
 # The last stable release before snapshots. Verified against this tag's proto.go,
 # migration_ledger.go, hub-preflight.json, candidate.go and published latest.json.
 BOOTSTRAP = ("v0.19.0", "9fdd0189e4931a000a808bb9ed9d6662b8710d01")
@@ -238,11 +239,15 @@ def tag_commit(repository, tag):
     return refs.get(tag + "^{}", refs.get(tag))
 
 
-def snapshot(repository, commit, gh="gh"):
+def source_file(repository, commit, path, gh="gh"):
     validate_identity(repository, commit)
-    data = subprocess.check_output([gh, "api", f"repos/{repository}/contents/{POLICY_PATH}?ref={commit}"],
+    data = subprocess.check_output([gh, "api", f"repos/{repository}/contents/{path}?ref={commit}"],
                                    text=True, timeout=60, encoding="utf-8")
     return base64.b64decode(json.loads(data)["content"])
+
+
+def snapshot(repository, commit, gh="gh"):
+    return source_file(repository, commit, POLICY_PATH, gh)
 
 
 def latest_tag(repository, gh="gh"):
@@ -269,6 +274,21 @@ def stable_baseline(repository, gh="gh"):
     else:
         raw = snapshot(repository, commit, gh)
     return tag, commit, raw
+
+
+def check_ledger_baseline(repository, commit, gh="gh"):
+    """Reject a beta whose source would be checked against an outdated stable policy.
+
+    A beta plan has no previous_stable, so ValidateReleaseTransition falls back to the
+    last verified entry of the ledger embedded in the beta's own source commit.
+    """
+    recorded = json.loads(source_file(repository, commit, LEDGER_PATH, gh))["verified"][-1]["tag"]
+    latest = latest_tag(repository, gh)
+    if stable_parts(recorded) < stable_parts(latest):
+        raise ReleaseError(
+            f"the release ledger at {commit} ends at {recorded}, but the latest stable release is {latest}; "
+            f"append every stable release after {recorded} to {LEDGER_PATH} from its tagged commit, merge that to main, "
+            'then cut the beta from a commit that contains it (docs/operations/release.md, "Release-policy ledger gate")')
 
 
 def baseline_record(tag, commit, raw):
@@ -346,6 +366,8 @@ def publication_plan(path, repository, descriptor, build, pr, merge, head, gh="g
         tag, previous, raw = stable_baseline(repository, gh)
         plan["previous_stable"] = baseline_record(tag, previous, raw)
         (path.parent / plan["previous_stable"]["policy"]).write_bytes(raw)
+    else:
+        check_ledger_baseline(repository, commit, gh)
     path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     return plan
 

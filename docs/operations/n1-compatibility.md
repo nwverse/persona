@@ -74,7 +74,8 @@ or trigger created outside the migrations (no server code creates one today).
 
 Not covered: the previous release's full `server/internal/db` test suite against this schema (its test runner creates its own
 database), the running Hub and Managers, or business writes. On a checkout whose Hub still accepts every client, use the opt-in `client-compat` scenario in
-`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks.
+`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks. To rehearse raising
+the client minimum from 2 to 3, use `client-protocol-3` in the same section.
 
 ## 3. Settings shapes
 

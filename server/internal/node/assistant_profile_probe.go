@@ -24,13 +24,8 @@ func (n *Node) keptProbe(ctx context.Context, launcher string, args ...string) (
 			return n.takeProbeValue(probeCtx, launcher, args)
 		},
 	)
-	if err != nil {
-		return Probe{}, err
-	}
-	if p, ok := val.(Probe); ok {
-		return p, nil
-	}
-	return Probe{}, nil
+	p, _ := val.(Probe) // with an error, the partial probe as the probe gave it (a caller reads its Shell)
+	return p, err
 }
 
 func (n *Node) takeProbeValue(ctx context.Context, launcher string, args []string) (any, bool, error) {

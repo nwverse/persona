@@ -381,7 +381,7 @@ func MergeVerifyRework(seats []assistantwire.RolePipelineVerifySeat) ([]string, 
 			add(seat.Role, "verification did not complete")
 		}
 		if summary := strings.TrimSpace(seat.Summary); summary != "" {
-			summaries = append(summaries, fmt.Sprintf("[%s] %s", seat.Role, clipText(summary, 300)))
+			summaries = append(summaries, fmt.Sprintf("[%s] %s", seat.Role, clipText(summary, 500)))
 		}
 	}
 	out := make([]string, 0, len(entries))
@@ -439,7 +439,7 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 	}
 	attempt := assistantwire.RolePipelineAttempt{
 		StageIndex: p.Current, Role: seat.Role, Kind: in.Kind, Round: p.ReworkRounds + 1,
-		Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: in.Verdict, Summary: in.Summary, Findings: in.Findings, At: now,
+		Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: in.Verdict, Summary: in.Summary, Findings: in.Findings, Supervisor: in.Supervisor, At: now,
 	}
 	refuse := func(reason string) (assistantwire.RolePipelineDecision, error) {
 		attempt.Accepted, attempt.Reason = false, reason

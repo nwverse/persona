@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	herdrapi "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // ReadyWait is how long a started server has to answer on its socket.
@@ -74,7 +75,7 @@ var ErrBusy = errors.New("herdr did not answer within its probe timeout (busy or
 // through the login shell when PATH lookup misses.
 type BinaryDeps interface {
 	// LoginShellCommand builds the login-shell probe command for Binary.
-	LoginShellCommand(ctx context.Context, script string) *exec.Cmd
+	LoginShellCommand(ctx context.Context, script string) osproc.OneShot
 	// LocalCommandPath returns the shell snippet that resolves a command path.
 	LocalCommandPath(command string) string
 }
@@ -181,6 +182,14 @@ func Binary(ctx context.Context, bin string, d BinaryDeps) string {
 		}
 		return p
 	}
+	if bin == "herdr" {
+		home, _ := os.UserHomeDir()
+		for _, dir := range osproc.HarmonyToolDirs(home) {
+			if p, err := exec.LookPath(filepath.Join(dir, bin)); err == nil {
+				return p
+			}
+		}
+	}
 	if d == nil {
 		return ""
 	}
@@ -202,7 +211,7 @@ func Binary(ctx context.Context, bin string, d BinaryDeps) string {
 // serverKeep are the environment variables the clean server environment keeps.
 var serverKeep = append([]string{"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
 	"XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME", "HERDR_SOCKET_PATH", "HERDR_SESSION",
-	"HERDR_CONFIG_PATH"},
+	"HERDR_CONFIG_PATH", "HERDR_CLIENT_SOCKET_PATH"},
 	personaHomeNames()...)
 
 // personaHomeNames are the names the data-dir reader uses.

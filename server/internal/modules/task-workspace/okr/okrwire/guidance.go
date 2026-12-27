@@ -157,8 +157,9 @@ type ProposalRequest struct {
 	Draft                 *CycleInput  `json:"draft,omitempty"`
 	NestedCycle           *CycleInput  `json:"cycle,omitempty"`
 	Cycle
-	Metrics []MetricSpec   `json:"metrics,omitempty"`
-	Series  []MetricSeries `json:"series,omitempty"`
+	Metrics     []MetricSpec           `json:"metrics,omitempty"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
 }
 
 // NormalizeKind accepts "type" as an alias for "kind".
@@ -182,7 +183,7 @@ func (r ProposalRequest) NormalizeExpected() (uint64, error) {
 
 // NormalizeDraft merges the flat, "cycle", "draft" and "next_cycle" request shapes.
 func (r ProposalRequest) NormalizeDraft() CycleInput {
-	draft := CycleInput{Cycle: r.Cycle, Metrics: r.Metrics, Series: r.Series}
+	draft := CycleInput{Cycle: r.Cycle, Metrics: r.Metrics, Series: r.Series, Measurement: r.Measurement}
 	if r.NestedCycle != nil {
 		draft = *r.NestedCycle
 	}
@@ -194,6 +195,9 @@ func (r ProposalRequest) NormalizeDraft() CycleInput {
 	}
 	if draft.Series == nil {
 		draft.Series = r.Series
+	}
+	if draft.Measurement == nil {
+		draft.Measurement = r.Measurement
 	}
 	return draft
 }
@@ -385,8 +389,9 @@ type RolloverRequest struct {
 	Next             *CycleInput    `json:"next,omitempty"`
 	NestedCycle      *CycleInput    `json:"cycle,omitempty"`
 	Cycle
-	Metrics []MetricSpec   `json:"metrics,omitempty"`
-	Series  []MetricSeries `json:"series,omitempty"`
+	Metrics     []MetricSpec           `json:"metrics,omitempty"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
 }
 
 // NormalizeNext returns the first supplied next-cycle shape.
@@ -398,8 +403,8 @@ func (r RolloverRequest) NormalizeNext() *CycleInput {
 		return r.Next
 	case r.NestedCycle != nil:
 		return r.NestedCycle
-	case r.Cycle.ID != "" || r.Cycle.Title != "" || len(r.Metrics) > 0 || len(r.Series) > 0:
-		return &CycleInput{Cycle: r.Cycle, Metrics: r.Metrics, Series: r.Series}
+	case r.Cycle.ID != "" || r.Cycle.Title != "" || len(r.Metrics) > 0 || len(r.Series) > 0 || r.Measurement != nil:
+		return &CycleInput{Cycle: r.Cycle, Metrics: r.Metrics, Series: r.Series, Measurement: r.Measurement}
 	default:
 		return nil
 	}

@@ -42,8 +42,8 @@ func TestDefaultTabName(t *testing.T) {
 			t.Errorf("%q was chosen by someone", n)
 		}
 	}
-	if got := uniqueName("fix-login", map[string]bool{"fix-login": true, "fix-login-2": true}); got != "fix-login-3" {
-		t.Errorf("uniqueName = %q", got)
+	if got := agentnaming.UniqueName("fix-login", map[string]bool{"fix-login": true, "fix-login-2": true}); got != "fix-login-3" {
+		t.Errorf("UniqueName = %q", got)
 	}
 }
 
@@ -208,11 +208,14 @@ func TestAgentStartParamsKeepsExplicitPresetModelAndEffort(t *testing.T) {
 
 func TestAgentStartClaudeBypassesPermissions(t *testing.T) {
 	for _, tc := range []struct {
-		name, launcher, listed, agent, want string
+		name, launcher, listed, agent string
+		want                          any
 	}{
 		{"default Claude", "", "claude", "claude", "bypassPermissions"},
 		{"aliased Claude", "cc-grok", "cc-grok", "claude", "bypassPermissions"},
-		{"Codex", "codex", "codex", "codex", ""},
+		{"Codex", "codex", "codex", "codex", nil},
+		{"pi runtime", "pi-web", "pi-web", "pi", proto.ModeBypass},
+		{"pi terminal", "pi", "pi", "pi", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -221,18 +224,17 @@ func TestAgentStartClaudeBypassesPermissions(t *testing.T) {
 			if tc.launcher != "" {
 				input["launcher"] = tc.launcher
 			}
-			args, err := json.Marshal(input)
-			if err != nil {
+			if tc.agent == "pi" {
+				input["permission_mode"] = proto.ModeBypass
+				if tc.launcher == "pi-web" {
+					f.launcherList[0].Source, f.launcherList[0].PermissionModes = "pi-files", proto.PermissionModeSetOf("default", "bypassPermissions")
+				}
+			}
+			if _, err := runToolOn(s, "server", "conv1", "agent_start", input); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.runTool(context.Background(), "server", "conv1", "agent_start", args); err != nil {
-				t.Fatal(err)
-			}
-			if len(f.starts) != 1 {
-				t.Fatalf("starts = %v", f.starts)
-			}
-			if got, _ := f.starts[0]["permission_mode"].(string); got != tc.want {
-				t.Fatalf("permission_mode = %q, want %q; start = %v", got, tc.want, f.starts[0])
+			if starts := startsOf(f); len(starts) != 1 || starts[0]["permission_mode"] != tc.want {
+				t.Fatalf("want %s in mode %v; starts = %v", tc.listed, tc.want, starts)
 			}
 		})
 	}

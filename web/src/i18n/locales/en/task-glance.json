@@ -39,6 +39,7 @@
   "cancelled": "Cancelled",
   "who_will": "Will be done by {who}",
   "who_was": "Was to be done by {who}",
+  "who_with_effort": "{target} ({effort})",
   "machine_offline": "{machine} (not connected)",
   "more_agents": "{count} more Agents on it",
   "checks": "Checks",

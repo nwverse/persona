@@ -1102,6 +1102,24 @@ class GroupRoutingTest {
         assertEquals(2, merged.counts.paneSource["feishu"])
         assertEquals(3, merged.counts.agentIntroducedUnread)
         assertEquals(3, merged.machineCounts.agentIntroducedUnread)
+        assertNull(merged.counts.botHomes)
+        assertNull(merged.machineCounts.botHomes)
+
+        val homeWithBots = home.copy(
+            counts = home.counts.copy(botHomes = SessionListCounts(total = 2, machine = mapOf("macbook" to 2), state = mapOf("working" to 1, "needs_you" to 1), paneSource = mapOf("terminal" to 2))),
+            machineCounts = home.machineCounts.copy(botHomes = SessionListCounts(total = 2, machine = mapOf("macbook" to 2))),
+        )
+        val workWithBots = work.copy(
+            counts = work.counts.copy(botHomes = SessionListCounts(total = 1, machine = mapOf("studio~g0a1b2c3d" to 1), state = mapOf("working" to 1))),
+            machineCounts = work.machineCounts.copy(botHomes = SessionListCounts(total = 1, machine = mapOf("studio~g0a1b2c3d" to 1))),
+        )
+        val mergedBots = mergeSessionListStatuses(listOf(homeWithBots, workWithBots))
+        val bh = requireNotNull(mergedBots.counts.botHomes)
+        assertEquals(3, bh.total)
+        assertEquals(mapOf("macbook" to 2, "studio~g0a1b2c3d" to 1), bh.machine)
+        assertEquals(mapOf("working" to 2, "needs_you" to 1), bh.state)
+        assertEquals(mapOf("terminal" to 2), bh.paneSource)
+        assertEquals(mapOf("macbook" to 2, "studio~g0a1b2c3d" to 1), mergedBots.machineCounts.botHomes?.machine)
     }
 }
 

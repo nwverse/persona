@@ -262,18 +262,19 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
-	if base == "" {
+	if base != "" && bgMachine == "" && cfgMachine == "" { // the assistant's computer can come from the manager's defaults alone
+		cfg := s.settings(ctx)
+		bgMachine, cfgMachine, mainID = cfg.BackgroundSupervisorMachineID, cfg.MachineID, cmp.Or(mainID, cfg.Main)
+	}
+	return s.backgroundMatchOf(ctx, machine, base, cmp.Or(bgMachine, cfgMachine), mainID)
+}
+
+// backgroundMatchOf is backgroundMatcher for the background base, route machine and main conversation the caller read.
+func (s *Service) backgroundMatchOf(ctx context.Context, machine, base, routeMachine, mainID string) backgroundMatch {
+	if machine == "" || base == "" {
 		return backgroundMatch{}
 	}
-	if cfgMachine == "" && bgMachine == "" {
-		cfg := s.settings(ctx)
-		bgMachine = cfg.BackgroundSupervisorMachineID
-		cfgMachine = cfg.MachineID
-		if mainID == "" {
-			mainID = cfg.Main
-		}
-	}
-	authorized := s.sameMachine(machine, cmp.Or(bgMachine, cfgMachine))
+	authorized := s.sameMachine(machine, routeMachine)
 	if !authorized {
 		s.origins.mu.Lock()
 		if s.originsLocked(ctx) {

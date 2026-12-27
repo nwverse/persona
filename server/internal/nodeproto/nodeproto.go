@@ -627,3 +627,8 @@ func ValidReportOpID(id string) bool {
 	}
 	return true
 }
+
+// NotifyFirstTry: the manager (ManagerFeatures) knows a notification's `spool_live`, the first try of one that its node
+// may send again (#42030), and passes it on without asking its database whether it is a repeat. To a manager that does
+// not announce it, a node sends a first try without an id, as before.
+const NotifyFirstTry = "notify_first_try_v1"

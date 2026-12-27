@@ -80,7 +80,7 @@ func scanInternalTemp(t *testing.T, tree fs.FS) []string {
 		// ownership. Reusing one of their IDs elsewhere grants no exemption.
 		if dir == modulesDir+"/"+id {
 			switch id {
-			case "task-workspace", "execution-pools", "health", "captures", "phone-extra", "screen-share", "engines-extra", "office", "computer-use":
+			case "task-workspace", "execution-pools", "captures", "phone-extra", "screen-share", "engines-extra", "office", "computer-use":
 				continue
 			}
 		}
@@ -100,7 +100,7 @@ func (Module) Register(api.Host) error { return nil }`
 		name, dir, id, added string
 	}{
 		{"new module", "weather", "weather", "weather internal/modules/weather"},
-		{"changed ID", "voice", "health", "health internal/modules/voice"},
+		{"changed ID", "voice", "captures", "captures internal/modules/voice"},
 		{"alias", "voice-copy", "voice", "voice internal/modules/voice-copy"},
 		{"nested", "voice/other", "voice", "voice internal/modules/voice/other"},
 	} {
@@ -118,9 +118,9 @@ func (Module) Register(api.Host) error { return nil }`
 	}
 	t.Run("retired", func(t *testing.T) {
 		got := scanInternalTemp(t, fstest.MapFS{
-			"internal/modules/health/module.json": {Data: []byte(`{"id":"health"}`)},
-			"internal/modules/health/module.go":   {Data: []byte(implementation)},
-			"internal/modules/health/other.go":    {Data: []byte(strings.Replace(implementation, "modapi", "other", 1))},
+			"internal/modules/captures/module.json": {Data: []byte(`{"id":"captures"}`)},
+			"internal/modules/captures/module.go":   {Data: []byte(implementation)},
+			"internal/modules/captures/other.go":    {Data: []byte(strings.Replace(implementation, "modapi", "other", 1))},
 		})
 		if stale := missing([]string{voice}, got); !slices.Equal(stale, []string{voice}) || len(got) != 0 {
 			t.Fatalf("remaining implementations %q, stale entries %q", got, stale)

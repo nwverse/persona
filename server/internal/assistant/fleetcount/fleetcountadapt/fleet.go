@@ -146,8 +146,11 @@ func Agent(s *proto.Session, muted bool, at int) outcome.Of[fleetcount.Agent, fa
 			since = opt.Some(at)
 		}
 		role, lineage, muting := fleetcount.RoleWorker(), fleetcount.LineageRoot(), fleetcount.MutingHeard()
-		if s.Assistant {
+		switch {
+		case s.Assistant:
 			role = fleetcount.RoleAssistant()
+		case s.IsBotHome():
+			role = fleetcount.RoleBotHome()
 		}
 		if s.IsSubtask() {
 			lineage = fleetcount.LineageSubtask()

@@ -95,6 +95,7 @@ func (v *benchFCTally) VisitCard(slot.Slot, fleetcount.Why)                   { 
 func (v *benchFCTally) VisitAgentByCard(slot.Slot, slot.Slot, fleetcount.Why) { v.rows++ }
 func (v *benchFCTally) VisitCardUnder(slot.Slot)                              { v.rows++ }
 func (v *benchFCTally) VisitTotal(fleetcount.RowCount)                        { v.sawTotal = true }
+func (v *benchFCTally) VisitBotHomes(fleetcount.RowCount)                     {}
 
 func benchFCSurface(b *testing.B, on fleetcount.Surface) {
 	b.Helper()

@@ -141,8 +141,8 @@ func ReapIdleHeld(d ReapDeps, id string, p Proc, skipped bool) {
 	runtimeextras.RecordWorkerExit(id, runtimeextras.WorkerExitIdle, now, idleMS, exitDetail)
 	d.LoggerPrintf("assistant %s: worker exit reason=%s idle_ms=%d detail=%s",
 		id[:8], runtimeextras.WorkerExitIdle, idleMS, exitDetail)
-	p.W122Stop()             // idle release preserves the independent cache snapshot
-	d.RememberTasks(id, nil) // let go on purpose: nothing to tell it after a restart
+	p.W122Stop()     // idle release preserves the independent cache snapshot
+	d.ClearTasks(id) // let go on purpose: nothing to tell it after a restart
 }
 
 // compactIdleInput is the /compact user message written to an idle process.
@@ -193,7 +193,7 @@ func CompactIdle(d ReapDeps, p Proc) {
 	command := d.AssistantCompactCommand(id)
 	fresh := d.StateGet(id)
 	if fresh.Discussion() {
-		if fresh.CompactInstructions() == "" || !d.CaptureCompactEvidence(context.Background(), id, fresh) {
+		if !d.CaptureCompactEvidence(context.Background(), id, fresh) {
 			ReapIdleHeld(d, id, p, true)
 			return
 		}

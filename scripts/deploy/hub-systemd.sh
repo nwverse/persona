@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the existing hub unit using the same resolved root as the deployed binary (Linux: systemd user service;
-# Mac: restart the launchd agent that already runs it). personad hub setup (server/internal/hub/setup_service.go)
+# Mac: restart the launchd agent that already runs it). personad hub setup (server/internal/hub/setupservice)
 # writes the same units: keep the two in step.
 #
 # The program the hub's service runs stays the one it runs (docs/server/server.md "Programs"): <root>/bin/persona-hub
@@ -274,7 +274,7 @@ if use_socket:
         '[Unit]', "Description=Persona hub's listening sockets (docs/operations/hub-restart.md)", '', '[Socket]',
         *['ListenStream=' + stream(a) for a in listens],
         # An address-bound listener (personad hub setup binds TLS to the LAN address) comes up even while that
-        # address is gone (DHCP) instead of failing the socket and the plaintext port with it. Same as hub/setup_service.go.
+        # address is gone (DHCP) instead of failing the socket and the plaintext port with it. Same as hub/setupservice.
         'Backlog=4096', 'NoDelay=true', *(['FreeBind=true'] if any(not a.startswith(':') for a in listens) else []),
         'Service=' + unit_name + '.service', '',
         '[Install]', 'WantedBy=sockets.target', '',

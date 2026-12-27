@@ -4,6 +4,12 @@ The history of the rules in `docs/design/DESIGN_SYSTEM.md`: what was decided, wh
 
 ## 2026-12
 
+- **12-26 Only an Agent that an Agent or Persona started is a herdr tab's worker** (#42305, narrows the 11-12 entry of
+  #5180). The pane's position alone made every Agent outside a tab's first pane a worker, so conversations the user had
+  opened side by side in splits were in no list and no count. A tab's worker now also has to be `agent_introduced`
+  (#19545); an Agent opened by hand stays a row of its own. The Team panel, its timing and the lead's rollup are
+  unchanged for the workers that remain. Rejected: a setting to turn the fold off, which leaves the default hiding them.
+  Limit: an Agent started through herdr without that mark is listed too. Where: 3.3, 3.4, 4.8.
 - **12-18 An Agent's plan is a chip in its work summary's header, not a card among the steps** (#35032, option A of
   the mockup review, with its recommended counting, narrow-width and stopped-turn rules): the exchange's plan shows as a
   ring, step / total and the current step after the outermost header's chevron, rides the sticky header while the

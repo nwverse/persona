@@ -107,7 +107,7 @@ func Serve(ctx context.Context, b update.Build) error {
 		Listeners: lns, Binary: binary, Args: []string{"hub", "slot"},
 		RunDir: edgeRunDir(), Control: ControlPath(), Version: b.Version, Logf: logger.Printf,
 		RestoreUpdate: func(build int64, cause error) (string, bool, error) {
-			return restoreUpdateIn(update.Dir(), build, cause)
+			return updateprogram.RestoreEdgeUpdate(update.Dir(), build, cause, log.Printf)
 		},
 		AdmitStart:  func(binary string) (bool, error) { return updateprogram.AdmitEdgeStart(update.Dir(), binary, 0) },
 		AdmitSwitch: func(m hubedge.Msg) error { return updateprogram.AdmitEdgeSwitch(ctx, update.Dir(), m) },
@@ -149,10 +149,6 @@ func ServeExternalEdge(ctx context.Context, b update.Build) error {
 		ExternalSlots: true,
 		Logf:          logger.Printf,
 	})
-}
-
-func restoreUpdateIn(dir string, build int64, cause error) (string, bool, error) {
-	return updateprogram.RestoreEdgeUpdate(dir, build, cause, log.Printf)
 }
 
 // RunSlot verifies a standby before activation and serves until its edge releases it.

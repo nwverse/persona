@@ -319,14 +319,14 @@ func TestProtectionIsEnabledOnlyByBoundAdmission(t *testing.T) {
 	s, f, b := collectionStore(t, okrwire.CycleStatusActive)
 	ticket := bindForTest(t, s, f, b)
 
-	if state, _, err := s.protection(ctx, b.Direction, b.Tenure); err != nil || state != nil {
+	if state, _, err := s.protection(ctx, b.Direction, testScopeTenure); err != nil || state != nil {
 		t.Fatalf("protection before collection = %+v err=%v", state, err)
 	}
 	report := collectionBenchmark(s)
 	if _, err := s.ingestBoundArtifact(ctx, ticket, "occ-1", report); err != nil {
 		t.Fatalf("bound artifact: %v", err)
 	}
-	state, _, err := s.protection(ctx, b.Direction, b.Tenure)
+	state, _, err := s.protection(ctx, b.Direction, testScopeTenure)
 	if err != nil || state == nil || state.Cycle != "cycle" {
 		t.Fatalf("protection after bound ingest = %+v err=%v", state, err)
 	}
@@ -337,7 +337,7 @@ func TestProtectionIsEnabledOnlyByBoundAdmission(t *testing.T) {
 	if err != nil || !got.Replayed {
 		t.Fatalf("bound replay = %+v err=%v", got, err)
 	}
-	_, err = s.recordObservation(ctx, okrObservationRequest(b.Direction, b.Tenure, "cycle", "manual", "head", 3, 1))
+	_, err = s.recordObservation(ctx, okrObservationRequest(b.Direction, testScopeTenure, "cycle", "manual", "head", 3, 1))
 	if !errors.Is(err, errOKRProtected) {
 		t.Fatalf("manual observation after collection err = %v, want protected", err)
 	}

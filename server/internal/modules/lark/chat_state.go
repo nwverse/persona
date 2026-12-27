@@ -106,7 +106,7 @@ type feishuBook struct {
 	ended    map[string]endedCard
 	status   *FeishuStatus
 	statusAt time.Time
-	now      func() time.Time     // the chat's clock (Host.ChatNow)
+	now      func() time.Time     // the chat's clock (Start.ChatNow)
 	pressAt  map[string]time.Time // recent one-shot card presses (the /start card and the start form), for one press one thing (card_actions.go)
 	// line is closed when the last message taken is through (FeishuMessage): the chat's messages are handled one at
 	// a time, in the order they came.
@@ -181,7 +181,7 @@ type feishuTurn struct {
 	prev, done chan struct{}
 	wait       time.Duration
 	since      time.Time        // when it came
-	now        func() time.Time // the chat's clock (Host.ChatNow)
+	now        func() time.Time // the chat's clock (Start.ChatNow)
 	once       sync.Once
 }
 

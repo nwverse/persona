@@ -6,7 +6,8 @@ import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
 import { clickLink, linkHref, prefetchLink } from "../lib/link-more";
-import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef, windowsFilePath } from "../lib/files";
+import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/files";
+import { linkLine } from "../lib/file-links";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
 import { useStore, type State } from "../lib/store";
@@ -18,6 +19,7 @@ import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv } from "./tableCopy";
 import { pinTableScrollbar, SCROLL_BOXES } from "./table-scrollbar";
 import "./table-head.css";
+import "./table-tools.css";
 import { writeRichClipboard } from "./richClipboard";
 import { t } from "../i18n";
 import { Icon, type IconName } from "./icons";
@@ -38,10 +40,10 @@ import { StreamChunk } from "./stream/Chunk";
 import { longMarkdownBlocks, splitChunks, type LongMarkdownBlock } from "./stream/chunks";
 import { codeHighlight, hasLanguageFence, HighlightWanted, useAskHighlight, useBlockHighlight, useHighlight } from "./stream/highlight";
 import { useKatexStyle, useMath } from "./stream/math";
-import { useReplyMotion } from "./stream/motion";
+import { useReplyMotion } from "./stream/reply-motion";
 import { repairStreamingMarkdown } from "./stream/repair";
 import { remarkSoftBreaks, replyBreaks } from "./reply-breaks";
-import { useThrottledText } from "./stream/throttle";
+import { useThrottledText } from "./stream/throttled-text";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
 import { getCompiledMarkdown, getPreparedMarkdown, markdownCache, markdownKey, rememberCompiledMarkdown, rememberPreparedMarkdown } from "./markdown-cache";
@@ -575,14 +577,18 @@ const BODY_CONTROLS = "a, button, input, select, textarea, label, summary, [role
 // A fenced block colors itself once the grammars are in and it is near the viewport (stream/highlight.ts, #2465): its
 // <code> takes rehype-highlight's classes and tokens. Copying takes its text, which highlighting does not change.
 function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: string }) {
+  const label = lang || codeLanguage(children);
   const blockRef = useRef<HTMLDivElement>(null);
   const pre = useRef<HTMLPreElement>(null);
   const code = Array.isArray(children) ? (children.length === 1 ? children[0] : null) : children;
   const lit = useBlockHighlight(pre, isValidElement(code) ? codeClass(code) : undefined, textOf(children));
-  const [wrapped, setWrapped] = useState(false);
+  // Verse starts wrapped; every other fence starts unwrapped. Keep an explicit click separate from that default so a
+  // streaming block whose language arrives after it first mounted ("" → poetry) still adopts the verse default.
+  const verse = label === "poetry" || label === "poem";
+  const [wrappedOverride, setWrapped] = useState<boolean | null>(null);
+  const wrapped = wrappedOverride ?? verse;
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
-  const label = lang || codeLanguage(children);
   // a chat's Put in terminal (ui/code-terminal.ts) on a shell's block, once the reply is written: after Copy and Wrap in
   // the DOM (drawn left of them, so neither moves when it comes), saying what happened under the bar
   const chat = useContext(CodeTerminal);
@@ -646,7 +652,7 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
               title={t("ui-markdown.toggle_wrap")}
               aria-pressed={wrapped}
               data-code-wrap
-              onClick={() => setWrapped((w) => !w)}
+              onClick={() => setWrapped(!wrapped)}
               className={`touch-hit inline-flex min-h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 py-0.5 transition-colors duration-150 ${
                 wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
               }`}
@@ -688,20 +694,21 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
   );
 }
 
-// The same hover button as a code block, on the table's corner. The wrap is only a positioning box: the table
+// The same buttons as on a code block, on the table's corner. The wrap is only a positioning box: the table
 // keeps its width, scroll and margin (styles.css passes the prose edge rule through). The button is out of the
 // table, so a copy does not pick it up as a cell, and it stays put while a wide table scrolls. It is the control's
 // own 24px, not the 44px touch pad: it sits on a cell, and that pad would take the tap meant for a corner link.
 // It never covers header words (audit item 77): the last header cell keeps room for it (styles.css), and it sits on a
 // cap the header row's height and color, so a wide table's header words scrolled under it fade out at the edge
-// instead of running under the button. The cap shows with the button: on hover and on keyboard focus, not on any focus
-// (a button keeps the focus after a click, and the cap would stay over the header with the button taking no clicks).
+// instead of running under the button. The cap shows with the button (table-tools.css): while the mouse is on the header
+// row, on keyboard focus anywhere in the table, and always on a touch screen; not on any focus (a button keeps the focus
+// after a click, and the cap would stay over the header with the button taking no clicks).
 // The first placement is the ResizeObserver's first report (after layout, before paint), not a read in the effect: that
 // read laid out every table's exchange when a long chat opened, the ones skipped off screen too (#2905). A table in a
 // skipped exchange is placed when the exchange is drawn; the button only shows on hover, so it is there before it is seen.
 // The same report says whether the table overflows its column; a wide one in a chat gets a horizontal scrollbar pinned to
 // the chat's bottom edge while its own is below it (table-scrollbar.ts). And it says whether the table is taller than the
-// area it scrolls in: the header row of one that is stays at the top of that area (table-head.css).
+// area it scrolls in: the header row of one that is stays at the top of that area, with the buttons (table-head.css).
 interface TableCapWrite { pin?: () => void; place: () => void }
 /** What each observed element's table reads; one ResizeObserver for every table on the page. Its report reads every
  *  table it names first, then moves the scrollbars, then writes every cap: a long chat's tables were each read after
@@ -795,6 +802,7 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
       return {
         pin: () => pin?.update(wide),
         place: () => {
+          host.toggleAttribute("data-wide-table", wide);
           setStyle(cap, "top", `${top}px`);
           setStyle(cap, "right", `${gap}px`);
           if (height !== undefined) setStyle(cap, "height", `${height}px`);
@@ -816,9 +824,9 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
       pin?.stop();
     };
   }, []);
-  const tableTool = "flex size-6 shrink-0 items-center justify-center rounded-chip bg-surface text-ink-3 shadow-btn pointer-events-none group-hover/table:pointer-events-auto hover:text-ink focus-visible:pointer-events-auto [@media(hover:none)]:pointer-events-auto";
+  const tableTool = "flex size-6 shrink-0 items-center justify-center rounded-chip bg-surface text-ink-3 shadow-btn pointer-events-none hover:text-ink [@media(hover:none)]:pointer-events-auto";
   return (
-    <div ref={wrapRef} className="md-table group/table relative min-w-0 max-w-full">
+    <div ref={wrapRef} className="md-table relative min-w-0 max-w-full">
       <table {...rest} ref={tableRef}>
         {children}
       </table>
@@ -827,8 +835,8 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
         data-table-copy
         className={
           canShare
-            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
-            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
+            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 dark:to-hover [@media(hover:none)]:opacity-100"
+            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 dark:to-hover [@media(hover:none)]:opacity-100"
         }
       >
         {canShare && (

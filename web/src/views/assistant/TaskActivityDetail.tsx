@@ -1,5 +1,6 @@
 import { formatDate, t } from "../../i18n";
-import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
+import { type BackgroundWork } from "../../lib/background-work";
+import { backgroundWorkLine } from "../../lib/background-work-line";
 import { reviewState } from "../../lib/supervision";
 import type { Todo } from "../../lib/todos";
 import { workflowCounts } from "../../lib/workflow-reads";

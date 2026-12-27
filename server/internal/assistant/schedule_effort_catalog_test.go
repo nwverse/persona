@@ -25,6 +25,7 @@ func scheduledCatalogFixture(t *testing.T, assistantEfforts []string) (*Service,
 	f.ownModels = true // No HTTP model server: every exercised boundary is the fake node RPC.
 	f.launcherList = []proto.Launcher{{Name: "shared", Source: "zshrc", Agent: "claude"}}
 	s := newTestService(t, f)
+	newClaimedHealthExt(s)
 	// Workout admission appends to the schedule; unrelated default routines must not dispatch in this fixture.
 	setTasks(s)
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {

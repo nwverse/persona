@@ -127,6 +127,7 @@ The hub is transport: it passes each manager's view on as the manager wrote it a
 | Field | Meaning |
 | --- | --- |
 | `n` | The number drawn: the counted rows, as many as `keys` lists plus `more` |
+| `bot_homes` | Optional: how many of `n` are bots' open Home Chats (`Session.bot.home == true`, #42034); absent when 0. `n` itself keeps them so installed apps see no change |
 | `keys` | The counted rows, oldest first, at most 200. A manager may list fewer to keep the view small; absent when none |
 | `held` | Rows the list keeps but the count leaves out, oldest first, at most 200, each with its reason; absent when none |
 | `more` | The counted rows `keys` leaves out, so `n` is the rows `keys` lists plus `more`; absent when 0 |
@@ -178,14 +179,17 @@ remap that must reach every device at once, and would then be an optional additi
 The Agents that wait for the owner: one row per waiting session, folded to the session the hub folds it under; a card on
 no session counts 1; Persona conversations, quiet tasks' agents, muted agents (in `held`), directory-hidden sessions
 (`docs/protocol/protocol.md`, "Agent directory visibility") and sessions whose only cards are held (in `held`) are left
-out; a card its task's supervisor holds is in no row. Pinned by `spec/fixtures/needs-you` (`badge_rows`), decided by
-`fleetcount.AgentsNeedsYou` on its badge surface, written by `fleetcountadapt`'s `Fleet.View`. In the view since step 7a
-(#15650).
+out; a card its task's supervisor holds is in no row. When any counted row is a bot's open Home Chat (`bot.home == true`,
+including pending cards from side chats folded under it), `bot_homes` reports how many of `n` are bot Home Chats
+(omitted when 0; #42034) while `n` and `totals.agents_needs_you` stay unchanged for installed apps. Pinned by
+`spec/fixtures/needs-you` (`badge_rows`), decided by `fleetcount.AgentsNeedsYou` on its badge surface, written by
+`fleetcountadapt`'s `Fleet.View`. In the view since step 7a (#15650).
 
 ### `todos_needs_you`
 
-N of the To-dos list (D8 of the plan): the to-dos in its Needs you section, each once; Can wait and quiet tasks' to-dos
-are left out, and a step its parent carries counts with its parent. It is the `needs_you` of the counts
+N of the To-dos list (D8 of the plan): the to-dos in its Needs you section, each once. Quiet tasks and decisions marked
+`recheck` without an independent live request are left out. A step its parent carries counts with its parent.
+The section and Core Task filter totals still include these rows. It is the `needs_you` of the counts
 `GET /api/v1/todos` answers for this manager's whole list, the to-do projection's `Counts()`
 (`server/internal/assistant/todo/projection/list.go`), pinned by `spec/fixtures/todo-counts`. Those counts are numbers
 without their rows, so the count lists no `keys` and no `held`: all of `n` is `more`. A client that has the list files

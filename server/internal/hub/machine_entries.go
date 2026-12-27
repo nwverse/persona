@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/hub/keptentry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/keptentry"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 

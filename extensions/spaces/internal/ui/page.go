@@ -59,6 +59,8 @@ type state struct {
 	D string `json:"d,omitempty"` // schema editor for this type ("+" = a new type)
 	F string `json:"f,omitempty"` // the one open fold
 	C string `json:"c,omitempty"` // a new space: its template's key ("?" = the template list)
+
+	J *journeyState `json:"journey,omitempty"` // opt-in itinerary of E
 }
 
 // ctx is one request: its state, the time, the time zone and, once a base is read, the space and entity shown.
@@ -95,6 +97,10 @@ var actions = map[string]func(c *ctx, arg string) (*wire.ActionResult, error){
 	"save":   actSave,
 	"drop":   actDrop,
 	"back":   actBack,
+	// Itinerary changes. Reads and navigation use View.
+	"trip_pack":  actPack,
+	"trip_apply": actMove,
+	"trip_undo":  actMove,
 	// The entity page.
 	"status": actStatus,
 	"update": actUpdate,
@@ -143,6 +149,9 @@ func (a *App) Card(_ context.Context, r *ext.UIRequest) (*wire.View, error) {
 func (a *App) Act(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, error) {
 	c := newCtx(a, r)
 	key, arg, _ := strings.Cut(r.Action, ":")
+	if key == "itinerary" {
+		return a.navigateTrip(c, arg)
+	}
 	fn, ok := actions[key]
 	if !ok {
 		v, err := a.render(c)
@@ -205,6 +214,9 @@ func (a *App) Act(_ context.Context, r *ext.UIRequest) (*wire.ActionResult, erro
 const maxStateToken = 64
 
 func (st *state) clean() {
+	if st.J != nil {
+		st.J.clean()
+	}
 	st.S = cut(strings.TrimSpace(st.S), maxStateToken)
 	st.T = cut(strings.TrimSpace(st.T), maxStateToken)
 	st.E = cut(strings.TrimSpace(st.E), maxStateToken)
@@ -273,6 +285,9 @@ func location(name string) *time.Location {
 // space's overview or the type's tab. A stale id falls through to the next screen.
 func (c *ctx) route() (*wire.View, error) {
 	c.resolve()
+	if c.st.J != nil {
+		return c.itinerary(), nil
+	}
 	if c.e != nil {
 		return c.entityPage()
 	}

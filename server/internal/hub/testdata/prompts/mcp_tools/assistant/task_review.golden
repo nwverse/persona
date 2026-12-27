@@ -38,7 +38,8 @@
           "needs_user",
           "parked",
           "cancelled",
-          "findings"
+          "findings",
+          "stage"
         ]
       },
       "owner_cancel_decision_id": {
@@ -93,6 +94,9 @@
             }
           }
         }
+      },
+      "stage": {
+        "type": "object"
       },
       "rework_kind": {
         "type": "string",
@@ -360,7 +364,7 @@
         "properties": {
           "reason": {
             "type": "string",
-            "description": "accepted: explicit rationale overriding a current blocking/failed independent auto-review"
+            "description": "accepted: why override a blocking/failed auto-review"
           }
         }
       },

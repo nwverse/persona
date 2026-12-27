@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	todovisual "github.com/nwverse/persona/server/internal/assistant/todo/visual"
@@ -151,6 +152,11 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 	in, err := journey.DecodeInput(todo.DTO())
 	if err != nil {
 		return journey.Input{}, err
+	}
+	if sv := in.Todo.Supervision; sv != nil {
+		if err := records.ReviewTimeline(ctx, c.host.Store(), todo.ID(), &sv.Reviews); err != nil {
+			return journey.Input{}, err
+		}
 	}
 	in.Todo.ID, in.Todo.Title = assistantwire.TodoJourneyID(todo.ID()), todo.Title()
 	in.Queue = append(in.Queue, c.host.QueueOf(ctx, todo.ID())...)

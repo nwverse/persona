@@ -70,7 +70,7 @@ import { resolveBotLocateTarget, useSidebarBotHomes } from "../../agents/bot-hom
 import { hasActiveDimensionFilters } from "../../../lib/agent-chatlist-filter";
 import { useAgentListFilters } from "../../../lib/agent-list-filters";
 import { indexDerivedByConversation } from "../../../lib/conversation-derived";
-import { useSidebarDerivedClickPopover } from "../../../lib/ui-lab-preferences";
+import { useSidebarDerivedClickPopover } from "../../../lib/derived-click-popover";
 import { NoComputers, useAddComputer } from "../../machines/AddComputerEntry";
 import { SectionAdd } from "../../SectionAdd";
 import { SidebarFilterSegments } from "../../SidebarFilterSegments";
@@ -429,11 +429,12 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const preview = useGroupPreview(assistant);
   const groupList = useMemo(() => preview.groups ?? conversationGroups(assistant), [assistant, preview]);
   const shownChats = withPendingTags(ownChats, preview.tags);
-  const inNoGroup = (c: Session) =>
-    displayedPinnedChats.some((p) => p.session_id === c.session_id && p.machine_id === c.machine_id)
-      ? "pinned"
-      : undefined;
-  const groups = useSidebarGroups(assistant, groupList, shownChats, () => setChatSubTab("mine"), inNoGroup);
+  const groups = useSidebarGroups(assistant, groupList, shownChats, () => setChatSubTab("mine"), {
+    taskChats,
+    showPinnedSection: convPlacement.showPinnedSection,
+    derived: true,
+    displayedPins: displayedPinnedChats,
+  });
   const { groups: pinnedTagGroups, ungrouped: ungroupedChats } = useMemo(
     () => (convPlacement.showTagGroups ? groupConversations(shownChats, groupList) : { groups: [], ungrouped: [...shownChats] }),
     [convPlacement.showTagGroups, shownChats, groupList],
@@ -668,6 +669,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     const entryHint = hint ?? (derived && derived.total > 0 ? String(derived.total) : undefined);
     const derivedOpenLabel = hint ?? t("sidebar.derived_open", { count: derived?.total ?? 0 });
     const isDir = isLeader(c.session_id);
+    const legacyDir = !orthogonal && isDir;
     const isPin = Boolean(opts?.pinned) || displayedPinIds.has(c.session_id);
     const title = opts?.label ?? conversationTitle(c);
     // Wide screens historically open the derived popover from the row click. The Labs sub-switch lets the owner opt
@@ -677,7 +679,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
     // With click-to-popover off, the trailing slot becomes the explicit opener and may show a bare total count.
     const rowHint = rowOpensPopover ? hint : entryHint;
     return <SessionRow key={c.session_id} s={c} k={`j:${c.session_id}`} reg={reg} hover={hover} active={activeKey === `j:${c.session_id}`} to={chatRoute(c)} go={go}
-      label={isDir && !opts?.label ? directionLabel(directionNames, c.session_id, title) : title} isDirection={orthogonal && isDir} arrangeId={!canArrangeRecent || isDir || isPin ? undefined : c.session_id} groupRowId={canArrangeRecent || !dropsInGroups || isDir || isPin ? undefined : c.session_id} hint={rowHint} hintFull keepTrailing={isDir || Boolean(rowHint)}
+      label={isDir && !opts?.label ? directionLabel(directionNames, c.session_id, title) : title} isDirection={orthogonal && isDir} arrangeId={!canArrangeRecent || legacyDir || isPin ? undefined : c.session_id} groupRowId={canArrangeRecent || !dropsInGroups || legacyDir || isPin ? undefined : c.session_id} hint={rowHint} hintFull keepTrailing={isDir || Boolean(rowHint)}
       showState={showState} directionId={isDir || conversationTrees.has(c.session_id) ? c.session_id : undefined} workingMark={Boolean(count?.running || (derived && derived.working > 0))} subtask={subtaskStatuses.get(c.session_id)} leading={opts?.leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={opts?.noNativeDrag}
       background={background} taskChats={taskChats}
       onRowClick={rowOpensPopover ? onChatRowClick : undefined} hasPopover={rowOpensPopover} popoverOpen={rowOpensPopover && popoverOpen}

@@ -3,19 +3,12 @@ package persona.core.contracts.api
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-private val segmentPrefix = Regex("^segment:[^:]+:")
-
-/** Only reactions require the positional proof to carry the same segment prefix as the item. */
+/** Reactions only require a proof for positional items. */
 val StarredSource.isVerifiedReactionSource: Boolean
-    get() {
-        val prefix = segmentPrefix.find(itemId)?.value.orEmpty()
-        if (!itemId.removePrefix(prefix).isBarePositionalItemId()) return true
-        val proof = sourceFingerprint ?: return false
-        return proof.startsWith(prefix) && proof.removePrefix(prefix).isSourceDigest()
-    }
+    get() = verifiedSource(allowStableFingerprint = true)
 
 @Serializable
-data class MessageReaction(
+data class Reaction(
     @SerialName("item_id") val itemId: String,
     val actor: String,
     val key: String,
@@ -23,12 +16,15 @@ data class MessageReaction(
     @SerialName("source_fingerprint") val fingerprint: String = "",
 )
 
+/** Compatibility name for a reaction on the message-reactions API, not the group-collaboration wire type. */
+typealias MessageReaction = Reaction
+
 @Serializable
 data class ReactionPage(
     val history: String,
     val revision: Long,
     @SerialName("can_write") val canWrite: Boolean,
-    val items: List<MessageReaction>,
+    val items: List<Reaction>,
     @SerialName("next_cursor") val nextCursor: String? = null,
 )
 
@@ -49,7 +45,7 @@ data class ReactionReceipt(
     @SerialName("base_revision") val baseRevision: Long,
     val changed: Boolean,
     val replayed: Boolean,
-    val item: MessageReaction? = null,
+    val item: Reaction? = null,
 )
 
 interface MessageReactionsApi {

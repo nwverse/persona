@@ -111,8 +111,7 @@ type Classification struct {
 	Tagged     bool       `json:"tagged"`
 }
 
-// FiledTo says where a classified capture was filed. The first staging slice stores it for the later migration; it
-// never writes a file itself.
+// FiledTo says where a classified capture was filed. Ref is the knowledge base's own key of the document, docs/<id>.
 type FiledTo struct {
 	Track string `json:"track,omitempty"`
 	Ref   string `json:"ref,omitempty"`
@@ -134,6 +133,14 @@ type Capture struct {
 	Classification    Classification `json:"classification"`
 	FiledTo           *FiledTo       `json:"filed_to,omitempty"`
 	Attempts          int            `json:"attempts,omitempty"`
+	FileAttempts      int            `json:"file_attempts,omitempty"`
+	Notice            *Notice        `json:"notice,omitempty"`
+}
+
+// Notice is a message about a sorted capture that is still to be sent. It is committed together with the sort result, so
+// neither a lost reply nor a restart loses it, and it is cleared once it was accepted or given up on.
+type Notice struct {
+	Attempts int `json:"attempts,omitempty"`
 }
 
 // Untagged reports whether classification has never produced a tag result for this row.
@@ -163,14 +170,18 @@ func (c Capture) SafeTitle() (string, bool) {
 	if c.Sensitive() {
 		return "", false
 	}
+	title := c.title()
+	return title, title != ""
+}
+
+// title is the sorted title, or the start of the note when sorting gave none. It ignores sensitivity: outside the owner's
+// own list and documents, use SafeTitle.
+func (c Capture) title() string {
 	title := oneLine(c.Classification.Title)
 	if title == "" {
 		title = oneLine(strings.Join([]string{c.Text, c.URL}, " "))
 	}
-	if title == "" {
-		return "", false
-	}
-	return clipRunes(title, briefTitleMost), true
+	return clipRunes(title, briefTitleMost)
 }
 
 // SafeTrack returns the filed or suggested track only for a capture that may be named outside the list.
@@ -179,16 +190,17 @@ func (c Capture) SafeTrack() (string, bool) {
 		return "", false
 	}
 	if c.FiledTo != nil && strings.TrimSpace(c.FiledTo.Track) != "" {
-		return oneLine(c.FiledTo.Track), true
+		return clipRunes(oneLine(c.FiledTo.Track), briefTitleMost), true
 	}
 	if track := oneLine(c.Classification.Track); track != "" {
-		return track, true
+		return clipRunes(track, briefTitleMost), true
 	}
 	return "", false
 }
 
+// oneLine also drops control characters: the host refuses a whole briefing answer that contains one.
 func oneLine(value string) string {
-	return strings.Join(strings.Fields(value), " ")
+	return strings.Join(strings.FieldsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }), " ")
 }
 
 func clipRunes(value string, limit int) string {

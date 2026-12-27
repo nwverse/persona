@@ -23,6 +23,7 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	if len(jsonOrNil(newer.MCPPolicy)) == 0 {
 		newer.MCPPolicy = older.MCPPolicy
 	}
+	newer.OpeningFreeze = mergeOpeningFreeze(older.OpeningFreeze, newer.OpeningFreeze)
 	newer.CreationID = firstNonEmpty(newer.CreationID, older.CreationID)
 	newer.TodoCreationID = firstNonEmpty(newer.TodoCreationID, older.TodoCreationID)
 	newer.Incarnation = firstNonEmpty(newer.Incarnation, older.Incarnation)
@@ -193,4 +194,54 @@ func discussionRevision(raw string) int64 {
 		return 0
 	}
 	return max(0, header.Revision)
+}
+
+func mergeOpeningFreeze(older, newer json.RawMessage) json.RawMessage {
+	o, n := jsonOrNil(older), jsonOrNil(newer)
+	if len(n) == 0 {
+		return o
+	}
+	if len(o) == 0 {
+		return n
+	}
+	var oh, nh struct {
+		Revision     int64 `json:"revision"`
+		NeedsRefresh bool  `json:"needs_refresh"`
+	}
+	_ = json.Unmarshal(o, &oh)
+	_ = json.Unmarshal(n, &nh)
+	if nh.Revision > oh.Revision {
+		return n
+	}
+	if oh.Revision > nh.Revision {
+		return o
+	}
+	kept, other := n, o
+	if oh.NeedsRefresh && !nh.NeedsRefresh {
+		kept, other = o, n
+	}
+	return keepOpeningLists(kept, other)
+}
+
+// keepOpeningLists fills the lists kept lacks from the same revision of the record in other: a node older than the
+// lists rewrites the record without them.
+func keepOpeningLists(kept, other json.RawMessage) json.RawMessage {
+	var k, o map[string]json.RawMessage
+	if json.Unmarshal(kept, &k) != nil || json.Unmarshal(other, &o) != nil {
+		return kept
+	}
+	filled := false
+	for _, key := range []string{"tool_list", "tool_digest", "skill_list"} {
+		if _, has := k[key]; !has && o[key] != nil {
+			k[key], filled = o[key], true
+		}
+	}
+	if !filled {
+		return kept
+	}
+	out, err := json.Marshal(k)
+	if err != nil {
+		return kept
+	}
+	return out
 }

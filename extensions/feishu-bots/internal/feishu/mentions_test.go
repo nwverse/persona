@@ -43,6 +43,38 @@ func TestValidOpenID(t *testing.T) {
 	}
 }
 
+func TestValidChatID(t *testing.T) {
+	valid := []string{
+		"oc_a",
+		"oc_1234567890abcdef",
+		"oc_Group_01-beta",
+		"oc_" + strings.Repeat("a", 125),
+	}
+	for _, id := range valid {
+		if !ValidChatID(id) {
+			t.Errorf("ValidChatID(%q) = false, want true", id)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"oc_",
+		"ou_123456",
+		"oc_abc def",
+		" oc_abc",
+		"oc_abc ",
+		"oc_abc><script>",
+		"oc_abc\n",
+		"oc_中文",
+		"oc_" + strings.Repeat("a", 126),
+	}
+	for _, id := range invalid {
+		if ValidChatID(id) {
+			t.Errorf("ValidChatID(%q) = true, want false", id)
+		}
+	}
+}
+
 func TestRenderCardMentions(t *testing.T) {
 	baseMap := map[string]string{
 		"张三":      "ou_zhangsan",

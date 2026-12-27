@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/convorganize"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convproject"
@@ -95,6 +96,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -105,7 +107,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
-	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
@@ -129,9 +130,8 @@ import (
 	"time"
 )
 
-// Options are what a Service runs with.
-// OrcaChats is what the models ask of the computers' switches: the devices'. OrcaChatStarts says the switch is on for
-// machine id and Orca is in its engine set (models/orca_chat_default.go).
+// Options are what a Service runs with. OrcaChats is what the models ask of the computers' switches: the devices'.
+// OrcaChatStarts says the switch is on for machine id and Orca is in its engine set (models/orca_chat_default.go).
 type OrcaChats interface {
 	OrcaChatStarts(ctx context.Context, id string) bool
 }
@@ -440,13 +440,13 @@ type Service struct {
 	spawnedDone      spawnedDoneBook                       // tasks_spawned_close.go: completed task_spawn sessions on open to-dos
 	prefs            settingsBook                          // profile.go
 	guard            dispatchGuardBook                     // dispatch_guard.go
-	main             mainBook                              // start.go
+	main             atomic.Pointer[mainchat.Chat]         // main_chat.go, made at first use
 	mainAutoCompact  maincompact.Book                      // main_auto_compact.go
 	archived         archiveBook                           // conversations.go
 	tags             convtags.Book[storedSettings]         // conversation_tags.go
 	directionFilings directionSessionsBook                 // direction_sessions.go
 	origins          originBook                            // origins.go
-	guests           guestBook                             // guest.go
+	guests           guestBook                             // larkx_dm.go
 	relays           relayBook                             // conversations.go
 	quietMessages    keptwatch.RateBook                    // quiet_messages.go: external quiet note rate limiting
 	eventLaunches    sync.Map                              // event ID to systemEventLaunchWait
@@ -532,30 +532,30 @@ type Service struct {
 	questions           questions     // tools.go (ask_user)
 	// deadlineSweeping: a sweep of the decisions past their deadline is running (decision_deadline.go).
 	deadlineSweeping   atomic.Bool
-	askTodos           askTodoBook                  // ask_todo.go: the questions nobody answered, now to-dos
-	askLaters          askround.Book                // ask_later.go: the questions asked without waiting, still out
-	approvals          approvaldurable.JournalFlow  // approval journal + delivery/recovery flow (approvaldurable/journal_flow.go)
-	cards              cardLedger                   // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
-	cardAsks           sync.Map                     // card_layers.go: the source of each card ask has up (interaction id → source)
-	ownerQuestions     *cardburst.OwnerQuestionGate // fleet_ix.go: one push per owner question
-	live               contextState                 // context.go
-	rulebooksComponent rulebooksRef                 // settings_tool.go: the managed rulebooks and tone cards (internal/assistant/rulebooks, tonecards)
-	todos              todoBook                     // todos.go
-	rolePipelines      rolepipeline.Book            // role_pipeline.go: the collaboration role stages of a task
-	personalHandoffs   singleflight.Group           // concurrent retries of the same personal to-do hand-off
-	work               workBook                     // agents_work.go: the Agents business
-	reply              replyBook                    // agents_reply.go: the reminders of questions left unanswered
-	chans              channelsBook                 // channels.go
-	tposts             threadPoster                 // the lark module's thread_posts.go: what a todo tells its chat thread
-	lark               larkLayer                    // lark.go: the lark module's layer, the outbound channel port (s.chat())
-	tevents            todoEvents                   // todo_events.go: what the extensions are told of the todos
-	tpush              todosPush                    // todos.go: the {"type":"todos"} waiting for the rest of its write
-	directions         directionBook                // directions.go: the leaders' records and what the extensions were told of them
-	lreports           leaderReportBook             // leader_reports.go: what the leaders' tasks were reported as
-	outbound           outboundonce.Once            // one card per hand-off the owner is asked about, none again once allowed
-	dtree              directionTreeBook            // direction_tree.go: the direction tree the apps were last told of
-	tview              todoViewBook                 // todo_view_push.go: what the apps were told each to-do is filed under
-	trevision          todoRevisionBook             // todo_revision.go: the pushed read's cheap validator
+	askTodos           askTodoBook                       // ask_todo.go: the questions nobody answered, now to-dos
+	askLaters          askround.Book                     // ask_later.go: the questions asked without waiting, still out
+	approvals          approvaldurable.JournalFlow       // approval journal + delivery/recovery flow (approvaldurable/journal_flow.go)
+	cards              cardLedger                        // card_layers.go: the cards pushed to the owner, counted by day, source and which of the six kinds
+	cardAsks           sync.Map                          // card_layers.go: the source of each card ask has up (interaction id → source)
+	ownerQuestions     *cardburst.OwnerQuestionGate      // fleet_ix.go: one push per owner question
+	live               contextState                      // context.go
+	rulebooksComponent rulebooksRef                      // settings_tool.go: the managed rulebooks and tone cards (internal/assistant/rulebooks, tonecards)
+	todos              todoBook                          // todos.go
+	rolePipelines      rolepipeline.Book                 // role_pipeline.go: the collaboration role stages of a task
+	personalHandoffs   singleflight.Group                // concurrent retries of the same personal to-do hand-off
+	work               workBook                          // agents_work.go: the Agents business
+	reply              replyBook                         // agents_reply.go: the reminders of questions left unanswered
+	chans              channelsBook                      // channels.go
+	tposts             threadPoster                      // the lark module's thread_posts.go: what a todo tells its chat thread
+	lark               larkLayer                         // lark.go: the lark module's layer, the outbound channel port (s.chat())
+	tevents            todoEvents                        // todo_events.go: what the extensions are told of the todos
+	tpush              todosPush                         // todos.go: the {"type":"todos"} waiting for the rest of its write
+	directions         directionBook                     // directions.go: the leaders' records and what the extensions were told of them
+	lreports           leaderReportBook                  // leader_reports.go: what the leaders' tasks were reported as
+	outbound           atomic.Pointer[outboundonce.Gate] // info_use.go, made at first use
+	dtree              directionTreeBook                 // direction_tree.go: the direction tree the apps were last told of
+	tview              todoViewBook                      // todo_view_push.go: what the apps were told each to-do is filed under
+	trevision          todoRevisionBook                  // todo_revision.go: the pushed read's cheap validator
 	todoListResponses  todoListResponseCache
 	offers             routeBook   // route.go: the directions offered for New chats
 	fleetUp            atomic.Bool // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
@@ -619,7 +619,6 @@ type Service struct {
 	// sessionsSeen, when set, sees every machine's list SessionsChanged is handed (tests).
 	sessionsSeen func(DeviceSessions)
 	// meetingModel stands in for the meeting.answer model in tests (nil: the configured one).
-	healthMod    healthhost.Layer     // the Health module, nil without it (health_layer.go)
 	execPools    execpoolhost.Layer   // the execution pools module, nil without it (execpool_layer.go)
 	recOpts      *recordingwire.Knobs // Options' recording knobs, injected into meetingSession tests
 	meetingModel kb.Model
@@ -746,7 +745,7 @@ func newMachineHandoffPorts(s *Service) assembly.MachineHandoffPorts {
 			})
 			return hd, code, err
 		},
-		Main: s.handoffMain,
+		Main: s.mainConversation().ReserveMain,
 	}
 }
 
@@ -867,11 +866,7 @@ func New(o Options) *Service {
 	s.startRoutes()
 	s.capabilityInventory().InventoryRoutes(s.handle)
 	s.moduleChanges = settings.NewModuleChanges(nil)
-	s.healthRoutes(o.HealthCatalogDir) // the Health module (health_layer.go)
-	var healthTell *healthtell.Component
-	if s.legacyHealthOn() {
-		healthTell = s.healthTell()
-	}
+	s.healthRoutes() // permanent read-only Health history (health_layer.go)
 	s.schedule().ScheduleRoutes()
 	s.schedule().ScheduleGrantRoutes()
 	reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
@@ -883,7 +878,7 @@ func New(o Options) *Service {
 		todoWriter,
 		func(ctx context.Context) (string, string) { cfg := s.settings(ctx); return cfg.MachineID, cfg.Main },
 		s.spaceCwd)
-	assembly.RegisterReporting(reg, s.availability(), s.northStar(), healthTell, s.skillImport())
+	assembly.RegisterReporting(reg, s.availability(), s.northStar(), nil, s.skillImport())
 	assembly.RegisterConvSwitch(reg, s.convswitch())
 	assembly.RegisterAutoFresh(reg, s.autoFresh())
 	assembly.RegisterUndelivered(reg, s.keptMessages())
@@ -892,10 +887,8 @@ func New(o Options) *Service {
 	assembly.RegisterOwnerStyle(reg, s.ownerstyle())
 	assembly.RegisterSearchIndex(reg, s.searchIndex())
 	assembly.RegisterUrgentCall(reg, s.urgentcall())
-	// Keep validation/retry semantics available in CLAIMED and FROZEN; a switched-off or omitted module stays absent.
-	if s.healthMod != nil || s.healthProjection(context.Background(), false).Authority != healthhost.AuthorityLegacy {
-		assembly.RegisterWorkouts(reg, s.workouts())
-	}
+	// Keep workout validation/retry semantics available as soon as Health is claimed or frozen (including live claim without restart).
+	assembly.RegisterWorkouts(reg, s.workouts())
 	assembly.RegisterMemoryDreaming(reg, s.memoryDreams())
 	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
 	reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
@@ -930,7 +923,7 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)))
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)), uiplacementshttp.WithBots(s.listsBot), uiplacementshttp.WithReleasedCatalog(uiPlacementsReleased()))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1030,6 +1023,10 @@ func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
 	st, _ := s.store().(uiplacementshttp.Store)
 	return st
 }
+func (s *Service) listsBot() bool { return fleetinventory.ListsBot(s.devs) } // the default of Android's Bots section (#42489)
+func uiPlacementsReleased() uiplacementscatalog.ReleasedSource {
+	return uiplacementscatalog.DefaultReleasedSource()
+}
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).
 func (s *Service) storeInstalled() bool { return s.storeFn.Load() != nil }
@@ -1122,7 +1119,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			return s.knownBefore(ctx, machine, given)
 		})
 		if kept, before = root, known; err != nil {
-			return beforeNodeWrite(method, rpc.NotSent(err)) // (outward_reader.go)
+			return beforeNodeWrite(method, rpc.NotSent(err)) // (guest.go)
 		} else if root != "" {
 			defer larkxComponent(s).EndBinding(p)
 			params = p // a typed request too: as kept, under the id it is given

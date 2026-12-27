@@ -17,6 +17,7 @@ import { navigate } from "../lib/router";
 import "../views/extensions/view-sections-lazy";
 import { t } from "../i18n";
 import { toast } from "./atoms";
+import { rowLoading } from "./row-loading";
 
 /** The fenced blocks drawn as cards. */
 export const CARD_LANGUAGES = ["persona-view", "persona-card"];
@@ -66,7 +67,7 @@ export function AssistantCard(props: AssistantCardProps) {
  *  (views/extensions/pinned-look.ts). */
 export function LiveCard(props: { conversation: string; id: string; first?: AssistantView; pinned?: boolean }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LiveCardBody {...props} />
     </Suspense>
   );

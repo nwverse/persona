@@ -89,6 +89,12 @@ def migrations(records, paths):
 RETIREMENT_FIELDS = {"path", "slots", "reason", "issue"}
 RETIREMENT_KEY_FIELDS = ("client", "surface", "adapter", "role", "symbol")
 _ISSUE_REF = re.compile(r"(?:#\d+|/issues/\d+)")
+# The Web conversation-header graph stores caller/child path lists as 7-tuples
+# (client, surface, adapter, role, field, "[]", path) rather than (client, surface, adapter, path, role, symbol).
+WEB_HEADER_PATH_LIST_KEYS = {
+    ("web", "conversation-header", "react", "builders", "callers"),
+    ("web", "conversation-header", "react", "bindings", "children"),
+}
 
 
 def retirement_records(records):
@@ -130,7 +136,10 @@ def retirement_records(records):
             if values[3] not in ROLES:
                 raise ValueError(f"{PATH}: retirement {old} uses unknown role {values[3]!r}")
             client, surface, adapter, role, symbol = values
-            keys.append((client, surface, adapter, old, role, symbol))
+            if values in WEB_HEADER_PATH_LIST_KEYS:
+                keys.append((client, surface, adapter, role, symbol, "[]", old))
+            else:
+                keys.append((client, surface, adapter, old, role, symbol))
         if len(set(keys)) != len(keys):
             raise ValueError(f"{PATH}: duplicate slot key in retirement {old}")
         if old in ledger:

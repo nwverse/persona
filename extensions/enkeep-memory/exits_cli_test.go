@@ -598,6 +598,7 @@ func TestNucleus4KExitTracesMatchesServeStandingIDs(t *testing.T) {
 	stH.Lock()
 	a.c.Publish()
 	stH.Unlock()
+	a.rebuildRecallIndexAfterPublish(a.c.Live.Snapshot().State)
 
 	res, _, err := a.memoryPage(memsrc.Params{
 		Contribution: memorySourceID,

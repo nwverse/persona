@@ -6,8 +6,8 @@ import {
 } from "../views/chat/conversation-header-placements";
 import { MESSAGE_FOOTER_REGION, resolveMessageFooterPlacements } from "../views/chat/message-footer-placements";
 import {
-  NAV_FULLSCREEN, NAV_SIDEBAR_SPACES, NAV_SIDEBAR_USAGE, NAV_THEME, projectSidebarFooter, projectSidebarHeader,
-  SIDEBAR_FOOTER_REGION, SIDEBAR_HEADER_REGION,
+  NAV_FULLSCREEN, NAV_OPEN_SPLIT, NAV_SEARCH_CHATS, NAV_SIDEBAR_SPACES, NAV_SIDEBAR_USAGE, NAV_THEME,
+  projectSidebarFooter, projectSidebarHeader, SIDEBAR_FOOTER_REGION, SIDEBAR_HEADER_REGION,
 } from "../views/sidebar-placements";
 import { arrangeSections, readPrefs, readSidebarOmitted, type SidebarPrefs } from "./sidebar-pages";
 import type { PublicPlacements } from "./ui-placements-client";
@@ -106,8 +106,11 @@ describe.each(fixture.web.scopes)("%s Web entry presentation", (scope) => {
           const header = projectSidebarHeader(saved, factor);
           expect(header.variants).toMatchObject({ [id]: expected });
           const inBar = visibility === "pinned" && (id !== NAV_THEME || expected === "icon-label");
-          expect(header.barOrder).toEqual(inBar ? [id] : []);
-          expect(header.showThemeInMenu).toBe(id === NAV_THEME && visibility !== "hidden");
+          expect(header.barOrder.includes(id as typeof NAV_THEME)).toBe(inBar);
+          // Unadopted released entries stay at their shipped defaults instead of disappearing in partial buckets.
+          if (id !== NAV_SEARCH_CHATS) expect(header.showSearch).toBe(true);
+          if (id !== NAV_OPEN_SPLIT) expect(header.showSplit).toBe(true);
+          expect(header.showThemeInMenu).toBe(id === NAV_THEME ? visibility !== "hidden" : true);
           expect(header.showFullscreenInMenu).toBe(id === NAV_FULLSCREEN && visibility !== "hidden");
         } else if (region_id === SIDEBAR_FOOTER_REGION && id === NAV_SIDEBAR_SPACES) {
           expect(projectSidebarFooter(saved, factor)).toMatchObject({ spacesVariant: expected, showSpaces: visibility === "pinned" });

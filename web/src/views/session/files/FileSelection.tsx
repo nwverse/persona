@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { t } from "../../../i18n";
 import { readElementBounds, sameBounds } from "../../../lib/comment-marks";
 import { addCodeComment, commentKey } from "../../../lib/comment-target";
-import { codeQuote, diffPick, rangeLabel, type DiffScope } from "../../../lib/comments";
+import { rangeLabel, type DiffScope } from "../../../lib/comments";
+import { codeQuote, diffPick } from "../../../lib/comments-code";
 import { addQuote } from "../../../lib/drafts";
 import type { DiffLine } from "../../../lib/files";
 import { closePanel, type Panel } from "../../../lib/panel";

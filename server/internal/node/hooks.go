@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -193,9 +194,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// Every Bash call of every agent waits on this hook. Only the assistant's go to larkGate, and another agent's
 	// needs only the cua-driver and op checks below: one that names neither goes on here, before the card's title is
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
-	// before hub state finishes loading or for any guest/revoked-guest session.
+	// before hub state finishes loading or for any guest/revoked-guest or router session.
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && !larkgateport.MaybeContainsCLIDocWrite(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) && !n.hasSessionBoundaryConstraints(sid) {
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && !larkgateport.MaybeContainsCLIDocWrite(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isRouterSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) && !n.hasSessionBoundaryConstraints(sid) {
 		return nil, nil // not a conversation started with the write boundary or content taint either: checked below
 	}
 	createdAt := time.Now().UTC() // legacy client without occurrence transport
@@ -277,7 +278,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if req.WriteBoundary {
 			_ = n.awaitStateLoaded(ctx)
 		}
-		if out, handled, _ := n.hookWriteBoundary(ctx, in, ix, toolInput); handled {
+		if out, _ := preToolOutput(n.hookWriteBoundary(ctx, in, ix, toolInput)); out != nil {
 			return out, nil
 		}
 		if in.ToolName == "PowerShell" {
@@ -286,47 +287,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		return nil, nil
 
 	case in.HookEventName == "PreToolUse" && in.ToolName == "Bash":
-		var c struct {
-			Command string `json:"command"`
-		}
-		if json.Unmarshal(in.ToolInput, &c) == nil {
-			if why := cuaBashVerdict(ctx, c.Command); why != "" { // its cua-driver calls, the same way (cua_gate.go)
-				n.logf("refused a cua-driver call in Bash for %s: protected app, or not checked", in.SessionID)
-				return preToolDecision("deny", why), nil
-			}
-			// Its own 1Password CLI calls (op_gate.go, #17679), unless the owner turned the guard off on this machine
-			// (op_guard.go secgate.OpGuardAllowed, #25340).
-			if why := opBashVerdictOn(n.dir, c.Command); why != "" {
-				n.logf("refused a direct op call in Bash for %s: 1Password authorizes per process chain", in.SessionID)
-				return preToolDecision("deny", why), nil
-			}
-		}
-		if err := n.awaitStateLoaded(ctx); err != nil {
-			return preToolDecision("deny", "Session state unavailable."), nil
-		}
-		if isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); isGuest {
-			return preToolDecision("deny", "Bash is not available in guest sessions."), nil
-		}
-		if !n.isAssistantSession(sid) {
-			if out, handled, err := n.taintPivotOutcome(ctx, sid, in.Cwd, c.Command, in.PermissionMode, ix); handled || err != nil {
-				if err != nil {
-					return nil, err
-				}
-				if out.decision == "deny" || (out.decision != "" && !req.WriteBoundary) {
-					return preToolDecision(out.decision, out.reason), nil
-				}
-			}
-			if reason, deny := n.docWriteRedirect(ctx, sid, in.Cwd, c.Command, ""); deny {
-				return preToolDecision("deny", reason), nil
-			}
-			if req.WriteBoundary {
-				if out, handled, err := n.hookWriteBoundary(ctx, in, ix, toolInput); handled || err != nil {
-					return out, err
-				}
-			}
-			return nil, nil
-		}
-		return n.larkGateWithEdit(ctx, in, ix)
+		return preToolOutput(hooks.DecideBash(ctx, bashGate{n}, bashGate{n}, in, ix, req.WriteBoundary))
 
 	case in.HookEventName == "PreToolUse" && in.ToolName == "AskUserQuestion":
 		if !hooks.QuestionInteraction(in, &ix) {
@@ -422,8 +383,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		// Folded-call display (#23568): a folded meta-call arrives as persona_tool_call (or the
 		// historical persona_call alias) with an {name, arguments} envelope. Unpack
 		// the real inner tool for the card title, summary and risk classification so
-		// the user sees the actual action; the hook's allow decision still returns the
-		// outer envelope as updatedInput because personad mcp owns the meta contract.
+		// the user sees the actual action; the hook's allow decision omits updatedInput
+		// so Claude Code executes the original outer envelope untouched without
+		// re-running safety checks on a supposedly rewritten input (#43204).
 		foldMeta := compat.IsFoldMetaTool(in.ToolName)
 		foldInner, foldArgs, foldOK := compat.FoldInnerCall(in.ToolName, toolInput)
 		ix.Kind, ix.Summary = proto.IxPermission, toolSummary(in.ToolName, toolInput)
@@ -448,9 +410,10 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			}
 		}
 		if (assistant && (n.ownWorkspaceCall(in) || n.readOutsideCall(in))) || (larkgateport.IsReadOnlyPrepareMCPTool(in.ToolName, toolInput) && n.docPreparePermAllowed(ctx, sid, in.Cwd)) {
-			var input map[string]any
-			_ = json.Unmarshal(in.ToolInput, &input)
-			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
+			// Omit updatedInput when allowing unmodified tool input: echoing tool_input
+			// back causes Claude Code 2.1.353+ to re-run safety checks and reject
+			// safetyCheck/dangerousRemoval calls (#43204).
+			return permissionDecision(map[string]any{"behavior": "allow"}), nil
 		}
 		rule := map[string]any{"toolName": in.ToolName}
 		isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd)
@@ -492,9 +455,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		if foldOK && allowFoldGrant() && n.foldGrants.Allow(sid, foldInner) {
 			n.logf("fold grant allows %s through %s in session %s", foldInner, in.ToolName, short(sid))
-			var input map[string]any
-			_ = json.Unmarshal(in.ToolInput, &input)
-			return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
+			return permissionDecision(map[string]any{"behavior": "allow"}), nil
 		}
 		res, ok, err := n.ask(ctx, ix)
 		if answered() {
@@ -507,9 +468,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			msg := cmp.Or(res.ReceiptMessage, res.Message, "用户在手机上拒绝了这次调用。")
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
-		var input map[string]any
-		_ = json.Unmarshal(in.ToolInput, &input)
-		d := map[string]any{"behavior": "allow", "updatedInput": input}
+		// Omit updatedInput for unmodified ordinary tool allows so Claude Code honors the
+		// hook allow directly instead of re-evaluating safetyCheck/dangerousRemoval (#43204).
+		d := map[string]any{"behavior": "allow"}
 		switch {
 		case foldMeta:
 			// "Always" on a folded meta-card grants only the unpacked original
@@ -757,5 +718,72 @@ func (n *Node) paneCaller(pane string) string {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.panes[pane]
+	return n.panes.Session(pane)
+}
+
+func (n *Node) replay() *hooks.Replay {
+	return hooks.NewReplay(n.peer, &n.ahead, &n.questions, n.ownPane, n.observeReplay, n.notifyCall, n.logf).
+		WithStopLoss(&n.stopLoss, n.lookupStopLossSession, func(pane string) string { id, _ := n.scriptSession(pane, ""); return id }, n.reportTodo)
+}
+
+func (n *Node) replaySpool(ctx context.Context, sp *hooks.Spool) bool {
+	return n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed)
+}
+
+func (n *Node) observeReplay(req sockRequest, in hookInput, at time.Time) (string, bool) {
+	sid := string(in.SessionID)
+	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
+		n.noteHerdrSessionID(sid, sess)
+		return "", false // a blocked named herdr session (herdrsessions.go): kept while the hub was away, never sent
+	}
+	if n.sessionBlocked(sid, in.Cwd) {
+		return "", false // a blocked Agent folder (agentdirs.go): kept while the hub was away, never sent
+	}
+	if req.ReportOnly && !n.takesReport(in) {
+		return "", false
+	}
+	stopSig := n.hooks.Record(req, in, at)
+	if !req.ReportOnly {
+		if paneKindOK(n, req.Pane) && !n.ahead.PaneTaken(req.Pane) {
+			n.bindPane(req.Pane, sid)
+		}
+	}
+	n.rememberTranscript(in)
+	return stopSig, true
+}
+
+func newHookTurns() *hooks.Turns {
+	return hooks.NewTurns(func(pid int, start string) bool { return processAlive(pid, start) && claudeCanBypass(pid) })
+}
+
+// sameProcess says whether pid is still the process that was seen with that start. Where the start is known it is the
+// check against a reused pid (a different program with the old number); otherwise only whether the pid is alive.
+func sameProcess(pid int, start string) bool {
+	return hooks.ProcessAlive(pid, start, procStartMark, alive)
+}
+
+// processAliveFn is sameProcess; guarded by processAliveMu so tests swapping it in cleanup never race with
+// background notifySessions goroutines reading it.
+var (
+	processAliveMu sync.RWMutex
+	processAliveFn = sameProcess
+)
+
+func processAlive(pid int, start string) bool {
+	processAliveMu.RLock()
+	fn := processAliveFn
+	processAliveMu.RUnlock()
+	return fn(pid, start)
+}
+
+func swapProcessAlive(fn func(int, string) bool) func() {
+	processAliveMu.Lock()
+	was := processAliveFn
+	processAliveFn = fn
+	processAliveMu.Unlock()
+	return func() {
+		processAliveMu.Lock()
+		processAliveFn = was
+		processAliveMu.Unlock()
+	}
 }

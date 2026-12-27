@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import {
   cleanSpec, pickOfSpec, reportBlocked, verdictBlocks,
-  type ExecutionCatalog, type ExecutionSpec, type SpecPick,
+  type CombinationVerdict, type ExecutionCatalog, type ExecutionSpec, type SpecPick,
 } from "../../lib/execution";
 import { Button, cx } from "../../ui/atoms";
 import { useExecutionCatalog, useVerdict } from "./hooks";
@@ -27,6 +27,9 @@ export interface ExecutionCheckProps {
   part?: string;
   /** The verdict's level changed: blocked or not. */
   onBlocked?: (blocked: boolean) => void;
+  /** For a form that says itself why the start is blocked: the verdict that blocks it, null while there is none or the
+   *  combination is being checked again. No note of a block is drawn here then. */
+  onBlock?: (verdict: CombinationVerdict | null) => void;
   /** An alternative or a route was taken: the form applies explicit model, effort, runtime and channel dimensions. */
   onPick: (pick: SpecPick) => void;
   disabled?: boolean;
@@ -62,7 +65,7 @@ function launcherFallbackSpec(catalog: ExecutionCatalog | null, launcher: string
   return null;
 }
 
-export function ExecutionCheck({ machine, launcher, model, effort, runtime, channel, scope, part, onBlocked, onPick, disabled, catalog: controlled, compact = false }: ExecutionCheckProps) {
+export function ExecutionCheck({ machine, launcher, model, effort, runtime, channel, scope, part, onBlocked, onBlock, onPick, disabled, catalog: controlled, compact = false }: ExecutionCheckProps) {
   const { catalog } = useExecutionCatalog(machine || undefined, true, controlled);
   // Explicit dimensions win; callers that still pass a known launcher keep compatibility validation without catalog aliases.
   const fallback = !runtime && !channel ? launcherFallbackSpec(catalog, launcher) : null;
@@ -70,7 +73,7 @@ export function ExecutionCheck({ machine, launcher, model, effort, runtime, chan
   const spec: ExecutionSpec | null = known
     ? cleanSpec({ runtime: runtime || fallback?.runtime, channel: channel || fallback?.channel, model, effort })
     : null;
-  const { verdict } = useVerdict(spec, machine);
+  const { verdict, checking } = useVerdict(spec, machine);
   const blocked = verdictBlocks(verdict);
   const [open, setOpen] = useState(false);
   const [route, setRoute] = useState<ExecutionSpec>({});
@@ -81,11 +84,16 @@ export function ExecutionCheck({ machine, launcher, model, effort, runtime, chan
     if (scope && part) reportBlocked(scope, part, blocked);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- report each change of the level
   }, [blocked, scope, part]);
+  const block = blocked && !checking ? verdict : null;
+  useEffect(() => {
+    onBlock?.(block);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- report each verdict once
+  }, [block]);
   useEffect(() => () => {
     if (scope && part) reportBlocked(scope, part, false);
   }, [scope, part]);
 
-  const hasVerdict = Boolean(verdict && verdict.level !== "allowed");
+  const hasVerdict = Boolean(verdict && verdict.level !== "allowed" && !(blocked && onBlock));
   const quiet = compact && !open && !hasVerdict;
 
   if (!catalog || !known && !open) {
@@ -99,7 +107,7 @@ export function ExecutionCheck({ machine, launcher, model, effort, runtime, chan
   const routeText = specText(catalog, { runtime: current.runtime, channel: current.channel });
   return (
     <div data-execution-check="" className="flex flex-col gap-2">
-      <VerdictNote verdict={verdict} catalog={catalog} machine={machine} busy={disabled} onReplace={(alt) => take({ ...alt, model: alt.model ?? model, effort: alt.effort ?? effort })} />
+      <VerdictNote verdict={hasVerdict ? verdict : null} catalog={catalog} machine={machine} busy={disabled} onReplace={(alt) => take({ ...alt, model: alt.model ?? model, effort: alt.effort ?? effort })} />
       <div className={cx("flex flex-wrap items-center", quiet ? "gap-x-1.5 gap-y-0.5 px-1" : "gap-2")}>
         <RouteToggle open={open} quiet={quiet} onToggle={() => (setRoute(cleanSpec({ runtime: current.runtime, channel: current.channel })), setOpen((o) => !o))} disabled={disabled} />
         {!open && routeText && (

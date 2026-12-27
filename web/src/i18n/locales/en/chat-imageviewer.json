@@ -11,8 +11,8 @@
   "close": "Close (Esc)",
   "open_in_new_tab": "Open in new tab",
   "unreadable": "Couldn't load the image",
-  "zoomed_hint": "Drag to pan, double-click to reset",
-  "zoom_hint": "Scroll or double-click to zoom",
+  "zoomed_hint": "Drag or scroll to move, double-click to reset",
+  "zoom_hint": "Pinch or double-click to zoom",
   "add_to_composer": "Add to input",
   "previous": "Previous (←)",
   "next": "Next (→)"

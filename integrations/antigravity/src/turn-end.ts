@@ -8,6 +8,7 @@
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { extractBackground } from "./background.js";
+import { normalizeStepType } from "./errors.js";
 import { isPlannerErrorStep, mapToolCall, parseTranscriptBuffer } from "./map.js";
 
 interface EndStep {
@@ -40,13 +41,13 @@ const FINISH = "mcp__persona__supervision_finish", QUIET = "mcp__persona__schedu
 export function workOf(steps: readonly EndStep[]) {
   let reply = 0, tools = 0, open = true, quiet = false, last = "";
   for (let i = steps.length - 1; i >= 0; i--) {
-    const step = steps[i]!, calls = Array.isArray(step.tool_calls) ? step.tool_calls : [], planner = step.type === "PLANNER_RESPONSE";
-    last ||= step.type === "USER_INPUT" ? "none" : step.type === "GENERIC" || calls.length ? "tool_use" : planner ? "thinking" : "other";
+    const step = steps[i]!, type = normalizeStepType(step.type), calls = Array.isArray(step.tool_calls) ? step.tool_calls : [], planner = type === "PLANNER_RESPONSE";
+    last ||= type === "USER_INPUT" ? "none" : type === "GENERIC" || calls.length ? "tool_use" : planner ? "thinking" : "other";
     tools += calls.length;
     if (!open) continue;
     const names = calls.map(call => { const { name, args } = (call ?? {}) as { name?: string; args?: unknown }; return mapToolCall(name, args).toolName; });
     quiet ||= names.includes(QUIET);
-    open = step.type !== "USER_INPUT" && names.every(name => name === FINISH || name === QUIET);
+    open = type !== "USER_INPUT" && names.every(name => name === FINISH || name === QUIET);
     if (open && !reply && planner && typeof step.content === "string") reply = [...step.content.trim()].length;
   }
   return { reply, tools, quiet, last: last || "none" };
@@ -72,7 +73,12 @@ async function tailOf(file: string): Promise<{ whole: boolean; steps: EndStep[] 
     const { size } = await handle.stat(), from = Math.max(0, size - TAIL_BYTES);
     const { buffer, bytesRead } = await handle.read(Buffer.alloc(size - from), 0, size - from, from);
     const text = buffer.subarray(0, bytesRead); // from within a file: its first line is a cut one
-    return { whole: !from, steps: parseTranscriptBuffer(from ? text.subarray(text.indexOf(10) + 1) : text).out };
+    if (from) {
+      const nl = text.indexOf(10);
+      if (nl < 0) return { whole: false, steps: [] };
+      return { whole: false, steps: parseTranscriptBuffer(text.subarray(nl + 1)).out };
+    }
+    return { whole: true, steps: parseTranscriptBuffer(text).out };
   } catch {
     return { whole: true, steps: [] }; // no record: no reply is in it
   } finally {
@@ -85,8 +91,14 @@ async function tailOf(file: string): Promise<{ whole: boolean; steps: EndStep[] 
 export async function recordIn(brainDir: string) {
   const [full, compact] = await Promise.all(["transcript_full.jsonl", "transcript.jsonl"]
     .map(name => tailOf(join(brainDir, ".system_generated", "logs", name))));
-  const last = (tail: { steps: EndStep[] }) => tail.steps.at(-1)?.step_index ?? -1;
-  return last(compact!) > last(full!) ? compact! : full!;
+  const last = (tail: { steps: EndStep[] }) => {
+    for (let i = tail.steps.length - 1; i >= 0; i--) {
+      const idx = tail.steps[i]!.step_index;
+      if (typeof idx === "number" && Number.isFinite(idx)) return idx;
+    }
+    return -1;
+  };
+  return !full!.steps.length && compact!.steps.length || last(compact!) > last(full!) ? compact! : full!;
 }
 
 // Steps that are no end of a turn: what Antigravity notes down after it.
@@ -99,12 +111,22 @@ export function recordOf<Step extends EndStep>(steps: readonly Step[], startedAt
   const at = (step: Step) => Date.parse(step.created_at ?? "");
   const later = steps.findIndex(step => at(step) > endedAt), before = later < 0 ? steps : steps.slice(0, later);
   let from = before.length - 1;
-  while (from >= 0 && before[from]!.type !== "USER_INPUT") from--;
-  if (from < 0 ? whole : at(before[from]!) < Math.floor(startedAt / 1000) * 1000) return { shown: false, model: "", before };
-  const next = steps.findIndex((step, i) => i > from && step.type === "USER_INPUT");
+  while (from >= 0 && normalizeStepType(before[from]!.type) !== "USER_INPUT") from--;
+  const startFloor = Math.floor(startedAt / 1000) * 1000;
+  if (from < 0 ? whole : at(before[from]!) < startFloor) return { shown: false, model: "", before };
+  const next = steps.findIndex((step, i) => i > from && normalizeStepType(step.type) === "USER_INPUT");
   const own = steps.slice(Math.max(from, 0), next < 0 ? undefined : next);
-  const end = own.filter(step => !NOTES.has(step.type ?? "")).at(-1), model = own.filter(step => step.type === "PLANNER_RESPONSE").at(-1)?.model;
-  const failed = end?.type === "ERROR_MESSAGE" || isPlannerErrorStep(end);
+  const real = own.filter(step => !NOTES.has(normalizeStepType(step.type)));
+  if (from < 0) {
+    let latest = NaN;
+    for (const step of real) {
+      const ts = at(step);
+      if (!Number.isNaN(ts) && (Number.isNaN(latest) || ts > latest)) latest = ts;
+    }
+    if (real.length === 0 || latest < startFloor) return { shown: false, model: "", before };
+  }
+  const end = real.at(-1), model = real.filter(step => normalizeStepType(step.type) === "PLANNER_RESPONSE" && typeof step.model === "string" && step.model).at(-1)?.model;
+  const failed = normalizeStepType(end?.type) === "ERROR_MESSAGE" || isPlannerErrorStep(end);
   return { shown: failed || workOf(own).reply > 0, model: typeof model === "string" ? model : "", before };
 }
 

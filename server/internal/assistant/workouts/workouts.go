@@ -246,6 +246,12 @@ func (c *Component) Routes() { c.RoutesOn(c.host) }
 // supply their fake Host.
 func (c *Component) RoutesOn(r platform.Routes) {
 	r.Handle("POST /api/v1/assistant/health/workouts", func(w http.ResponseWriter, r *http.Request) {
+		// Unclaimed (LEGACY) managers without a compiled Health module have no live Health writer: answer 404.
+		// FROZEN keeps the route open so acceptWorkout returns retryable 503 during X5-A cutover.
+		if c.authority != nil && !c.authority.HealthClaimed(r.Context()) && !c.authority.HealthWorkoutsBlocked(r.Context()) {
+			http.NotFound(w, r)
+			return
+		}
 		if !requestrole.Full(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return

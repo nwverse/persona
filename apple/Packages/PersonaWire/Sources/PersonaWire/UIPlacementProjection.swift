@@ -275,44 +275,6 @@ public struct UIPlacementProjection: Equatable, Sendable {
         )
     }
 
-    /// Applies the server-declared count rule to already-available entries in display order.
-    public static func applyCountRule<Item>(
-        _ items: [Item],
-        id: (Item) -> UIPlacementID,
-        limit: Int?,
-        rule: UIPlacementCountRule,
-        protected: Set<UIPlacementID> = [],
-        current: UIPlacementID? = nil
-    ) -> (visible: [Item], overflow: [Item]) {
-        guard let limit, limit > 0 else { return (items, []) }
-        switch rule {
-        case .none, .content, .unknown:
-            return (items, [])
-        case .overflow:
-            guard items.count > limit else { return (items, []) }
-            return (Array(items.prefix(limit)), Array(items.dropFirst(limit)))
-        case .truncate:
-            guard items.count > limit else { return (items, []) }
-            return (Array(items.prefix(limit)), [])
-        case .protectedTotal:
-            guard items.count > limit else { return (items, []) }
-            var mustKeep = protected
-            if let current { mustKeep.insert(current) }
-            let reservedCount = items.reduce(0) { $0 + (mustKeep.contains(id($1)) ? 1 : 0) }
-            var extraBudget = max(0, limit - reservedCount)
-            var visible: [Item] = []
-            for item in items {
-                if mustKeep.contains(id(item)) {
-                    visible.append(item)
-                } else if extraBudget > 0 {
-                    visible.append(item)
-                    extraBudget -= 1
-                }
-            }
-            return (visible, [])
-        }
-    }
-
     public init(layout: UIPlacementLayout, recommendation: UIPlacementRecommendation,
                 scope: AppleUIPlacementScope, region: UIPlacementRegion, entryPresentation: Bool = true) {
         entryChoices = entryPresentation ? (recommendation.entryChoices ?? []).filter {

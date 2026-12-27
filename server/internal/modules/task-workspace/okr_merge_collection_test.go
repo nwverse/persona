@@ -94,7 +94,7 @@ func TestMergeCollectionUsesDeliveryIdentityAndItsOwnGrant(t *testing.T) {
 	if err != nil || next.key == first.key {
 		t.Fatal("distinct deliveries collided", err)
 	}
-	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, ticket.cycle)
+	rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, ticket.cycle)
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("merge created measurements: %v %v", rows, err)
 	}

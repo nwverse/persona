@@ -44,7 +44,7 @@ import { HubRepository } from './HubRepository';
 import { savedPromptsConcernsManager } from '../core/SavedPrompts';
 import { UIPlacementReads } from '../core/UIPlacementReads';
 import { UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
-import type { UIPlacementOwnerRef, UIPlacementPatch } from './UIPlacementsWire';
+import type { UIPlacementOwnerRef, UIPlacementPatch, UIPlacementPlanSource } from './UIPlacementsWire';
 import { Wire, ResourceRow, Decision, HubProfile } from './Wire';
 import { tr } from '../design/Strings';
 import { MutationRecord, MutationStore } from './MutationStore';
@@ -1701,11 +1701,14 @@ export class ClientConnectionController {
           const transport = repo.transport;
           const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo &&
             repo.transport === transport && this.model.connected && this.model.viewerRole === 'full';
-          void this.host.placementReads().connect(data, this.model.profile.hubId, async (view: string, resolvedHost?: string): Promise<Record<string, Object> | undefined> => {
-            const value = current() ? await repo.publicUIPlacements(view, resolvedHost ?? '') : undefined;
+          void this.host.placementReads().connect(data, this.model.profile.hubId, async (view: string, resolvedHost?: string, timeline?: boolean): Promise<Record<string, Object> | undefined> => {
+            const value = current() ? await repo.publicUIPlacements(view, resolvedHost ?? '', timeline === true) : undefined;
             return current() ? value : undefined;
-          }, async (patch: UIPlacementPatch, view: string): Promise<Record<string, Object> | undefined> => {
-            const value = current() ? await repo.patchPublicUIPlacements(patch, view) : undefined;
+          }, async (patch: UIPlacementPatch, view: string, timeline?: boolean): Promise<Record<string, Object> | undefined> => {
+            const value = current() ? await repo.patchPublicUIPlacements(patch, view, timeline === true) : undefined;
+            return current() ? value : undefined;
+          }, async (scope: string, source: UIPlacementPlanSource, view: string, timeline?: boolean): Promise<Record<string, Object> | undefined> => {
+            const value = current() ? await repo.publicUIPlacementPlan(scope, source, view, timeline === true) : undefined;
             return current() ? value : undefined;
           });
           this.host.connectPrivatePlacements(data, repo, current);

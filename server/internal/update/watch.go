@@ -64,25 +64,25 @@ func Watch(ctx context.Context, client *http.Client, p Pending, pendingPath stri
 			return err
 		}
 	}
-	marker := claimedPath(pendingPath)
-	if err := os.Rename(pendingPath, marker); errors.Is(err, os.ErrNotExist) {
+	claimErr := ClaimPending(pendingPath)
+	if errors.Is(claimErr, os.ErrNotExist) {
 		return nil // confirmed (or rolled back) while the last health check was out
-	} else if err != nil {
-		// The marker cannot move (an update directory that is read-only or has the wrong owner): go back without the
-		// claim, as the watchdog did before claims. Such a directory does not let a confirm remove the marker either.
-		marker = pendingPath
 	}
+	// Any other failure means the marker cannot move (an update directory that is read-only or has the wrong owner): go
+	// back without the claim, as the watchdog did before claims. Such a directory does not let a confirm remove the
+	// marker either.
+	claimed := claimErr == nil
 	if err := restore(); err != nil {
-		if marker != pendingPath {
-			_ = os.Rename(marker, pendingPath) // the update stays under way, as it was
+		if claimed {
+			_ = ReturnClaim(pendingPath) // the update stays under way, as it was
 		}
 		return err
 	}
 	_ = Save(RolledBackPath(filepath.Dir(pendingPath)), RolledBack{FromVersion: p.FromVersion, ToVersion: p.ToVersion, ToBuild: p.ToBuild,
 		Started: p.Started, At: time.Now(), Reason: "新版本 3 分钟内没有起来并确认（看门狗回滚）", Auto: p.Auto, Development: p.Development, Backup: p.Backup})
-	if err := os.Remove(marker); errors.Is(err, os.ErrNotExist) && marker != pendingPath {
-		// A hub that started meanwhile put the claim back (Unclaim; launchd restarts a hub that died and leaves this
-		// process running): the rollback just written down ends that update as well.
+	if claimed {
+		_ = RetireClaim(pendingPath)
+	} else {
 		_ = os.Remove(pendingPath)
 	}
 	// Starting the restored program can still fail. Keep the development
@@ -94,10 +94,32 @@ func Watch(ctx context.Context, client *http.Client, p Pending, pendingPath stri
 	return nil
 }
 
-// claimedPath is where Watch moves the pending marker while it goes back.
+// claimedPath is where a supervisor (Watch or the hub's edge) moves the pending marker while it goes back.
 func claimedPath(pendingPath string) string { return pendingPath + ".watch" }
 
-// Unclaim puts back a pending marker that a watchdog claimed and never finished with: it died between the claim and
+// ClaimPending takes the pending marker before the claimant restores the previous programs. Confirming retires the
+// same path, so exactly one of the two wins. It fails with os.ErrNotExist when the marker is gone. A controlled
+// update must hold its rollback claim in the install journal first: after the commit fence the marker belongs to the
+// confirmation.
+func ClaimPending(pendingPath string) error { return os.Rename(pendingPath, claimedPath(pendingPath)) }
+
+// ReturnClaim puts a claimed marker back when its claimant could not go back: the update stays under way.
+func ReturnClaim(pendingPath string) error { return os.Rename(claimedPath(pendingPath), pendingPath) }
+
+// RetireClaim ends a claimed update once its rollback is written down. A hub that started meanwhile may have put the
+// claim back (Unclaim; launchd restarts a hub that died and leaves the watchdog running): that marker ends as well.
+func RetireClaim(pendingPath string) error {
+	err := os.Remove(claimedPath(pendingPath))
+	if errors.Is(err, os.ErrNotExist) {
+		err = os.Remove(pendingPath)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// Unclaim puts back a pending marker that a supervisor claimed and never finished with: it died between the claim and
 // removing the marker (power loss, or a stop of the hub's unit, whose cgroup it shares under systemd). The hub's next
 // start then finds the update as it would have without the claim: the old build records the rollback, the new build
 // counts its start and confirms. A pending marker that is there already stays as it is.

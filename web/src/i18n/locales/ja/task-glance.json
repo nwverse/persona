@@ -39,6 +39,7 @@
   "cancelled": "キャンセル済み",
   "who_will": "{who} が担当予定",
   "who_was": "{who} が担当する予定でした",
+  "who_with_effort": "{target} ({effort})",
   "machine_offline": "{machine}（未接続）",
   "more_agents": "ほかに {count} 件の Agent が作業中",
   "checks": "検収",

@@ -2116,12 +2116,15 @@ nonisolated extension APIClient {
         /// nil: legacy hub; empty: the frozen recovery window is complete.
         var nextCursor: String?
         var clearFloorAt: Date?
+        /// Authoritative per-entry display metadata returned when `timeline_meta=1` is requested.
+        var timelineEntries: [TimelineEntryMeta]?
 
         enum CodingKeys: String, CodingKey {
             case items, plans, views
             case nextCursor = "next_cursor", clearFloorAt = "clear_floor_at"
             case viewActions = "view_actions"
             case viewBlocks = "view_blocks"
+            case timelineEntries = "timeline_entries"
         }
     }
 
@@ -2195,7 +2198,8 @@ nonisolated extension APIClient {
     static let feedFullFeature = "feed_full"
 
     /// A conversation's feed after `since` (nil: all of it), with the plans its `plan` items name.
-    func feed(conversation: String, since: Date? = nil, cursor: String? = nil, beforeClear: Bool = false) async throws -> FeedResponse {
+    func feed(conversation: String, since: Date? = nil, cursor: String? = nil,
+              beforeClear: Bool = false, timelineMeta: Bool = false) async throws -> FeedResponse {
         let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? conversation
         var query: [String: String]
         if let cursor {
@@ -2205,6 +2209,7 @@ nonisolated extension APIClient {
             if let since { query["since"] = Self.feedTime.string(from: since) }
         }
         if beforeClear { query["before_clear"] = "1" }
+        if timelineMeta { query["timeline_meta"] = "1" }
         let data = try await request("GET", "/api/v1/assistant/conversations/\(id)/feed", query: query,
                                      extraHeaders: ["X-Persona-Features": Self.feedFullFeature])
         return try JSON.decoder.decode(FeedResponse.self, from: data)
