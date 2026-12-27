@@ -783,7 +783,7 @@ func TestInboxReplyPolicyOnDemandDraftGateLegacySchema(t *testing.T) {
 				g := &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Newer draft from another device", At: now, SourceOf: record.SuggestionReplyTarget(it)}
 				snapshotReplyPolicy(g, it, legacyReplyPolicyTestConfig())
 				it.SuggestSeq, it.Suggestion = 1, g
-				h.Service.inbox.setHandling(it, HandlingDone, "", now)
+				it.SetHandling(HandlingDone, "", now)
 				h.Service.inbox.mu.Unlock()
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": "Stale on-demand draft"}}})
@@ -1818,7 +1818,7 @@ func seedHandledReplyPolicyItem(t *testing.T, h *inboxHub, it *InboxItem) {
 		StartedAt:      &now,
 		ProcessingTurn: "turn-1",
 	}
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
+	it.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
 	h.Service.saveInbox(context.Background(), []*InboxItem{it})
@@ -2350,7 +2350,7 @@ func TestInboxReplyPolicySendGate(t *testing.T) {
 		}
 		it.SuggestSeq = 1
 		it.Suggestion = g
-		h.Service.inbox.setHandling(it, HandlingDone, "", now)
+		it.SetHandling(HandlingDone, "", now)
 		h.Service.inbox.mu.Unlock()
 		h.Service.saveInbox(context.Background(), []*InboxItem{it})
 		return h, lark, it
@@ -2773,7 +2773,7 @@ func TestInboxReplyPolicyDraftAndRetryGates(t *testing.T) {
 		h.Service.inbox.mu.Lock()
 		h.Service.inbox.items[it.ID] = it
 		it.Agent = &InboxAgent{State: AgentFailed, Of: it.Last}
-		h.Service.inbox.setHandling(it, HandlingFailed, "failed", now)
+		it.SetHandling(HandlingFailed, "failed", now)
 		h.Service.inbox.mu.Unlock()
 
 		_, status, code, err := h.Service.retryInboxHandling(context.Background(), it.ID)
@@ -3599,7 +3599,7 @@ func TestInboxReplyPolicyHandledTruncatedRowStillNeedsQueueClassification(t *tes
 	it.Agent = &InboxAgent{State: AgentSkipped, SessionID: "s1", Of: it.Last}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.setHandling(it, HandlingDone, "", time.Now().UTC())
+	it.SetHandling(HandlingDone, "", time.Now().UTC())
 	policy := compileReplyPolicy(replyPolicyTestConfig())
 	if h.Service.inbox.needsReplyPolicyQueueCheckLocked(it, policy, time.Now().Add(-time.Hour)) {
 		t.Fatal("test setup did not make the complete handled row ineligible for queue classification")

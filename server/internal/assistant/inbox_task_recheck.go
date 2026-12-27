@@ -154,7 +154,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 		return out, http.StatusOK, nil
 	}
 	if !confirmed {
-		b.listMemo.forget(id)
+		b.relist(id)
 		notify := assistantwire.InboxChangedItem{ID: it.ID, Source: it.Source, Kind: it.Kind, Title: it.Title}
 		out.Status, out.Item = "suggested", it.Listed()
 		b.mu.Unlock()

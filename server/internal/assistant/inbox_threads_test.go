@@ -24,8 +24,7 @@ func TestApplyFindsThreads(t *testing.T) {
 	}
 
 	t.Run("connector", func(t *testing.T) {
-		b := &inboxBook{}
-		b.init()
+		b := newHeldInbox()
 		b.items["other"] = &InboxItem{ID: "other", Source: "other", UpdatedAt: now, Last: "m0",
 			Connector: &InboxConnector{Thread: "t1"}}
 		changed := b.applyConnector("github", "GitHub", []connector.InboxThing{
@@ -48,8 +47,7 @@ func TestApplyFindsThreads(t *testing.T) {
 	})
 
 	t.Run("feishu", func(t *testing.T) {
-		b := &inboxBook{}
-		b.init()
+		b := newHeldInbox()
 		done := now.Add(-time.Minute)
 		b.items["a1"] = &InboxItem{ID: "a1", Source: "lark", UpdatedAt: now, Last: "m1",
 			Lark: &InboxLark{AccountID: 1, FeedID: "f"}}
@@ -80,8 +78,7 @@ func TestApplyFindsThreads(t *testing.T) {
 	})
 
 	t.Run("mail", func(t *testing.T) { // the applyMail side (the hub's test had none): one account's threads only
-		b := &inboxBook{}
-		b.init()
+		b := newInbox()
 		other := &InboxItem{ID: "mail:a2:x", Source: "mail", Kind: KindMail, UpdatedAt: now, Last: "1",
 			Mail: &InboxMail{AccountID: "a2", Mailbox: "INBOX", Thread: mailThread("周报"), UIDs: []uint32{1}}}
 		b.items[other.ID] = other
@@ -111,8 +108,7 @@ func TestApplyFindsThreads(t *testing.T) {
 	})
 
 	t.Run("moved blocks", func(t *testing.T) {
-		b := &inboxBook{}
-		b.init()
+		b := newHeldInbox()
 		b.items["x"] = &InboxItem{ID: "x", Source: "lark", UpdatedAt: now, Last: "m1",
 			Lark: &InboxLark{AccountID: 1, FeedID: "old"}}
 		b.applyMigrated("lark", []connector.InboxThing{

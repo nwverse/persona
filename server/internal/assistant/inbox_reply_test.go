@@ -166,7 +166,6 @@ func TestReplyRepeatWritesTheRowThatFailed(t *testing.T) {
 	ctx := context.Background()
 	h, st := newBulkFailHub(t)
 	h.in.svc = h.Service
-	h.Service.inbox.init()
 	c := &inboxConnector{things: []connector.InboxThing{thing("a", time.Now().Add(-time.Minute))}}
 	h.addConnector(c, false)
 	h.collectInbox(ctx, roundPoll)

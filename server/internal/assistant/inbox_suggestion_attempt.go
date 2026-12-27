@@ -171,13 +171,6 @@ func sameReplySuggestionMode(a, b *InboxSuggestion, ignoreDraftingProvenance boo
 	return reflect.DeepEqual(x, y)
 }
 
-// Metadata rollback must not replace an unchanged active reservation with a decoded pointer: the in-flight
-// sender still holds that pointer, and the process-local active bit is deliberately absent from stored JSON.
-func restoreSuggestionAttempts(previous, current []*InboxSuggestionAttempt) []*InboxSuggestionAttempt {
-	return inboxreconcile.RestoreMatchingEntries(previous, current, func(v *InboxSuggestionAttempt) bool { return v == nil },
-		(*InboxSuggestionAttempt).SameStored)
-}
-
 func sameReplyAuthorization(a, b *InboxSuggestion) bool {
 	return a != nil && b != nil && a.ReplyCategory == b.ReplyCategory && a.ReplyMode == b.ReplyMode &&
 		a.ReplyClassifiedOf == b.ReplyClassifiedOf && a.ReplyPolicyRev == b.ReplyPolicyRev && a.ReplyReviewed == b.ReplyReviewed &&
@@ -271,11 +264,11 @@ func unrecordedSuggestionReply() error {
 // persistReplyReservation must actually include this item and reservation in a successful store write. A nil
 // failure map alone is not proof: saveInbox may skip an unloaded, forgotten or replaced item, or have no store.
 func (s *Service) persistReplyReservation(ctx context.Context, it *InboxItem, a *InboxSuggestionAttempt) bool {
-	if s.inboxDB() == nil || !s.inbox.loaded.Load() {
+	if s.inboxDB() == nil || !s.inbox.isLoaded() {
 		return false
 	}
 	committed := false
-	s.saveInboxPrepared(ctx, []*InboxItem{it}, nil, func(failed map[string]bool) {
+	s.inbox.savePrepared(ctx, []*InboxItem{it}, nil, func(failed map[string]bool) {
 		committed = !failed[it.ID] && s.inbox.items[it.ID] == it && record.SuggestionAttempt(it, a.Version) == a && a.Sending() && a.Status == suggestionSending
 	})
 	return committed
@@ -882,7 +875,7 @@ func (s *Service) recordReplyPolicySendFailureLocked(ctx context.Context, it *In
 			it.Agent.Wake = false
 		}
 		b.dropInboxWakes(it)
-		b.setHandling(it, HandlingFailed, reason, now)
+		it.SetHandling(HandlingFailed, reason, now)
 	}
 	b.chainAdd(it, InboxChainEntry{Kind: ChainFailed, At: now, Text: i18n.T(b.userLang(), "assistant-inbox_chain.failed"), Detail: reason})
 	b.touched(it.ID)
@@ -946,7 +939,7 @@ func (s *Service) finishSuggestionReply(ctx context.Context, it *InboxItem, a *I
 				}
 				b.dropInboxWakes(it)
 				reason := i18n.T(b.userLang(), "assistant-inbox_chain.failed_send")
-				b.setHandling(it, HandlingFailed, reason, now)
+				it.SetHandling(HandlingFailed, reason, now)
 				b.chainAdd(it, InboxChainEntry{Kind: ChainFailed, At: now, Text: i18n.T(b.userLang(), "assistant-inbox_chain.failed"), Detail: reason})
 			} else {
 				b.chainAdd(it, InboxChainEntry{Kind: ChainFailed, At: now, Text: i18n.T(b.userLang(), "assistant-inbox_chain.failed"), Detail: i18n.T(b.userLang(), "assistant-inbox_chain.failed_send")})

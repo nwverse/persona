@@ -865,7 +865,7 @@ func wakeSlotsStateTestConnectorItem(h *inboxHub, id, session string) *InboxItem
 	it.Agent.Back = ""
 	it.Agent.StartedAt = nil
 	it.Handling.SessionID = session
-	h.Service.inbox.setHandling(it, HandlingDone, "", time.Now().UTC())
+	it.SetHandling(HandlingDone, "", time.Now().UTC())
 	h.Service.inbox.mu.Unlock()
 	return it
 }
@@ -1072,7 +1072,7 @@ func TestInboxWakeSlotsStateDeferredWakesPersistFIFO(t *testing.T) {
 	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "busy-session", Of: busy.Last}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingLooking, "", now)
+	busy.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	// The lexically later item arrives first, so sorting deferred items by id cannot accidentally satisfy FIFO.
 	first := wakeSlotsStateTestConnectorItem(h, "z-first-replied", "z-first-session")

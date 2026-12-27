@@ -26,7 +26,7 @@ func TestInboxMutedChain(t *testing.T) {
 				t.Run(path, func(t *testing.T) {
 					h := newInboxHub(t)
 					b := &h.Service.inbox
-					b.lang = func() i18n.Lang { return locale.lang }
+					speak(b, locale.lang)
 					now := time.Now().UTC()
 					mute := InboxMute{Source: "example", Tag: connector.TagRepo, Value: "example/repository", Name: "Repository"}
 					b.mutes = []InboxMute{mute}
@@ -44,9 +44,10 @@ func TestInboxMutedChain(t *testing.T) {
 							t.Fatalf("mute writes = %d, want 1", len(writes))
 						}
 					case "sortBatch":
-						batch := newInboxBatch()
-						batch.stage(it)
 						b.mu.Lock()
+						batch := b.beginRound(false)
+						batch.Stage(it, "")
+						b.endRound()
 						kept, todo := b.sortBatch(batch, nil, now)
 						b.mu.Unlock()
 						if len(kept) != 1 || len(todo) != 0 {

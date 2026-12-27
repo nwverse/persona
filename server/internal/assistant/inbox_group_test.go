@@ -1034,7 +1034,7 @@ func TestInboxGroupWithoutMeta(t *testing.T) {
 func TestInboxGroupComposedEventsDropTheBatchLastText(t *testing.T) {
 	batch := chatBatch()
 	batch.LastText, batch.Mentioned = "Please review https://git.example.com/group/repo/-/merge_requests/1", true
-	s := &Service{}
+	s := withKnowledge(&Service{})
 	for _, a := range []connector.GroupAppend{{Messages: []string{"m2"}}, {Event: "examplechat:chat:C1#m1", Messages: []string{"m3"}}} {
 		if got := s.composeEvent("examplechat", *batch, a); got.LastText != "" || got.Mentioned || got.Preview != batch.Preview {
 			t.Fatalf("event for %v has last_text %q, mentioned %v and preview %q; want neither and the batch's preview", a.Messages, got.LastText, got.Mentioned, got.Preview)
@@ -1392,7 +1392,9 @@ func TestInboxGroupFoldNoiseSkipsDoneEvents(t *testing.T) {
 		{existing: "done-action", messages: []string{"m3"}, tier: TierNoise},
 		{existing: "done-noise-high", messages: []string{"m4"}, tier: TierAction},
 	}}
+	h.Service.inbox.mu.Lock()
 	h.Service.inbox.foldNoise("lark", "chat:F1", plan)
+	h.Service.inbox.mu.Unlock()
 
 	if len(plan.events) != 4 {
 		t.Fatalf("folded plan %+v", plan.events)

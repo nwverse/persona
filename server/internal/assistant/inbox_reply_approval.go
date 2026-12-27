@@ -51,7 +51,7 @@ func (state inboxApprovalState) current(b *inboxBook, it *InboxItem) bool {
 // decision, change the draft text, or send it to the other person.
 func (s *Service) checkInboxReplyApprovals(ctx context.Context, now time.Time) {
 	b := &s.inbox
-	if !b.loaded.Load() {
+	if !b.isLoaded() {
 		return
 	}
 	s.clearStaleReplyApprovals(ctx)
@@ -137,7 +137,7 @@ func (s *Service) checkInboxReplyApprovals(ctx context.Context, now time.Time) {
 			items = append(items, r.item)
 		}
 	}
-	failed := s.saveInboxUndo(ctx, items, func(failed map[string]bool) {
+	failed := s.inbox.saveUndo(ctx, items, func(failed map[string]bool) {
 		for _, r := range reminders {
 			it := r.item
 			if !r.displayed || !failed[it.ID] || !r.state.current(b, it) {
@@ -186,7 +186,7 @@ func (s *Service) checkInboxReplyApprovals(ctx context.Context, now time.Time) {
 		}
 		b.mu.Unlock()
 		if current {
-			s.saveInboxUndo(ctx, []*InboxItem{r.item}, func(failed map[string]bool) {
+			s.inbox.saveUndo(ctx, []*InboxItem{r.item}, func(failed map[string]bool) {
 				if failed[r.item.ID] && notified.current(b, r.item) {
 					r.item.ReplyApproval = previous
 				}
@@ -242,7 +242,7 @@ func (s *Service) clearStaleReplyApprovals(ctx context.Context) {
 		items = append(items, it)
 	}
 	b.mu.Unlock()
-	s.saveInboxUndo(ctx, items, func(failed map[string]bool) {
+	s.inbox.saveUndo(ctx, items, func(failed map[string]bool) {
 		for _, r := range clearedRows {
 			if failed[r.it.ID] && r.state.current(b, r.it) {
 				r.it.ReplyApproval, r.it.Urgent, r.it.Reason = r.receipt, r.urgent, r.reason

@@ -497,7 +497,7 @@ func (b *inboxBook) applyHandoffTaskFollowLocked(it *InboxItem, todoID, taskTitl
 		it.Agent = &InboxAgent{State: AgentSkipped}
 	}
 	it.Agent.TodoID, it.Agent.TaskMatchOf, it.Agent.TaskMatchHigh = todoID, "", false
-	b.listMemo.forget(it.ID)
+	b.relist(it.ID)
 	if !it.Open() || markDone {
 		return
 	}
@@ -518,7 +518,7 @@ func (b *inboxBook) applyHandoffTaskFollowLocked(it *InboxItem, todoID, taskTitl
 			if it.Agent.SessionID == "" {
 				it.Agent.Of = it.Last
 			}
-			b.setHandling(it, HandlingWaiting, "", now)
+			it.SetHandling(HandlingWaiting, "", now)
 		}
 	}
 }
@@ -601,8 +601,7 @@ func loadTodoForTaskEvent(ctx context.Context, s *Service, taskID string) (Todo,
 	if !ok {
 		return Todo{}, false
 	}
-	s.inbox.init()
-	return t, s.inbox.loaded.Load() || s.inboxDB() == nil || s.inboxReady(ctx) == nil
+	return t, s.inbox.isLoaded() || s.inboxDB() == nil || s.inboxReady(ctx) == nil
 }
 
 func inboxItemVisExcludedLocked(b *inboxBook, it *InboxItem, visCfg *assistantwire.InboxVisibilityConfig, providerAllowed map[string]bool) bool {
@@ -663,7 +662,6 @@ func (s *Service) reconcileInboxTaskTerminal(ctx context.Context, ev taskapp.Ter
 // fileTaskDone reconciles open Inbox items confirmed to terminal tasks on every handPass.
 func (s *Service) fileTaskDone(ctx context.Context, items []*InboxItem) {
 	s.inbox.taskTerm.Wait()
-	s.inbox.init()
 	var openIDs []string
 	var extraPairs [][2]string
 	s.inbox.mu.Lock()
@@ -776,7 +774,7 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 				it.Agent.Wake, it.Agent.Pending, it.Agent.DeferredAt, it.Agent.WakeSlot = false, nil, nil, false
 			}
 			if it.Handling != nil || hasSession {
-				b.setHandling(it, HandlingDone, "", now)
+				it.SetHandling(HandlingDone, "", now)
 			}
 			if it.Follow != nil {
 				it.Follow.CheckAt, it.Follow.Due = nil, false
@@ -813,7 +811,7 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 			if surfaceDue {
 				it.Follow.Checks = 0
 			}
-			b.setHandling(it, HandlingDone, "", now)
+			it.SetHandling(HandlingDone, "", now)
 			addTaskChainEntry(b, it, ChainCheck, "", now, san, link)
 			setTaskEventKey(it, san.TaskID, san.DedupKey)
 		}
@@ -826,8 +824,8 @@ func (s *Service) applyInboxTaskEvent(ctx context.Context, ev taskapp.TerminalEv
 	for _, w := range wakePending {
 		b.settle(w)
 		writes = append(writes, w)
-		if w.it.Agent != nil && w.it.Agent.Wake {
-			ready = append(ready, w.it)
+		if it := w.Item(); it.Agent != nil && it.Agent.Wake {
+			ready = append(ready, it)
 		}
 	}
 	b.mu.Unlock()
@@ -916,7 +914,6 @@ func reconcileInboxTaskRecovery(ctx context.Context, s *Service, ev taskapp.Term
 	}
 }
 func healFollowUpAskTasks(ctx context.Context, s *Service, visCfg *assistantwire.InboxVisibilityConfig, providerAllowed map[string]bool) {
-	s.inbox.init()
 	s.inbox.mu.Lock()
 	byTask := followUpAskCandidatesLocked(&s.inbox, "")
 	s.inbox.mu.Unlock()
@@ -943,7 +940,7 @@ func applyInboxTaskRecovery(ctx context.Context, s *Service, taskID string, san 
 		if it == nil || it.Follow == nil || it.Handling == nil {
 			continue
 		}
-		inFlight := it.Agent != nil && (it.Agent.Wake || it.Agent.DeferredAt != nil || inboxConversationRunning(it) || it.Agent.State == AgentQueued || it.Agent.State == AgentRunning)
+		inFlight := it.Agent != nil && (it.Agent.Wake || it.Agent.DeferredAt != nil || it.ConversationRunning() || it.Agent.State == AgentQueued || it.Agent.State == AgentRunning)
 		hasUnread := it.Agent != nil && (it.Agent.SessionID != "" || it.Agent.Of != "") && it.Agent.Of != it.Last
 		if !taskapp.ShouldSelfHealItem(taskID, it.Open(), inboxItemVisExcludedLocked(b, it, visCfg, providerAllowed), it.ExternallyRouted(), it.Tier, hasPendingInboxSuggestion(it), it.Handling.State == HandlingDone, inFlight, hasUnread, it.Handling.Since, it.Follow.TargetKind, it.Follow.TaskID, it.Follow.Checks, it.Follow.CheckAt != nil, realtimeEdge, activelyAdvancing, progressAt) {
 			continue
@@ -957,7 +954,7 @@ func applyInboxTaskRecovery(ctx context.Context, s *Service, taskID string, san 
 				it.Agent.Of = it.Last
 			}
 		}
-		b.setHandling(it, HandlingWaiting, "", now)
+		it.SetHandling(HandlingWaiting, "", now)
 		clearTaskEventKey(it, assistantwire.TaskID(taskID))
 		addTaskChainEntry(b, it, ChainWaiting, ViaAssistant, now, san, link)
 		b.settle(w)

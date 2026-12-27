@@ -376,7 +376,7 @@ func wakeSlotsAgentTestBusy(t *testing.T, h *inboxHub) *InboxItem {
 	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "wake-slots-busy-session", Of: busy.Last, StartedAt: &now}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingLooking, "", now)
+	busy.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	if failed := h.Service.saveInbox(context.Background(), []*InboxItem{busy}); failed[busy.ID] {
 		t.Fatal("the busy conversation was not persisted")
@@ -469,7 +469,7 @@ func wakeSlotsAgentTestAssertDeferred(t *testing.T, h *inboxHub, it *InboxItem, 
 func wakeSlotsAgentTestRelease(t *testing.T, h *inboxHub, busy *InboxItem) {
 	t.Helper()
 	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", time.Now().UTC())
+	busy.SetHandling(HandlingWaiting, "", time.Now().UTC())
 	h.Service.inbox.mu.Unlock()
 	if failed := h.Service.saveInbox(context.Background(), []*InboxItem{busy}); failed[busy.ID] {
 		t.Fatal("the released conversation was not persisted")
@@ -540,7 +540,6 @@ func TestWakeSlotsAgentTestAgentStopDeferredSurvivesRestart(t *testing.T) {
 	restartedService := New(Options{Hub: h.f, Store: func() Store { return h.st }, Logf: testLogf(t)})
 	restarted := &inboxHub{Service: restartedService, f: h.f, in: h.in, st: h.st}
 	h.in.svc = restartedService
-	restarted.Service.inbox.init()
 	if err := restarted.Service.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}

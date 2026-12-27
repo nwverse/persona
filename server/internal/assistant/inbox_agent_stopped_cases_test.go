@@ -71,7 +71,7 @@ func TestOppInboxAgentStopWhenTheLinkFellOffTheChain(t *testing.T) {
 		h.Service.inbox.chainAdd(it, InboxChainEntry{Kind: ChainReceived, Count: 1, Text: "more"})
 	}
 	h.Service.inbox.mu.Unlock()
-	if inboxLatestAgentLink(it) != nil {
+	if it.LatestAgentLink() != nil {
 		t.Fatalf("the agent link is still on the chain: %+v", it.Chain[len(it.Chain)-3:])
 	}
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now())

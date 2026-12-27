@@ -44,7 +44,7 @@ func TestInboxRollbackLeavesRuntimeFields(t *testing.T) {
 		at.SenderStarted()
 		at.BindApproval("hash", "", "", 0)
 		at.FreezeTransport("send", "", nil, "")
-		(&inboxBook{}).restore(w)
+		newInbox().restore(w)
 
 		if it.Title != "stored" || it.Last != "1" || it.Agent != a || a.State != AgentRunning {
 			t.Fatalf("moved %v: the stored fields did not come back: %+v, agent %+v", moved, it, a)

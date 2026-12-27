@@ -807,7 +807,7 @@ func (s *inboxMemStore) DoneInboxItems(_ context.Context, q db.InboxDoneQuery) (
 	if s.fail != nil {
 		return nil, s.fail
 	}
-	b := newInbox()
+	b := newHeldInbox()
 	for id, raw := range s.rows {
 		var it InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
@@ -834,7 +834,7 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 	if err != nil {
 		return nil, err
 	}
-	b := newInbox()
+	b := newHeldInbox()
 	for id, raw := range s.rows {
 		var it InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
@@ -946,7 +946,6 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	setModel(t, s, purposeTriage, ModelBinding{Provider: "legacy.triage"})
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: st}
-	h.Service.inbox.init()
 	return h
 }
 
@@ -963,7 +962,6 @@ func (h *inboxHub) asExtension(id string, on bool) {
 	h.in.mu.Lock()
 	h.in.extension[id] = on
 	h.in.mu.Unlock()
-	h.Service.inbox.init()
 	h.Service.inbox.srcMu.Lock()
 	if on {
 		h.Service.inbox.extensions[id] = true
@@ -2035,7 +2033,7 @@ func handledHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
 	h.Service.inbox.mu.Lock()
 	it.Agent.State, it.Agent.MachineID, it.Agent.SessionID, it.Agent.Pending, it.Agent.Wake = AgentRunning, "server", "s1", nil, false
 	h.Service.inbox.noteHandling(it, "server", "s1")
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
+	it.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 	return h, lark, it
@@ -2204,16 +2202,6 @@ func (s originErrorStore) Setting(ctx context.Context, key string, out any) (boo
 	return s.Store.Setting(ctx, key, out)
 }
 
-// waitNeedsYouIdle waits for the one teller to finish, including a queued change.
-func waitNeedsYouIdle(t *testing.T, s *Service) {
-	t.Helper()
-	waitFor(t, "the inbox count teller to finish", func() bool {
-		s.inbox.needsYouMu.Lock()
-		defer s.inbox.needsYouMu.Unlock()
-		return !s.inbox.needsYou.telling
-	})
-}
-
 // setHub makes h s's hub; tests swap the hub with it, never with s.hub = h. Background callers (the "Needs you"
 // teller, broadcastEvent, publish) read s.hub through currentHub() under s.hubMu, and setHub swaps it under that
 // lock. It does not wait for the teller: in a synctest bubble a wait's sleep moves the clock, and the bubble's timers
@@ -2310,9 +2298,9 @@ func linkedTo(s *Service, it *InboxItem) string {
 }
 
 func newInbox() *inboxBook {
-	b := &inboxBook{}
-	b.init()
-	return b
+	s := &Service{logf: func(string, ...any) {}}
+	s.inbox.assemble(inboxHost{s})
+	return &s.inbox
 }
 
 var errMuteStoreDown = &storeDown{}

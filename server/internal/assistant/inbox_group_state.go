@@ -56,7 +56,7 @@ func (s *Service) applyGroupStates(ctx context.Context, src assistantwire.InboxS
 			continue
 		}
 		hasConversation := it.Agent != nil && it.Agent.SessionID != ""
-		reuseSlot := inboxConversationRunning(it)
+		reuseSlot := it.ConversationRunning()
 		own := ownSend(it, t.Last)
 		if replied && own {
 			continue // A confirmed reply Persona sent keeps the event waiting for the other side.
@@ -94,9 +94,9 @@ func (s *Service) applyGroupStates(ctx context.Context, src assistantwire.InboxS
 					it.Follow = follow
 				}
 				if action.KeepAgent() {
-					b.setHandling(it, HandlingAgent, "", now)
+					it.SetHandling(HandlingAgent, "", now)
 				} else if action.SetWaiting() {
-					b.setHandling(it, HandlingWaiting, "", now)
+					it.SetHandling(HandlingWaiting, "", now)
 				}
 				if twinEnabled {
 					b.queueInboxWake(it, inboxNote{Name: prompts.NoteSelfReplied, Text: inboxreconcile.GroupStateReplyStamp(t.At, now, loc)}, reuseSlot, now)
@@ -206,7 +206,7 @@ func (b *inboxBook) applySendFactSettlementLocked(it *InboxItem, dec supervisepu
 			}
 			it.Follow = follow
 		}
-		b.setHandling(it, HandlingWaiting, "", now)
+		it.SetHandling(HandlingWaiting, "", now)
 	}
 }
 

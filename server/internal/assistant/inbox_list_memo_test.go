@@ -116,7 +116,7 @@ func TestInboxListEncodesOnlyChangedItems(t *testing.T) {
 	encoded := func() int {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		return b.listMemo.TakeEncoded()
+		return b.Held().Memo().TakeEncoded()
 	}
 	get := func(want int) []byte {
 		t.Helper()

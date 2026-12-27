@@ -107,7 +107,7 @@ func TestInboxExplicitGlobalMuteIgnoresConcurrentReplayScope(t *testing.T) {
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[one.ID], h.Service.inbox.items[two.ID] = one, two
 	h.Service.inbox.mutes = []InboxMute{{ID: "mute-1", Source: "example", Tag: connector.TagRepo, Value: "org/private", Name: "org/private"}}
-	h.Service.inbox.batch = &inboxBatch{only: map[string]bool{one.ID: true}}
+	h.Service.inbox.beginRound(true).Select(one.ID)
 	writes := h.Service.inbox.applyMutes(now, nil)
 	h.Service.inbox.mu.Unlock()
 	if len(writes) != 2 || one.Open() || two.Open() {

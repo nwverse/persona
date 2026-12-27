@@ -112,6 +112,8 @@ func TestInboxParentDepth(t *testing.T) {
 	}
 	h := parentHub(t, ids...)
 	b := &h.Service.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	h.Service.inbox.items["i0"].Parent = &InboxParent{Kind: ParentTodo, ID: "t1", By: ParentByUser}
 	for i := 1; i < maxParentDepth; i++ { // i1 … i7 under i0: i7 has 8 levels above it (i6 … i0, t1)
 		if err := b.parentFits(ids[i], ids[i-1]); err != nil {
@@ -128,6 +130,8 @@ func TestInboxParentDepth(t *testing.T) {
 func TestInboxParentOffers(t *testing.T) {
 	h := parentHub(t, "a", "b")
 	b := &h.Service.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	it := h.Service.inbox.items["b"]
 	b.offerParent(it, &InboxParent{Kind: ParentInbox, ID: "a", By: ParentByContinues})
 	b.offerParent(it, thingParent(connector.InboxThing{Parent: &connector.ThingParent{Kind: "todo", ID: "t1"}}))

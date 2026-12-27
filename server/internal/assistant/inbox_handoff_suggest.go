@@ -38,12 +38,8 @@ func buildHandoffTarget(machineID string, cand handoffCandidate, sess proto.Sess
 		Title: taskapp.HandoffTargetTitle(cand.main, cand.role == handoffRoleTask, taskapp.MainChatTitle(lang), cand.title, ownTitle(sess), titles[cand.session].title), Main: cand.main}
 }
 
-func (b *inboxBook) normalizeMainHandoffLocked(it *InboxItem) bool {
-	return it != nil && it.Suggestion != nil && b.mainHandoff.NormalizeTitle(it.Suggestion.Kind, it.Suggestion.MachineID, it.Suggestion.SessionID, &it.Suggestion.TargetTitle)
-}
-
 func (s *Service) syncInboxMainHandoff(ctx context.Context) {
-	if s.inbox.loaded.Load() {
+	if s.inbox.isLoaded() {
 		s.refreshInboxMainHandoff(ctx)
 	}
 }
@@ -58,16 +54,7 @@ func (s *Service) refreshInboxMainHandoff(ctx context.Context) {
 	roots := taskapp.MainHandoffRootRefs(cfg.MachineID, cfg.mainRouteMachine(), cfg.Main, rotM, rotS, former, func(id string) bool { return s.supervisionRoleOf(ctx, id).IsLeader() })
 	lh := s.logicalHistory()
 	logical, logicalOK := taskapp.ReadMainHandoffLogical(len(roots) > 0, lh.ReadLogicalIndex, lh.LogicalIndexCached)
-	lang, b := s.inbox.userLang(), &s.inbox
-	b.mu.Lock()
-	if b.mainHandoff.Update(roots, logical, logicalOK, lang, s.sameMachine) {
-		for _, it := range b.items {
-			if b.normalizeMainHandoffLocked(it) {
-				b.listMemo.forget(it.ID)
-			}
-		}
-	}
-	b.mu.Unlock()
+	s.inbox.retitleHandoffs(roots, logical, logicalOK, s.sameMachine)
 }
 
 // handoffCandidates returns unfiltered eligible conversation candidates in priority order: main, leaders, linked task.
@@ -249,8 +236,8 @@ func (s *Service) confirmHandoff(ctx context.Context, it *InboxItem, g *InboxSug
 			if b.items[it.ID] == it && it.Open() && it.Suggestion == nil && it.SuggestSeq == g.Version &&
 				it.ReplyInstruction == nil && (it.Handling == nil || it.Handling.State != HandlingLooking) {
 				it.Suggestion = g
-				b.normalizeMainHandoffLocked(it)
-				b.listMemo.forget(it.ID)
+				b.normalizeHandoff(it)
+				b.relist(it.ID)
 			}
 			out := it.Listed()
 			b.mu.Unlock()

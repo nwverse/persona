@@ -28,8 +28,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-var errNoInboxItem = i18n.ErrEnglish("inbox-errors.no_item")
-
 // errInboxItemDone is "Send" on a message card whose inbox item was filed since (sendFromCard): nothing is sent.
 var errInboxItemDone = i18n.ErrEnglish("inbox-errors.item_done")
 
@@ -408,8 +406,8 @@ func (s *Service) replyInboxCheckedDoModeRole(ctx context.Context, id, text, cli
 	}
 	// Collection and checked sends must not change the target between validation and sending.
 	b := &s.inbox
-	b.running.Lock()
-	defer b.running.Unlock()
+	b.holdRounds()
+	defer b.releaseRounds()
 	b.mu.Lock()
 	it := b.items[id]
 	var target *inboxMailTarget
@@ -476,13 +474,13 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 	if err != nil {
 		return InboxItem{}, err
 	}
-	if failed := s.saveInboxFilings(ctx, []*inboxFiling{w}); failed[id] {
+	if failed := b.saveFilings(ctx, []*inboxFiling{w}); failed[id] {
 		return InboxItem{}, errInboxNotPersisted
 	}
 	if done {
 		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
 	}
-	return b.snapshotListedOf(w.it), nil
+	return b.snapshotListedOf(w.Item()), nil
 }
 
 // ---- what the hub asks of the inbox ----
@@ -511,32 +509,15 @@ func (s *Service) InboxItemJSON(ctx context.Context, id string) (json.RawMessage
 // InboxForget is inbox.forget: the user deleted a source's data; its items go too, those kept only as history (done
 // past inboxForget) included. It says how many went.
 func (s *Service) InboxForget(ctx context.Context, source string) (int, error) {
-	if err := s.inboxReadyForPurge(ctx); err != nil {
+	if s.inbox.readyForPurge(ctx) != nil {
+		return 0, errInboxUnavailable
+	}
+	gone, err := s.inbox.forgetSource(ctx, source)
+	if err != nil || gone == 0 {
 		return 0, err
 	}
-	b := &s.inbox
-	b.saving.Lock()
-	b.mu.Lock()
-	var ids []string
-	for id, it := range b.items {
-		if it.Source == source {
-			ids = append(ids, id)
-		}
-	}
-	b.mu.Unlock()
-	count, err := inboxreconcile.DeleteSource(ctx, s.inboxDB(), source, ids)
-	if err != nil || count == 0 {
-		b.saving.Unlock()
-		return 0, err
-	}
-	b.mu.Lock()
-	for _, id := range ids {
-		b.drop(id)
-	}
-	b.mu.Unlock()
-	b.saving.Unlock()
 	s.inboxChanged(ctx, nil)
-	return count, nil
+	return gone, nil
 }
 
 // inboxReport is what the hub shows of the inbox (the snapshot's inbox): the AI twin's conversations; nil while the
@@ -590,7 +571,7 @@ func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape 
 		return
 	}
 	presence := s.inboxPresence(r)
-	shape.read.Answer(w, &s.inbox.snapshots, shape.view(), since, ids, raws, asOf, s.inboxTriageJSON(), presence)
+	shape.read.Answer(w, s.inbox.answered(), shape.view(), since, ids, raws, asOf, s.inboxTriageJSON(), presence)
 }
 
 // inboxSendFailures is the shared typed table (see inboxsend.Failures).

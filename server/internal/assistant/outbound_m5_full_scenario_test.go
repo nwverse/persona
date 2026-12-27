@@ -1189,7 +1189,7 @@ func TestMessageSendM5Pass1SecurityReviewRegressions(t *testing.T) {
 		st := &outboundMemoryStore{inboxMemStore: newInboxMemStore()}
 		s := newTestService(t, f)
 		s.setStore(func() Store { return st })
-		if s.inbox.loaded.Load() {
+		if s.inbox.isLoaded() {
 			t.Fatal("expected cold-start inbox.loaded == false")
 		}
 		putMessageGrant(t, st, "assistant_message")

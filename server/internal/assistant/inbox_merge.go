@@ -198,9 +198,9 @@ func (b *inboxBook) replaceContextKeepingMergedMembers(it *InboxItem, context st
 func (b *inboxBook) mergeMember(it *InboxItem, survivor string) {
 	it.InvalidateExternalReview()
 	if a := it.Agent; a != nil && it.Open() {
-		b.closing.Begin(it, inboxConversationRunning(it))
+		b.Held().Close(it)
 		if a.SessionID != "" {
-			b.closing.Stage(it, inboxautoagent.NewHardBrakeTarget(it.ID, "merged", a.MachineID, a.SessionID, "", ""))
+			b.Held().Stop(it, inboxautoagent.NewHardBrakeTarget(it.ID, "merged", a.MachineID, a.SessionID, "", ""))
 		}
 	}
 	it.DetachTurn()
@@ -347,7 +347,7 @@ func (s *Service) mergeInbox(ctx context.Context, targets []inboxBulkTarget, now
 		}
 		visCfg = fullCfg.Visibility
 	}
-	b.saving.Lock()
+	b.holdSaves()
 	b.mu.Lock()
 	var items []*InboxItem
 	seen := map[string]bool{}
@@ -364,7 +364,7 @@ func (s *Service) mergeInbox(ctx context.Context, targets []inboxBulkTarget, now
 			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipMissing})
 		case !extVis && inboxVisibilityWithMembersExcludedLocked(b, it, visCfg):
 			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipChanged})
-		case !it.Open() || it.MergedInto != "" || b.filing[t.ID] != nil && b.holdsFiling(b.filing[t.ID]):
+		case !it.Open() || it.MergedInto != "" || b.Held().FilingHolds(t.ID):
 			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipChanged})
 		case t.Version != "" && t.Version != record.VersionOf(it):
 			out.Skipped = append(out.Skipped, inboxBulkSkip{t.ID, bulkSkipChanged})
@@ -374,17 +374,16 @@ func (s *Service) mergeInbox(ctx context.Context, targets []inboxBulkTarget, now
 	}
 	if len(items) < 2 {
 		b.mu.Unlock()
-		b.saving.Unlock()
+		b.releaseSaves()
 		return out, errMergeNone
 	}
 	sv, took, changed, before, applied, gens := b.stageMergeLocked(items, now)
 	b.mu.Unlock()
-	failed := s.saveInboxRows(ctx, changed, nil, nil, func(failed map[string]bool) {
-		if len(failed) == 0 {
-			return
+	failed := b.saveMerged(ctx, changed, before, func(failed map[string]bool) {
+		if len(failed) != 0 {
+			b.rollbackMergeLocked(changed, before, applied, gens)
 		}
-		b.rollbackMergeLocked(changed, before, applied, gens)
-	}, before, false, nil)
+	}) // and lets the saves go
 	if len(failed) > 0 {
 		return out, errMergeFailed
 	}

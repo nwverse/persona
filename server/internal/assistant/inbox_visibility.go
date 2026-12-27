@@ -239,12 +239,18 @@ func (b *inboxBook) visibleGroupChatsLocked(visCfg *assistantwire.InboxVisibilit
 	return inboxcontext.VisibleGroupChats(b.items, inboxChatTagOf, func(it *InboxItem) bool { return inboxVisibilityMatch(it, visCfg) })
 }
 
+// inboxHold is the ledger's hold as a sync.Locker, for the rule lists.
+type inboxHold struct{ b *inboxBook }
+
+func (h inboxHold) Lock()   { h.b.Hold() }
+func (h inboxHold) Unlock() { h.b.Release() }
+
 func inboxRuleVisibleLocked(b *inboxBook, source, tag, value string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
 	return inboxcontext.ExtensionRuleVisible(source, tag, value, visCfg, allowed, b.visibleGroupChatsLocked(visCfg))
 }
 
 func inboxExtRuleAllowsLocked(b *inboxBook, it *InboxItem) bool {
-	return b.extRuleVis.Allows(func(cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
+	return b.Held().RuleVisibility().Allows(func(cfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool) bool {
 		return inboxVisibilityWithMembersAllowedLocked(b, it, cfg, allowed)
 	})
 }
@@ -260,7 +266,7 @@ func syncExtRuleVis(ctx context.Context, s *Service) {
 		return cfg.Visibility, err
 	}, s.inboxVisibilityProviders); ok {
 		b.mu.Lock()
-		b.extRuleVis = snap
+		b.Held().SetRuleVisibility(snap)
 		b.mu.Unlock()
 	}
 }
@@ -314,7 +320,7 @@ func (s *Service) quarantineInboxVisibility(ctx context.Context, cfg *assistantw
 		w := beginWrite(it)
 		it.VisibilityExcluded = true
 		if active {
-			b.setHandling(it, HandlingDone, "", now)
+			it.SetHandling(HandlingDone, "", now)
 			b.chainAdd(it, InboxChainEntry{Kind: ChainConcluded, At: now.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_agent.never")})
 		}
 		if a := it.Agent; a != nil {

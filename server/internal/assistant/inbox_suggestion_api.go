@@ -372,7 +372,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		b.chainAdd(it, rejectedEntry(l, g.Text, now))
 		b.flushInboxWakes(it, now)
 		b.tell(it, inboxNote{Name: prompts.NoteRejected, Text: g.Text}, true, now)
-		b.setHandling(it, HandlingLooking, "", now)
+		it.SetHandling(HandlingLooking, "", now)
 	case in.Action == suggestInstruct:
 		words := strings.TrimSpace(*in.Text)
 		b.chainAdd(it, instructedEntry(l, words, now))
@@ -380,26 +380,26 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		it.ReplyInstruction = &instruction
 		b.flushInboxWakes(it, now)
 		b.tell(it, inboxNote{Name: prompts.NoteInstructed, Text: words}, true, now)
-		b.setHandling(it, HandlingLooking, "", now)
+		it.SetHandling(HandlingLooking, "", now)
 	case !execute: // handback: the conversation does it
 		b.chainAdd(it, confirmedEntry(l, text, edited, now))
 		b.flushInboxWakes(it, now)
 		b.tell(it, inboxNote{Name: prompts.NoteHandback, Text: text, Edited: edited}, true, now)
-		b.setHandling(it, HandlingLooking, "", now)
+		it.SetHandling(HandlingLooking, "", now)
 	case g.Kind == SuggestConclusion:
 		b.chainAdd(it, confirmedEntry(l, text, false, now))
 		record.ClearClosedAgent(it.Agent)
-		b.setHandling(it, HandlingDone, "", now)
+		it.SetHandling(HandlingDone, "", now)
 		b.file(it, now, "user")
 	case g.Kind == SuggestHandoff:
-		b.listMemo.forget(it.ID)
+		b.relist(it.ID)
 	default:
 		b.chainAdd(it, confirmedEntry(l, text, edited, now))
 	}
 	if !enabled && !execute {
 		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, false)
 	}
-	guarded := !execute && (!enabled || w.review != nil)
+	guarded := !execute && (!enabled || w.UnderReview())
 	if guarded {
 		b.settle(w)
 	}
@@ -642,7 +642,7 @@ func startConfirmedInboxAgent(ctx context.Context, s *Service, it *InboxItem, g 
 		b.failHandling(it, reason, now)
 	} else if auto && (b.items[it.ID] != it || !it.Open()) {
 		if !continued {
-			if latest := inboxLatestAgentLink(it); latest != nil {
+			if latest := it.LatestAgentLink(); latest != nil {
 				machine, session = cmp.Or(latest.MachineID, machine), latest.SessionID
 			}
 		}
@@ -660,7 +660,7 @@ func startConfirmedInboxAgent(ctx context.Context, s *Service, it *InboxItem, g 
 			t := now.UTC()
 			it.Agent.StartedAt = &t
 		} else {
-			if latest := inboxLatestAgentLink(it); latest != nil {
+			if latest := it.LatestAgentLink(); latest != nil {
 				machine, session = cmp.Or(latest.MachineID, machine), latest.SessionID
 			}
 			if self == "" { // no conversation recorded the start: the chain still links it
@@ -675,7 +675,7 @@ func startConfirmedInboxAgent(ctx context.Context, s *Service, it *InboxItem, g 
 		} else if !auto && it.Agent != nil {
 			it.Agent.AutoAgentNotify = nil
 		}
-		b.setHandling(it, HandlingAgent, "", now)
+		it.SetHandling(HandlingAgent, "", now)
 		b.tell(it, inboxNote{Name: prompts.NoteAgentStarted, Text: text, Edited: edited, AutoStarted: auto, Machine: machine, Session: session, Continued: continued}, false, now)
 	}
 	if !enabled && lateAutoBrake == nil {
@@ -699,7 +699,7 @@ func startConfirmedInboxAgent(ctx context.Context, s *Service, it *InboxItem, g 
 
 func reconcileInboxAutoStarts(ctx context.Context, s *Service) {
 	b := &s.inbox
-	if !b.loaded.Load() {
+	if !b.isLoaded() {
 		return
 	}
 	cfg, err := s.inboxConfigFresh(ctx)
@@ -755,8 +755,8 @@ func clearInboxDebouncesForCfg(ctx context.Context, s *Service, cfg InboxAgentCo
 
 func syncInboxDebounceWake(s *Service, cfg InboxAgentConfig, now time.Time) {
 	b := &s.inbox
-	inboxautoagent.SyncOpenItemWake(b.loaded.Load(), cfg.Enabled && inboxautoagent.HasAnyChatDebounce(cfg),
-		&b.debounceWake, b.items, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
+	inboxautoagent.SyncOpenItemWake(b.isLoaded(), cfg.Enabled && inboxautoagent.HasAnyChatDebounce(cfg),
+		&b.debounceWake, b.live, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
 			if it != nil && it.Open() && it.Agent != nil {
 				return it.Agent.DebounceUntil, !it.Agent.DebounceUntil.IsZero()
 			}
@@ -766,8 +766,8 @@ func syncInboxDebounceWake(s *Service, cfg InboxAgentConfig, now time.Time) {
 
 func syncInboxAutoStartWake(s *Service, cfg InboxAgentConfig, now time.Time) {
 	b := &s.inbox
-	inboxautoagent.SyncOpenItemWake(b.loaded.Load(), cfg.Enabled,
-		&b.autoStartWake, b.items, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
+	inboxautoagent.SyncOpenItemWake(b.isLoaded(), cfg.Enabled,
+		&b.autoStartWake, b.live, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
 			if it != nil && it.Open() && it.Suggestion != nil && it.Suggestion.Kind == SuggestAgent && !it.Suggestion.Handback && it.Suggestion.Conversation == nil && it.Suggestion.AutoStartAt != nil {
 				return *it.Suggestion.AutoStartAt, true
 			}
@@ -777,7 +777,7 @@ func syncInboxAutoStartWake(s *Service, cfg InboxAgentConfig, now time.Time) {
 
 func syncInboxDeliveryWake(s *Service, cfg InboxAgentConfig, now time.Time) {
 	b := &s.inbox
-	inboxautoagent.SyncOpenItemWake(b.loaded.Load(), cfg.Enabled && !s.stopping.Load(), &b.deliveryWake, b.items, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
+	inboxautoagent.SyncOpenItemWake(b.isLoaded(), cfg.Enabled && !s.stopping.Load(), &b.deliveryWake, b.live, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
 		if it != nil && it.Open() && !it.VisibilityExcluded && it.Agent != nil && it.Agent.SessionID != "" && it.Agent.Wake && it.Agent.HasReadyPending() {
 			return it.Agent.DeliveryHeldUntil()
 		}
@@ -797,14 +797,14 @@ type autoAgentCandidate struct {
 
 func checkInboxAutoAgents(ctx context.Context, s *Service, now time.Time, wakeDebounced ...bool) {
 	b := &s.inbox
-	if !b.loaded.Load() {
+	if !b.isLoaded() {
 		return
 	}
 	b.mu.Lock()
 	cands, debounceDeadlines, running := inboxautoagent.ScanAutoAgentSweep(b.items,
 		func(it *InboxItem) bool { return it != nil && it.Open() },
 		func(it *InboxItem) bool {
-			return b.autoStarting[it.ID] || (it.Handling != nil && it.Handling.State == HandlingAgent && it.Agent != nil && it.Agent.AutoAgentNotify != nil)
+			return b.Held().Acting(it.ID) || (it.Handling != nil && it.Handling.State == HandlingAgent && it.Agent != nil && it.Agent.AutoAgentNotify != nil)
 		},
 		func(it *InboxItem) (autoAgentCandidate, bool) {
 			if g := it.Suggestion; g != nil && g.Kind == SuggestAgent && !g.Handback && g.Conversation == nil && g.AutoStartAt != nil {
@@ -842,7 +842,7 @@ func checkInboxAutoAgents(ctx context.Context, s *Service, now time.Time, wakeDe
 			inboxautoagent.RunAutoStartCandidate(cand.id, b.mu.Lock, b.mu.Unlock,
 				func() (*inboxWrite, *inboxWrite, bool, bool) {
 					live := b.items[cand.id]
-					if live == nil || !live.Open() || b.autoStarting[cand.id] || (live.Handling != nil && live.Handling.State == HandlingAgent) {
+					if live == nil || !live.Open() || b.Held().Acting(cand.id) || (live.Handling != nil && live.Handling.State == HandlingAgent) {
 						return nil, nil, false, false
 					}
 					g := live.Suggestion
@@ -877,18 +877,16 @@ func checkInboxAutoAgents(ctx context.Context, s *Service, now time.Time, wakeDe
 					b.chainAdd(live, InboxChainEntry{Kind: ChainConfirmed, At: now.UTC(), Via: ViaAssistant,
 						Text: i18n.T(b.userLang(), "assistant-inbox_chain.auto_started_agent"), Detail: gCopy.Text})
 					b.settle(w)
-					if b.autoStarting == nil {
-						b.autoStarting = map[string]bool{}
-					}
-					b.autoStarting[cand.id], it = true, live
+					b.Held().Act(cand.id)
+					it = live
 					return nil, w, false, true
 				},
 				func(cw *inboxWrite) { s.saveWrites(ctx, []*inboxWrite{cw}, "clearing blocked auto-start") },
 				func(w *inboxWrite) bool {
-					return !s.saveWrites(ctx, []*inboxWrite{w}, "auto-starting its Agent")[cand.id] && !w.undone
+					return !s.saveWrites(ctx, []*inboxWrite{w}, "auto-starting its Agent")[cand.id] && !w.Undone()
 				},
 				func() { _, _ = startConfirmedInboxAgent(ctx, s, it, &gCopy, gCopy.Text, false, true, nil, nil) },
-				func() { delete(b.autoStarting, cand.id) })
+				func() { b.Held().Acted(cand.id) })
 		})
 }
 

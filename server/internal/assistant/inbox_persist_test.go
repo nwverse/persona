@@ -76,8 +76,8 @@ func TestInboxLoadBrokenMidwayTakesNothing(t *testing.T) {
 		})
 	}}
 	h := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return cut }, Logf: t.Logf})
-	if err := h.inboxReady(context.Background()); !errors.Is(err, errInboxUnavailable) || h.inbox.loaded.Load() || len(h.inbox.items) != 0 {
-		t.Fatalf("a read broken after one row: %v, loaded %v, %d items in memory", err, h.inbox.loaded.Load(), len(h.inbox.items))
+	if err := h.inboxReady(context.Background()); !errors.Is(err, errInboxUnavailable) || h.inbox.isLoaded() || len(h.inbox.items) != 0 {
+		t.Fatalf("a read broken after one row: %v, loaded %v, %d items in memory", err, h.inbox.isLoaded(), len(h.inbox.items))
 	}
 }
 

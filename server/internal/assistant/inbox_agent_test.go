@@ -38,7 +38,7 @@ func TestInboxEscalates(t *testing.T) {
 	}
 	// Its conversation is there: new messages are told it, not started again.
 	it.Agent.State, it.Agent.SessionID, it.Agent.Pending = AgentRunning, "s1", nil
-	h.Service.inbox.setHandling(it, HandlingWaiting, "", now)
+	it.SetHandling(HandlingWaiting, "", now)
 	it.Last, it.Context = "13", "张三：好的，那我等你"
 	it.TriagedAt = "13" // handled: triage leaves it
 	if got := h.Service.inbox.escalate(now.Add(-time.Hour), now); len(got) != 1 || len(it.Agent.Pending) != 1 ||

@@ -21,7 +21,7 @@ func wakeSlotsBypassTestFillCapacity(t *testing.T, h *inboxHub) *InboxItem {
 	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "busy-session", Of: busy.Last}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingLooking, "", now)
+	busy.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	return busy
 }
@@ -47,7 +47,7 @@ func TestInboxWakeSlotsBypassUserActionsAtCapacity(t *testing.T) {
 		h.Service.inbox.mu.Lock()
 		it.Agent.Pending = nil
 		it.Agent.Wake = false
-		h.Service.inbox.setHandling(it, HandlingWaiting, "", time.Now())
+		it.SetHandling(HandlingWaiting, "", time.Now())
 		h.Service.inbox.mu.Unlock()
 		busy := wakeSlotsBypassTestFillCapacity(t, h)
 
@@ -134,7 +134,7 @@ func TestInboxWakeSlotsBypassUserActionsAtCapacity(t *testing.T) {
 		h.Service.inbox.mu.Lock()
 		it.Agent.Pending = nil
 		it.Agent.Wake = false
-		h.Service.inbox.setHandling(it, HandlingWaiting, "", time.Now())
+		it.SetHandling(HandlingWaiting, "", time.Now())
 		h.Service.inbox.mu.Unlock()
 		busy := wakeSlotsBypassTestFillCapacity(t, h)
 

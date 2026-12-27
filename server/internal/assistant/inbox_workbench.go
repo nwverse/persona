@@ -15,7 +15,7 @@ import (
 // workbenchInbox returns the open non-noise Inbox in workbench order and, when projectLimit != 0,
 // single-batch projects read-time task status lines for the first projectLimit eligible items (<0: all).
 func (s *Service) workbenchInbox(ctx context.Context, lang i18n.Lang, projectLimit int) []assistantwire.WorkbenchItem {
-	if !s.inbox.loaded.Load() && s.inboxDB() != nil {
+	if !s.inbox.isLoaded() && s.inboxDB() != nil {
 		if err := s.inboxReady(ctx); err != nil {
 			s.logf("inbox: workbench load: %v", err)
 			return nil

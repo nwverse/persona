@@ -19,7 +19,6 @@ func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 	setSettings(t, e.s, func(v *Settings) { v.Timezone = "UTC" })
 	waitNeedsYouIdle(t, e.s)
 	e.setFeatures(FeishuFeatures{Main: true, Board: true, Pushes: true})
-	e.s.inbox.init()
 	now := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	since, checkAt := now.Add(-25*time.Hour), now.Add(time.Hour)
 	item := &InboxItem{
@@ -40,8 +39,8 @@ func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 		t.Fatalf("InboxDue = %+v, want %+v", facts.InboxDue, want)
 	}
 	text := e.s.briefModelText(facts)
-	if !facts.Card || !e.s.inbox.loaded.Load() {
-		t.Fatalf("Card = %v, inbox loaded = %v; want a card and a completed cold-start load", facts.Card, e.s.inbox.loaded.Load())
+	if !facts.Card || !e.s.inbox.isLoaded() {
+		t.Fatalf("Card = %v, inbox loaded = %v; want a card and a completed cold-start load", facts.Card, e.s.inbox.isLoaded())
 	}
 	if strings.Count(text, item.Title) < 2 || !strings.Contains(text, item.Follow.Who) || !strings.Contains(text, item.Follow.Next) ||
 		!strings.Contains(text, "即使上面有卡片") {

@@ -182,9 +182,9 @@ func (b *inboxBook) applyMail(a assistantwire.InboxMailAccount, msgs []assistant
 func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistantwire.InboxMailFolder, key string, items []*InboxItem, now time.Time) []*InboxItem {
 	baseline, since, generation := b.mailBaseline(key, f)
 	source := InboxMail{AccountID: a.ID, Mailbox: f.Name, Generation: generation}
-	index := &threadIndex{by: map[string][]*InboxItem{}, key: func(it *InboxItem) (string, bool) {
+	index := newInboxThreads(func(it *InboxItem) (string, bool) {
 		return it.Mail.Thread, it.Mail.Generation == generation
-	}}
+	}, nil)
 	var changed []*InboxItem
 	previous := make(map[string]bool)
 	for _, it := range items {
@@ -227,11 +227,9 @@ func (b *inboxBook) applyMailFolder(a assistantwire.InboxMailAccount, f assistan
 		// Mail the thread's other items hold (a done one still unread on the server, an older one moved back) is
 		// theirs: it does not come into the open one too, counted twice (#3796).
 		held := map[uint32]bool{}
-		for _, it := range index.by[t] {
-			if k, ok := index.key(it); ok && k == t && it != open {
-				for _, uid := range it.Mail.UIDs {
-					held[uid] = true
-				}
+		for _, it := range index.others(t, open) {
+			for _, uid := range it.Mail.UIDs {
+				held[uid] = true
 			}
 		}
 		if len(held) > 0 {
@@ -308,7 +306,7 @@ func fillMail(it *InboxItem, a assistantwire.InboxMailAccount, msgs []assistantw
 // mail is never missing from the inbox, but it is no push, no unread and nothing in "Needs you". No model is asked
 // about it: it has its rule tier, as filed. Under b.mu.
 func (b *inboxBook) mailReadOnArrival(a assistantwire.InboxMailAccount, source InboxMail, t string, seen []assistantwire.InboxMailSummary,
-	index *threadIndex, now time.Time) *InboxItem {
+	index *inboxThreads, now time.Time) *InboxItem {
 	it := source.Item(t, seen[0].UID)
 	it.StartedAt, _ = time.Parse(time.RFC3339, seen[0].Date)
 	b.add("mail", it)
@@ -417,7 +415,7 @@ var subjectlessThread = mailThread("")
 //     left alone.
 //
 // An item the owner moved back (Move back) is filed as superseded again the same way.
-func (b *inboxBook) supersedeSubjectless(index *threadIndex, msgs []assistantwire.InboxMailSummary, now time.Time) ([]*InboxItem, map[uint32]bool) {
+func (b *inboxBook) supersedeSubjectless(index *inboxThreads, msgs []assistantwire.InboxMailSummary, now time.Time) ([]*InboxItem, map[uint32]bool) {
 	open, _ := index.openFor(subjectlessThread)
 	if open == nil {
 		return nil, nil

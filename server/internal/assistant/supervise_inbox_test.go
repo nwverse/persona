@@ -260,7 +260,7 @@ func TestReceivedSince(t *testing.T) {
 		{"after count 2", 2, false, 4, 6},
 		{"after count 6", 6, false, 1, 6},
 	} {
-		if n, at := receivedSince(it, c.since, c.linked); n != c.wantN || at != c.wantAt {
+		if n, at := it.ReceivedSince(c.since, c.linked); n != c.wantN || at != c.wantAt {
 			t.Errorf("%s: %d, %d; want %d, %d", c.name, n, at, c.wantN, c.wantAt)
 		}
 	}

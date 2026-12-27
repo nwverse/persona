@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -33,11 +32,11 @@ const (
 	ChainMerged = "merged" // rows merged by hand, or split again (inbox_merge.go)
 
 	ChainHandling   = "handling"
-	ChainSent       = "sent"
-	ChainAgent      = "agent"
-	ChainConfirmed  = "confirmed"
-	ChainRejected   = "rejected"
-	ChainInstructed = "instructed"
+	ChainSent       = record.ChainSent
+	ChainAgent      = record.ChainAgent
+	ChainConfirmed  = record.ChainConfirmed
+	ChainRejected   = record.ChainRejected
+	ChainInstructed = record.ChainInstructed
 
 	ChainFailed = "failed"
 
@@ -61,7 +60,7 @@ const (
 const DoneByMuted = "muted"
 
 const (
-	chainMax         = 50  // entries kept, the newest
+	chainMax         = record.ChainMax
 	chainMessagesMax = 10  // messages a received entry carries
 	chainMessageText = 200 // characters of one
 	recapMax         = 600
@@ -69,32 +68,13 @@ const (
 
 // Link types of a chain entry.
 const (
-	LinkSession = "session"
+	LinkSession = record.LinkSession
 	LinkItem    = "item"
 	LinkTodo    = "todo" // a to-do the row was turned into (inbox_todo.go, #6480)
 )
 
 // InboxChainMessage is one message of a received batch.
 type InboxChainMessage = assistantwire.InboxChainMessage
-
-// chainAdd appends an entry stamped with the next id, keeping the newest chainMax. An item from before chains (none
-// yet, but messages and a tier) gets its two synthesized entries first, so they don't vanish. The item changed, so
-// GET /api/v1/inbox encodes it again (inbox_list_memo.go): many changes put an entry here and make a call before they
-// save, or never save (a reply kept open). Under b.mu.
-func (b *inboxBook) chainAdd(it *InboxItem, e InboxChainEntry) {
-	b.listMemo.forget(it.ID)
-	if len(it.Chain) == 0 && e.Kind != ChainReceived {
-		it.Chain = record.SynthesizedChain(b.userLang(), it)
-		it.ChainSeq = len(it.Chain)
-	}
-	if e.At.IsZero() {
-		e.At = time.Now().UTC()
-	}
-	it.ChainSeq++
-	e.ID = "c" + strconv.Itoa(it.ChainSeq)
-	it.Chain = append(it.Chain, e)
-	it.Chain = inboxcontext.TrimChain(it.Chain, chainMax, func(e InboxChainEntry) string { return e.Kind }, ChainConfirmed, ChainRejected, ChainInstructed)
-}
 
 // noteTriaged records that the item was sorted at its current content. A re-triage that lands on the same tier (and
 // urgency) adds nothing: the chain holds key calls, not every pass. Under b.mu.
@@ -163,7 +143,7 @@ func (b *inboxBook) noteReceived(it *InboxItem, prev inboxSeen, messages []Inbox
 	e.Messages = inboxcontext.TailSlice(messages, chainMessagesMax)
 	if len(it.Chain) > 0 && it.Chain[len(it.Chain)-1].Kind == ChainReceived {
 		last := &it.Chain[len(it.Chain)-1]
-		b.listMemo.forget(it.ID)
+		b.relist(it.ID)
 		last.Count += e.Count
 		last.At, last.Via = e.At, e.Via
 		if last.Sender != e.Sender {
@@ -186,16 +166,8 @@ func contextMessages(context string, n int) []InboxChainMessage {
 	})
 }
 
-// file files an item (done_by by) and records it on the chain. Under b.mu.
-func (b *inboxBook) file(it *InboxItem, at time.Time, by string) {
-	it.Done(at, by)
-	if key := inboxcontext.DoneChainKey(by, doneByManager, NowDoneAgedOut, NowDoneSuperseded); key != "" {
-		b.chainAdd(it, InboxChainEntry{Kind: ChainDone, At: at.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain."+key), By: by})
-	}
-}
-
 // doneByManager is done_by for an item the manager concluded needs nothing.
-const doneByManager = "manager"
+const doneByManager = record.DoneByManager
 
 // noteSelfReplied records that the user answered in the source itself, not through Persona. Under b.mu.
 func (b *inboxBook) noteSelfReplied(it *InboxItem, at time.Time) {
@@ -267,7 +239,7 @@ type InboxSuggestionLink = assistantwire.InboxSuggestionLink
 
 // Handling states.
 const (
-	HandlingFailed = "failed" // failed or timed out: back to "Needs you" without a suggestion
+	HandlingFailed = record.HandlingFailed // failed or timed out: back to "Needs you" without a suggestion
 )
 
 // InboxHandling is the wire shape kept in assistantwire.
@@ -275,10 +247,10 @@ type InboxHandling = assistantwire.InboxHandling
 
 // Suggestion kinds.
 const (
-	SuggestAgent      = "agent"      // an instruction for a new Agent
-	SuggestHandoff    = "handoff"    // hand off to an existing conversation (main, leader, or linked task) (#13562)
-	SuggestConclusion = "conclusion" // done: just read it
-	SuggestTodo       = "todo"       // a to-do to add: Text its title, Due when (#6480)
+	SuggestAgent      = "agent"                  // an instruction for a new Agent
+	SuggestHandoff    = "handoff"                // hand off to an existing conversation (main, leader, or linked task) (#13562)
+	SuggestConclusion = record.SuggestConclusion // done: just read it
+	SuggestTodo       = "todo"                   // a to-do to add: Text its title, Due when (#6480)
 )
 
 // InboxHandoff is the wire shape kept in assistantwire.

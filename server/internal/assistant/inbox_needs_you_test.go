@@ -59,7 +59,6 @@ func TestInboxNeedsYouToldToTheHub(t *testing.T) {
 	f.inbox = newFakeInbox()
 	st := newInboxMemStore()
 	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.inbox.init()
 	waitNeedsYouIdle(t, s)
 	if got := needsYouTold(t, f); len(got) != 0 {
 		t.Fatalf("told %v before what is stored was read", got)

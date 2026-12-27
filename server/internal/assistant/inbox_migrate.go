@@ -197,8 +197,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 			return "", false
 		}
 		return migratedKey(it), true
-	})
-	index.in = inMigratedThread
+	}, inMigratedThread)
 	for _, t := range things {
 		source := id
 		if t.Extra.Source != "" {
@@ -225,7 +224,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 					changed = append(changed, open)
 				}
 			}
-			if b.batch == nil || b.batch.only == nil {
+			if !b.Held().Round().Scoped() {
 				changed = b.applyConnectorTerminalEntityLocked(rc, source, open, done, t, now, changed)
 			}
 			continue
@@ -313,7 +312,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 		index.note(it)
 		changed = append(changed, it)
 	}
-	if b.batch == nil || b.batch.only == nil {
+	if !b.Held().Round().Scoped() {
 		changed = b.reconcileExternalEntityStateItemsLocked(changed, nil, now, true, rc)
 	}
 	return changed

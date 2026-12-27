@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -488,7 +489,7 @@ func TestInboxFilingCommitsDuringEarlierDelivery(t *testing.T) {
 			h, st := newBulkFailHub(t)
 			it := filingItem(h, "item")
 			filingConversation(h, it, "filing-session")
-			h.Service.inbox.lang = nil // avoid the fake node's held lock also blocking the chain's locale lookup
+			speak(&h.Service.inbox, i18n.Default) // avoid the fake node's held lock also blocking the chain's locale lookup
 			sent, release := make(chan struct{}), make(chan struct{})
 			var once, releaseOnce sync.Once
 			releaseSend := func() { releaseOnce.Do(func() { close(release) }) }
@@ -549,8 +550,8 @@ func TestInboxUnrelatedSaveExcludesPendingFilings(t *testing.T) {
 			h.Service.inbox.mu.Lock()
 			for range count {
 				w := h.Service.inbox.beginFiling(it, time.Now(), "user")
-				h.Service.inbox.file(it, w.now, w.why)
-				w.close = true
+				h.Service.inbox.file(it, time.Now(), "user")
+				w.Close()
 				h.Service.inbox.settleFiling(w)
 				writes = append(writes, w)
 			}
@@ -567,7 +568,7 @@ func TestInboxUnrelatedSaveExcludesPendingFilings(t *testing.T) {
 			}
 			st.failAll = true
 			for _, w := range writes {
-				if failed := h.Service.saveInboxFilings(context.Background(), []*inboxFiling{w}); !failed[it.ID] {
+				if failed := h.Service.inbox.saveFilings(context.Background(), []*inboxFiling{w}); !failed[it.ID] {
 					t.Fatal("the pending filing did not fail")
 				}
 			}
@@ -585,17 +586,17 @@ func TestInboxNewerFilingCommitSupersedesOlderPendingWrite(t *testing.T) {
 	h.Service.inbox.mu.Lock()
 	for _, why := range []string{"user", "dismissed"} {
 		w := h.Service.inbox.beginFiling(it, time.Now(), why)
-		h.Service.inbox.file(it, w.now, w.why)
-		w.close = true
+		h.Service.inbox.file(it, time.Now(), why)
+		w.Close()
 		h.Service.inbox.settleFiling(w)
 		writes = append(writes, w)
 	}
 	h.Service.inbox.mu.Unlock()
-	if failed := h.Service.saveInboxFilings(context.Background(), writes[1:]); len(failed) != 0 {
+	if failed := h.Service.inbox.saveFilings(context.Background(), writes[1:]); len(failed) != 0 {
 		t.Fatal("the newer filing failed")
 	}
 	st.failAll = true
-	if failed := h.Service.saveInboxFilings(context.Background(), writes[:1]); !failed[it.ID] {
+	if failed := h.Service.inbox.saveFilings(context.Background(), writes[:1]); !failed[it.ID] {
 		t.Fatal("the superseded filing did not report its failed row")
 	}
 	st.imu.Lock()
@@ -616,8 +617,8 @@ func TestInboxFilingPreservesHandlingChangedBeforeSave(t *testing.T) {
 			filingConversation(h, it, "old-conversation")
 			h.Service.inbox.mu.Lock()
 			w := h.Service.inbox.beginFiling(it, time.Now(), "user")
-			h.Service.inbox.file(it, w.now, w.why)
-			w.close = true
+			h.Service.inbox.file(it, time.Now(), "user")
+			w.Close()
 			h.Service.inbox.settleFiling(w)
 			// A newer result lands after the request's action, before its row snapshot can acquire saving.
 			it.Agent = &InboxAgent{State: AgentDrafted, MachineID: "server", SessionID: "new-conversation", Draft: "New draft", Wake: true}
@@ -625,7 +626,7 @@ func TestInboxFilingPreservesHandlingChangedBeforeSave(t *testing.T) {
 			it.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingLooking, MachineID: "server", SessionID: "new-conversation"}
 			h.Service.inbox.mu.Unlock()
 			st.failAll = fail
-			if failed := h.Service.saveInboxFilings(context.Background(), []*inboxFiling{w}); failed[it.ID] != fail {
+			if failed := h.Service.inbox.saveFilings(context.Background(), []*inboxFiling{w}); failed[it.ID] != fail {
 				t.Fatalf("failed ids = %v, want failure %v", failed, fail)
 			}
 			h.Service.deliverNotes(context.Background(), it)

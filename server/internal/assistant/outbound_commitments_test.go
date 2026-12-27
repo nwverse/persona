@@ -936,7 +936,6 @@ func outwardReplayReviewHub(t *testing.T, store Store, in *fakeInbox) *inboxHub 
 	}
 	f.inbox, in.svc = in, s
 	h := &inboxHub{Service: s, f: f, in: in}
-	h.Service.inbox.init()
 	return h
 }
 

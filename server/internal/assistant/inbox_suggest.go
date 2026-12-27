@@ -619,7 +619,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		return it.ID, nil, nil, false, false, linkRes, errStaleInboxTurn
 	}
 	now := time.Now().UTC()
-	if it.ExternalReview != review || from != nil && (b.items[item] != it || !it.Open() || b.filing[it.ID] != nil || it.ExternalReviewGen != generation) {
+	if it.ExternalReview != review || from != nil && (b.items[item] != it || !it.Open() || b.Held().Filing(it.ID) || it.ExternalReviewGen != generation) {
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, errStaleInboxTurn
 	}
@@ -674,7 +674,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 				it.Agent.Back = ""
 			}
 		} else {
-			b.setHandling(it, back, "", now)
+			it.SetHandling(back, "", now)
 		}
 	}
 	var timing *inboxreconcile.Timing
@@ -782,7 +782,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		var link *InboxChainLink
 		if from == nil {
 			it.Agent.Wake, it.Agent.Back = false, ""
-			b.setHandling(it, HandlingDone, "", now)
+			it.SetHandling(HandlingDone, "", now)
 			link = &InboxChainLink{Type: LinkSession, MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 		} else {
 			clearDraft(it)
@@ -828,7 +828,7 @@ suggestionKept:
 		if keepAgent {
 			// The follow is this turn's outcome, but the current Agent still owns the matter until it stops.
 			it.Agent.Back = HandlingWaiting
-			b.setHandling(it, HandlingAgent, "", now)
+			it.SetHandling(HandlingAgent, "", now)
 		}
 	}
 	if from == nil && it.Agent != nil {
@@ -846,9 +846,9 @@ suggestionKept:
 	// restart would lose. Undone, the event is back where the turn found it, so handing it in again works. One that
 	// something else moved meanwhile stays (that move's save writes the row) and goes on as kept.
 	receipt := timing.Writing(version, suggested)
-	s.saveInboxRows(ctx, []*InboxItem{it}, nil, nil, s.undoWrites([]*inboxWrite{w}, "its suggestion"), nil, false, receipt, w)
-	receipt.Report(w.undone, s.logf)
-	if w.undone {
+	b.saveTimed(ctx, w, "its suggestion", receipt)
+	receipt.Report(w.Undone(), s.logf)
+	if w.Undone() {
 		return id, nil, from, titleIgnored, cwdFallback, linkRes, errInboxNotPersisted
 	}
 	s.outboundComposers().RecordFrozenRendered(&inboxComposed, in.Text)

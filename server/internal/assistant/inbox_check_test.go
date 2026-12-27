@@ -27,7 +27,7 @@ func followCheckHub(t *testing.T, checks int) (*inboxHub, *InboxItem, time.Time)
 	it.Agent.Pending = nil
 	it.Agent.Wake = false
 	it.Agent.Back = ""
-	h.Service.inbox.setHandling(it, HandlingWaiting, "", now)
+	it.SetHandling(HandlingWaiting, "", now)
 	h.Service.inbox.mu.Unlock()
 	return h, it, now
 }
@@ -215,7 +215,7 @@ func TestInboxCheckWaitsForConcurrencyCapacity(t *testing.T) {
 	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "busy"}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingLooking, "", now)
+	busy.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	cfg := InboxAgentConfig{Enabled: true, Concurrency: 1}
 	before := stateOf(h, it)
@@ -228,7 +228,7 @@ func TestInboxCheckWaitsForConcurrencyCapacity(t *testing.T) {
 
 	later := now.Add(time.Minute)
 	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", later)
+	busy.SetHandling(HandlingWaiting, "", later)
 	h.Service.inbox.mu.Unlock()
 	h.Service.checkInboxFollowUps(context.Background(), cfg, later)
 
@@ -471,7 +471,7 @@ func TestInboxCheckDoesNotCapSourceWakes(t *testing.T) {
 	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "busy", Of: busy.Last}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", now)
+	busy.SetHandling(HandlingWaiting, "", now)
 	h.Service.inbox.mu.Unlock()
 
 	// New messages for that event wake its conversation while the only slot is taken by the other one. A handled
@@ -497,7 +497,7 @@ func TestInboxCheckDoesNotCapSourceWakes(t *testing.T) {
 		t.Fatalf("the due look ran beside the woken conversation: %+v", f)
 	}
 	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", now.Add(time.Minute))
+	busy.SetHandling(HandlingWaiting, "", now.Add(time.Minute))
 	h.Service.inbox.mu.Unlock()
 	h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true, Concurrency: 1}, now.Add(time.Minute))
 	if f := followOf(h, due); f == nil || f.Checks != 1 {
@@ -567,7 +567,7 @@ func TestInboxCheckSweepStillFailsATurnNotWokenFromWaiting(t *testing.T) {
 	it.Agent.Back = ""
 	started := now.Add(-5 * time.Minute)
 	it.Agent.StartedAt = &started
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
+	it.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 
@@ -678,7 +678,7 @@ func TestInboxCheckOneSlotAcrossTwoMatters(t *testing.T) {
 	h.Service.inbox.items[second.ID] = second
 	second.Follow = &InboxFollow{Who: "李四", Next: "等他回预算", CheckAt: &at}
 	h.Service.inbox.noteHandling(second, "server", "s2")
-	h.Service.inbox.setHandling(second, HandlingWaiting, "", now)
+	second.SetHandling(HandlingWaiting, "", now)
 	// Give the first matter the older check time, so its order in the pass is deterministic.
 	older := now.Add(-time.Hour)
 	first.Follow.CheckAt = &older
@@ -705,7 +705,7 @@ func TestInboxCheckOneSlotAcrossTwoMatters(t *testing.T) {
 	// Even with its own conversation now waiting again, the first matter does not free the slot: its woken turn is
 	// looking. Once that turn waits again, the second matter is admitted.
 	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(first, HandlingWaiting, "", now)
+	first.SetHandling(HandlingWaiting, "", now)
 	h.Service.inbox.mu.Unlock()
 	h.Service.checkInboxFollowUps(ctx, cfg, now.Add(time.Second))
 	if f2b := followOf(h, second); f2b.Checks != 1 || f2b.CheckAt != nil {
@@ -726,7 +726,7 @@ func TestInboxCheckChainInTheUsersLanguage(t *testing.T) {
 			// Twin off: check_due with and without a next step.
 			for _, tc := range []struct{ name, next string }{{"due", "等他给报价"}, {"due_plain", ""}} {
 				h, it, now := followCheckHub(t, 0)
-				h.Service.inbox.lang = func() i18n.Lang { return lang }
+				speak(&h.Service.inbox, lang)
 				h.Service.inbox.mu.Lock()
 				it.Follow.Next = tc.next
 				h.Service.inbox.mu.Unlock()
@@ -738,13 +738,13 @@ func TestInboxCheckChainInTheUsersLanguage(t *testing.T) {
 			}
 			// Twin on: the admitted look, then the ask after three.
 			h, it, now := followCheckHub(t, 0)
-			h.Service.inbox.lang = func() i18n.Lang { return lang }
+			speak(&h.Service.inbox, lang)
 			h.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now)
 			if last := lastChain(h, it); last.Text != want["started"] || last.Via != ViaAssistant {
 				t.Fatalf("started: %+v, want %q", last, want["started"])
 			}
 			h2, it2, now2 := followCheckHub(t, inboxFollowUpAskChecks)
-			h2.Service.inbox.lang = func() i18n.Lang { return lang }
+			speak(&h2.Service.inbox, lang)
 			h2.Service.checkInboxFollowUps(context.Background(), InboxAgentConfig{Enabled: true}, now2)
 			if last := lastChain(h2, it2); last.Text != want["ask"] {
 				t.Fatalf("ask: %+v, want %q", last, want["ask"])

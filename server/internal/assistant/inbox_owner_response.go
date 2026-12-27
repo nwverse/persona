@@ -61,7 +61,7 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 	if a := open.Agent; a != nil && a.SessionID == "" && !a.DebounceUntil.IsZero() && !a.SavingRetry() {
 		b.roundWrite(open)
 		a.Pending, a.Wake, a.Back, a.RetryAfter, a.DebounceUntil, a.DeferredAt, a.WakeSlot = nil, false, "", nil, time.Time{}, nil, false
-		b.setHandling(open, HandlingDone, "", now)
+		open.SetHandling(HandlingDone, "", now)
 		canceledDebounce = true
 	}
 	if open.Tier == TierAction && blocksOwnerReplyFiling(open) {
@@ -170,7 +170,7 @@ func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, cl
 	it.ReplyInstruction = nil
 	clearDraft(it)
 	if !close && it.Agent != nil && it.Handling != nil {
-		b.setHandling(it, HandlingDone, "", now)
+		it.SetHandling(HandlingDone, "", now)
 	}
 	return closed
 }

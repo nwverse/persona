@@ -405,7 +405,7 @@ func TestInboxReplyPolicyOnDemandDraftGate(t *testing.T) {
 				g := &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "Newer draft from another device", At: now, SourceOf: record.SuggestionReplyTarget(it)}
 				snapshotReplyPolicy(g, it, replyPolicyTestConfig())
 				it.SuggestSeq, it.Suggestion = 1, g
-				h.Service.inbox.setHandling(it, HandlingDone, "", now)
+				it.SetHandling(HandlingDone, "", now)
 				h.Service.inbox.mu.Unlock()
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": "Stale on-demand draft"}}})

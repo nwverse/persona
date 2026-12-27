@@ -23,30 +23,11 @@ import (
 // the summary and the title stay; the twin's part is read when the inbox escalates and queues. A mute wins over a
 // policy (the item is filed); among policies the most specific tag wins (sender, then chat, then repository).
 
-// inboxPoliciesKey is where the policies are kept.
-const inboxPoliciesKey = "inbox_policies"
-
 // What a policy does with the AI twin.
 const (
 	TwinFirst = "first" // escalated even when not Needs you, and started before the others
 	TwinNever = "never" // never escalated: the item stays the user's
 )
-
-// InboxPolicy is a policy the user set: items of Source tagged Tag = Value get Tier (when set), Twin (when set), and AutoAgent (when set).
-type InboxPolicy struct {
-	ID                 string    `json:"id"`
-	Source             string    `json:"source"`
-	SourceName         string    `json:"source_name,omitempty"` // listed only
-	Tag                string    `json:"tag"`
-	Value              string    `json:"value"`
-	Name               string    `json:"name"`
-	Tier               string    `json:"tier,omitempty"`       // action | fyi | noise; "" leaves the tier to triage
-	Twin               string    `json:"twin,omitempty"`       // first | never; "" leaves the twin as configured
-	AutoAgent          string    `json:"auto_agent,omitempty"` // auto | manual; "" follows global auto-start setting
-	CreatedByExtension string    `json:"created_by_extension,omitempty"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
-}
 
 var policyTagRank = []string{connector.TagSender, connector.TagChat, connector.TagRepo}
 
@@ -130,44 +111,6 @@ func (b *inboxBook) applyPolicies(only map[string]bool) []*inboxWrite {
 	return changed
 }
 
-// loadInboxPolicies reads the policies kept, joining any added before; false when the database could not be read.
-func (s *Service) loadInboxPolicies(ctx context.Context) bool {
-	st := s.store()
-	if st == nil {
-		return true
-	}
-	b := &s.inbox
-	b.policiesMu.Lock()
-	defer b.policiesMu.Unlock()
-	var kept []InboxPolicy
-	if _, err := st.Setting(ctx, inboxPoliciesKey, &kept); err != nil {
-		s.logf("inbox: policies: %v", err)
-		return false
-	}
-	b.mu.Lock()
-	for _, p := range b.policies {
-		if !slices.ContainsFunc(kept, func(k InboxPolicy) bool { return samePolicyTarget(k, p) }) {
-			kept = append(kept, p)
-		}
-	}
-	b.policies = kept
-	b.mu.Unlock()
-	return true
-}
-
-func samePolicyTarget(a, b InboxPolicy) bool {
-	return a.Source == b.Source && a.Tag == b.Tag && a.Value == b.Value
-}
-
-// putPolicies keeps the given policies snapshot; the caller holds policiesMu. A nil store keeps them in memory only.
-func (s *Service) putPolicies(ctx context.Context, policies []InboxPolicy) error {
-	st := s.store()
-	if st == nil {
-		return nil
-	}
-	return st.PutSetting(ctx, inboxPoliciesKey, policies)
-}
-
 // setPolicy adds a policy or, when one for the same target is there (set by id or by target), changes its tier and
 // twin to p's; a policy that then sets neither is removed. It persists before memory changes (a failed save changes
 // nothing, a retry is idempotent), applies the tiers to the open items and returns the policy and how many it changed.
@@ -175,14 +118,14 @@ func (s *Service) putPolicies(ctx context.Context, policies []InboxPolicy) error
 // kept, and setting it again (the same target, idempotent) applies it to them.
 func (s *Service) setPolicy(ctx context.Context, p InboxPolicy) (InboxPolicy, int, error) {
 	b := &s.inbox
-	b.policiesMu.Lock()
-	defer b.policiesMu.Unlock()
+	b.holdPolicies()
+	defer b.releasePolicies()
 	now := time.Now().UTC()
 	b.mu.Lock()
 	next, p, found := inboxcontext.UpsertPolicy(b.policies, p,
 		func(x InboxPolicy) bool { return x.ID != "" },
 		func(x, in InboxPolicy) bool {
-			return in.ID != "" && x.ID == in.ID || in.ID == "" && samePolicyTarget(x, in)
+			return in.ID != "" && x.ID == in.ID || in.ID == "" && x.SameTarget(in)
 		},
 		func(x, in InboxPolicy) (InboxPolicy, bool) {
 			x.Tier, x.Twin, x.AutoAgent, x.CreatedByExtension, x.UpdatedAt = in.Tier, in.Twin, in.AutoAgent, in.CreatedByExtension, now
@@ -195,12 +138,9 @@ func (s *Service) setPolicy(ctx context.Context, p InboxPolicy) (InboxPolicy, in
 	if !found {
 		return p, 0, errNoPolicy
 	}
-	if err := s.putPolicies(ctx, next); err != nil {
+	if err := b.keepPolicies(ctx, next); err != nil {
 		return p, 0, err
 	}
-	b.mu.Lock()
-	b.policies = next
-	b.mu.Unlock()
 	syncExtRuleVis(ctx, s)
 	b.mu.Lock()
 	changed := b.applyPolicies(inboxVisibleOnlyLocked(b, ctx))
@@ -219,8 +159,8 @@ func (s *Service) setPolicy(ctx context.Context, p InboxPolicy) (InboxPolicy, in
 // removePolicy takes policies drop says yes to away; the items keep the tier they gave them (the next triage decides again).
 func (s *Service) removePolicy(ctx context.Context, drop func(InboxPolicy) bool) (bool, error) {
 	b := &s.inbox
-	b.policiesMu.Lock()
-	defer b.policiesMu.Unlock()
+	b.holdPolicies()
+	defer b.releasePolicies()
 	b.mu.Lock()
 	next := slices.DeleteFunc(slices.Clone(b.policies), drop)
 	removed := len(next) != len(b.policies)
@@ -228,12 +168,9 @@ func (s *Service) removePolicy(ctx context.Context, drop func(InboxPolicy) bool)
 	if !removed {
 		return false, nil
 	}
-	if err := s.putPolicies(ctx, next); err != nil {
+	if err := b.keepPolicies(ctx, next); err != nil {
 		return true, err
 	}
-	b.mu.Lock()
-	b.policies = next
-	b.mu.Unlock()
 	reconcileInboxAutoStarts(ctx, s)
 	return true, nil
 }
@@ -269,7 +206,7 @@ func (s *Service) inboxPolicyRoutes() {
 		return map[string]any{"policy": saved, "applied": applied}, nil
 	}
 	s.handle("GET /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
-		inboxcontext.ServeInboxRuleList(inboxVisGate(s), w, r, "policies", s.listedPolicies, &s.inbox.mu, s.inbox.visibleGroupChatsLocked,
+		inboxcontext.ServeInboxRuleList(inboxVisGate(s), w, r, "policies", s.listedPolicies, inboxHold{&s.inbox}, s.inbox.visibleGroupChatsLocked,
 			func(p *InboxPolicy) (string, string, string) { return p.Source, p.Tag, p.Value },
 			func(p *InboxPolicy) *string { return &p.CreatedByExtension })
 	})

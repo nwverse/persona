@@ -208,8 +208,8 @@ func TestInboxSaveAfterTheWriterLeaseIsLost(t *testing.T) {
 	it.Title = "Changed"
 	s.inbox.settle(w)
 	s.inbox.mu.Unlock()
-	if failed := s.saveWrites(ctx, []*inboxWrite{w}, "a change"); !failed[it.ID] || !w.undone {
-		t.Errorf("a change without the lease: failed %v, undone %v", failed, w.undone)
+	if failed := s.saveWrites(ctx, []*inboxWrite{w}, "a change"); !failed[it.ID] || !w.Undone() {
+		t.Errorf("a change without the lease: failed %v, undone %v", failed, w.Undone())
 	}
 	s.deliverNotes(ctx, it)
 	if got := stateOf(h, it); got != before || row() != stored || changedAfter(h, told, it.ID) || len(f.sentToAgents()) != 0 {
@@ -290,7 +290,7 @@ func TestInboxSavesFilingsAndRoundsInterleave(t *testing.T) {
 	h.Service.inbox.mu.Lock()
 	for id, it := range h.Service.inbox.items {
 		live[id] = string(mustJSON(it))
-		if h.Service.inbox.filing[id] != nil {
+		if h.Service.inbox.Held().Filing(id) {
 			t.Errorf("%s still has a filing under way", id)
 		}
 	}

@@ -82,7 +82,8 @@ func (s *Service) triageInbox(ctx context.Context) {
 				w := beginWrite(it) // a group's FYI or noise: the grade stands by rule, saved as a sort is, with no model
 				it.TriagedAt, it.RuleOf = it.Last, ""
 				b.settle(w)
-				w.paced, kept = b.pace.Keep(it.ID, move), append(kept, w) // the pacing counts it once the row is saved
+				w.WhenSaved(b.pace.Keep(it.ID, move)) // the pacing counts it then
+				kept = append(kept, w)
 			} else if step.Asks() { // else it waits out its cooldown: a pass after that asks
 				todo = append(todo, it)
 			}
@@ -188,7 +189,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 		}
 		return nil
 	case v.state == "":
-		w.paced = b.pace.Sort(it.ID, v.seen) // once saved: the cooldown counts from then, and what the model was shown is seen
+		w.WhenSaved(b.pace.Sort(it.ID, v.seen)) // the cooldown counts from then, and what the model was shown is seen
 		if !keepsWords(it) && (it.TitleBy != TitleByAssistant || it.TriagedAt != last) {
 			it.Summary = v.summary
 		}
@@ -758,11 +759,11 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 			it.Agent = &InboxAgent{State: AgentSkipped}
 		}
 		it.SuggestSeq, it.Suggestion, it.Agent.Wake, it.Agent.Back = g.Version, g, false, ""
-		b.setHandling(it, HandlingDone, "", now)
+		it.SetHandling(HandlingDone, "", now)
 		b.chainAdd(it, InboxChainEntry{Kind: ChainHandling, At: now, Text: i18n.T(b.userLang(), "assistant-inbox_chain.suggested_handback"), Detail: clip(hText, 600)})
 		b.settle(w)
 		b.mu.Unlock()
-		if failed := s.saveWrites(ctx, []*inboxWrite{w}, "its grounded handback suggestion"); failed[id] || w.undone {
+		if failed := s.saveWrites(ctx, []*inboxWrite{w}, "its grounded handback suggestion"); failed[id] || w.Undone() {
 			return "", errInboxNotPersisted
 		}
 		if publishedVersion != nil {
@@ -803,7 +804,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	}
 	it.SuggestSeq, it.Suggestion = g.Version, g
 	it.Agent.Wake, it.Agent.Back = false, ""
-	b.setHandling(it, HandlingDone, "", now)
+	it.SetHandling(HandlingDone, "", now)
 	var link *InboxChainLink
 	if it.Agent.MachineID != "" || it.Agent.SessionID != "" {
 		link = &InboxChainLink{Type: LinkSession, MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
@@ -825,7 +826,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		hook()
 	}
 	b.mu.Lock()
-	undone := w.undone
+	undone := w.Undone()
 	tombstone := false
 	if failed[id] && !undone && b.isCurrent(it) && record.CurrentSuggestion(it) == g {
 		// A concurrent mutation can make the generic rollback unsafe even though this exact mirror was never saved.
@@ -835,7 +836,7 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		b.touched(it.ID)
 		tombstone = true
 	}
-	current := b.isCurrent(it) && mirroredLegacyReply(it) == g && bytes.Equal(record.StateOf(it), w.applied)
+	current := b.isCurrent(it) && mirroredLegacyReply(it) == g && w.Unchanged()
 	b.mu.Unlock()
 	if tombstone {
 		// The first failed save can be followed by a successful metadata write that still carries the false marker. Persist

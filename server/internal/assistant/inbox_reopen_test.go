@@ -45,7 +45,7 @@ func TestReopenedItemDoesNotTakeTheThread(t *testing.T) {
 
 	t.Run("connector", func(t *testing.T) {
 		for range 30 {
-			b := newInbox()
+			b := newHeldInbox()
 			old := &InboxItem{ID: "gh:old", Source: "github", UpdatedAt: now.Add(-2 * time.Hour), Last: "m1", Count: 1,
 				Connector: &InboxConnector{Thread: "t1"}}
 			cur := &InboxItem{ID: "gh:new", Source: "github", UpdatedAt: now.Add(-time.Hour), Last: "m2", Count: 1,

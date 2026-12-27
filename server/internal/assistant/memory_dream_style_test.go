@@ -141,7 +141,6 @@ func newDreamStyleTestEnv(t *testing.T) *dreamStyleTestEnv {
 		s.knowledge.End()
 	})
 	in.svc = s
-	s.inbox.init()
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.MachineID = "main", "server", "server"
 	})

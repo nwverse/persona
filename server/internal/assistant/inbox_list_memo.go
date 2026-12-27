@@ -19,16 +19,6 @@ const inboxListMemoOn = true
 // fails the run.
 var inboxMemoVerify bool
 
-// inboxListMemo wraps inboxview.ListMemo[InboxItem] under inboxBook.mu and retains forget(id)
-// for frozen callers inside the assistant package.
-type inboxListMemo struct {
-	inboxview.ListMemo[InboxItem]
-}
-
-func (m *inboxListMemo) forget(id string) {
-	m.Forget(id)
-}
-
 // leanListed is a listed copy as a list asked with chain=last lists it (#4742): a done item keeps its newest chain
 // entry and says how many it has. nil when the copy is listed the same either way.
 func leanListed(c *InboxItem) *InboxItem {
@@ -39,13 +29,6 @@ func leanListed(c *InboxItem) *InboxItem {
 	l := *c
 	l.Chain, l.ChainCount = chain, count
 	return &l
-}
-
-// forgetListed drops the kept bytes of the items changed, under b.mu.
-func (b *inboxBook) forgetListed(changed []*InboxItem) {
-	for _, it := range changed {
-		b.listMemo.forget(it.ID)
-	}
 }
 
 // inboxListRaw is inboxListAt as GET /api/v1/inbox writes it: each item's JSON, newest first, and as_of. Only the
@@ -59,8 +42,8 @@ func (s *Service) inboxListRaw(all bool) ([][]byte, time.Time, bool) {
 func (s *Service) inboxListBytes(shape inboxShape, withIDs bool, hints *inboxview.Hints) ([][]byte, []string, time.Time, bool) {
 	all := shape.all
 	b := &s.inbox
-	m := &b.listMemo
 	b.mu.Lock()
+	m := b.Held().Memo()
 	now := time.Now()
 	shape.read.Acquired(now)
 	cutoff := now.Add(-inboxKeepDone)
@@ -211,13 +194,6 @@ func linkLarkDuplicate(d inboxview.LarkDuplicates, it *InboxItem) {
 	if ok && !slices.ContainsFunc(it.Related, func(r InboxRelated) bool { return r.ID == ref.ID() }) {
 		it.Related = append(it.Related, InboxRelated{ID: ref.ID(), Title: ref.Title(), Source: ref.Source()})
 	}
-}
-
-// listedDoneCut is where a list of all (connectors' items too) or not cuts the done items within cutoff. Under b.mu.
-func (b *inboxBook) listedDoneCut(cutoff time.Time, all bool) inboxview.DoneCut {
-	return inboxview.ComputeDoneCut(b.items, cutoff, all, inboxListDone, func(it *InboxItem) (string, *time.Time, bool) {
-		return it.ID, it.DoneAt, it.Connector != nil
-	})
 }
 
 // inboxShows says whether a list of all (or not) made with cutoff and cut shows the item.

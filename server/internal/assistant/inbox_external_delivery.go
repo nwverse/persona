@@ -398,7 +398,7 @@ func (s *Service) registerExternalReview(ctx context.Context, work w.ExternalInb
 	b.mu.Lock()
 	it := b.items[string(work.InboxID)]
 	if it == nil || !it.Open() || it.Last != work.Cursor || it.ExternalRouteOf != work.Cursor || record.CurrentSuggestion(it) != nil ||
-		it.ExternalReview == nil && (it.Handled() || it.ExternalAsked == work.Key) || b.filing[it.ID] != nil {
+		it.ExternalReview == nil && (it.Handled() || it.ExternalAsked == work.Key) || b.Held().Filing(it.ID) {
 		b.mu.Unlock()
 		return "", nil
 	}
@@ -435,7 +435,7 @@ func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) erro
 	b.mu.Lock()
 	var writes []*inboxWrite
 	for _, it := range b.items {
-		if !it.Open() || it.ExternalReview == nil || now.Before(it.ExternalReview.DeadlineAt) || b.filing[it.ID] != nil {
+		if !it.Open() || it.ExternalReview == nil || now.Before(it.ExternalReview.DeadlineAt) || b.Held().Filing(it.ID) {
 			continue
 		}
 		write := beginWrite(it)
@@ -452,7 +452,7 @@ func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) erro
 	b.mu.Unlock()
 	var err error
 	for _, w := range writes {
-		if s.saveWrites(ctx, []*inboxWrite{w}, "an expired Inbox review")[w.it.ID] && !w.superseded {
+		if s.saveWrites(ctx, []*inboxWrite{w}, "an expired Inbox review")[w.Item().ID] && !w.Superseded() {
 			err = errInboxNotPersisted
 		}
 	}

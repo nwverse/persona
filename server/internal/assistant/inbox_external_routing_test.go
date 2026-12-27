@@ -422,7 +422,7 @@ func TestExternalInboxGroupedEventsWithASharedCursor(t *testing.T) {
 }
 
 func TestCommandFilterControlsFirstExternalCapture(t *testing.T) {
-	b := newInbox()
+	b := newHeldInbox()
 	b.externalCapture = true
 	now := time.Now()
 	for _, tc := range []struct {
@@ -516,7 +516,7 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 }
 
 func TestCommandFilterConcurrentCollectionWins(t *testing.T) {
-	b, now := newInbox(), time.Now()
+	b, now := newHeldInbox(), time.Now()
 	thing := connector.InboxThing{Kind: "command", Thread: "source/move", Last: "move", At: now, Tier: connector.TierAction, Why: "Already reviewed"}
 	it := b.applyConnector("command", "Updates", []connector.InboxThing{thing}, now)[0]
 	thing.Tier, thing.Why = connector.TierFYI, "Stale script decision"

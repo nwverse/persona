@@ -34,7 +34,6 @@ func snapshotFollowingTestItem(id, state string, checkAt *time.Time) *InboxItem 
 
 func snapshotFollowingTestService(items ...*InboxItem) *Service {
 	s := withKnowledge(&Service{})
-	s.inbox.init()
 	s.inbox.loaded.Store(true)
 	for _, it := range items {
 		s.inbox.items[it.ID] = it

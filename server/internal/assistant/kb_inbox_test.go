@@ -39,7 +39,6 @@ func newKBInboxFixture(t *testing.T) *kbInboxFixture {
 		}
 	}
 	f.zone = e.Store.ChatZone(f.chat.ID)
-	s.inbox.init()
 	s.inbox.loaded.Store(true)
 	return f
 }

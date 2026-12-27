@@ -211,15 +211,15 @@ func (s *Service) settleInbox(ctx context.Context) {
 		failed := s.saveWrites(ctx, filed, "its filing as handled elsewhere")
 		b.mu.Lock()
 		for _, w := range filed {
-			if w.undone {
-				delete(b.settleSeen, w.it.ID)
-				b.settleAgain(w.it)
+			if w.Undone() {
+				delete(b.settleSeen, w.Item().ID)
+				b.settleAgain(w.Item())
 			}
 		}
 		b.mu.Unlock()
 		for _, w := range tell {
-			if !w.undone && !failed[w.it.ID] {
-				s.tellSoon(ctx, w.it)
+			if !w.Undone() && !failed[w.Item().ID] {
+				s.tellSoon(ctx, w.Item())
 			}
 		}
 	}()

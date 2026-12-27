@@ -81,7 +81,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 	rc := b.roundEntityRecon()
 	var changed, renamed []*InboxItem
 	changed = append(changed, b.migrateReleaseThreads(id, things)...)
-	scoped := b.batch != nil && b.batch.only != nil
+	scoped := b.Held().Round().Scoped()
 	if name != "" && !scoped {
 		// A connector renamed (a new localized name, say) renames its items too, not only the ones that move next.
 		for _, it := range b.items {
@@ -135,7 +135,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			return "", false
 		}
 		return it.Connector.Thread, true
-	})
+	}, nil)
 	for _, t := range things {
 		// Explicit migration can re-present an already persisted move under a new thread. Keep its original member.
 		migratedDuplicate := false
@@ -154,12 +154,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			len(open.MergedFrom) != 0 || len(open.VisibilityContentRefs) != 0) {
 			b.roundWrite(open)
 			open.LastAlias = t.Last
-			if r := b.batch; r != nil {
-				if r.silent == nil {
-					r.silent = map[*InboxItem]struct{}{}
-				}
-				r.silent[open] = struct{}{}
-			}
+			b.Held().Round().Silently(open)
 		}
 		if open == nil && done != nil && (t.ReleaseEntity.Key() != "" || done.Connector.ReleaseEntity.Key() != "") {
 			open, done = done, nil
@@ -581,11 +576,7 @@ func (b *inboxBook) correlateReleases(changed []*InboxItem, now time.Time) []*In
 		}
 		// A previously established aggregate or a completed row wins over new observations. Ties are deterministic.
 		slices.SortFunc(items, func(a, c *InboxItem) int {
-			var aNew, cNew bool
-			if b.batch != nil {
-				aWrite, cWrite := b.batch.writes[a.ID], b.batch.writes[c.ID]
-				aNew, cNew = aWrite != nil && aWrite.prev == nil, cWrite != nil && cWrite.prev == nil
-			}
+			aNew, cNew := b.Held().Round().Creates(a.ID), b.Held().Round().Creates(c.ID)
 			return inboxview.CompareReleaseSurvivor(len(a.MergedFrom) > 0, len(c.MergedFrom) > 0, a.DoneAt != nil, c.DoneAt != nil, aNew, cNew, a.StartedAt, c.StartedAt, a.ID, c.ID)
 		})
 		sv := items[0]
@@ -775,7 +766,7 @@ func (s *Service) inboxPresence(r *http.Request) *assistantwire.InboxStoredSourc
 func (s *Service) inboxStoredSources(ctx context.Context) (assistantwire.InboxStoredSources, bool) {
 	b := &s.inbox
 	b.mu.Lock()
-	out, cached := b.listMemo.Sources(len(b.items))
+	out, cached := b.Held().Memo().Sources(len(b.items))
 	if !cached {
 		for _, it := range b.items {
 			inboxview.IncludeSource(&out, it.Source)

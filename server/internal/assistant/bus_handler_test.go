@@ -62,7 +62,6 @@ func TestRelayedRequestsShareTheHandler(t *testing.T) {
 	b.helloOnce.Do(func() { close(b.helloed) })
 	service := func(title string) *Service {
 		s := New(Options{Hub: newFakeHub()})
-		s.inbox.init()
 		s.inbox.items["x"] = &InboxItem{ID: "x", Title: title, UpdatedAt: time.Now()}
 		return s
 	}

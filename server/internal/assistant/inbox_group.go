@@ -752,7 +752,7 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 		if inboxreconcile.ShouldReopenIntoLooking(e.twinDisabled, b.policyTwin(it) == TwinNever, it.Source, it.Kind,
 			it.Agent.SessionID, it.Context, it.ExternallyRouted(), it.VisibilityExcluded, it.Agent.Of, it.Last) {
 			it.Agent.StartedAt, it.Agent.Back = nil, ""
-			b.setHandling(it, HandlingLooking, "", now)
+			it.SetHandling(HandlingLooking, "", now)
 		}
 	}
 	if m != nil && it.Open() {

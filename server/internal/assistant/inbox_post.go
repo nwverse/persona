@@ -118,10 +118,6 @@ type inboxPosted struct {
 	updated bool
 }
 
-// inboxPostConversation stamps only a post's save: ordinary edits of previously
-// derived Inbox rows remain independent of their source conversation.
-type inboxPostConversation struct{}
-
 // postToInbox puts machine's conversation session into the Inbox. Under the hood it is a generic connector row of the
 // source "assistant", thread = the conversation. A post within inboxPostWindow of the conversation's row updates that
 // row, reopened when it was handled; any other makes a new one. The user's own policy for the source still applies.
@@ -185,8 +181,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 		b.applyPolicyTier(row)
 	}
 	syncExtRuleVis(ctx, s)
-	writeCtx := context.WithValue(ctx, inboxPostConversation{}, [2]string{machine, session})
-	failed := s.saveInboxPrepared(writeCtx, []*InboxItem{it}, func(row *InboxItem) *InboxItem {
+	failed := b.savePost(ctx, machine, session, it, func(row *InboxItem) *InboxItem {
 		// Saving is serialized before selecting the target, so concurrent posts
 		// still coalesce into the latest committed row for this conversation.
 		for _, current := range b.items {

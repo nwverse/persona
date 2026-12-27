@@ -182,7 +182,7 @@ func TestInboxGitHubLegacyLastPreservesOrdinaryMoves(t *testing.T) {
 		{name: "later activity", legacy: githubHandoffLast(now, "review:201"), offset: time.Second, ids: []string{"review-comment:202"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := newInbox()
+			b := newHeldInbox()
 			initial := thing(githubHandoffLast(now, "review:201"), now)
 			it := b.applyConnector("github", "GitHub", []connector.InboxThing{initial}, now)[0]
 			it.Read = true
@@ -208,7 +208,7 @@ func TestInboxGitHubLegacyLastPreservesSurvivorMoves(t *testing.T) {
 	move.Last = githubHandoffLast(prAt.Add(5*time.Minute), "review-comment:202")
 	for _, action := range []string{"keep merged", "undo", "remerge"} {
 		t.Run(action, func(t *testing.T) {
-			b := newInbox()
+			b := newHeldInbox()
 			it := b.applyConnector("github", "GitHub", []connector.InboxThing{old}, now)[0]
 			memberAt := prAt.Add(-time.Minute)
 			member := &InboxItem{ID: "member", StartedAt: memberAt, UpdatedAt: memberAt, Count: 1}
@@ -296,8 +296,7 @@ func TestInboxGitHubLegacyLastMuteRollback(t *testing.T) {
 	collectGitHubDuringRouting(t, h, func(context.Context) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		w := b.batch.writes[it.ID]
-		if it.DoneAt == nil || it.LastAlias != move.Last || w == nil || w.applied != nil {
+		if it.DoneAt == nil || it.LastAlias != move.Last || !b.Held().Round().Changing(it) {
 			t.Fatal("the aliased row filed by the mute must still have an open round write during routing")
 		}
 	}, move, other)

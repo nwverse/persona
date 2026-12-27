@@ -7,9 +7,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 )
 
+// inboxFiling is one request to file or reopen an item, from its mark on the item to the row.
+//
 // Filing exposes its done marker while saves queue, so concurrent filing/reopening requests retain their order.
 // Closing handling is staged separately: neither a delivery pass nor another save may see its stop note until the
 // row commits. A failed row therefore never changes the live suggestion, draft, pending notes or delivery count.
@@ -48,12 +52,18 @@ type doneState struct {
 	handling *InboxHandling
 }
 
+// Item is the item it files or reopens.
+func (w *inboxFiling) Item() *InboxItem { return w.it }
+
+// Close has the filing also end the item's conversation, once the row is stored.
+func (w *inboxFiling) Close() { w.close = true }
+
 func doneStateOf(it *InboxItem) doneState {
 	return doneState{it.DoneAt, it.DoneBy, slices.Clone(it.Chain), it.ChainSeq, it.ExternalReview, it.ExternalReviewGen, it.Handling}
 }
 
-func (b *inboxBook) beginFiling(it *InboxItem, now time.Time, why string) *inboxFiling {
-	w := &inboxFiling{it: it, previous: doneStateOf(it), last: it.Last, held: inboxConversationRunning(it), now: now, why: why,
+func (b *inboxLedger) beginFiling(it *InboxItem, now time.Time, why string) *inboxFiling {
+	w := &inboxFiling{it: it, previous: doneStateOf(it), last: it.Last, held: it.ConversationRunning(), now: now, why: why,
 		beforeClosure: closureState(it), agent: it.Agent, handling: it.Handling, suggestion: it.Suggestion}
 	if it.Agent != nil {
 		w.told = it.Agent.NotesTold()
@@ -66,10 +76,7 @@ func (b *inboxBook) beginFiling(it *InboxItem, now time.Time, why string) *inbox
 	return w
 }
 
-func (b *inboxBook) settleFiling(w *inboxFiling) {
-	if b.filing == nil {
-		b.filing = map[string]*inboxFiling{}
-	}
+func (b *inboxLedger) settleFiling(w *inboxFiling) {
 	if w.close && w.agent != nil {
 		b.closing.Begin(w.it, w.held)
 	}
@@ -81,7 +88,7 @@ func (b *inboxBook) settleFiling(w *inboxFiling) {
 	b.filing[w.it.ID] = w
 }
 
-func (b *inboxBook) holdsFiling(w *inboxFiling) bool {
+func (b *inboxLedger) holdsFiling(w *inboxFiling) bool {
 	it := w.it
 	return b.items[it.ID] == it && b.filing[it.ID] == w && it.DoneAt == w.applied.DoneAt && it.DoneBy == w.applied.DoneBy
 }
@@ -89,7 +96,7 @@ func (b *inboxBook) holdsFiling(w *inboxFiling) bool {
 // filingSnapshot removes optimistic changes belonging to other pending requests. An unrelated save (such as a
 // delivery acknowledgement) must not make a filing durable before that request reaches its own write. A filing
 // writes its own marker/chain, leaving later requests queued; a newer committed request supersedes older ones.
-func (b *inboxBook) filingSnapshot(it *InboxItem, target *inboxFiling) (*InboxItem, bool) {
+func (b *inboxLedger) filingSnapshot(it *InboxItem, target *inboxFiling) (*InboxItem, bool) {
 	latest := b.filing[it.ID]
 	if latest == nil || !b.holdsFiling(latest) {
 		return it, false
@@ -130,7 +137,7 @@ func closureState(it *InboxItem) []byte {
 
 // prepareClosing detaches every record closeHandling mutates. The nested draft/notes are only read or detached by
 // closeHandling, so their existing aliases remain intact on the live item. Under mu.
-func (b *inboxBook) prepareClosing(w *inboxFiling) *InboxItem {
+func (b *inboxLedger) prepareClosing(w *inboxFiling) *InboxItem {
 	it := w.it
 	row, prepared := b.filingSnapshot(it, w)
 	w.prepared = prepared
@@ -195,14 +202,15 @@ func restoreFiling(it *InboxItem, w *inboxFiling, owned bool) {
 }
 
 func restoreFilingChain(it *InboxItem, w *inboxFiling, prev doneState) {
-	it.Chain = inboxreconcile.RestoreChain(prev.chain, w.applied.chain, it.Chain, chainMax, func(e InboxChainEntry) string { return e.ID })
+	it.Chain = inboxreconcile.RestoreChain(prev.chain, w.applied.chain, it.Chain, record.ChainMax, func(e InboxChainEntry) string { return e.ID })
 	if it.ChainSeq == w.applied.chainSeq {
 		it.ChainSeq = prev.chainSeq
 	}
 }
 
-func (s *Service) saveInboxFilings(ctx context.Context, ws []*inboxFiling) map[string]bool {
-	b := &s.inbox
+// saveFilings stores filings already settled, in the order they were asked for, and takes back what failed. Each
+// conversation that was told to stop gets its note once the row is stored.
+func (b *inboxLedger) saveFilings(ctx context.Context, ws []*inboxFiling) map[string]bool {
 	items := make([]*InboxItem, 0, len(ws))
 	byID := make(map[string]*inboxFiling, len(ws))
 	for _, w := range ws {
@@ -210,7 +218,7 @@ func (s *Service) saveInboxFilings(ctx context.Context, ws []*inboxFiling) map[s
 		byID[w.it.ID] = w
 	}
 	var tell []*InboxItem
-	failed := s.saveInboxPrepared(ctx, items, func(it *InboxItem) *InboxItem {
+	failed := b.savePrepared(ctx, items, func(it *InboxItem) *InboxItem {
 		return b.prepareClosing(byID[it.ID])
 	}, func(failed map[string]bool) {
 		for _, w := range ws {
@@ -275,8 +283,95 @@ func (s *Service) saveInboxFilings(ctx context.Context, ws []*inboxFiling) map[s
 		go func() {
 			b.lockAfterClosure(it)
 			b.mu.Unlock()
-			s.deliverNotes(context.WithoutCancel(ctx), it)
+			b.after.Deliver(context.WithoutCancel(ctx), it)
 		}()
 	}
 	return failed
+}
+
+// closeHandling: the event is over (the user filed it, replied elsewhere…): its suggestion goes, and a conversation
+// still on it (or with a suggestion out) is told to stop; why is how (prompts/inbox/handling/closed.md). It says
+// whether there is something to tell. Under b.mu.
+func (b *inboxLedger) closeHandling(it *InboxItem, why string, now time.Time) bool {
+	if it.Suggestion != nil && it.Suggestion.AutoStartAt != nil {
+		it.Suggestion.AutoStartAt = nil
+	}
+	a := it.Agent
+	if a == nil {
+		return false
+	}
+	active := it.Handling != nil && it.Handled() && !(it.Suggestion != nil && it.Suggestion.Kind == SuggestConclusion && it.Handling.State == HandlingDone)
+	if b.items[it.ID] == it {
+		if b.closing.Decision(it) == nil && !it.Open() {
+			// Reconstruct only the pre-close fields used for admission.
+			prev := InboxItem{Agent: a, Handling: it.Handling}
+			b.closing.Begin(it, prev.ConversationRunning())
+		}
+		var am, as, lm, ls string
+		if a.AutoAgentNotify != nil {
+			am, as = a.AutoAgentNotify.MachineID, a.AutoAgentNotify.SessionID
+		}
+		if latest := it.LatestAgentLink(); latest != nil {
+			lm, ls = latest.MachineID, latest.SessionID
+		}
+		if t, ok := inboxautoagent.ExtractCloseHardBrakeTarget(it.ID, why, a.MachineID, a.SessionID,
+			a.AutoAgentNotify != nil, a.AutoAgentNotify != nil && a.AutoAgentNotify.AgentStopped,
+			am, as, it.Handling != nil && it.Handling.State == HandlingAgent, lm, ls); ok {
+			b.closing.Stage(it, t)
+		}
+	}
+	if it.Handling == nil {
+		it.RetireTurn(false)
+		return false
+	}
+	it.Suggestion = nil
+	record.ClearClosedAgent(a)
+	it.SetHandling(HandlingDone, "", now)
+	if !active || a.SessionID == "" {
+		return false
+	}
+	a.QueueClosed(why)
+	return true
+}
+
+// lockAfterClosure takes b.mu once no write that ends the item's conversation is under way.
+func (b *inboxLedger) lockAfterClosure(it *InboxItem) {
+	b.mu.Lock()
+	// A failed filing or merge still owns the conversation. Wait without the book lock.
+	for b.items[it.ID] == it {
+		done := b.closing.Decision(it)
+		if done == nil {
+			break
+		}
+		b.mu.Unlock()
+		<-done
+		b.mu.Lock()
+	}
+}
+
+// stageDone applies a single-item done/dismiss/reopen filing transition under b.mu.
+func (b *inboxLedger) stageDone(id string, done, dismiss bool, now time.Time) (*inboxFiling, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it, ok := b.items[id]
+	if !ok {
+		return nil, errNoInboxItem
+	}
+	w := b.beginFiling(it, now, inboxreconcile.DoneByOf(dismiss))
+	if done {
+		if it.Open() {
+			b.file(it, w.now, w.why)
+			w.close = true
+		} else if w.previousWrite != nil && w.previousWrite.close {
+			// Another filing is uncommitted: take over its closure with our own chain entry.
+			b.file(it, w.now, w.why)
+			w.close = true
+		} else {
+			it.Done(w.now, w.why)
+		}
+	} else {
+		it.DoneAt, it.DoneBy = nil, ""
+	}
+	b.settleFiling(w)
+	return w, nil
 }

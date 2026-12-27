@@ -866,7 +866,7 @@ func TestInboxReplySurvivesMetadataRollbackWhileSending(t *testing.T) {
 	h.Service.inbox.mu.Lock()
 	same := record.SuggestionAttempt(it, 1) == a && a.Sending()
 	h.Service.inbox.mu.Unlock()
-	if !w.undone || !same {
+	if !w.Undone() || !same {
 		t.Fatal("unrelated rollback replaced the authoritative active attempt")
 	}
 	h.st.imu.Lock()

@@ -183,7 +183,7 @@ func TestInboxChainMail(t *testing.T) {
 // Noise is one event per atom: the noise a batch opens joins the conversation's open noise event (one event for it
 // all when there is none), and a noise event never takes what is sorted higher.
 func TestInboxNoiseOneEventPerAtom(t *testing.T) {
-	b := newInbox()
+	b := newHeldInbox()
 	b.items["n1"] = &InboxItem{ID: "n1", Tier: TierNoise, Group: &InboxGroup{Connector: "lark", Thread: "chat:g"}}
 	plan := &groupPlan{model: true, events: []plannedEvent{
 		{messages: []string{"m1"}, tier: TierNoise, title: "广告"},
@@ -235,7 +235,7 @@ func TestInboxMergeFollowsHandledEvent(t *testing.T) {
 
 // A connector's item that grew out of another source's item relates the two, both ways.
 func TestInboxRelatedAcrossAtoms(t *testing.T) {
-	b := newInbox()
+	b := newHeldInbox()
 	mail := &InboxItem{ID: "mail:1", Source: "mail", Title: "评审材料", Mail: &InboxMail{AccountID: "a", Thread: "t"}}
 	chat := &InboxItem{ID: "lark:1", Source: "lark", Title: "王五", Lark: &InboxLark{FeedID: "f"}}
 	same := &InboxItem{ID: "lark:2", Source: "lark", Title: "王五", Lark: &InboxLark{FeedID: "f"}}

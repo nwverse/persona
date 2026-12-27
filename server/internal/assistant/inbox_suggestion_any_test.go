@@ -41,7 +41,7 @@ func sayItem(t *testing.T, h *inboxHub, id, state string, withConversation bool)
 	h.Service.inbox.items[it.ID] = it
 	it.Agent = &InboxAgent{Of: it.Last}
 	if state != "" {
-		h.Service.inbox.setHandling(it, state, "", now)
+		it.SetHandling(state, "", now)
 	}
 	if withConversation {
 		it.Agent.State, it.Agent.MachineID, it.Agent.SessionID = AgentRunning, "server", "s2"

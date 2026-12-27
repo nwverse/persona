@@ -328,7 +328,7 @@ func (s *Service) setInboxFolder(ctx context.Context, id string, folder *string)
 	if folder == nil {
 		s.fileFoldersSoon(ctx)
 	}
-	return b.snapshotListedOf(w.it), http.StatusOK, nil
+	return b.snapshotListedOf(w.Item()), http.StatusOK, nil
 }
 
 // ---- the assistant's tools: inbox_folders, inbox_move (prompts/mcp/inbox, #3099) ----

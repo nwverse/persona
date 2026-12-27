@@ -611,7 +611,6 @@ func TestAgentWebPublishDiscoveryAndExternalOriginRefusal(t *testing.T) {
 	if _, err := s.recordExternalAgentOrigin(ctx, assistantwire.AgentExternalOriginParams{MachineID: "server", SessionID: "ag-ext", Role: assistantwire.AgentExternalRoleExtension, Extension: "ext_a"}); err != nil {
 		t.Fatal(err)
 	}
-	s.inbox.init()
 	s.inbox.mu.Lock()
 	s.inbox.items["lark:c1:1"] = &InboxItem{ID: "lark:c1:1", Source: "lark", Chain: []InboxChainEntry{{Kind: ChainAgent, Link: &InboxChainLink{Type: LinkSession, MachineID: "server", SessionID: "ag-inbox"}}}}
 	s.inbox.loaded.Store(true)

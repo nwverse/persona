@@ -167,7 +167,7 @@ func TestInboxWakeSlotsNonWakingRepliesPreserveDeferredWork(t *testing.T) {
 			name: "direct reply",
 			prepare: func(t *testing.T, h *inboxHub, it *InboxItem) {
 				h.Service.inbox.mu.Lock()
-				h.Service.inbox.setHandling(it, HandlingWaiting, "", time.Now())
+				it.SetHandling(HandlingWaiting, "", time.Now())
 				h.Service.inbox.mu.Unlock()
 			},
 			act: func(t *testing.T, h *inboxHub, it *InboxItem) (int, map[string]any) {
@@ -230,7 +230,7 @@ func TestInboxWakeSlotsSourceAdmissionSkipsTerminalDueCheck(t *testing.T) {
 
 	state, wake, _ := handlingNow(h, it)
 	h.Service.inbox.mu.Lock()
-	running := inboxConversationRunning(it)
+	running := it.ConversationRunning()
 	f := it.Follow
 	kinds := append([]string(nil), chainKinds(it)...)
 	h.Service.inbox.mu.Unlock()
@@ -251,7 +251,7 @@ func wakeSlotsOccupyOnlySlot(h *inboxHub, id string) *InboxItem {
 	busy.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: id + "-session", Of: busy.Last}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[busy.ID] = busy
-	h.Service.inbox.setHandling(busy, HandlingLooking, "", now)
+	busy.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	return busy
 }
@@ -308,7 +308,7 @@ func TestInboxWakeSlotsStopThenReplyAdmissionRestoresWaiting(t *testing.T) {
 	requireInboxGroupStateChange(t, rest, changed, it)
 
 	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(busy, HandlingWaiting, "", time.Now().UTC())
+	busy.SetHandling(HandlingWaiting, "", time.Now().UTC())
 	h.Service.inbox.mu.Unlock()
 	h.Service.checkInboxFollowUps(ctx, InboxAgentConfig{Enabled: true, Concurrency: 1}, time.Now())
 	h.Service.deliverPending(ctx)
@@ -333,7 +333,7 @@ func wakeSlotsLatestAgentLink(t *testing.T, h *inboxHub, it *InboxItem) InboxCha
 	t.Helper()
 	h.Service.inbox.mu.Lock()
 	defer h.Service.inbox.mu.Unlock()
-	link := inboxLatestAgentLink(it)
+	link := it.LatestAgentLink()
 	if link == nil {
 		t.Fatal("the item has no current Agent link")
 	}

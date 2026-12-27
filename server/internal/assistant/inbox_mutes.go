@@ -20,21 +20,6 @@ import (
 // the open items it covers as done and the ones that come in later as soon as they do. What an item can be muted by (its `mutes`) is a
 // connector's tags (InboxThing.Tags) or, for Feishu and mail, read off the item.
 
-// inboxMutesKey is where the mutes are kept.
-const inboxMutesKey = "inbox_mutes"
-
-// InboxMute is a mute the user set: nothing of Source tagged Tag = Value stays in the inbox.
-type InboxMute struct {
-	ID                 string    `json:"id"`
-	Source             string    `json:"source"`
-	SourceName         string    `json:"source_name,omitempty"` // listed only
-	Tag                string    `json:"tag"`
-	Value              string    `json:"value"`
-	Name               string    `json:"name"`
-	CreatedByExtension string    `json:"created_by_extension,omitempty"`
-	CreatedAt          time.Time `json:"created_at"`
-}
-
 // mutedBy is the mute that covers it, nil when none does. Extension-created mutes never cover AI-hidden items. Under b.mu.
 func (b *inboxBook) mutedBy(it *InboxItem) *InboxMute {
 	skipSender := it.Source == "larkcli" && it.Connector != nil && it.Connector.OwnerAssigned
@@ -77,57 +62,15 @@ func (b *inboxBook) fileMuted(it *InboxItem, at time.Time, name string) {
 	it.Reason = b.mutedReason(name)
 }
 
-func itemsOf(ws []*inboxWrite) []*InboxItem {
-	out := make([]*InboxItem, len(ws))
-	for i, w := range ws {
-		out[i] = w.it
-	}
-	return out
-}
-
-// loadInboxMutes reads the mutes kept, joining any added before; false when the database could not be read.
-func (s *Service) loadInboxMutes(ctx context.Context) bool {
-	st := s.store()
-	if st == nil {
-		return true
-	}
-	b := &s.inbox
-	b.mutesMu.Lock()
-	defer b.mutesMu.Unlock()
-	var kept []InboxMute
-	if _, err := st.Setting(ctx, inboxMutesKey, &kept); err != nil {
-		s.logf("inbox: mutes: %v", err)
-		return false
-	}
-	b.mu.Lock()
-	for _, m := range b.mutes {
-		if !slices.ContainsFunc(kept, func(k InboxMute) bool { return k.Source == m.Source && k.Tag == m.Tag && k.Value == m.Value }) {
-			kept = append(kept, m)
-		}
-	}
-	b.mutes = kept
-	b.mu.Unlock()
-	return true
-}
-
-// putMutes keeps the given mutes snapshot; the caller holds mutesMu. A nil store means mutes are memory-only.
-func (s *Service) putMutes(ctx context.Context, mutes []InboxMute) error {
-	st := s.store()
-	if st == nil {
-		return nil
-	}
-	return st.PutSetting(ctx, inboxMutesKey, mutes)
-}
-
 // addMute adds a mute (the same one twice is one) and files what it covers; it returns the mute and how many
 // items it filed.
 func (s *Service) addMute(ctx context.Context, m InboxMute) (InboxMute, int, error) {
 	b := &s.inbox
-	b.mutesMu.Lock()
-	defer b.mutesMu.Unlock()
+	b.holdMutes()
+	defer b.releaseMutes()
 	b.mu.Lock()
 	next, m, persist := inboxcontext.UpsertMute(b.mutes, m,
-		func(a, b InboxMute) bool { return a.Source == b.Source && a.Tag == b.Tag && a.Value == b.Value },
+		InboxMute.SameTarget,
 		func(x InboxMute) string { return x.CreatedByExtension },
 		func(x *InboxMute) { x.CreatedByExtension = "" },
 		func(x *InboxMute) {
@@ -140,12 +83,9 @@ func (s *Service) addMute(ctx context.Context, m InboxMute) (InboxMute, int, err
 		})
 	b.mu.Unlock()
 	if persist {
-		if err := s.putMutes(ctx, next); err != nil {
+		if err := b.keepMutes(ctx, next); err != nil {
 			return m, 0, err
 		}
-		b.mu.Lock()
-		b.mutes = next
-		b.mu.Unlock()
 	}
 	syncExtRuleVis(ctx, s)
 	b.mu.Lock()
@@ -163,8 +103,8 @@ func (s *Service) addMute(ctx context.Context, m InboxMute) (InboxMute, int, err
 // removal is persisted (a failed removal changes nothing); unmuting never reopens what a mute filed anyway.
 func (s *Service) removeMutes(ctx context.Context, drop func(InboxMute) bool) error {
 	b := &s.inbox
-	b.mutesMu.Lock()
-	defer b.mutesMu.Unlock()
+	b.holdMutes()
+	defer b.releaseMutes()
 	b.mu.Lock()
 	next := slices.DeleteFunc(slices.Clone(b.mutes), drop)
 	removed := len(next) != len(b.mutes)
@@ -173,13 +113,7 @@ func (s *Service) removeMutes(ctx context.Context, drop func(InboxMute) bool) er
 	if !removed {
 		return nil
 	}
-	if err := s.putMutes(ctx, next); err != nil {
-		return err
-	}
-	b.mu.Lock()
-	b.mutes = next
-	b.mu.Unlock()
-	return nil
+	return b.keepMutes(ctx, next)
 }
 
 // ---- a source's muted repositories ----
@@ -274,7 +208,7 @@ func inboxItemMuteOpt(b *inboxBook, itemID, tag string) (string, MuteOption, boo
 
 func (s *Service) inboxMuteRoutes() {
 	s.handle("GET /api/v1/inbox/mutes", func(w http.ResponseWriter, r *http.Request) {
-		inboxcontext.ServeInboxRuleList(inboxVisGate(s), w, r, "mutes", s.listedMutes, &s.inbox.mu, s.inbox.visibleGroupChatsLocked,
+		inboxcontext.ServeInboxRuleList(inboxVisGate(s), w, r, "mutes", s.listedMutes, inboxHold{&s.inbox}, s.inbox.visibleGroupChatsLocked,
 			func(m *InboxMute) (string, string, string) { return m.Source, m.Tag, m.Value },
 			func(m *InboxMute) *string { return &m.CreatedByExtension })
 	})

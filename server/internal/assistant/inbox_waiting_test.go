@@ -281,7 +281,7 @@ func TestInboxWaitingStepInTheUsersLanguageAndZone(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h, _, it := handledHub(t)
 			setSettings(t, h.Service, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
-			h.Service.inbox.lang = func() i18n.Lang { return c.lang }
+			speak(&h.Service.inbox, c.lang)
 			args := `{"recap":"等回话","follow":{"next":"等确认","check_in":"4h"}}`
 			if c.who != "" {
 				args = `{"recap":"等回话","follow":{"who":"` + c.who + `","next":"等确认","check_in":"4h"}}`
@@ -507,7 +507,7 @@ func TestInboxMailWaitingRepeatRecordsOnce(t *testing.T) {
 	h.in.mail = &fakeMail{}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
+	it.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 
@@ -549,7 +549,7 @@ func TestInboxMailWaitingInDoubtRetryWritesTheWait(t *testing.T) {
 	h.in.mail = &fakeMail{}
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
+	it.SetHandling(HandlingLooking, "", now)
 	h.Service.inbox.mu.Unlock()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 	h.in.inDoubt = true
@@ -685,7 +685,7 @@ func TestInboxRewritingTheWaitKeepsTheLooks(t *testing.T) {
 	old := time.Now().UTC().Add(time.Hour)
 	h.Service.inbox.mu.Lock()
 	it.Follow = &InboxFollow{Who: "张三", Next: "等他回话", CheckAt: &old, Checks: 2, Due: true}
-	h.Service.inbox.setHandling(it, HandlingWaiting, "", time.Now())
+	it.SetHandling(HandlingWaiting, "", time.Now())
 	h.Service.inbox.mu.Unlock()
 
 	if _, err := suggestTool(t, h, `{"recap":"又问了一次","follow":{"who":"张三的同事","next":"等他给新时间","check_in":"4h"}}`); err != nil {
@@ -740,7 +740,7 @@ func TestInboxNewMessagesClearTheLooks(t *testing.T) {
 	at := time.Now().UTC().Add(time.Hour)
 	h.Service.inbox.mu.Lock()
 	it.Follow = &InboxFollow{Who: "张三", Next: "等他回话", CheckAt: &at, Checks: 2, Due: true}
-	h.Service.inbox.setHandling(it, HandlingWaiting, "", time.Now())
+	it.SetHandling(HandlingWaiting, "", time.Now())
 	it.Last, it.Context, it.UpdatedAt = "101", "飞书私聊（张三）的新消息：\n[11-05 11:00] 张三：在吗", time.Now()
 	h.Service.inbox.mu.Unlock()
 
@@ -796,7 +796,7 @@ func TestInboxInstructRecapOnlyReturnsToWaiting(t *testing.T) {
 func TestInboxInstructRecapOnlyReturnsToAgent(t *testing.T) {
 	h, _, it := handledHub(t)
 	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(it, HandlingAgent, "", time.Now())
+	it.SetHandling(HandlingAgent, "", time.Now())
 	h.Service.inbox.mu.Unlock()
 	if code, out := suggestionCall(t, h, it.ID, `{"version":0,"action":"instruct","text":"顺便看看文档"}`); code != 200 {
 		t.Fatalf("instruct: %d %v", code, out)
@@ -817,7 +817,7 @@ func TestInboxRejectRecapOnlyReturnsToWaiting(t *testing.T) {
 	h.Service.inbox.mu.Lock()
 	it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: "可以，周四给你", At: time.Now().UTC()}
 	it.SuggestSeq = 1
-	h.Service.inbox.setHandling(it, HandlingWaiting, "", time.Now())
+	it.SetHandling(HandlingWaiting, "", time.Now())
 	h.Service.inbox.mu.Unlock()
 	if code, out := suggestionCall(t, h, it.ID, `{"version":1,"action":"reject"}`); code != 200 {
 		t.Fatalf("reject: %d %v", code, out)

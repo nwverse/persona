@@ -169,7 +169,8 @@ func TestInboxMailFolderBelowCompletedThread(t *testing.T) {
 
 // A pre-upgrade INBOX baseline has no known UIDVALIDITY. Keep its existing lower-page recovery at migration.
 func TestInboxMailFolderBaselineUpgrade(t *testing.T) {
-	b := inboxBook{mailBaselines: map[string]uint32{"acc": 9000}}
+	b := newInbox()
+	b.mailBaselines = map[string]uint32{"acc": 9000}
 	f := assistantwire.InboxMailFolder{Name: "INBOX", UIDValidity: 12, Messages: []assistantwire.InboxMailSummary{{UID: 50}}}
 	if baseline, since, gen := b.mailBaseline("acc", f); baseline != 50 || since || gen != 0 {
 		t.Fatalf("upgraded baseline = %d, %v, generation %d", baseline, since, gen)

@@ -187,7 +187,7 @@ func TestInboxKeptAcrossRestarts(t *testing.T) {
 	if n := len(again.inboxList(true)); n != 0 {
 		t.Fatalf("%d items before it was read", n)
 	}
-	if err := again.inboxReady(ctx); !errors.Is(err, errInboxUnavailable) || again.inbox.loaded.Load() || again.inboxReport(ctx) != nil {
+	if err := again.inboxReady(ctx); !errors.Is(err, errInboxUnavailable) || again.inbox.isLoaded() || again.inboxReport(ctx) != nil {
 		t.Fatalf("a failed read counts as read: %v", err)
 	}
 	stored := string(h.st.rows["example:1"])
@@ -389,14 +389,14 @@ func handlingItem(h *inboxHub, id string) *InboxItem {
 	h.Service.inbox.items[id] = it
 	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "s1", Of: it.Last, StartedAt: &now}
 	h.Service.inbox.noteHandling(it, "server", "s1")
-	h.Service.inbox.setHandling(it, HandlingLooking, "", now)
+	it.SetHandling(HandlingLooking, "", now)
 	return it
 }
 
 // Runtime-only authorization fields are not part of the persisted snapshot. Rollback must leave them alone rather
 // than reflecting their unexported values, which panics while the inbox lock is held.
 func TestInboxRollbackIgnoresReplyPolicyRuntimeFields(t *testing.T) {
-	b := &inboxBook{}
+	b := newInbox()
 	it := &InboxItem{ID: "event", Title: "stored"}
 	it.BeginReplyClassification()
 	it.MarkReceived()

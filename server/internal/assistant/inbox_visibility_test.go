@@ -156,7 +156,7 @@ func TestInboxVisibilityQuarantineReleasesQueuedAndHandling(t *testing.T) {
 			}
 			if running {
 				it.Agent.State, it.Agent.SessionID = AgentRunning, "synthetic-session"
-				h.Service.inbox.setHandling(it, HandlingLooking, "", now)
+				it.SetHandling(HandlingLooking, "", now)
 			}
 			h.Service.quarantineInboxVisibility(context.Background(), visibilityTestConfig())
 			if !it.VisibilityExcluded {
@@ -394,8 +394,10 @@ func TestInboxVisibilityTriageAndReplyVetoBeforeModel(t *testing.T) {
 				}
 			} else {
 				delete(h.Service.inbox.items, it.ID)
-				batch := newInboxBatch()
-				batch.from[it.ID], batch.read["lark"] = "lark", "Synthetic Lark"
+				batch := h.Service.inbox.beginRound(false)
+				batch.Stage(it, "lark")
+				h.Service.inbox.readSource("lark", "Synthetic Lark")
+				h.Service.inbox.endRound()
 				h.Service.admit(t.Context(), batch, []*InboxItem{it})
 			}
 			if !it.VisibilityExcluded || it.Tier != TierAction || len(calls()) != 0 {

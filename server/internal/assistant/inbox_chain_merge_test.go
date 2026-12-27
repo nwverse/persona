@@ -30,7 +30,7 @@ func chainMergeMessages(from, to int) []InboxChainMessage {
 // the newest ten across both batches.
 func TestInboxChainMergesConsecutiveReceived(t *testing.T) {
 	b := newInbox()
-	b.lang = func() i18n.Lang { return i18n.En }
+	speak(b, i18n.En)
 	at := time.Date(2026, 11, 13, 9, 0, 0, 0, time.UTC)
 	it := chainMergeItem(at)
 	it.Count, it.Last = 8, "8"
@@ -60,7 +60,7 @@ func TestInboxChainMergesConsecutiveReceived(t *testing.T) {
 // A run with several senders has no one sender in its text; a run with one keeps it (the same-sender case above).
 func TestInboxChainMergedReceivedClearsDifferentSender(t *testing.T) {
 	b := newInbox()
-	b.lang = func() i18n.Lang { return i18n.En }
+	speak(b, i18n.En)
 	at := time.Now().Add(-time.Hour)
 	it := chainMergeItem(at)
 	b.noteReceived(it, inboxSeen{}, chainMergeMessages(1, 1))
@@ -107,7 +107,7 @@ func TestInboxChainReceivedDoesNotMergeAcrossTriaged(t *testing.T) {
 // A merged mail run still opens its first mail, not the first mail of its latest batch.
 func TestInboxChainMergedMailKeepsFirstUID(t *testing.T) {
 	b := newInbox()
-	b.lang = func() i18n.Lang { return i18n.En }
+	speak(b, i18n.En)
 	at := time.Now().Add(-time.Hour)
 	it := &InboxItem{ID: "mail", Source: "mail", Kind: KindMail, Sender: "alice@example.com", Count: 1, Last: "3",
 		UpdatedAt: at, Mail: &InboxMail{AccountID: "account", UIDs: []uint32{3}}}
@@ -249,7 +249,7 @@ func TestInboxChainMergedLarkKeepsFirstPosition(t *testing.T) {
 // A run whose senders differed has no sender; a later batch from the first sender does not put one back.
 func TestInboxChainMergedReceivedSenderStaysCleared(t *testing.T) {
 	b := newInbox()
-	b.lang = func() i18n.Lang { return i18n.En }
+	speak(b, i18n.En)
 	at := time.Now().Add(-time.Hour)
 	it := chainMergeItem(at)
 	b.noteReceived(it, inboxSeen{}, chainMergeMessages(1, 1))
@@ -315,11 +315,11 @@ func signaledCount(it *InboxItem) int {
 // least one message, and the signal still goes out).
 func TestInboxChainMergeSupervisorMailCountFalls(t *testing.T) {
 	it := &InboxItem{ID: "mail:1", Source: "mail", Kind: KindMail, Count: 5, Last: "5"}
-	if _, seq := receivedSince(it, 0, false); seq != 5 {
+	if _, seq := it.ReceivedSince(0, false); seq != 5 {
 		t.Fatalf("watermark %d", seq)
 	}
 	it.Count, it.Last = 3, "6" // two mails read elsewhere, one new
-	if n, seq := receivedSince(it, 5, false); n != 1 || seq != 3 {
+	if n, seq := it.ReceivedSince(5, false); n != 1 || seq != 3 {
 		t.Fatalf("after the count fell: %d messages, watermark %d", n, seq)
 	}
 }

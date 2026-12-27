@@ -95,8 +95,8 @@ func (b *inboxBook) entityIndex() *inboxview.EntityIndex[*InboxItem] {
 }
 
 func (b *inboxBook) roundEntityRecon() entityReconCtx {
-	if b.batch != nil && b.batch.recon.ok && b.batch.only == nil {
-		rc := b.batch.recon
+	if r := b.Held().Round(); r != nil && b.recon.ok && !r.Scoped() {
+		rc := b.recon
 		rc.index = b.entityIndex()
 		return rc
 	}
@@ -227,7 +227,7 @@ func (b *inboxBook) reconcileExternalEntityStateLocked(excludeIDs map[string]boo
 				target.Follow.CheckAt, target.Follow.Due = nil, true
 				target.Tier = TierAction
 				if target.Handling != nil {
-					b.setHandling(target, HandlingDone, "", now)
+					target.SetHandling(HandlingDone, "", now)
 				}
 			}
 		})
@@ -271,10 +271,10 @@ func (b *inboxBook) reconcileAdmittedExternalEntityStateLocked(in []*inboxWrite,
 	}
 	byID := make(map[string]*inboxWrite, len(in))
 	for _, w := range in {
-		byID[w.it.ID] = w
+		byID[w.Item().ID] = w
 	}
 	for _, w := range slices.Clone(in) {
-		it := w.it
+		it := w.Item()
 		if it == nil || !it.Open() || b.items[it.ID] != it || rc.itemExcludedLocked(b, it) || b.mutedBy(it) != nil {
 			continue
 		}

@@ -71,7 +71,7 @@ func reportedAssertUnchanged(t *testing.T, h *inboxHub, it *InboxItem, before st
 // A reported step is enough on its own; omitting by records the assistant.
 func TestInboxReportedOnlyDefaultsToAssistant(t *testing.T) {
 	h, _, it := handledHub(t)
-	h.Service.inbox.lang = func() i18n.Lang { return i18n.En }
+	speak(&h.Service.inbox, i18n.En)
 	if _, err := reportedSuggest(t, h, map[string]any{
 		"reported": map[string]any{"text": "Requester confirmed the schedule"},
 	}); err != nil {
@@ -107,7 +107,7 @@ func TestInboxReportedLocalizedText(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, it := handledHub(t)
-			h.Service.inbox.lang = func() i18n.Lang { return tc.lang }
+			speak(&h.Service.inbox, tc.lang)
 			if _, err := reportedSuggest(t, h, map[string]any{
 				"reported": map[string]any{"text": "Requester confirmed", "by": tc.by},
 			}); err != nil {
@@ -134,7 +134,7 @@ func TestInboxReportedNormalizesAndClipsText(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, it := handledHub(t)
-			h.Service.inbox.lang = func() i18n.Lang { return i18n.En }
+			speak(&h.Service.inbox, i18n.En)
 			if _, err := reportedSuggest(t, h, map[string]any{
 				"reported": map[string]any{"text": tc.text},
 			}); err != nil {

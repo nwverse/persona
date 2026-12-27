@@ -24,7 +24,6 @@ type externalVerdict = w.ExternalVerdict
 type externalInboxTriager func(context.Context, externalTriageInput) ([]externalVerdict, error)
 
 func (s *Service) externalInboxLoop(ctx context.Context) {
-	s.inbox.init()
 	taskapp.RunExternalInbox(ctx, s.inbox.externalWake, s.sweepExternalInbox, s.pruneSystemEventPayloads, s.logf)
 }
 

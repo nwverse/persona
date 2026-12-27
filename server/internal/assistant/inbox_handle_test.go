@@ -676,7 +676,7 @@ func TestInboxRecapOnlyTurnGoesBack(t *testing.T) {
 	h, _, it := handledHub(t)
 	now := time.Now()
 	h.Service.inbox.mu.Lock()
-	h.Service.inbox.setHandling(it, HandlingWaiting, "", now)
+	it.SetHandling(HandlingWaiting, "", now)
 	it.Last, it.TriagedAt = "101", "101"
 	h.Service.inbox.mu.Unlock()
 	h.Service.inbox.escalate(now.Add(-time.Hour), now)

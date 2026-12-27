@@ -91,7 +91,7 @@ func (s *Service) setInboxParent(ctx context.Context, id string, p *InboxParent)
 	if err != nil {
 		return InboxItem{}, code, err
 	}
-	failed := s.saveInboxUndo(ctx, []*InboxItem{w.it}, func(failed map[string]bool) {
+	failed := s.inbox.saveUndo(ctx, []*InboxItem{w.it}, func(failed map[string]bool) {
 		if failed[id] {
 			b.rollbackParentLocked(w)
 		}

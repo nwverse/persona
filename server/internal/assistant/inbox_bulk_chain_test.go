@@ -202,8 +202,8 @@ func TestInboxBulkFilterKeepsOlderPendingAfterNewerFailure(t *testing.T) {
 				if i%2 == 0 {
 					it.DoneAt, it.DoneBy = nil, ""
 				} else {
-					h.Service.inbox.file(it, w.now, w.why)
-					w.close = true
+					h.Service.inbox.file(it, time.Now(), "user")
+					w.Close()
 				}
 				h.Service.inbox.settleFiling(w)
 				writes = append(writes, w)
@@ -213,7 +213,7 @@ func TestInboxBulkFilterKeepsOlderPendingAfterNewerFailure(t *testing.T) {
 			_, list := inboxCall(t, mux, "GET", "/api/v1/inbox", "")
 			body := fmt.Sprintf(`{"action":"done","filter":{"source":"mail"},"as_of":%q}`, list["as_of"])
 			st.failAll = true
-			if failed := h.Service.saveInboxFilings(context.Background(), writes[depth-1:]); !failed[it.ID] {
+			if failed := h.Service.inbox.saveFilings(context.Background(), writes[depth-1:]); !failed[it.ID] {
 				t.Fatal("the newest pending reopen did not fail")
 			}
 			if it.Open() || st.doneAt(it.ID) == nil {
@@ -226,7 +226,7 @@ func TestInboxBulkFilterKeepsOlderPendingAfterNewerFailure(t *testing.T) {
 			}
 			for i, w := range writes[:depth-1] {
 				st.failAll = i%2 == 1 // older reopens commit, filings fail
-				if failed := h.Service.saveInboxFilings(context.Background(), []*inboxFiling{w}); failed[it.ID] != st.failAll {
+				if failed := h.Service.inbox.saveFilings(context.Background(), []*inboxFiling{w}); failed[it.ID] != st.failAll {
 					t.Fatalf("older stage %d outcome = %v", i, failed)
 				}
 			}
