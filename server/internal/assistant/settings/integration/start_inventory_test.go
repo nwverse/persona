@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type coldStartInventory struct {
@@ -36,10 +38,10 @@ func TestRegisteredStartWithoutOriginSharesColdInventoryFailure(t *testing.T) {
 	t.Cleanup(svc.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	const session = "starting-session"
 	// The node has received the start, but the manager cannot persist its
 	// origin until the node returns. Discovery still needs visitor evidence.
-	hub.during = map[string]func(){session: func() {
+	hub.during = map[string]func(){"": func() {
+		session := hub.last() // The runtime chooses the ID while the start is registered.
 		var origins map[string]json.RawMessage
 		if _, err := store.Setting(ctx, "assistant.origins", &origins); err != nil || origins[session] != nil || store.reads.Load() != 0 {
 			t.Errorf("expected a pending start with cold inventory: %v, reads=%d", err, store.reads.Load())
@@ -79,10 +81,16 @@ func TestRegisteredStartWithoutOriginSharesColdInventoryFailure(t *testing.T) {
 			}
 		}
 	}}
-	if _, err := svc.Start(ctx, assistant.StartParams{MachineID: "server", Text: "Start a conversation", NewSessionID: session, Untitled: true}); err != nil {
+	if _, err := svc.Start(ctx, assistant.StartParams{MachineID: "server", Text: "Start a conversation", Untitled: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got := store.reads.Load(); got != 1 {
 		t.Fatalf("inventory scans = %d, want one shared failure", got)
+	}
+
+	// Preassigned IDs need ownership evidence even before dispatch.
+	_, err := svc.Start(ctx, assistant.StartParams{MachineID: "server", Text: "Check ownership", NewSessionID: "preassigned", Untitled: true})
+	if refusal, ok := errors.AsType[*rpc.Error](err); !ok || refusal.Code != larkxdm.ErrOwnershipUnavailable.Code {
+		t.Fatalf("unverified preassigned start: %v", err)
 	}
 }
