@@ -535,6 +535,9 @@ advance `LastActivity` or `updated_at`: doing so makes a finished, seen turn loo
 read starts after the turn closed, recover its state from the previous read or bounded lookback before using the
 command's timestamp.
 
+A command killed on shutdown ends behind `turn_aborted` too, with exit code -1. Restart recovery must not take that
+end for new work. Its recorded duration shows that it began before the interruption, and its outcome stays unknown.
+
 ## Antigravity background results can complete in place (#13594)
 
 The CLI exports parallel tool results by completion order. Match each result to the planner call by its step index.

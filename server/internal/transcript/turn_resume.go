@@ -324,7 +324,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			// A runtime can report the restart itself as an interrupt. Only the
 			// trailing notice can belong to this stop. Keep it as the checkpoint
 			// so settlement recognizes it after the process clears its stop cause.
-			atRestart := cause == proto.StopRestart && restartTail(items[ownerIndex+offset+2:])
+			atRestart := cause == proto.StopRestart && restartTail(it, items[ownerIndex+offset+2:], uses, results)
 			atClaim := continuationID != "" && checkpointSeq > 0 && it.Seq == checkpointSeq
 			if phase != phaseOwner || (!atClaim && !atRestart) {
 				return out, TurnResumeStopped
@@ -540,7 +540,7 @@ func unknownToolOutcome(result proto.Item) bool {
 	}
 	if o.ExitCode != nil {
 		switch *o.ExitCode {
-		case 130, 137, 143: // ended by SIGINT, SIGKILL or SIGTERM
+		case -1, 130, 137, 143: // Codex ended it, or SIGINT, SIGKILL or SIGTERM did
 			return true
 		}
 	}
@@ -695,13 +695,39 @@ func isPlainHumanFollowup(it proto.Item) bool {
 	return strings.TrimSpace(compat.StripSnapshotBlocks(it.Text)) != ""
 }
 
-// A restart may leave bookkeeping after the interruption. A second stop,
-// new work or an unrecognized notice cannot attest the same interruption.
-func restartTail(items []proto.Item) bool {
+// A restart may leave bookkeeping after the interruption, and the end of a command
+// it killed (#8868). A second stop, new work or an unrecognized notice cannot attest
+// the same interruption. The commands join the turn's calls, so the caller still
+// judges what an unfinished one may have done.
+func restartTail(notice proto.Item, items []proto.Item, uses, results map[string]proto.Item) bool {
+	open := map[string]bool{} // commands first recorded here, by their end
 	for _, it := range items {
-		if meta, _ := IsCompactionMetaItem(it); !meta && !IsServerRestartNotice(it) {
-			return false
+		switch it.Kind {
+		case proto.KindToolUse:
+			if _, seen := uses[it.ToolUseID]; seen || it.ToolUseID == "" || it.ToolName != "Bash" {
+				return false
+			}
+			uses[it.ToolUseID], open[it.ToolUseID] = it, true
+		case proto.KindToolResult:
+			_, called := uses[it.ToolUseID]
+			if _, ended := results[it.ToolUseID]; !called || ended || open[it.ToolUseID] && !ranBefore(it, notice.TS) {
+				return false
+			}
+			results[it.ToolUseID] = it
+			delete(open, it.ToolUseID)
+		default:
+			if meta, _ := IsCompactionMetaItem(it); !meta && !IsServerRestartNotice(it) {
+				return false
+			}
 		}
 	}
-	return true
+	return len(open) == 0
+}
+
+// ranBefore reports that the call result ends had started by at. A result without a
+// recorded duration does not tell.
+func ranBefore(result proto.Item, at time.Time) bool {
+	o := result.Outcome
+	return o != nil && o.DurationMS != nil && !at.IsZero() && !result.TS.IsZero() &&
+		!result.TS.Add(-time.Duration(*o.DurationMS)*time.Millisecond).After(at)
 }
