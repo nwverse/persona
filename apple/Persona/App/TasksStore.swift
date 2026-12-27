@@ -646,7 +646,7 @@ final class TasksStore {
                 )
                 if survivesFence && !retiredByRewind {
                     viewStore.receive(item, group: group)
-                    merge([item], into: item.conversation, group: group)
+                    merge([item], into: item.conversation, group: group, live: true)
                 }
             } else if let index = earlierFeeds[item.conversation]?.firstIndex(where: { $0.id == item.id }) {
                 earlierFeeds[item.conversation]?[index] = item
@@ -691,7 +691,7 @@ final class TasksStore {
         }
     }
 
-    private func merge(_ items: [FeedItem], into conversation: String, group: String = "") {
+    private func merge(_ items: [FeedItem], into conversation: String, group: String = "", live: Bool = false) {
         guard !isForgotten(conversation, group: group) else { return }
         feedGroups[conversation] = group
         let accepted = items.filter {
@@ -718,7 +718,7 @@ final class TasksStore {
         guard changed else { return }
         list.sort { ($0.at, $0.id) < ($1.at, $1.id) }
         feeds[conversation] = list
-        ChatTimelineU7Store.shared.recordFeed(conversation, cards: list)
+        ChatTimelineU7Store.shared.recordFeed(conversation, cards: list, live: live)
     }
 
     // MARK: What a conversation shows

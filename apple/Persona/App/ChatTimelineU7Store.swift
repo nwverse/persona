@@ -153,9 +153,10 @@ final class ChatTimelineU7Store {
     }
 
     /// Sync a conversation's complete in-memory feed (initial load, continuation pages, live pushes and catch-up).
-    func recordFeed(_ conversation: String, cards: [FeedItem]) {
+    /// `live` marks cards delivered through a live WebSocket push rather than a loaded feed snapshot.
+    func recordFeed(_ conversation: String, cards: [FeedItem], live: Bool = false) {
         guard !isForgotten(conversation), !cards.isEmpty || timelines[conversation] != nil else { return }
-        timeline(for: conversation).syncFeed(cards.map(\.u7Card))
+        timeline(for: conversation).syncFeed(cards.map(\.u7Card), live: live)
     }
 
     /// Sync the currently loaded transcript snapshot for a conversation (used before every causal projection).
