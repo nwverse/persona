@@ -59,7 +59,10 @@ func TestFindCacheTextLRUBoundAndConcurrency(t *testing.T) {
 	if _, _, ok := e.find.text(paths[2], 2); !ok {
 		t.Fatal("failed to read file 2")
 	}
-	if e.find.texts[paths[0]] == nil || e.find.texts[paths[1]] != nil || e.find.texts[paths[2]] == nil {
+	e.find.mu.Lock()
+	replacedLRU := e.find.texts[paths[0]] != nil && e.find.texts[paths[1]] == nil && e.find.texts[paths[2]] != nil
+	e.find.mu.Unlock()
+	if !replacedLRU {
 		t.Fatal("admission did not replace the least recently used file")
 	}
 	if _, _, ok := e.find.text(paths[3], 2); !ok {

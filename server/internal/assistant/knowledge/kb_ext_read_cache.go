@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -37,6 +38,7 @@ const (
 )
 
 type kbExtReadKey struct {
+	epoch     uint64
 	dir       string
 	method    string
 	reader    string
@@ -65,6 +67,7 @@ type kbExtReadFlight struct {
 
 type kbExtReadCache struct {
 	mu       sync.Mutex
+	epoch    atomic.Uint64 // separates flights across close and reopen
 	entries  map[kbExtReadKey]*kbExtReadEntry
 	order    *list.List // kbExtReadKey, most recently used first
 	bytes    int64
@@ -172,6 +175,9 @@ func (r *kbExtReadCache) put(k kbExtReadKey, version uint64, expiresAt time.Time
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if k.epoch != r.epoch.Load() {
+		return // an in-flight read finished after the component closed
+	}
 	if r.entries == nil {
 		r.entries = make(map[kbExtReadKey]*kbExtReadEntry)
 		r.order = list.New()
@@ -196,15 +202,36 @@ func (r *kbExtReadCache) put(k kbExtReadKey, version uint64, expiresAt time.Time
 	}
 	r.bytes += size
 	if r.expiry == nil {
-		r.expiry = time.AfterFunc(r.cacheTTL(), r.expire)
+		ref, epoch := weak.Make(r), k.epoch
+		r.expiry = time.AfterFunc(r.cacheTTL(), func() {
+			if cache := ref.Value(); cache != nil {
+				cache.expire(epoch)
+			}
+		})
 	}
+}
+
+// Let existing callers finish, but do not let a reopened component join
+// their flights or accept results from the previous store.
+func (r *kbExtReadCache) clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.epoch.Add(1)
+	if r.expiry != nil {
+		r.expiry.Stop()
+	}
+	r.entries, r.order, r.expiry, r.inFlight = nil, nil, nil, nil
+	r.bytes = 0
 }
 
 // Hits change LRU order without extending TTL. Sweep the bounded map even
 // when reads stop, then sleep until the next deadline or stop when empty.
-func (r *kbExtReadCache) expire() {
+func (r *kbExtReadCache) expire(epoch uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if epoch != r.epoch.Load() {
+		return // Stop can race with a callback already waiting for the lock
+	}
 	now := r.now()
 	var next time.Time
 	for key, e := range r.entries {
@@ -351,6 +378,7 @@ func doExtRead[T any](
 	}
 	r := &c.extReads
 	key := kbExtReadKey{
+		epoch:     r.epoch.Load(),
 		dir:       e.Store.Dir,
 		method:    method,
 		reader:    reader,

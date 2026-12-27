@@ -70,7 +70,8 @@ func (s *Store) SetMetaCacheBytes(maxBytes int64) {
 	}
 	s.meta.maxBytes.Store(maxBytes)
 	s.meta.mu.Lock()
-	s.meta.evictLocked(maxBytes)
+	s.meta.trimLocked(metaCacheMax, maxBytes)
+	s.meta.charge.resize(s.meta.bytes)
 	s.meta.mu.Unlock()
 }
 
@@ -136,21 +137,18 @@ func metaEntryBytes(path string, typed any) int64 {
 	return n
 }
 
-func (m *metaCache) evictLocked(maxBytes int64) {
-	if m.order == nil {
-		return
+func (m *metaCache) removeLocked(path string) {
+	if e := m.entries[path]; e != nil {
+		m.order.Remove(e.elem)
+		m.bytes -= e.size
+		delete(m.entries, path)
 	}
-	maxBytes = m.charge.resize(min(maxBytes, m.bytes))
-	for m.order.Len() > 0 && (len(m.entries) > metaCacheMax || m.bytes > maxBytes) {
-		oldest := m.order.Back()
-		key := oldest.Value.(string)
-		m.order.Remove(oldest)
-		if old := m.entries[key]; old != nil {
-			m.bytes -= old.size
-			delete(m.entries, key)
-		}
+}
+
+func (m *metaCache) trimLocked(maxEntries int, maxBytes int64) {
+	for len(m.entries) > maxEntries || m.bytes > maxBytes {
+		m.removeLocked(m.order.Back().Value.(string))
 	}
-	m.charge.resize(m.bytes)
 }
 
 // chatFacts carries only the scalar fields of a Chat needed by project freshness and source-catalog projections,
@@ -330,43 +328,33 @@ func (m *metaCache) put(p string, st metaStamp, out any) {
 	}
 	size := metaEntryBytes(p, typed)
 	m.mu.Lock()
-	maxBytes := m.byteLimit()
 	defer m.mu.Unlock()
+	// Invalidate the old stamp but keep its reservation for the replacement.
+	// An entry that cannot fit by itself must not evict unrelated hot rows.
+	m.removeLocked(p)
+	defer func() { m.charge.resize(m.bytes) }()
+	maxBytes := m.byteLimit()
 	if size > maxBytes {
-		if old, ok := m.entries[p]; ok {
-			m.order.Remove(old.elem)
-			m.bytes -= old.size
-			m.charge.resize(m.bytes)
-			delete(m.entries, p)
-		}
+		return
+	}
+	grant := m.charge.resize(min(maxBytes, m.bytes+size))
+	if size > grant {
 		return
 	}
 	if m.entries == nil {
 		m.entries, m.order = map[string]*metaEntry{}, list.New()
 	}
-	if e, ok := m.entries[p]; ok {
-		m.bytes -= e.size
-		e.stamp, e.typed, e.value, e.size = st, typed, v, size
-		m.bytes += size
-		m.order.MoveToFront(e.elem)
-		m.evictLocked(maxBytes)
-		return
-	}
+	m.trimLocked(metaCacheMax-1, grant-size)
 	m.entries[p] = &metaEntry{stamp: st, typed: typed, value: v, size: size, elem: m.order.PushFront(p)}
 	m.bytes += size
-	m.evictLocked(maxBytes)
 }
 
 // drop forgets p (its file is gone).
 func (m *metaCache) drop(p string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e, ok := m.entries[p]; ok {
-		m.order.Remove(e.elem)
-		m.bytes -= e.size
-		m.charge.resize(m.bytes)
-		delete(m.entries, p)
-	}
+	m.removeLocked(p)
+	m.charge.resize(m.bytes)
 }
 
 // readMeta is readJSON for a chat's or project's meta.json through the store's cache (metaCache): one stat when the

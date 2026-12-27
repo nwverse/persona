@@ -603,3 +603,46 @@ func TestKBGetRetainsOnlyChargedJSONAndExpiresWhileIdle(t *testing.T) {
 		}
 	})
 }
+
+func TestKBExtReadCacheCloseStopsExpiryAndRejectsLateResults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Component
+		r := &c.extReads
+		key := kbExtReadKey{method: "kb.get", params: "notes"}
+		deadline := time.Now().Add(kbExtReadCacheTTL)
+		r.put(key, 1, deadline, 512, "original")
+		r.mu.Lock()
+		timer := r.expiry
+		r.mu.Unlock()
+		if timer == nil {
+			t.Fatal("expected an active expiry timer")
+		}
+		c.Close()
+		r.mu.Lock()
+		cleared := r.entries == nil && r.order == nil && r.expiry == nil && r.bytes == 0
+		r.mu.Unlock()
+		if !cleared || timer.Stop() {
+			t.Fatal("close must release entries and stop the timer immediately")
+		}
+
+		// The old reader may still finish after the same directory reopens.
+		r.put(key, 1, deadline, 512, "late")
+		if _, ok := r.get(key, 1, time.Now()); ok {
+			t.Fatal("result from the closed store was admitted")
+		}
+		next := key
+		next.epoch = r.epoch.Load()
+		r.put(next, 1, deadline, 512, "reopened")
+		r.expire(key.epoch)
+		if value, ok := r.get(next, 1, time.Now()); !ok || value != "reopened" {
+			t.Fatal("reopened cache did not retain its own result")
+		}
+		<-time.After(kbExtReadCacheTTL)
+		synctest.Wait()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.entries != nil || r.expiry != nil || r.bytes != 0 {
+			t.Fatal("reopened cache did not expire")
+		}
+	})
+}

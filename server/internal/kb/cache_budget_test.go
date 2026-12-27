@@ -238,3 +238,61 @@ func TestFindAndMetadataLimitsRemainIndependent(t *testing.T) {
 		}
 	}
 }
+
+func TestMetaCacheOversizedAdmissionPreservesHotRowsAtGlobalLimit(t *testing.T) {
+	row := Chat{Name: "Notes"}
+	size := metaEntryBytes("hot", row)
+	b := &cacheBudget{limit: 3 * size}
+	other := cacheCharge{budget: b}
+	other.resize(size)
+	defer other.resize(0)
+	m := metaCache{charge: cacheCharge{budget: b}}
+	m.maxBytes.Store(8 * size)
+	m.put("old", metaStamp{}, &row)
+	m.put("hot", metaStamp{}, &row)
+	large := Chat{Name: strings.Repeat("a", int(2*size))}
+	if cost := metaEntryBytes("new", large); cost <= 2*size || cost > m.byteLimit() || b.used.Load() != b.limit {
+		t.Fatal("expected a full shared budget and a locally admissible row")
+	}
+
+	m.put("new", metaStamp{}, &large)
+	if len(m.entries) != 2 || m.entries["hot"] == nil || m.entries["old"] == nil || m.order.Back().Value != "old" {
+		t.Fatal("rejected insertion evicted or reordered hot rows")
+	}
+	if m.bytes != 2*size || m.charge.held.Load() != m.bytes || b.used.Load() != b.limit {
+		t.Fatal("rejected insertion lost the existing reservation")
+	}
+
+	m.put("old", metaStamp{}, &large)
+	if len(m.entries) != 1 || m.entries["hot"] == nil || m.order.Len() != 1 {
+		t.Fatal("rejected update must invalidate only the replaced row")
+	}
+	if m.bytes != size || m.charge.held.Load() != size || b.used.Load() != 2*size {
+		t.Fatal("rejected update refunded the wrong number of bytes")
+	}
+	m.put("new", metaStamp{}, &row)
+	if m.entries["new"] == nil || m.entries["hot"] == nil || b.used.Load() != b.limit {
+		t.Fatal("refunded capacity could not be reused")
+	}
+}
+
+func TestCacheChargeResizeBoundaries(t *testing.T) {
+	b := &cacheBudget{limit: 100}
+	c := cacheCharge{budget: b}
+	if got := c.resize(-1); got != 0 || b.used.Load() != 0 {
+		t.Fatal("negative initial request must not create credit")
+	}
+	if got := c.resize(100); got != 100 {
+		t.Fatalf("initial grant = %d", got)
+	}
+	// A full or temporarily overcommitted budget cannot fund growth.
+	for _, limit := range []int64{100, 90} {
+		b.limit = limit
+		if got := c.resize(120); got != 100 || c.held.Load() != 100 || b.used.Load() != 100 {
+			t.Fatalf("growth at limit %d changed an existing reservation", limit)
+		}
+	}
+	if got := c.resize(-10); got != 0 || c.held.Load() != 0 || b.used.Load() != 0 {
+		t.Fatal("negative release must refund only held bytes")
+	}
+}

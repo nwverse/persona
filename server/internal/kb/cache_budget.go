@@ -27,6 +27,9 @@ type cacheCharge struct {
 // resize reserves up to want bytes before publication. The caller evicts
 // locally to the grant and returns any rounding remainder before unlocking.
 func (c *cacheCharge) resize(want int64) int64 {
+	if want < 0 {
+		want = 0
+	}
 	if c.held == nil {
 		if want == 0 {
 			return 0
@@ -52,7 +55,10 @@ func (c *cacheCharge) resize(want int64) int64 {
 	for {
 		used := c.budget.used.Load()
 		add := min(want-old, c.budget.limit-used)
-		if add == 0 || c.budget.used.CompareAndSwap(used, used+add) {
+		if add <= 0 {
+			return old
+		}
+		if c.budget.used.CompareAndSwap(used, used+add) {
 			c.held.Store(old + add)
 			return old + add
 		}
