@@ -20,12 +20,14 @@ type recordingState struct {
 	Private          *bool
 	Followup         *followupInfo
 	Transcription    *transcriptionInfo
+	Capture          json.RawMessage // meeting.json's capture, nil without one
 	Revs             map[string]int64
 	RoomMeeting      bool
 	Attending        bool
 	AttendanceRole   string
 	HubTranscribed   bool
 	SpeakerSupported bool
+	SpeakersCleared  bool // the owner deleted the meeting's speakers
 	Stopped          bool
 	Trimmed          bool
 	Complete         bool
@@ -33,6 +35,13 @@ type recordingState struct {
 
 // RecordingState is the exported alias of the recording read model.
 type RecordingState = recordingState
+
+// OpenCapture reports whether a meeting bot records the meeting still: it is not
+// complete, ended, stopped or trimmed.
+func (s *RecordingState) OpenCapture() bool {
+	return len(s.Capture) > 0 && string(s.Capture) != "null" &&
+		!s.Complete && s.Meta.EndedAt.IsZero() && !s.Stopped && !s.Trimmed
+}
 
 // ReadRecordingState reads meta.json and meeting.json once.
 func (s *Service) ReadRecordingState(ctx context.Context, id string) (*RecordingState, error) {
@@ -63,13 +72,15 @@ func (s *Service) ReadRecordingState(ctx context.Context, id string) (*Recording
 	if err != nil {
 		return nil, err
 	}
+	speakers, _ := rec.speakersBlock() // a damaged one hides nothing else of the recording
 	return &RecordingState{
 		Meta: rec.meta, HasMeeting: rec.hasMeet || len(rec.meeting) > 0,
-		Room: room, Private: priv, Followup: fu, Transcription: tr,
+		Room: room, Private: priv, Followup: fu, Transcription: tr, Capture: rec.meeting["capture"],
 		Revs: rec.revs(), RoomMeeting: rec.roomMeeting(), Attending: rec.attending(),
 		AttendanceRole: rec.attendanceRole(), HubTranscribed: rec.hubTranscribed(),
 		SpeakerSupported: rec.speakerSupported(), Stopped: rec.stopped(),
-		Trimmed: rec.meta.Trimmed(), Complete: rec.meta.Complete,
+		SpeakersCleared: speakers != nil && speakers.State == SpeakerStateCleared,
+		Trimmed:         rec.meta.Trimmed(), Complete: rec.meta.Complete,
 	}, nil
 }
 
@@ -445,11 +456,12 @@ type hubReplay struct {
 type HubReplay = hubReplay
 
 type hubReplayWindow struct {
-	From     float64      `json:"from"`
-	To       float64      `json:"to"`
-	Kept     bool         `json:"kept,omitempty"`
-	Exact    bool         `json:"exact,omitempty"`
-	Segments []hubSegment `json:"segments"`
+	From      float64      `json:"from"`
+	To        float64      `json:"to"`
+	Kept      bool         `json:"kept,omitempty"`
+	Exact     bool         `json:"exact,omitempty"`
+	Separated bool         `json:"separated,omitempty"` // voices told apart: each segment's speaker is the pass's label of its voice
+	Segments  []hubSegment `json:"segments"`
 }
 
 // HubReplayWindow is the exported alias of one finished replay window.

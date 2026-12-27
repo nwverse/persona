@@ -14,11 +14,11 @@ import { removeStoredValue, storedValue, storeValue } from "./compatibility";
 import { activityOf, sessionCan, uuid } from "./format";
 import { canResumeOnSend, resumeMessageBody } from "./stopped-resume";
 import { getState, setOutbox, subscribe } from "./store";
-import { chosenManager, noteConversation, otherManager } from "./manager-choice";
 import { apiOp, isTransient, OP_OFFLINE_MS, OP_RETRY_MS } from "./ops";
 import { echoed, isEcho, type Seen, type Sent } from "./echo";
 import { parseUserText, type ChatLine, type UserMessage } from "./turns";
-import type { Item, Session } from "./types";
+import { isMeaningfulTime, MEANINGFUL_SINCE_MS } from "./times";
+import type { Item, Session, UndeliveredMessage } from "./types";
 import { beginMessageSend, messageDelivered, messageDeliveredWhileWorking, settleMessageEcho } from "./message-send";
 import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
 import { clearPayloadImages, deletePayloadImages, flushPayloadImages, readPayloadImages, savePayloadImages } from "./payload-images";
@@ -150,9 +150,9 @@ export function isFastSettleCommand(e: Pick<OutboxEntry, "text" | "images">): bo
     && /^\/\w+$/.test(parsed.text.trim());
 }
 
-function isDeliveredWhileWorking(mid: string, sid: string, id: string): boolean {
+function isDeliveredWhileWorking(mid: string, sid: string, id: string, leftQueue = false): boolean {
   if (messageDeliveredWhileWorking(mid, sid, id)) return true;
-  if (!messageDelivered(mid, sid, id)) return false;
+  if (!leftQueue && !messageDelivered(mid, sid, id)) return false;
   const row = getState().sessions?.[mid]?.find((s) => s.session_id === sid);
   return Boolean(row && activityOf(row) === "working");
 }
@@ -236,19 +236,17 @@ export const CLOCK_SLACK_MS = 120_000;
 /** When this tab sent a message, by its client_msg_id, still known after a reload (lib/own-sends.ts). */
 type SentAt = (id: string) => number | undefined;
 
-/** When a line was written, for placeFailed: an exchange's message (this page's time for one sent from here; else the
- *  computer's, two minutes' slack for its clock, so a near tie leaves the failed message below); none for other lines. */
-function lineWritten(line: ChatLine, sentAt?: SentAt): number | undefined {
-  if (line.kind === "supervision") return line.lines.map((l) => lineWritten(l, sentAt)).find((at) => at !== undefined);
-  if (line.kind === "background_fold") {
-    const ts = Date.parse(line.item.ts ?? "");
-    return Number.isNaN(ts) ? undefined : ts - CLOCK_SLACK_MS;
+/** When a line was written: for `placeFailed`, prefers this page's send time then server time with clock slack;
+ *  when `meaningful` is true (`placeUndelivered`, #38509), uses only meaningful server timestamps (no sentinels). */
+function lineAt(line: ChatLine, sentAt?: SentAt, meaningful?: boolean): number | undefined {
+  if (line.kind === "supervision") return line.lines.map((l) => lineAt(l, sentAt, meaningful)).find((at) => at !== undefined);
+  if (!meaningful && line.kind === "segment") {
+    const id = line.seg.user?.client_msg_id;
+    const mine = id ? written.get(id) ?? sentAt?.(id) : undefined;
+    if (mine !== undefined) return mine;
   }
-  if (line.kind !== "segment" || !line.seg.user) return undefined;
-  const id = line.seg.user.client_msg_id;
-  const mine = id ? written.get(id) ?? sentAt?.(id) : undefined;
-  if (mine !== undefined) return mine;
-  const ts = Date.parse(line.seg.user.ts ?? "");
+  const raw = line.kind === "background_fold" ? line.item.ts : line.kind === "segment" ? line.seg.user?.ts : undefined;
+  const ts = meaningful ? (isMeaningfulTime(raw) ? Date.parse(raw) : NaN) : Date.parse(raw ?? "");
   return Number.isNaN(ts) ? undefined : ts - CLOCK_SLACK_MS;
 }
 
@@ -263,13 +261,13 @@ function lineWritten(line: ChatLine, sentAt?: SentAt): number | undefined {
  *  A message sent from this tab goes by its own time (`sentAt`), and one the hub took after the failed one (outbox-receipts.ts)
  *  comes after it, so two sent seconds apart keep their order after a reload. */
 export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?: number, sentAt?: SentAt): { before: Map<string, OutboxEntry[]>; rest: OutboxEntry[] } {
-  const cutoff = historyFrom !== undefined && Number.isFinite(historyFrom) ? historyFrom - CLOCK_SLACK_MS : undefined;
+  const cutoff = Number.isFinite(historyFrom) ? historyFrom! - CLOCK_SLACK_MS : undefined;
   const scoped = cutoff === undefined ? list : list.filter((e) => e.state !== "failed" || e.at >= cutoff);
   const ordered = [...scoped].sort((a, b) => a.at - b.at);
   const before = new Map<string, OutboxEntry[]>();
   if (!ordered.some((e) => e.state === "failed")) return { before, rest: ordered };
   const after = lines.flatMap((line) => {
-    const at = lineWritten(line, sentAt);
+    const at = lineAt(line, sentAt);
     return at === undefined ? [] : [{ id: line.id, at, client: line.kind === "segment" ? line.seg.user?.client_msg_id : undefined }];
   });
   const rest: OutboxEntry[] = [];
@@ -279,6 +277,59 @@ export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?
     else rest.push(e);
   }
   return { before, rest };
+}
+
+export interface UndeliveredPlacement {
+  before: Map<string, UndeliveredMessage[]>;
+  rest: UndeliveredMessage[];
+}
+
+/**
+ * Where `Session.undelivered` rows belong in the chat timeline (#38509 Web Phase 1, aligned with Android #40416).
+ *
+ * Only terminal failures (`state === "failed"`, including `reason === "receipt_expired"`) participate in timestamp
+ * timeline placement. Active `state === "waiting"` entries always stay anchored in `rest` at the bottom.
+ *
+ * Each terminal failure with a parseable `at` timestamp is placed immediately before the first chronologically later
+ * line (using the same two-minute `CLOCK_SLACK_MS` fallback as `placeFailed` and Android `placeUndelivered`).
+ * Terminal failures older than `historyFrom - CLOCK_SLACK_MS` while older history remains unloaded are omitted (same
+ * window rule as `placeFailed`) and return in chronological position once older pages load. Terminal failures with no
+ * newer line or without a parseable timestamp stay safely in `rest`.
+ */
+export function placeUndelivered(
+  lines: readonly ChatLine[],
+  list: readonly UndeliveredMessage[],
+  historyFrom?: number,
+): UndeliveredPlacement {
+  const before = new Map<string, UndeliveredMessage[]>();
+  const cutoff = Number.isFinite(historyFrom) && historyFrom! >= MEANINGFUL_SINCE_MS ? historyFrom! - CLOCK_SLACK_MS : undefined;
+  const rows = list.map((m) => ({ m, at: m.state === "failed" && isMeaningfulTime(m.at) ? Date.parse(m.at) : undefined, out: false }));
+  const terminal = rows.filter((r): r is { m: UndeliveredMessage; at: number; out: boolean } => r.at !== undefined).sort((a, b) => a.at - b.at);
+  if (terminal.length) {
+    const after = lines.flatMap((l) => { const at = lineAt(l, undefined, true); return at === undefined ? [] : [{ id: l.id, at }]; });
+    for (const r of terminal) {
+      if (cutoff !== undefined && r.at < cutoff) { r.out = true; continue; }
+      const anchor = after.find((l) => l.at > r.at);
+      if (anchor) { before.set(anchor.id, [...(before.get(anchor.id) ?? []), r.m]); r.out = true; }
+    }
+  }
+  return { before, rest: rows.filter((r) => !r.out).map((r) => r.m) };
+}
+
+export type PlacedFailureItem =
+  | { kind: "outbox"; at: number; entry: OutboxEntry }
+  | { kind: "undelivered"; at: number; message: UndeliveredMessage };
+
+/** Interleaves local failed outbox entries and server failed `Session.undelivered` entries sharing one anchor line
+ *  in ascending timestamp order, with deterministic tie-breaking (outbox before undelivered, preserving input order). */
+export function mergePlacedFailures(
+  outboxEntries?: readonly OutboxEntry[],
+  undeliveredEntries?: readonly UndeliveredMessage[],
+): PlacedFailureItem[] {
+  return [
+    ...(outboxEntries ?? []).map((entry): PlacedFailureItem => ({ kind: "outbox", at: entry.at, entry })),
+    ...(undeliveredEntries ?? []).map((message): PlacedFailureItem => ({ kind: "undelivered", at: isMeaningfulTime(message.at) ? Date.parse(message.at) : 0, message })),
+  ].sort((a, b) => a.at - b.at);
 }
 
 /** While the transcript has not anchored its first page (in either chat mode, even when a live send hides the loading
@@ -349,12 +400,12 @@ export function heldOnComputer(e: Pick<OutboxEntry, "code" | "inDoubt">): boolea
 
 // ── the store's side ────────────────────────────────────
 
-function list(key: string): OutboxEntry[] {
+export function list(key: string): OutboxEntry[] {
   return getState().outbox[key] ?? [];
 }
 
 /** Keep messages until their transcript copy arrives, they expire, or the user deletes them. */
-function write(key: string, next: OutboxEntry[]) {
+export function write(key: string, next: OutboxEntry[]) {
   if (conversationKeyDeleted(key)) return;
   const before = list(key);
   setOutbox(key, next);
@@ -368,7 +419,7 @@ function write(key: string, next: OutboxEntry[]) {
   }
 }
 
-function update(key: string, id: string, patch: Partial<OutboxEntry>) {
+export function update(key: string, id: string, patch: Partial<OutboxEntry>) {
   write(key, list(key).map((e) => (e.id === id ? { ...e, ...patch } : e)));
 }
 
@@ -384,9 +435,7 @@ const wentInIds = new Set<string>();
 export const outboxWentIn = (id: string): boolean => wentInIds.has(id);
 
 /** The user messages of each chat as its last transcript update had them, while something here waits for one. */
-const lastUsers = new Map<string, Seen[]>();
-/** What the chat showed last of its user messages, for a receipt check (outbox-receipts.ts). */
-export const usersShown = (mid: string, sid: string): Seen[] => lastUsers.get(outboxKey(mid, sid)) ?? [];
+export const lastUsers = new Map<string, Seen[]>();
 
 /** A fresh page for the tests: which transcript lines answered a sent message is kept for as long as the page runs
  *  (one answers no later message with the same words), so cases with the same chat and line ids start without it. */
@@ -446,12 +495,14 @@ export function doubtInChat(mid: string, sid: string, id: string) {
 
 /** Promotes an accepted ChatView pending bubble that went past SENT_GRACE_MS without a transcript echo into an
  *  unconfirmed outbox entry (Check / Copy / Resend / Delete) instead of hard-deleting it. `verdict`: what its receipt
- *  already said (use-cancelled-sends.ts). */
+ *  already said (use-cancelled-sends.ts). `leftQueue`: the Agent's queue had it, so the hub has it, also when this page
+ *  no longer hears its answer. */
 export function degradePendingToUnconfirmed(
   mid: string,
   sid: string,
   sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "acceptedAt" | "launcher" | "model" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind">,
   verdict?: Partial<OutboxEntry>,
+  leftQueue?: boolean,
 ) {
   const key = outboxKey(mid, sid);
   const existing = list(key);
@@ -472,7 +523,7 @@ export function degradePendingToUnconfirmed(
     lostImages: sent.images.length ? undefined : stored?.lostImages,
     state: "sent",
   };
-  const degraded = { ...degradeUnconfirmed(merged, isDeliveredWhileWorking(mid, sid, sent.id)), ...verdict };
+  const degraded = { ...degradeUnconfirmed(merged, isDeliveredWhileWorking(mid, sid, sent.id, leftQueue)), ...verdict };
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 
@@ -899,7 +950,7 @@ export function relayNotice(reply?: DeliveryReply): string | undefined {
   return undefined;
 }
 
-async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: string, flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0 }), previous?: OutboxEntry): Promise<boolean> {
+export async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: string, flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0 }), previous?: OutboxEntry): Promise<boolean> {
   const key = outboxKey(mid, sid);
   try {
     // stays sending through a gap (a hub restart); the client_msg_id is the op id
@@ -983,21 +1034,6 @@ async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: st
   } finally {
     flight.finish();
   }
-}
-
-/** Shows the message in that conversation and sends it; false when it didn't go (the bubble says why). */
-export function sendToSession(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }, opts: { launcher?: string; model?: string } = {}): Promise<boolean> {
-  return queueToSession(mid, sid, out, opts).sent;
-}
-
-/** sendToSession, also naming the entry it made: for a place that offers its own retry of it (the overview's Continue). */
-export function queueToSession(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }, opts: { launcher?: string; model?: string } = {}): { id: string; sent: Promise<boolean> } {
-  const key = outboxKey(mid, sid);
-  const e: OutboxEntry = { id: uuid(), text: out.text, images: out.images ?? [], at: Date.now(), state: "sending", launcher: opts.launcher, model: opts.model };
-  const flight = beginMessageSend(mid, sid, e.id, e.text, { hasImages: e.images.length > 0 });
-  noteWritten(e.id, e.at);
-  write(key, [...list(key), e]);
-  return { id: e.id, sent: deliver(mid, sid, e, undefined, flight) };
 }
 
 /** One entry of a conversation's outbox, as it stands. */
@@ -1124,24 +1160,6 @@ export function startOutboxRechecks(): () => void {
   };
 }
 
-/** Shows an accepted Inbox turn until its manager confirms delivery. */
-export function notePendingHandoff(mid: string, sid: string, id: string, text: string, inboxItemId: string, images?: OutboxImage[]) {
-  const key = outboxKey(mid, sid);
-  write(key, [...list(key), { id, text, images: images ?? [], inboxItemId, at: Date.now(), state: "sending" }]);
-  return (sent: boolean) => {
-    if (sent) update(key, id, { state: "sent", acceptedAt: Date.now() });
-    else write(key, list(key).filter((entry) => entry.id !== id));
-  };
-}
-
-/** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
-export function noteSent(mid: string, sid: string, out: { text: string; images?: OutboxImage[]; inboxItemId?: string }) {
-  const key = outboxKey(mid, sid);
-  write(key, [...list(key), {
-    id: uuid(), wordsOnly: true, text: out.text, images: out.images ?? [], inboxItemId: out.inboxItemId, at: Date.now(), state: "sent",
-  }]);
-}
-
 /** A send the conversation refused only because it was compacting its context (code compacting, nothing typed): it
  *  waits in the bubble as queued and goes again by itself once compaction ends (#25317), never as a failed send. */
 export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt">): boolean {
@@ -1218,24 +1236,11 @@ export function discardOutbox(mid: string, sid: string, id: string): (() => void
   };
 }
 
-/** Ask Persona loads its manager/op-id orchestration only when the owner uses it. */
-export function askPersona(text: string): Promise<void> {
-  const context = { credential: credentialOwner(), manager: chosenManager() ?? undefined, opId: uuid() };
-  return import("./ask-persona").then((m) => m.askPersona(text, context));
-}
-
 // The conversations a page opened for an item's own assistant (a hand-off, an inbox item's Ask Persona, an inbox
 // chat's summary): the computer each runs on and whose it is. The page that shows one (PersonaAssistant) finds it there when it
 // is another assistant's than the current one, which stays current (docs/assistant/managers.md "Clients": an item's
 // things open as themselves and never change the pick).
-const homes = new Map<string, { machine: string; manager?: string }>();
-
-/** owner's conversation sid, on computer machine (owner none: the default's): its requests go to owner, and its page
- *  shows it on that computer, whichever assistant is current. */
-export function adoptConversation(owner: string | undefined, sid: string, machine: string) {
-  noteConversation(sid, otherManager(owner));
-  if (sid && machine) homes.set(sid, { machine, manager: owner });
-}
+export const homes = new Map<string, { machine: string; manager?: string }>();
 
 /** Where a conversation adopted here runs and whose it is (undefined: none adopted). */
 export function adoptedConversation(sid: string): { machine: string; manager?: string } | undefined {

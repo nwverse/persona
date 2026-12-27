@@ -1238,6 +1238,11 @@ on upgrade; existing shared structured-question components and explicit decision
 
 - Web History (#10240) is an Agents destination for non-running sessions, grouped by local activity day. It shares folded sidebar state and visibility before filtering; day counts equal the displayed filtered rows, including only loaded content-search matches. The primary switch stays Assistant / Agents. Agents + offers New agent, New shell and Browse tabs; History never starts on a remembered terminal inventory (details in `docs/web/web.md`).
 
+- **Native project groups** (#43704). For people who already group projects in their host, Web and Android Agents
+  show the group name above the matching repositories. The workspace picker, search and action confirmations
+  use the same context to distinguish projects with similar names. Keep headings separate from editable names,
+  honor pinned workspaces and user folds, and keep the previous layout when the host supplies no group.
+
 - **Native workspace pins** (#9300): the Agents workspace tree shows a host-pinned workspace with the existing pin mark,
   ordered before its unpinned siblings (newest pin first, then the existing stable order). Its repository moves ahead
   of unpinned repositories. Match the exact machine/source/workspace identity, never the folder or project name; empty
@@ -5781,11 +5786,14 @@ the flat Key points / Decisions lists made them read every line (principle 2).
   `spec/fixtures/minutes-overview/cases.json`), `web/src/modules/recording/minutes-debates.test.ts` (the cleaning,
   decision target mapping and the shared `spec/fixtures/minutes-debates/cases.json`), `RecordingMinutes.test.tsx` (order,
   heading levels, fallback, disagreements in both layouts, the fold, to-dos, Copy, the trim), `RecordingPhotos.test.tsx`
-  (a cited photo after the trim), `TestMinutesHeadingsAreTheWebsSections` (`en`, `zh-Hans` and `ja` heading and status
-  parity with `kb-minutes.json`), and `web/e2e/recording-minutes.mjs` (en, zh-Hans and ja at 1440 and 390, light and dark;
-  the Large text size and a 1440 window at 200% zoom; both layouts with disagreements, a card alone in its row and a long
-  speaker name, with every topic card, disagreement card and line checked for running past its box; and the legacy
-  no-disagreement baseline).
+  (a cited photo after the trim).
+- By default, `web/e2e/recording-minutes.mjs` checks summary cards with disagreements in `en`, `zh-Hans` and `ja`
+  at 1440 and 390 pixels in light and dark mode. In English and Chinese it also covers legacy disagreements and
+  Large text on summary cards, including 200% zoom at 1440 pixels. It checks card and line overflow, long speaker
+  names and single cards in a row. `E2E_ONLY=legacy` runs only the baseline without disagreements.
+- For a manual wording check, compare the [recording writers](../assistant/meeting-minutes.md#markdown-1) with
+  `web/src/i18n/locales/*/recording.json` in `en`, `zh-Hans` and `ja`. Match the section headings, AI note, references,
+  disagreement statuses and suggested to-dos in the day recap (`recap_actions`).
 
 ### Web: speakers in the transcript and the minutes (#17675)
 

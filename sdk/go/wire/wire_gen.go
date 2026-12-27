@@ -8662,14 +8662,17 @@ type ChannelMachineID string
 func (v ChannelMachineID) String() string { return string(v) }
 
 // ChannelErrorCode: error.code a program answers besides the base ErrorCode: cannot_send, nowhere to send to yet
-// (before the owner's first message). Another failure of channel.send is tried again after 1, 2 and 4 seconds with
-// the same ref.
+// (before the owner's first message); no_buttons, the chat app took no buttons and nothing was sent, so the hub asks
+// in text. no_buttons is for a send known not to have arrived: with buttons, another failure is not tried again,
+// since the question could then be there twice. Without buttons, another failure of channel.send is tried again after
+// 1, 2 and 4 seconds with the same ref.
 const (
 	ChannelErrorCodeCannotSend = "cannot_send"
+	ChannelErrorCodeNoButtons  = "no_buttons"
 )
 
 // ChannelErrorCodes are the values of ChannelErrorCode, in order.
-var ChannelErrorCodes = []string{"cannot_send"}
+var ChannelErrorCodes = []string{"cannot_send", "no_buttons"}
 
 // ChannelState: channelStatusParams.state: bound and taking messages, not bound or not set up, or in error (say why
 // in error).
@@ -8867,6 +8870,63 @@ type ChannelAsk struct {
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
+}
+
+// ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
+// known yet; channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action
+// pressed again with confirmed counts. over: the question is over or never had this button; take the buttons off and
+// leave the text. refused: it did not count now; the buttons stay.
+// A value this side does not know keeps its raw string and is not Valid.
+type ChannelPressStatus string
+
+const (
+	ChannelPressStatusAnswered   ChannelPressStatus = "answered"
+	ChannelPressStatusProcessing ChannelPressStatus = "processing"
+	ChannelPressStatusConfirm    ChannelPressStatus = "confirm"
+	ChannelPressStatusOver       ChannelPressStatus = "over"
+	ChannelPressStatusRefused    ChannelPressStatus = "refused"
+)
+
+// ChannelPressStatuses are the values of ChannelPressStatus, in order.
+var ChannelPressStatuses = []ChannelPressStatus{ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused}
+
+// Valid reports whether v is one of ChannelPressStatuses.
+func (v ChannelPressStatus) Valid() bool {
+	switch v {
+	case ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused:
+		return true
+	}
+	return false
+}
+
+// ChannelMessageID is an ID.
+type ChannelMessageID string
+
+// String returns the ID as it is on the wire.
+func (v ChannelMessageID) String() string { return string(v) }
+
+// ChannelPressParams: channel.press (capabilities.asks buttons): the owner pressed a button of a question
+// (ChannelAsk). The program only reports it; the hub decides whether it counts. Send it once: a press that got no
+// answer may have counted.
+type ChannelPressParams struct {
+	Contribution string `json:"contribution"`
+	// The message the button is on (ChannelSendResult.message_id).
+	MessageID ChannelMessageID `json:"message_id"`
+	// ChannelAsk.token of that message.
+	Token string `json:"token"`
+	// The id of the action pressed.
+	Action string `json:"action"`
+	// The program's word that the chat app named the bound owner as the one who pressed, in the chat they bound. The hub
+	// refuses a press without it.
+	Owner bool `json:"owner"`
+	// The owner pressed again after a confirm answer.
+	Confirmed bool `json:"confirmed,omitempty"`
+}
+
+// ChannelPressResult: what to show the owner about a press, in their language.
+type ChannelPressResult struct {
+	Status ChannelPressStatus `json:"status"`
+	Text   string             `json:"text"`
 }
 
 // ChannelTypingParams: channel.typing (capabilities.typing): show typing, or stop.
@@ -13401,6 +13461,34 @@ const (
 // MemoryErrorCodes are the values of MemoryErrorCode, in order.
 var MemoryErrorCodes = []string{"not_ready", "failed"}
 
+// MemoryCallerScene: the authoritative platform caller scene controlling access to life and health memories. Empty or
+// unrecognized scenes fail closed to work_space.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryCallerScene string
+
+const (
+	MemoryCallerSceneOwnerMain         MemoryCallerScene = "owner_main"
+	MemoryCallerSceneOwnerLeader       MemoryCallerScene = "owner_leader"
+	MemoryCallerSceneOwnerPrivateSpace MemoryCallerScene = "owner_private_space"
+	MemoryCallerSceneWorkSpace         MemoryCallerScene = "work_space"
+	MemoryCallerSceneDevAgentHandoff   MemoryCallerScene = "dev_agent_handoff"
+	MemoryCallerSceneOutward           MemoryCallerScene = "outward"
+	MemoryCallerSceneLockscreenPush    MemoryCallerScene = "lockscreen_push"
+	MemoryCallerSceneThirdPartyExt     MemoryCallerScene = "third_party_ext"
+)
+
+// MemoryCallerScenes are the values of MemoryCallerScene, in order.
+var MemoryCallerScenes = []MemoryCallerScene{MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt}
+
+// Valid reports whether v is one of MemoryCallerScenes.
+func (v MemoryCallerScene) Valid() bool {
+	switch v {
+	case MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt:
+		return true
+	}
+	return false
+}
+
 // MemoryEntriesParams: memory.entries: one page of the contribution's entries, most important first (standing ones
 // first, then by rank, then newest). Read-only: answering changes nothing in the program's state.
 type MemoryEntriesParams struct {
@@ -13414,6 +13502,10 @@ type MemoryEntriesParams struct {
 	Query    string   `json:"query,omitempty"`
 	Projects []string `json:"projects,omitempty"`
 	Layers   []string `json:"layers,omitempty"`
+	// The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 	// The previous page's after, to read on; empty for the first page.
 	After string `json:"after,omitempty"`
 }
@@ -14247,16 +14339,20 @@ type MemoryRecallParams struct {
 	Domain              MemoryBriefDomain    `json:"domain,omitempty"`
 	Space               string               `json:"space,omitempty"`
 	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
-	Projects            []string             `json:"projects,omitempty"`
-	Query               string               `json:"query,omitempty"`
-	TaskType            MemoryRecallTaskType `json:"task_type,omitempty"`
-	ToolScopes          []string             `json:"tool_scopes,omitempty"`
-	ErrorSig            string               `json:"error_sig,omitempty"`
-	Kinds               []MemoryRecallKind   `json:"kinds,omitempty"`
-	Entities            []string             `json:"entities,omitempty"`
-	ExcludeIds          []MemoryRecallItemID `json:"exclude_ids,omitempty"`
-	CatalogHandle       string               `json:"catalog_handle,omitempty"`
-	ItemIds             []MemoryRecallItemID `json:"item_ids,omitempty"`
+	// The authoritative platform caller scene controlling access to life and health memories.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string             `json:"authorized_tiers,omitempty"`
+	Projects        []string             `json:"projects,omitempty"`
+	Query           string               `json:"query,omitempty"`
+	TaskType        MemoryRecallTaskType `json:"task_type,omitempty"`
+	ToolScopes      []string             `json:"tool_scopes,omitempty"`
+	ErrorSig        string               `json:"error_sig,omitempty"`
+	Kinds           []MemoryRecallKind   `json:"kinds,omitempty"`
+	Entities        []string             `json:"entities,omitempty"`
+	ExcludeIds      []MemoryRecallItemID `json:"exclude_ids,omitempty"`
+	CatalogHandle   string               `json:"catalog_handle,omitempty"`
+	ItemIds         []MemoryRecallItemID `json:"item_ids,omitempty"`
 	// Dynamic recall byte ceiling requested for this trigger.
 	MaxBytes int `json:"max_bytes,omitempty"`
 	// Caller-side work budget in milliseconds.
@@ -17586,6 +17682,8 @@ var newDef = map[string]func() any{
 	"ChannelSendParams":                   func() any { return new(ChannelSendParams) },
 	"ChannelAsk":                          func() any { return new(ChannelAsk) },
 	"ChannelSendResult":                   func() any { return new(ChannelSendResult) },
+	"ChannelPressParams":                  func() any { return new(ChannelPressParams) },
+	"ChannelPressResult":                  func() any { return new(ChannelPressResult) },
 	"ChannelTypingParams":                 func() any { return new(ChannelTypingParams) },
 	"ChannelEditParams":                   func() any { return new(ChannelEditParams) },
 	"KBImportCheckpointParams":            func() any { return new(KBImportCheckpointParams) },
@@ -18073,6 +18171,7 @@ var Calls = map[string]Call{
 	"sent.record":                      {Name: "sent.record", From: "program", Params: "ConnectorSentRecordParams", Result: "Empty"},
 	"connector.changed":                {Name: "connector.changed", From: "program", Params: "ConnectorChangedEvent", Result: "", Event: true},
 	"channel.receive":                  {Name: "channel.receive", From: "program", Params: "ChannelReceiveParams", Result: "Empty"},
+	"channel.press":                    {Name: "channel.press", From: "program", Params: "ChannelPressParams", Result: "ChannelPressResult"},
 	"channel.status":                   {Name: "channel.status", From: "program", Params: "ChannelStatusParams", Result: "Empty"},
 	"channel.send":                     {Name: "channel.send", From: "hub", Params: "ChannelSendParams", Result: "ChannelSendResult"},
 	"channel.typing":                   {Name: "channel.typing", From: "hub", Params: "ChannelTypingParams", Result: "Empty"},

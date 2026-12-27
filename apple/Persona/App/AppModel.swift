@@ -3104,9 +3104,6 @@ final class AppModel {
 
     /// Change only the main conversation's relay policy. Apply it to the transcript after this hub confirms the write.
     func setRoutineRelayReplies(_ on: Bool) async {
-        #if os(iOS)
-        guard mainBackgroundFolded else { return }
-        #endif
         guard let api, let current = assistantConfig?.foldRoutineRelayReplies, current != on else { return }
         do {
             let state = try await api.setAssistant(APIClient.AssistantConfigBody(foldRoutineRelayReplies: on))
@@ -4464,8 +4461,16 @@ final class AppModel {
             let store = chat(key)
             guard store.acceptsClearBoundary(res.span) else { return }
             let isFallback = res.fallback == true
-            let gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
-            store.recordTimelineEntries(res.timelineEntries)
+            let gap: ChatStore.Gap
+            if needsFreshTimelineMeta && !store.items.isEmpty {
+                // Keep the restored snapshot visible while fetching, then replace wholesale so old and new fold groupings never mix.
+                replaceBatch(store, items: res.items, hasMore: res.hasMore, span: res.span, fallback: isFallback)
+                store.recordTimelineEntries(res.timelineEntries, replace: true)
+                gap = .none
+            } else {
+                gap = applyBatch(store, kind: .latest, items: res.items, span: res.span, backlog: true, hasMore: res.hasMore, fallback: isFallback)
+                store.recordTimelineEntries(res.timelineEntries)
+            }
             store.applyBranchOverlay(items: res.items, tailBranches: res.tailBranches)
             store.setRetryingItems(false)
             if !isFallback {
@@ -5609,7 +5614,7 @@ final class AppModel {
             }
             #endif
             Task { await refreshInAppTunnel(group) }
-            let rosterRead = Task { await refreshManagerRoster(group) }
+            let rosterRead = scheduleManagerRosterRefresh(group)
             // Back on the hub: an install that moved on while the connection was down shows where it is now (#3307).
             if isHub, Set(hello.features).hasExtensionFeature("operations") {
                 Task {
@@ -5810,7 +5815,7 @@ final class AppModel {
             // Settings › Managers reads the roster again (ManagersView watches this).
             if isHub { managersRevision += 1 }
             if isHub { textLookup.refresh() }
-            Task { await refreshManagerRoster(group) }
+            scheduleManagerRosterRefresh(group)
         case .directions:
             // The direction tree changed (#4352): read it again. Its answer is the default manager's alone, so another
             // manager's page keeps what GET leaders gave it (docs/assistant/managers.md "Clients").
@@ -8941,7 +8946,7 @@ final class AppModel {
         // The assistant's settings too, once read: one changed on another device (Show Scheduled Task Chats, #8324)
         // shows here when the user comes back.
         if assistantConfig != nil { Task { await refreshAssistant() } }
-        for link in links { Task { await refreshManagerRoster(link.group) } }
+        for link in links { scheduleManagerRosterRefresh(link.group) }
         for link in links { if let api = self.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
         Task {
             let writes = muteWrites, saves = notifyPrefsWrites

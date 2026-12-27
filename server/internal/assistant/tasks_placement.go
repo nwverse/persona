@@ -71,6 +71,9 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 		p.hit(alt.ID, key, args)
 		return false
 	}
+	if s.checkRolePipelineMachine(ctx, task, alt.ID, true, false) != nil {
+		return false
+	}
 	if task.spaceWorkspace() {
 		p.hit(alt.ID, "space_host_fixed", nil)
 		return false // a Space workspace exists only on its host; health/capacity detours must not move it
@@ -248,6 +251,7 @@ func (s *Service) taskDirectoryStatus(ctx context.Context, machine, dir string) 
 }
 
 type deferredTaskStart struct {
+	linkedAt       time.Time // identity of the provisional link while the first prompt is in flight
 	text           string
 	images         []proto.Image
 	clientMsgID    string
