@@ -107,7 +107,9 @@ func TestRecallPathUnchangedByStandingHotfix(t *testing.T) {
 
 // TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding verifies that:
 // (a) Segment 0 core-identity candidates with life/health/work domains are excluded
-//     from nucleus4k standing (no identity exemption), and
+//
+//	from nucleus4k standing (no identity exemption), and
+//
 // (b) Ledger rules whose Situation carries private/emotional cues are gated to recall_only.
 func TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding(t *testing.T) {
 	cands := []Candidate{
@@ -169,39 +171,39 @@ func TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding(t *testing.T) 
 	extras := []Extra{{
 		LedgerItems: []entry.ResidentLedgerItem{
 			{
-				ID:          "lr-private-sit",
-				Kind:        entry.LedgerKindRule,
-				Status:      entry.LedgerStatusActive,
-				Origin:      "seed_confirmed",
-				ConfirmedBy: "seed",
-				Scope:       "global",
-				Text:        "Accept the user's self-attribution without reframing it away.",
-				CompactText: "Accept the user's self-attribution without reframing it away.",
-				Situation:   "When the user shares feelings of guilt or emotional vulnerability (愧疚)",
+				ID:             "lr-private-sit",
+				Kind:           entry.LedgerKindRule,
+				Status:         entry.LedgerStatusActive,
+				Origin:         "seed_confirmed",
+				ConfirmedBy:    "seed",
+				Scope:          "global",
+				Text:           "Accept the user's self-attribution without reframing it away.",
+				CompactText:    "Accept the user's self-attribution without reframing it away.",
+				Situation:      "When the user shares feelings of guilt or emotional vulnerability (愧疚)",
 				LastEvidenceAt: "2026-12-10",
 			},
 			{
-				ID:          "lr-private-backing",
-				Kind:        entry.LedgerKindRule,
-				Status:      entry.LedgerStatusActive,
-				Origin:      "seed_confirmed",
-				ConfirmedBy: "seed",
-				Scope:       "global",
-				CoveredIDs:  []string{"e-emotion-backing"},
-				Text:        "Accept the user's self-attribution directly without over-soothing.",
-				CompactText: "Accept the user's self-attribution directly without over-soothing.",
+				ID:             "lr-private-backing",
+				Kind:           entry.LedgerKindRule,
+				Status:         entry.LedgerStatusActive,
+				Origin:         "seed_confirmed",
+				ConfirmedBy:    "seed",
+				Scope:          "global",
+				CoveredIDs:     []string{"e-emotion-backing"},
+				Text:           "Accept the user's self-attribution directly without over-soothing.",
+				CompactText:    "Accept the user's self-attribution directly without over-soothing.",
 				LastEvidenceAt: "2026-12-10",
 			},
 			{
-				ID:          "lr-general-ok",
-				Kind:        entry.LedgerKindRule,
-				Status:      entry.LedgerStatusHard,
-				Origin:      "user_authored",
-				ConfirmedBy: "user",
-				HardReason:  "user_confirmed",
-				Scope:       "global",
-				Text:        "State the conclusion first and cite concrete command output.",
-				CompactText: "State the conclusion first and cite concrete command output.",
+				ID:             "lr-general-ok",
+				Kind:           entry.LedgerKindRule,
+				Status:         entry.LedgerStatusHard,
+				Origin:         "user_authored",
+				ConfirmedBy:    "user",
+				HardReason:     "user_confirmed",
+				Scope:          "global",
+				Text:           "State the conclusion first and cite concrete command output.",
+				CompactText:    "State the conclusion first and cite concrete command output.",
 				LastEvidenceAt: "2026-12-10",
 			},
 		},
@@ -454,21 +456,21 @@ func TestDirectUserEvidenceHardRuleTreatedEqualAndRejectsAutomated(t *testing.T)
 				ID: "lr-ev-direct", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
 				Origin: "corroborated_clue", ConfirmedBy: "evidence_auto", HardReason: "violation_promoted",
 				Scope: "global", CoveredIDs: []string{"e-direct-1"},
-				Text: "Keep independent judgment during discussions and never flip sycophantically.",
+				Text:          "Keep independent judgment during discussions and never flip sycophantically.",
 				EvidenceCount: 10, ViolationCount: 9, RecentViol14d: 2, LastEvidenceAt: "2026-12-05",
 			},
 			{
 				ID: "lr-ev-s3only", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
 				Origin: "extracted", ConfirmedBy: "evidence_auto", HardReason: "violation_promoted",
 				Scope: "global", CoveredIDs: []string{"e-unverified-s3"},
-				Text: "Never paste files inline; always emit file path lines.",
+				Text:          "Never paste files inline; always emit file path lines.",
 				EvidenceCount: 8, ViolationCount: 20, RecentViol14d: 5, LastEvidenceAt: "2026-12-06",
 			},
 			{
 				ID: "lr-ev-auto", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
 				Origin: "extracted", ConfirmedBy: "evidence_auto", HardReason: "violation_promoted",
 				Scope: "global", CoveredIDs: []string{"e-automated-s1"},
-				Text: "Only output structured counts in acceptance reports.",
+				Text:          "Only output structured counts in acceptance reports.",
 				EvidenceCount: 8, ViolationCount: 20, RecentViol14d: 5, LastEvidenceAt: "2026-12-07",
 			},
 		},
@@ -479,8 +481,8 @@ func TestDirectUserEvidenceHardRuleTreatedEqualAndRejectsAutomated(t *testing.T)
 		extras[0].LedgerItems = append(extras[0].LedgerItems, entry.ResidentLedgerItem{
 			ID: fmt.Sprintf("lr-user-%02d", i), Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
 			Origin: "user_authored", ConfirmedBy: "user", HardReason: "user_confirmed",
-			Scope: "global",
-			Text: fmt.Sprintf("Confirmed standing workflow constraint number %02d requiring thorough source verification and structured evidence across every workspace.", i),
+			Scope:         "global",
+			Text:          fmt.Sprintf("Confirmed standing workflow constraint number %02d requiring thorough source verification and structured evidence across every workspace.", i),
 			EvidenceCount: 5, ViolationCount: 1, RecentViol14d: 0, LastEvidenceAt: "2026-12-04",
 		})
 	}
@@ -536,14 +538,14 @@ func TestNucleus4KStandingEntriesPassHubFromWireContract(t *testing.T) {
 				ID: "lr-contract-1", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
 				Origin: "user_authored", ConfirmedBy: "user", HardReason: "user_confirmed",
 				Scope: "global", CoveredIDs: []string{"e-1"},
-				Text: "Verify claims against primary sources before responding.",
+				Text:           "Verify claims against primary sources before responding.",
 				LastEvidenceAt: "2026-12-10",
 			},
 			{
 				ID: "lg-contract-1", Kind: entry.LedgerKindGuardrail, Status: entry.LedgerStatusActive,
 				Origin: "seed_confirmed", ConfirmedBy: "seed", GuardrailExempt: true,
-				Scope: "global",
-				Text: "Do not equate analytical framing with lack of care.",
+				Scope:          "global",
+				Text:           "Do not equate analytical framing with lack of care.",
 				LastEvidenceAt: "2026-11-15",
 			},
 		},
