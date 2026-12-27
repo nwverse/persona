@@ -41,3 +41,26 @@ func TestRebaseInboxBookkeepingKeepsConcurrentChanges(t *testing.T) {
 		t.Fatal("a mark cleared while the post was saving came back")
 	}
 }
+
+// What only this process knows of an agent and an attempt, as TestInboxPostRebaseCoversUnexportedFields lists the item's.
+// None may be exported: the row would store it, and undoing a failed write copies the exported fields.
+func TestRuntimeFieldsStayUnexported(t *testing.T) {
+	unexported := func(v reflect.Type) (names []string) {
+		for f := range v.Fields() {
+			if !f.IsExported() {
+				names = append(names, f.Name)
+			}
+		}
+		return names
+	}
+	for v, want := range map[reflect.Type][]string{
+		reflect.TypeFor[InboxAgent](): {"savingRetry", "told", "signaled", "signaledOf", "deliveryFails", "deliveryAfter",
+			"turnDraftSeq", "turnDraftSeqKnown", "turnDraftSeqFor"},
+		reflect.TypeFor[InboxSuggestionAttempt](): {"active", "approvedPayloadHash", "approvedTransportHash", "draftPayloadHash",
+			"unresolvedEntityCount", "frozenSendText", "frozenAuditText", "frozenWireMentions", "frozenRendererVersion", "hasFrozenTransport"},
+	} {
+		if got := unexported(v); !slices.Equal(got, want) {
+			t.Errorf("%s keeps %v unexported, want %v: a new one also needs a case in the root's TestInboxRollbackLeavesRuntimeFields", v.Name(), got, want)
+		}
+	}
+}
