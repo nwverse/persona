@@ -870,7 +870,7 @@ export function SideBarExtraButton({
         >
           <Icon name="undo" size={14} />
         </button>
-        {!usesDialog && confirmAnchor && (
+        {confirmAnchor && (
           // confirmation menu for destructive projected code rewind
           <Menu
             anchor={confirmAnchor}
