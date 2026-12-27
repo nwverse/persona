@@ -106,8 +106,8 @@ describe("Persona sidebar context", () => {
       deps={{ canDelete: false, menuDeps: { compact }, renderView: (view) => { items = view.items; return null; } }} />));
     const keys = items.map((item) => item.key);
     expect(keys).toContain("conversation-project");
-    if (leader) expect(keys.slice(1, 3)).toEqual(["direction-detail", "conversation-project"]);
-    else expect(keys[1]).toBe("conversation-project");
+    expect(keys[1]).toBe("conversation-project");
+    expect(keys).not.toContain("direction-detail");
     expect(keys).not.toContain("newmain");
     expect(keys).not.toContain("clear");
     const actions = items.find((item) => item.key === "context")?.children;
@@ -129,7 +129,7 @@ describe("Persona sidebar context", () => {
     let items: ConversationRowMenuViewProps["items"] = [];
     const render = (builtIn = false) => act(() => root.render(
       <ConversationRowMenu s={s} main={false} builtIn={builtIn} anchor={anchor} onClose={vi.fn()}
-        deps={{ canDelete: false, canMoveToDirection: false, renderView: (view) => { items = view.items; return null; } }} />,
+        deps={{ canDelete: false, renderView: (view) => { items = view.items; return null; } }} />,
     ));
     getState().features = ["assistant_new_segment"];
     render();

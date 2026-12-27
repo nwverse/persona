@@ -19,9 +19,10 @@ Extensions come from three places; the App and the API show them as one list:
 | `hub.json` | `extensions[]` in the manager's `manager.json` (formerly hub.json, hence the source value), written by hand by the owner (the current voice extension), see "Extensions in manager.json" below | Read-only: change it in manager.json or the admin UI |
 | `installed` | A package installed on the hub machine with `personad extension install`, or an extension running elsewhere and attached over a socket | Everything: toggle, configure, secrets, upgrade, roll back, uninstall |
 
-The former `server/plugins/<id>` layout bundled separate executables under `server/cmd/personad-<id>`.
-Telegram and WeChat now ship through the marketplace. `server/plugins/guard_test.go` still checks
-SDK isolation and restricts imports of those plugins to their own programs and tests across build constraints.
+The former `server/plugins/<id>` layout (separate executables under `server/cmd/personad-<id>`) has been
+retired; Telegram and WeChat now ship through the marketplace. `server/internal/archguard/sdk_extension_guard_test.go`
+checks SDK isolation, `server/extensions/<id>` module replacement isolation, `server/cmd/<program>` tree isolation,
+and that the retired server/plugins directory does not return.
 
 Three forms: **declarative only** (just a manifest, no code runs), **process extension** (the hub starts a child process that speaks the process extension protocol on stdin / stdout, and may also serve HTTP on a unix socket),
 **remote** (runs elsewhere; the hub attaches to it over a unix socket).
@@ -1301,9 +1302,9 @@ sends, renames, archives or changes a conversation. The manager, which owns the 
 
 | Method | Parameters | Returns | Scope |
 | --- | --- | --- | --- |
-| `assistant.conversations` | `{since, until?, include_archived?, limit?, offset?}` | `{items: [{id, title, main?, archived?, space?, project?, origin, started?, updated}], total, next_offset?}` | `assistant.read` |
+| `assistant.conversations` | `{since, until?, include_archived?, limit?, offset?}` | `{items: [{id, title, main?, archived?, space?, space_domain?, project?, origin, started?, updated}], total, next_offset?}` | `assistant.read` |
 | `assistant.messages` | `{id, since?, until?, after_seq?, limit?}` | `{messages: [{seq, at, role, text, truncated?, via?, spoken?, pasted?, own_text?}], next_seq?}` | `assistant.read` |
-| `assistant.session_places` | `{ids}` | `{items: [{id, logical_id, found, main?, space?, project?}]}` | `assistant.read` |
+| `assistant.session_places` | `{ids}` | `{items: [{id, logical_id, found, main?, space?, space_domain?, project?}]}` | `assistant.read` |
 
 The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `ext.Hub.AssistantConversations`, `AssistantMessages` and `AssistantSessionPlaces`.
 
@@ -1316,7 +1317,9 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `
   (`user`, `channel`, `inbox`, `task`, `spawned`, `lark_agent`, `extension`; what the hub cannot tell is `user`), `title` is empty while
   it has none, `main` marks the main conversation. The optional `space` is the non-main space slug of a space
   conversation; the main conversation and direction-leader conversations omit it because their space coordinate is
-  empty. The optional `project` is the bound knowledge-base project slug of a direction-leader conversation (the same
+  empty. The optional `space_domain` carries the explicitly configured memory domain of `space` (`work`, `life`,
+  `health`, or `general`), or `health` for the built-in `health` space; it is omitted when `space` has no explicit
+  domain configured, when `space` is empty, or on older hubs. The optional `project` is the bound knowledge-base project slug of a direction-leader conversation (the same
   binding used for leader project memory), omitted elsewhere. These are the authoritative coordinates for memory
   applicability `space` / `project` nodes; `task` remains that logical-root conversation `id`. `since` stays required.
 - **Batch places**: `assistant.session_places` resolves up to 200 raw ids without enumerating conversations. Empty ids
@@ -3390,21 +3393,21 @@ For extensions installed from an extension marketplace (source `market:<marketpl
   A new name in top-level `secrets` counts too, whether required or optional and even when absent from `node.secrets`: the marketplace candidate immediately shows `needs_permission` with "Use more secrets" and the new secrets' titles.
   Automatic checks do not download the package; the user starts a marketplace preview to review and confirm it. Repeated checks, marketplace refreshes and manager restarts do not repeat the notice for that version. Keeping, removing or reordering secret names, or changing only their titles or required flags, adds no secret permission.
 - **Telling the user**: success, rollback, waiting for confirmation and install failure are all recorded on the extension (`ExtensionView.upgrade_note`); online apps receive `{"type": "extension_upgrade", "extension", "note"}`;
-  the first three also send a quiet push (`thread-id` `plugin_upgrade`, `interruption-level` `passive`, with both `plugin_upgrade: {plugin, kind, version}` and `extension_upgrade: {extension, kind, version}`).
+  the first three also send a quiet push (`thread-id` `plugin_upgrade`, `interruption-level` `passive`, with both `plugin_upgrade: {plugin, kind, version}` and `extension_upgrade: {extension, kind, version}`). This push goes to iPhones only. One that waits for confirmation also has `link` `/settings/integrations`, the page that confirms it; the iPhone does not open that path yet, so a tap opens the app where it was.
 - **Where it is stored**: the hub setting `plugin_upgrades` (master switch, extensions switched off, skipped versions, versions already announced, each extension's last result); no new table.
 
 ### Built-ins moving to the marketplace
 
-A built-in that opted in (`StandardExtension.AutoHandoff`) is replaced by its official marketplace package without asking when it has a saved installation, is on, and the package asks for no more than the owner approved.
-Nothing is installed silently and no permission is added: anything else leaves the built-in as it is. `ExtensionView.market_handoff` says where each built-in stands (#38391). It is omitted for an extension that is not built in, so also once the package took over.
+A built-in that opted in (`StandardExtension.AutoHandoff`) is replaced by its official marketplace package without asking when it is on and the package asks for no more than the built-in was granted. That includes one the owner never changed, on a new hub as on an old one (#44896): it runs already, and its package continues it.
+No function that is off is switched on, none that was uninstalled comes back, and no permission is added: anything else leaves the built-in as it is. `ExtensionView.market_handoff` says where each built-in stands (#38391). It is omitted for an extension that is not built in, so also once the package took over.
 
-With a marketplace version on offer it is that version's `upgrade.state`. Without one it is one of:
+With a marketplace version on offer it is that version's `upgrade.state`, except that a built-in whose own permission waits always says `needs_permission`. Without one it is one of:
 
 | `market_handoff` | Why it stays built in |
 | --- | --- |
-| `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` or the app approves it, and the move follows by itself |
+| `needs_permission` | A newer build of the built-in itself asks for more than the owner approved, even under the same version. It keeps running on the older approval; `pending_permissions` lists what it asks for. `personad extension upgrade <id> --approve-builtin` on the server approves it, and the move follows by itself unless the package asks for still more. Confirming the package itself (`upgrade`, or the list below) settles it too |
 | `disabled` | It is switched off, whether or not it was ever saved. It moves after it is switched on |
-| `not_saved` | It is on and runs as compiled in, or was uninstalled: there is no saved installation to continue. The owner's first change saves one, or they confirm its package in the list below |
+| `not_saved` | It is on, but there is no installation to continue without asking: it has no saved row and an earlier uninstall left settings in its place, or it has no install time of its own. The owner's first change saves one, or they confirm its package in the list below. One that was simply never changed does not wait here |
 | `module_off` | The module it belongs to is switched off. No list shows the extension, so only `GET …/-/upgrades` reports it |
 | `hub_json` | The voice extension taken over from an entry written in `hub.json`: its settings are changed there only |
 | `manual` | It moves only when the owner installs the official package |
@@ -3413,14 +3416,17 @@ With a marketplace version on offer it is that version's `upgrade.state`. Withou
 | `incompatible` | The marketplace lists a package that cannot take this built-in's place |
 | `blocked` | Its saved installation cannot be verified: an identity conflict, a failed migration, or a row that changed |
 
-A client shows an unknown value as "built in". Code: `server/internal/extmgr/extension_autohandoff_rules.go` (`autoHandoffHold`, the same rule that decides the move).
+A client shows an unknown value as "built in". Code: `server/internal/extmgr/autohandoff` (`Hold`, the same rule that decides the move).
+
+**The owner is told once.** While the official marketplace lists the package of a built-in that waits for its own permission, the owner gets the notice of a version that asks for more ("More permissions" above): once per package version, not again after a restart, and never while the built-in or its auto-upgrade is off.
+The version is offered as `upgrade` with `needs_permission`, so the extension's page has its confirmation. A package that cannot take over before the built-in's permission is approved (GitHub, Mail and Recording check the saved grant) is not offered; the notice still goes out, and the list below names the command to run.
 
 **One list, one confirmation (#42544).** The built-ins in use that only the owner can move, `not_saved` and `needs_permission`, are in `handoff_review` of `GET /api/v1/extensions/-/upgrades`, so nobody is asked once per extension. The web shows them behind one card, on Settings › Integrations and on the server's update page, only while something waits.
 
 - Each line has `id`, `name`, `reason` and `ready`. A ready one also has `market`, `version`, `permissions`, `added_permissions` and `permissions_digest`. One that is not ready has `detail`: the marketplace cannot be read (try again later), does not list it, has a package that cannot take its place, or has one whose installation involves other extensions, which the owner installs from its marketplace page. It keeps running either way.
 - Reading the list downloads, installs, grants and saves nothing. A switched-off built-in is never in it.
 - Confirming uses the marketplace's own `POST …/-/catalog/preview` and `POST …/{id}/-/upgrade`, one line after another. The client installs a preview only when it takes over the built-in, has the digest that was listed and brings no other extension. One that fails leaves its feature as it was and does not stop the others.
-- A built-in that was never saved is saved as it stands when a valid confirmation arrives, just before its package goes in (`saveConfirmedBuiltin`; the marketplace page's own upgrade too). The package then continues that installation. Without a row it would start as a new one, and Mail would no longer see the accounts added before.
+- A built-in that was never saved is saved as it stands just before its package goes in, when a valid confirmation arrives (`saveConfirmedBuiltin`; the marketplace page's own upgrade too) or when the hub moves it by itself (`saveUnchangedBuiltin`, after the package was downloaded and checked). The hub's own save is refused when the built-in changed meanwhile, so one switched off on the way stays off. The package then continues that installation. Without a row it would start as a new one, and Mail would no longer see the accounts added before. If the move fails, the built-in keeps running and only that row stays.
 
 **What an update would pause.** A release names the standard built-ins it carries (`builtin_extensions`, [hub-update.md](../operations/hub-update.md#4-version-manifest)). With `?carried=<ids, comma-separated>` the same route adds `pauses`: the built-ins in use that are not among them. The web lists them in the update's confirmation. It is a reminder: when the list cannot be read the update starts as before, and automatic updates do not wait for it. Code: `server/internal/extmgr/extension_handoff_review.go`.
 
@@ -3480,6 +3486,14 @@ later replacements strict. A running HTTP-only program has no RPC drain session,
 request; stop or disable it before upgrading. The Manager stops a writer only after those checks. If another target fails first, every process already paused receives `resume`; one already stopped is started again from the registry's current
 version. A failed gate leaves the installed package and its data in place. Computer programs continue through the existing node
 selection, identity-revision and lease checks, and their callbacks are accepted only from the active package revision.
+
+**A restart that keeps the package** (restarting the extension, saving its settings) is not refused, but a program whose manifest
+declares `upgrade.writer_drain` gets time to finish first. Before the Manager revokes the program's token and closes its bridges, it
+sends `drain` with reason `restart` and waits up to 12 seconds, less when the program is done sooner. It holds no lock meanwhile: other
+extensions go on, and switching the extension off stops it at once. A program that has not finished by then, or that answers an error,
+is stopped and replaced all the same. An extension that was switched off or uninstalled, or that lost a permission or a contribution,
+gets no such time. The old program has stopped before the new one starts. The process ends after a drain with reason `restart`, or
+`manager_shutdown` when the hub stops (4 seconds for all extensions together), so a program need not wait for open connections then.
 
 `ExtensionView` has these extra fields for marketplace extensions: `auto_upgrade` (this extension's saved switch), `auto_upgrade_paused` (why that switch does not apply now: `market_removed` when its source marketplace is no longer registered, otherwise `disabled` when the extension is turned off; omitted otherwise),
 `market` (the id of the marketplace it upgrades from, also after that marketplace is removed; older hubs omit it),
@@ -3709,6 +3723,7 @@ the host side (every call, every run, every log line) is the `Observer` in `exte
   Each extension only gets its own. When config, secrets or the switch change, the hub restarts the extension's process (no hot reload).
 - Env vars: `PERSONA_EXTENSION_ID`, `PERSONA_EXTENSION_DIR` (package directory), `PERSONA_EXTENSION_DATA` (`~/.persona/extensions/data/<id>/`, the extension's own cache and data, deleted on uninstall),
   `PERSONA_EXTENSION_SOCKET` (when it has `http`); extensions that asked for `hub` scopes also get `PERSONA_HUB_URL` and `PERSONA_HUB_TOKEN` (only those scopes, a new one each start, see "Permissions", "The hub's API: scopes"), and ones that accepted `hub_api` (the old form) get the full token. The old `PERSONA_*` names are given too.
+  A program that speaks the protocol and has `http` must listen on the socket before it answers `initialize`: the hub counts it as up then and connects. Both SDKs' `main` do.
 - **Installed extensions do not get the hub's own environment**: the hub's environment may contain its own credentials (the database connection string in a Docker deployment), so installed extensions inherit only an allowlist
   (`PATH`, `HOME`, `USER`, `LANG`, `TZ`, `TMPDIR`, a few proxy and certificate vars, `host.PassEnv`), plus the ones above. Built-in ones and ones from manager.json still inherit the hub's whole environment.
 - State a connector saves for itself while running (Telegram's session) still goes through `connector.secrets.*`, stored in `connector_secrets`, one copy per connector id: that is written by the program itself, separate from secrets the user fills in.

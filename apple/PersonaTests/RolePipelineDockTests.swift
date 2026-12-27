@@ -132,6 +132,33 @@ struct RolePipelineDockTests {
         #expect(lingerVisible.contains { $0.id == "t8" })
     }
 
+    @Test func shownManagerExcludesUnstampedDefaultPipelinesFromSecondaryManager() throws {
+        let rosterJSON = #"""
+        {"default":"assistant","managers":[
+          {"id":"assistant","name":"Primary","online":true,"default":true,"builtin":true},
+          {"id":"m-second","name":"Secondary","online":true}]}
+        """#
+        let roster = ManagerRoster(try JSON.decoder.decode(APIClient.ManagerList.self, from: Data(rosterJSON.utf8)))
+        let primaryStamped = TodoItem(id: "t-def", title: "Default", origin: "main", manager: "assistant", rolePipeline: Self.makeSummary())
+        let primaryUnstamped = TodoItem(id: "t-unstamped", title: "Legacy default", origin: "main", manager: nil, rolePipeline: Self.makeSummary())
+        let secondary = TodoItem(id: "t-sec", title: "Secondary", origin: "main", manager: "m-second", rolePipeline: Self.makeSummary())
+        let all = [primaryStamped, primaryUnstamped, secondary]
+
+        let secondShown = AssistantLists.Shown(roster: roster, manager: "m-second")
+        #expect(!RolePipelineDockLogic.belongsToConversation(primaryUnstamped, conversation: "main", isMain: true,
+                                                              manager: "m-second", shown: secondShown))
+        #expect(RolePipelineDockLogic.visiblePipelines(todos: all, conversation: "main", isMain: true,
+                                                       manager: "m-second", shown: secondShown).map(\.id) == ["t-sec"])
+        #expect(RolePipelineDockLogic.activeCount(todos: all, conversation: "main", isMain: true,
+                                                  manager: "m-second", shown: secondShown) == 1)
+
+        let primaryShown = AssistantLists.Shown(roster: roster, manager: "assistant")
+        #expect(Set(RolePipelineDockLogic.visiblePipelines(todos: all, conversation: "main", isMain: true,
+                                                           manager: "assistant", shown: primaryShown).map(\.id)) == ["t-def", "t-unstamped"])
+        #expect(RolePipelineDockLogic.activeCount(todos: all, conversation: "main", isMain: true,
+                                                  manager: "assistant", shown: primaryShown) == 2)
+    }
+
     @Test func urgencySortingAndStoppedOverrideMatchContract() {
         let ready = TodoItem(id: "ready", title: "Queued", manager: "m", rolePipeline: Self.makeSummary(state: .ready, current: 0, updatedAt: "2026-12-21T10:04:00Z"))
         let running = TodoItem(id: "run", title: "Running", manager: "m", rolePipeline: Self.makeSummary(state: .running, current: 1, updatedAt: "2026-12-21T10:03:00Z"))
@@ -509,6 +536,133 @@ struct RolePipelineDockTests {
                              decisionLater: TodoDecisionLater(roundAt: "2026-12-20T10:00:00Z", laterUntil: "2026-12-20T12:00:00Z", receipt: "old"),
                              rolePipeline: legacy)
         #expect(RolePipelineDockLogic.needsOwner(stale, stopped: nil, deferredDecision: false))
+    }
+
+    @Test func decisionLaterMatchesRoundByInstantAcrossTimestampOffsets() throws {
+        let legacy = Self.makeSummary(state: .needsUser)
+        func deferredTodo(_ json: String, id: String) throws -> TodoItem {
+            let decoded = try JSON.decoder.decode(TodoItem.self, from: Data(json.utf8))
+            return TodoItem(id: id, title: "Deferred",
+                            supervision: TaskSupervision(supervisor: "main", state: "needs_user"),
+                            ask: decoded.ask, manager: "assistant", decisionReview: decoded.decisionReview,
+                            decisionLater: decoded.decisionLater, rolePipeline: legacy)
+        }
+
+        // decision_later round_at carries +08:00 while ask asked_at is UTC: the same instant suppresses the round.
+        let offsetRound = try deferredTodo(#"""
+        {
+          "id": "t_later_offset",
+          "title": "Deferred offset",
+          "ask": {"outcome": "decide", "asked_at": "2026-12-21T02:00:00Z", "verdict": "Choose"},
+          "decision_later": {"round_at": "2026-12-21T10:00:00+08:00", "later_until": "2026-12-21T20:00:00+08:00", "receipt": "r1"}
+        }
+        """#, id: "t_later_offset")
+        #expect(offsetRound.decisionLater?.roundAt == "2026-12-21T10:00:00+08:00")
+        #expect(offsetRound.activeDecisionLater?.receipt == "r1")
+        #expect(!RolePipelineDockLogic.needsOwner(offsetRound, stopped: nil, deferredDecision: false))
+        let listed = RolePipelineDockLogic.visiblePipelines(
+            todos: [offsetRound], conversation: "main", isMain: true, manager: "assistant",
+            deferredDecisions: ["t_later_offset"])
+        #expect(listed.map(\.id) == ["t_later_offset"])
+        let listedDeferred = try #require(listed.first)
+        #expect(listedDeferred.deferredDecision)
+        #expect(!RolePipelineDockLogic.needsOwner(listedDeferred))
+
+        // Reverse: ask asked_at carries the offset while decision_later round_at is UTC.
+        let offsetAsk = try deferredTodo(#"""
+        {
+          "id": "t_later_zulu",
+          "title": "Deferred zulu",
+          "ask": {"outcome": "decide", "asked_at": "2026-12-21T10:00:00+08:00", "verdict": "Choose"},
+          "decision_later": {"round_at": "2026-12-21T02:00:00Z", "receipt": "r2"}
+        }
+        """#, id: "t_later_zulu")
+        #expect(offsetAsk.activeDecisionLater?.receipt == "r2")
+        #expect(!RolePipelineDockLogic.needsOwner(offsetAsk, stopped: nil, deferredDecision: false))
+
+        // decision_review.review_at carries the offset with no ask loaded.
+        let offsetReview = try deferredTodo(#"""
+        {
+          "id": "t_later_review",
+          "title": "Deferred review",
+          "decision_review": {"review_at": "2026-12-21T10:00:00+08:00"},
+          "decision_later": {"round_at": "2026-12-21T02:00:00Z", "receipt": "r3"}
+        }
+        """#, id: "t_later_review")
+        #expect(offsetReview.activeDecisionLater?.receipt == "r3")
+        #expect(!RolePipelineDockLogic.needsOwner(offsetReview, stopped: nil, deferredDecision: false))
+
+        // A newer round (one nanosecond later) is not suppressed by the older decision_later.
+        let newerRound = try deferredTodo(#"""
+        {
+          "id": "t_later_stale",
+          "title": "Newer round",
+          "ask": {"outcome": "decide", "asked_at": "2026-12-21T02:00:00.000000002Z", "verdict": "Choose"},
+          "decision_later": {"round_at": "2026-12-21T02:00:00.000000001Z", "receipt": "old"}
+        }
+        """#, id: "t_later_stale")
+        #expect(newerRound.activeDecisionLater == nil)
+        #expect(RolePipelineDockLogic.needsOwner(newerRound, stopped: nil, deferredDecision: false))
+
+        // Malformed legacy round strings still fall back to raw equality.
+        let legacyMatch = TodoItem(id: "legacy", title: "Legacy",
+                                   supervision: TaskSupervision(supervisor: "main", state: "needs_user"),
+                                   ask: TodoAsk(outcome: "decide", verdict: "Choose", askedAt: "legacy-round"),
+                                   manager: "assistant",
+                                   decisionLater: TodoDecisionLater(roundAt: "legacy-round", laterUntil: nil, receipt: "legacy"),
+                                   rolePipeline: legacy)
+        #expect(legacyMatch.activeDecisionLater?.receipt == "legacy")
+        let legacyMismatch = TodoItem(id: "legacy2", title: "Legacy",
+                                      supervision: TaskSupervision(supervisor: "main", state: "needs_user"),
+                                      ask: TodoAsk(outcome: "decide", verdict: "Choose", askedAt: "legacy-round"),
+                                      manager: "assistant",
+                                      decisionLater: TodoDecisionLater(roundAt: "legacy-other", laterUntil: nil, receipt: "legacy"),
+                                      rolePipeline: legacy)
+        #expect(legacyMismatch.activeDecisionLater == nil)
+        #expect(RolePipelineDockLogic.needsOwner(legacyMismatch, stopped: nil, deferredDecision: false))
+    }
+
+    @Test func projectedCanWaitRowsListInDockButNeverCountAsNeedingOwner() throws {
+        // Summary-only pipeline row: no ask and no wait loaded, but the hub's projected view places it in can_wait.
+        let projected = TodoItem(id: "can-wait", title: "Can wait", origin: "main", manager: "m",
+                                 rolePipeline: Self.makeSummary(state: .needsUser, effectiveState: .needsUser))
+        let owner = TodoItem(id: "owner", title: "Owner", origin: "main", manager: "m", rolePipeline: Self.makeSummary(
+            state: .needsUser, effectiveState: .blocked,
+            attentionState: .ownerActionRequired, ownerActionRequired: true))
+        let views: [String: TodoSummary] = [
+            "can-wait": TodoSummary(phase: .needsYou, section: .canWait, reason: .canWait, canWait: true),
+            "owner": TodoSummary(phase: .needsYou, section: .needsYou, reason: .ownerDecides, canWait: nil),
+        ]
+        let canWaitIDs = RolePipelineDockLogic.canWaitIDs(views: views)
+        #expect(canWaitIDs == Set(["can-wait"]))
+        // Without the projection flag the same ask-less, wait-less row counts; with it, it is parked and uncounted.
+        #expect(!RolePipelineDockLogic.parked(projected))
+        #expect(RolePipelineDockLogic.needsOwner(projected))
+        #expect(RolePipelineDockLogic.parked(projected, canWait: true))
+        #expect(!RolePipelineDockLogic.needsOwner(projected, stopped: nil, deferredDecision: false, canWait: true))
+        #expect(RolePipelineDockLogic.urgencyRank(todo: projected, stopped: nil, canWait: true) == 6)
+
+        let listed = RolePipelineDockLogic.visiblePipelines(todos: [projected, owner], conversation: "main",
+                                                            isMain: true, manager: "m", canWaitIDs: canWaitIDs)
+        #expect(Set(listed.map(\.id)) == Set(["can-wait", "owner"]))
+        let listedCanWait = try #require(listed.first { $0.id == "can-wait" })
+        let listedOwner = try #require(listed.first { $0.id == "owner" })
+        #expect(listedCanWait.canWait)
+        #expect(!RolePipelineDockLogic.needsOwner(listedCanWait))
+        #expect(RolePipelineDockLogic.needsOwner(listedOwner))
+        #expect(RolePipelineDockLogic.needsOwnerCount(todos: [projected, owner], conversation: "main", isMain: true,
+                                                      manager: "m", canWaitIDs: canWaitIDs) == 1)
+        #expect(RolePipelineDockLogic.needsOwnerCount(todos: [projected], conversation: "main", isMain: true,
+                                                      manager: "m", canWaitIDs: canWaitIDs) == 0)
+
+        // A carried-over can_wait flag on a Needs-you section view is also projected as can_wait (listed, uncounted).
+        let carried = TodoSummary(phase: .needsYou, section: .needsYou, reason: .canWait, canWait: true)
+        #expect(RolePipelineDockLogic.canWaitIDs(views: ["carried": carried]) == Set(["carried"]))
+        let listedCarried = RolePipelineDockLogic.visiblePipelines(todos: [projected], conversation: "main", isMain: true,
+                                                                   manager: "m", canWaitIDs: ["can-wait"])
+        #expect(listedCarried.map(\.id) == ["can-wait"])
+        #expect(RolePipelineDockLogic.needsOwnerCount(todos: [projected], conversation: "main", isMain: true,
+                                                      manager: "m", canWaitIDs: ["can-wait"]) == 0)
     }
 
     @Test func resumeLabelUsesLocalizationTableForZhHansAndJa() throws {

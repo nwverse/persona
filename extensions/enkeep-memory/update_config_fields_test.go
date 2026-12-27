@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -58,7 +59,8 @@ func TestUpdateConfigFields(t *testing.T) {
 	// isolated stance/history pipelines or model calls, not cached projections.
 	hot := `DailyAt WeeklyAt PauseBackground SettleV2 ApplicabilityMergeCoercedFromConfig
 		StanceV2Mode StanceV2 HistoryLane ModelRoute ModelPrimary ModelLong ModelShort
-		ModelFallback ModelLongAbove ModelTimeout ModelEffort`
+		ModelFallback ModelLongAbove ModelTimeout ModelEffort
+		Sources FastIncludeAgents IncludeMachines ExcludeMachines`
 	// Keep the existing startup-only contract for proposal policy, extraction
 	// and triage, graph schema, replay planning, weekly aging and fast cadence.
 	restart := `Mode ShadowDays AutoApplyMinPrecision ProposalExpiryDays
@@ -86,8 +88,9 @@ func TestUpdateConfigFields(t *testing.T) {
 		names = append(names, name)
 	}
 	check(reflect.TypeOf(curate.Config{}), names)
-	// All fields in these two blocks are hot, outside the memory.entries path.
+	// All fields in these blocks are hot, outside the memory.entries path.
 	check(reflect.TypeOf(curate.StanceV2Config{}), []string{"Mode"})
+	check(reflect.TypeOf(curate.SourcesConfig{}), []string{"Agents"})
 	check(reflect.TypeOf(curate.HistoryLaneConfig{}), strings.Fields(`Enabled Mode Shadow
 		Sources HistoryHorizon Windows Model Effort MaxTokens MaxConcurrency MaxRPM MemoryYieldMiB
 		MaxCallsPerNight MaxBytesPerNight MaxDaysPerNight PilotMonths PilotChats`))
@@ -159,6 +162,61 @@ func TestUpdateConfigLedgerDefaultsAndSnapshots(t *testing.T) {
 		off.PrivateKeywords[0] != "first" || reset.AllowS6CorroboratedFourFacets != nil ||
 		!reset.LedgerPolicy().AllowS6CorroboratedFourFacets || reset.ResidentBytes != 4096 || a.memCacheGeneration() != 2 {
 		t.Fatal("incorrect snapshot, default restoration or combined invalidation")
+	}
+}
+
+// The agent session settings apply to the next pass; leaving them out again restores the defaults.
+func TestUpdateConfigAgentSources(t *testing.T) {
+	a := &app{c: &curate.Curator{Cfg: curate.Defaults()}}
+	if err := a.UpdateConfig([]byte(`{"sources":{"agents":false},"fast_include_agents":false,"include_machines":["m1"],"exclude_machines":["m2"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	f := a.cfg().AgentFilter()
+	if !f.Off || !reflect.DeepEqual(f.Include, []string{"m1"}) || !reflect.DeepEqual(f.Exclude, []string{"m2"}) || a.cfg().FastAgentsOn() {
+		t.Fatalf("not applied: %+v, fast %t", f, a.cfg().FastAgentsOn())
+	}
+	if err := a.UpdateConfig([]byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !a.cfg().AgentFilter().Allows("m2") || !a.cfg().FastAgentsOn() {
+		t.Fatalf("defaults not restored: %+v", a.cfg().AgentFilter())
+	}
+}
+
+// TestManifestMachinePickerSchema locks include_machines and exclude_machines in persona-extension.json
+// to array-of-string items with format "machine" so clients render host-driven per-machine toggles.
+func TestManifestMachinePickerSchema(t *testing.T) {
+	var m struct {
+		Configuration struct {
+			Properties map[string]struct {
+				Type        string `json:"type"`
+				Description string `json:"description"`
+				Default     any    `json:"default"`
+				Items       struct {
+					Type   string `json:"type"`
+					Format string `json:"format"`
+				} `json:"items"`
+			} `json:"properties"`
+		} `json:"configuration"`
+	}
+	if err := json.Unmarshal(manifest, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"include_machines", "exclude_machines"} {
+		prop, ok := m.Configuration.Properties[field]
+		if !ok {
+			t.Fatalf("manifest missing configuration.properties.%s", field)
+		}
+		if prop.Type != "array" || prop.Items.Type != "string" || prop.Items.Format != "machine" {
+			t.Fatalf("%s schema = %+v, want array of string with items.format=machine", field, prop)
+		}
+		if !reflect.DeepEqual(prop.Default, []any{}) {
+			t.Fatalf("%s default = %#v, want []", field, prop.Default)
+		}
+	}
+	defs := curate.Defaults()
+	if len(defs.IncludeMachines) != 0 || len(defs.ExcludeMachines) != 0 {
+		t.Fatalf("Defaults machine filters = %v / %v, want empty", defs.IncludeMachines, defs.ExcludeMachines)
 	}
 }
 
@@ -388,6 +446,7 @@ func newConfigPublishRaceApp(t *testing.T) (*app, *configPublishProbe) {
 
 func assertNewestConfigPublishRefresh(t *testing.T, a *app, probe *configPublishProbe, start int, want *store.State) {
 	t.Helper()
+	a.waitRecallIndexBuild()
 	states, warmReached := probe.from(start)
 	if len(states) == 0 {
 		t.Fatal("publish worker did not run")

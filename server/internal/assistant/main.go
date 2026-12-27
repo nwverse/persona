@@ -422,7 +422,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		peers.SetStartGate(stageBReady)
 	}
 	assistantStore := repositorystore.New(database)
-	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
+	modulesOff := ReadStartupModules(ctx, assistantStore, o.KBDir, logf)
 	var stopForRestart func()
 	if managerhost.RestartSupervised(o.ID, deploy, os.Getpid()) {
 		stopForRestart = stop
@@ -471,9 +471,10 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		// neutral extmgr/guestdm port; the manager root never imports larkxdm.
 		GuestDM:              &larkxdm.Service{},
 		ScopedReview:         svc.sessionReviews.scoped,
-		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(database, svc.location(ctx))),
+		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
 		ModuleAliasesChanged: bh.PublishManagerStatus,
+		EnableModule:         func(ctx context.Context, id string) error { return svc.moduleChanges.Enable(ctx, svc.store(), id) },
 		Store:                database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token), HubRemote: deploy != "child",
 		WorkspaceTurns: func() extmgr.WorkspaceTurns {
 			return svc.workspaceTurns()

@@ -383,14 +383,18 @@ func checkXlsx(files map[string]*zip.File, g *checkGuard) (map[string]any, error
 			return nil, fmt.Errorf("sheet %q: %w", s.name, err)
 		}
 		info["name"] = s.name
+		if s.state == "hidden" || s.state == "veryHidden" {
+			info["visibility"] = s.state
+		}
 		out = append(out, info)
 	}
 	return map[string]any{"type": "xlsx", "sheets": out}, nil
 }
 
 type workbookSheetRef struct {
-	name string
-	id   string
+	name  string
+	id    string
+	state string
 }
 
 func readWorkbookSheets(files map[string]*zip.File, g *checkGuard) ([]workbookSheetRef, error) {
@@ -415,7 +419,11 @@ func readWorkbookSheets(files map[string]*zip.File, g *checkGuard) ([]workbookSh
 			case xmlDepth == 2 && t.Name.Local == "sheets":
 				inSheets = true
 			case inSheets && xmlDepth == 3 && t.Name.Local == "sheet":
-				sheets = append(sheets, workbookSheetRef{name: sheetAttr(t, "name"), id: relIDAttr(t)})
+				sheets = append(sheets, workbookSheetRef{
+					name:  sheetAttr(t, "name"),
+					id:    relIDAttr(t),
+					state: sheetAttr(t, "state"),
+				})
 				if len(sheets) > g.lim.sheets {
 					return nil, fmt.Errorf("xl/workbook.xml: %w: %d sheets exceeds the %d limit",
 						errCheckLimitExceeded, len(sheets), g.lim.sheets)
@@ -760,6 +768,7 @@ func checkSlide(files map[string]*zip.File, g *checkGuard, name string) (map[str
 	title, pictures, tables, paras := "", 0, 0, 0
 	var text strings.Builder
 	inShape, isTitle, inT := false, false, false
+	hidden := false
 	xmlDepth := 0
 	for {
 		tok, err := g.nextToken(d, &xmlDepth)
@@ -771,6 +780,9 @@ func checkSlide(files map[string]*zip.File, g *checkGuard, name string) (map[str
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if xmlDepth == 1 {
+				hidden = slideHidden(t)
+			}
 			switch t.Name.Local {
 			case "sp":
 				inShape, isTitle = true, false
@@ -805,7 +817,28 @@ func checkSlide(files map[string]*zip.File, g *checkGuard, name string) (map[str
 			}
 		}
 	}
-	return map[string]any{"title": title, "paragraphs": paras, "pictures": pictures, "tables": tables}, nil
+	info := map[string]any{"title": title, "paragraphs": paras, "pictures": pictures, "tables": tables}
+	if hidden {
+		info["hidden"] = true
+	}
+	return info, nil
+}
+
+// Only an explicit false value on the slide root hides it from the default show.
+func slideHidden(root xml.StartElement) bool {
+	if root.Name.Local != "sld" {
+		return false
+	}
+	switch root.Name.Space {
+	case "http://schemas.openxmlformats.org/presentationml/2006/main", "http://purl.oclc.org/ooxml/presentationml/main":
+		for _, a := range root.Attr {
+			if a.Name == (xml.Name{Local: "show"}) {
+				show := strings.TrimSpace(a.Value)
+				return show == "0" || show == "false"
+			}
+		}
+	}
+	return false
 }
 
 // relTargets are a relationships file's targets by id, as part names (relative ones from dir).

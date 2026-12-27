@@ -37,6 +37,9 @@ type Archive struct {
 }
 
 func NewArchive(request Request, ratesLow, searchQuotaLow func() bool, pages int, forget time.Duration) *Archive {
+	if pages <= 0 {
+		pages = ArchiveListPages
+	}
 	return &Archive{request: request, ratesLow: ratesLow, searchQuotaLow: searchQuotaLow, listPages: pages, forget: forget}
 }
 
@@ -112,7 +115,7 @@ func (c *Archive) Changes(ctx context.Context, cursor string, limit int, me stri
 		// (archive_state.go). A thread read in part waits for its whole read.
 		if whole {
 			original := len(msgs)
-			if line, ok := bodies.changed(it, me); ok {
+			if line, ok := bodies.changed(it, me, after); ok {
 				msgs = append(msgs, line)
 			}
 			// Advance the thread cursor to just before updated_at so recently updated old threads (whose
@@ -136,6 +139,7 @@ func (c *Archive) Changes(ctx context.Context, cursor string, limit int, me stri
 		if !whole {
 			if upTo.After(after) {
 				partial.CommentPages, partial.InlinePages = 0, 0
+				partial.CommentTail, partial.InlineTail = 0, 0
 			}
 			cur.Partial = partial
 			return false, nil
@@ -145,25 +149,42 @@ func (c *Archive) Changes(ctx context.Context, cursor string, limit int, me stri
 	}
 	if cur.Partial != nil {
 		partialAt := cur.Partial.At
-		it, err := c.archivePartialIssue(ctx, *cur.Partial)
+		partial := *cur.Partial
+		it, code, h, err := c.archivePartialIssue(ctx, partial)
 		if err != nil {
-			return nil, cursor, false, err
-		}
-		whole, err := read(it)
-		if err != nil {
-			return batches, cursor, false, err
-		}
-		if !whole {
-			return batches, encode(cur), true, nil
-		}
-		resumed, resumedAt = archiveThread(it), it.UpdatedAt
-		if partialAt.Equal(cur.Since) {
-			if cur.Boundary == nil {
-				cur.Boundary = map[string]bool{}
+			if !archiveGone(code, h, err) {
+				return nil, cursor, false, err
 			}
-			cur.Boundary[resumed] = true
-			if cur.Scan != nil && cur.Scan.Validated && archiveBoundaryDone(cur.Boundary, cur.Scan.Ready) {
-				resetArchiveScan(cur.Scan) // verify the boundary again after completing the partial thread
+			// The thread was deleted or moved for good: drop the partial checkpoint so the
+			// archive resumes instead of retrying the missing thread forever.
+			cur.Partial = nil
+			goneThread := ThreadID(partial.Repo, partial.Number)
+			if partialAt.Equal(cur.Since) {
+				if cur.Boundary == nil {
+					cur.Boundary = map[string]bool{}
+				}
+				cur.Boundary[goneThread] = true
+				if cur.Scan != nil && cur.Scan.Validated && archiveBoundaryDone(cur.Boundary, cur.Scan.Ready) {
+					resetArchiveScan(cur.Scan) // verify the boundary again after the partial thread is gone
+				}
+			}
+		} else {
+			whole, readErr := read(it)
+			if readErr != nil {
+				return batches, cursor, false, readErr
+			}
+			if !whole {
+				return batches, encode(cur), true, nil
+			}
+			resumed, resumedAt = archiveThread(it), it.UpdatedAt
+			if partialAt.Equal(cur.Since) {
+				if cur.Boundary == nil {
+					cur.Boundary = map[string]bool{}
+				}
+				cur.Boundary[resumed] = true
+				if cur.Scan != nil && cur.Scan.Validated && archiveBoundaryDone(cur.Boundary, cur.Scan.Ready) {
+					resetArchiveScan(cur.Scan) // verify the boundary again after completing the partial thread
+				}
 			}
 		}
 	}
@@ -381,22 +402,23 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 	if !after.IsZero() {
 		since = "&since=" + url.QueryEscape(after.UTC().Format(time.RFC3339))
 	}
-	cs, more, err := archivePages[Remark](c, ctx, fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100%s", repo, n, since), partial.CommentPages)
+	cs, more, err := archivePages[Remark](c, ctx, fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=100%s", repo, n, since), &partial.CommentPages, partial.CommentTail)
 	if err != nil {
 		return nil, after, false, err
 	}
 	for _, cm := range cs {
 		comment(fmt.Sprint("c", cm.ID), cm.User, cm.CreatedAt, cm.UpdatedAt, cm.Body)
 	}
-	if more {
+	if more && len(cs) > 0 {
 		if !cs[len(cs)-1].CreatedAt.After(after) {
 			partial.CommentPages += c.listPages
+			partial.CommentTail = cs[len(cs)-1].ID
 			return editWindow(out, partial), after, false, nil
 		}
 		end(cs[len(cs)-1].CreatedAt)
 	}
 	if it.PullRequest != nil {
-		rs, more, err := archivePages[Remark](c, ctx, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", repo, n), 0)
+		rs, more, err := archivePages[Remark](c, ctx, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=100", repo, n), nil, 0)
 		if err != nil {
 			return nil, after, false, err
 		}
@@ -411,7 +433,7 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 			}
 			add(fmt.Sprint("r", r.ID), r.User, r.SubmittedAt, text)
 		}
-		if more {
+		if more && len(rs) > 0 {
 			end(rs[len(rs)-1].SubmittedAt)
 		}
 		type inline struct {
@@ -423,7 +445,7 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 			CreatedAt time.Time `json:"created_at"`
 			UpdatedAt time.Time `json:"updated_at"`
 		}
-		ics, more, err := archivePages[inline](c, ctx, fmt.Sprintf("/repos/%s/pulls/%d/comments?per_page=100%s", repo, n, since), partial.InlinePages)
+		ics, more, err := archivePages[inline](c, ctx, fmt.Sprintf("/repos/%s/pulls/%d/comments?per_page=100%s", repo, n, since), &partial.InlinePages, partial.InlineTail)
 		if err != nil {
 			return nil, after, false, err
 		}
@@ -435,9 +457,10 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 			}
 			comment(fmt.Sprint("i", ic.ID), ic.User, ic.CreatedAt, ic.UpdatedAt, "（"+where+"）"+ic.Body)
 		}
-		if more {
+		if more && len(ics) > 0 {
 			if !ics[len(ics)-1].CreatedAt.After(after) {
 				partial.InlinePages += c.listPages
+				partial.InlineTail = ics[len(ics)-1].ID
 				return editWindow(out[start:], partial), after, false, nil
 			}
 			end(ics[len(ics)-1].CreatedAt)
@@ -462,10 +485,30 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 }
 
 // archivePages reads a list (path asks per_page=100) up to ArchiveListPages pages; more says it goes on past them.
-func archivePages[T any](c *Archive, ctx context.Context, path string, skipped int) (all []T, more bool, err error) {
+func archivePages[T any](c *Archive, ctx context.Context, path string, checkpoint *int, tail int64) (all []T, more bool, err error) {
+	skipped := 0
+	if checkpoint != nil && *checkpoint > 0 {
+		// A deletion on an earlier page shifts the first unread comment back.
+		// Confirm the previous page still ends at the same ID. On drift or
+		// a legacy checkpoint, replay from the original time filter; the KB
+		// already has receipts for edits that were successfully ingested.
+		var previous []struct {
+			ID int64 `json:"id"`
+		}
+		if tail != 0 {
+			if _, err := c.request.get(ctx, fmt.Sprintf("%s&page=%d", path, *checkpoint), &previous); err != nil {
+				return nil, false, err
+			}
+		}
+		if len(previous) == 100 && previous[99].ID == tail {
+			skipped = *checkpoint
+		} else {
+			*checkpoint = 0
+		}
+	}
 	for i := 1; i <= c.listPages; i++ {
 		page := skipped + i
-		if skipped < 0 || page <= 0 {
+		if page <= 0 || checkpoint != nil && *checkpoint < 0 {
 			return nil, false, errors.New("invalid GitHub archive page in cursor")
 		}
 		var batch []T

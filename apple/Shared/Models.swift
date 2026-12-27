@@ -4555,6 +4555,11 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var branchGroup: BranchGroup? = nil
     /// Present on `GET .../items/{iid}/full` when the requested item lives in an archived branch (`branch_ref`, #18238).
     var branchRef: BranchRef? = nil
+    /// Optional U7 transcript causal sequence (`causal_seq`): when present it replaces `seq` as the item's effective
+    /// causal sequence for chat timeline ordering; nil from older hubs.
+    var causalSeq: Int? = nil
+    /// Optional U7 transcript turn identity (`turn_id`) used by branch-rewind turn retirement; nil from older hubs.
+    var turnID: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
@@ -4567,6 +4572,13 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
         case toolViews = "tool_views"
         case planSnapshot = "plan_snapshot"
         case beforeCompact = "before_compact", retiredSegment = "retired_segment", branchGroup = "branch_group", branchRef = "branch_ref"
+        case causalSeq = "causal_seq", turnID = "turn_id"
+    }
+
+    /// Effective U7 causal sequence of this transcript item: positive `causal_seq` when present, else positive `seq`, else 0.
+    var effectiveCausalSeq: Int {
+        if let causalSeq, causalSeq > 0 { return causalSeq }
+        return seq > 0 ? seq : 0
     }
 
     /// Claude Code took the message back unanswered (`withdrawn`); absent reads as false.
@@ -4664,9 +4676,39 @@ nonisolated enum InteractionKind: String, Codable, Sendable {
 nonisolated struct QuestionOption: Codable, Hashable, Sendable {
     var label: String
     var description: String?
+    /// Optional code / ASCII mockup / config preview attached to an individual option (`options[].preview`, aligned
+    /// with Web `lib/option-preview.ts`).
+    var preview: String?
     /// "defer" on a manager work card's put-off choices (#6753): picking one only clears the card on the hub and sends
     /// nothing to the Agent. Missing on every other option.
     var action: String?
+
+    /// Mirrors Web `lib/option-preview.ts` (`optionPreviewText`): strips only leading/trailing blank lines (preserving
+    /// first-line indentation) and removes a single enclosing Markdown fence (` ``` ` or `~~~`) only when the whole
+    /// preview is one fenced block whose body does not contain the same fence marker.
+    static func previewText(_ raw: String?) -> String? {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        var text = normalized
+        if let leading = text.range(of: #"^[ \t]*\n"#, options: .regularExpression) {
+            text.removeSubrange(leading)
+        }
+        if let trailing = text.range(of: #"\n[ \t]*$"#, options: .regularExpression) {
+            text.removeSubrange(trailing)
+        }
+        let fencePattern = #"^[ \t]*(`{3,}|~{3,})[^\n`]*\n([\s\S]*?)\n[ \t]*\1[ \t]*$"#
+        if let regex = try? NSRegularExpression(pattern: fencePattern),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let markerRange = Range(match.range(at: 1), in: text),
+           let bodyRange = Range(match.range(at: 2), in: text) {
+            let marker = String(text[markerRange])
+            let body = String(text[bodyRange])
+            if !body.contains(marker) {
+                return body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : body
+            }
+        }
+        return text
+    }
 
     /// "Take the longest one (Recommended)" → ("Take the longest one", true): the words to show and whether Claude recommends it.
     /// The answer sent back keeps the original label. Phone and watch draw 「推荐」 instead of the suffix.
@@ -4881,10 +4923,15 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     }
     /// Form fields or password-run inputs that route to `PermissionInputForm`.
     var requiresFieldInput: Bool { !(fields ?? []).isEmpty || isSecretRun }
+    /// True when the manager requires the owner to open the complete card before quick Allow is offered
+    /// (`requires_review: true` on the interaction or its generated `PendingCard`). Absent or false keeps
+    /// quick-Allow paths enabled.
+    var requiresFullCardReview: Bool { requiresReview == true || card?.requiresReview == true }
     /// Something to fill in or confirm before it can be allowed: every quick Allow (lists, menus, Siri, notifications,
     /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
-    /// allows it without a password, and so do MCP forms/links, hand-off cards, and interactive outbound approval cards.
-    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval }
+    /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards, and
+    /// cards marked `requires_review`.
+    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval || requiresFullCardReview }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -4991,6 +5038,9 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var ownerApprovalPhrases: [String]?
     /// True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps hand-back.
     var noHandBack: Bool?
+    /// True when the manager requires opening the complete card before offering quick Allow (`requires_review`).
+    /// Additive: omitted or false on ordinary cards and older managers.
+    var requiresReview: Bool? = nil
     /// Display-only evidence attached to an Assistant question. Its absence does not affect the answer.
     var contextView: InteractionContextView? = nil
     /// An explicit independent session review (`persona_session_review`) keeps its Markdown report and provenance
@@ -5061,7 +5111,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              foldedUnderMachineIDText = "folded_under_machine_id", foldedAsText = "folded_as",
              foldedSideText = "folded_side", approvalBatchID = "approval_batch_id", approvalItemID = "approval_item_id",
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
-             noHandBack = "no_hand_back", senderOptions = "sender_options", defaultSender = "default_sender",
+             noHandBack = "no_hand_back", requiresReview = "requires_review", senderOptions = "sender_options", defaultSender = "default_sender",
              editableText = "editable_text", lintReport = "lint_report", draftSHA256 = "draft_sha256",
              card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
@@ -5142,6 +5192,7 @@ nonisolated extension Interaction {
         noExpiry = try c.decodeIfPresent(Bool.self, forKey: .noExpiry)
         ownerApprovalPhrases = try c.decodeIfPresent([String].self, forKey: .ownerApprovalPhrases)
         noHandBack = try c.decodeIfPresent(Bool.self, forKey: .noHandBack)
+        requiresReview = (try? c.decodeIfPresent(Bool.self, forKey: .requiresReview)) ?? nil
         contextView = kind == .question ? try? c.decodeIfPresent(InteractionContextView.self, forKey: .contextView) : nil
         senderOptions = try c.decodeIfPresent([SenderOption].self, forKey: .senderOptions)
         defaultSender = try c.decodeIfPresent(String.self, forKey: .defaultSender)
@@ -5225,6 +5276,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(noExpiry, forKey: .noExpiry)
         try c.encodeIfPresent(ownerApprovalPhrases, forKey: .ownerApprovalPhrases)
         try c.encodeIfPresent(noHandBack, forKey: .noHandBack)
+        try c.encodeIfPresent(requiresReview, forKey: .requiresReview)
         try c.encodeIfPresent(contextView, forKey: .contextView)
         try c.encodeIfPresent(senderOptions, forKey: .senderOptions)
         try c.encodeIfPresent(defaultSender, forKey: .defaultSender)

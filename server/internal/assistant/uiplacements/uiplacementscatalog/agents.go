@@ -84,6 +84,7 @@ func agentRegionDecls() []regionDecl {
 					recAtBoth("ios", more).
 					recAt("harmony:regular", more),
 				hostedEntry("core/agents.directory-sort", pinned, "web", "android", "ios").
+					webBoth(more).
 					recAtBoth("android", more).
 					recAtBoth("ios", more),
 				hostedEntry("core/agents.directory-style", more, "web", "android", "ios").
@@ -122,6 +123,7 @@ func agentRegionDecls() []regionDecl {
 				webEntry("core/agents.row-select", hidden),
 				hostedEntry("core/agents.row-rename", more, "web", "android", "harmony", "ios").hostPreAdoption("ios", pinned),
 				hostedEntry("core/agents.row-mute", more, "web", "android", "harmony", "ios"),
+				webEntry("core/agents.row-snooze", hidden),
 				hostedEntry("core/agents.row-hand-off", more, "web", "android", "ios"),
 				hostedEntry("core/agents.row-link-todo", more, "web", "android", "ios"),
 				hostedEntry("core/agents.row-unlink-todo", more, "web", "android", "ios"),
