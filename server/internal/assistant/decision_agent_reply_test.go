@@ -70,9 +70,8 @@ func TestUserPromptSubmitPausesPendingAgentDecision(t *testing.T) {
 func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
 	// The production second and window scaled down (they took 11 s here): the prompt lands after the first look and a
 	// retry well inside the window finds it, then the test waits past the window and its last retry, as before.
-	oldWait, oldRetry := hookPromptSyncWait, hookPromptRetry
-	hookPromptSyncWait, hookPromptRetry = 500*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { hookPromptSyncWait, hookPromptRetry = oldWait, oldRetry })
+	shorten(t, &hookPromptSyncWait, 500*time.Millisecond)
+	shorten(t, &hookPromptRetry, 100*time.Millisecond)
 	for _, tc := range []struct {
 		text  string
 		pause bool
@@ -463,9 +462,8 @@ func agentChatLine(seq int, at time.Time, from, text string, queued bool) proto.
 // Another session's message leaves the pending decision and its default alone. The owner's own reply pauses it, also
 // when it lands in the transcript only after the other session's was read (#41246).
 func TestAnotherSessionsMessageLeavesTheDecisionToTheOwner(t *testing.T) {
-	oldWait, oldRetry := hookPromptSyncWait, hookPromptRetry
-	hookPromptSyncWait, hookPromptRetry = 500*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { hookPromptSyncWait, hookPromptRetry = oldWait, oldRetry })
+	shorten(t, &hookPromptSyncWait, 500*time.Millisecond)
+	shorten(t, &hookPromptRetry, 100*time.Millisecond)
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
 	submit := func() {
