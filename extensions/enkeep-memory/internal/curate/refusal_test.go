@@ -188,6 +188,149 @@ func TestTriageRefusal(t *testing.T) {
 	}
 }
 
+func TestDailyBatchUpstreamHTTPStatuses(t *testing.T) {
+	c := &Curator{}
+	u := &Unit{Ref: "chats/c-status", Meta: kbsrc.Meta{Name: "Synthetic Chat"}, Day: "2026-11-03"}
+	d := triage.Decision{Chat: u.Ref, Shown: map[int]bool{}}
+	for n := 1; n <= 40; n++ {
+		d.Shown[n] = true
+	}
+
+	// 413 oversized input: splits in halves until chunks fit and recovers all lines.
+	run := &store.Run{Counts: map[string]int{}}
+	var read []int
+	err := c.inBatches("daily", u, d, run, func(pd triage.Decision, part string) error {
+		if len(pd.Shown) > 10 {
+			return &model.InputError{StatusCode: 413, Message: "HTTP 413: payload too large"}
+		}
+		read = append(read, shownLines(pd)...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("413 split recovery error = %v", err)
+	}
+	slices.Sort(read)
+	if len(read) != 40 || run.Counts["daily_refused"] != 0 {
+		t.Fatalf("413 recovery: read=%d refused=%d", len(read), run.Counts["daily_refused"])
+	}
+
+	// Persistent 413: bounded by maxRefusalDepth (1+2+4+8 = 15 calls), records skipped, never retries infinitely.
+	run = &store.Run{Counts: map[string]int{}}
+	calls413 := 0
+	err = c.inBatches("daily", u, d, run, func(triage.Decision, string) error {
+		calls413++
+		return &model.InputError{StatusCode: 413, Message: "HTTP 413: payload too large"}
+	})
+	if err != nil {
+		t.Fatalf("persistent 413 returned err = %v, want nil (bounded skip)", err)
+	}
+	if calls413 != 15 {
+		t.Fatalf("persistent 413 calls = %d, want 15 (max depth 3 -> 8 leaves)", calls413)
+	}
+	if countDailySkipped(run.Refusals) != 8 || run.Counts["daily_refused"] != 0 || countRefusalsOnly(run.Refusals) != 0 {
+		t.Fatalf("persistent 413 refusals=%+v counts=%v", run.Refusals, run.Counts)
+	}
+
+	// 422 on one bad line: splits and skips only the minimal failing leaf without marking refusal.
+	run = &store.Run{Counts: map[string]int{}}
+	read = nil
+	err = c.inBatches("daily", u, d, run, func(pd triage.Decision, _ string) error {
+		if pd.Shown[17] {
+			return &model.InputError{StatusCode: 422, Message: "HTTP 422: unprocessable entity"}
+		}
+		read = append(read, shownLines(pd)...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("422 partial error = %v", err)
+	}
+	if len(read) != 35 || countDailySkipped(run.Refusals) != 1 || run.Counts["daily_refused"] != 0 {
+		t.Fatalf("422 partial: read=%d skipped=%d refused=%d", len(read), countDailySkipped(run.Refusals), run.Counts["daily_refused"])
+	}
+
+	// 429 rate limit: never splits, never records refusal/bad content, surfaces ErrRateLimited + ErrUnavailable.
+	run = &store.Run{Counts: map[string]int{}}
+	calls429 := 0
+	err = c.inBatches("daily", u, d, run, func(triage.Decision, string) error {
+		calls429++
+		return &model.RateLimitError{StatusCode: 429, Message: "HTTP 429: too many requests"}
+	})
+	if !errors.Is(err, model.ErrRateLimited) || !errors.Is(err, model.ErrUnavailable) || calls429 != 1 || len(run.Refusals) != 0 {
+		t.Fatalf("429: err=%v calls=%d refusals=%d", err, calls429, len(run.Refusals))
+	}
+
+	// 502 / legacy error text without HTTP status: never splits, never records refusal.
+	for _, rawErr := range []error{
+		errors.New("model.complete: ai: HTTP 502: bad gateway"),
+		errors.New("model.complete: ai: upstream closed stream"),
+	} {
+		run = &store.Run{Counts: map[string]int{}}
+		calls := 0
+		err = c.inBatches("daily", u, d, run, func(triage.Decision, string) error {
+			calls++
+			return rawErr
+		})
+		if !errors.Is(err, rawErr) || calls != 1 || len(run.Refusals) != 0 {
+			t.Fatalf("transient %v: err=%v calls=%d refusals=%d", rawErr, err, calls, len(run.Refusals))
+		}
+	}
+
+	// All-400 with 0 prior live successes: aborts instead of terminating normal units as skipped.
+	run = &store.Run{Counts: map[string]int{}}
+	err = c.inBatches("daily", u, d, run, func(triage.Decision, string) error {
+		return &model.InputError{StatusCode: 400, Message: "HTTP 400: bad gateway config"}
+	})
+	if !errors.Is(err, model.ErrInputRejected) || len(run.Refusals) != 0 {
+		t.Fatalf("all-400 guard: err=%v refusals=%+v, want ErrInputRejected and 0 refusals", err, run.Refusals)
+	}
+
+	// 400 after a prior unit already succeeded: allowed to isolate and skip the failing unit.
+	run = &store.Run{Counts: map[string]int{"digested": 1}}
+	err = c.inBatches("daily", u, d, run, func(triage.Decision, string) error {
+		return &model.InputError{StatusCode: 400, Message: "HTTP 400: bad payload"}
+	})
+	if err != nil || countDailySkipped(run.Refusals) != 8 || run.Counts["daily_refused"] != 0 {
+		t.Fatalf("400 after prior success: err=%v skipped=%d refused=%d", err, countDailySkipped(run.Refusals), run.Counts["daily_refused"])
+	}
+}
+
+func TestRunDailyRateLimitAndAll400DoNotTerminateUnits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"rate_limit_429", &model.RateLimitError{StatusCode: 429, Message: "HTTP 429: too many requests"}},
+		{"all_400_bad_request", &model.InputError{StatusCode: 400, Message: "HTTP 400: invalid request"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &stub.Model{}
+			calls := 0
+			scripted := stub.Scripted(func(r model.Request) (string, error) {
+				if r.Step == "daily" {
+					calls++
+					return "", tc.err
+				}
+				resp, err := m.Complete(context.Background(), r)
+				return resp.Text, err
+			})
+			c, _ := newCurator(t, scripted, "shadow")
+			run, err := c.RunDaily(context.Background(), "2026-11-03", false)
+			if !errors.Is(err, ErrModelDown) {
+				t.Fatalf("%s: RunDaily err = %v, want ErrModelDown (run=%+v)", tc.name, err, run)
+			}
+			if c.St.S.ModelPause == nil {
+				t.Fatalf("%s: expected ModelPause to be recorded", tc.name)
+			}
+			if len(c.St.S.Runs) != 0 {
+				t.Fatalf("%s: day must not be committed as finished, got %d runs", tc.name, len(c.St.S.Runs))
+			}
+			if tc.name == "rate_limit_429" && calls != 1 {
+				t.Fatalf("rate_limit_429 daily calls = %d, want 1 (must stop immediately without splitting)", calls)
+			}
+		})
+	}
+}
+
 func keys[V any](m map[string]V) []string {
 	var out []string
 	for k := range m {
