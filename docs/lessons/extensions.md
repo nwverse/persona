@@ -1,5 +1,16 @@
 # Lessons: extension settings lifecycle
 
+- A shallow copy of a template shares its editable fields across spaces
+  (#44871). Test a change with a sibling already open, create a third space
+  and check that the catalog still matches. For nested tool inputs, compare
+  the description and schema from the packaged manifest with the actual
+  standard input discovery reply. An empty request cannot exercise a menu.
+
+- A monthly renewal on the 31st can skip February if advanced with an
+  unrestricted month addition (#44831). Derive every date from the saved
+  day and the target month's first day. Test the March rebound, a yearly
+  leap-day renewal and a charge already entered on the next renewal date.
+
 - The GitHub comparison endpoint returns a diff from the common ancestor
   (#42487). Check that ancestor against the submitted review before using the
   files. Test a force push with a convincing patch, a renamed path reused by
@@ -20,10 +31,20 @@
   Test a year with week 53, the same local cutoff across a clock change and a
   replacement between index reads. Do not match task identities by title alone.
 
+- A card practiced today can become due again before an exam (#44868).
+  Keep distinct coverage separate from attempts and outstanding reviews.
+  Compare each day of the ordinary schedule against the existing forecast
+  and test a review due exactly at the start of the exam date.
+
 - A new flashcard answered exactly at midnight consumes the next day's
   allowance (#42613). Stop forecast sessions before that grade. Compare
   generated traces against the real review queue, including short learning
   steps, skipped local times, rest days and a nearly finished day.
+
+- Protect the stock actually allocated to future meals, including meals
+  that already have a shortage (#44840). A meal using no stock after
+  expiry has nothing to reserve. Test a scarce ingredient, daily use,
+  two meals sharing stock and one occupied slot before saving the menu.
 
 - A household preview copied through JSON loses the typed relation slices
   until `Base.Check` restores them (#42513). Check the copy before simulating

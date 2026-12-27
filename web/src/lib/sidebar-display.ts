@@ -21,7 +21,7 @@ export type SidebarRowDisplayKey = keyof SidebarRowDisplayPrefs;
 
 export type SidebarRowDisplayPrefs = {
   todoTag: boolean;
-  /** Direction indicator icon (`data-direction-indicator`), hidden by default on Web (#44011). */
+  /** Direction indicator icon (`data-direction-indicator`), hidden by default (#44011, #44826). */
   directionBadge: boolean;
   /** Execution-machine / host name capsule (`data-execution-machine`), hidden by default on Web (#40229). */
   machineBadge: boolean;
