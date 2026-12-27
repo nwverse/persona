@@ -5,13 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/agentjson"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agentutil"
+	"math"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentjson"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agentutil"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,21 +66,71 @@ func cindyPersonaSessionID(r cindyDBRow) (sid, transcript string) {
 	return "", ""
 }
 
+const maxCindyEpochMs = 8_640_000_000_000_000
+
+func cindyEpochIntMillis(n int64) (int64, bool) {
+	if n <= 0 {
+		return 0, false
+	}
+	if n < 1e11 {
+		n *= 1000
+	}
+	if n <= 0 || n > maxCindyEpochMs {
+		return 0, false
+	}
+	return n, true
+}
+
+func cindyEpochFloatMillis(n float64) (int64, bool) {
+	if math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 || n > maxCindyEpochMs {
+		return 0, false
+	}
+	if n < 1e11 {
+		n *= 1000
+	}
+	ms := int64(math.Round(n))
+	if ms <= 0 || ms > maxCindyEpochMs {
+		return 0, false
+	}
+	return ms, true
+}
+
 func parseCindyTime(raw json.RawMessage, fallbackMs int64) (time.Time, int64) {
-	if len(raw) > 0 {
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && string(trimmed) != "null" {
 		var s string
-		if json.Unmarshal(raw, &s) == nil && s != "" {
-			if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-				return t.UTC(), t.UnixMilli()
+		if json.Unmarshal(trimmed, &s) == nil {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+					return t.UTC(), t.UnixMilli()
+				}
+				if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+					if ms, ok := cindyEpochIntMillis(n); ok {
+						return time.UnixMilli(ms).UTC(), ms
+					}
+				} else if f, err := strconv.ParseFloat(s, 64); err == nil {
+					if ms, ok := cindyEpochFloatMillis(f); ok {
+						return time.UnixMilli(ms).UTC(), ms
+					}
+				}
 			}
 		}
-		var ms int64
-		if json.Unmarshal(raw, &ms) == nil && ms > 0 {
-			return time.UnixMilli(ms).UTC(), ms
+		var n int64
+		if json.Unmarshal(trimmed, &n) == nil {
+			if ms, ok := cindyEpochIntMillis(n); ok {
+				return time.UnixMilli(ms).UTC(), ms
+			}
+		} else {
+			var f float64
+			if json.Unmarshal(trimmed, &f) == nil {
+				if ms, ok := cindyEpochFloatMillis(f); ok {
+					return time.UnixMilli(ms).UTC(), ms
+				}
+			}
 		}
 	}
-	if fallbackMs > 0 {
-		return time.UnixMilli(fallbackMs).UTC(), fallbackMs
+	if ms, ok := cindyEpochIntMillis(fallbackMs); ok {
+		return time.UnixMilli(ms).UTC(), ms
 	}
 	now := time.Now().UTC()
 	return now, now.UnixMilli()
@@ -195,9 +247,9 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 		}
 		items = append(items, it)
 	}
-	toSeq := len(items)
+	toSeq := len(msgs)
 	if beforeSeq != nil {
-		var filtered []proto.Item
+		filtered := make([]proto.Item, 0, len(items))
 		for _, it := range items {
 			if it.Seq < *beforeSeq {
 				filtered = append(filtered, it)
@@ -218,8 +270,17 @@ func (b *cindyBridge) sessionItems(ctx context.Context, cindyID string, limit in
 	}, nil
 }
 
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func unwrapCindyMessageContent(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := strings.TrimSpace(strings.TrimPrefix(raw, "\xef\xbb\xbf"))
 	if !strings.HasPrefix(s, "{") && !strings.HasPrefix(s, "[") {
 		return raw
 	}
@@ -229,7 +290,7 @@ func unwrapCindyMessageContent(raw string) string {
 		Content string `json:"content"`
 	}
 	if json.Unmarshal([]byte(s), &obj) == nil {
-		if v := agentutil.FirstNonEmpty(obj.Text, obj.Message, obj.Content); v != "" {
+		if v := firstNonEmptyString(obj.Text, obj.Message, obj.Content); v != "" {
 			return v
 		}
 	}
@@ -288,9 +349,11 @@ func readCindySQLiteMessages(ctx context.Context, dbPath, sessionID string) ([]c
 	}
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	q := fmt.Sprintf(`SELECT id, role, COALESCE(content, '') AS content, COALESCE(tool_use_id, '') AS toolUseId, `+
-		`COALESCE(created_at, 0) AS createdAt FROM messages `+
-		`WHERE session_id = '%s' AND rewind_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT 500`, sessionID)
+	q := fmt.Sprintf(`SELECT id, role, content, toolUseId, createdAt FROM (`+
+		`SELECT id, role, COALESCE(content, '') AS content, COALESCE(tool_use_id, '') AS toolUseId, `+
+		`COALESCE(created_at, 0) AS createdAt, rowid AS sortRow FROM messages `+
+		`WHERE session_id = '%s' AND rewind_at IS NULL ORDER BY COALESCE(created_at, 0) DESC, rowid DESC LIMIT 500`+
+		`) ORDER BY createdAt ASC, sortRow ASC`, sessionID)
 	out, err := exec.CommandContext(cctx, sqlite, "-readonly", "-bail", "-json", "-cmd", ".timeout 2000", dbPath, q).Output()
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
 		return nil, err
