@@ -53,10 +53,10 @@ test('findOfficialMarketInstallEntry falls back to unsigned error-free official 
   });
 });
 
-test('SettingsPage and KnowledgeWorkspacePage wire missing-extension install CTAs', () => {
+test('SettingsPage and KnowledgeWorkspacePage wire missing-extension install flows', () => {
   const settings = readFileSync(new URL('../entry/src/main/ets/components/SettingsPage.ets', import.meta.url), 'utf8');
-  assert.match(settings, /openCatalogForExtension/);
-  assert.match(settings, /connector\.missing\.install/);
+  assert.match(settings, /openMissingConnectorCatalogInPlace/);
+  assert.match(settings, /missingConnectorCatalogFor/);
   assert.match(settings, /findOfficialMarketInstallEntry/);
 
   const kb = readFileSync(new URL('../entry/src/main/ets/components/KnowledgeWorkspacePage.ets', import.meta.url), 'utf8');

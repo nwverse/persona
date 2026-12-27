@@ -192,6 +192,7 @@ export struct SettingsPage {
   @Event onDemo: () => void = () => {};
   @Event onExitDemo: () => void = () => {};
   @Local management: ManagementModel = new ManagementModel();
+  @Local missingConnectorCatalogFor: string = '';
   @Local extensionConfigFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local extensionSecretFieldsBindings: BoundRow<ManagementInput>[] = [];
   @Local authFieldsBindings: BoundRow<ManagementInput>[] = [];
@@ -333,6 +334,7 @@ export struct SettingsPage {
     const sessionTarget = owner.target(target);
     const current = (): boolean => this.mounted && this.active && this.page === page && this.model === owner && revision === this.machineRevision && owner.owns(generation, scope);
     this.management.setAdmission(current);
+    this.missingConnectorCatalogFor = '';
     const row = new ManagementRow(target.id, target.title, target.detail, target.data());
     if (page === 'channel_detail' && !this.channelAllowed(row.id) ||
         page === 'connector_detail' && !this.connectorAllowed(row.id)) {
@@ -340,6 +342,9 @@ export struct SettingsPage {
       this.management.channelDetail = {};
       this.management.error = '';
       this.management.loading = false;
+      if (page === 'connector_detail' && hasExtensionManagerFeature(owner.features)) {
+        await this.openMissingConnectorCatalogInPlace(owner, row.id, current);
+      }
       return;
     }
     await this.management.load(this.basePage(), owner, page==='model_purpose' ? target.id : ''); if (!current()) return;
@@ -354,6 +359,10 @@ export struct SettingsPage {
     }
     else if (page === 'connector_detail') {
       this.management.openConnector(row);
+      if (!this.selectedConnector() && hasExtensionManagerFeature(owner.features)) {
+        await this.openMissingConnectorCatalogInPlace(owner, row.id, current);
+        return;
+      }
       const norm = row.id.trim().toLowerCase();
       if (norm === 'mail' || norm.startsWith('mail:')) {
         void this.loadMailSettings(owner);
@@ -363,21 +372,7 @@ export struct SettingsPage {
     }
     else if (page === 'channel_detail') await this.management.openChannel(owner, row);
     else if (page === 'extension_catalog') {
-      const targetId = row.detail.trim();
-      await this.management.loadExtensionCatalog(owner, targetId);
-      if (current() && targetId) {
-        const match = findOfficialMarketInstallEntry(
-          this.management.catalogMarkets,
-          this.management.catalogRows.map((item: ManagementRow) => item.raw),
-          targetId
-        );
-        if (match) {
-          const matchedRow = this.management.catalogRows.find(
-            (item: ManagementRow) => item.id === match.id && Wire.text(item.raw, 'market') === match.market
-          );
-          if (matchedRow) this.previewCatalogRow(matchedRow);
-        }
-      }
+      await this.loadCatalogAndAutoPreview(owner, row.detail.trim(), current);
     }
     if (!current()) return;
     this.purposeIndex = Math.max(0, this.management.catalogPurposes.findIndex((item: Record<string, Object>) => Wire.text(item, 'id') === this.management.selectedId));
@@ -781,16 +776,29 @@ export struct SettingsPage {
       if (ok && this.management.selectedId === id) this.channelTargetDraft = '';
     });
   }
+  private async loadCatalogAndAutoPreview(owner: ClientModel, targetId: string, current: () => boolean): Promise<void> {
+    await this.management.loadExtensionCatalog(owner, targetId);
+    if (!current() || !targetId) return;
+    const match = findOfficialMarketInstallEntry(
+      this.management.catalogMarkets,
+      this.management.catalogRows.map((item: ManagementRow) => item.raw),
+      targetId
+    );
+    if (!match) return;
+    const matchedRow = this.management.catalogRows.find(
+      (item: ManagementRow) => item.id === match.id && Wire.text(item.raw, 'market') === match.market
+    );
+    if (matchedRow) this.previewCatalogRow(matchedRow);
+  }
+  private async openMissingConnectorCatalogInPlace(owner: ClientModel, extensionId: string, current: () => boolean): Promise<void> {
+    const targetId = extensionId.trim();
+    this.missingConnectorCatalogFor = targetId || 'catalog';
+    await this.management.load('extensions', owner, '');
+    if (!current()) return;
+    await this.loadCatalogAndAutoPreview(owner, targetId, current);
+  }
   private async openCatalog(): Promise<void> {
     this.openDetail('extension_catalog');
-  }
-  private openCatalogForExtension(extensionId: string): void {
-    const targetId = extensionId.trim();
-    if (!targetId) {
-      this.openDetail('extension_catalog');
-      return;
-    }
-    this.openDetail('extension_catalog', new ManagementRow('catalog', tr('extension_market'), targetId, Wire.payload([], [])));
   }
   private previewCatalogRow(row: ManagementRow): void {
     this.management.previewExtension(this.model, row).then((ok: boolean) => {
@@ -3412,13 +3420,6 @@ export struct SettingsPage {
               .fontColor($r('sys.color.font_secondary'))
               .width('100%')
               .id('connector.missing.hint')
-            if (hasExtensionManagerFeature(this.model.features)) {
-              Button(tr('install_from_extension_market'))
-                .attributeModifier(ButtonStyles.secondary)
-                .width('100%')
-                .onClick(() => this.openCatalogForExtension(this.management.selectedId))
-                .id('connector.missing.install')
-            }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
@@ -5234,7 +5235,7 @@ export struct SettingsPage {
       else if (this.page === 'schedules') this.schedulesPage()
       else if (this.page === 'triage') this.triagePage()
       else if (this.page === 'extension_detail') this.extensionDetailPage()
-      else if (this.page === 'connector_detail') this.connectorDetailPage()
+      else if (this.page === 'connector_detail') { if (this.missingConnectorCatalogFor) this.extensionCatalogPage(); else this.connectorDetailPage(); }
       else if (this.page === 'channel_detail') this.channelDetailPage()
       else if (this.page === 'extension_catalog') this.extensionCatalogPage()
       else if (this.page === 'extensions' || this.page === 'connectors') this.extensionConnectorPage(this.page)
