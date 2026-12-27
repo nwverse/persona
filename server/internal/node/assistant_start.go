@@ -227,16 +227,16 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
-			inboxRead, inboxDeny = n.inboxReadRules(), n.inboxSecretDenyRules()
+			inboxRead, inboxDeny = n.inboxReadRules(), n.inboxSecretDenyRules() // inbox_policy.go
 		} else if direct {
 			builtins = directBuiltinTools
 		}
-		extensions = n.assistantLark(context.Background()).MCPServers
+		extensions = n.assistantLark(context.Background()).MCPServers // assistant_mcp.go
 	} else {
 		builtins = roundBuiltinTools
 	}
 	return nodeassistant.BuildClaudeMCPFlags(n.bin, n.dir, id, cwd, legacyMCP, toolSet, inbox, mounts,
-		builtins, n.assistantTools(legacyMCP), extensions, inboxRead, inboxDeny, n.healthDenyRules(cwd))
+		builtins, n.assistantTools(legacyMCP), extensions, inboxRead, inboxDeny, n.healthDenyRules(cwd)) // healthdeny.go
 }
 
 func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShellBuiltins(goos, tools) }
