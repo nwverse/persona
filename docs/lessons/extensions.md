@@ -56,6 +56,12 @@
   root. Keep absent checksums distinct from a positive match. A shared
   file identity can survive a path change.
 
+- A Nextcloud note can fit the 30,000-byte file limit but exceed the
+  connector card's 16,000-character display (#45329). Count the destination
+  and localized instructions too. Verify that the exact displayed portions
+  reconstruct the original text, including final whitespace. Intermediate
+  approvals must not upload anything or store draft text in a receipt.
+
 - Count recurring documents by the stored date, preserving the written
   calendar day of older offset timestamps (#45084). Rebuild every page
   request from the original filters and verify the returned fields.
@@ -226,6 +232,12 @@
   reverse of XML nesting. Close captures by owning depth and check both
   excerpts against unrelated later text. Keep field marker stacks separate
   across notes, comments and nested text boxes.
+
+- A Word paragraph may keep its text across a change in run boundaries
+  (#45335). Join its runs before matching and number empty paragraphs
+  before excluding them. A tab stop in paragraph properties is not a
+  text tab. Test repeated paragraphs with a small alignment budget and
+  expose unpaired ranges when there is no reliable anchor.
 
 - Turning off Word revision tracking leaves old edit markup in the file
   (#44956). Check the setting and the stored elements separately. Count
