@@ -395,9 +395,8 @@ func (c *Component) Resolve(ctx context.Context, machine, session string, in ass
 						return out, newAPIError(http.StatusConflict, "fork_already_adopted", errors.New("the candidate was already adopted"))
 					}
 				}
-			} else {
-				c.releaseResolution(cctx, *claimed, token)
 			}
+			// Keep the claim held once the worktree is removed so a failed persist cannot expose destroyed work to adoption.
 			return out, err
 		}
 		out.Fork = *saved
@@ -427,9 +426,8 @@ func (c *Component) discardSibling(ctx context.Context, sib assistantwire.Checkp
 			if fresh, lookupErr := c.lookupFork(ctx, string(claimed.ID)); lookupErr == nil && fresh != nil && fresh.State == assistantwire.CheckpointForkDiscarded {
 				return *fresh, true
 			}
-		} else {
-			c.releaseResolution(ctx, *claimed, token)
 		}
+		// Keep the claim held once the sibling worktree is removed so destroyed work stays unadoptable.
 		c.host.Logf("checkpoint fork: mark sibling %s discarded: %v", shortID(string(claimed.ID)), err)
 		return assistantwire.CheckpointFork{}, false
 	}
