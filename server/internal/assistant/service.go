@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/checkpointfork"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
@@ -315,6 +316,7 @@ type Service struct {
 		outboundCompose  atomic.Pointer[outboundcomposeadapt.Component]
 		meetingSession   atomic.Pointer[meetingsessionapp.Service]
 		recordingRuntime *meetingbook.RecordingRuntime
+		checkpointFork   *checkpointfork.Component // one for the routes and the tool (session_checkpoints.go)
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
@@ -1653,7 +1655,7 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 
 // callerRecordsNotification reports card sources whose pushResult caller writes its own richer notification record.
 func callerRecordsNotification(src string) bool {
-	return slices.Contains([]string{cardKBHistory, cardKBOutage, cardStaleTodoOwner, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry, cardOwnerAccepted}, src)
+	return slices.Contains([]string{cardKBHistory, cardKBOutage, cardHealthClaim, cardStaleTodoOwner, cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry, cardOwnerAccepted}, src)
 }
 
 // event tells the apps what changed (ws.broadcast: the hub sends ev to them as it is).

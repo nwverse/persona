@@ -30,6 +30,7 @@ type speakingSpan struct {
 type heldSentence struct {
 	liveSegment
 	exact bool
+	run   *LiveTranscriber // whose it is
 }
 
 // lockSentences keeps recording id's sentences, and what decides about them, in
@@ -81,6 +82,13 @@ func (s *Service) Speaking(ctx context.Context, id string, by any, on bool, at f
 	sp.by = by
 }
 
+// joinTimeline adds t, told by a capture's own connection, to recording id's.
+func (s *Service) joinTimeline(ctx context.Context, id string, t docwriter.MeetingTimeline) {
+	if s.docs != nil {
+		_ = s.docs.MergeTranscriptionTimeline(context.WithoutCancel(ctx), id, &t) // a bot tells it once
+	}
+}
+
 // SpeakerGone is told that the connection by is over: the end of a span it told
 // of may now come with an upload.
 func (s *Service) SpeakerGone(id string, by any) {
@@ -126,13 +134,13 @@ func (s *Service) assumeClosed(id string, sp *speakingSpan, to float64) {
 // takeSentence stores one sentence of the hub's and tells the listeners, or has
 // it wait while it may be the echo of what Persona is saying. What comes after a
 // waiting one waits too.
-func (s *Service) takeSentence(id string, sg liveSegment, exact bool) {
+func (s *Service) takeSentence(id string, h heldSentence) {
 	defer s.lockSentences(id)()
-	h, sp := heldSentence{sg, exact}, s.openSpan(id)
+	sp := s.openSpan(id)
 	switch {
 	case sp != nil && sp.assumed:
-		s.storeSentence(id, h, sp.until(sg.End))
-	case sp != nil && (len(sp.held) > 0 || echo.Held(sg.End, sp.from)):
+		s.storeSentence(id, h, sp.until(h.End))
+	case sp != nil && (len(sp.held) > 0 || echo.Held(h.End, sp.from)):
 		sp.held = append(sp.held, h)
 	default:
 		s.storeSentence(id, h)

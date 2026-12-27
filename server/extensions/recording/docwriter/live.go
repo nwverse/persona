@@ -581,7 +581,7 @@ func (s *Service) LiveAppend(ctx context.Context, id string, from int, segs []Li
 		}
 		if isLiveCASConflict(err) || kbdoc.ErrorCodeOf(err) == kbdoc.CodeUnavailable {
 			if ae := kbport.AsError(err); ae != nil {
-				if ae.Code() == "kb_read_only" || strings.Contains(strings.ToLower(ae.Error()), "read-only") {
+				if ae.Code() == kbport.CodeReadOnly {
 					return Live{}, ErrReadOnly
 				}
 				// The host rejects a trimmed/deleted recording with a domain
@@ -601,10 +601,11 @@ func (s *Service) LiveAppend(ctx context.Context, id string, from int, segs []Li
 // joins the hub's own transcript and, unless the phone's text filled its time,
 // the end of the live log; at is its position there, -1 without one. The hub's
 // sentences are back with it: back says that this ended a standing problem or
-// the fallback. exact says the sentence carries the service's own times. One said
-// while the role was off, and Persona's echo by the timeline or the spans
-// assumed, join only the hub's transcript, the echo with its mark.
-func (s *Service) AppendHubLive(ctx context.Context, id string, sg LiveSegment, exact bool, assumed ...SpokenSpan) (l Live, at int, back bool, err error) {
+// the fallback, which a late one, of a service no longer chosen, never does.
+// exact says the sentence carries the service's own times. One said while the
+// role was off, and Persona's echo by the timeline or the spans assumed, join
+// only the hub's transcript, the echo with its mark.
+func (s *Service) AppendHubLive(ctx context.Context, id string, sg LiveSegment, exact, late bool, assumed ...SpokenSpan) (l Live, at int, back bool, err error) {
 	did, err := domainID(id)
 	if err != nil {
 		return Live{}, -1, false, ErrNotFound
@@ -646,7 +647,7 @@ func (s *Service) AppendHubLive(ctx context.Context, id string, sg LiveSegment, 
 	if err = errors.Join(hubErr, err); err != nil {
 		return l, at, false, err
 	}
-	if t.hub() && (t.Fallback || t.Problem != "") {
+	if !late && t.hub() && (t.Fallback || t.Problem != "") {
 		err = s.UpdateTranscription(ctx, id, func(t *transcriptionInfo) (bool, error) {
 			back = t.Fallback || t.Problem != ""
 			t.Fallback, t.Problem = false, ""
@@ -809,6 +810,20 @@ func (s *Service) FillLiveFromDevice(ctx context.Context, id string) (l Live, ad
 		added = len(l.Segments) - at
 	}
 	return l, added, err
+}
+
+// FallbackTo is how far the phone's text of recording id reaches; on says that it
+// is what fills the live log now.
+func (s *Service) FallbackTo(ctx context.Context, id string) (to float64, on bool, err error) {
+	st, err := s.ReadRecordingState(ctx, id)
+	if err != nil || st.Transcription == nil || !st.Transcription.Fallback {
+		return 0, false, err
+	}
+	segs, err := s.ReadSegments(ctx, id)
+	for _, sg := range segs {
+		to = max(to, sg.End)
+	}
+	return to, true, err
 }
 
 // RoleAt is recording id's role at recording second at.

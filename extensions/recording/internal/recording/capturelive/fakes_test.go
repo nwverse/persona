@@ -355,19 +355,21 @@ func (d *fakeDocs) UpdateLive(_ context.Context, id string, fn func(*docwriter.L
 	return l, nil
 }
 
-func (d *fakeDocs) AppendHubLive(ctx context.Context, id string, sg docwriter.LiveSegment, _ bool, _ ...docwriter.SpokenSpan) (docwriter.Live, int, bool, error) {
+func (d *fakeDocs) AppendHubLive(ctx context.Context, id string, sg docwriter.LiveSegment, _, late bool, _ ...docwriter.SpokenSpan) (docwriter.Live, int, bool, error) {
 	l, err := d.UpdateLive(ctx, id, func(l *docwriter.Live) (bool, error) {
 		l.Segments = append(l.Segments, sg)
 		return true, nil
 	})
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	back := err == nil && (d.fallback || d.problem != "")
+	back := err == nil && !late && (d.fallback || d.problem != "")
 	if back {
 		d.fallback, d.problem = false, ""
 	}
 	return l, len(l.Segments) - 1, back, err
 }
+
+func (d *fakeDocs) FallbackTo(context.Context, string) (float64, bool, error) { return 0, false, nil }
 
 func (d *fakeDocs) RoleAt(context.Context, string, float64) (string, error) { return "listener", nil }
 
@@ -433,6 +435,7 @@ func (t *fakeTranscriber) Dial(context.Context) (TranscriptionSession, error) {
 
 // scriptedSession replays queued frames and records sent audio.
 type scriptedSession struct {
+	heard     chan struct{} // when set, Read says nothing until the first audio came, as a recognizer does
 	mu        sync.Mutex
 	frames    []wire.TranscriptionFrame
 	idx       int
@@ -452,10 +455,20 @@ func (s *scriptedSession) SendAudio(_ context.Context, pcm []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sentAudio = append(s.sentAudio, append([]byte(nil), pcm...))
+	if s.heard != nil && len(s.sentAudio) == 1 {
+		close(s.heard)
+	}
 	return nil
 }
 
-func (s *scriptedSession) Read(_ context.Context) (wire.TranscriptionFrame, error) {
+func (s *scriptedSession) Read(ctx context.Context) (wire.TranscriptionFrame, error) {
+	if s.heard != nil {
+		select {
+		case <-s.heard:
+		case <-ctx.Done():
+			return wire.TranscriptionFrame{}, ctx.Err()
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.idx >= len(s.frames) {
