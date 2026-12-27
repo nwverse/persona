@@ -68,6 +68,12 @@
   a missing interior hour and a repeated local hour with two offsets.
   Recheck elapsed time on a cache hit.
 
+- The driest opening at one stop can prevent every feasible arrival at
+  the next (#45300). Retain the best prefix for each possible arrival,
+  check transfers on the absolute timeline and preserve both local
+  calendar dates. Compare short trips with full enumeration. A failed
+  city must not vanish when a later weather read succeeds.
+
 - An album cursor can repeat an asset while the album size stays constant
   (#44989). Count unique IDs, reject conflicting repeats, and separate
   visible dates from missing timestamps and excluded assets. Test a clock
@@ -131,6 +137,12 @@
   under the save lock and clear outstanding tickets after a change.
   A pause followed by a resume can restore the same revision.
 
+- An edit in the original Study page can retire an Assistant approval
+  (#45307). Invalidate after the common save succeeds and before replacing
+  the old state. Check both sides of a topic move and a removed grade at
+  the review history limit. Reversing the edit must never revive the
+  original approval, while a failed write must keep it available.
+
 - A quoted Study answer can span lines (#45116). Keep record numbers separate
   from source lines. If a later answer disagrees with the first one, block every
   copy of that question. Recheck the selection under the save lock and validate
@@ -168,10 +180,22 @@
   external decimal receipt separately from internal thousandths and reject
   ambiguous amounts before reading an earlier request receipt.
 
+- For a partial shopping delivery, keep the original pending record
+  for the outstanding amount and record the actual receipt separately
+  (#45288). Aggregate received quantities before replacing expired stock.
+  Check two deliveries against one pending ID and replay the first
+  request after a restart. The remainder must not be stocked twice.
+
 - A household preview copied through JSON loses the typed relation slices
   until `Base.Check` restores them (#42513). Check the copy before simulating
   a write. Test the same approval against a reopened store. A pending purchase
   can reduce the shopping gap without increasing the stock available to cook.
+
+- A checked Memos item can contain unfinished descendants (#45294).
+  Walk the Markdown tree and retain the nearest checkbox ancestor through
+  ordinary list items. Count descendants bottom up. A quoted example or
+  fenced sample must not appear as a task. Keep note paging separate
+  from result paging and reject a changed owner or repeated note.
 
 - A Markdown heading can be part of the current slide when a deck has
   explicit separators (#45159). Use the renderer's split for the speaker
@@ -252,6 +276,19 @@
   each one separately. A repeated local minute can have two valid UTC
   starts for the same date. Validate the full set of chosen instants
   before writing any events and reject two choices for one date.
+
+- A published free/busy range can be shorter than the dates someone
+  wants to check (#45279). Count the union of publication windows
+  separately from the time occupied. A local calendar day can differ
+  from 24 elapsed hours. Never return a truncated participant after the
+  merged interval count exceeds the planner limit.
+
+- An all-day event has a date, even if that date has no midnight
+  (#45313). Intersect each date with the intervals over which its UTC
+  offset applies. Check both midnights of a repeated hour, a skipped
+  date and a rollback into yesterday. Gap joining must stay inside the
+  selected dates. Keep exact busy intervals separate from the compacted
+  list when calculating daily totals.
 
 - A trip plan just outside a search date can still consume transfer time (#45124).
   Apply the connection allowance on the timeline before clipping to local hours.
