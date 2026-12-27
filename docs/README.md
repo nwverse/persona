@@ -405,7 +405,7 @@ Check the [rolling-upgrade contract](protocol/rolling-upgrade-compatibility.md) 
 - [`docs/operations/hub-backup.md`](operations/hub-backup.md) Scheduled backups
 - [`docs/operations/upgrade.md`](operations/upgrade.md) In-place upgrades
 - [`docs/operations/hub-restart.md`](operations/hub-restart.md) Seamless hub restart
-- [`docs/operations/hub-update.md`](operations/hub-update.md) Hub releases and automatic updates · [Confirmation](../server/internal/hub/selfupdate.go) · [Ordinary rollback tests](../server/internal/hub/selfupdate_test.go)
+- [`docs/operations/hub-update.md`](operations/hub-update.md) Hub releases and automatic updates · [Update logic](../server/internal/hub/updateprogram/) · [Ordinary confirmation and rollback tests](../server/internal/hub/selfupdate_test.go)
 - [`docs/operations/node-update.md`](operations/node-update.md) Update a node through Persona Link
 - [`docs/operations/n1-compatibility.md`](operations/n1-compatibility.md) N-1 compatibility gates
 - [`docs/operations/rename.md`](operations/rename.md) Naming and registered identities
