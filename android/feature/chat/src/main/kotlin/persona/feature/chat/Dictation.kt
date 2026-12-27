@@ -60,16 +60,16 @@ fun rememberDictation(onHeard: (String) -> Unit, onError: (String) -> Unit, prom
     // A phone without a recognizer dictates in the app too once the hub can; a recording then outlives a lost connection.
     var hubSeen by remember { mutableStateOf(false) }
     if (hubAvailable && !hubSeen) SideEffect { hubSeen = true }
-    if (inApp || hubAvailable || hubSeen) {
-        val control = rememberInAppDictation(hub.takeIf { hubAvailable }, inApp, onDevice, intent, heard, failed)
-        if (inApp || hubAvailable || control.active) return control
-    }
-    return rememberActivityDictation(intent, heard, failed)
+    val session = if (inApp || hubAvailable || hubSeen)
+        rememberDictationSession(hub.takeIf { hubAvailable }, inApp, onDevice, intent, heard, failed) else null
+    val inPage = session?.takeIf { inApp || hubAvailable || it.active }
+    val activity = if (inPage == null) rememberDictationActivity(intent, heard, failed) ?: return null else null
+    return remember(inPage, activity) { DictationControl(inPage) { activity?.invoke() } }
 }
 
 /** The voice-input activity of a phone without a recognizer; null when it has none either. */
 @Composable
-private fun rememberActivityDictation(intent: Intent, onHeard: (String) -> Unit, onError: (String) -> Unit): DictationControl? {
+private fun rememberDictationActivity(intent: Intent, onHeard: (String) -> Unit, onError: (String) -> Unit): (() -> Unit)? {
     val context = LocalContext.current
     val resources = LocalResources.current
     val heard by rememberUpdatedState(onHeard)
@@ -79,16 +79,16 @@ private fun rememberActivityDictation(intent: Intent, onHeard: (String) -> Unit,
         if (result.resultCode == Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             ?.firstOrNull()?.trim()?.takeIf(String::isNotEmpty)?.let(heard)
     }
-    return remember(launcher, intent) { DictationControl(null) {
-        runCatching { launcher.launch(intent) }.onFailure { failed(resources.getString(R.string.chat_dictation_unavailable)) }
-    } }
+    return remember(launcher, intent) {
+        { val _ = runCatching { launcher.launch(intent) }.onFailure { failed(resources.getString(R.string.chat_dictation_unavailable)) } }
+    }
 }
 
 /** Dictation inside the composer, by [hub] when it is there, else by the phone's recognizer when it has one ([inApp]). */
 @Composable
-private fun rememberInAppDictation(
+private fun rememberDictationSession(
     hub: HubDictation?, inApp: Boolean, onDevice: Boolean, intent: Intent, onHeard: (String) -> Unit, onError: (String) -> Unit,
-): DictationControl {
+): DictationSession {
     val context = LocalContext.current
     val resources = LocalResources.current
     val heard by rememberUpdatedState(onHeard)
@@ -120,7 +120,7 @@ private fun rememberInAppDictation(
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); leave() }
     }
-    return remember(session) { DictationControl(session) {} }
+    return session
 }
 
 @Composable
