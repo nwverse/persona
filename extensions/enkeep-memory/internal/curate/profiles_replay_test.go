@@ -41,12 +41,13 @@ func TestProfileReplayReadout(t *testing.T) {
 		if shown >= n {
 			break
 		}
-		card := c.PersonCard(sm.Person, today)
-		if cardAsOf(card) == "" {
+		sc := c.sealedPersonCard(sm.Person, today)
+		card := sc.card
+		if card == nil || cardAsOf(card) == "" {
 			continue
 		}
 		shown++
-		p, fs := c.cardProfile(card, inferred)
+		p, fs := c.cardProfile(sc, inferred)
 		folded := map[string]int{}
 		for sec, ls := range card.Parts {
 			for _, l := range ls {

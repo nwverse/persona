@@ -129,6 +129,7 @@ func TestEightHotWireRanksStayAboveGuardrail(t *testing.T) {
 		Text:   "Confirm the synthetic gauge reading before recording a batch",
 		Status: entry.LedgerStatusActive, Origin: "seed_confirmed", ConfirmedBy: "seed",
 		GuardrailExempt: true, PermissionPolarity: entry.PermissionRestrictOrVerify,
+		CoveredIDs:     seedDormantWorkBacking(st, "w-src-wire-guard"),
 		LastEvidenceAt: day,
 	}}}}
 	res, _, err := HubPageWith(st, nil, extras, Params{

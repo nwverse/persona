@@ -36,7 +36,7 @@ func ContractViolations(st *store.State, s *State, from, to string, cards int) [
 
 	if s != nil {
 		for _, p := range s.Sorted(func(p *Pattern) bool {
-			return p.IsContract() && p.Used() && len(p.Categories) == 0 && p.OriginSpace == ""
+			return p.IsContract() && p.Used() && len(p.Categories) == 0 && p.OriginSpace == "" && !privateInState(st, p)
 		}) {
 			ids := union(p.EvidenceIDs, p.CoveredIDs...)
 			for _, id := range ids {
@@ -63,7 +63,8 @@ func ContractViolations(st *store.State, s *State, from, to string, cards int) [
 	// Include unabsorbed live Fast-Path hot-slot entries in [from, to] so recent corrections before the next weekly
 	// L1 sync are still counted.
 	for _, e := range st.Entries {
-		if e == nil || !e.Live() || absorbed[e.ID] || len(e.Cats()) > 0 || e.OriginSpace != "" {
+		if e == nil || !e.Live() || absorbed[e.ID] || len(e.Cats()) > 0 || e.OriginSpace != "" ||
+			entry.ClassifyEntryInMap(st.Entries, e, st.DomainRelabelVer()) != entry.PrivacyWorkOrGeneral {
 			continue
 		}
 		hotDay := entry.FastHotDay(e)

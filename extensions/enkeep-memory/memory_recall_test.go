@@ -224,6 +224,10 @@ func TestBuildRecallIndexFromInputs_MultiSourceAndPrivacyWalls(t *testing.T) {
 				ActiveDays: []string{"2026-12-10", "2026-12-14"}, Count: 2,
 				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 			},
+			"w-src-multi": {
+				ID: "w-src-multi", Facet: entry.Interaction, Status: entry.Dormant, Domain: "work",
+				Text: "Synthetic work backing entry for multi-source sidecar fixtures.",
+			},
 		},
 		Contacts: map[string]*entry.Contact{
 			"person:jordan": {
@@ -255,6 +259,7 @@ func TestBuildRecallIndexFromInputs_MultiSourceAndPrivacyWalls(t *testing.T) {
 				Lifecycle: overview.Core, Dimension: "decision",
 				Text:         "Evaluate engineering and product proposals by concrete ROI; avoid over-engineered multi-platform builds.",
 				Subjects:     []string{"roi", "architecture"},
+				EvidenceIDs:  []string{"w-src-multi"},
 				SourcesCount: 4, ScenesCount: 3, LastEvidence: "2026-12-20",
 			},
 			"ov-health-drop": {
@@ -272,8 +277,9 @@ func TestBuildRecallIndexFromInputs_MultiSourceAndPrivacyWalls(t *testing.T) {
 			pt.Sections[i].Claims = []portrait.PortraitClaim{
 				{
 					ID: "cl-think-1", Dimension: entry.PortraitDimThinkingDecision,
-					Status: entry.PortraitStatusConfirmed,
-					Text:   "Dislikes abstract preaching and grand narratives; prefers direct problem-focused reasoning.",
+					Status:      entry.PortraitStatusConfirmed,
+					Text:        "Dislikes abstract preaching and grand narratives; prefers direct problem-focused reasoning.",
+					EvidenceIDs: []string{"w-src-multi"},
 				},
 				{
 					ID: "cl-think-proposed", Dimension: entry.PortraitDimThinkingDecision,
@@ -308,6 +314,7 @@ func TestBuildRecallIndexFromInputs_MultiSourceAndPrivacyWalls(t *testing.T) {
 				Status: ledger.StatusHard, ConfirmedBy: "user",
 				Text:          "Keep runtime limits configurable instead of hardcoding magic caps.",
 				Subjects:      []string{"config", "hardcode"},
+				EvidenceIDs:   []string{"w-src-multi"},
 				EvidenceCount: 3, LastEvidenceAt: "2026-12-20",
 			},
 		},
@@ -341,15 +348,21 @@ func TestBuildRecallIndexFromInputs_MultiSourceAndPrivacyWalls(t *testing.T) {
 		State: st, Overview: ov, Portrait: pt, Ledger: led, Stances: stanceViews,
 	}, opts)
 
-	// Verify forbidden items never entered the index.
+	// Verify unverified/inferred items never entered the index, while health sidecars
+	// are retained with Domain=health (gated at query time by caller_scene).
 	forbidden := map[string]bool{
-		"p-inferred-drop": true, "graph:a-health-drop": true, "ov:ov-health-drop": true,
-		"pt:cl-think-proposed": true, "pt:cl-health-drop": true,
-		"st:st-unverified": true, "st:st-health": true,
+		"p-inferred-drop": true, "pt:cl-think-proposed": true, "st:st-unverified": true,
+	}
+	healthSidecars := map[string]bool{
+		"graph:a-health-drop": true, "ov:ov-health-drop": true,
+		"pt:cl-health-drop": true, "st:st-health": true,
 	}
 	for _, it := range idx.Items() {
-		if forbidden[it.ID] || it.Domain == memsrc.WireDomainHealth {
+		if forbidden[it.ID] {
 			t.Fatalf("forbidden item entered unified recall index: %+v", it)
+		}
+		if healthSidecars[it.ID] && it.Domain != memsrc.WireDomainHealth {
+			t.Fatalf("health sidecar indexed with non-health domain: %+v", it)
 		}
 	}
 
@@ -1294,8 +1307,15 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 				in := ic.build()
 				idx := BuildRecallIndexFromInputs(in, opts)
 				if (!ic.allowWork && !ic.allowPriv) || (!lifeOn && !ic.allowWork && ic.allowPriv) {
-					if hasID(idx.Items(), ic.targetID) {
-						t.Fatalf("%s: blocked item %s must not enter hot index", modeName, ic.targetID)
+					if !lifeOn && hasID(idx.Items(), ic.targetID) {
+						t.Fatalf("%s: private/health item %s must not enter hot index while recallAllowLifeDomain=false", modeName, ic.targetID)
+					}
+					if lifeOn && !ic.allowWork && !ic.allowPriv {
+						for _, it := range idx.Items() {
+							if it.ID == ic.targetID && it.Domain != memsrc.WireDomainHealth {
+								t.Fatalf("%s: health item %s indexed with non-health domain %q", modeName, ic.targetID, it.Domain)
+							}
+						}
 					}
 					if cat := idx.Catalog(); cat.ProjectCount != 0 {
 						t.Fatalf("%s: blocked item %s leaked into catalog projects: %+v", modeName, ic.targetID, cat)
@@ -1307,7 +1327,7 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 						ItemIDs:             []string{ic.targetID},
 					}
 					if ex, _ := QueryLiveRecallCandidatesFromInputs(in, missReq, opts); hasID(ex, ic.targetID) {
-						t.Fatalf("%s: blocked item %s leaked via explicit miss_retry ID lookup", modeName, ic.targetID)
+						t.Fatalf("%s: blocked item %s leaked via legacy explicit miss_retry ID lookup", modeName, ic.targetID)
 					}
 				}
 				for _, rc := range reqSpecs {
@@ -1434,7 +1454,7 @@ func TestReviewR1_Regressions_StanceLayerAndExpiredGraph(t *testing.T) {
 		Graph: g,
 	}
 	excluded := excludedContactRefs(st)
-	srcs := recallSourcesFromContactsAndGraph(st, buildRecallEntityNameLookup(st, excluded), excluded, nil)
+	srcs := recallSourcesFromContactsAndGraph(st, buildRecallEntityNameLookup(st, excluded), excluded, nil, true)
 	if len(srcs) != 1 || srcs[0].ID != "graph:a-active" {
 		t.Fatalf("expected only active non-expired non-removed graph relation, got %+v", srcs)
 	}
@@ -1738,22 +1758,19 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 	opts.NowDay = "2026-12-25"
 	opts.IncludesSidecars = true
 
-	// Baseline with life switch on: life entries & counts are present, health is still blocked.
+	// Baseline with life switch on: standing catalog MUST still exclude life/health
+	// buckets and counts before synthesis (life/health are on-demand only, never standing).
 	restoreOn := memsrc.SetRecallAllowLifeDomainForTest(true)
 	idxOn := BuildRecallIndexFromInputs(in, opts)
 	restoreOn()
 	catOn := idxOn.Catalog()
-	if catOn.KeyPeopleCount != 1 || catOn.VerifiedStance != 4 || catOn.PortraitDims != 2 {
-		t.Fatalf("life_on baseline unexpected catalog counts: %+v", catOn)
+	if catOn.KeyPeopleCount != 0 || catOn.VerifiedStance != 2 || catOn.PortraitDims != 1 {
+		t.Fatalf("life_on standing catalog leaked life/health counts: %+v", catOn)
 	}
-	var hasPersonalBucket bool
 	for _, b := range catOn.WorkflowBuckets {
 		if b.Name == "personal-affair" {
-			hasPersonalBucket = true
+			t.Fatalf("life_on standing catalog leaked personal-affair bucket: %+v", catOn.WorkflowBuckets)
 		}
-	}
-	if !hasPersonalBucket {
-		t.Fatalf("life_on baseline missing personal-affair bucket: %+v", catOn.WorkflowBuckets)
 	}
 
 	// Switch off: life items do not enter hot index, and life labels/counts vanish from catalog.

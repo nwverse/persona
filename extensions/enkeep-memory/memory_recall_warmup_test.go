@@ -831,10 +831,40 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 		t.Fatalf("expected exactly 1 memory.changed(recall_index_ready) after initial build, got count=%d reason=%q", afterFirst, firstReason)
 	}
 
-	// Step 3: Re-read on the same snapshot without invalidating local caches -> recall:catalog must appear.
+	// Step 3: Re-read on the same snapshot without invalidating local caches:
+	// e-standing-1 remains standing; recall:catalog must NOT enter standing or work_space,
+	// and MUST appear on demand in owner_main (proving the cache did not serve a stale catalog-less page).
 	warmIDs := readStandingIDs()
-	if !warmIDs["e-standing-1"] || !warmIDs[memsrc.RecallCatalogID] {
-		t.Fatalf("warm memory.entries must contain both e-standing-1 and %s (cache must not serve stale catalog-less page), got %v", memsrc.RecallCatalogID, warmIDs)
+	if !warmIDs["e-standing-1"] {
+		t.Fatalf("warm memory.entries missing e-standing-1, got %v", warmIDs)
+	}
+	if warmIDs[memsrc.RecallCatalogID] {
+		t.Fatalf("warm memory.entries must not mark %s as standing, got %v", memsrc.RecallCatalogID, warmIDs)
+	}
+	wsRes, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral})
+	if err != nil {
+		t.Fatalf("memoryPage(work_space): %v", err)
+	}
+	for _, e := range wsRes.Entries {
+		if e.ID == memsrc.RecallCatalogID {
+			t.Fatalf("warm work_space memory.entries must not contain %s: %+v", memsrc.RecallCatalogID, e)
+		}
+	}
+	ownerRes, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 200, CallerScene: entry.SceneOwnerMain, Domain: memsrc.WireDomainGeneral})
+	if err != nil {
+		t.Fatalf("memoryPage(owner_main): %v", err)
+	}
+	var sawOwnerCatalog bool
+	for _, e := range ownerRes.Entries {
+		if e.ID == memsrc.RecallCatalogID {
+			if e.Standing {
+				t.Fatalf("owner_main %s must have Standing=false: %+v", memsrc.RecallCatalogID, e)
+			}
+			sawOwnerCatalog = true
+		}
+	}
+	if !sawOwnerCatalog {
+		t.Fatalf("warm owner_main memory.entries must contain %s (cache must not serve stale catalog-less page)", memsrc.RecallCatalogID)
 	}
 
 	// Step 4a: Publish a change that does NOT alter catalog buckets (ordinary

@@ -215,6 +215,14 @@ func TestSingleCanonicalCarrierAndCrossSourceStandingDedup(t *testing.T) {
 		},
 	}
 
+	for i := range ledgerItems {
+		if len(ledgerItems[i].CoveredIDs) == 0 {
+			evID := fmt.Sprintf("w-src-dedup-%02d", i)
+			st.Entries[evID] = &entry.Entry{ID: evID, Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"}
+			ledgerItems[i].CoveredIDs = []string{evID}
+		}
+	}
+
 	// Backing L0 entries for low-similarity guardrail twins sharing an L0 text fingerprint
 	// (when the original lg-* is retired/absent from active ledger).
 	t1CanonicalL0Text := "Never infer lasting culinary dislikes from a brief afternoon tea remark"
@@ -637,6 +645,28 @@ func TestStandingSixFacetBalanceAndDeterministicGates(t *testing.T) {
 		})
 	}
 
+	for i := range ledgerItems {
+		if len(ledgerItems[i].CoveredIDs) == 0 {
+			evID := fmt.Sprintf("w-src-gate-lr-%02d", i)
+			ledgerItems[i].CoveredIDs = []string{evID}
+		}
+		for _, eid := range ledgerItems[i].CoveredIDs {
+			if st.Entries[eid] == nil {
+				st.Entries[eid] = &entry.Entry{ID: eid, Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"}
+			}
+		}
+	}
+	for _, cl := range portraitClaims {
+		if sensIDs[cl.ID] || entry.IsSensitivePortraitDim(cl.Dimension) {
+			continue
+		}
+		for _, eid := range entry.PortraitBackingIDs(cl.EvidenceIDs, cl.ID, cl.LedgerRef) {
+			if st.Entries[eid] == nil {
+				st.Entries[eid] = &entry.Entry{ID: eid, Facet: entry.Persona, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"}
+			}
+		}
+	}
+
 	extras := []Extra{
 		{LedgerItems: ledgerItems},
 		{Portrait: &entry.PortraitExportView{GeneratedAt: asOf, Claims: portraitClaims}},
@@ -719,12 +749,14 @@ func TestStandingSixFacetBalanceAndDeterministicGates(t *testing.T) {
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	for _, dim := range wantDims {
 		if coveredGeneralDims[dim] == 0 {
 			t.Errorf("check 5 failed: general portrait dimension %q missing from standing [画] (got %v)", dim, coveredGeneralDims)
 		}
+	}
+	if coveredGeneralDims[entry.PortraitDimNonWorkInterests] != 0 {
+		t.Errorf("check 5 failed: non_work_interests must NEVER enter standing [画], got %v", coveredGeneralDims)
 	}
 
 	// Check 6: Confirmed hard rules 0 loss.
@@ -741,7 +773,9 @@ func TestPortraitOverviewAndGeneralDimLightweightCardSplitting(t *testing.T) {
 	t.Cleanup(ClearPagePoolCache)
 
 	const asOf = "2026-12-15"
-	st := &store.State{Entries: map[string]*entry.Entry{}}
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"w-src-split": {ID: "w-src-split", Facet: entry.Persona, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"},
+	}}
 
 	longBio := strings.Join([]string{
 		"Maintains a neighborhood heirloom seed library and teaches weekend sourdough workshops at the sunlit community kitchen.",
@@ -763,7 +797,6 @@ func TestPortraitOverviewAndGeneralDimLightweightCardSplitting(t *testing.T) {
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	for _, dim := range generalDims {
 		for i := 1; i <= 10; i++ {
@@ -775,6 +808,7 @@ func TestPortraitOverviewAndGeneralDimLightweightCardSplitting(t *testing.T) {
 				Status:          entry.PortraitStatusConfirmed,
 				SourceKind:      "multi_scene",
 				GuardrailExempt: dim == entry.PortraitDimGuardrails,
+				EvidenceIDs:     []string{"w-src-split"},
 				Subjects:        []string{topic, "notebook"},
 				UpdatedAt:       asOf,
 			})
@@ -1019,15 +1053,21 @@ func TestDualTrackNamespaceSpaceAndPersonaTypeSubjects(t *testing.T) {
 		t.Errorf("workWorld subjects %v missing track:work or scope:project:orchard-app", s)
 	}
 
-	// Verify profile:* emits track:portrait through HubPageWith.
+	// Verify profile:* emits track:portrait through HubPageWith (using a general work/persona point
+	// so pre-synthesis life/health filtering keeps it eligible).
+	workPersona := &entry.Entry{
+		ID: "work-persona", Facet: entry.Persona, Status: entry.Stable, Domain: entry.Work,
+		Text: "Writes architecture RFCs before implementation.", Last: "2026-12-15",
+	}
+	st.Entries[workPersona.ID] = workPersona
 	profSum := &profile.Summary{
 		SourceCount: 1,
 		DataThrough: "2026-12-15",
-		Overview:    "Runs a neighborhood seed library and weekend sourdough workshop.",
+		Overview:    "Writes architecture RFCs before implementation.",
 		Sections: []profile.Section{{
 			Facet:   entry.Persona,
-			Summary: "Tends heirloom herbs and restores vintage reading room books.",
-			Points:  []profile.Point{{ID: lifeInterests.ID, Text: "Tends heirloom herbs."}},
+			Summary: "Writes architecture RFCs before implementation.",
+			Points:  []profile.Point{{ID: workPersona.ID, Text: workPersona.Text}},
 		}},
 	}
 	res, _, err := HubPageWith(st, profSum, nil, Params{Contribution: "memory", Limit: MaxLimit, AsOfDay: "2026-12-15"})
@@ -1360,7 +1400,12 @@ func TestStandingConsolidationUserEditedPortraitOverridesExtractedLedger(t *test
 // to absorb an unrelated self_statement (or low-overlap extracted) portrait guardrail.
 func TestStandingConsolidationSharedSingleEvidenceKeepsUnrelatedGuardrail(t *testing.T) {
 	const asOf = "2026-12-15"
-	st := &store.State{Entries: map[string]*entry.Entry{}}
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"i-shared-chat":   {ID: "i-shared-chat", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic shared chat backing"},
+		"i-delivery-only": {ID: "i-delivery-only", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic delivery backing"},
+		"i-pottery-only":  {ID: "i-pottery-only", Facet: entry.Persona, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic pottery backing"},
+		"i-seed-only":     {ID: "i-seed-only", Facet: entry.Persona, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic seed backing"},
+	}}
 	lgDelivery := entry.ResidentLedgerItem{
 		ID:              "lg-garden-delivery-01",
 		Kind:            entry.LedgerKindGuardrail,
@@ -1633,8 +1678,14 @@ func TestPortraitCardsChineseUnifiedTailStabilityAndWireSizeBudget(t *testing.T)
 	}
 	collectDimIDs := func(cls []entry.PortraitExportClaim) []string {
 		ClearPagePoolCache()
-		res, _, err := HubPageWith(&store.State{Entries: map[string]*entry.Entry{}}, nil, []Extra{{
-			Portrait: &entry.PortraitExportView{GeneratedAt: asOf, Claims: cls},
+		st := &store.State{Entries: map[string]*entry.Entry{}}
+		back := seedDormantWorkBacking(st, "w-src-stable-val")
+		backed := slices.Clone(cls)
+		for i := range backed {
+			backed[i].EvidenceIDs = back
+		}
+		res, _, err := HubPageWith(st, nil, []Extra{{
+			Portrait: &entry.PortraitExportView{GeneratedAt: asOf, Claims: backed},
 		}}, Params{Contribution: "memory", Limit: MaxLimit, ResidentBytes: 4096, AsOfDay: asOf})
 		if err != nil {
 			t.Fatalf("HubPageWith: %v", err)
@@ -1773,6 +1824,9 @@ func TestWorkPersonaTypesAndProfileFacetTracks(t *testing.T) {
 		}
 	}
 
+	for _, id := range []string{"u-1", "i-1", "j-1", "w-1", "d-1", "t-1"} {
+		seedDormantWorkBacking(st, id)
+	}
 	profSum := &profile.Summary{
 		SourceCount: 4,
 		DataThrough: "2026-12-15",
@@ -2025,7 +2079,9 @@ func TestStandingLineageTakeoverMatrixAndTransitiveTraces(t *testing.T) {
 	const asOf = "2026-12-15"
 
 	t.Run("user_edited_portrait_overrides_extracted_lg_with_transitive_trace", func(t *testing.T) {
-		st := &store.State{Entries: map[string]*entry.Entry{}}
+		st := &store.State{Entries: map[string]*entry.Entry{
+			"i-mat-1": {ID: "i-mat-1", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic mat-1 backing"},
+		}}
 		lg := entry.ResidentLedgerItem{
 			ID:              "lg-mat-1",
 			Kind:            entry.LedgerKindGuardrail,
@@ -2084,7 +2140,9 @@ func TestStandingLineageTakeoverMatrixAndTransitiveTraces(t *testing.T) {
 	})
 
 	t.Run("self_statement_portrait_overrides_extracted_lg", func(t *testing.T) {
-		st := &store.State{Entries: map[string]*entry.Entry{}}
+		st := &store.State{Entries: map[string]*entry.Entry{
+			"i-mat-2": {ID: "i-mat-2", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic mat-2 backing"},
+		}}
 		lg := entry.ResidentLedgerItem{
 			ID:              "lg-mat-2",
 			Kind:            entry.LedgerKindGuardrail,
@@ -2126,7 +2184,9 @@ func TestStandingLineageTakeoverMatrixAndTransitiveTraces(t *testing.T) {
 	})
 
 	t.Run("user_edited_portrait_vs_user_edited_lg_keeps_single_ledger_carrier", func(t *testing.T) {
-		st := &store.State{Entries: map[string]*entry.Entry{}}
+		st := &store.State{Entries: map[string]*entry.Entry{
+			"i-mat-3": {ID: "i-mat-3", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic mat-3 backing"},
+		}}
 		lg := entry.ResidentLedgerItem{
 			ID:              "lg-mat-3",
 			Kind:            entry.LedgerKindGuardrail,
@@ -2170,7 +2230,9 @@ func TestStandingLineageTakeoverMatrixAndTransitiveTraces(t *testing.T) {
 	})
 
 	t.Run("user_edited_portrait_vs_confirmed_hard_lg_keeps_confirmed_hard", func(t *testing.T) {
-		st := &store.State{Entries: map[string]*entry.Entry{}}
+		st := &store.State{Entries: map[string]*entry.Entry{
+			"i-mat-4": {ID: "i-mat-4", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic mat-4 backing"},
+		}}
 		lgHard := entry.ResidentLedgerItem{
 			ID:              "lg-mat-4-hard",
 			Kind:            entry.LedgerKindGuardrail,

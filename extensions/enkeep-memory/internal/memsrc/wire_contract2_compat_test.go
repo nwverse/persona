@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
@@ -113,12 +114,26 @@ func TestContract2SceneFilteringAndCursorSceneHash(t *testing.T) {
 		t.Fatalf("SpeakerVerified must remain nil by default, got %v", *got.SpeakerVerified)
 	}
 
-	// 2. Health domain derivation and filtering (4-value closed domain set: work|life|health|general).
+	// 2. Health domain derivation and scene-gated filtering:
+	// missing caller_scene fails closed (0 entries), while owner_main retrieves e-health-note.
+	resHealthDenied, _, err := HubPageWith(st, nil, nil, Params{
+		Contribution: "memory",
+		Limit:        50,
+		AsOfDay:      "2026-12-10",
+		Domain:       WireDomainHealth,
+	})
+	if err != nil {
+		t.Fatalf("health query without scene: %v", err)
+	}
+	if len(resHealthDenied.Entries) != 0 {
+		t.Fatalf("expected missing caller_scene to block health query, got %+v", resHealthDenied.Entries)
+	}
 	resHealth, _, err := HubPageWith(st, nil, nil, Params{
 		Contribution: "memory",
 		Limit:        50,
 		AsOfDay:      "2026-12-10",
 		Domain:       WireDomainHealth,
+		CallerScene:  entry.SceneOwnerMain,
 	})
 	if err != nil {
 		t.Fatalf("health query: %v", err)
@@ -397,5 +412,65 @@ func TestLegacyAndCore15ZeroRegressionWithoutSceneParams(t *testing.T) {
 		if prof == StandingProfileCore15 && res.StandingBytes != Core15TotalBudgetBytes {
 			t.Fatalf("core15 StandingBytes = %d, want %d", res.StandingBytes, Core15TotalBudgetBytes)
 		}
+	}
+}
+
+// TestPrivacyStructuralInvariants_M3M5B2AndUnset covers memsrc-local unit invariants:
+//   - M3: standingForbidden blocks life, health, and unrelabeled health text
+//   - M5: buildCatalogData excludes life and health from WorkflowBuckets, ToolBuckets, counts
+//   - B2: conflicting Domain="work"+Categories=["health"] maps to WireDomainHealth + Hub sensitive category
+//   - Fail-closed PrivacyUnset (0) on both matchesSceneParams and SelectRecall
+func TestPrivacyStructuralInvariants_M3M5B2AndUnset(t *testing.T) {
+	conflict := &entry.Entry{
+		ID: "e-conflict", Facet: entry.World, Status: entry.Stable, Domain: entry.Work,
+		Categories: []entry.Category{{Name: entry.CatHealth, By: entry.ByModel}},
+		Text:       "Synthetic checkup reminder", Count: 3, Last: "2026-12-20",
+	}
+	if got := deriveWireDomain(conflict, Entry{ID: conflict.ID, Categories: []string{entry.CatHealth}}); got != WireDomainHealth {
+		t.Fatalf("B2 deriveWireDomain(work+health) = %q, want health", got)
+	}
+	stConflict := &store.State{DomainRelabelVersion: 1, Entries: map[string]*entry.Entry{conflict.ID: conflict}}
+	resFull, _, err := HubPageWith(stConflict, nil, nil, Params{Contribution: "memory", Limit: 20})
+	if err != nil {
+		t.Fatalf("HubPageWith full sync: %v", err)
+	}
+	if len(resFull.Entries) != 1 || resFull.Entries[0].Domain != WireDomainHealth || resFull.Entries[0].PrivacyTier != entry.PrivacyOwnerHealth {
+		t.Fatalf("B2 full sync failed on work+health conflict: %+v", resFull.Entries)
+	}
+
+	lifeStand := &entry.Entry{ID: "e-l", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Life, Text: "Synthetic weekend dinner"}
+	if !standingForbidden(&store.State{DomainRelabelVersion: 1}, lifeStand) {
+		t.Fatal("M3: standingForbidden allowed life entry")
+	}
+	unrelabeledHealth := &entry.Entry{ID: "e-h", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Work, Text: "Check resting heart rate before morning run"}
+	if !standingForbidden(&store.State{DomainRelabelVersion: 0}, unrelabeledHealth) {
+		t.Fatal("M3/B3: standingForbidden allowed unrelabeled health text entry under v0")
+	}
+
+	catIdx := BuildRecallIndex([]RecallSource{
+		{ID: "wf-w", Kind: RecallKindWorkflowCard, Facet: "workflow", Domain: "work", TaskType: "incident_debug", Steps: []string{"step a", "step b"}, Sessions: 2, LastDay: "2026-12-20"},
+		{ID: "wf-h", Kind: RecallKindWorkflowCard, Facet: "workflow", Domain: "health", TaskType: "personal_affair", Steps: []string{"step a", "step b"}, Sessions: 2, LastDay: "2026-12-20"},
+		{ID: "tl-w", Kind: RecallKindToolPitfall, Facet: "tools", Domain: "work", ToolScope: "cli:git", ErrorSigs: []string{"err_a"}, Fix: "run git status", Sessions: 2, LastDay: "2026-12-20"},
+		{ID: "tl-h", Kind: RecallKindToolPitfall, Facet: "tools", Domain: "health", ToolScope: "cli:wearable", ErrorSigs: []string{"err_b"}, Fix: "resync health watch", Sessions: 2, LastDay: "2026-12-20"},
+		{ID: "tl-l", Kind: RecallKindToolPitfall, Facet: "tools", Domain: "life", ToolScope: "cli:homekit", ErrorSigs: []string{"err_c"}, Fix: "restart home bridge", Sessions: 2, LastDay: "2026-12-20"},
+		{ID: "st-h", Kind: RecallKindStanceTension, Facet: "judgement", Domain: "health", Text: "Synthetic health stance", Confirmed: true, LastDay: "2026-12-20"},
+	}, RecallIndexOptions{NowDay: "2026-12-24"})
+	cat := catIdx.Catalog()
+	if len(cat.WorkflowBuckets) != 1 || cat.WorkflowBuckets[0].Name != "incident-debug" {
+		t.Fatalf("M5: WorkflowBuckets leaked life/health: %+v", cat.WorkflowBuckets)
+	}
+	if len(cat.ToolBuckets) != 1 || cat.ToolBuckets[0].Name != "cli" || cat.ToolBuckets[0].Count != 1 {
+		t.Fatalf("M5: ToolBuckets leaked life/health: %+v", cat.ToolBuckets)
+	}
+	if cat.VerifiedStance != 0 {
+		t.Fatalf("M5: VerifiedStance leaked health stance: %d", cat.VerifiedStance)
+	}
+
+	if matchesSceneParams(Entry{ID: "e-unset", Text: "Synthetic", Domain: WireDomainWork}, Params{CallerScene: entry.SceneOwnerMain, Query: "Synthetic"}) {
+		t.Fatal("matchesSceneParams allowed Entry with PrivacyUnset (0)")
+	}
+	unsetIdx := &RecallIndex{items: []RecallItem{{ID: "r-unset", Kind: RecallKindEntityFact, Domain: WireDomainWork, Text: "Synthetic tokenunset", Rank: 750}}}
+	if resp := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, CallerScene: entry.SceneOwnerMain, Domain: WireDomainGeneral, Query: "tokenunset"}, unsetIdx, nil, time.Now()); len(resp.Items) != 0 {
+		t.Fatalf("SelectRecall allowed RecallItem with PrivacyUnset (0): %+v", resp.Items)
 	}
 }

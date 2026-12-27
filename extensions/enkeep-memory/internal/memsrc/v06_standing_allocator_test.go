@@ -91,7 +91,9 @@ func TestAllocateStandingBudget_PropertyAllDomain(t *testing.T) {
 	nowFn = func() time.Time { return time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC) }
 	defer func() { nowFn = prevNow }()
 
-	st := &store.State{Entries: map[string]*entry.Entry{}}
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"w-src-alloc": {ID: "w-src-alloc", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"},
+	}}
 	var ledgerItems []entry.ResidentLedgerItem
 	// Band 1A [界] anti-misread guardrails (10 distinct synthetic items).
 	guardTopics := []string{
@@ -228,6 +230,11 @@ func TestAllocateStandingBudget_PropertyAllDomain(t *testing.T) {
 		})
 	}
 
+	for i := range ledgerItems {
+		if len(ledgerItems[i].CoveredIDs) == 0 {
+			ledgerItems[i].CoveredIDs = []string{"w-src-alloc"}
+		}
+	}
 	extras := []Extra{{LedgerItems: ledgerItems}}
 	// Band 1B [画] profile lines (10 distinct items).
 	profLines := []string{
@@ -244,12 +251,13 @@ func TestAllocateStandingBudget_PropertyAllDomain(t *testing.T) {
 	}
 	for i, pl := range profLines {
 		extras = append(extras, Extra{
-			Entry:  Entry{ID: fmt.Sprintf("ov:profile:synth%02d", i), Facet: "persona", Text: pl},
-			Kind:   entry.KindUnderstanding,
-			L1Kind: BucketProfile,
-			Score:  130 - i,
-			Body:   pl,
-			Last:   "2026-11-29",
+			Entry:    Entry{ID: fmt.Sprintf("ov:profile:synth%02d", i), Facet: "persona", Text: pl},
+			Kind:     entry.KindUnderstanding,
+			L1Kind:   BucketProfile,
+			Score:    130 - i,
+			Body:     pl,
+			Evidence: []string{"w-src-alloc"},
+			Last:     "2026-11-29",
 		})
 	}
 	// Band 3 [原] principles (12 distinct items).
@@ -275,6 +283,7 @@ func TestAllocateStandingBudget_PropertyAllDomain(t *testing.T) {
 			Score:     125 - i,
 			Dimension: "decision",
 			Body:      pr,
+			Evidence:  []string{"w-src-alloc"},
 			Last:      "2026-11-29",
 		})
 	}
@@ -342,6 +351,7 @@ func TestAllocateStandingBudget_PropertyAllDomain(t *testing.T) {
 			Origin:             "user_authored",
 			HardReason:         "user_confirmed",
 			PermissionPolarity: entry.PermissionRestrictOrVerify,
+			CoveredIDs:         []string{"w-src-alloc"},
 			LastEvidenceAt:     "2026-12-01",
 		}},
 	}}
@@ -619,6 +629,10 @@ func TestHubRulebookCacheDedupGate(t *testing.T) {
 			},
 		},
 	}}
+	rbBack := seedDormantWorkBacking(st, "w-src-rulebook")
+	for i := range extras[0].LedgerItems {
+		extras[0].LedgerItems[i].CoveredIDs = append(extras[0].LedgerItems[i].CoveredIDs, rbBack...)
+	}
 	// Pass Hub rulebook snapshot via carrier Extras (same path used by memory_source.go -> HubPageWith/CompileResident).
 	extras = append(extras, RulebookDedupExtras(hubRules)...)
 
@@ -708,6 +722,8 @@ func TestV06StandingAndHotSlotGates(t *testing.T) {
 			Tagged: true,
 			Flags:  []string{entry.FlagFastHot + "2026-12-02"},
 		},
+		"w-src-v06":  {ID: "w-src-v06", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"},
+		"l0-tomb-ev": {ID: "l0-tomb-ev", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic tombstoned backing entry"},
 	}}
 
 	tombstones := []entry.LineageTombstone{
@@ -801,6 +817,12 @@ func TestV06StandingAndHotSlotGates(t *testing.T) {
 			},
 		},
 	}}
+
+	for i := range extras[0].LedgerItems {
+		if len(extras[0].LedgerItems[i].CoveredIDs) == 0 {
+			extras[0].LedgerItems[i].CoveredIDs = []string{"w-src-v06"}
+		}
+	}
 
 	chosen, traces := CompileResidentWithOptions(st, extras, BudgetTier4K, CompileOptions{
 		AllocMode:   StandingAllocV06,
@@ -995,6 +1017,7 @@ func TestExitTraceLineagePenetrationZeroFalseBudgetFull(t *testing.T) {
 					ID: "pt-val-covered", Dimension: entry.PortraitDimValuesBeliefs, Status: entry.PortraitStatusConfirmed,
 					Text:        "Values sourdough rye loaves over sweet pastry rolls.",
 					SourceKind:  "self_statement",
+					LedgerRef:   "lr-hard-stand",
 					EvidenceIDs: []string{"lr-hard-stand", "i-ev-hard"}, UpdatedAt: "2026-11-30",
 				},
 				// Truly uncovered non-standing portrait dimension -> legitimately remains budget_full!
@@ -1002,7 +1025,7 @@ func TestExitTraceLineagePenetrationZeroFalseBudgetFull(t *testing.T) {
 					ID: "pt-val-uncovered", Dimension: entry.PortraitDimValuesBeliefs, Status: entry.PortraitStatusConfirmed,
 					Text:        "Keeps a hand-drawn map of the allotment plots pinned inside the shed.",
 					SourceKind:  "self_statement",
-					EvidenceIDs: []string{"i-unrelated-999"}, UpdatedAt: "2026-11-30",
+					EvidenceIDs: seedDormantWorkBacking(st, "i-unrelated-999"), UpdatedAt: "2026-11-30",
 				},
 			},
 		},

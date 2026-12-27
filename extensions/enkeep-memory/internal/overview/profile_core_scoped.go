@@ -192,7 +192,7 @@ func profileCoreCandidatesScoped(st *store.State, cutoff string) []candidate {
 		if len(entry.PayloadCategories(entry.Persona, e.PayloadTexts()...)) > 0 {
 			continue
 		}
-		if !guardrail && (e.OriginSpace != "" || len(e.Cats()) > 0) {
+		if !guardrail && (e.OriginSpace != "" || len(e.Cats()) > 0 || entry.ClassifyEntryInMap(st.Entries, e, st.DomainRelabelVer()) != entry.PrivacyWorkOrGeneral) {
 			continue
 		}
 		if cutoff != "" && e.First >= cutoff {

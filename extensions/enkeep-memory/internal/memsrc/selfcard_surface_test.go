@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -176,12 +177,24 @@ func TestPageWithSelfCardPaginationAndOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := stStore.S
+	st.Entries["w-src-sc"] = &entry.Entry{ID: "w-src-sc", Facet: entry.Persona, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"}
+	slotIns := allProjectedSelfCardInputs()
+	for i := range slotIns {
+		for j := range slotIns[i].Decision.Current {
+			slotIns[i].Decision.Current[j].RecordID = "w-src-sc"
+		}
+	}
+	coreCands := selfCardTestCoreCandidates(5)
+	for i := range coreCands {
+		coreCands[i].EvidenceIDs = []string{"w-src-sc"}
+		coreCands[i].RuleBacked = true
+	}
 	surf := CompileSelfCardSurface(SurfaceCompileInput{
 		AsOfDay:        "2026-12-05",
 		Lang:           "en",
-		SlotInputs:     allProjectedSelfCardInputs(),
+		SlotInputs:     slotIns,
 		Atlas:          selfCardAtlasFullInput(),
-		CoreCandidates: selfCardTestCoreCandidates(5),
+		CoreCandidates: coreCands,
 	})
 
 	// First page with a small limit: only the top self-card surface standing entries.

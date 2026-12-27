@@ -132,26 +132,33 @@ func CompileSelfCardSurface(in SurfaceCompileInput) *SelfCardSurface {
 		if text == "" {
 			continue
 		}
+		backing := mergeUniqueStrings(c.EvidenceIDs, c.CoveredIDs)
+		if len(backing) == 0 && len(c.wireBackingIDs) > 0 {
+			backing = append([]string(nil), c.wireBackingIDs...)
+		}
 		coreEntries = append(coreEntries, Entry{
-			ID:       c.ID,
-			Text:     text,
-			Facet:    c.Facet,
-			Status:   "active",
-			Standing: true,
-			Rank:     SurfaceCoreRankBase - i,
-			Subjects: Core15WeldSubjects(c.Subjects, c.AnchorTerms),
+			ID:         c.ID,
+			Text:       text,
+			Facet:      c.Facet,
+			Status:     "active",
+			Standing:   true,
+			Rank:       SurfaceCoreRankBase - i,
+			Subjects:   Core15WeldSubjects(c.Subjects, c.AnchorTerms),
+			BackingIDs: backing,
+			RuleBacked: c.RuleBacked,
 		})
 	}
 
 	selfEntries := make([]Entry, 0, len(card.Lines))
 	for _, l := range card.Lines {
 		selfEntries = append(selfEntries, Entry{
-			ID:       "w2:selfcard:" + l.Slot,
-			Text:     l.Text,
-			Facet:    string(entry.Persona),
-			Status:   "active",
-			Standing: true,
-			Rank:     l.Rank,
+			ID:         "w2:selfcard:" + l.Slot,
+			Text:       l.Text,
+			Facet:      string(entry.Persona),
+			Status:     "active",
+			Standing:   true,
+			Rank:       l.Rank,
+			BackingIDs: append([]string(nil), l.BackingIDs...),
 		})
 	}
 
@@ -445,21 +452,27 @@ func truncateGateDetail(s string, maxRunes int) string {
 // items come from the same cached base view as the legacy path, skipping both
 // the legacy promoted IDs and the surface IDs (the surface core segment reuses rule
 // candidate IDs that may also be promoted by the underlying view).
-func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBase, view *poolRoomView, p Params, selfCardSurface *SelfCardSurface, hub bool, wireOpts *WireFoldOptions, selfCardWireKey string) (Result, Counts, error) {
+func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBase, view *poolRoomView, p Params, selfCardSurface *SelfCardSurface, hub bool, wireOpts *WireFoldOptions, selfCardWireKey string) (rawPageResult, Counts, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return Result{}, Counts{}, err
+			return rawPageResult{}, Counts{}, err
 		}
 	}
+	wantSceneHash := sceneParamHash(p)
 	var from *key
 	if p.After != "" {
 		b, err := base64.RawURLEncoding.DecodeString(p.After)
-		if err != nil || json.Unmarshal(b, &from) != nil || from.I == "" {
-			return Result{}, Counts{}, ErrBadAfter
+		var k key
+		if err != nil || json.Unmarshal(b, &k) != nil || k.I == "" || k.H != wantSceneHash {
+			return rawPageResult{}, Counts{}, ErrBadAfter
 		}
+		from = &k
 	}
 	limit := min(max(p.Limit, 1), MaxLimit)
-	effectiveUnified := p.UnifiedLine || NormalizeStandingProfile(p.StandingProfile) == StandingProfileApplicability
+	profile := NormalizeStandingProfile(p.StandingProfile)
+	effectiveUnified := p.UnifiedLine || profile == StandingProfileApplicability
+	emitContract2Meta := profile == StandingProfileNucleus4K || p.HasSceneParams()
+	hasScene := p.HasSceneParams()
 	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingBytes: Core15TotalBudgetBytes}
 
 	selfCardItems := make([]item, 0, len(selfCardSurface.Entries))
@@ -492,6 +505,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		}
 		size += entryLen + 1
 		res.Entries = append(res.Entries, x)
+		k.H = wantSceneHash
 		emittedKeys = append(emittedKeys, k)
 		return true
 	}
@@ -517,11 +531,21 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 			var err error
 			wireState, err = view.getOrBuildSelfCardWireStateCtx(ctx, ck, buildWire)
 			if err != nil {
-				return Result{}, Counts{}, err
+				return rawPageResult{}, Counts{}, err
 			}
 		} else {
 			wireState = buildWire()
 		}
+	}
+
+	coldLookup := st.ColdPrivacyLookup()
+	stampAndMatch := func(ent Entry, backing *entry.Entry, last string) (Entry, bool) {
+		if emitContract2Meta {
+			ent = enrichContract2WireEntry(st, coldLookup, ent, backing, last)
+		} else {
+			ent = stampWireEntryPrivacy(st, coldLookup, ent, backing)
+		}
+		return ent, !hasScene || matchesSceneParams(ent, p)
 	}
 
 	renderCtx := newPageRenderCtx(base)
@@ -533,7 +557,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		for i := startStand; i < len(selfCardItems); i++ {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
-					return Result{}, Counts{}, err
+					return rawPageResult{}, Counts{}, err
 				}
 			}
 			it := selfCardItems[i]
@@ -545,6 +569,10 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 					continue
 				}
 			}
+			ent, ok := stampAndMatch(ent, st.EntriesMap()[ent.ID], it.last)
+			if !ok {
+				continue
+			}
 			if !emit(ent, it.key()) {
 				goto done
 			}
@@ -552,7 +580,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		for i := 0; i < view.baseEnd; i++ {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
-					return Result{}, Counts{}, err
+					return rawPageResult{}, Counts{}, err
 				}
 			}
 			ci := base.items[i]
@@ -566,6 +594,10 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 				if !keep {
 					continue
 				}
+			}
+			ent, ok := stampAndMatch(ent, ci.e, ci.last())
+			if !ok {
+				continue
 			}
 			if !emit(ent, ci.key()) {
 				goto done
@@ -576,7 +608,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		for i := startBase; i < view.baseEnd; i++ {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
-					return Result{}, Counts{}, err
+					return rawPageResult{}, Counts{}, err
 				}
 			}
 			ci := base.items[i]
@@ -590,6 +622,10 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 				if !keep {
 					continue
 				}
+			}
+			ent, ok := stampAndMatch(ent, ci.e, ci.last())
+			if !ok {
+				continue
 			}
 			if !emit(ent, ci.key()) {
 				goto done
@@ -644,5 +680,5 @@ done:
 			*p.WireAudit = snapAudit.Clone()
 		}
 	}
-	return res, n, nil
+	return rawPageResult{res: res}, n, nil
 }

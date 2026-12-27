@@ -11,11 +11,13 @@ import (
 // count alone; only the ledger's HotSlotEligible (which applies the shadow switch) or a user/seed confirmation admits it.
 // Synthetic, neutral English fixtures only.
 func TestHotSlotNoRecentViolationBypass(t *testing.T) {
+	st := &store.State{Entries: map[string]*entry.Entry{}}
 	item := func(id, text, origin, hardReason string, hotEligible bool) entry.ResidentLedgerItem {
 		return entry.ResidentLedgerItem{
 			ID: id, Kind: entry.LedgerKindRule, Scope: "global", Polarity: "check",
 			CompactText: text,
 			Status:      entry.LedgerStatusHard, Origin: origin, HardReason: hardReason,
+			CoveredIDs:    seedDormantWorkBacking(st, "w-src-hs-"+id),
 			EvidenceCount: 4, ViolationCount: 5, RecentViol14d: 3, LastEvidenceAt: "2026-12-01",
 			HotSlotEligible: hotEligible, PermissionPolarity: entry.PermissionRestrictOrVerify,
 		}
@@ -25,7 +27,7 @@ func TestHotSlotNoRecentViolationBypass(t *testing.T) {
 		item("lr-auto-active", "Never prune apple trees when the bark is frozen.", "extracted", "violation_promoted", true),
 		item("lr-user", "Wear gloves when sorting thorny blackberry canes.", "extracted", "user_confirmed", false),
 	}}}
-	chosen, _ := CompileResident(&store.State{Entries: map[string]*entry.Entry{}}, extras, BudgetTier12K)
+	chosen, _ := CompileResident(st, extras, BudgetTier12K)
 	hot := map[string]bool{}
 	for _, c := range chosen {
 		if c.Bucket == BucketHot {

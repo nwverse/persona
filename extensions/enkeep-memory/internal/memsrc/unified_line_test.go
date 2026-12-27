@@ -305,6 +305,7 @@ func TestUnifiedLineTraceDropReasons(t *testing.T) {
 			Exception:      "古籍特藏柜单独登记并附馆员复核签章",
 			Status:         entry.LedgerStatusActive,
 			Origin:         "user_authored",
+			CoveredIDs:     seedDormantWorkBacking(stOver, "w-src-over"),
 			EvidenceCount:  3,
 			LastEvidenceAt: "2026-11-25",
 			UserEdited:     true,
@@ -499,6 +500,9 @@ func TestUnifiedLineLedgerRawPolesWithSemicolonAndStrippedScope(t *testing.T) {
 		},
 	}}
 
+	extras[0].LedgerItems[0].CoveredIDs = seedDormantWorkBacking(st, "w-src-semi-global")
+	extras[0].LedgerItems[1].CoveredIDs = seedDormantWorkBacking(st, "w-src-semi-scoped")
+	st.Entries["w-src-semi-scoped"].Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: "orchard-east"}}
 	// Global standing rule carries raw structured Poles with embedded semicolons intact.
 	cands, _ := CompileResidentWithOptions(st, extras, MaxResidentBytes, CompileOptions{
 		AsOfDay:     "2026-12-01",

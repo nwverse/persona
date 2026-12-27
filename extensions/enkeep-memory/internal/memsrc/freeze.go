@@ -32,8 +32,8 @@ const (
 	FrozenSurfaceFile = "resident-freeze-surface.json"
 	// FreezeSchema is the ledger schema tag.
 	FreezeSchema = "enkeep-resident-freeze/1"
-	// FrozenSurfaceSchema is the frozen surface sidecar schema tag.
-	FrozenSurfaceSchema = "enkeep-resident-freeze-surface/1"
+	// FrozenSurfaceSchema is the frozen surface sidecar schema tag (v2 persists Backing/RuleBacked provenance).
+	FrozenSurfaceSchema = "enkeep-resident-freeze-surface/2"
 )
 
 // Freeze decision reasons (structured output for telemetry/tests).
@@ -165,15 +165,18 @@ func SaveFreezeLedger(dir string, l *FreezeLedger) error {
 
 // FrozenSurface is the persisted frozen self-card surface wire entries for same-day reuse.
 type FrozenSurface struct {
-	Schema  string  `json:"schema"`
-	Day     string  `json:"day"`
-	Entries []Entry `json:"entries"`
+	Schema     string              `json:"schema"`
+	Day        string              `json:"day"`
+	Entries    []Entry             `json:"entries"`
+	Backing    map[string][]string `json:"backing,omitempty"`
+	RuleBacked map[string]bool     `json:"rule_backed,omitempty"`
 }
 
 // FrozenSurfacePath returns the frozen-surface sidecar path for dir.
 func FrozenSurfacePath(dir string) string { return filepath.Join(dir, FrozenSurfaceFile) }
 
-// LoadFrozenSurface reads the frozen entries. A missing file returns nil, nil.
+// LoadFrozenSurface reads the frozen entries. A missing file or older schema version returns nil, nil
+// so the caller rebuilds cleanly with provenance.
 func LoadFrozenSurface(dir string) (*FrozenSurface, error) {
 	raw, err := os.ReadFile(FrozenSurfacePath(dir))
 	if errors.Is(err, os.ErrNotExist) {
@@ -188,6 +191,13 @@ func LoadFrozenSurface(dir string) (*FrozenSurface, error) {
 			return nil, fmt.Errorf("parse %s: %w", FrozenSurfaceFile, err)
 		}
 	}
+	if fs.Schema != FrozenSurfaceSchema {
+		return nil, nil
+	}
+	for i := range fs.Entries {
+		id := fs.Entries[i].ID
+		fs.Entries[i].BackingIDs, fs.Entries[i].RuleBacked = fs.Backing[id], fs.RuleBacked[id]
+	}
 	return fs, nil
 }
 
@@ -196,7 +206,21 @@ func SaveFrozenSurface(dir string, fs *FrozenSurface) error {
 	if fs == nil {
 		return nil
 	}
-	fs.Schema = FrozenSurfaceSchema
+	fs.Schema, fs.Backing, fs.RuleBacked = FrozenSurfaceSchema, nil, nil
+	for _, e := range fs.Entries {
+		if len(e.BackingIDs) > 0 {
+			if fs.Backing == nil {
+				fs.Backing = map[string][]string{}
+			}
+			fs.Backing[e.ID] = e.BackingIDs
+		}
+		if e.RuleBacked {
+			if fs.RuleBacked == nil {
+				fs.RuleBacked = map[string]bool{}
+			}
+			fs.RuleBacked[e.ID] = true
+		}
+	}
 	b, err := json.MarshalIndent(fs, "", "  ")
 	if err != nil {
 		return err

@@ -922,11 +922,11 @@ func (a *app) overviewStatusRange(from, to, query string) string {
 			}
 			shown++
 			if cards > 0 {
-				fmt.Fprintf(&b, "\n- [%s] (%s, pol=%s, hard=%t) recurrences=%d (%.2f/100 cards, days=%v, all_time=%d): %s",
-					v.ID, v.Kind, v.Polarity, v.Hard, v.Recurrences, v.Per100Cards, v.Days, v.TotalAllTime, v.Text)
+				fmt.Fprintf(&b, "\n- [%s] (%s, pol=%s, hard=%t) recurrences=%d (%.2f/100 cards, days=%v, all_time=%d)",
+					v.ID, v.Kind, v.Polarity, v.Hard, v.Recurrences, v.Per100Cards, v.Days, v.TotalAllTime)
 			} else {
-				fmt.Fprintf(&b, "\n- [%s] (%s, pol=%s, hard=%t) recurrences=%d (cards=0, days=%v, all_time=%d): %s",
-					v.ID, v.Kind, v.Polarity, v.Hard, v.Recurrences, v.Days, v.TotalAllTime, v.Text)
+				fmt.Fprintf(&b, "\n- [%s] (%s, pol=%s, hard=%t) recurrences=%d (cards=0, days=%v, all_time=%d)",
+					v.ID, v.Kind, v.Polarity, v.Hard, v.Recurrences, v.Days, v.TotalAllTime)
 			}
 		}
 		if shown == 0 {
@@ -1011,8 +1011,8 @@ func (a *app) writeV05OverviewStatus(b *strings.Builder) {
 			if tr.CoveredBy != "" {
 				extra = ", covered_by=" + tr.CoveredBy
 			}
-			fmt.Fprintf(b, "\n- [%s] (%s, disp=%s, reason=%s%s): %s",
-				tr.ID, tr.Kind, tr.Disposition, tr.ExcludeReason, extra, tr.Text)
+			fmt.Fprintf(b, "\n- [%s] (%s, disp=%s, reason=%s%s)",
+				tr.ID, tr.Kind, tr.Disposition, tr.ExcludeReason, extra)
 		}
 	}
 }

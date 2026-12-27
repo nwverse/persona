@@ -193,6 +193,24 @@ func buildEntryMemberSummaryWith(st *State, hot map[string]bool, e *entry.Entry,
 				}
 			}
 		}
+		coldMax, relabelVer, seenPriv := entry.PrivacyWorkOrGeneral, st.DomainRelabelVer(), map[string]bool{e.ID: true}
+		var scanColdPrivacy func(mids []string, depth int)
+		scanColdPrivacy = func(mids []string, depth int) {
+			for _, mid := range mids {
+				if (depth == 0 && hot[mid]) || seenPriv[mid] || coldMax == entry.PrivacyOwnerHealth {
+					continue
+				}
+				seenPriv[mid] = true
+				if m := lookup(mid); m != nil && m.Live() {
+					coldMax = entry.MaxPrivacyTier(coldMax, entry.ClassifyEntryInMap(nil, m, relabelVer))
+					if depth < 2 && len(m.Members) > 0 {
+						scanColdPrivacy(m.Members, depth+1)
+					}
+				}
+			}
+		}
+		scanColdPrivacy(e.Members, 0)
+		ms.ColdPrivacyVersion, ms.ColdMaxPrivacy = entry.ColdPrivacySummaryVersion, coldMax
 	}
 
 	// 2. Lineage & liveness (expandLineageIDs, overview.expandedCoveredIDs, counters).

@@ -147,6 +147,7 @@ func TestResidentHotSlotAndRanks(t *testing.T) {
 			Score:     90,
 			Dimension: "decision",
 			Body:      "正式原理一：小步验证再推全量",
+			Evidence:  seedDormantWorkBacking(st, "w-src-p1"),
 		},
 	}
 	res, _, err := PageWith(st, nil, extras, Params{Contribution: "memory", Limit: 50, ResidentBytes: 4096})
@@ -422,15 +423,17 @@ func TestV04ThreeSectionStandingAndHardBans(t *testing.T) {
 	}
 
 	// Build L1 extras across all 3 sections + 5 hard contracts to test <=3 【硬】 cap.
+	st.Entries["w-src-v04"] = &entry.Entry{ID: "w-src-v04", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"}
 	var extras []Extra
 	for i := 0; i < 4; i++ {
 		extras = append(extras, Extra{
-			Entry:  Entry{ID: fmt.Sprintf("ov:profile:p%d", i), Facet: "persona", Text: fmt.Sprintf("画像条目 %d", i)},
-			Kind:   entry.KindUnderstanding,
-			L1Kind: BucketProfile,
-			Score:  125 - i,
-			Body:   fmt.Sprintf("园艺手记条目 %d，记下花圃里每株月季的花期与修剪时间。", i),
-			Last:   "2026-11-25",
+			Entry:    Entry{ID: fmt.Sprintf("ov:profile:p%d", i), Facet: "persona", Text: fmt.Sprintf("画像条目 %d", i)},
+			Kind:     entry.KindUnderstanding,
+			L1Kind:   BucketProfile,
+			Score:    125 - i,
+			Body:     fmt.Sprintf("园艺手记条目 %d，记下花圃里每株月季的花期与修剪时间。", i),
+			Evidence: []string{"w-src-v04"},
+			Last:     "2026-11-25",
 		})
 	}
 	for i := 0; i < 6; i++ {
@@ -441,6 +444,7 @@ func TestV04ThreeSectionStandingAndHardBans(t *testing.T) {
 			Score:     115 - i,
 			Dimension: "decision",
 			Body:      fmt.Sprintf("跨场景核心决策原理 %d：先在一小块地里试种，再决定是否整片换种。", i),
+			Evidence:  []string{"w-src-v04"},
 			Last:      "2026-11-25",
 		})
 	}
@@ -454,6 +458,7 @@ func TestV04ThreeSectionStandingAndHardBans(t *testing.T) {
 			Hard:     i < 5, // 5 hard contracts -> at most 3 may carry 【硬】
 			Polarity: pol,
 			Body:     fmt.Sprintf("通用协作契约 %d（%s）：在对应场景下保持清晰边界与可追溯证据。", i, pol),
+			Evidence: []string{"w-src-v04"},
 			Last:     "2026-11-25",
 		})
 	}

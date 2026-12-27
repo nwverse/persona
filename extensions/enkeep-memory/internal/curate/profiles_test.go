@@ -104,8 +104,7 @@ func texts(items []kbsrc.ProfileItem) []string {
 // file, a recording, "user" for the user's words to the assistant; no source, not written.
 func TestCardProfileMapping(t *testing.T) {
 	c := profileCard(t)
-	card := c.PersonCard(pA, "2026-11-08")
-	prof, st := c.cardProfile(card, true)
+	prof, st := c.cardProfile(c.sealedPersonCard(pA, "2026-11-08"), true)
 	if err := kbsrc.CheckProfile(&prof); err != nil {
 		t.Fatal(err)
 	}
@@ -156,17 +155,19 @@ func TestCardProfileMapping(t *testing.T) {
 	}
 	// K13 decides nothing now; K22: the category only when the user let it into the resident exits.
 	c.St.S.Switches[entry.K13Sensitive+"."+entry.SensHealth] = entry.SwitchSetting{Value: "on", By: "user"}
-	prof, _ = c.cardProfile(c.PersonCard(pA, "2026-11-08"), true)
+	prof, _ = c.cardProfile(c.sealedPersonCard(pA, "2026-11-08"), true)
 	if slices.Contains(texts(prof.Facts), "sensitive-line") {
 		t.Fatalf("K13 on opened a category: %q", texts(prof.Facts))
 	}
+	// KB person pages are readable across all scenes, so sensitive/health entries stay out
+	// of KB writeback even when K22.health is enabled.
 	c.St.S.Switches[entry.K22Resident+"."+entry.CatHealth] = entry.SwitchSetting{Value: "on", By: "user"}
-	prof, _ = c.cardProfile(c.PersonCard(pA, "2026-11-08"), true)
-	if !slices.Contains(texts(prof.Facts), "sensitive-line") {
-		t.Fatalf("K22 on: %q", texts(prof.Facts))
+	prof, _ = c.cardProfile(c.sealedPersonCard(pA, "2026-11-08"), true)
+	if slices.Contains(texts(prof.Facts), "sensitive-line") {
+		t.Fatalf("K22 on leaked sensitive-line into KB writeback: %q", texts(prof.Facts))
 	}
 	// K15 off: no inferences.
-	prof, _ = c.cardProfile(c.PersonCard(pA, "2026-11-08"), false)
+	prof, _ = c.cardProfile(c.sealedPersonCard(pA, "2026-11-08"), false)
 	if len(prof.Inferences) != 0 || len(prof.Facts) == 0 {
 		t.Fatalf("K15 off: %+v", prof)
 	}

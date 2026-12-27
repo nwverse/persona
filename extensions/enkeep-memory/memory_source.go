@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/analogy"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
@@ -556,13 +557,125 @@ func decodeMemoryParams(raw json.RawMessage, out *memsrc.Params) error {
 		}
 		out.Kinds = cleaned
 	}
+	out.CallerScene = strings.ToLower(strings.TrimSpace(out.CallerScene))
+	if out.CallerScene != "" && !memsrc.ValidWireEnumToken(out.CallerScene) {
+		return fmt.Errorf("invalid caller_scene %q", out.CallerScene)
+	}
+	if len(out.AuthorizedTiers) > 8 {
+		return fmt.Errorf("authorized_tiers at most 8 items")
+	}
+	cleanedTiers := out.AuthorizedTiers[:0]
+	for _, t := range out.AuthorizedTiers {
+		if t = strings.ToLower(strings.TrimSpace(t)); t == "" {
+			continue
+		}
+		if !memsrc.ValidWireEnumToken(t) {
+			return fmt.Errorf("invalid authorized_tier %q", t)
+		}
+		cleanedTiers = append(cleanedTiers, t)
+	}
+	if len(out.AuthorizedTiers) > 0 {
+		out.AuthorizedTiers = cleanedTiers
+	}
 	return nil
 }
 
-// memory answers the hub's memory_sources calls (memory.entries, 0.2.0-beta.42): one page of the curated entries,
-// read from the last published snapshot, never from the live state (a run holds the store's lock for its whole pass,
-// and the call has 5 seconds). Read-only. Before the first snapshot it answers not_ready.
-func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+type memoryRPCKind uint8
+
+const (
+	rpcKindUnset memoryRPCKind = iota
+	rpcKindEntries
+	rpcKindRecall
+	rpcKindTensionBrief
+	rpcKindAck
+)
+
+// rawMemoryRPC is the unsealed carrier returned by dispatchMemoryRPC; memorySealed MUST seal it.
+type rawMemoryRPC struct {
+	kind              memoryRPCKind
+	entries           memsrc.Result
+	entriesParams     memsrc.Params
+	recall            *memsrc.RecallResponse
+	recallReq         memsrc.RecallRequest
+	tension           *analogy.TensionBriefResponse
+	tensionReq        entry.SceneRequest
+	tensionRelabelVer int
+	feedback          *analogy.LedgerFeedbackResponse
+}
+
+// sealedMemoryRPC is the ONLY outbound type accepted by the Hub memory.* namespace.
+type sealedMemoryRPC struct {
+	sealed  bool
+	payload any
+}
+
+func (s sealedMemoryRPC) MarshalJSON() ([]byte, error) {
+	if !s.sealed {
+		return nil, errors.New("unsealed memory RPC response")
+	}
+	return json.Marshal(s.payload)
+}
+
+func handleSealedRPC(fn func(context.Context, string, json.RawMessage) (sealedMemoryRPC, error)) ext.Handler {
+	return func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		return fn(ctx, method, raw)
+	}
+}
+
+func (a *app) currentRelabelVer() int {
+	if a == nil || a.c == nil {
+		return 0
+	}
+	st, done := a.read()
+	defer done()
+	return st.DomainRelabelVer()
+}
+
+func sealTensionAnalogies(analogies []analogy.GatedAnalogy, relabelVer int, req entry.SceneRequest) []analogy.GatedAnalogy {
+	return slices.DeleteFunc(slices.Clone(analogies), func(ag analogy.GatedAnalogy) bool {
+		var spaces []string
+		if sp := strings.TrimSpace(ag.OriginSpace); sp != "" {
+			spaces = []string{sp}
+		}
+		dom := ag.OriginDomain
+		if ag.LifePersonalOnly && entry.IsKnownPublicDomain(dom) {
+			dom = entry.Life
+		}
+		return !entry.AllowInScene(entry.ClassifyPrivacy(entry.PrivacyInput{
+			Domain: dom, OriginSpaces: spaces, LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
+		}), req)
+	})
+}
+
+// sealMemoryRPC is the SINGLE dispatch-point privacy seal for all memory.* RPCs.
+func sealMemoryRPC(raw rawMemoryRPC) (sealedMemoryRPC, error) {
+	switch raw.kind {
+	case rpcKindEntries:
+		return sealedMemoryRPC{sealed: true, payload: memsrc.SealResult(raw.entries, raw.entriesParams)}, nil
+	case rpcKindRecall:
+		if raw.recall == nil {
+			return sealedMemoryRPC{}, errors.New("nil recall response")
+		}
+		sealed := memsrc.SealRecallResponse(raw.recallReq, *raw.recall)
+		return sealedMemoryRPC{sealed: true, payload: &sealed}, nil
+	case rpcKindTensionBrief:
+		if raw.tension == nil {
+			return sealedMemoryRPC{}, errors.New("nil tension brief response")
+		}
+		resp := *raw.tension
+		resp.Analogies = sealTensionAnalogies(resp.Analogies, raw.tensionRelabelVer, raw.tensionReq)
+		return sealedMemoryRPC{sealed: true, payload: &resp}, nil
+	case rpcKindAck:
+		if raw.feedback == nil {
+			return sealedMemoryRPC{}, errors.New("nil ledger feedback response")
+		}
+		return sealedMemoryRPC{sealed: true, payload: raw.feedback}, nil
+	default:
+		return sealedMemoryRPC{}, errors.New("unsealed memory RPC kind")
+	}
+}
+
+func (a *app) dispatchMemoryRPC(ctx context.Context, method string, raw json.RawMessage) (rawMemoryRPC, error) {
 	switch method {
 	case "tension_brief":
 		return a.memoryTensionBrief(ctx, raw)
@@ -572,28 +685,48 @@ func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (a
 		return a.memoryRecall(ctx, raw)
 	case "entries":
 	default:
-		return nil, ext.UnknownMethod("memory." + method)
+		return rawMemoryRPC{}, ext.UnknownMethod("memory." + method)
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return rawMemoryRPC{}, err
 		}
 	}
 	var p memsrc.Params
 	if err := decodeMemoryParams(raw, &p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	if p.Contribution != memorySourceID {
-		return nil, ext.NoContribution(p.Contribution)
+		return rawMemoryRPC{}, ext.NoContribution(p.Contribution)
 	}
 	if p.Limit < 1 || p.Limit > memsrc.MaxLimit || len(p.After) > memsrc.MaxAfter {
-		return nil, &ext.Error{Code: "invalid", Message: fmt.Sprintf("limit is 1 to %d, after at most %d bytes", memsrc.MaxLimit, memsrc.MaxAfter)}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: fmt.Sprintf("limit is 1 to %d, after at most %d bytes", memsrc.MaxLimit, memsrc.MaxAfter)}
 	}
 	res, _, err := a.memoryPageCtx(ctx, p)
 	if errors.Is(err, memsrc.ErrBadAfter) {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
-	return res, err
+	if err != nil {
+		return rawMemoryRPC{}, err
+	}
+	return rawMemoryRPC{kind: rpcKindEntries, entries: res, entriesParams: p}, nil
+}
+
+// memorySealed is the typed dispatch exit registered on the Hub memory.* namespace.
+func (a *app) memorySealed(ctx context.Context, method string, raw json.RawMessage) (sealedMemoryRPC, error) {
+	unsealed, err := a.dispatchMemoryRPC(ctx, method, raw)
+	if err != nil {
+		return sealedMemoryRPC{}, err
+	}
+	return sealMemoryRPC(unsealed)
+}
+
+func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	sealed, err := a.memorySealed(ctx, method, raw)
+	if err != nil {
+		return nil, err
+	}
+	return sealed.payload, nil
 }
 
 // exportPersonPortraitsFromStateWithClaims builds Focus Roster dual-channel exports purely from a read-only state snapshot.
@@ -2296,7 +2429,7 @@ func selfCardSlotInputsFromStateWithSharedClaims(st *store.State, dir, day strin
 	groups := map[string]*group{}
 	for _, id := range sortedSurfaceEntryIDs(st) {
 		e := st.Entries[id]
-		if !selfCardSlotEntryEligible(e) {
+		if !selfCardSlotEntryEligible(e) || entry.ClassifyEntryInMap(st.Entries, e, st.DomainRelabelVer()) != entry.PrivacyWorkOrGeneral {
 			continue
 		}
 		// rule/trait keep the legacy promotion channel and never project to the
@@ -2308,6 +2441,7 @@ func selfCardSlotInputsFromStateWithSharedClaims(st *store.State, dir, day strin
 		if !ok || !res.Core {
 			continue
 		}
+		_, _ = settle.CoreSlot(settle.StripNamespace(res.Slot))
 		e = st.HydrateEntryView(e)
 		if useClaims {
 			if okSynth, _ := exitline.CheckSynthesisSources(claimsIn.Source, claimsIn.Base, day, exitline.SynthesisSourceSpec{
@@ -2353,7 +2487,7 @@ func selfCardSlotInputsFromStateWithSharedClaims(st *store.State, dir, day strin
 // atlasRuleClusters groups active ledger rules into at most 10 cluster directory
 // rows (cluster name + count; never rule body). Global rules group by
 // guardrail/permission polarity; project/runtime-scoped rules group by scope.
-func atlasRuleClusters(led *ledger.State, lang string) []memsrc.AtlasRuleCluster {
+func atlasRuleClusters(st *store.State, led *ledger.State, lang string) []memsrc.AtlasRuleCluster {
 	type acc struct {
 		name  string
 		count int
@@ -2382,6 +2516,21 @@ func atlasRuleClusters(led *ledger.State, lang string) []memsrc.AtlasRuleCluster
 				continue
 			}
 			if r.Status != ledger.StatusActive && r.Status != ledger.StatusHard {
+				continue
+			}
+			var rSpaces []string
+			if sp := strings.TrimSpace(r.OriginSpace); sp != "" && !r.GuardrailExempt {
+				rSpaces = []string{sp}
+			}
+			relabelVer := st.DomainRelabelVer()
+			tier := entry.MaxPrivacyTier(
+				entry.ClassifyPrivacy(entry.PrivacyInput{
+					Categories: r.Categories, OriginSpaces: rSpaces, GuardrailExempt: r.GuardrailExempt,
+					LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
+				}),
+				entry.ClassifyBackingIDs(st.EntriesMap(), r.EvidenceIDs, relabelVer, true),
+			)
+			if !entry.AllowInScene(tier, entry.SceneRequest{Mode: entry.InjectStanding}) {
 				continue
 			}
 			scope := strings.TrimSpace(r.Scope)
@@ -2469,7 +2618,7 @@ func atlasRuleClusters(led *ledger.State, lang string) []memsrc.AtlasRuleCluster
 func buildSelfCardAtlasInput(st *store.State, ov *overview.State, led *ledger.State, lang string) memsrc.AtlasInput {
 	in := memsrc.AtlasInput{Lang: lang}
 	if st == nil {
-		in.RuleClusters = atlasRuleClusters(led, lang)
+		in.RuleClusters = atlasRuleClusters(st, led, lang)
 		return in
 	}
 
@@ -2493,7 +2642,7 @@ func buildSelfCardAtlasInput(st *store.State, ov *overview.State, led *ledger.St
 	}
 	for _, id := range sortedSurfaceEntryIDs(st) {
 		e := st.Entries[id]
-		if e == nil || e.Deleted {
+		if e == nil || e.Deleted || entry.ClassifyEntryInMap(st.Entries, e, st.DomainRelabelVer()) != entry.PrivacyWorkOrGeneral {
 			continue
 		}
 		touched := map[string]bool{}
@@ -2655,7 +2804,7 @@ func buildSelfCardAtlasInput(st *store.State, ov *overview.State, led *ledger.St
 	}
 
 	// 4. Rule-cluster directory.
-	in.RuleClusters = atlasRuleClusters(led, lang)
+	in.RuleClusters = atlasRuleClusters(st, led, lang)
 	return in
 }
 

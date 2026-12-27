@@ -121,7 +121,7 @@ func TestV05CardsDeepDimsPortraitSummaryAndReportedProvenance(t *testing.T) {
 	}
 
 	// Verify kbsrc.PersonProfile and RenderProfile 100% preserve [转述 · 来自 person-beta] and satisfy CheckProfile.
-	prof, _ := c.cardProfile(card, true)
+	prof, _ := c.cardProfile(c.sealedPersonCard(pA, "2026-11-08"), true)
 	if err := kbsrc.CheckProfile(&prof); err != nil {
 		t.Fatalf("CheckProfile failed: %v", err)
 	}

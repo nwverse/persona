@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/analogy"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
@@ -167,42 +168,72 @@ func (a *app) tensionBriefRoute(cfg curate.Config) *model.Route {
 	return cfg.Route()
 }
 
-func (a *app) memoryTensionBrief(ctx context.Context, raw json.RawMessage) (any, error) {
-	var p analogy.TensionBriefRequest
-	if err := strictDecode(raw, &p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
-	}
-	if p.Contribution != memorySourceID {
-		return nil, ext.NoContribution(p.Contribution)
-	}
-	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
-	}
-	res, err := a.execTensionBrief(ctx, p)
-	if err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
-	}
-	return &res.Response, nil
+type tensionBriefRPCRequest struct {
+	analogy.TensionBriefRequest
+	CallerScene     string   `json:"caller_scene,omitempty"`
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 }
 
-func (a *app) tensionBriefTool(ctx context.Context, raw json.RawMessage) (string, error) {
+// gateTensionBriefRequest enforces scene privacy before analogy lookup (ignores caller IsOwnerPrivateSpace).
+func gateTensionBriefRequest(req *analogy.TensionBriefRequest, callerScene string, authorizedTiers []string) {
+	if req == nil {
+		return
+	}
+	if entry.AllowInScene(entry.PrivacyOwnerLife, entry.SceneRequest{
+		CallerScene: callerScene, Domain: req.Domain, AuthorizedTiers: authorizedTiers,
+		Mode: entry.InjectOnDemand, AllowLife: true,
+	}) {
+		req.IsOwnerPrivateSpace = true
+		return
+	}
+	req.IsOwnerPrivateSpace = false
+	if strings.EqualFold(strings.TrimSpace(req.Domain), analogy.DomainLife) {
+		req.Domain = analogy.DomainWork
+	}
+}
+
+func (a *app) memoryTensionBrief(ctx context.Context, raw json.RawMessage) (rawMemoryRPC, error) {
+	var p tensionBriefRPCRequest
+	if err := strictDecode(raw, &p); err != nil {
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
+	}
+	if p.Contribution != memorySourceID {
+		return rawMemoryRPC{}, ext.NoContribution(p.Contribution)
+	}
+	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p.TensionBriefRequest); err != nil {
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
+	}
+	gateTensionBriefRequest(&p.TensionBriefRequest, p.CallerScene, p.AuthorizedTiers)
+	res, err := a.execTensionBrief(ctx, p.TensionBriefRequest)
+	if err != nil {
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
+	}
+	return rawMemoryRPC{
+		kind: rpcKindTensionBrief, tension: &res.Response, tensionRelabelVer: a.currentRelabelVer(),
+		tensionReq: entry.SceneRequest{CallerScene: p.CallerScene, Domain: p.Domain, AuthorizedTiers: p.AuthorizedTiers, Mode: entry.InjectOnDemand, AllowLife: true},
+	}, nil
+}
+
+func (a *app) tensionBriefTool(ctx context.Context, raw json.RawMessage) (rawToolOutput, error) {
 	var p analogy.TensionBriefRequest
 	if err := strictDecode(raw, &p); err != nil {
-		return "", err
+		return rawToolOutput{}, err
 	}
 	if strings.TrimSpace(p.Contribution) == "" {
 		p.Contribution = memorySourceID
 	} else if p.Contribution != memorySourceID {
-		return "", ext.NoContribution(p.Contribution)
+		return rawToolOutput{}, ext.NoContribution(p.Contribution)
 	}
 	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p); err != nil {
-		return "", err
+		return rawToolOutput{}, err
 	}
+	// Agent MCP tool calls carry no authoritative platform caller_scene: force SceneWorkSpace.
+	gateTensionBriefRequest(&p, entry.SceneWorkSpace, nil)
 	res, err := a.execTensionBrief(ctx, p)
 	if err != nil {
-		return "", err
+		return rawToolOutput{}, err
 	}
-	return string(res.RawJSON), nil
+	return rawToolOutput{kind: toolKindTensionBrief, text: string(res.RawJSON), tensionRes: &res, relabelVer: a.currentRelabelVer()}, nil
 }
 
 func (a *app) execTensionBrief(ctx context.Context, req analogy.TensionBriefRequest) (analogy.TensionBriefRunResult, error) {
@@ -330,18 +361,18 @@ func (a *app) execTensionBrief(ctx context.Context, req analogy.TensionBriefRequ
 	})
 }
 
-func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (any, error) {
+func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (rawMemoryRPC, error) {
 	doneWrite := a.beginWrite()
 	defer doneWrite()
 	var p analogy.LedgerFeedbackRequest
 	if err := strictDecode(raw, &p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	if p.Contribution != memorySourceID {
-		return nil, ext.NoContribution(p.Contribution)
+		return rawMemoryRPC{}, ext.NoContribution(p.Contribution)
 	}
 	if err := analogy.ValidateLedgerFeedbackRequest(&p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 
 	cfg := curate.Defaults()
@@ -351,7 +382,7 @@ func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (an
 	mode := cfg.EffectiveStanceV2Mode()
 	if mode == curate.StanceV2Off {
 		resp := analogy.RejectAllFeedbackModeOff(p)
-		return &resp, nil
+		return rawMemoryRPC{kind: rpcKindAck, feedback: &resp}, nil
 	}
 
 	dir := a.tensionBriefDataDir()
@@ -360,7 +391,7 @@ func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (an
 		Now:             a.tensionBriefNow(),
 	})
 	if err != nil {
-		return nil, &ext.Error{Code: "internal", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "internal", Message: err.Error()}
 	}
-	return &res, nil
+	return rawMemoryRPC{kind: rpcKindAck, feedback: &res}, nil
 }

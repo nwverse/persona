@@ -132,6 +132,7 @@ func stancePoolItems(st *store.State, views []entry.StanceExportView, seenIDs ma
 			UpdatedAt:       strings.TrimSpace(v.UpdatedAt),
 			SpeakerVerified: &sv,
 			Supersedes:      strings.TrimSpace(v.Supersedes),
+			PrimaryStance:   dom == WireDomainWork,
 		}
 		if wireBacking {
 			e.Where = convertStanceWhere(v.Where)

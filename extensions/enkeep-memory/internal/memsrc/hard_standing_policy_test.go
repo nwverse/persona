@@ -25,40 +25,43 @@ func TestHardStandingSelectionMatchesWireExport(t *testing.T) {
 	nowFn = func() time.Time { return time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC) }
 	defer func() { nowFn = prevNow }()
 
-	st := &store.State{Entries: map[string]*entry.Entry{}}
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"w-src-hard": {ID: "w-src-hard", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"},
+	}}
 	ledgerItems := []entry.ResidentLedgerItem{
 		{
 			ID: "lr-aaaaaaaa01", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "check",
 			CompactText: "Always rinse greenhouse shears before moving between tomato beds.",
 			Status:      entry.LedgerStatusHard, Origin: "seed_confirmed", ConfirmedBy: "seed",
 			HardReason: "seed_hard", Categories: []string{entry.CatLegalID}, OriginSpace: "life-space",
-			LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
+			CoveredIDs: []string{"w-src-hard"}, LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
 		},
 		{
 			ID: "lr-aaaaaaaa02", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "act",
 			CompactText: "Check docker container health and inspect systemctl logs before restarting the library kiosk.",
 			Status:      entry.LedgerStatusHard, Origin: "extracted", ConfirmedBy: "user",
 			HardReason: "user_confirmed", MemoryClassV06: string(entry.ClassOpsRunbook),
-			LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
+			CoveredIDs: []string{"w-src-hard"}, LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
 		},
 		{
 			ID: "lr-aaaaaaaa03", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "communicate",
 			CompactText: "Label every pantry spice jar with harvest month and roasting date.",
 			Status:      entry.LedgerStatusHard, Origin: "extracted", ConfirmedBy: "evidence_auto",
 			HardReason: "violation_promoted", ViolationCount: 3, Categories: []string{entry.CatHealth},
-			OriginSpace: "health", LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionNeutral,
+			OriginSpace: "health", CoveredIDs: []string{"w-src-hard"}, LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionNeutral,
 		},
 		{
 			ID: "lr-aaaaaaaa04", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "route",
 			CompactText: "Sort returned reference books onto the quiet reading cart before reshelving.",
 			Status:      entry.LedgerStatusActive, Origin: "user_authored", ConfirmedBy: "user",
 			Categories: []string{entry.CatFinance}, OriginSpace: "life-space",
-			LastEvidenceAt: "2026-12-05", PermissionPolarity: entry.PermissionNeutral,
+			CoveredIDs: []string{"w-src-hard"}, LastEvidenceAt: "2026-12-05", PermissionPolarity: entry.PermissionNeutral,
 		},
 		{
 			ID: "lg-aaaaaaaa05", Kind: entry.LedgerKindGuardrail, Scope: "global",
 			Text:   "Short kitchen notes on the whiteboard do not mean dinner plans were canceled.",
 			Status: entry.LedgerStatusActive, Origin: "seed_confirmed", GuardrailExempt: true,
+			CoveredIDs:         []string{"w-src-hard"},
 			LastEvidenceAt:     "2026-12-02",
 			Categories:         []string{entry.CatEmotion},
 			OriginSpace:        "life-space",
@@ -112,6 +115,7 @@ func TestPayloadFirstDirtyTagsAndBodySensitiveCase2(t *testing.T) {
 	defer func() { nowFn = prevNow }()
 
 	st := &store.State{Entries: map[string]*entry.Entry{}}
+	dirtyBack := seedDormantWorkBacking(st, "w-src-dirty")
 	extras := []Extra{{
 		LedgerItems: []entry.ResidentLedgerItem{
 			{
@@ -119,14 +123,14 @@ func TestPayloadFirstDirtyTagsAndBodySensitiveCase2(t *testing.T) {
 				CompactText: "Always double-check seed packet germination years before sowing.",
 				Status:      entry.LedgerStatusHard, Origin: "seed_confirmed", ConfirmedBy: "seed",
 				HardReason: "seed_hard", Categories: []string{entry.CatLegalID}, OriginSpace: "life-space",
-				LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
+				CoveredIDs: dirtyBack, LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
 			},
 			{
 				ID: "lr-case200002", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "check",
 				CompactText: "占位记录：归档前核对护照与身份证复印件编号，再封存进资料袋。",
 				Status:      entry.LedgerStatusHard, Origin: "seed_confirmed", ConfirmedBy: "seed",
 				HardReason: "seed_hard", Categories: []string{entry.CatLegalID}, OriginSpace: "life-space",
-				LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
+				CoveredIDs: dirtyBack, LastEvidenceAt: "2026-12-01", PermissionPolarity: entry.PermissionRestrictOrVerify,
 			},
 		},
 	}}
@@ -501,18 +505,19 @@ func TestFormatResidentLineVisibleTruncationAndConfirmedHardMaxText(t *testing.T
 		t.Fatalf("test fixture bug: expected len > %d, got %d", ContractTextMost, len(longHardText))
 	}
 	st := &store.State{Entries: map[string]*entry.Entry{}}
+	longBack := seedDormantWorkBacking(st, "w-src-longhard")
 	extras := []Extra{{
 		LedgerItems: []entry.ResidentLedgerItem{
 			{
 				ID: "lr-longhard01", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "check",
 				Text: longHardText, Status: entry.LedgerStatusHard, Origin: "user_authored",
-				ConfirmedBy: "user", HardReason: "user_confirmed", LastEvidenceAt: "2026-12-05",
+				ConfirmedBy: "user", HardReason: "user_confirmed", CoveredIDs: longBack, LastEvidenceAt: "2026-12-05",
 				PermissionPolarity: entry.PermissionRestrictOrVerify,
 			},
 			{
 				ID: "lr-oversuf002", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "act",
 				Text: "常规规则正文。", Exception: strings.Repeat("超长例外条款内容避免静默丢弃", 12),
-				Status: entry.LedgerStatusActive, Origin: "user_authored", LastEvidenceAt: "2026-12-05",
+				Status: entry.LedgerStatusActive, Origin: "user_authored", CoveredIDs: longBack, LastEvidenceAt: "2026-12-05",
 				PermissionPolarity: entry.PermissionNeutral,
 			},
 		},
@@ -749,7 +754,9 @@ func TestAdmitStandingCandidateGateSetsAndDualTombstoneConsistency(t *testing.T)
 	}
 
 	// Verify LineageTombstoneExtras preserves MarkedBy end-to-end through CompileResident.
-	st := &store.State{Entries: map[string]*entry.Entry{}}
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"ev-shared-99": {ID: "ev-shared-99", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"},
+	}}
 	item := entry.ResidentLedgerItem{
 		ID: "lr-tomb000001", Kind: entry.LedgerKindRule, Scope: "global", Polarity: "check",
 		CompactText: "Label each greenhouse seed tray before moving it into the cold frame.",
@@ -874,6 +881,10 @@ func TestConfirmedHardExemptFromEphemeralExpiredAndAutoHardReasons(t *testing.T)
 		},
 	}}
 
+	exemptBack := seedDormantWorkBacking(st, "w-src-exempt")
+	for i := range extras[0].LedgerItems {
+		extras[0].LedgerItems[i].CoveredIDs = exemptBack
+	}
 	chosen, traces := CompileResidentWithOptions(st, extras, BudgetTierMax, CompileOptions{
 		AllocMode: StandingAllocV06,
 		AsOfDay:   "2026-12-11",

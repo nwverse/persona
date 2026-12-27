@@ -114,10 +114,15 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 	var b strings.Builder
 	line := func(s string) { b.WriteString(s + "\n") }
 
+	lockReq := entry.SceneRequest{CallerScene: entry.SceneLockscreenPush, Mode: entry.InjectOnDemand, AllowLife: true}
+	allowWeeklyEntry := func(e *entry.Entry) bool {
+		return entry.AllowInScene(entry.ClassifyEntryInMap(st.Entries, e, st.DomainRelabelVer()), lockReq)
+	}
+
 	// 1. New in effect this week: what went into an exit for the first time.
 	var fresh []*entry.Entry
 	for _, e := range st.Entries {
-		if e.Live() && e.Effective != "" && in(e.Effective) && !e.IsSensitive() && e.Part != entry.PartUserEval && e.Part != entry.PartInferred {
+		if e.Live() && e.Effective != "" && in(e.Effective) && !e.IsSensitive() && allowWeeklyEntry(e) && e.Part != entry.PartUserEval && e.Part != entry.PartInferred {
 			fresh = append(fresh, e)
 		}
 	}
@@ -157,8 +162,10 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 		line(t.s("在插件页「开关」里一键改回「只附建议」。", "Switch any back to \"suggest\" on the page under Switches."))
 	}
 
-	// 3. Commitments coming due and possibly overdue.
+	// 3. Commitments coming due and possibly overdue (lockscreen_push: zero life/health).
 	due, overdue := curate.CommitmentsDue(st, today)
+	due = slices.DeleteFunc(due, func(e *entry.Entry) bool { return !allowWeeklyEntry(e) })
+	overdue = slices.DeleteFunc(overdue, func(e *entry.Entry) bool { return !allowWeeklyEntry(e) })
 	rep.Counts["commitments_due"], rep.Counts["commitments_overdue"] = len(due), len(overdue)
 	if len(due)+len(overdue) > 0 {
 		line(t.s("## 承诺", "## Commitments"))
@@ -192,7 +199,7 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 	// 5. Quiet confirmed entries, asked about once.
 	var asks []*entry.Entry
 	for _, e := range st.Entries {
-		if e.Live() && slices.Contains(e.Flags, flagAskedDormant) && !e.IsSensitive() && (led == nil || !slices.Contains(led.Asked, e.ID)) {
+		if e.Live() && slices.Contains(e.Flags, flagAskedDormant) && !e.IsSensitive() && allowWeeklyEntry(e) && (led == nil || !slices.Contains(led.Asked, e.ID)) {
 			asks = append(asks, e)
 		}
 	}
@@ -286,6 +293,22 @@ func (a *app) weeklyTick(ctx context.Context, now time.Time) error {
 	return err
 }
 
+// sendLockscreenPush is the SOLE function in enkeep-memory that calls a.hubAPI.Notify.
+// It only accepts an overview.SealedLockscreenPush produced by overview.BuildSealedLockscreenPush.
+func (a *app) sendLockscreenPush(ctx context.Context, push overview.SealedLockscreenPush, force bool) (string, bool, error) {
+	if !push.IsSealed() {
+		return "", false, errors.New("unsealed lockscreen push payload")
+	}
+	if !push.Changed() && !force {
+		return "", false, nil
+	}
+	if a.hubAPI == nil {
+		return push.Body(), false, errors.New("no hub")
+	}
+	err := a.hubAPI.Notify(ctx, push.Title(), push.Body())
+	return push.Body(), err == nil, err
+}
+
 // weeklySend writes week's full report (the overview's section and the curation's) for the page and pushes its short
 // summary (overview.Summary: at most 300 characters; the hub refuses a body over 1000). force sends it even when the
 // ledger says the week was already looked at (a failed push sent again). It returns the summary pushed, "" when the
@@ -309,43 +332,32 @@ func (a *app) weeklySend(ctx context.Context, week string, now time.Time, force 
 		loc = a.c.Loc
 	}
 	st, done := a.readWithLedgers(store.LedgerDomainTelemetry)
-	rep := buildWeekly(st, week, days, now.In(loc).Format("2006-01-02"), lang, loc, led)
-	done()
-	ovs := (&overview.State{}).Clone() // the overview off: its section says so, the push is still the short summary
+	var ovSnap *overview.State
 	if a.ov != nil {
-		ovs = a.ov.Snapshot()
+		ovSnap = a.ov.Snapshot()
 	}
-	run := ovs.Weeks[week]
-	full := "# " + rep.Title + "\n\n" + overview.Section(ovs, run, lang) + "\n\n" + rep.Body + "\n"
+	rep := buildWeekly(st, week, days, now.In(loc).Format("2006-01-02"), lang, loc, led)
+	push, full := overview.BuildSealedLockscreenPush(st, ovSnap, week, rep.Title, rep.Body, rep.Counts, rep.Changed, lang)
+	done()
 	if err := overview.SaveReportIn(dir, "weekly", week, full); err != nil {
 		a.logf("enkeep-memory: weekly report %s not saved: %v", week, err)
 	}
-	body := overview.Summary(ovs, run, rep.Counts, lang)
-	changed := rep.Changed || run != nil && len(run.Changed) > 0
 	if led.Week != week {
 		led.Pushed = false
 	}
 	led.Week, led.At, led.Err, led.Counts = week, now.UTC().Format(time.RFC3339), "", rep.Counts
-	led.Counts["summary_chars"] = len([]rune(body))
+	led.Counts["summary_chars"] = len([]rune(push.Body()))
 	led.Counts["full_chars"] = len([]rune(full))
-	if changed || force {
-		if a.hubAPI == nil {
-			err = errors.New("no hub")
-		} else {
-			err = a.hubAPI.Notify(ctx, rep.Title, body)
+	body, sent, err := a.sendLockscreenPush(ctx, push, force)
+	if err != nil {
+		led.Err = err.Error()
+		a.logf("enkeep-memory: weekly report %s not sent: %v", week, err)
+	} else if sent {
+		led.Pushed = true
+		led.Asked = append(led.Asked, rep.Asked...)
+		if rep.Counts["cards_note"] > 0 {
+			led.ToldCards = true
 		}
-		if err != nil {
-			led.Err = err.Error()
-			a.logf("enkeep-memory: weekly report %s not sent: %v", week, err)
-		} else {
-			led.Pushed = true
-			led.Asked = append(led.Asked, rep.Asked...)
-			if rep.Counts["cards_note"] > 0 {
-				led.ToldCards = true
-			}
-		}
-	} else {
-		body = ""
 	}
 	sort.Strings(led.Asked)
 	led.Asked = slices.Compact(led.Asked)

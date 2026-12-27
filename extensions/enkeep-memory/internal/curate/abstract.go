@@ -313,6 +313,11 @@ func (c *Curator) runLiftAbstracts(ctx context.Context, m model.Model, today str
 					a.Situations = append(a.Situations, name)
 				}
 			}
+			for _, mid := range a.Members {
+				if m := c.St.S.Entries[mid]; m != nil {
+					a.Domain = entry.ReconcileDomain(a.Domain, m.Domain, entry.IsWorkMethodFacet(a.Facet))
+				}
+			}
 			if p.Extends != "" {
 				if eid := local[p.Extends]; eid != "" {
 					extendIDs[a] = eid

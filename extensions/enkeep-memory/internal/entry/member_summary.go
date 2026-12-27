@@ -11,7 +11,10 @@ import (
 // A hot container with ColdClaimsVersion >= ColdClaimsSummaryVersion carries a complete
 // pre-aggregated cold-member claims projection, reliably distinguishing "computed and
 // empty" from legacy state.json snapshots where ColdClaimsVersion == 0.
-const ColdClaimsSummaryVersion = 1
+const (
+	ColdClaimsSummaryVersion  = 1
+	ColdPrivacySummaryVersion = 1
+)
 
 // ColdClaimsMaxDepth matches settle.claimsMemberMaxDepth (6 levels deep).
 const ColdClaimsMaxDepth = 6
@@ -62,8 +65,10 @@ type MemberSummary struct {
 	// Cold-member applicability claims projection (up to ColdClaimsMaxDepth = 6).
 	// ColdClaimsVersion >= ColdClaimsSummaryVersion distinguishes a computed (possibly
 	// empty) projection from legacy state.json where ColdClaimsVersion == 0.
-	ColdClaimsVersion int               `json:"cold_claims_version,omitempty"`
-	ColdClaims        []ColdClaimMember `json:"cold_claims,omitempty"`
+	ColdClaimsVersion  int               `json:"cold_claims_version,omitempty"`
+	ColdClaims         []ColdClaimMember `json:"cold_claims,omitempty"`
+	ColdPrivacyVersion int               `json:"cold_privacy_version,omitempty"`
+	ColdMaxPrivacy     PrivacyTier       `json:"cold_max_privacy,omitempty"`
 }
 
 // ColdClaimMember captures the minimal lossless applicability projection of one
@@ -103,10 +108,12 @@ type ColdClaimFallback struct {
 	Evidence []Evidence `json:"ev,omitempty"`
 }
 
-// ColdClaimsReady reports whether ms carries an up-to-date ColdClaims projection
-// (distinguishing a computed-empty container from an uncomputed legacy snapshot).
 func (ms *MemberSummary) ColdClaimsReady() bool {
 	return ms != nil && ms.ColdClaimsVersion >= ColdClaimsSummaryVersion
+}
+
+func (ms *MemberSummary) ColdPrivacyReady() bool {
+	return ms != nil && ms.ColdPrivacyVersion >= ColdPrivacySummaryVersion && ms.ColdMaxPrivacy != PrivacyUnset
 }
 
 // InvalidateColdClaimsSummary clears the pre-aggregated ColdClaims projection and
@@ -484,5 +491,6 @@ func (ms *MemberSummary) IsEmpty() bool {
 		!ms.ColdSensitiveLive && len(ms.DeadMembers) == 0 && len(ms.GrandLineageIDs) == 0 &&
 		ms.LiveCounters == 0 && len(ms.DeadCounters) == 0 && len(ms.PortraitQuotes) == 0 &&
 		ms.People == nil && ms.Overview == nil && ms.Ledger == nil &&
-		ms.ColdClaimsVersion == 0 && len(ms.ColdClaims) == 0
+		ms.ColdClaimsVersion == 0 && len(ms.ColdClaims) == 0 &&
+		ms.ColdPrivacyVersion == 0 && ms.ColdMaxPrivacy == PrivacyUnset
 }

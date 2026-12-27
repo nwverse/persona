@@ -14,6 +14,7 @@ func TestCompileResident_LedgerPrincipleStandsInBand3(t *testing.T) {
 	extras := []Extra{{LedgerItems: []entry.ResidentLedgerItem{{
 		ID: "lr-principle1", Kind: entry.LedgerKindPrinciple, Scope: "global", Status: "active",
 		Origin: "overview_synth", Text: "Weigh reversible options before irreversible ones",
+		CoveredIDs: seedDormantWorkBacking(st, "w-src-prin1"),
 	}}}}
 	cands, traces := CompileResident(st, extras, 4096)
 	stood := false

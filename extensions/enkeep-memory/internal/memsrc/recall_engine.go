@@ -485,31 +485,13 @@ func recallTotalCap(trigger string, override int) int {
 }
 
 func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
-	allowLife := RecallRequestAllowsLife(req)
 	out := make([]RecallItem, 0, len(items))
 	for _, it := range items {
 		if req.ExitQuarantine.Has(it.ID) {
 			continue
 		}
-		spBuf := [1]string{it.OriginSpace}
-		var spaces []string
-		if it.OriginSpace != "" {
-			spaces = spBuf[:]
-		}
-		var entBuf [16]string
-		ents := append(entBuf[:0], it.SourceRef, it.ID, it.LineageKey, it.SubKind)
-		var buf [12]string
-		texts := append(append(append(buf[:0], it.Text, it.DoInstead), it.Steps...), it.AntiPatterns...)
-		if it.Triggers != nil {
-			ents = append(ents, it.Triggers.Entities...)
-			ents = append(ents, it.Triggers.ToolScopes...)
-			ents = append(ents, it.Triggers.ErrorSigs...)
-			if it.Triggers.TaskHint != "" {
-				texts = append(texts, it.Triggers.TaskHint)
-			}
-		}
-		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces, Entities: ents, Texts: texts})
-		if cls == RecallPrivacyBlock || (cls == RecallPrivacyOwnerPrivate && !allowLife) {
+		// Mandatory computed tier: unset (0) fails closed in entry.AllowInScene.
+		if !RecallRequestAllowsTier(req, it.PrivacyTier) {
 			continue
 		}
 		out = append(out, it)
@@ -521,7 +503,7 @@ func filterHotRecallItems(items []RecallItem, filterHot func(RecallItem) (Recall
 	var out []RecallItem
 	for i, it := range items {
 		next, ok := filterHot(it)
-		if ok && next.Domain == it.Domain && next.OriginSpace == it.OriginSpace {
+		if ok && next.PrivacyTier == it.PrivacyTier && next.Domain == it.Domain && next.OriginSpace == it.OriginSpace {
 			if out != nil {
 				out = append(out, next)
 			}
@@ -933,7 +915,7 @@ func (s *recallTokenSet) matchSlice(texts []string, matched uint64) uint64 {
 					if s.needBoundary[idx] && ((i > 0 && isRecallASCIIAlphaNum(hay[i-1])) || (end < len(hay) && isRecallASCIIAlphaNum(hay[end]))) {
 						continue
 					}
-					if hasPrefixASCIIFold(hay[i+2:], tok[2:]) {
+					if len(hay[i+2:]) >= len(tok[2:]) && strings.EqualFold(hay[i+2:i+len(tok)], tok[2:]) {
 						matched |= uint64(1) << uint(idx)
 					}
 				}
@@ -1188,7 +1170,7 @@ func ContainsQueryTokenFold(hay, tokLower string) bool {
 		if needBoundary && ((i > 0 && isRecallASCIIAlphaNum(hay[i-1])) || (i+len(tokLower) < len(hay) && isRecallASCIIAlphaNum(hay[i+len(tokLower)]))) {
 			continue
 		}
-		if hasPrefixASCIIFold(hay[i+1:], tokLower[1:]) {
+		if len(hay[i+1:]) >= len(tokLower[1:]) && strings.EqualFold(hay[i+1:i+len(tokLower)], tokLower[1:]) {
 			return true
 		}
 	}

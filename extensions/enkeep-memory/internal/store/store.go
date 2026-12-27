@@ -507,6 +507,7 @@ type State struct {
 	// Entry.ObservedUserWeeks, Entry.ObservedSceneTypes, and MemberSummary.
 	SessionBackfillVersion int `json:"session_backfill_version,omitempty"`
 	ProvenanceCacheVersion int `json:"provenance_cache_version,omitempty"`
+	DomainRelabelVersion   int `json:"domain_relabel_version,omitempty"`
 
 	// quotes resolves externalized entry.Evidence.QuoteRef on demand from quotes-v3.jsonl (never serialized).
 	quotes *QuoteSidecar
@@ -562,6 +563,38 @@ type State struct {
 // IsProjection reports whether s is an immutable CoW snapshot returned by Store.ReadProjection.
 func (s *State) IsProjection() bool {
 	return s != nil && s.readOnlyProjection
+}
+
+// DomainRelabelVer returns DomainRelabelVersion (0 when s is nil, keeping pre-relabel fallbacks active).
+func (s *State) DomainRelabelVer() int {
+	if s == nil {
+		return 0
+	}
+	return s.DomainRelabelVersion
+}
+
+// EntriesMap returns s.Entries (nil when s is nil).
+func (s *State) EntriesMap() map[string]*entry.Entry {
+	if s == nil {
+		return nil
+	}
+	return s.Entries
+}
+
+func (s *State) HasColdTier() bool { return s != nil && s.coldStore != nil }
+
+func (s *State) ColdPrivacyLookup() func(string) *entry.Entry {
+	if !s.HasColdTier() {
+		return nil
+	}
+	cache := map[string]*entry.Entry{}
+	return func(id string) *entry.Entry {
+		if e, ok := cache[id]; ok {
+			return e
+		}
+		cache[id] = s.ColdEntryByID(id)
+		return cache[id]
+	}
 }
 
 // ProposalsSlimmed reports whether s is a serving projection whose Proposals

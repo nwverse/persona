@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/analogy"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	exits "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/export"
@@ -111,7 +112,8 @@ var readTools = []tool{
 		InputSchema: rulebookRenderSchema()},
 	{Name: "enkeep_tension_brief", Description: "Assemble an unresolved decision tension brief (<=1536 bytes, zero summary " +
 		"fields) with active contested conflict pairs, Contract 1 evidence gaps, and at most two difference-first gated " +
-		"historical analogies with mismatch_risk and paired derived rulers. Read-only; returns disabled when stance_v2_mode is off.",
+		"historical analogies with mismatch_risk and paired derived rulers. Read-only; work-only when invoked as an agent tool " +
+		"(agent-supplied is_owner_private_space is ignored without platform caller_scene); returns disabled when stance_v2_mode is off.",
 		InputSchema: tensionBriefToolSchema()},
 }
 
@@ -594,47 +596,99 @@ func strictDecode(raw json.RawMessage, out any) error {
 	return nil
 }
 
+type toolOutputKind uint8
+
+const (
+	toolKindUnset toolOutputKind = iota
+	toolKindTensionBrief
+	toolKindAdmin
+)
+
+type rawToolOutput struct {
+	kind       toolOutputKind
+	text       string
+	tensionRes *analogy.TensionBriefRunResult
+	relabelVer int
+}
+
+func adminToolOutput(text string, err error) (rawToolOutput, error) {
+	if err != nil {
+		return rawToolOutput{}, err
+	}
+	return rawToolOutput{kind: toolKindAdmin, text: text}, nil
+}
+
+// sealToolOutput is the SINGLE dispatch-point privacy seal for all MCP tools.
+func sealToolOutput(raw rawToolOutput) (string, error) {
+	switch raw.kind {
+	case toolKindTensionBrief:
+		if raw.tensionRes == nil {
+			return "", errors.New("unsealed tension brief tool output")
+		}
+		resp := raw.tensionRes.Response
+		kept := sealTensionAnalogies(resp.Analogies, raw.relabelVer, entry.SceneRequest{CallerScene: entry.SceneWorkSpace, Mode: entry.InjectOnDemand, AllowLife: true})
+		if len(kept) != len(resp.Analogies) {
+			resp.Analogies = kept
+			b, err := json.Marshal(resp)
+			return string(b), err
+		}
+		return raw.text, nil
+	case toolKindAdmin:
+		return raw.text, nil
+	default:
+		return "", errors.New("unsealed tool output kind")
+	}
+}
+
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
 	return a.callToolWithMeta(ctx, name, raw, "", "")
 }
 
 func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string) (string, error) {
+	unsealed, err := a.dispatchToolWithMeta(ctx, name, raw, requestID, callerSession)
+	if err != nil {
+		return "", err
+	}
+	return sealToolOutput(unsealed)
+}
+
+func (a *app) dispatchToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string) (rawToolOutput, error) {
 	switch name {
 	case "enkeep_rule_list":
-		return a.ruleListTool(ctx, raw)
+		return adminToolOutput(a.ruleListTool(ctx, raw))
 	case "enkeep_rulebook_render":
-		return a.rulebookRenderTool(ctx, raw)
+		return adminToolOutput(a.rulebookRenderTool(ctx, raw))
 	case "enkeep_tension_brief":
 		return a.tensionBriefTool(ctx, raw)
 	case "enkeep_rule_upsert":
-		return a.ruleUpsertTool(ctx, raw, requestID, callerSession)
+		return adminToolOutput(a.ruleUpsertTool(ctx, raw, requestID, callerSession))
 	case "enkeep_rule_retire":
-		return a.ruleRetireTool(ctx, raw, requestID, callerSession)
+		return adminToolOutput(a.ruleRetireTool(ctx, raw, requestID, callerSession))
 	case "enkeep_rule_import":
-		return a.ruleImportTool(ctx, raw, requestID, callerSession)
+		return adminToolOutput(a.ruleImportTool(ctx, raw, requestID, callerSession))
 	case "enkeep_mark_wrong":
-		return a.markWrongTool(ctx, raw)
+		return adminToolOutput(a.markWrongTool(ctx, raw))
 	case "enkeep_people_manage":
-		return a.peopleManageTool(ctx, raw)
+		return adminToolOutput(a.peopleManageTool(ctx, raw))
 	case "enkeep_seed_import", "enkeep_seed_preview":
 		in, err := seedArgs(raw)
 		if err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
 		apply := name == "enkeep_seed_import"
 		if apply && !entry.On(a.seedSwitches(), entry.K21Seeds) {
-			return "", errors.New("seeds are switched off as a source (K21 on the enkeep memory page): nothing imported")
+			return rawToolOutput{}, errors.New("seeds are switched off as a source (K21 on the enkeep memory page): nothing imported")
 		}
 		r, err := a.c.ImportSeeds(ctx, curate.SeedFormat{Source: in.Source, Items: in.Items}, apply, toolWait)
 		if err != nil {
-			return "", a.busy(err)
+			return rawToolOutput{}, a.busy(err)
 		}
-		return r.Text(), nil
+		return adminToolOutput(r.Text(), nil)
 	case "enkeep_seed_status":
 		if err := strictDecode(raw, &struct{}{}); err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
-		return a.c.Seeds(exits.Usable).Text(), nil
+		return adminToolOutput(a.c.Seeds(exits.Usable).Text(), nil)
 	case "enkeep_overview_status":
 		var in struct {
 			From  string `json:"from"`
@@ -642,43 +696,43 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 			Query string `json:"query"`
 		}
 		if err := strictDecode(raw, &in); err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
-		return a.overviewStatusRange(strings.TrimSpace(in.From), strings.TrimSpace(in.To), strings.TrimSpace(in.Query)), nil
+		return adminToolOutput(a.overviewStatusRange(strings.TrimSpace(in.From), strings.TrimSpace(in.To), strings.TrimSpace(in.Query)), nil)
 	case "enkeep_overview_run":
 		kind, period, err := overviewArgs(raw)
 		if err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
 		if kind == "report" {
 			body, err := a.weeklySend(ctx, period, time.Now(), true)
 			if err != nil {
-				return "", err
+				return rawToolOutput{}, err
 			}
-			return fmt.Sprintf("The weekly report of %s was sent (%d characters): %s", period, len([]rune(body)), body), nil
+			return adminToolOutput(fmt.Sprintf("The weekly report of %s was sent (%d characters): %s", period, len([]rune(body)), body), nil)
 		}
 		if a.ov == nil {
-			return "", errors.New("the overview is off: its state could not be read (see the hub's log)")
+			return rawToolOutput{}, errors.New("the overview is off: its state could not be read (see the hub's log)")
 		}
 		if !a.start(context.WithoutCancel(ctx), kind, period) {
-			return "", a.busy(curate.ErrBusy)
+			return rawToolOutput{}, a.busy(curate.ErrBusy)
 		}
-		return fmt.Sprintf("Started %s %s in the background; enkeep_overview_status shows the result when it is done.", kind, period), nil
+		return adminToolOutput(fmt.Sprintf("Started %s %s in the background; enkeep_overview_status shows the result when it is done.", kind, period), nil)
 	case "enkeep_rerun":
 		var in struct {
 			From, To string
 			Force    bool
 		}
 		if err := strictDecode(raw, &in); err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
 		from, to, today := strings.TrimSpace(in.From), strings.TrimSpace(in.To), a.localDay()
 		r, err := a.c.QueueRerunWithin(from, to, today, in.Force, toolWait)
 		if errors.Is(err, curate.ErrBusy) {
-			return a.queueRerun(from, to, today, in.Force)
+			return adminToolOutput(a.queueRerun(from, to, today, in.Force))
 		}
 		if err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
 		var b strings.Builder
 		if r.Force {
@@ -698,10 +752,10 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 			}
 		}
 		b.WriteString(" They run one at a time in the background; enkeep_rerun_status shows progress.")
-		return b.String(), nil
+		return adminToolOutput(b.String(), nil)
 	case "enkeep_rerun_status":
 		if err := strictDecode(raw, &struct{}{}); err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
 		p := a.c.RerunStatus() // the pages' snapshot: never waits for a run's lock
 		var b strings.Builder
@@ -796,18 +850,18 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		if diag := a.s3AndRecordingDiag(); diag != "" {
 			b.WriteString("\n" + diag)
 		}
-		return b.String(), nil
+		return adminToolOutput(b.String(), nil)
 	case "enkeep_resettle", "enkeep_resettle_preview":
 		if err := strictDecode(raw, &struct{}{}); err != nil {
-			return "", err
+			return rawToolOutput{}, err
 		}
 		r, err := a.c.ResettleWithin(a.localDay(), name == "enkeep_resettle", toolWait)
 		if err != nil {
-			return "", a.busy(err)
+			return rawToolOutput{}, a.busy(err)
 		}
-		return resettleText(r), nil
+		return adminToolOutput(resettleText(r), nil)
 	}
-	return "", errors.New("unknown tool " + name)
+	return rawToolOutput{}, errors.New("unknown tool " + name)
 }
 
 // seedSwitches are the switches as the pages' snapshot has them.

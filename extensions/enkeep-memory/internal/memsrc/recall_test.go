@@ -280,8 +280,6 @@ func TestSixGates_WorkflowRejectsWeakAndNoise(t *testing.T) {
 		{ID: "dispatched", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, SessionClasses: []string{"dispatched_task"}},
 		{ID: "scheduled", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, SessionClasses: []string{"scheduled"}},
 		{ID: "ai-only", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, AssistantOnly: true},
-		{ID: "health-cat", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, Categories: []string{"health"}},
-		{ID: "health-domain", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, Domain: "health"},
 		{ID: "counter-ratio", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, Count: 1, CounterCount: 3},
 	}
 	idx := BuildRecallIndex(bad, opts)
@@ -398,8 +396,13 @@ func TestOtherKindsHaveHardCapsAndGates(t *testing.T) {
 		if strings.Contains(strings.ToLower(it.Text), "hunter2") {
 			t.Fatal("secret other-kind item leaked")
 		}
-		if it.Domain == "health" {
-			t.Fatal("health other-kind item leaked")
+	}
+	// Health other-kind items stay indexed with Domain=health and must not leak to work_space.
+	if resp := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, CallerScene: "work_space", Query: "health rule body"}, idx, nil, time.Now()); len(resp.Items) != 0 {
+		for _, it := range resp.Items {
+			if it.Domain == "health" {
+				t.Fatal("health other-kind item leaked into work_space")
+			}
 		}
 	}
 }
@@ -459,25 +462,54 @@ func TestCatalogRenderBoundsAndNoLeak(t *testing.T) {
 
 func TestSeg4CatalogDeliveredAsStandingEntry(t *testing.T) {
 	st := &store.State{Entries: map[string]*entry.Entry{}}
-	entries, err := StandingEntriesWith(st, nil, nil, Params{
+	baseParams := Params{
+		Contribution:    "memory",
+		Limit:           50,
 		StandingProfile: StandingProfileNucleus4K,
 		ResidentBytes:   Nucleus4KContentBudgetBytes,
 		RecallCatalog:   &RecallCatalogData{WorkflowBuckets: []CatalogBucket{{Name: "incident-debug", Count: 3}}},
-	})
+	}
+	// Round 4: unbacked recall:catalog must NEVER enter standing or work_space.
+	standing, err := StandingEntriesWith(st, nil, nil, baseParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range standing {
+		if e.ID == RecallCatalogID {
+			t.Fatalf("Seg4 catalog must not enter standing: %+v", e)
+		}
+	}
+	wsParams := baseParams
+	wsParams.CallerScene = entry.SceneWorkSpace
+	wsParams.Domain = WireDomainGeneral
+	wsRes, _, err := PageWith(st, nil, nil, wsParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range wsRes.Entries {
+		if e.ID == RecallCatalogID {
+			t.Fatalf("Seg4 catalog must not enter work_space: %+v", e)
+		}
+	}
+	// Owner scene still retrieves recall:catalog on demand (Standing=false) with budget & leak invariants intact.
+	ownerParams := baseParams
+	ownerParams.CallerScene = entry.SceneOwnerMain
+	ownerParams.Domain = WireDomainGeneral
+	ownerRes, _, err := PageWith(st, nil, nil, ownerParams)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var cat *Entry
-	for i := range entries {
-		if entries[i].ID == RecallCatalogID {
-			cat = &entries[i]
+	for i := range ownerRes.Entries {
+		if ownerRes.Entries[i].ID == RecallCatalogID {
+			cat = &ownerRes.Entries[i]
 		}
 	}
 	if cat == nil {
-		t.Fatalf("Seg4 catalog missing: %+v", entries)
+		t.Fatalf("Seg4 catalog missing in owner_main: %+v", ownerRes.Entries)
 	}
-	if !cat.Standing || cat.Rank != Nucleus4KSeg4RankLow {
-		t.Fatalf("catalog rank/standing wrong: %+v", cat)
+	if cat.Standing || cat.Rank != Nucleus4KSeg4RankLow {
+		t.Fatalf("catalog rank/standing wrong (want Standing=false, Rank=%d): %+v", Nucleus4KSeg4RankLow, cat)
 	}
 	if len(cat.Text)+residentOverhead > Nucleus4KContentBudgetBytes {
 		t.Fatal("catalog alone must fit content lock")

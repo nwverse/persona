@@ -49,13 +49,14 @@ const (
 // SelfCardLine is one projected core-slot row. The structured fields are the
 // audit contract; Text is the rendered wire line.
 type SelfCardLine struct {
-	Slot        string `json:"slot"`
-	Label       string `json:"label"`
-	Value       string `json:"value"`
-	Qual        string `json:"qual"`
-	SourceLabel string `json:"source_label"`
-	Text        string `json:"text"`
-	Rank        int    `json:"rank"`
+	Slot        string   `json:"slot"`
+	Label       string   `json:"label"`
+	Value       string   `json:"value"`
+	Qual        string   `json:"qual"`
+	SourceLabel string   `json:"source_label"`
+	Text        string   `json:"text"`
+	Rank        int      `json:"rank"`
+	BackingIDs  []string `json:"backing_ids,omitempty"`
 }
 
 // SelfCard is the deterministic self-card projection. All slices are non-nil.
@@ -342,6 +343,14 @@ func BuildSelfCard(inputs []SelfCardSlotInput, lang string) SelfCard {
 			card.DroppedSlots = append(card.DroppedSlots, spec.Slot)
 			continue
 		}
+		var backingIDs []string
+		seenRec := map[string]bool{}
+		for _, cv := range cvs {
+			if rid := strings.TrimSpace(cv.RecordID); rid != "" && !seenRec[rid] {
+				seenRec[rid] = true
+				backingIDs = append(backingIDs, rid)
+			}
+		}
 		card.Lines = append(card.Lines, SelfCardLine{
 			Slot:        spec.Slot,
 			Label:       label,
@@ -350,6 +359,7 @@ func BuildSelfCard(inputs []SelfCardSlotInput, lang string) SelfCard {
 			SourceLabel: source,
 			Text:        text,
 			Rank:        SelfCardRankBase - len(card.Lines),
+			BackingIDs:  backingIDs,
 		})
 		bytes += wire
 	}

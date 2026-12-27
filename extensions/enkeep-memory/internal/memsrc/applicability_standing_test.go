@@ -389,6 +389,14 @@ func TestApplicabilityStanding32KCeilingAndThreeTierYieldingToRecall(t *testing.
 		tier1IDs = append(tier1IDs, id)
 	}
 
+	// Dormant work backing entry for the project-scoped ledger rule below.
+	orchardBack := synthAppRuleEntry(t, "w-src-orchard", "Synthetic orchard work backing entry", "", "", "2026-12-05",
+		entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "project-orchard"}}, Ss: entry.ClaimStated, D: true},
+		orchardCoord,
+	)
+	orchardBack.Status = entry.Dormant
+	st.Entries["w-src-orchard"] = orchardBack
+
 	knownProjects := []string{"project-orchard", "project-shed"}
 	src := synthAppClaimsSource(st, knownProjects, nil, nil)
 
@@ -403,6 +411,7 @@ func TestApplicabilityStanding32KCeilingAndThreeTierYieldingToRecall(t *testing.
 		Status:         entry.LedgerStatusActive,
 		Origin:         "user_authored",
 		UserEdited:     true,
+		CoveredIDs:     []string{"w-src-orchard"},
 		EvidenceCount:  2,
 		LastEvidenceAt: "2026-12-05",
 	}
@@ -555,6 +564,7 @@ func TestApplicabilityStandingPersonalDetailsRetentionGate(t *testing.T) {
 			Text: "Prefers sketching sea glass patterns with charcoal pencils on Sunday mornings", Count: 2, First: "2026-11-01", Last: "2026-12-05",
 			Evidence: []entry.Evidence{{Source: entry.SrcAbout, Ref: "about/charcoal", Day: "2026-11-01", Role: "user", Who: entry.WhoSelf, Quote: "Prefers sketching sea glass patterns with charcoal pencils on Sunday mornings"}},
 		},
+		"w-src-pc": {ID: "w-src-pc", Facet: entry.Persona, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"},
 	}}
 
 	// 1 basic identity + 6 confirmed non-sensitive personal details (exceeding legacy 400B/350B caps)
@@ -562,11 +572,11 @@ func TestApplicabilityStandingPersonalDetailsRetentionGate(t *testing.T) {
 	pv := &entry.PortraitExportView{
 		GeneratedAt: "2026-12-08",
 		Claims: []entry.PortraitExportClaim{
-			{ID: "pc-id-1", Dimension: entry.PortraitDimIdentityStage, Text: "Synthetic botanical illustrator designing field handbooks", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", UpdatedAt: "2026-12-05"},
-			{ID: "pc-comm-1", Dimension: entry.PortraitDimCommunicationCognition, Text: "Prefers concise bullet summaries with clear section dividers and explicit assumptions stated first", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", UpdatedAt: "2026-12-05"},
-			{ID: "pc-comm-2", Dimension: entry.PortraitDimCommunicationCognition, Text: "Likes color-coded tables when comparing botanical drying schedules across humid coastal climates", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", UpdatedAt: "2026-12-05"},
-			{ID: "pc-val-1", Dimension: entry.PortraitDimValuesBeliefs, Text: "Values reproducible botanical specimen labels over decorative studio posters", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", UpdatedAt: "2026-12-05"},
-			{ID: "pc-think-1", Dimension: entry.PortraitDimThinkingDecision, Text: "Tests new ceramic kiln schedules on three small clay tiles before firing full batches", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", UpdatedAt: "2026-12-05"},
+			{ID: "pc-id-1", Dimension: entry.PortraitDimIdentityStage, Text: "Synthetic botanical illustrator designing field handbooks", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", EvidenceIDs: []string{"w-src-pc"}, UpdatedAt: "2026-12-05"},
+			{ID: "pc-comm-1", Dimension: entry.PortraitDimCommunicationCognition, Text: "Prefers concise bullet summaries with clear section dividers and explicit assumptions stated first", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", EvidenceIDs: []string{"w-src-pc"}, UpdatedAt: "2026-12-05"},
+			{ID: "pc-comm-2", Dimension: entry.PortraitDimCommunicationCognition, Text: "Likes color-coded tables when comparing botanical drying schedules across humid coastal climates", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", EvidenceIDs: []string{"w-src-pc"}, UpdatedAt: "2026-12-05"},
+			{ID: "pc-val-1", Dimension: entry.PortraitDimValuesBeliefs, Text: "Values reproducible botanical specimen labels over decorative studio posters", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", EvidenceIDs: []string{"w-src-pc"}, UpdatedAt: "2026-12-05"},
+			{ID: "pc-think-1", Dimension: entry.PortraitDimThinkingDecision, Text: "Tests new ceramic kiln schedules on three small clay tiles before firing full batches", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", EvidenceIDs: []string{"w-src-pc"}, UpdatedAt: "2026-12-05"},
 			{ID: "pc-int-1", Dimension: entry.PortraitDimNonWorkInterests, Text: "Collects vintage brass compasses and handmade linen sketchbooks on weekend hikes", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", UpdatedAt: "2026-12-05"},
 			{ID: "pc-int-2", Dimension: entry.PortraitDimNonWorkInterests, Text: "Builds miniature wooden greenhouse models during winter evenings", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", UpdatedAt: "2026-12-05"},
 			{ID: "pc-sens-1", Dimension: entry.PortraitDimHealthLifestyle, Text: "Sensitive synthetic pollen sleep note that must never enter standing", Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", Categories: []string{entry.CatHealth}, UpdatedAt: "2026-12-05"},
@@ -585,13 +595,15 @@ func TestApplicabilityStandingPersonalDetailsRetentionGate(t *testing.T) {
 	for _, c := range beforeCands {
 		beforeSet[c.ID] = true
 	}
-	for _, wantID := range []string{"pc-id-1", "pc-comm-1", "pc-comm-2", "pc-val-1", "pc-think-1", "pc-int-1", "pc-int-2", "synth-l0-id", "synth-l0-detail"} {
+	for _, wantID := range []string{"pc-id-1", "pc-comm-1", "pc-comm-2", "pc-val-1", "pc-think-1", "synth-l0-id", "synth-l0-detail"} {
 		if !beforeSet[wantID] {
 			t.Fatalf("with NonMainEntityRecallVerified=false, %s must remain standing; got=%v", wantID, mapKeysBool(beforeSet))
 		}
 	}
-	if beforeSet["pc-sens-1"] {
-		t.Fatal("sensitive portrait dimension claim must never enter standing")
+	for _, privID := range []string{"pc-sens-1", "pc-int-1", "pc-int-2"} {
+		if beforeSet[privID] {
+			t.Fatalf("sensitive/non_work_interests portrait claim %s must never enter standing", privID)
+		}
 	}
 
 	// After non-main entity recall is verified (true): basic identity stays standing; personal details move to recall_only.

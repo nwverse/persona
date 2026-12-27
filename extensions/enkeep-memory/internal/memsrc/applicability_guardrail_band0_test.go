@@ -239,6 +239,16 @@ func TestApplicability30KBalancedWithHeavyGuardrailsAndBand0Protection(t *testin
 		mainCoord,
 	)
 
+	for i := range ledgerItems {
+		if len(ledgerItems[i].CoveredIDs) == 0 {
+			ledgerItems[i].CoveredIDs = seedDormantWorkBacking(st, fmt.Sprintf("w-src-b0-led-%03d", i))
+		}
+	}
+	for i := range claims {
+		if len(claims[i].EvidenceIDs) == 0 {
+			claims[i].EvidenceIDs = seedDormantWorkBacking(st, fmt.Sprintf("w-src-b0-pt-%03d", i))
+		}
+	}
 	extras := []Extra{
 		{LedgerItems: ledgerItems},
 		{Portrait: &entry.PortraitExportView{GeneratedAt: asOf, Claims: claims}},
@@ -549,6 +559,12 @@ func TestApplicability30KHeavyBasicIdentityDoesNotStarveContractsPrinciplesOrBan
 		})
 	}
 
+	back := seedDormantWorkBacking(st, "w-src-idcrowd")
+	for i := range ledgerItems {
+		if len(ledgerItems[i].CoveredIDs) == 0 {
+			ledgerItems[i].CoveredIDs = back
+		}
+	}
 	extras := []Extra{{LedgerItems: ledgerItems}}
 	src := synthAppClaimsSource(st, nil, nil, nil)
 	chosen, _ := CompileResidentWithOptions(st, extras, budget30K, CompileOptions{

@@ -460,7 +460,7 @@ func program(a *app) ext.Program {
 		ID: m.ID, Version: m.Version, Manifest: manifest,
 		Init:       a.init,
 		Drain:      a.handleDrain,
-		Namespaces: map[string]ext.Handler{"event": a.event, "connector": a.connector, "memory": a.memory},
+		Namespaces: map[string]ext.Handler{"event": a.event, "connector": a.connector, "memory": handleSealedRPC(a.memorySealed)},
 		UI: map[string]ext.Page{
 			"enkeep-memory":        {Render: a.home, Action: a.homeAction},
 			"enkeep-memory-today":  {Render: a.today},

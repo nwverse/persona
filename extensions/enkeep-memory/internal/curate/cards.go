@@ -846,14 +846,12 @@ func (c *Curator) cardDerive(line *entry.Entry) *entry.Entry {
 		}
 	}
 	line.ReportedOnly = allRep
-	line.Domain = entry.Life
+	line.Domain = entry.Work
 	memberParties := make([]ScopeParty, 0, len(ms))
 	for _, m := range ms {
 		memberParties = append(memberParties, scopePartyOfInState(c.St.S, m))
 		line.MergeCategories(m)
-		if m.Domain != entry.Life {
-			line.Domain = entry.Work
-		}
+		line.Domain = entry.ReconcileDomain(line.Domain, m.Domain, false)
 	}
 	// cardDerive accumulates onto line's pre-merge scopes, so line itself is
 	// the first party and scopes + marker are computed together.
@@ -1636,6 +1634,43 @@ func (c *Curator) proposePeople(ctx context.Context, today string, run *store.Ru
 	c.proposePeopleWithKnown(today, nil, func() *known { return c.knownEntities(ctx) }, run)
 }
 
+// sealedKBCard is constructed ONLY by sealKBCard (AST-guarded) from SceneOutward-filtered input.
+type sealedKBCard struct {
+	sealed bool
+	card   *people.Card
+}
+
+func newSealedKBCardIndex(s *store.State, in people.Input) *people.CardIndex {
+	kbReq := entry.SceneRequest{CallerScene: entry.SceneOutward, Mode: entry.InjectOnDemand, AllowLife: true}
+	allEntries, relabelVer := in.Entries, s.DomainRelabelVer()
+	if s != nil && s.Entries != nil {
+		allEntries = s.Entries
+	}
+	allow := func(e *entry.Entry) bool {
+		return entry.AllowInScene(entry.ClassifyEntryInMap(allEntries, e, relabelVer), kbReq)
+	}
+	filtered := make(map[string]*entry.Entry, len(in.Entries))
+	for id, e := range in.Entries {
+		if allow(e) {
+			filtered[id] = e
+		}
+	}
+	in.Entries = filtered
+	if origCold := in.ColdForPerson; origCold != nil {
+		in.ColdForPerson = func(persons []string, aliasTokens map[string]bool) []*entry.Entry {
+			return slices.DeleteFunc(origCold(persons, aliasTokens), func(e *entry.Entry) bool { return !allow(e) })
+		}
+	}
+	return people.NewCardIndex(in)
+}
+
+func sealKBCard(idx *people.CardIndex, key string) sealedKBCard {
+	if idx == nil {
+		return sealedKBCard{}
+	}
+	return sealedKBCard{sealed: true, card: idx.BuildCard(key)}
+}
+
 // proposePeopleWithKnown proposes writing Focus Roster cards using pre-fetched known entities (zero RPCs when k != nil).
 func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func() *known, run *store.Run) {
 	s := c.St.S
@@ -1656,7 +1691,7 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 		defer loader.Close()
 		in.ColdForPerson = loader.ForPerson
 	}
-	idx := people.NewCardIndex(in)
+	idx := newSealedKBCardIndex(s, in)
 	inferred := entry.On(s.Switches, entry.K15Inferred)
 	for _, ct := range people.FocusRoster(s.Contacts, c.Config().FocusLimit(), today) {
 		key := idx.Key(ct.Person)
@@ -1664,15 +1699,16 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 			continue
 		}
 		seen[key] = true
-		card := idx.BuildCard(key)
-		if card.LocalOnly {
+		sc := sealKBCard(idx, key)
+		card := sc.card
+		if card == nil || card.LocalOnly {
 			continue // plugin-local contacts have no KB person page to write back to
 		}
 		asOf := cardAsOf(card)
 		if asOf == "" && !slices.ContainsFunc(card.Persons, func(p string) bool { return c.profileWritten("people/" + speaker.PersonID(p)) }) {
 			continue // nothing folded yet, and nothing written to take down
 		}
-		prof, st := c.cardProfile(card, inferred)
+		prof, st := c.cardProfile(sc, inferred)
 		run.Counts["profile_no_source"] += st.NoSource
 		run.Counts["profile_dropped"] += st.Dropped
 		if k == nil && loadKnown != nil {
@@ -1789,7 +1825,11 @@ type ProfileStats = kbsrc.FitStats
 // Every item names where it comes from (profileSource); one with no source the hub can follow is left out. Lines not
 // folded yet are left out. Over the hub's bounds the inferences with least evidence go first, then commitments
 // (done first), then facts, the user's words last (kbsrc.FitProfile).
-func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonProfile, ProfileStats) {
+func (c *Curator) cardProfile(sc sealedKBCard, inferred bool) (kbsrc.PersonProfile, ProfileStats) {
+	if !sc.sealed || sc.card == nil {
+		return kbsrc.PersonProfile{}, ProfileStats{}
+	}
+	card := sc.card
 	s := c.St.S
 	zh := !strings.HasPrefix(c.language(), "en") && !strings.HasPrefix(c.language(), "ja")
 	say := func(z, e string) string {

@@ -26,7 +26,7 @@ func TestProfileViewsReleaseMigratesAcceptedCard(t *testing.T) {
 	}
 
 	profileViewsReleased = true
-	current, _ := c.cardProfile(c.PersonCard(pA, "2026-11-08"), true)
+	current, _ := c.cardProfile(c.sealedPersonCard(pA, "2026-11-08"), true)
 	t.Logf("current views=%d inferences=%d; outgoing changed=%v", len(current.Views), len(current.Inferences), c.outgoingChanged("people/lark-f0", &current))
 	c.proposePeople(ctx, "2026-11-08", newRunT())
 	ps := cardProposals(c)

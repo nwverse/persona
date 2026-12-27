@@ -88,6 +88,7 @@ func v05UIApp(t *testing.T) (*app, string, string) {
 		Title: "升级为硬规则：先松土再播种", Target: "ledger/lr-promote-1", Change: chRaw, Created: "2026-11-29",
 	})
 	st.NextProp = 99
+	st.Entries["w-src-v05"] = &entry.Entry{ID: "w-src-v05", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"}
 	a.c.Publish()
 	a.c.St.Unlock()
 	a.DrainPublish()
@@ -102,6 +103,7 @@ func v05UIApp(t *testing.T) (*app, string, string) {
 			Status:          ledger.StatusHard,
 			Origin:          ledger.OriginUserAuthored,
 			GuardrailExempt: true,
+			EvidenceIDs:     []string{"w-src-v05"},
 			EvidenceCount:   4,
 			DistinctDays:    []string{"2026-11-20", "2026-11-25"},
 			FirstSeen:       "2026-11-20",

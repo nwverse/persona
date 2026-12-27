@@ -131,6 +131,16 @@ func TestV05FourSection16KBGuardrailFloorAndHardCap(t *testing.T) {
 	}
 
 	// 1. 16 KB compilation check.
+	for i := range extras[0].LedgerItems {
+		if len(extras[0].LedgerItems[i].CoveredIDs) == 0 {
+			extras[0].LedgerItems[i].CoveredIDs = seedDormantWorkBacking(st, fmt.Sprintf("w-src-v05-led-%03d", i))
+		}
+	}
+	for i := 1; i < len(extras); i++ {
+		if len(extras[i].Evidence) == 0 {
+			extras[i].Evidence = seedDormantWorkBacking(st, fmt.Sprintf("w-src-v05-ext-%03d", i))
+		}
+	}
 	res16, _, err := PageWith(st, nil, extras, Params{Contribution: "memory", Limit: 500, ResidentBytes: 16384})
 	if err != nil {
 		t.Fatal(err)
@@ -310,6 +320,7 @@ func TestV05L1SemanticCoverageAndAntiContradiction(t *testing.T) {
 			Dimension: "decision",
 			Score:     135,
 			Body:      "烤箱温度一直上不去时先停下手里的面团，等店长来检查。",
+			Evidence:  seedDormantWorkBacking(st, "w-src-v05-l1"),
 			Last:      "2026-11-28",
 		},
 		// Conditionally reconciled principle with Poles -> MUST be allowed!
@@ -320,6 +331,7 @@ func TestV05L1SemanticCoverageAndAntiContradiction(t *testing.T) {
 			Dimension: "decision",
 			Score:     120,
 			Body:      "枝条里藏着鸟巢时→停下等园丁长确认；只是普通老枝挡路时→换锯继续推进。",
+			Evidence:  seedDormantWorkBacking(st, "w-src-v05-l1"),
 			Last:      "2026-11-28",
 		},
 		// Carrier Extra with ops ledger item, sensitive ledger item, proposed ledger item, demoted ledger item.
@@ -464,7 +476,9 @@ func TestV05L1SemanticCoverageAndAntiContradiction(t *testing.T) {
 //   - portrait:cat:<cat>:<id> for all 4 sensitive portrait dimensions is 100% Standing=false with exact sensitive Categories.
 //   - Standard contacts emit only person:fact:<id>; excluded contacts emit neither.
 func TestV05DualChannelPrivateExportsAndPrivacyIronLaw(t *testing.T) {
-	st := &store.State{Entries: map[string]*entry.Entry{}}
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"w-src-pt": {ID: "w-src-pt", Facet: entry.Persona, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work backing entry"},
+	}}
 	extras := []Extra{{
 		Portrait: &entry.PortraitExportView{
 			GeneratedAt: "2026-11-30T08:00:00Z",
@@ -473,15 +487,15 @@ func TestV05DualChannelPrivateExportsAndPrivacyIronLaw(t *testing.T) {
 			Claims: []entry.PortraitExportClaim{
 				{
 					ID: "pt-guard-1", Dimension: entry.PortraitDimGuardrails, Status: entry.PortraitStatusConfirmed,
-					Text: "不要把月季叶片上的红斑误认为缺水。", GuardrailExempt: true, SourceKind: "seed_confirmed", UpdatedAt: "2026-11-29",
+					Text: "不要把月季叶片上的红斑误认为缺水。", GuardrailExempt: true, SourceKind: "seed_confirmed", EvidenceIDs: []string{"w-src-pt"}, UpdatedAt: "2026-11-29",
 				},
 				{
 					ID: "pt-ident-1", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed,
-					Text: "专注占位课题甲与花园灌溉工具的整理。", SourceKind: "self_statement", UpdatedAt: "2026-11-29",
+					Text: "专注占位课题甲与花园灌溉工具的整理。", SourceKind: "self_statement", EvidenceIDs: []string{"w-src-pt"}, UpdatedAt: "2026-11-29",
 				},
 				{
 					ID: "pt-val-1", Dimension: entry.PortraitDimValuesBeliefs, Status: entry.PortraitStatusConfirmed,
-					Text: "看重土壤实测数据而非邻居的种植传言。", SourceKind: "self_statement", UpdatedAt: "2026-11-29",
+					Text: "看重土壤实测数据而非邻居的种植传言。", SourceKind: "self_statement", EvidenceIDs: []string{"w-src-pt"}, UpdatedAt: "2026-11-29",
 				},
 				{
 					ID: "pt-emo-1", Dimension: entry.PortraitDimEmotionStress, Status: entry.PortraitStatusConfirmed,

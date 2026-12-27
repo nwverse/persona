@@ -331,7 +331,7 @@ func timeNowFixture() time.Time {
 func TestPageWithExtras(t *testing.T) {
 	st := &store.State{Entries: map[string]*entry.Entry{}}
 	extras := []Extra{
-		{Entry: Entry{ID: "ov:pattern:aa", Text: "a pattern", Facet: "judgement", Rank: 960}, Last: "2026-11-20", Score: 80, Kind: entry.KindUnderstanding},
+		{Entry: Entry{ID: "ov:pattern:aa", Text: "a pattern", Facet: "judgement", Rank: 960}, Last: "2026-11-20", Score: 80, Kind: entry.KindUnderstanding, Evidence: seedDormantWorkBacking(st, "w-src-ov-aa")},
 		{Entry: Entry{ID: "ov:cat:health:bb", Text: "a health pattern", Categories: []string{"health"}, Rank: 900, OriginSpace: "Bad Space"}},
 		{Entry: Entry{ID: "bad id with spaces", Text: "x"}},
 		{Entry: Entry{ID: "ov:pattern:empty", Text: "  "}},

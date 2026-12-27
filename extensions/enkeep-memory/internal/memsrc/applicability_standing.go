@@ -380,8 +380,7 @@ func isGeneralStandingPortraitDim(dim string) bool {
 	case entry.PortraitDimIdentityStage,
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
-		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests:
+		entry.PortraitDimCommunicationCognition:
 		return true
 	}
 	return false
@@ -397,10 +396,8 @@ func generalStandingPortraitDimOrder(dim string) int {
 		return 2
 	case entry.PortraitDimCommunicationCognition:
 		return 3
-	case entry.PortraitDimNonWorkInterests:
-		return 4
 	default:
-		return 5
+		return 4
 	}
 }
 

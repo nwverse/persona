@@ -363,8 +363,8 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 				noiseEv,
 				{Source: entry.SrcAssistant, Ref: "chats/persona-conv-4", Role: "user", Who: entry.WhoSelf, Day: "2026-12-12"},
 			},
-			wantOK:     false,
-			wantReason: "domain_health",
+			wantOK:     true,
+			wantReason: "",
 		},
 	}
 
@@ -376,12 +376,15 @@ func TestRecallSourceFromEntry_MixedNoiseSessionClassGate(t *testing.T) {
 				SeenSessions: tc.seen,
 			}
 			src := recallSourceFromEntry(st, e)
-			_, reason, ok := memsrc.ProjectRecallSource(src, opts, opts.NowDay)
+			it, reason, ok := memsrc.ProjectRecallSource(src, opts, opts.NowDay)
 			if ok != tc.wantOK {
 				t.Fatalf("ProjectRecallSource ok=%v reason=%q, want ok=%v reason=%q", ok, reason, tc.wantOK, tc.wantReason)
 			}
 			if !tc.wantOK && reason != tc.wantReason {
 				t.Fatalf("reason=%q, want %q", reason, tc.wantReason)
+			}
+			if tc.domain == memsrc.WireDomainHealth && it.Domain != memsrc.WireDomainHealth {
+				t.Fatalf("health item projected with domain=%q, want %q", it.Domain, memsrc.WireDomainHealth)
 			}
 		})
 	}

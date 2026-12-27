@@ -2594,8 +2594,10 @@ func TestWireWhereExclusionSafetyAndViolationOmission(t *testing.T) {
 				UpdatedAt:   "2026-08-10",
 			}},
 		}}
-		offItems := portraitPoolItemsWithUnified(&store.State{}, pv, nil, map[string]bool{}, false, exitline.Options{}, false)
-		onItems := portraitPoolItemsWithUnified(&store.State{}, pv, nil, map[string]bool{}, false, exitline.Options{}, true)
+		st := &store.State{}
+		seedDormantWorkBacking(st, "e-backing-1")
+		offItems := portraitPoolItemsWithUnified(st, pv, nil, map[string]bool{}, false, exitline.Options{}, false)
+		onItems := portraitPoolItemsWithUnified(st, pv, nil, map[string]bool{}, false, exitline.Options{}, true)
 		findDim := func(items []item) (item, bool) {
 			for _, it := range items {
 				if strings.HasPrefix(it.id(), "portrait:dim:"+entry.PortraitDimThinkingDecision+":") {

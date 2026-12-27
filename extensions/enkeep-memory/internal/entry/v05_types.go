@@ -552,11 +552,11 @@ var PortraitDimensions = []string{
 	PortraitDimFinanceLegal,
 }
 
-// IsSensitivePortraitDim reports whether dim is one of the four controlled private portrait dimensions
-// that must never enter the global resident block.
+// IsSensitivePortraitDim reports whether dim is one of the controlled private portrait dimensions
+// (emotion, relationships, health, finance, non_work_interests) that must never enter global standing.
 func IsSensitivePortraitDim(dim string) bool {
 	switch strings.ToLower(strings.TrimSpace(dim)) {
-	case PortraitDimEmotionStress, PortraitDimRelationshipsFamily, PortraitDimHealthLifestyle, PortraitDimFinanceLegal:
+	case PortraitDimNonWorkInterests, PortraitDimEmotionStress, PortraitDimRelationshipsFamily, PortraitDimHealthLifestyle, PortraitDimFinanceLegal:
 		return true
 	}
 	return false

@@ -990,10 +990,12 @@ type Params struct {
 	// Unified recall scene parameters (all omitempty). They are
 	// part of the scene fingerprint so pagination cursors never leak across
 	// task/tool/error/kinds scenes.
-	TaskType   string   `json:"task_type,omitempty"`
-	ToolScopes []string `json:"tool_scopes,omitempty"`
-	ErrorSig   string   `json:"error_sig,omitempty"`
-	Kinds      []string `json:"kinds,omitempty"`
+	TaskType        string   `json:"task_type,omitempty"`
+	ToolScopes      []string `json:"tool_scopes,omitempty"`
+	ErrorSig        string   `json:"error_sig,omitempty"`
+	Kinds           []string `json:"kinds,omitempty"`
+	CallerScene     string   `json:"caller_scene,omitempty"`
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 	// RecallCatalog supplies the value-free Seg 4 catalog summary for the
 	// nucleus4k standing prefix. Wire-invisible: the Hub never sends it; the
 	// extension builds it from its bounded hot index after Publish.
@@ -1113,6 +1115,11 @@ type Entry struct {
 	UpdatedAt       string            `json:"updated_at,omitempty"`
 	SpeakerVerified *bool             `json:"speaker_verified,omitempty"`
 	Supersedes      string            `json:"supersedes,omitempty"`
+	// PrivacyTier / BackingIDs / RuleBacked / PrimaryStance are wire-invisible (json:"-") provenance fields.
+	PrivacyTier   entry.PrivacyTier `json:"-"`
+	BackingIDs    []string          `json:"-"`
+	RuleBacked    bool              `json:"-"`
+	PrimaryStance bool              `json:"-"`
 }
 
 // ErrBadAfter is an after this source did not give.
@@ -1192,7 +1199,8 @@ type item struct {
 	rank        int
 	last        string
 	text        string   // a curated standing entry's pre-formatted line; empty for non-standing entries (formatted lazily in entryOf)
-	backingIDs  []string // live store entry IDs backing a synthetic item (nil for pure summaries)
+	backingIDs  []string // store entry IDs backing a synthetic item (nil fails closed to owner-only)
+	ruleBacked  bool     // true ONLY for hard/active ledger rules (rule-mode provenance)
 	poolStatus  string   // wire status before a standing winner is normalized to active (ledger items only)
 }
 
@@ -1201,6 +1209,7 @@ type compactExtra struct {
 	x          Entry
 	last       string
 	backingIDs []string
+	ruleBacked bool
 }
 
 const (
@@ -2983,6 +2992,7 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 
 	var renderCtx pageRenderCtx
 	out := make([]Entry, 0, len(standingItems))
+	coldLookup := st.ColdPrivacyLookup()
 	for _, it := range standingItems {
 		ent := entryOfWithCtx(st, it, &renderCtx)
 		if wireState != nil {
@@ -2996,9 +3006,10 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 		if profileName == StandingProfileCore15 {
 			ent.Subjects = Core15WeldSubjects(ent.Subjects)
 		}
+		ent = stampWireEntryPrivacy(st, coldLookup, ent, it.e)
 		out = append(out, ent)
 	}
-	return out, nil
+	return sealStandingEntries(out), nil
 }
 
 func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, p Params, hub bool) (Result, Counts, error) {
@@ -3094,10 +3105,15 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		}
 	}
 	// Self-card/atlas consumption surface: when the app supplies a compiled frozen
-	// self-card + core + atlas surface, emit it as the standing prefix. The
-	// default (no self-card surface supplied) is the untouched legacy/core15 path.
+	// self-card + core + atlas surface, emit it as the standing prefix. Both this
+	// path and the standard paging path produce rawPageResult and exit through
+	// sealPageResult.
 	if selfCardSurfaceActive {
-		return pageWithSelfCardSurface(ctx, st, base, view, p, p.SelfCardSurface, hub, wireOpts, selfCardWireKey)
+		raw, counts, err := pageWithSelfCardSurface(ctx, st, base, view, p, p.SelfCardSurface, hub, wireOpts, selfCardWireKey)
+		if err != nil {
+			return Result{}, Counts{}, err
+		}
+		return sealPageResult(raw, p), counts, nil
 	}
 	// Every entry's categories and space are decided (Tags), so the page keeps the protocol's promise: tagged.
 	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true}
@@ -3164,6 +3180,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			pageReadCache.Clear()
 		}
 	}()
+	coldLookup := st.ColdPrivacyLookup()
 	resolveBaseEntry := func(i int, ci compactItem) (Entry, bool) {
 		if wireState != nil && wireState.lazy != nil {
 			if wireState.lazy.isSlotPending(i) {
@@ -3202,7 +3219,9 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 		}
 		if emitContract2Meta {
-			ent = enrichContract2WireEntry(st, ent, ci.e, ci.last())
+			ent = enrichContract2WireEntry(st, coldLookup, ent, ci.e, ci.last())
+		} else {
+			ent = stampWireEntryPrivacy(st, coldLookup, ent, ci.e)
 		}
 		if p.HasSceneParams() && !matchesSceneParams(ent, p) {
 			return Entry{}, false
@@ -3241,7 +3260,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 				}
 				sceneScanned++
 				k := ci.key()
-				if !cheapBaseItemMayMatchScene(st, ci, p) {
+				if !cheapBaseItemMayMatchScene(st, coldLookup, ci, p) {
 					lastScannedKey = k
 					hasLastScanned = true
 					continue
@@ -3289,7 +3308,9 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 				ent = stripInferredProjectScopesIfUniversalWhere(st, it, ent, &renderCtx)
 			}
 			if emitContract2Meta {
-				ent = enrichContract2WireEntry(st, ent, it.e, it.last)
+				ent = enrichContract2WireEntry(st, coldLookup, ent, it.e, it.last)
+			} else {
+				ent = stampWireEntryPrivacy(st, coldLookup, ent, it.e)
 			}
 			if hasScene && !matchesSceneParams(ent, p) {
 				continue
@@ -3341,7 +3362,7 @@ done:
 			*p.WireAudit = snapAudit.Clone()
 		}
 	}
-	return res, counts, nil
+	return sealPageResult(rawPageResult{res: res}, p), counts, nil
 }
 
 // exactEntryJSONLen computes the exact byte length of encoding/json.Marshal(x)
@@ -4300,7 +4321,11 @@ func buildPoolBase(st *store.State, sum *profile.Summary, extras []Extra, hub bo
 			copy(cp, backing)
 			backing = cp
 		}
-		cx := &compactExtra{x: x, last: it.last, backingIDs: backing}
+		if len(x.BackingIDs) == 0 {
+			x.BackingIDs = backing
+		}
+		x.RuleBacked = x.RuleBacked || it.ruleBacked
+		cx := &compactExtra{x: x, last: it.last, backingIDs: backing, ruleBacked: x.RuleBacked}
 		items = append(items, compactItem{cx: cx, rank: int32(it.rank), flags: flags})
 		return true
 	}
@@ -4384,7 +4409,7 @@ func buildPoolBase(st *store.State, sum *profile.Summary, extras []Extra, hub bo
 		if isNucleus4K && e.Status == "active" {
 			e.Rank = nucleus4KDemotedRankForSynthetic(e.Rank, x.Hard, x.GuardrailExempt || x.Kind != "")
 		}
-		addSynthetic(item{x: &e, standing: false, rank: e.Rank, last: x.Last, backingIDs: x.Evidence})
+		addSynthetic(item{x: &e, standing: false, rank: e.Rank, last: x.Last, backingIDs: mergeUniqueStrings(x.Evidence, x.CoveredIDs)})
 	}
 	for _, it := range ledgerPoolItemsWithUnified(st, views.ledger, nil, seenIDs, unifiedLine, recallUOpts, asOfDay, session, effSrc, wireBacking, isUnifiedProfile) {
 		if isNucleus4K && it.x != nil && it.statusInState(st) == "active" {
@@ -4581,7 +4606,7 @@ func buildStandingItems(
 					e.Categories = nil
 					e.OriginSpace = ""
 				}
-				standingItems = append(standingItems, item{x: &e, standing: true, rank: e.Rank, last: x.Last, backingIDs: x.Evidence})
+				standingItems = append(standingItems, item{x: &e, standing: true, rank: e.Rank, last: x.Last, backingIDs: mergeUniqueStrings(x.Evidence, x.CoveredIDs)})
 			}
 		}
 
@@ -5954,7 +5979,8 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 		if lv := clipDay(r.LastViolationAt); lv > lastDay {
 			lastDay = lv
 		}
-		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: lastDay, backingIDs: r.CoveredIDs, poolStatus: wireStatus})
+		ruleBacked := status == entry.LedgerStatusHard || status == entry.LedgerStatusActive
+		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: lastDay, backingIDs: r.CoveredIDs, ruleBacked: ruleBacked, poolStatus: wireStatus})
 	}
 	return out
 }
@@ -6566,6 +6592,7 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 	effSrc := memsrcClaimsSource(st, claimsSrc)
 	synthActive := effSrc != nil && effSrc.Active()
 	recallTier1On := ledger.RecallTier1Enabled()
+	coldLookup := st.ColdPrivacyLookup()
 
 	for _, pv := range views {
 		if pv == nil {
@@ -6601,7 +6628,7 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			}
 			dim := strings.ToLower(strings.TrimSpace(cl.Dimension))
 			cats := portraitClaimCategories(cl)
-			isSens := entry.IsSensitivePortraitDim(dim) || (!cl.GuardrailExempt && (len(cats) > 0 || strings.TrimSpace(cl.OriginSpace) != ""))
+			isSens := classifyPortraitClaimPrivacy(st, coldLookup, cl) != entry.PrivacyWorkOrGeneral || (!cl.GuardrailExempt && (len(cats) > 0 || strings.TrimSpace(cl.OriginSpace) != ""))
 			if isSens {
 				sensClaims = append(sensClaims, cl)
 				continue
@@ -6629,7 +6656,7 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 					if last == "" {
 						last = day
 					}
-					out = append(out, item{x: &e, standing: true, rank: e.Rank, last: last, backingIDs: cl.EvidenceIDs})
+					out = append(out, item{x: &e, standing: true, rank: e.Rank, last: last, backingIDs: entry.PortraitBackingIDs(cl.EvidenceIDs, cl.ID, cl.LedgerRef)})
 				} else if emitIndividualRecall && len(stand) == 0 {
 					localSeen[cid] = true
 					meta := portraitDimMeta[dim]
@@ -6651,11 +6678,46 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 					if last == "" {
 						last = day
 					}
-					out = append(out, item{x: &e, standing: false, rank: e.Rank, last: last, backingIDs: cl.EvidenceIDs})
+					out = append(out, item{x: &e, standing: false, rank: e.Rank, last: last, backingIDs: entry.PortraitBackingIDs(cl.EvidenceIDs, cl.ID, cl.LedgerRef)})
 				}
 			}
 			dimClaims[dim] = append(dimClaims[dim], cl)
 		}
+	}
+
+	// Filter portrait:overview sentences by backing claim privacy and collect bioBackingIDs
+	// (plain-text BioOverview without BioSentences leaves bioBackingIDs nil -> owner-only via Rule 1).
+	overviewTier := entry.PrivacyUnset
+	var bioBackingIDs []string
+	if bioOverview != "" && len(bioSentences) > 0 {
+		var publicSents []entry.PortraitBioSentence
+		var parts []string
+		for _, bs := range bioSentences {
+			keep := len(bs.ClaimIDs) > 0
+			var sentIDs []string
+			for _, cid := range bs.ClaimIDs {
+				cl, ok := claimByID[strings.TrimSpace(cid)]
+				if !ok || classifyPortraitClaimPrivacy(st, coldLookup, cl) != entry.PrivacyWorkOrGeneral {
+					keep = false
+					break
+				}
+				sentIDs = append(sentIDs, entry.PortraitBackingIDs(cl.EvidenceIDs, cl.ID, cl.LedgerRef)...)
+			}
+			if keep {
+				publicSents = append(publicSents, bs)
+				bioBackingIDs = append(bioBackingIDs, sentIDs...)
+				if t := strings.TrimSpace(bs.Text); t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		if len(publicSents) < len(bioSentences) {
+			bioSentences, bioOverview = publicSents, strings.Join(parts, " ")
+		}
+	} else if bioOverview != "" && slices.ContainsFunc(sensClaims, func(cl entry.PortraitExportClaim) bool {
+		return classifyPortraitClaimPrivacy(st, coldLookup, cl) == entry.PrivacyOwnerHealth
+	}) {
+		overviewTier = entry.PrivacyOwnerHealth
 	}
 
 	// Unified synthesis filtering for portrait:overview under claims_read=on
@@ -6671,15 +6733,19 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			overviewSubjs = collectBoundedSubjects(overviewSubjs, []string{"个人", "生活", "life", "画像", TrackPortrait})
 		}
 		e := Entry{
-			ID:       "portrait:overview",
-			Text:     trimPortraitOverviewBytes("我的画像总览：", bioOverview, PortraitOverviewMaxBytes),
-			Facet:    string(entry.Persona),
-			Status:   "active",
-			Standing: false,
-			Rank:     990,
-			Subjects: overviewSubjs,
+			ID:          "portrait:overview",
+			Text:        trimPortraitOverviewBytes("我的画像总览：", bioOverview, PortraitOverviewMaxBytes),
+			Facet:       string(entry.Persona),
+			Status:      "active",
+			Standing:    false,
+			Rank:        990,
+			Subjects:    overviewSubjs,
+			PrivacyTier: overviewTier,
 		}
-		out = append(out, item{x: &e, standing: false, rank: e.Rank, last: day})
+		if overviewTier != entry.PrivacyWorkOrGeneral {
+			e.Domain = entry.PrivacyTierToWireDomain("", overviewTier)
+		}
+		out = append(out, item{x: &e, standing: false, rank: e.Rank, last: day, backingIDs: bioBackingIDs})
 	}
 
 	// Emit lightweight recallable cards per populated general dimension (<= 450 B each, Standing=false, Categories=nil).
@@ -6691,7 +6757,6 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	for _, dim := range generalDims {
 		cls := dimClaims[dim]
@@ -6728,16 +6793,12 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			if part == "" {
 				continue
 			}
-			var bk []string
-			if wireBacking {
-				bk = cl.EvidenceIDs
-			}
 			cardClaims = append(cardClaims, portraitCardClaim{
 				claimID:    strings.TrimSpace(cl.ID),
 				text:       part,
 				tail:       tail,
 				subjects:   cl.Subjects,
-				backingIDs: bk,
+				backingIDs: entry.PortraitBackingIDs(cl.EvidenceIDs, cl.ID, cl.LedgerRef),
 				last:       clipDay(cl.UpdatedAt),
 				topicKey:   portraitClaimTopicKey(dim, meta.subjects, cl.Subjects),
 			})
@@ -6783,15 +6844,20 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 				subjs = collectBoundedSubjects(meta.subjects, card.subjects)
 			}
 			e := Entry{
-				ID:       id,
-				Text:     card.text,
-				Facet:    string(entry.Persona),
-				Status:   "active",
-				Standing: false,
-				Rank:     meta.rank,
-				Subjects: subjs,
+				ID:         id,
+				Text:       card.text,
+				Facet:      string(entry.Persona),
+				Status:     "active",
+				Standing:   false,
+				Rank:       meta.rank,
+				Subjects:   subjs,
+				BackingIDs: card.backingIDs,
 			}
-			out = append(out, item{x: &e, standing: false, rank: e.Rank, last: card.last, backingIDs: card.backingIDs})
+			var itemBacking []string
+			if wireBacking {
+				itemBacking = card.backingIDs
+			}
+			out = append(out, item{x: &e, standing: false, rank: e.Rank, last: card.last, backingIDs: itemBacking})
 		}
 	}
 
@@ -6843,18 +6909,22 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 				}
 			}
 		}
+		sensTier := classifyPortraitClaimPrivacy(st, coldLookup, cl)
+		sensCats := cats[:min(len(cats), MaxCats)]
 		e := Entry{
 			ID:          id,
 			Text:        clip(title+"："+claimText, MaxText),
 			Facet:       string(entry.Persona),
 			Status:      "active",
+			Domain:      entry.PrivacyTierToWireDomain("", sensTier),
 			OriginSpace: validSpace(cl.OriginSpace),
-			Categories:  cats[:min(len(cats), MaxCats)],
+			Categories:  sensCats,
 			Standing:    false, // HARD INVARIANT: sensitive portrait claims NEVER stand
 			Rank:        920,
 			Subjects:    collectBoundedSubjects(meta.subjects, []string{cat}, cl.Subjects, sensRecallExtras),
+			PrivacyTier: sensTier,
 		}
-		out = append(out, item{x: &e, standing: false, rank: e.Rank, last: last, backingIDs: cl.EvidenceIDs})
+		out = append(out, item{x: &e, standing: false, rank: e.Rank, last: last, backingIDs: entry.PortraitBackingIDs(cl.EvidenceIDs, cl.ID, cl.LedgerRef)})
 	}
 	return out
 }
@@ -7098,7 +7168,7 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 			reason string
 		}, 32)
 	}
-	if synthActive && len(extras) > 0 {
+	if len(extras) > 0 {
 		patternBacking := make(map[string][]string, len(extras)*2)
 		for _, x := range extras {
 			ids := mergeUniqueStrings(x.CoveredIDs, x.Evidence)
@@ -7157,28 +7227,52 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 	// up front so rejected or user-excluded entries never surface via cached
 	// profile:overview or profile:<facet> summaries.
 	type filteredSec struct {
-		sec     profile.Section
-		points  []profile.Point
-		dropped bool
+		sec        profile.Section
+		points     []profile.Point
+		backingIDs []string
+		dropped    bool
 	}
+	pointBackingIDs := func(pt profile.Point) []string {
+		if len(pt.SourceIDs) > 0 {
+			return pt.SourceIDs
+		}
+		if expandPatternID != nil {
+			if ids := expandPatternID(pt.ID); len(ids) > 0 {
+				return ids
+			}
+		}
+		if st != nil && pt.ID != "" && (st.Entries[pt.ID] != nil || !store.IsSyntheticCarrierID(pt.ID)) {
+			return []string{pt.ID}
+		}
+		return nil
+	}
+	coldLookup := st.ColdPrivacyLookup()
+	pointPrivacyOK := func(pt profile.Point) bool {
+		return entry.ClassifyBackingIDsWithLookup(st.EntriesMap(), coldLookup, pointBackingIDs(pt), st.DomainRelabelVer(), false) == entry.PrivacyWorkOrGeneral
+	}
+
 	anyDropped := false
 	fsecs := make([]filteredSec, 0, len(sum.Sections))
+	var ovBackingIDs []string
 	for _, sec := range sum.Sections {
 		if len(sec.Points) == 0 {
 			continue
 		}
 		var kept []profile.Point
+		var secBacking []string
 		dropped := false
 		for _, pt := range sec.Points {
-			if profilePointTombstoned(pt, tombstones) || !allowPoint(pt) {
+			if profilePointTombstoned(pt, tombstones) || !allowPoint(pt) || !pointPrivacyOK(pt) {
 				dropped = true
 				anyDropped = true
 				continue
 			}
 			kept = append(kept, pt)
+			secBacking = append(secBacking, pointBackingIDs(pt)...)
 		}
 		if len(kept) > 0 {
-			fsecs = append(fsecs, filteredSec{sec: sec, points: kept, dropped: dropped})
+			fsecs = append(fsecs, filteredSec{sec: sec, points: kept, backingIDs: secBacking, dropped: dropped})
+			ovBackingIDs = append(ovBackingIDs, secBacking...)
 		}
 	}
 
@@ -7210,7 +7304,7 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		if len(sum.Recent) > 0 {
 			synthAudit.Record(exitline.SynthesisReasonUntraceable, "profile:overview:recent")
 		}
-	} else {
+	} else if !anyDropped {
 		for _, r := range sum.Recent {
 			if !profileTextMatchesTombstone(r, tombstones) {
 				keptRecent = append(keptRecent, r)
@@ -7235,7 +7329,15 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 			Rank:     995,
 			Subjects: profOvSubjs,
 		}
-		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: day})
+		if len(keptRecent) > 0 {
+			if len(sum.RecentSourceIDs) > 0 {
+				ovBackingIDs = append(ovBackingIDs, sum.RecentSourceIDs...)
+			} else {
+				// Unbacked legacy Recent strings cannot be verified work/general; fail closed to owner-only.
+				ovBackingIDs = nil
+			}
+		}
+		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: day, backingIDs: ovBackingIDs})
 	}
 	facetKeywords := map[entry.Facet][]string{
 		entry.Interaction: {"用户侧写", "和AI交互", "偏好", "规矩", "interaction"},
@@ -7302,13 +7404,14 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 			Rank:     990,
 			Subjects: subjs,
 		}
-		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: day})
+		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: day, backingIDs: fs.backingIDs})
 	}
 	for _, sens := range sum.Sensitive {
 		if len(sens.Points) == 0 || sens.Category == "" {
 			continue
 		}
 		var keptPts []profile.Point
+		var sensBacking []string
 		sensDropped := false
 		for _, pt := range sens.Points {
 			if profilePointTombstoned(pt, tombstones) || !allowPoint(pt) {
@@ -7316,6 +7419,7 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 				continue
 			}
 			keptPts = append(keptPts, pt)
+			sensBacking = append(sensBacking, pointBackingIDs(pt)...)
 		}
 		if len(keptPts) == 0 {
 			continue
@@ -7362,7 +7466,7 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		if spaceRe.MatchString(sens.OriginSpace) {
 			e.OriginSpace = sens.OriginSpace
 		}
-		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: day})
+		out = append(out, item{x: &e, standing: e.Standing, rank: e.Rank, last: day, backingIDs: sensBacking})
 	}
 	return out
 }
@@ -7439,7 +7543,6 @@ func filterPortraitBioOverview(
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	count := 0
 	for _, dim := range bioGeneralDims {
@@ -7465,6 +7568,10 @@ func entryOfCompact(st *store.State, ci compactItem) Entry {
 func entryOfCompactWithCtx(st *store.State, ci compactItem, renderCtx *pageRenderCtx) Entry {
 	if ci.cx != nil {
 		x := ci.cx.x
+		if len(x.BackingIDs) == 0 && len(ci.cx.backingIDs) > 0 {
+			x.BackingIDs = ci.cx.backingIDs
+		}
+		x.RuleBacked = x.RuleBacked || ci.cx.ruleBacked
 		if x.Standing {
 			x.Status = "active"
 		}
@@ -7490,6 +7597,10 @@ func entryOfWithCtx(st *store.State, it item, renderCtx *pageRenderCtx) Entry {
 func entryOfWithCtxOpts(st *store.State, it item, renderCtx *pageRenderCtx, allowInferredProjectScope bool) Entry {
 	if it.x != nil {
 		x := *it.x
+		if len(x.BackingIDs) == 0 && len(it.backingIDs) > 0 {
+			x.BackingIDs = it.backingIDs
+		}
+		x.RuleBacked = x.RuleBacked || it.ruleBacked
 		if it.standing || it.forceActive || x.Standing {
 			x.Standing = x.Standing || it.standing
 			x.Status = "active"

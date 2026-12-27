@@ -47,6 +47,7 @@ func oracleQueryLiveRecallCandidates(
 	opts memsrc.RecallIndexOptions,
 ) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
 	allowLife := memsrc.RecallRequestAllowsLife(req)
+	allowHealth := memsrc.RecallRequestAllowsHealth(req)
 	day := opts.NowDay
 	if day == "" {
 		day = time.Now().Format("2006-01-02")
@@ -71,7 +72,7 @@ func oracleQueryLiveRecallCandidates(
 		return nil, nil
 	}
 	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
-		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), nil
+		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, allowHealth, opts, day), nil
 	}
 
 	matcher := memsrc.NewRecallTokenMatcher(qTerms, ents, projs)
@@ -97,7 +98,7 @@ func oracleQueryLiveRecallCandidates(
 
 	if in.State != nil {
 		for _, e := range in.State.Entries {
-			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) || req.ExitQuarantine.Has(e.ID) {
+			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife, allowHealth) || req.ExitQuarantine.Has(e.ID) {
 				continue
 			}
 			totalDocs++
@@ -110,7 +111,7 @@ func oracleQueryLiveRecallCandidates(
 	}
 	for i := range derived.sidecars {
 		cls := derived.sidecarCls[i]
-		if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) || req.ExitQuarantine.Has(derived.sidecars[i].ID) {
+		if (cls == memsrc.RecallPrivacyOwnerHealth && !allowHealth) || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) || req.ExitQuarantine.Has(derived.sidecars[i].ID) {
 			continue
 		}
 		totalDocs++
@@ -157,7 +158,7 @@ func oracleQueryLiveRecallCandidates(
 	}
 	if activeMask == 0 && len(ents) == 0 && len(projs) == 0 {
 		if len(wantIDs) > 0 {
-			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), stats
+			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, allowHealth, opts, day), stats
 		}
 		return nil, stats
 	}
@@ -262,7 +263,7 @@ func oracleQueryLiveRecallCandidates(
 		}
 	}
 	if len(wantIDs) > 0 {
-		for _, it := range projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day) {
+		for _, it := range projectExplicitLiveIDs(in, wantIDs, derived, allowLife, allowHealth, opts, day) {
 			if !seen[it.ID] {
 				out = append(out, it)
 				seen[it.ID] = true

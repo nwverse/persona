@@ -361,6 +361,13 @@ func TestBuildTenDimensionsStrictSeparationAndOneOffSelfStatement(t *testing.T) 
 			if !ec.GuardrailExempt || len(ec.Categories) != 0 {
 				t.Errorf("ExportView guardrail invariant broken: %+v", ec)
 			}
+		} else if ec.Dimension == entry.PortraitDimNonWorkInterests {
+			// non_work_interests is a life-tier sensitive portrait dim (excluded from standing),
+			// while internal portrait storage keeps it in GroupGeneral without forced categories;
+			// memsrc stamps Hub sceneuse categories on wire export.
+			if ec.GuardrailExempt {
+				t.Errorf("ExportView non_work_interests invariant broken: %+v", ec)
+			}
 		} else if entry.IsSensitivePortraitDim(ec.Dimension) {
 			if ec.GuardrailExempt || len(ec.Categories) == 0 {
 				t.Errorf("ExportView sensitive dim invariant broken: %+v", ec)

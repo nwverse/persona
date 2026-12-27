@@ -116,12 +116,12 @@ func TestClockKindSeedAndContactHelpers(t *testing.T) {
 	if len(PortraitDimensions) != 10 {
 		t.Errorf("PortraitDimensions len = %d, want 10", len(PortraitDimensions))
 	}
-	for _, dim := range []string{PortraitDimEmotionStress, PortraitDimRelationshipsFamily, PortraitDimHealthLifestyle, PortraitDimFinanceLegal} {
+	for _, dim := range []string{PortraitDimNonWorkInterests, PortraitDimEmotionStress, PortraitDimRelationshipsFamily, PortraitDimHealthLifestyle, PortraitDimFinanceLegal} {
 		if !IsSensitivePortraitDim(dim) {
 			t.Errorf("%q should be sensitive portrait dim", dim)
 		}
 	}
-	for _, dim := range []string{PortraitDimGuardrails, PortraitDimIdentityStage, PortraitDimValuesBeliefs, PortraitDimThinkingDecision, PortraitDimCommunicationCognition, PortraitDimNonWorkInterests} {
+	for _, dim := range []string{PortraitDimGuardrails, PortraitDimIdentityStage, PortraitDimValuesBeliefs, PortraitDimThinkingDecision, PortraitDimCommunicationCognition} {
 		if IsSensitivePortraitDim(dim) {
 			t.Errorf("%q should not be sensitive portrait dim", dim)
 		}

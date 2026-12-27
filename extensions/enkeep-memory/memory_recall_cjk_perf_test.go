@@ -138,7 +138,7 @@ func BenchmarkFullEntryRecall60k_CJK(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for n := 0; n < b.N; n++ {
-				res, err := a.memoryRecall(ctx, rawReq)
+				res, err := a.memory(ctx, "recall", rawReq)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -178,7 +178,7 @@ func BenchmarkFullEntryRecall60k_CJK(b *testing.B) {
 			a.invalidateLocalMemoryCaches()
 			b.StartTimer()
 
-			res, err := a.memoryRecall(ctx, rawReq)
+			res, err := a.memory(ctx, "recall", rawReq)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -216,7 +216,7 @@ func BenchmarkFullEntryRecall60k_CJK(b *testing.B) {
 			a.invalidateLocalMemoryCaches()
 			b.StartTimer()
 
-			res, err := a.memoryRecall(ctx, rawReq)
+			res, err := a.memory(ctx, "recall", rawReq)
 			if err != nil {
 				b.Fatal(err)
 			}

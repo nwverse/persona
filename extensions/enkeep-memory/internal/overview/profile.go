@@ -52,6 +52,12 @@ func (o OverviewBackedProvider) Items(st *store.State) []profile.CandidateItem {
 		if !slices.Contains(profile.Facets, f) {
 			continue
 		}
+		// Pre-synthesis privacy gate: patterns whose backing entries include any life/health or
+		// unknown record never enter general profile sections.
+		srcIDs := union(p.EvidenceIDs, p.CoveredIDs...)
+		if len(pcats) == 0 && entry.ClassifyBackingIDs(st.EntriesMap(), srcIDs, st.DomainRelabelVer(), false) != entry.PrivacyWorkOrGeneral {
+			continue
+		}
 		// As the entries provider: something said in a space, with no category, stays out of the general profile
 		// unless it is about working with the AI or the user.
 		if len(pcats) == 0 && p.OriginSpace != "" && f != entry.Interaction && f != entry.Persona {
@@ -75,6 +81,7 @@ func (o OverviewBackedProvider) Items(st *store.State) []profile.CandidateItem {
 			ID: p.ID, Facet: f, Text: text, Last: p.LastEvidence, Priority: 0, Pattern: true,
 			Weight:     weight,
 			Categories: itemCats, OriginSpace: itemSpace, Subjects: slices.Clone(p.Subjects),
+			SourceIDs: srcIDs,
 		})
 		if len(pcats) == 0 && !p.IsOpsRunbook() {
 			covered[f] = true
