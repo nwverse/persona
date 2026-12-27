@@ -282,6 +282,9 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 					if errors.Is(err, ErrAway) || kbsrc.IsYieldError(err) || (ctx.Err() != nil && !errors.Is(err, context.DeadlineExceeded)) {
 						return out, err
 					}
+					if yErr := kbsrc.CheckYield(ctx); yErr != nil {
+						return out, yErr
+					}
 					if errors.Is(err, ErrReadRefused) {
 						continue
 					}

@@ -581,7 +581,7 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 				"task": map[string]any{
 					"id":          id,
 					"title":       "Release audit checklist",
-					"status":      "done",
+					"done_at":     dayStart.Add(4 * time.Hour),
 					"done_reason": "verified on staging with zero regressions",
 					"created_at":  dayStart.Add(3 * time.Hour),
 					"updated_at":  dayStart.Add(4 * time.Hour),

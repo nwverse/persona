@@ -227,21 +227,23 @@ func TestSpawnedConversationProbeCachesOnDailyAndReadsMultiDayWithoutObservedUnt
 		}
 	}
 
-	// Verify Minor #1: probed cache checks both start and end bounds.
+	// Verify Minor #1: probed cache checks start bound even when end bound matches.
+	// Recent starts at 06:00 with ObservedUntil=dayEnd; Day("2026-12-23") has the SAME end
+	// (dayEnd) but start=00:00, so it must NOT reuse the 06:00-bounded probed turns.
 	st.mu.Lock()
 	st.msgCalls["spawn-today"] = 0
 	st.mu.Unlock()
-	if _, err := src.Recent(dailyCtx, dayStart, time.Time{}); err != nil {
+	if _, err := src.Recent(dailyCtx, dayStart.Add(6*time.Hour), time.Time{}); err != nil {
 		t.Fatalf("re-probe Recent failed: %v", err)
 	}
-	if _, err := src.Day(dailyCtx, Prefix+"spawn-today", "2026-12-22"); err != kbsrc.ErrNotFound {
-		t.Fatalf("expected ErrNotFound for different day start, got %v", err)
+	if res, err := src.Day(dailyCtx, Prefix+"spawn-today", "2026-12-23"); err != nil || len(res.Messages) != 2 {
+		t.Fatalf("Day with different start and same end failed: res=%+v err=%v", res, err)
 	}
 	st.mu.Lock()
-	diffDayCalls := st.msgCalls["spawn-today"]
+	diffStartCalls := st.msgCalls["spawn-today"]
 	st.mu.Unlock()
-	if diffDayCalls != 2 {
-		t.Fatalf("different day start must not reuse probed cache (want 2 calls, got %d)", diffDayCalls)
+	if diffStartCalls != 2 {
+		t.Fatalf("same end with different start must not reuse probed cache (want 2 calls, got %d)", diffStartCalls)
 	}
 
 	// Verify §6.6: probe cache memory cap (> maxProbedBytes) falls back to re-reading in Day().
@@ -293,7 +295,7 @@ func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
 	dayStart := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	dayEnd := dayStart.AddDate(0, 0, 1)
 
-	t.Run("pause propagates verbatim", func(t *testing.T) {
+	t.Run("pause propagates verbatim during probe", func(t *testing.T) {
 		errPaused := fmt.Errorf("background paused")
 		st := &fakeConvHubState{
 			convs: []map[string]any{
@@ -302,10 +304,9 @@ func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
 		}
 		hub := startFakeConvHub(t, st)
 		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
-		var yieldCalls atomic.Int32
 		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
 			CheckYield: func(context.Context) error {
-				if yieldCalls.Add(1) >= 3 {
+				if st.listCallCnt.Load() >= 1 {
 					return errPaused
 				}
 				return nil
@@ -320,7 +321,7 @@ func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("suspend propagates verbatim", func(t *testing.T) {
+	t.Run("suspend propagates verbatim during probe including unwrapped RPC error", func(t *testing.T) {
 		errSuspended := fmt.Errorf("host pressure suspended")
 		st := &fakeConvHubState{
 			convs: []map[string]any{
@@ -329,10 +330,18 @@ func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
 		}
 		hub := startFakeConvHub(t, st)
 		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
-		var yieldCalls atomic.Int32
+		var suspended atomic.Bool
 		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
+			RunRPC: func(c context.Context, kind string, _ bool, fn func(context.Context) error) error {
+				if kind == "assistant.messages" {
+					// Simulate an RPC returning an unwrapped suspend error (not wrapped in yieldError).
+					suspended.Store(true)
+					return errSuspended
+				}
+				return fn(c)
+			},
 			CheckYield: func(context.Context) error {
-				if yieldCalls.Add(1) >= 3 {
+				if suspended.Load() {
 					return errSuspended
 				}
 				return nil

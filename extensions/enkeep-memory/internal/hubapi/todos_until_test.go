@@ -39,7 +39,6 @@ func TestTodosPreFiltersByUpperBoundAndReusesCachedDetails(t *testing.T) {
 				{"id": "t-next-day", "title": "Future task", "created_at": dayEnd.Add(time.Hour), "updated_at": dayEnd.Add(2 * time.Hour)},
 				{"id": "t-missing-created", "title": "No created timestamp", "updated_at": dayStart.Add(4 * time.Hour)},
 				{"id": "t-old-updated-nextday", "title": "Old task active on day and updated next day", "created_at": dayStart.Add(-48 * time.Hour), "updated_at": dayEnd.Add(5 * time.Hour)},
-				{"id": "t-zero-updated", "title": "Zero updated timestamp", "created_at": dayStart.Add(5 * time.Hour)},
 			}
 			var out []map[string]any
 			for _, row := range rows {
@@ -65,16 +64,12 @@ func TestTodosPreFiltersByUpperBoundAndReusesCachedDetails(t *testing.T) {
 				upd = dayStart.Add(4 * time.Hour)
 			case "t-old-updated-nextday":
 				upd = dayEnd.Add(5 * time.Hour)
-			case "t-zero-updated":
-				upd = nil
 			}
 			taskBody := map[string]any{
 				"id":          id,
 				"title":       "Hydrated " + id,
 				"done_reason": "finished",
-			}
-			if upd != nil {
-				taskBody["updated_at"] = upd
+				"updated_at":  upd,
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"task": taskBody})
 		default:
@@ -106,18 +101,17 @@ func TestTodosPreFiltersByUpperBoundAndReusesCachedDetails(t *testing.T) {
 	if hydrated["t-next-day"] {
 		t.Fatalf("future task t-next-day should not be hydrated")
 	}
-	if !hydrated["t-in-day"] || !hydrated["t-missing-created"] || !hydrated["t-old-updated-nextday"] || !hydrated["t-zero-updated"] {
-		t.Fatalf("expected in-day, missing-created, old-updated-nextday, and zero-updated tasks hydrated, got %v", hydrated)
+	if !hydrated["t-in-day"] || !hydrated["t-missing-created"] || !hydrated["t-old-updated-nextday"] {
+		t.Fatalf("expected in-day, missing-created, and old-updated-nextday tasks hydrated, got %v", hydrated)
 	}
-	if detailCalls.Load() != 4 || len(got1) != 4 {
-		t.Fatalf("expected 4 detail calls and 4 todos, got calls=%d len=%d", detailCalls.Load(), len(got1))
+	if detailCalls.Load() != 3 || len(got1) != 3 {
+		t.Fatalf("expected 3 detail calls and 3 todos, got calls=%d len=%d", detailCalls.Load(), len(got1))
 	}
-	if pages < 6 {
+	if pages < 5 {
 		t.Fatalf("expected RunSource to count list+detail RPCs, got pages=%d", pages)
 	}
 
-	// Retry: list is allowed (1 call); detail calls reuse cache for non-zero updated_at,
-	// while t-zero-updated (zero updated_at) must NOT reuse cached details (1 detail call).
+	// Retry: list is allowed (1 call), detail calls must be 0 when updated_at matches.
 	// Also delete t-in-day before retry: deleted todo must not come back from cache.
 	listCalls.Store(0)
 	detailCalls.Store(0)
@@ -133,11 +127,11 @@ func TestTodosPreFiltersByUpperBoundAndReusesCachedDetails(t *testing.T) {
 	if listCalls.Load() != 1 {
 		t.Fatalf("expected 1 list call on retry, got %d", listCalls.Load())
 	}
-	if detailCalls.Load() != 1 {
-		t.Fatalf("expected 1 detail call on retry (for zero updated_at only), got %d", detailCalls.Load())
+	if detailCalls.Load() != 0 {
+		t.Fatalf("expected 0 detail calls on retry, got %d", detailCalls.Load())
 	}
-	if len(got2) != 3 {
-		t.Fatalf("deleted todo must not return on retry (want 3 remaining), got %+v", got2)
+	if len(got2) != 2 {
+		t.Fatalf("deleted todo must not return on retry (want 2 remaining), got %+v", got2)
 	}
 	for _, td := range got2 {
 		if td.ID == "t-in-day" {

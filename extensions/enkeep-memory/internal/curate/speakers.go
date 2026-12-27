@@ -115,13 +115,11 @@ func (c *Curator) ensurePeopleNames(ctx context.Context, forceRefresh bool) (map
 	if err != nil {
 		if inDay {
 			c.logf("daily %s people list degraded: %v", b.day, err)
-			w.mu.Lock()
-			w.listedDay = b.day
-			names := w.names
-			w.mu.Unlock()
-			return names, nil
 		}
 		w.mu.Lock()
+		if inDay {
+			w.listedDay = b.day
+		}
 		names := w.names
 		w.mu.Unlock()
 		return names, nil
