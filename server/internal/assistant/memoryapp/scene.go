@@ -59,6 +59,15 @@ func (e Entry) AllSources(allowed func(string) bool) bool {
 	}
 	return true
 }
+
+// AtObservation uses the time of a verified local source revision.
+func (e Entry) AtObservation(stamp time.Time) Entry {
+	if !stamp.IsZero() {
+		e.record.UpdatedAt = stamp.UTC().Format(time.RFC3339Nano)
+	}
+	return e
+}
+
 func (e Entry) SourceRef() string { return e.record.SourceRef }
 func (e Entry) Inferred() bool    { return e.record.Observation }
 func (e Entry) IsStanding() bool  { return e.record.Standing }

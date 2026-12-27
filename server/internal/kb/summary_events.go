@@ -262,6 +262,11 @@ func (s *Store) visitDecisionsLocked(slug string, visit func(string, kbwire.Reta
 	if err != nil {
 		return err
 	}
+	return visitCurrentDecisions(p, rows, visit)
+}
+
+func visitCurrentDecisions(p *Project, rows []ProjectMemoryRecord, visit func(string, kbwire.RetainMaterial) error) error {
+	slug := p.Slug
 	hidden := map[string]bool{}
 	for _, r := range rows {
 		hidden[r.SupersedesID] = true

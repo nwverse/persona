@@ -119,6 +119,34 @@ func workerSource(e *kb.Engine, ref, project string) bool {
 	return true
 }
 
+// A batch may contain many results for one project. Rebuild this snapshot
+// for every delivery attempt, including retries after a prepared handoff.
+type projectChecks map[string]func(string) (time.Time, bool)
+
+func (checks projectChecks) verify(e *kb.Engine, ref, text string) (time.Time, bool) {
+	kind, id, ok := kb.SummarySourceEntity(ref)
+	if !ok || kind != kb.KindProject {
+		return time.Time{}, true
+	}
+	if checks[id] == nil {
+		checks[id] = e.Store.ProjectFactCheck(id)
+	}
+	return checks[id](text)
+}
+
+func (checks projectChecks) worker(e *kb.Engine, entry memoryapp.Entry, project string) (memoryapp.Entry, bool) {
+	text := entry.Assistant("").Text
+	ok := entry.AllSources(func(ref string) bool {
+		if !workerSource(e, ref, project) {
+			return false
+		}
+		stamp, valid := checks.verify(e, ref, text)
+		entry = entry.AtObservation(stamp)
+		return valid
+	})
+	return entry, ok
+}
+
 // Search and handoff use the same authenticated project and live source checks.
 func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, project string) ([]memoryapp.Entry, bool) {
 	reader, ok := c.memorySource.(memorySearchReader)
@@ -134,14 +162,17 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 		return nil, false
 	}
 	scene := memoryapp.NewScene("", "", params.Projects, "").ForTask()
+	checks := projectChecks{}
 	var allowed []memoryapp.Entry
 	for _, entry := range merged.Entries() {
 		if !scene.Includes(entry) {
 			continue
 		}
 		text := entry.Assistant("").Text
-		if entry.WorkerFact(project) && !privateFactText(text) && !kb.AutomatedStatus(text) && entry.AllSources(func(ref string) bool { return workerSource(e, ref, project) }) {
-			allowed = append(allowed, entry)
+		if entry.WorkerFact(project) && !credentialText(text) && !privateFactText(text) && !kb.AutomatedStatus(text) {
+			if checked, ok := checks.worker(e, entry, project); ok {
+				allowed = append(allowed, checked)
+			}
 		}
 	}
 	allowed = memoryapp.ProjectWorkerCandidates(query, allowed)
@@ -151,6 +182,7 @@ func (c *Component) sharedFacts(ctx context.Context, e *kb.Engine, query, projec
 func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []memoryapp.Entry, project string) ([]assistantwire.KBAgentMatch, string, bool) {
 	note := i18n.T(c.host.Lang(ctx), "assistant-settings_tool.agent_memory_notice")
 	var rows []assistantwire.KBAgentMatch
+	checks := projectChecks{}
 	seen := map[string]bool{}
 	limited := false
 	remaining := memoryapp.WorkerBytes - 1
@@ -158,9 +190,9 @@ func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []mem
 		if ctx.Err() != nil {
 			return nil, "unavailable", false
 		}
-		text := entry.Assistant("").Text
+		text := memoryapp.FactLine(entry.Assistant("").Text)
 		key := normalizeSearchText(text)
-		if seen[key] || !entry.AllSources(func(ref string) bool { return workerSource(e, ref, project) }) {
+		if _, ok := checks.worker(e, entry, project); seen[key] || !ok {
 			continue
 		}
 		row := assistantwire.KBAgentMatch{Kind: "memory", ID: proto.AssistantEntryID(entry.ID()), Text: text, Note: note}
@@ -216,18 +248,19 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 	for _, row := range rows {
 		selected[row.ID] = true
 	}
-	var refs []string
+	var selectedFacts []memoryapp.Entry
 	for _, fact := range facts {
 		if selected[fact.Assistant(lang).ID] {
-			fact.AllSources(func(ref string) bool { refs = append(refs, ref); return true })
+			selectedFacts = append(selectedFacts, fact)
 		}
 	}
 	return rows, func(send context.Context) bool {
 		if send.Err() != nil || c.host.OutwardReader(send) || !authorize(send) || project != "" && !workerProject(e, project) {
 			return false
 		}
-		for _, ref := range refs {
-			if !workerSource(e, ref, project) {
+		checks := projectChecks{}
+		for _, fact := range selectedFacts {
+			if _, ok := checks.worker(e, fact, project); !ok {
 				return false
 			}
 		}

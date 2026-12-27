@@ -3,6 +3,7 @@ package memoryapp
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -34,6 +35,16 @@ func (m Merged) RankedRecall(query string) []Entry {
 // evidence. The caller still checks live sources and gates the visible results.
 func (m Merged) MainRecall(query string) []Entry {
 	return m.rankedRecall(query, 64)
+}
+
+// Undated facts retain provider order against each other.
+func compareFactScore(scores map[string]int, a, b Entry) int {
+	if diff := scores[b.ID()] - scores[a.ID()]; diff != 0 {
+		return diff
+	}
+	left, _ := time.Parse(time.RFC3339Nano, a.record.UpdatedAt)
+	right, _ := time.Parse(time.RFC3339Nano, b.record.UpdatedAt)
+	return right.Compare(left)
 }
 
 func (m Merged) rankedRecall(query string, window int) []Entry {
@@ -76,7 +87,7 @@ func (m Merged) rankedRecall(query string, window int) []Entry {
 			delete(scores, e.ID())
 		}
 	}
-	slices.SortStableFunc(head, func(a, b Entry) int { return scores[b.ID()] - scores[a.ID()] })
+	slices.SortStableFunc(head, func(a, b Entry) int { return compareFactScore(scores, a, b) })
 	return append(facts, observations...)
 }
 
@@ -300,7 +311,7 @@ func FuseMainFacts(query string, local, semantic []Entry, binding ...string) []E
 			}
 			return 1
 		}
-		return scores[b.ID()] - scores[a.ID()]
+		return compareFactScore(scores, a, b)
 	})
 	unique := map[string]bool{}
 	covered := map[string]bool{}

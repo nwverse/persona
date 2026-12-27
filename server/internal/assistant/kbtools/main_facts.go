@@ -31,21 +31,42 @@ var factFiller = lazyre.New(`^(?:(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可�
 // i18n-ignore: matches credential requests in the original user query.
 var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access|master|encryption|signing|ssh|certificate)key|(api|signing|auth)secret|(access|refresh|bearer|api|auth|login|登录|鉴权)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
 
-var credentialWord = lazyre.New(`(?i)\b(tokens?|[as]\s*k|a\s*k\s*s\s*k|passwd|pwd|j\s*w\s*t|2\s*f\s*a|t\s*o\s*t\s*p|cookies?|bearer|secret)\b`)
+// Punctuation is folded to spaces before matching. Keep boundaries around
+// the complete label, including when every letter was separated.
+var credentialWord = lazyre.New(credentialWordPattern())
+
+func credentialWordPattern() string {
+	labels := []string{"token", "tokens", "ak", "sk", "aksk", "passwd", "pwd", "jwt", "2fa", "totp", "cookie", "cookies", "bearer", "secret"}
+	for i, label := range labels {
+		labels[i] = strings.Join(strings.Split(label, ""), `\s*`)
+	}
+	return `(?i)\b(?:` + strings.Join(labels, "|") + `)\b`
+}
 
 // i18n-ignore: usage metrics are not authentication tokens.
 var tokenMetric = lazyre.New(`(?i)\btokens?\s*(用量|消耗|统计|usage\b)`)
 
+var credentialSyntax = lazyre.New(`(?i)\b[a-z][a-z0-9+.\-]*://[^/\s:@]+:[^/\s@]+@|\b(?:x[-_]?(?:auth|api|session)[-_]?key|authorization\s*:\s*basic)\b|\b(?:auth|basic)["']?\s*[:=]|\bcurl\b[^\r\n]*?\s(?:--(?:user|cookie)\b|-(?-i:[ub]))`)
+
 func credentialText(text string) bool {
+	text = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if r >= '！' && r <= '～' { // i18n-ignore: full-width ASCII
+			return r - ('！' - '!') // i18n-ignore
+		}
+		return r
+	}, text)
+	if credentialSyntax.MatchString(text) {
+		return true
+	}
 	// Keep word boundaries for short labels. Compact matching handles compound
 	// names, including qualified credentials disguised as usage metrics.
 	if credentialTopic.MatchString(compactQuery(text)) {
 		return true
 	}
 	words := strings.Map(func(r rune) rune {
-		if r >= '！' && r <= '～' {
-			r -= '！' - '!'
-		}
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			return r
 		}
@@ -198,6 +219,7 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 	if !ok {
 		return nil
 	}
+	checks := projectChecks{}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
 	for _, entry := range merged.MainRecall(lookup) {
@@ -208,7 +230,7 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 			continue
 		}
 		text := entry.Assistant("").Text
-		if privateFactText(text) || kb.AutomatedStatus(text) {
+		if credentialText(text) || privateFactText(text) || kb.AutomatedStatus(text) {
 			continue
 		}
 		if entry.AllSources(func(src string) bool {
@@ -217,7 +239,12 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 					return false
 				}
 			}
-			return searchSourceMatches(src, "", "", true) && visibleRecallEntry(ctx, e, src, text, &chats)
+			if !searchSourceMatches(src, "", "", true) || !visibleRecallEntry(ctx, e, src, text, &chats) {
+				return false
+			}
+			stamp, valid := checks.verify(e, src, text)
+			entry = entry.AtObservation(stamp)
+			return valid
 		}) {
 			out = append(out, entry)
 			if len(out) == memoryapp.FactCandidates {
@@ -268,7 +295,7 @@ func selfContainedTopic(query string) bool {
 // A request to repeat or paraphrase an implicit object needs the same local
 // safety check as a demonstrative, even without a leading pronoun.
 // i18n-ignore: dependent clauses in user input.
-var dependentRequest = lazyre.New(`^(?:那(?:还|就|到底|是|能|可|要|得|又|算|该|需)|这(?:是|就|能|算)|(?:能否|能不能|可以|请|帮我|麻烦|你|再|把|给我|能|否|不|一下|刚刚|刚才|上面|之前|前面|上一条|前一条|提到|说的|字段|值|串|的|内容|原文|说法|换种|换个说法|换一种说法|用别的话|[，、 ])*(?:转述|复述|重述|重复|告诉我|发一遍|说一遍|发给我|再发|再说))`)
+var dependentRequest = lazyre.New(`^(?:那(?:它|这|.{1,32}算在里面|还|就|到底|是|能|可|要|得|又|算|该|需)|这(?:是|就|能|算)|(?:能否|能不能|可以|请|帮我|麻烦|你|再|把|给我|能|否|不|一下|刚刚|刚才|上面|之前|前面|上一条|前一条|提到|说的|字段|值|串|的|内容|原文|说法|换种|换个说法|换一种说法|用别的话|[，、 ])*(?:转述|复述|重述|重复|告诉我|发一遍|说一遍|发给我|再发|再说))`)
 
 func needsRecentSubject(query string) bool {
 	// A named destination does not resolve a reference to an earlier value.
@@ -306,7 +333,7 @@ var dependentDetail = lazyre.New(`^(?:.{0,12}(?:只有|仅有|只看到|手里�
 
 // i18n-ignore: topic-switch phrases in the user's input.
 var topicSwitch = lazyre.New(`^(?:换个|换到|切换到|另外|另一个|转到|再看|改看|再说|接着看)`)
-var namedSubject = lazyre.New(`\b[A-Z][A-Za-z0-9_-]{2,}\b`)
+var namedSubject = lazyre.New(`\b(?:[A-Z][A-Za-z0-9_-]{2,}|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b`)
 
 // i18n-ignore: introductory phrases do not identify an entity.
 var topicLead = lazyre.New(`^(?:我们|现在|刚才|目前|刚|先|这件事|重点|正在|在|要|需要|讨论|核查|核对|复核|对照|排查|看|做|是|整理|区分)+`)
@@ -365,8 +392,10 @@ func recentFactSubject(asks []string, query string) string {
 			return ""
 		}
 		if detail {
-			refinement = first
-			if start > 0 && len(asks)-start < 3 {
+			if first != "" {
+				refinement = first
+			}
+			if start > 0 && len(asks)-start < historySafetyTurns {
 				start--
 			}
 			dependent = true
@@ -531,7 +560,19 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 		return nil
 	}
 	lower := strings.ToLower(query)
-	named := func(p *kb.Project) bool { return len(p.Name) >= 3 && strings.Contains(lower, strings.ToLower(p.Name)) }
+	named := make(map[string]bool, len(projects))
+	for _, p := range projects {
+		if len(p.Name) >= 3 && strings.Contains(lower, strings.ToLower(p.Name)) {
+			named[p.Slug] = true
+			continue
+		}
+		for _, part := range strings.FieldsFunc(p.Slug, func(r rune) bool { return r == '-' || r == '_' }) {
+			if len(part) >= 3 && mentionsSubject(lower, part) {
+				named[p.Slug] = true
+				break
+			}
+		}
+	}
 	bound, _ := ctx.Value(memoryProjectKey{}).(string)
 	slices.SortStableFunc(projects, func(a, b *kb.Project) int {
 		if bound != "" && a.Slug != b.Slug {
@@ -542,8 +583,8 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 				return 1
 			}
 		}
-		if named(a) != named(b) {
-			if named(a) {
+		if named[a.Slug] != named[b.Slug] {
+			if named[a.Slug] {
 				return -1
 			}
 			return 1
@@ -552,7 +593,7 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	})
 	anchor := namedSubject.FindString(query)
 	var rows []memoryapp.Entry
-	for _, p := range projects[:min(len(projects), 12)] {
+	for _, p := range projects[:min(len(projects), 32)] {
 		if ctx.Err() != nil {
 			break
 		}
@@ -584,7 +625,7 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 			}
 			path := kb.KindProject + "/" + p.Slug + "/memory.jsonl"
 			key := fmt.Sprintf("decision-%x", sha256.Sum256([]byte(path+"\x00"+r.ID)))
-			row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, SourceRef: path, Layer: "fact", Status: "active"})
+			row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, UpdatedAt: r.RecordedAt, SourceRef: path, Layer: "fact", Status: "active"})
 			if ok {
 				rows = append(rows, row.AtSource("archive", true, true))
 			}

@@ -164,7 +164,7 @@ func (s Scene) DynamicWithRecall(recall memrecall.UnifiedRecallOutcome, entries 
 	d := prompts.StandingMemory{Language: lang}
 	seen := map[string]bool{}
 	add := func(raw string) bool {
-		line := textfmt.OneLine(prompts.ContextBody(raw))
+		line := FactLine(raw)
 		key := norm(line)
 		if key == "" || seen[key] || len(line) > limit {
 			return false
@@ -243,6 +243,11 @@ func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.
 	return candidates
 }
 
+// FactLine keeps untrusted source markup inside a single fact.
+func FactLine(text string) string {
+	return strings.ReplaceAll(textfmt.OneLine(text), "<", "&lt;")
+}
+
 // MainFacts renders only policy-selected facts, in provider order. Charge
 // the actual prompt including the heading and skip oversized lines whole.
 func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
@@ -254,9 +259,9 @@ func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm fu
 		if key == "" || dedup.Has(id, key) {
 			continue
 		}
-		line := textfmt.OneLine(prompts.ContextBody(e.Guarded(lang)))
+		line := FactLine(e.Guarded(lang))
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
-		next := prompts.RenderEntityMemory(d)
+		next := prompts.RenderReferenceFacts(d)
 		if len(next) > HandoffFactMax {
 			d.Entries = d.Entries[:len(d.Entries)-1]
 			continue
@@ -291,7 +296,7 @@ func WithoutSnapshotFacts(snapshot string, entries []Entry, norm func(string) st
 func LeaderProjectEntries(slug, name, lang string, left int, extBlocks []prompts.ExtensionContext, visible []Entry, checkDedup *memrecall.TurnDedup, normalize func(string) string, tail func(Entry) string) (entries []prompts.RecoveryEntry, delivered []proto.AssistantEntry) {
 	seenNorm := map[string]bool{}
 	addLine := func(source, raw string, whole ...bool) bool {
-		line := textfmt.OneLine(prompts.ContextBody(raw))
+		line := FactLine(raw)
 		if line == "" || left <= 0 {
 			return false
 		}
