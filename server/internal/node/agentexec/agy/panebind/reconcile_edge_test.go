@@ -15,12 +15,25 @@ func TestIsSubagentHeadCortexStepTypeUserInput(t *testing.T) {
 	if !IsSubagentHead("CORTEX_STEP_TYPE_USER_INPUT", "SUBAGENT") {
 		t.Fatal("IsSubagentHead(CORTEX_STEP_TYPE_USER_INPUT, SUBAGENT) = false, want true")
 	}
-	if !IsSubagentHead(" cortex_step_type_user_input ", "AGENT") {
-		t.Fatal("IsSubagentHead(lowercase prefixed, AGENT) = false, want true")
+	if !IsSubagentHead("CORTEX_STEP_TYPE_USER_INPUT", "CORTEX_STEP_SOURCE_SUBAGENT") {
+		t.Fatal("IsSubagentHead(CORTEX_STEP_TYPE_USER_INPUT, CORTEX_STEP_SOURCE_SUBAGENT) = false, want true")
 	}
-	for _, src := range []string{"", "USER_EXPLICIT", "SYSTEM"} {
+	if !IsSubagentHead(" cortex_step_type_user_input ", " cortex_step_source_agent ") {
+		t.Fatal("IsSubagentHead(lowercase prefixed, prefixed AGENT) = false, want true")
+	}
+	for _, src := range []string{
+		"",
+		"USER_EXPLICIT",
+		"SYSTEM",
+		"CORTEX_STEP_SOURCE_USER_EXPLICIT",
+		"CORTEX_STEP_SOURCE_SYSTEM",
+		" cortex_step_source_user_explicit ",
+	} {
 		if IsSubagentHead("CORTEX_STEP_TYPE_USER_INPUT", src) {
 			t.Fatalf("IsSubagentHead(CORTEX_STEP_TYPE_USER_INPUT, %q) = true, want false", src)
+		}
+		if IsSubagentHead("USER_INPUT", src) {
+			t.Fatalf("IsSubagentHead(USER_INPUT, %q) = true, want false", src)
 		}
 	}
 }
@@ -140,12 +153,17 @@ func TestRapidPanebindCortexPrefixAndCaseInvariance(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		typ := rapid.SampledFrom([]string{"SYSTEM_MESSAGE", "USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE", "GENERIC"}).Draw(rt, "typ")
 		src := rapid.SampledFrom([]string{"", "USER_EXPLICIT", "SYSTEM", "SUBAGENT", "AGENT", "SWARM"}).Draw(rt, "src")
-		prefixed := "CORTEX_STEP_TYPE_" + typ
-		if rapid.Bool().Draw(rt, "lowerWrap") {
-			prefixed = " " + strings.ToLower(prefixed) + " "
+		prefixedTyp := "CORTEX_STEP_TYPE_" + typ
+		prefixedSrc := src
+		if src != "" {
+			prefixedSrc = "CORTEX_STEP_SOURCE_" + src
 		}
-		if IsSubagentHead(prefixed, src) != IsSubagentHead(typ, src) {
-			rt.Fatalf("IsSubagentHead(%q, %q) != IsSubagentHead(%q, %q)", prefixed, src, typ, src)
+		if rapid.Bool().Draw(rt, "lowerWrap") {
+			prefixedTyp = " " + strings.ToLower(prefixedTyp) + " "
+			prefixedSrc = " " + strings.ToLower(prefixedSrc) + " "
+		}
+		if IsSubagentHead(prefixedTyp, prefixedSrc) != IsSubagentHead(typ, src) {
+			rt.Fatalf("IsSubagentHead(%q, %q) != IsSubagentHead(%q, %q)", prefixedTyp, prefixedSrc, typ, src)
 		}
 	})
 

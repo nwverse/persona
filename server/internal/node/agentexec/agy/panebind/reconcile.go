@@ -195,7 +195,7 @@ func (e Env) parentInfo(dir, parent string) (bool, map[string]bool) {
 // subagent conversation rather than a user-initiated or system-wake session.
 func IsSubagentHead(stepType, stepSource string) bool {
 	typ := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(stepType)), "CORTEX_STEP_TYPE_")
-	src := strings.ToUpper(strings.TrimSpace(stepSource))
+	src := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(stepSource)), "CORTEX_STEP_SOURCE_")
 	if typ == "SYSTEM_MESSAGE" {
 		return true
 	}
