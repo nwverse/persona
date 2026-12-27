@@ -208,7 +208,7 @@ func (a *CodexAsks) item(it *askItem, at time.Time) {
 		for _, c := range it.Content {
 			text.WriteString(c.Text)
 		}
-		if !prompts.SaidByPersona(text.String(), it.ClientID, false) { // why an action was refused leaves a question open
+		if !prompts.SaidByPersona(text.String(), it.ClientID, false) && !strings.HasPrefix(it.ClientID, prompts.OwnerRefusalID) { // why an action was refused leaves a question open
 			a.reply(text.String())
 		}
 	}

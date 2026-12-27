@@ -11,6 +11,10 @@ import (
 // record, and gives one to each message typed in its own terminal. So the id says whose a line is; its words can be anybody's.
 const RefusalID = "persona-refused:"
 
+// OwnerRefusalID starts the client id that the owner's words on a refusal go to Codex with (assistant/refused): theirs, and no answer
+// to anything Codex asked.
+const OwnerRefusalID = "owner-refusal:"
+
 // refusedHead starts assistant/refused, which older versions used for a rule's words too.
 const refusedHead = "（没有执行）" // i18n-ignore: in the conversations of older versions
 

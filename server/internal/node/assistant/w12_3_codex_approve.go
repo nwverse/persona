@@ -5,7 +5,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -54,10 +53,11 @@ type CodexApproveDeps interface {
 // w123Rule is why a refusal that no person gave was given (codexask.RefusalWords): what it says is Persona's.
 const w123Rule = "gate_rule"
 
-// GateRefusal is a gated command's refusal: the owner's when they refused on its card or wrote note there, or the gate's.
-func GateRefusal(denied bool, note, reason string) proto.Resolution {
-	if denied || note != "" {
-		return proto.Resolution{Message: cmp.Or(note, reason)}
+// GateRefusal is a gated command's refusal: the owner's words when they wrote some on its card (note), else the gate's sentence,
+// which says that they refused but is no word of theirs.
+func GateRefusal(note, reason string) proto.Resolution {
+	if note != "" {
+		return proto.Resolution{Message: note}
 	}
 	return proto.Resolution{Reason: w123Rule, Message: reason}
 }

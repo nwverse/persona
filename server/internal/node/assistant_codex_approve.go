@@ -204,7 +204,7 @@ func (d w123CodexApproveDeps) ResolveFileBoundary(ctx context.Context, cwd strin
 
 func (d w123CodexApproveDeps) LarkCheck(ctx context.Context, sessionID, cwd, command string, ix proto.Interaction) (string, proto.Resolution, error) {
 	out, err := d.node().larkCheckOutcome(ctx, sessionID, cwd, command, ix)
-	return out.decision, nodeassistant.GateRefusal(out.userDenied, out.userNote, out.reason), err
+	return out.decision, nodeassistant.GateRefusal(out.userNote, out.reason), err
 }
 
 func (d w123CodexApproveDeps) TellModel(refusal proto.Resolution) { d.c.tellModel(refusal) }

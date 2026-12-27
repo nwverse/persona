@@ -458,7 +458,7 @@ func RefusalSteer(thread, turn, item string, res proto.Resolution) any {
 func refusalSteer(thread, turn, item, text string, owners bool) steerParams {
 	id := prompts.RefusalID
 	if owners {
-		id = "owner-refusal:"
+		id = prompts.OwnerRefusalID
 	}
 	return steerParams{thread, turn, id + turn + ":" + item, []steerText{{"text", text, []struct{}{}}}}
 }

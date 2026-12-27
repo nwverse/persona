@@ -48,8 +48,10 @@ func TestCodexAsksAsync(t *testing.T) {
 		t.Errorf("question %+v", q)
 	}
 	// Its {"accepted":true} output, the turn's end and why an action was refused leave it open; the reply closes it.
-	if a.Feed([]byte(codexTestSaid("r1", prompts.RefusalID+"t1:c1", prompts.RenderRefusedByPersona("Read only.")))); len(a.Open()) != 1 {
-		t.Fatalf("a refusal closed it: %+v", a.Open())
+	for _, said := range []string{codexTestSaid("r1", prompts.RefusalID+"t1:c1", prompts.RenderRefusedByPersona("Read only.")), codexTestSaid("r2", prompts.OwnerRefusalID+"t1:c2", prompts.RenderRefused("Not there."))} {
+		if a.Feed([]byte(said)); len(a.Open()) != 1 {
+			t.Fatalf("a refusal closed it: %+v", a.Open())
+		}
 	}
 	reply := CodexReplyMessage([]CodexReply{{QuestionItemID: QuestionItemID("call_a1", 0), Question: q.Question, Answer: "Green"}})
 	a.Feed([]byte(userLine(reply)))
