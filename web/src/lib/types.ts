@@ -368,6 +368,8 @@ export interface Session {
   start_error_args?: Record<string, string>;
   state?: Extract<AgentPhase, "needs_you" | "working" | "idle"> | "unread" | "offline" | "unknown";
   view?: AgentView;
+  /** Future UTC deadline until which this Agent session is snoozed (#44352); omitted when unset or expired. */
+  snoozed_until?: string;
   /** Local seen-outbox overlay until the manager acknowledges the read. */
   locallySeen?: boolean;
   state_since?: string;
@@ -1490,6 +1492,9 @@ export interface Interaction {
   elicitation?: Elicitation;
   /** Whether this assistant-owned operation can take a non-final owner question. */
   can_clarify?: boolean;
+  /** The manager requires the owner to open the complete card before Allow is offered (#44271); mirrored on `card`.
+   *  Absent or false: quick Allow paths keep their existing behavior. */
+  requires_review?: boolean;
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;

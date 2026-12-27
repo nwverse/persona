@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -28,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel/featurechanneladapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
@@ -466,6 +468,13 @@ type Settings struct {
 	// ArchiveClosedDays: a closed session idle this many days, on no to-do or only on done ones, is archived by itself
 	// (agent_archive_auto.go, #3618); 0 turns it off, nil is 3 (the default).
 	ArchiveClosedDays *int `json:"archive_closed_days,omitempty"`
+	// KeepOpenPRSessions: protect sessions with a locally observed open PR from automatic archiving (agent_archive_auto.go,
+	// #44352); nil is true (the default).
+	KeepOpenPRSessions *bool `json:"keep_open_pr_sessions,omitempty"`
+	// ArchiveMergedPRHours: closed sessions whose associated delivery PRs are all observed merged (with no open to-do,
+	// pin, desktop-sidebar ownership, direction filing, snooze, or awaiting reply) auto-archive after this many hours
+	// (agent_archive_auto.go, #44352); 0 turns it off, nil is 2 (the default).
+	ArchiveMergedPRHours *int `json:"archive_merged_pr_hours,omitempty"`
 	// ReviewSamplePercent: the share (0–100) of the finished supervised tasks that passed the judge's own check whose
 	// review still goes to the main conversation (#3128, supervise_sample.go); the rest the judge closes. nil is 100:
 	// every finished task waits for task_review, as before.
@@ -1380,11 +1389,13 @@ type assistantView struct {
 	assistantwire.FeatureChannels
 	Sidebar *assistantwire.Sidebar `json:"sidebar,omitempty"`
 	assistantwire.TodoReadMetadata
-	MachineHandoffs           bool                    `json:"machine_handoffs,omitempty"`
-	WorkspaceNamingVersion    string                  `json:"workspace_naming_version"`
-	EffectiveWorkspaceRules   workspacenaming.Rules   `json:"effective_workspace_rules"`
-	WorkspaceCleanupRetention taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
-	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
+	MachineHandoffs            bool                    `json:"machine_handoffs,omitempty"`
+	WorkspaceNamingVersion     string                  `json:"workspace_naming_version"`
+	EffectiveWorkspaceRules    workspacenaming.Rules   `json:"effective_workspace_rules"`
+	WorkspaceCleanupRetention  taskworkspace.Retention `json:"workspace_cleanup_retention,omitempty"`
+	WorkspaceReclaimOnPRMerged bool                    `json:"workspace_reclaim_on_pr_merged"`
+	WorkspaceReclaimOnArchive  bool                    `json:"workspace_reclaim_on_archive"`
+	SystemDefaults             *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                       string `json:"manager"`
 	DirectionLimit                int    `json:"direction_limit,omitempty"`
@@ -1525,6 +1536,10 @@ type assistantView struct {
 	DoneCloseMinutes int `json:"done_close_minutes"`
 	// ArchiveClosedDays is in effect (0: off).
 	ArchiveClosedDays int `json:"archive_closed_days"`
+	// KeepOpenPRSessions is in effect (true by default).
+	KeepOpenPRSessions bool `json:"keep_open_pr_sessions"`
+	// ArchiveMergedPRHours is in effect (0: off, default 2).
+	ArchiveMergedPRHours int `json:"archive_merged_pr_hours"`
 	// ReviewSamplePercent is in effect (100: every finished task waits for task_review).
 	ReviewSamplePercent int `json:"review_sample_percent"`
 	// InterjectBackground is in effect, like DoneNeedsDelivery.
@@ -1654,6 +1669,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	_, machineHandoffs := s.store().(machineHandoffStore)
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
+	retention, reclaimOnPRMerged, reclaimOnArchive := s.managedWorkspace().ReclaimPolicy(ctx)
 	staleThresholds := staleTodoThresholdsOf(v)
 	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
@@ -1684,7 +1700,9 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		AgentReplyWakeDefault:           settings.FormatAgentReplyWakeDefault(v.AgentReplyWakeDefault),
-		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
+		WorkspaceCleanupRetention:       retention,
+		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
+		WorkspaceReclaimOnArchive:       reclaimOnArchive,
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       instprep.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
 		PermissionTier:                  permissionTierOf(v),
@@ -1743,6 +1761,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		DoneCloseMinutes:               int(idleclose.DoneAfter(v.DoneCloseMinutes) / time.Minute),
 		GitHubAuthStatus:               s.githubAuthStatus(ctx),
 		ArchiveClosedDays:              int(s.archiveClosedAfter(ctx) / (24 * time.Hour)),
+		KeepOpenPRSessions:             archiveread.KeepOpenPRSessions(v.KeepOpenPRSessions),
+		ArchiveMergedPRHours:           int(archiveread.ArchiveMergedPRAfter(v.ArchiveMergedPRHours) / time.Hour),
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,
 		ClaudeInteractive:              v.ClaudeInteractive != nil && *v.ClaudeInteractive,
@@ -1984,6 +2004,7 @@ func (s *Service) profileRoutes() {
 				return
 			}
 			ctx := withCachedDevices(r.Context())
+			ctx = fleetinventory.ProfileSeedContext(ctx, fullRole(r), r.Header.Get(assistantwire.ExtensionHeader), space)
 			if !fullRole(r) || r.Header.Get(assistantwire.ExtensionHeader) != "" || space != "" {
 				cfg.PinnedConversations = nil
 			} else {

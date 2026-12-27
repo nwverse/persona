@@ -262,6 +262,7 @@ const CORE_REGION_CLASSIFICATION: Record<
     displayOnly: [
       "core/navigation.sidebar-agents-section",
       "core/navigation.sidebar-agents-counts",
+      "core/navigation.sidebar-agents-snoozed",
     ],
     deferred: [],
   },
@@ -292,6 +293,7 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/agents.row-select",
       "core/agents.row-rename",
       "core/agents.row-mute",
+      "core/agents.row-snooze",
       "core/agents.row-hand-off",
       "core/agents.row-link-todo",
       "core/agents.row-unlink-todo",

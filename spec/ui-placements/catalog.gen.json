@@ -10038,7 +10038,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-mark-all-seen",
-              "core/navigation.sidebar-agents-archives"
+              "core/navigation.sidebar-agents-archives",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           },
           "recommended": {
@@ -10052,7 +10053,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-archives",
-              "core/navigation.sidebar-agents-mark-all-seen"
+              "core/navigation.sidebar-agents-mark-all-seen",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           }
         },
@@ -10068,7 +10070,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-mark-all-seen",
-              "core/navigation.sidebar-agents-archives"
+              "core/navigation.sidebar-agents-archives",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           },
           "recommended": {
@@ -10082,7 +10085,8 @@
               "core/navigation.sidebar-history",
               "core/navigation.sidebar-terminal",
               "core/navigation.sidebar-agents-archives",
-              "core/navigation.sidebar-agents-mark-all-seen"
+              "core/navigation.sidebar-agents-mark-all-seen",
+              "core/navigation.sidebar-agents-snoozed"
             ]
           }
         }
@@ -10290,6 +10294,27 @@
                     "visibility": "pinned"
                   }
                 }
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/navigation.sidebar-agents-snoozed",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
               },
               "recommended": {
                 "visibility": "hidden"
@@ -13032,6 +13057,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -13055,6 +13081,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -13080,6 +13107,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -13103,6 +13131,7 @@
               "core/agents.row-select",
               "core/agents.row-rename",
               "core/agents.row-mute",
+              "core/agents.row-snooze",
               "core/agents.row-hand-off",
               "core/agents.row-link-todo",
               "core/agents.row-unlink-todo",
@@ -13556,6 +13585,27 @@
               },
               "recommended": {
                 "visibility": "more"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/agents.row-snooze",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
               }
             }
           }

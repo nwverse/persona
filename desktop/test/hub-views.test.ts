@@ -6,9 +6,46 @@ import { join } from "node:path";
 import test from "node:test";
 import { seeded } from "./seeded.js";
 import type { BaseWindow } from "electron";
-import { ActiveRouteController, HubViewManager, SessionHandlerOwners, type HubSessionHandlers } from "../src/hub-views.js";
+import { ActiveRouteController, HubViewManager, SessionHandlerOwners, setHubViewLive, type HubSessionHandlers } from "../src/hub-views.js";
 import { HubRouteController, HubRoutePreferences, buildSavedHubRoute, type CandidateInspector } from "../src/hub-route.js";
 import { parseHubAddress } from "../src/urls.js";
+import { MultiHubShellAggregator } from "../src/multi-hub.js";
+
+test("only the Hub with live media opts out of background throttling until its last activity ends", () => {
+  const shell = new MultiHubShellAggregator();
+  shell.setHubLabel("a", "One");
+  shell.setHubLabel("b", "Two");
+  shell.setForeground("b");
+  const page = () => {
+    const changes: boolean[] = [];
+    return {
+      changes,
+      isDestroyed: () => false,
+      getBackgroundThrottling: () => changes.at(-1) ?? true,
+      setBackgroundThrottling: (allow: boolean) => { changes.push(allow); },
+    };
+  };
+  const a = page(), b = page();
+  const call = { name: "Persona", muted: true };
+  const recording = { name: "Meeting", paused: false };
+
+  setHubViewLive(shell, "a", a, { call });
+  setHubViewLive(shell, "b", b, { offers: { meeting: true } });
+  assert.deepEqual(a.changes, [false]);
+  assert.deepEqual(b.changes, []);
+
+  setHubViewLive(shell, "a", a, { call, recording });
+  setHubViewLive(shell, "a", a, { recording });
+  assert.deepEqual(a.changes, [false]);
+  setHubViewLive(shell, "b", b, { recording });
+  setHubViewLive(shell, "a", a, undefined);
+  assert.deepEqual(a.changes, [false, true]);
+  assert.deepEqual(b.changes, [false]);
+
+  setHubViewLive(shell, "b", { ...b, isDestroyed: () => true }, undefined);
+  assert.equal(shell.hubBusy("b"), false);
+  assert.deepEqual(b.changes, [false]);
+});
 
 function lease(key: string) {
   return { key, visible: false, disposed: false, live: false, sandboxVisible: false, alive: true,
@@ -210,6 +247,7 @@ export const nativeImage = { createFromPath: () => ({}) };`,
 
 test("main.ts guards shared session teardown, route controller swaps, live switch continuity, and host-scoped closeToTray", async () => {
   const main = await readFile(join(import.meta.dirname, "..", "..", "src", "main.ts"), "utf8");
+  assert.doesNotMatch(main, /backgroundThrottling:\s*false/, "idle Hub views must start with Chromium throttling enabled");
   assert.ok(main.includes("const sessionOwner = sessionOwners.claim(hubSession);"));
   assert.ok(main.includes("sessionOwners.release(hubSession, sessionOwner);"));
   assert.ok(!main.includes("session.setPermissionRequestHandler(null)"), "must never clear shared session handlers unconditionally");
@@ -767,4 +805,74 @@ test("HubViewManager allows switching from an idle foreground Hub when backgroun
   assert.equal(a.visible, true);
   assert.equal(candidateD.view.visible, false);
   assert.equal(manager.views.length, 3);
+});
+
+test("latency recheck guards use the active Hub even while a retained Hub has a call", async () => {
+  const views = new HubViewManager<ReturnType<typeof lease>>(3);
+  const shell = new MultiHubShellAggregator();
+  const background = await add(views, "background");
+  const foreground = await add(views, "foreground");
+  for (const view of [background, foreground]) shell.setHubLabel(view.key, view.key);
+  shell.setLive(background.key, { call: { name: "Call" }, offers: {} });
+  const foregroundBusy = () => Boolean(views.active && shell.hubBusy(views.active.key));
+  assert.ok(shell.liveSnapshot().call);
+  assert.equal(foregroundBusy(), false);
+  views.commit(background);
+  assert.equal(foregroundBusy(), true);
+
+  const main = await readFile(new URL("../../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /canRecheck: [^\n]*multiHub\.hubBusy\(hubViews\.active\.key\)/);
+  assert.match(main, /reason === "latency"[\s\S]*?hubViews\.active\?\.window !== owner[\s\S]*?multiHub\.hubBusy\(hubViews\.active\.key\)/);
+});
+
+test("a throwing dispose in commit(), prepare(), or dispose() never leaks sibling retiring views or aborts commit", async () => {
+  const manager = new HubViewManager<ReturnType<typeof lease>>(2);
+  const a = await add(manager, "a");
+  const b = await add(manager, "b");
+  const c = lease("c");
+
+  // Mark foreground `b` unusable and let its dispose throw while `a` is also retiring as same-key/victim.
+  const bReplacement = lease("b");
+  a.alive = false; // unusable background -> obsolete
+  b.alive = false; // crashed foreground -> obsolete
+  a.dispose = () => {
+    a.disposed = true;
+    throw new Error("a already destroyed");
+  };
+  b.dispose = () => {
+    b.disposed = true;
+    throw new Error("b already destroyed");
+  };
+
+  assert.doesNotThrow(() => manager.commit(bReplacement));
+  assert.equal(manager.active, bReplacement);
+  assert.equal(bReplacement.visible, true);
+  assert.equal(a.disposed, true, "first obsolete view must be attempted");
+  assert.equal(b.disposed, true, "second obsolete view must still be disposed after first throws");
+  assert.deepEqual(manager.views, [bReplacement]);
+
+  // prepare() must evict all unusable background views even if the first throws during dispose().
+  const bg1 = await add(manager, "bg1");
+  const bg2 = await add(manager, "bg2");
+  // Move bReplacement back to foreground? limit=2 so bg1 and bg2 are in pool (bg2 foreground, bg1 background).
+  bg1.alive = false;
+  bg1.dispose = () => {
+    bg1.disposed = true;
+    throw new Error("bg1 dispose boom");
+  };
+  const preparedC = await manager.prepare("c", async () => c);
+  assert.equal(bg1.disposed, true);
+  assert.equal(preparedC.fresh, true);
+  manager.commit(preparedC.view);
+
+  // manager.dispose() must dispose all remaining views even when the first throws.
+  bg2.dispose = () => {
+    bg2.disposed = true;
+    throw new Error("bg2 dispose boom");
+  };
+  assert.doesNotThrow(() => manager.dispose());
+  assert.equal(bg2.disposed, true);
+  assert.equal(c.disposed, true, "remaining view must still be disposed after earlier view throws");
+  assert.equal(manager.views.length, 0);
+  assert.equal(manager.active, undefined);
 });

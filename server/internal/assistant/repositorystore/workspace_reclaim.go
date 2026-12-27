@@ -17,11 +17,22 @@ import (
 func (d *Store) ReclaimCandidates(ctx context.Context, manager string, window taskworkspace.ReclaimWindow) ([]taskworkspace.ReclaimCandidate, error) {
 	var candidates []taskworkspace.ReclaimCandidate
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := db.ClosedTodoWorkspaceRowsTx(ctx, tx, manager, window.Setting.Since, window.Cutoff)
+		var rows pgx.Rows
+		var err error
+		if window.Setting.ReclaimOnPRMerged && !window.Cutoff.IsZero() && !window.Setting.Since.IsZero() {
+			mergedCutoff := window.Now
+			if mergedCutoff.IsZero() || mergedCutoff.Before(window.Cutoff) {
+				mergedCutoff = window.Cutoff
+			}
+			rows, err = db.ClosedTodoWorkspaceRowsWithMergedTx(ctx, tx, manager, window.Setting.Since, window.Cutoff, mergedCutoff)
+		} else {
+			rows, err = db.ClosedTodoWorkspaceRowsTx(ctx, tx, manager, window.Setting.Since, window.Cutoff)
+		}
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
+		var collected []taskworkspace.ReclaimCandidate
 		for rows.Next() {
 			var r taskworkspace.Record
 			var raw []byte
@@ -38,9 +49,29 @@ func (d *Store) ReclaimCandidates(ctx context.Context, manager string, window ta
 			}
 			r.InferLegacyOrigins()
 			r.Revision = revision
-			candidates = append(candidates, taskworkspace.NewReclaimCandidate(r, closed))
+			collected = append(collected, taskworkspace.NewReclaimCandidate(r, closed))
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		for _, candidate := range collected {
+			r, closed := candidate.Snapshot()
+			if r.ReclaimClaim != nil || window.Includes(closed) {
+				candidates = append(candidates, candidate)
+				continue
+			}
+			if window.Setting.ReclaimOnPRMerged {
+				proofs, err := workspaceDeliveryProofs(ctx, tx, &r)
+				if err != nil {
+					return err
+				}
+				if window.IncludesMerged(closed, len(proofs) > 0) {
+					candidates = append(candidates, candidate)
+				}
+			}
+		}
+		return nil
 	})
 	return candidates, err
 }
@@ -84,13 +115,19 @@ func (d *Store) claimWorkspaceReclaim(ctx context.Context, candidate taskworkspa
 			return err
 		}
 		_, closedAt := candidate.Snapshot()
-		eligible := window.Includes(closedAt) && !r.ReclaimPaused(closedAt)
+		proofs, err := workspaceDeliveryProofs(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		hasMergedProof := len(proofs) > 0
+		eligible := window.IncludesMerged(closedAt, hasMergedProof) && !r.ReclaimPaused(closedAt)
 		if selected != nil {
 			_, _, currentEpoch, err := db.TodoClosureTx(ctx, tx, r.Plan.Source.TodoID)
 			if err != nil {
 				return err
 			}
-			eligible = currentEpoch == reopenEpoch && !closedAt.After(window.Cutoff) && r.ReclaimClaim == nil
+			withinCutoff := !closedAt.After(window.Cutoff) || (window.Setting.ReclaimOnPRMerged && hasMergedProof && (window.Now.IsZero() || !closedAt.After(window.Now)))
+			eligible = currentEpoch == reopenEpoch && withinCutoff && r.ReclaimClaim == nil
 		}
 		if !eligible || !r.OnlyLaunchUses() || r.NodeOperationID != "" && r.NodeOperationID != r.OperationID {
 			return workspaceProblem("not_ready", r.OperationID)
@@ -103,7 +140,15 @@ func (d *Store) claimWorkspaceReclaim(ctx context.Context, candidate taskworkspa
 			!(selected != nil && errors.Is(err, pgx.ErrNoRows)) {
 			return err
 		}
-		if setting.Override != window.Setting.Override || !setting.Since.Equal(window.Setting.Since) {
+		var policy taskworkspace.ReclaimPolicySetting
+		if err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key=$1 FOR SHARE`, taskworkspace.ReclaimPolicySettingKey).Scan(&policy); err == nil {
+			setting.ReclaimOnPRMerged = policy.ReclaimOnPRMerged
+			setting.ReclaimOnArchive = policy.ReclaimOnArchive
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if setting.Override != window.Setting.Override || !setting.Since.Equal(window.Setting.Since) ||
+			setting.ReclaimOnPRMerged != window.Setting.ReclaimOnPRMerged || setting.ReclaimOnArchive != window.Setting.ReclaimOnArchive {
 			return workspaceProblem("retention_changed", r.OperationID)
 		}
 		switch r.State {
@@ -128,9 +173,9 @@ func (d *Store) claimWorkspaceReclaim(ctx context.Context, candidate taskworkspa
 				return err
 			}
 		}
-		merges, err = workspaceDeliveryProofs(ctx, tx, r)
+		merges = proofs
 		claimed = r
-		return err
+		return nil
 	})
 	return claimed, merges, err
 }
@@ -138,13 +183,19 @@ func (d *Store) claimWorkspaceReclaim(ctx context.Context, candidate taskworkspa
 // SaveWorkspaceReclaim records the Node's refusal or progress without making
 // the worktree unlaunchable after a skip. An uncertain reply keeps the fence.
 func (d *Store) SaveWorkspaceReclaim(ctx context.Context, candidate taskworkspace.ReclaimCandidate, reply taskworkspace.Record) error {
+	return d.SaveWorkspaceReclaimAt(ctx, candidate, reply, time.Time{}, false, false)
+}
+
+// SaveWorkspaceReclaimAt records an automatic reclaim reply with the sweep
+// clock, whether pre-claim inspection ran, and whether it observed workspace_drift.
+func (d *Store) SaveWorkspaceReclaimAt(ctx context.Context, candidate taskworkspace.ReclaimCandidate, reply taskworkspace.Record, now time.Time, inspected, inspectDrift bool) error {
 	return d.Transaction(ctx, func(tx pgx.Tx) error {
 		r, err := lockReclaimCandidate(ctx, tx, candidate)
 		if err != nil {
 			return err
 		}
 		_, closed := candidate.Snapshot()
-		r.ApplyReclaimReply(closed, reply)
+		r.ApplyReclaimReplyAt(closed, now, reply, inspected, inspectDrift)
 		return writeTaskWorkspace(ctx, tx, r)
 	})
 }

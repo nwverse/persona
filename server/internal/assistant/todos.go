@@ -471,7 +471,10 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	history := records.NewTodoHistory(st, decodeSupervision)
 
 	stages := s.todoStages(ctx)
-	if _, ok := st.(records.WindowStore); ok && stages == nil {
+	if stages == nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return errTodosUnavailable
 	}
 
@@ -736,18 +739,15 @@ func (s *Service) quietTask(ctx context.Context, origin string) bool {
 // apps; db.ErrTodoNotFound when it is not there. The DELETE route and the code that must take back a todo it just
 // made (a topic that turned out to be taken, the lark module's thread_open.go) both go through it.
 func (s *Service) removeTodo(ctx context.Context, id string) error {
-	return s.removeTodoCheckedOpts(ctx, id, nil, true)
+	return s.removeTodoIn(ctx, nil, id, nil, true)
 }
 
 func (s *Service) removeTodoRollback(ctx context.Context, id string) error {
-	return s.removeTodoCheckedOpts(ctx, id, nil, false)
+	return s.removeTodoIn(ctx, nil, id, nil, false)
 }
 
-func (s *Service) removeTodoChecked(ctx context.Context, id string, check func(Todo) error) error {
-	return s.removeTodoCheckedOpts(ctx, id, check, true)
-}
-
-func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check func(Todo) error, recordReplenishDelete bool) error {
+// removeTodoIn deletes through personal when the caller knows the to-do is one; nil otherwise.
+func (s *Service) removeTodoIn(ctx context.Context, personal db.PersonalTodoStore, id string, check func(Todo) error, recordReplenishDelete bool) error {
 	if err := s.todos.warm(ctx, id); err != nil {
 		return err
 	}
@@ -797,7 +797,11 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 		}
 	}
 	if st := s.todoDB(); st != nil {
-		if err := st.DeleteTodo(ctx, id); err != nil {
+		remove := st.DeleteTodo
+		if personal != nil {
+			remove = personal.DeletePersonalTodo
+		}
+		if err := remove(ctx, id); err != nil {
 			if len(archivedParents) > 0 {
 				_, _ = setDeletedFollowUpAbandonmentsLocked(context.WithoutCancel(ctx), s, archivedChild, false, archivedParents...)
 			}
@@ -1359,6 +1363,10 @@ func (s *Service) taskOf(ctx context.Context, mid, sid string) (Todo, bool) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return Todo{}, false
 	}
+	return s.loadedTaskOf(mid, sid)
+}
+
+func (s *Service) loadedTaskOf(mid, sid string) (Todo, bool) {
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	id, ok := s.todos.activeBySession[[2]string{mid, sid}]

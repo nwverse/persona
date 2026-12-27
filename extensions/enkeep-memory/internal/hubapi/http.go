@@ -460,6 +460,9 @@ type ItemsPage struct {
 	Pages        int
 	RawBytes     int // total response bytes read across pages (counted after each full page read)
 	MaxPageBytes int // largest single-page response byte count across pages
+	// History is the version of the transcript the seqs count in: a read after a seq goes on from an earlier one only
+	// under the same version. "" when the runtime gives none or the pages disagree (rewritten while it was read).
+	History string
 }
 
 // ItemsPagedHub is optionally implemented by hubs that report pagination truncation alongside
@@ -488,8 +491,8 @@ func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQ
 		// reverse tail branch (the last 80 raw items, answered with has_more but no more_after), which
 		// silently truncates every session with more than 80 raw items for every runtime. after_seq=0
 		// selects the forward branch (f.After(0, 500) / runtime-sdk page()), and items() follows
-		// more_after until the end. The forward branch returns unfolded pages, so FoldWork is applied
-		// locally below when q.Fold is set.
+		// more_after until the end. With fold_work a current node folds each page it reads itself; older
+		// nodes and other runtimes answer unfolded pages. items() makes both the same.
 		v.Set("after_seq", strconv.Itoa(q.After))
 	}
 	if q.Limit > 0 {
@@ -508,6 +511,8 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 	// workFolder without flushing at page boundaries so raw tool_use,
 	// tool_result, and thinking payloads never accumulate across pages while
 	// producing output byte-identical to folding all pages after pagination.
+	// It also joins the node's folds with the work next to them: a page cut
+	// inside a run leaves its two halves on two pages.
 	streamFold := q.Fold && q.Through == 0
 	var out []Item
 	var pageBuf []byte
@@ -515,15 +520,10 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 	pages := 0
 	rawBytes := 0
 	maxPageBytes := 0
+	history := ""
 	result := func(truncated bool) ItemsPage {
 		if streamFold {
-			return ItemsPage{
-				Items:        folder.finish(),
-				Truncated:    truncated,
-				Pages:        pages,
-				RawBytes:     rawBytes,
-				MaxPageBytes: maxPageBytes,
-			}
+			out = folder.finish()
 		}
 		return ItemsPage{
 			Items:        out,
@@ -531,6 +531,7 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			Pages:        pages,
 			RawBytes:     rawBytes,
 			MaxPageBytes: maxPageBytes,
+			History:      history,
 		}
 	}
 	prevLast := -1
@@ -539,6 +540,7 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			Items     []hubItem `json:"items"`
 			MoreAfter bool      `json:"more_after"`
 			More      bool      `json:"more"`
+			History   string    `json:"history"`
 		}
 		n, err := h.doBuf(ctx, "items", http.MethodGet, path, v, nil, &r, &pageBuf)
 		rawBytes += n
@@ -548,6 +550,11 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 		if err != nil {
 			return result(false), err
 		}
+		if pages == 0 {
+			history = r.History
+		} else if history != r.History {
+			history = ""
+		}
 		pages++
 		last := -1
 		for _, it := range r.Items {
@@ -555,6 +562,9 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 				continue
 			}
 			if streamFold {
+				if q.Split > 0 && folder.open && folder.fold.To <= q.Split && it.Seq > q.Split {
+					folder.flush()
+				}
 				switch it.Kind {
 				case "tool_use":
 					var input []byte

@@ -1370,6 +1370,10 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelLongAbove = cfg.ModelLongAbove
 		cf.ModelTimeout = cfg.ModelTimeout
 		cf.ModelEffort = cfg.ModelEffort
+		cf.Sources = cfg.Sources
+		cf.FastIncludeAgents = cfg.FastIncludeAgents
+		cf.IncludeMachines = cfg.IncludeMachines
+		cf.ExcludeMachines = cfg.ExcludeMachines
 	})
 	if timezoneChanged {
 		a.readLoc.Store(readLoc)
@@ -2198,7 +2202,7 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	}
 	var days []string
 	for d, st := range a.dailyBackoff {
-		if now.Before(st.nextTry) {
+		if now.Before(st.nextTry) || st.failures > 0 {
 			days = append(days, d)
 		}
 	}
@@ -2209,7 +2213,11 @@ func (a *app) dailyBackoffStatus(now time.Time) string {
 	parts := make([]string, 0, len(days))
 	for _, d := range days {
 		st := a.dailyBackoff[d]
-		parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		if now.Before(st.nextTry) {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, next_try=%s)", d, st.failures, st.nextTry.UTC().Format(time.RFC3339)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (failures=%d, retry_due)", d, st.failures))
+		}
 	}
 	return "Daily failure backoff: " + strings.Join(parts, "; ") + "."
 }

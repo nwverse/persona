@@ -103,7 +103,7 @@ func TestMemoryExtensionMerge(t *testing.T) {
 	}
 }
 
-// The cache reads once per minute and generation, again sooner after a read in which a source failed, and its batch is what the sources answered.
+// The cache reads each generation, and again sooner after a failed read.
 func TestMemoryExtensionCache(t *testing.T) {
 	if memoryExtensionCallTimeout != 10*time.Second {
 		t.Fatalf("memoryExtensionCallTimeout = %s, want 10s", memoryExtensionCallTimeout)
