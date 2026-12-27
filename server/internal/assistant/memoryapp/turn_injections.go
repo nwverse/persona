@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -144,7 +145,7 @@ func TurnQueryHash(query string) string {
 }
 
 // RecordTurnMemoryInjection persists sanitized turn injections when a backing TurnMemoryStore is present.
-func RecordTurnMemoryInjection(ctx context.Context, store any, conversationID, machineID, sessionID, clientMsgID, query string, items []proto.TurnMemoryInjection, logf func(string, ...any)) {
+func RecordTurnMemoryInjection(ctx context.Context, store any, conversationID, machineID, sessionID string, clientMsgID wireids.ClientMsgID, query string, items proto.TurnMemoryInjections, logf func(string, ...any)) {
 	if len(items) == 0 || conversationID == "" {
 		return
 	}
@@ -153,10 +154,10 @@ func RecordTurnMemoryInjection(ctx context.Context, store any, conversationID, m
 		return
 	}
 	rec := proto.TurnMemoryRecord{
-		ConversationID: conversationID,
-		MachineID:      machineID,
-		SessionID:      sessionID,
-		ClientMsgID:    strings.TrimSpace(clientMsgID),
+		ConversationID: wireids.ConversationID(conversationID),
+		MachineID:      wireids.MachineID(machineID),
+		SessionID:      wireids.SessionID(sessionID),
+		ClientMsgID:    wireids.ClientMsgID(strings.TrimSpace(clientMsgID.String())),
 		QueryHash:      TurnQueryHash(query),
 		DeliveredAt:    time.Now().UTC(),
 		Items:          items,
@@ -252,7 +253,7 @@ func ApplyTurnMemoryRecords(items []proto.Item, records []proto.TurnMemoryRecord
 	byClient := make(map[string]int, len(records))
 	for i, r := range records {
 		if r.ClientMsgID != "" && len(r.Items) > 0 {
-			byClient[r.ClientMsgID] = i
+			byClient[r.ClientMsgID.String()] = i
 		}
 	}
 	changed := false

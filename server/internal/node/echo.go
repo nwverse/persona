@@ -63,7 +63,7 @@ type echoRecord struct {
 	Withdrawn time.Time `json:"withdrawn,omitzero"`
 	// MemoryInjections holds the sanitized reference memories delivered for this send's turn, attached onto the
 	// echoed user text item so live WebSocket pushes render them without an extra request.
-	MemoryInjections []proto.TurnMemoryInjection `json:"memory_injections,omitempty"`
+	MemoryInjections proto.TurnMemoryInjections `json:"memory_injections,omitempty"`
 	// scanned: lines through this seq were looked at for it and did not fit (a line stays as it was parsed).
 	scanned     int
 	ownerSerial int
@@ -514,7 +514,7 @@ func (l *echoLog) tagIfOwned(id string, serial int, gen uint64, in string, items
 	return echomatch.ApplyMemoryInjections(items, memByClient)
 }
 
-func (l *echoLog) setMemoryInjections(id, clientMsgID string, mem []proto.TurnMemoryInjection) {
+func (l *echoLog) setMemoryInjections(id, clientMsgID string, mem proto.TurnMemoryInjections) {
 	if id == "" || clientMsgID == "" || len(mem) == 0 {
 		return
 	}
@@ -522,7 +522,7 @@ func (l *echoLog) setMemoryInjections(id, clientMsgID string, mem []proto.TurnMe
 	defer l.mu.Unlock()
 	for _, r := range l.recs[id] {
 		if r.ClientMsgID == clientMsgID {
-			r.MemoryInjections = slices.Clone(mem)
+			r.MemoryInjections = mem.Clone()
 			return
 		}
 	}

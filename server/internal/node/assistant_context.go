@@ -175,7 +175,7 @@ type contextAnswer struct {
 	Revision            int64                        `json:"revision,omitempty"` // the hub's order of its snapshots (assistantwire.ContextResult)
 	ViewErrors          string                       `json:"view_errors"`
 	Receipts            json.RawMessage              `json:"view_error_receipts"`
-	MemoryInjections    []proto.TurnMemoryInjection  `json:"memory_injections,omitempty"`
+	MemoryInjections    proto.TurnMemoryInjections   `json:"memory_injections,omitempty"`
 }
 
 // assistantContext asks the hub for the live snapshot (prompts.AssistantContext) and the view errors to report. The

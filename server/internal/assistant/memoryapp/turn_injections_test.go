@@ -36,7 +36,7 @@ func (s *fakeTurnMemoryStore) ListTurnMemoryInjections(_ context.Context, conver
 	s.listCalls++
 	var out []proto.TurnMemoryRecord
 	for _, r := range s.records {
-		if r.ConversationID == conversationID {
+		if r.ConversationID.String() == conversationID {
 			out = append(out, r)
 		}
 	}
@@ -151,5 +151,25 @@ func TestOverlayTurnMemoryInjectionsToggleAndMatching(t *testing.T) {
 	}
 	if len(doc.Items[3].MemoryInjections) != 0 {
 		t.Fatalf("injected turn unexpectedly annotated: %+v", doc.Items[3].MemoryInjections)
+	}
+}
+
+func TestTurnMemorySnapshotWireAndOwnership(t *testing.T) {
+	const raw = `{"client_msg_id":"send-1","memory_injections":[{"summary":"Release checklist","source":"project_shared"}]}`
+	var item proto.Item
+	if err := json.Unmarshal([]byte(raw), &item); err != nil {
+		t.Fatal(err)
+	}
+	retained := item.MemoryInjections.Clone()
+	if len(retained) != 1 || item.ClientMsgID != "send-1" {
+		t.Fatal("turn metadata was not decoded")
+	}
+	item.MemoryInjections[0].Summary = "changed"
+	if retained[0].Summary != "Release checklist" {
+		t.Fatal("retained snapshot aliases the answer")
+	}
+	data, err := json.Marshal(retained)
+	if err != nil || string(data) != `[{"summary":"Release checklist","source":"project_shared"}]` {
+		t.Fatalf("wire array changed: %s, %v", data, err)
 	}
 }
