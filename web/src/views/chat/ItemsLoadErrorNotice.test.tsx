@@ -4,6 +4,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
 import * as edgeAuth from "../../lib/edge-auth";
+import {
+  noteSignInRecovered,
+  registerSignInPreserver,
+  resetSignInPreservationForTests,
+} from "../../lib/sign-in-preservation";
+import * as atoms from "../../ui/atoms";
 import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "./ItemsLoadErrorNotice";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -12,6 +18,7 @@ let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(async () => {
+  resetSignInPreservationForTests();
   await initI18n();
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -21,6 +28,7 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  resetSignInPreservationForTests();
   vi.restoreAllMocks();
 });
 
@@ -98,5 +106,70 @@ describe("ItemsLoadErrorNotice and 5s slow-load notices", () => {
     expect(reloadSpy).toHaveBeenNthCalledWith(1, expect.any(Number), undefined, undefined, true);
     expect(reloadSpy).toHaveBeenNthCalledWith(2, expect.any(Number), undefined, undefined, true);
     expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it("flushes and waits for pending durable writes before reloading on Sign-in-again click", async () => {
+    const onRetry = vi.fn();
+    const flush = vi.fn();
+    let finishWrite!: (ok: boolean) => void;
+    const write = new Promise<boolean>((resolve) => { finishWrite = resolve; });
+    const unregister = registerSignInPreserver({ flush, hasWork: () => true, pending: () => write });
+    const reloadSpy = vi.spyOn(edgeAuth, "reloadForSignIn").mockReturnValue(true);
+
+    try {
+      act(() => root.render(<ItemsLoadErrorNotice error="" kind="edge_auth" onRetry={onRetry} />));
+
+      const btn = host.querySelector<HTMLButtonElement>('[data-testid="chat-items-sign-in"]')!;
+      act(() => btn.click());
+      act(() => btn.click());
+      await Promise.resolve();
+      expect(flush).toHaveBeenCalled();
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      finishWrite(true);
+      await expect.poll(() => reloadSpy.mock.calls.length).toBe(1);
+      expect(reloadSpy).toHaveBeenCalledWith(expect.any(Number), undefined, undefined, true);
+      expect(onRetry).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("blocks reload and reports save failure when durable persistence fails on Sign-in-again click", async () => {
+    const onRetry = vi.fn();
+    const unregister = registerSignInPreserver({ hasWork: () => true, pending: async () => false });
+    const reloadSpy = vi.spyOn(edgeAuth, "reloadForSignIn").mockReturnValue(true);
+    const toastSpy = vi.spyOn(atoms, "toast").mockImplementation(() => {});
+
+    try {
+      act(() => root.render(<ItemsLoadErrorHint canCompose error="" kind="edge_auth" onRetry={onRetry} />));
+
+      act(() => host.querySelector<HTMLButtonElement>('[data-testid="chat-items-sign-in-inline"]')!.click());
+      await expect.poll(() => toastSpy.mock.calls.some((call) => call[0] === t("app.edge_auth_save_failed") && call[1] === "error")).toBe(true);
+      expect(reloadSpy).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
+  });
+
+  it("aborts reload when sign-in recovers while pending writes are finishing", async () => {
+    const onRetry = vi.fn();
+    let finishWrite!: (ok: boolean) => void;
+    const write = new Promise<boolean>((resolve) => { finishWrite = resolve; });
+    const unregister = registerSignInPreserver({ hasWork: () => true, pending: () => write });
+    const reloadSpy = vi.spyOn(edgeAuth, "reloadForSignIn").mockReturnValue(true);
+
+    try {
+      act(() => root.render(<ItemsLoadErrorNotice error="" kind="edge_auth" onRetry={onRetry} />));
+
+      act(() => host.querySelector<HTMLButtonElement>('[data-testid="chat-items-sign-in"]')!.click());
+      noteSignInRecovered();
+      finishWrite(true);
+      await write;
+      await Promise.resolve();
+      expect(reloadSpy).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+    }
   });
 });

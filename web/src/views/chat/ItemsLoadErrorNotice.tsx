@@ -2,15 +2,41 @@ import type { ReactNode } from "react";
 import { t } from "../../i18n";
 import { reloadForSignIn } from "../../lib/edge-auth";
 import { restoreImportLink } from "../../lib/import-link";
-import { Button } from "../../ui/atoms";
+import { finishSignInPreservation, preserveForSignInReload, signInPreservationState } from "../../lib/sign-in-preservation";
+import { Button, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import type { ItemsErrorKind } from "./useTranscript";
 
-function forceReloadForSignIn(): void {
+let signInReloadPending = false;
+
+function performSignInReload(): void {
   if (!reloadForSignIn(Date.now(), undefined, undefined, true)) {
     restoreImportLink();
     window.location.reload();
   }
+}
+
+function preserveAndReloadForSignIn(): void {
+  if (signInReloadPending) return;
+  if (!signInPreservationState().required && preserveForSignInReload()) {
+    performSignInReload();
+    return;
+  }
+  if (!signInPreservationState().required) return;
+  signInReloadPending = true;
+  void (async () => {
+    try {
+      const preserved = await finishSignInPreservation();
+      if (!signInPreservationState().required) return;
+      if (!preserved) {
+        toast(t("app.edge_auth_save_failed"), "error");
+        return;
+      }
+      performSignInReload();
+    } finally {
+      signInReloadPending = false;
+    }
+  })();
 }
 
 /** Pinned above the chat scroller when the newest `/items` page fails, times out, or exceeds 5s so feed cards cannot hide it.
@@ -63,7 +89,7 @@ export function ItemsLoadErrorNotice({
   const onRetry = () => {
     if (edgeAuthExpired) {
       if (onSignIn) onSignIn();
-      else forceReloadForSignIn();
+      else preserveAndReloadForSignIn();
       return;
     }
     retryCallback();
@@ -144,7 +170,7 @@ export function ItemsLoadErrorHint({
   const onRetry = () => {
     if (edgeAuthExpired) {
       if (onSignIn) onSignIn();
-      else forceReloadForSignIn();
+      else preserveAndReloadForSignIn();
       return;
     }
     retryCallback();

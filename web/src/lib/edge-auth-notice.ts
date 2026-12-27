@@ -4,7 +4,12 @@
 import { t } from "../i18n";
 import { dropToastsSaying, toast } from "../ui/atoms";
 import { reloadForSignIn } from "./edge-auth";
-import { finishSignInPreservation, signInPreservationState, subscribeSignInPreservation } from "./sign-in-preservation";
+import {
+  finishSignInPreservation,
+  preserveForSignInReload,
+  signInPreservationState,
+  subscribeSignInPreservation,
+} from "./sign-in-preservation";
 
 let watchGeneration = 0;
 let retireActive: (() => void) | undefined;
@@ -14,6 +19,7 @@ export function watchEdgeAuthPreservation(): () => void {
   let seenGeneration = 0;
   let toastToken = 0;
   let open = false;
+  let recovering = false;
 
   const retire = () => {
     if (!open) return;
@@ -32,8 +38,16 @@ export function watchEdgeAuthPreservation(): () => void {
     });
   };
   const recover = () => {
+    if (recovering) return;
+    if (!signInPreservationState().required && preserveForSignInReload()) {
+      if (epoch !== watchGeneration) return;
+      reloadForSignIn(Date.now(), undefined, undefined, true);
+      return;
+    }
+    if (epoch !== watchGeneration || !signInPreservationState().required) return;
+    recovering = true;
     void (async () => {
-      if (signInPreservationState().required) {
+      try {
         const preserved = await finishSignInPreservation();
         if (epoch !== watchGeneration || !signInPreservationState().required) return;
         if (!preserved) {
@@ -43,8 +57,10 @@ export function watchEdgeAuthPreservation(): () => void {
           show();
           return;
         }
+        reloadForSignIn(Date.now(), undefined, undefined, true);
+      } finally {
+        recovering = false;
       }
-      reloadForSignIn(Date.now(), undefined, undefined, true);
     })();
   };
 

@@ -116,4 +116,59 @@ describe("deferred sign-in notice", () => {
     expect(reloadForSignIn).toHaveBeenCalledWith(expect.any(Number), undefined, undefined, true);
     stop();
   });
+
+  it("flushes and awaits newly added unsent work before reloading when opened via persona:edge-auth-expired", async () => {
+    const stop = watchEdgeAuthPreservation();
+    window.dispatchEvent(new CustomEvent("persona:edge-auth-expired", { cancelable: true }));
+    expect(toast).toHaveBeenCalledTimes(1);
+
+    const flush = vi.fn();
+    let finishWrite!: (ok: boolean) => void;
+    const write = new Promise<boolean>((resolve) => { finishWrite = resolve; });
+    const unregister = registerSignInPreserver({ flush, hasWork: () => true, pending: () => write });
+
+    vi.mocked(toast).mock.calls[0][2]!.run();
+    await Promise.resolve();
+    expect(flush).toHaveBeenCalled();
+    expect(reloadForSignIn).not.toHaveBeenCalled();
+
+    finishWrite(true);
+    await expect.poll(() => vi.mocked(reloadForSignIn).mock.calls.length).toBe(1);
+    expect(reloadForSignIn).toHaveBeenCalledWith(expect.any(Number), undefined, undefined, true);
+    stop();
+    unregister();
+  });
+
+  it("blocks reload and shows save-failed notice when newly added work fails to persist after persona:edge-auth-expired", async () => {
+    const stop = watchEdgeAuthPreservation();
+    window.dispatchEvent(new CustomEvent("persona:edge-auth-expired", { cancelable: true }));
+    expect(toast).toHaveBeenCalledTimes(1);
+
+    const unregister = registerSignInPreserver({ hasWork: () => true, pending: async () => false });
+    vi.mocked(toast).mock.calls[0][2]!.run();
+
+    await expect.poll(() => vi.mocked(toast).mock.calls.some((call) => call[0] === t("app.edge_auth_save_failed"))).toBe(true);
+    expect(reloadForSignIn).not.toHaveBeenCalled();
+    expect(vi.mocked(toast).mock.calls.filter((call) => call[0] === t("app.edge_auth_required"))).toHaveLength(2);
+    stop();
+    unregister();
+  });
+
+  it("skips reload when sign-in recovers while awaiting newly added work after persona:edge-auth-expired", async () => {
+    const stop = watchEdgeAuthPreservation();
+    window.dispatchEvent(new CustomEvent("persona:edge-auth-expired", { cancelable: true }));
+
+    let finishWrite!: (ok: boolean) => void;
+    const write = new Promise<boolean>((resolve) => { finishWrite = resolve; });
+    const unregister = registerSignInPreserver({ hasWork: () => true, pending: () => write });
+
+    vi.mocked(toast).mock.calls[0][2]!.run();
+    noteSignInRecovered();
+    finishWrite(true);
+    await write;
+    await Promise.resolve();
+    expect(reloadForSignIn).not.toHaveBeenCalled();
+    stop();
+    unregister();
+  });
 });
