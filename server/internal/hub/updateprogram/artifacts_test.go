@@ -363,7 +363,7 @@ func TestRemoveDevelopmentBuildTrailingSlashAndNil(t *testing.T) {
 	RemoveDevelopmentBuild(dir, nil)
 
 	// Trailing slash in file:// Source must still resolve the build root and clean it up.
-	RemoveDevelopmentBuild(dir, &update.Published{Source: "file://" + filepath.ToSlash(artifacts) + "/"})
+	RemoveDevelopmentBuild(dir, &update.Published{Source: fileURL(artifacts) + "/"})
 	if _, err := os.Stat(buildRoot); !os.IsNotExist(err) {
 		t.Fatalf("development build directory survived trailing-slash Source cleanup: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestKeepPackagesTrailingSlashAlreadyStaged(t *testing.T) {
 	}
 	rel := &update.Published{
 		Manifest: &update.Manifest{Version: "web-dev-2", Build: 2},
-		Source:   "file://" + filepath.ToSlash(packages) + "/",
+		Source:   fileURL(packages) + "/",
 	}
 	a := &Artifacts{selection: NewSelection(rel)}
 	if err := a.keepPackages(dir, staged); err != nil {
