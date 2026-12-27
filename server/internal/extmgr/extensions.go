@@ -169,14 +169,14 @@ var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
-	recordUpdatedAt time.Time
-	settingsEpoch   *uint64
-	contributionsMu sync.Mutex
-	contributions   map[string][]extension.ExportedContribution
-	invalid         invalidations
-	modelChannel    modelChannelDebouncer
-	memorySignals   memoryhost.Signals
-
+	recordUpdatedAt  time.Time
+	started          *extension.Extension // as it was when proc was started
+	settingsEpoch    *uint64
+	contributionsMu  sync.Mutex
+	contributions    map[string][]extension.ExportedContribution
+	invalid          invalidations
+	modelChannel     modelChannelDebouncer
+	memorySignals    memoryhost.Signals
 	webBundleActions checkLimiter
 	webBundleQueries checkLimiter
 	reviewTickets    sync.Map
@@ -956,6 +956,9 @@ func (ps *extensions) changed(c extension.Change) {
 	if c.Kind == "rolled_back" && c.Old != nil {
 		rollbackFrom = c.Old
 	}
+	if c.Old == nil { // a change of settings; the others hold the package lock, and an upgrade drained the old program
+		ps.finishBeforeRestart(ctx, c.ID)
+	}
 	p, hp := ps.reconcileRuntime(ctx, c.ID, rollbackFrom, nil)
 	if ps.h != nil && (hasUIPlaces(c.Old) || hasUIPlaces(p)) {
 		ps.h.broadcast(assistantwire.ChangedEvent{Type: assistantwire.AssistantPagesChanged})
@@ -1228,6 +1231,7 @@ func (ps *extensions) apply(ctx context.Context, id string) { ps.applyOver(ctx, 
 // still id's runtime, or it would stop the one that a restart, a setting or an upgrade started meanwhile.
 func (ps *extensions) applyOver(ctx context.Context, id string, old *hubExtension) (*extension.Extension, *hubExtension) {
 	restart := id == imessageExtensionID && ps.h != nil && ps.h.imessageProvider.Load() != nil
+	ps.finishBeforeRestart(ctx, id)
 	p, hp := ps.reconcileRuntime(ctx, id, nil, old)
 	// Role and connector restarts have no registry change to resync the Mac.
 	if !restart {
@@ -1360,7 +1364,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	// transports but does not cut recording traffic over to the candidate. Other extensions keep their stored state.
 	candidateSelected := ps.h != nil && ps.h.recordingCandidateSelected()
 	p.Record.Enabled = recordingRuntimeEnabledFor(id, p.Record.Enabled, candidateSelected)
-	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, settingsEpoch: &epoch}
+	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, started: p, settingsEpoch: &epoch}
 	hp.webBundleActions.most = 8
 	hp.webBundleActions.window = webBundleActionWindow
 	hp.webBundleQueries.most = 32
