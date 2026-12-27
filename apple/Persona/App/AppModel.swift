@@ -2616,7 +2616,10 @@ final class AppModel {
                 assistantConfig = cfg
             }
             conversationPinsPending.finish(id: id, token: token, in: scope)
-            if showsPage(of: api) { await refreshAssistant() }
+            if showsPage(of: api) {
+                await refreshAssistant()
+                await refreshDirectionTree(api, followLeaders: false)
+            }
         } catch {
             conversationPinsPending.finish(id: id, token: token, in: scope)
             if showsPage(of: api), Self.shouldRefreshAfterPinError(error) { await refreshAssistant() }
@@ -2639,7 +2642,10 @@ final class AppModel {
                 assistantConfig = cfg
             }
             conversationPinsPending.finish(id: id, token: token, in: scope)
-            if showsPage(of: api) { await refreshAssistant() }
+            if showsPage(of: api) {
+                await refreshAssistant()
+                await refreshDirectionTree(api, followLeaders: false)
+            }
         } catch {
             conversationPinsPending.finish(id: id, token: token, in: scope)
             if showsPage(of: api), Self.shouldRefreshAfterPinError(error) { await refreshAssistant() }
