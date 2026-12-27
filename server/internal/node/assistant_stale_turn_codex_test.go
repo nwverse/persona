@@ -104,6 +104,18 @@ func TestCodexStaleTurnRespectsPendingPhoneApproval(t *testing.T) {
 	}
 }
 
+// A full thread can exceed the runner's stdout line limit and stop the app-server.
+func assertCodexStatusProbe(t *testing.T, req codexMessage, thread string) {
+	t.Helper()
+	var params struct {
+		ThreadID     string `json:"threadId"`
+		IncludeTurns *bool  `json:"includeTurns"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || params.ThreadID != thread || params.IncludeTurns == nil || *params.IncludeTurns {
+		t.Fatalf("expected status-only thread/read, got %s", req.Params)
+	}
+}
+
 func TestCodexStaleTurnTimesOutAndRecyclesWedgedProcess(t *testing.T) {
 	timing := nodeassistant.NewStaleTurnTiming(
 		nodeassistant.DefaultStaleTurnQuiet,
@@ -133,6 +145,7 @@ func TestCodexStaleTurnTimesOutAndRecyclesWedgedProcess(t *testing.T) {
 	server.mu.Unlock()
 	n.reconcileStaleTurnWith(p, timing, (*Node).claudeSessionFileTurn)
 	awaitStaleCodexPipeProbe(t, p, server)
+	assertCodexStatusProbe(t, server.sent("thread/read")[0], p.id)
 
 	if !p.stopped.Load() || conn.turn() != "" || len(server.sent("thread/backgroundTerminals/list")) != 1 {
 		t.Fatal("the watchdog did not stop the original process after observing an empty inventory")
@@ -314,7 +327,7 @@ func TestCodexStaleTurnPipeReconcilesMissedCompletion(t *testing.T) {
 	server.results["thread/read"] = map[string]any{
 		"thread": map[string]any{
 			"id": p.id, "status": map[string]any{"type": "idle"},
-			"turns": []map[string]any{{"id": "turn-1", "status": "completed"}},
+			"turns": []any{},
 		},
 	}
 	server.results["thread/backgroundTerminals/list"] = map[string]any{"data": []any{}}
@@ -331,6 +344,7 @@ func TestCodexStaleTurnPipeReconcilesMissedCompletion(t *testing.T) {
 	if got := len(server.sent("thread/read")); got != 1 {
 		t.Fatalf("expected 1 thread/read RPC over pipe, got %d", got)
 	}
+	assertCodexStatusProbe(t, server.sent("thread/read")[0], p.id)
 	if got := p.lastOut.Load(); got != beforeOut {
 		t.Fatalf("thread/read RPC reply must not advance p.lastOut: before=%d after=%d", beforeOut, got)
 	}
@@ -363,7 +377,7 @@ func TestCodexStaleTurnPipeActiveRepliesKeepTheProcessWithoutResettingQuiet(t *t
 	server.results["thread/read"] = map[string]any{
 		"thread": map[string]any{
 			"id": p.id, "status": map[string]any{"type": "active"},
-			"turns": []map[string]any{{"id": "turn-wedged", "status": "inProgress"}},
+			"turns": []any{},
 		},
 	}
 	server.mu.Unlock()
@@ -404,6 +418,9 @@ func TestCodexStaleTurnPipeActiveRepliesKeepTheProcessWithoutResettingQuiet(t *t
 		defer p.mu.Unlock()
 		return !p.staleProbing
 	})
+	for _, req := range server.sent("thread/read") {
+		assertCodexStatusProbe(t, req, p.id)
+	}
 	if p.stopped.Load() || c.turn() != "turn-wedged" || len(server.sent("turn/interrupt")) != 0 {
 		t.Fatal("watchdog stopped an active Codex thread")
 	}
