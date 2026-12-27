@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -896,16 +895,7 @@ func callerKey(key string, max int) string {
 	return cutUTF8(key, max)
 }
 
-// cutUTF8 is s cut to at most n bytes without splitting a character.
-func cutUTF8(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
+func cutUTF8(s string, n int) string { return botguard.CutUTF8(s, n) }
 
 // replyOrSend replies to replyTo when its parent still stands, or sends into chatID when replyTo is "". A definitive
 // 230011/230110 (parent withdrawn/deleted, which proves the reply never landed) reroutes the same content to a chat
@@ -916,26 +906,8 @@ func (h *Manager) replyOrSend(ctx context.Context, api botport.Client, chatID, r
 	return h.replyOrSendOpt(ctx, api, chatID, replyTo, msgType, content, replyUUID, inThread, false)
 }
 
-// replyOrSendOpt is replyOrSend that, with noDetour, does not reroute a reply whose parent is gone: the error comes
-// back (botcard.MessageGone tells it). For a caller whose line belongs under that parent or nowhere (a to-do's line
-// into its topic): in the chat it would be a stray message.
 func (h *Manager) replyOrSendOpt(ctx context.Context, api botport.Client, chatID, replyTo, msgType, content, replyUUID string, inThread, noDetour bool) (id string, rerouted bool, err error) {
-	if replyTo == "" {
-		id, err = api.Send(ctx, "chat_id", chatID, msgType, content, feishuSendUUID())
-		return
-	}
-	id, err = api.Reply(ctx, replyTo, msgType, content, replyUUID, inThread)
-	if !botcard.MessageGone(err) {
-		return
-	}
-	if noDetour {
-		h.logf("bots: parent message %s was withdrawn or deleted; not resending the reply into chat %s (the caller asked not to)", replyTo, chatID)
-		return
-	}
-	h.logf("bots: parent message %s was withdrawn or deleted; resending the answer into chat %s", replyTo, chatID)
-	id, err = api.Send(ctx, "chat_id", chatID, msgType, content, feishuSendUUID())
-	rerouted = true
-	return
+	return botguard.ReplyOrSend(ctx, api, chatID, replyTo, msgType, content, replyUUID, inThread, noDetour, h.logf)
 }
 
 // errBotChatDenied is an rpc.Error with a code, so the assistant can tell a refusal (nothing was sent) from a call that
@@ -1014,148 +986,10 @@ func (h *Manager) botPostJSONKeyed(ctx context.Context, api botport.Client, chat
 	return h.botPostJSONKeyedOpt(ctx, api, chatID, replyTo, card, fallback, key, inThread, false)
 }
 
-// feishuPlainTextFallbackMaxBytes caps the last-resort plain-text fallback when even rich text is refused.
-const feishuPlainTextFallbackMaxBytes = 30000
-
-// botPostJSONKeyedOpt is botPostJSONKeyed with noDetour (replyOrSendOpt).
-// When Feishu rejects a card's content/parameters (CardRejected), it degrades step by step:
-//  1. strip img elements and retry as a card (if any img elements were present),
-//  2. strip open_url link buttons and retry as a card (if any link buttons were present),
-//  3. fall back to PostMarkdown rich text,
-//  4. if rich text is also refused for content/parameter validation (PostRejected), fall back to plain text
-//     with `<at>` mention tags neutralized so prose cannot trigger `@all` or unintended mentions.
-//
-// If delivery hits a gateway empty HTTP 403 (GatewayEmpty403) and QuoteInlineCode(fallback) rewrites inline
-// backtick spans without altering `<at>` tags, it retries once via rich text (falling back to neutralized
-// plain text only if PostRejected) under an independent derived idempotency key.
 func (h *Manager) botPostJSONKeyedOpt(ctx context.Context, api botport.Client, chatID, replyTo, card, fallback, key string, inThread, noDetour bool) (string, error) {
-	key = cutUTF8(key, feishuMaxUUID-4)
-	uuidFor := func(kind, content string) string {
-		switch {
-		case key != "": // the caller's key wins, for a reply too: it can tell two cards with the same words apart
-			return "k:" + key + ":" + kind
-		case replyTo != "":
-			return feishuReplyUUIDIn(replyTo, kind, content, inThread)
-		default:
-			return feishuSendUUID()
-		}
-	}
-	send := func(typ, content, uuid string) (string, error) {
-		var id string
-		var rerouted bool
-		var err error
-		if replyTo == "" && key != "" {
-			id, err = api.Send(ctx, "chat_id", chatID, typ, content, uuid) // the caller's key, not a fresh one
-		} else {
-			id, rerouted, err = h.replyOrSendOpt(ctx, api, chatID, replyTo, typ, content, uuid, inThread, noDetour)
-			if rerouted {
-				replyTo = "" // a fallback after the detour must go to the chat too, never retry the dead reply
-			}
-		}
-		// Preserve the landed type: a refused card that degrades to rich text/plain returns the
-		// fallback message's id, and a later card PATCH must not target that non-card message.
-		if err == nil && id != "" {
-			h.rememberMessageKind(id, typ)
-		}
-		return id, err
-	}
-	sendPlainText := func(text, kind string) (string, error) {
-		plain := botcard.NeutralizeLarkAtTags(text)
-		if len(plain) > feishuPlainTextFallbackMaxBytes {
-			plain = cutUTF8(plain, feishuPlainTextFallbackMaxBytes) + "…"
-		}
-		return send(botcard.TypeText, botcard.TextContent(plain), uuidFor(kind, plain))
-	}
-	recoverEmpty403 := func(origErr error, plainOnly bool) (string, error) {
-		quoted, ok := botcard.QuoteInlineCode(fallback)
-		if !ok {
-			return "", origErr
-		}
-		h.logf("bots: delivery refused with empty HTTP 403 (%v); retrying once with quoted inline code", origErr)
-		if plainOnly {
-			id, plainErr := sendPlainText(quoted, "q")
-			if plainErr != nil {
-				h.logf("bots: quoted plain text recovery failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
-			}
-			return id, plainErr
-		}
-		id, postErr := send(botcard.TypePost, botcard.PostMarkdown(quoted), uuidFor("q", quoted))
-		if postErr == nil {
-			return id, nil
-		}
-		if botcard.PostRejected(postErr) {
-			h.logf("bots: quoted rich text recovery refused (code=%d: %v); sending it as plain text", botcard.ErrorCode(postErr), postErr)
-			id, plainErr := sendPlainText(quoted, "p")
-			if plainErr != nil {
-				h.logf("bots: quoted plain text recovery failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
-			}
-			return id, plainErr
-		}
-		h.logf("bots: quoted rich text recovery failed (code=%d: %v)", botcard.ErrorCode(postErr), postErr)
-		return id, postErr
-	}
-	id, err := send(botcard.TypeInteractive, card, uuidFor("c", card))
-	if err == nil {
-		return id, nil
-	}
-	if !botcard.CardRejected(err) {
-		if botcard.GatewayEmpty403(err) {
-			return recoverEmpty403(err, false)
-		}
-		return id, err
-	}
-	if strippedImg, ok := botcard.StripImages(card); ok {
-		h.logf("bots: card refused (code=%d: %v); retrying without images", botcard.ErrorCode(err), err)
-		card = strippedImg
-		id, err = send(botcard.TypeInteractive, card, uuidFor("i", card))
-		if err == nil {
-			return id, nil
-		}
-		if !botcard.CardRejected(err) {
-			if botcard.GatewayEmpty403(err) {
-				return recoverEmpty403(err, false)
-			}
-			return id, err
-		}
-	}
-	if stripped, ok := botcard.StripLinkButtons(card); ok {
-		h.logf("bots: card refused (code=%d: %v); retrying without link buttons", botcard.ErrorCode(err), err)
-		id, err = send(botcard.TypeInteractive, stripped, uuidFor("s", stripped))
-		if err == nil {
-			return id, nil
-		}
-		if !botcard.CardRejected(err) {
-			if botcard.GatewayEmpty403(err) {
-				return recoverEmpty403(err, false)
-			}
-			return id, err
-		}
-	}
-	h.logf("bots: card refused (code=%d: %v); sending it as rich text", botcard.ErrorCode(err), err)
-	if fallback == "" {
-		fallback = i18n.T(h.botLang(ctx), "hub-bots_chat.card_refused")
-	}
-	id, err = send(botcard.TypePost, botcard.PostMarkdown(fallback), uuidFor("f", fallback))
-	if err == nil {
-		return id, nil
-	}
-	if botcard.PostRejected(err) {
-		h.logf("bots: rich text fallback refused (code=%d: %v); sending it as plain text", botcard.ErrorCode(err), err)
-		id, plainErr := sendPlainText(fallback, "t")
-		if plainErr == nil {
-			return id, nil
-		}
-		if botcard.GatewayEmpty403(plainErr) {
-			return recoverEmpty403(plainErr, true)
-		}
-		h.logf("bots: plain text fallback failed (code=%d: %v)", botcard.ErrorCode(plainErr), plainErr)
-		return id, plainErr
-	}
-	if botcard.GatewayEmpty403(err) {
-		return recoverEmpty403(err, false)
-	}
-	h.logf("bots: rich text fallback failed (code=%d: %v)", botcard.ErrorCode(err), err)
-	return id, err
+	return botguard.PostCard(ctx, api, chatID, replyTo, card, fallback, key, inThread, noDetour, func() string {
+		return i18n.T(h.botLang(ctx), "hub-bots_chat.card_refused")
+	}, h.rememberMessageKind, h.logf)
 }
 
 // uploadBytes saves a file on a machine (its temp directory, like the app's uploads) and returns the path.
