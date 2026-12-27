@@ -244,7 +244,7 @@ If the manager's snapshot still reports a card whose answer was delivered to it 
 
 - A turn ends (working → done / idle in `setSessions`, at the same point as the "Completed" push). If it remains inactive for `triage_settle_seconds` (default 15 seconds), begin triage.
   If work resumes during that interval (a Stop hook continues it, or another message arrives immediately), do not triage that turn.
-- After every manager connection and once per minute afterward, catch up stopped sessions whose turns ended within 24 hours, are still unread, and have not yet been triaged (including turns that ended after deployment or while the manager was disconnected; see "Responsibilities").
+- After every manager connection and once per minute afterward, catch up stopped sessions whose turns ended within 24 hours, are still unread, and have not yet been triaged (including turns that ended after deployment or while the manager was disconnected; see "Responsibilities"), as well as read sessions whose in-memory record shows failed model triage for that same turn (see "Model").
 - Do not triage assistant chats (`assistant`, including AI twins and Lark /agent) or sessions outside the host (`offline`). Muted sessions are still triaged, but no cards are created.
 
 ### Rules first, then the model
