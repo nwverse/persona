@@ -13,6 +13,7 @@ import type { DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome } fro
 import { unverifiedHtmlSandboxStatus } from "./html-sandbox-policy.js";
 import type { DesktopHtmlSandboxIPC } from "./html-sandbox-policy.js";
 import { parseDesktopThemeSource } from "./theme-source.js";
+import { formatHubPrefix } from "./multi-hub.js";
 
 function text(value: unknown, maximum: number): string {
   return typeof value === "string" ? value.trim().slice(0, maximum) : "";
@@ -20,7 +21,7 @@ function text(value: unknown, maximum: number): string {
 
 export class DesktopNotifications {
   private readonly notifications = new Map<string, Notification>();
-  constructor(private readonly open: (route: string) => void) {}
+  constructor(private readonly open: (route: string) => void, private readonly prefix?: () => string | undefined) {}
 
   show(value: unknown, hub: HubAddress | undefined): boolean {
     if (!value || typeof value !== "object") return false;
@@ -31,7 +32,7 @@ export class DesktopNotifications {
     const target = new URL(route, hub.url);
     if (!inHub(hub, target)) return false;
     this.close(tag);
-    const notification = new Notification({ title, body, silent: v.silent === true });
+    const notification = new Notification({ title: formatHubPrefix(this.prefix?.(), title, 200), body, silent: v.silent === true });
     this.notifications.set(tag, notification);
     notification.on("click", () => this.open(route));
     notification.on("close", () => {
@@ -47,8 +48,13 @@ export class DesktopNotifications {
   }
 
   close(tag: string): void {
-    this.notifications.get(tag)?.close();
+    const notification = this.notifications.get(tag);
     this.notifications.delete(tag);
+    try {
+      notification?.close();
+    } catch {
+      // Native notifications may already be invalidated; keep cleanup and IPC teardown moving.
+    }
   }
 
   closeAll(): void {
@@ -64,6 +70,7 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   readonly presence: () => { active: boolean; notifies: boolean };
   readonly openLocalSettings: () => void;
   readonly badge?: (value: number) => void;
+  readonly hubBadges?: () => Readonly<Record<string, number>>;
   readonly switchHub?: (url: string) => Promise<DesktopSwitchHubResult>;
   /** This window's routes, which wait until its page listens (page-routes.ts, #10282). */
   readonly routes: PageRoutes;
@@ -102,7 +109,7 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   const meetingTranscription = new DesktopMeetingTranscription(event => send("desktop:meeting-transcribe-event", event), meetingTranscriptionHelperPath(app.getAppPath()));
   // A document that goes (navigated away, crashed, closed) takes its dictation, meeting transcription, calls, recordings and detached HTML views with it.
   const cleanupDictation = () => { dictation.cancel(); meetingTranscription.cancel(); deps.live.clear(); deps.ring.stopAll(); deps.htmlSandbox?.closeAll(); };
-  const onBackground = () => { dictation.cancel(); meetingTranscription.cancel(); };
+  const onBackground = () => dictation.cancel();
   const onNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean) => { if (isMainFrame && !isInPlace) cleanupDictation(); };
   window.webContents.on("did-start-navigation", onNavigation);
   window.webContents.on("render-process-gone", cleanupDictation);
@@ -121,6 +128,7 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
     return deps.switchHub(url);
   });
   listen("desktop:dictation-supported", event => { event.returnValue = foregroundAuthorized(event) && dictation.supported(); });
+  listen("desktop:hub-badges", event => { event.returnValue = authorized(event) ? deps.hubBadges?.() ?? {} : {}; });
   listen("desktop:dictation-stop", event => { if (foregroundAuthorized(event)) dictation.stop(); });
   listen("desktop:dictation-cancel", event => { if (foregroundAuthorized(event)) dictation.cancel(); });
   ipc.handle("desktop:dictation-start", (event, options: unknown) => {
@@ -129,9 +137,9 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
     return dictation.start(lang) ? { ok: true } : { ok: false, error: "unavailable" };
   });
   listen("desktop:meeting-transcribe-supported", event => { event.returnValue = foregroundAuthorized(event) && meetingTranscription.supported(); });
-  listen("desktop:meeting-transcribe-pause", (event, paused: unknown) => { if (foregroundAuthorized(event) && typeof paused === "boolean") meetingTranscription.pause(paused); });
-  listen("desktop:meeting-transcribe-stop", event => { if (foregroundAuthorized(event)) meetingTranscription.stop(); });
-  listen("desktop:meeting-transcribe-cancel", event => { if (foregroundAuthorized(event)) meetingTranscription.cancel(); });
+  listen("desktop:meeting-transcribe-pause", (event, paused: unknown) => { if (authorized(event) && typeof paused === "boolean") meetingTranscription.pause(paused); });
+  listen("desktop:meeting-transcribe-stop", event => { if (authorized(event)) meetingTranscription.stop(); });
+  listen("desktop:meeting-transcribe-cancel", event => { if (authorized(event)) meetingTranscription.cancel(); });
   ipc.handle("desktop:meeting-transcribe-start", (event, options: unknown) => {
     if (!foregroundAuthorized(event)) return { ok: false, error: "unavailable" };
     const lang = options && typeof options === "object" && "lang" in options && typeof options.lang === "string" ? options.lang : undefined;

@@ -62,7 +62,7 @@ func (h larkxDMHost) SessionReusable(ctx context.Context, machine, session strin
 	arch, ok, _ := s.archivedRow(ctx, machine, eff)
 	_, deleted, _ := s.deletedConversation(ctx, machine, eff)
 	sess, p, err := s.sessionState(ctx, machine, eff)
-	return larkxdm.SessionReusableCheck(s.isArchived(session) || eff != session && s.isArchived(eff), ok && arch.Archived, deleted, err != nil, p == sessionPresenceMissing, p == sessionPresencePresent, sess.Archived, sess.IsDeleted())
+	return larkxdm.SessionReusableCheck(s.archive().Has(session) || eff != session && s.archive().Has(eff), ok && arch.Archived, deleted, err != nil, p == sessionPresenceMissing, p == sessionPresencePresent, sess.Archived, sess.IsDeleted())
 }
 func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[string]string, error) {
 	return larkxdm.DecodeMemoryList(func(out any) error { return h.s.memory(ctx, map[string]any{"op": "list", "names": names}, out) })
@@ -118,7 +118,7 @@ func (r guestThreadRoute) inspect(_, _ string) larkxdm.GuestThreadSnapshot {
 		return larkxdm.GuestThreadSnapshot{}
 	}
 	p := s.chans.prefsForUpdate(larkxdm.Channel)
-	k, ttl := channelroute.For(r.view, p.ThreadMode).Keys(r.message), channelroute.ThreadIdleTTL(p.ThreadIdleHours)
+	k, ttl := channelroute.ForSaved(r.view, p.ThreadMode, p.PrivatePolicy, p.GroupPolicy, p.GroupOverrides).Keys(r.message), channelroute.ThreadIdleTTL(p.ThreadIdleHours)
 	return channelroute.NewGuestThreadSnapshot(
 		true, k.Primary(), s.chans.bindings.Generation(larkxdm.Channel),
 		channelroute.GuestOccupants(p.ThreadTopics, k, s.chans.clock().UTC(), ttl),
@@ -134,7 +134,7 @@ func (r guestThreadRoute) commit(snapshot larkxdm.GuestThreadSnapshot, machine, 
 		return false
 	}
 	p := s.chans.prefsForUpdate(id)
-	k, ttl := channelroute.For(r.view, p.ThreadMode).Keys(r.message), channelroute.ThreadIdleTTL(p.ThreadIdleHours)
+	k, ttl := channelroute.ForSaved(r.view, p.ThreadMode, p.PrivatePolicy, p.GroupPolicy, p.GroupOverrides).Keys(r.message), channelroute.ThreadIdleTTL(p.ThreadIdleHours)
 	current := channelroute.GuestOccupants(p.ThreadTopics, k, s.chans.clock().UTC(), ttl)
 	if channelroute.GuestOwnershipChanged(snapshot.Owners(), current) {
 		return false

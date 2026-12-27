@@ -5,6 +5,7 @@ import { registerHooks } from "node:module";
 import test from "node:test";
 import { ISLAND_ROWS, ISLAND_SIDE, ISLAND_WINDOW, LIST_WIDTH, NOTCH_WIDTH, ROW_HEIGHT, hasNotch, islandDisplay, islandRect, islandSides, islandState } from "../src/island-model.js";
 import { ISLAND_URL, islandFile } from "../src/island-page.js";
+import { MultiHubShellAggregator } from "../src/multi-hub.js";
 
 const row = (n: number, extra: Record<string, unknown> = {}) => ({ title: `Example agent ${n}`, state: "working", label: "Working", line: "", route: `/s/computer/session-${n}`, ...extra });
 
@@ -346,6 +347,28 @@ test("NotchIsland cancels a pending hover-close timer when a row is clicked", as
   assert.deepEqual(opened, ["/s/computer/session-1"]);
 });
 
+test("NotchIsland accepts a displayed collision route and rejects the ambiguous original", async t => {
+  const { island, ipcMain, windows, opened, ownEvent } = await createIslandHarness(t);
+  const shell = new MultiHubShellAggregator();
+  const route = "/inbox?filter=unread";
+  for (const key of ["a", "b"]) {
+    shell.setHubLabel(key, key);
+    shell.setIsland(key, { needsYou: 1, rows: [row(1, { route })] });
+  }
+  shell.setForeground("a");
+  const state = shell.islandSnapshot();
+  island.setState(state, 1);
+  island.applyPreference(islandChoice(true));
+  const window = windows[0];
+  const background = state.rows[1];
+  assert.ok(window && background);
+  ipcMain.emit("island:open", ownEvent(window), route);
+  assert.deepEqual(opened, []);
+  ipcMain.emit("island:open", ownEvent(window), background.route);
+  assert.deepEqual(opened, [background.route]);
+  assert.deepEqual(shell.resolveIslandRoute(background.route), { hubKey: "b", route });
+});
+
 test("NotchIsland rejects null and detached senderFrame on IPC channels", async (t) => {
   const { island, ipcMain, windows, opened, ownEvent } = await createIslandHarness(t);
   island.setState({ needsYou: 1, rows: [row(1)] }, 1);
@@ -465,4 +488,17 @@ test("island clicks use current session controls even with every shortcut off", 
   assert.deepEqual(actions, [["answer", ringing.id], ["open", undefined], ["pause-recording", undefined], ["stop-recording", undefined]]);
   island.applyPreference(islandChoice(false));
   assert.equal(click("open"), false);
+});
+
+test("open live rows forward only a currently present row kind", async t => {
+  const { island, windows, ipcMain, ownEvent, actions } = await createIslandHarness(t);
+  island.setLiveWords(liveWords);
+  island.setLive({ offers: { call: true, meeting: true }, call: { name: "Persona", muted: false }, recording: { name: "Meeting", paused: false } });
+  island.applyPreference(islandChoice(true));
+  const event = ownEvent(windows[0]!);
+  ipcMain.emit("island:live", event, "open", "recording");
+  ipcMain.emit("island:live", event, "open", "ring");
+  ipcMain.emit("island:live", event, "open", "unknown");
+  ipcMain.emit("island:live", event, "open");
+  assert.deepEqual(actions, [["open", "recording"], ["open", undefined]]);
 });

@@ -29,7 +29,7 @@ import {
   saveAnnotateEnabled,
   saveInPageHotkeys,
   saveContextMenusEnabled,
-  saveUrlRules,
+  saveUrlRules as persistUrlRules,
 } from "./lib/storage.js";
 
 function msg(key, substitutions) {
@@ -92,12 +92,36 @@ let state = null;
 let activeChallenge = null;
 let activeHubMeta = null;
 let pollTimer = null;
+let urlRulesSaveTimer = null;
+let urlRulesSavedTimer = null;
 let flowSeq = 0;
+let connectedSeq = 0;
+let signOutToken = 0;
 let forceLocalSignOut = false;
+let signingOut = false;
 
 function stopPolling() {
   clearTimeout(pollTimer);
   pollTimer = null;
+}
+
+function cancelPendingUrlRulesSave() {
+  clearTimeout(urlRulesSaveTimer);
+  urlRulesSaveTimer = null;
+}
+
+function saveUrlRules(patch) {
+  if (patch.rulesText !== undefined) {
+    cancelPendingUrlRulesSave();
+    renderRuleChips(urlRulesList.value);
+  }
+  return persistUrlRules(patch);
+}
+
+function clearUrlRulesTimers() {
+  cancelPendingUrlRulesSave();
+  clearTimeout(urlRulesSavedTimer);
+  urlRulesSavedTimer = null;
 }
 
 function stopLoginForUpgrade(messageKey) {
@@ -127,8 +151,12 @@ function endChallengeWithError(messageKey) {
 
 function showView(name) {
   if (name !== "connected") {
+    connectedSeq++;
     destinationPicker?.dispose();
     destinationPicker = null;
+    stopPickerRetry();
+    clearUrlRulesTimers();
+    if (urlRulesSaved) urlRulesSaved.hidden = true;
   }
   viewSetup.hidden = name !== "setup";
   viewQr.hidden = name !== "qr";
@@ -168,10 +196,12 @@ function renderRuleChips(rulesText) {
     del.setAttribute("aria-label", `${msg("urlRulesRemoveRule")}: ${rule}`);
     del.textContent = "×";
     del.addEventListener("click", async () => {
+      const seq = connectedSeq;
       const next = removeRule(urlRulesList.value, rule);
       urlRulesList.value = next;
       await saveUrlRules({ rulesText: next });
-      renderRuleChips(next);
+      if (seq !== connectedSeq) return;
+      renderRuleChips(urlRulesList.value);
       flashUrlRulesSaved();
     });
     li.append(code, del);
@@ -196,7 +226,12 @@ function renderConnected(current) {
   renderRuleChips(current.urlRules || "");
   refreshCurrentSiteButton();
   void refreshAnnotationDestination();
+  connectedSeq++;
+  signOutToken++;
+  signingOut = false;
   forceLocalSignOut = false;
+  signOutYesBtn.disabled = false;
+  if (signOutCancelBtn) signOutCancelBtn.disabled = false;
   signOutConfirm.hidden = true;
   connectedActions.hidden = false;
   showView("connected");
@@ -334,18 +369,37 @@ function openWebAuthTab(hubUrl, requestId) {
 }
 
 async function completeSignIn(credential) {
+  // Advance flowSeq synchronously so any concurrent poll or confirmation for this
+  // challenge cannot error out, restart polling, or double-complete while saving.
+  const seq = ++flowSeq;
   stopPolling();
+  activeChallenge = null;
   const hubUrl = activeHubMeta?.hubUrl || state?.hubUrl || "";
   const hubName = activeHubMeta?.hubName || "";
-  await savePairing({
-    hubUrl,
-    hubName,
-    token: credential.token,
-    deviceId: credential.id,
-  });
-  activeChallenge = null;
-  const updated = await readState();
-  renderConnected(updated);
+  try {
+    await savePairing({
+      hubUrl,
+      hubName,
+      token: credential.token,
+      deviceId: credential.id,
+    });
+    if (seq !== flowSeq) return;
+    const updated = await readState();
+    if (seq !== flowSeq) return;
+    renderConnected(updated);
+  } catch (err) {
+    if (seq !== flowSeq) return;
+    // The challenge was already consumed on approval; end the QR/confirm controls
+    // and surface the persistence failure while this sequence is still current.
+    qrBox.hidden = true;
+    qrWebAuthBtn.hidden = true;
+    confirmForm.hidden = true;
+    confirmBtn.disabled = false;
+    confirmBtn.textContent = msg("popupQrConfirm");
+    qrStatus.textContent = "";
+    showQrError(err?.message || msg("errorContextInvalidated"));
+    void clearPendingPairing().catch(() => {});
+  }
 }
 
 async function pollOnce(seq) {
@@ -367,11 +421,12 @@ async function pollOnce(seq) {
       return;
     }
     if (res.state === "confirm") {
+      const enteringConfirm = confirmForm.hidden;
       qrBox.hidden = true;
       qrWebAuthBtn.hidden = true;
       confirmForm.hidden = false;
       qrStatus.textContent = "";
-      confirmNumber.focus();
+      if (enteringConfirm) confirmNumber.focus();
       schedulePoll(seq);
       return;
     }
@@ -425,8 +480,10 @@ async function beginAuthFlow(rawUrl, { openWebAuth = false } = {}) {
     }
 
     await saveHubUrl(health.hubUrl);
+    if (seq !== flowSeq) return;
     activeHubMeta = health;
     const latest = await readState();
+    if (seq !== flowSeq) return;
     const challenge = await startBrowserLogin(health.hubUrl, {
       name: msg("popupDeviceName"),
       replaces: latest.unrevokedDeviceId || "",
@@ -477,11 +534,14 @@ qrWebAuthBtn.addEventListener("click", () => {
 });
 
 qrBackBtn.addEventListener("click", async () => {
-  flowSeq++;
+  const seq = ++flowSeq;
   stopPolling();
   activeChallenge = null;
   await clearPendingPairing();
-  renderSetup(await readState());
+  if (seq !== flowSeq) return;
+  const latest = await readState();
+  if (seq !== flowSeq) return;
+  renderSetup(latest);
 });
 
 qrRefreshBtn.addEventListener("click", () => {
@@ -571,6 +631,14 @@ toggleInPageHotkeys.addEventListener("change", async () => {
 });
 
 let pickerTargetTabId = null;
+let pickerTimer = null;
+let pickerSeq = 0;
+
+function stopPickerRetry() {
+  pickerSeq++;
+  clearTimeout(pickerTimer);
+  pickerTimer = null;
+}
 
 function showPickerStatus(messageKey, { retry = false } = {}) {
   pickElementStatusText.textContent = msg(messageKey);
@@ -579,18 +647,24 @@ function showPickerStatus(messageKey, { retry = false } = {}) {
 }
 
 function hidePickerStatus() {
+  stopPickerRetry();
   if (pickElementStatus) pickElementStatus.hidden = true;
   if (pickElementRetry) pickElementRetry.hidden = true;
 }
 
-function sendPickerStart(tabId, attempt = 0) {
-  if (!toggleAnnotateBtn.checked) return;
+function sendPickerStart(tabId, attempt = 0, seq = pickerSeq) {
+  if (seq !== pickerSeq || !toggleAnnotateBtn.checked) return;
   chrome.tabs.sendMessage(tabId, { type: popup.pickElementBtn.message }, (res) => {
+    if (seq !== pickerSeq || !toggleAnnotateBtn.checked) return;
     const err = chrome.runtime?.lastError;
     if (err || !res) {
       // Right after a reload the content script is not listening yet; retry briefly.
       if (attempt < 12) {
-        setTimeout(() => sendPickerStart(tabId, attempt + 1), 250);
+        clearTimeout(pickerTimer);
+        pickerTimer = setTimeout(() => {
+          pickerTimer = null;
+          sendPickerStart(tabId, attempt + 1, seq);
+        }, 250);
         return;
       }
       showPickerStatus("popupPickElementStaleHint", { retry: true });
@@ -614,8 +688,10 @@ function sendPickerStart(tabId, attempt = 0) {
 function launchPickerForActiveTab() {
   hidePickerStatus();
   if (!toggleAnnotateBtn.checked) return;
+  const seq = pickerSeq;
   try {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      if (seq !== pickerSeq || !toggleAnnotateBtn.checked) return;
       const tab = tabs?.[0];
       if (!tab?.id) {
         showPickerStatus("popupPickElementNoTab");
@@ -626,7 +702,7 @@ function launchPickerForActiveTab() {
         return;
       }
       pickerTargetTabId = tab.id;
-      sendPickerStart(tab.id);
+      sendPickerStart(tab.id, 0, seq);
     });
   } catch {
     showPickerStatus("popupPickElementStaleHint", { retry: true });
@@ -642,14 +718,20 @@ if (pickElementRetry) {
     const tabId = pickerTargetTabId;
     if (!tabId) return;
     hidePickerStatus();
+    if (!toggleAnnotateBtn.checked) return;
+    const seq = pickerSeq;
     try {
       chrome.tabs.reload(tabId, () => {
+        if (seq !== pickerSeq || !toggleAnnotateBtn.checked) return;
         if (chrome.runtime?.lastError) {
           showPickerStatus("popupPickElementStaleHint", { retry: true });
           return;
         }
         // Give the reloaded document time to reach document_idle, then poll.
-        setTimeout(() => sendPickerStart(tabId), 700);
+        pickerTimer = setTimeout(() => {
+          pickerTimer = null;
+          sendPickerStart(tabId, 0, seq);
+        }, 700);
       });
     } catch {
       showPickerStatus("popupPickElementStaleHint", { retry: true });
@@ -657,10 +739,8 @@ if (pickElementRetry) {
   });
 }
 
-let urlRulesSaveTimer = null;
-let urlRulesSavedTimer = null;
 function flashUrlRulesSaved() {
-  if (!urlRulesSaved) return;
+  if (!urlRulesSaved || viewConnected.hidden) return;
   urlRulesSaved.hidden = false;
   clearTimeout(urlRulesSavedTimer);
   urlRulesSavedTimer = setTimeout(() => {
@@ -670,16 +750,21 @@ function flashUrlRulesSaved() {
 }
 
 urlRulesMode.addEventListener("change", async () => {
+  const seq = connectedSeq;
   await saveUrlRules({ mode: urlRulesMode.value });
+  if (seq !== connectedSeq) return;
   flashUrlRulesSaved();
 });
 
 urlRulesList.addEventListener("input", () => {
   renderRuleChips(urlRulesList.value);
-  clearTimeout(urlRulesSaveTimer);
+  cancelPendingUrlRulesSave();
+  const seq = connectedSeq;
   urlRulesSaveTimer = setTimeout(async () => {
     urlRulesSaveTimer = null;
+    if (seq !== connectedSeq) return;
     await saveUrlRules({ rulesText: urlRulesList.value });
+    if (seq !== connectedSeq) return;
     flashUrlRulesSaved();
   }, 350);
 });
@@ -688,11 +773,13 @@ if (urlRuleCurrentSiteBtn) {
   urlRuleCurrentSiteBtn.addEventListener("click", async () => {
     const host = urlRuleCurrentSiteBtn.dataset.host || "";
     if (!host) return;
+    const seq = connectedSeq;
     const next = appendRule(urlRulesList.value, host);
     urlRulesList.value = next;
     urlRulesMode.value = "blacklist";
     await saveUrlRules({ mode: "blacklist", rulesText: next });
-    renderRuleChips(next);
+    if (seq !== connectedSeq) return;
+    renderRuleChips(urlRulesList.value);
     flashUrlRulesSaved();
   });
 }
@@ -704,6 +791,7 @@ openPersonaBtn.addEventListener("click", () => {
 });
 
 signOutBtn.addEventListener("click", () => {
+  if (signingOut) return;
   forceLocalSignOut = false;
   signOutMessage.textContent = msg("popupSignOutConfirm");
   signOutYesBtn.textContent = msg("popupSignOutYes");
@@ -712,37 +800,62 @@ signOutBtn.addEventListener("click", () => {
 });
 
 signOutCancelBtn.addEventListener("click", () => {
+  if (signingOut) return;
   forceLocalSignOut = false;
   signOutConfirm.hidden = true;
   connectedActions.hidden = false;
 });
 
 signOutYesBtn.addEventListener("click", async () => {
-  const current = await readState();
-  if (forceLocalSignOut) {
-    await clearPairing({ unrevokedDeviceId: current.deviceId });
-    renderSetup(await readState());
-    return;
-  }
+  if (signingOut) return;
+  const seq = connectedSeq;
+  const token = ++signOutToken;
+  signingOut = true;
   signOutYesBtn.disabled = true;
-  const revoke = await revokeDeviceCredential(current.hubUrl, current.token, current.deviceId);
-  signOutYesBtn.disabled = false;
-  if (revoke.ok) {
-    await clearPairing();
-    renderSetup(await readState());
-    return;
+  if (signOutCancelBtn) signOutCancelBtn.disabled = true;
+  try {
+    const current = await readState();
+    if (seq !== connectedSeq) return;
+    if (forceLocalSignOut) {
+      await clearPairing({ unrevokedDeviceId: current.deviceId });
+      if (seq !== connectedSeq) return;
+      const nextState = await readState();
+      if (seq !== connectedSeq) return;
+      renderSetup(nextState);
+      return;
+    }
+    const revoke = await revokeDeviceCredential(current.hubUrl, current.token, current.deviceId);
+    if (seq !== connectedSeq) return;
+    if (revoke.ok) {
+      await clearPairing();
+      if (seq !== connectedSeq) return;
+      const nextState = await readState();
+      if (seq !== connectedSeq) return;
+      renderSetup(nextState);
+      return;
+    }
+    forceLocalSignOut = true;
+    signOutMessage.textContent = revoke.upgradeMessageKey
+      ? msg("popupSignOutUpgrade", [msg(revoke.upgradeMessageKey)])
+      : msg("popupSignOutRevokeFailed", [revoke.error || "Network error"]);
+    signOutYesBtn.textContent = msg("popupSignOutAnyway");
+  } finally {
+    if (signOutToken === token) {
+      signingOut = false;
+      signOutYesBtn.disabled = false;
+      if (signOutCancelBtn) signOutCancelBtn.disabled = false;
+    }
   }
-  forceLocalSignOut = true;
-  signOutMessage.textContent = revoke.upgradeMessageKey
-    ? msg("popupSignOutUpgrade", [msg(revoke.upgradeMessageKey)])
-    : msg("popupSignOutRevokeFailed", [revoke.error || "Network error"]);
-  signOutYesBtn.textContent = msg("popupSignOutAnyway");
 });
 
 window.addEventListener("unload", () => {
   destinationPicker?.dispose();
   flowSeq++;
+  connectedSeq++;
   stopPolling();
+  stopPickerRetry();
+  clearUrlRulesTimers();
+  if (urlRulesSaved) urlRulesSaved.hidden = true;
 });
 
 globalThis.PersonaExtensionTheme.apply(document, destinationCss);

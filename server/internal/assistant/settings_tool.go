@@ -236,11 +236,8 @@ func (s *Service) preparedOwnChange(ctx context.Context, prepared settings.Prepa
 	if restoreArgs := r.RestoreArgs(); len(restoreArgs) > 0 {
 		reversible.restoreArgs = restoreArgs
 	}
-	return &ownChange{
-		cardText:   prepared.CardText(),
-		apply:      apply,
-		reversible: reversible,
-	}
+	return &ownChange{cardText: prepared.CardText(), apply: apply, reversible: reversible,
+		applyChecksProposal: prepared.ApplyChecksProposal(), layoutRestore: prepared.LayoutRestore(), stage: prepared.StageFunc()}
 }
 
 // card is what the approval card says in l.
@@ -793,18 +790,16 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 	if layout := s.layoutSetting(); layout.Available(ctx) {
 		own = append(own, ownSetting{Setting: settings.ManagerEntry(settings.UIPlacementsKey, []string{"get", "set", "reset"}), get: layout.Get,
 			change: func(ctx context.Context, action string, v json.RawMessage) (*ownChange, error) {
-				edit, err := layout.Prepare(ctx, action, v)
+				batch, lk := settings.BatchFrom[Settings, storedSettings](ctx), layout.StorageKey(ctx)
+				edit, err := layout.PrepareInBatch(ctx, action, v, batch.InitialRaw(lk), batch.CurrentRaw(lk), batch.StagedFold(), batch.LayoutScopes())
 				if err != nil || edit == nil {
 					return &ownChange{summary: settings.UIPlacementsKey + " is unchanged"}, err
 				}
 				before, after, undo := edit.Audit()
 				return &ownChange{applyChecksProposal: true, cardText: edit.Card, apply: edit.Apply, proposalDigest: edit.Digest(), layoutRestore: undo,
 					stage: func(b *settings.BatchRows) error {
-						b.AfterCommit(edit.Publish)
-						if folded, sync := edit.BackgroundFold(); sync {
-							settings.BatchFrom[Settings, storedSettings](ctx).Fold(func(v *Settings) error { v.MainBackgroundFolded = &folded; return nil })
-						}
-						return edit.Stage(ctx, b.Replace)
+						folded, sync := edit.BackgroundFold()
+						return batch.StageLayout(b, edit.Publish, edit.ScopeStrings(), sync, func(v *Settings) error { v.MainBackgroundFolded = &folded; return nil }, func(r func(string, json.RawMessage, json.RawMessage) error) error { return edit.Stage(ctx, r) })
 					},
 					reversible: &reversibleSetting{before: before, after: after, restoreArgs: undo, customSave: edit.Apply}}, nil
 			}})
@@ -872,13 +867,13 @@ func (s *Service) labsOwnSettings() []ownSetting {
 	return settings.BindAllLabsAndExtra(settings.NewLabCatalog(s.settingsLastGood, s.savedSettings, s.autoApproveReversibleSettings, s.prepareLabsChange, errAssistantSettingsUnread),
 		func(v *Settings) *assistantwire.UILabs { return &v.UILabs },
 		func(k string, v *Settings) **bool {
-			return map[string]**bool{"timeline_highlights": &v.TimelineHighlights, "agents_highlights": &v.AgentsHighlights, "intelligent_ui_v1": &v.IntelligentUIV1, "visual_answers_lane2b": &v.VisualAnswersLane2B, "workspace_checkpoint_rewind": &v.WorkspaceCheckpointRewind, "collaboration_roles": &v.CollaborationRoles, "worktree_build_cache": &v.WorktreeBuildCache, "readable_work_rows": &v.ReadableWorkRows, "covered_by_task": &v.CoveredByTask, "health_strength_atlas": &v.HealthStrengthAtlas, "auto_approve_reversible_settings": &v.AutoApproveReversibleSettings, "timezone_picked": &v.TimezonePicked, "next_suggestions": &v.NextSuggestions, "work_guide": &v.WorkGuide, "restart_auto_resume": &v.RestartAutoResume, "approval_inline_preview": &v.ApprovalInlinePreview, "agent_auto_naming": &v.AgentAutoNaming, "inbox_triage_enabled": &v.InboxTriageEnabled, "inbox_translate_enabled": &v.InboxTranslateEnabled, "schedules_paused": &v.SchedulesPaused, "rule_suggestions_enabled": &v.RuleSuggestionsEnabled, "supervision_digest_enabled": &v.SupervisionDigestEnabled, "supervision_direction_denoise": &v.SupervisionDirectionDenoise}[k]
+			return map[string]**bool{"timeline_highlights": &v.TimelineHighlights, "agents_highlights": &v.AgentsHighlights, "intelligent_ui_v1": &v.IntelligentUIV1, "visual_answers_lane2b": &v.VisualAnswersLane2B, "workspace_checkpoint_rewind": &v.WorkspaceCheckpointRewind, "collaboration_roles": &v.CollaborationRoles, "worktree_build_cache": &v.WorktreeBuildCache, "readable_work_rows": &v.ReadableWorkRows, "covered_by_task": &v.CoveredByTask, "health_strength_atlas": &v.HealthStrengthAtlas, "auto_approve_reversible_settings": &v.AutoApproveReversibleSettings, "timezone_picked": &v.TimezonePicked, "next_suggestions": &v.NextSuggestions, "work_guide": &v.WorkGuide, "restart_auto_resume": &v.RestartAutoResume, "keep_open_pr_sessions": &v.KeepOpenPRSessions, "approval_inline_preview": &v.ApprovalInlinePreview, "agent_auto_naming": &v.AgentAutoNaming, "inbox_triage_enabled": &v.InboxTriageEnabled, "inbox_translate_enabled": &v.InboxTranslateEnabled, "schedules_paused": &v.SchedulesPaused, "rule_suggestions_enabled": &v.RuleSuggestionsEnabled, "supervision_digest_enabled": &v.SupervisionDigestEnabled, "supervision_direction_denoise": &v.SupervisionDirectionDenoise}[k]
 		},
 		func(k string, v *Settings) *string {
 			return map[string]*string{"visual_answers_density": &v.VisualAnswersDensity, "feature_channel": &v.FeatureChannel, "timezone": &v.Timezone}[k]
 		},
 		func(k string, v *Settings) **int {
-			return map[string]**int{"idle_close_hours": &v.IdleCloseHours, "archive_closed_days": &v.ArchiveClosedDays, "stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars}[k]
+			return map[string]**int{"idle_close_hours": &v.IdleCloseHours, "archive_closed_days": &v.ArchiveClosedDays, "archive_merged_pr_hours": &v.ArchiveMergedPRHours, "stale_todo_unstarted_after_minutes": &v.StaleTodoUnstartedAfterMinutes, "approval_inline_preview_max_chars": &v.ApprovalInlinePreviewMaxChars}[k]
 		},
 		s.Store, func() *workflowbudget.Controller { return budgetCtrl(s) }, adaptSettingsChange,
 		func(spec assistantwire.Setting, title func(i18n.Lang) string, value func(Settings) string, get func(context.Context) (string, error), set func(context.Context, json.RawMessage) (*ownChange, error)) ownSetting {

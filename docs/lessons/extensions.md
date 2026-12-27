@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- A monthly renewal on the 31st can skip February if advanced with an
+  unrestricted month addition (#44831). Derive every date from the saved
+  day and the target month's first day. Test the March rebound, a yearly
+  leap-day renewal and a charge already entered on the next renewal date.
+
 - The GitHub comparison endpoint returns a diff from the common ancestor
   (#42487). Check that ancestor against the submitted review before using the
   files. Test a force push with a convincing patch, a renamed path reused by
@@ -25,10 +30,23 @@
   generated traces against the real review queue, including short learning
   steps, skipped local times, rest days and a nearly finished day.
 
+- Protect the stock actually allocated to future meals, including meals
+  that already have a shortage (#44840). A meal using no stock after
+  expiry has nothing to reserve. Test a scarce ingredient, daily use,
+  two meals sharing stock and one occupied slot before saving the menu.
+
 - A household preview copied through JSON loses the typed relation slices
   until `Base.Check` restores them (#42513). Check the copy before simulating
   a write. Test the same approval against a reopened store. A pending purchase
   can reduce the shopping gap without increasing the stock available to cook.
+
+- Excel stores sheet visibility on the workbook entry (#44288). Two entries pointing at the
+  same worksheet part can have different states. Test both hidden states next to a visible
+  entry and a namespaced lookalike attribute. The first row can still contain private data.
+
+- An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
+  Put an unrelated cell inside an XML extension between a real error and the next implicit address.
+  Verify that both error locations survive and that a text lookalike adds no warning.
 
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
@@ -437,3 +455,10 @@ certificate validation. Verify that a wrong pin fails and that the correct pin d
 - A GitHub secondary limit can arrive as HTTP 403 with only a message in the response body.
   Classify the response locally, keep the thread eligible for retry and pass the retry delay through
   the snapshot error. Never forward the upstream message, which may echo credentials.
+
+## What the assistant hands out before the extensions are attached
+
+`assistant.New` runs first, `SetExtensions` after it (`main.go`). A port made during `New`, such as the recording
+bridge, that copies `s.trans` or another field `SetExtensions` fills keeps the empty value for good: the settings said
+the speech extension was ready while every meeting fell back to the device. Pass a function that reads the field at each
+use, and test in that order: make the service, take the port, then attach the extensions.

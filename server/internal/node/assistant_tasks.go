@@ -160,19 +160,24 @@ func (p *assistantProc) backgroundTaskDetailsLocked() []assistantBackgroundTask 
 	return nodeassistant.BackgroundTaskDetailsLocked(w12ProcDeps(p))
 }
 
+// foregroundLocked reports what holds p besides background tasks: busy for a turn, a pending ask or held input, and
+// compacting for a compaction. Caller holds p.mu.
+func (p *assistantProc) foregroundLocked() (busy, compacting bool) {
+	busy = p.busy || slices.ContainsFunc(p.written, p.holdsLocked)
+	if p.cx != nil {
+		p.cx.mu.Lock()
+		busy = busy || p.cx.turnID != "" || len(p.cx.asks) > 0
+		p.cx.mu.Unlock()
+	}
+	return busy, p.compacting || p.manual || p.releaseCompaction
+}
+
 // busyRefusal builds a CodeConversationBusy refusal carrying a structured reason distinguishing
 // background-task-only blocking from a running turn or compaction.
 func (p *assistantProc) busyRefusal(ctx context.Context, msgKey, bgKey string) error {
 	lang := i18n.From(ctx)
 	p.mu.Lock()
-	var turnRunning, pendingAsks bool
-	if p.cx != nil {
-		p.cx.mu.Lock()
-		turnRunning, pendingAsks = p.cx.turnID != "", len(p.cx.asks) > 0
-		p.cx.mu.Unlock()
-	}
-	busy := p.busy || turnRunning || pendingAsks || slices.ContainsFunc(p.written, p.holdsLocked)
-	compacting := p.compacting || p.manual || p.releaseCompaction
+	busy, compacting := p.foregroundLocked()
 	details := p.backgroundTaskDetailsLocked()
 	p.mu.Unlock()
 
@@ -244,14 +249,7 @@ func (n *Node) assistantStopBackgroundTasks(ctx context.Context, id string) ([]s
 		return nil, nil
 	}
 	p.mu.Lock()
-	var turnRunning, pendingAsks bool
-	if p.cx != nil {
-		p.cx.mu.Lock()
-		turnRunning, pendingAsks = p.cx.turnID != "", len(p.cx.asks) > 0
-		p.cx.mu.Unlock()
-	}
-	busy := p.busy || turnRunning || pendingAsks || slices.ContainsFunc(p.written, p.holdsLocked)
-	compacting := p.compacting || p.manual || p.releaseCompaction
+	busy, compacting := p.foregroundLocked()
 	stopped := p.backgroundTaskDetailsLocked()
 	isCodex := p.cx != nil
 	p.mu.Unlock()
@@ -280,7 +278,7 @@ func (n *Node) stopAgyBackground(ctx context.Context, h *runtimeConn, id string,
 	if !steerrest.AgyStopAllow(row, n.runtimes.agyTurnActive(h, id)) {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_stop_background_busy"), map[string]any{"reason": assistantwire.BusyReasonTurn})
 	}
-	params, _ := json.Marshal(map[string]any{"session_id": id, "stop_background": true})
+	params, _ := json.Marshal(map[string]any{"session_id": id, "stop_background": true, "source": "send_now_stop_background", "reason": "stop_background"})
 	if _, err, _ := n.runtimeHandle(ctx, h, "session.queue.send_now", params); err != nil {
 		return nil, err
 	}

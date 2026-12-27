@@ -34,7 +34,7 @@ const inboxTodoTitleMax = 200 // characters of a to-do's title taken from a row
 
 // fileTodo files an item as turned into todoID and records it on the chain. Under b.mu.
 func (b *inboxBook) fileTodo(it *InboxItem, at time.Time, todoID string) {
-	it.done(at, doneByTodo)
+	it.Done(at, doneByTodo)
 	e := InboxChainEntry{Kind: ChainDone, At: at.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain.done_todo"), By: doneByTodo}
 	if todoID != "" {
 		e.Link = &InboxChainLink{Type: LinkTodo, ID: todoID}
@@ -103,7 +103,7 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 		var title, notes string
 		var promise *connectorwire.OwnerPromise
 		var message string
-		if ok && it.open() {
+		if ok && it.Open() {
 			title, notes = todoFromItem(it, t.Title)
 			if it.Connector != nil {
 				promise, message = it.Connector.OwnerPromise, it.Last
@@ -145,7 +145,7 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 
 func (s *Service) rollbackTodos(ctx context.Context, made map[string]Todo) {
 	for _, td := range made {
-		if err := s.deleteTodo(context.WithoutCancel(ctx), td.ID); err != nil {
+		if err := s.deleteTodoIn(context.WithoutCancel(ctx), s.personalStore(), td.ID, nil); err != nil {
 			s.logf("inbox: to-do %s made for a row not kept, not deleted: %v", td.ID, err)
 		}
 	}
@@ -308,13 +308,7 @@ func (s *Service) createTodoForInbox(ctx context.Context, inboxID, title, notes 
 			return Todo{}, false, i18n.Err("assistant-owner_promise.covered")
 		}
 	}
-	var td Todo
-	var err error
-	if store, ok := s.store().(personalTodoCreator); ok {
-		td, err = s.putPersonalTodo(ctx, store, row, fields)
-	} else {
-		td, err = s.putNewTodo(ctx, row)
-	}
+	td, err := s.putPersonalTodo(ctx, s.personalStore(), row, &fields)
 	s.todos.writing.Unlock()
 	if err == nil {
 		s.categoryAfterTodoWrite(ctx, td.ID)

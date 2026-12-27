@@ -88,6 +88,7 @@ type LiveTranscriber struct {
 	closed      bool
 	closeFailed bool
 	ending      bool // end was sent: no more audio, the last sentences are coming
+	replaced    bool // the host ended it: another service is chosen now
 	degraded    bool
 	problem     string
 	openedAt    time.Time
@@ -99,8 +100,14 @@ type LiveTranscriber struct {
 	ackedTo  int64     // what it acknowledged, in samples
 	ackAt    time.Time // when it last did
 	behindAt time.Time // since when its audio is skipped, zero while it keeps up
+	settled  float64   // the second up to which it said all its sentences are out
+	flushing bool      // it was told to finish its sentences and did not say so yet
 
 	billed float64 // the seconds it was billed so far; the read pump's own
+
+	// before is the run of the service chosen before this one's, whose last
+	// sentences may still come.
+	before *LiveTranscriber
 
 	// done is closed by the read pump when it exits, making the run drainable.
 	done     chan struct{}
@@ -128,8 +135,11 @@ func (s *Service) startLiveRun(ctx context.Context, id string, from int64) (*Liv
 	ctx = context.WithoutCancel(ctx)
 	prepare, prepared := context.WithTimeout(ctx, s.livePrepareWait)
 	defer prepared()
-	if lt != nil && lt.waitDone(prepare) != nil {
-		return nil, errLiveWaits // the connection replaced is closed first
+	if !lt.wasReplaced() {
+		if lt != nil && lt.waitDone(prepare) != nil {
+			return nil, errLiveWaits // the broken connection is closed first
+		}
+		lt = nil
 	}
 	start := wire.TranscriptionFrame{Type: wire.TFStart, Mode: wire.TranscriptionLive, At: sampleSeconds(from)}
 	if s.liveHints != nil {
@@ -149,7 +159,7 @@ func (s *Service) startLiveRun(ctx context.Context, id string, from int64) (*Liv
 		return nil, wrapWireError(502, codeUnavailable, "transcription start failed", err)
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
-	lt = &LiveTranscriber{s: s, id: id, session: sess, cancel: cancel, done: make(chan struct{}),
+	lt = &LiveTranscriber{before: lt, s: s, id: id, session: sess, cancel: cancel, done: make(chan struct{}),
 		openedAt: now, lastAudioAt: now, sentTo: from, ackedTo: from}
 	s.liveMu.Lock()
 	s.liveRuns[id] = lt
@@ -203,7 +213,9 @@ func (s *Service) setLiveProblem(id, code string, noWait bool) {
 	s.markMu.Unlock()
 	if !told {
 		if docs, err := s.liveDocs(); docs != nil && err == nil {
+			unlock := s.lockRecording(id)                           // after a sentence that is clearing the one before
 			_ = docs.SetLiveProblem(context.Background(), id, code) // the listeners know it either way
+			unlock()
 		}
 		s.broadcast(id, feedEvent{Type: "problem", Code: code})
 	}
@@ -223,16 +235,24 @@ func (s *Service) fallBackNow(id string) {
 	s.checkFallback(context.Background(), id, s.now(), true)
 }
 
-// liveIsBack says the hub's sentences of recording id come again, and reports
-// whether the listeners were told of a problem.
-func (s *Service) liveIsBack(id string) (told bool) {
+// liveIsBack takes a sentence of run's as the hub's sentences of recording id
+// coming again, unless run's service is no longer the chosen one. told reports
+// whether the listeners were told of a problem. A run is marked replaced before
+// the next service is dialed, and not while this holds its lock: a problem of
+// the next one's comes after what is cleared here.
+func (s *Service) liveIsBack(id string, run *LiveTranscriber) (back, told bool) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.replaced {
+		return false, false
+	}
 	s.markMu.Lock()
 	defer s.markMu.Unlock()
 	m := s.liveMarks[id]
 	told = m.problem != ""
 	m.problem, m.failedAt, m.noWait, m.fallback = "", time.Time{}, false, false
 	s.liveMarks[id] = m
-	return told
+	return true, told
 }
 
 // fallbackDue reports whether the phone's text is to start filling recording
@@ -330,14 +350,23 @@ func (lt *LiveTranscriber) usable() bool {
 }
 
 // finishing reports whether the run was ended and its last sentences are still
-// coming: a second connection is not opened beside it.
+// coming: a second connection to the same service is not opened beside it.
 func (lt *LiveTranscriber) finishing() bool {
 	if lt == nil {
 		return false
 	}
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
-	return lt.ending && !lt.closed
+	return lt.ending && !lt.replaced && !lt.closed
+}
+
+func (lt *LiveTranscriber) wasReplaced() bool {
+	if lt == nil {
+		return false
+	}
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	return lt.replaced
 }
 
 // writeLiveAudio forwards one durably stored PCM frame, which starts at sample
@@ -368,9 +397,14 @@ func (s *Service) writeLiveAudio(ctx context.Context, id string, from int64, pcm
 // is no more audio, its last sentences are waited for at most liveEndWait, and
 // the connection is closed whether they came or not. It is safe when no run
 // exists. A run whose read pump has not exited is retained for a later close
-// attempt. The caller must not hold the recording's document lock, which the
-// last sentences need.
+// attempt. A speaking span still open is over too. The caller must not hold the
+// recording's document lock, which the last sentences need.
 func (s *Service) CloseLiveTranscription(ctx context.Context, id string) error {
+	defer s.endSpeaking(id)
+	return s.closeLiveRun(ctx, id)
+}
+
+func (s *Service) closeLiveRun(ctx context.Context, id string) error {
 	s.liveMu.Lock()
 	lt := s.liveRuns[id]
 	s.liveMu.Unlock()
@@ -398,11 +432,47 @@ func (s *Service) CloseLiveTranscription(ctx context.Context, id string) error {
 	return errors.Join(errs...)
 }
 
+// Transcribing reports whether recording id has a live job.
+func (s *Service) Transcribing(id string) bool {
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	return s.liveRuns[id] != nil
+}
+
+// DropLiveTranscription closes the live job of a recording that is gone, also
+// one that was just being opened or is saying its last sentences: there is
+// nothing left to write them to.
+func (s *Service) DropLiveTranscription(id string) {
+	drop := func() {
+		s.liveMu.Lock()
+		lt := s.liveRuns[id]
+		s.liveMu.Unlock()
+		if lt != nil {
+			_ = lt.Close()
+		}
+	}
+	drop()
+	unlock := s.lockRecording("transcribe:" + id)
+	defer unlock()
+	drop()
+	s.liveMu.Lock()
+	if lt := s.liveRuns[id]; lt != nil && lt.doneClosed() {
+		delete(s.liveRuns, id)
+	}
+	s.liveMu.Unlock()
+	s.markMu.Lock()
+	delete(s.liveMarks, id)
+	s.markMu.Unlock()
+}
+
 // end sends the end frame, once, and waits until the job said its last sentences
 // (it answers done and the read pump exits), at most wait.
 func (lt *LiveTranscriber) end(ctx context.Context, wait time.Duration) {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
+	if lt.before != nil {
+		defer func() { _ = lt.before.waitDone(ctx) }()
+	}
 	lt.mu.Lock()
 	if lt.closed || lt.degraded || lt.session == nil {
 		lt.mu.Unlock()
@@ -461,6 +531,9 @@ func (s *Service) EndLiveTranscriptions(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("wait for transcription %s: %w", run.id, err))
 		}
 		s.restoreLiveRunIfRunning(run.id, run.lt)
+	}
+	for _, id := range s.speakingIDs() {
+		s.endSpeaking(id)
 	}
 	return errors.Join(errs...)
 }
@@ -592,9 +665,10 @@ func (s *Service) SweepIdleLiveTranscriptions(ctx context.Context, now time.Time
 	}
 	s.liveMu.Unlock()
 	for _, id := range expired {
-		wg.Go(func() { _ = s.CloseLiveTranscription(ctx, id) })
+		wg.Go(func() { _ = s.closeLiveRun(ctx, id) })
 	}
 	wg.Wait()
+	s.checkSpeaking(now)
 
 	s.markMu.Lock()
 	ids := slices.Collect(maps.Keys(s.liveMarks))
@@ -692,12 +766,15 @@ func (lt *LiveTranscriber) handleFrame(frame wire.TranscriptionFrame) {
 		lt.mu.Lock()
 		lt.ackedTo, lt.ackAt = max(lt.ackedTo, int64(*frame.At*audioRate)), lt.s.now()
 		lt.mu.Unlock()
+	case wire.TFFlushed:
+		if frame.At != nil {
+			lt.flushed(*frame.At)
+		}
 	case wire.TFInterim:
 		if frame.Start == nil || frame.Text == nil {
 			return
 		}
-		lt.s.setInterim(lt.id, *frame.Start, *frame.Text)
-		lt.s.broadcast(lt.id, feedEvent{Type: "interim", Start: *frame.Start, Text: *frame.Text})
+		lt.s.takeCaption(lt.id, *frame.Start, *frame.Text)
 	case wire.TFSentence:
 		sg := liveSegmentFromFrame(frame)
 		if sg.Text == "" {
@@ -706,7 +783,7 @@ func (lt *LiveTranscriber) handleFrame(frame wire.TranscriptionFrame) {
 		lt.mu.Lock()
 		exact := lt.exact
 		lt.mu.Unlock()
-		lt.s.takeSentence(lt.id, sg, exact)
+		lt.s.takeSentence(lt.id, heldSentence{sg, exact, lt})
 	case wire.TFUsage:
 		if more := frame.Seconds - lt.billed; more > 0 {
 			lt.billed = frame.Seconds
@@ -720,6 +797,12 @@ func (lt *LiveTranscriber) handleFrame(frame wire.TranscriptionFrame) {
 			lt.s.setLiveProblem(lt.id, code, true)
 		}
 		_ = lt.Close()
+	case wire.TFEnd:
+		// The host ended the job: its service is not the one chosen any more. Its
+		// last sentences still come; the next audio opens a job of the one chosen.
+		lt.mu.Lock()
+		lt.ending, lt.replaced = true, true
+		lt.mu.Unlock()
 	case wire.TFDone:
 		lt.drop()
 	}
@@ -742,11 +825,12 @@ func (lt *LiveTranscriber) drop() {
 }
 
 // markDegraded records that the run broke and when the next one may be opened,
-// and reports whether it was the first to do so. The audio ranges already
+// and reports whether it was the first to do so. How the run of a service no
+// longer chosen ends says nothing of the one chosen now. The audio ranges already
 // persisted through AudioStore remain the source for the final pass.
 func (lt *LiveTranscriber) markDegraded(code string, redialAt time.Time) bool {
 	lt.mu.Lock()
-	if lt.closed || lt.degraded {
+	if lt.closed || lt.degraded || lt.replaced {
 		lt.mu.Unlock()
 		return false
 	}
@@ -771,49 +855,97 @@ func liveSegmentFromFrame(frame wire.TranscriptionFrame) liveSegment {
 	return sg
 }
 
-// takeSentence stores one sentence of the hub's and tells the listeners: that
-// its sentences are back, when they were told otherwise, then the line, at its
-// position in the live log. One the phone's text said already gets no line.
-func (s *Service) takeSentence(id string, sg liveSegment, exact bool) {
-	at, back, err := s.appendLiveLine(context.Background(), id, sg, exact)
-	if back {
-		s.broadcast(id, feedEvent{Type: "problem"})
+// takeCaption keeps the latest caption and tells the listeners. There is none
+// while Persona speaks, and only who brings the audio gets one while the role is
+// off.
+func (s *Service) takeCaption(id string, start float64, text string) {
+	defer s.lockSentences(id)()
+	if s.openSpan(id) != nil {
+		return
 	}
+	ev := feedEvent{Type: "interim", Start: start, Text: text}
+	if !s.attendedNow(id) {
+		s.tellSource(id, ev)
+		return
+	}
+	s.setInterim(id, start, text)
+	s.broadcast(id, ev)
+}
+
+// attendedNow reports whether the role is not off at the live edge. One that
+// cannot be read counts as off.
+func (s *Service) attendedNow(id string) bool {
+	docs, err := s.liveDocs()
+	if docs == nil {
+		return err == nil
+	}
+	role, err := docs.RoleAt(context.Background(), id, float64(s.liveMarkOf(id).edge)/audioRate)
+	return err == nil && role != "off"
+}
+
+// storeSentence stores one sentence of the hub's and tells the listeners: that
+// its sentences are back, when they were told otherwise, then the line, at its
+// position in the live log. There is no line for one the phone's text said
+// already, one said while the role was off and Persona's echo; assumed are
+// speaking spans the timeline does not have. One of a service no longer chosen
+// is only kept: the problem and the fallback are about the one chosen now. The
+// caller holds the sentence lock.
+func (s *Service) storeSentence(id string, h heldSentence, assumed ...docwriter.SpokenSpan) {
+	sg := h.liveSegment
+	at, err := s.appendLiveLine(context.Background(), id, h, assumed)
 	if at >= 0 {
 		s.broadcast(id, feedEvent{Type: "line", N: at, Start: sg.Start, End: sg.End, Text: sg.Text})
 	}
-	if err != nil {
+	if err != nil && !h.run.wasReplaced() {
 		s.setLiveProblem(id, problemPersist, false)
 	}
 }
 
 // appendLiveLine adds sg to the stored live log and publishes what is stored
 // then. The per-recording lock keeps this write ordered with HTTP live appends
-// and uploads.
-func (s *Service) appendLiveLine(ctx context.Context, id string, sg liveSegment, exact bool) (at int, back bool, err error) {
+// and uploads, and what it clears, with the listeners' word of it, before the
+// problem of a service chosen meanwhile.
+func (s *Service) appendLiveLine(ctx context.Context, id string, h heldSentence, assumed []docwriter.SpokenSpan) (at int, err error) {
 	unlock := s.lockRecording(id)
 	defer unlock()
 	docs, err := s.liveDocs()
 	if err != nil {
-		return -1, false, err
+		return -1, err
+	}
+	told := false
+	isBack := func() bool {
+		back, was := s.liveIsBack(id, h.run)
+		told = told || was
+		return back
 	}
 	var l docwriter.Live
+	back := false
 	if docs == nil {
-		l.Segments = append(toStored(s.liveLines(id)), docwriter.LiveSegment(sg))
+		l.Segments = append(toStored(s.liveLines(id)), docwriter.LiveSegment(h.liveSegment))
 		at = len(l.Segments) - 1
-	} else if l, at, back, err = docs.AppendHubLive(ctx, id, docwriter.LiveSegment(sg), exact); at < 0 && err != nil {
-		return at, false, err
+	} else if l, at, back, err = docs.AppendHubLive(ctx, id, docwriter.LiveSegment(h.liveSegment), h.exact, isBack, assumed...); at < 0 && err != nil {
+		return at, err
 	}
 	s.publishLive(id, l)
 	if err == nil {
-		back = s.liveIsBack(id) || back
+		isBack()
 	}
-	return at, back, err
+	if back || told {
+		s.broadcast(id, feedEvent{Type: "problem"})
+	}
+	return at, err
 }
 
-// broadcast writes one event to every open feed for id. It is best-effort: a
-// slow or closed feed is removed by its own read loop.
+// broadcast tells everybody who follows recording id of one event.
 func (s *Service) broadcast(id string, ev feedEvent) {
+	s.tellSource(id, ev)
+	s.emitEventSink(id, ev)
+}
+
+// tellSource writes one event to who brings recording id's audio: every open
+// feed for id and the phone. It is best-effort: a slow or closed feed is removed
+// by its own read loop.
+func (s *Service) tellSource(id string, ev feedEvent) {
 	s.feedMu.Lock()
 	feeds := make([]*feedConn, 0, len(s.feeds))
 	for f := range s.feeds {
@@ -823,12 +955,11 @@ func (s *Service) broadcast(id string, ev feedEvent) {
 	}
 	s.feedMu.Unlock()
 	for _, f := range feeds {
-		// Fan-out writes must not emit to the sink per connection; the single
-		// emit below reports this event once for the whole broadcast.
+		// Fan-out writes must not emit to the sink per connection; broadcast
+		// reports the event once for all of them.
 		_ = f.writeJSONFrame(ev)
 	}
 	s.emitToSubscribers(id, ev)
-	s.emitEventSink(id, ev)
 }
 
 // encodeTimeline is a small helper used by tests and future timeline apply.

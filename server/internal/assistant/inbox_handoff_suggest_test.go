@@ -41,7 +41,7 @@ func seedHandoffTargets(t *testing.T, s *Service, f *fakeHub, includeProcessing 
 		sess = append([]proto.Session{{SessionID: "s1", Assistant: true, Origin: OriginInbox, Status: proto.StatusWorking}}, sess...)
 	}
 	f.setSessions("server", sess...)
-	if _, err := s.setArchived(context.Background(), "server", "lead-arch", true, titleByUser); err != nil {
+	if _, err := s.archive().Set(context.Background(), "server", "lead-arch", true, titleByUser); err != nil {
 		t.Fatalf("archive lead-arch: %v", err)
 	}
 	putTodo(s, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1"})
@@ -80,7 +80,7 @@ func TestInboxSuggestHandoffEligibleTargetsWaitForConfirmation(t *testing.T) {
 				t.Fatalf("suggest %s: out=%q err=%v sent=%d", tc.session, out, err, len(sendOnces(h.f)))
 			}
 			h.Service.inbox.mu.Lock()
-			l, handoffs, last := it.listed(), len(it.Handoffs), it.Chain[len(it.Chain)-1]
+			l, handoffs, last := it.Listed(), len(it.Handoffs), it.Chain[len(it.Chain)-1]
 			h.Service.inbox.mu.Unlock()
 			if handoffs != 0 || l.Suggestion == nil || l.Suggestion.Kind != SuggestHandoff || l.Suggestion.MachineID != "server" ||
 				l.Suggestion.SessionID != tc.session || l.Suggestion.TargetTitle != tc.wantTitle || l.Suggestion.Text != "Follow up with the customer" ||
@@ -245,7 +245,7 @@ func TestInboxSuggestHandoffConfirmFailsIfTargetArchivedOrSendFails(t *testing.T
 		if _, err := suggestTool(t, h, `{"kind":"handoff","machine":"server","session":"lead-1","text":"Please take this"}`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := h.Service.setArchived(context.Background(), "server", "lead-1", true, titleByUser); err != nil {
+		if _, err := h.Service.archive().Set(context.Background(), "server", "lead-1", true, titleByUser); err != nil {
 			t.Fatal(err)
 		}
 		if code, out := suggestionCall(t, h, it.ID, `{"version":1,"action":"confirm"}`); code != 409 || out["code"] != "handoff_target_unavailable" || len(sendOnces(h.f)) != 0 {

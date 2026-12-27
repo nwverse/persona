@@ -320,27 +320,29 @@ const ASK_UNAVAILABLE_CODES = new Set(['runtime_conflict', 'runtime_unavailable'
 function askUnavailable(code) {
   return { dismiss: true, unavailable: true, error_code: code || 'unavailable' }
 }
-async function ask(interaction,{signal,timeoutSeconds}={}){const sessionId=interaction.session_id;pending.set(sessionId,(pending.get(sessionId)??0)+1),schedulePush(50);try{let lost;const resumable=()=>((!lost||lost.backs!==hubBacks)&&(lost={at:Date.now(),backs:hubBacks}),Date.now()-lost.at<resumeWait);for(;;){if(signal?.aborted)throw signal.reason??new Error("aborted");const p=peer;if(!p){if(resumable()){await sleep(1e3,signal);continue}return askUnavailable("node_gone")}try{listed.has(sessionId)||await listNow();const params={interaction};timeoutSeconds&&(params.timeout_seconds=timeoutSeconds);return await p.call("interaction.create",params,{timeoutMs:0,signal})}catch(err){if(signal?.aborted)throw err;const code=err instanceof RpcError?err.code:"";if(ASK_RETRY_CODES.has(code)&&resumable()){await sleep(1e3,signal);continue}log(`persona: ask the phone: ${err.message}`);if(ASK_RETRY_CODES.has(code)||ASK_UNAVAILABLE_CODES.has(code))return askUnavailable(code);return{dismiss:!0}}}}catch(err){throw signal?.aborted&&cancelInteraction(interaction.id),err}finally{pending.set(sessionId,Math.max(0,(pending.get(sessionId)??1)-1)),schedulePush(50)}}
+async function ask(interaction,{signal,timeoutSeconds}={}){const sessionId=interaction.session_id;pending.set(sessionId,(pending.get(sessionId)??0)+1),schedulePush(50);try{let lost;const resumable=()=>((!lost||lost.backs!==hubBacks)&&(lost={at:Date.now(),backs:hubBacks}),Date.now()-lost.at<resumeWait);for(;;){if(signal?.aborted)throw signal.reason??new Error("aborted");const p=peer;if(!p){if(resumable()){await sleep(1e3,signal);continue}return askUnavailable("node_gone")}try{listed.has(sessionId)||await listNow();const params={interaction};timeoutSeconds&&(params.timeout_seconds=timeoutSeconds);return await p.call("interaction.create",params,{timeoutMs:0,signal,cancel:!0})}catch(err){if(signal?.aborted)throw err;const code=err instanceof RpcError?err.code:"";if(ASK_RETRY_CODES.has(code)&&resumable()){await sleep(1e3,signal);continue}log(`persona: ask the phone: ${err.message}`);if(ASK_RETRY_CODES.has(code)||ASK_UNAVAILABLE_CODES.has(code))return askUnavailable(code);return{dismiss:!0}}}}catch(err){throw signal?.aborted&&cancelInteraction(interaction.id),err}finally{pending.set(sessionId,Math.max(0,(pending.get(sessionId)??1)-1)),schedulePush(50)}}
 
 async function request(source, method, params, signal) {
   if (method === "runtime.check_idle") {
     const rev = bindingRevision
     const rows = await driver.listSessions({ forIdle: true, signal })
     const all = (xs, ok) => xs === undefined || (Array.isArray(xs) && xs.every(ok))
-    const ended = w => !w?.running && !w?.agents_running && ['completed', 'failed', 'killed'].includes(w?.status) &&
+    const ended = w => !w?.running && !w?.agents_running && ["completed", "failed", "killed"].includes(w?.status) &&
       all(w.phase_stats, p => p?.running === 0) &&
-      all(w.agents, a => !a?.running && ['done', 'failed', 'stopped'].includes(a?.status))
+      all(w.agents, a => !a?.running && ["done", "failed", "stopped"].includes(a?.status))
     const empty = xs => xs === undefined || (Array.isArray(xs) && !xs.length)
-    const quiet = row => typeof row?.session_id === 'string' && row.session_id.trim() &&
-      ['idle', 'done', 'offline', 'interrupted'].includes(row.status) &&
-      [undefined, '', 'idle', 'unread', 'offline'].includes(row.state) &&
-      !row.starting && !row.pending_interactions && !row.pending_switch &&
-      (row.compaction === undefined || ['done', 'failed'].includes(row.compaction?.state)) &&
-      !row.background_working && !row.background_waiting && empty(row.background) && empty(row.queued) &&
-      all(row.subagents, s => s?.running === false) && all(row.workflows, ended)
+    const quiet = r => typeof r?.session_id === "string" && r.session_id.trim() &&
+      (["idle", "done", "offline", "interrupted"].includes(r.status) ||
+        (r.status === "working" && r.capabilities?.independent_turn === true &&
+          !r.started_by_persona && !r.assistant && driver.checkIdle)) &&
+      [undefined, "", "idle", "unread", "offline"].includes(r.state) &&
+      !r.starting && !r.pending_interactions && !r.pending_switch &&
+      (r.compaction === undefined || ["done", "failed"].includes(r.compaction?.state)) &&
+      !r.background_working && !r.background_waiting && empty(r.background) && empty(r.queued) &&
+      all(r.subagents, s => s?.running === false) && all(r.workflows, ended)
     return { idle: !signal?.aborted && source === peer && rev === bindingRevision &&
       Array.isArray(rows) && rows.every(quiet) && ![...pending.values()].some(n => n > 0) &&
-      (!driver.checkIdle || driver.checkIdle() === true) }
+      (!driver.checkIdle || driver.checkIdle(rows) === true) }
   }
   if (method === "launchers.orchestrator.check" && typeof driver.checkOrchestrator === "function") {
     return driver.checkOrchestrator(params)

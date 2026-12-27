@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
@@ -415,10 +416,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	openingPending := supportsPolicy && !noOwnerData && id != "" && known && (refreshed || prevFixed != effFixed || prevPolicy != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt)
 	revision := roleKnown && prompts.SameRolePolicyRevision(prevPolicy, policy, st.SupervisionRole, role)
-	canDefer := prevPolicy == policy || revision || (roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy))
+	// An ordinary message goes in on the policy the runtime runs, also after the role changed; a supervision delivery for
+	// a new role waits for the current work.
+	ordinary := roleKnown && ctx.Value(supervisionDeliveryKey{}) != true
+	canDefer := prevPolicy == policy || revision || ordinary || (roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy))
 	deferOpening := func() {
 		if prevPolicy != policy {
-			n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
+			n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, st.SupervisionRole, role))
 		}
 		effFixed, policy, style, customPrompt = prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt
 		nextOpening, openingPending, roleKnown = nil, false, false
@@ -1278,12 +1282,12 @@ func (n *Node) assistantModeOf(id string) string {
 }
 
 // assistantInterruptRuntime stops the turn of an assistant conversation a runtime runs; nothing when it is away.
-func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
+func (n *Node) assistantInterruptRuntime(ctx context.Context, id string, sourceReason ...string) error {
 	h, label, _ := n.runtimes.belongs(id)
 	if h == nil {
 		return n.runtimeAway(ctx, label)
 	}
-	_, err := n.interruptRuntimeTurn(ctx, h, id, false)
+	_, err := n.interruptRuntimeTurn(ctx, h, id, false, nodekit.DefaultSourceReason(sourceReason, "assistant_interrupt", "stop")...)
 	if err == nil {
 		n.runtimes.revokeOriginStartsForSession(h, id)
 		n.runtimes.revokeGuestStartsForSession(h, id)
@@ -1291,28 +1295,27 @@ func (n *Node) assistantInterruptRuntime(ctx context.Context, id string) error {
 	return err
 }
 
-// interruptRuntimeTurn asks the current owner to stop just the turn. Only
-// an explicit Stop revokes the conversation's startup authorizations.
-func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id string, interactive bool) (bool, error) {
+// interruptRuntimeTurn stops just the turn, through h's own driver. Only an explicit Stop revokes startup authorizations.
+func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id string, interactive bool, sourceReason ...string) (agentexec.InterruptOutcome, error) {
 	if h != nil && h.quarantined() {
-		return false, runtimeextras.ErrRuntimeQuarantined(h.label())
+		return 0, runtimeextras.ErrRuntimeQuarantined(h.label())
 	}
-	dctx := runtimeDispatchFrom(ctx)
-	if n.runtimes != nil {
-		if _, err := n.runtimes.checkDispatchCtx(h, id, isAgyDesktopSessionID(id), dctx); err != nil {
-			return false, err
-		}
+	if _, err := n.runtimes.checkDispatchCtx(h, id, isAgyDesktopSessionID(id), runtimeDispatchFrom(ctx)); err != nil {
+		return 0, err
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	var out json.RawMessage
 	n.invalidateRuntimeReadFlights(id)
 	defer n.invalidateRuntimeReadFlights(id)
+	source, reason := nodekit.ResolveInterruptMeta(interactive, sourceReason...)
+	n.logf("runtime %s session.interrupt (session=%s, source=%s, reason=%s, interactive=%v)", h.id(), id, source, reason, interactive)
+	h.mu.Lock()
+	driver := h.driverHello.Driver()
+	h.mu.Unlock()
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.interrupt", id)
-	err := h.peer.Call(cctx, "session.interrupt", nodekit.InterruptParams(id, interactive), &out)
-	settled := runtimeAnswerFlag(out, "settled")
-	finishAgy(err, settled)
-	return settled, err
+	outcome, err := driver.Interrupt(cctx, agentexec.SessionBinding(id), agentexec.InterruptRequest{Interactive: interactive, Source: source, Reason: reason})
+	finishAgy(err, outcome == agentexec.InterruptSettled)
+	return outcome, err
 }
 
 // closeUnattestedRuntimeSession immediately terminates a runtime session that failed origin attestation or
@@ -1326,9 +1329,10 @@ func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn
 		n.runtimes.revokeGuestStartsForSession(h, id)
 	}
 	if h != nil && h.peer != nil {
+		n.logf("runtime %s session.close (session=%s, source=startup_rollback, reason=unattested_session)", h.id(), id)
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		err = h.peer.Call(cctx, "session.close", map[string]any{"session_id": id}, nil)
+		err = h.peer.Call(cctx, "session.close", runtimeextras.RuntimeCloseParams(id, false, false, false, nil, "", "", nil, "startup_rollback", "unattested_session"), nil)
 	}
 	if n.runtimes != nil {
 		n.runtimes.clearAttestedWorker(h, id)
@@ -1482,45 +1486,34 @@ func runtimePolicyRotates(rotating, carriesPolicy bool, sending, running string)
 type w123GateDeps struct{ n *Node }
 
 func (d w123GateDeps) BaseEnv() []string {
-	return withoutEnv(os.Environ(), []string{categoriesEnv})
+	return withoutEnv(os.Environ(), []string{categoriesEnv, categoriesFileEnv})
 }
-
 func (d w123GateDeps) PrepareCommand(cmd *exec.Cmd) {
 	killGroupOnCancel(cmd)
 	osproc.MSYSCmdLine(cmd)
 }
-
-func (d w123GateDeps) Lark(ctx context.Context) proto.AssistantLark {
-	return d.n.assistantLark(ctx)
-}
-
+func (d w123GateDeps) Lark(ctx context.Context) proto.AssistantLark { return d.n.assistantLark(ctx) }
 func (d w123GateDeps) GateScript(cwd string, g *proto.CommandGate) string {
 	return d.n.gateScript(cwd, g)
 }
-
 func (d w123GateDeps) StateCwd(session string) string {
 	st, _ := d.n.state.get(session)
 	return st.Cwd
 }
-
 func (d w123GateDeps) Home() string { return d.n.home }
-
 func (d w123GateDeps) LarkEnv(cwd, session string) ([]string, func()) {
 	return d.n.assistantLarkEnv(cwd, session)
 }
-
 func (d w123GateDeps) RuntimeTitle(session string) (string, bool) {
 	if row, _, ok := d.n.runtimes.rowOf(session); ok {
 		return row.Title, true
 	}
 	return "", false
 }
-
 func (d w123GateDeps) EditableCall(cfg proto.AssistantLark, command, cwd string) (any, string, bool) {
 	call, _, original, editable := d.n.editableLarkCall(cfg, command, cwd)
 	return call, original, editable
 }
-
 func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (nodeassistant.LarkGateOutcome, error) {
 	out, err := d.n.larkCheckOutcome(ctx, session, cwd, command, ix)
 	if err != nil {
@@ -1528,31 +1521,18 @@ func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command st
 	}
 	return w123LarkGateOutcome(out), nil
 }
-
 func (d w123GateDeps) ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error {
 	return d.n.applyLarkProxyEdit(ctx, cfg, session, card, call.(larkCall), edited)
 }
-
-func (d w123GateDeps) DirectoryPrepared(cwd string) bool {
-	return d.n.assistantDirectoryPrepared(cwd)
-}
-
+func (d w123GateDeps) DirectoryPrepared(cwd string) bool { return d.n.assistantDirectoryPrepared(cwd) }
 func (d w123GateDeps) InstructionPrepared(cwd string) bool {
 	return d.n.assistantInstructionDirectoryPrepared(cwd)
 }
-
-func (d w123GateDeps) SyncSkillDir(cwd, target string) {
-	d.n.syncRuntimeSkillDir(cwd, target)
-}
-
-func (d w123GateDeps) LockSkills()   { d.n.assistantState.assistantSkillsMu.Lock() }
-func (d w123GateDeps) UnlockSkills() { d.n.assistantState.assistantSkillsMu.Unlock() }
-
-func (d w123GateDeps) Logf(format string, args ...any) {
-	d.n.logger.Printf(format, args...)
-}
-
-func (d w123GateDeps) RandHex(n int) string { return randHex(n) }
+func (d w123GateDeps) SyncSkillDir(cwd, target string) { d.n.syncRuntimeSkillDir(cwd, target) }
+func (d w123GateDeps) LockSkills()                     { d.n.assistantState.assistantSkillsMu.Lock() }
+func (d w123GateDeps) UnlockSkills()                   { d.n.assistantState.assistantSkillsMu.Unlock() }
+func (d w123GateDeps) Logf(format string, args ...any) { d.n.logger.Printf(format, args...) }
+func (d w123GateDeps) RandHex(n int) string            { return randHex(n) }
 
 func w123LarkGateOutcome(out larkCheckOutcome) nodeassistant.LarkGateOutcome {
 	return nodeassistant.NewLarkGateOutcome(out.decision, out.reason, out.userNote,

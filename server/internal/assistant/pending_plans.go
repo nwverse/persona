@@ -117,7 +117,7 @@ func (s *Service) filterMainPendingPlans(ctx context.Context, plans []*TaskPlan)
 		ids = append(ids, p.Conversation)
 	}
 	spaces := s.conversationSpaces(ctx, ids)
-	archived, ready := s.archivedSet()
+	archived, ready := s.archive().Machines()
 	if !ready {
 		return nil, errors.New("pending plans: archive state unavailable")
 	}
@@ -156,6 +156,10 @@ func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
 }
 
 func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
+	return s.planPresentation(ctx, p, true)
+}
+
+func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) *TaskPlan {
 	if p == nil {
 		return nil
 	}
@@ -203,7 +207,10 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 		cp.Space = space
 	}
 	cp.Resolution = planResolution(&cp)
-	cp.Start = s.planStartPresentation(ctx, &cp)
+	cp.Start = nil
+	if live {
+		cp.Start = s.planStartPresentation(ctx, &cp)
+	}
 	return &cp
 }
 

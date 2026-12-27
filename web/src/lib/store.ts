@@ -1,4 +1,5 @@
 import { onQuietSettingsSaved, refreshAgentsDisplay, resetAgentsDisplay } from "./agents-display";
+import { isMainFirstScreenPending, startupSidebarRead } from "./first-screen-gate";
 import { setPublishedImageLimits } from "./image-limits";
 import { forgetSentHistory } from "./send-history";
 import { availableConversation, clearConversationDeletions, conversationDeleted, conversationKeyDeleted, deletedConversation, hasDeletedConversations, rememberConversationDeleted } from "./conversation-deleted";
@@ -1393,11 +1394,15 @@ export function connect() {
   };
   if (cold && socketToken) {
     // A tunnel hello takes several round trips and arrives too late for a 250 ms head start to help.
-    // Start both reads now. Even an early hello adds at most one read per list.
+    // Start the assistant immediately. On the main screen, avoid a speculative legacy list before hello.
     // That read uses the ETag saved by a successful startup read when available and fetches the full list otherwise.
     const current = () => ws === sock && sockOwner === credentialOwner();
+    const main = isMainFirstScreenPending();
+    if (main) beginTaskDiscovery();
     const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
-    const readTodos = afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
+    const readTodos = main
+      ? startupSidebarRead(current, () => refreshTodos({ coalesce: true }))
+      : afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
     refreshOnHello = () => current() ? refreshState(readAssistant, readTodos) : refresh();
   }
 }
@@ -1471,6 +1476,7 @@ function networkUp(): boolean {
 setOfflineProbe(() => (!networkUp() ? "network" : state.conn !== "online" || drop ? "hub" : null));
 
 export function disconnect() {
+  finishTaskDiscovery?.(false);
   setCompatibilityFeatures([]);
   stopped = true;
   cancelLinkProbe();
@@ -1659,6 +1665,8 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       // took an empty list for a hub without desktop_unregister and closed this socket, so a desktop app with system
       // notifications off never got a live update after loading. Also: a hub that came back may serve a new web build
       // (lib/new-version.ts).
+      // A restarting manager can send hello before its task contract is advertised.
+      if (taskDomainBackboneEnabled(features, state.assistant?.tasks_kernel)) finishTaskDiscovery?.(true);
       helloHooks.forEach((f) => f());
       void refreshAgentsDisplay();
       back();
@@ -2834,6 +2842,22 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   };
 }
 
+// Messages can paint before both hello and the assistant profile. Sidebar reconciliation,
+// foreground events and push invalidations all need the same transport decision (#44608).
+let taskDiscovery: Promise<boolean> | undefined;
+let finishTaskDiscovery: ((current: boolean) => void) | undefined;
+function beginTaskDiscovery() {
+  taskDiscovery = new Promise((resolve) => {
+    // An older hub without a working socket must still get its HTTP fallback.
+    const timer = setTimeout(() => finishTaskDiscovery?.(true), 4_000);
+    finishTaskDiscovery = (current) => {
+      clearTimeout(timer);
+      taskDiscovery = finishTaskDiscovery = undefined;
+      resolve(current);
+    };
+  });
+}
+
 async function readTodos(dedupe = false) {
   const owner = credentialOwner();
   const kept = keptTodos?.owner === owner ? keptTodos : null;
@@ -3237,6 +3261,10 @@ export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean; 
 
 /** The read result is for ensureTodo; the public refresh keeps its historical void result. */
 async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<boolean> {
+  if (taskDiscovery) {
+    const owner = credentialOwner();
+    if (!await taskDiscovery || owner !== credentialOwner()) return false;
+  }
   if (opts?.invalidate) {
     readBackoff.reset("/todos");
     todosAsked.forget();
@@ -3591,6 +3619,7 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
     if (assistant.main) noteConversation(assistant.main, route || undefined);
     acceptDictation?.(assistant);
     showAssistant(assistant, true, accepted, owner);
+    if (assistant.tasks_kernel) finishTaskDiscovery?.(true);
     reconcile?.accept(assistant);
     readBackoff.recordSuccess("/assistant");
     return true;

@@ -77,7 +77,7 @@ func memoryExtensionTestBatch(pages []wire.MemoryEntriesResult) memoryExtensionB
 
 // assistantEntries converts parsed entries as the assembler's source boundary does.
 func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
-	return memoryapp.Scene{}.Entries(b.Entries, "")
+	return (memoryapp.Scene{}).WithCallerScene(wire.MemoryCallerSceneOwnerMain).Entries(b.Entries, "")
 }
 
 // Merge rules: failed source contributes nothing, untagged entries are unknown, duplicate ids keep the first.
@@ -103,7 +103,7 @@ func TestMemoryExtensionMerge(t *testing.T) {
 	}
 }
 
-// The cache reads once per minute and generation, again sooner after a read in which a source failed, and its batch is what the sources answered.
+// The cache reads each generation, and again sooner after a failed read.
 func TestMemoryExtensionCache(t *testing.T) {
 	if memoryExtensionCallTimeout != 10*time.Second {
 		t.Fatalf("memoryExtensionCallTimeout = %s, want 10s", memoryExtensionCallTimeout)
@@ -565,14 +565,14 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 	if got := queryIDs("qa-main", `{"tag":"deploy"}`); !slices.Contains(got, "qa-beta") {
 		t.Fatalf("main recall unexpectedly excluded qa-beta: %v", got)
 	}
-	// Main Context() starts turn 1, seeds standing + entity; Ack and RecoveryOnly keep turnGen unchanged.
+	// Main Context() starts turn 1, seeds standing but no legacy entity; Ack and RecoveryOnly keep turnGen unchanged.
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "check proj-alpha"})
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Ack: []assistantwire.ViewErrorReceipt{{ItemID: "v1"}}})
 	s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", RecoveryOnly: true, RecoveryID: "r1"})
 	if gen := s.live.turnRecall.SessionGen("qa-main"); gen != 1 {
 		t.Fatalf("main turnGen = %d, want 1", gen)
 	}
-	if got, want := queryIDs("qa-main", `{"tag":"deploy"}`), []string{"qa-beta", "qa-alpha-pref", "qa-global"}; !slices.Equal(got, want) {
+	if got, want := queryIDs("qa-main", `{"tag":"deploy"}`), []string{"qa-beta", "qa-ent", "qa-alpha-pref", "qa-global"}; !slices.Equal(got, want) {
 		t.Fatalf("main turn 1 recall = %v, want %v", got, want)
 	}
 	if got := queryIDs("qa-main", `{"tag":"deploy"}`); len(got) != 0 {
@@ -794,7 +794,8 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 	if err := s.tagConversation(t.Context(), "qa-main", infoCategories, infoTaggedByModel, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := query(); len(got) != len(cards) {
+	// Tagging a conversation does not grant access to health memory.
+	if got := query(); len(got) != len(cards)-1 || slices.Contains(got, "portrait:cat:health:example") {
 		t.Fatalf("granted categories: %v", got)
 	}
 	if got := s.standingMemorySection(t.Context(), "qa-machine", "qa-main"); strings.Contains(got, "restricted") {
@@ -848,11 +849,11 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 
 func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 	s, src := memoryExtensionService(t, false)
-	pool := src.batch
+	pool, sc := src.batch, (memoryapp.Scene{}).WithCallerScene(wire.MemoryCallerSceneOwnerMain)
 	pool.Names, pool.StandingBytes, pool.Drops = []string{"pool"}, 4096, map[string]int{"old": 2}
 	r := &sceneMemoryReader{scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
 	s.setMemorySources(r)
-	read := func() memoryExtensionBatch { return s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool) }
+	read := func() memoryExtensionBatch { return s.sceneBatch(t.Context(), sc, true, pool) }
 	if b := read(); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, pool.Names) || b.Drops["old"] != 2 || len(b.Entries) != len(pool.Entries) {
 		t.Fatal(b)
 	}

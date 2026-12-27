@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,12 +54,7 @@ func (p *sessionAgentPort) StartAgent(ctx context.Context, req meetingroom.Start
 	}
 	mode := req.Mode
 	if mode == "" {
-		switch {
-		case req.Room:
-			mode = sessionport.BoundModeRoom
-		case req.Main:
-			mode = sessionport.BoundModeMain
-		default:
+		if mode = sessionport.BoundModeMain; !req.Main {
 			return meetingroom.StartResult{}, meetingroom.NewDeliveryError("bad_request", true, errors.New("unbound start is not supported"))
 		}
 	}
@@ -315,7 +311,8 @@ func (n summaryNotifier) OnMinutesWritten(ctx context.Context, ev summarywriter.
 	id := string(ev.ID)
 	n.dropAudioAfterMinutes(ctx, id)
 	text := n.app.noticeText(ctx)
-	body := ""
+	state, _ := n.app.recordingState(ctx, id)
+	body := noticeName(id, state) // when the minutes cannot be read back
 	if docs := n.app.summaries; docs != nil {
 		if doc, err := docs.ReadMinutes(ctx, id); err == nil && doc != nil {
 			body = text.say("minutes_ready_body", "{name}", doc.Title,
@@ -388,8 +385,9 @@ func (n summaryNotifier) OnDayRecapWritten(ctx context.Context, ev summarywriter
 	text := n.app.noticeText(ctx)
 	body := ""
 	if day != "" {
-		meetings, actions := n.app.dayRecapCounts(ctx, day)
-		body = text.say("recap_ready_body", "{day}", day, "{meetings}", strconv.Itoa(meetings), "{actions}", strconv.Itoa(actions))
+		if meetings, actions, err := n.app.dayRecapCounts(ctx, day); err == nil {
+			body = text.say("recap_ready_body", "{day}", day, "{meetings}", strconv.Itoa(meetings), "{actions}", strconv.Itoa(actions))
+		}
 	}
 	occurrence := "day_recap_" + cmp.Or(day, id) // one notice a day, whichever part or version it goes with
 	res, err := n.app.deliver(ctx, sessionport.DeliverRequest{
@@ -419,10 +417,10 @@ func (n summaryNotifier) OnDayRecapWritten(ctx context.Context, ev summarywriter
 		switch r.State {
 		case "sent":
 			took = append(took, receiptKey)
-		case "held":
-			// Held is durably accepted but copies stay gated; try the
-			// remainder later without claiming a definite release.
-			failed = errors.New("delivery held")
+		case "held", "refused":
+			// The hub's last word: it keeps the notice for the phone itself, or has nobody to tell. No copy goes out
+			// without its release, now or later.
+			return slices.Clone(ev.PendingChannels), nil
 		case "unknown":
 			unknown = true
 		default:
@@ -454,9 +452,13 @@ func (a *runtimeApp) recordingDay(ctx context.Context, id string) string {
 }
 
 // dayRecapCounts is what the recaps of day hold, whatever part of it they are of: the meetings the hub knows of, each
-// once, and the suggested to-dos. A recap that cannot be read is left out, as the notice does not wait for it.
-func (a *runtimeApp) dayRecapCounts(ctx context.Context, day string) (meetings, actions int) {
-	ids, _ := a.listRecordingIDs(ctx)
+// once, and the suggested to-dos. A recap that cannot be read is left out, as the notice does not wait for it; when the
+// recordings cannot be listed there is nothing to say.
+func (a *runtimeApp) dayRecapCounts(ctx context.Context, day string) (meetings, actions int, err error) {
+	ids, err := a.listRecordingIDs(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
 	known := map[[2]string]bool{}
 	for _, id := range ids {
 		if a.recordingDay(ctx, id) != day {
@@ -473,7 +475,7 @@ func (a *runtimeApp) dayRecapCounts(ctx context.Context, day string) (meetings, 
 		}
 		actions += len(recap.Actions)
 	}
-	return len(known), actions
+	return len(known), actions, nil
 }
 
 // runtimeApp accessors -----------------------------------------------------

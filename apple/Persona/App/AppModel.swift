@@ -165,10 +165,14 @@ final class AppModel {
     }
     @ObservationIgnored private var machineStore: [Machine] = []
     private var managerComputerNamesByGroup: [String: ManagerComputerNames] = [:]
+    /// Paired computer names for `group`'s hub, updating when a computer is renamed.
+    func managerComputerNames(for group: String) -> ManagerComputerNames {
+        managerComputerNamesByGroup[group] ?? .init()
+    }
     /// Assistant views use the paired names from their hub and update when a computer is renamed.
     var managerComputerNames: ManagerComputerNames {
         guard let group = hub?.group else { return .init() }
-        return managerComputerNamesByGroup[group] ?? .init()
+        return managerComputerNames(for: group)
     }
     /// Moves on each heartbeat: what `lastSeen(_:)` observes instead of `machines`.
     private var machineHeartbeat = 0
@@ -1297,6 +1301,9 @@ final class AppModel {
                                                    queue: .main) { @Sendable _ in MainActor.assumeIsolated { AppModel.shared.retryRegistry() } }
         }
         DemoHub.shared.onNotSent = { [weak self] in self?.toast = Toast(DemoText.notSent) }
+        ChatTimelineU7Store.shared.registerProtectionSource(self) { [weak self] in
+            self?.activeTimelineConversations() ?? []
+        }
         countBadges()
         startHeldRetryRestoration()
         #if os(iOS)
@@ -2105,6 +2112,8 @@ final class AppModel {
         checklistPending = false
         readiness.forget()
         if isDemo { leaveDemo() }
+        TasksStore.shared.forget()
+        ChatTimelineU7Store.shared.resetAll()
         #if DEBUG && os(iOS)
         ProductionContinuityShadow.shared.closeAll()
         #endif
@@ -2306,6 +2315,12 @@ final class AppModel {
 
     var pendingInteractions: [Interaction] {
         interactions.values.sorted { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
+    }
+
+    /// Pending interactions confirmed by the hub during this process (live events or `GET /api/v1/interactions`),
+    /// excluding unverified cards restored from the disk snapshot on launch.
+    var livePendingInteractions: [Interaction] {
+        pendingInteractions.filter { interactionSourceObservedAt[$0.uid] != nil }
     }
 
     /// One request wherever cards are aggregated. `pendingInteractions` also retains display copies for conversations.
@@ -3496,7 +3511,7 @@ final class AppModel {
     @ObservationIgnored private var chatTick = 0
 
     /// Forgets a chat held in memory (its group went away).
-    func dropChat(_ key: SessionKey) {
+    func dropChat(_ key: SessionKey, keepingTimeline: Bool = false) {
         echoed[key] = nil
         chats[key]?.stopCaching()
         AgentSync.stopDiskPull(key)
@@ -3508,6 +3523,7 @@ final class AppModel {
         #endif
         chats[key] = nil
         chatUse[key] = nil
+        if !keepingTimeline { resetTimelineIfUnused(key) }
         subscribers[key] = nil
         #if os(iOS)
         pendingSpeechBacklog.remove(key)
@@ -3534,7 +3550,11 @@ final class AppModel {
             #endif
             chats[k] = nil
             chatUse[k] = nil
+            resetTimelineIfUnused(k)
         }
+        ChatTimelineU7Store.shared.trimRetained(
+            keeping: Self.keptChats, protecting: activeTimelineConversations()
+        )
     }
 
     // MARK: Subscriptions
@@ -3987,6 +4007,10 @@ final class AppModel {
                     link.sidebarTotals.identifyDefault(id)
                 }
             }
+            if managerRosters != oldValue {
+                let waiting = legacyWaitingAgentsByGroup()
+                if waiting != assistantWaitingByGroup { assistantWaitingByGroup = waiting }
+            }
             refreshHealthRelays()
         }
     }
@@ -4003,9 +4027,14 @@ final class AppModel {
     /// the hub told none for is not in it. Apart from `managerRosters`, which every page that names a manager reads: these
     /// move with every change of an inbox, and only the switcher shows them.
     var inboxNeedsYou: [String: [String: Int]] = [:]
-    /// The agents waiting for the user at each assistant of the hub-level group's hub, by manager id
+    /// The agents waiting for the user at each assistant of each hub group, by group then manager id
     /// (`AssistantBadges.waiting`): counted with the tab badges, set only when a number changes.
-    private(set) var assistantWaiting: [String: Int] = [:]
+    private(set) var assistantWaitingByGroup: [String: [String: Int]] = [:]
+    /// The agents waiting for the user at each assistant of the hub-level group's hub, by manager id.
+    var assistantWaiting: [String: Int] {
+        guard let group = hub?.group else { return [:] }
+        return assistantWaitingByGroup[group] ?? [:]
+    }
     /// The hub-level hub's sessions in Needs You, every assistant's, as last read from a hub with bounded lists
     /// (`readNeedsYou`); nil until read, or where the app's own lists are whole.
     @ObservationIgnored private(set) var needsYou: (group: String, rows: [Session])?
@@ -4211,6 +4240,37 @@ final class AppModel {
         if let pending = provisionalChat, previous == pending.key, visibleSession != previous, openChat != pending.key {
             provisionalChat = nil
         }
+    }
+
+    /// Conversations currently on screen, open or subscribed; their U7 timeline state is never evicted by retention.
+    private func activeTimelineConversations() -> Set<String> {
+        var conversations = Set<String>()
+        if let key = visibleSession { conversations.insert(key.sessionID) }
+        if let key = openChat { conversations.insert(key.sessionID) }
+        for entry in shown { conversations.insert(entry.key.sessionID) }
+        conversations.formUnion(subscribers.keys.map(\.sessionID))
+        return conversations
+    }
+
+    /// Whether a retained, non-deleted chat key still shares the session id.
+    private func hasRetainedChatKey(sharing sessionID: String) -> Bool {
+        chats.keys.contains { $0.sessionID == sessionID && !isDeletedConversation($0) }
+    }
+
+    /// Whether any conversation on a machine outside `groups` still shares the session id.
+    private func hasRetainedReference(to sessionID: String, outside groups: Set<String>) -> Bool {
+        if chats.keys.contains(where: {
+            $0.sessionID == sessionID && !groups.contains($0.group) && !isDeletedConversation($0)
+        }) { return true }
+        return sessionsByMachine.contains { key, rows in
+            !groups.contains(key.group) && rows.contains { $0.sessionID == sessionID && $0.deleted != true }
+        }
+    }
+
+    /// Drops the conversation's live U7 timeline state once no retained chat key shares its session id.
+    private func resetTimelineIfUnused(_ key: SessionKey) {
+        guard !hasRetainedChatKey(sharing: key.sessionID) else { return }
+        ChatTimelineU7Store.shared.reset(key.sessionID)
     }
 
     /// Asks for everything after the chat's stable committed cursor (`stableCovered`), or the last exchanges if
@@ -4515,6 +4575,28 @@ final class AppModel {
                 }
             }
         }
+    }
+
+    /// Applies an authoritative branch rewind to the conversation's live U7 feed timeline and reloads the pruned feed
+    /// snapshot from the hub. `to_turn` is the inclusive transcript effective causal sequence boundary of the
+    /// retained tail; it is never compared with a card's independent feed causal_seq.
+    private func applyU7BranchRewind(_ key: SessionKey, items: [Item], cutAt itemID: String) {
+        guard key.group == hub?.group, let target = items.first(where: { $0.id == itemID }) else { return }
+        let coordinates = items.u7CausalSequences()
+        let targetSeq = coordinates[target.id] ?? target.effectiveCausalSeq
+        guard targetSeq > 0 else { return }
+        let order = (target.seq, target.part)
+        let retainedMax = items
+            .filter { ($0.seq, $0.part) < order }
+            .map { coordinates[$0.id] ?? $0.effectiveCausalSeq }
+            .max() ?? 0
+        let toTurn = Int64(max(0, min(targetSeq - 1, retainedMax)))
+        let store = chat(key)
+        let api = api(key.group)?.manager(feedManager(of: key.sessionID, group: key.group))
+        TasksStore.shared.resetFeedAfterRewind(
+            key.sessionID, group: key.group, items: store.items, toTurn: toTurn,
+            hasMore: store.hasMore, api: api
+        )
     }
 
     /// Silently refreshes authoritative `branch_group` and `tail_branches` from `GET /items` without resetting or flashing (#18238).
@@ -5078,6 +5160,8 @@ final class AppModel {
                             updated.terminalOnly = ix.terminalOnly
                             updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
+                            updated.requiresReview = ix.requiresReview
+                            if let card = ix.card { updated.card = card }
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
                     }
@@ -5281,6 +5365,11 @@ final class AppModel {
         heldAttachments[key] = nil
         forgetLiveConversation(key)
         dropChat(key)
+        // A session id can stay live through another open chat key or a machine row on a retained group. Count both so
+        // deleting one reference only installs a group-scoped guard and never blocks the shared conversation elsewhere.
+        let keepsTimeline = hasRetainedChatKey(sharing: key.sessionID)
+            || hasRetainedReference(to: key.sessionID, outside: [key.group])
+        TasksStore.shared.forget(conversation: key.sessionID, group: key.group, keepingTimeline: keepsTimeline)
         ChatCache.queueRemoval(group: key.group, key: key, in: stateFolder)
         AssistantViewsStore.shared.forget(conversation: key.sessionID, group: key.group)
         saveOutbox()
@@ -5528,6 +5617,16 @@ final class AppModel {
         !ix.isDisplayMirror && Delegated.announces(ix, replacing: previous)
     }
 
+    /// The copies of a hub's features kept outside its link, from a hello or the `features_changed` that replaces it.
+    private func readFeatures(_ features: Set<String>, group: String, isHub: Bool) {
+        // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
+        ModuleState.shared.heard(features, from: group, isHub: isHub)
+        agentSwitch.updateHubFeatures(group, features: features)
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        if isHub { SidebarNavigationController.shared.noteHubFeatures(features, authoritative: true) }
+        #endif
+    }
+
     func handle(_ ev: ServerEvent, group: String) {
         #if DEBUG || PERF_SIGNPOST
         PerfTrace.push(Self.perfName(ev))
@@ -5551,9 +5650,7 @@ final class AppModel {
             #endif
             countsHello(hello, group: group)
             if let link = link(group), !link.isDemo { Task { await link.agentsDisplay.refresh() } }
-            // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
-            ModuleState.shared.heard(Set(hello.features), from: group, isHub: isHub)
-            agentSwitch.updateHubFeatures(group, features: Set(hello.features))
+            readFeatures(Set(hello.features), group: group, isHub: isHub)
             if isHub { RecordingModule.tellSurfaces() } // the watch, the widgets and the control follow the recording module too (#15214)
             #if os(iOS)
             if let link = link(group) {
@@ -5614,7 +5711,7 @@ final class AppModel {
             }
             #endif
             Task { await refreshInAppTunnel(group) }
-            let rosterRead = Task { await refreshManagerRoster(group) }
+            let rosterRead = scheduleManagerRosterRefresh(group)
             // Back on the hub: an install that moved on while the connection was down shows where it is now (#3307).
             if isHub, Set(hello.features).hasExtensionFeature("operations") {
                 Task {
@@ -5655,6 +5752,14 @@ final class AppModel {
             }
             // Marks the last socket may have swallowed, or an HTTP request that failed, go again over this one.
             for key in seenOutbox.unanswered(group: group, at: Date()) { deliverSeen(key) }
+        case .featuresChanged(let features, let owner):
+            // The socket stayed up: only what follows from the features changes, nothing a screen reads on a hello.
+            guard link(group)?.featuresChanged(features, uiPlacementsOwner: owner) == true else { return }
+            #if os(iOS)
+            if isHub { refreshSavedPromptPlacements() }
+            #endif
+            readFeatures(Set(features), group: group, isHub: isHub)
+            refoldSides()
         case .counts(let message):
             if let link = link(group), let key = countsKey(for: link), navigationCounts.receive(message, from: key) {
                 countBadges()
@@ -5815,7 +5920,7 @@ final class AppModel {
             // Settings › Managers reads the roster again (ManagersView watches this).
             if isHub { managersRevision += 1 }
             if isHub { textLookup.refresh() }
-            Task { await refreshManagerRoster(group) }
+            scheduleManagerRosterRefresh(group)
         case .directions:
             // The direction tree changed (#4352): read it again. Its answer is the default manager's alone, so another
             // manager's page keeps what GET leaders gave it (docs/assistant/managers.md "Clients").
@@ -6128,6 +6233,7 @@ final class AppModel {
         case .assistantPages: "assistant_pages"
         case .navigation: "navigation"
         case .uiPlacementsChanged: UIPlacementHello.invalidationType
+        case .featuresChanged: UIPlacementHello.featuresChangedType
         case .assistantFeed: "assistant_feed"
         case .assistantView: "assistant_view"
         case .assistantViewAction: "assistant_view_action"
@@ -7570,6 +7676,7 @@ final class AppModel {
                 toast = Toast(String(localized: "\(done)。\(Rewind.inputKept)"), style: .info)
             }
             Haptics.success()
+            applyU7BranchRewind(key, items: store.items, cutAt: itemID)
             if result.branchID != nil || result.branchGroupID != nil || result.history != nil {
                 Task { await refreshBranchOverlay(key) }
             }
@@ -7599,6 +7706,7 @@ final class AppModel {
         let result = (try? JSON.decoder.decode(Rewind.Result.self, from: data)) ?? Rewind.Result()
         toast = Toast(String(localized: "Chat rewound"), style: .success)
         Haptics.success()
+        applyU7BranchRewind(key, items: chat(key).items, cutAt: point.targetItemID)
         Task { await refreshBranchOverlay(key) }
         return result
     }
@@ -7661,6 +7769,7 @@ final class AppModel {
             try? await clock.sleep(for: .milliseconds(1500))
             clearDraft = result.prompt ?? target.prompt
         }
+        applyU7BranchRewind(key, items: store.items, cutAt: itemID)
         return InPlaceEditRewindOutcome(editGroupID: result.branchGroupID, clearDraft: clearDraft, result: result)
     }
 
@@ -8197,6 +8306,7 @@ final class AppModel {
         }
         machines = allMachines
         sessionsByMachine = Dictionary(grouping: allSessions.filter { $0.deleted != true }, by: \.machineRef)
+        interactionSourceObservedAt = [:]
         interactions = Dictionary(allInteractions.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         assistantConfig = heldAssistant(hub?.group ?? "")
         _ = keepingUndeletedConversations(allSessions)
@@ -8237,6 +8347,16 @@ final class AppModel {
     /// What the app holds about groups that are no longer there.
     func forgetGroups(_ gone: Set<String>, keepingPushKeys: Bool = false) {
         guard !gone.isEmpty else { return }
+        var affected: [String: String] = [:]
+        for key in chats.keys where gone.contains(key.group) {
+            affected[key.sessionID] = affected[key.sessionID] ?? key.group
+        }
+        for (ref, rows) in sessionsByMachine where gone.contains(ref.group) {
+            for row in rows { affected[row.sessionID] = affected[row.sessionID] ?? ref.group }
+        }
+        for feed in TasksStore.shared.feedConversations(inGroups: gone) {
+            affected[feed.conversation] = affected[feed.conversation] ?? feed.group
+        }
         deletedConversations = deletedConversations.filter { !gone.contains($0.group) }
         forgetSeen(in: gone)
         updateHeldRetryReceipts { receipts in receipts.filter { !gone.contains($0.target.session.group) } }
@@ -8247,7 +8367,16 @@ final class AppModel {
         sessionsByMachine = sessionsByMachine.filter { !gone.contains($0.key.group) }
         interactions = interactions.filter { !gone.contains($0.value.group) }
         AgentSync.stopDiskPulls(in: gone)
-        for key in chats.keys where gone.contains(key.group) { dropChat(key) }
+        for key in Array(chats.keys) where gone.contains(key.group) {
+            dropChat(key, keepingTimeline: hasRetainedReference(to: key.sessionID, outside: gone))
+        }
+        // Removing a group is cache invalidation, not user deletion: drop state without a permanent tombstone so a
+        // reconnect, re-pair or session re-apply reopens these conversations. Shared sessions still held by another
+        // group keep their feed and timeline.
+        for (sessionID, group) in affected where !hasRetainedReference(to: sessionID, outside: gone) {
+            TasksStore.shared.invalidateForGroupRemoval(conversation: sessionID, group: group)
+        }
+        TasksStore.shared.forgetGroupTombstones(gone)
         for group in gone { ChatCache.queueRemoval(group: group, in: stateFolder) }
         drafts = drafts.filter { !gone.contains($0.key.group) }
         heldAttachments = heldAttachments.filter { !gone.contains($0.key.group) }
@@ -8462,8 +8591,8 @@ final class AppModel {
     func countBadges() {
         let b = resolvedTabBadges()
         if b != badges { badges = b }
-        let waiting = legacyWaitingAgents()
-        if waiting != assistantWaiting { assistantWaiting = waiting }
+        let waiting = legacyWaitingAgentsByGroup()
+        if waiting != assistantWaitingByGroup { assistantWaitingByGroup = waiting }
         if !watchingMutes { watchingMutes = true; watchMutes() }
     }
 
@@ -8946,7 +9075,7 @@ final class AppModel {
         // The assistant's settings too, once read: one changed on another device (Show Scheduled Task Chats, #8324)
         // shows here when the user comes back.
         if assistantConfig != nil { Task { await refreshAssistant() } }
-        for link in links { Task { await refreshManagerRoster(link.group) } }
+        for link in links { scheduleManagerRosterRefresh(link.group) }
         for link in links { if let api = self.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
         Task {
             let writes = muteWrites, saves = notifyPrefsWrites

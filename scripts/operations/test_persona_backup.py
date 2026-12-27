@@ -582,6 +582,160 @@ class StatusTests(unittest.TestCase):
         status["prune"]["consecutive_failures"] = 2
         self.assertIn("prune failed 2 times in a row", pb.status_problems(status, 3, self.NOW))
 
+    def test_malformed_status_fields_do_not_crash_status_problems_or_record(self):
+        corrupt = {
+            "run": {"last_success": "not-a-timestamp", "consecutive_failures": "oops"},
+            "prune": {"last_result": "failed", "consecutive_failures": True},
+        }
+        problems = pb.status_problems(corrupt, 3, self.NOW)
+        self.assertTrue(any("invalid" in p or "never succeeded" in p for p in problems), problems)
+        self.assertFalse(any("prune failed" in p for p in problems), problems)
+
+        non_dict_run = {"run": "corrupt"}
+        self.assertEqual(pb.status_problems(non_dict_run, 3, self.NOW), ["the hourly backup has never succeeded"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "status.json").write_text(json.dumps(corrupt))
+            pb.record(cfg, "run", 0.0, "boom")
+            updated = pb.read_status(cfg)
+            self.assertEqual(updated["run"]["consecutive_failures"], 1)
+
+    def test_write_status_cleans_temp_file_on_replace_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            with mock.patch.object(pb.os, "replace", side_effect=OSError("replace denied")):
+                with self.assertRaises(OSError):
+                    pb.write_status(cfg, {"run": {"last_result": "ok"}})
+            leftovers = [p.name for p in cfg.state_dir.iterdir() if p.name.startswith(".status-")]
+            self.assertEqual(leftovers, [])
+
+    def test_check_dump_terminates_restic_dump_when_pg_restore_fails_to_spawn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            runner = pb.Runner(cfg)
+
+            class FakeProc:
+                def __init__(self):
+                    self.stdout = mock.MagicMock()
+                    self.terminated = False
+                    self.waited = False
+
+                def poll(self):
+                    return None if not self.waited else -15
+
+                def terminate(self):
+                    self.terminated = True
+
+                def kill(self):
+                    self.terminated = True
+
+                def wait(self, timeout=None):
+                    self.waited = True
+                    return -15
+
+            fake_dump = FakeProc()
+            calls = {"n": 0}
+
+            def fake_popen(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return fake_dump
+                raise FileNotFoundError("pg_restore not found")
+
+            with mock.patch.object(pb.subprocess, "Popen", side_effect=fake_popen):
+                with self.assertRaises(pb.BackupError):
+                    pb.check_dump(cfg, runner, "hub")
+
+            self.assertTrue(fake_dump.terminated)
+            self.assertTrue(fake_dump.waited)
+            fake_dump.stdout.close.assert_called()
+
+    def test_cmd_status_handles_non_dict_entries_and_bool_failure_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inst = Install(Path(tmp))
+            cfg = pb.load_config(inst.config)
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "status.json").write_text(json.dumps({
+                "run": "corrupt",
+                "dr-daily": ["unexpected"],
+                "prune": {"last_result": "failed", "consecutive_failures": True},
+            }))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = pb.main(["--config", str(inst.config), "status"])
+            self.assertEqual(rc, 1)
+            out = buf.getvalue()
+            self.assertIn("run: never run", out)
+            self.assertIn("dr-daily: never run", out)
+            self.assertNotIn("True failures in a row", out)
+
+    def test_daily_records_missing_personad_and_still_runs_prune_and_offsite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dr_key = root / "dr.key"
+            dr_key.write_text("secret-key\n")
+            dr_key.chmod(0o600)
+            inst = Install(
+                root,
+                config={"personad": str(root / "missing-personad"), "dr_key_file": str(dr_key)},
+                offsite=CommandTests.OFFSITE,
+            )
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}):
+                self.assertEqual(inst.main("daily"), 1)
+            status = inst.status()
+            self.assertEqual(status["dr-daily"]["last_result"], "failed")
+            self.assertIn("cannot run personad", status["dr-daily"]["last_error"])
+            self.assertEqual(status["prune"]["last_result"], "ok")
+            self.assertEqual(status["copy-offsite"]["last_result"], "ok")
+
+    def test_dr_daily_records_missing_archive_from_silent_personad(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dr_key = root / "dr.key"
+            dr_key.write_text("secret-key\n")
+            dr_key.chmod(0o600)
+            noop_personad = fake_exe.write(root / "personad", fake_exe.PYTHON + "import sys\nsys.exit(0)\n")
+            inst = Install(root, config={"personad": str(noop_personad), "dr_key_file": str(dr_key)})
+            self.assertEqual(inst.main("dr-daily"), 1)
+            status = inst.status()
+            self.assertEqual(status["dr-daily"]["last_result"], "failed")
+            self.assertIn("archive", status["dr-daily"]["last_error"])
+
+    def test_drill_dr_verify_records_missing_personad_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dr_key = root / "dr.key"
+            dr_key.write_text("secret-key\n")
+            dr_key.chmod(0o600)
+            pg_restore = fake_exe.write(root / "pg_restore", fake_exe.PYTHON + "import sys\nsys.stdin.buffer.read()\n")
+            inst = Install(root, config={
+                "pg_restore": str(pg_restore),
+                "personad": str(root / "missing-personad"),
+                "dr_key_file": str(dr_key),
+            })
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}):
+                self.assertEqual(inst.main("drill", "--no-files", "--dr-verify"), 1)
+            status = inst.status()
+            self.assertEqual(status["drill"]["last_result"], "failed")
+            self.assertIn("cannot run personad", status["drill"]["last_error"])
+
+    def test_runner_run_and_require_private_convert_oserror_to_backup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst = Install(root, config={"restic": str(root / "missing-restic")})
+            cfg = pb.load_config(inst.config)
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "unit-scope"}):
+                with self.assertRaises(pb.BackupError):
+                    pb.Runner(cfg).run("snapshots")
+            with mock.patch.object(Path, "lstat", side_effect=PermissionError("permission denied")):
+                with self.assertRaises(pb.BackupError):
+                    pb.require_private(inst.config, "the configuration")
+
 
 class UnitTests(unittest.TestCase):
     """The systemd units run subcommands the script has, from the installed location the docs give."""
