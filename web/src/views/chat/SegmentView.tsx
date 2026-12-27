@@ -746,7 +746,7 @@ export const SegmentView = memo(function SegmentView({
       {rewindHere}
       {memoryInjections && (
         <Suspense fallback={null}>
-          <TurnMemoryInjections items={memoryInjections} />
+          <TurnMemoryInjections memories={memoryInjections} />
         </Suspense>
       )}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}

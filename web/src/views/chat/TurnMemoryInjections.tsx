@@ -51,19 +51,20 @@ function sourceSpec(source: TurnMemorySource): SourceBadgeSpec {
 }
 
 export const TurnMemoryInjections = memo(function TurnMemoryInjections({
-  items,
+  memories,
 }: {
-  items: readonly TurnMemoryInjection[];
+  memories: readonly TurnMemoryInjection[];
 }) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
-  if (!items.length) return null;
+  if (!memories.length) return null;
+  const toggleExpanded = () => setOpen((v) => !v);
 
   return (
     <div
       role="region"
       aria-label={t("chat-turnmemory.region_label")}
-      data-turn-memory={items.length}
+      data-turn-memory={memories.length}
       data-testid="turn-memory-injections"
       className="min-w-0 max-w-full"
     >
@@ -72,7 +73,7 @@ export const TurnMemoryInjections = memo(function TurnMemoryInjections({
         aria-expanded={open}
         aria-controls={panelId}
         data-testid="turn-memory-capsule"
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggleExpanded}
         className={cx(
           "inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-inset px-2.5 py-1 text-left text-label font-medium text-ink-2 transition-colors",
           "hover:border-line-strong hover:bg-hover hover:text-ink",
@@ -82,7 +83,7 @@ export const TurnMemoryInjections = memo(function TurnMemoryInjections({
       >
         <Icon name="sparkles" size={13} className="shrink-0 text-ai" />
         <span className="min-w-0 truncate tabular-nums">
-          {t("chat-turnmemory.capsule", { count: items.length })}
+          {t("chat-turnmemory.capsule", { count: memories.length })}
         </span>
         <DisclosureChevron open={open} size={11} className="shrink-0 text-ink-3" />
       </button>
@@ -94,7 +95,7 @@ export const TurnMemoryInjections = memo(function TurnMemoryInjections({
         className="mt-1.5 max-w-full overflow-hidden rounded-card border border-line bg-surface shadow-hairline"
       >
         <ul data-testid="turn-memory-list" className="divide-y divide-line">
-          {items.map((item, idx) => {
+          {memories.map((item, idx) => {
             const spec = sourceSpec(item.source);
             return (
               <li

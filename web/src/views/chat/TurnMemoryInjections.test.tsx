@@ -47,7 +47,7 @@ const SAMPLE_MEMORIES: TurnMemoryInjection[] = [
 describe("TurnMemoryInjections", () => {
   it("renders collapsed by default and expands to show summaries with distinct source badges", async () => {
     await act(async () => {
-      root.render(<TurnMemoryInjections items={SAMPLE_MEMORIES} />);
+      root.render(<TurnMemoryInjections memories={SAMPLE_MEMORIES} />);
     });
     const capsule = host.querySelector<HTMLButtonElement>('[data-testid="turn-memory-capsule"]');
     expect(capsule).not.toBeNull();
@@ -80,12 +80,12 @@ describe("TurnMemoryInjections", () => {
 
   it("renders nothing when items is empty and falls back cleanly on unknown source labels", async () => {
     await act(async () => {
-      root.render(<TurnMemoryInjections items={[]} />);
+      root.render(<TurnMemoryInjections memories={[]} />);
     });
     expect(host.innerHTML).toBe("");
 
     await act(async () => {
-      root.render(<TurnMemoryInjections items={[{ summary: "Future engine note", source: "future_source" }]} />);
+      root.render(<TurnMemoryInjections memories={[{ summary: "Future engine note", source: "future_source" }]} />);
     });
     const capsule = host.querySelector<HTMLButtonElement>('[data-testid="turn-memory-capsule"]')!;
     await act(async () => capsule.click());
