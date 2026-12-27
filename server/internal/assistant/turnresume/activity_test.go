@@ -200,19 +200,20 @@ func TestSweepNotifiesTurnAfterRepeatedFollowUps(t *testing.T) {
 func TestSweepResumesKilledCommandOnlyWhenRecent(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
-		rest          time.Duration
+		rest, stopped time.Duration // before the manager started: the last recorded work, the restart that stopped it
 		state         string
 		sends, notice int
 	}{
-		{"at work", time.Minute, db.TurnResuming, 1, 0},
-		{"at rest for hours", 3 * time.Hour, db.TurnNeedsManual, 0, 1},
-		{"at rest for days", 72 * time.Hour, db.TurnNeedsManual, 0, 0},
+		{"at work", time.Minute, time.Minute, db.TurnResuming, 1, 0},
+		{"at work on one long command", 41 * time.Minute, time.Second, db.TurnResuming, 1, 0},
+		{"at rest for hours", 3 * time.Hour, 3 * time.Hour, db.TurnNeedsManual, 0, 1},
+		{"at rest for days", 72 * time.Hour, 72 * time.Hour, db.TurnNeedsManual, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := time.Now()
 			h := longTurn(started, tc.rest+time.Hour, tc.rest)
 			h.fh.execution.StopCause = proto.StopRestart
-			code, ran, at := -1, int64(9000), started.Add(-tc.rest)
+			code, ran, at := -1, max(9*time.Second, tc.rest-tc.stopped).Milliseconds(), started.Add(-tc.stopped)
 			h.fh.items = append(h.fh.items,
 				proto.Item{ID: "abort", Seq: 13, TS: at, Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice},
 				proto.Item{ID: "c#0", Seq: 14, TS: at, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c", ToolInput: json.RawMessage(`{"command":"make report"}`)},

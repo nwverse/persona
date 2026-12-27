@@ -77,6 +77,7 @@ func (b TurnResumeBoundary) FailedBefore() bool { return b.failedBefore }
 // LastActivity is when the turn last showed work of its own: the owner's input, model
 // output, a tool call or its result. Notices, errors, placeholders and results written for
 // killed calls do not count, since a restarted runtime can add them to a long-dead turn.
+// The interruption by the restart itself does: the turn was at work until then.
 // It is zero when the transcript carries no time for any of these.
 func (b TurnResumeBoundary) LastActivity() time.Time { return b.lastActivity }
 
@@ -342,6 +343,11 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			out.lastSeq, out.lastItemID = it.Seq, it.ID
 			if atRestart {
 				interruptedAt = it.Seq
+				// The runtime interrupts only a turn at work, however long ago the
+				// transcript last showed any of it: one command can run for an hour.
+				if it.TS.After(out.lastActivity) {
+					out.lastActivity = it.TS
+				}
 				break
 			} // maintenance after the abort is not another checkpoint
 			continue
