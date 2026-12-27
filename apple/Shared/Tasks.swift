@@ -504,12 +504,30 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     var todoWriteSeq: UInt64?
     var body: JSONValue?
     /// Item ID this feed entry is attributed after when projected inside a historical branch (`after_item_id`, #18238).
+    /// Also the U7 causal anchor: the transcript item after which the card renders (`docs/protocol/protocol.md`,
+    /// "Chat feed causal anchors").
     var afterItemID: String? = nil
+    /// Optional U7 causal turn identity (`turn_id`); nil from older hubs and legacy rows.
+    var turnID: String? = nil
+    /// Optional U7 positive per-conversation feed causal sequence (`causal_seq`); nil for legacy rows.
+    var causalSeq: Int? = nil
+    /// Optional U7 positive causal generation of the conversation that wrote the card (`causal_epoch`).
+    var causalEpoch: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, conversation, at, kind, ref, body
         case todoWriteSeq = "todo_write_seq"
         case afterItemID = "after_item_id"
+        case turnID = "turn_id", causalSeq = "causal_seq", causalEpoch = "causal_epoch"
+    }
+
+    /// Whether the hub supplied any optional U7 causal field on this card (older hubs omit all of them).
+    var hasCausalFields: Bool {
+        if let afterItemID, !afterItemID.isEmpty { return true }
+        if let turnID, !turnID.isEmpty { return true }
+        if let causalSeq, causalSeq > 0 { return true }
+        if let causalEpoch, causalEpoch > 0 { return true }
+        return false
     }
 
     /// A plan card carries the plan in its body: drawn even when the `task_plan` event for it was missed or raced.
@@ -1571,12 +1589,19 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// An ended task cannot keep an old decision card alive.
     var openAsk: TodoAsk? { effectiveDoneAt == nil && ask?.askedAt.isEmpty == false ? ask : nil }
     /// The hub's deferred decision covering this row's current round (Web `activeDecisionLater`): nil when dismissed,
-    /// on an older hub, or after a newer round started.
+    /// on an older hub, or after a newer round started. Rounds compare as instants so an offset timestamp (for example
+    /// `+08:00`) still matches the same UTC round; malformed legacy strings fall back to raw equality.
     var activeDecisionLater: TodoDecisionLater? {
         guard (decisionReview?.dismissalID ?? "").isEmpty else { return nil }
         let round = ask?.askedAt ?? decisionReview?.reviewAt ?? ""
-        guard !round.isEmpty, let later = decisionLater, later.roundAt == round else { return nil }
-        return later
+        guard !round.isEmpty, let later = decisionLater, let laterRound = later.roundAt, !laterRound.isEmpty else { return nil }
+        let matches: Bool
+        if let ordered = JSON.compareOccurrenceTimes(laterRound, round) {
+            matches = ordered == .orderedSame
+        } else {
+            matches = laterRound == round
+        }
+        return matches ? later : nil
     }
     /// "Nobody is working on this" and why, for an open to-do the hub found orphaned (the web's `orphanedLine`); nil
     /// for every other.
@@ -2187,6 +2212,8 @@ nonisolated extension APIClient {
         /// nil: legacy hub; empty: the frozen recovery window is complete.
         var nextCursor: String?
         var clearFloorAt: Date?
+        /// Exclusive lower bound of the conversation's clear floor (`clear_floor_seq`); nil when no clear floor is active.
+        var clearFloorSeq: Int?
         /// Authoritative per-entry display metadata returned when `timeline_meta=1` is requested.
         var timelineEntries: [TimelineEntryMeta]?
         /// The conversation's live task cards (full set on every read; nil on an older hub).
@@ -2195,6 +2222,7 @@ nonisolated extension APIClient {
         enum CodingKeys: String, CodingKey {
             case items, plans, views
             case nextCursor = "next_cursor", clearFloorAt = "clear_floor_at"
+            case clearFloorSeq = "clear_floor_seq"
             case viewActions = "view_actions"
             case viewBlocks = "view_blocks"
             case timelineEntries = "timeline_entries"

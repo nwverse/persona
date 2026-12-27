@@ -28,6 +28,8 @@ type kind struct {
 	send  func(r *rig)
 	// again is the same thing asked for once more after a crash, for a caller that got no answer.
 	again func(r *rig)
+	// retold: the caller is told that it failed, so nothing arriving is no silent loss, and again counts too.
+	retold bool
 	// decide answers each of the n notices of a card and returns how often its operation was allowed.
 	decide func(r *rig, n int) int
 }
@@ -103,7 +105,7 @@ var (
 		}
 	}}
 	approvalResult = kind{name: "approval result", class: once, to: "side", runs: true, prep: func(r *rig) { r.approval(mark) }, send: func(*rig) {}}
-	questionAnswer = kind{name: "answer to a question", class: once, to: "side",
+	questionAnswer = kind{name: "answer to a question", class: once, to: "side", runs: true, retold: true,
 		send: func(r *rig) {
 			r.node.status("side", "idle")
 			r.tool("side", "ask_user", ownerQuestion)
@@ -111,11 +113,16 @@ var (
 			r.node.status("side", "working")
 			r.pass(0)
 			if err := r.answers(r.seen); err != nil {
+				r.toldFailed = true
 				r.t.Logf("the owner is told that the answer failed: %v", err)
 			}
 		},
 		again: func(r *rig) {
-			if err := r.answers(r.seen); err != nil {
+			err := r.answers(r.seen)
+			for end := time.Now().Add(5 * time.Second); err != nil && r.toldFailed && time.Now().Before(end); time.Sleep(50 * time.Millisecond) { // sleep-ok: a new manager puts the question back when it publishes
+				err = r.answers(r.seen)
+			}
+			if err != nil {
 				r.t.Logf("the answer given once more: %v", err)
 			}
 		}}
@@ -400,7 +407,8 @@ var points = []struct {
 	}},
 }
 
-// The quiet message is saved in the queue first and taken off its own table after that. The manager stops in between.
+// The quiet message is saved in the queue first and taken off its own table after that. The manager stops in between. The
+// next one must not queue it a second time: with a row per conversation that copy blocked the queue (#44214).
 func TestQuietWakeCutBetweenItsTwoSaves(t *testing.T) {
 	layouts(t, func(t *testing.T) {
 		r := newRig(t)
@@ -420,21 +428,18 @@ func TestQuietWakeCutBetweenItsTwoSaves(t *testing.T) {
 		for end := time.Now().Add(12 * time.Second); time.Now().Before(end); {
 			r.pass(0)
 		}
-		stuck := len(r.queued(k.to))
+		if left := len(r.queued(k.to)); left != 0 {
+			t.Errorf("%d left in the queue after the restart, want 0", left)
+		}
 		if _, err := r.p.svc.QueueWake(t.Context(), k.to, "conv_main", "Main", "conversation_send", "", "LATER", time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		for range 6 {
 			r.pass(11 * time.Second)
 		}
-		behind := r.node.arrived(k.to, "LATER")
-		r.p.kill()
-		r.launch(k, r.start)
-		for range 6 {
-			r.pass(11 * time.Second)
+		if n, left := r.node.arrived(k.to, "LATER"), len(r.queued(k.to)); n != 1 || left != 0 {
+			t.Errorf("a message queued behind it arrived %d time(s) in 66s with %d left, want 1 with 0", n, left)
 		}
-		t.Logf("NOTE %s: %d left in the queue; a message queued behind it arrived %d time(s) in 66s, %d after another restart, with %d left",
-			t.Name(), stuck, behind, r.node.arrived(k.to, "LATER"), len(r.queued(k.to)))
 		r.judge("quiet message woken on time/3b queue saved, quiet message not removed", k.class, r.node.arrived(k.to, mark), "")
 	})
 }
@@ -474,7 +479,14 @@ func TestMatrix(t *testing.T) {
 						r.recover(k.to, 5*time.Minute)
 						note += fmt.Sprintf(", %d once the caller tried again", r.node.arrived(k.to, mark))
 					}
-					r.judge(k.name+"/"+at.name, k.class, n, note)
+					class := k.class
+					if r.toldFailed && n == 0 {
+						class = onceOrShown
+					}
+					r.judge(k.name+"/"+at.name, class, n, note)
+					if k.retold {
+						r.judge(k.name+"/"+at.name+", answered again", k.class, r.node.arrived(k.to, mark), "")
+					}
 					if k.decide != nil && n > 0 {
 						r.judge(k.name+"/"+at.name+", the answer", once, k.decide(r, n), fmt.Sprintf("answered %d time(s)", n))
 					}

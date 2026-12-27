@@ -9,18 +9,31 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testhome"
 )
 
 const patience = 20 * time.Second
+
+// TestMain is also the runner of the conversations the node hosts, which it starts as its own program.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "runner" {
+		if noderunner.Command(context.Background(), os.Args[2:], "test") != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 // testNode is a node in a home of its own, with the manager's side of its connection.
 type testNode struct {
@@ -30,18 +43,25 @@ type testNode struct {
 	codexHome string
 	socket    string              // where a runtime connects
 	drivers   *agentexec.Registry // a resident node's capability registry; nil on a standalone node
+	saved     map[string]any      // the state of each session the manager gives the node when it connects
+	hangUp    func()              // ends the manager's connection, and with it the node
+	ended     chan struct{}       // closed once the node returned
 
 	mu      sync.Mutex
 	asked   func(method string) // called when the node asks the manager something, before the answer; nil does nothing
 	changed chan struct{}       // closed at each list the node pushes, then replaced
 	rows    map[string]proto.Session
+	told    map[string][]string // the parameters of the events the node sent, by name
 }
 
 // eachMode runs test on a standalone node, which has no capability registry, and on a resident one, which registers a
 // plugin's driver there.
-func eachMode(t *testing.T, test func(*testing.T, *testNode)) {
+func eachMode(t *testing.T, test func(*testing.T, *testNode)) { eachModeWith(t, nil, test) }
+
+// eachModeWith is eachMode with a manager that has saved the state of some sessions.
+func eachModeWith(t *testing.T, saved map[string]any, test func(*testing.T, *testNode)) {
 	run := func(t *testing.T, drivers *agentexec.Registry) {
-		n := startNode(t, drivers)
+		n := startNodeWith(t, drivers, saved)
 		n.configure()
 		test(t, n)
 	}
@@ -58,6 +78,11 @@ func eachMode(t *testing.T, test func(*testing.T, *testNode)) {
 // startNode starts a node, a resident one when it is given a capability registry. It waits for configure.
 func startNode(t *testing.T, drivers *agentexec.Registry) *testNode {
 	t.Helper()
+	return startNodeWith(t, drivers, nil)
+}
+
+func startNodeWith(t *testing.T, drivers *agentexec.Registry, saved map[string]any) *testNode {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake plugin dials a Unix socket")
 	}
@@ -65,7 +90,7 @@ func startNode(t *testing.T, drivers *agentexec.Registry) *testNode {
 	testhome.ClearPersonaHome(t)
 	data := filepath.Join(home, ".persona")
 	n := &testNode{t: t, codexHome: filepath.Join(home, ".codex"), socket: filepath.Join(data, "runtime.sock"),
-		drivers: drivers, changed: make(chan struct{})}
+		drivers: drivers, saved: saved, changed: make(chan struct{}), ended: make(chan struct{}), told: map[string][]string{}}
 	for _, dir := range []string{data, n.codexHome} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -90,14 +115,20 @@ func startNode(t *testing.T, drivers *agentexec.Registry) *testNode {
 		if asked != nil {
 			asked(method)
 		}
+		if method == "state.load" {
+			return map[string]any{"sessions": n.saved}, nil
+		}
 		return map[string]any{}, nil
 	}
 	n.hub.OnEvent = n.event
 	var done sync.WaitGroup
-	t.Cleanup(func() {
+	n.hangUp = func() {
 		cancel()
 		_ = hubEnd.Close()
 		_ = nodeEnd.Close()
+	}
+	t.Cleanup(func() {
+		n.hangUp()
 		done.Wait()
 	})
 	n.serve(&done, data, nodeEnd)
@@ -114,7 +145,10 @@ func (n *testNode) serve(done *sync.WaitGroup, data string, conn net.Conn) {
 		if err != nil {
 			n.t.Fatal(err)
 		}
-		done.Go(func() { _ = node.ServeStandalone(n.ctx, standalone, config, conn, conn) })
+		done.Go(func() {
+			defer close(n.ended)
+			_ = node.ServeStandalone(n.ctx, standalone, config, conn, conn)
+		})
 		return
 	}
 	transport, err := node.OpenResidentTransport(n.ctx, config)
@@ -126,6 +160,7 @@ func (n *testNode) serve(done *sync.WaitGroup, data string, conn net.Conn) {
 	conns := make(chan net.Conn, 1)
 	conns <- conn
 	done.Go(func() {
+		defer close(n.ended)
 		defer transport.Close()
 		_ = node.AttachWithTransport(n.ctx, func() (*node.Node, error) {
 			resident, err := node.New("test")
@@ -146,6 +181,9 @@ func (n *testNode) configure(servers ...proto.CodexServer) {
 }
 
 func (n *testNode) event(name string, params json.RawMessage) {
+	n.mu.Lock()
+	n.told[name] = append(n.told[name], string(params))
+	n.mu.Unlock()
 	var list struct {
 		Sessions []proto.Session `json:"sessions"`
 	}
@@ -195,7 +233,11 @@ func (n *testNode) untilRow(what, id string, want func(proto.Session) bool) {
 type reply struct{ result, code, message, data string }
 
 func (n *testNode) call(method string, params any) reply {
-	ctx, cancel := context.WithTimeout(n.ctx, patience)
+	return n.callWithin(patience, method, params)
+}
+
+func (n *testNode) callWithin(limit time.Duration, method string, params any) reply {
+	ctx, cancel := context.WithTimeout(n.ctx, limit)
 	defer cancel()
 	var result json.RawMessage
 	err := n.hub.Call(ctx, method, params, &result)
@@ -234,4 +276,11 @@ func notSent(code, message string) reply {
 
 func unavailable(kind proto.SessionRouteKind, id string) reply {
 	return notSent("route_unavailable", "leased route "+string(kind)+":"+id+" is unavailable")
+}
+
+// events is the parameters of each event of this name the node sent.
+func (n *testNode) events(name string) []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.told[name])
 }

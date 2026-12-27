@@ -3564,6 +3564,17 @@ response suggests `per_topic` for a thread-capable extension while the trial is 
 otherwise. An unset mode keeps the extension's existing thread routes. `thread_idle_hours` accepts 0–87600 hours
 inclusive. Zero or absent uses 30 days. The built-in Feishu bot rejects both thread fields on PUT.
 
+The orthogonal `private_policy` (`target` / `per_chat`), `group_policy` (`default` / `hybrid` / `topic` /
+`message` / `shared`) and `group_overrides` (`{chat_id, group_policy}[]`, at most 100) are additive fields on the
+same channel view and PUT body. `hybrid` and `topic` correspond to `per_group_and_topic` and `per_topic`, and
+`per_chat` + `hybrid` corresponds to `per_chat_and_topic`; the new `message` and `shared` group modes project to
+`per_group_and_topic` for legacy observers. GET projects the policy pair from a stored legacy mode for display
+without changing storage. When both representations are stored the orthogonal fields are authoritative; a PUT
+that names `thread_mode` clears them, and a PUT that names a policy field updates the projected `thread_mode`.
+Older hubs ignore the unknown JSON fields, and older clients keep reading `thread_mode` and `target_override`.
+`group_overrides` apply to group chats and their topics only; the list is canonicalized (trimmed, deduplicated,
+sorted by `chat_id`) and covered by the channel revision hash.
+
 The optional detail field `target_override.mode` describes current routing precedence for matching messages. With
 the trial on, an explicit split mode reports `groups_and_topics`, `chats_and_topics` or `topics`, and an explicit `channel_default`
 clears the override. With the trial off, the saved settings stay visible and the channel uses legacy thread routing
@@ -8830,7 +8841,7 @@ attempts never claim delivery or silently retry.
 
 ## Inbox API
 
-The hub collects Lark, mail and connector data in the background and hands it to the manager (assistant) to aggregate into entries (`docs/assistant/inbox.md` ("Ownership: the manager owns the Inbox"): entries in `server/internal/assistant/inbox.go`, sources in `server/internal/extmgr/inbox.go`). The hub forwards these endpoints to it; when the manager isn't connected they return `503 assistant_offline`.
+The hub collects Lark, mail and connector data in the background and hands it to the manager (assistant) to aggregate into entries (`docs/assistant/inbox.md` ("Ownership: the manager owns the Inbox"): entries in `server/internal/assistant/inbox_book.go`, sources in `server/internal/extmgr/inbox.go`). The hub forwards these endpoints to it; when the manager isn't connected they return `503 assistant_offline`.
 
 On `GET /api/v1/inbox`, `folded=omit` leaves out open entries with `status: "noise"` and `now: "folded"` when they have
 no recorded handoff. Entries with a recorded handoff stay in the list so conversations can show their wrap-up chips.
