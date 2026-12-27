@@ -150,7 +150,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 			// After its finished push is decided against the mark; held while its background work runs.
 			defer s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 			s.clearDeliveryFollowupTurn(sess.SessionID)
-			s.turnEndSeenOrdered(machine, sess, now, after)
+			s.turnEndSeen(machine, sess, now, after)
 			s.noteAgentSendReplyObserved(machine, sess, now)
 		case (sess.Status == proto.StatusDone || sess.Status == proto.StatusIdle) &&
 			(sess.Status != prev || sess.Rev != was.Rev || sess.LastText != was.LastText || !sess.UpdatedAt.Equal(was.UpdatedAt)) &&
@@ -261,11 +261,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 }
 
 // turnEndSeen is what a working → stopped edge of sess starts: its finished push, the next message's suggestion and the turn's end for the conversations and tasks (TurnEnded). The caller ends a "just me" mark after it (justMeEnded).
-func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time) {
-	s.turnEndSeenOrdered(machine, sess, now, s.inOrder)
-}
-
-func (s *Service) turnEndSeenOrdered(machine string, sess proto.Session, now time.Time, after func(func())) {
+func (s *Service) turnEndSeen(machine string, sess proto.Session, now time.Time, after func(func())) {
 	b := &s.relays
 	b.mu.Lock()
 	if len(b.st.Queue[sess.SessionID]) != 0 {
@@ -316,7 +312,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 	if p, ok := s.fleetPrevious(machine)[sess.SessionID]; !ok || p.Status == proto.StatusWorking {
 		return // no longer listed, or working again: that is its turn now
 	}
-	s.turnEndSeen(machine, sess, time.Now())
+	s.turnEndSeen(machine, sess, time.Now(), s.inOrder)
 	s.noteAgentSendReplyObserved(machine, sess, observedAt)
 	s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
 }
@@ -339,7 +335,7 @@ func (s *Service) reconnectedTaskEnd(machine, todo string, conn time.Time, group
 	if p, present := s.fleetPrevious(machine)[rep.SessionID]; !present || p.Status == proto.StatusWorking {
 		return
 	}
-	s.turnEndSeen(machine, rep, time.Now())
+	s.turnEndSeen(machine, rep, time.Now(), s.inOrder)
 	for _, sess := range group {
 		s.noteAgentSendReplyObserved(machine, sess, observedAt)
 		s.meetingHooks().JustMeEnded(machine, sess.SessionID, backgroundRunning(sess))
