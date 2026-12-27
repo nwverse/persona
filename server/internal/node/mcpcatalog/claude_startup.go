@@ -63,10 +63,10 @@ func (s *ClaudeStartup) EnsureReady(ctx context.Context, space bool, call Claude
 }
 
 type claudeMCPServerStatus struct {
-	Name   string            `json:"name"`
-	Status string            `json:"status"`
-	Error  string            `json:"error"`
-	Tools  []json.RawMessage `json:"tools"`
+	Name   string             `json:"name"`
+	Status string             `json:"status"`
+	Error  string             `json:"error"`
+	Tools  *[]json.RawMessage `json:"tools"`
 }
 
 func parseClaudeMCPServers(raw json.RawMessage) ([]claudeMCPServerStatus, bool) {
@@ -153,16 +153,29 @@ func claudePollPause(fixed time.Duration, step int) time.Duration {
 	}
 }
 
+func (s *ClaudeStartup) markReady() {
+	s.mu.Lock()
+	s.ready = true
+	s.mu.Unlock()
+}
+
 // Await polls Claude's mcp_status control request until the Persona MCP server reports connected
 // with at least one tool (and all required Space tools when space is true). On a failed or
 // zero-tool server it attempts one mcp_reconnect recovery with its own budget. Older CLIs that
-// do not implement mcp_status are logged as unverified and allowed through so ObserveStart
-// remains the fallback guard.
+// omit mcp_status or the connected server's tools list are logged as unverified and allowed
+// through so ObserveStart can check the actual first turn.
 func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCaller) error {
 	s.mu.Lock()
 	armed, ready, wait, reloadWait, poll, logf := s.armed, s.ready, s.wait, s.reloadWait, s.pollInterval, s.logf
 	s.mu.Unlock()
 	if !armed || ready {
+		return nil
+	}
+	unverified := func(reason string) error {
+		if logf != nil {
+			logf("event=persona_mcp_unverified runtime=claude space=%t reason=%s", space, reason)
+		}
+		s.markReady()
 		return nil
 	}
 	wait = cmp.Or(wait, DefaultClaudeStartupWait)
@@ -186,13 +199,7 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 		if statusErr != nil {
 			switch {
 			case isClaudeControlUnsupported(statusErr):
-				if logf != nil {
-					logf("event=persona_mcp_unverified runtime=claude space=%t reason=legacy_cli", space)
-				}
-				s.mu.Lock()
-				s.ready = true
-				s.mu.Unlock()
-				return nil
+				return unverified("legacy_cli")
 			case errors.Is(statusErr, io.EOF):
 				// Preserve process-exit classification (missing command, refused session ID, stderr tail).
 				return statusErr
@@ -208,13 +215,7 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 		}
 		servers, supported := parseClaudeMCPServers(raw)
 		if !supported {
-			if logf != nil {
-				logf("event=persona_mcp_unverified runtime=claude space=%t reason=legacy_cli", space)
-			}
-			s.mu.Lock()
-			s.ready = true
-			s.mu.Unlock()
-			return nil
+			return unverified("legacy_cli")
 		}
 		var server claudeMCPServerStatus
 		found := false
@@ -231,10 +232,15 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 			if detail := strings.TrimSpace(server.Error); detail != "" {
 				lastDetail = detail
 			}
-			tools = claudeServerToolNames(server.Tools)
+			if server.Tools != nil {
+				tools = claudeServerToolNames(*server.Tools)
+			}
 		}
 		pending := !found || status == "" || status == "pending" || status == "connecting" || status == "starting"
 		connected := found && (status == "connected" || status == "ready")
+		if connected && server.Tools == nil {
+			return unverified("tools_omitted")
+		}
 		emptyConnected := connected && len(tools) == 0
 		failed := found && !pending && (!connected || emptyConnected)
 		var missing []string
@@ -246,12 +252,8 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 			reloaded = true
 			lastStatus, lastDetail = "", ""
 			// Reconnect and the status probes that follow share one recovery budget.
-			reloadDeadline := time.Now().Add(reloadWait)
-			if limit := deadline.Add(reloadWait); reloadDeadline.After(limit) {
-				reloadDeadline = limit
-			}
-			deadline = reloadDeadline
-			rctx, rcancel := context.WithDeadline(parent, reloadDeadline)
+			deadline = time.Now().Add(reloadWait)
+			rctx, rcancel := context.WithDeadline(parent, deadline)
 			_, rerr := call(rctx, map[string]any{"subtype": "mcp_reconnect", "serverName": server.Name})
 			expired := rctx.Err() != nil
 			rcancel()
@@ -277,9 +279,7 @@ func (s *ClaudeStartup) Await(parent context.Context, space bool, call ClaudeCal
 		case len(missing) > 0:
 			return &Unavailable{reason: "missing_tools", missing: missing}
 		case connected && len(tools) > 0:
-			s.mu.Lock()
-			s.ready = true
-			s.mu.Unlock()
+			s.markReady()
 			return nil
 		}
 		if !tick.Stop() {

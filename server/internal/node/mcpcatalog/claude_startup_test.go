@@ -129,6 +129,36 @@ func TestClaudeStartupConnectedWithToolsPassesAndCaches(t *testing.T) {
 	}
 }
 
+func TestClaudeStartupDistinguishesOmittedAndEmptyTools(t *testing.T) {
+	for _, status := range []string{"connected", "ready"} {
+		t.Run(status, func(t *testing.T) {
+			var events []string
+			s := armedClaude(&events)
+			omitted := json.RawMessage(fmt.Sprintf(`{"mcpServers":[{"name":"persona","status":%q}]}`, status))
+			f := &fakeClaudeControl{statuses: []json.RawMessage{omitted}}
+			for range 2 {
+				if err := s.EnsureReady(context.Background(), true, f.call); err != nil {
+					t.Fatalf("omitted tools should defer to ObserveStart: %v", err)
+				}
+			}
+			if !slices.Equal(f.calls, []string{"mcp_status"}) || !slices.Equal(events, []string{
+				"event=persona_mcp_unverified runtime=claude space=true reason=tools_omitted",
+			}) {
+				t.Fatalf("want one cached unverified start, got calls=%v events=%v", f.calls, events)
+			}
+
+			events = nil
+			f = &fakeClaudeControl{statuses: []json.RawMessage{claudeStatusPayload(status, "")}}
+			err := armedClaude(&events).EnsureReady(context.Background(), true, f.call)
+			var re *rpc.Error
+			if !errors.As(err, &re) || re.Code != "persona_tools_startup_failed" || !sessionexec.ConfirmedNotDelivered(err) ||
+				!slices.Equal(f.calls, []string{"mcp_status", "mcp_reconnect", "mcp_status"}) {
+				t.Fatalf("explicit empty tools must fail after one reconnect: calls=%v err=%v", f.calls, err)
+			}
+		})
+	}
+}
+
 func TestClaudeStartupConnectedZeroToolsReconnectsAndRecovers(t *testing.T) {
 	var events []string
 	f := &fakeClaudeControl{

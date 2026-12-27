@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -401,8 +402,9 @@ func TestAssistantMCPStartupReusedProcessEOF(t *testing.T) {
 		t.Fatal("expected allocation without a probe")
 	}
 	_, err = f.n.assistantSend(ctx, id, cwd, "claude", "first", nil, "default", "medium", cliExec())
-	if !errors.Is(err, io.EOF) || !sessionexec.ConfirmedNotDelivered(err) {
-		t.Fatalf("want confirmed pre-delivery EOF, got %#v", err)
+	if !errors.Is(err, io.EOF) || !sessionexec.ConfirmedNotDelivered(err) ||
+		err.Error() != i18n.T(i18n.From(ctx), "node-assistant-start.not_delivered") {
+		t.Fatalf("want localized non-delivery with EOF cause, got %#v", err)
 	}
 	if p.alive() || f.proc(id) != nil || strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
 		t.Fatal("reused process survived or received user input")
