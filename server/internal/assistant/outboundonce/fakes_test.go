@@ -86,7 +86,7 @@ func (w *world) Session(_ context.Context, machine, id string) (proto.Session, b
 }
 func (w *world) Supervises(_ context.Context, id string) bool { return w.supervises[id] }
 func (w *world) Device(_ context.Context, machine string) (assistantwire.Device, bool) {
-	for _, d := range w.Devices(context.Background()) {
+	for _, d := range w.Computers(context.Background()) {
 		if d.ID == machine {
 			return d, true
 		}
@@ -96,7 +96,7 @@ func (w *world) Device(_ context.Context, machine string) (assistantwire.Device,
 func (w *world) DeviceNamed(ctx context.Context, name string) (assistantwire.Device, bool) {
 	return w.Device(ctx, name)
 }
-func (w *world) Devices(context.Context) []assistantwire.Device {
+func (w *world) Computers(context.Context) []assistantwire.Device {
 	return []assistantwire.Device{{ID: "home", Name: "Home", Home: "/home/me"}, {ID: "box", Name: "Box", Home: "/home/box"}, {ID: "member-hub", Kind: "hub"}}
 }
 

@@ -269,7 +269,7 @@ func (h outboundHost) Device(ctx context.Context, machine string) (Device, bool)
 func (h outboundHost) DeviceNamed(ctx context.Context, name string) (Device, bool) {
 	return h.s.machineByName(ctx, name)
 }
-func (h outboundHost) Devices(ctx context.Context) []Device { return h.s.devices(ctx) }
+func (h outboundHost) Computers(ctx context.Context) []Device { return h.s.devices(ctx) }
 
 func (h outboundHost) Guest(ctx context.Context, machine, session string) (bool, error) {
 	_, guest, err := h.s.guestOf(ctx, machine, session)

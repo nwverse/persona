@@ -165,7 +165,7 @@ func (g *Gate) ownTargets(ctx context.Context, home, space string, targets []Pla
 			d, ok := g.sessions.DeviceNamed(ctx, machine)
 			return ok && in(d, dir)
 		}
-		return in(assistantwire.Device{}, dir) && !slices.ContainsFunc(g.sessions.Devices(ctx), func(d assistantwire.Device) bool { return !in(d, dir) })
+		return in(assistantwire.Device{}, dir) && !slices.ContainsFunc(g.sessions.Computers(ctx), func(d assistantwire.Device) bool { return !in(d, dir) })
 	}
 	for _, t := range targets {
 		if t.machine != "" && !ownMachine(g.sessions.DeviceNamed(ctx, t.machine)) {

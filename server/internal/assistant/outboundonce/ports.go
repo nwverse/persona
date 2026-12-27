@@ -30,7 +30,7 @@ type Sessions interface {
 	Device(ctx context.Context, machine string) (assistantwire.Device, bool)
 	// DeviceNamed finds a machine by what a plan calls it.
 	DeviceNamed(ctx context.Context, name string) (assistantwire.Device, bool)
-	Devices(ctx context.Context) []assistantwire.Device
+	Computers(ctx context.Context) []assistantwire.Device
 }
 
 // Readers is who else hears or holds a conversation.
