@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -1755,8 +1756,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		DoneCloseMinutes:               int(idleclose.DoneAfter(v.DoneCloseMinutes) / time.Minute),
 		GitHubAuthStatus:               s.githubAuthStatus(ctx),
 		ArchiveClosedDays:              int(s.archiveClosedAfter(ctx) / (24 * time.Hour)),
-		KeepOpenPRSessions:             s.keepOpenPRSessions(ctx),
-		ArchiveMergedPRHours:           int(s.archiveMergedPRAfter(ctx) / time.Hour),
+		KeepOpenPRSessions:             archiveread.KeepOpenPRSessions(v.KeepOpenPRSessions),
+		ArchiveMergedPRHours:           int(archiveread.ArchiveMergedPRAfter(v.ArchiveMergedPRHours) / time.Hour),
 		ReviewSamplePercent:            s.reviewSamplePercent(ctx),
 		InterjectBackground:            v.InterjectBackground != nil && *v.InterjectBackground,
 		ClaudeInteractive:              v.ClaudeInteractive != nil && *v.ClaudeInteractive,

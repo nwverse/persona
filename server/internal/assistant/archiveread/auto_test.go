@@ -1,6 +1,7 @@
 package archiveread
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -306,5 +307,75 @@ func TestAutoArchivableWithPolicyPRAndSnooze(t *testing.T) {
 		if got := AutoArchivableWithPolicy(s, now, tc.policy, tc.facts); got != tc.want {
 			t.Errorf("%s: AutoArchivableWithPolicy = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestSweepArchiveClosedPRAndSnoozeAndPins(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-5 * 24 * time.Hour)
+	recent := now.Add(-3 * time.Hour)
+	mergedAt := now.Add(-3 * time.Hour)
+
+	row := func(id string, at time.Time) proto.Session {
+		return proto.Session{
+			MachineID: "mac", SessionID: id, Agent: "claude", Title: id,
+			Status: proto.StatusOffline, State: proto.StateOffline,
+			StartedByPersona: true, UpdatedAt: at, LastText: "done",
+		}
+	}
+	rows := map[string]proto.Session{
+		"open-pr":        row("open-pr", old),
+		"merged-pr":      row("merged-pr", recent),
+		"pinned-merged":  row("pinned-merged", recent),
+		"snoozed-merged": row("snoozed-merged", recent),
+	}
+	norm := func(u string) string { return u }
+	openState := SummarizePRState([]PRFactInput{{URL: "https://example.com/pr/1", State: "open", CheckedAt: now}}, []string{"https://example.com/pr/1"}, norm)
+	mergedState := SummarizePRState([]PRFactInput{{URL: "https://example.com/pr/2", State: "merged", MergedAt: &mergedAt, CheckedAt: now}}, []string{"https://example.com/pr/2"}, norm)
+	links := SessionLinks{
+		Open:      map[[2]string]bool{},
+		Done:      map[[2]string]time.Time{{"mac", "open-pr"}: old, {"mac", "merged-pr"}: recent, {"mac", "pinned-merged"}: recent, {"mac", "snoozed-merged"}: recent},
+		Reviewers: map[[2]string]bool{},
+		PRs: map[[2]string]SessionPRState{
+			{"mac", "open-pr"}:        openState,
+			{"mac", "merged-pr"}:      mergedState,
+			{"mac", "pinned-merged"}:  mergedState,
+			{"mac", "snoozed-merged"}: mergedState,
+		},
+	}
+
+	keepOpen := true
+	archived := map[string]bool{}
+	published := 0
+	host := SweepHost{
+		Policy:     func(context.Context) AutoArchivePolicy { return PolicyFromSettings(nil, &keepOpen, nil) },
+		TodosReady: func() bool { return true },
+		Links:      func() SessionLinks { return links },
+		Filed:      func(context.Context) (map[[2]string]bool, error) { return map[[2]string]bool{}, nil },
+		Devices:    func(context.Context) []string { return []string{"mac"} },
+		Sessions: func(context.Context, string) ([]proto.Session, error) {
+			return []proto.Session{rows["open-pr"], rows["merged-pr"], rows["pinned-merged"], rows["snoozed-merged"]}, nil
+		},
+		Canonical: func(m string) string { return m },
+		Pinned:    func(string) func(string) bool { return func(id string) bool { return id == "pinned-merged" } },
+		Snoozed:   func(_ string, s proto.Session, _ time.Time) bool { return s.SessionID == "snoozed-merged" },
+		Target:    func(_ context.Context, _, sid string) (proto.Session, error) { return rows[sid], nil },
+		Archive: func(_ context.Context, s proto.Session) error {
+			archived[s.SessionID] = true
+			r := rows[s.SessionID]
+			r.Archived = true
+			rows[s.SessionID] = r
+			return nil
+		},
+		Publish: func(string) { published++ },
+		Logf:    func(string, ...any) {},
+	}
+
+	if n := ArchiveClosed(context.Background(), now, 20, host); n != 1 || !archived["merged-pr"] || archived["open-pr"] || archived["pinned-merged"] || archived["snoozed-merged"] || published != 1 {
+		t.Fatalf("first pass: n=%d archived=%v published=%d", n, archived, published)
+	}
+	keepOpen = false
+	if n := ArchiveClosed(context.Background(), now, 20, host); n != 1 || !archived["open-pr"] {
+		t.Fatalf("second pass (keep_open_pr_sessions=false): n=%d archived=%v", n, archived)
 	}
 }
