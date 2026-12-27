@@ -721,6 +721,16 @@ func (s *Source) bounds(day string) (time.Time, time.Time, error) {
 // PerRPCBoundedRecent marks Source as bounding each source/RPC individually via kbsrc.ReadHooks.
 func (*Source) PerRPCBoundedRecent() {}
 
+// PerPageBoundedList marks Source as forwarding per-page bounded List calls.
+func (*Source) PerPageBoundedList() {}
+
+// ClearProbeCache releases any in-memory conversation probe cache held by the wrapped source.
+func (s *Source) ClearProbeCache() {
+	if c, ok := s.Source.(interface{ ClearProbeCache() }); ok {
+		c.ClearProbeCache()
+	}
+}
+
 // Recent adds, to what the knowledge base and the conversations list, the units of this package active in
 // [since, until): agent sessions, the day's cards, to-dos, and "about me" and memory files new or changed since
 // last read. Recordings follow K11 and their private mark. Nothing here fails the day.
@@ -794,8 +804,8 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 			return out, err
 		}
 		t0 := time.Now()
-		es, _ := kbsrc.RunRPC(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
-		kbsrc.Logf(ctx, "source=%s count=%d elapsed=%.2fs", opt.kind, len(es), time.Since(t0).Seconds())
+		es, pages, _ := kbsrc.RunSource(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
+		kbsrc.Logf(ctx, "source=%s pages=%d count=%d elapsed=%.2fs", opt.kind, pages, len(es), time.Since(t0).Seconds())
 		if err := kbsrc.CheckYield(ctx); err != nil {
 			return out, err
 		}

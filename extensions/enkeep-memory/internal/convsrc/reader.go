@@ -22,7 +22,12 @@ type Conversation struct {
 	Updated time.Time // its last activity
 	Origin  string    // hub conversation origin: user, channel, extension, spawned, task…
 	Space   string    // assistant space slug ("": main space, "health", "finance"…)
+
+	probed    []Turn    // in-memory turns fetched during Stage-1 probing; omitted from JSON
+	probedEnd time.Time // exclusive upper bound of probed turns (from kbsrc.ObservedUntil)
 }
+
+const maxProbedBytes = 32 << 20
 
 // Reader is where the conversations come from: the hub (assistant.read, nwverse/persona#1292) or, offline, a copy of
 // the assistant's transcripts. Both give only words: the user's messages and the assistant's replies, in time order.
@@ -188,10 +193,28 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 	if !until.IsZero() {
 		p.Until = until.UTC().Format(time.RFC3339)
 	}
-	var out []Conversation
+	obsUntil, hasObs := kbsrc.ObservedUntil(ctx)
+	probeUntil := until
+	if hasObs && (probeUntil.IsZero() || probeUntil.After(obsUntil)) {
+		probeUntil = obsUntil
+	}
+	var (
+		out               []Conversation
+		listDur, probeDur time.Duration
+		probedBytes       int
+	)
 	for {
-		var r hubConversationsResult
-		if err := h.H.Call(ctx, "assistant.conversations", p, &r); err != nil {
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		tList := time.Now()
+		r, err := kbsrc.RunRPC(ctx, "assistant.conversations", false, func(c context.Context) (hubConversationsResult, error) {
+			var res hubConversationsResult
+			cerr := h.H.Call(c, "assistant.conversations", p, &res)
+			return res, cerr
+		})
+		listDur += time.Since(tList)
+		if err != nil {
 			return out, mapErr(err)
 		}
 		for _, c := range r.Items {
@@ -199,37 +222,38 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 				continue
 			}
 			space := firstSpace(c.Space, c.OriginSpace, InferSpace(c.ID, c.Title))
+			conv := Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space}
 			switch {
 			case UserOrigin(c.Origin):
 				// User-opened main, channel, or space-extension conversation.
-			case c.Origin == "spawned":
-				// Business supervisor conversation: admit only when genuine human RoleUser input exists.
-				turns, err := h.Messages(ctx, c.ID, since, until)
+			case c.Origin == "spawned", c.Origin == "task" && space != "":
+				tProbe := time.Now()
+				turns, err := h.Messages(ctx, c.ID, since, probeUntil)
+				probeDur += time.Since(tProbe)
 				if errors.Is(err, ErrAway) {
 					return out, err
 				}
 				if err != nil || !hasRealUserTurn(turns) {
 					continue
 				}
-			case c.Origin == "task":
-				// Space-scoped interactive task conversation (e.g. SPACE:health workout debriefs): require both
-				// an explicit space marker and genuine human interactive turns.
-				if space == "" {
-					continue
-				}
-				turns, err := h.Messages(ctx, c.ID, since, until)
-				if errors.Is(err, ErrAway) {
-					return out, err
-				}
-				if err != nil || !hasRealUserTurn(turns) {
-					continue
+				if hasObs {
+					est := 64
+					for _, t := range turns {
+						est += len(t.Text) + 48
+					}
+					if probedBytes+est <= maxProbedBytes {
+						conv.probed, conv.probedEnd = turns, probeUntil
+						probedBytes += est
+					}
 				}
 			default:
 				continue
 			}
-			out = append(out, Conversation{ID: c.ID, Title: c.Title, Updated: c.Updated, Origin: c.Origin, Space: space})
+			out = append(out, conv)
 		}
 		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
+			kbsrc.Logf(ctx, "source=assistant.conversations.detail list_elapsed=%.2fs probe_elapsed=%.2fs",
+				listDur.Seconds(), probeDur.Seconds())
 			return out, nil
 		}
 		p.Offset = *r.NextOffset
@@ -350,7 +374,12 @@ func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([
 	}
 	var msgs []wire.AssistantMessage
 	for i := 0; i < maxPages; i++ {
-		r, err := h.H.AssistantMessages(ctx, p)
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return nil, err
+		}
+		r, err := kbsrc.RunRPC(ctx, "assistant.messages", false, func(c context.Context) (wire.AssistantMessagesResult, error) {
+			return h.H.AssistantMessages(c, p)
+		})
 		if err != nil {
 			return nil, mapMessageErr(err)
 		}

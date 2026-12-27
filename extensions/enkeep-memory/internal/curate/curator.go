@@ -2510,8 +2510,11 @@ func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing
 				w.names = names
 				w.listed = true
 				w.mu.Unlock()
+			} else if errors.Is(err, ErrBackgroundPaused) || errors.Is(err, pressure.ErrSuspended) {
+				return out
 			} else {
 				// Never cache failed people list reads.
+				c.logf("attendee people list degraded: using existing refs")
 				return out
 			}
 		}

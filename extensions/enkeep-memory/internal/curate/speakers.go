@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
@@ -96,8 +97,10 @@ func (c *Curator) members(ctx context.Context, ids []string, full bool) []speake
 				w.names = names
 				w.listed = true
 				w.mu.Unlock()
-			} else if errors.Is(err, ErrDailyStage1ReadTimeout) || (ctx != nil && ctx.Err() != nil) {
+			} else if errors.Is(err, ErrBackgroundPaused) || errors.Is(err, pressure.ErrSuspended) || (ctx != nil && ctx.Err() != nil) {
 				return nil
+			} else {
+				c.logf("speaker people list degraded: using fetched details only")
 			}
 		}
 	}

@@ -418,6 +418,15 @@ type stage1ReadBudget struct {
 	timeout   time.Duration
 	parentCtx context.Context
 	tracker   *stage1ReadTracker
+	srcCache  *stage1SourceCache
+}
+
+func withStage1SourceCache(ctx context.Context, sc *stage1SourceCache) context.Context {
+	if b, ok := stage1ReadBudgetOf(ctx); ok && sc != nil {
+		b.srcCache = sc
+		return context.WithValue(ctx, stage1ReadBudgetKey{}, b)
+	}
+	return ctx
 }
 
 func withStage1ReadBudget(ctx context.Context, day string, timeout time.Duration) context.Context {
@@ -507,14 +516,7 @@ func (c *Curator) runStage1CallMode(ctx context.Context, kind string, alwaysComm
 	if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
 		return budget.parentCtx.Err()
 	}
-	timeout := budget.timeout
-	if optional {
-		timeout = DefaultStage1OptionalSourceTimeout
-		if c != nil && c.Stage1OptionalSourceTimeout > 0 {
-			timeout = c.Stage1OptionalSourceTimeout
-		}
-	}
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	callCtx, cancel := context.WithTimeout(ctx, budget.timeout)
 	defer cancel()
 
 	start := time.Now()
@@ -561,11 +563,73 @@ type stage1BoundedSource struct {
 	inner kbsrc.Source
 }
 
+func (c *Curator) stage1Hooks(ctx context.Context, budget stage1ReadBudget) kbsrc.ReadHooks {
+	h := kbsrc.ReadHooks{
+		RunRPC:    func(rctx context.Context, kind string, req bool, fn func(context.Context) error) error { return c.runStage1CallMode(rctx, kind, true, !req, fn) },
+		RunSource: func(sctx context.Context, kind string, req bool, fn func(context.Context) error) error { return c.runStage1SourceCap(sctx, kind, req, fn) },
+		CheckYield: func(yctx context.Context) error {
+			if !isDryRunContext(yctx) && c != nil && c.BackgroundPaused() {
+				return ErrBackgroundPaused
+			}
+			if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
+				return budget.parentCtx.Err()
+			}
+			return yieldStep(yctx)
+		},
+		Logf: func(format string, args ...any) { c.logf("daily "+budget.day+" stage1 read: "+format, args...) },
+	}
+	if budget.srcCache != nil && !isDryRunContext(ctx) {
+		h.LoadSource, h.SaveSource = budget.srcCache.load, budget.srcCache.save
+	}
+	return h
+}
+
+func (c *Curator) finishSourceCap(ctx context.Context, budget stage1ReadBudget, kind string, required bool, start time.Time, err error) error {
+	if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
+		return budget.parentCtx.Err()
+	}
+	if !errors.Is(err, ErrBackgroundPaused) && !errors.Is(err, pressure.ErrSuspended) && !errors.Is(err, ErrDailyStage1ReadTimeout) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		elapsed := time.Since(start).Seconds()
+		if !required {
+			c.logf("daily %s slow hub call: kind=%s elapsed=%.1fs timeout=true skipped=true", budget.day, kind, elapsed)
+			return context.DeadlineExceeded
+		}
+		c.logf("daily %s slow hub call: kind=%s elapsed=%.1fs timeout=true", budget.day, kind, elapsed)
+		terr := fmt.Errorf("%w: %s after %.1fs", ErrDailyStage1ReadTimeout, kind, elapsed)
+		budget.tracker.recordCommonTimeout(terr)
+		return terr
+	}
+	return err
+}
+
+func (c *Curator) runStage1SourceCap(ctx context.Context, kind string, required bool, fn func(context.Context) error) error {
+	budget, ok := stage1ReadBudgetOf(ctx)
+	if !ok {
+		return fn(ctx)
+	}
+	capDur := DefaultStage1OptionalSourceTimeout
+	if c != nil && c.Stage1OptionalSourceTimeout > 0 {
+		capDur = c.Stage1OptionalSourceTimeout
+	}
+	srcCtx, cancel := context.WithTimeout(ctx, capDur)
+	defer cancel()
+	start := time.Now()
+	return c.finishSourceCap(srcCtx, budget, kind, required, start, fn(srcCtx))
+}
+
 func (s stage1BoundedSource) List(ctx context.Context, kind string) (out []wire.KBEntry, err error) {
-	err = s.c.runStage1Call(ctx, "kb.list:"+kind, true, func(callCtx context.Context) error {
-		var rerr error
-		out, rerr = s.inner.List(callCtx, kind)
-		return rerr
+	inner := s.inner
+	if u, ok := inner.(unlockedSource); ok {
+		inner = u.inner
+	}
+	if _, ok := inner.(kbsrc.PerPageBoundedList); ok {
+		if budget, ok := stage1ReadBudgetOf(ctx); ok {
+			return s.inner.List(kbsrc.WithReadHooks(ctx, s.c.stage1Hooks(ctx, budget)), kind)
+		}
+	}
+	err = s.c.runStage1CallMode(ctx, "kb.list:"+kind, true, kind == "people", func(callCtx context.Context) error {
+		out, err = s.inner.List(callCtx, kind)
+		return err
 	})
 	return out, err
 }
@@ -599,41 +663,22 @@ func (c *Curator) runStage1Recent(ctx context.Context, src kbsrc.Source, fn func
 	if !ok {
 		return fn(ctx)
 	}
-	checkYield := func(yctx context.Context) error {
-		if !isDryRunContext(yctx) && c != nil && c.BackgroundPaused() {
-			return ErrBackgroundPaused
-		}
-		if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
-			return budget.parentCtx.Err()
-		}
-		return yieldStep(yctx)
-	}
 	aggTimeout := DefaultStage1AggregateReadTimeout
 	if c != nil && c.Stage1AggregateReadTimeout > 0 {
 		aggTimeout = c.Stage1AggregateReadTimeout
 	}
 	aggCtx, cancel := context.WithTimeout(ctx, aggTimeout)
 	defer cancel()
-	aggCtx = kbsrc.WithReadHooks(aggCtx, kbsrc.ReadHooks{
-		RunRPC: func(rctx context.Context, kind string, req bool, rfn func(context.Context) error) error {
-			return c.runStage1CallMode(rctx, kind, true, !req, rfn)
-		},
-		CheckYield: checkYield,
-		Logf:       func(format string, args ...any) { c.logf("daily "+budget.day+" stage1 read: "+format, args...) },
-	})
+	aggCtx = kbsrc.WithReadHooks(aggCtx, c.stage1Hooks(aggCtx, budget))
 	start := time.Now()
 	err := fn(aggCtx)
-	if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
-		return budget.parentCtx.Err()
+	if budget.srcCache != nil {
+		budget.srcCache.cp.mu.Lock()
+		reused := budget.srcCache.reused
+		budget.srcCache.cp.mu.Unlock()
+		c.logf("daily %s stage1 sources: reused=%d", budget.day, reused)
 	}
-	if !errors.Is(err, ErrBackgroundPaused) && !errors.Is(err, pressure.ErrSuspended) && !errors.Is(err, ErrDailyStage1ReadTimeout) && errors.Is(aggCtx.Err(), context.DeadlineExceeded) {
-		elapsed := time.Since(start)
-		c.logf("daily %s slow hub call: kind=stage1.recent_aggregate elapsed=%.1fs timeout=true", budget.day, elapsed.Seconds())
-		terr := fmt.Errorf("%w: stage1.recent_aggregate after %.1fs", ErrDailyStage1ReadTimeout, elapsed.Seconds())
-		budget.tracker.recordCommonTimeout(terr)
-		return terr
-	}
-	return err
+	return c.finishSourceCap(aggCtx, budget, "stage1.recent_aggregate", true, start, err)
 }
 
 func (s stage1BoundedSource) Recent(ctx context.Context, since, until time.Time) (out []wire.KBEntry, err error) {

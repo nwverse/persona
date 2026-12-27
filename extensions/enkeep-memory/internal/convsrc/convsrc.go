@@ -115,6 +115,16 @@ func (s *Source) Get(ctx context.Context, kind, id string) (wire.KBDetail, error
 	return wire.KBDetail{Kind: kind, ID: id, Meta: meta}, nil
 }
 
+// ClearProbeCache releases in-memory conversation turns cached during Stage-1 probing.
+func (s *Source) ClearProbeCache() {
+	s.mu.Lock()
+	for id, c := range s.known {
+		c.probed = nil
+		s.known[id] = c
+	}
+	s.mu.Unlock()
+}
+
 // Day reads one conversation's turns in the local day.
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	if !strings.HasPrefix(chat, Prefix) {
@@ -124,9 +134,18 @@ func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, e
 	if err != nil {
 		return wire.KBDayResult{}, err
 	}
-	ts, err := s.R.Messages(ctx, strings.TrimPrefix(chat, Prefix), start, start.AddDate(0, 0, 1))
-	if err != nil {
-		return wire.KBDayResult{}, err
+	end := start.AddDate(0, 0, 1)
+	s.mu.Lock()
+	c, ok := s.known[chat]
+	s.mu.Unlock()
+	var ts []Turn
+	if ok && c.probed != nil && end.Equal(c.probedEnd) {
+		ts = c.probed
+	} else {
+		ts, err = s.R.Messages(ctx, strings.TrimPrefix(chat, Prefix), start, end)
+		if err != nil {
+			return wire.KBDayResult{}, err
+		}
 	}
 	if len(ts) == 0 {
 		return wire.KBDayResult{}, kbsrc.ErrNotFound
@@ -144,6 +163,9 @@ func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, e
 
 // PerRPCBoundedRecent marks Source as bounding each RPC individually via kbsrc.ReadHooks.
 func (*Source) PerRPCBoundedRecent() {}
+
+// PerPageBoundedList marks Source as forwarding per-page bounded List calls.
+func (*Source) PerPageBoundedList() {}
 
 // Recent adds the conversations active in [since, until). A reader that cannot be read now is reported and left
 // out: the other sources still go through.
@@ -163,15 +185,26 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 		if err := kbsrc.CheckYield(ctx); err != nil {
 			return out, err
 		}
-		t0 := time.Now()
-		cs, cerr := kbsrc.RunRPC(ctx, "assistant.conversations", false, func(c context.Context) ([]Conversation, error) { return s.R.Conversations(c, since, until) })
-		kbsrc.Logf(ctx, "source=assistant.conversations count=%d elapsed=%.2fs", len(cs), time.Since(t0).Seconds())
-		if cerr != nil {
-			if yErr := kbsrc.CheckYield(ctx); yErr != nil {
-				return out, yErr
+		var cs []Conversation
+		if len(kinds) == 0 && kbsrc.LoadSourceCheckpoint(ctx, "assistant.conversations", &cs) {
+			kbsrc.Logf(ctx, "source=assistant.conversations cached=true count=%d", len(cs))
+		} else {
+			t0 := time.Now()
+			var pages int
+			cs, pages, err = kbsrc.RunSource(ctx, "assistant.conversations", false, func(c context.Context) ([]Conversation, error) {
+				return s.R.Conversations(c, since, until)
+			})
+			kbsrc.Logf(ctx, "source=assistant.conversations pages=%d count=%d elapsed=%.2fs", pages, len(cs), time.Since(t0).Seconds())
+			if err != nil {
+				if yErr := kbsrc.CheckYield(ctx); yErr != nil {
+					return out, yErr
+				}
+				s.logf("Persona conversations not read: %v", err)
+				return out, nil
 			}
-			s.logf("Persona conversations not read: %v", cerr)
-			return out, nil
+			if len(kinds) == 0 {
+				kbsrc.SaveSourceCheckpoint(ctx, "assistant.conversations", cs)
+			}
 		}
 		s.mu.Lock()
 		for _, c := range cs {
