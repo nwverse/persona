@@ -1,7 +1,12 @@
 package agy
 
 import (
+	"context"
 	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,6 +175,152 @@ func TestRapidInputStoreClockWindows(t *testing.T) {
 				elapsed, hasCard, hasScan, hasStart, wantPruned)
 		}
 	})
+}
+
+func TestRapidInputStorePruneAtConcurrentVsRollback(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		var s inputStore
+		t0 := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+		info := fakeLogFileInfo{name: "task.log", size: 100, mod: t0}
+
+		// Entry written BEFORE the snapshot generation (subject to clock-rollback pruning).
+		preOffsetSec := rapid.IntRange(-120, 120).Draw(rt, "preOffsetSec")
+		preAt := t0.Add(time.Duration(preOffsetSec) * time.Second)
+		s.markOver("pre-log", info, preAt)
+		s.keepCard("pre-card", proto.Interaction{ID: "pre-card"}, preAt)
+		s.setStarted("pre-pane", preAt, preAt)
+		s.setScan("pre-pane", agyinput.NewPaneScan(preAt))
+
+		snapGen := s.snapshotGen()
+
+		// Entry written AFTER snapGen by a concurrent call (e.g. InputOrchAnswer with a later wall time).
+		concDelaySec := rapid.IntRange(1, 300).Draw(rt, "concDelaySec")
+		concAt := t0.Add(time.Duration(concDelaySec) * time.Second)
+		s.markOver("conc-log", info, concAt)
+		s.keepCard("conc-card", proto.Interaction{ID: "conc-card"}, concAt)
+		s.setStarted("conc-pane", concAt, concAt)
+		s.setScan("conc-pane", agyinput.NewPaneScan(concAt))
+		s.messages("conc-conv", t.TempDir(), concAt)
+
+		// Snapshot caller finishes later and prunes using its earlier t0 and snapGen.
+		s.pruneAt(t0, snapGen)
+
+		// Concurrent newer writes must NEVER be discarded regardless of concDelaySec.
+		if !s.isOver("conc-log", info, concAt) {
+			rt.Fatalf("pruneAt discarded concurrent over state (concDelay=%ds)", concDelaySec)
+		}
+		if _, ok := s.cards["conc-card"]; !ok {
+			rt.Fatalf("pruneAt discarded concurrent card (concDelay=%ds)", concDelaySec)
+		}
+		if _, ok := s.starts["conc-pane"]; !ok {
+			rt.Fatalf("pruneAt discarded concurrent start (concDelay=%ds)", concDelaySec)
+		}
+		if _, ok := s.scans["conc-pane"]; !ok {
+			rt.Fatalf("pruneAt discarded concurrent scan (concDelay=%ds)", concDelaySec)
+		}
+		if _, ok := s.convs["conc-conv"]; !ok {
+			rt.Fatalf("pruneAt discarded concurrent conv (concDelay=%ds)", concDelaySec)
+		}
+
+		// Pre-snapshot entries are pruned iff t0-preAt > 1m OR preAt > t0 (genuine clock rollback).
+		wantPrePruned := t0.Sub(preAt) > time.Minute || t0.Before(preAt)
+		_, hasPreLog := s.logs["pre-log"]
+		_, hasPreCard := s.cards["pre-card"]
+		_, hasPreStart := s.starts["pre-pane"]
+		_, hasPreScan := s.scans["pre-pane"]
+		if hasPreLog == wantPrePruned || hasPreCard == wantPrePruned || hasPreStart == wantPrePruned || hasPreScan == wantPrePruned {
+			rt.Fatalf("pre-snapshot prune mismatch (preOffset=%ds): log=%v card=%v start=%v scan=%v wantPruned=%v",
+				preOffsetSec, hasPreLog, hasPreCard, hasPreStart, hasPreScan, wantPrePruned)
+		}
+	})
+}
+
+func TestInputOrchCardsPrunePreservesConcurrentAnswerState(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("InputOrchCards is disabled on Windows")
+	}
+	root := t.TempDir()
+	conv := inputOrchTestID
+	logDir := filepath.Join(root, "brain", conv, ".system_generated", "tasks")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(logDir, "task-1.log")
+	if err := os.WriteFile(logPath, []byte(inputOrchTestSignIn), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgDir := filepath.Join(root, "brain", conv, ".system_generated", "messages")
+	if err := os.MkdirAll(msgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var store InputStore
+	// Pre-seed logPath as already quiet so InputOrchCards reaches PaneProcesses, and
+	// pre-populate an entry from a future clock before InputOrchCards starts.
+	store.quietFor(logPath, info, time.Now().Add(-agyinput.Quiet-time.Second))
+	staleInfo := fakeLogFileInfo{name: "stale.log", size: 7, mod: time.Now()}
+	store.markOver("/stale/log", staleInfo, time.Now().Add(10*time.Minute))
+
+	inScan := make(chan struct{})
+	resumeScan := make(chan struct{})
+	var pauseOnce sync.Once
+	deps := InputOrchDeps{
+		AgentName: inputOrchAgent,
+		Store:     &store,
+		AgentRows: func() []InputOrchAgent {
+			return []InputOrchAgent{{ID: inputOrchTestRow, Agent: inputOrchAgent, Pane: inputOrchTestPane, Status: proto.StatusWorking}}
+		},
+		Conversation: func(id, pane string) string { return conv },
+		RootFor:      func(string) string { return root },
+		Tasks:        func(string, string, time.Time) BackgroundTasks { return BackgroundTasks{} },
+		PaneProcesses: func(context.Context, string) ([]int, error) {
+			pauseOnce.Do(func() {
+				close(inScan)
+				<-resumeScan
+			})
+			return nil, nil
+		},
+		ProcessStartTime: func(int) (time.Time, bool) { return time.Time{}, false },
+		ProcessChildren:  func(context.Context) (map[int][]int, error) { return nil, nil },
+		PaneTitle:        func(*proto.Session, string) {},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = InputOrchCards(deps, context.Background())
+	}()
+
+	// Wait until InputOrchCards has captured its snapshotGen and now, then simulate a
+	// concurrent InputOrchAnswer marking the log over and touching messages with a later timestamp.
+	select {
+	case <-inScan:
+	case <-done:
+		t.Fatal("InputOrchCards finished before reaching PaneProcesses")
+	}
+	later := time.Now().Add(5 * time.Second)
+	store.markOver(logPath, info, later)
+	store.messages(conv, msgDir, later)
+	close(resumeScan)
+	<-done
+
+	if !store.isOver(logPath, info, later) {
+		t.Fatal("InputOrchCards prune evicted over marker written by concurrent call")
+	}
+	store.mu.Lock()
+	_, hasConv := store.convs[conv]
+	_, hasStale := store.logs["/stale/log"]
+	store.mu.Unlock()
+	if !hasConv {
+		t.Fatal("InputOrchCards prune evicted conversation message cache refreshed by concurrent call")
+	}
+	if hasStale {
+		t.Fatal("InputOrchCards prune failed to evict pre-snapshot future-timestamp entry")
+	}
 }
 
 func TestInputStoreMergeMessageNotesReattachesAfterPrune(t *testing.T) {
