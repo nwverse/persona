@@ -36,7 +36,7 @@ func (b *inboxBook) mutedBy(it *InboxItem) *InboxMute {
 }
 
 // applyMutes files the open items the mutes cover as done (read), saying which mute; under b.mu. The writes are
-// settled (inbox_rollback.go): a filing whose row fails reopens the item, and the next round files it again.
+// settled (inbox/ledger/rollback.go): a filing whose row fails reopens the item, and the next round files it again.
 func (b *inboxBook) applyMutes(now time.Time, only map[string]bool) []*ledger.Write {
 	if len(b.Held().Mutes()) == 0 {
 		return nil

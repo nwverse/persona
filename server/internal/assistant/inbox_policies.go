@@ -95,7 +95,7 @@ func (b *inboxBook) policyReason(name string) string {
 }
 
 // applyPolicies gives the open triaged items the policies cover their tier (a policy set or changed now); items an
-// event's conversation is handling keep theirs (it decides). Under b.mu. The writes are settled (inbox_rollback.go):
+// event's conversation is handling keep theirs (it decides). Under b.mu. The writes are settled (inbox/ledger/rollback.go):
 // an item whose row fails gets its old tier back, and setting the policy again gives it the new one.
 func (b *inboxBook) applyPolicies(only map[string]bool) []*ledger.Write {
 	var changed []*ledger.Write

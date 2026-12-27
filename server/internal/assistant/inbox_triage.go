@@ -146,7 +146,7 @@ func WaitInbox(s *Service) {
 // triage asks the model about an item in the list whose content changed; when the model fails the item gets its
 // fallback tier (and no summary). When its connection is held the item stays untriaged. An item without a fallback
 // (a connector's thing its rules leave to the model) keeps what it shows until a pass gets an answer. It returns the
-// change, settled (inbox_rollback.go); nil when the item was left as it was.
+// change, settled (inbox/ledger/rollback.go); nil when the item was left as it was.
 func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string) *ledger.Write {
 	started := time.Now()
 	last, v := s.askTriage(ctx, it, 90*time.Second, onlyLast...)

@@ -212,7 +212,7 @@ func ownSend(it *InboxItem, last string) bool {
 
 // escalate hands the manager its work, under b.mu: a newly triaged Needs you event (recent) gets a processing
 // conversation (queued); new content of an event that has one — being handled, or triaged Needs you again — is sent into
-// that conversation. It returns the items it moved, settled (inbox_rollback.go).
+// that conversation. It returns the items it moved, settled (inbox/ledger/rollback.go).
 func (b *inboxBook) escalate(since, now time.Time) []*ledger.Write {
 	return b.escalateWithPolicy(since, now, replyPolicySpec{})
 }
