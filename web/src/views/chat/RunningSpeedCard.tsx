@@ -426,10 +426,11 @@ function SpeedButton({ elapsed, card, onPinned, onEngaged, children }: { elapsed
   );
 }
 
-/** The dot and the speed or tokens after the time: in a wide window they go while the plan's pill shares the row of a
- *  conversation narrower than 470 px (a side panel), so the time keeps its room and the card does not run past the
- *  row's end (#45203). By the conversation's width, not the numbers', so they do not come and go as the numbers grow. */
-const SPARE = "contents sm:@max-[470px]:[:has(>[data-plan-pills])~*_&]:hidden";
+/** The dot and the speed or tokens after the time: in a window 640 px wide or more they leave the card while the plan's
+ *  pill shares the row of a conversation narrower than 470 px (a side panel, or the main column beside a wide one), so
+ *  the time keeps its room and the card does not run past the row's end (#45203). Screen readers still read them. By
+ *  the conversation's width, not the numbers', so they do not come and go as the numbers grow. */
+const SPARE = "inline-flex items-center gap-1.5 sm:@max-[470px]:[:has(>[data-plan-pills])~*_&]:sr-only";
 
 /** The bar's right side in an Agent session once this is loaded: the time, then the latest speed while the turn runs, no
  *  call pauses it and there is a fresh one, else the tokens (`count`), never both (cindy). With a speed the two are a
@@ -463,7 +464,7 @@ export function RunningSpeed({ speedKey, turn, live, working, paused, offline, n
   const shown = (
     <>
       {time}
-      {speed && <span className={time ? SPARE : "contents"}>{time && <span aria-hidden>·</span>}{speed}</span>}
+      {speed && <span className={time ? SPARE : "inline-flex items-center gap-1.5"}>{time && <span aria-hidden>·</span>}{speed}</span>}
     </>
   );
   // the hub out of reach: no speed, and a pinned card closes (cindy)

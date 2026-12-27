@@ -5562,7 +5562,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const inBarRow = barShown && !short;
   // centred on the row between two equal halves where the conversation is at least 680 px wide (its own width, not the
   // window's: a side panel in a wide window is narrow, #45203); a narrower one keeps them at its start, clear of the
-  // time's card, which gives up its tokens when the pill leaves it too little room (RunningSpeedCard.tsx SPARE)
+  // time's card, which under 470 px drops its tokens beside the pill (RunningSpeedCard.tsx SPARE)
   const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
       <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
