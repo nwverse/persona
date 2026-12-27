@@ -194,6 +194,26 @@ struct StyleSpecTests {
         #expect(found.isEmpty, "under the floor in the user's bubble: \(found)")
     }
 
+    /// The sheet uses the page color. An expanded tool can add an inset well over it.
+    @MainActor @Test func planStepsStayReadableInStatusOrder() {
+        for style in AppStyle.allCases where !style.usesBeautifulUI {
+            for (name, colors) in Self.colors {
+                let spec = StyleSpec(style.component, colors)
+                for (look, ui) in Self.appearances {
+                    let page = Self.rgb(spec.page, ui)
+                    for (surface, ground) in [("page", page), ("well", Self.over(Theme.Fill.well, page, ui))] {
+                        let ratios = ["pending", "completed", "in_progress"].map { status in
+                            Self.contrast(Self.over(TodoList.stepInk(for: status), ground, ui), ground)
+                        }
+                        let context = Comment(rawValue: "\(style.rawValue)+\(name) \(look) \(surface): \(ratios)")
+                        #expect(ratios[0] >= 4.5, context)
+                        #expect(ratios[0] < ratios[1] && ratios[1] < ratios[2], context)
+                    }
+                }
+            }
+        }
+    }
+
     /// The quieter Markdown headings (H4–H6, `Theme.Reply.secondaryInk`, #3863) are text: ≥ 4.5:1 on every page and
     /// card, and on Persona's reply box, in light and dark.
     @Test func quieterHeadingsReadAsText() {
