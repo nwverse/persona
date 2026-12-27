@@ -6,3 +6,4 @@ package kb
 func newSearchWatch(string) *searchWatch        { return nil }
 func (*searchWatch) add(string, string) bool    { return false }
 func (*searchWatch) drain(map[string]bool) bool { return false }
+func watchableEntryFile(entryFile) bool         { return false }

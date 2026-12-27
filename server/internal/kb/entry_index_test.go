@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -139,4 +140,167 @@ func TestEntryIndexConcurrentReaders(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestRankedPagesReuseAndRefresh(t *testing.T) {
+	e := testEngine(t, nil)
+	s := e.Store
+	put := func(id string, score int) {
+		t.Helper()
+		if err := s.PutPerson(&Person{ID: id, Name: id, LastSeen: time.Unix(100, 0).UTC(), Tagging: Tagging{Tags: []string{"all", id}, Relevance: score}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("c", 10)
+	put("a", 10)
+	put("b", 20)
+	idx := &s.peopleList
+	var previous []*Entry
+	check := func() {
+		t.Helper()
+		// Rebuild independently in directory order, including equal rank ties.
+		var want []Entry
+		for _, id := range s.IDs(KindPerson) {
+			p, ok := s.Person(id)
+			if !ok {
+				t.Fatal(id)
+			}
+			want = append(want, Entry{Kind: KindPerson, ID: p.ID, Name: p.Name, Relevance: p.Relevance, Updated: p.LastSeen, Tags: p.Tags, Importance: p.Importance})
+		}
+		Rank(want)
+		var first *entrySelection
+		var stream *searchWatch
+		for i := range want {
+			page, tags, total, err := e.ListPage(t.Context(), KindPerson, "all", false, nil, time.Time{}, time.Time{}, i, 1, nil)
+			if err != nil || total != len(want) || len(page) != 1 || !reflect.DeepEqual(page[0], want[i]) || len(tags) == 0 || tags[0] != "all" {
+				t.Fatalf("offset %d: got %+v tags %v total %d err %v, want %+v", i, page, tags, total, err, want[i])
+			}
+			page[0].Tags[0], tags[0] = "changed", "changed"
+			// Each stable sort builds a new backing array. Hold the old one
+			// live so a second sort cannot reuse its address.
+			if i == 0 {
+				if previous != nil && &previous[0] == &idx.ranked[0] {
+					t.Fatal("mutation retained stale ranking")
+				}
+				previous, first, stream = idx.ranked, idx.selection.Load(), idx.watch
+			}
+			if &previous[0] != &idx.ranked[0] || first == nil || first != idx.selection.Load() || stream != idx.watch {
+				t.Fatal("unchanged page rebuilt the snapshot")
+			}
+		}
+	}
+	check()
+	if probe := newSearchWatch(s.Dir); probe != nil {
+		probe.close()
+		if idx.watch == nil {
+			t.Fatal("local directory was not watched")
+		}
+	}
+	put("d", 30)
+	check()
+	put("a", 50)
+	check()
+	version := s.MutationVersion()
+	if err := os.WriteFile(s.entityPath(KindPerson, "c"), []byte(`{"id":"c","name":"external","tags":["all"],"relevance":80}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := os.RemoveAll(s.path(KindPerson, "a")); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if version != s.MutationVersion() {
+		t.Fatal("external edits advanced the store version")
+	}
+	for _, tc := range []struct {
+		tag             string
+		since, observed time.Time
+		total           int
+	}{
+		{"d", time.Time{}, time.Time{}, 1},
+		{"all", time.Unix(101, 0), time.Time{}, 0},
+		{"all", time.Time{}, time.Unix(100, 0), 2},
+		{"all", time.Time{}, time.Time{}, 3},
+	} {
+		_, _, total, err := e.ListPage(t.Context(), KindPerson, tc.tag, false, nil, tc.since, tc.observed, 0, 1, nil)
+		if err != nil || total != tc.total {
+			t.Fatalf("filter %+v: total %d err %v", tc, total, err)
+		}
+	}
+	s.SetEntryIndexCacheBytes(1)
+	if idx.watch != nil || idx.selection != nil || idx.ranked != nil {
+		t.Fatal("evicted rows pinned by page cache")
+	}
+}
+
+func TestRankedPagesConcurrentVisibility(t *testing.T) {
+	e := testEngine(t, nil)
+	for _, id := range []string{"visible", "restricted"} {
+		p := &Person{ID: id, Tagging: Tagging{Tags: []string{id}}}
+		if id == "restricted" {
+			p.SensitiveCategories = []string{"finance"}
+		}
+		if err := e.Store.PutPerson(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Go(func() {
+			allow := i%2 == 0
+			hide := func(sensitive bool, _ string) bool { return sensitive && !allow }
+			for range 20 {
+				page, tags, total, err := e.ListPage(t.Context(), KindPerson, "", false, nil, time.Time{}, time.Time{}, 0, 2, hide)
+				if err != nil || total != len(page) || len(page) == 0 || slices.Contains(tags, "restricted") != allow || !allow && (total != 1 || page[0].ID != "visible") || allow && total != 2 {
+					t.Errorf("allow %v: page %+v tags %v total %d err %v", allow, page, tags, total, err)
+					return
+				}
+				page[0].Tags[0] = "changed"
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkRankedPeoplePage(b *testing.B) {
+	s, err := NewStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	e := &Engine{Store: s}
+	for i := range 512 {
+		if err := s.PutPerson(&Person{ID: fmt.Sprintf("person-%04d", i), Tagging: Tagging{Relevance: i % 100, Tags: []string{"all"}}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	read := func(b *testing.B, offset int) {
+		page, _, total, err := e.ListPage(b.Context(), KindPerson, "all", false, nil, time.Time{}, time.Time{}, offset, 16, nil)
+		if err != nil || total != 512 || len(page) != 16 {
+			b.Fatalf("total %d page %d err %v", total, len(page), err)
+		}
+	}
+	read(b, 0)
+	// Leave room for all rows but no watch in the validation case.
+	s.metaMu.Lock()
+	s.peopleList.dropWatch()
+	rowBytes := s.peopleList.bytes
+	s.metaMu.Unlock()
+	for _, mode := range []string{"validated", "cached"} {
+		b.Run(mode, func(b *testing.B) {
+			if mode == "validated" {
+				s.SetEntryIndexCacheBytes(rowBytes)
+			} else {
+				s.SetEntryIndexCacheBytes(0)
+			}
+			read(b, 0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if mode == "validated" {
+					s.peopleList.selection.Store(nil)
+				}
+				read(b, 16*(i%32))
+			}
+		})
+	}
 }
