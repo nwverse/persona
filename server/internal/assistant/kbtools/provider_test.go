@@ -18,7 +18,9 @@ import (
 func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, false, []string{"pool"}, 4096, map[string]int{"old": 2}, nil)
 	r := &kbtoolstest.SceneReader{Scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
-	read := func() memoryapp.Merged { return kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}, true, pool) }
+	read := func() memoryapp.Merged {
+		return kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithCallerScene(wire.MemoryCallerSceneOwnerMain), true, pool)
+	}
 	if b := read(); b.Tagged() || b.Budget() != 4096 || !slices.Equal(b.Names(), pool.Names()) || b.Drops()["old"] != 2 || len(b.Entries()) != len(pool.Entries()) {
 		t.Fatal(b)
 	}
@@ -115,5 +117,26 @@ func TestSceneLostGrantDropsPool(t *testing.T) {
 	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, true, nil, 42, nil, nil)
 	if got := kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithQuery("delivery"), true, pool); len(got.Entries()) != 0 {
 		t.Fatal("retained pool after explicit revocation")
+	}
+}
+
+func TestReadSceneFiltersProviderOnColdAndWarmCache(t *testing.T) {
+	r := &kbtoolstest.SceneReader{Scene: []extmgr.MemorySourceRead{{
+		Extension: "sample", Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{
+			{ID: "private", Domain: "health", Text: "private sample", Status: "active"},
+			{ID: "work", Domain: "work", Text: "work sample", Status: "active"},
+		}}},
+	}}}
+	owner := memoryapp.Scene{}.WithCallerScene(wire.MemoryCallerSceneOwnerMain)
+	work := memoryapp.Scene{}.WithCallerScene(wire.MemoryCallerSceneWorkSpace)
+	pool := kbtools.ReadScene(t.Context(), r, owner, false, memoryapp.Merged{})
+	if len(pool.Entries()) != 2 {
+		t.Fatal("owner did not receive both records")
+	}
+	for _, cached := range []memoryapp.Merged{{}, pool} {
+		got := kbtools.ReadScene(t.Context(), r, work, false, cached).Entries()
+		if len(got) != 1 || got[0].ID() != "work" {
+			t.Fatalf("work scene received unexpected records: %v", got)
+		}
 	}
 }

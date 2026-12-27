@@ -2371,6 +2371,37 @@ use the same checklist operations as the routes, and share the `persona-work` gu
 Both APIs use one reminder loop with the existing `reminded_at` claim. When the module is off, the manager still runs
 the loop, and older clients can still view and edit their to-dos and import Reminders.
 
+### Ownership check for the storage split
+
+`personad assistant todo-ownership [--summary]` (also `persona-manager assistant todo-ownership`) says which to-dos the
+planned storage split (#34278) keeps as tasks and which it moves to the personal to-dos. It is for whoever prepares that
+upgrade. It reads the built-in manager's database in a read-only transaction and prints counts, reasons and to-do ids,
+never a title or notes. `--summary` leaves the ids out.
+
+`server/internal/db/todo_ownership.go` holds the one SQL query that decides, and the migration will reuse it. The
+evidence is judged in this order, and the first found is the reason:
+
+1. `special`: questions, outside decisions and concerns stay tasks.
+2. `existing`: what the task list and the personal page already treat as task work ("Which to-dos are tasks" above). A row
+   marked `personal` with such evidence is a task too.
+3. `extended`: another to-do depends on the row, a task table holds a record of it, it belongs to a project integration,
+   or it uses a column personal to-dos will not have. The personal page can edit these today, so the report counts them
+   apart.
+4. `none`: everything else is personal.
+
+A row is `blocked` only when it contradicts itself: a `kind` no release defines, or an appointment linked to a task.
+
+A to-do created for a conversation or a plan now stores `item_type` `task`. One created without either stays unset,
+because later work can still make it a task. That includes imports, recording action items and project integration
+to-dos: storing `task` on the last would move new ones from the personal list to the task list before the split.
+
+### One layer for the to-do table
+
+SQL that reads or writes the to-do table lives in `server/internal/db`, and new queries name the table with `todosTable`
+(`server/internal/db/todo_table.go`), so the storage split changes one layer. Other packages call functions of `db`. A
+read of many rows returns `pgx.Rows` when its caller does its own decoding. archguard's `TestTodosTableStaysInDB` fails on
+a query anywhere else in the server module except tests and the soak test's seed (`server/scripts/fleetsoak`).
+
 ## Task Workspace module
 
 Task Workspace serves people coordinating multiple Agent tasks. It starts off. During the Tasks Kernel experiment
@@ -2811,7 +2842,7 @@ something, and Accept all still skips such tasks (`active_work`), saying so. The
 (`POST …/asks/{ask}/answer`) is not one of these closes: its one action on a conclusion that says the work cannot be
 done comes after the review already closed the task, so its reply carries no `still_running` (#26342).
 
-A to-do it makes is the user's own (no `origin`), except a piece of a request it will hand out ("Requests in pieces") or a to-do it opens for a Lark topic ("Opening a to-do from a topic"): work for an agent still goes through `task_plan`. In a health conversation, anything that writes asks first (`confirmOutbound`, `health.md`). The generated CLAUDE.md tells the assistant to use `todo_create` when the user says to note a to-do or to remind them of something.
+A to-do it makes is the user's own (no `origin`), except a piece of a request it will hand out ("Requests in pieces") or a to-do it opens for a Lark topic ("Opening a to-do from a topic"): work for an agent still goes through `task_plan`. In a health conversation, anything that writes asks first (`outboundonce.Gate`, `health.md`). The generated CLAUDE.md tells the assistant to use `todo_create` when the user says to note a to-do or to remind them of something.
 
 The main conversation's snapshot includes every open to-do in a compact, bounded index (question to-dos the snapshot's question line shows are left to that line), including old and personal to-dos with no `origin`; it also gives the total and a `todo_list` entrance. This is visibility only: a personal to-do stays the user's own and is not automatically supervised or dispatched to an Agent. Questions created by `ask_user` keep their dedicated snapshot section.
 

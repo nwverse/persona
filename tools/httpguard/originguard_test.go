@@ -2,6 +2,9 @@ package httpguard
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -584,5 +587,871 @@ func TestExtensionsNoUnsafeOrigin(t *testing.T) {
 	}
 	for _, problem := range OriginGuardEvaluateBaseline(findings, baseline.Files) {
 		t.Error(problem)
+	}
+}
+
+// TestOriginGuardReviewRegressions pins the edge cases found in review:
+// boolean polarity, strict validator recognition, flow isolation and type
+// tracking.
+func TestOriginGuardReviewRegressions(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		kind OriginGuardKind
+		want int
+	}{
+		{
+			name: "OR branch with unrelated flag does not validate origin",
+			src: `package p
+import "net/http"
+func isAllowed(o string) bool { return true }
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	flag := true
+	if isAllowed(o) || flag {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "negated unrelated flag does not validate origin",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	ok := true
+	flag := true
+	if !ok && flag {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "both validators in AND validate the origin",
+			src: `package p
+import "net/http"
+func originAllowed(o string) bool { return true }
+func sameOrigin(o string) bool { return true }
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	if originAllowed(o) && sameOrigin(o) {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "both validators in OR validate the origin",
+			src: `package p
+import "net/http"
+func originAllowed(o string) bool { return true }
+func sameOrigin(o string) bool { return true }
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	if originAllowed(o) || sameOrigin(o) {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "generic checkAuth is not an origin validator",
+			src: `package p
+import "net/http"
+func checkAuth(r *http.Request) bool { return true }
+func h(w http.ResponseWriter, r *http.Request) {
+	if checkAuth(r) {
+		w.Header().Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
+	}
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "scheme prefix HasPrefix is not an origin allowlist",
+			src: `package p
+import ("net/http"; "strings")
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	if strings.HasPrefix(o, "https://") {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "equality to an arbitrary variable is not an allowlist",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	candidate := r.Header.Get("X-Allowed")
+	if o == candidate {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "exact origin literal equality is an allowlist",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	if o == "https://example.com" {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "validation inside a loop does not cover a later reflection",
+			src: `package p
+import "net/http"
+var allowed = map[string]bool{"https://example.com": true}
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	for i := 0; i < 1; i++ {
+		if allowed[o] {
+			break
+		}
+	}
+	w.Header().Set("Access-Control-Allow-Origin", o)
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "switch case allowlist validates its own body",
+			src: `package p
+import "net/http"
+var allowed = map[string]bool{"https://example.com": true}
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	switch {
+	case allowed[o]:
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	default:
+		_ = o
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "credentials index write with []string true is detected",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	w.Header()["Access-Control-Allow-Credentials"] = []string{"true"}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "request header writes are not response CORS findings",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	r.Header.Set("Access-Control-Allow-Origin", r.Header.Get("Origin"))
+}`,
+			want: 0,
+		},
+		{
+			name: "credentials in nested handler do not taint outer handler",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	_ = http.HandlerFunc(func(w2 http.ResponseWriter, r2 *http.Request) {
+		w2.Header().Set("Access-Control-Allow-Credentials", "true")
+		w2.Header().Set("Access-Control-Allow-Origin", "*")
+	})
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "var Upgrader with field assignment is tracked",
+			src: `package p
+import ("net/http"; "github.com/gorilla/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	var u websocket.Upgrader
+	u.CheckOrigin = func(*http.Request) bool { return true }
+}`,
+			kind: OriginGuardKindGorillaAlwaysAllow, want: 1,
+		},
+		{
+			name: "var AcceptOptions with field assignment is tracked",
+			src: `package p
+import ("net/http"; "github.com/coder/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	var opts websocket.AcceptOptions
+	opts.InsecureSkipVerify = true
+	_, _ = websocket.Accept(w, r, &opts)
+}`,
+			kind: OriginGuardKindWebSocketInsecure, want: 1,
+		},
+		{
+			name: "new(AcceptOptions) with field assignment is tracked",
+			src: `package p
+import ("net/http"; "github.com/coder/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	opts := new(websocket.AcceptOptions)
+	opts.InsecureSkipVerify = true
+	_, _ = websocket.Accept(w, r, opts)
+}`,
+			kind: OriginGuardKindWebSocketInsecure, want: 1,
+		},
+		{
+			name: "parenthesized return true is accepted",
+			src: `package p
+import ("net/http"; "github.com/gorilla/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	_ = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return (true) }}
+}`,
+			kind: OriginGuardKindGorillaAlwaysAllow, want: 1,
+		},
+		{
+			name: "constant boolean callback is accepted",
+			src: `package p
+import ("net/http"; "github.com/gorilla/websocket")
+const allowAll = true
+func f() bool { return allowAll }
+func h(w http.ResponseWriter, r *http.Request) {
+	_ = websocket.Upgrader{CheckOrigin: f}
+}`,
+			kind: OriginGuardKindGorillaAlwaysAllow, want: 1,
+		},
+		{
+			name: "shadowed true is not the predeclared true",
+			src: `package p
+import ("net/http"; "github.com/gorilla/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	_ = websocket.Upgrader{CheckOrigin: func(*http.Request) bool {
+		true := false
+		return true
+	}}
+}`,
+			want: 0,
+		},
+		{
+			name: "conditional boolean reassignment is not a constant true",
+			src: `package p
+import ("net/http"; "github.com/coder/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	skip := false
+	if true {
+		skip = true
+	}
+	opts := &websocket.AcceptOptions{}
+	opts.InsecureSkipVerify = skip
+	_, _ = websocket.Accept(w, r, opts)
+}`,
+			want: 0,
+		},
+		{
+			name: "linear constant boolean assignment is tracked",
+			src: `package p
+import ("net/http"; "github.com/coder/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	skip := true
+	opts := &websocket.AcceptOptions{}
+	opts.InsecureSkipVerify = skip
+	_, _ = websocket.Accept(w, r, opts)
+}`,
+			kind: OriginGuardKindWebSocketInsecure, want: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := originGuardScanSrc(t, tc.src)
+			if tc.want == 0 {
+				originGuardRequireNoFindings(t, findings)
+				return
+			}
+			originGuardRequireKindCount(t, findings, tc.kind, tc.want)
+		})
+	}
+}
+
+// TestOriginGuardRoundTwoRegressions covers the second review round: switch
+// reachability and OR-case key intersection, flow-sensitive credential and
+// wildcard tracking, non-static boolean reassignment and local constants.
+func TestOriginGuardRoundTwoRegressions(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		kind OriginGuardKind
+		want int
+	}{
+		{
+			name: "switch without default keeps unmatched path reachable",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	switch origin {
+	case "https://a.example":
+		return
+	case "https://b.example":
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "multi-expression case intersects keys validated by every expression",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request, other *http.Request) {
+	origin := r.Header.Get("Origin")
+	switch {
+	case origin == "https://a.example", other.Header.Get("Origin") == "https://b.example":
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+	}
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+		{
+			name: "multi-expression case validates a key shared by every expression",
+			src: `package p
+import "net/http"
+var allowedA = map[string]bool{"https://a.example": true}
+var allowedB = map[string]bool{"https://b.example": true}
+func h(w http.ResponseWriter, r *http.Request) {
+	o := r.Header.Get("Origin")
+	switch {
+	case allowedA[o], allowedB[o]:
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "wildcard written before credentials is detected",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Credentials", "true")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "credentials and wildcard in exclusive if else branches are not paired",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X") == "a" {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	} else {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "wildcard and credentials in exclusive if else branches are not paired",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X") == "a" {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	} else {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "non-static reassignment makes boolean unknown",
+			src: `package p
+import ("net/http"; "github.com/coder/websocket")
+func isDev() bool { return false }
+func h(w http.ResponseWriter, r *http.Request) {
+	skip := true
+	skip = isDev()
+	opts := &websocket.AcceptOptions{}
+	opts.InsecureSkipVerify = skip
+	_, _ = websocket.Accept(w, r, opts)
+}`,
+			want: 0,
+		},
+		{
+			name: "function-local const boolean callback is tracked",
+			src: `package p
+import ("net/http"; "github.com/gorilla/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	const allowAll = true
+	_ = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return allowAll }}
+}`,
+			kind: OriginGuardKindGorillaAlwaysAllow, want: 1,
+		},
+		{
+			name: "function-local mutable boolean is not treated as a constant callback",
+			src: `package p
+import ("net/http"; "github.com/gorilla/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	allowAll := true
+	_ = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return allowAll }}
+}`,
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := originGuardScanSrc(t, tc.src)
+			if tc.want == 0 {
+				originGuardRequireNoFindings(t, findings)
+				return
+			}
+			originGuardRequireKindCount(t, findings, tc.kind, tc.want)
+		})
+	}
+}
+
+// TestOriginGuardLoopbackNeedleBoundaries ensures a HasPrefix needle must end
+// at the host/port boundary, so a bare host prefix cannot match a lookalike
+// domain and a broad "127." prefix is rejected.
+func TestOriginGuardLoopbackNeedleBoundaries(t *testing.T) {
+	accepted := []string{
+		"http://localhost:3000",
+		"https://localhost:8443/path",
+		"127.0.0.1:8080",
+		"http://127.0.0.1:8080",
+		"https://127.0.0.1:8443",
+		"[::1]:8080",
+		"http://[::1]:8080",
+		"https://[::1]:8443",
+	}
+	for _, v := range accepted {
+		if !originGuardIsLoopbackNeedle(v) {
+			t.Errorf("expected %q to be accepted as a loopback prefix", v)
+		}
+	}
+	rejected := []string{
+		"http://localhost",
+		"http://localhost/",
+		"http://127.0.0.1",
+		"https://127.0.0.1",
+		"127.0.0.1",
+		"127.",
+		"http://[::1]",
+		"http://localhost.evil.com:8080",
+		"http://127.0.0.1.evil.com:8080",
+		"http://evil.com/",
+	}
+	for _, v := range rejected {
+		if originGuardIsLoopbackNeedle(v) {
+			t.Errorf("expected %q to be rejected as a loopback prefix", v)
+		}
+	}
+}
+
+// TestOriginGuardConstStringRepeatedReference ensures a constant object can be
+// referenced more than once in one expression without the shared cycle marker
+// making the second reference unresolved.
+func TestOriginGuardConstStringRepeatedReference(t *testing.T) {
+	src := `package p
+const base = "http://localhost:"
+const doubled = base + base
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "x.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	a := originGuardNewAnalyzer(fset, "x.go", file, nil)
+	var got string
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		vs, ok := n.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, name := range vs.Names {
+			if name.Name == "doubled" && i < len(vs.Values) {
+				v, ok := a.constString(vs.Values[i])
+				if !ok {
+					t.Fatalf("failed to resolve %s", name.Name)
+				}
+				got = v
+				found = true
+			}
+		}
+		return true
+	})
+	if !found {
+		t.Fatal("doubled constant not found")
+	}
+	if want := "http://localhost:http://localhost:"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// TestOriginGuardRoundThreeRegressions covers the third review round:
+// OR-merged credential/wildcard flags across branches, repeated callback
+// assignments and multi-return assignments to boolean variables.
+func TestOriginGuardRoundThreeRegressions(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		kind OriginGuardKind
+		want int
+	}{
+		{
+			name: "conditional credentials then unconditional wildcard is detected",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X") == "a" {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "conditional wildcard then unconditional credentials is detected",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X") == "a" {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+	w.Header().Set("Access-Control-Allow-Credentials", "true")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "same callback variable assigned twice is not a cycle",
+			src: `package p
+import ("net/http"; "github.com/gorilla/websocket")
+func h(w http.ResponseWriter, r *http.Request) {
+	allow := func(*http.Request) bool { return true }
+	cb := allow
+	cb = allow
+	_ = websocket.Upgrader{CheckOrigin: cb}
+}`,
+			kind: OriginGuardKindGorillaAlwaysAllow, want: 1,
+		},
+		{
+			name: "multi-return assignment makes an earlier boolean literal unknown",
+			src: `package p
+import ("net/http"; "github.com/coder/websocket")
+func getConfig() (error, bool) { return nil, false }
+func h(w http.ResponseWriter, r *http.Request) {
+	skip := true
+	var err error
+	err, skip = getConfig()
+	opts := &websocket.AcceptOptions{}
+	opts.InsecureSkipVerify = skip
+	_, _ = websocket.Accept(w, r, opts)
+}`,
+			want: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := originGuardScanSrc(t, tc.src)
+			if tc.want == 0 {
+				originGuardRequireNoFindings(t, findings)
+				return
+			}
+			originGuardRequireKindCount(t, findings, tc.kind, tc.want)
+		})
+	}
+}
+
+// TestOriginGuardRoundThreeSupplements covers the follow-up review points:
+// credential/wildcard flags escaping loops, typed/parameter/append allowlists
+// and strict rejection of ordinary call results.
+func TestOriginGuardRoundThreeSupplements(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		kind OriginGuardKind
+		want int
+	}{
+		{
+			name: "credentials inside for loop reach wildcard written after loop",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	for i := 0; i < 3; i++ {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "credentials inside range loop reach wildcard written after loop",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	for _, v := range []string{"a"} {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		_ = v
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "allowlist map parameter validates index access",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request, allowed map[string]bool) {
+	o := r.Header.Get("Origin")
+	if allowed[o] {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "allowlist slice parameter validates slices.Contains",
+			src: `package p
+import ("net/http"; "slices")
+func h(w http.ResponseWriter, r *http.Request, allowed []string) {
+	o := r.Header.Get("Origin")
+	if slices.Contains(allowed, o) {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "explicitly typed local map declaration is an allowlist",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	var allowed map[string]bool
+	o := r.Header.Get("Origin")
+	if allowed[o] {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "append-built slice is an allowlist",
+			src: `package p
+import ("net/http"; "slices")
+func h(w http.ResponseWriter, r *http.Request) {
+	allowed := append([]string{"https://example.com"}, "https://other.com")
+	o := r.Header.Get("Origin")
+	if slices.Contains(allowed, o) {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "ordinary call result is not an allowlist",
+			src: `package p
+import ("net/http"; "slices")
+func getList() []string { return nil }
+func h(w http.ResponseWriter, r *http.Request) {
+	allowed := getList()
+	o := r.Header.Get("Origin")
+	if slices.Contains(allowed, o) {
+		w.Header().Set("Access-Control-Allow-Origin", o)
+	}
+}`,
+			kind: OriginGuardKindCORSReflected, want: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := originGuardScanSrc(t, tc.src)
+			if tc.want == 0 {
+				originGuardRequireNoFindings(t, findings)
+				return
+			}
+			originGuardRequireKindCount(t, findings, tc.kind, tc.want)
+		})
+	}
+}
+
+// TestOriginGuardRoundFourRegressions covers terminating loop bodies and
+// mutually exclusive branch polarity when pairing credentials with a wildcard
+// origin written on a later branch.
+func TestOriginGuardRoundFourRegressions(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		kind OriginGuardKind
+		want int
+	}{
+		{
+			name: "for body always returns does not propagate credentials after loop",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	for i := 0; i < 3; i++ {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			want: 0,
+		},
+		{
+			name: "range body always returns does not propagate credentials after loop",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	for _, v := range []string{"a"} {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		_ = v
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			want: 0,
+		},
+		{
+			name: "break exits loop and keeps credentials reachable after loop",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	for i := 0; i < 3; i++ {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+		break
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "break inside conditional before return keeps credentials reachable",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	for {
+		if r.Header.Get("X") == "a" {
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			break
+		}
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "exclusive if else flags are not paired by a later opposite branch",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	cond := r.Header.Get("X") == "a"
+	if cond {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	} else {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+	if !cond {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+}`,
+			want: 0,
+		},
+		{
+			name: "conditional credentials still pair with unconditional wildcard",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	cond := r.Header.Get("X") == "a"
+	if cond {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "same polarity branch still pairs the earlier exclusive flag",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	cond := r.Header.Get("X") == "a"
+	if cond {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	} else {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+	if cond {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := originGuardScanSrc(t, tc.src)
+			if tc.want == 0 {
+				originGuardRequireNoFindings(t, findings)
+				return
+			}
+			originGuardRequireKindCount(t, findings, tc.kind, tc.want)
+		})
+	}
+}
+
+// TestOriginGuardRoundFiveRegressions covers guard relaxation on repeated
+// unconditional writes and invalidation when a condition variable is rebound.
+func TestOriginGuardRoundFiveRegressions(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		kind OriginGuardKind
+		want int
+	}{
+		{
+			name: "unconditional rewrite relaxes stale branch guard",
+			src: `package p
+import "net/http"
+func h(w http.ResponseWriter, r *http.Request) {
+	cond := r.Header.Get("X") == "a"
+	if cond {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
+	w.Header().Set("Access-Control-Allow-Credentials", "true")
+	if !cond {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+		{
+			name: "reassigned condition variable drops stale polarity guard",
+			src: `package p
+import "net/http"
+func other() bool { return false }
+func h(w http.ResponseWriter, r *http.Request) {
+	cond := r.Header.Get("X") == "a"
+	if cond {
+		w.Header().Set("Access-Control-Allow-Credentials", "true")
+	}
+	cond = other()
+	if !cond {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
+}`,
+			kind: OriginGuardKindCORSWildcardCreds, want: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings := originGuardScanSrc(t, tc.src)
+			if tc.want == 0 {
+				originGuardRequireNoFindings(t, findings)
+				return
+			}
+			originGuardRequireKindCount(t, findings, tc.kind, tc.want)
+		})
 	}
 }

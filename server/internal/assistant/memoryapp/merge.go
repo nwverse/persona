@@ -50,13 +50,14 @@ func CachedPool(entries []Entry, tagged bool, names []string, budget int, drops 
 func (m Merged) Generation() *uint64 { return m.generation }
 
 // WithPool never upgrades the trust of an untagged pool.
-func (m Merged) WithPool(pool Merged, generation uint64) Merged {
+func (m Merged) WithPool(scene Scene, pool Merged, generation uint64) Merged {
 	m.generation = &generation
 	if pool.entries == nil && pool.names == nil && pool.drops == nil && pool.standingBytes == 0 {
+		m.entries = scene.FilterEntries(m.entries)
 		return m
 	}
 	m.tagged = m.tagged && pool.tagged
-	m.entries = Combine(m.entries, pool.entries)
+	m.entries = scene.Combine(m.entries, pool.entries)
 	m.standingBytes = max(m.standingBytes, pool.standingBytes)
 	m.drops = MergeDrops(m.drops, pool.drops)
 	m.names = MergeIDs(m.names, pool.names)

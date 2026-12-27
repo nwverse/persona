@@ -34,7 +34,7 @@ func memoryExtensionTestBatch(pages []wire.MemoryEntriesResult) memoryExtensionB
 
 // assistantEntries converts parsed entries as the assembler's source boundary does.
 func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
-	return memoryapp.Scene{}.Entries(b.Entries, "")
+	return (memoryapp.Scene{}).WithCallerScene(wire.MemoryCallerSceneOwnerMain).Entries(b.Entries, "")
 }
 
 // Merge rules: failed source contributes nothing, untagged entries are unknown, duplicate ids keep the first.

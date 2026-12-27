@@ -62,7 +62,7 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 	if !slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool { return r.Err == nil && len(r.Pages) > 0 }) {
 		return pool
 	}
-	return MergeProviderReads(reads).WithPool(pool, gen)
+	return MergeProviderReads(reads).WithPool(scene, pool, gen)
 }
 
 // Automatic reads require complete results. Only a screened personal main turn may include owner-only entries.
