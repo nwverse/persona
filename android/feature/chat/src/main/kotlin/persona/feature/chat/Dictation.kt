@@ -23,9 +23,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.HubDictation
+import persona.core.moduleapi.AudioBroker
 
 /** The selected hub's dictation; null without a hub (the demo). The App's shell provides it. */
 val LocalHubDictation = compositionLocalOf<HubDictation?> { null }
+
+/** The app's audio broker, for the microphone the hub listens through; null in tests and previews. */
+val LocalDictationAudio = compositionLocalOf<AudioBroker?> { null }
 
 /**
  * Both writing fields let the hub transcribe when its owner set that up, and otherwise use the phone's speech service.
@@ -95,6 +99,7 @@ private fun rememberDictationSession(
     val failed by rememberUpdatedState(onError)
     // Which of the two is decided as a recording starts; one that runs stays where it is.
     val currentHub by rememberUpdatedState(hub)
+    val audio by rememberUpdatedState(LocalDictationAudio.current)
     val scope = rememberCoroutineScope()
     var answer by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -105,7 +110,7 @@ private fun rememberDictationSession(
     val session = remember(context, intent, onDevice) {
         val phone: ((DictationSession.Listener) -> DictationSession.Input)? =
             if (inApp) { listener -> platformInput(context, onDevice, intent, listener) } else null
-        DictationSession(scope, open = { openDictation(currentHub, { PhoneMicrophone(context) }, scope, it, phone) },
+        DictationSession(scope, open = { openDictation(currentHub, { PhoneMicrophone(audio) }, scope, it, phone) },
             hasPermission = { context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED },
             askPermission = { reply -> answer = reply; permission.launch(Manifest.permission.RECORD_AUDIO) },
             keep = { heard(it) }, error = { denied -> failed(resources.getString(if (denied) R.string.chat_dictation_permission else R.string.chat_dictation_stopped)) })

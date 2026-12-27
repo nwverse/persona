@@ -1,15 +1,14 @@
 package persona.feature.chat
 
 import android.annotation.SuppressLint
-import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import kotlin.concurrent.thread
 import persona.core.contracts.api.HubDictation
+import persona.core.moduleapi.AudioBroker
+import persona.core.moduleapi.AudioGrant
+import persona.core.moduleapi.AudioUse
 
 /** The microphone for dictation the hub transcribes; the phone's recognizer opens its own. */
 internal interface DictationMicrophone {
@@ -21,19 +20,15 @@ internal interface DictationMicrophone {
     fun stop()
 }
 
-internal class PhoneMicrophone(context: Context) : DictationMicrophone {
-    private val audio = context.getSystemService(AudioManager::class.java)
+internal class PhoneMicrophone(private val audio: AudioBroker?) : DictationMicrophone {
     @Volatile private var stopped = false
 
     override fun start(onAudio: (ByteArray) -> Unit, onEnd: (broken: Boolean) -> Unit) {
+        // Music and videos pause while the microphone is on, as they do for the phone's recognizer.
+        val grant = audio?.forDictation()
         val _ = thread(name = "dictation-microphone") {
-            // Music and videos pause while the microphone is on, as they do for the phone's recognizer.
-            val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).setAudioAttributes(
-                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
-            ).build()
-            val _ = runCatching { audio?.requestAudioFocus(focus) }
             val worked = runCatching { record(onAudio) }.getOrDefault(false)
-            val _ = runCatching { audio?.abandonAudioFocusRequest(focus) }
+            grant?.release()
             onEnd(!worked)
         }
     }
@@ -65,3 +60,15 @@ internal class PhoneMicrophone(context: Context) : DictationMicrophone {
         }
     }
 }
+
+/**
+ * The audio while someone dictates, unless a call, a voice conversation or a meeting recording has it. An equal use
+ * takes the audio from the one before it, and dictating a line must not end a meeting's recording. They share the
+ * microphone then, as they do with the phone's recognizer.
+ */
+internal fun AudioBroker.forDictation(): AudioGrant? {
+    val taken = held?.let { (owner, use) -> owner != DictationOwner && use.outranks(AudioUse.Playback) } == true
+    return if (taken) null else request(DictationOwner, AudioUse.Recording, onLost = {})
+}
+
+private const val DictationOwner = "dictation"

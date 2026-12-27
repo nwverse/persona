@@ -9,6 +9,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.api.HubDictation
+import persona.core.moduleapi.AudioBroker
+import persona.core.moduleapi.AudioUse
 
 class HubDictationInputTest {
     private class FakeHub : HubDictation {
@@ -153,5 +155,20 @@ class HubDictationInputTest {
         val alone = setup(recognizer = false)
         alone.session.tap(); alone.hub.listener.sentence("kept"); alone.hub.listener.failed(); alone.microphone.end(false); runCurrent()
         assertEquals(listOf("kept"), alone.saved); assertEquals(listOf(false), alone.errors)
+    }
+
+    @Test fun dictationPausesPlaybackButNeverTakesTheAudioFromAMeetingOrACall() {
+        val broker = AudioBroker.withoutSystem()
+        var lost = 0
+        val _ = broker.request("player", AudioUse.Playback) { lost++ }
+        val grant = broker.forDictation()
+        assertNotNull(grant); assertEquals(1, lost)
+        grant!!.release(); assertNull(broker.held)
+        for (use in listOf(AudioUse.Recording, AudioUse.Conversation, AudioUse.Call)) {
+            val other = broker.request("module", use) { lost++ }
+            assertNull(broker.forDictation()); assertEquals("module" to use, broker.held)
+            other!!.release()
+        }
+        assertEquals(1, lost)
     }
 }

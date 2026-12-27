@@ -162,6 +162,7 @@ class MainActivity : ComponentActivity() {
                 persona.feature.chat.LocalOpeningMessageSource provides ::conversationOpeningSource,
                 persona.feature.chat.LocalReviewApi provides reviewApi,
                 persona.feature.chat.LocalHubDictation provides hubDictation,
+                persona.feature.chat.LocalDictationAudio provides shell.audioFocus,
                 persona.core.designsystem.LocalLarkFeatures provides lark,
                 persona.core.designsystem.LocalMailAccess provides mail,
                 persona.core.designsystem.LocalHubFeatures provides features,
