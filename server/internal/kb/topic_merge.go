@@ -49,6 +49,11 @@ func (e *Engine) RefreshTopics(ctx context.Context, max int) int {
 		return 0
 	}
 	now := e.now()
+	e.pointYearsOnce.Do(func() {
+		if _, err := e.RepairPointYears(now, false); err != nil {
+			e.logf("repairing point years: %v", err)
+		}
+	})
 	pace := e.pacing()
 	var dirty []*Topic
 	for _, t := range e.Store.Topics() {

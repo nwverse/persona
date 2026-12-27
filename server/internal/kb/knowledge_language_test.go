@@ -108,6 +108,11 @@ func TestKnowledgeLocaleOnlyChangesNewPrompts(t *testing.T) {
 		return files
 	}
 	e.Model = knowledgeReplyModel{reply: `{}`, call: func(_, _ string) { t.Fatal("locale change scheduled a model call") }}
+	// The point year repair is a one-time clean-up of a store: its first run writes the store's marker file, which is
+	// not a locale change. Run it once before the snapshot so the marker is already there.
+	if _, err := e.RepairPointYears(time.Now(), false); err != nil {
+		t.Fatal(err)
+	}
 	before := snapshot()
 	for _, lang := range []i18n.Lang{i18n.En, i18n.Ja, i18n.ZhHans} {
 		language = lang
