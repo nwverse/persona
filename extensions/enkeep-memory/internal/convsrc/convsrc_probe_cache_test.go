@@ -22,15 +22,17 @@ type fakeConvPipeFrame struct {
 	Method string          `json:"method,omitempty"`
 	Params json.RawMessage `json:"params,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
+	Error  *ext.Error      `json:"error,omitempty"`
 }
 
 type fakeConvHubState struct {
-	mu          sync.Mutex
-	convs       []map[string]any
-	msgsByID    map[string][]wire.AssistantMessage
-	msgCalls    map[string]int
-	lastUntil   map[string]string
-	listCallCnt atomic.Int32
+	mu            sync.Mutex
+	convs         []map[string]any
+	failListPage2 bool
+	msgsByID      map[string][]wire.AssistantMessage
+	msgCalls      map[string]int
+	lastUntil     map[string]string
+	listCallCnt   atomic.Int32
 }
 
 func startFakeConvHub(t *testing.T, st *fakeConvHubState) *ext.Hub {
@@ -76,8 +78,15 @@ func startFakeConvHub(t *testing.T, st *fakeConvHubState) *ext.Hub {
 			var res any
 			switch f.Method {
 			case "assistant.conversations":
-				st.listCallCnt.Add(1)
-				res = map[string]any{"items": st.convs}
+				n := st.listCallCnt.Add(1)
+				if st.failListPage2 && n == 1 {
+					res = map[string]any{"items": st.convs, "next_offset": 1}
+				} else if st.failListPage2 && n >= 2 {
+					send(fakeConvPipeFrame{ID: f.ID, Error: &ext.Error{Code: "internal", Message: "page 2 failed"}})
+					continue
+				} else {
+					res = map[string]any{"items": st.convs}
+				}
 			case "assistant.messages":
 				var p wire.AssistantMessagesParams
 				_ = json.Unmarshal(f.Params, &p)
@@ -412,9 +421,13 @@ func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
 		hub := startFakeConvHub(t, st)
 		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
 
-		// Source ceiling expires during the first spawned probe (s-slow).
+		// Source ceiling expires during the first spawned probe (s-slow), AFTER the list finished.
 		var probeSlowOnce atomic.Bool
+		var capLogs []string
 		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
+			Logf: func(format string, args ...any) {
+				capLogs = append(capLogs, fmt.Sprintf(format, args...))
+			},
 			RunSource: func(c context.Context, _ string, _ bool, fn func(context.Context) error) error {
 				sctx, cancel := context.WithTimeout(c, 80*time.Millisecond)
 				defer cancel()
@@ -435,6 +448,9 @@ func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
 		entries, err := src.Recent(ctx, dayStart, time.Time{})
 		if err != nil {
 			t.Fatalf("Recent failed when source cap hit mid-probe: %v", err)
+		}
+		if strings.Contains(strings.Join(capLogs, "\n"), "incomplete=true") {
+			t.Fatalf("source cap after full list must NOT log incomplete=true:\n%s", strings.Join(capLogs, "\n"))
 		}
 		// All 4 conversations from this page must be kept (u-direct + 3 unverified spawned).
 		if len(entries) != 4 {
@@ -459,6 +475,37 @@ func TestSpawnedConversationProbeErrorHandling(t *testing.T) {
 		}
 		if _, err := src.Day(freshCtx, Prefix+"s-tail-bot", "2026-12-23"); err != kbsrc.ErrNotFound {
 			t.Fatalf("Day(s-tail-bot) expected ErrNotFound, got %v", err)
+		}
+	})
+
+	t.Run("list page 2 failure logs incomplete=true and preserves page 1 conversations", func(t *testing.T) {
+		st := &fakeConvHubState{
+			failListPage2: true,
+			convs: []map[string]any{
+				{"id": "p1-a", "title": "Page 1 A", "updated": dayStart.Add(time.Hour), "origin": "user"},
+				{"id": "p1-b", "title": "Page 1 B", "updated": dayStart.Add(2 * time.Hour), "origin": "user"},
+			},
+		}
+		hub := startFakeConvHub(t, st)
+		src := With(noopKBSource{}, Hub{H: hub}, time.UTC)
+
+		var logs []string
+		ctx := kbsrc.WithObservedUntil(kbsrc.WithReadHooks(context.Background(), kbsrc.ReadHooks{
+			Logf: func(format string, args ...any) {
+				logs = append(logs, fmt.Sprintf(format, args...))
+			},
+		}), dayEnd)
+
+		entries, err := src.Recent(ctx, dayStart, time.Time{})
+		if err != nil {
+			t.Fatalf("Recent must not fail the day when conversation list page 2 fails, got %v", err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("expected both page-1 conversations preserved, got %+v", entries)
+		}
+		joined := strings.Join(logs, "\n")
+		if !strings.Contains(joined, "source=assistant.conversations ") || !strings.Contains(joined, "incomplete=true") {
+			t.Fatalf("expected source=assistant.conversations ... incomplete=true in logs, got:\n%s", joined)
 		}
 	})
 }

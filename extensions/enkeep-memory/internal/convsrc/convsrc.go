@@ -91,7 +91,11 @@ func (s *Source) logf(format string, args ...any) {
 }
 
 func (s *Source) entry(c Conversation) wire.KBEntry {
-	return wire.KBEntry{Kind: "chats", ID: Prefix + c.ID, Name: s.name(c), Updated: c.Updated, Source: "persona", Extra: "assistant"}
+	extra := "assistant"
+	if c.unverified {
+		extra = "assistant:unverified"
+	}
+	return wire.KBEntry{Kind: "chats", ID: Prefix + c.ID, Name: s.name(c), Updated: c.Updated, Source: "persona", Extra: extra}
 }
 
 func (s *Source) name(c Conversation) string {
@@ -196,7 +200,11 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 		cs, pages, cerr := kbsrc.RunSource(ctx, "assistant.conversations", false, func(c context.Context) ([]Conversation, error) {
 			return s.R.Conversations(c, since, until)
 		})
-		kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs", len(cs), pages, time.Since(t0).Seconds())
+		if errors.Is(cerr, errListIncomplete) {
+			kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs incomplete=true", len(cs), pages, time.Since(t0).Seconds())
+		} else {
+			kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs", len(cs), pages, time.Since(t0).Seconds())
+		}
 		if cerr != nil {
 			if errors.Is(cerr, ErrAway) || kbsrc.IsYieldError(cerr) {
 				return out, cerr

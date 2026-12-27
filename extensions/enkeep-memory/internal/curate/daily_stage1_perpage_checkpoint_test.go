@@ -227,7 +227,10 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 					hangPage := srv.convHangPage
 					srv.mu.Unlock()
 					if msgPages > 1 {
-						page := p.Offset + 1
+						page := 1
+						if p.AfterSeq != nil {
+							page = *p.AfterSeq + 1
+						}
 						if hangPage == page {
 							select {
 							case <-srv.release:
@@ -248,7 +251,7 @@ func startPagedKBHub(t *testing.T, srv *pagedKBServer) *ext.Hub {
 						if page == 1 {
 							items = all
 						}
-						out.Result, _ = json.Marshal(wire.AssistantMessagesResult{Messages: items, NextOffset: next})
+						out.Result, _ = json.Marshal(wire.AssistantMessagesResult{Messages: items, NextSeq: next})
 					} else {
 						var sinceT, untilT time.Time
 						if p.Since != "" {
@@ -547,8 +550,7 @@ func TestPeopleListSingleReadPerDayDegradesOnTimeoutAndPropagatesPauseBeforeUnit
 //   - stage1-sources.json is removed once Stage 1 completes.
 func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) {
 	const day = "2026-12-23"
-	dayStart, _ := time.ParseInLocation("2006-12-23", day, time.UTC)
-	dayStart = time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	dayStart := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 
 	var (
 		todoListCnt atomic.Int32
@@ -848,5 +850,212 @@ func TestStage1SourceCheckpointInvalidation(t *testing.T) {
 				t.Fatalf("expected invalidated stage1-sources.json removed on %s, stat err=%v", tc.name, err)
 			}
 		})
+	}
+
+	// Corrupt checkpoint file is discarded and removed so sources are re-read cleanly.
+	t.Run("corrupt checkpoint discarded and re-read", func(t *testing.T) {
+		dir := t.TempDir()
+		cp, err := openDailyCheckpoint(dir, day, false, time.Now, func(string, ...any) {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ckptPath := filepath.Join(cp.dir, dailyStage1Sources)
+		if err := os.WriteFile(ckptPath, []byte("{corrupt json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sc := cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset)
+		var got map[string]bool
+		if sc.load("assistant.conversations.probe", &got) {
+			t.Fatalf("corrupt checkpoint must not load")
+		}
+		if _, err := os.Stat(ckptPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("corrupt stage1-sources.json must be removed, stat err=%v", err)
+		}
+	})
+
+	// Dry-run pass must never write stage1-sources.json.
+	t.Run("dry-run does not write checkpoint", func(t *testing.T) {
+		dir := t.TempDir()
+		srv := &pagedKBServer{
+			convs: []map[string]any{
+				{"id": "s1", "title": "Dry Sup", "updated": dayStart.Add(time.Hour), "origin": "spawned"},
+			},
+			convMsgs: map[string][]wire.AssistantMessage{
+				"s1": {{Seq: 1, At: dayStart.Add(time.Hour), Role: wire.AssistantRoleUser, Text: "Dry run message."}},
+			},
+		}
+		hub := startPagedKBHub(t, srv)
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cs := convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC)
+		c := &Curator{
+			St:                          st,
+			Src:                         cs,
+			Loc:                         time.UTC,
+			Stage1ReadTimeout:           500 * time.Millisecond,
+			Stage1OptionalSourceTimeout: 2 * time.Second,
+			Logf:                        func(string, ...any) {},
+		}
+		cp, err := openDailyCheckpoint(dir, day, false, c.now, c.logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := withDryRunContext(withStage1SourceCache(
+			withStage1ReadBudget(context.Background(), day, c.Stage1ReadTimeout),
+			cp.openStage1Sources(dayStart, dayEnd, schema.DailyPrompt, schema.Ruleset),
+		))
+		if _, _, _, err := c.unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx, day, nil); err != nil {
+			t.Fatalf("dry-run read failed: %v", err)
+		}
+		ckptPath := filepath.Join(cp.dir, dailyStage1Sources)
+		if _, err := os.Stat(ckptPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dry-run must not write stage1-sources.json, stat err=%v", err)
+		}
+	})
+
+	// Private recording marked private after checkpoint is saved is filtered out on retry.
+	t.Run("recording marked private after checkpoint is not read on retry", func(t *testing.T) {
+		dir := t.TempDir()
+		srv := &pagedKBServer{
+			recentEntries: []wire.KBEntry{
+				{Kind: "recordings", ID: "rec-1", Name: "Morning Sync", Updated: dayStart.Add(time.Hour)},
+			},
+			details: map[string]wire.KBDetail{
+				"recordings/rec-1": {
+					Kind:    "recordings",
+					ID:      "rec-1",
+					Meta:    json.RawMessage(`{"id":"rec-1","name":"Morning Sync","started_at":"2026-12-23T01:00:00Z"}`),
+					Summary: "01:00 Alex: Public notes.",
+				},
+			},
+			convs: []map[string]any{
+				{"id": "s1", "title": "Sup", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
+			},
+			convMsgs: map[string][]wire.AssistantMessage{
+				"s1": {{Seq: 1, At: dayStart.Add(2 * time.Hour), Role: wire.AssistantRoleUser, Text: "Check agenda."}},
+			},
+		}
+		srv.failProjects.Store(true)
+		makeC := func() (*Curator, *aggCaptureModel) {
+			st, err := store.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hub := startPagedKBHub(t, srv)
+			cs := convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC)
+			cm := &aggCaptureModel{}
+			return &Curator{
+				St:                          st,
+				Src:                         cs,
+				Model:                       cm,
+				Cfg:                         Defaults(),
+				Loc:                         time.UTC,
+				Now:                         func() time.Time { return dayStart.Add(12 * time.Hour) },
+				Stage1ReadTimeout:           150 * time.Millisecond,
+				Stage1OptionalSourceTimeout: 2 * time.Second,
+				Logf:                        func(string, ...any) {},
+			}, cm
+		}
+		c1, _ := makeC()
+		if _, err := c1.RunDaily(context.Background(), day, false); !errors.Is(err, ErrDailyStage1ReadTimeout) {
+			t.Fatalf("attempt 1 expected timeout at projects, got %v", err)
+		}
+		// Mark rec-1 private before retry.
+		srv.failProjects.Store(false)
+		srv.mu.Lock()
+		srv.details["recordings/rec-1"] = wire.KBDetail{
+			Kind:    "recordings",
+			ID:      "rec-1",
+			Meta:    json.RawMessage(`{"id":"rec-1","name":"Morning Sync","private":true,"started_at":"2026-12-23T01:00:00Z"}`),
+			Summary: "01:00 Alex: Secret private notes.",
+		}
+		srv.mu.Unlock()
+
+		c2, cm2 := makeC()
+		if _, err := c2.RunDaily(context.Background(), day, false); err != nil {
+			t.Fatalf("retry RunDaily failed: %v", err)
+		}
+		cm2.mu.Lock()
+		defer cm2.mu.Unlock()
+		for _, r := range cm2.requests {
+			if strings.Contains(r.User, "Secret private notes.") || strings.Contains(r.User, "rec-1") {
+				t.Fatalf("private recording leaked on retry: %s", r.User)
+			}
+		}
+	})
+}
+
+// TestStage1UnverifiedConversationsAllTimeoutStillCompletesDay verifies that when
+// 4 unverified conversations all time out in Day() (including end-of-S1 retry),
+// they do not trigger the 3-consecutive-unit-timeout abort: the day completes,
+// other units remain intact, and the log records unverified_skipped=4.
+func TestStage1UnverifiedConversationsAllTimeoutStillCompletesDay(t *testing.T) {
+	const day = "2026-12-23"
+	dayStart := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+
+	srv := &pagedKBServer{
+		recentEntries: []wire.KBEntry{
+			{Kind: "chats", ID: "dm-ok", Name: "Healthy Chat", Updated: dayStart.Add(time.Hour)},
+		},
+		details: map[string]wire.KBDetail{
+			"chats/dm-ok": {Kind: "chats", ID: "dm-ok", Meta: json.RawMessage(`{"id":"dm-ok","name":"Healthy Chat","kind":"dm","mine":true}`)},
+		},
+		dayMsgs: map[string][]wire.KBDayMessage{
+			"dm-ok": {{N: 1, Text: "09:00 Alex: Healthy chat unit stays intact."}},
+		},
+		convs: []map[string]any{
+			{"id": "u1", "title": "Unverified 1", "updated": dayStart.Add(1 * time.Hour), "origin": "spawned"},
+			{"id": "u2", "title": "Unverified 2", "updated": dayStart.Add(2 * time.Hour), "origin": "spawned"},
+			{"id": "u3", "title": "Unverified 3", "updated": dayStart.Add(3 * time.Hour), "origin": "spawned"},
+			{"id": "u4", "title": "Unverified 4", "updated": dayStart.Add(4 * time.Hour), "origin": "spawned"},
+		},
+		convMsgPages: 2,
+		convHangPage: 1, // every probe and every Day() call for u1..u4 hangs and times out
+	}
+	hub := startPagedKBHub(t, srv)
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logMu sync.Mutex
+	var logs []string
+	cs := convsrc.With(kbsrc.Hub{H: hub}, convsrc.Hub{H: hub}, time.UTC)
+	cm := &aggCaptureModel{}
+	c := &Curator{
+		St:                          st,
+		Src:                         cs,
+		Model:                       cm,
+		Cfg:                         Defaults(),
+		Loc:                         time.UTC,
+		Now:                         func() time.Time { return dayStart.Add(12 * time.Hour) },
+		Stage1ReadTimeout:           60 * time.Millisecond,
+		Stage1OptionalSourceTimeout: 2 * time.Second,
+		Logf: func(format string, args ...any) {
+			logMu.Lock()
+			logs = append(logs, fmt.Sprintf(format, args...))
+			logMu.Unlock()
+		},
+	}
+
+	if _, err := c.RunDaily(context.Background(), day, false); err != nil {
+		t.Fatalf("RunDaily should complete when 4 unverified conversations time out, got %v", err)
+	}
+	cm.mu.Lock()
+	var blob strings.Builder
+	for _, r := range cm.requests {
+		blob.WriteString(r.User)
+		blob.WriteByte('\n')
+	}
+	cm.mu.Unlock()
+	if !strings.Contains(blob.String(), "Healthy chat unit stays intact.") {
+		t.Fatalf("expected healthy chat unit in model inputs, got:\n%s", blob.String())
+	}
+	logMu.Lock()
+	joined := strings.Join(logs, "\n")
+	logMu.Unlock()
+	if !strings.Contains(joined, "unverified_skipped=4") {
+		t.Fatalf("expected unverified_skipped=4 in logs, got:\n%s", joined)
 	}
 }

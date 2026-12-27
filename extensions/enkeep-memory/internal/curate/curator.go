@@ -852,6 +852,7 @@ type stage1TimeoutItem struct {
 	fp         string
 	rec        *docObsRecord
 	isExtraRec bool
+	unverified bool
 }
 
 type stage1TimeoutState struct {
@@ -992,6 +993,11 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			if resolutions != nil && len(*resolutions) > resLen {
 				*resolutions = (*resolutions)[:resLen]
 			}
+			if kind == "chats" && e.Extra == "assistant:unverified" {
+				tracker.resolveUnit(unitRef)
+				tstate.items = append(tstate.items, stage1TimeoutItem{kind: kind, entry: e, unverified: true})
+				continue
+			}
 			if pickup && rec == nil {
 				pickupsReserved++
 			}
@@ -1031,6 +1037,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	if len(tstate.items) > 0 {
 		c.logf("daily %s stage S1 retrying %d timed-out unit(s)", day, len(tstate.items))
 		stillTimedOut := 0
+		unverifiedSkipped := 0
 		retryConsecutive := 0
 		for _, item := range tstate.items {
 			if err := yieldStep(ctx); err != nil {
@@ -1062,6 +1069,11 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 				if resolutions != nil && len(*resolutions) > resLen {
 					*resolutions = (*resolutions)[:resLen]
 				}
+				if item.unverified {
+					tracker.resolveUnit(unitRef)
+					unverifiedSkipped++
+					continue
+				}
 				stillTimedOut++
 				retryConsecutive++
 				if retryConsecutive >= stage1MaxConsecutiveTimeouts {
@@ -1069,7 +1081,9 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 				}
 				continue
 			}
-			retryConsecutive = 0
+			if !item.unverified {
+				retryConsecutive = 0
+			}
 			tracker.resolveUnit(unitRef)
 			if item.pickup && item.rec == nil && pickupsReserved > 0 {
 				pickupsReserved--
@@ -1093,6 +1107,9 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			} else {
 				foldUnit(item.kind, item.pickup, item.fp, item.rec, u, ok)
 			}
+		}
+		if unverifiedSkipped > 0 {
+			c.logf("daily %s stage1 read: source=assistant.conversations unverified_skipped=%d", day, unverifiedSkipped)
 		}
 		if stillTimedOut > 0 {
 			return nil, refusedSkipped, fmt.Errorf("%w: daily %s stage-1 read timed out on %d unit(s) after retry (initial_timeouts=%d)",

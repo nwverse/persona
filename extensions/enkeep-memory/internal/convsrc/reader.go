@@ -47,6 +47,9 @@ var ErrNoAccess = errors.New("no access to the assistant's conversations")
 // ErrAway: the assistant (its manager or its computer) is not connected now; try again on the next run.
 var ErrAway = errors.New("the assistant is away")
 
+// errListIncomplete marks a partial assistant.conversations listing where later pages were not fetched.
+var errListIncomplete = errors.New("conversation list incomplete")
+
 // ErrReadRefused: the hub explicitly refused reading a single conversation's messages (for example,
 // bad_request for a non-root physical segment of a logical conversation, forbidden/permission_denied,
 // refused, conversation_deleted, or not_found). Aliases kbsrc.ErrReadRefused so callers can match either.
@@ -228,7 +231,11 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 		})
 		listDur += time.Since(tList)
 		if err != nil {
-			return out, mapErr(err)
+			merr := mapErr(err)
+			if errors.Is(merr, ErrAway) || kbsrc.IsYieldError(err) || (ctx.Err() != nil && !errors.Is(err, context.DeadlineExceeded)) {
+				return out, merr
+			}
+			return out, fmt.Errorf("%w: %w", errListIncomplete, merr)
 		}
 		for _, c := range r.Items {
 			if c.Updated.Before(since) {
@@ -309,15 +316,14 @@ func (h Hub) Conversations(ctx context.Context, since, until time.Time) ([]Conve
 			}
 			out = append(out, conv)
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		lastPage := r.NextOffset == nil || *r.NextOffset <= p.Offset
+		if lastPage || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			kbsrc.Logf(ctx, "source=assistant.conversations.detail list_elapsed=%.2fs probe_elapsed=%.2fs",
 				listDur.Seconds(), probeDur.Seconds())
+			if !lastPage {
+				return out, fmt.Errorf("%w: %w", errListIncomplete, ctx.Err())
+			}
 			return out, ctx.Err()
-		}
-		if r.NextOffset == nil || *r.NextOffset <= p.Offset {
-			kbsrc.Logf(ctx, "source=assistant.conversations.detail list_elapsed=%.2fs probe_elapsed=%.2fs",
-				listDur.Seconds(), probeDur.Seconds())
-			return out, nil
 		}
 		p.Offset = *r.NextOffset
 	}
