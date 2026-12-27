@@ -8,6 +8,7 @@ import { splitInlineTrailer } from "./inline-mentions";
 import { t } from "../i18n";
 import { errorSignature, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
 import { foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
+import { roundLocked, type RoundLocks } from "./background-fold";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
@@ -1798,6 +1799,8 @@ export interface ChatLinesOptions {
   confirmingEmpty?: boolean;
   /** Active pending approval/decision/plan IDs so live cards stay fail-visible while settled approval rounds collapse. */
   activePending?: ActivePendingSignals;
+  /** Rounds the hub locked outside every background group (`timeline_entries`); absent from an older hub. */
+  roundLocks?: RoundLocks;
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
@@ -2017,6 +2020,9 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     }
     const hasUnresolvedTool = detachMain && (opts.needsYou === true || opts.live === true || opts.statusUnknown === true) &&
       round.ordered.some((i) => i.kind === "tool_use" && (!i.tool_use_id || !pairedByUseId.has(i.id)));
+    // The hub's verdict on the round wins over the rules below, whichever fold setting is on (#45094). Activity moved to
+    // Notifications keeps its own rule: it also takes away replies the hub locks as the owner's.
+    const locked = !detachMain && roundLocked(round.ordered, opts.roundLocks);
     const waitingOnOwner = hasUnresolvedTool ||
       opts.needsYou === true && (round.waiting === true || round.ordered.at(-1) === tailItem || round.ordered.at(-1) === source);
     let disposition = supervisionDisposition(round.ordered, roundResults, round.live || waitingOnOwner, effectiveFullFold, opts.activePending, detachMain);
@@ -2064,7 +2070,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     const quietReaction = reactionWake && !round.live && !round.absorbed && !roundCut &&
       silentReactionFinish(round.ordered, roundResults, roundAmbiguous, opts.activePending) >= 0;
     const quietBackground = effectiveFullFold && !answersOwner && !(detachMain && round.absorbed) && disposition !== "user";
-    if ((quietReaction || quietBackground) && !terminalError && !round.ownerVisible && !waitingOnOwner && !needsAttention) {
+    if ((quietReaction || quietBackground) && !locked && !terminalError && !round.ownerVisible && !waitingOnOwner && !needsAttention) {
       // Only a paired, unpromoted receipt can fold a reaction wake.
       const fold = quietReaction ? "notice" : backgroundFoldCategory(
         { items: round.ordered, source: round.source, results: roundResults, ambiguous: roundAmbiguous, active: opts.activePending },
@@ -2083,7 +2089,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     // The `foldRoutineRelayReplies` token is the stable identity of this visibility gate in the
     // Core UI host guard. The user-facing switch was retired into the default background fold in
     // #35466; ChatView no longer passes it, and the projector defaults it to the converged behavior.
-    if (round.ownerVisible || answersOwner || disposition === "user" || !triage && !round.live && hasBackgroundReply(round.ordered, disposition === "silent" || opts.foldRoutineRelayReplies === true && relay, attentionReply)) {
+    if (round.ownerVisible || locked || answersOwner || disposition === "user" || !triage && !round.live && hasBackgroundReply(round.ordered, disposition === "silent" || opts.foldRoutineRelayReplies === true && relay, attentionReply)) {
       if (opts.main && !round.ownerVisible && (disposition === "user" || effectiveFullFold)) {
         for (const line of round.lines) {
           const user = line.kind === "segment" ? line.seg.user : undefined;
