@@ -1293,7 +1293,23 @@ python3 scripts/heavy_slot.py status    # every kind's slots, who holds them and
   2, 2, 3, 3). `PERSONA_HEAVY_SLOTS_<KIND>=<n>` sets one kind's count (`PERSONA_HEAVY_SLOTS_GO=1`; `0` is no limit).
   `PERSONA_HEAVY_SLOTS_TOTAL=<n>` also limits all kinds together (default `0`, no limit). A build then takes a slot of
   its kind and one of the total, both or neither; a kind without a limit of its own still counts towards the total.
-- **This machine's defaults**: `config.json` in the slot directory holds the same settings for callers whose `PERSONA_*`
+- **By load instead of a count** (`PERSONA_HEAVY_SLOTS_LOAD=1`, off by default): `go` and `web` commands start when the
+  machine has room, however many run. They share one queue, and only its first call looks at the machine. It starts
+  when:
+  - available memory is at least `PERSONA_HEAVY_SLOTS_LOAD_MEMORY` GiB (default a quarter of the machine's memory);
+  - the last heavy build still running started at least 20 seconds ago. A Go test compiles first and takes its memory
+    after that, so a shorter gap would let several in before the first one shows;
+  - the CPU, measured over two seconds from `/proc/stat`, is at most `PERSONA_HEAVY_SLOTS_LOAD_CPU` percent busy
+    (default 75). The load average is not used: it lags by a minute.
+
+  With no heavy build running only the memory counts, so other programs keeping the CPU busy cannot hold up every test.
+  The waiting line ends in the reason (`…, up to 45m): CPU 91% busy, over the 75% ceiling`), and `status` shows the
+  readings and limits. Nothing that runs is paused or ended, so a test that grows later can still pass a limit.
+  `PERSONA_HEAVY_SLOTS_GO`, `_WEB` and `_TOTAL` do not apply to these calls; `xcode` and `gradle` keep their counts, and
+  `PERSONA_HEAVY_SLOTS=0` still turns everything off. A worktree whose script is older, or a caller without the setting,
+  goes by its count on top of what runs by load, so set the variables where every shell and Agent on the machine gets
+  them. Without `/proc` (macOS) the counts apply.
+- **This machine's defaults**: `config.json` in the slot directory holds the counts for callers whose `PERSONA_*`
   variables were stripped on the way. Every field is optional, and a variable that is set wins. A file that is not valid
   stops the helper with exit 125.
 
