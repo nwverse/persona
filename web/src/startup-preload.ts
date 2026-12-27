@@ -837,7 +837,20 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // a few first-screen bytes while upstream changes move the baseline. Set the
 // ceiling to measured branch ja plus the recent 250 B runner margin:
 // 494,650 -> 492,984. Accounting only; the counting rule is unchanged.
-export const FIRST_SCREEN_BUDGET = 492_984;
+// #34740: move non-first-screen UI off app-first and drop their 11 now-surplus
+// startup i18n entries (chat-actionrow, chat-subagentcard.*,
+// lib-workflows.collapse_run/expand_run): ActionRow, WorkflowCallCard and
+// TaskCardGroup behind WorkGroup's collapsed summary (preloaded on header intent),
+// CardReplyNote switching PathText to PathTextOnDemand (keeping PathLinks off the
+// first screen), AssistantSwitcher lazy-loading DisconnectHost on Disconnect click,
+// TodosSplitGate delegating to lazy TodosSplitGateBody, and pure-marking
+// workspace-tabs-placements fallbacks so WorktreeActionsHost drops them.
+// Paired clean Linux Node v24.18.0 production builds at main 9a3e2f3c628 measure:
+//   - main:   en 490,950 B, ja 492,782 B, zh-Hans 491,547 B
+//   - branch: en 483,444 B, ja 485,242 B, zh-Hans 484,049 B (-7,540 B ja)
+// Restore FIRST_SCREEN_BUDGET to 488,583 B (492,984 -> 488,583, -4,401 B), leaving
+// 3,341 B of headroom above FIRST_SCREEN_LOW_ROOM (3,000 B).
+export const FIRST_SCREEN_BUDGET = 488_583;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;
