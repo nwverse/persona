@@ -296,9 +296,9 @@ function QueuePanelBody({
   const queuedCount = shown.filter((r) => (r.i >= 0 || r.queued) && !sentNow.has(r.id)).length;
   const summaryCount = queuedCount + relayedRows.length;
   const postingRow = waiting.find((p) => p.posting);
-  const feedback = useMessageFeedback(session.machine_id, session.session_id, postingRow?.id ?? "");
-  const pendingLabel = !postingRow ? t("chat-segmentview.processing") :
-    (getSendFeedback ? getSendFeedback(postingRow.id) : feedback) === "unknown" ? t("chat-queuepanel.unconfirmed") : t("chat-segmentview.sending");
+  const pendingLabel = !postingRow ? t("chat-segmentview.processing") : getSendFeedback
+    ? postingLabel(getSendFeedback(postingRow.id))
+    : <DefaultPostingLabel mid={session.machine_id} sid={session.session_id} id={postingRow.id} />;
   const folds = shown.length > FOLD_OVER;
   const visible = folds && !expanded ? shown.slice(0, FOLDED_ROWS) : shown;
   const current = useRef(ownRows);
@@ -1190,6 +1190,14 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, 
       )}
     </span>
   );
+}
+
+function postingLabel(feedback: SendFeedback | undefined) {
+  return feedback === "unknown" ? t("chat-queuepanel.unconfirmed") : t("chat-segmentview.sending");
+}
+
+function DefaultPostingLabel({ mid, sid, id }: { mid: string; sid: string; id: string }) {
+  return postingLabel(useMessageFeedback(mid, sid, id));
 }
 
 function QueueSendStatus(props: {
