@@ -14,10 +14,12 @@ import (
 
 // failedStartTodo is what these tests read of a to-do from GET /api/v1/todos/{id}.
 type failedStartTodo struct {
-	DoneAt      *time.Time `json:"done_at"`
-	DoneBy      string     `json:"done_by"`
-	StartError  string     `json:"start_error"`
-	ReopenedAt  *time.Time `json:"reopened_at"`
+	DoneAt     *time.Time `json:"done_at"`
+	DoneBy     string     `json:"done_by"`
+	StartError string     `json:"start_error"`
+	ReopenedAt *time.Time `json:"reopened_at"`
+	// CancelledAt marks a cancellation on the API, whose done_by reads review for it as for an acceptance (todos.go, #24264).
+	CancelledAt *time.Time `json:"cancelled_at"`
 	Supervision *struct {
 		State    string   `json:"state"`
 		DoneWhen []string `json:"done_when"`
@@ -122,7 +124,7 @@ func TestReviewedFailedStartAndLateAgentWork(t *testing.T) {
 		reviewFailedStart(t, s, map[string]any{"verdict": "accepted", "note": "accept the recorded outcome",
 			"checks": completeChecks(readFailedStart(t, s))})
 		got := readFailedStart(t, s)
-		if got.StartError != "" || got.DoneBy != db.DoneByReview || got.DoneAt == nil {
+		if got.StartError != "" || got.DoneBy != db.DoneByReview || got.CancelledAt != nil || got.DoneAt == nil {
 			t.Fatalf("accepted failed start = %+v", got)
 		}
 		lateAgentTurn(t, s, hub, proto.StatusDone, "a receipt from the old turn")
@@ -154,7 +156,7 @@ func TestReviewedFailedStartAndLateAgentWork(t *testing.T) {
 			t.Fatalf("the new turn did not wait for review: %+v", got)
 		}
 		reviewFailedStart(t, s, map[string]any{"verdict": "accepted", "note": "accept the new turn", "checks": completeChecks(got)})
-		if got = readFailedStart(t, s); got.DoneAt == nil || got.DoneBy != db.DoneByReview || got.StartError != "" {
+		if got = readFailedStart(t, s); got.DoneAt == nil || got.DoneBy != db.DoneByReview || got.CancelledAt != nil || got.StartError != "" {
 			t.Fatalf("the second acceptance did not close the task: %+v", got)
 		}
 	})
@@ -163,11 +165,11 @@ func TestReviewedFailedStartAndLateAgentWork(t *testing.T) {
 		s, hub := newReviewedFailedStart(t)
 		reviewFailedStart(t, s, map[string]any{"verdict": "cancelled", "note": "no more work"})
 		got := readFailedStart(t, s)
-		if got.StartError != "" || got.DoneBy != db.DoneByCancelled || got.DoneAt == nil {
+		if got.StartError != "" || got.CancelledAt == nil || got.DoneAt == nil {
 			t.Fatalf("cancelled failed start = %+v", got)
 		}
 		lateAgentTurn(t, s, hub, proto.StatusWorking, "")
-		if got = readFailedStart(t, s); got.DoneAt == nil || got.DoneBy != db.DoneByCancelled || got.ReopenedAt != nil {
+		if got = readFailedStart(t, s); got.DoneAt == nil || got.CancelledAt == nil || got.ReopenedAt != nil {
 			t.Fatalf("a late turn reopened the cancelled task: %+v", got)
 		}
 	})
