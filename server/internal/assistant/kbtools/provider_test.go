@@ -18,7 +18,9 @@ import (
 func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 	pool := memoryapp.CachedPool([]memoryapp.Entry{{}}, false, []string{"pool"}, 4096, map[string]int{"old": 2}, nil)
 	r := &kbtoolstest.SceneReader{Scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
-	read := func() memoryapp.Merged { return kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}, true, pool) }
+	read := func() memoryapp.Merged {
+		return kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithCallerScene(wire.MemoryCallerSceneOwnerMain), true, pool)
+	}
 	if b := read(); b.Tagged() || b.Budget() != 4096 || !slices.Equal(b.Names(), pool.Names()) || b.Drops()["old"] != 2 || len(b.Entries()) != len(pool.Entries()) {
 		t.Fatal(b)
 	}
