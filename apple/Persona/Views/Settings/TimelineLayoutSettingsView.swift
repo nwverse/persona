@@ -165,14 +165,12 @@ struct TimelineLayoutEntryRow: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: Theme.Space.s)
                 ThemedIcon(Theme.Icon.disclosure)
-                    .font(Theme.Font.caption)
+                    .font(Theme.Font.captionStrong)
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
             }
-            .tapTargetHeight()
             .contentShape(.rect)
         }
-        .buttonStyle(.plain)
         .accessibilityIdentifier("conversation-layout-timeline")
     }
 
