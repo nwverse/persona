@@ -42,14 +42,14 @@ const todoOwnershipSQL = `WITH evidence(todo_id, rank, reason) AS (
 		(16, 'prerequisite', cardinality(t.after_ids) > 0),
 		(17, 'waiting', t.waiting_kind <> ''),
 
-		(60, 'start_error', t.start_error <> ''),
-		(61, 'execution_state', t.execution_state <> 'idle' OR t.run_epoch <> 0),
-		(62, 'responsible', t.responsible IS NOT NULL),
-		(63, 'chat_thread', t.thread IS NOT NULL),
-		(64, 'accepted_prerequisites', t.require_accepted_after),
-		(65, 'split_from', t.split_from <> ''),
-		(66, 'merged_into', t.merged_into <> ''),
-		(67, 'covered_by', t.covered_by <> '')
+		(70, 'start_error', t.start_error <> ''),
+		(71, 'execution_state', t.execution_state <> 'idle' OR t.run_epoch <> 0),
+		(72, 'responsible', t.responsible IS NOT NULL),
+		(73, 'chat_thread', t.thread IS NOT NULL),
+		(74, 'accepted_prerequisites', t.require_accepted_after),
+		(75, 'split_from', t.split_from <> ''),
+		(76, 'merged_into', t.merged_into <> ''),
+		(77, 'covered_by', t.covered_by <> '')
 	) AS field(rank, reason, found)
 	WHERE field.found
 
@@ -100,6 +100,8 @@ const todoOwnershipSQL = `WITH evidence(todo_id, rank, reason) AS (
 	UNION SELECT todo_id, 56, 'dispatch_wait' FROM dispatch_wait_records
 	UNION SELECT root_todo_id, 57, 'workflow_budget' FROM workflow_budgets
 	UNION SELECT parent_todo_id, 58, 'checkpoint_fork' FROM checkpoint_forks
+	UNION SELECT task_id, 59, 'workspace_progress' FROM task_workspace_tasks
+	UNION SELECT task_id, 60, 'owner_words' FROM task_workspace_utterances
 ), judged AS (
 	SELECT t.id, COALESCE(t.item_type, '') AS item_type, e.rank, COALESCE(e.reasons, '{}') AS reasons,
 		CASE

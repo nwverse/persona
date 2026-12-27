@@ -22,10 +22,11 @@ func TestTodoOwnershipCoversTheSchema(t *testing.T) {
 		waiting_on execution_ask_id execution_wait_actor execution_can_wait execution_wait_source execution_wait_ref execution_wake execution_wake_at`)
 
 	// These name a to-do without a foreign key and drive no execution of it: logs, records kept beside one that is judged
-	// (dispatch_wait_wake_outbox, project_todo_*), and notes of the conversation or workspace that mention it.
+	// (dispatch_wait_wake_outbox, project_todo_*), and notes of a conversation or a direction that mention it. A table
+	// whose rows are read or pruned by whether the task exists is no mention: the split would lose them.
 	mentions := strings.Fields(`agent_placements assistant_custody interactions model_routing supervision_triage todo_instance_events
 		dispatch_wait_wake_outbox project_todo_adopt_evidence project_todo_followups project_todo_mappings project_todo_projections
-		assistant_conversation_topics overview_outline_nodes task_workspace_tasks task_workspace_utterances todo_source_keys`)
+		assistant_conversation_topics overview_outline_nodes todo_source_keys`)
 
 	d := TodoInventoryReader(t, "")
 	var tables, columns, named []string

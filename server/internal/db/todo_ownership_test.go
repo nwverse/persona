@@ -94,6 +94,10 @@ var extendedOwnership = []ownershipCase{
 	{rows: `INSERT INTO workflow_budgets (workflow_id, root_todo_id, scope_kind) VALUES ('todo:{id}', '{id}', 'todo_tree')`, evidence: "workflow_budget"},
 	{rows: `INSERT INTO checkpoint_forks (id, machine_id, source_session_id, source_turn, candidate_session_id, state, parent_todo_id, record, updated_at)
 		VALUES ('{id}', 'box', '{id}', 1, '{id}/fork', 'active', '{id}', '{}', 'epoch')`, evidence: "checkpoint_fork"},
+	{rows: `INSERT INTO task_workspace_tasks (task_id, progress_summary, progress_state, progress_at) VALUES ('{id}', 'Half done', 'working', 'epoch')`, evidence: "workspace_progress"},
+	{rows: `WITH line AS (INSERT INTO owner_utterances (at, channel, machine_id, session_id, item_id, text, source)
+			VALUES ('epoch', 'persona', 'box', '{id}', '{id}', 'Do it', 'owner_app') RETURNING id)
+		INSERT INTO task_workspace_utterances (utterance_id, task_id, attached_by, at) SELECT id, '{id}', 'owner', 'epoch' FROM line`, evidence: "owner_words"},
 	{rows: setTodo(`start_error = 'offline'`), evidence: "start_error"},
 	{rows: setTodo(`execution_state = 'queued'`), evidence: "execution_state"},
 	{rows: setTodo(`run_epoch = 1`), evidence: "execution_state"},
