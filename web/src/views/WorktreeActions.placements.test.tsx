@@ -101,6 +101,11 @@ afterEach(() => {
 
 describe("core/agents.worktree-actions projection and menu host", () => {
   it("offers project groups only on an opted-in writable Orca worktree", async () => {
+    for (const size of ["regular", "compact"] as const) {
+      const legacy = projectWorktreeActions(undefined, size);
+      expect(legacy.visibleOrder).toHaveLength(10);
+      expect(legacy.visibleOrder).not.toContain(WORKTREE_PROJECT_GROUPS);
+    }
     const anchor = document.createElement("button");
     host.append(anchor);
     const registry = new Map();
