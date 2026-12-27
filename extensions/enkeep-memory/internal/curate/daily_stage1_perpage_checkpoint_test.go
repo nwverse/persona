@@ -717,28 +717,47 @@ func TestStage1SourceCheckpointEndToEndRunDailyReuseAndExactMatch(t *testing.T) 
 	todoDetCnt.Store(0)
 
 	c2, retryModel := makeCurator(retryDir, srv)
+	var (
+		s1HookFired   bool
+		s1ConvListCnt int32
+		s1TodoListCnt int32
+		s1TodoDetCnt  int32
+		s1DropCalls   int
+		s1KeepCalls   int
+	)
+	c2.DailyStageHook = func(stage string) {
+		if stage == DailyStageS1 {
+			s1HookFired = true
+			s1ConvListCnt = srv.convListCalls.Load()
+			s1TodoListCnt = todoListCnt.Load()
+			s1TodoDetCnt = todoDetCnt.Load()
+			srv.mu.Lock()
+			s1DropCalls = srv.convMsgCalls["spawn-drop"]
+			s1KeepCalls = srv.convMsgCalls["spawn-keep"]
+			srv.mu.Unlock()
+		}
+	}
 	if _, err := c2.RunDaily(context.Background(), day, false); err != nil {
 		t.Fatalf("retry RunDaily failed: %v", err)
 	}
-	if got := srv.convListCalls.Load(); got != 1 {
-		t.Fatalf("expected 1 conversation list call on retry, got %d", got)
+	if !s1HookFired {
+		t.Fatalf("expected DailyStageS1 hook to fire during retry")
 	}
-	if got := todoListCnt.Load(); got != 1 {
-		t.Fatalf("expected 1 todo list call on retry, got %d", got)
+	if s1ConvListCnt != 1 {
+		t.Fatalf("expected 1 conversation list call in Stage 1 on retry, got %d", s1ConvListCnt)
 	}
-	if got := todoDetCnt.Load(); got != 0 {
-		t.Fatalf("expected 0 todo detail calls on retry, got %d", got)
+	if s1TodoListCnt != 1 {
+		t.Fatalf("expected 1 todo list call in Stage 1 on retry, got %d", s1TodoListCnt)
 	}
-	srv.mu.Lock()
-	dropCalls := srv.convMsgCalls["spawn-drop"]
-	keepCalls := srv.convMsgCalls["spawn-keep"]
-	srv.mu.Unlock()
-	if dropCalls != 0 {
-		t.Fatalf("expected 0 probe calls for excluded spawn-drop on retry, got %d", dropCalls)
+	if s1TodoDetCnt != 0 {
+		t.Fatalf("expected 0 todo detail calls in Stage 1 on retry, got %d", s1TodoDetCnt)
 	}
-	if keepCalls != 1 {
+	if s1DropCalls != 0 {
+		t.Fatalf("expected 0 probe calls for excluded spawn-drop on retry, got %d", s1DropCalls)
+	}
+	if s1KeepCalls != 1 {
 		// 0 probe calls + 1 Day() read call for spawn-keep.
-		t.Fatalf("expected 1 total message call for spawn-keep (0 probe + 1 Day), got %d", keepCalls)
+		t.Fatalf("expected 1 total message call for spawn-keep (0 probe + 1 Day), got %d", s1KeepCalls)
 	}
 
 	retryUsers := collectDigestUsers(retryModel)
