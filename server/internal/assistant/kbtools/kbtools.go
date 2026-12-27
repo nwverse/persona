@@ -106,7 +106,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if scoped && len(skips) == 0 {
 			skips = []func(string) bool{kb.PrivateProfileLine}
 		}
-		searchCtx, cancelSearch := context.WithTimeout(ctx, kbSearchBudget)
+		searchCtx := kb.WithSearchBudget(ctx, kbSearchBudget)
 		var (
 			out           string
 			total         int
@@ -119,8 +119,8 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			stopCause     string
 		)
 		// Discard an in-flight result if deletion changed the source set.
-		// Rebuild it under the new fence within the original search budget.
-		for {
+		// Retry once under the new fence. Each admission starts a fresh scan budget.
+		for attempt := 0; ; attempt++ {
 			switch {
 			case scoped:
 				out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageScopedContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, scrubText, skips...)
@@ -129,12 +129,11 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			default:
 				out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, skips...)
 			}
-			if !errors.Is(err, memorypurge.ErrRevoked) || searchCtx.Err() != nil {
+			if attempt != 0 || !errors.Is(err, memorypurge.ErrRevoked) || searchCtx.Err() != nil {
 				break
 			}
 		}
 		parentErr := ctx.Err()
-		cancelSearch()
 		if err != nil {
 			if parentErr == nil && errors.Is(err, context.DeadlineExceeded) {
 				return "", errors.New(i18n.T(c.host.Lang(ctx), "assistant-kb_tools.search_queue_timeout"))

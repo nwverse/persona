@@ -574,9 +574,9 @@ func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string,
 		stats.redactForVisibility()
 	}
 	ctx = contextWithSearchStats(ctx, stats)
-	release, err := e.beginSearch(ctx)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(stats, 0, 0, reason, cause)
 		return nil, reason, cause, err
 	}
@@ -745,9 +745,9 @@ func (e *Engine) SearchKindFilteredContextOutcome(ctx context.Context, query, ki
 		stats.redactForVisibility()
 	}
 	ctx = contextWithSearchStats(ctx, stats)
-	release, err := e.beginSearch(ctx)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		reason, cause = classifySearchAdmission(err)
+		reason, cause = classifySearchAdmission(ctx, err)
 		e.logSlowSearch(stats, 0, 0, reason, cause)
 		return nil, reason, cause, err
 	}
