@@ -177,7 +177,7 @@ func (a *InboxAgent) queueNote(n inboxNote) {
 
 // keepToldOthers removes delivered non-deferred notes in order while preserving all deferred notes,
 // concurrent duplicate arrivals, and queues whose length changed (e.g. deferred drops or head trims).
-func (a *InboxAgent) keepToldOthers(delivered []inboxNote) {
+func keepToldOthers(a *InboxAgent, delivered []inboxNote) {
 	a.Pending = taskapp.KeepUndeliveredNotes(a.Pending, delivered, func(n inboxNote) bool { return n.Deferred })
 }
 
@@ -206,7 +206,8 @@ func (b *inboxBook) detachLost(it *InboxItem, sid string, requeue, crossEngine b
 	}
 	a.Lost = inboxreconcile.AppendLostSession(a.Lost, sid)
 	a.MachineID, a.SessionID, a.WakeSlot = "", "", false
-	a.deliveryFails, a.deliveryAfter, a.TurnRetries = 0, time.Time{}, 0
+	a.TurnRetries = 0
+	a.ClearDeliveryBackoff()
 	if it.Handling != nil {
 		it.Handling.MachineID, it.Handling.SessionID = "", ""
 	}
@@ -375,7 +376,8 @@ func (b *inboxBook) releaseInboxAgent(it *InboxItem, state, reason string, now t
 		a.Pending, a.Wake, a.Back, a.RetryAfter, a.DebounceUntil = nil, false, "", nil, time.Time{}
 		a.DeferredAt, a.WakeSlot = nil, false
 		a.AutoAgentNotify = nil
-		a.deliveryFails, a.deliveryAfter, a.RecoveryAttempts, a.TurnRetries = 0, time.Time{}, 0, 0
+		a.RecoveryAttempts, a.TurnRetries = 0, 0
+		a.ClearDeliveryBackoff()
 	}
 	b.settle(w)
 	return w
@@ -431,8 +433,8 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			continue
 		}
 		unstartedLooking := inboxreconcile.IsUnstartedLooking(it.open(), it.Handling != nil && it.Handling.State == HandlingLooking,
-			it.Agent.SessionID, it.Agent.Of, it.Last, it.Agent.StartedAt != nil, it.Agent.Wake, it.Agent.hasReadyPending(), it.Agent.savingRetry)
-		queuedStart := it.Agent.State == AgentQueued && it.Agent.SessionID == "" && it.open() && !it.Agent.savingRetry
+			it.Agent.SessionID, it.Agent.Of, it.Last, it.Agent.StartedAt != nil, it.Agent.Wake, it.Agent.hasReadyPending(), it.Agent.SavingRetry())
+		queuedStart := it.Agent.State == AgentQueued && it.Agent.SessionID == "" && it.open() && !it.Agent.SavingRetry()
 		if (queuedStart || unstartedLooking) && (len(only) == 0 || slices.Contains(only, inboxMove{it.ID, it.Last})) {
 			compiledPending := unstartedLooking && replyPolicyCompiledPendingLocked(it, policy)
 			unstartedIneligible := unstartedLooking && !inboxreconcile.ReopenLookingEligible(it.Source, it.Kind,
@@ -476,7 +478,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		if ref, ok := byEvent[it.ID]; ok && !it.Agent.lost(ref.SessionID) { // the event's conversation is there: go on in it
 			w := beginWrite(it)
 			it.Agent.MachineID, it.Agent.SessionID, it.Agent.Wake, it.Agent.StartedAt = ref.MachineID, ref.SessionID, true, &now
-			it.Agent.deliveryFails, it.Agent.deliveryAfter = 0, time.Time{}
+			it.Agent.ClearDeliveryBackoff()
 			b.setHandling(it, HandlingLooking, "", now)
 			b.settle(w)
 			adopted = append(adopted, w)
@@ -492,7 +494,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		}
 		previousState, previousStarted, previousAttempts := it.Agent.State, it.Agent.StartedAt, it.Agent.Attempts
 		previousRetry, previousTurn := it.Agent.RetryAfter, it.Agent.ProcessingTurn
-		it.timing.Released(it.Last)
+		it.Timing().Released(it.Last)
 		it.Agent.State, it.Agent.StartedAt, it.Agent.Attempts, it.Agent.RetryAfter, it.Agent.DebounceUntil = AgentRunning, &now, it.Agent.Attempts+1, nil, time.Time{}
 		b.listMemo.forget(it.ID) // saved once the start returns: listed as running meanwhile (inbox_list_memo.go)
 		turn := rand.Text()
@@ -558,7 +560,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			default:
 				// Rebuild from live state immediately before the outward call, including the carried-note cursor and
 				// policy scope captured in the prompt.
-				timing = j.it.timing.Begin(j.it.Last, j.it.ArrivedOf, j.it.ArrivedAt, j.turn, j.it.SuggestSeq)
+				timing = j.it.Timing().Begin(j.it.Last, j.it.ArrivedOf, j.it.ArrivedAt, j.turn, j.it.SuggestSeq)
 				promptAgent := b.inboxAgentForIn(j.it, owner, linked[a.TodoID], larkDefault, loc, language)
 				promptAgent.ResponseTier = string(j.it.ResponseTier)
 				promptAgent.ReplyPolicy = replyPolicyItemApplies(jobCfg.ReplyPolicy, j.it)
@@ -576,7 +578,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 						})
 				}
 				turn := j.turn
-				a.turnDraftSeq, a.turnDraftSeqKnown, a.turnDraftSeqFor = turnDraftSeq, turnDraftSeqErr == nil, turn
+				a.BeginTurnDraft(turn, turnDraftSeq, turnDraftSeqErr == nil)
 				j.todoID, j.prevSugSeq = a.TodoID, j.it.SuggestSeq
 				j.chainAgents = collectInboxChainAgents(j.it)
 				j.chat = b.kbChatOf(j.it)
@@ -585,7 +587,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				if allowKBContext {
 					j.richSnap = b.richContextSnapshotLocked(j.it, j.chat)
 				}
-				j.carried = a.told
+				j.carried = a.NotesTold()
 				j.contentVersion = replyPolicyContentVersion(j.it)
 				j.prompt = inboxreconcile.ProcessingPrompt(turn, promptAgent, inboxProcessingSource())
 				ready = true
@@ -666,9 +668,10 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			} else {
 				a.State, a.MachineID, a.SessionID, a.ToneCard = AgentRunning, machineID, sessionID, style.Tone // its first message's card
 				s.tonecards().Spoke(sessionID, style.Tone)
-				a.deliveryFails, a.deliveryAfter, a.TurnRetries = 0, time.Time{}, 0
+				a.TurnRetries = 0
+				a.ClearDeliveryBackoff()
 				// The first message carried the notes pending when it was made; those told since still go.
-				a.Pending = inboxreconcile.KeepToldSince(a.Pending, a.told, j.carried)
+				a.Pending = inboxreconcile.KeepToldSince(a.Pending, a.NotesTold(), j.carried)
 				tellNow = a.hasReadyPending()
 				if !tellNow {
 					a.Wake = false
@@ -681,7 +684,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			}
 		} else if !j.it.open() && b.items[j.it.ID] == j.it {
 			lateClosed = err == nil && sessionID != "" && !reused
-			if current && a.SessionID == "" && a.State == AgentRunning && a.told == j.carried && j.it.SuggestSeq == j.prevSugSeq {
+			if current && a.SessionID == "" && a.State == AgentRunning && a.NotesTold() == j.carried && j.it.SuggestSeq == j.prevSugSeq {
 				j.it.retireTurn(false)
 			}
 		} else {
@@ -963,7 +966,7 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 			continue
 		}
 		a, h := it.Agent, it.Handling
-		if a.savingRetry || now.Before(a.DebounceUntil) {
+		if a.SavingRetry() || now.Before(a.DebounceUntil) {
 			continue
 		}
 		inspect, requeue := inboxreconcile.ClassifyTurn(a.DeferredAt != nil, h != nil && h.State == HandlingAgent,
@@ -982,7 +985,7 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 	b.mu.Unlock()
 	for _, it := range running {
 		b.mu.Lock()
-		if it.Agent == nil || it.Agent.savingRetry || !it.open() {
+		if it.Agent == nil || it.Agent.SavingRetry() || !it.open() {
 			b.mu.Unlock()
 			continue
 		}
@@ -1052,7 +1055,7 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 		}
 		b.mu.Lock()
 		// A wake queued during the session read can keep the same session and handling state; only settle the turn we read.
-		if b.items[it.ID] == it && it.open() && it.Agent != nil && !it.Agent.savingRetry &&
+		if b.items[it.ID] == it && it.open() && it.Agent != nil && !it.Agent.SavingRetry() &&
 			it.Agent.MachineID == a.MachineID && it.Agent.SessionID == a.SessionID && it.Agent.ProcessingTurn == a.ProcessingTurn &&
 			(it.Handling == nil || it.Handling.State == state) &&
 			a.Back == it.Agent.Back && sameTime(a.StartedAt, it.Agent.StartedAt) && !inboxDeferredAgentStop(it) &&
@@ -1061,10 +1064,11 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 			if detachGone {
 				b.detachLost(it, a.SessionID, true, false, now)
 			} else if next, retryAt, ok := inboxreconcile.TurnRetryDecision(it.Agent.TurnRetries, now); retryTurn && ok {
-				it.Agent.TurnRetries, it.Agent.deliveryFails, it.Agent.deliveryAfter = next, 0, time.Time{}
+				it.Agent.TurnRetries = next
+				it.Agent.ClearDeliveryBackoff()
 				b.tell(it, inboxNote{Name: prompts.NoteContinue}, true, now)
 				if retryAt != nil {
-					it.Agent.deliveryAfter = *retryAt
+					it.Agent.HoldDelivery(*retryAt)
 				}
 			} else if it.Suggestion != nil { // new messages left its suggestion standing: it still holds
 				it.Agent.TurnRetries = 0
@@ -1278,7 +1282,7 @@ func (s *Service) retryInboxHandling(ctx context.Context, id string) (InboxItem,
 	}
 	failed := it.Handling != nil && it.Handling.State == HandlingFailed ||
 		it.Handling == nil && it.Agent != nil && it.Agent.State == AgentFailed
-	if !it.open() || !failed || currentSuggestion(it) != nil || (it.Agent != nil && it.Agent.savingRetry) {
+	if !it.open() || !failed || currentSuggestion(it) != nil || (it.Agent != nil && it.Agent.SavingRetry()) {
 		out := it.listed()
 		b.mu.Unlock()
 		return out, http.StatusConflict, "inbox_retry_stale", i18n.ErrEnglish("inbox-errors.retry_stale")
@@ -1321,7 +1325,8 @@ func (s *Service) retryInboxHandling(ctx context.Context, id string) (InboxItem,
 	a.Back, a.Wake, a.DeferredAt, a.WakeSlot = "", false, nil, false
 	a.Attempts, a.RetryAfter, a.DebounceUntil, a.StartedAt, a.DraftedAt, a.RecoveryAttempts, a.TurnRetries = 0, nil, time.Time{}, &now, nil, 0, 0
 	a.Lost = inboxreconcile.TrimLostSessions(a.Lost)
-	a.deliveryFails, a.deliveryAfter, a.savingRetry = 0, time.Time{}, true
+	a.ClearDeliveryBackoff()
+	a.HoldForRetry()
 	it.Agent = a
 	// Of advances when escalation queues source messages. The pending notes above already carry those messages.
 	if a.SessionID != "" && a.Of != it.Last && it.Context != "" {
@@ -1345,7 +1350,7 @@ func (s *Service) retryInboxHandling(ctx context.Context, id string) (InboxItem,
 
 	failedWrites := s.saveWrites(ctx, []*inboxWrite{w}, "its handling retry")
 	b.mu.Lock()
-	a.savingRetry = false
+	a.RetrySettled()
 	out := it.listed()
 	b.mu.Unlock()
 	if failedWrites[id] {
@@ -1427,7 +1432,7 @@ func (s *Service) recordInboxAgentStops(ctx context.Context, sess proto.Session)
 	for _, it := range b.items {
 		linked, duplicate := inboxAgentStopDuplicate(it, sess)
 		a := it.Agent
-		if !it.open() || !linked || a != nil && a.savingRetry {
+		if !it.open() || !linked || a != nil && a.SavingRetry() {
 			continue
 		}
 		latest := inboxLatestAgentLink(it)

@@ -507,8 +507,7 @@ func (s *Service) classifyInboxReplyPolicyItem(ctx context.Context, input any, i
 	version, text, truncated := replyPolicyContentVersion(it), it.Context, replyPolicyContextTruncated(it)
 	// A slower earlier model response must not overwrite a newer classification of the same content. The serial is
 	// process-local concurrency evidence; the durable category/content/revision snapshot remains the restart fence.
-	it.replyClassifySerial++
-	serial := it.replyClassifySerial
+	serial := it.BeginReplyClassification()
 	b.mu.Unlock()
 	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
 	if visibilityErr == nil && !allowed {
@@ -526,7 +525,7 @@ func (s *Service) classifyInboxReplyPolicyItem(ctx context.Context, input any, i
 		category = "unknown"
 	}
 	b.mu.Lock()
-	if !it.open() || replyPolicyContentVersion(it) != version || it.replyClassifySerial != serial {
+	if !it.open() || replyPolicyContentVersion(it) != version || !it.IsNewestClassification(serial) {
 		b.mu.Unlock()
 		return nil
 	}
@@ -1021,10 +1020,10 @@ func (b *inboxBook) needsReplyPolicyQueueCheckLocked(it *InboxItem, policy reply
 	}
 	a := it.Agent
 	// Already queued without a session: must be classified before startInboxAgents decides whether to start or release.
-	if a != nil && a.State == AgentQueued && a.SessionID == "" && !a.savingRetry {
+	if a != nil && a.State == AgentQueued && a.SessionID == "" && !a.SavingRetry() {
 		return true
 	}
-	if a != nil && (a.Of == it.Last && !a.InterruptedByDisable || a.savingRetry) {
+	if a != nil && (a.Of == it.Last && !a.InterruptedByDisable || a.SavingRetry()) {
 		return false
 	}
 	twin := b.policyTwin(it)

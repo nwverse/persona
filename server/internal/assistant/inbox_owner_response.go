@@ -57,7 +57,7 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 	}
 	b.noteOwnerChatActive(open, r.At, now)
 	canceledDebounce := false
-	if a := open.Agent; a != nil && a.SessionID == "" && !a.DebounceUntil.IsZero() && !a.savingRetry {
+	if a := open.Agent; a != nil && a.SessionID == "" && !a.DebounceUntil.IsZero() && !a.SavingRetry() {
 		b.roundWrite(open)
 		a.Pending, a.Wake, a.Back, a.RetryAfter, a.DebounceUntil, a.DeferredAt, a.WakeSlot = nil, false, "", nil, time.Time{}, nil, false
 		b.setHandling(open, HandlingDone, "", now)
@@ -73,7 +73,7 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 		// An active processing/retry turn owns this item: never file past it via settleThing. During savingRetry,
 		// avoid mutating open under inbox_retry's write; otherwise keep the new evidence so settleInbox judges it
 		// once handling settles back to HandlingDone/HandlingFailed.
-		if open.Agent != nil && open.Agent.savingRetry {
+		if open.Agent != nil && open.Agent.SavingRetry() {
 			return true, false
 		}
 		return true, b.keepOwnerResponse(open, r) || canceledDebounce
@@ -190,7 +190,7 @@ func conversationHandles(it *InboxItem) bool {
 	}
 	var wake, hasDef, wakeSlot, savingRetry bool
 	if a != nil {
-		aState, wake, hasDef, wakeSlot, savingRetry = a.State, a.Wake, a.DeferredAt != nil, a.WakeSlot, a.savingRetry
+		aState, wake, hasDef, wakeSlot, savingRetry = a.State, a.Wake, a.DeferredAt != nil, a.WakeSlot, a.SavingRetry()
 	}
 	return inboxreconcile.ConversationActivelyHandles(h != nil, hState, HandlingLooking, HandlingAgent, HandlingWaiting,
 		a != nil, aState, AgentQueued, AgentRunning, wake, hasDef, wakeSlot, savingRetry)

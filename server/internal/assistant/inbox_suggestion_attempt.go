@@ -110,7 +110,7 @@ func keepSuggestionAttempt(it *InboxItem, a *InboxSuggestionAttempt) {
 	it.SuggestionAttempts = inboxreconcile.KeepBoundedAttempts(it.SuggestionAttempts, a, chainMax,
 		func(v *InboxSuggestionAttempt) bool { return v == nil },
 		func(v *InboxSuggestionAttempt) bool {
-			return v.active || (it.Suggestion != nil && v.Version == it.Suggestion.Version)
+			return v.Sending() || (it.Suggestion != nil && v.Version == it.Suggestion.Version)
 		},
 		func(v *InboxSuggestionAttempt) bool {
 			return v.Status == suggestionUnknown || v.Status == suggestionSending
@@ -164,8 +164,8 @@ func inheritReplyUncertainty(it *InboxItem, g *InboxSuggestion, text string) *In
 		a = &InboxSuggestionAttempt{Version: g.Version, Text: text, Mentions: activeReplyMentions(text, g.Mentions), MentionsSet: true, ClientID: proof.ClientID, Proposal: copySuggestion(g), Conversation: g.Conversation, Target: proof.Target}
 		keepSuggestionAttempt(it, a)
 	}
-	a.Status, a.Retryable, a.Code, a.At, a.active = suggestionUnknown, false, assistantwire.CodeAssistantInDoubt, proof.At, false
-	a.RetryAfter = 0
+	a.Status, a.Retryable, a.Code, a.At, a.RetryAfter = suggestionUnknown, false, assistantwire.CodeAssistantInDoubt, proof.At, 0
+	a.SenderEnded()
 	hideReplyDraft(it)
 	return a
 }
@@ -184,7 +184,7 @@ func hideReplyDraft(it *InboxItem) {
 // for a current equivalent card: it may retry the frozen action and ID rather than remain permanently uncertain.
 func (b *inboxBook) settleReplyAliases(it *InboxItem, a *InboxSuggestionAttempt) {
 	for _, related := range it.SuggestionAttempts {
-		if related == nil || related == a || related.active || !sameReplyOperation(a, related) {
+		if related == nil || related == a || related.Sending() || !sameReplyOperation(a, related) {
 			continue
 		}
 		related.Status, related.Retryable, related.Code, related.RetryAfter, related.At = a.Status, a.Retryable, a.Code, a.RetryAfter, a.At
@@ -246,15 +246,7 @@ func sameReplySuggestionMode(a, b *InboxSuggestion, ignoreDraftingProvenance boo
 // sender still holds that pointer, and the process-local active bit is deliberately absent from stored JSON.
 func restoreSuggestionAttempts(previous, current []*InboxSuggestionAttempt) []*InboxSuggestionAttempt {
 	return inboxreconcile.RestoreMatchingEntries(previous, current, func(v *InboxSuggestionAttempt) bool { return v == nil },
-		func(old, live *InboxSuggestionAttempt) bool {
-			x, y := *old, *live
-			x.active, y.active, x.approvedPayloadHash, y.approvedPayloadHash = false, false, "", ""
-			x.approvedTransportHash, y.approvedTransportHash, x.draftPayloadHash, y.draftPayloadHash = "", "", "", ""
-			x.unresolvedEntityCount, y.unresolvedEntityCount, x.hasFrozenTransport, y.hasFrozenTransport = 0, 0, false, false
-			x.frozenSendText, y.frozenSendText, x.frozenAuditText, y.frozenAuditText = "", "", "", ""
-			x.frozenWireMentions, y.frozenWireMentions, x.frozenRendererVersion, y.frozenRendererVersion = nil, nil, "", ""
-			return reflect.DeepEqual(x, y)
-		})
+		(*InboxSuggestionAttempt).SameStored)
 }
 
 func sameReplyAuthorization(a, b *InboxSuggestion) bool {
@@ -385,7 +377,7 @@ func (s *Service) persistReplyReservation(ctx context.Context, it *InboxItem, a 
 	}
 	committed := false
 	s.saveInboxPrepared(ctx, []*InboxItem{it}, nil, func(failed map[string]bool) {
-		committed = !failed[it.ID] && s.inbox.items[it.ID] == it && suggestionAttempt(it, a.Version) == a && a.active && a.Status == suggestionSending
+		committed = !failed[it.ID] && s.inbox.items[it.ID] == it && suggestionAttempt(it, a.Version) == a && a.Sending() && a.Status == suggestionSending
 	})
 	return committed
 }
@@ -850,20 +842,22 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 			selKey = existing.key
 		}
 	}
-	a.approvedPayloadHash, a.draftPayloadHash, a.unresolvedEntityCount = inboxAttemptPayloadSummary(a, selKey)
-	a.approvedTransportHash = resolvedTransportHash
+	approvedHash, draftHash, unresolved := inboxAttemptPayloadSummary(a, selKey)
+	a.BindApproval(approvedHash, resolvedTransportHash, draftHash, unresolved)
 	if resolvedSender != nil {
-		a.frozenSendText, a.frozenAuditText, a.frozenWireMentions, a.frozenRendererVersion, a.hasFrozenTransport = resolvedSendText, resolvedAuditText, resolvedWireMentions, visiblewrite.RendererVersionV1, true
+		a.FreezeTransport(resolvedSendText, resolvedAuditText, resolvedWireMentions, visiblewrite.RendererVersionV1)
 	} else {
-		a.frozenSendText, a.frozenAuditText, a.frozenWireMentions, a.frozenRendererVersion, a.hasFrozenTransport = "", "", nil, "", false
+		a.ThawTransport()
 	}
-	a.Status, a.Retryable, a.Code, a.RetryAfter, a.At, a.active = suggestionSending, false, "", 0, time.Now().UTC(), true
+	a.Status, a.Retryable, a.Code, a.RetryAfter, a.At = suggestionSending, false, "", 0, time.Now().UTC()
+	a.SenderStarted()
 	hideReplyDraft(it)
 	b.touched(it.ID)
 	b.mu.Unlock()
 	if !s.persistReplyReservation(ctx, it, a) {
 		b.mu.Lock()
-		a.Status, a.Retryable, a.Code, a.At, a.active = suggestionFailed, true, assistantwire.CodeInboxSendUnrecorded, time.Now().UTC(), false
+		a.Status, a.Retryable, a.Code, a.At = suggestionFailed, true, assistantwire.CodeInboxSendUnrecorded, time.Now().UTC()
+		a.SenderEnded()
 		b.settleReplyAliases(it, a)
 		if live := b.items[it.ID]; live != it {
 			out := InboxItem{}
@@ -979,7 +973,8 @@ func (s *Service) recordReplyPolicySendFailureLocked(ctx context.Context, it *In
 	a.ContentVersion = contentVersion
 	a.PolicyRevision = policyRevision
 	a.Reviewed = snap != nil && snap.Reviewed
-	a.Status, a.Retryable, a.Code, a.RetryAfter, a.At, a.active = suggestionFailed, retryable, code, 0, now, false
+	a.Status, a.Retryable, a.Code, a.RetryAfter, a.At = suggestionFailed, retryable, code, 0, now
+	a.SenderEnded()
 	hideReplyDraft(it)
 	b.settleReplyAliases(it, a)
 	reason := i18n.T(b.userLang(), reasonKey)
@@ -1014,7 +1009,8 @@ func (s *Service) finishSuggestionReply(ctx context.Context, it *InboxItem, a *I
 			}
 		}
 	}
-	a.active, a.At, a.Retryable, a.Code, a.RetryAfter = false, now, false, "", 0
+	a.At, a.Retryable, a.Code, a.RetryAfter = now, false, "", 0
+	a.SenderEnded()
 	outcome := inboxsend.FinishOutcome(err, inboxsend.NewOutcomeSentinels(
 		errSuggestionStale, errReplyTargetChanged, errMailReplyTargetChanged, errReplyPolicyBlocked,
 		errCannotReply, errInboxInvalidSender, errInboxSenderChanged, outboundvoice.ErrApprovedTextMismatch),

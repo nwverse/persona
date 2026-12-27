@@ -49,7 +49,8 @@ func TestInboxBulkDoesNotAcknowledgePendingFiling(t *testing.T) {
 					h, st := newBulkFailHub(t)
 					it := filingItem(h, "item")
 					filingConversation(h, it, "filing-session")
-					it.Agent.Pending, it.Agent.told = nil, 0
+					it.Agent.Pending = nil
+					it.Agent.UndoNotesTold(0)
 					if first.reopen {
 						h.Service.inbox.file(it, time.Now().Add(-time.Minute), "user")
 						h.Service.inbox.closeHandling(it, "user", time.Now().Add(-time.Minute))

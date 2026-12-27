@@ -387,7 +387,7 @@ func (b *inboxBook) prepareExternalReview(it *InboxItem, routes taskapp.External
 	if p := b.policyOf(it); p != nil && (p.Tier == TierNoise || p.Tier == TierFYI) {
 		return
 	}
-	key, at := routes.SupervisorReview(it.externalMoves, it.Last, it.ExternalAsked, now)
+	key, at := routes.SupervisorReview(it.CapturedMoves(), it.Last, it.ExternalAsked, now)
 	if key != "" {
 		if it.Urgent {
 			at = now
@@ -488,7 +488,7 @@ func (it *InboxItem) reviewPending() bool {
 }
 
 // Recheck after any policy or task lookup that released the book lock.
-func (it *InboxItem) authorizeExternalReview(ctx context.Context, session string, in suggestIn, now time.Time) error {
+func authorizeExternalReview(ctx context.Context, it *InboxItem, session string, in suggestIn, now time.Time) error {
 	if !it.open() || it.ExternalRouteOf != it.Last || !it.reviewPending() ||
 		!inboxreconcile.MatchesReview(it.ExternalReview, it.ExternalAsked, it.Last, it.ExternalReviewGen, now) {
 		return errStaleInboxTurn

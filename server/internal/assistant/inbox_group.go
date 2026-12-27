@@ -764,7 +764,7 @@ func (s *Service) putEvent(c assistantwire.InboxSource, thread string, e planned
 	if it.GroupSummaryPending {
 		it.TriagedAt, it.TriageRev, it.RuleOf = triagedAt, triageRev, it.Last
 	}
-	if e.unpublished != nil && it.externalChecking && !it.Urgent && b.items[it.ID] == nil {
+	if e.unpublished != nil && it.CheckingRoute() && !it.Urgent && b.items[it.ID] == nil {
 		e.unpublished[it.ID] = it
 	} else {
 		b.publishItem(it.ID, it)

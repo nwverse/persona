@@ -324,7 +324,7 @@ func TestInboxActiveHistoricalBindingSettlesOnlyItsAliases(t *testing.T) {
 				version := it.Suggestion.Version
 				h.Service.inbox.mu.Unlock()
 				alias := recoveryAttempt(t, h, it, version)
-				if alias.Status != suggestionUnknown || alias.Retryable || alias.active || alias.ClientID != recoveryFirstID || alias.Proposal.Text != "Edited reply" {
+				if alias.Status != suggestionUnknown || alias.Retryable || alias.Sending() || alias.ClientID != recoveryFirstID || alias.Proposal.Text != "Edited reply" {
 					t.Fatalf("invalid projected binding: %+v", alias)
 				}
 				if code, out := suggestionCall(t, h, it.ID, fmt.Sprintf(`{"version":%d,"action":"confirm","client_id":%q}`, version, recoveryFreshID)); code != 502 || out["delivered"] != "unknown" || len(c.calls()) != 1 {
@@ -863,7 +863,7 @@ func TestInboxReplySurvivesMetadataRollbackWhileSending(t *testing.T) {
 	h.st.imu.Unlock()
 	h.Service.saveWrites(t.Context(), []*inboxWrite{w}, "synthetic metadata")
 	h.Service.inbox.mu.Lock()
-	same := suggestionAttempt(it, 1) == a && a.active
+	same := suggestionAttempt(it, 1) == a && a.Sending()
 	h.Service.inbox.mu.Unlock()
 	if !w.undone || !same {
 		t.Fatal("unrelated rollback replaced the authoritative active attempt")

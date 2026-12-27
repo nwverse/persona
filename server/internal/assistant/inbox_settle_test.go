@@ -1411,7 +1411,7 @@ func TestInboxSettleNegativeGuardsWithDrafts(t *testing.T) {
 		}},
 		{"Agent savingRetry with reply draft", func(it *InboxItem) {
 			attachReplyDraft(it, "twin")
-			it.Agent.savingRetry = true
+			it.Agent.HoldForRetry()
 		}},
 		{"AgentQueued without Handling", func(it *InboxItem) {
 			it.Handling = nil
@@ -1446,7 +1446,8 @@ func TestInboxSettleNegativeGuardsWithDrafts(t *testing.T) {
 		}},
 		{"SuggestReply attempt sending", func(it *InboxItem) {
 			attachReplyDraft(it, "twin")
-			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: suggestionSending, active: true, Text: "示例：发送中"}}
+			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: suggestionSending, Text: "示例：发送中"}}
+			it.SuggestionAttempts[0].SenderStarted()
 		}},
 		{"SuggestReply attempt unknown", func(it *InboxItem) {
 			attachReplyDraft(it, "twin")

@@ -487,7 +487,7 @@ func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now tim
 func fillConnectorItem(it *InboxItem, t connector.InboxThing) {
 	it.Kind, it.Title, it.Sender, it.Preview, it.Context = t.Kind, t.Title, t.Sender, t.Preview, t.Context
 	it.UpdatedAt, it.Last, it.LastAlias, it.Rules = t.At, t.Last, "", t.Rules
-	it.lastText, it.lastTextOf, it.lastMentioned = cleanExternalText(t.LastText, inboxLastTextMax), t.Last, t.Mentioned
+	it.KeepNewestText(cleanExternalText(t.LastText, inboxLastTextMax), t.Mentioned)
 	// A connector may use the existing document block while it is still a
 	// generic connector source (lark-cli does this for read-only comments). The
 	// generic connector block remains present for source/thread bookkeeping, but
@@ -612,7 +612,7 @@ func (b *inboxBook) correlateReleases(changed []*InboxItem, now time.Time) []*In
 		}
 		// Newly merged moves are already in the combined chain; followMerged must not count them a second time.
 		for _, it := range took {
-			it.receivedInCollection = false
+			it.TakeReceived()
 			if !containsItem(changed, it) {
 				changed = append(changed, it)
 			}

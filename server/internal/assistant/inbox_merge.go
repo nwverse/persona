@@ -252,8 +252,7 @@ func (b *inboxBook) followMerged(changed []*InboxItem, now time.Time) []*InboxIt
 	slices.SortStableFunc(members, func(x, y *InboxItem) int { return x.UpdatedAt.Compare(y.UpdatedAt) })
 	roundStart := map[*InboxItem]time.Time{}
 	for _, it := range members {
-		advanced := it.receivedInCollection
-		it.receivedInCollection = false
+		advanced := it.TakeReceived()
 		if it.MergedInto == "" {
 			continue
 		}

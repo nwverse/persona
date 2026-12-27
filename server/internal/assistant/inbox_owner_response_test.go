@@ -687,7 +687,10 @@ func TestOwnerResponseProtectsSuggestTodoAndNonReplySuggestions(t *testing.T) {
 			h, lark, m, it, at := ownerHub(t, `{"state":"replied","reason":"已回复"}`)
 			h.Service.inbox.mu.Lock()
 			attachReplyDraft(it, "twin")
-			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: status, active: status == suggestionSending, Text: "示例：发送中"}}
+			it.SuggestionAttempts = []*InboxSuggestionAttempt{{Version: 2, Status: status, Text: "示例：发送中"}}
+			if status == suggestionSending {
+				it.SuggestionAttempts[0].SenderStarted()
+			}
 			h.Service.inbox.mu.Unlock()
 
 			lark.things = []connector.InboxThing{replied(at, "示例：发送中", "2")}
@@ -935,8 +938,8 @@ func TestOwnerReplyConversationHandlesDefersAndJudgesAfterConvergence(t *testing
 		{
 			name:        "savingRetry",
 			savingRetry: true,
-			setup:       func(it *InboxItem) { attachReplyDraft(it, "twin"); it.Agent.savingRetry = true },
-			converge:    func(it *InboxItem) { it.Agent.savingRetry = false },
+			setup:       func(it *InboxItem) { attachReplyDraft(it, "twin"); it.Agent.HoldForRetry() },
+			converge:    func(it *InboxItem) { it.Agent.RetrySettled() },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1431,7 +1434,7 @@ func TestOwnerResponseNegativeGuardsWithReplyDraft(t *testing.T) {
 		{"Wake", func(it *InboxItem) { attachReplyDraft(it, "twin"); it.Agent.Wake = true }},
 		{"DeferredAt", func(it *InboxItem) { attachReplyDraft(it, "twin"); it.Agent.DeferredAt = &now }},
 		{"WakeSlot", func(it *InboxItem) { attachReplyDraft(it, "twin"); it.Agent.WakeSlot = true }},
-		{"savingRetry", func(it *InboxItem) { attachReplyDraft(it, "twin"); it.Agent.savingRetry = true }},
+		{"savingRetry", func(it *InboxItem) { attachReplyDraft(it, "twin"); it.Agent.HoldForRetry() }},
 	} {
 		t.Run("active conversationHandles "+tc.name+" blocks reaction judgment", func(t *testing.T) {
 			h, lark, m, it, at := ownerHub(t, `{"state":"replied","reason":"已确认"}`)

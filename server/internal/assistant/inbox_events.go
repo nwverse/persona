@@ -252,14 +252,14 @@ func seenOf(it *InboxItem) inboxSeen {
 // batch's; else they are read from the item. Under b.mu.
 func (b *inboxBook) noteReceived(it *InboxItem, prev inboxSeen, messages []InboxChainMessage, sourceEvent ...string) {
 	// Only this message's event (captureExternalInbox, below) carries the full text; later ones match on the preview.
-	defer func() { it.lastText, it.lastTextOf, it.lastMentioned = "", "", false }()
+	defer it.DropNewestText()
 	if it.Last == prev.last && prev.last != "" {
 		return
 	}
 	// followMerged consumes this per-round fact before the next collection. Unlike a timestamp comparison with the
 	// survivor, it proves that this member itself advanced even when its source event is older than the survivor's.
 	it.invalidateExternalReview()
-	it.receivedInCollection = true
+	it.MarkReceived()
 	b.captureExternalInbox(it, sourceEvent)
 	fresh := prev.last == "" && len(it.Chain) == 0
 	n := max(it.Count-prev.count, 1)

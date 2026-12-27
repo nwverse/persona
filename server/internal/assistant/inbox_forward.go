@@ -1087,8 +1087,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, it *InboxItem, 
 			}
 			// Avoid duplicate supervision signal if assistant.inbox_signals is also enabled for this committed delivery.
 			if res.commitLedger && it.Agent.TodoID == curTodo.ID && snap.Last != "" {
-				it.Agent.signaledOf = snap.Last
-				it.Agent.signaled = it.Count
+				it.Agent.SignalUpTo(it.Count, snap.Last)
 			}
 			b.settle(w)
 			recordAudit = true

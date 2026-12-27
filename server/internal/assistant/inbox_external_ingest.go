@@ -53,8 +53,7 @@ func (b *inboxBook) captureExternalInbox(it *InboxItem, sourceEvent []string) {
 		return
 	}
 	if captured := externalInboxEvents(it, inboxExternalUpdate(it), sourceEvent); len(captured) != 0 {
-		it.externalMoves = append(it.externalMoves, captured...)
-		it.externalChecking = true
+		it.CaptureMoves(captured)
 	}
 }
 
@@ -67,8 +66,7 @@ func (b *inboxBook) captureTerminalExternalInbox(it *InboxItem, ref assistantwir
 	ev.EntityState = state
 	ev.WatchOnly = true
 	if captured := externalInboxEvents(it, ev, []string{terminalEventID(state, cursor, ref)}); len(captured) != 0 {
-		it.externalMoves = append(it.externalMoves, captured...)
-		it.externalChecking = true
+		it.CaptureMoves(captured)
 		return true
 	}
 	return false
@@ -78,11 +76,8 @@ func inboxExternalUpdate(it *InboxItem) assistantwire.ExternalInboxEvent {
 	event := assistantwire.ExternalInboxEvent{
 		Path: it.ExternalPath, InboxID: assistantwire.ExternalInboxItemID(it.ID), Cursor: it.Last,
 		Title: cleanExternalText(it.Title, 120), Summary: cleanExternalText(it.Preview, 600), Kind: assistantwire.ExternalEventKind(cleanExternalText(it.Kind, 64)),
-		Payload: inboxEventBody(it),
+		Payload: inboxEventBody(it), Body: it.NewestText(),
 		Senders: []string{cleanExternalText(it.Sender, 256)},
-	}
-	if it.lastText != "" && it.lastTextOf == it.Last { // never an earlier message's text with a newer one's event
-		event.Body = it.lastText
 	}
 	if len(event.Path) > 0 {
 		event.Ref = event.Path[0]
@@ -103,7 +98,7 @@ func inboxExternalUpdate(it *InboxItem) assistantwire.ExternalInboxEvent {
 	if it.Mail != nil {
 		event.Senders = append(event.Senders, cleanExternalText(it.Mail.From.Email, 256))
 	}
-	ownerMentioned := it.lastMentioned && it.lastTextOf == it.Last
+	ownerMentioned := it.NewestMentionsOwner()
 	if it.Lark != nil {
 		event.Senders = append(event.Senders, cleanExternalText(it.Lark.SenderID, 256))
 		ownerMentioned = ownerMentioned || it.Lark.AtMe
@@ -167,8 +162,8 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 	refs := map[assistantwire.ExternalRef]bool{}
 	b.mu.Lock()
 	for _, it := range changed {
-		if it.externalChecking {
-			for _, event := range it.externalMoves {
+		if it.CheckingRoute() {
+			for _, event := range it.CapturedMoves() {
 				for _, ref := range event.Path {
 					refs[ref] = true
 				}
@@ -188,25 +183,26 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, it := range changed {
-		if !it.externalChecking {
+		if !it.CheckingRoute() {
 			continue
 		}
-		it.externalMoves = routes.Captured(it.externalMoves)
-		it.externalChecking = false
-		if len(it.externalMoves) == 0 {
+		moves := routes.Captured(it.CapturedMoves())
+		it.RouteChecked(moves)
+		if len(moves) == 0 {
 			continue
 		}
 		if it.VisibilityExcluded || b.mutedBy(it) != nil || isSelfAuthoredInboxItem(it, owner, nil) {
-			it.externalMoves = nil
+			it.RouteChecked(nil)
 			continue
 		}
 		if !it.open() {
-			it.externalMoves = slices.DeleteFunc(it.externalMoves, func(e assistantwire.ExternalInboxEvent) bool {
+			moves = slices.DeleteFunc(moves, func(e assistantwire.ExternalInboxEvent) bool {
 				return !e.EntityState.IsTerminal() || !routes.Watched(e.Path)
 			})
-			for i := range it.externalMoves {
-				it.externalMoves[i].WatchOnly = true
+			for i := range moves {
+				moves[i].WatchOnly = true
 			}
+			it.RouteChecked(moves)
 			continue
 		}
 		if routes.Scoped(it.ExternalPath) {

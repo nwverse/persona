@@ -60,7 +60,7 @@ func TestInboxFilingFailurePreservesHandling(t *testing.T) {
 		t.Run(fmt.Sprint("bulk=", bulk), func(t *testing.T) {
 			h, st := newBulkFailHub(t)
 			it := filingItem(h, "item")
-			before, told := stateOf(h, it), it.Agent.told
+			before, told := stateOf(h, it), it.Agent.NotesTold()
 			storedBefore, err := json.Marshal(it)
 			if err != nil {
 				t.Fatal(err)
@@ -73,8 +73,8 @@ func TestInboxFilingFailurePreservesHandling(t *testing.T) {
 			if !filingRequest(h, bulk, it.ID) {
 				t.Fatal("filing did not report the failed row")
 			}
-			if got := stateOf(h, it); got != before || it.Agent.told != told {
-				t.Fatalf("failed filing changed the item:\nbefore: %s\nafter:  %s\nnotes: %d -> %d", before, got, told, it.Agent.told)
+			if got := stateOf(h, it); got != before || it.Agent.NotesTold() != told {
+				t.Fatalf("failed filing changed the item:\nbefore: %s\nafter:  %s\nnotes: %d -> %d", before, got, told, it.Agent.NotesTold())
 			}
 			if it.Agent != agent || it.Handling != handling || it.Suggestion != suggestion {
 				t.Fatal("failed filing replaced records held by an in-flight operation")
@@ -169,7 +169,7 @@ func TestInboxFilingFailureKeepsConcurrentUpdates(t *testing.T) {
 			if !it.open() || it.Title != "Concurrent title" || it.Recap != "Concurrent recap" || other.Title != "Unrelated update" ||
 				it.Agent != agent || it.Suggestion != suggestion || !agent.Wake || agent.State != AgentDrafted ||
 				len(agent.Changes) != 1 || agent.Changes[0].Value != "review" || suggestion.Changes[0].Value != "review" ||
-				len(agent.Pending) != 20 || agent.Pending[19].Text != "Concurrent message" || agent.told != 21 {
+				len(agent.Pending) != 20 || agent.Pending[19].Text != "Concurrent message" || agent.NotesTold() != 21 {
 				t.Fatalf("failure lost a concurrent update or retained closure: %s", stateOf(h, it))
 			}
 			if !reflect.DeepEqual(agent.Changes, suggestion.Changes) {
@@ -197,7 +197,8 @@ func TestInboxFilingDoesNotDeliverBeforeCommit(t *testing.T) {
 			h, st := newBulkFailHub(t)
 			it := filingItem(h, "item")
 			filingConversation(h, it, "filing-session")
-			it.Agent.Pending, it.Agent.told = nil, 0
+			it.Agent.Pending = nil
+			it.Agent.UndoNotesTold(0)
 			h.f.failSend = errors.New("synthetic offline conversation")
 			st.failAll = true
 			st.before = func(_ string, data []byte) {
@@ -238,7 +239,8 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 	for _, id := range []string{"a", "b", "c"} {
 		it := filingItem(h, id)
 		filingConversation(h, it, "conversation-"+id)
-		it.Agent.Pending, it.Agent.told = nil, 0
+		it.Agent.Pending = nil
+		it.Agent.UndoNotesTold(0)
 		items = append(items, it)
 	}
 	beforeFailed := stateOf(h, items[1])
@@ -408,7 +410,8 @@ func TestInboxFilingConcurrentOutcomes(t *testing.T) {
 						h, st := newBulkFailHub(t)
 						it := filingItem(h, "item")
 						filingConversation(h, it, "filing-session")
-						it.Agent.Pending, it.Agent.told = nil, 0
+						it.Agent.Pending = nil
+						it.Agent.UndoNotesTold(0)
 						before := stateOf(h, it)
 						second := make(chan error, 1)
 						var once sync.Once

@@ -100,7 +100,7 @@ func TestInboxTaskOwnerBotHandoffStaleLinkDoesNotSignal(t *testing.T) {
 	if signal, ok := pendingInbox(s, todo.ID); ok {
 		t.Fatalf("the owner's request raised a third-party task signal: %+v", signal)
 	}
-	if it.Agent.signaled != 0 || it.Agent.signaledOf != "" || len(f.notices()) != 0 {
+	if count, last := it.Agent.Signaled(); count != 0 || last != "" || len(f.notices()) != 0 {
 		t.Fatal("the owner request was counted or announced as task activity")
 	}
 }

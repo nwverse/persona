@@ -173,7 +173,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 	lookup := func() (*InboxItem, *SessionRef, bool, error) {
 		if item != "" {
 			if got := b.items[item]; got != nil && (got.ExternalReview != nil || strings.HasPrefix(in.ProcessingTurn, "external:")) {
-				if err := got.authorizeExternalReview(ctx, sessionID, in, time.Now()); err != nil {
+				if err := authorizeExternalReview(ctx, got, sessionID, in, time.Now()); err != nil {
 					return nil, nil, false, err
 				}
 				return got, &SessionRef{MachineID: got.ExternalReview.MachineID, SessionID: sessionID}, false, nil
@@ -627,7 +627,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		return "", nil, nil, false, false, nil, errSuggestion{"leave the item open for the owner's follow-up"}
 	}
 	if review != nil {
-		if err := it.authorizeExternalReview(ctx, sessionID, in, now); err != nil {
+		if err := authorizeExternalReview(ctx, it, sessionID, in, now); err != nil {
 			b.mu.Unlock()
 			return "", nil, nil, false, false, nil, err
 		}
@@ -698,9 +698,10 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			}
 		}
 		gDraftSeq, gDraftSeqKnown := draftSeq, draftSeqKnown
-		if in.Kind == SuggestReply && from == nil && it.Agent != nil && it.Agent.turnDraftSeqKnown &&
-			(it.Agent.turnDraftSeqFor == "" || it.Agent.turnDraftSeqFor == it.Agent.ProcessingTurn) {
-			gDraftSeq, gDraftSeqKnown = it.Agent.turnDraftSeq, true
+		if in.Kind == SuggestReply && from == nil && it.Agent != nil {
+			if seq, known := it.Agent.TurnDraftSeq(); known {
+				gDraftSeq, gDraftSeqKnown = seq, true
+			}
 		}
 		g := &InboxSuggestion{Version: it.SuggestSeq + 1, Kind: in.Kind, Text: in.Text, Note: clip(strings.TrimSpace(in.Note), 600),
 			Handback: in.Handback, Due: in.Due, Mentions: slices.Clone(in.Mentions), Changes: in.Changes, Links: resolvedLinks, At: now, Cwd: strings.TrimSpace(in.Cwd), Conversation: from,
@@ -762,7 +763,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			it.Follow = nil
 		}
 		it.SuggestSeq++
-		timing = it.timing.ForWrite(it.Last, in.ProcessingTurn, it.SuggestSeq, from == nil)
+		timing = it.Timing().ForWrite(it.Last, in.ProcessingTurn, it.SuggestSeq, from == nil)
 		it.Suggestion = g
 		if in.Kind == SuggestReply && !in.Handback && composeMode == outboundcompose.ModeShadow {
 			shadowSnap = s.snapshotInboxShadowLocked(it, owner, from, g.Version, g.Text, "").WithMentions(g.Mentions)

@@ -436,7 +436,7 @@ func TestCommandFilterControlsFirstExternalCapture(t *testing.T) {
 	} {
 		thing := connector.InboxThing{Kind: "command", Thread: tc.name, Last: tc.name, At: now, Done: tc.done, Tier: tc.tier, Why: "Checked"}
 		got := b.applyConnector("command", "Updates", []connector.InboxThing{thing}, now)
-		if len(got) != 1 || got[0].open() != tc.wantOpen || (len(got[0].externalMoves) > 0) != tc.wantEvent || got[0].Reason != "Checked" {
+		if len(got) != 1 || got[0].open() != tc.wantOpen || (len(got[0].CapturedMoves()) > 0) != tc.wantEvent || got[0].Reason != "Checked" {
 			t.Fatalf("%s: unexpected first capture: %+v", tc.name, got)
 		}
 	}

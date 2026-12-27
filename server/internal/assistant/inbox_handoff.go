@@ -274,7 +274,7 @@ func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (
 		b.mu.Unlock()
 		return InboxItem{}, SessionRef{}, errNoInboxItem
 	}
-	if it.externalChecking || it.ExternalReview != nil || generation != it.ExternalReviewGen || !inboxreconcile.HandoffGenerationAllowed(it.ExternalReviewGen, in.reviewGeneration, in.durable) {
+	if it.CheckingRoute() || it.ExternalReview != nil || generation != it.ExternalReviewGen || !inboxreconcile.HandoffGenerationAllowed(it.ExternalReviewGen, in.reviewGeneration, in.durable) {
 		b.mu.Unlock()
 		return InboxItem{}, SessionRef{}, errStaleInboxTurn
 	}

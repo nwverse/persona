@@ -56,7 +56,7 @@ func (b *inboxBook) beginFiling(it *InboxItem, now time.Time, why string) *inbox
 	w := &inboxFiling{it: it, previous: doneStateOf(it), last: it.Last, held: inboxConversationRunning(it), now: now, why: why,
 		beforeClosure: closureState(it), agent: it.Agent, handling: it.Handling, suggestion: it.Suggestion}
 	if it.Agent != nil {
-		w.told = it.Agent.told
+		w.told = it.Agent.NotesTold()
 	}
 	if pending := b.filing[it.ID]; pending != nil && b.holdsFiling(pending) {
 		w.previousWrite = pending
@@ -162,7 +162,7 @@ func (b *inboxBook) prepareClosing(w *inboxFiling) *InboxItem {
 
 func (w *inboxFiling) sameHandling(state []byte) bool {
 	return w.it.Last == w.last && w.it.Agent == w.agent && w.it.Handling == w.handling && w.it.Suggestion == w.suggestion &&
-		(w.agent == nil || w.agent.told == w.told) && bytes.Equal(closureState(w.it), state)
+		(w.agent == nil || w.agent.NotesTold() == w.told) && bytes.Equal(closureState(w.it), state)
 }
 
 // restoreFiling restores only this filing's done/chain edits. Keep entries and edits that arrived while storage was

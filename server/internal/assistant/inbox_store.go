@@ -148,12 +148,13 @@ func (b *inboxBook) stored(it *InboxItem) {
 		if a != nil && a.Status == suggestionSending {
 			// No process-local sender survived loading this row. The original identity stays reserved, but its
 			// delivery must be checked in the source rather than retried under a new caller UUID.
-			a.Status, a.Retryable, a.active = suggestionUnknown, false, false
+			a.Status, a.Retryable = suggestionUnknown, false
+			a.SenderEnded()
 		}
 	}
 	if it.ArrivedOf == "" { // stored before arrivals were stamped
 		it.ArrivedOf, it.ArrivedAt = it.Last, it.UpdatedAt
-		it.timing.Unobserved(it.Last)
+		it.Timing().Unobserved(it.Last)
 	}
 	if len(it.Chain) == 0 { // stored before chains: received and triaged, from its fields
 		it.Chain = synthesizedChain(b.userLang(), it)
@@ -162,8 +163,8 @@ func (b *inboxBook) stored(it *InboxItem) {
 	// Loading a previously linked item is not a new message. Resume the process-local signal cursor at the
 	// stored snapshot; new batches collected after loading still change Last and reach the supervisor.
 	if a := it.Agent; a != nil && a.TodoID != "" {
-		_, a.signaled = receivedSince(it, 0, false)
-		a.signaledOf = it.Last
+		_, count := receivedSince(it, 0, false)
+		a.SignalUpTo(count, it.Last)
 	}
 }
 
@@ -255,8 +256,8 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 		if post {
 			row.arrived(now) // the staged post, never the previously committed row
 		}
-		if i < visible && !it.externalChecking && len(it.externalMoves) != 0 {
-			events[it.ID] = slices.Clone(it.externalMoves)
+		if i < visible && !it.CheckingRoute() && len(it.CapturedMoves()) != 0 {
+			events[it.ID] = slices.Clone(it.CapturedMoves())
 			if r := row.ExternalReview; r != nil && r.SessionID == "" {
 				alt := *row
 				alt.invalidateExternalReview()
@@ -320,9 +321,7 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 				it.invalidateExternalReview()
 				b.touched(it.ID)
 			}
-			it.externalMoves = slices.DeleteFunc(it.externalMoves, func(e assistantwire.ExternalInboxEvent) bool {
-				return slices.ContainsFunc(sent, func(saved assistantwire.ExternalInboxEvent) bool { return e.Key == saved.Key })
-			})
+			it.MovesSaved(sent)
 		}
 	}
 	filedTransitions := b.commitCardFilingLocked(savedIDs, savedRows, failed)

@@ -540,7 +540,7 @@ func (b *inboxBook) add(from string, it *InboxItem) {
 	if b.batch != nil && !it.Urgent {
 		if b.batch.only == nil && b.fromExtension(from) {
 			b.batch.from[it.ID] = from
-		} else if !it.externalChecking {
+		} else if !it.CheckingRoute() {
 			b.publishItem(it.ID, it)
 			return
 		}

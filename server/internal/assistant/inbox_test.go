@@ -396,19 +396,21 @@ func handlingItem(h *inboxHub, id string) *InboxItem {
 // than reflecting their unexported values, which panics while the inbox lock is held.
 func TestInboxRollbackIgnoresReplyPolicyRuntimeFields(t *testing.T) {
 	b := &inboxBook{}
-	it := &InboxItem{ID: "event", Title: "stored", replyClassifySerial: 4, receivedInCollection: true}
+	it := &InboxItem{ID: "event", Title: "stored"}
+	it.BeginReplyClassification()
+	it.MarkReceived()
 	w := beginWrite(it)
 	it.Title = "changed"
-	it.replyClassifySerial = 5
-	it.receivedInCollection = false
+	serial := it.BeginReplyClassification()
+	it.TakeReceived()
 	defer func() {
 		if r := recover(); r != nil {
 			t.Fatalf("rollback panicked on runtime-only fields: %v", r)
 		}
 	}()
 	b.restore(w)
-	if it.Title != "stored" || it.replyClassifySerial != 5 || it.receivedInCollection {
-		t.Fatalf("rollback runtime fields: title=%q serial=%d received=%v", it.Title, it.replyClassifySerial, it.receivedInCollection)
+	if it.Title != "stored" || !it.IsNewestClassification(serial) || it.TakeReceived() {
+		t.Fatalf("rollback runtime fields: %+v", it)
 	}
 }
 
@@ -694,7 +696,7 @@ func TestInboxWriteRestoreKeepsRecords(t *testing.T) {
 	held := h.Service.inbox.holds(w)
 	h.Service.inbox.restore(w)
 	h.Service.inbox.mu.Unlock()
-	if !held || it.Agent != agent || it.Handling != handling || it.Handling.State != HandlingLooking || len(it.Agent.Pending) != 0 || it.Agent.told != 0 {
+	if !held || it.Agent != agent || it.Handling != handling || it.Handling.State != HandlingLooking || len(it.Agent.Pending) != 0 || it.Agent.NotesTold() != 0 {
 		t.Fatalf("restore: held=%v agent %+v handling %+v", held, it.Agent, it.Handling)
 	}
 	// Something else moved it since: it is not the change's to undo.

@@ -19,40 +19,54 @@ import (
 // but for the count of its notes, which the write remembers.
 func TestInboxRollbackLeavesRuntimeFields(t *testing.T) {
 	for _, moved := range []bool{false, true} {
-		it := &InboxItem{ID: "event", Title: "stored", Last: "1", Agent: &InboxAgent{State: AgentRunning, told: 3},
+		it := &InboxItem{ID: "event", Title: "stored", Last: "1", Agent: &InboxAgent{State: AgentRunning},
 			SuggestionAttempts: []*InboxSuggestionAttempt{{Version: 1, Status: suggestionSending}}}
 		a, at := it.Agent, it.SuggestionAttempts[0]
-		a.savingRetry, a.signaled, a.signaledOf = true, 2, "1"
+		a.UndoNotesTold(3)
+		a.HoldForRetry()
+		a.SignalUpTo(2, "1")
 		w := beginWrite(it)
 
 		it.Title, a.State = "changed", AgentFailed
+		last := it.Last
 		if moved {
-			it.Last = "2"
+			last = "2"
 		}
-		it.externalMoves, it.externalChecking = []assistantwire.ExternalInboxEvent{{Key: "k"}}, true
-		it.lastText, it.lastTextOf, it.lastMentioned = "text", it.Last, true
-		it.replyClassifySerial, it.receivedInCollection = 5, true
-		a.told, a.deliveryFails, a.deliveryAfter = 9, 2, time.Unix(1, 0)
-		a.turnDraftSeq, a.turnDraftSeqKnown, a.turnDraftSeqFor = 4, true, "turn"
-		at.active, at.approvedPayloadHash, at.hasFrozenTransport = true, "hash", true
+		it.CaptureMoves([]assistantwire.ExternalInboxEvent{{Key: "k"}})
+		it.Last = "1" // the undo gives it back: the text kept for it is read below
+		it.KeepNewestText("text", true)
+		it.Last = last
+		serial := it.BeginReplyClassification()
+		it.MarkReceived()
+		a.UndoNotesTold(9)
+		a.DeliveryFailed(time.Unix(1, 0))
+		a.BeginTurnDraft("", 4, true)
+		at.SenderStarted()
+		at.BindApproval("hash", "", "", 0)
+		at.FreezeTransport("send", "", nil, "")
 		(&inboxBook{}).restore(w)
 
 		if it.Title != "stored" || it.Last != "1" || it.Agent != a || a.State != AgentRunning {
 			t.Fatalf("moved %v: the stored fields did not come back: %+v, agent %+v", moved, it, a)
 		}
-		if kept := len(it.externalMoves) == 1 && it.externalChecking; kept == moved {
+		if kept := len(it.CapturedMoves()) == 1 && it.CheckingRoute(); kept == moved {
 			t.Errorf("moved %v: captured events kept: %v", moved, kept)
 		}
-		if it.lastText != "text" || !it.lastMentioned || it.replyClassifySerial != 5 || !it.receivedInCollection {
+		if it.NewestText() != "text" || !it.NewestMentionsOwner() || !it.IsNewestClassification(serial) || !it.TakeReceived() {
 			t.Errorf("moved %v: the undo touched what only this process knows: %+v", moved, it)
 		}
-		if a.told != 3 {
-			t.Errorf("moved %v: %d notes counted, want the 3 before the change", moved, a.told)
+		if a.NotesTold() != 3 {
+			t.Errorf("moved %v: %d notes counted, want the 3 before the change", moved, a.NotesTold())
 		}
-		if a.savingRetry || a.signaled != 0 || a.signaledOf != "" || a.deliveryFails != 0 || !a.deliveryAfter.IsZero() || a.turnDraftSeqKnown {
+		count, signaled := a.Signaled()
+		_, held := a.DeliveryHeldUntil()
+		_, watermark := a.TurnDraftSeq()
+		if a.SavingRetry() || count != 0 || signaled != "" || held || watermark {
 			t.Errorf("moved %v: the agent kept runtime state: %+v", moved, a)
 		}
-		if it.SuggestionAttempts[0] != at || !at.active || at.approvedPayloadHash != "hash" || !at.hasFrozenTransport {
+		approved, _ := at.Approved()
+		_, _, _, _, frozen := at.FrozenTransport()
+		if it.SuggestionAttempts[0] != at || !at.Sending() || approved != "hash" || !frozen {
 			t.Errorf("moved %v: the undo replaced the attempt a sender holds: %+v", moved, it.SuggestionAttempts[0])
 		}
 	}

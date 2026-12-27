@@ -40,7 +40,7 @@ func itemState(it *InboxItem) []byte {
 func beginWrite(it *InboxItem) *inboxWrite {
 	w := &inboxWrite{it: it, review: it.ExternalReview, prev: itemState(it), open: it.open(), held: inboxConversationRunning(it)}
 	if it.Agent != nil {
-		w.told = it.Agent.told
+		w.told = it.Agent.NotesTold()
 	}
 	return w
 }
@@ -80,11 +80,11 @@ func (b *inboxBook) restore(w *inboxWrite) {
 		return
 	}
 	cur, agent, handling := w.it, w.it.Agent, w.it.Handling
-	cur.timing.Unobserved(p.Last) // The JSON rollback cannot restore observed intervals.
+	cur.Timing().Unobserved(p.Last) // The JSON rollback cannot restore observed intervals.
 	if cur.Last != p.Last {
 		// An Inbox version whose transaction failed cannot leave a receipt
 		// behind for a later, unrelated save.
-		cur.externalMoves, cur.externalChecking = nil, false
+		cur.RouteChecked(nil)
 	}
 	cv, pv := reflect.ValueOf(cur).Elem(), reflect.ValueOf(&p).Elem()
 	for i := range cv.NumField() {
@@ -107,7 +107,7 @@ func (b *inboxBook) restore(w *inboxWrite) {
 		cur.Agent = agent
 	}
 	if cur.Agent != nil {
-		cur.Agent.told = w.told
+		cur.Agent.UndoNotesTold(w.told)
 	}
 	if handling != nil && p.Handling != nil {
 		*handling = *p.Handling

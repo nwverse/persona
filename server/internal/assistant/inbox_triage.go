@@ -223,7 +223,7 @@ func (s *Service) triage(ctx context.Context, it *InboxItem, onlyLast ...string)
 	} else {
 		it.TriagedAt = last
 	}
-	it.timing.Triaged(last, started)
+	it.Timing().Triaged(last, started)
 	b.noteTriaged(it)
 	// Triage can settle an item read elsewhere while it was still untriaged (not one filed while the model thought).
 	if it.Read && it.Tier != TierAction && it.open() && currentSuggestion(it) == nil {
@@ -1243,7 +1243,7 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 		}
 		switch {
 		case attempt != nil:
-			approvedHash = attempt.approvedPayloadHash
+			approvedHash, _ = attempt.Approved()
 			if live == it && !configChanged {
 				attemptErr = b.replyAttemptConflict(it, attempt)
 				current = attemptErr == nil && replyPolicySendGate(it, attempt.Proposal, freshCfg.ReplyPolicy) == nil &&

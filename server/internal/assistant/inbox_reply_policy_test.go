@@ -2550,8 +2550,8 @@ func TestInboxReplyPolicySendGate(t *testing.T) {
 			Route:          g.ReplyPolicy.Route,
 			ContentVersion: g.ReplyPolicy.ContentVersion,
 			PolicyRevision: g.ReplyPolicy.PolicyRevision,
-			active:         true,
 		}
+		a.SenderStarted()
 		keepSuggestionAttempt(it, a)
 		h.Service.inbox.mu.Unlock()
 		// Policy revision advances right before replyInboxDoMode dispatches to the sender.
@@ -3116,9 +3116,9 @@ func TestInboxReplyPolicyMetadataOnlyMemberUpdateDoesNotReopenSurvivor(t *testin
 	h.Service.inbox.mu.Lock()
 	h.Service.inbox.items[survivor.ID], h.Service.inbox.items[member.ID] = survivor, member
 	changed := h.Service.inbox.applyConnector("synthetic", "Renamed connector", nil, time.Now())
-	if !containsItem(changed, survivor) || !containsItem(changed, member) || member.receivedInCollection {
+	if !containsItem(changed, survivor) || !containsItem(changed, member) || member.TakeReceived() {
 		h.Service.inbox.mu.Unlock()
-		t.Fatalf("test setup did not create a metadata-only update for both rows: changed=%+v received=%t", changed, member.receivedInCollection)
+		t.Fatalf("test setup did not create a metadata-only update for both rows: changed=%+v", changed)
 	}
 	h.Service.inbox.followMerged(changed, time.Now())
 	h.Service.inbox.mu.Unlock()

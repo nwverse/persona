@@ -328,10 +328,9 @@ func (s *Service) replyInboxSelectedSender(ctx context.Context, r inboxReplyReq,
 	confirmed, _ := ctx.Value(suggestionReplyOnly{}).(*InboxSuggestionAttempt) // a confirmation sends its suggestion as its attempt froze it:
 	confirmedOrEmpty := cmp.Or(confirmed, &InboxSuggestionAttempt{})
 	frozen := confirmedOrEmpty.Proposal // a later one of the same text may carry another card
-	approvedPayloadHash, approvedTransportHash := confirmedOrEmpty.approvedPayloadHash, confirmedOrEmpty.approvedTransportHash
-	draftPayloadHash, unresolvedEntityCount := confirmedOrEmpty.draftPayloadHash, confirmedOrEmpty.unresolvedEntityCount
-	frozenSendText, frozenAuditText, frozenWireMentions := confirmedOrEmpty.frozenSendText, confirmedOrEmpty.frozenAuditText, slices.Clone(confirmedOrEmpty.frozenWireMentions)
-	frozenRendererVersion, hasFrozenTransport := confirmedOrEmpty.frozenRendererVersion, confirmedOrEmpty.hasFrozenTransport
+	approvedPayloadHash, approvedTransportHash := confirmedOrEmpty.Approved()
+	draftPayloadHash, unresolvedEntityCount := confirmedOrEmpty.DraftSummary()
+	frozenSendText, frozenAuditText, frozenWireMentions, frozenRendererVersion, hasFrozenTransport := confirmedOrEmpty.FrozenTransport()
 	switch sent, _ := ctx.Value(sentDraftKey{}).(*outboundvoice.SentDraft); sel.surface {
 	case inboxSurfaceSuggestion, inboxSurfaceHandoff: // a handoff card's is its conversation's suggestion
 		if g := cmp.Or(frozen, currentSuggestion(live)); g != nil {

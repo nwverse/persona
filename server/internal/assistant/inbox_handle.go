@@ -114,11 +114,6 @@ func (b *inboxBook) queueInboxWake(it *InboxItem, n inboxNote, reuseSlot bool, n
 	}
 }
 
-func clearTurnRetry(a *InboxAgent, forceBackoff bool) {
-	a.TurnRetries = 0
-	a.Pending, a.deliveryFails, a.deliveryAfter = inboxreconcile.ClearSupersededContinue(a.Pending, func(n inboxNote) bool { return n.Name == prompts.NoteContinue }, a.deliveryFails, a.deliveryAfter, forceBackoff)
-}
-
 // admitInboxSourceWake releases every held note on one item in its original order and applies the same handling and
 // restoration transitions as the former immediate paths. The caller has already reserved a slot, or the item is
 // reusing its own active slot. Under b.mu.
@@ -127,7 +122,7 @@ func (b *inboxBook) admitInboxSourceWake(it *InboxItem, now time.Time) {
 	if a == nil {
 		return
 	}
-	clearTurnRetry(a, false)
+	a.ClearTurnRetry(false)
 	inboxreconcile.ReplayDeferredNotes(a.Pending,
 		func(n *inboxNote) bool { return n.Deferred },
 		func(n *inboxNote) { n.Deferred = false },
@@ -379,7 +374,7 @@ func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy r
 		}
 		a := it.Agent
 		if it.VisibilityExcluded || !it.open() || it.externallyRouted() || it.Context == "" ||
-			a != nil && (a.Of == it.Last && !a.InterruptedByDisable || a.savingRetry) {
+			a != nil && (a.Of == it.Last && !a.InterruptedByDisable || a.SavingRetry()) {
 			continue
 		}
 		twin := b.policyTwin(it)
@@ -412,13 +407,13 @@ func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy r
 			it.Group != nil, it.Mail != nil, it.Doc != nil, it.Moment != nil,
 			inboxItemCooldownRemaining(b, it, cfg, now), it.UpdatedAt, it.ArrivedAt, now, cfg)
 		if coalesced {
-			a.told++
+			a.NoteMerged()
 			b.wakeInboxConversation(it, now)
 		} else {
 			b.tell(it, note, true, now)
 		}
 		a.DebounceUntil = deadline
-		it.timing.Queue(it.Last, !deadline.IsZero())
+		it.Timing().Queue(it.Last, !deadline.IsZero())
 		b.setHandling(it, HandlingLooking, "", now)
 		b.settle(w)
 		changed = append(changed, w)
@@ -485,7 +480,7 @@ func (s *Service) deliverPending(ctx context.Context) {
 				slices.ContainsFunc(a.Pending, func(n inboxNote) bool { return n.Name != prompts.NoteClosed }),
 				slices.ContainsFunc(a.Pending, func(n inboxNote) bool { return !n.Deferred && n.Name != prompts.NoteNewMessages }),
 				it.handled(), a.Wake, a.WakeSlot, a.DeferredAt != nil, !a.DebounceUntil.IsZero(),
-				inboxreconcile.DeliveryReady(now, a.deliveryAfter),
+				a.DeliveryDue(now),
 				inboxautoagent.ChatDebounceReady(a.DebounceUntil, now, inboxItemDebounceEnabled(b, it, cfg, now))) {
 			todo = append(todo, it)
 		}
@@ -578,10 +573,10 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 	}
 	debounceOn := inboxItemDebounceEnabled(b, it, fullCfg.Agent, nowCheck)
 	if a != nil && inboxautoagent.ChatDebounceExpired(a.DebounceUntil, nowCheck, debounceOn) {
-		it.timing.Released(it.Last)
+		it.Timing().Released(it.Last)
 		a.DebounceUntil, stateCleaned = time.Time{}, true
 	}
-	if a == nil || a.SessionID == "" || a.savingRetry {
+	if a == nil || a.SessionID == "" || a.SavingRetry() {
 		b.mu.Unlock()
 		return
 	}
@@ -592,7 +587,7 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 			stateCleaned = true
 		}
 	}
-	if len(a.Pending) == 0 || !inboxreconcile.DeliveryReady(nowCheck, a.deliveryAfter) ||
+	if len(a.Pending) == 0 || !a.DeliveryDue(nowCheck) ||
 		it.Handling != nil && it.Handling.State == HandlingAgent && a.hasRetryNote() {
 		b.mu.Unlock()
 		return
@@ -612,8 +607,8 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 	}
 	// Prepare on a copy. A blocked send must leave the current suggestion and its clocks usable.
 	last, seq, gen := it.Last, it.SuggestSeq, b.markOf(it.ID)
-	prior, told, batch := a.ProcessingTurn, a.told, slices.Clone(a.Pending)
-	attempt, turn := it.timing.Prepare(it.Last, it.ArrivedOf, it.ArrivedAt, it.open(), seq)
+	prior, told, batch := a.ProcessingTurn, a.NotesTold(), slices.Clone(a.Pending)
+	attempt, turn := it.Timing().Prepare(it.Last, it.ArrivedOf, it.ArrivedAt, it.open(), seq)
 	b.mu.Unlock()
 	// Reauthorize the current item and merged members after any quarantine rollback.
 	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
@@ -624,15 +619,15 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 	prompt := inboxProcessingPrompt(turn, strings.Join(texts, "\n\n---\n\n"))
 	b.mu.Lock()
 	if !b.sameMark(it, gen) || it.Last != last || it.SuggestSeq != seq || it.open() != (turn != "") ||
-		it.Agent != a || a.MachineID != machine || a.SessionID != sid || a.savingRetry || a.ProcessingTurn != prior ||
-		a.told != told || !slices.Equal(a.Pending, batch) || (b.filing[it.ID] != nil && b.holdsFiling(b.filing[it.ID])) ||
-		!attempt.Commit(ctx, &it.timing) {
+		it.Agent != a || a.MachineID != machine || a.SessionID != sid || a.SavingRetry() || a.ProcessingTurn != prior ||
+		a.NotesTold() != told || !slices.Equal(a.Pending, batch) || (b.filing[it.ID] != nil && b.holdsFiling(b.filing[it.ID])) ||
+		!attempt.Commit(ctx, it.Timing()) {
 		b.mu.Unlock()
 		return
 	}
 	if turn != "" {
 		a.ProcessingTurn = turn
-		a.turnDraftSeq, a.turnDraftSeqKnown, a.turnDraftSeqFor = turnDraftSeq, turnDraftSeqErr == nil, turn
+		a.BeginTurnDraft(turn, turnDraftSeq, turnDraftSeqErr == nil)
 	}
 	b.mu.Unlock()
 	timing := attempt.Sample()
@@ -663,9 +658,10 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 				retryNow, detached = b.detachLost(it, sid, true, true, now), true
 			}
 		case err == nil:
-			a.deliveryFails, a.deliveryAfter, a.RecoveryAttempts, a.DebounceUntil = 0, time.Time{}, 0, time.Time{}
-			a.keepToldOthers(notes) // notes queued while it was sent, including held ones, go next time
-			if wake && a.told == told {
+			a.RecoveryAttempts, a.DebounceUntil = 0, time.Time{}
+			a.ClearDeliveryBackoff()
+			keepToldOthers(a, notes) // notes queued while it was sent, including held ones, go next time
+			if wake && a.NotesTold() == told {
 				a.Wake = false
 				if it.Handling == nil || it.Handling.State != HandlingAgent {
 					t := now.UTC()
@@ -676,8 +672,7 @@ func (s *Service) deliverNotes(ctx context.Context, it *InboxItem) {
 			requeue := it.open() && (wake || a.Wake || a.DeferredAt != nil || (it.Handling != nil && it.Handling.State == HandlingLooking))
 			retryNow, detached = b.detachLost(it, sid, requeue, false, now), true
 		default:
-			a.deliveryFails++
-			a.deliveryAfter = now.Add(inboxreconcile.DeliveryBackoff(a.deliveryFails))
+			a.DeliveryFailed(now)
 		}
 	}
 	b.mu.Unlock()

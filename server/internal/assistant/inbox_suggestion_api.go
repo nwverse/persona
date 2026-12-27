@@ -350,7 +350,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		rememberRejectedReplyDraft(it, g.Text)
 	}
 	it.Suggestion = nil
-	clearTurnRetry(it.Agent, true)
+	it.Agent.ClearTurnRetry(true)
 	if in.Action == suggestConfirm || in.Action == suggestReject {
 		it.ReplyInstruction = nil
 		if it.Agent.AutoAgentNotify != nil && it.Agent.AutoAgentNotify.AgentStopped {
@@ -743,7 +743,7 @@ func clearInboxDebouncesForCfg(ctx context.Context, s *Service, cfg InboxAgentCo
 			return nil, false
 		}
 		w := beginWrite(it)
-		it.timing.Released(it.Last)
+		it.Timing().Released(it.Last)
 		it.Agent.DebounceUntil = time.Time{}
 		b.settle(w)
 		return w, true
@@ -778,7 +778,7 @@ func syncInboxDeliveryWake(s *Service, cfg InboxAgentConfig, now time.Time) {
 	b := &s.inbox
 	inboxautoagent.SyncOpenItemWake(b.loaded.Load(), cfg.Enabled && !s.stopping.Load(), &b.deliveryWake, b.items, b.mu.Lock, b.mu.Unlock, func(it *InboxItem) (time.Time, bool) {
 		if it != nil && it.open() && !it.VisibilityExcluded && it.Agent != nil && it.Agent.SessionID != "" && it.Agent.Wake && it.Agent.hasReadyPending() {
-			return it.Agent.deliveryAfter, !it.Agent.deliveryAfter.IsZero()
+			return it.Agent.DeliveryHeldUntil()
 		}
 		return time.Time{}, false
 	}, now, func() {

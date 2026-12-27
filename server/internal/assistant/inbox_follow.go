@@ -178,7 +178,7 @@ func (s *Service) checkInboxFollowUps(ctx context.Context, cfg InboxAgentConfig,
 			f.Checks++
 			f.Due, f.CheckAt = false, nil
 			b.addInboxCheckChain(item, "check_started", now)
-			clearTurnRetry(item.Agent, false)
+			item.Agent.ClearTurnRetry(false)
 			b.tell(item, inboxNote{Name: prompts.NoteCheck, Who: f.Who, Next: f.Next, Checks: f.Checks}, true, now)
 			b.setHandling(item, HandlingLooking, "", now)
 			checked[item] = true
