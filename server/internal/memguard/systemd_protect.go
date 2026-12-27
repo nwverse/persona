@@ -61,19 +61,21 @@ const (
 	ProtectDropinName = "90-persona-protect.conf"
 
 	// Default control-plane systemd unit MemoryLow values.
-	HubMemoryLow       = "1536M"
-	ManagerMemoryLow   = "1536M"
-	NodeMemoryLow      = "512M"
-	ControlCPUWeight   = "1000"
-	ControlIOWeight    = "1000"
-	ControlOOMScore    = "100"
-	ProtectedOOMScore  = "-900"
-	DefaultUserOOMAdj  = "200"
-	AncestorMemoryLow  = "2G"
-	OptionalSvcMemLow  = "256M"
-	AgentSliceCPU      = "10"
-	AgentSliceIO       = "10"
-	AgentSliceTasksMax = "25%"
+	HubMemoryLow         = "1536M"
+	ManagerMemoryLow     = "1536M"
+	NodeMemoryLow        = "512M"
+	ControlCPUWeight     = "1000"
+	ControlIOWeight      = "1000"
+	ControlOOMScore      = "100"
+	ProtectedOOMScore    = "-900"
+	DefaultUserOOMAdj    = "200"
+	AncestorMemoryLow    = "2G"
+	SystemSliceMemoryLow = "512M"
+	InitScopeMemoryLow   = "256M"
+	OptionalSvcMemLow    = "256M"
+	AgentSliceCPU        = "10"
+	AgentSliceIO         = "10"
+	AgentSliceTasksMax   = "25%"
 
 	// Cgroup mode identifiers (plain strings to keep library layer free of app-named-primitive).
 	CgroupModeUnknown     = "unknown"
@@ -375,32 +377,34 @@ func ParseSystemdShowInt(raw string) (int, bool) {
 
 // hostEnv abstracts OS / systemd operations so probing, runtime slice setup, and protect/undo stay deterministic in tests.
 type hostEnv struct {
-	goos     string
-	uid      int
-	home     string
-	xdgConf  string
-	xdgRt    string
-	cgRoot   string
-	getenv   func(string) string
-	readFile func(string) ([]byte, error)
-	stat     func(string) (os.FileInfo, error)
-	lookPath func(string) (string, error)
-	run      func(ctx context.Context, name string, args ...string) ([]byte, error)
+	goos         string
+	uid          int
+	home         string
+	xdgConf      string
+	xdgRt        string
+	cgRoot       string
+	getenv       func(string) string
+	readFile     func(string) ([]byte, error)
+	stat         func(string) (os.FileInfo, error)
+	evalSymlinks func(string) (string, error)
+	lookPath     func(string) (string, error)
+	run          func(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
 func defaultHostEnv() hostEnv {
 	home, _ := os.UserHomeDir()
 	return hostEnv{
-		goos:     runtime.GOOS,
-		uid:      os.Getuid(),
-		home:     home,
-		xdgConf:  os.Getenv("XDG_CONFIG_HOME"),
-		xdgRt:    os.Getenv("XDG_RUNTIME_DIR"),
-		cgRoot:   cgroupRoot,
-		getenv:   os.Getenv,
-		readFile: os.ReadFile,
-		stat:     os.Stat,
-		lookPath: exec.LookPath,
+		goos:         runtime.GOOS,
+		uid:          os.Getuid(),
+		home:         home,
+		xdgConf:      os.Getenv("XDG_CONFIG_HOME"),
+		xdgRt:        os.Getenv("XDG_RUNTIME_DIR"),
+		cgRoot:       cgroupRoot,
+		getenv:       os.Getenv,
+		readFile:     os.ReadFile,
+		stat:         os.Stat,
+		evalSymlinks: filepath.EvalSymlinks,
+		lookPath:     exec.LookPath,
 		run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
@@ -672,21 +676,32 @@ func discoverControlUnits(e hostEnv) []string {
 }
 
 // discoverOptionalSystemUnits checks which optional remote-access system services exist on this host.
+// Alias symlinks (e.g. /etc/systemd/system/sshd.service -> /lib/systemd/system/ssh.service on Debian/Ubuntu)
+// are resolved via evalSymlinks so only the canonical unit basename is emitted once.
 func discoverOptionalSystemUnits(e hostEnv) []string {
 	candidates := []string{"sshd.service", "ssh.service", "tailscaled.service"}
 	searchDirs := []string{"/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system"}
 	var found []string
 	seen := map[string]bool{}
 	for _, u := range candidates {
-		if seen[u] {
-			continue
-		}
 		for _, d := range searchDirs {
-			if _, err := e.stat(filepath.Join(d, u)); err == nil {
-				seen[u] = true
-				found = append(found, u)
-				break
+			p := filepath.Join(d, u)
+			if _, err := e.stat(p); err != nil {
+				continue
 			}
+			canonical := u
+			if e.evalSymlinks != nil {
+				if resolved, err := e.evalSymlinks(p); err == nil {
+					if base := filepath.Base(resolved); strings.HasSuffix(base, ".service") {
+						canonical = base
+					}
+				}
+			}
+			if !seen[canonical] {
+				seen[canonical] = true
+				found = append(found, canonical)
+			}
+			break
 		}
 	}
 	return found
@@ -801,6 +816,7 @@ type dropinFile struct {
 	path    string
 	content string
 	system  bool // true: requires sudo (/etc/systemd/system/...), false: user-owned (~/.config/systemd/...)
+	shared  bool // true: shared across UIDs (e.g. user.slice, system.slice, ssh.service); only removed on --undo when no other user@*.service drop-in remains
 }
 
 // DropinFile is an alias for inspecting a planned systemd drop-in file.
@@ -809,6 +825,7 @@ type DropinFile = dropinFile
 func (f dropinFile) Path() string    { return f.path }
 func (f dropinFile) Content() string { return f.content }
 func (f dropinFile) System() bool    { return f.system }
+func (f dropinFile) Shared() bool    { return f.shared }
 
 type protectPlan struct {
 	undo           bool
@@ -875,6 +892,7 @@ func buildProtectPlanWith(ctx context.Context, e hostEnv, undo bool) (protectPla
 			path:    filepath.Join(sysDir, "user.slice.d", ProtectDropinName),
 			content: renderSliceDropin(AncestorMemoryLow, false),
 			system:  true,
+			shared:  true,
 		},
 		dropinFile{
 			path:    filepath.Join(sysDir, userSlice+".d", ProtectDropinName),
@@ -887,11 +905,22 @@ func buildProtectPlanWith(ctx context.Context, e hostEnv, undo bool) (protectPla
 			system:  true,
 		},
 	)
+	if len(plan.optionalUnits) > 0 {
+		// On cgroup v2, MemoryLow on system services (e.g. ssh.service / tailscaled.service)
+		// requires ancestor MemoryLow on system.slice.
+		plan.systemFiles = append(plan.systemFiles, dropinFile{
+			path:    filepath.Join(sysDir, "system.slice.d", ProtectDropinName),
+			content: renderSliceDropin(SystemSliceMemoryLow, false),
+			system:  true,
+			shared:  true,
+		})
+	}
 	for _, svc := range plan.optionalUnits {
 		plan.systemFiles = append(plan.systemFiles, dropinFile{
 			path:    filepath.Join(sysDir, svc+".d", ProtectDropinName),
 			content: renderOptionalSystemServiceDropin(OptionalSvcMemLow),
 			system:  true,
+			shared:  true,
 		})
 	}
 
@@ -992,10 +1021,12 @@ func renderUserManagerConfDropin() string {
 }
 
 func renderInitScopeDropin(systemdVersion int) string {
+	// systemd [Scope] units do not support exec-time OOMScoreAdjust=; protect the user manager's
+	// init.scope with MemoryLow= (and OOMPolicy=continue on systemd >= 253).
 	lines := []string{
 		"# Managed by Persona (`personad node protect` / `--undo`).",
 		"[Scope]",
-		"OOMScoreAdjust=" + ProtectedOOMScore,
+		"MemoryLow=" + InitScopeMemoryLow,
 	}
 	if systemdVersion == 0 || systemdVersion >= ScopeOOMPolicyVersion {
 		lines = append(lines, "OOMPolicy=continue")
@@ -1040,17 +1071,66 @@ func renderControlUnitDropin(memoryLow string, systemdVersion int) string {
 }
 
 // RenderSudoScript renders the privileged shell script executed via `sudo sh` for the system-level drop-ins.
+// Besides writing/removing drop-ins and running `systemctl daemon-reload`, it synchronizes
+// `/proc/<MainPID>/oom_score_adj` for running system services (`user@<uid>.service` and optional
+// remote-access services) so protection and rollback take effect immediately without restarting them.
 func (p protectPlan) RenderSudoScript() string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\nset -eu\n")
+	userService := fmt.Sprintf("user@%d.service", p.uid)
+	syncOOM := func(unit, scoreExpr string) {
+		qUnit := shSingleQuote(unit)
+		fmt.Fprintf(&b, "_pid=$(systemctl show -p MainPID --value -- %s 2>/dev/null || true)\n", qUnit)
+		fmt.Fprintf(&b, "if [ -n \"$_pid\" ] && [ \"$_pid\" -gt 1 ] 2>/dev/null && [ -w \"/proc/$_pid/oom_score_adj\" ]; then\n")
+		fmt.Fprintf(&b, "  _score=%s\n", scoreExpr)
+		fmt.Fprintf(&b, "  case \"$_score\" in ''|'[not set]') _score=0 ;; esac\n")
+		fmt.Fprintf(&b, "  printf '%%s\\n' \"$_score\" >\"/proc/$_pid/oom_score_adj\" 2>/dev/null || true\n")
+		fmt.Fprintf(&b, "fi\n")
+	}
 	if p.undo {
+		var shared []dropinFile
 		for _, f := range p.systemFiles {
+			if f.shared {
+				shared = append(shared, f)
+				continue
+			}
 			q := shSingleQuote(f.path)
 			dir := shSingleQuote(filepath.Dir(f.path))
 			b.WriteString("rm -f " + q + "\n")
 			b.WriteString("rmdir " + dir + " 2>/dev/null || true\n")
 		}
+		if len(shared) > 0 {
+			// Only remove shared host-level drop-ins (user.slice, system.slice, ssh/tailscaled) when no
+			// other user's `user@*.service.d/90-persona-protect.conf` remains on this machine.
+			b.WriteString("_other_users=0\n")
+			fmt.Fprintf(&b, "for _f in /etc/systemd/system/user@*.service.d/%s; do\n", ProtectDropinName)
+			b.WriteString("  [ -e \"$_f\" ] && _other_users=1 && break\n")
+			b.WriteString("done\n")
+			b.WriteString("if [ \"$_other_users\" -eq 0 ]; then\n")
+			for _, f := range shared {
+				q := shSingleQuote(f.path)
+				dir := shSingleQuote(filepath.Dir(f.path))
+				b.WriteString("  rm -f " + q + "\n")
+				b.WriteString("  rmdir " + dir + " 2>/dev/null || true\n")
+			}
+			b.WriteString("fi\n")
+		}
 		b.WriteString("systemctl daemon-reload\n")
+		// Restore live /proc/<MainPID>/oom_score_adj to the reloaded unit's configured value (default 0).
+		syncOOM(userService, fmt.Sprintf("$(systemctl show -p OOMScoreAdjust --value -- %s 2>/dev/null || true)", shSingleQuote(userService)))
+		if len(p.optionalUnits) > 0 {
+			b.WriteString("if [ \"${_other_users:-0}\" -eq 0 ]; then\n")
+			for _, svc := range p.optionalUnits {
+				qSvc := shSingleQuote(svc)
+				fmt.Fprintf(&b, "  _pid=$(systemctl show -p MainPID --value -- %s 2>/dev/null || true)\n", qSvc)
+				fmt.Fprintf(&b, "  if [ -n \"$_pid\" ] && [ \"$_pid\" -gt 1 ] 2>/dev/null && [ -w \"/proc/$_pid/oom_score_adj\" ]; then\n")
+				fmt.Fprintf(&b, "    _score=$(systemctl show -p OOMScoreAdjust --value -- %s 2>/dev/null || true)\n", qSvc)
+				fmt.Fprintf(&b, "    case \"$_score\" in ''|'[not set]') _score=0 ;; esac\n")
+				fmt.Fprintf(&b, "    printf '%%s\\n' \"$_score\" >\"/proc/$_pid/oom_score_adj\" 2>/dev/null || true\n")
+				fmt.Fprintf(&b, "  fi\n")
+			}
+			b.WriteString("fi\n")
+		}
 		return b.String()
 	}
 	for _, f := range p.systemFiles {
@@ -1066,6 +1146,12 @@ func (p protectPlan) RenderSudoScript() string {
 		b.WriteString("chmod 0644 " + q + "\n")
 	}
 	b.WriteString("systemctl daemon-reload\n")
+	// Immediately apply OOMScoreAdjust to already-running user@<uid>.service and optional remote-access services
+	// so protection is active right away without restarting SSH or user@.service.
+	syncOOM(userService, shSingleQuote(ProtectedOOMScore))
+	for _, svc := range p.optionalUnits {
+		syncOOM(svc, shSingleQuote(ProtectedOOMScore))
+	}
 	return b.String()
 }
 

@@ -21,9 +21,9 @@ func TestCheckMemoryProtectionStatus(t *testing.T) {
 		wantSubstr string
 	}{
 		{
-			name:       "not linux omitted",
-			status:     memguard.TestProtectionStatus(memguard.ProtectStateNotLinux, memguard.CgroupModeUnavailable, "", "", nil, 0),
-			wantOK:     false,
+			name:   "not linux omitted",
+			status: memguard.TestProtectionStatus(memguard.ProtectStateNotLinux, memguard.CgroupModeUnavailable, "", "", nil, 0),
+			wantOK: false,
 		},
 		{
 			name:       "cgroup v2 protected",

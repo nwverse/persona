@@ -232,11 +232,11 @@ func TestInspectProtectionV2AndV1(t *testing.T) {
 			"/home/tester/.config/systemd/user/personad.service":                             "[Unit]\n",
 		}
 		props := map[string]string{
-			"show -p MemoryLow --value -- user.slice":               "2147483648",
-			"show -p MemoryLow --value -- user-1001.slice":          "2147483648",
-			"show -p MemoryLow --value -- user@1001.service":        "2147483648",
-			"--user show -p MemoryLow --value -- app.slice":         "2147483648",
-			"show -p OOMScoreAdjust --value -- user@1001.service":   "-900",
+			"show -p MemoryLow --value -- user.slice":                   "2147483648",
+			"show -p MemoryLow --value -- user-1001.slice":              "2147483648",
+			"show -p MemoryLow --value -- user@1001.service":            "2147483648",
+			"--user show -p MemoryLow --value -- app.slice":             "2147483648",
+			"show -p OOMScoreAdjust --value -- user@1001.service":       "-900",
 			"--user show -p OOMScoreAdjust --value -- personad.service": "-900",
 		}
 		st := inspectProtectionWith(context.Background(), baseEnv(files, props, CgroupModeV2))
@@ -376,10 +376,16 @@ func TestBuildAndApplyProtectPlanInstallAndUndo(t *testing.T) {
 						return fakeFileInfo{name: "memory"}, nil
 					}
 					return nil, os.ErrNotExist
-				case "/usr/lib/systemd/system/sshd.service", "/usr/lib/systemd/system/tailscaled.service":
+				case "/etc/systemd/system/sshd.service", "/lib/systemd/system/ssh.service", "/usr/lib/systemd/system/tailscaled.service":
 					return fakeFileInfo{name: filepath.Base(p)}, nil
 				}
 				return os.Stat(p)
+			},
+			evalSymlinks: func(p string) (string, error) {
+				if p == "/etc/systemd/system/sshd.service" {
+					return "/lib/systemd/system/ssh.service", nil
+				}
+				return p, nil
 			},
 			readFile: os.ReadFile,
 			lookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
@@ -405,15 +411,32 @@ func TestBuildAndApplyProtectPlanInstallAndUndo(t *testing.T) {
 				"/etc/systemd/system/user.slice.d/" + ProtectDropinName,
 				"/etc/systemd/system/user-1001.slice.d/" + ProtectDropinName,
 				"/etc/systemd/system/user@1001.service.d/" + ProtectDropinName,
-				"/etc/systemd/system/sshd.service.d/" + ProtectDropinName,
+				"/etc/systemd/system/system.slice.d/" + ProtectDropinName,
+				"/etc/systemd/system/ssh.service.d/" + ProtectDropinName,
 				"/etc/systemd/system/tailscaled.service.d/" + ProtectDropinName,
 				"MemoryLow=2G",
+				"MemoryLow=512M",
 				"MemoryLow=256M",
 				"OOMScoreAdjust=-900",
 				"systemctl daemon-reload",
+				"systemctl show -p MainPID --value -- 'user@1001.service'",
+				"systemctl show -p MainPID --value -- 'ssh.service'",
+				"/proc/$_pid/oom_score_adj",
 			} {
 				if !strings.Contains(script, want) {
 					t.Errorf("sudo script missing %q:\n%s", want, script)
+				}
+			}
+			// Alias symlink sshd.service -> ssh.service must be deduplicated to canonical ssh.service only.
+			if strings.Contains(script, "/etc/systemd/system/sshd.service.d/") {
+				t.Errorf("alias symlink sshd.service should be deduplicated to ssh.service:\n%s", script)
+			}
+			// init.scope drop-in must use [Scope] MemoryLow= (never invalid OOMScoreAdjust=).
+			for _, f := range plan.UserFiles() {
+				if strings.Contains(f.Path(), "init.scope.d") {
+					if strings.Contains(f.Content(), "OOMScoreAdjust=") || !strings.Contains(f.Content(), "MemoryLow=256M") {
+						t.Errorf("init.scope drop-in invalid:\n%s", f.Content())
+					}
 				}
 			}
 			if mode == CgroupModeV2 && !strings.Contains(script, "Delegate=cpu cpuset io memory pids") {
@@ -460,8 +483,19 @@ func TestBuildAndApplyProtectPlanInstallAndUndo(t *testing.T) {
 				t.Fatal(err)
 			}
 			undoScript := undoPlan.RenderSudoScript()
-			if !strings.Contains(undoScript, "rm -f '/etc/systemd/system/user@1001.service.d/"+ProtectDropinName+"'") {
-				t.Fatalf("undo script missing rm:\n%s", undoScript)
+			for _, want := range []string{
+				"rm -f '/etc/systemd/system/user@1001.service.d/" + ProtectDropinName + "'",
+				"for _f in /etc/systemd/system/user@*.service.d/" + ProtectDropinName,
+				"rm -f '/etc/systemd/system/user.slice.d/" + ProtectDropinName + "'",
+				"rm -f '/etc/systemd/system/system.slice.d/" + ProtectDropinName + "'",
+				"rm -f '/etc/systemd/system/ssh.service.d/" + ProtectDropinName + "'",
+				"systemctl show -p OOMScoreAdjust --value -- 'user@1001.service'",
+				"systemctl show -p OOMScoreAdjust --value -- 'ssh.service'",
+				"/proc/$_pid/oom_score_adj",
+			} {
+				if !strings.Contains(undoScript, want) {
+					t.Fatalf("undo script missing %q:\n%s", want, undoScript)
+				}
 			}
 			if err := applyProtectPlanWith(context.Background(), e, undoPlan, func(_ context.Context, s string) error {
 				return nil
