@@ -402,6 +402,50 @@ class PathCanon:
         return canonical
 
 
+IMPORT_DECLARATION = re.compile(r"^\s*import\b[^;]*?\bfrom\s*[\"'][^\"']+[\"'];?|^\s*import\s*[\"'][^\"']+[\"'];?", re.M | re.S)
+
+
+def code_lines(text):
+    """The lines of a module's code without its comments, imports and blank lines, as a multiset."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return Counter(line.strip() for line in IMPORT_DECLARATION.sub("", source_without_comments(text)).splitlines() if line.strip())
+
+
+def verbatim_split_credit(lost, gained, read, merged):
+    """Filters that a pure split move carried, line for line, from a kept file into a file this change adds.
+
+    ``lost`` and ``gained`` are the ``(path, value)`` counters of filters missing from and new in the merged tree. A
+    gained filter makes up for a lost one with the same value only when its file is new in this change, the lost
+    file is still there, and every code line of the new file (comments, imports and blank lines aside) is a line the
+    change removed from the old one. Anything else, a filter that is dropped, edited or written anew included, still
+    counts as lost. The credit is keyed by the old path, so it cancels the loss and nothing else.
+    """
+    credit = Counter()
+    new_files = sorted({path for path, _ in gained})
+    old_files = sorted({path for path, _ in lost})
+    if not new_files or not old_files:
+        return credit
+    base_new, head_new = read(new_files), merged(new_files)
+    base_old, head_old = read(old_files), merged(old_files)
+    removed = {path: code_lines(base_old[path]) - code_lines(head_old[path])
+               for path in old_files if base_old.get(path) is not None and head_old.get(path) is not None}
+    for new in new_files:
+        if base_new.get(new) is not None or head_new.get(new) is None:
+            continue  # not a file this change adds
+        moved = code_lines(head_new[new])
+        for old, lines in removed.items():
+            if not moved or moved - lines:
+                continue  # the new file has code the old one did not lose
+            for (path, value), count in lost.items():
+                if path == old and (new, value) in gained:
+                    take = min(count - credit[(old, value)], gained[(new, value)])
+                    if take > 0:
+                        credit[(old, value)] += take
+                        gained[(new, value)] -= take
+    return credit
+
+
 def header_ids(text):
     header = "core/conversation.header"
     return {entry for region, entry in parity.web_registry(source_without_comments(text), {header}) if region == header}
@@ -1414,6 +1458,8 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
                 filters = canon.filters(filters)
                 kept = canon.filters(kept)
             failures.extend(violations(old, new, moved, canon))
+            if filters - kept:
+                kept = kept + verbatim_split_credit(filters - kept, kept - filters, read, merged)
             failures.extend(f"{path}: lost action visibility filter {value[:80]}" for path, value in filters - kept)
         return failures
 

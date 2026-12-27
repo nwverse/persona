@@ -113,6 +113,72 @@ class CounterTests(unittest.TestCase):
         self.assertEqual(len(guard.violations([reg_old], [reg_new])), 1)
 
 
+class VerbatimSplitCreditTests(unittest.TestCase):
+    """A filter that a split move carries line for line into a new file is not lost; nothing else is let through."""
+
+    OLD, NEW = "web/src/lib/turns.ts", "web/src/lib/tool-chips.ts"
+    MOVED = (
+        "export function toolChip(call) {\n"
+        "  return [call.name, call.subject].filter(Boolean).join(\" \");\n"
+        "}\n"
+    )
+    KEPT = "export function chatLines(items) {\n  return items.map(String);\n}\n"
+
+    def credit(self, base, head, lost, gained):
+        read = lambda paths: {p: base.get(p) for p in paths}
+        merged = lambda paths: {p: head.get(p) for p in paths}
+        return guard.verbatim_split_credit(Counter(lost), Counter(gained), read, merged)
+
+    def split(self, new_text=None, old_head=None):
+        base = {self.OLD: 'import { x } from "./x";\n' + self.KEPT + self.MOVED}
+        head = {self.OLD: old_head if old_head is not None else self.KEPT,
+                self.NEW: new_text if new_text is not None else '// header\nimport { y } from "./y";\n' + self.MOVED}
+        return base, head
+
+    def test_a_filter_moved_line_for_line_into_a_new_file_is_credited_to_its_old_path(self):
+        base, head = self.split()
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter(lost))
+
+    def test_a_filter_dropped_during_the_move_is_still_lost(self):
+        base, head = self.split(new_text=self.MOVED.replace(".filter(Boolean)", ""))
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {}), Counter())
+
+    def test_one_of_two_filters_dropped_during_the_move_leaves_one_lost(self):
+        base, head = self.split()
+        lost = {(self.OLD, ".filter:Boolean"): 2}
+        got = self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1})
+        self.assertEqual(Counter(lost) - got, Counter({(self.OLD, ".filter:Boolean"): 1}))
+
+    def test_a_new_file_with_code_the_old_one_did_not_lose_gets_no_credit(self):
+        base, head = self.split(new_text=self.MOVED + "export const extra = 1;\n")
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_an_edited_line_in_the_new_file_gets_no_credit(self):
+        base, head = self.split(new_text=self.MOVED.replace("call.subject", "call.title"))
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_a_file_that_was_already_there_gets_no_credit(self):
+        base, head = self.split()
+        base[self.NEW] = "export {};\n"
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_a_deleted_old_file_gets_no_credit(self):
+        base, head = self.split()
+        del head[self.OLD]
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, ".filter:Boolean"): 1}), Counter())
+
+    def test_another_filter_value_is_not_credited(self):
+        base, head = self.split()
+        lost = {(self.OLD, ".filter:Boolean"): 1}
+        self.assertEqual(self.credit(base, head, lost, {(self.NEW, "something else"): 1}), Counter())
+
+
 class PathCanonTests(unittest.TestCase):
     """Cross-directory moves must compare equal after one unified normalization choke point."""
 
