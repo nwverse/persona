@@ -154,6 +154,8 @@ var mainQuestions = strings.NewReplacer("哪个", " ", "哪种", " ", "哪些", 
 // overlap for local text than for a provider's semantic shortlist.
 func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	requested := evidenceFor(query)
+	diagnosis := incidentQuestion.MatchString(query)
+	answers := map[string]bool{}
 	coverage := map[string]factCoverage{}
 	subject := mainQuestions.Replace(query)
 	terms := sceneTerms(subject)
@@ -243,6 +245,11 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		if overlap.has(unbound) || overlap.has(bound) {
 			score += 5
 		}
+		// A verified operating rule or a recorded cause answers the request
+		// more directly than a progress note repeating every query term.
+		answers[e.ID()] = rule && overlap.has(browser|webPage) ||
+			diagnosis && isLocal && strings.HasSuffix(e.SourceRef(), "/log.md") &&
+				len(seen) >= 2 && incidentExplanation.MatchString(text)
 		coverage[e.ID()] = factCoverage{terms: seen, facets: overlap}
 		scores[e.ID()] = score
 		out = append(out, e)
@@ -253,6 +260,12 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 				return 1
 			}
 			return -1
+		}
+		if answers[a.ID()] != answers[b.ID()] {
+			if answers[a.ID()] {
+				return -1
+			}
+			return 1
 		}
 		return scores[b.ID()] - scores[a.ID()]
 	})

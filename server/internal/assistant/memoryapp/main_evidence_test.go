@@ -38,3 +38,27 @@ func TestMainFactsVerificationCoverage(t *testing.T) {
 		t.Error("missing verification evidence in rendered shortlist")
 	}
 }
+
+func TestMainFactsAnswerBeforeProcess(t *testing.T) {
+	for _, tc := range []struct{ query, source, answer string }{
+		{"Orchard archive import failure root cause", "projects/orchard/log.md", "Archive import failed due to a missing column."},
+		{"Atlas web prototype verification browser environment review", "owner:working-rules", "Use the isolated browser for web pages."},
+	} {
+		var rows []Entry
+		for i, text := range []string{tc.query + " discussion scheduled.", tc.query + " meeting moved.", tc.query + " request pending.", tc.answer} {
+			path := "projects/example/summary.md"
+			if text == tc.answer {
+				path = tc.source
+			}
+			row, ok, _ := FromWire(wire.MemoryEntry{ID: strconv.Itoa(i + 1), SourceRef: path, Text: text, Layer: "fact", Status: "active"})
+			if !ok {
+				t.Fatal("invalid fixture")
+			}
+			rows = append(rows, row)
+		}
+		got := FuseMainFacts(tc.query, rows, nil)
+		if len(got) == 0 || got[0].ID() != rows[3].ID() {
+			t.Errorf("missing direct answer for %s", tc.source)
+		}
+	}
+}
