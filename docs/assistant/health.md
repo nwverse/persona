@@ -504,9 +504,9 @@ releases cannot start that assistant database — the assistant repeatedly fails
 
 Downgrading to an older Persona release after the claim is not supported. The only way back is to restore a backup
 taken before the takeover; records added after the takeover are then lost. Restoring a backup taken after the
-takeover onto an older release does not recover health data either: the older build ignores the generation marker
-and reads a separate, empty database, so the Health page shows zero records and new writes go into that wrong
-database. The built-in Health archive remains read-only after the claim.
+takeover into new databases for an older release does not recover health data either: v0.26.0 refuses the assistant
+database because of the marker and falls back to the empty health tables in the hub's database, so the Health page
+shows zero records and new writes go there. The built-in Health archive remains read-only after the claim.
 
 ## Water and protein
 
