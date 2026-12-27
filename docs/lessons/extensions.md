@@ -1,5 +1,11 @@
 # Lessons: extension settings lifecycle
 
+- Count recurring documents by the stored date, preserving the written
+  calendar day of older offset timestamps (#45084). Rebuild every page
+  request from the original filters and verify the returned fields.
+  An unchanged total can hide a replaced record. Compare both lists,
+  including modification times, before publishing empty periods.
+
 - A shallow copy of a template shares its editable fields across spaces
   (#44871). Test a change with a sibling already open, create a third space
   and check that the catalog still matches. For nested tool inputs, compare
