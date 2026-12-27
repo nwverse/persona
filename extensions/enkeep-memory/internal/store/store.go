@@ -527,6 +527,9 @@ type State struct {
 
 	// readOnlyProjection is set on immutable CoW snapshots returned by Store.ReadProjection.
 	readOnlyProjection bool
+	// fastSeenSaveSeq records Store.saveSeq when this snapshot was taken, so FastSeenSnapshot can tell
+	// whether a synced downward FastSeen reset is already reflected in this snapshot.
+	fastSeenSaveSeq uint64
 	// proposalsSlimmed is set on serving projections where proposals were cleared
 	// or stripped to lightweight display summaries without Change/Detail/Evidence/ApplyLog.
 	proposalsSlimmed bool
@@ -562,6 +565,14 @@ type State struct {
 // IsProjection reports whether s is an immutable CoW snapshot returned by Store.ReadProjection.
 func (s *State) IsProjection() bool {
 	return s != nil && s.readOnlyProjection
+}
+
+// FastSeenSaveSeq reports Store.saveSeq at the time this snapshot was taken (0 for untracked states).
+func (s *State) FastSeenSaveSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.fastSeenSaveSeq
 }
 
 // ProposalsSlimmed reports whether s is a serving projection whose Proposals
@@ -862,13 +873,15 @@ type Store struct {
 	// The daily pass's transaction (txn.go): txnActive fences the writes (also set while poisoned), txnPoisoned
 	// says an abort left memory the disk does not hold, txnEvents stages events, txnItemsStaged says the Items were
 	// released to the staged sidecar, txnDone keeps the Done records other holders released meanwhile.
-	txnActive      atomic.Bool
-	txnPoisoned    atomic.Bool
-	txnFenced      atomic.Int64
-	txnReloads     atomic.Int64
-	txnEvents      bool
-	txnItemsStaged atomic.Bool
-	txnDone        []*Done
+	txnActive              atomic.Bool
+	txnPoisoned            atomic.Bool
+	txnFenced              atomic.Int64
+	txnReloads             atomic.Int64
+	lastReloadHist         int
+	lastReloadSwappedSplit bool
+	txnEvents              bool
+	txnItemsStaged         atomic.Bool
+	txnDone                []*Done
 	// doneJournal notes the keys PutDone writes while doneJournalOn (guarded by doneMu).
 	doneJournal   []string
 	doneJournalOn bool
