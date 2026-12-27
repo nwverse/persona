@@ -21,9 +21,6 @@ Issue #5878 serves Agents users in the web app and installed PWA. The existing m
 
 ## Screenshots
 
-| Runtime | Light menu | Dark menu | Light result | Dark result |
-| --- | --- | --- | --- | --- |
-| Codex | [Menu](codex-light-large-menu.png) | [Menu](codex-dark-large-menu.png) | [Result](codex-light-large-done.png) | [Result](codex-dark-large-done.png) |
-| Antigravity | [Menu](agy-light-large-menu.png) | [Menu](agy-dark-large-menu.png) | [Result](agy-light-large-done.png) | [Result](agy-dark-large-done.png) |
+Historical review PNGs were removed from the repository under the screenshots-in-PR rule (#44845). The inspected captures covered both runtimes at large text size in light and dark themes (message menu and post-rewind result for Codex and Antigravity).
 
 Native Apple and Android clients retain their current entry gates. Backend capabilities are available for their future adoption.
