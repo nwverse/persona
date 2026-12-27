@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -138,7 +139,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 	if tier == "" {
 		tier = TierFYI
 	}
-	l := s.inbox.userLang()
+	l := s.inbox.UserLang()
 	label := i18n.T(l, "assistant-inbox_post.label")
 	link := ""
 	if web := s.webBase(ctx); web != "" { // an older app opens the row's url in its link card; without an address it has none
@@ -181,12 +182,12 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 		b.applyPolicyTier(row)
 	}
 	syncExtRuleVis(ctx, s)
-	failed := b.savePost(ctx, machine, session, it, func(row *InboxItem) *InboxItem {
+	failed := b.SavePost(ctx, machine, session, it, func(row *InboxItem) *InboxItem {
 		// Saving is serialized before selecting the target, so concurrent posts
 		// still coalesce into the latest committed row for this conversation.
-		for _, current := range b.items {
+		for _, current := range b.Held().Items() {
 			if current.Source == inboxPostSource && current.Connector != nil && current.Connector.Thread == thread &&
-				(live == nil || newerItem(current, live)) {
+				(live == nil || ledger.NewerItem(current, live)) {
 				live = current
 			}
 		}
@@ -206,14 +207,14 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 			return // nothing private entered the shared Book; there is nothing to roll back
 		}
 		if live == nil {
-			if b.items[it.ID] != nil {
+			if b.Held().Items()[it.ID] != nil {
 				return
 			}
-			b.publishItem(it.ID, it)
-		} else if b.items[it.ID] == live && *live.Timing() == *before.Timing() && reflect.DeepEqual(*live, before) {
+			b.Publish(it.ID, it)
+		} else if b.Held().Items()[it.ID] == live && *live.Timing() == *before.Timing() && reflect.DeepEqual(*live, before) {
 			// The identity check above keeps reflection out of distinct live timers.
 			*live = *it // publish the exact committed snapshot when no concurrent edit needs rebasing
-		} else if b.items[it.ID] == live {
+		} else if b.Held().Items()[it.ID] == live {
 			// Rebase the committed post on the live item: notes added while IO
 			// was pending keep their chain entries, and concurrent user fields
 			// (for example Read or DoneAt) remain the user's newer values.
@@ -238,7 +239,7 @@ func (s *Service) postToInbox(ctx context.Context, machine, session string, a in
 		} else {
 			return // a concurrent removal/replacement owns the live row now
 		}
-		b.touched(it.ID)
+		b.Touched(it.ID)
 		published = true
 	})
 	if failed[it.ID] || !published {
@@ -302,8 +303,8 @@ func (s *Service) inboxPostEvery(ctx context.Context, machine, session string) {
 	if _, answer := s.lastTurn(ctx, machine, session); answer != "" {
 		text = wire.AssistantCardText(answer) // a view block as the words it falls back to, as last_text has it
 	}
-	reason := i18n.T(s.inbox.userLang(), "assistant-inbox_post.every_reason")
-	a := inboxPostArgs{Title: task.LabelIn(s.inbox.userLang()), Summary: text, Tier: TierFYI, Reason: reason}
+	reason := i18n.T(s.inbox.UserLang(), "assistant-inbox_post.every_reason")
+	a := inboxPostArgs{Title: task.LabelIn(s.inbox.UserLang()), Summary: text, Tier: TierFYI, Reason: reason}
 	a.applyTaskDestination(task)
 	if _, err := s.postToInbox(ctx, machine, session, a, time.Now()); err != nil {
 		s.logf("task %s: Inbox row: %v", task.ID, err)

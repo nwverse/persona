@@ -135,10 +135,10 @@ func TestInboxChainMergedReceivedInvalidatesList(t *testing.T) {
 	}
 	at := time.Now().Add(-time.Hour)
 	it := chainMergeItem(at)
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.inbox.noteReceived(it, inboxSeen{}, chainMergeMessages(1, 1))
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 
 	listed := func() InboxItem {
 		t.Helper()
@@ -159,11 +159,11 @@ func TestInboxChainMergedReceivedInvalidatesList(t *testing.T) {
 		t.Fatalf("before merge: %+v", got.Chain)
 	}
 
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	prev := seenOf(it)
 	it.Count, it.Last, it.UpdatedAt = 2, "2", at.Add(time.Minute)
 	h.Service.inbox.noteReceived(it, prev, chainMergeMessages(2, 2))
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	if got := listed(); len(got.Chain) != 1 || got.Chain[0].Count != 2 || len(got.Chain[0].Messages) != 2 {
 		t.Fatalf("list kept the entry before the merge: %+v", got.Chain)
 	}
@@ -290,7 +290,7 @@ func TestInboxChainMergesIntoSynthesizedReceived(t *testing.T) {
 	at := time.Now().Add(-time.Hour)
 	old := &InboxItem{ID: "pre", Source: "chat", Kind: KindGroup, Title: "Topic", Sender: "Alice", Count: 2, Last: "2",
 		StartedAt: at, UpdatedAt: at, Connector: &InboxConnector{Thread: "t"}}
-	b.stored(old)
+	b.Stored(old)
 	if len(old.Chain) != 1 || old.Chain[0].Via != "chat" {
 		t.Fatalf("backfill: %+v", old.Chain)
 	}

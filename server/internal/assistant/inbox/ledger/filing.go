@@ -1,4 +1,4 @@
-package assistant
+package ledger
 
 import (
 	"bytes"
@@ -10,15 +10,16 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// inboxFiling is one request to file or reopen an item, from its mark on the item to the row.
+// Filing is one request to file or reopen an item, from its mark on the item to the row.
 //
 // Filing exposes its done marker while saves queue, so concurrent filing/reopening requests retain their order.
 // Closing handling is staged separately: neither a delivery pass nor another save may see its stop note until the
 // row commits. A failed row therefore never changes the live suggestion, draft, pending notes or delivery count.
-type inboxFiling struct {
-	it            *InboxItem
+type Filing struct {
+	it            *record.InboxItem
 	previous      doneState
 	applied       doneState
 	close         bool
@@ -28,14 +29,14 @@ type inboxFiling struct {
 	why           string
 	staged        []byte
 	beforeClosure []byte
-	agent         *InboxAgent
-	handling      *InboxHandling
-	suggestion    *InboxSuggestion
+	agent         *record.InboxAgent
+	handling      *assistantwire.InboxHandling
+	suggestion    *record.InboxSuggestion
 	told          int
-	reopened      *InboxItem
+	reopened      *record.InboxItem
 	// A request can replace another request's optimistic marker while that row is still being written. If both
 	// fail, rollback must reach the state before either request, rather than restoring the first failed marker.
-	previousWrite *inboxFiling
+	previousWrite *Filing
 	settled       bool
 	prepared      bool
 	failed        bool
@@ -45,25 +46,25 @@ type inboxFiling struct {
 type doneState struct {
 	DoneAt   *time.Time
 	DoneBy   string
-	chain    []InboxChainEntry
+	chain    []record.InboxChainEntry
 	chainSeq int
-	review   *InboxExternalReview
+	review   *assistantwire.InboxExternalReview
 	gen      uint64
-	handling *InboxHandling
+	handling *assistantwire.InboxHandling
 }
 
 // Item is the item it files or reopens.
-func (w *inboxFiling) Item() *InboxItem { return w.it }
+func (w *Filing) Item() *record.InboxItem { return w.it }
 
 // Close has the filing also end the item's conversation, once the row is stored.
-func (w *inboxFiling) Close() { w.close = true }
+func (w *Filing) Close() { w.close = true }
 
-func doneStateOf(it *InboxItem) doneState {
+func doneStateOf(it *record.InboxItem) doneState {
 	return doneState{it.DoneAt, it.DoneBy, slices.Clone(it.Chain), it.ChainSeq, it.ExternalReview, it.ExternalReviewGen, it.Handling}
 }
 
-func (b *inboxLedger) beginFiling(it *InboxItem, now time.Time, why string) *inboxFiling {
-	w := &inboxFiling{it: it, previous: doneStateOf(it), last: it.Last, held: it.ConversationRunning(), now: now, why: why,
+func (b *Book) BeginFiling(it *record.InboxItem, now time.Time, why string) *Filing {
+	w := &Filing{it: it, previous: doneStateOf(it), last: it.Last, held: it.ConversationRunning(), now: now, why: why,
 		beforeClosure: closureState(it), agent: it.Agent, handling: it.Handling, suggestion: it.Suggestion}
 	if it.Agent != nil {
 		w.told = it.Agent.NotesTold()
@@ -71,12 +72,12 @@ func (b *inboxLedger) beginFiling(it *InboxItem, now time.Time, why string) *inb
 	if pending := b.filing[it.ID]; pending != nil && b.holdsFiling(pending) {
 		w.previousWrite = pending
 	} else {
-		b.observeCardFiling(it)
+		b.ObserveCardFiling(it)
 	}
 	return w
 }
 
-func (b *inboxLedger) settleFiling(w *inboxFiling) {
+func (b *Book) SettleFiling(w *Filing) {
 	if w.close && w.agent != nil {
 		b.closing.Begin(w.it, w.held)
 	}
@@ -84,11 +85,11 @@ func (b *inboxLedger) settleFiling(w *inboxFiling) {
 		w.it.InvalidateExternalReview()
 	}
 	w.applied = doneStateOf(w.it)
-	b.touched(w.it.ID)
+	b.Touched(w.it.ID)
 	b.filing[w.it.ID] = w
 }
 
-func (b *inboxLedger) holdsFiling(w *inboxFiling) bool {
+func (b *Book) holdsFiling(w *Filing) bool {
 	it := w.it
 	return b.items[it.ID] == it && b.filing[it.ID] == w && it.DoneAt == w.applied.DoneAt && it.DoneBy == w.applied.DoneBy
 }
@@ -96,7 +97,7 @@ func (b *inboxLedger) holdsFiling(w *inboxFiling) bool {
 // filingSnapshot removes optimistic changes belonging to other pending requests. An unrelated save (such as a
 // delivery acknowledgement) must not make a filing durable before that request reaches its own write. A filing
 // writes its own marker/chain, leaving later requests queued; a newer committed request supersedes older ones.
-func (b *inboxLedger) filingSnapshot(it *InboxItem, target *inboxFiling) (*InboxItem, bool) {
+func (b *Book) filingSnapshot(it *record.InboxItem, target *Filing) (*record.InboxItem, bool) {
 	latest := b.filing[it.ID]
 	if latest == nil || !b.holdsFiling(latest) {
 		return it, false
@@ -118,7 +119,7 @@ func (b *inboxLedger) filingSnapshot(it *InboxItem, target *inboxFiling) (*Inbox
 }
 
 // closureState excludes unrelated fields: a concurrent title or parent edit must not prevent a committed closure.
-func closureState(it *InboxItem) []byte {
+func closureState(it *record.InboxItem) []byte {
 	agent := it.Agent
 	if agent != nil {
 		a := *agent
@@ -128,16 +129,16 @@ func closureState(it *InboxItem) []byte {
 		agent = &a
 	}
 	raw, _ := json.Marshal(struct {
-		Agent      *InboxAgent
-		Handling   *InboxHandling
-		Suggestion *InboxSuggestion
+		Agent      *record.InboxAgent
+		Handling   *assistantwire.InboxHandling
+		Suggestion *record.InboxSuggestion
 	}{agent, it.Handling, it.Suggestion})
 	return raw
 }
 
-// prepareClosing detaches every record closeHandling mutates. The nested draft/notes are only read or detached by
-// closeHandling, so their existing aliases remain intact on the live item. Under mu.
-func (b *inboxLedger) prepareClosing(w *inboxFiling) *InboxItem {
+// prepareClosing detaches every record CloseHandling mutates. The nested draft/notes are only read or detached by
+// CloseHandling, so their existing aliases remain intact on the live item. Under mu.
+func (b *Book) prepareClosing(w *Filing) *record.InboxItem {
 	it := w.it
 	row, prepared := b.filingSnapshot(it, w)
 	w.prepared = prepared
@@ -163,18 +164,18 @@ func (b *inboxLedger) prepareClosing(w *inboxFiling) *InboxItem {
 	w.staged = w.beforeClosure
 	c := *row
 	c.DetachTurn()
-	b.closeHandling(&c, w.why, w.now)
+	b.CloseHandling(&c, w.why, w.now)
 	return &c
 }
 
-func (w *inboxFiling) sameHandling(state []byte) bool {
+func (w *Filing) sameHandling(state []byte) bool {
 	return w.it.Last == w.last && w.it.Agent == w.agent && w.it.Handling == w.handling && w.it.Suggestion == w.suggestion &&
 		(w.agent == nil || w.agent.NotesTold() == w.told) && bytes.Equal(closureState(w.it), state)
 }
 
 // restoreFiling restores only this filing's done/chain edits. Keep entries and edits that arrived while storage was
 // out, including a newer chain sequence; reconstruct a capped chain from the previous entries and those kept now.
-func restoreFiling(it *InboxItem, w *inboxFiling, owned bool) {
+func restoreFiling(it *record.InboxItem, w *Filing, owned bool) {
 	prior := w
 	for prior.previousWrite != nil && prior.previousWrite.failed {
 		prior = prior.previousWrite
@@ -182,7 +183,7 @@ func restoreFiling(it *InboxItem, w *inboxFiling, owned bool) {
 	prev := prior.previous
 	// An intervening successful request can separate failed writers. Its captured previous chain still contains
 	// those older optimistic entries, so normalize it before restoring it; otherwise rollback resurrects them.
-	chain := InboxItem{Chain: prev.chain, ChainSeq: prev.chainSeq}
+	chain := record.InboxItem{Chain: prev.chain, ChainSeq: prev.chainSeq}
 	for p := prior.previousWrite; p != nil; p = p.previousWrite {
 		if p.failed {
 			restoreFilingChain(&chain, p, p.previous)
@@ -201,24 +202,24 @@ func restoreFiling(it *InboxItem, w *inboxFiling, owned bool) {
 	restoreFilingChain(it, w, prev)
 }
 
-func restoreFilingChain(it *InboxItem, w *inboxFiling, prev doneState) {
-	it.Chain = inboxreconcile.RestoreChain(prev.chain, w.applied.chain, it.Chain, record.ChainMax, func(e InboxChainEntry) string { return e.ID })
+func restoreFilingChain(it *record.InboxItem, w *Filing, prev doneState) {
+	it.Chain = inboxreconcile.RestoreChain(prev.chain, w.applied.chain, it.Chain, record.ChainMax, func(e record.InboxChainEntry) string { return e.ID })
 	if it.ChainSeq == w.applied.chainSeq {
 		it.ChainSeq = prev.chainSeq
 	}
 }
 
-// saveFilings stores filings already settled, in the order they were asked for, and takes back what failed. Each
+// SaveFilings stores filings already settled, in the order they were asked for, and takes back what failed. Each
 // conversation that was told to stop gets its note once the row is stored.
-func (b *inboxLedger) saveFilings(ctx context.Context, ws []*inboxFiling) map[string]bool {
-	items := make([]*InboxItem, 0, len(ws))
-	byID := make(map[string]*inboxFiling, len(ws))
+func (b *Book) SaveFilings(ctx context.Context, ws []*Filing) map[string]bool {
+	items := make([]*record.InboxItem, 0, len(ws))
+	byID := make(map[string]*Filing, len(ws))
 	for _, w := range ws {
 		items = append(items, w.it)
 		byID[w.it.ID] = w
 	}
-	var tell []*InboxItem
-	failed := b.savePrepared(ctx, items, func(it *InboxItem) *InboxItem {
+	var tell []*record.InboxItem
+	failed := b.SavePrepared(ctx, items, func(it *record.InboxItem) *record.InboxItem {
 		return b.prepareClosing(byID[it.ID])
 	}, func(failed map[string]bool) {
 		for _, w := range ws {
@@ -272,7 +273,7 @@ func (b *inboxLedger) saveFilings(ctx context.Context, ws []*inboxFiling) map[st
 					}
 					continue
 				}
-				if b.closeHandling(w.it, w.why, w.now) {
+				if b.CloseHandling(w.it, w.why, w.now) {
 					tell = append(tell, w.it)
 				}
 				w.closed = true
@@ -281,7 +282,7 @@ func (b *inboxLedger) saveFilings(ctx context.Context, ws []*inboxFiling) map[st
 	})
 	for _, it := range tell {
 		go func() {
-			b.lockAfterClosure(it)
+			b.LockAfterClosure(it)
 			b.mu.Unlock()
 			b.after.Deliver(context.WithoutCancel(ctx), it)
 		}()
@@ -289,10 +290,10 @@ func (b *inboxLedger) saveFilings(ctx context.Context, ws []*inboxFiling) map[st
 	return failed
 }
 
-// closeHandling: the event is over (the user filed it, replied elsewhere…): its suggestion goes, and a conversation
+// CloseHandling: the event is over (the user filed it, replied elsewhere…): its suggestion goes, and a conversation
 // still on it (or with a suggestion out) is told to stop; why is how (prompts/inbox/handling/closed.md). It says
 // whether there is something to tell. Under b.mu.
-func (b *inboxLedger) closeHandling(it *InboxItem, why string, now time.Time) bool {
+func (b *Book) CloseHandling(it *record.InboxItem, why string, now time.Time) bool {
 	if it.Suggestion != nil && it.Suggestion.AutoStartAt != nil {
 		it.Suggestion.AutoStartAt = nil
 	}
@@ -300,11 +301,11 @@ func (b *inboxLedger) closeHandling(it *InboxItem, why string, now time.Time) bo
 	if a == nil {
 		return false
 	}
-	active := it.Handling != nil && it.Handled() && !(it.Suggestion != nil && it.Suggestion.Kind == SuggestConclusion && it.Handling.State == HandlingDone)
+	active := it.Handling != nil && it.Handled() && !(it.Suggestion != nil && it.Suggestion.Kind == record.SuggestConclusion && it.Handling.State == record.HandlingDone)
 	if b.items[it.ID] == it {
 		if b.closing.Decision(it) == nil && !it.Open() {
 			// Reconstruct only the pre-close fields used for admission.
-			prev := InboxItem{Agent: a, Handling: it.Handling}
+			prev := record.InboxItem{Agent: a, Handling: it.Handling}
 			b.closing.Begin(it, prev.ConversationRunning())
 		}
 		var am, as, lm, ls string
@@ -316,7 +317,7 @@ func (b *inboxLedger) closeHandling(it *InboxItem, why string, now time.Time) bo
 		}
 		if t, ok := inboxautoagent.ExtractCloseHardBrakeTarget(it.ID, why, a.MachineID, a.SessionID,
 			a.AutoAgentNotify != nil, a.AutoAgentNotify != nil && a.AutoAgentNotify.AgentStopped,
-			am, as, it.Handling != nil && it.Handling.State == HandlingAgent, lm, ls); ok {
+			am, as, it.Handling != nil && it.Handling.State == record.HandlingAgent, lm, ls); ok {
 			b.closing.Stage(it, t)
 		}
 	}
@@ -326,7 +327,7 @@ func (b *inboxLedger) closeHandling(it *InboxItem, why string, now time.Time) bo
 	}
 	it.Suggestion = nil
 	record.ClearClosedAgent(a)
-	it.SetHandling(HandlingDone, "", now)
+	it.SetHandling(record.HandlingDone, "", now)
 	if !active || a.SessionID == "" {
 		return false
 	}
@@ -334,8 +335,8 @@ func (b *inboxLedger) closeHandling(it *InboxItem, why string, now time.Time) bo
 	return true
 }
 
-// lockAfterClosure takes b.mu once no write that ends the item's conversation is under way.
-func (b *inboxLedger) lockAfterClosure(it *InboxItem) {
+// LockAfterClosure takes b.mu once no write that ends the item's conversation is under way.
+func (b *Book) LockAfterClosure(it *record.InboxItem) {
 	b.mu.Lock()
 	// A failed filing or merge still owns the conversation. Wait without the book lock.
 	for b.items[it.ID] == it {
@@ -349,22 +350,22 @@ func (b *inboxLedger) lockAfterClosure(it *InboxItem) {
 	}
 }
 
-// stageDone applies a single-item done/dismiss/reopen filing transition under b.mu.
-func (b *inboxLedger) stageDone(id string, done, dismiss bool, now time.Time) (*inboxFiling, error) {
+// StageDone applies a single-item done/dismiss/reopen filing transition under b.mu.
+func (b *Book) StageDone(id string, done, dismiss bool, now time.Time) (*Filing, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it, ok := b.items[id]
 	if !ok {
-		return nil, errNoInboxItem
+		return nil, ErrNoItem
 	}
-	w := b.beginFiling(it, now, inboxreconcile.DoneByOf(dismiss))
+	w := b.BeginFiling(it, now, inboxreconcile.DoneByOf(dismiss))
 	if done {
 		if it.Open() {
-			b.file(it, w.now, w.why)
+			b.File(it, w.now, w.why)
 			w.close = true
 		} else if w.previousWrite != nil && w.previousWrite.close {
 			// Another filing is uncommitted: take over its closure with our own chain entry.
-			b.file(it, w.now, w.why)
+			b.File(it, w.now, w.why)
 			w.close = true
 		} else {
 			it.Done(w.now, w.why)
@@ -372,6 +373,6 @@ func (b *inboxLedger) stageDone(id string, done, dismiss bool, now time.Time) (*
 	} else {
 		it.DoneAt, it.DoneBy = nil, ""
 	}
-	b.settleFiling(w)
+	b.SettleFiling(w)
 	return w, nil
 }

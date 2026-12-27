@@ -1,4 +1,4 @@
-package assistant
+package ledger
 
 import (
 	"context"
@@ -11,8 +11,8 @@ import (
 
 // Where the rules are kept.
 const (
-	inboxMutesKey    = "inbox_mutes"
-	inboxPoliciesKey = "inbox_policies"
+	MutesKey    = "inbox_mutes"
+	PoliciesKey = "inbox_policies"
 )
 
 // InboxMute is a mute the user set: nothing of Source tagged Tag = Value stays in the inbox.
@@ -53,7 +53,7 @@ func (p InboxPolicy) SameTarget(o InboxPolicy) bool {
 }
 
 // loadMutes reads the mutes kept, joining any added before; false when the database could not be read.
-func (b *inboxLedger) loadMutes(ctx context.Context) bool {
+func (b *Book) loadMutes(ctx context.Context) bool {
 	st := b.core.Store()
 	if st == nil {
 		return true
@@ -61,7 +61,7 @@ func (b *inboxLedger) loadMutes(ctx context.Context) bool {
 	b.mutesMu.Lock()
 	defer b.mutesMu.Unlock()
 	var kept []InboxMute
-	if _, err := st.Setting(ctx, inboxMutesKey, &kept); err != nil {
+	if _, err := st.Setting(ctx, MutesKey, &kept); err != nil {
 		b.core.Logf("inbox: mutes: %v", err)
 		return false
 	}
@@ -72,7 +72,7 @@ func (b *inboxLedger) loadMutes(ctx context.Context) bool {
 }
 
 // loadPolicies reads the policies kept, joining any added before; false when the database could not be read.
-func (b *inboxLedger) loadPolicies(ctx context.Context) bool {
+func (b *Book) loadPolicies(ctx context.Context) bool {
 	st := b.core.Store()
 	if st == nil {
 		return true
@@ -80,7 +80,7 @@ func (b *inboxLedger) loadPolicies(ctx context.Context) bool {
 	b.policiesMu.Lock()
 	defer b.policiesMu.Unlock()
 	var kept []InboxPolicy
-	if _, err := st.Setting(ctx, inboxPoliciesKey, &kept); err != nil {
+	if _, err := st.Setting(ctx, PoliciesKey, &kept); err != nil {
 		b.core.Logf("inbox: policies: %v", err)
 		return false
 	}
@@ -99,21 +99,21 @@ func joinRules[R any](kept, added []R, same func(R, R) bool) []R {
 	return kept
 }
 
-// holdMutes keeps the mutes for one read, change and save; releaseMutes lets the next one start.
-func (b *inboxLedger) holdMutes() { b.mutesMu.Lock() }
+// HoldMutes keeps the mutes for one read, change and save; ReleaseMutes lets the next one start.
+func (b *Book) HoldMutes() { b.mutesMu.Lock() }
 
-func (b *inboxLedger) releaseMutes() { b.mutesMu.Unlock() }
+func (b *Book) ReleaseMutes() { b.mutesMu.Unlock() }
 
-// holdPolicies keeps the policies for one read, change and save; releasePolicies lets the next one start.
-func (b *inboxLedger) holdPolicies() { b.policiesMu.Lock() }
+// HoldPolicies keeps the policies for one read, change and save; ReleasePolicies lets the next one start.
+func (b *Book) HoldPolicies() { b.policiesMu.Lock() }
 
-func (b *inboxLedger) releasePolicies() { b.policiesMu.Unlock() }
+func (b *Book) ReleasePolicies() { b.policiesMu.Unlock() }
 
-// keepMutes stores the mutes and then takes them; a failed write changes nothing. Without a store they are in memory
+// KeepMutes stores the mutes and then takes them; a failed write changes nothing. Without a store they are in memory
 // only. The caller holds the mutes.
-func (b *inboxLedger) keepMutes(ctx context.Context, mutes []InboxMute) error {
+func (b *Book) KeepMutes(ctx context.Context, mutes []InboxMute) error {
 	if st := b.core.Store(); st != nil {
-		if err := st.PutSetting(ctx, inboxMutesKey, mutes); err != nil {
+		if err := st.PutSetting(ctx, MutesKey, mutes); err != nil {
 			return err
 		}
 	}
@@ -123,10 +123,10 @@ func (b *inboxLedger) keepMutes(ctx context.Context, mutes []InboxMute) error {
 	return nil
 }
 
-// keepPolicies is keepMutes for the policies. The caller holds the policies.
-func (b *inboxLedger) keepPolicies(ctx context.Context, policies []InboxPolicy) error {
+// KeepPolicies is KeepMutes for the policies. The caller holds the policies.
+func (b *Book) KeepPolicies(ctx context.Context, policies []InboxPolicy) error {
 	if st := b.core.Store(); st != nil {
-		if err := st.PutSetting(ctx, inboxPoliciesKey, policies); err != nil {
+		if err := st.PutSetting(ctx, PoliciesKey, policies); err != nil {
 			return err
 		}
 	}

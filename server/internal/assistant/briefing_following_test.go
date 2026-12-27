@@ -26,9 +26,9 @@ func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 		Follow: &InboxFollow{Who: "Reviewer", Next: "Ask for a reply", CheckAt: &checkAt, Checks: 2},
 	}
 	before := briefFollowingTestCopy([]InboxItem{*item})[0]
-	e.s.inbox.mu.Lock()
-	e.s.inbox.items[item.ID] = item
-	e.s.inbox.mu.Unlock()
+	e.s.inbox.Hold()
+	e.s.inbox.look().Items()[item.ID] = item
+	e.s.inbox.Release()
 
 	facts := e.s.briefFactsAt(context.Background(), now, "")
 	want := []prompts.BriefFollow{{Title: "Inbox reply", Who: "Reviewer", Next: "Ask for a reply"}}
@@ -39,8 +39,8 @@ func TestBriefFactsIncludeInboxFollowUps(t *testing.T) {
 		t.Fatalf("InboxDue = %+v, want %+v", facts.InboxDue, want)
 	}
 	text := e.s.briefModelText(facts)
-	if !facts.Card || !e.s.inbox.isLoaded() {
-		t.Fatalf("Card = %v, inbox loaded = %v; want a card and a completed cold-start load", facts.Card, e.s.inbox.isLoaded())
+	if !facts.Card || !e.s.inbox.Loaded() {
+		t.Fatalf("Card = %v, inbox loaded = %v; want a card and a completed cold-start load", facts.Card, e.s.inbox.Loaded())
 	}
 	if strings.Count(text, item.Title) < 2 || !strings.Contains(text, item.Follow.Who) || !strings.Contains(text, item.Follow.Next) ||
 		!strings.Contains(text, "即使上面有卡片") {

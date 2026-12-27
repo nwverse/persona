@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -20,10 +21,13 @@ import (
 // the open items it covers as done and the ones that come in later as soon as they do. What an item can be muted by (its `mutes`) is a
 // connector's tags (InboxThing.Tags) or, for Feishu and mail, read off the item.
 
+//go:fix inline
+type InboxMute = ledger.InboxMute
+
 // mutedBy is the mute that covers it, nil when none does. Extension-created mutes never cover AI-hidden items. Under b.mu.
 func (b *inboxBook) mutedBy(it *InboxItem) *InboxMute {
 	skipSender := it.Source == "larkcli" && it.Connector != nil && it.Connector.OwnerAssigned
-	return inboxcontext.MatchMute(b.mutes, record.MutesOf(it), it.Source, skipSender,
+	return inboxcontext.MatchMute(b.Held().Mutes(), record.MutesOf(it), it.Source, skipSender,
 		func(o MuteOption) (string, string) { return o.Tag, o.Value },
 		func(m *InboxMute) (string, string, string, string) {
 			return m.Source, m.Tag, m.Value, m.CreatedByExtension
@@ -33,12 +37,12 @@ func (b *inboxBook) mutedBy(it *InboxItem) *InboxMute {
 
 // applyMutes files the open items the mutes cover as done (read), saying which mute; under b.mu. The writes are
 // settled (inbox_rollback.go): a filing whose row fails reopens the item, and the next round files it again.
-func (b *inboxBook) applyMutes(now time.Time, only map[string]bool) []*inboxWrite {
-	if len(b.mutes) == 0 {
+func (b *inboxBook) applyMutes(now time.Time, only map[string]bool) []*ledger.Write {
+	if len(b.Held().Mutes()) == 0 {
 		return nil
 	}
-	var changed []*inboxWrite
-	for _, it := range b.items {
+	var changed []*ledger.Write
+	for _, it := range b.Held().Items() {
 		if only != nil && !only[it.ID] {
 			continue
 		}
@@ -46,9 +50,9 @@ func (b *inboxBook) applyMutes(now time.Time, only map[string]bool) []*inboxWrit
 			continue
 		}
 		if m := b.mutedBy(it); m != nil {
-			w := beginWrite(it)
+			w := ledger.BeginWrite(it)
 			b.fileMuted(it, now, m.Name)
-			b.settle(w)
+			b.Settle(w)
 			changed = append(changed, w)
 		}
 	}
@@ -58,7 +62,7 @@ func (b *inboxBook) applyMutes(now time.Time, only map[string]bool) []*inboxWrit
 // fileMuted keeps done_by=read for compatibility, but records the mute as the cause. Under b.mu.
 func (b *inboxBook) fileMuted(it *InboxItem, at time.Time, name string) {
 	it.Done(at, "read")
-	b.chainAdd(it, InboxChainEntry{Kind: ChainDone, At: at.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain.done_muted"), By: DoneByMuted})
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainDone, At: at.UTC(), Text: i18n.T(b.UserLang(), "assistant-inbox_chain.done_muted"), By: DoneByMuted})
 	it.Reason = b.mutedReason(name)
 }
 
@@ -66,10 +70,10 @@ func (b *inboxBook) fileMuted(it *InboxItem, at time.Time, name string) {
 // items it filed.
 func (s *Service) addMute(ctx context.Context, m InboxMute) (InboxMute, int, error) {
 	b := &s.inbox
-	b.holdMutes()
-	defer b.releaseMutes()
-	b.mu.Lock()
-	next, m, persist := inboxcontext.UpsertMute(b.mutes, m,
+	b.HoldMutes()
+	defer b.ReleaseMutes()
+	b.Hold()
+	next, m, persist := inboxcontext.UpsertMute(b.Held().Mutes(), m,
 		InboxMute.SameTarget,
 		func(x InboxMute) string { return x.CreatedByExtension },
 		func(x *InboxMute) { x.CreatedByExtension = "" },
@@ -81,16 +85,16 @@ func (s *Service) addMute(ctx context.Context, m InboxMute) (InboxMute, int, err
 				x.CreatedAt = time.Now().UTC()
 			}
 		})
-	b.mu.Unlock()
+	b.Release()
 	if persist {
-		if err := b.keepMutes(ctx, next); err != nil {
+		if err := b.KeepMutes(ctx, next); err != nil {
 			return m, 0, err
 		}
 	}
 	syncExtRuleVis(ctx, s)
-	b.mu.Lock()
+	b.Hold()
 	changed := b.applyMutes(time.Now(), inboxVisibleOnlyLocked(b, ctx))
-	b.mu.Unlock()
+	b.Release()
 	// The mute stays kept; only the items whose rows failed reopen, so the answer is an error and a retry (the same
 	// mute, idempotent) files them again.
 	if failed := s.saveWrites(ctx, changed, "its filing by a mute"); len(failed) > 0 {
@@ -103,17 +107,17 @@ func (s *Service) addMute(ctx context.Context, m InboxMute) (InboxMute, int, err
 // removal is persisted (a failed removal changes nothing); unmuting never reopens what a mute filed anyway.
 func (s *Service) removeMutes(ctx context.Context, drop func(InboxMute) bool) error {
 	b := &s.inbox
-	b.holdMutes()
-	defer b.releaseMutes()
-	b.mu.Lock()
-	next := slices.DeleteFunc(slices.Clone(b.mutes), drop)
-	removed := len(next) != len(b.mutes)
-	b.mu.Unlock()
+	b.HoldMutes()
+	defer b.ReleaseMutes()
+	b.Hold()
+	next := slices.DeleteFunc(slices.Clone(b.Held().Mutes()), drop)
+	removed := len(next) != len(b.Held().Mutes())
+	b.Release()
 	// Persist the smaller set first: on failure the mutes in memory stay, so a retry removes them cleanly.
 	if !removed {
 		return nil
 	}
-	return b.keepMutes(ctx, next)
+	return b.KeepMutes(ctx, next)
 }
 
 // ---- a source's muted repositories ----
@@ -161,9 +165,9 @@ func (s *Service) InboxRepoMutes(ctx context.Context, p assistantwire.InboxRepoM
 // listedMutes are the mutes with their source's name.
 func (s *Service) listedMutes() []InboxMute {
 	b := &s.inbox
-	b.mu.Lock()
-	mutes := slices.Clone(b.mutes)
-	b.mu.Unlock()
+	b.Hold()
+	mutes := slices.Clone(b.Held().Mutes())
+	b.Release()
 	for i := range mutes {
 		mutes[i].SourceName = b.sourceName(mutes[i].Source)
 	}
@@ -196,9 +200,9 @@ func (s *Service) InboxUnmute(ctx context.Context, id string) error {
 var errNoMuteOption = i18n.ErrEnglish("inbox-errors.cannot_mute")
 
 func inboxItemMuteOpt(b *inboxBook, itemID, tag string) (string, MuteOption, bool, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	it, ok := b.items[itemID]
+	b.Hold()
+	defer b.Release()
+	it, ok := b.Held().Items()[itemID]
 	if !ok {
 		return "", MuteOption{}, false, false
 	}

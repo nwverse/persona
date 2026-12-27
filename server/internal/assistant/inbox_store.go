@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -13,8 +14,8 @@ import (
 // What the rest of the assistant asks of the Inbox's stored items: the ledger's operations under the names their callers
 // have, and the texts the user reads.
 
-func (s *Service) inboxDB() inboxStore {
-	st, _ := s.store().(inboxStore)
+func (s *Service) inboxDB() ledger.Rows {
+	st, _ := s.store().(ledger.Rows)
 	return st
 }
 
@@ -25,7 +26,7 @@ var errInboxUnavailable = &rpc.Error{Code: assistantwire.CodeInboxUnavailable, M
 // errInboxUnavailable and is tried again the next time: until one goes through nothing is taken or written. So is a read
 // while a purge of what is stored is unfinished.
 func (s *Service) inboxReady(ctx context.Context) error {
-	if s.inbox.ready(ctx) != nil {
+	if s.inbox.Ready(ctx) != nil {
 		return errInboxUnavailable
 	}
 	return nil
@@ -40,9 +41,9 @@ func (s *Service) inboxItemIsGroup(ctx context.Context, id string) (bool, error)
 		return false, err
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	it := b.items[id]
+	b.Hold()
+	defer b.Release()
+	it := b.Held().Items()[id]
 	return it != nil && (it.Kind == KindGroup || it.Kind == KindMention || it.Lark != nil && it.Lark.IsGroup), nil
 }
 
@@ -57,15 +58,15 @@ func (s *Service) inboxUp(w http.ResponseWriter, r *http.Request) bool {
 }
 
 // saveInbox persists changed items and announces them. It returns the ids whose rows could not be written (the in-memory
-// state of those is the caller's to roll back: with saveUndo).
+// state of those is the caller's to roll back: with SaveUndo).
 func (s *Service) saveInbox(ctx context.Context, changed []*InboxItem) map[string]bool {
-	return s.inbox.save(ctx, changed)
+	return s.inbox.Save(ctx, changed)
 }
 
-// saveWrites persists the items of settled writes and undoes each one whose row failed; what names the change in the
+// SaveWrites persists the items of settled writes and undoes each one whose row failed; what names the change in the
 // log. It returns the failed ids.
-func (s *Service) saveWrites(ctx context.Context, ws []*inboxWrite, what string) map[string]bool {
-	return s.inbox.saveWrites(ctx, ws, what)
+func (s *Service) saveWrites(ctx context.Context, ws []*ledger.Write, what string) map[string]bool {
+	return s.inbox.SaveWrites(ctx, ws, what)
 }
 
 func (s *Service) wakeExternalInbox() {
@@ -86,7 +87,7 @@ func (s *Service) inboxChanged(ctx context.Context, items []assistantwire.InboxC
 
 // tellInboxNeedsYou tells the hub how many open items are in "Needs you" (EventInboxNeedsYou), for the roster's
 // inbox_needs_you: after every change (inboxChanged) and each handshake (BusHub.onHello). It never waits for the hub.
-func (s *Service) tellInboxNeedsYou() { s.inbox.tellNeedsYou() }
+func (s *Service) tellInboxNeedsYou() { s.inbox.TellNeedsYou() }
 
 // inboxNeedsYouCounter counts the open items in "Needs you" and tells hub, the one there was when the telling was asked
 // for: a test can swap the hub while a teller runs (setHub).
@@ -98,10 +99,10 @@ type inboxNeedsYouCounter struct {
 func (c inboxNeedsYouCounter) Tell() {
 	b := c.b
 	n, unread, handoffs := 0, 0, false
-	b.mu.Lock()
-	cutoff := time.Now().Add(-inboxKeepDone)
-	duplicates := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true)
-	for _, it := range b.items {
+	b.Hold()
+	cutoff := time.Now().Add(-ledger.KeepDone)
+	duplicates := b.larkDuplicates(cutoff, b.ListedDoneCut(cutoff, true), true)
+	for _, it := range b.Held().Items() {
 		if duplicates.Hidden(it.ID) {
 			continue
 		}
@@ -113,6 +114,6 @@ func (c inboxNeedsYouCounter) Tell() {
 			}
 		}
 	}
-	b.mu.Unlock()
+	b.Release()
 	_ = c.hub.Tell(assistantwire.EventInboxNeedsYou, assistantwire.InboxNeedsYou{Count: n, Unread: &unread, HasOpenHandoffs: &handoffs}) // an error: not connected, told at the handshake
 }

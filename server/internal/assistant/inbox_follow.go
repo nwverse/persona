@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -65,7 +66,7 @@ func (b *inboxBook) inboxWakeCandidates(cfg InboxAgentConfig, due []*InboxItem) 
 	if !cfg.Enabled {
 		return nil
 	}
-	return inboxreconcile.OrderWakes(b.items, due, func(it *InboxItem) *time.Time {
+	return inboxreconcile.OrderWakes(b.Held().Items(), due, func(it *InboxItem) *time.Time {
 		if it != nil && it.Open() && it.Agent != nil && it.Agent.SessionID != "" && it.Agent.DeferredAt != nil && slices.ContainsFunc(it.Agent.Pending, func(n inboxNote) bool { return n.Deferred }) {
 			return it.Agent.DeferredAt
 		}
@@ -80,7 +81,7 @@ func (b *inboxBook) inboxWakeCandidates(cfg InboxAgentConfig, due []*InboxItem) 
 
 func (b *inboxBook) inboxRunning() int {
 	running := 0
-	for _, it := range b.items {
+	for _, it := range b.Held().Items() {
 		if b.Held().KeepsPlace(it) || it.ConversationRunning() {
 			running++
 		}
@@ -90,7 +91,7 @@ func (b *inboxBook) inboxRunning() int {
 
 // Escalation handles unseen content before a due check can consume it.
 func (b *inboxBook) dueChecks(now time.Time) []*InboxItem {
-	return inboxreconcile.OrderedDue(b.items, func(it *InboxItem) bool {
+	return inboxreconcile.OrderedDue(b.Held().Items(), func(it *InboxItem) bool {
 		return inboxFollowCheckDue(it, now) && (it.Agent != nil && it.Agent.Of == it.Last ||
 			it.HasExternalReviewHistory() && (it.Agent == nil || it.Agent.SessionID == ""))
 	}, func(it *InboxItem) (time.Time, string) { return *it.Follow.CheckAt, it.ID })
@@ -123,10 +124,10 @@ func (b *inboxBook) admitFreshInboxWakes(cfg InboxAgentConfig, now time.Time, fr
 func (s *Service) checkInboxFollowUps(ctx context.Context, cfg InboxAgentConfig, now time.Time) {
 	b := &s.inbox
 	now = now.UTC()
-	b.mu.Lock()
+	b.Hold()
 	due := b.dueChecks(now)
 	running := b.inboxRunning()
-	var changed []*inboxWrite
+	var changed []*ledger.Write
 	checked := map[*InboxItem]bool{}
 	sourceAdmitted := map[*InboxItem]bool{}
 	for _, c := range b.inboxWakeCandidates(cfg, due) {
@@ -134,7 +135,7 @@ func (s *Service) checkInboxFollowUps(ctx context.Context, cfg InboxAgentConfig,
 		if running >= agentConcurrency(cfg) {
 			break
 		}
-		w := beginWrite(item)
+		w := ledger.BeginWrite(item)
 		if source {
 			b.admitInboxSourceWake(item, now)
 			sourceAdmitted[item] = true
@@ -149,7 +150,7 @@ func (s *Service) checkInboxFollowUps(ctx context.Context, cfg InboxAgentConfig,
 			item.SetHandling(HandlingLooking, "", now)
 			checked[item] = true
 		}
-		b.settle(w)
+		b.Settle(w)
 		changed = append(changed, w)
 		if item.ConversationRunning() {
 			running++
@@ -164,7 +165,7 @@ func (s *Service) checkInboxFollowUps(ctx context.Context, cfg InboxAgentConfig,
 		if cfg.Enabled && hasConversation && f.Checks < inboxFollowUpAskChecks {
 			continue // admitted above, or still due behind capacity and the older queue entries
 		}
-		w := beginWrite(it)
+		w := ledger.BeginWrite(it)
 		switch {
 		case !cfg.Enabled || !hasConversation:
 			f.Due, f.CheckAt = true, nil
@@ -175,13 +176,13 @@ func (s *Service) checkInboxFollowUps(ctx context.Context, cfg InboxAgentConfig,
 			f.Due, f.CheckAt = false, nil
 			it.Tier = TierAction
 			it.SetHandling(HandlingDone, "", now)
-			b.chainAdd(it, InboxChainEntry{Kind: ChainCheck, At: now, Via: ViaAssistant,
-				Text: i18n.T(b.userLang(), "assistant-inbox_chain.check_follow_up_ask")})
+			b.ChainAdd(it, InboxChainEntry{Kind: ChainCheck, At: now, Via: ViaAssistant,
+				Text: i18n.T(b.UserLang(), "assistant-inbox_chain.check_follow_up_ask")})
 		}
-		b.settle(w)
+		b.Settle(w)
 		changed = append(changed, w)
 	}
-	b.mu.Unlock()
+	b.Release()
 	s.saveWrites(ctx, changed, "its due follow-up checks")
 }
 
@@ -199,8 +200,8 @@ func (b *inboxBook) addInboxCheckChain(it *InboxItem, key string, now time.Time)
 		key += "_next"
 		args = i18n.Args{"next": next}
 	}
-	b.chainAdd(it, InboxChainEntry{Kind: ChainCheck, At: now, Via: ViaAssistant, Detail: it.Follow.Next,
-		Text: i18n.T(b.userLang(), "assistant-inbox_chain."+key, args)})
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainCheck, At: now, Via: ViaAssistant, Detail: it.Follow.Next,
+		Text: i18n.T(b.UserLang(), "assistant-inbox_chain."+key, args)})
 }
 
 // resumeInboxWaiting ends a turn that came from waiting without a suggestion: a recap-only answer, a timeout or an
@@ -263,5 +264,5 @@ func (b *inboxBook) waitForOtherSide(it *InboxItem, follow *InboxFollow, via str
 	if follow.Who != "" {
 		key, args["who"] = "waiting_who", follow.Who
 	}
-	b.chainAdd(it, InboxChainEntry{Kind: ChainWaiting, At: now.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain."+key, args), Detail: follow.Next, Via: via})
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainWaiting, At: now.UTC(), Text: i18n.T(b.UserLang(), "assistant-inbox_chain."+key, args), Detail: follow.Next, Via: via})
 }

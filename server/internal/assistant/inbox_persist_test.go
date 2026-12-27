@@ -76,8 +76,8 @@ func TestInboxLoadBrokenMidwayTakesNothing(t *testing.T) {
 		})
 	}}
 	h := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return cut }, Logf: t.Logf})
-	if err := h.inboxReady(context.Background()); !errors.Is(err, errInboxUnavailable) || h.inbox.isLoaded() || len(h.inbox.items) != 0 {
-		t.Fatalf("a read broken after one row: %v, loaded %v, %d items in memory", err, h.inbox.isLoaded(), len(h.inbox.items))
+	if err := h.inboxReady(context.Background()); !errors.Is(err, errInboxUnavailable) || h.inbox.Loaded() || len(h.inbox.look().Items()) != 0 {
+		t.Fatalf("a read broken after one row: %v, loaded %v, %d items in memory", err, h.inbox.Loaded(), len(h.inbox.look().Items()))
 	}
 }
 
@@ -100,7 +100,7 @@ func TestInboxPersistenceKeepsLatestState(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h)
-	h.inbox.items["item"] = &InboxItem{ID: "item", Source: "mail", UpdatedAt: time.Now()}
+	h.inbox.look().Items()["item"] = &InboxItem{ID: "item", Source: "mail", UpdatedAt: time.Now()}
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(s.releaseFirst) }) }
 	defer release()
@@ -152,7 +152,7 @@ func TestInboxPersistenceKeepsLatestState(t *testing.T) {
 	if err := restarted.inboxReady(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	restored := restarted.inbox.items["item"]
+	restored := restarted.inbox.look().Items()["item"]
 	if restored == nil || !restored.Open() || restored.DoneBy != "" {
 		t.Fatalf("undo was lost after restart: %+v", restored)
 	}
@@ -171,9 +171,9 @@ func TestInboxForgetSerializesWithPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := &InboxItem{ID: "item", Source: "mail", UpdatedAt: time.Now()}
-	h.inbox.mu.Lock()
-	h.inbox.items[item.ID] = item
-	h.inbox.mu.Unlock()
+	h.inbox.Hold()
+	h.inbox.look().Items()[item.ID] = item
+	h.inbox.Release()
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(s.releaseFirst) }) }
 	defer release()
@@ -242,26 +242,26 @@ func TestInboxForgetPersistsBeforeMemoryDelete(t *testing.T) {
 		{ID: "mail:1", Source: "mail", UpdatedAt: time.Now()},
 		{ID: "mail:2", Source: "mail", UpdatedAt: time.Now()},
 	}
-	h.inbox.mu.Lock()
+	h.inbox.Hold()
 	for _, it := range items {
-		h.inbox.items[it.ID] = it
+		h.inbox.look().Items()[it.ID] = it
 		raw, _ := json.Marshal(it)
 		if err := forget.PutInboxItem(context.Background(), it.ID, raw, it.UpdatedAt, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	h.inbox.mu.Unlock()
+	h.inbox.Release()
 
 	if n, err := h.InboxForget(context.Background(), "mail"); !errors.Is(err, errMuteStoreDown) || n != 0 {
 		t.Fatalf("forget with the store down: n=%d err=%v", n, err)
 	}
-	h.inbox.mu.Lock()
+	h.inbox.Hold()
 	for _, it := range items {
-		if h.inbox.items[it.ID] != it {
+		if h.inbox.look().Items()[it.ID] != it {
 			t.Fatalf("item %s left memory after a failed delete", it.ID)
 		}
 	}
-	h.inbox.mu.Unlock()
+	h.inbox.Release()
 	st.imu.Lock()
 	rowsAfterFail := len(st.rows)
 	st.imu.Unlock()
@@ -276,9 +276,9 @@ func TestInboxForgetPersistsBeforeMemoryDelete(t *testing.T) {
 	if n, err := h.InboxForget(context.Background(), "mail"); err != nil || n != 2 {
 		t.Fatalf("retry: n=%d err=%v", n, err)
 	}
-	h.inbox.mu.Lock()
-	left := len(h.inbox.items)
-	h.inbox.mu.Unlock()
+	h.inbox.Hold()
+	left := len(h.inbox.look().Items())
+	h.inbox.Release()
 	st.imu.Lock()
 	rowsAfterRetry := len(st.rows)
 	st.imu.Unlock()
@@ -300,9 +300,9 @@ func TestSaveInboxSkipsForgottenItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := &InboxItem{ID: "item", Source: "mail", UpdatedAt: time.Now()}
-	h.inbox.mu.Lock()
-	h.inbox.items[item.ID] = item
-	h.inbox.mu.Unlock()
+	h.inbox.Hold()
+	h.inbox.look().Items()[item.ID] = item
+	h.inbox.Release()
 	if _, err := h.InboxForget(context.Background(), item.Source); err != nil {
 		t.Fatal(err)
 	}

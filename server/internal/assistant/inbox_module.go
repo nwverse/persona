@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentref"
 	"github.com/nwverse/persona/server/internal/agentref/agentrefadapt"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -51,8 +52,8 @@ func (h inboxHost) LoadBeside(ctx context.Context) bool {
 func (h inboxHost) Configure(ctx context.Context) {
 	cfg, b := h.s.inboxConfig(ctx), &h.s.inbox
 	b.knowExtensions(cfg.Extensions)
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Hold()
+	defer b.Release()
 	b.larkAccount = cfg.LarkAccount
 }
 
@@ -68,7 +69,7 @@ func (h inboxHost) Stop(ctx context.Context, conversations []inboxautoagent.Hard
 }
 func (h inboxHost) Resume(ctx context.Context)                 { h.s.handInbox(ctx) }
 func (h inboxHost) Deliver(ctx context.Context, it *InboxItem) { h.s.deliverNotes(ctx, it) }
-func (h inboxHost) Counter() inboxCounter {
+func (h inboxHost) Counter() ledger.Counter {
 	return inboxNeedsYouCounter{b: &h.s.inbox, hub: h.s.currentHub()}
 }
 
@@ -171,9 +172,9 @@ func (s *Service) inboxTurnSettled(ctx context.Context, agent agentref.Ref) {
 // name no session never matches. Callers have checked inboxReady.
 func (s *Service) inboxAgentLinkTo(agent agentref.Ref) (InboxChainLink, bool) {
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, it := range b.items {
+	b.Hold()
+	defer b.Release()
+	for _, it := range b.Held().Items() {
 		if !it.Open() {
 			continue
 		}

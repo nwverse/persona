@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -32,7 +33,7 @@ var (
 // sortBatch files a round's new plugin items, under b.mu: muted ones (done at once) and ones with nothing to triage (a
 // connector's rule decided, or no text to read) enter the list now; the others, newest first, wait for the model
 // (todo) and leave changed.
-func (b *inboxBook) sortBatch(batch *inboxRound, changed []*InboxItem, now time.Time) (kept, todo []*InboxItem) {
+func (b *inboxBook) sortBatch(batch *ledger.Round, changed []*InboxItem, now time.Time) (kept, todo []*InboxItem) {
 	for _, it := range changed {
 		if !batch.Started(it.ID) {
 			kept = append(kept, it)
@@ -41,13 +42,13 @@ func (b *inboxBook) sortBatch(batch *inboxRound, changed []*InboxItem, now time.
 	// Keep collection order when a provider and its mirror share a receipt.
 	for _, it := range batch.Staged() {
 		if m := b.mutedBy(it); m != nil {
-			b.roundWrite(it)
+			b.RoundWrite(it)
 			b.fileMuted(it, now, m.Name)
 		} else if batch.WaitsFrom(it.ID) != "" && it.TriagedAt != it.Last && it.Context != "" {
 			todo = append(todo, it)
 			continue
 		}
-		b.publishItem(it.ID, it)
+		b.Publish(it.ID, it)
 		kept = append(kept, it)
 	}
 	sort.Slice(todo, func(i, j int) bool { return todo[i].UpdatedAt.After(todo[j].UpdatedAt) })
@@ -56,15 +57,15 @@ func (b *inboxBook) sortBatch(batch *inboxRound, changed []*InboxItem, now time.
 
 // admitInbox triages a round's new plugin items in the background, one admission at a time: a round that comes
 // while one runs drops its own (they come back next round) and leaves the held-back counts as they are.
-func (s *Service) admitInbox(ctx context.Context, batch *inboxRound, todo []*InboxItem) {
+func (s *Service) admitInbox(ctx context.Context, batch *ledger.Round, todo []*InboxItem) {
 	b := &s.inbox
 	if !b.admitting.TryLock() {
 		return
 	}
 	if len(todo) == 0 {
-		b.mu.Lock()
+		b.Hold()
 		changed := s.recordHeld(batch, nil)
-		b.mu.Unlock()
+		b.Release()
 		b.admitting.Unlock()
 		if changed {
 			s.inboxChanged(ctx, nil) // the triage status moved: the apps' banner follows
@@ -82,7 +83,7 @@ func (s *Service) admitInbox(ctx context.Context, batch *inboxRound, todo []*Inb
 // failing, too slow) — inboxcontext.AdmitTier with "By rule". One the model failed on (an error, too slow) is asked
 // again once it answers (RuleOf, retryRuled, #8298); else the rule tier is final. The rest are dropped this round and
 // counted as held back. One whose row could not be written is forgotten again (#4981): its connector hands it in again.
-func (s *Service) admit(ctx context.Context, batch *inboxRound, todo []*InboxItem) {
+func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []*InboxItem) {
 	b := &s.inbox
 	verdicts := make([]triageVerdict, len(todo))
 	window, stop := context.WithTimeout(context.Background(), admitWindow)
@@ -113,12 +114,12 @@ func (s *Service) admit(ctx context.Context, batch *inboxRound, todo []*InboxIte
 	}
 	wg.Wait()
 
-	var in []*inboxWrite
+	var in []*ledger.Write
 	held := map[string]inboxHeld{}
 	behind := false
 	rc := s.entityReconContext(ctx)
 	syncExtRuleVis(ctx, s)
-	b.mu.Lock()
+	b.Hold()
 	for i, it := range todo {
 		v := verdicts[i]
 		fallback := inboxcontext.AdmitTier(b.ruleTier(it), models.IsPurposeDisabled(v.err))
@@ -127,7 +128,7 @@ func (s *Service) admit(ctx context.Context, batch *inboxRound, todo []*InboxIte
 			// An older source can hand in an excluded item before the source-side veto is installed. Keep it visible to
 			// the owner, but admit it without triage and persist the same retroactive boundary as an existing item.
 			it.VisibilityExcluded = true
-			it.Tier, it.Reason, it.ResponseTier = TierAction, i18n.T(b.userLang(), "assistant-inbox_agent.never"), ""
+			it.Tier, it.Reason, it.ResponseTier = TierAction, i18n.T(b.UserLang(), "assistant-inbox_agent.never"), ""
 		case v.state == "":
 			it.Tier, it.Summary, it.Reason = v.tier, v.summary, v.reason
 			it.ResponseTier = inboxautoagent.ResolveTriageResponseTier(it.Tier, string(v.responseTier), it.Title, it.Summary, it.Preview, it.Context, it.Doc != nil, it.Mail != nil, it.Moment != nil)
@@ -158,17 +159,17 @@ func (s *Service) admit(ctx context.Context, batch *inboxRound, todo []*InboxIte
 			it.TriagedAt = it.Last
 		}
 		b.noteTriaged(it)
-		b.publishItem(it.ID, it)
-		w := newWrite(it)
-		b.settle(w)
+		b.Publish(it.ID, it)
+		w := ledger.NewWrite(it)
+		b.Settle(w)
 		w.WhenSaved(b.pace.Admitted(it.ID, v.seen, v.state == ""))
 		in = append(in, w)
 	}
 	in = b.reconcileAdmittedExternalEntityStateLocked(in, rc, time.Now())
 	changed := s.recordHeld(batch, held)
-	b.mu.Unlock()
+	b.Release()
 	failed := s.saveWrites(ctx, in, "its admission")
-	saved := make([]*inboxWrite, 0, len(in))
+	saved := make([]*ledger.Write, 0, len(in))
 	for _, w := range in {
 		if !failed[w.Item().ID] {
 			saved = append(saved, w)
@@ -176,7 +177,7 @@ func (s *Service) admit(ctx context.Context, batch *inboxRound, todo []*InboxIte
 	}
 	if len(saved) > 0 {
 		// Triage may have used a model, but this evidence projection itself starts no model, Agent turn or supervision signal.
-		s.observeCriterionInboxEvents(ctx, itemsOf(saved))
+		s.observeCriterionInboxEvents(ctx, ledger.ItemsOf(saved))
 	}
 	if changed && len(in) == 0 {
 		s.inboxChanged(ctx, nil) // nothing came in, but the triage status moved (saveInbox tells otherwise)
@@ -205,7 +206,7 @@ type inboxHeld struct {
 // recordHeld keeps a round's held-back counts, under b.mu: the sources it read get theirs (none: nothing waits);
 // the others keep their last ones while the hub still has them. A source's first hold (or a new reason) is logged
 // once. It says whether the status the apps see (GET /api/v1/inbox triage) changed.
-func (s *Service) recordHeld(batch *inboxRound, held map[string]inboxHeld) bool {
+func (s *Service) recordHeld(batch *ledger.Round, held map[string]inboxHeld) bool {
 	b := &s.inbox
 	next := map[string]inboxHeld{}
 	for src, x := range b.held {
@@ -262,8 +263,8 @@ type InboxTriageSource struct {
 func (s *Service) inboxTriage() InboxTriage {
 	l := s.lang(context.Background()) // before b.mu: it may read the settings
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Hold()
+	defer b.Release()
 	out := InboxTriage{State: "ok"}
 	at := map[string]int{}
 	for src, x := range b.held {

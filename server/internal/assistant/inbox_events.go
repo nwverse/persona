@@ -79,9 +79,9 @@ type InboxChainMessage = assistantwire.InboxChainMessage
 // noteTriaged records that the item was sorted at its current content. A re-triage that lands on the same tier (and
 // urgency) adds nothing: the chain holds key calls, not every pass. Under b.mu.
 func (b *inboxBook) noteTriaged(it *InboxItem) {
-	e := record.TriagedEntry(b.userLang(), it)
+	e := record.TriagedEntry(b.UserLang(), it)
 	if inboxcontext.NeedsTriagedEntry(it.Chain, ChainTriaged, e.Text, func(c InboxChainEntry) string { return c.Kind }, func(c InboxChainEntry) string { return c.Text }) {
-		b.chainAdd(it, e)
+		b.ChainAdd(it, e)
 	}
 }
 
@@ -125,7 +125,7 @@ func (b *inboxBook) noteReceived(it *InboxItem, prev inboxSeen, messages []Inbox
 		lastAt = it.Chain[len(it.Chain)-1].At
 	}
 	e := InboxChainEntry{Kind: ChainReceived, Count: n, Sender: it.Sender, At: inboxcontext.ClampReceivedAt(it.UpdatedAt, time.Now(), lastAt), Via: it.Source}
-	e.Text = record.ReceivedText(b.userLang(), it, n, e.Sender)
+	e.Text = record.ReceivedText(b.UserLang(), it, n, e.Sender)
 	switch {
 	case it.Lark != nil:
 		e.Link = &InboxChainLink{Type: LinkSource, Position: batchStart(it, prev, n, fresh)}
@@ -143,17 +143,17 @@ func (b *inboxBook) noteReceived(it *InboxItem, prev inboxSeen, messages []Inbox
 	e.Messages = inboxcontext.TailSlice(messages, chainMessagesMax)
 	if len(it.Chain) > 0 && it.Chain[len(it.Chain)-1].Kind == ChainReceived {
 		last := &it.Chain[len(it.Chain)-1]
-		b.relist(it.ID)
+		b.Relist(it.ID)
 		last.Count += e.Count
 		last.At, last.Via = e.At, e.Via
 		if last.Sender != e.Sender {
 			last.Sender = ""
 		}
-		last.Text = record.ReceivedText(b.userLang(), it, last.Count, last.Sender)
+		last.Text = record.ReceivedText(b.UserLang(), it, last.Count, last.Sender)
 		last.Messages = inboxcontext.TailSlice(append(slices.Clone(last.Messages), e.Messages...), chainMessagesMax)
 		return
 	}
-	b.chainAdd(it, e)
+	b.ChainAdd(it, e)
 }
 
 func batchStart(it *InboxItem, prev inboxSeen, n int, fresh bool) string {
@@ -171,14 +171,14 @@ const doneByManager = record.DoneByManager
 
 // noteSelfReplied records that the user answered in the source itself, not through Persona. Under b.mu.
 func (b *inboxBook) noteSelfReplied(it *InboxItem, at time.Time) {
-	b.chainAdd(it, InboxChainEntry{Kind: ChainSelfReplied, At: at.UTC(),
-		Text: i18n.T(b.userLang(), "assistant-inbox_chain.self_replied", i18n.Args{"source": b.sourceName(it.Source)}), Link: &InboxChainLink{Type: LinkSource}})
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainSelfReplied, At: at.UTC(),
+		Text: i18n.T(b.UserLang(), "assistant-inbox_chain.self_replied", i18n.Args{"source": b.sourceName(it.Source)}), Link: &InboxChainLink{Type: LinkSource}})
 }
 
 // noteSent records a message Persona sent for the item. Under b.mu.
 func (b *inboxBook) noteSent(it *InboxItem, at time.Time) {
 	key := inboxcontext.SentChainKey(it.Lark != nil, it.Mail != nil, it.Doc != nil || it.Moment != nil || it.Connector != nil)
-	b.chainAdd(it, InboxChainEntry{Kind: ChainSent, At: at.UTC(), Text: i18n.T(b.userLang(), "assistant-inbox_chain."+key), Link: sentLink(it)})
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainSent, At: at.UTC(), Text: i18n.T(b.UserLang(), "assistant-inbox_chain."+key), Link: sentLink(it)})
 	it.HandedDrafts, it.HandedCards = nil, nil // a draft handed the composer is the next send's at most, never a later one's (#28305)
 }
 
@@ -200,7 +200,7 @@ func (b *inboxBook) noteHandling(it *InboxItem, machineID, sessionID string, reu
 	}) {
 		return
 	}
-	b.chainAdd(it, InboxChainEntry{Kind: ChainHandling, Text: i18n.T(b.userLang(), inboxcontext.HandlingChainKey(reused)),
+	b.ChainAdd(it, InboxChainEntry{Kind: ChainHandling, Text: i18n.T(b.UserLang(), inboxcontext.HandlingChainKey(reused)),
 		Link: &InboxChainLink{Type: LinkSession, MachineID: machineID, SessionID: sessionID}})
 }
 

@@ -812,7 +812,7 @@ func (s *inboxMemStore) DoneInboxItems(_ context.Context, q db.InboxDoneQuery) (
 		var it InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
 			it.ID, it.DoneAt = id, s.done[id]
-			b.items[id] = &it
+			b.look().Items()[id] = &it
 		}
 	}
 	var out []db.InboxRow
@@ -839,7 +839,7 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 		var it InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
 			it.ID, it.DoneAt = id, s.done[id]
-			b.items[id] = &it
+			b.look().Items()[id] = &it
 		}
 	}
 	return b.doneDays(loc, connectors), nil
@@ -1364,9 +1364,9 @@ func cardHub(t *testing.T) (*inboxHub, *replierConnector, *InboxItem) {
 	it := &InboxItem{ID: "example:1", Source: "example", Last: "m1", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example-org/example-repo#12", CanReply: true},
 		Agent:     &InboxAgent{State: AgentRunning, SessionID: "s1", TodoID: todo.ID}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	return h, rc, it
 }
 
@@ -1464,7 +1464,7 @@ func thing(last string, at time.Time) connector.InboxThing {
 
 func openItems(h *inboxHub) []*InboxItem {
 	var out []*InboxItem
-	for _, it := range h.Service.inbox.items {
+	for _, it := range h.Service.inbox.look().Items() {
 		if it.Open() {
 			out = append(out, it)
 		}
@@ -1687,9 +1687,9 @@ func artifactInboxItem(s *Service, id, url string) *InboxItem {
 	it := &InboxItem{ID: id, Source: "github", Kind: KindMention, Title: "Review update", Sender: "maintainer",
 		Last: id, Count: 1, Preview: "Please check the reported failure.", UpdatedAt: time.Now(),
 		Connector: &InboxConnector{Thread: "example/project#7", URL: url}}
-	s.inbox.mu.Lock()
-	s.inbox.items[id] = it
-	s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	s.inbox.look().Items()[id] = it
+	s.inbox.Release()
 	return it
 }
 
@@ -2002,7 +2002,7 @@ func groupHub(t *testing.T, g *groupLark, model *ai.Client) (*inboxHub, *inboxMe
 			UpdatedAt: yesterday, DoneAt: &yesterday, DoneBy: "user", Meta: json.RawMessage(`{"messages":["m900"]}`),
 			Group: &InboxGroup{Connector: "lark", Thread: "chat:F1"}, Lark: &InboxLark{AccountID: 1, FeedID: "F1", IsGroup: true}},
 	} {
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 	}
 	return h, st
 }
@@ -2026,15 +2026,15 @@ func handledHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
 		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "100",
 		Summary: "张三问报价", Reason: "私聊直接提问", Context: "飞书私聊（张三）的新消息：\n[11-05 10:00] 张三：周五前能给报价吗？",
 		Lark: &InboxLark{AccountID: 1, FeedID: "f1", StartPosition: "100"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	h.Service.inbox.escalate(now.Add(-time.Hour), now)
-	h.Service.inbox.mu.Lock()
+	h.Service.inbox.Hold()
 	it.Agent.State, it.Agent.MachineID, it.Agent.SessionID, it.Agent.Pending, it.Agent.Wake = AgentRunning, "server", "s1", nil, false
 	h.Service.inbox.noteHandling(it, "server", "s1")
 	it.SetHandling(HandlingLooking, "", now)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking})
 	return h, lark, it
 }
@@ -2058,8 +2058,8 @@ func suggestTool(t *testing.T, h *inboxHub, args string) (string, error) {
 }
 
 func inboxTestProcessingTurn(h *inboxHub, session string) string {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	if it := h.Service.inbox.itemOfAgent(session); it != nil {
 		return it.Agent.ProcessingTurn
 	}
@@ -2088,8 +2088,8 @@ func toldConv(t *testing.T, h *inboxHub, want string) string {
 }
 
 func recordedHandoffCounts(h *inboxHub, it *InboxItem) (handoffs, chain int) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	return len(it.Handoffs), len(it.Chain)
 }
 
@@ -2121,9 +2121,9 @@ func handoffHub(t *testing.T) (*inboxHub, *extensionLark, *InboxItem) {
 		Last: "100", Count: 1, StartedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute), Tier: TierAction, TriagedAt: "100",
 		Summary: "张三问报价", Context: "飞书私聊（张三）的新消息：\n[11-05 10:00] 张三：周五前能给报价吗？",
 		Lark: &InboxLark{AccountID: 1, FeedID: "f1", StartPosition: "100"}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[it.ID] = it
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.Release()
 	setSettings(t, h.Service, func(v *Settings) { v.Main = "m1" })
 	h.f.setSessions("server", proto.Session{SessionID: "m1", Assistant: true, Status: proto.StatusIdle})
 	return h, lark, it
@@ -2229,8 +2229,8 @@ func (c *replyRacingConnector) Reply(ctx context.Context, r connector.InboxReply
 // openItem is the one open item of h's inbox.
 func openItem(t *testing.T, h *inboxHub) *InboxItem {
 	t.Helper()
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	open := openItems(h)
 	if len(open) != 1 {
 		t.Fatalf("open items: %d", len(open))
@@ -2281,16 +2281,16 @@ func setNotes(s *Service, id, notes string) {
 }
 
 func putItems(s *Service, items ...*InboxItem) {
-	s.inbox.mu.Lock()
+	s.inbox.Hold()
 	for _, it := range items {
-		s.inbox.items[it.ID] = it
+		s.inbox.look().Items()[it.ID] = it
 	}
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 }
 
 func linkedTo(s *Service, it *InboxItem) string {
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	defer s.inbox.Release()
 	if it.Agent == nil {
 		return ""
 	}
@@ -2328,9 +2328,9 @@ func translateHub(t *testing.T) (h *inboxHub, en, zh *InboxItem, translated func
 	zh = &InboxItem{ID: "mail:a:u:8", Source: "mail", Kind: KindMail, Title: "下周的分享能不能提前到周二？",
 		Preview: "周四我临时要出差，分享能不能挪到周二下午？", Last: "8", BodyOf: "8", UpdatedAt: time.Now(),
 		Mail: &InboxMail{AccountID: "a", Mailbox: "INBOX", UIDs: []uint32{8}}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[en.ID], h.Service.inbox.items[zh.ID] = en, zh
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[en.ID], h.Service.inbox.look().Items()[zh.ID] = en, zh
+	h.Service.inbox.Release()
 	return h, en, zh, func() int { return len(calls()) }
 }
 

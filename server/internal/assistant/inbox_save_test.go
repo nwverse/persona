@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -61,10 +62,10 @@ func inboxSaveItems(n int) []*InboxItem {
 }
 
 func registerInboxSaveItems(s *Service, items []*InboxItem) {
-	s.inbox.mu.Lock()
-	defer s.inbox.mu.Unlock()
+	s.inbox.Hold()
+	defer s.inbox.Release()
 	for _, it := range items {
-		s.inbox.items[it.ID] = it
+		s.inbox.look().Items()[it.ID] = it
 	}
 }
 
@@ -203,12 +204,12 @@ func TestInboxSaveAfterTheWriterLeaseIsLost(t *testing.T) {
 	if _, err := s.setInboxDone(ctx, it.ID, true, false); err != errInboxNotPersisted {
 		t.Errorf("filing without the lease: %v", err)
 	}
-	s.inbox.mu.Lock()
-	w := beginWrite(it)
+	s.inbox.Hold()
+	w := ledger.BeginWrite(it)
 	it.Title = "Changed"
-	s.inbox.settle(w)
-	s.inbox.mu.Unlock()
-	if failed := s.saveWrites(ctx, []*inboxWrite{w}, "a change"); !failed[it.ID] || !w.Undone() {
+	s.inbox.Settle(w)
+	s.inbox.Release()
+	if failed := s.saveWrites(ctx, []*ledger.Write{w}, "a change"); !failed[it.ID] || !w.Undone() {
 		t.Errorf("a change without the lease: failed %v, undone %v", failed, w.Undone())
 	}
 	s.deliverNotes(ctx, it)
@@ -251,12 +252,12 @@ func TestInboxSavesFilingsAndRoundsInterleave(t *testing.T) {
 	all.Go(func() {
 		for n := range turns {
 			it := items[n%threads]
-			h.Service.inbox.mu.Lock()
-			w := beginWrite(it)
+			h.Service.inbox.Hold()
+			w := ledger.BeginWrite(it)
 			it.Summary = fmt.Sprintf("changed %d", n)
-			h.Service.inbox.settle(w)
-			h.Service.inbox.mu.Unlock()
-			h.Service.saveWrites(t.Context(), []*inboxWrite{w}, "a change")
+			h.Service.inbox.Settle(w)
+			h.Service.inbox.Release()
+			h.Service.saveWrites(t.Context(), []*ledger.Write{w}, "a change")
 		}
 	})
 	all.Go(func() {
@@ -287,14 +288,14 @@ func TestInboxSavesFilingsAndRoundsInterleave(t *testing.T) {
 	all.Wait()
 	WaitInbox(h.Service)
 	live := map[string]string{}
-	h.Service.inbox.mu.Lock()
-	for id, it := range h.Service.inbox.items {
+	h.Service.inbox.Hold()
+	for id, it := range h.Service.inbox.look().Items() {
 		live[id] = string(mustJSON(it))
 		if h.Service.inbox.Held().Filing(id) {
 			t.Errorf("%s still has a filing under way", id)
 		}
 	}
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Release()
 	inner.imu.Lock()
 	defer inner.imu.Unlock()
 	if len(inner.rows) != len(live) || len(live) < threads {

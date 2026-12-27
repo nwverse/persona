@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -25,7 +26,7 @@ func TestInboxRollbackLeavesRuntimeFields(t *testing.T) {
 		a.UndoNotesTold(3)
 		a.HoldForRetry()
 		a.SignalUpTo(2, "1")
-		w := beginWrite(it)
+		w := ledger.BeginWrite(it)
 
 		it.Title, a.State = "changed", AgentFailed
 		last := it.Last
@@ -44,7 +45,7 @@ func TestInboxRollbackLeavesRuntimeFields(t *testing.T) {
 		at.SenderStarted()
 		at.BindApproval("hash", "", "", 0)
 		at.FreezeTransport("send", "", nil, "")
-		newInbox().restore(w)
+		newInbox().Restore(w)
 
 		if it.Title != "stored" || it.Last != "1" || it.Agent != a || a.State != AgentRunning {
 			t.Fatalf("moved %v: the stored fields did not come back: %+v, agent %+v", moved, it, a)
@@ -86,9 +87,9 @@ func TestInboxItemJSONBytes(t *testing.T) {
 	if err := h.Service.inboxReady(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.publishItem(it.ID, it)
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.Publish(it.ID, it)
+	h.Service.inbox.Release()
 	raw, ok := h.Service.InboxItemJSON(context.Background(), it.ID)
 	if !ok {
 		t.Fatal("no such item")
