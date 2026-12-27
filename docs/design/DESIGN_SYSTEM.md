@@ -1242,6 +1242,13 @@ on upgrade; existing shared structured-question components and explicit decision
   show the group name above the matching repositories. The workspace picker, search and action confirmations
   use the same context to distinguish projects with similar names. Keep headings separate from editable names,
   honor pinned workspaces and user folds, and keep the previous layout when the host supplies no group.
+  Web and Android users can opt into **Manage project groups** in worktree actions (#43899). This action starts
+  hidden. Show the computer, distinguish identically named destinations, and separate removing a project's
+  membership from deleting the group. A deletion confirmation names the group and says how many projects
+  will become ungrouped. Require a fresh read after an uncertain result.
+  On Android, use `JActionSheetEntry.Detail` for a sheet row that opens a form and needs to show its project.
+  Keep the label, context and disclosure mark in one tap target. Project it through the same menu as ordinary
+  `JAction` rows so the user's visibility and ordering choices apply to the whole sheet.
 
 - **Native workspace pins** (#9300): the Agents workspace tree shows a host-pinned workspace with the existing pin mark,
   ordered before its unpinned siblings (newest pin first, then the existing stable order). Its repository moves ahead
@@ -4273,6 +4280,23 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Inbox hand-off to an existing Persona conversation | Main chat and existing hand-off controls | Five pins or recent rows per group, then More and search (#20431, #33406) | Main chat and existing hand-off controls | Web first |
 | Orca terminal at the phone's size | Follow-up in #17056 | Read at the computer's size | Fitted while the phone controls it: "Controlling", the phone's grid under the title (#19324) | Android first |
 | Tokens source | hand-written | hand-written | generated from `spec/tokens` | Apple and Android drift fails a test; the web is unchecked |
+
+### Space Pro conversation and review surfaces (#43970)
+
+For people reading Assistant across a wide field of view, center the transcript and editor on the same reading
+column. Reuse the launcher mark at entry. On an empty account, explain how to start the first chat from the sidebar and allow
+people to reveal it from focus mode. On very large text settings, use the Android 1.35 scale cap for the sidebar,
+window title, Agent list and conversation controls. The message body and editor keep the chosen reading size.
+Show local Sending, hub-confirmed Processing, queued custody and delivery separately. Keep intermediate
+steps behind one disclosure and fetch saved details only on request. The header stays reachable while the opened
+body scrolls. Expanding in one window leaves the other windows alone.
+
+For people supervising Agents, show a request count on its session and Approvals tab, and count sessions in group
+headings. Retain waiting sessions even when their group is collapsed. Keep the side reviewer temporary so the user
+can return to the interrupted work. A gaze target must never switch from stopping the microphone to sending a
+message while speech recognition updates. Use separate targets for these two actions. Show the available companion
+windows in the existing desk selector so people can predict a layout change before applying it. Window miniatures
+describe roles, never message contents or system coordinates.
 
 ## HarmonyOS native structure
 
