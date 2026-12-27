@@ -118,11 +118,11 @@ type GateDeps interface {
 
 // RuntimeInstructionsWithTools builds the runtime first-turn instructions and
 // appends the gates whose skill script exists on disk.
-func RuntimeInstructionsWithTools(d GateDeps, cwd, memDir string, memoryTools bool) string {
+func RuntimeInstructionsWithTools(d GateDeps, cwd, memDir string, memoryTools, writer bool) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cfg := d.Lark(ctx)
-	r := prompts.RuntimeInstructions{Dir: memDir, MemoryTools: memoryTools, PrimaryMemoryWriter: cfg.PrimaryMemoryWriter}
+	r := prompts.RuntimeInstructions{Dir: memDir, MemoryTools: memoryTools, PrimaryMemoryWriter: writer}
 	for _, g := range cfg.Gates {
 		if g.Tool != nil && d.GateScript(cwd, &g) != "" {
 			r.Gates = append(r.Gates, prompts.RuntimeGate{Title: g.Title, Command: g.Command, Tool: g.Tool.Name})

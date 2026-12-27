@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
 )
 
@@ -131,14 +131,7 @@ func (f memoryNote) seenKey() string { return f.name + "\x00" + f.sum }
 
 // oneMemory: cwd is an assistant's own directory, whose memory is one for every profile. A space's directory (the
 // Health space) is not: its memory stays where Claude Code keeps it.
-func oneMemory(cwd string) bool {
-	cwd = filepath.Clean(cwd)
-	if identity.IsAssistantDir(cwd) {
-		return identity.SpaceOf(cwd) == ""
-	}
-	real, err := filepath.EvalSymlinks(cwd)
-	return err == nil && identity.IsAssistantDir(real) && identity.SpaceOf(real) == ""
-}
+func oneMemory(cwd string) bool { return nodeassistant.OneMemory(cwd) }
 
 // memoryKey is how Claude Code names cwd's project directory (it encodes the resolved path). The pure encoding core
 // lives in node/localext (W8-1b #33387).
@@ -409,7 +402,7 @@ func mergeMemoryCopyNote(dir, copyBackup, replacedBackup, index string, f memory
 	// A note the memory now holds as the copy has it gets an index line if the memory's index has none: also when both
 	// held it already, which is what finishes a note whose line an earlier attempt did not write.
 	if changed || rec.Action == memoryMergeSame {
-		if err := addMemoryIndexLines(dir, []memoryIndexEntry{{f.name, memoryIndexLine(index, f)}}); err != nil {
+		if err := addMemoryIndexLines(dir, []memoryIndexEntry{{f.name, localext.MemoryIndexLine(index, f.name, f.data)}}); err != nil {
 			return rec, changed, err
 		}
 	}
@@ -601,29 +594,6 @@ func replaceMemoryNote(dst string, f memoryNote, was fs.FileInfo, cur []byte) (b
 // memoryIndexEntry is a MEMORY.md line and the note it points to.
 type memoryIndexEntry struct{ name, line string }
 
-// memoryIndexLinks says whether a MEMORY.md line points to the note name. The
-// pure link parser lives in node/localext (W8-1b #33387).
-func memoryIndexLinks(line, name string) bool { return localext.MemoryIndexLinks(line, name) }
-
-// memoryIndexHas says whether some line of index points to the note name.
-func memoryIndexHas(index, name string) bool { return localext.MemoryIndexHas(index, name) }
-
-// memoryIndexLineOf is index's line for the note name.
-func memoryIndexLineOf(index, name string) (string, bool) {
-	return localext.MemoryIndexLineOf(index, name)
-}
-
-// memoryIndexLine is the MEMORY.md line for note f: the one its own copy's index has, else one made from the note's
-// frontmatter (its name and description).
-func memoryIndexLine(index string, f memoryNote) string {
-	return localext.MemoryIndexLine(index, f.name, f.data)
-}
-
-// memoryFrontmatter reads name and description from a note's leading `---` block.
-func memoryFrontmatter(text string) (name, description string) {
-	return localext.MemoryFrontmatter(text)
-}
-
 // addMemoryIndexLines appends to dir's MEMORY.md the lines whose note it does not point to yet. The model edits the
 // index too: it is read again just before it is replaced, and the append is redone on what is there then.
 func addMemoryIndexLines(dir string, lines []memoryIndexEntry) error {
@@ -640,7 +610,7 @@ func addMemoryIndexLines(dir string, lines []memoryIndexEntry) error {
 		next := string(cur)
 		added := false
 		for _, l := range lines {
-			if memoryIndexHas(next, l.name) {
+			if localext.MemoryIndexHas(next, l.name) {
 				continue
 			}
 			if next != "" && !strings.HasSuffix(next, "\n") {
