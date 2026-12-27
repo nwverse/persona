@@ -49,6 +49,7 @@ var setDirs = []struct {
 }{{HubSet, "hub"}, {ManagerSet, "manager"}}
 
 type DB struct {
+	hubSettings   hubSettingCache
 	pool          *guardedPool // the pools and their guards (guardedpool.go)
 	sets          Sets
 	compatibility CompatibilityPolicy
@@ -758,6 +759,7 @@ func renumberMigration(ctx context.Context, conn migrationConn, relation, from, 
 
 // TruncateForTest clears business tables in a test database and preserves its migration ledger.
 func (d *DB) TruncateForTest(ctx context.Context) error {
+	defer d.hubSettings.invalidate()
 	tables, err := d.tablesToTruncateForTest(ctx, false)
 	if err != nil {
 		return fmt.Errorf("discover test tables: %w", err)
