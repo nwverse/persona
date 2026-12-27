@@ -52,8 +52,8 @@ func Program() ext.Program {
 		Init:     gateway.init,
 		Drain:    gateway.drainRPC,
 		Namespaces: map[string]ext.Handler{
-			"kb": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-				if method != "changed" {
+			"event": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+				if method != "kb.changed" {
 					return nil, ext.UnknownMethod(method)
 				}
 				if app := gateway.app.Load(); app != nil {
