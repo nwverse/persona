@@ -198,7 +198,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	snapshot = livesnapshot.Visible(snapshot, s.privateSeats(ctx, session), nil)
 	text := livesnapshot.Fit(livesnapshot.Scope(snapshot, session), autonomy.SnapshotBudget(cfg.OrchestrationPolicy, snapshotBudget))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
-	text = appendSnapshotSection(text, s.rulebooks().DirectSection(ctx, cfg.directPromptOn(), machine, session, dedup, s.ownersPersonal, s.canReadPersonalMemory, normalizeMemoryLine))
+	text = appendSnapshotSection(text, s.rulebooks().DirectSection(ctx, cfg.directPromptOn() && memoryapp.SceneConfigured(s.memoryExtension), machine, session, dedup, s.ownersPersonal, s.canReadPersonalMemory, normalizeMemoryLine))
 	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
 }
 
@@ -794,7 +794,7 @@ func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot str
 	}
 	add := func(section string) { snapshot = appendSnapshotSection(snapshot, section) }
 	if direct {
-		add(s.rulebooks().DirectSection(ctx, true, machine, session, dedup, s.ownersPersonal, func(context.Context, string, string) bool { return personal }, normalizeMemoryLine))
+		add(s.rulebooks().DirectSection(ctx, memoryapp.SceneConfigured(s.memoryExtension), machine, session, dedup, s.ownersPersonal, func(context.Context, string, string) bool { return personal }, normalizeMemoryLine))
 		add(s.leaderDecisionsSection(ctx, machine, session))
 	} else {
 		if dynamic && !s.isMain(ctx, session) && s.assembleForConversation(ctx, session, memoryapp.RoleRecall).Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader {

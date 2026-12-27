@@ -3,6 +3,7 @@ package localext
 import (
 	"os"
 	"strings"
+	"time"
 )
 
 // MemoryIndexName is the memory index file name.
@@ -79,4 +80,31 @@ func DropIndexLine(index, name string) error {
 		}
 	}
 	return WriteAtomic(index, []byte(strings.Join(keep, "\n")))
+}
+
+// MemoryTemp stages a note or index beside its destination for atomic publication.
+func MemoryTemp(dir string, data []byte, mod time.Time) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".merge-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(name, 0o600)
+	}
+	if err == nil && !mod.IsZero() {
+		err = os.Chtimes(name, mod, mod)
+	}
+	if err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }

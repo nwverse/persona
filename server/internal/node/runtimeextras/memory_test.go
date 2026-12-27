@@ -90,3 +90,26 @@ func TestFirstTurnInstructionsPreservesUTF8AtTruncationBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestStandingMemoryExpandsOnlyHomeAlias(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	if err := os.Symlink(root, home); err != nil {
+		t.Skip(err)
+	}
+	if err := os.Symlink(root, filepath.Join(root, "notes")); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := MemoryUnderHome(home, filepath.Join(home, "notes", "memory")); got != filepath.Join(real, "notes", "memory") {
+		t.Fatal(got)
+	}
+	for _, dir := range []string{"", filepath.Join(root, "outside")} {
+		if MemoryUnderHome(home, dir) != dir {
+			t.Fatal("changed an unrelated grant")
+		}
+	}
+}

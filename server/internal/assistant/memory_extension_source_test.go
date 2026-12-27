@@ -579,15 +579,13 @@ func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 			}
 		}
 	}
-	for _, profile := range []string{orchestrationAutonomous, orchestrationGuided} {
-		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = profile })
-		for c, direct := range map[[3]string]bool{{"qa-machine", "qa-main"}: true, {"qa-machine", "qa-main", "cleared"}: true, {"qa-machine", "qa-plain-1"}: false, {"other-box", "qa-main"}: false} {
-			text := s.Context(context.WithValue(ctx, directionClearFirstTurnKey{}, c[2] != ""), ContextParams{MachineID: c[0], SessionID: c[1]}).Text
-			if strings.Contains(text, general.Text) != (direct && profile == orchestrationAutonomous) {
-				t.Errorf("%s %v: the general rule is there: %v:\n%s", profile, c, strings.Contains(text, general.Text), text)
-			}
-		}
-	}
+	kbtoolstest.CheckMainRuleProfiles(t, general.Text, func(primary, direct bool, machine, session string, cleared bool) string {
+		s.setMemorySources(&kbtoolstest.SceneReader{Configured: primary})
+		setSettings(t, s, func(v *Settings) {
+			v.OrchestrationPolicy = map[bool]string{true: orchestrationAutonomous, false: orchestrationGuided}[direct]
+		})
+		return s.Context(context.WithValue(ctx, directionClearFirstTurnKey{}, cleared), ContextParams{MachineID: machine, SessionID: session}).Text
+	})
 }
 
 // Project recall excludes other scope:project tags, boosts matching ones and leaves global entries unchanged.
@@ -814,18 +812,17 @@ func TestLongContextOffAndSharedDeadline(t *testing.T) {
 		t.Fatal("the lead has no active seat")
 	}
 	tools := func() string {
-		data, err := json.Marshal(s.sessionMCPTools(ctx, "qa-machine", "worker", false, false))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
+		return string(standingJSON(t, s.sessionMCPTools(ctx, "qa-machine", "worker", false, false)))
 	}
-	before, puts := tools(), st.Puts()
-	r := &kbtoolstest.TurnReader{}
+	before, puts, r := tools(), st.Puts(), &kbtoolstest.TurnReader{}
 	s.ext = r
 	s.setMemorySources(r)
 	turn := func(id string, direct bool) string {
-		return s.longContext(ctx, ContextParams{MachineID: "qa-machine", SessionID: id, Query: "deliver"}, "fixed snapshot", memrecall.NewTurnDedup(), direct, true)
+		text, injected := s.longContext(ctx, ContextParams{MachineID: "qa-machine", SessionID: id, Query: "deliver"}, "fixed snapshot", memrecall.NewTurnDedup(), direct, true)
+		if !r.Configured && len(injected) != 0 {
+			t.Fatal("disabled writer reported injections")
+		}
+		return text
 	}
 	if turn("qa-main", true) != "fixed snapshot" || turn("qa-main", false) != "fixed snapshot" || turn("qa-lead", false) != "fixed snapshot" {
 		t.Fatal("disabled context changed")
@@ -852,6 +849,7 @@ func TestLeaderDynamicTurn(t *testing.T) {
 	s.ext = r
 	s.setMemorySources(r)
 	kbtoolstest.AssertLeaderTurn(t, r, kbEng(t, s), func(q string) string {
-		return s.longContext(t.Context(), ContextParams{MachineID: "server", SessionID: "conv_lead", Query: q}, "", memrecall.NewTurnDedup(), true, true)
+		text, _ := s.longContext(t.Context(), ContextParams{MachineID: "server", SessionID: "conv_lead", Query: q}, "", memrecall.NewTurnDedup(), true, true)
+		return text
 	})
 }

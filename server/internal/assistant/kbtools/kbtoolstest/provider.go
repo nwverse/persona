@@ -10,6 +10,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,7 @@ func (reader *WorkerReader) Load(t *testing.T, ctx context.Context, k *knowledge
 	t.Helper()
 	owner := kbtools.WithMemoryPersonal(kbrel.WithCaller(ctx, kbrel.Caller{Known: true}), true)
 	owner = kbtools.WithWriteInspect(owner, func(string) ([]string, error) { return nil, nil })
+	owner = kbtools.WithGlobalRuleCheck(owner, func(_ context.Context, text string) bool { return text == "Shared synthesis" })
 	for _, args := range []string{`{"text":"Private synthesis"}`, `{"text":"Shared synthesis","visibility":"shared_with_workers"}`} {
 		if _, err := write(owner, "memory_remember", json.RawMessage(args)); err != nil {
 			t.Fatal(err)
@@ -268,5 +270,27 @@ func AssertLeaderTurn(t *testing.T, r *TurnReader, e *kb.Engine, turn func(strin
 	turn(query)
 	if r.Primary != 1 {
 		t.Fatal("restricted project queried")
+	}
+}
+
+// CheckMainRuleProfiles exercises both fresh and cleared turns. A disabled
+// primary must keep the direct profile's original tool-only snapshot.
+func CheckMainRuleProfiles(t testing.TB, rule string, turn func(primary, direct bool, machine, session string, cleared bool) string) {
+	t.Helper()
+	for _, primary := range []bool{false, true} {
+		for _, direct := range []bool{false, true} {
+			for _, tc := range []struct {
+				machine, session string
+				cleared, main    bool
+			}{
+				{"qa-machine", "qa-main", false, true}, {"qa-machine", "qa-main", true, true},
+				{"qa-machine", "qa-plain-1", false, false}, {"other-box", "qa-main", false, false},
+			} {
+				text := turn(primary, direct, tc.machine, tc.session, tc.cleared)
+				if strings.Contains(text, rule) != (primary && direct && tc.main) {
+					t.Errorf("primary=%t direct=%t %+v: unexpected rulebook visibility", primary, direct, tc)
+				}
+			}
+		}
 	}
 }

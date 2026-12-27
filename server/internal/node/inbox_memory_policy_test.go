@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -228,47 +229,12 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	if pInbox.cx.memDir != "" {
 		t.Errorf("OriginInbox codexConn.memDir = %q, want empty", pInbox.cx.memDir)
 	}
-	startRaw, err := os.ReadFile(filepath.Join(inboxTrace, "thread-start"))
-	if err != nil {
-		t.Fatalf("read inbox thread-start: %v", err)
-	}
-	var startReq struct {
-		Params struct {
-			DeveloperInstructions string `json:"developerInstructions"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(startRaw, &startReq); err != nil {
-		t.Fatal(err)
-	}
-	for _, forbidden := range []string{"MEMORY.md", sharedMem, "apply_patch", "memory that persists across conversations"} {
-		if strings.Contains(startReq.Params.DeveloperInstructions, forbidden) {
-			t.Errorf("OriginInbox Codex developerInstructions leaked %q:\n%s", forbidden, startReq.Params.DeveloperInstructions)
-		}
-	}
-
+	codexapptest.CheckMemoryStart(t, inboxTrace, sharedMem, true)
 	n.noteModes(pInbox.id, proto.ModeDefault, "")
 	if err := pInbox.cx.deliver(context.Background(), "", "Investigate inbox item", nil); err != nil {
 		t.Fatalf("inbox deliver: %v", err)
 	}
-	turnRaw, err := os.ReadFile(filepath.Join(inboxTrace, "turn-start"))
-	if err != nil {
-		t.Fatalf("read inbox turn-start: %v", err)
-	}
-	var turnReq struct {
-		Params struct {
-			SandboxPolicy struct {
-				Type          string   `json:"type"`
-				WritableRoots []string `json:"writableRoots"`
-			} `json:"sandboxPolicy"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(turnRaw, &turnReq); err != nil {
-		t.Fatal(err)
-	}
-	if len(turnReq.Params.SandboxPolicy.WritableRoots) != 0 {
-		t.Errorf("OriginInbox Codex writableRoots = %v, want empty", turnReq.Params.SandboxPolicy.WritableRoots)
-	}
-
+	codexapptest.CheckMemoryRoots(t, inboxTrace, "")
 	// File change approval targeting shared memory in OriginInbox must decline immediately with 0 approval cards.
 	fh.answer = func(proto.Interaction) proto.Resolution {
 		return proto.Resolution{Allow: proto.Bool(false)}
@@ -316,42 +282,12 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	if pOrd.cx.memDir != wantRealMem {
 		t.Errorf("ordinary codexConn.memDir = %q, want %q", pOrd.cx.memDir, wantRealMem)
 	}
-	ordStartRaw, err := os.ReadFile(filepath.Join(ordTrace, "thread-start"))
-	if err != nil {
-		t.Fatalf("read ordinary thread-start: %v", err)
-	}
-	var ordStartReq struct {
-		Params struct {
-			DeveloperInstructions string `json:"developerInstructions"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(ordStartRaw, &ordStartReq); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(ordStartReq.Params.DeveloperInstructions, "MEMORY.md") || !strings.Contains(ordStartReq.Params.DeveloperInstructions, wantRealMem) {
-		t.Errorf("ordinary Codex developerInstructions lost memory prompt:\n%s", ordStartReq.Params.DeveloperInstructions)
-	}
+	codexapptest.CheckMemoryStart(t, ordTrace, wantRealMem, false)
 	n.noteModes(pOrd.id, proto.ModeDefault, "")
 	if err := pOrd.cx.deliver(context.Background(), "", "Hello ordinary", nil); err != nil {
 		t.Fatalf("ordinary deliver: %v", err)
 	}
-	ordTurnRaw, err := os.ReadFile(filepath.Join(ordTrace, "turn-start"))
-	if err != nil {
-		t.Fatalf("read ordinary turn-start: %v", err)
-	}
-	var ordTurnReq struct {
-		Params struct {
-			SandboxPolicy struct {
-				WritableRoots []string `json:"writableRoots"`
-			} `json:"sandboxPolicy"`
-		} `json:"params"`
-	}
-	if err := json.Unmarshal(ordTurnRaw, &ordTurnReq); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Contains(ordTurnReq.Params.SandboxPolicy.WritableRoots, wantRealMem) {
-		t.Errorf("ordinary Codex writableRoots = %v, want %q included", ordTurnReq.Params.SandboxPolicy.WritableRoots, wantRealMem)
-	}
+	codexapptest.CheckMemoryRoots(t, ordTrace, wantRealMem)
 	pOrd.cx.mu.Lock()
 	pOrd.cx.files["fc-ord-mem"] = []string{filepath.Join(wantRealMem, "pref.md")}
 	pOrd.cx.mu.Unlock()

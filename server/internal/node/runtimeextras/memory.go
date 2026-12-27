@@ -67,3 +67,20 @@ func FirstTurnInstructions(r prompts.RuntimeInstructions) string {
 	}
 	return prompts.RenderRuntimeInstructions(r)
 }
+
+// MemoryUnderHome expands a home alias before a standing runtime checks every
+// ancestor for symlinks. Never resolve links inside the granted home directory.
+func MemoryUnderHome(home, dir string) string {
+	if dir == "" || !filepath.IsAbs(home) {
+		return dir
+	}
+	rel, err := filepath.Rel(home, dir)
+	if err != nil || !filepath.IsLocal(rel) {
+		return dir
+	}
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return dir
+	}
+	return filepath.Join(real, rel)
+}

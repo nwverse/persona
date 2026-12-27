@@ -57,7 +57,7 @@ type AssistantClaudeMD struct {
 	NonClaude          bool
 	CollaborationRoles bool
 	// Direct renders the direct prompt profile's minimal instructions (assistant/direct_claude_md, assistant_direct.go)
-	// from Owner, Language, Machines, StateDir, KnowledgeDir, ExtraDirs and Notes; every other field is ignored, so it
+	// from Owner, Language, Machines, StateDir, KnowledgeDir, ExtraDirs, Notes and the memory policy; every other field is ignored, so it
 	// supersedes PromptRuntimeSlim and NonClaude (one file for every runtime).
 	Direct bool
 
@@ -1267,7 +1267,7 @@ type RuntimeInstructions struct {
 	Truncated bool   // Index is the start of a longer one
 	// MemoryTools tells remote runtimes (caps.remote_agent) to read and write shared memory via memory_read / memory_write.
 	MemoryTools bool
-	// PrimaryMemoryWriter replaces local-note writing with the memory_remember tool while keeping existing reads.
+	// PrimaryMemoryWriter routes facts to memory_remember independently of the local preference index.
 	PrimaryMemoryWriter bool
 	// Gates are the skills' gated commands this machine runs as tools (a plugin's assistant.gate with a tool).
 	Gates []RuntimeGate
