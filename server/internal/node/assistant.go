@@ -105,6 +105,7 @@ type assistantProc struct {
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
 	exited        chan struct{}
+	cleaned       chan struct{} // closes after exited, once its runner is done with its files (nodeassistant.ReportExit)
 	// exitDone closes once the exit-watcher goroutine finishes post-exit notifications (recordAssistantExitError,
 	// emitDelta, notifySessions), after exited has already closed.
 	exitDone chan struct{}
@@ -261,8 +262,7 @@ type assistantProc struct {
 
 	// owner routes via the stable Resident Router: one shared per resident process, rebound on reconnect, or private per proc standalone (#4259); zero in synthetic tests.
 	owner resident.Owner[*Node]
-	// stopped: stop() has been invoked on this process, so its exit waiter sweeps any straggler descendants from its
-	// process group before dropping it from liveAssistants and closing exited.
+	// stopped: stop() was called, so its exit waiter sweeps stragglers from its process group before it closes exited.
 	stopped atomic.Bool
 
 	// round: it runs a round of the background supervisor, resumed at the end of the conversation's first turn
@@ -2826,8 +2826,7 @@ func stopUnreadAssistant(logger *log.Logger, p *assistantProc, name string, err 
 	nodeassistant.StopUnreadAssistant(logger, name, err, w123StartProc{p})
 }
 
-// deltaEvery is how often the text of a reply being generated goes to the hub (as `session.delta`, the whole text so
-// far): the model's text comes in bursts of a few dozen characters, each made of many small deltas.
+// deltaEvery limits session.delta sends to the hub. Each send carries the whole reply so far.
 const deltaEvery = 80 * time.Millisecond
 
 // appendDeltaLocked records parent text under p.mu even when the live stream is throttled.
@@ -2875,6 +2874,7 @@ func (n *Node) emitDelta(id, text string) {
 }
 
 func (n *Node) notifyDelta(id, text string) {
+	text = transcript.CodexLiveText(text)
 	n.execution().Output().RememberDelta(id, text)
 	n.sendDelta(id, text)
 }

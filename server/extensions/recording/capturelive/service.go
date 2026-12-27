@@ -46,6 +46,7 @@ type Service struct {
 	liveHints  LiveHints
 
 	openCaptures func(ctx context.Context) ([]string, error)
+	stopped      func(ctx context.Context, id string) bool
 
 	maxRequestBytes int64
 
@@ -83,6 +84,7 @@ type Service struct {
 	// markMu is taken last, also under liveMu or a run's own lock.
 	markMu    sync.Mutex
 	liveMarks map[string]liveMark
+	spans     map[string]*speakingSpan
 
 	// streams tracks open feed connections for deterministic drain.
 	feedMu sync.Mutex
@@ -138,6 +140,7 @@ func New(opts ...Option) (*Service, error) {
 		hubRefs:         cfg.hubSegments,
 		liveHints:       cfg.liveHints,
 		openCaptures:    cfg.openCaptures,
+		stopped:         cfg.stopped,
 		now:             time.Now,
 		livePrepareWait: livePrepareWait,
 		liveEndWait:     liveEndWait,
@@ -147,6 +150,7 @@ func New(opts ...Option) (*Service, error) {
 		recs:            map[string]*recordingState{},
 		liveRuns:        map[string]*LiveTranscriber{},
 		liveMarks:       map[string]liveMark{},
+		spans:           map[string]*speakingSpan{},
 		feeds:           map[*feedConn]struct{}{},
 		subs:            map[string]map[*feedSubscription]struct{}{},
 		interims:        map[string]*LiveInterim{},
@@ -238,6 +242,16 @@ func (s *Service) Drain(ctx context.Context) error {
 		return s.EndLiveTranscriptions(ctx)
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// DropFeeds closes the connections of the open capture feeds, as the end of
+// the process does.
+func (s *Service) DropFeeds() {
+	s.feedMu.Lock()
+	defer s.feedMu.Unlock()
+	for f := range s.feeds {
+		go func() { _ = f.conn.CloseNow() }()
 	}
 }
 

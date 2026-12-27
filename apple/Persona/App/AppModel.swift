@@ -2312,6 +2312,12 @@ final class AppModel {
         interactions.values.sorted { ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast) }
     }
 
+    /// Pending interactions confirmed by the hub during this process (live events or `GET /api/v1/interactions`),
+    /// excluding unverified cards restored from the disk snapshot on launch.
+    var livePendingInteractions: [Interaction] {
+        pendingInteractions.filter { interactionSourceObservedAt[$0.uid] != nil }
+    }
+
     /// One request wherever cards are aggregated. `pendingInteractions` also retains display copies for conversations.
     var aggregatePendingInteractions: [Interaction] { pendingInteractions.filter { !$0.isDisplayMirror } }
 
@@ -5091,6 +5097,8 @@ final class AppModel {
                             updated.terminalOnly = ix.terminalOnly
                             updated.answerIn = ix.answerIn
                             updated.questionSourceUnavailable = ix.questionSourceUnavailable
+                            updated.requiresReview = ix.requiresReview
+                            if let card = ix.card { updated.card = card }
                             interactionSourceObservedAt[ix.uid] = sourceObservedAt
                         }
                     }
@@ -5546,6 +5554,9 @@ final class AppModel {
         // The hub may turn modules off, or on again (#13849, docs/apple/ios.md "Modules"); kept per hub.
         ModuleState.shared.heard(features, from: group, isHub: isHub)
         agentSwitch.updateHubFeatures(group, features: features)
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        if isHub { SidebarNavigationController.shared.noteHubFeatures(features, authoritative: true) }
+        #endif
     }
 
     func handle(_ ev: ServerEvent, group: String) {
@@ -8224,6 +8235,7 @@ final class AppModel {
         }
         machines = allMachines
         sessionsByMachine = Dictionary(grouping: allSessions.filter { $0.deleted != true }, by: \.machineRef)
+        interactionSourceObservedAt = [:]
         interactions = Dictionary(allInteractions.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         assistantConfig = heldAssistant(hub?.group ?? "")
         _ = keepingUndeletedConversations(allSessions)

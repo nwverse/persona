@@ -48,8 +48,13 @@ export class DesktopNotifications {
   }
 
   close(tag: string): void {
-    this.notifications.get(tag)?.close();
+    const notification = this.notifications.get(tag);
     this.notifications.delete(tag);
+    try {
+      notification?.close();
+    } catch {
+      // Native notifications may already be invalidated; keep cleanup and IPC teardown moving.
+    }
   }
 
   closeAll(): void {
@@ -65,6 +70,7 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
   readonly presence: () => { active: boolean; notifies: boolean };
   readonly openLocalSettings: () => void;
   readonly badge?: (value: number) => void;
+  readonly hubBadges?: () => Readonly<Record<string, number>>;
   readonly switchHub?: (url: string) => Promise<DesktopSwitchHubResult>;
   /** This window's routes, which wait until its page listens (page-routes.ts, #10282). */
   readonly routes: PageRoutes;
@@ -122,6 +128,7 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
     return deps.switchHub(url);
   });
   listen("desktop:dictation-supported", event => { event.returnValue = foregroundAuthorized(event) && dictation.supported(); });
+  listen("desktop:hub-badges", event => { event.returnValue = authorized(event) ? deps.hubBadges?.() ?? {} : {}; });
   listen("desktop:dictation-stop", event => { if (foregroundAuthorized(event)) dictation.stop(); });
   listen("desktop:dictation-cancel", event => { if (foregroundAuthorized(event)) dictation.cancel(); });
   ipc.handle("desktop:dictation-start", (event, options: unknown) => {

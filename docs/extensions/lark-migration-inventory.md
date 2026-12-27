@@ -33,7 +33,9 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | A-L03 | CLI execution | extensions/lark/larkcli/wake.go | Hold new lark-cli starts through the quiet window after a detected sleep and move a running command's deadline past the sleep. |
 | A-L04 | Identity and login | larkauth/larkauth.go, larkauth/configure.go, larkauth/device.go, larkauth/token.go, larkcli/auth.go | Adapt the existing grant holder, bot client, token provider and CLI contract to the shared protocol. |
 | A-L04 | Identity and login | extensions/lark/larkauth/internal/wire/oauth.go, extensions/lark/larkauth/internal/wire/cli.go | Share protocol values and closed enums with the current owner. |
-| A-L04 | Identity and login | extensions/lark/larkauth/larkauth.go, extensions/lark/larkauth/configure.go, extensions/lark/larkauth/device.go, extensions/lark/larkauth/token.go, extensions/lark/larkauth/error.go, extensions/lark/larkauth/persist.go, extensions/lark/larkauth/cli.go | Build OAuth requests, interpret redirects and device polls, exchange and refresh once per call, protect rotated refresh persistence, format redacted error codes, and decode CLI identity and expiry. |
+| A-L04 | Identity and login | extensions/lark/larkauth/larkauth.go, extensions/lark/larkauth/configure.go, extensions/lark/larkauth/device.go, extensions/lark/larkauth/token.go, extensions/lark/larkauth/app.go, extensions/lark/larkauth/error.go, extensions/lark/larkauth/persist.go, extensions/lark/larkauth/cli.go | Build OAuth requests, interpret redirects and device polls, exchange and refresh once per call, protect rotated refresh persistence, format redacted error codes, and decode CLI identity and expiry. |
+| A-L04 | Identity and login | extensions/lark/tokens.go | Hold the app secret and trade tokens when the host asks. Keep access tokens only, by account. Never start a refresh or keep a refresh token. |
+| A-L04 | Identity and login | extensions/lark/larktest/larktest.go | Run the extension for the tests of its callers. |
 | A-L04 | Identity and login | extmgr/larkcli_profile.go | Profile choice, recovery and connector replacement. Extract identity logic only. The manager cancels pending login and preserves enabled and feed settings. |
 | A-L05 | Connector formats | connector/larkcli/applink.go, connector/larkcli/clizone.go, connector/larkcli/threads.go, connector/larkcli/options.go | Supply the CLI zone and adapt messages and settings. Reads, visibility and option writes stay with the active connector. |
 | A-L05 | Connector formats | larkcli/outbound_card.go | Pass the approved identity and message to the encoder. The runner sends once. |
@@ -53,7 +55,7 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | B-L03 | Incremental sync | larksync/larksync.go, larksync/im.go, larksync/client.go, larksync/run.go, larksync/service_run.go | One run per account and bot binding across manual, scheduled and IM work. Preserve per-resource progress, refresh lock, staged records and outbox commit order. |
 | B-L04 | Content and search | larksync/drive.go, larksync/content.go, larksync/search_docs.go, larksync/search_messages.go, larksync/members.go | Drive, Wiki, document, minutes and message search windows, linked content and member names follow the binding's current scope. |
 | B-L04 | Content and search | extmgr/lark_docs.go | Preserve the read-only document route, selected CLI profile, links and response projection. |
-| B-L05 | Sync bindings | larksync/service.go, larksync/service_store.go, larksync/service_auth.go, larksync/service_connector.go, larksync/service_register.go, larksync/service_routes.go, extmgr/larksync_host.go | One service per manager owns settings, registration, sealed pending grants, routes, index and archive publication. Drain before reusing checkpoints. |
+| B-L05 | Sync bindings | larksync/service.go, larksync/service_store.go, larksync/service_auth.go, larksync/service_connector.go, larksync/service_register.go, larksync/service_routes.go, extmgr/larksync_host.go | One service per manager owns settings, registration, sealed pending grants, routes, index and archive publication. Drain before reusing checkpoints. Start nothing while the extension has the sync. |
 | B-L06 | Bot transport | feishubot/api.go, feishubot/conn.go, feishubot/configure.go, feishubot/register.go, feishubot/user_access.go, feishubot/document_comment.go | One current connection per chat bot. Preserve app identity, grant source, event checks, multipart assembly and callback acknowledgements. |
 | B-L06 | Bot transport | extmgr/lark_events.go | Publish committed sync metadata once through the subscribed and permitted event path. This file does not consume bot frames. |
 | B-L07 | Interaction receipts | ask_cards.go, asks.go, card_actions.go, answer.go, message.go, text_answer.go | Claim a message or interaction once, keep old card IDs answerable, reconcile reconnects and reject stale presses. |
@@ -69,7 +71,7 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | B-L12a | Chat dispatch | layer.go, chat.go, chat_state.go, commands.go, menu.go, models.go, model_cmd.go, forward_note.go, stop.go | One chat book and ordered input queue per layer. Preserve pairing, current target, menu claims, forwarded notes and stop ownership. Ask Assistant for the selected conversation’s catalog and switch result. Keep first-turn choices out of stored targets. |
 | B-L12b | Turn streaming | core.go, progress.go, stream.go, turn.go, cot.go, cot_worker.go, timings.go, feishubot/cot.go | One writer per run and agent message. Keep the selected worker or synchronous cursor through fold, recall, restart and final answer. Drain workers before replacement. |
 | B-L12c | Push delivery | push.go, card_design.go, feishubot/source_answer.go | One keyed push or mirror destination per notice. Keep retry state, result card limits and inline or file fallback on the same delivery. |
-| B-L13 | Provider activation | module.go, all/lark.go, all/node/lark.go | Switch the module, assistant layer and node providers together only after every domain has drained. Verify disabled, pruned, upgrade and rollback paths. |
+| B-L13 | Provider activation | module.go, all/lark.go, all/node/lark.go | Switch one capability at a time, each after its own work has drained, as in [Switching writers](lark-migration.md#switching-writers). Verify disabled, pruned, upgrade and rollback paths. |
 | B-L13 | Provider activation | extensions/lark/program.go, extensions/lark/cmd/lark/main.go | The candidate that will take over. It reports that it is not enabled, and no host registers it. See [Moving to a standalone extension](lark-migration.md#moving-to-a-standalone-extension). |
 
 B-L12 is split into B-L12a, B-L12b and B-L12c. Review each separately. B-L14 owns deletion after B-L13 proves the replacement
@@ -168,7 +170,7 @@ Core code that only calls a port in `larkhost` is not listed. It works the same 
 
 | Step | Site | Entries | Single active path |
 | --- | --- | --- | --- |
-| B-L03 | db/migrations/manager/20261125053132_lark_sync.sql | lark_sync_cursors, lark_sync_index, lark_sync_outbox | One run commits its cursors, deduplication index and outbox in a single transaction. Move the writer, never the tables. |
+| B-L03 | db/migrations/manager/20261125053132_lark_sync.sql | lark_sync_cursors, lark_sync_index, lark_sync_outbox | One run commits its cursors, deduplication index and outbox in a single transaction. Only the built-in writes these tables. They are frozen while the extension has the sync. Every write is checked in its own transaction against the saved owner (`capability_owners`). |
 
 ### Client pages
 
@@ -289,6 +291,9 @@ the node's confirmation path for suspected outbound writes.
 | A-L04 | extensions/lark/larkauth/configure.go | RedirectResult | Interpret the app configuration response and select the manual fallback. |
 | A-L04 | extensions/lark/larkauth/device.go | Client.DeviceBegin, Client.DevicePoll | Start and poll a device grant without a second polling loop. |
 | A-L04 | extensions/lark/larkauth/token.go | Client.Exchange, Client.Refresh | Read user identity and token lifetimes without retaining a grant. |
+| A-L04 | extensions/lark/larkauth/token.go | Client.Issue, Client.Identify | Trade a grant for the host without a second request, then read whose access token it was. |
+| A-L04 | extensions/lark/larkauth/app.go | Client.TenantToken, Client.Endpoint | Ask for the app's own token and event address with its secret. |
+| A-L04 | extensions/lark/larktest/larktest.go | Start, Program.Refresh | Used by tests only. |
 | A-L04 | extensions/lark/larkauth/error.go | FormatErrorDetail, PreserveReauthError | Format redacted OAuth diagnostics preserving numeric platform error codes without raw provider text, and keep prior reauth diagnostics on context cancellation. |
 | A-L04 | extensions/lark/larkauth/persist.go | RefreshToken, PersistToken, SealTokenPair | Detach in-flight rotated refresh-token exchange and persistence from parent cancellation with bounded timeouts and retries, and seal rotated token pairs. |
 | A-L04 | extensions/lark/larkauth/cli.go | CLIBrand, DecodeCLI | Select the profile cloud and interpret CLI login and refresh expiry. |

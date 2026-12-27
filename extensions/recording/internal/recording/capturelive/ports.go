@@ -88,6 +88,7 @@ type config struct {
 	hubSegments     HubSegmentsLoader
 	liveHints       LiveHints
 	openCaptures    func(ctx context.Context) ([]string, error)
+	stopped         func(ctx context.Context, id string) bool
 	maxRequestBytes int64
 }
 
@@ -148,8 +149,8 @@ func WithLiveEventSink(sink LiveEventSink) Option {
 }
 
 // HubSegmentsLoader returns the persisted hub transcript references a final
-// replay merges with the live PCM windows.
-type HubSegmentsLoader func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, error)
+// replay merges with the live PCM windows, and how exact their times are.
+type HubSegmentsLoader func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, livealgo.TranscriptTiming, error)
 
 // WithHubSegments supplies the persistent hub_segments.json reader for
 // offset-aware final replay from durable PCM.
@@ -166,6 +167,11 @@ func WithLiveHints(hints LiveHints) Option {
 // process started: the active list is read back from what is stored of them.
 func WithOpenCaptures(open func(ctx context.Context) ([]string, error)) Option {
 	return func(c *config) { c.openCaptures = open }
+}
+
+// WithStopped says whether a recording is stored as stopped by the hub: a bot that connects then is told to leave.
+func WithStopped(stopped func(ctx context.Context, id string) bool) Option {
+	return func(c *config) { c.stopped = stopped }
 }
 
 // WithMaxRequestBytes overrides the request body cap (tests).
