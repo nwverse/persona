@@ -19,9 +19,10 @@ Extensions come from three places; the App and the API show them as one list:
 | `hub.json` | `extensions[]` in the manager's `manager.json` (formerly hub.json, hence the source value), written by hand by the owner (the current voice extension), see "Extensions in manager.json" below | Read-only: change it in manager.json or the admin UI |
 | `installed` | A package installed on the hub machine with `personad extension install`, or an extension running elsewhere and attached over a socket | Everything: toggle, configure, secrets, upgrade, roll back, uninstall |
 
-The former `server/plugins/<id>` layout bundled separate executables under `server/cmd/personad-<id>`.
-Telegram and WeChat now ship through the marketplace. `server/plugins/guard_test.go` still checks
-SDK isolation and restricts imports of those plugins to their own programs and tests across build constraints.
+The former `server/plugins/<id>` layout (separate executables under `server/cmd/personad-<id>`) has been
+retired; Telegram and WeChat now ship through the marketplace. `server/internal/archguard/sdk_extension_guard_test.go`
+checks SDK isolation, `server/extensions/<id>` module replacement isolation, `server/cmd/<program>` tree isolation,
+and that the retired server/plugins directory does not return.
 
 Three forms: **declarative only** (just a manifest, no code runs), **process extension** (the hub starts a child process that speaks the process extension protocol on stdin / stdout, and may also serve HTTP on a unix socket),
 **remote** (runs elsewhere; the hub attaches to it over a unix socket).
@@ -3722,6 +3723,7 @@ the host side (every call, every run, every log line) is the `Observer` in `exte
   Each extension only gets its own. When config, secrets or the switch change, the hub restarts the extension's process (no hot reload).
 - Env vars: `PERSONA_EXTENSION_ID`, `PERSONA_EXTENSION_DIR` (package directory), `PERSONA_EXTENSION_DATA` (`~/.persona/extensions/data/<id>/`, the extension's own cache and data, deleted on uninstall),
   `PERSONA_EXTENSION_SOCKET` (when it has `http`); extensions that asked for `hub` scopes also get `PERSONA_HUB_URL` and `PERSONA_HUB_TOKEN` (only those scopes, a new one each start, see "Permissions", "The hub's API: scopes"), and ones that accepted `hub_api` (the old form) get the full token. The old `PERSONA_*` names are given too.
+  A program that speaks the protocol and has `http` must listen on the socket before it answers `initialize`: the hub counts it as up then and connects. Both SDKs' `main` do.
 - **Installed extensions do not get the hub's own environment**: the hub's environment may contain its own credentials (the database connection string in a Docker deployment), so installed extensions inherit only an allowlist
   (`PATH`, `HOME`, `USER`, `LANG`, `TZ`, `TMPDIR`, a few proxy and certificate vars, `host.PassEnv`), plus the ones above. Built-in ones and ones from manager.json still inherit the hub's whole environment.
 - State a connector saves for itself while running (Telegram's session) still goes through `connector.secrets.*`, stored in `connector_secrets`, one copy per connector id: that is written by the program itself, separate from secrets the user fills in.
