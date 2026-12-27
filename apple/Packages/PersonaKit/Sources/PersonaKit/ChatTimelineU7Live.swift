@@ -345,16 +345,23 @@ public nonisolated extension U7 {
         }
 
         /// Sync the conversation's current feed cards (full list). Returns whether causal ordering is active.
-        /// `live` marks cards that arrived through a live WebSocket push instead of a loaded or projected snapshot.
+        /// `liveCardIDs` marks the individual cards that arrived through a live WebSocket push instead of a loaded
+        /// or projected snapshot; `confirmedLoadedIDs` names cards an authoritative HTTP feed load returned, which
+        /// promotes a previously live-only card so it no longer masks its loaded causal epoch.
         @discardableResult
-        public func syncFeed(_ cards: [FeedCard], live: Bool = false) -> Bool {
+        public func syncFeed(
+            _ cards: [FeedCard], liveCardIDs: Set<String> = [], confirmedLoadedIDs: Set<String> = []
+        ) -> Bool {
             let causalCards = cards.filter(\.hasCausalFields)
             finalizeProvisionalFeedClearFence(causalCards)
             let survivingCards = causalCards.filter { U7.cardSurvivesClearFence($0, feedClearFence) }
+            if !confirmedLoadedIDs.isEmpty {
+                liveObservedCardIDs.subtract(confirmedLoadedIDs)
+            }
             for card in survivingCards {
                 noteObservedEpoch(card)
                 recordFeedCausalHighWater(card)
-                if live {
+                if liveCardIDs.contains(card.id) {
                     liveObservedCardIDs.insert(card.id)
                 } else if !liveObservedCardIDs.contains(card.id), let epoch = U7.positive(card.causalEpoch),
                           epoch > causalLoadedEpoch {
@@ -401,6 +408,12 @@ public nonisolated extension U7 {
                 }
             }
             return true
+        }
+
+        /// Convenience sync where every card in the list shares one provenance.
+        @discardableResult
+        public func syncFeed(_ cards: [FeedCard], live: Bool) -> Bool {
+            syncFeed(cards, liveCardIDs: live ? Set(cards.map(\.id)) : [])
         }
 
         // MARK: Transcript synchronization and branch rewind

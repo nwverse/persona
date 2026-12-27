@@ -694,6 +694,63 @@ struct ChatTimelineU7LiveTests {
         #expect(!secondAfter.order.contains("pre-e2c"))
     }
 
+    @Test func livePerCardProvenanceAdvancesLoadedEpochPastCachedPreClearRows() {
+        // A timeline rebuilt after eviction receives the cached feed list again plus a genuinely new live card:
+        // only the live card is marked live, so the cached epoch-3 row still lifts the loaded epoch before a clear.
+        let timeline = U7.LiveTimeline(conversation: "conv-per-card-live")
+        let u1 = item("u1", .user, turn: 1, causalSeq: 1, turnID: "turn-1", ns: 1_000_000_000)
+        let cachedPreEpoch3 = card("cached-e3", causalSeq: 50, epoch: 3, turnID: nil, after: nil, ns: 2_000_000_000)
+        let newLiveEpoch4 = card("new-live-e4", causalSeq: 51, epoch: 4, turnID: nil, after: nil, ns: 2_100_000_000)
+        #expect(timeline.syncFeed([cachedPreEpoch3, newLiveEpoch4], liveCardIDs: [newLiveEpoch4.id]))
+        let loaded = timeline.project(U7.LiveProjectInput(
+            entries: entries([u1]), cards: [cachedPreEpoch3, newLiveEpoch4],
+            transcriptItems: [u1], settled: true
+        ))
+        #expect(loaded.order == ["u1", "cached-e3", "new-live-e4"])
+
+        timeline.recordClearBoundary(clearFloorSeq: 100, clearFloorAtNs: 4_000_000_000)
+        #expect(timeline.feedClearFence == U7.FeedClearFence(clearEpoch: 4, clearBeforeSeq: 50))
+        let u2 = item("u2", .user, turn: 102, causalSeq: 102, turnID: "turn-2", ns: 5_000_000_000)
+        let delayedEpoch3 = card("delayed-e3", causalSeq: 50, epoch: 3, turnID: nil, after: nil, ns: 9_000_000_000)
+        let afterClear = timeline.project(U7.LiveProjectInput(
+            entries: entries([u2]), cards: [newLiveEpoch4, delayedEpoch3, cachedPreEpoch3],
+            transcriptItems: [u2], settled: true
+        ))
+        #expect(afterClear.order == ["u2", "new-live-e4"])
+        #expect(!afterClear.order.contains("delayed-e3"))
+        #expect(!afterClear.order.contains("cached-e3"))
+        #expect(afterClear.held.isEmpty)
+    }
+
+    @Test func liveConfirmedLoadPromotesLiveOnlyCardToLoadedEpoch() {
+        let liveOnly = card("live-e3", causalSeq: 50, epoch: 3, turnID: nil, after: nil, ns: 1_000_000_000)
+        // A card known only from a live push stays provisional: a clear infers clearEpoch 2 and keeps it.
+        let unconfirmed = U7.LiveTimeline(conversation: "conv-confirmed-before")
+        #expect(unconfirmed.syncFeed([liveOnly], liveCardIDs: [liveOnly.id]))
+        unconfirmed.recordClearBoundary(clearFloorSeq: 100, clearFloorAtNs: 2_000_000_000)
+        #expect(unconfirmed.feedClearFence == U7.FeedClearFence(clearEpoch: 2, clearBeforeSeq: 0))
+        #expect(unconfirmed.cardSurvivesFeedClearFence(liveOnly))
+
+        // An authoritative HTTP feed load returns the same card: it is promoted to loaded provenance and lifts the
+        // loaded epoch, so the next clear moves past epoch 3 and drops the pre-clear card and its replays.
+        let confirmed = U7.LiveTimeline(conversation: "conv-confirmed-after")
+        #expect(confirmed.syncFeed([liveOnly], liveCardIDs: [liveOnly.id]))
+        #expect(confirmed.syncFeed([liveOnly], confirmedLoadedIDs: [liveOnly.id]))
+        confirmed.recordClearBoundary(clearFloorSeq: 100, clearFloorAtNs: 2_000_000_000)
+        #expect(confirmed.feedClearFence == U7.FeedClearFence(clearEpoch: 4, clearBeforeSeq: 50))
+        let postClear = card("post-e4", causalSeq: 51, epoch: 4, turnID: nil, after: nil, ns: 3_000_000_000)
+        let delayedReplay = card("replay-e3", causalSeq: 50, epoch: 3, turnID: nil, after: nil, ns: 3_100_000_000)
+        let u2 = item("u2", .user, turn: 102, causalSeq: 102, turnID: "turn-2", ns: 2_500_000_000)
+        let after = confirmed.project(U7.LiveProjectInput(
+            entries: entries([u2]), cards: [liveOnly, postClear, delayedReplay],
+            transcriptItems: [u2], settled: true
+        ))
+        #expect(confirmed.feedClearFence == U7.FeedClearFence(clearEpoch: 4, clearBeforeSeq: 50))
+        #expect(after.order == ["u2", "post-e4"])
+        #expect(!after.order.contains("live-e3"))
+        #expect(!after.order.contains("replay-e3"))
+    }
+
     @Test func remoteRewindEvidenceMatchesCanonicalTailGateAndIgnoresNonTailChanges() {
         let u1 = item("u1", .user, turn: 1, causalSeq: 1, ns: 1_000_000_000)
         let a1 = item("a1", .assistant, turn: 1, causalSeq: 1, ns: 1_100_000_000)
