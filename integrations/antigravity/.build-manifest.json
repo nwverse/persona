@@ -6,13 +6,13 @@
   "typeDeclarations": {
     "src/types/queue-journal.d.ts": "b1fb8931a5ec8fc38a4a18ed5f5594d110afaffd8e756b6d0e18e1f3527d624a",
     "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b",
-    "src/types/turn-lifecycle-dependencies.d.ts": "72e27f1a6ca2fc9f5a056af82917436db8f2af020521b81a66dd76c0753decc9"
+    "src/types/turn-lifecycle-dependencies.d.ts": "6d38d9b24da80cf4989aff6f931667ec95488b214ceeb9edf86a4972333b255e"
   },
   "files": {
     "src/acp.js": {
-      "srcSha256": "fec5e9c14a0220cebe3ee3a0f6d315222ab2f46a7a93f1f968324ae3c47d660a",
+      "srcSha256": "e607a2c8f396d000f39464a1f1b7917332bab974a420cc16206d1e7921d242ce",
       "out": "lib/acp.js",
-      "outSha256": "5a94315d24d5585d57094c680e5f85e28421f9289cd24c805af03f9596d74cb0"
+      "outSha256": "5464cad16f4ae56d3fe15b8715d56c5ea136116dde037709f883d775f3cc431b"
     },
     "src/background.js": {
       "srcSha256": "606d1c6318f3c929063df838727c0e0758f799da80f83dfbbeb3414224b8b3f4",
@@ -70,9 +70,9 @@
       "outSha256": "8698f96cfe51c7a5fc3e0c9ac9d961f8dd97654d9e8fd25f834ea7d13b14e3c8"
     },
     "src/map.js": {
-      "srcSha256": "358a34271b47576c1df0144ded8fe4a71826be2c7875c7ff63c6ca86e639cb91",
+      "srcSha256": "69b2a64eae2f6051f04bc492e6d054554e443cb90691dad7e96014ec19fbbba7",
       "out": "lib/map.js",
-      "outSha256": "e3699d116b31ccc496b0734a5f6e531330ead17c9be45b0c469bcf389259cae1"
+      "outSha256": "424d35796106c5ac2fddf3685549538d98de8266e1cf77697e1c78b0927a6d67"
     },
     "src/media-guard.js": {
       "srcSha256": "7626077ba77083f1bebb910bc51a32697464a10218832ea1b96c0c6ef7d44946",
@@ -165,9 +165,9 @@
       "outSha256": "3de3d89b6e554bf478e09f01844954725b86cfae450a41adb608127e86ab3621"
     },
     "src/turn-end.ts": {
-      "srcSha256": "f81dded6afc0ee739065d4f2d5a1d43640f322de2e8cadeccae7b182625e96a8",
+      "srcSha256": "431fe2edb62a35ee8336a5e3a1b12be4d173d6445638efac099d0564975da90c",
       "out": "lib/turn-end.js",
-      "outSha256": "35b12084c3c4fb8a9d63be0b75f6c02613a332d66f9757e12358150381941de2"
+      "outSha256": "21584e78d685a24836e53bb80d074ba4265f6a8a4cc51d252fa0fa397bb0fa1c"
     },
     "src/turn-lifecycle.ts": {
       "srcSha256": "571aa90dc2dd02a9dbf96743d65ec5d33f80a8ce17e44ddd9e21d50d8d707db4",

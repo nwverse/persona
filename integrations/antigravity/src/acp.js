@@ -1282,23 +1282,8 @@ async cancel(sessionId,path="cancel",meta){const cuts=this.cuts??=new Map,open=c
     return {};
   }
 }recycle(reason="agy acp recycled",quiet=!1,killReason){const child=this.proc,err=reason instanceof Error?reason:new Error(reason);return child&&(this.recycledChildren??=new WeakSet).add(child),!child||!this._forget(child,err)?Promise.resolve():(quiet||this.log(`agy acp: replacing the process (${err.message})`),this._kill(child,killReason??reason))}stop(err,reason){if(!this.closeError&&err)this.closeError=err;const stopErr=this.closeError||stoppedError();this.closeError?this.startAbort.abort(this.closeError):this.startAbort.abort();this.closed=!0;const child=this.proc;return child&&(this._forget(child,stopErr),this._kill(child,reason??(err?`error:${formatKillReason(err)}`:"shutdown"))),Promise.all([...this.dying,...[...this.startFlights].map(f=>f.catch(()=>{}))]).then(()=>{for(const c of[...this.nativeLogs.keys()])isChildExited(c)&&this._removeNativeLog(c)})}}function stoppedError(){return new Error("agy acp client stopped")}
-function sanitizeCancelToken(value, fallback = "") {
-  if (typeof value !== "string") return fallback;
-  const cleaned = value.trim().replace(/[^\w.:/-]/g, "_").slice(0, 64);
-  return cleaned || fallback;
-}
-function formatCancelLogMeta(path, meta) {
-  const parts = [`path=${sanitizeCancelToken(path, "unspecified")}`];
-  if (meta && typeof meta === "object") {
-    const source = sanitizeCancelToken(meta.source);
-    const reason = sanitizeCancelToken(meta.reason);
-    if (source) parts.push(`source=${source}`);
-    if (reason) parts.push(`reason=${reason}`);
-    if (typeof meta.tools === "number" && Number.isFinite(meta.tools) && meta.tools >= 0) parts.push(`tools=${Math.trunc(meta.tools)}`);
-    if (typeof meta.replyChars === "number" && Number.isFinite(meta.replyChars) && meta.replyChars >= 0) parts.push(`reply_chars=${Math.trunc(meta.replyChars)}`);
-  }
-  return parts.join(", ");
-}
+function sanitizeCancelToken(v,fb=""){return typeof v=="string"&&v.trim().replace(/[^\w.:/-]/g,"_").slice(0,64)||fb}
+function formatCancelLogMeta(path,m){const p=[`path=${sanitizeCancelToken(path,"unspecified")}`];if(m&&typeof m=="object"){const s=sanitizeCancelToken(m.source),r=sanitizeCancelToken(m.reason);s&&p.push(`source=${s}`);r&&p.push(`reason=${r}`);Number.isFinite(m.tools)&&m.tools>=0&&p.push(`tools=${Math.trunc(m.tools)}`);Number.isFinite(m.replyChars)&&m.replyChars>=0&&p.push(`reply_chars=${Math.trunc(m.replyChars)}`)}return p.join(", ")}
 const LAUNCH_PREFIX = "persona-agy-", OWNER_FILE = ".persona-owner", LEGACY_ORPHAN_MAX_AGE_MS = 7 * 864e5, DEFAULT_ORPHAN_SCAN_LIMIT = 256;
 const activeLaunchDirs = new Map, activeLaunchIds = new Set;
 let exitHookRegistered = false;
@@ -1578,4 +1563,4 @@ function mergeSandboxLaunch(launch) {
   merged[i + 2] = `${rest[i + 2]}\n${outer}`;
   return { bin: merged[0], args: merged.slice(1), env: launch.env };
 }
-export{AgyAcpClient,OWNER_FILE,isPidDead,mergeSandboxLaunch,sweepOrphanLaunchDirs};
+export{AgyAcpClient,OWNER_FILE,isPidDead,mergeSandboxLaunch,sanitizeCancelToken,sweepOrphanLaunchDirs};

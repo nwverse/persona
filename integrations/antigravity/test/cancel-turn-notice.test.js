@@ -6,9 +6,11 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { AgyAcpClient } from '../lib/acp.js'
-import { stepsToItems } from '../lib/map.js'
+import { cancelledAfterToolsTurnError, stepsToItems } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
-import { CANCELLED_AFTER_TOOLS_ERROR, cancelledAfterToolsTurnError, cancelledAfterToolsWithoutReply, turnCancelStats } from '../lib/turn-end.js'
+import { cancelledAfterToolsWithoutReply, turnCancelStats } from '../lib/turn-end.js'
+
+const CANCELLED_AFTER_TOOLS_ERROR = cancelledAfterToolsTurnError().turn_error
 
 const RAW = '11111111-2222-4333-8444-555555555555'
 const SESSION = `agy-${RAW}`
@@ -53,7 +55,7 @@ test('turnCancelStats and cancelledAfterToolsWithoutReply distinguish completed 
     streamingText: '',
   }
   assert.deepEqual(turnCancelStats(withToolResult), {
-    tools: 1, toolResults: 1, replyChars: 0, quiet: false, last: 'tool_use',
+    tools: 1, toolResults: 1, replyChars: 0, quiet: false,
   })
   assert.ok(cancelledAfterToolsWithoutReply(withToolResult))
 
