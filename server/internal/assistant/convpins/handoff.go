@@ -129,10 +129,10 @@ func (s Swap) Save(ctx context.Context, w settings.ProfileEdit, id string, commi
 func (d *DirectionHandoff) Run(ctx context.Context, host HandoffHost, oldID string, req assistantwire.DirectionHandoffRequest) (assistantwire.DirectionHandoffResponse, error) {
 	oldID = strings.TrimSpace(oldID)
 	targetID := strings.TrimSpace(string(req.TargetConversationID))
-	if !req.Carry.Valid() {
+	if req.Carry != "" && !req.Carry.Valid() {
 		return assistantwire.DirectionHandoffResponse{}, fmt.Errorf("%w: carry must be summary or none", ErrHandoffInvalid)
 	}
-	if !req.OldConversation.Valid() {
+	if req.OldConversation != "" && !req.OldConversation.Valid() {
 		return assistantwire.DirectionHandoffResponse{}, fmt.Errorf("%w: old_conversation must be archive or keep", ErrHandoffInvalid)
 	}
 	if targetID != "" && strings.TrimSpace(req.Prompt) != "" {

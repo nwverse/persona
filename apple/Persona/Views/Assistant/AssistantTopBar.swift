@@ -86,6 +86,9 @@ struct AssistantTopBar: View {
     @State private var showModelSheet = false
     @State private var assistantModelPanel: AssistantModelPanelModel?
     @State private var showShare = false
+    #if os(iOS)
+    @State private var directionHandoff: DirectionHandoffFlow?
+    #endif
     @State private var deleting = ConversationDeleteController()
 
     /// The bar's height below the status bar: what the conversation leaves free at its top so nothing hides under it.
@@ -148,8 +151,17 @@ struct AssistantTopBar: View {
         #endif
     }
 
-    @ViewBuilder private var newChatShortcut: some View {
-        if showsNewChatShortcut {
+    /// The registered conversation shortcuts share the trailing row. The
+    /// classic bar supplies its own compose button. Neither shortcut changes
+    /// the visibility of the other.
+    @ViewBuilder private func newChatShortcut(includingCompose: Bool) -> some View {
+        #if os(iOS)
+        if headerVisibility(.directionHandoff) == .pinned, model.canPresentHandoff(key) {
+            ShellCircleButton(symbol: Theme.Icon.directions, label: String(localized: "Hand Off Direction"),
+                              id: "assistant-direction-handoff", action: presentDirectionHandoff)
+        }
+        #endif
+        if includingCompose, showsNewChatShortcut {
             ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"),
                               id: "assistant-new", action: newConversation)
                 .disabled(key == nil)
@@ -157,14 +169,34 @@ struct AssistantTopBar: View {
         }
     }
 
+    private var showsDirectionHandoffShortcut: Bool {
+        #if os(iOS)
+        headerVisibility(.directionHandoff) == .pinned && model.canPresentHandoff(key)
+        #else
+        false
+        #endif
+    }
+
+    #if os(iOS)
+    private func presentDirectionHandoff() {
+        guard let key, let visibility = headerVisibility(.directionHandoff), visibility != .hidden else { return }
+        directionHandoff = model.prepareHandoff(for: key, title: name)
+    }
+    #endif
+
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("AssistantTopBar")
         #endif
         bar
             #if os(iOS)
-            .onChange(of: showInfo || showDefaultPermissions || showBackgroundActivity || showLink || typingFor != nil || showModelSheet || showShare,
+            .onChange(of: showInfo || showDefaultPermissions || showBackgroundActivity || showLink || typingFor != nil || showModelSheet || showShare || directionHandoff != nil,
                       initial: true) { _, open in replySpeechContext?.titleSheetOpen = open }
+            .sheet(item: $directionHandoff) { flow in
+                DirectionHandoffSheet(flow: flow)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
             #endif
             // Session Info is a sheet, like the Agents chat's (SessionInfoSheet).
             .sheet(isPresented: Binding(get: { showInfo && key != nil }, set: { showInfo = $0 })) {
@@ -181,6 +213,9 @@ struct AssistantTopBar: View {
                 showModelSheet = false
                 assistantModelPanel = nil
                 showShare = false
+                #if os(iOS)
+                directionHandoff = nil
+                #endif
                 deleting.dismissConfirmation()
             }
             .confirmPermanentDelete(deleting)
@@ -302,7 +337,7 @@ struct AssistantTopBar: View {
             .layoutPriority(1)
             Spacer(minLength: Theme.Space.s)
             knowledgeShortcut
-            newChatShortcut
+            newChatShortcut(includingCompose: true)
         }
         .shellTopBarScaled()
         .padding(.horizontal, Theme.Space.l)
@@ -341,7 +376,7 @@ struct AssistantTopBar: View {
         return ShellSideRail(edge: edge) {
             sidebarFace
             knowledgeShortcut
-            newChatShortcut
+            newChatShortcut(includingCompose: true)
         } switcher: {
             ShellSwitch(tab: $model.selectedTab, axis: .vertical) { menuItems(link) }
         }
@@ -364,7 +399,7 @@ struct AssistantTopBar: View {
             Spacer(minLength: Theme.Space.s)
             HStack(spacing: Theme.Space.s) {
                 knowledgeShortcut
-                newChatShortcut
+                newChatShortcut(includingCompose: true)
             }
         }
         .shellTopBarScaled()
@@ -402,9 +437,10 @@ struct AssistantTopBar: View {
             if faceInColumn { namePill } else { face }
             Spacer(minLength: 8)
             if newChatInSidebar {
-                if showsKnowledgeShortcut {
+                if showsKnowledgeShortcut || showsDirectionHandoffShortcut {
                     GlassGroup(spacing: Theme.Space.s) {
                         knowledgeShortcut
+                        newChatShortcut(includingCompose: false)
                     }
                 } else {
                     // Its room kept, empty, so the face stays in the middle.
@@ -414,6 +450,7 @@ struct AssistantTopBar: View {
                 GlassGroup(spacing: Theme.Space.s) {
                     HStack(spacing: Theme.Space.s) {
                         knowledgeShortcut
+                        newChatShortcut(includingCompose: false)
                         if showsNewChatShortcut {
                             Self.circle(Theme.Icon.compose, label: String(localized: "New Chat [Quick Actions ea4b29]"), id: "assistant-new") {
                                 Haptics.tap()
@@ -860,6 +897,12 @@ struct AssistantTopBar: View {
             // A leader conversation's first item: the page of everything under its direction (#11516).
             if session?.unlisted != true { DirectionPageMenuItem(key: key, showsPermissions: $showDefaultPermissions) }
             #if os(iOS)
+            if headerVisibility(.directionHandoff) == .more, model.canPresentHandoff(key) {
+                Button(action: presentDirectionHandoff) {
+                    Label("Hand Off Direction", systemImage: Theme.Icon.directions)
+                }
+                .accessibilityIdentifier("assistant-direction-handoff-more")
+            }
             if let key, session?.unlisted != true, let store = model.existingChat(key), model.assistantLeaders.contains(key.sessionID),
                model.features(key.group).contains(DirectionClearAction.feature) {
                 DirectionClearMenu(action: store.directionClear)

@@ -2,6 +2,15 @@
 
 Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or create one if none fits.
 
+## A handoff receipt and a refreshed conversation list answer different questions (#32597)
+
+- Decode a mutation receipt strictly. A generated reader's default for a missing
+  count can look like a real transfer of zero tasks. Check the required fields
+  and the selected source and destination before presenting success.
+- A failed refresh after a successful handoff must keep that receipt. A missing
+  receipt and a later change of lead do not prove which chat took over. Test a
+  lost reply and a delayed list separately and count the POSTs in both cases.
+
 ## What a switch between the shell's pages redraws, and what a UI test adds to it (#5438)
 
 Both pages stay built, so a switch should only move them. Measured with `-perfCounts YES`, one switch ran the composer

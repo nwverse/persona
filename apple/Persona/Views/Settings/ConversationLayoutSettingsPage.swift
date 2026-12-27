@@ -650,6 +650,7 @@ extension ConversationHeaderPlacement {
         case .knowledge: "Knowledge"
         case .rename: "Rename Agent"
         case .terminal: "Terminal Shortcut"
+        case .directionHandoff: "Hand Off Direction"
         }
     }
 }
