@@ -82,6 +82,11 @@
   Reject unknown fields and duplicate model and span pairs before selecting reminders.
   Verify the original bytes survive a failed check and a corrected file works on the next read.
 
+- A Reader metadata item can have no progress value (#45229). A zero
+  fraction is different from missing progress. Check the remaining word
+  ceiling before rounding minutes and charge a transition only when the
+  next document enters the plan.
+
 - An archive keyed by ISO week can hold overlapping rolling reviews (#42429).
   Compare their actual local start dates and end times before taking differences.
   Test a year with week 53, the same local cutoff across a clock change and a
@@ -180,6 +185,12 @@
   exact binary floating-point precision. Verify that a replaced workbook
   invalidates the next page even when the visible sample is unchanged.
 
+- Sorting can move a changed record and move its columns independently
+  (#45239). Resolve key columns by header before comparing typed key
+  components. Keep the original and revised coordinates, including a
+  blank field that gains a value. Test duplicate keys on both sides and
+  a key change that must stay a removal plus an addition.
+
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
@@ -211,6 +222,12 @@
   Monday can extend into Tuesday, but a Tuesday day off still excludes
   those minutes. Compare the indexed result with a minute-by-minute day
   and check a repeated hour on both sides of an offset transition.
+
+- A weekly call can shift twice for a participant while its organizer
+  still sees the same time (#45234). Advance civil dates and resolve
+  each one separately. A repeated local minute can have two valid UTC
+  starts for the same date. Validate the full set of chosen instants
+  before writing any events and reject two choices for one date.
 
 - A trip plan just outside a search date can still consume transfer time (#45124).
   Apply the connection allowance on the timeline before clipping to local hours.
