@@ -152,7 +152,12 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	manager, lang := s.taskManagerID(), string(i18n.From(ctx).Or(s.lang(ctx)))
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
 		task := taskview.SummaryAt(manager, &facts[i], view, wait, blocker != "", now)
-		if row := &list[i]; row.Supervision != nil && !assistantwire.TaskListFilterClosed.Matches(task.Phase) {
+		row := &list[i]
+		task.DoneBy, task.DoneReason, task.CancelledReason = row.DoneBy, row.DoneReason, row.CancelledReason
+		if row.ReopenedAt != nil {
+			task.ReopenedAt = row.ReopenedAt.UTC()
+		}
+		if row.Supervision != nil && !assistantwire.TaskListFilterClosed.Matches(task.Phase) {
 			scope := row.Supervision.DoneWhen
 			if row.Brief != nil && row.Brief.Criteria != nil {
 				scope = row.Brief.Criteria
