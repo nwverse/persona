@@ -565,8 +565,12 @@ type stage1BoundedSource struct {
 
 func (c *Curator) stage1Hooks(ctx context.Context, budget stage1ReadBudget) kbsrc.ReadHooks {
 	h := kbsrc.ReadHooks{
-		RunRPC:    func(rctx context.Context, kind string, req bool, fn func(context.Context) error) error { return c.runStage1CallMode(rctx, kind, true, !req, fn) },
-		RunSource: func(sctx context.Context, kind string, req bool, fn func(context.Context) error) error { return c.runStage1SourceCap(sctx, kind, req, fn) },
+		RunRPC: func(rctx context.Context, kind string, req bool, fn func(context.Context) error) error {
+			return c.runStage1CallMode(rctx, kind, true, !req, fn)
+		},
+		RunSource: func(sctx context.Context, kind string, req bool, fn func(context.Context) error) error {
+			return c.runStage1SourceCap(sctx, kind, req, fn)
+		},
 		CheckYield: func(yctx context.Context) error {
 			if !isDryRunContext(yctx) && c != nil && c.BackgroundPaused() {
 				return ErrBackgroundPaused

@@ -107,10 +107,16 @@ func startFakeConvHub(t *testing.T, st *fakeConvHubState) *ext.Hub {
 
 type noopKBSource struct{}
 
-func (noopKBSource) Recent(context.Context, time.Time, time.Time) ([]wire.KBEntry, error) { return nil, nil }
-func (noopKBSource) List(context.Context, string) ([]wire.KBEntry, error)                 { return nil, nil }
-func (noopKBSource) Get(context.Context, string, string) (wire.KBDetail, error)           { return wire.KBDetail{}, kbsrc.ErrNotFound }
-func (noopKBSource) Day(context.Context, string, string) (wire.KBDayResult, error)        { return wire.KBDayResult{}, kbsrc.ErrNotFound }
+func (noopKBSource) Recent(context.Context, time.Time, time.Time) ([]wire.KBEntry, error) {
+	return nil, nil
+}
+func (noopKBSource) List(context.Context, string) ([]wire.KBEntry, error) { return nil, nil }
+func (noopKBSource) Get(context.Context, string, string) (wire.KBDetail, error) {
+	return wire.KBDetail{}, kbsrc.ErrNotFound
+}
+func (noopKBSource) Day(context.Context, string, string) (wire.KBDayResult, error) {
+	return wire.KBDayResult{}, kbsrc.ErrNotFound
+}
 func (noopKBSource) Update(context.Context, wire.KBUpdateParams) (map[string]json.RawMessage, error) {
 	return nil, nil
 }
