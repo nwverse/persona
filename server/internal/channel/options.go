@@ -148,7 +148,7 @@ func matchOne(opts []proto.QuestionOption, text string) (int, bool) {
 // asks: t (folded) ends in a question mark. "SQLite?", "the second?" ask about an option rather than take it, as "1?" asks
 // what 1 is (numberEnd); speech recognition writes one for a rising voice.
 func asks(t string) bool {
-	return strings.HasSuffix(strings.TrimRight(t, " 。.!"), "?")
+	return strings.HasSuffix(strings.TrimRight(t, " 。.!,、~…"), "?")
 }
 
 // byNumber is option n (from 1), unless another option's label is that number ("3" among 1 / 3 / 5 replicas, "2"

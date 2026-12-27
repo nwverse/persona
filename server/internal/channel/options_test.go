@@ -205,7 +205,7 @@ func TestMatchOptionStartOfALabel(t *testing.T) {
 func TestMatchOptionQuestionMarks(t *testing.T) {
 	db := question(false, "PostgreSQL", "SQLite", "MySQL")
 	for _, text := range []string{"2?", "２？", "第二个？", "second?", "the second one?", "SQLite?", "SQLite？", "sqlite ?",
-		"用 SQLite 吗?", "SQLite?。", "Postgres?"} {
+		"用 SQLite 吗?", "SQLite?。", "SQLite?,", "SQLite?、", "SQLite?…", "SQLite?~", "Postgres?"} {
 		if got, ok := MatchOption(db, text); ok {
 			t.Errorf("%q: %q, but it asks", text, got)
 		}
