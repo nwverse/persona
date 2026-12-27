@@ -146,7 +146,7 @@ func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rul
 		return f.role == RoleRecall || f.role == RoleHandOffRules ||
 			(f.role == RoleStanding && (e.Scope.Personal || strings.HasPrefix(string(e.ID), ExtensionEntryIDPrefix) && (f.scene.HasDomain() || e.Where != nil && e.Where.Mode == proto.AssistantEntryApplicabilityLimited))) ||
 			(f.role == RoleHandOff && EntryRelevant(e, f.query))
-	case sceneuse.UsageMinimal: // sensitive, elsewhere: recalled when on topic (or owner_main/owner_leader domain-only recall), never standing
+	case sceneuse.UsageMinimal: // sensitive, elsewhere: recalled when on topic (or owner domain-only recall), never standing
 		if f.role != RoleRecall {
 			return false
 		}
@@ -155,7 +155,9 @@ func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rul
 		}
 		return strings.HasPrefix(string(e.ID), ExtensionEntryIDPrefix) && len(e.Category) == 0 && info.SourceTrack != UnknownTrack &&
 			(e.MemoryDomain == "life" || e.MemoryDomain == "health") &&
-			(f.scene.CallerScene() == wire.MemoryCallerSceneOwnerMain || f.scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader) &&
+			(f.scene.CallerScene() == wire.MemoryCallerSceneOwnerMain ||
+				f.scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader ||
+				f.scene.CallerScene() == wire.MemoryCallerSceneOwnerPrivateSpace) &&
 			sceneuse.AllowMemoryInScene(
 				sceneuse.ClassifyMemoryPrivacy(e.MemoryDomain, nil, e.OriginSpace, e.Tag),
 				f.scene.CallerScene(), f.scene.Domain(), f.scene.AuthorizedTiers(), false,

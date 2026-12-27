@@ -197,6 +197,40 @@ func TestEndToEndCallerSceneIsolationAndConcurrentCacheRace(t *testing.T) {
 			}
 		}
 	}
+	// owner_private_space (qa-life, qa-health) decisions_query(tag=...) must recall same-domain entries
+	// with both empty and non-empty origin_space while isolating cross-domain entries.
+	lifeTagIDs, _ := decodeDecisionsQueryResult(t, svc.Tool(ctx, assistant.ToolCall{
+		Name:      "decisions_query",
+		Arguments: json.RawMessage(`{"tag":"atlas-gateway"}`),
+		MachineID: "qa-machine",
+		SessionID: "qa-life",
+	}))
+	for _, want := range []string{"e-life", "e-life-space"} {
+		if !slices.Contains(lifeTagIDs, want) {
+			t.Fatalf("qa-life decisions_query(tag) missing %q in %v", want, lifeTagIDs)
+		}
+	}
+	for _, blocked := range []string{"e-health", "e-health-space"} {
+		if slices.Contains(lifeTagIDs, blocked) {
+			t.Fatalf("qa-life decisions_query(tag) leaked %q in %v", blocked, lifeTagIDs)
+		}
+	}
+	healthTagIDs, _ := decodeDecisionsQueryResult(t, svc.Tool(ctx, assistant.ToolCall{
+		Name:      "decisions_query",
+		Arguments: json.RawMessage(`{"tag":"atlas-gateway"}`),
+		MachineID: "qa-machine",
+		SessionID: "qa-health",
+	}))
+	for _, want := range []string{"e-health", "e-health-space"} {
+		if !slices.Contains(healthTagIDs, want) {
+			t.Fatalf("qa-health decisions_query(tag) missing %q in %v", want, healthTagIDs)
+		}
+	}
+	for _, blocked := range []string{"e-life", "e-life-space"} {
+		if slices.Contains(healthTagIDs, blocked) {
+			t.Fatalf("qa-health decisions_query(tag) leaked %q in %v", blocked, healthTagIDs)
+		}
+	}
 
 	// 2. With unified recall and active recall ON, run concurrent cross-scene reads (-race):
 	//    owner_main and owner_leader recall life+health; life space recalls life only;

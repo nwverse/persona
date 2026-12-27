@@ -136,6 +136,32 @@ func TestSceneIncludesClosesDomainOnlyLeakWithoutRequestDomain(t *testing.T) {
 	if !ws.Includes(workSubstr) {
 		t.Fatal("work_space misclassified work entry with [healthcheck, personal access token] categories")
 	}
+
+	// Legacy track:portrait entries must be blocked in named work spaces and restricted non-owner scenes
+	// (including same-space match and OwnerStarted handoff with confirmed topic).
+	portraitCard, ok, _ := FromWire(wire.MemoryEntry{
+		ID:          "portrait-finance",
+		Text:        "restricted personal trait",
+		Categories:  []string{"finance"},
+		Subjects:    []string{"track:portrait"},
+		OriginSpace: "qa-finance",
+		Status:      "active",
+	})
+	if !ok {
+		t.Fatal("invalid portrait fixture")
+	}
+	for i, blocked := range []Scene{
+		NewScene("qa-finance", "work", nil, "").WithCallerScene(wire.MemoryCallerSceneWorkSpace),
+		NewScene("team-ops", "work", nil, "").WithCallerScene(wire.MemoryCallerSceneWorkSpace),
+		NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneDevAgentHandoff).WithConfirmedTopic([]string{"finance"}),
+		NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneOutward),
+		NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneLockscreenPush),
+		NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneThirdPartyExt),
+	} {
+		if blocked.Includes(portraitCard) {
+			t.Fatalf("restricted scene %d (%q) leaked track:portrait card", i, blocked.CallerScene())
+		}
+	}
 }
 
 func TestSceneCombineFiltersUnfilteredPoolAndStandingBlocksSensitiveDomains(t *testing.T) {
@@ -238,6 +264,30 @@ func TestSceneCombineFiltersUnfilteredPoolAndStandingBlocksSensitiveDomains(t *t
 				t.Fatalf("RoleRecall(%q) missing %q in %v", sc, want, got)
 			}
 		}
+	}
+
+	// owner_private_space (life / health) RoleRecall admits same-domain entries with empty or non-empty origin_space
+	// while strictly isolating cross-domain entries.
+	lifeSpaceScene := NewScene("life", "life", nil, "track").WithCallerScene(wire.MemoryCallerSceneOwnerPrivateSpace)
+	lifeAll, lifeUse := Sources(nil, originPool, lifeSpaceScene, "en", infoFn, infoFn)
+	lifeSel, _ := SelectEntries(lifeAll, NewAssembly(lifeSpaceScene, RoleRecall, "").WithSource("life", true, nil, true), lifeUse, ruleFn)
+	lifeIDs := EntryIDs(lifeSel)
+	if !slices.Contains(lifeIDs, ExtensionEntryIDPrefix+"life-empty-origin") || !slices.Contains(lifeIDs, ExtensionEntryIDPrefix+"life-with-origin") {
+		t.Fatalf("owner_private_space(life) RoleRecall missing life entries: %v", lifeIDs)
+	}
+	if slices.Contains(lifeIDs, ExtensionEntryIDPrefix+"health-empty-origin") || slices.Contains(lifeIDs, ExtensionEntryIDPrefix+"health-with-origin") {
+		t.Fatalf("owner_private_space(life) RoleRecall leaked health entries: %v", lifeIDs)
+	}
+
+	healthSpaceScene := NewScene("health", "health", nil, "track").WithCallerScene(wire.MemoryCallerSceneOwnerPrivateSpace)
+	healthAll, healthUse := Sources(nil, originPool, healthSpaceScene, "en", infoFn, infoFn)
+	healthSel, _ := SelectEntries(healthAll, NewAssembly(healthSpaceScene, RoleRecall, "").WithSource("health", true, nil, true), healthUse, ruleFn)
+	healthIDs := EntryIDs(healthSel)
+	if !slices.Contains(healthIDs, ExtensionEntryIDPrefix+"health-empty-origin") || !slices.Contains(healthIDs, ExtensionEntryIDPrefix+"health-with-origin") {
+		t.Fatalf("owner_private_space(health) RoleRecall missing health entries: %v", healthIDs)
+	}
+	if slices.Contains(healthIDs, ExtensionEntryIDPrefix+"life-empty-origin") || slices.Contains(healthIDs, ExtensionEntryIDPrefix+"life-with-origin") {
+		t.Fatalf("owner_private_space(health) RoleRecall leaked life entries: %v", healthIDs)
 	}
 }
 

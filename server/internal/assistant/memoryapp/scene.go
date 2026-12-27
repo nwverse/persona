@@ -294,16 +294,21 @@ func projectIn(projects []string, raw string) bool {
 
 func (s Scene) allowTrackOrConfirmedCategory(e Entry, privacy sceneuse.MemoryPrivacy) bool {
 	// Any non-public domain, personal/health origin space, or legacy track:life/health subject is strictly gated by caller_scene.
+	// Legacy track:portrait is additionally blocked in all named spaces and restricted non-owner scenes.
 	if sceneuse.ClassifyMemoryPrivacy(e.record.Domain, nil, e.record.OriginSpace, nil).IsSensitive() {
 		return false
 	}
+	sc := s.CallerScene()
+	restricted := s.InSpace() || sc == wire.MemoryCallerSceneDevAgentHandoff ||
+		sc == wire.MemoryCallerSceneOutward || sc == wire.MemoryCallerSceneLockscreenPush ||
+		sc == wire.MemoryCallerSceneThirdPartyExt
 	for _, subj := range e.record.Subjects {
 		low := strings.ToLower(strings.TrimSpace(subj))
-		if low == "track:health" || low == "track:life" {
+		if low == "track:health" || low == "track:life" || (restricted && low == "track:portrait") {
 			return false
 		}
 	}
-	if s.CallerScene() == wire.MemoryCallerSceneDevAgentHandoff && privacy.IsHealth() {
+	if sc == wire.MemoryCallerSceneDevAgentHandoff && privacy.IsHealth() {
 		return false
 	}
 	if s.InSpace() && !privacy.IsHealth() && e.record.OriginSpace != "" && e.record.OriginSpace == s.params.Space {

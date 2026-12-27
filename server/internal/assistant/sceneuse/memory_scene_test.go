@@ -192,4 +192,75 @@ func TestAllowMemoryInSceneMatrix(t *testing.T) {
 	if workSubstr.IsSensitive() || !AllowMemoryInScene(workSubstr, sdkwire.MemoryCallerSceneWorkSpace, "work", nil, false) {
 		t.Fatalf("work categories [healthcheck, personal access token] misclassified or blocked in work_space: privacy=%+v", workSubstr)
 	}
+
+	// Reserved health/personal origin space segments override an erroneous "work" domain (fail-closed).
+	if p := ClassifyMemoryPrivacy("work", nil, "apple-health", nil); !p.IsHealth() {
+		t.Fatalf("apple-health with domain=work classified as %+v, want OwnerHealth", p)
+	}
+	if p := ClassifyMemoryPrivacy("work", nil, "family-travel", nil); !p.IsLife() {
+		t.Fatalf("family-travel with domain=work classified as %+v, want OwnerLife", p)
+	}
+}
+
+func TestGrantCoversDomainAndOriginSpaceSensitivity(t *testing.T) {
+	tables := NewTables(nil, nil, "*")
+	lifeDomain := InfoUse{Known: true, Domain: "life"}
+	healthDomain := InfoUse{Known: true, Domain: "health"}
+	lifeSpace := InfoUse{Known: true, SourceTrack: "life"}
+	healthWithFinance := InfoUse{Known: true, Domain: "health", Categories: []string{"finance"}}
+
+	// Zero Grant (third-party extension with no grants) must deny and hide all domain/space-sensitive entries.
+	for _, tc := range []struct {
+		name string
+		info InfoUse
+	}{
+		{"life domain without categories", lifeDomain},
+		{"health domain without categories", healthDomain},
+		{"life origin space without categories", lifeSpace},
+		{"health domain with finance category", healthWithFinance},
+	} {
+		if got := BaseUsage(tc.info, SceneExtension, Grant{}); got != UsageDeny {
+			t.Fatalf("%s: BaseUsage(SceneExtension, Grant{}) = %v, want UsageDeny", tc.name, got)
+		}
+		if pol := tables.PolicyOf(tc.info); !pol.HidesFromExtensions() {
+			t.Fatalf("%s: PolicyOf().HidesFromExtensions() = false, want true", tc.name)
+		}
+	}
+
+	// Explicit matching tier grants allow only their granted tier; cross-tier stays denied.
+	lifeGrant := CategoryGrant([]string{"life"})
+	if BaseUsage(lifeDomain, SceneExtension, lifeGrant) != UsageAllow {
+		t.Fatal("life grant must allow domain=life")
+	}
+	if BaseUsage(lifeSpace, SceneExtension, lifeGrant) != UsageAllow {
+		t.Fatal("life grant must allow SourceTrack=life")
+	}
+	if BaseUsage(healthDomain, SceneExtension, lifeGrant) != UsageDeny {
+		t.Fatal("life grant must deny domain=health")
+	}
+
+	healthGrant := CategoryGrant([]string{"health"})
+	if BaseUsage(healthDomain, SceneExtension, healthGrant) != UsageAllow {
+		t.Fatal("health grant must allow domain=health")
+	}
+	if BaseUsage(lifeDomain, SceneExtension, healthGrant) != UsageDeny {
+		t.Fatal("health grant must deny domain=life")
+	}
+	if BaseUsage(lifeSpace, SceneExtension, healthGrant) != UsageDeny {
+		t.Fatal("health grant must deny SourceTrack=life")
+	}
+
+	// Finance-only grant must not bypass health domain sensitivity.
+	if BaseUsage(healthWithFinance, SceneExtension, CategoryGrant([]string{"finance"})) != UsageDeny {
+		t.Fatal("finance-only grant must deny health domain entry")
+	}
+	if BaseUsage(healthWithFinance, SceneExtension, CategoryGrant([]string{"finance", "health"})) != UsageAllow {
+		t.Fatal("finance+health grant must allow health+finance entry")
+	}
+
+	// OwnerGrant still covers everything.
+	if BaseUsage(lifeDomain, SceneExtension, OwnerGrant()) != UsageAllow ||
+		BaseUsage(healthDomain, SceneExtension, OwnerGrant()) != UsageAllow {
+		t.Fatal("OwnerGrant must allow all tiers")
+	}
 }

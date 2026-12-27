@@ -78,11 +78,14 @@ func IsKnownPublicDomain(raw string) bool {
 // health-sensitive information by exact case-insensitive match.
 func IsHealthTag(raw string) bool { return hasExactToken(raw, healthTagTokens) }
 
-// IsHealthSpaceTag reports whether a structured origin space denotes a health space.
+// IsHealthSpaceTag reports whether a structured origin space denotes a health space
+// by delimiter-segmented reserved token match (fail-closed: reserved health space
+// segments always override a "work" domain, matching the extension classifier).
 func IsHealthSpaceTag(raw string) bool { return hasSpaceToken(raw, healthTagTokens) }
 
 // IsPersonalSpaceTag reports whether a structured origin space denotes a personal
-// or life-domain space.
+// or life-domain space by delimiter-segmented reserved token match (fail-closed:
+// reserved personal/life space segments always override a "work" domain).
 func IsPersonalSpaceTag(raw string) bool { return hasSpaceToken(raw, lifeSpaceTokens) }
 
 // IsLifeCategoryTag reports whether a structured category tag denotes personal or
