@@ -17,6 +17,46 @@ import (
 	"time"
 )
 
+// enqueueCardRelayLive resolves the live rung under the relay lock and, when the save fails, leaves the queue as it was.
+func TestEnqueueCardRelayLiveSaveFailureRestoresQueue(t *testing.T) {
+	st := &writeFailRelayStore{Store: newFleetMem()}
+	e := newRouteEnv(t, st, false)
+	now := time.Now().UTC()
+	ix := ownGuardPerm("ix_live_enqueue_rollback", "conv1")
+	ownGuardSeedRoute(e, ix, "conv1", "", now)
+	head := ownGuardHead(ix, now)
+	e.s.relays.mu.Lock()
+	_ = e.s.relayLocked(context.Background())
+	e.s.relays.st.Queue["conv1"] = []relayMsg{{OnceID: "existing", At: now.Add(-time.Minute)}}
+	e.s.relays.mu.Unlock()
+
+	st.fail.Store(true)
+	if rung, _, ok := e.s.enqueueCardRelayLive("conv1", "server", head); ok || rung != "conv1" {
+		t.Fatalf("want failed enqueue on conv1, got rung=%q ok=%v", rung, ok)
+	}
+	q := queuedRelays(e.s, "conv1")
+	if len(q) != 1 || q[0].OnceID != "existing" {
+		t.Fatalf("queue not restored after failed save: %+v", q)
+	}
+}
+
+// A plain save failure restores the exact route value this call moved, so the queue and the route agree on the old rung.
+func TestFallbackOutcomeSaveFailureRestoresOurRouteValue(t *testing.T) {
+	st := &writeFailRelayStore{Store: newFleetMem()}
+	e := newRouteEnv(t, st, true)
+	ix := ownGuardPerm("ix_route_restore_value", "worker-1")
+	now := time.Now().UTC()
+	ownGuardSeedRoute(e, ix, "bg1", e.todo.ID, now)
+	st.fail.Store(true)
+	o := e.s.fallbackGoneCardReviewerCurrentOutcome(context.Background(), "server", "bg1", ownGuardHead(ix, now))
+	if o.committed || !o.retryable {
+		t.Fatalf("want retryable rollback, got %+v", o)
+	}
+	if got := goneRouteAt(e, ix.ID); got != "bg1" {
+		t.Fatalf("the moved route must be restored to bg1 after a failed save, got %q", got)
+	}
+}
+
 func TestAgentPermissionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })

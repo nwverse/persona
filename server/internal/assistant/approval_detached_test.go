@@ -2458,3 +2458,55 @@ func TestDetachedApprovalEditedTextDualFingerprint(t *testing.T) {
 		}
 	})
 }
+
+// retireInlineApprovalResult removes exactly the consumed grant's continuation from the queue; a different grant, a
+// non-continuation result and an unrelated message stay. The save is best effort, so a write failure is not returned.
+func TestRetireInlineApprovalResultRemovesOnlyMatchingContinuation(t *testing.T) {
+	ft := newFleetTest(t)
+	preparedTestConversation(ft)
+	const id = "ix_inline_retire"
+	at := time.Now().UTC()
+	matching := relayMsg{From: approvalResultFrom + id, Tool: askAnswerTool, Continuation: true, ContinuationDigest: "fp", At: at}
+	otherGrant := relayMsg{From: approvalResultFrom + "other", Tool: askAnswerTool, Continuation: true, ContinuationDigest: "fp", At: at}
+	noContinuation := relayMsg{From: approvalResultFrom + id, Tool: askAnswerTool, Continuation: false, At: at}
+	unrelated := relayMsg{From: "conversation_send", Tool: "conversation_send", At: at}
+	ft.s.relays.mu.Lock()
+	_ = ft.s.relayLocked(context.Background())
+	ft.s.relays.st.Queue["s1"] = []relayMsg{matching, otherGrant, noContinuation, unrelated}
+	ft.s.relays.mu.Unlock()
+
+	ft.s.retireInlineApprovalResult(context.Background(), "s1", id, func(digest string, _ time.Time) bool {
+		return digest == "fp"
+	}, approvaldurable.JournalEntry{})
+
+	got := queuedRelays(ft.s, "s1")
+	if len(got) != 3 {
+		t.Fatalf("want the matching continuation removed, got %+v", got)
+	}
+	for _, m := range got {
+		if m.Continuation && m.From == approvalResultFrom+id {
+			t.Fatalf("the consumed continuation survived: %+v", m)
+		}
+	}
+}
+
+// The inline retirement is best effort: a failing save leaves the in-memory removal and schedules a later write, and the
+// call still returns without an error.
+func TestRetireInlineApprovalResultBestEffortSave(t *testing.T) {
+	m := newFleetMem()
+	st, fail := settingWriteFail(m, relayKey, "relay down")
+	ft := newFleetTestOn(t, st)
+	preparedTestConversation(ft)
+	const id = "ix_inline_best_effort"
+	at := time.Now().UTC()
+	ft.s.relays.mu.Lock()
+	_ = ft.s.relayLocked(context.Background())
+	ft.s.relays.st.Queue["s1"] = []relayMsg{{From: approvalResultFrom + id, Tool: askAnswerTool, Continuation: true, ContinuationDigest: "fp", At: at}}
+	ft.s.relays.mu.Unlock()
+	fail.Store(true)
+
+	ft.s.retireInlineApprovalResult(context.Background(), "s1", id, func(string, time.Time) bool { return true }, approvaldurable.JournalEntry{})
+	if got := queuedRelays(ft.s, "s1"); len(got) != 0 {
+		t.Fatalf("in-memory removal should hold even when the save fails, got %+v", got)
+	}
+}

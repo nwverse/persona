@@ -342,6 +342,113 @@ func TestCardWakeResolvedCardDoesNotRetry(t *testing.T) {
 	}
 }
 
+// The retirement and its retry enter the relay state together: a failed save puts both the wake and the queue back.
+func TestFinishCardWakeSaveFailureRestoresWakeAndQueue(t *testing.T) {
+	st := &writeFailRelayStore{Store: newFleetMem()}
+	e := newRouteEnv(t, st, false)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	wake := cardWake{To: "conv1", Msg: relayMsg{Card: "ix_wake_rollback", Owner: true, At: now}}
+	old := relayMsg{OnceID: "old-head", At: now.Add(-time.Minute)}
+	e.s.relays.mu.Lock()
+	_ = e.s.relayLocked(ctx)
+	e.s.relays.st.CardWakes = map[string]cardWake{"w1": wake}
+	e.s.relays.st.Queue["conv1"] = []relayMsg{old}
+	e.s.relays.mu.Unlock()
+
+	st.fail.Store(true)
+	retry := &relayMsg{OnceID: "w1-retry", At: now}
+	if e.s.finishCardWake(ctx, "w1", wake, retry) {
+		t.Fatal("finishCardWake reported success after a failed save")
+	}
+	e.s.relays.mu.Lock()
+	defer e.s.relays.mu.Unlock()
+	if got := e.s.relays.st.CardWakes["w1"]; got.Done {
+		t.Fatalf("the wake was retired although the save failed: %+v", got)
+	}
+	q := e.s.relays.st.Queue["conv1"]
+	if len(q) != 1 || q[0].OnceID != "old-head" {
+		t.Fatalf("the queue was not restored to its old head: %+v", q)
+	}
+}
+
+// A retry whose save fails must not leave the original wake retired either.
+func TestFinishCardWakeSaveFailureWithoutRetryRestoresWake(t *testing.T) {
+	st := &writeFailRelayStore{Store: newFleetMem()}
+	e := newRouteEnv(t, st, false)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	wake := cardWake{To: "conv1", Msg: relayMsg{Card: "ix_wake_retire", Owner: true, At: now}}
+	e.s.relays.mu.Lock()
+	_ = e.s.relayLocked(ctx)
+	e.s.relays.st.CardWakes = map[string]cardWake{"w2": wake}
+	e.s.relays.mu.Unlock()
+
+	st.fail.Store(true)
+	if e.s.finishCardWake(ctx, "w2", wake, nil) {
+		t.Fatal("finishCardWake reported success after a failed save")
+	}
+	e.s.relays.mu.Lock()
+	defer e.s.relays.mu.Unlock()
+	if got := e.s.relays.st.CardWakes["w2"]; got.Done {
+		t.Fatalf("the wake was retired although the save failed: %+v", got)
+	}
+}
+
+// keepCardWakes registers only what the save persisted; a failure drops the added rows.
+func TestKeepCardWakesSaveFailureDropsAdded(t *testing.T) {
+	st := &writeFailRelayStore{Store: newFleetMem()}
+	e := newRouteEnv(t, st, false)
+	ctx := context.Background()
+	e.s.relays.mu.Lock()
+	_ = e.s.relayLocked(ctx)
+	e.s.relays.mu.Unlock()
+
+	st.fail.Store(true)
+	err := e.s.keepCardWakes(ctx, map[string]cardWake{
+		"n1": {To: "conv1", Msg: relayMsg{Owner: true, At: time.Now().UTC()}},
+	})
+	if err == nil {
+		t.Fatal("keepCardWakes returned nil after a failed save")
+	}
+	e.s.relays.mu.Lock()
+	defer e.s.relays.mu.Unlock()
+	if _, ok := e.s.relays.st.CardWakes["n1"]; ok {
+		t.Fatal("the wake stayed registered after the save failed")
+	}
+}
+
+// retireRoutedCardWakes completes only the exact occurrence (card + routedAt/held), never another rung or chat.
+func TestRetireRoutedCardWakesMatchesOnlyOccurrence(t *testing.T) {
+	e := newRouteEnv(t, nil, false)
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Hour)
+	route := askRoute{routedAt: at, held: at}
+	match := cardWake{To: "conv1", Msg: relayMsg{Card: "ix1", At: at}}
+	otherAt := cardWake{To: "conv1", Msg: relayMsg{Card: "ix1", At: at.Add(time.Second)}}
+	otherCard := cardWake{To: "conv1", Msg: relayMsg{Card: "ix2", At: at}}
+	otherTo := cardWake{To: "other", Msg: relayMsg{Card: "ix1", At: at}}
+	e.s.relays.mu.Lock()
+	_ = e.s.relayLocked(ctx)
+	e.s.relays.st.CardWakes = map[string]cardWake{
+		"match": match, "otherAt": otherAt, "otherCard": otherCard, "otherTo": otherTo,
+	}
+	e.s.relays.mu.Unlock()
+
+	e.s.retireRoutedCardWakes(ctx, "conv1", "ix1", route)
+
+	e.s.relays.mu.Lock()
+	defer e.s.relays.mu.Unlock()
+	if !e.s.relays.st.CardWakes["match"].Done {
+		t.Error("the matching occurrence was not retired")
+	}
+	for id, w := range map[string]cardWake{"otherAt": otherAt, "otherCard": otherCard, "otherTo": otherTo} {
+		if got := e.s.relays.st.CardWakes[id]; got.Done {
+			t.Errorf("%s was retired although it is a different occurrence: %+v", id, w)
+		}
+	}
+}
+
 func TestGoldenCardWakeRetry(t *testing.T) {
 	for _, lang := range []string{"en", "zh-Hans", "ja"} {
 		golden(t, "card_wake_retry_"+lang,
