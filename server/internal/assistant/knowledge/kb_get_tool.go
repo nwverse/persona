@@ -125,7 +125,7 @@ func RenderKBGetTool(
 		kb.FilterDetail(d, hideForGrant(e, nil))
 	}
 	var chatDay *chatDayView
-	if day != "" {
+	if day != "" && (section == "" || section == "all" || section == "messages") {
 		chatDay, err = prepareChatDay(e, d, resolved, day, recentChars, recentCharsArg != nil)
 		if err != nil {
 			return "", fmt.Errorf("%s/%s: %w", kind, id, err)
@@ -192,9 +192,10 @@ func RenderKBGetTool(
 }
 
 type chatDayView struct {
-	day  string
-	prev string
-	next string
+	day   string
+	prev  string
+	next  string
+	empty bool
 }
 
 func isStrictChatDay(s string) bool {
@@ -222,6 +223,7 @@ func prepareChatDay(
 		return nil, err
 	}
 	text := formatChatDayMessages(msgs)
+	empty := len(msgs) == 0
 	if text != "" && explicitRecent {
 		if recentChars <= 0 {
 			text = ""
@@ -230,7 +232,7 @@ func prepareChatDay(
 		}
 	}
 	d.Recent = text
-	return &chatDayView{day: day, prev: prev, next: next}, nil
+	return &chatDayView{day: day, prev: prev, next: next, empty: empty}, nil
 }
 
 func adjacentChatDays(days []string, target string) (prev, next string) {

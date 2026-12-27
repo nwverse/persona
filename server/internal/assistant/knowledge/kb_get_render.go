@@ -365,17 +365,25 @@ func renderKBGetFullRaw(
 	}
 	writeTrimmedRecordingNote(&b, kind, d, loc)
 	writeChatReactionRefs(&b, kind, d.Meta, restricted, loc, 0)
-	recent := d.Recent
+	recent, recentNote := d.Recent, ""
 	if recent != "" && (limit > 0 || offset > 0) {
-		recent, _ = paginateTextLines(recent, limit, offset)
+		recent, recentNote = paginateTextLines(recent, limit, offset)
 	}
 	switch {
 	case chatDay != nil:
 		fmt.Fprintf(&b, "\n%s\n", formatChatDayHeader(chatDay))
-		if recent != "" {
-			fmt.Fprintf(&b, "%s\n", recent)
-		} else {
+		switch {
+		case chatDay.empty:
 			fmt.Fprintf(&b, "(no messages on %s)\n", chatDay.day)
+		case recent != "":
+			fmt.Fprintf(&b, "%s\n", recent)
+			if recentNote != "" {
+				b.WriteString(recentNote + "\n")
+			}
+		case recentNote != "":
+			b.WriteString(recentNote + "\n")
+		default:
+			b.WriteString("(messages omitted by recent_chars=0)\n")
 		}
 	case recent != "" && kind == kb.KindRecording:
 		fmt.Fprintf(&b, "\ntranscript.md:\n%s\n", recent)
@@ -613,12 +621,18 @@ func renderKBGetMessages(kind string, d *kb.Detail, limit, offset int, loc *time
 	writeTrimmedRecordingNote(&b, kind, d, loc)
 	if chatDay != nil {
 		fmt.Fprintf(&b, "\n%s\n", formatChatDayHeader(chatDay))
-		if d.Recent == "" {
+		if chatDay.empty {
 			fmt.Fprintf(&b, "(no messages on %s)\n", chatDay.day)
 			return b.String()
 		}
+		if d.Recent == "" {
+			b.WriteString("(messages omitted by recent_chars=0)\n")
+			return b.String()
+		}
 		body, note := paginateTextLines(d.Recent, limit, offset)
-		fmt.Fprintf(&b, "%s\n", body)
+		if body != "" {
+			fmt.Fprintf(&b, "%s\n", body)
+		}
 		if note != "" {
 			b.WriteString(note + "\n")
 		}

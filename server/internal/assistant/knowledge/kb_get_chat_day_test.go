@@ -229,4 +229,44 @@ func TestKBGetChatDayPaginationAndCaps(t *testing.T) {
 	if !strings.Contains(clipped, "DAY_MSG_00") || strings.Contains(clipped, "DAY_MSG_10") {
 		t.Fatalf("explicit recent_chars did not clip day messages:\n%s", clipped)
 	}
+
+	// Out-of-range offset on a non-empty day must report pagination exhaustion, never "(no messages on ...)".
+	for _, section := range []string{"", "messages"} {
+		oob, err := renderChatDayTool(e, "paged-chat", section, "2025-03-10", nil, 5, 0, 100, false, nil)
+		if err != nil {
+			t.Fatalf("out-of-range offset section=%q: %v", section, err)
+		}
+		if strings.Contains(oob, "(no messages on 2025-03-10)") {
+			t.Fatalf("out-of-range offset section=%q falsely claimed empty day:\n%s", section, oob)
+		}
+		if !strings.Contains(oob, "[lines 100..100 of 40: no more lines]") {
+			t.Fatalf("out-of-range offset section=%q missing exhaustion note:\n%s", section, oob)
+		}
+	}
+
+	// Explicit recent_chars=0 on a non-empty day must not falsely claim "(no messages on ...)".
+	zero := 0
+	for _, section := range []string{"", "messages"} {
+		omitted, err := renderChatDayTool(e, "paged-chat", section, "2025-03-10", &zero, 0, 0, 0, false, nil)
+		if err != nil {
+			t.Fatalf("recent_chars=0 section=%q: %v", section, err)
+		}
+		if strings.Contains(omitted, "(no messages on 2025-03-10)") {
+			t.Fatalf("recent_chars=0 section=%q falsely claimed empty day:\n%s", section, omitted)
+		}
+		if !strings.Contains(omitted, "(messages omitted by recent_chars=0)") {
+			t.Fatalf("recent_chars=0 section=%q missing omission notice:\n%s", section, omitted)
+		}
+	}
+
+	// Non-message sections (meta, summary, compact) keep their explicit section rendering when day is passed.
+	for _, section := range []string{"meta", "summary", "compact"} {
+		nonMsg, err := renderChatDayTool(e, "paged-chat", section, "2025-03-10", nil, 0, 0, 0, false, nil)
+		if err != nil {
+			t.Fatalf("non-message section=%q with day: %v", section, err)
+		}
+		if strings.Contains(nonMsg, "Messages on 2025-03-10") {
+			t.Fatalf("non-message section=%q unexpectedly rendered day messages:\n%s", section, nonMsg)
+		}
+	}
 }

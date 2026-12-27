@@ -56,7 +56,8 @@ func kbGetRef(kind, id, path, section, day string) (string, string, string, stri
 			}
 			kind, ref = k, parts[i+1]
 			if k == kb.KindChat && i+3 == len(parts)-1 && parts[i+2] == "messages" {
-				if pathDay, ok := strings.CutSuffix(parts[i+3], ".md"); ok && isStrictChatDay(pathDay) {
+				file := stripLineAnchor(parts[i+3])
+				if pathDay, ok := strings.CutSuffix(file, ".md"); ok && isStrictChatDay(pathDay) {
 					if day == "" {
 						day = pathDay
 					}
@@ -67,7 +68,7 @@ func kbGetRef(kind, id, path, section, day string) (string, string, string, stri
 				}
 			}
 			if section == "" && i+2 < len(parts) {
-				section = kbGetFileSections[parts[len(parts)-1]]
+				section = kbGetFileSections[stripLineAnchor(parts[len(parts)-1])]
 			}
 			break
 		}
@@ -76,6 +77,50 @@ func kbGetRef(kind, id, path, section, day string) (string, string, string, stri
 		return "", "", "", "", errKBGetKind
 	}
 	return kind, ref, section, day, nil
+}
+
+// stripLineAnchor removes a trailing line anchor such as ":42", ":42-50", "#L42" or "#L42-L50" from a file name.
+func stripLineAnchor(name string) string {
+	if base, anchor, ok := strings.Cut(name, "#"); ok && isHashLineAnchor(anchor) {
+		return base
+	}
+	if idx := strings.LastIndexByte(name, ':'); idx > 0 && isColonLineAnchor(name[idx+1:]) {
+		return name[:idx]
+	}
+	return name
+}
+
+func isColonLineAnchor(s string) bool {
+	if a, b, ok := strings.Cut(s, "-"); ok {
+		return isAllDigits(a) && isAllDigits(b)
+	}
+	return isAllDigits(s)
+}
+
+func isHashLineAnchor(s string) bool {
+	if a, b, ok := strings.Cut(s, "-"); ok {
+		return isLineNumToken(a) && isLineNumToken(b)
+	}
+	return isLineNumToken(s)
+}
+
+func isLineNumToken(s string) bool {
+	if len(s) < 2 || (s[0] != 'L' && s[0] != 'l') {
+		return false
+	}
+	return isAllDigits(s[1:])
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isStrictChatDay(s string) bool {

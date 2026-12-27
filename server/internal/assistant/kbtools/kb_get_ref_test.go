@@ -19,6 +19,11 @@ func TestKBGetRefReadsKBSearchPaths(t *testing.T) {
 		{kind: "chats", id: "chats/c1/notes.md", wantKind: "chats", wantID: "c1"},
 		{kind: "moments", id: "m1", wantKind: "moments", wantID: "m1"}, // unknown kinds still reach the engine
 		{id: "chats/c1/messages/2025-01-15.md", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
+		{id: "chats/c1/messages/2025-01-15.md:42", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
+		{id: "chats/c1/messages/2025-01-15.md:42-50", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
+		{id: "chats/c1/messages/2025-01-15.md#L42", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
+		{id: "chats/c1/messages/2025-01-15.md#L42-L50", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
+		{path: "[original] chats/c1/messages/2025-01-15.md:10", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
 		{path: "[original] chats/c1/messages/2025-01-15.md", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
 		{path: "/data/chats/c1/messages/2025-01-15.md", section: "all", wantKind: "chats", wantID: "c1", wantSection: "all", wantDay: "2025-01-15"},
 		{id: "chat/c1/messages/2025-01-15.md", wantKind: "chats", wantID: "c1", wantSection: "messages", wantDay: "2025-01-15"},
