@@ -321,6 +321,12 @@ func (j *job) audio(b []byte) bool {
 	if j.mode == wire.TranscriptionLive {
 		limit = 12 * pcmSecond
 	}
+	// Reuse one pacing timer across the loop instead of creating a timer per chunk.
+	var pace *time.Timer
+	if j.speed > 0 {
+		pace = time.NewTimer(time.Hour)
+		defer pace.Stop()
+	}
 	for len(b) > 0 {
 		if j.size == 0 {
 			j.open()
@@ -328,8 +334,19 @@ func (j *job) audio(b []byte) bool {
 		n := min(len(b), limit-j.size, pcmSecond/2)
 		if j.speed > 0 {
 			due := j.began.Add(time.Duration(float64(time.Second) * float64(j.size) / pcmSecond / j.speed))
+			wait := time.Until(due)
+			if wait < 0 {
+				wait = 0
+			}
+			if !pace.Stop() {
+				select {
+				case <-pace.C:
+				default:
+				}
+			}
+			pace.Reset(wait)
 			select {
-			case <-time.After(time.Until(due)):
+			case <-pace.C:
 			case <-j.ctx.Done():
 				return false
 			}

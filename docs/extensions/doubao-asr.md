@@ -1,4 +1,4 @@
-# Doubao ASR (豆包语音转写)
+# Doubao ASR (豆包语音转写) <!-- i18n-ignore -->
 
 `doubao-asr` is a Persona transcription provider built on the **non-official private voice interface of the Doubao IME Android client**. It implements the standard Persona Transcription Protocol and adds two assistant tools for file transcription and local term correction.
 
@@ -41,7 +41,7 @@ Audio is sent to the recognition endpoint. The local vocabulary rules are **neve
 
 ## Installation and enabling
 
-Install from the Persona marketplace or a local package, then pick **豆包语音识别 / Doubao ASR** in the app's transcription settings. From the hub CLI:
+Install from the Persona marketplace or a local package, then pick **豆包语音识别 / Doubao ASR** in the app's transcription settings. <!-- i18n-ignore --> From the hub CLI:
 
 ```sh
 personad settings set assistant.dictation_transcription_mode hub --apply
@@ -91,8 +91,8 @@ Other upstream errors fail immediately. The device cache and learned vocabulary 
 
 ## Troubleshooting
 
-- **"豆包设备注册后尚未生效（40200001）"**: the registration record is still propagating or the network cannot reach `log-klink.zijieapi.com`; retry after a few seconds. Repeated failure may mean the endpoint changed or is blocked on the network.
-- **"未配置 app_key"**: the built-in constant was removed; save a replacement in the optional `app_key` secret.
+- **"豆包设备注册后尚未生效（40200001）"**: the registration record is still propagating or the network cannot reach `log-klink.zijieapi.com`; retry after a few seconds. Repeated failure may mean the endpoint changed or is blocked on the network. <!-- i18n-ignore -->
+- **"未配置 app_key"**: the built-in constant was removed; save a replacement in the optional `app_key` secret. <!-- i18n-ignore -->
 - **`invalid_audio` / ffmpeg errors**: convert the file to 16 kHz mono WAV locally, pass raw PCM with `format: "pcm"`, or install `ffmpeg` on the hub.
 - **Sandbox file access errors**: pass the audio as `audio_base64` or move it into a sandbox-visible path.
 - **No text returned**: the private protocol may have changed; check the extension version and the upstream client version, and report the failure with the extension logs.
