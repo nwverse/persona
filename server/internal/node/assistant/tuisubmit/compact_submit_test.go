@@ -2,6 +2,7 @@ package tuisubmit
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -147,7 +148,7 @@ func TestCompactOtherDraftWaitsForBoundary(t *testing.T) {
 		go func() {
 			done <- s.Submit(t.Context(), []byte(`{"type":"user","message":{"content":"/compact focus on auth tests"}}`), 1, false)
 		}()
-		time.Sleep(13 * time.Minute)
+		<-time.After(13 * time.Minute)
 		synctest.Wait()
 		select {
 		case err := <-done:
@@ -157,6 +158,46 @@ func TestCompactOtherDraftWaitsForBoundary(t *testing.T) {
 		tr.Row([]byte(`{"type":"system","subtype":"compact_boundary"}`))
 		if err := <-done; err != nil || pane.pastes != 1 || pane.enters != 1 {
 			t.Fatalf("submit=%v, pastes=%d enters=%d", err, pane.pastes, pane.enters)
+		}
+	})
+}
+
+func TestOrdinaryMismatchAfterSlowCompact(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := NewTranslator()
+		lines := make(chan []byte, 2)
+		lines <- []byte(`{"type":"user","message":{"content":"/compact"}}`)
+		lines <- []byte(`{"type":"user","message":{"content":"ordinary"}}`)
+		close(lines)
+		var typed []string
+		var failures []error
+		pane := new(submitPane)
+		s := NewSubmitter(nil, "", InputPane{}).Following(tr).Typing("", func(ctx context.Context, text string) error {
+			typed = append(typed, text)
+			if text == "/compact" {
+				return ReasonError(ReasonMismatch)
+			}
+			return Submit(ctx, pane, "pane", text, WithAnchor(func() (string, int64) { return "missing.jsonl", 0 }),
+				WithOwn(func(box string) bool { return strings.Contains(box, text) }),
+				WithRead(func(context.Context) (string, string, error) {
+					if pane.enters == 0 {
+						return "", "────────────\n❯ ordinary\n────────────\n", nil
+					}
+					return "", emptyBoxScreen, nil
+				}))
+		}, nil).Telling(io.Discard, nil, func(err error, count int) {
+			for range count {
+				failures = append(failures, err)
+			}
+		})
+		done := make(chan struct{})
+		go func() { defer close(done); s.Loop(t.Context(), nil, lines) }()
+		<-time.After(2 * time.Minute)
+		synctest.Wait()
+		tr.Row([]byte(`{"type":"system","subtype":"compact_boundary"}`))
+		<-done
+		if strings.Join(typed, ",") != "/compact,ordinary" || pane.pastes != 1 || pane.enters != 1 || len(failures) != 1 || failures[0] != errMismatch {
+			t.Fatalf("typed=%v pastes=%d enters=%d failures=%v", typed, pane.pastes, pane.enters, failures)
 		}
 	})
 }

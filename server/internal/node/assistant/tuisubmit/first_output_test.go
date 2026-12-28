@@ -643,7 +643,7 @@ func TestTUICompactSerialDelivery(t *testing.T) {
 				}
 				lines <- tuisubmittest.Line("one")
 				if mode != "ordinary_mismatch" {
-					time.Sleep(time.Millisecond) // the recovery journal orders by send time
+					<-time.After(time.Millisecond) // the recovery journal orders by send time
 					lines <- tuisubmittest.Line("two")
 				}
 				close(lines)
@@ -670,7 +670,7 @@ func TestTUICompactSerialDelivery(t *testing.T) {
 						t.Fatalf("retry ended the command: %v", events)
 					}
 				}
-				time.Sleep(13 * time.Minute)
+				<-time.After(13 * time.Minute)
 				synctest.Wait()
 				if failed != 0 || strings.Join(typed, ",") != "/compact" {
 					t.Fatalf("premature settlement: %v failures=%d", typed, failed)
@@ -685,7 +685,7 @@ func TestTUICompactSerialDelivery(t *testing.T) {
 					}
 					return
 				case "timeout":
-					time.Sleep(2*time.Minute + time.Second)
+					<-time.After(2*time.Minute + time.Second)
 					synctest.Wait()
 					if failed != 1 {
 						t.Fatalf("timeout failures=%d", failed)
