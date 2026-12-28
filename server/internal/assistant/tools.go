@@ -241,7 +241,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 // appTool runs a tool that is app's (app.call app.tool).
 func (s *Service) appTool(ctx context.Context, app string, call ToolCall, args json.RawMessage) proto.ToolResult {
 	var res proto.ToolResult
-	params := map[string]any{"name": compat.LegacyTool(call.Name), "arguments": args, "machine_id": call.MachineID,
+	params := map[string]any{"name": call.Name, "arguments": args, "machine_id": call.MachineID,
 		"session_id": call.SessionID}
 	mcpwaitreport.Params(ctx, params)
 	if err := s.appCall(ctx, app, AppTool, params, &res); err != nil {
@@ -2075,7 +2075,7 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
 		recheck := r.RecheckAt
-		if a, ok := s.askCopy(todo); ok && j == len(v.Reviews)-1 && decisionOpen(&a, t) {
+		if a, ok := s.accept.Ask(todo); ok && j == len(v.Reviews)-1 && a.Open(taskFacts(t)) {
 			recheck = maxTime(recheck, a.RaisedAt) // back from its supervisor: asking the same again confirms it
 		}
 		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,

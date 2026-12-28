@@ -1,4 +1,5 @@
 import { MeetingAttendanceRow } from './MeetingAttendanceRow';
+import { ScrollPerfSession } from '../platform/ScrollPerfSession';
 import { MeetingsBookingModel } from '../models/MeetingsBookingModel';
 import { MeetingsAutoJoinRulesModel } from '../models/MeetingsAutoJoinRulesModel';
 import { MeetingsSessionCoordinator, type MeetingsLifecycleContext } from '../models/MeetingsSessionCoordinator';
@@ -76,6 +77,11 @@ import {
   transcriptRowDisplayText,
   TranscriptViewData
 } from '../core/TranscriptSearch';
+import {
+  activeRecordingRepeatKey,
+  localRecordingRepeatKey,
+  transcriptRowRepeatKey
+} from '../core/KnowledgeRepeatKeys';
 import {
   DEFAULT_DETAIL_MEMO_CAPACITY,
   KnowledgeDetailRenderCache
@@ -2502,6 +2508,9 @@ export struct KnowledgeWorkspacePage {
   @Local private reviewTargetId: string = '';
   @Local private reviewDraft: ReviewShareDraft = { title: '', markdown: '' };
   private releaseReviewStore: (() => void) | undefined = undefined;
+  private readonly knowledgeScrollPerf: ScrollPerfSession = new ScrollPerfSession('knowledge');
+  private readonly recordingsScrollPerf: ScrollPerfSession = new ScrollPerfSession('recordings');
+  private readonly transcriptScrollPerf: ScrollPerfSession = new ScrollPerfSession('meeting_transcript');
 
   private menuCurrent():boolean { return this.pageAvailable && this.visible && !this.row && (!this.initialKind || this.initialKind === 'meetings'); }
   @Monitor('workspace.tags','workspace.tag','workspace.query','model.profile','model.connected','visible','row','landingMenu')
@@ -2545,6 +2554,9 @@ export struct KnowledgeWorkspacePage {
     }
   }
   aboutToDisappear(): void {
+    this.knowledgeScrollPerf.dispose();
+    this.recordingsScrollPerf.dispose();
+    this.transcriptScrollPerf.dispose();
     if (this.releaseReviewStore) {
       this.releaseReviewStore();
       this.releaseReviewStore = undefined;
@@ -3237,7 +3249,10 @@ export struct KnowledgeWorkspacePage {
             .margin({ top: Tokens.spaceM })
         }
 
-      }.cachedCount(5).lanes(this.knowledgeColumns(), workspaceGridGutter(this.knowledgeColumns())).scrollBar(BarState.Off).contentEndOffset(36).width('100%').height('100%') }.onRefreshing(() => {
+      }.cachedCount(5).lanes(this.knowledgeColumns(), workspaceGridGutter(this.knowledgeColumns())).scrollBar(BarState.Off).contentEndOffset(36).width('100%').height('100%')
+        .onScrollStart(() => { this.knowledgeScrollPerf.onScrollStart(); })
+        .onScrollIndex(() => { this.knowledgeScrollPerf.onScrollActivity(); })
+        .onScrollStop(() => { this.knowledgeScrollPerf.onScrollStop(); }) }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
       Column() {}
@@ -3415,7 +3430,7 @@ export struct KnowledgeWorkspacePage {
             this.activeRecordingListItem(entry)
           }, { cachedCount: 4 })
           .templateId((): string => 'active_recording')
-          .key((activeItem: ActiveHubRecording): string => activeItem.id)
+          .key((activeItem: ActiveHubRecording): string => activeRecordingRepeatKey(activeItem, this.activeRecordings.isStopping(activeItem.id)))
           .virtualScroll({
             totalCount: this.activeOtherRecordings.length,
             reusable: true,
@@ -3433,7 +3448,7 @@ export struct KnowledgeWorkspacePage {
             this.localRecordingListItem(entry)
           }, { cachedCount: 6 })
           .templateId((): string => 'local_recording')
-          .key((entry: KnowledgeRecordingEntry): string => entry.id)
+          .key((entry: KnowledgeRecordingEntry): string => localRecordingRepeatKey(entry.id, entry.title, entry.duration, entry.startedAt, entry.endedAt, entry.captureState, entry.transcriptionState, entry.uploadState, entry.serverStatus, entry.revision))
           .virtualScroll({
             totalCount: this.visibleLocalEntries.length,
             reusable: true,
@@ -3466,7 +3481,10 @@ export struct KnowledgeWorkspacePage {
             .shadow(PhoneStyle.cardElevation(this.environment.dark))
             .onClick(() => { Haptics.tap(); this.onAllMeetings(); }).id('recordings.all')
         }.margin({top:18})
-      }.cachedCount(5).width('100%').height('100%').contentStartOffset(35).id('recordings.list')
+      }.cachedCount(5).width('100%').height('100%').contentStartOffset(35)
+        .onScrollStart(() => { this.recordingsScrollPerf.onScrollStart(); })
+        .onScrollIndex(() => { this.recordingsScrollPerf.onScrollActivity(); })
+        .onScrollStop(() => { this.recordingsScrollPerf.onScrollStop(); }).id('recordings.list')
       }.layoutWeight(1).width('100%').onRefreshing(() => {
         this.refreshing = true;
         this.workspace.refresh().finally(() => { this.refreshing = false; });
@@ -6350,7 +6368,7 @@ export struct KnowledgeWorkspacePage {
                   this.transcriptRowItem(entry)
                 }, { cachedCount: 10 })
                 .templateId((): string => 'transcript_row')
-                .key((line: TranscriptRow): string => line.id)
+                .key((line: TranscriptRow): string => transcriptRowRepeatKey(line))
                 .virtualScroll({
                   totalCount: this.activeTranscriptShownRows.length,
                   reusable: true,
@@ -6362,6 +6380,9 @@ export struct KnowledgeWorkspacePage {
             .constraintSize({ maxHeight: 520 })
             .scrollBar(BarState.Auto)
             .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+            .onScrollStart(() => { this.transcriptScrollPerf.onScrollStart(); })
+            .onScrollIndex(() => { this.transcriptScrollPerf.onScrollActivity(); })
+            .onScrollStop(() => { this.transcriptScrollPerf.onScrollStop(); })
             .id('knowledge.recording.transcript.list')
           }
         }
