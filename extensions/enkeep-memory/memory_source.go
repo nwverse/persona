@@ -1886,7 +1886,7 @@ func (a *app) warmServedViews(s *servedInputs, b *servedBuild) (memsrc.Counts, s
 		stale := b.version < a.servedPub.floor
 		a.pubMu.Unlock()
 		if stale {
-			return counts, "", errServedStale
+			return first, "", errServedStale
 		}
 		claimsIn := s.claims
 		cleanup := attachScopedClaimsCachesForMode(s.st, &claimsIn, s.params.UnifiedLine || s.params.WireApplicability)
