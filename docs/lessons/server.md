@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Pool headroom belongs to a PostgreSQL server (#45388)
+
+Different database names can share one connection limit. Idle clients still occupy slots and a separate
+backup process cannot borrow them. For preflight, compare the Hub budget with observed outside connections
+and separately with a known child Manager budget. Adding both would count open Manager sessions twice.
+Use the startup parser for all pool roles, including control and send, so overrides affect both paths.
+
 ## Forwarded usage needs separate display and inventory identities (#45370)
 
 The generic reader can receive a second hub's public usage rows. Scoping each ID to the gateway protects the
@@ -255,6 +262,13 @@ A successful reopen misses writes made by the previous release. Exercise its upd
 the expanded schema, then query conflicts before reading the edited booking. A foreign key with `ON DELETE SET NULL`
 erases the evidence that an appointment had a reminder. Persist that evidence separately and test that a stale
 occurrence creates neither a call nor a receipt, even when the earlier writer's clock runs behind.
+
+## A first request can time out while its operation is still running (#45349)
+
+An agent process or thread may exist before its first input is accepted. Keep the operation's original claim
+while checking the bound node for a late answer. Writing the caller's timeout as the final receipt too early
+prevents the late result from landing. Test with just one POST and inspect both receipts before any retry,
+since a repeat can reconcile the start and hide the lost confirmation.
 
 ## A receipt in front of a retry-safe send must not keep what typed nothing (2026-12-14)
 

@@ -124,6 +124,12 @@
   Reject unknown fields and duplicate model and span pairs before selecting reminders.
   Verify the original bytes survive a failed check and a corrected file works on the next read.
 
+- A Jellyfin entry can span several episode numbers (#45381). Keep the
+  file's runtime once and check the entire overlapping range before
+  proposing a sequence. An absent playback position is unknown. Test
+  a late resume point beside an earlier unfinished entry and keep both
+  account checks on the same connection.
+
 - A Reader metadata item can have no progress value (#45229). A zero
   fraction is different from missing progress. Check the remaining word
   ceiling before rounding minutes and charge a transition only when the
@@ -176,6 +182,12 @@
   allowance (#42613). Stop forecast sessions before that grade. Compare
   generated traces against the real review queue, including short learning
   steps, skipped local times, rest days and a nearly finished day.
+
+- A pending household purchase can offset an addition only on or after
+  its assumed arrival date (#45369). Separate earlier gaps before adding
+  a final reserve and rounding to full packs. Test a partly filled list,
+  expiry on the shopping date and a rejected oversized selection in both
+  the description and the actual storage transaction.
 
 - The Household manifest already has sixteen native tools (#45003). Keep
   alternative planning inputs separate from ordinary record edits. Check
@@ -325,6 +337,12 @@
   starts for the same date. Validate the full set of chosen instants
   before writing any events and reject two choices for one date.
 
+- A handoff can state the same working hours explicitly after the
+  initial search omitted them (#45374). Validate before materializing
+  defaults and normalize only fields whose order does not matter. A
+  fixed appointment can sit off the regular search grid. Test that it
+  still constrains every alternative and cannot be moved by a priority.
+
 - The first open slot for a flexible interview can be another guest's
   only option (#45345). Keep a best plan per exact subset of guests so
   the same calculation can explain the cost of including someone else.
@@ -343,6 +361,12 @@
   date and a rollback into yesterday. Gap joining must stay inside the
   selected dates. Keep exact busy intervals separate from the compacted
   list when calculating daily totals.
+
+- An itinerary delay must follow elapsed time in the original sequence
+  (#45386). Keep the latest outstanding finish on both timelines and
+  distinguish an already short transfer from additional pressure. Each
+  later shift is bounded separately. Test a one-minute overrun and an
+  arrival with the same clock reading after the offset changes.
 
 - A trip plan just outside a search date can still consume transfer time (#45124).
   Apply the connection allowance on the timeline before clipping to local hours.
