@@ -72,9 +72,14 @@ func TestAdmissionNodeRecovery(t *testing.T) {
 func TestAdmissionUncertainCheckpointOnlyReadsEcho(t *testing.T) {
 	run := channel.Run{SessionID: "conversation", MsgIDs: []string{"input"}, Started: time.Now()}
 	var checkpoint []byte
+	var saved struct {
+		CheckSince time.Time `json:"check_since,omitzero"`
+		RenewStart bool      `json:"renew_start,omitempty"`
+	}
 	save := func(state channelpace.DispatchState) error {
 		var err error
-		checkpoint, err = json.Marshal(state)
+		saved.CheckSince, saved.RenewStart = state.Checkpoint()
+		checkpoint, err = json.Marshal(saved)
 		return err
 	}
 	sends, reads := 0, 0
@@ -94,9 +99,11 @@ func TestAdmissionUncertainCheckpointOnlyReadsEcho(t *testing.T) {
 	if _, ok := errors.AsType[*channelpace.Retry](err); !ok {
 		t.Fatalf("expected pending lookup, got %v", err)
 	}
-	if err := json.Unmarshal(checkpoint, &state); err != nil {
+	saved.CheckSince = time.Time{}
+	if err := json.Unmarshal(checkpoint, &saved); err != nil {
 		t.Fatal(err)
 	}
+	state = channelpace.RestoreDispatch(saved.CheckSince, saved.RenewStart)
 	if err := state.DispatchSend(run, send, save, seen); err != nil || sends != 1 || reads != 2 {
 		t.Fatalf("after restore: sends=%d reads=%d error=%v", sends, reads, err)
 	}
@@ -110,16 +117,17 @@ func TestAdmissionStartRenewsOnlyDefiniteRefusal(t *testing.T) {
 	lang := func() i18n.Lang { return i18n.En }
 	start := func() (proto.Session, error) { return proto.Session{}, &rpc.Error{Code: "machine_offline"} }
 	_, err := state.DispatchStart(time.Now(), false, renew, start, save, lang)
-	if _, ok := errors.AsType[*channelpace.Retry](err); !ok || !state.RenewStart {
+	_, renewStart := state.Checkpoint()
+	if _, ok := errors.AsType[*channelpace.Retry](err); !ok || !renewStart {
 		t.Fatalf("lost refusal: %v", err)
 	}
 	_, err = state.DispatchStart(time.Now(), false, renew, func() (proto.Session, error) {
-		if state.RenewStart || saves != 2 || leases != 1 {
+		if _, renew := state.Checkpoint(); renew || saves != 2 || leases != 1 {
 			t.Fatal("replacement lease was not committed first")
 		}
 		return proto.Session{}, rpc.ErrDropped
 	}, save, lang)
-	if !errors.Is(err, channelpace.ErrUnconfirmed) || state.RenewStart {
+	if _, renew := state.Checkpoint(); !errors.Is(err, channelpace.Unconfirmed{}) || renew {
 		t.Fatalf("ambiguous start: %v", err)
 	}
 }

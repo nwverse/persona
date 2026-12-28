@@ -16,12 +16,13 @@ import (
 var ErrDeviceInventoryUnavailable = errors.New("device inventory unavailable")
 
 // DeliveryFailure determines what the owner of a failed send may do next.
-type DeliveryFailure uint8
+// Reuse the session receipt states so every consumer uses the same vocabulary.
+type DeliveryFailure = proto.SessionDeliveryState
 
 const (
-	DeliveryPermanentRefusal DeliveryFailure = iota
-	DeliveryNotReachedTransient
-	DeliveryInDoubt
+	DeliveryPermanentRefusal    = proto.SessionDeliveryRejected
+	DeliveryNotReachedTransient = proto.SessionDeliveryNotSent
+	DeliveryInDoubt             = proto.SessionDeliveryUnknown
 )
 
 // ClassifyDeliveryError is for failed writes. Only a proven temporary refusal

@@ -1,7 +1,6 @@
 package channelpace
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
@@ -14,12 +13,25 @@ import (
 
 const admissionWait = 15 * time.Minute
 
-var ErrUnconfirmed = errors.New("channel delivery could not be confirmed")
+// Unconfirmed marks a delivery whose outcome cannot be established safely.
+type Unconfirmed struct{}
+
+func (Unconfirmed) Error() string { return "channel delivery could not be confirmed" }
 
 // DispatchState is part of the revision-fenced admission checkpoint.
 type DispatchState struct {
-	CheckSince time.Time `json:"check_since,omitzero"`
-	RenewStart bool      `json:"renew_start,omitempty"`
+	checkSince time.Time
+	renewStart bool
+}
+
+// RestoreDispatch resumes the decision saved alongside the pinned turn.
+func RestoreDispatch(checkSince time.Time, renewStart bool) DispatchState {
+	return DispatchState{checkSince: checkSince, renewStart: renewStart}
+}
+
+// Checkpoint returns both facts for the same revision of the admission.
+func (d DispatchState) Checkpoint() (time.Time, bool) {
+	return d.checkSince, d.renewStart
 }
 
 // DispatchStart renews a cached start refusal only after proof of non-delivery.
@@ -27,35 +39,35 @@ type DispatchState struct {
 // another lease, even if the node has since changed epochs.
 func (d DispatchState) DispatchStart(started time.Time, legacyReplay bool, renew func() error,
 	start func() (proto.Session, error), save func(DispatchState) error, lang func() i18n.Lang) (proto.Session, error) {
-	if d.RenewStart {
+	if d.renewStart {
 		if err := renew(); err != nil {
 			return proto.Session{}, RetryPreparation(err, started)
 		}
-		d.RenewStart = false
+		d.renewStart = false
 		if err := save(d); err != nil {
 			return proto.Session{}, err
 		}
 	} else if legacyReplay {
-		return proto.Session{}, ErrUnconfirmed
+		return proto.Session{}, Unconfirmed{}
 	}
 	sess, err := start()
 	if err == nil {
 		if sess.SessionID == "" {
-			return sess, ErrUnconfirmed
+			return sess, Unconfirmed{}
 		}
 		return sess, nil
 	}
 	switch apierr.ClassifyDeliveryError(err) {
 	case apierr.DeliveryNotReachedTransient:
 		if time.Since(started) < admissionWait {
-			d.RenewStart = true
+			d.renewStart = true
 			if saveErr := save(d); saveErr != nil {
 				return sess, saveErr
 			}
 			return sess, NewRetry(err)
 		}
 	case apierr.DeliveryInDoubt:
-		return sess, fmt.Errorf("%w: %w", ErrUnconfirmed, err)
+		return sess, fmt.Errorf("%w: %w", Unconfirmed{}, err)
 	}
 	return sess, fmt.Errorf("%s%w", i18n.T(lang(), "assistant-channels_plugin.not_started"), err)
 }
@@ -66,9 +78,9 @@ func (d DispatchState) DispatchStart(started time.Time, legacyReplay bool, renew
 func (d DispatchState) DispatchSend(run channel.Run, send func() error, save func(DispatchState) error,
 	seen func(proto.SessionEchoParams) bool) error {
 	if len(run.MsgIDs) == 0 || run.MsgIDs[0] == "" {
-		return ErrUnconfirmed
+		return Unconfirmed{}
 	}
-	if d.CheckSince.IsZero() {
+	if d.checkSince.IsZero() {
 		err := send()
 		if err == nil {
 			return nil
@@ -80,7 +92,7 @@ func (d DispatchState) DispatchSend(run channel.Run, send func() error, save fun
 			}
 			return err
 		case apierr.DeliveryInDoubt:
-			d.CheckSince = time.Now().UTC()
+			d.checkSince = time.Now().UTC()
 			if err := save(d); err != nil {
 				return err
 			}
@@ -91,10 +103,10 @@ func (d DispatchState) DispatchSend(run channel.Run, send func() error, save fun
 	if seen(proto.SessionEchoParams{SessionID: wireids.SessionID(run.SessionID), ClientMsgID: wireids.ClientMsgID(run.MsgIDs[0])}) {
 		return nil
 	}
-	if time.Since(d.CheckSince) < 3*time.Minute {
-		return NewRetry(ErrUnconfirmed)
+	if time.Since(d.checkSince) < 3*time.Minute {
+		return NewRetry(Unconfirmed{})
 	}
-	return ErrUnconfirmed
+	return Unconfirmed{}
 }
 
 // RetryPreparation covers target resolution and lease acquisition before a write.

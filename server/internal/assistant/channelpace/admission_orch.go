@@ -8,7 +8,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 )
 
+// Original retry policy:
 // Delivery backoff bounds mirror the root admission run: a changed binding resets immediately, while any other
+// delivery failure backs off idle from 5s up to 30s.
+// With periodic recovery, a changed binding still resets immediately. Any other
 // delivery failure backs off idle from 5s up to the recovery interval.
 const (
 	deliveryMinBackoff = 5 * time.Second

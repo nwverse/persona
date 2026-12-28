@@ -341,6 +341,7 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 //   - rpc.ErrNotSent: marked only where nothing was written yet (the call's wait for the connection, for the writer or
 //     the reload ending first; the connection closing while the call waited to write);
 //   - rpc.ErrSuspended: refused before the call was registered;
+//   - a hop further on answering machine_offline (it never went out there).
 //   - an offline, reconnecting or restarting node refusing the write before dispatch.
 //
 // Everything Call codes machine_offline (the hub's 503 node_unreachable, delivered "none") is one of these: on this
