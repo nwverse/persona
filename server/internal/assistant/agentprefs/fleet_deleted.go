@@ -1,6 +1,7 @@
 package agentprefs
 
 import (
+	"context"
 	"maps"
 	"time"
 
@@ -98,4 +99,21 @@ func (c *Component) FilterHubDeletedInPlace(machine string, list []proto.Session
 		}
 	}
 	return list[:n]
+}
+
+// AssistantConversation checks one live row or its archive fallback against both deletion ledgers.
+// A failed live read cannot prove absence, so it must never authorize an older archive row.
+func (c *Component) AssistantConversation(ctx context.Context, machine, id string,
+	live func() (proto.Session, bool, error),
+	archive func(context.Context, string, string) (proto.Session, bool, error),
+	deletions func(context.Context, string, []proto.Session, bool) []proto.Session) bool {
+	row, found, err := live()
+	if err == nil && !found {
+		row, found, err = archive(ctx, machine, id)
+	}
+	if err != nil || !found || row.SessionID != id || c.SessionHiddenByHubDeletion(machine, row) {
+		return false
+	}
+	rows := deletions(ctx, machine, []proto.Session{row}, false)
+	return len(rows) == 1 && rows[0].Assistant
 }
