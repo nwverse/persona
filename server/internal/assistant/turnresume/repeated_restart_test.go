@@ -389,3 +389,87 @@ func TestDecisionAnsweredDuringContinuation(t *testing.T) {
 		t.Fatalf("answered decision blocked further work: state=%s sends=%d", h.row().State, h.sends())
 	}
 }
+
+// A turn that stops on a cut-off call still has work to do, whatever it told the owner before that call.
+func TestCutOffCallAfterHandoff(t *testing.T) {
+	const (
+		switched = `{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":{"type":"McpToolCall","id":"review","server":"persona","tool":"task_review","arguments":{"verdict":"rework"},"status":"completed","result":{"content":[{"type":"text","text":"Rework round 2 of 10 is started on the next model candidate. When the agent stops again you get a message to review it again."}],"isError":false}}}}`
+		decision = `{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":{"type":"McpToolCall","id":"decision","server":"persona","tool":"task_review","arguments":{"verdict":"needs_user"},"status":"completed","result":{"content":[{"type":"text","text":"Decision card sent."}],"isError":false}}}}`
+		notified = `{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":{"type":"McpToolCall","id":"notify","server":"persona","tool":"notify_user","arguments":{},"status":"completed","result":{"content":[{"type":"text","text":"Sent"}],"isError":false}}}}`
+		read     = `{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":{"type":"McpToolCall","id":"read","server":"persona","tool":"task_get","arguments":{},"status":"completed","result":{"content":[{"type":"text","text":"ok"}],"isError":false}}}}`
+		progress = `{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking the rest."}]}}`
+		summary  = `{"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"## Current goal\nHandoff summary."}]}}`
+		compact  = `{"type":"compacted","payload":{"message":"Handoff summary.","replacement_history":[]}}`
+		aborted  = `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn","reason":"interrupted"}}`
+		cut      = `{"type":"event_msg","payload":{"type":"item_completed","turn_id":"turn","item":{"type":"CommandExecution","id":"command","command":["sh","-c","make check"],"status":"failed","aggregated_output":"","exit_code":-1,"duration":{"secs":1,"nanos":0}}}}`
+	)
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		sends int
+	}{
+		{"model switch then cut", []string{switched, progress, summary, compact, read, aborted, cut}, 1},
+		{"model switch last", []string{switched}, 1},
+		{"model switch then read", []string{switched, read, aborted}, 1},
+		{"decision then cut", []string{decision, progress, read, aborted, cut}, 1},
+		{"notice then cut", []string{notified, aborted, cut}, 1},
+		{"decision last", []string{decision}, 0},
+		{"decision at interrupt", []string{decision, aborted}, 0},
+		{"notice last", []string{notified}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			meta := &transcript.Meta{Codex: true}
+			at := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+			for i, line := range tc.lines {
+				line = `{"timestamp":"` + at + `",` + line[1:]
+				h.fh.items = append(h.fh.items, transcript.ParseLine(20+i*64, []byte(line), meta)...)
+			}
+			h.fh.execution.StopCause = proto.StopRestart
+			for range 2 {
+				h.comp.Sweep(t.Context(), time.Now())
+			}
+			want := db.TurnDone
+			if tc.sends > 0 {
+				want = db.TurnResuming
+			}
+			if h.sends() != tc.sends || h.fs.claimCalls != tc.sends || h.row().State != want {
+				t.Fatalf("state=%s sends=%d claims=%d, want %s and %d", h.row().State, h.sends(), h.fs.claimCalls, want, tc.sends)
+			}
+		})
+	}
+}
+
+// The end event a restarted node reports late can call the session idle instead of interrupted.
+func TestLateIdleEndAfterCutOffCall(t *testing.T) {
+	for _, cut := range []bool{true, false} {
+		h := newResumeHarness()
+		h.fh.items[1].ToolName = "mcp__persona__notify_user"
+		h.fh.items = append(h.fh.items, proto.Item{ID: "more", Seq: 13, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "more"})
+		want, sends := db.TurnResuming, 1
+		if !cut {
+			h.fh.items = append(h.fh.items, proto.Item{ID: "result", Seq: 14, Role: "user", Kind: proto.KindToolResult, ToolUseID: "more", Text: "ok"})
+			want, sends = db.TurnDone, 0
+		}
+		h.comp.SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1", Status: proto.StatusIdle})
+		h.comp.Sweep(t.Context(), time.Now())
+		if h.row().State != want || h.sends() != sends {
+			t.Fatalf("cut=%v state=%s sends=%d, want %s and %d", cut, h.row().State, h.sends(), want, sends)
+		}
+	}
+}
+
+func TestContinuationCutOffAfterHandoff(t *testing.T) {
+	h := newResumeHarness()
+	h.comp.RecoverOne(t.Context(), h.row())
+	deliveredContinuation(h)
+	h.fh.items = append(h.fh.items,
+		proto.Item{ID: "ask", Seq: 14, Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__notify_user", ToolUseID: "q"},
+		proto.Item{ID: "sent", Seq: 15, Role: "user", Kind: proto.KindToolResult, ToolUseID: "q", Text: "Sent"},
+		proto.Item{ID: "read", Seq: 16, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "more"})
+	h.fh.execution.StopCause = proto.StopRestart
+	h.comp.Sweep(t.Context(), time.Now())
+	if h.sends() != 2 {
+		t.Fatalf("state=%s sends=%d, want a second continuation", h.row().State, h.sends())
+	}
+}

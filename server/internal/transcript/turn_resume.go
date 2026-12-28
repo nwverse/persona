@@ -48,6 +48,7 @@ type TurnResumeBoundary struct {
 	lastItemID              string
 	toolCalls               int
 	dangling                []TurnResumeDanglingCall
+	cutOffSeq               int
 	ownerFailure            string
 	hasFinalAnswer          bool
 	failedAfterAnswer       bool
@@ -115,14 +116,15 @@ func resumeFailureText(text string) string {
 	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "API Error:"))
 }
 
-// OwnerItems is the owner's own segment of items, without its input.
+// OwnerItems is the part of the owner's own segment that can have handed the turn over, without its input.
+// A call that the stop cut off is unfinished work: what the turn told the owner before it does not count.
 func (b TurnResumeBoundary) OwnerItems(items []proto.Item) []proto.Item {
-	return itemsBetween(items, b.ownerSeq, b.lastSeq)
+	return itemsBetween(items, max(b.ownerSeq, b.cutOffSeq-1), b.lastSeq)
 }
 
-// LaterItems is what follows the owner's own segment, the continuation included.
+// LaterItems is the same for what follows the owner's own segment, the continuation included.
 func (b TurnResumeBoundary) LaterItems(items []proto.Item) []proto.Item {
-	return itemsBetween(items, b.lastSeq, math.MaxInt)
+	return itemsBetween(items, max(b.lastSeq, b.cutOffSeq-1), math.MaxInt)
 }
 
 func itemsBetween(items []proto.Item, after, through int) []proto.Item {
@@ -579,11 +581,15 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 	for id, use := range uses {
 		result, ok := results[id]
 		if !ok || result.Seq < use.Seq || unknownToolOutcome(result) {
+			atRestart := ok && interruptedAt > 0 && result.Seq > interruptedAt
 			dangling = append(dangling, TurnResumeDanglingCall{
 				name:      canonicalAutoResumeToolName(use.ToolName),
 				summary:   summarizeToolInput(use.ToolInput),
-				atRestart: ok && interruptedAt > 0 && result.Seq > interruptedAt,
+				atRestart: atRestart,
 			})
+			if !ok || result.Seq < use.Seq || atRestart || cutOffResult(result, cause) {
+				out.cutOffSeq = max(out.cutOffSeq, use.Seq)
+			}
 		}
 	}
 	sort.Slice(dangling, func(i, j int) bool {
@@ -654,6 +660,16 @@ func unknownToolOutcome(result proto.Item) bool {
 	return result.IsError && strings.Contains(o.Tail, claudeCutOff)
 }
 
+// cutOffResult reports that the stop of the turn ended a call whose outcome is unknown. A command that went to the
+// background or ran out of time ended on its own, and one killed by a signal did unless a restart stopped the turn.
+func cutOffResult(result proto.Item, cause proto.StopCause) bool {
+	o := result.Outcome
+	if o == nil || o.Status == proto.OutcomeInterrupted {
+		return true // only the cut-off markers of a runtime say so without an outcome
+	}
+	return cause == proto.StopRestart && o.Status != proto.OutcomeTimedOut && o.Status != proto.OutcomeBackground
+}
+
 // AnsweredSince reports whether the transcript ends its work after since with a finished
 // answer in a turn that Persona did not open itself. It needs no identified input.
 func AnsweredSince(items []proto.Item, since time.Time) bool {
@@ -704,7 +720,9 @@ func awaitingOwnerDecision(items []proto.Item) bool {
 				return true
 			}
 		case "task_review":
-			if taskReviewEscalatedToOwner(*result) || call.taskReviewVerdict == "needs_user" ||
+			// A rework handed to another model stays with the agents, although the timeline keeps it visible.
+			if taskReviewEscalatedToOwner(*result) && !strings.Contains(result.Text, "started on the next model candidate") ||
+				call.taskReviewVerdict == "needs_user" ||
 				call.taskReviewVerdict == "accepted" && call.taskReviewUserCheck {
 				return true
 			}
