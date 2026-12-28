@@ -135,7 +135,7 @@ export struct HorizontalEdgeFadeOverlay {
 @ComponentV2
 export struct EdgeFadeScroller {
   @Param fadeColor: ResourceColor = Colors.grouped;
-  @Param fadeEdgeVp: number = 24;
+  @Param fadeEdgeVp: number = 32;
   @Param identity: string = 'persona.edge_fade_scroller';
   @BuilderParam content: () => void;
   @Local private scrollOffsetX: number = 0;

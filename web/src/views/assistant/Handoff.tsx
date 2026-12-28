@@ -10,22 +10,23 @@ import { collaborationAgentName, isMarked, markId, providerAgent, sessionAgent }
 import { roleMention } from "../../lib/collaboration-role-reads";
 import { useCollaborationRole } from "../../lib/use-collaboration-role";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
-import { field, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
+import { field, isConfirmedInboxAutoForward, isInboxAutoForwardFeed, lockedByBody, sentByPersona, startFailure, type DisplayLine, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { isSettledDispatchedFeed } from "../../lib/dispatched-feed";
 export { isSettledDispatchedFeed, isSettledDispatchedTodo, planTaskTodo } from "../../lib/dispatched-feed";
 import { startFailureCardLine } from "../../lib/start-failure";
-import { interruption, isSupersededFailedStart, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
+import { failedToStart, interruption, isSupersededFailedStart, todoStatus, todoStatusLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
 import { stateOf, when } from "../../lib/format";
-import { stateName, waitName } from "../../lib/state-labels";
+import { stateName, waitName, type StateName } from "../../lib/state-labels";
 import { ensureTodo, taskSessionLookup, useStore, type State } from "../../lib/store";
 import { PHONE, useMedia } from "../../lib/viewport";
 import type { BackgroundFoldCategory } from "../../lib/main-chat-fold";
 import { completedInternalCardReview } from "../../lib/internal-card-review";
 import { inboxForwardFallback } from "../../lib/message-source";
 import type { ChatLine } from "../../lib/turns";
-import type { Session } from "../../lib/types";
+import type { Session, StatusMarkState } from "../../lib/types";
 import { cx, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { rowLoading } from "../../ui/row-loading";
 import { StatusMark } from "../../ui/StatusMark";
 import { ROLE_ACTIVITY_CHIP, ROLE_ACTIVITY_ROW, ROLE_ACTIVITY_SURFACE, RoleActivityContent } from "../chat/CollaborationHeader";
 import { t } from "../../i18n";
@@ -124,6 +125,43 @@ export function lastActive(session: Pick<Session, "activity_at" | "updated_at"> 
   return words ? t("assistant-tasks.handoff_last_active", { when: words }) : undefined;
 }
 
+/** Presentation for a narrow Core Task summary row when its live Agent session is not in memory yet. */
+function narrowPhaseLook(todo: Todo): { mark: StatusMarkState; word: string; wordState: string; tone?: string; since?: string } | undefined {
+  if (todo.phase === undefined) return undefined;
+  if (failedToStart(todo)) {
+    return { mark: "error", word: stateName("failed"), wordState: "failed", tone: "font-medium text-red", since: todo.idle?.since };
+  }
+  switch (todo.phase) {
+    case "working": {
+      if (todo.working?.reason === "starting") return undefined;
+      if (todo.working?.reason === "reviewing") {
+        return { mark: "working", word: todoStatusLabel(todo, "follow_up"), wordState: "working", since: todo.working.since };
+      }
+      if (todo.working?.reason === "background") {
+        return { mark: "working", word: stateName("waiting"), wordState: "working", since: todo.working.since };
+      }
+      return { mark: "working", word: stateName("working"), wordState: "working", since: todo.working?.since };
+    }
+    case "needs_you":
+      return { mark: "needs_you", word: stateName("needs_you"), wordState: "needs_you", tone: "font-medium text-status-needs-ink" };
+    case "pending_review":
+      return { mark: "needs_you", word: todoStatusLabel(todo, "follow_up"), wordState: "needs_you", tone: "font-medium text-status-needs-ink" };
+    case "waiting":
+      return { mark: "idle", word: todoStatusLabel(todo, todoStatus(todo)), wordState: "waiting" };
+    case "idle": {
+      const r = todo.idle?.reason;
+      if (!r || r === "not_started") return undefined;
+      if (r === "queued") return { mark: "idle", word: stateName("queued"), wordState: "queued", since: todo.idle?.since };
+      if (r === "start_failed") return { mark: "error", word: stateName("failed"), wordState: "error", tone: "font-medium text-red", since: todo.idle?.since };
+      const st = todoStatus(todo);
+      const stateKey: StateName = st === "unread" ? "unread" : r === "computer_offline" ? "offline" : "idle";
+      return { mark: st === "unread" ? "unread" : r === "computer_offline" ? "offline" : "idle", word: stateName(stateKey), wordState: stateKey, since: todo.idle?.since };
+    }
+    default:
+      return undefined;
+  }
+}
+
 /** `row`: one row of a hand-off group's card (HandoffGroup.tsx), no card of its own, its open arrow on hover. */
 export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; row?: boolean; carriedOver?: boolean }) {
   const { mid, sid, todo, failure, wake } = handoff;
@@ -189,8 +227,9 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   // a turn the model service cut off, while the task is open: the card says so with why (the row in Needs you continues it)
   const cut = !closed ? interruption(session) : undefined;
   const phone = useMedia(PHONE);
-  const fallbackAt = (session || closed || linkedAgent?.released_at)
-    ? [todoItem?.done_at, linkedAgent?.released_at, todoItem?.updated_at, linkedAgent?.linked_at]
+  const narrowPhase = !session && todoItem ? narrowPhaseLook(todoItem) : undefined;
+  const fallbackAt = (session || closed || linkedAgent?.released_at || narrowPhase)
+    ? [todoItem?.done_at, linkedAgent?.released_at, narrowPhase?.since, todoItem?.updated_at, linkedAgent?.linked_at]
       .find((ts): ts is string => Boolean(ts && Number.isFinite(Date.parse(ts))))
     : undefined;
   const active = lastActive(session, Date.now(), phone) ?? (fallbackAt ? lastActive({ updated_at: fallbackAt }, Date.now(), phone) : undefined);
@@ -228,6 +267,12 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
       wordState = state;
       if (state === "needs_you") wordTone = "font-medium text-status-needs-ink";
       sub = <span className="min-w-0 truncate">{time}</span>;
+    } else if (narrowPhase) {
+      mark = <StatusMark state={narrowPhase.mark} size="sm" label={false} />;
+      word = narrowPhase.word;
+      wordState = narrowPhase.wordState;
+      if (narrowPhase.tone) wordTone = narrowPhase.tone;
+      sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
     } else {
       // linked, its session not in yet: the state column says what the "Started" chip used to (D1, "Starting")
       word = t("assistant-tasks.starting_agent");
@@ -250,8 +295,24 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     word = stateName("failed");
     wordTone = "font-medium text-red";
     sub = <span data-handoff-failure className="min-w-0 break-words text-red">{startFailureCardLine(failure, interactive)}</span>;
+  } else if (todoItem && failedToStart(todoItem)) {
+    mark = errorMark;
+    word = stateName("failed");
+    wordState = "failed";
+    wordTone = "font-medium text-red";
+    sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
   } else if (handoff.ended) {
-    sub = <span className="min-w-0 truncate text-ink-3">{todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone")}</span>;
+    // Narrow Core task summaries omit `agents`; a closed summary row without an attached agent in memory must not claim
+    // "Closed before an Agent started" when the task completed normally — show its closed outcome instead.
+    if (todoItem && todoItem.phase !== undefined && todoItem.agents === undefined) {
+      mark = doneMark;
+      word = todoStatusLabel(todoItem, "done");
+      wordState = "done";
+      finished = true;
+      sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
+    } else {
+      sub = <span className="min-w-0 truncate text-ink-3">{todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone")}</span>;
+    }
   } else if (handoff.checking) {
     // its own read is on the way: no claim yet
   } else if (handoff.waitingPrerequisites) {
@@ -269,6 +330,12 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     word = queued ? stateName("queued") : undefined;
     wordState = queued ? "queued" : undefined;
     sub = placement ? <span className="min-w-0 break-words">{placement}</span> : null;
+  } else if (narrowPhase) {
+    mark = <StatusMark state={narrowPhase.mark} size="sm" label={false} />;
+    word = narrowPhase.word;
+    wordState = narrowPhase.wordState;
+    if (narrowPhase.tone) wordTone = narrowPhase.tone;
+    sub = active ? <span className="min-w-0 truncate">{active}</span> : null;
   } else {
     word = reason === "rest" ? stateName("not_started") : t("assistant-tasks.starting_agent");
     wordState = reason === "rest" ? "not_started" : "starting";
@@ -369,14 +436,22 @@ export interface GroupAssistantOptions {
    *  dividers (`sectionKind === "auto"`) into inline background fold groups. True only when inline background folding
    *  is active; false in Leader legacy / Full log or when folding is off. */
   coalesceBackground?: boolean;
+  /** Feed cards the layout puts in the background group and the hub says may move (`TimelineReadPolicy.inside`).
+   *  When the unified timeline is adopted, this set decides `lockedByBody` cards and automated routed receipts that
+   *  carry a verdict. Cards without a verdict keep the source rules; task/plan cards always keep their live-state
+   *  rule (`isSettledDispatchedDisplay`) and never use this set. */
+  insideFeedIds?: ReadonlySet<string>;
+  /** Ids of feed cards carrying a server timeline verdict (their `timeline` metadata is present); undefined when the
+   *  unified timeline is not adopted or its policy is not ready. */
+  timelineVerdictIds?: ReadonlySet<string>;
   /** Live plans map for checking whether a `plan` feed item is already settled (no open Start card / deferred task). */
   plans?: Readonly<Record<string, TaskPlan>>;
   /** Live to-do rows used to verify a dispatched task/plan's real-time terminal settlement. Without them a dispatched
    *  strip cannot be proven settled and stays fail-visible (#36137). */
   todos?: readonly Todo[];
-  /** Ids anchoring a failed outbox bubble before them (`outbox.placeFailed` `before` keys). A fold run must not extend
-   *  across such an anchor, or the bubble is rendered before an earlier member and time order breaks. Applied to every
-   *  fold kind, not just reviews. */
+  /** Ids anchoring a failed bubble before them (`outbox.placeFailed` / `outbox.placeUndelivered` `before` keys). A
+   *  fold run must not extend across such an anchor, or the bubble is rendered before an earlier member and time order
+   *  breaks. Applied to every fold kind, not just reviews. */
   failedAnchorIds?: ReadonlySet<string>;
   /** Review segment ids that are fail-visible or unconfirmed after the projection cleared their marker (emptyResponse /
    *  cut) or sit next to an error line. They stay standalone with their retry/error affordances. */
@@ -424,8 +499,32 @@ export function isAutomatedBackgroundFeed(item: FeedItem): boolean {
   return true;
 }
 
-const isAutomatedFeedDisplay = (d: DisplayLine): d is Extract<DisplayLine, { kind: "feed" }> =>
-  d.kind === "feed" && isAutomatedBackgroundFeed(d.item);
+/** Whether a feed card may join a background group under the adopted unified timeline. Only body-locked cards and
+ *  automated routed receipts take the verdict path: their lock follows the server verdict. Task and plan cards keep
+ *  their live-state rule (see `isSettledDispatchedDisplay`). A verdict-bearing card joins only when the verdict puts
+ *  it inside; cards without a verdict keep the source-based rules. */
+function isVerdictedFeedDisplay(
+  d: DisplayLine,
+  opts: GroupAssistantOptions,
+): d is Extract<DisplayLine, { kind: "feed" }> {
+  if (d.kind !== "feed" || opts.timelineVerdictIds === undefined) return false;
+  const verdict = opts.timelineVerdictIds.has(d.item.id);
+  if (!verdict) return false;
+  const verdictEligible = lockedByBody(d.item) || d.item.kind === "routed";
+  if (!verdictEligible) return false;
+  return opts.insideFeedIds?.has(d.item.id) === true;
+}
+
+/** A card still missing its verdict keeps the source-based rules; a verdict-bearing eligible card follows only the hub. */
+function isSourceCoalescedFeedDisplay(
+  d: DisplayLine,
+  opts: GroupAssistantOptions,
+): d is Extract<DisplayLine, { kind: "feed" }> {
+  if (d.kind !== "feed") return false;
+  if (opts.timelineVerdictIds?.has(d.item.id) === true
+    && (lockedByBody(d.item) || d.item.kind === "routed")) return false;
+  return isAutomatedBackgroundFeed(d.item) || isInsideFeedDisplay(d, opts);
+}
 
 const isSettledDispatchedDisplay = (
   d: DisplayLine,
@@ -433,6 +532,9 @@ const isSettledDispatchedDisplay = (
   todos?: readonly Todo[],
 ): d is Extract<DisplayLine, { kind: "feed" }> =>
   d.kind === "feed" && isSettledDispatchedFeed(d.item, plans, todos);
+
+const isInsideFeedDisplay = (d: DisplayLine, opts: GroupAssistantOptions): d is Extract<DisplayLine, { kind: "feed" }> =>
+  d.kind === "feed" && lockedByBody(d.item) && opts.insideFeedIds?.has(d.item.id) === true;
 
 const isAutoRolloverDisplay = (d: DisplayLine): d is AutoSectionDisplayLine =>
   d.kind === "auto_section" && d.sectionKind === "auto";
@@ -463,7 +565,11 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
     isBackgroundFoldRound(d)
     || isServerBackgroundFold(d)
     || isInternalReviewDisplay(d, opts)
-    || (opts.coalesceBackground === true && (isAutomatedFeedDisplay(d) || isAutoRolloverDisplay(d)));
+    || (opts.coalesceBackground === true && (
+      isSourceCoalescedFeedDisplay(d, opts)
+      || isVerdictedFeedDisplay(d, opts)
+      || isAutoRolloverDisplay(d)
+    ));
   const skipDays = (from: number) => {
     let k = from, lastDay: DisplayLine | undefined;
     while (k < lines.length && lines[k]!.kind === "day") lastDay = lines[k++]!;
@@ -482,6 +588,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
       let reviewCount = 0;
       let feedCount = 0;
       let sectionCount = 0;
+      let insideCount = 0;
       let allInboxForward = true;
       const addEntry = (d: DisplayLine) => {
         if (isBackgroundFoldRound(d)) {
@@ -499,9 +606,10 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
           groupLines.push(d.line);
           reviewCount++;
           allInboxForward = false;
-        } else if (isAutomatedFeedDisplay(d)) {
+        } else if (isSourceCoalescedFeedDisplay(d, opts) || isVerdictedFeedDisplay(d, opts)) {
           entries.push(d);
           feedCount++;
+          if (!isAutomatedBackgroundFeed(d.item)) insideCount++;
           if (!isInboxAutoForward(d.item)) allInboxForward = false;
         } else if (opts.coalesceBackground === true && isSettledDispatchedDisplay(d, opts.plans, opts.todos)) {
           entries.push(d);
@@ -529,7 +637,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
         j = k + 1;
       }
       const pureSameDayInboxForward = allInboxForward && !bridgedDay && bgCount === 0 && serverFoldCount === 0 && reviewCount === 0 && sectionCount === 0;
-      const singletonReview = !(bgCount > 0 || serverFoldCount > 0 || reviewCount >= 2
+      const singletonReview = !(bgCount > 0 || insideCount > 0 || serverFoldCount > 0 || reviewCount >= 2
         || (reviewCount > 0 && (feedCount > 0 || sectionCount > 0))
         || (feedCount >= 2 && !pureSameDayInboxForward));
       if (!singletonReview) {
@@ -587,7 +695,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
 
 export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedItem[]; renderOther?: (item: FeedItem) => React.ReactNode }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyHandoffFeedRunImpl items={items} renderOther={renderOther} />
     </Suspense>
   );
@@ -595,7 +703,7 @@ export function HandoffFeedRun({ items, renderOther }: { items: readonly FeedIte
 
 export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyInboxForwardGroup items={items} groupKey={items[0]?.id} />
     </Suspense>
   );
@@ -603,7 +711,7 @@ export function InboxForwardFeedRun({ items }: { items: readonly FeedItem[] }) {
 
 export function InboxForwardFeedLine({ item, title, onOpenTask }: { item: FeedItem; title: string; onOpenTask?: () => void }) {
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={rowLoading}>
       <LazyInboxForwardLine item={item} title={title} onOpenTask={onOpenTask} />
     </Suspense>
   );

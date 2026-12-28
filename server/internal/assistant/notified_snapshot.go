@@ -54,40 +54,9 @@ func (s *Service) notifiedView(ctx context.Context) ([]assistantwire.Notificatio
 	if v, ok := s.notifyLog().View(); ok {
 		return v, true
 	}
-	done := s.warmNotifications()
-	select {
-	case <-done:
-	case <-time.After(notifiedColdWait):
-	case <-ctx.Done():
-	}
-	return s.notifyLog().View()
-}
-
-// warmNotifications reads the log into memory in the background (once at a time) and returns a channel closed when
-// that read is over, whether it worked or not (a failed read is tried again by the next message).
-func (s *Service) warmNotifications() <-chan struct{} {
-	s.notifs.warmMu.Lock()
-	defer s.notifs.warmMu.Unlock()
-	if ch := s.notifs.warmCh; ch != nil {
-		return ch
-	}
-	ch := make(chan struct{})
-	s.notifs.warmCh = ch
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		s.notifs.mu.Lock()
-		err := s.notifyLog().LoadLocked(ctx)
-		s.notifs.mu.Unlock()
-		if err != nil {
-			s.logf("assistant: read notifications for the snapshot: %v", err)
-		}
-		s.notifs.warmMu.Lock()
-		s.notifs.warmCh = nil
-		s.notifs.warmMu.Unlock()
-		close(ch)
-	}()
-	return ch
+	warmCtx, cancel := context.WithTimeout(ctx, notifiedColdWait)
+	defer cancel()
+	return s.notifyLog().Warm(warmCtx)
 }
 
 // snapshotNotified is the notifications the snapshot lists at now (oldest first, at most notifiedSnapshotMax of the

@@ -137,7 +137,7 @@ func cycleModes(t *testing.T, f *fakeHerdr, pane, from string) {
 	}
 	f.setScreen(pane, screens[order[at]])
 	f.after(func(c herdrCall) {
-		if !isKeys("shift+tab")(c) || str(c.Params["pane_id"]) != pane {
+		if c.String() != shiftTab(pane) {
 			return
 		}
 		mu.Lock()
@@ -224,11 +224,12 @@ func sameAgyIdleThresholds(n *Node) {
 	})
 }
 
-// agyIdleReadyNow is agyIdleReady with the thresholds the node holds row's session to.
+// agyIdleReadyNow is IdleCompactor.Ready with the thresholds the node holds row's session to.
 func agyIdleReadyNow(n *Node, h *runtimeConn, row proto.Session, now time.Time) (time.Duration, bool) {
-	limits := n.agyIdleLimits(n.agyIdleCompactionPolicy(), row.SessionID, false)
-	match := n.agyIdleReady(h, row, limits, now, true)
-	return match.idleFor, match.threshold != 0
+	host := agyIdleHost{n}
+	limits := n.agyIdle.Limits(host, n.agyIdleCompactionPolicy(), row.SessionID, false)
+	match := n.agyIdle.Ready(host, idleCompactHostOf(h), row, limits, now, true)
+	return match.IdleFor(), match.Threshold() != 0
 }
 
 func pushAgyRow(t *testing.T, n *Node, host *fakeRuntime, rows ...proto.Session) {
@@ -247,9 +248,7 @@ func pushAgyRow(t *testing.T, n *Node, host *fakeRuntime, rows ...proto.Session)
 
 func setAgyIdleClock(n *Node, start time.Time) *testAgyClock {
 	c := &testAgyClock{now: start}
-	n.agyIdleMu.Lock()
-	n.agyIdleClock = c.get
-	n.agyIdleMu.Unlock()
+	n.agyIdle.SetClock(c.get)
 	return c
 }
 
@@ -510,16 +509,11 @@ func agyAgentRow(status, pane, tab, ws, cwd, conv string) map[string]any {
 // withAgyLauncher registers agy in the shell launcher cache alongside any extra launchers.
 func withAgyLauncher(t *testing.T) {
 	t.Helper()
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
 	launcherCache.at = time.Now()
-	launcherCache.list = append(append([]proto.Launcher(nil), oldList...), proto.Launcher{Name: agyAgent, Agent: agyAgent})
+	launcherCache.list = append(append([]proto.Launcher(nil), launcherCache.list...), proto.Launcher{Name: agyAgent, Agent: agyAgent})
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
 }
 
 // agyComesUp plays Antigravity CLI in pane w1:p1 when HERDR_AGENT=agy is typed into the shell.
@@ -575,15 +569,10 @@ func checkClearRollback(t *testing.T, n *Node, f *fakeHerdr, id string) {
 
 func cacheAgyUsageLaunchers(t *testing.T, launchers []proto.Launcher, scripts map[string]string, at time.Time) {
 	t.Helper()
+	saveAndRestoreNodeLauncherState(t)
 	launcherCache.Lock()
-	oldList, oldAt, oldScripts := launcherCache.list, launcherCache.at, launcherCache.scripts
 	launcherCache.list, launcherCache.at, launcherCache.scripts = launchers, at, scripts
 	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.at, launcherCache.scripts = oldList, oldAt, oldScripts
-		launcherCache.Unlock()
-	})
 }
 
 // agyCompanionTestDir is a short data directory for the companions of one test, whose runners it reclaims at the end.

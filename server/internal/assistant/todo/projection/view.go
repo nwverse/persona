@@ -81,6 +81,12 @@ func boardSectionForLegacy(p placement) string {
 
 // place is used when rendering a related row without its next change.
 func (r *reading) place() placement {
+	p := r.placeRow()
+	p.CloseGuard = closeGuard(r.f)
+	return p
+}
+
+func (r *reading) placeRow() placement {
 	if wait := r.f.StartWait; wait != nil && !r.f.closed() {
 		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked)
 		p.wait, p.Since, p.boardSection = copyWait(*wait), wait.Since, "waiting"
@@ -304,10 +310,16 @@ func ReviewCancelApplies(reviewAt time.Time, reopenedAt *time.Time) bool {
 	return reopenedAt == nil || !reviewAt.Before(*reopenedAt)
 }
 
-// cancelNote is why the to-do was cancelled: for direct cancellations its own cancelled_reason, else the first line
-// of the current cancelling review's note, falling back to cancelled_reason.
+// DirectCancelOverride reports whether a stored cancellation's done_reason came from a non-review cancellation
+// (such as direct HTTP cancel or merge) rather than task_review, which stores an empty reason or a prefixed one.
+func DirectCancelOverride(doneBy, doneReason string) bool {
+	return doneBy == doneByCancelled && doneReason != "" && !strings.HasPrefix(doneReason, "取消：") // i18n-ignore: matches task_review's stored done_reason prefix
+}
+
+// cancelNote is why the to-do was cancelled: for explicit direct cancellations its own cancelled_reason, else the first
+// line of the current cancelling review's note, falling back to cancelled_reason.
 func cancelNote(f *Facts) string {
-	if f.DoneBy == doneByCancelled || f.DirectCancel {
+	if f.DirectCancel || DirectCancelOverride(f.DoneBy, f.CancelledReason) {
 		return firstLine(f.CancelledReason)
 	}
 	if v := f.Supervision; v != nil {
@@ -324,7 +336,7 @@ func cancelNote(f *Facts) string {
 			}
 		}
 	}
-	return f.CancelledReason
+	return firstLine(f.CancelledReason)
 }
 
 // ---- row 1: a failed start ----
@@ -462,8 +474,8 @@ func (r *reading) stoppedUnfinished() (placement, bool) {
 // runAsk is run rn's ask, at home in its session, its id following the moment the session came to wait: what its
 // pending card asks (cardKind), with the card's id to answer it by, safe to answer in place only when a notification
 // may answer it too (proto.Interaction.OneTapQuestion: one question with options, no fields, not a Just me turn's or a
-// health conversation's, and its asker did not say going ahead cannot be undone); a question, open, while the hub
-// holds no card for it (the session list says that it waits, not on what).
+// health conversation's, and its asker did not say going ahead cannot be undone). A run that
+// waits in its terminal (waitsInTerminal) says so: nothing here can answer it. Any other run with no card is a question.
 func runAsk(rn run) assistantwire.OwnerAsk {
 	text := rn.s.Asks
 	if text == "" {
@@ -476,6 +488,9 @@ func runAsk(rn run) assistantwire.OwnerAsk {
 	}
 	a.Run.Title = rn.title()
 	risk := assistantwire.OwnerAskRiskOpen
+	if rn.waitsInTerminal() {
+		a.Kind = assistantwire.OwnerAskKindTerminal
+	}
 	if c := rn.card; c != nil {
 		a.Kind, a.Interaction = cardKind(c), wireids.InteractionID(c.ID)
 		if _, ok := c.OneTapQuestion(); ok {
@@ -694,8 +709,9 @@ func (r *reading) ownerDecides() (placement, bool) {
 
 // ---- row 4: it can wait ----
 
-// canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
-// A run awaiting a plain-text reply stays in the uncounted fold.
+// canWait keeps deferred owner decisions visible at the foot of Needs you, with their urgency marker intact,
+// while the count leaves them out until the briefing hold ends or its SLA elapses. A run awaiting a plain-text
+// reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
 	if r.liveWork() {
 		return placement{}, false
@@ -1254,6 +1270,7 @@ func moments(f *Facts, now time.Time) []time.Time {
 		add(u.Add(inactiveAfter))
 	}
 	add(f.DecisionLaterUntil)
+	add(DecisionFreshnessNextChange(f, now))
 	if sv := f.Supervision; sv != nil && sv.Parked != nil {
 		add(sv.Parked.FollowUpAt)
 	}

@@ -15,6 +15,7 @@ let mainScreen = false;
 // strings arrive, while bounding the wait for background lazy code if the hub never answers.
 const REST_CATALOG_MAX_WAIT_MS = 10_000;
 let releaseRest: (() => void) | undefined;
+let askedByInput = false;
 
 export function isMainConversationAddress(): boolean {
   const { pathname, hash } = window.location;
@@ -35,9 +36,18 @@ export function deferMainRestCatalog(): Promise<void> | undefined {
       resolve();
     };
     // Capture intent even if an overlay stops the event from bubbling.
-    window.addEventListener("pointerdown", openRestCatalogGate, options);
-    window.addEventListener("keydown", openRestCatalogGate, options);
+    const byInput = () => {
+      askedByInput = true;
+      openRestCatalogGate();
+    };
+    window.addEventListener("pointerdown", byInput, options);
+    window.addEventListener("keydown", byInput, options);
   });
+}
+
+/** Whether a press or a key opened the gate, so somebody may be waiting for what comes through it. */
+export function restCatalogAskedByInput(): boolean {
+  return askedByInput;
 }
 
 export function openRestCatalogGate(): void {
@@ -91,4 +101,21 @@ function releaseSidebar(): void {
 export function openFirstScreenGateForRoute(route: Route): void {
   if (route.name !== "persona" || route.sid) openFirstScreenGate();
   else mainScreen = true;
+}
+
+/** On the main screen, let the socket advertise the task contract before
+ * choosing a transport. A late hello must still reconcile a speculative read. */
+export function startupSidebarRead(current: () => boolean, read: () => Promise<void>) {
+  let greeted = false;
+  let started: Promise<void> | undefined;
+  const ready = afterFirstMessages();
+  void ready.then(() => {
+    if (!greeted && current()) started = read().catch(() => {});
+  });
+  return async () => {
+    greeted = true;
+    await ready;
+    if (started) await started;
+    if (current()) await read();
+  };
 }

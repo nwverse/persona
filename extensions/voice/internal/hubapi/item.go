@@ -14,9 +14,9 @@ const (
 	KindNotice     = "notice"
 	KindImage      = "image"
 	KindRecap      = "recap" // Claude Code's "while you were away" summary
-	// KindVisualization is a Codex visualize reference: a self-contained HTML fragment on the node's disk that the
-	// Codex client draws inline. The item carries the node-side path, never the bytes; clients fetch them through the
-	// session visualization route.
+	// KindVisualization is an HTML page the agent shows in its reply (Codex's visualize plugin, ::persona-visual, an Orca
+	// chat's inline visual). The item names the page, never carries it; clients fetch it through the session
+	// visualization route.
 	KindVisualization = "visualization"
 	// KindFold stands for a run of the agent's work left out of a page (Item.Fold); only for callers that ask
 	// (fold_work).
@@ -54,6 +54,9 @@ type FoldTaskSnapshot struct {
 
 // Item is one content block of a Claude Code transcript.
 type Item struct {
+	// Stored identifies an incomplete durable copy. Its source can be requested from
+	// the existing full-item/image routes; availability still depends on the runtime.
+	Stored    *StoredItem     `json:"stored,omitempty"`
 	ID        string          `json:"id"`
 	Seq       int             `json:"seq"`
 	TS        time.Time       `json:"ts,omitzero"`
@@ -87,6 +90,10 @@ type Item struct {
 	TurnDuration *TurnDuration `json:"turn_duration,omitempty"`
 	// Compact: this notice is where the context was compacted (Claude Code's compact_boundary).
 	Compact *Compact `json:"compact,omitempty"`
+	// CodexHeartbeatQuiet: the turn ended with nothing to say, and Text is the node's, not model-written prose: a Codex
+	// heartbeat's DONT_NOTIFY envelope, or a reply that was only Orca's NO_REPLY (#41190). No reader takes it for an
+	// answer. It travels from the node to the hub so the hub can localize Text without guessing from its wording.
+	CodexHeartbeatQuiet bool `json:"codex_heartbeat_quiet,omitempty"`
 	// Model is the model that wrote this assistant item as the transcript records it: Claude Code's message.model
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
@@ -105,6 +112,14 @@ type Item struct {
 	// nodes. A chat sums a turn's items (folds' Fold.Usage included) into the turn's usage
 	// (docs/protocol/protocol.md "Token usage on items").
 	Usage []TokenUsage `json:"usage,omitempty"`
+}
+
+type StoredItem struct {
+	Complete  bool   `json:"complete"`
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+	History   string `json:"history"`
+	ItemID    string `json:"item_id"`
 }
 
 // TokenUsage is what model requests used, as the transcript records it (#5426): tokens by kind, the way the usage
@@ -142,7 +157,7 @@ const (
 	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
 	SourceNotice        = "notice"         // a notice relayed by Persona
-	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat
+	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat, a run Orca started
 	// SourceMeeting is a batch of a recorded meeting the session attends (docs/assistant/meeting-minutes.md "Feeding
 	// the attending session"): other people's words, never the user's; Title is the meeting's name.
 	SourceMeeting = "meeting"

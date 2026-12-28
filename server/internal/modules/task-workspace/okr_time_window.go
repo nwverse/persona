@@ -43,7 +43,7 @@ func okrStaleAfter(series okrwire.MetricSeries) time.Duration {
 	if series.ExpectedCadence > 0 {
 		return 2 * series.ExpectedCadence
 	}
-	return 0
+	return okrwire.DefaultStaleAfter
 }
 
 // okrApplyFreshness derives the shared freshness and collection states from the latest real observation and the
@@ -53,7 +53,7 @@ func okrApplyFreshness(state *okrwire.SeriesState, authorized bool, now time.Tim
 	switch {
 	case state.LastMeasuredAt.IsZero():
 		state.FreshnessState = okrwire.FreshnessMissing
-	case threshold > 0 && now.Sub(state.LastMeasuredAt) > threshold:
+	case now.Sub(state.LastMeasuredAt) > threshold:
 		state.FreshnessState = okrwire.FreshnessStale
 	default:
 		state.FreshnessState = okrwire.FreshnessFresh
@@ -65,7 +65,7 @@ func okrApplyFreshness(state *okrwire.SeriesState, authorized bool, now time.Tim
 	case state.FreshnessState == okrwire.FreshnessStale:
 		state.CollectionState = okrwire.CollectionOffline
 	case state.LastMeasuredAt.IsZero():
-		if threshold > 0 {
+		if state.Series.StaleAfter > 0 || state.Series.ExpectedCadence > 0 {
 			state.CollectionState = okrwire.CollectionOffline
 		} else {
 			state.CollectionState = okrwire.CollectionUnconfigured

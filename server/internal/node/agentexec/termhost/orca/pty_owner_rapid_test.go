@@ -12,7 +12,7 @@ import (
 // slice with an explicit cycle guard instead of reusing the implementation's
 // 64-iteration loop. It is the independent oracle for the randomized
 // differential below.
-func oraclePtyOwner(tree map[int]PSNode, pid int) int {
+func oraclePtyOwner(tree map[int]psNode, pid int) int {
 	target, ok := tree[pid]
 	if !ok {
 		return 0
@@ -42,7 +42,7 @@ func oraclePtyOwner(tree map[int]PSNode, pid int) int {
 	return 0
 }
 
-func ownerIsAncestor(tree map[int]PSNode, target, owner int) bool {
+func ownerIsAncestor(tree map[int]psNode, target, owner int) bool {
 	cur := target
 	for i := 0; i < 64; i++ {
 		p := tree[cur].ppid
@@ -66,7 +66,7 @@ func TestRapidPtyOwnerDifferential(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		n := rapid.IntRange(1, 24).Draw(t, "nodes")
 		ttyLabels := []string{"", "??", "ttys001", "ttys002", "ttyS0", "pts/0"}
-		tree := make(map[int]PSNode, n)
+		tree := make(map[int]psNode, n)
 		pids := make([]int, 0, n)
 		for i := 0; i < n; i++ {
 			pid := i + 1
@@ -84,7 +84,7 @@ func TestRapidPtyOwnerDifferential(t *testing.T) {
 				ppid = rapid.IntRange(0, n).Draw(t, "anyPidOrZero")
 			}
 			tty := ttyLabels[rapid.IntRange(0, len(ttyLabels)-1).Draw(t, "tty")]
-			tree[pid] = PSNode{ppid: ppid, tty: tty}
+			tree[pid] = psNode{ppid: ppid, tty: tty}
 		}
 		var target int
 		if rapid.Bool().Draw(t, "missingTarget") {
@@ -93,14 +93,14 @@ func TestRapidPtyOwnerDifferential(t *testing.T) {
 			target = pids[rapid.IntRange(0, len(pids)-1).Draw(t, "target")]
 		}
 
-		got := PtyOwner(tree, target)
+		got := ptyOwner(tree, target)
 		want := oraclePtyOwner(tree, target)
 		if got != want {
-			t.Fatalf("PtyOwner(%d) = %d, independent oracle = %d; tree=%v", target, got, want, tree)
+			t.Fatalf("ptyOwner(%d) = %d, independent oracle = %d; tree=%v", target, got, want, tree)
 		}
 		// Determinism: a second evaluation is identical.
-		if again := PtyOwner(tree, target); again != got {
-			t.Fatalf("PtyOwner(%d) nondeterministic: %d then %d", target, got, again)
+		if again := ptyOwner(tree, target); again != got {
+			t.Fatalf("ptyOwner(%d) nondeterministic: %d then %d", target, got, again)
 		}
 		if got != 0 {
 			owner, ok := tree[got]
@@ -120,9 +120,9 @@ func TestRapidPtyOwnerDifferential(t *testing.T) {
 // chainWithDifferentOwner builds target pid 1 on "t0" with a same-terminal
 // ancestor chain. diffDepth is the 1-indexed ancestor whose terminal first
 // differs; ancestors before it stay on "t0".
-func chainWithDifferentOwner(diffDepth int) map[int]PSNode {
+func chainWithDifferentOwner(diffDepth int) map[int]psNode {
 	const maxAncestor = 66
-	tree := map[int]PSNode{1: {ppid: 101, tty: "t0"}}
+	tree := map[int]psNode{1: {ppid: 101, tty: "t0"}}
 	for k := 1; k <= maxAncestor; k++ {
 		pid := 100 + k
 		ppid := 0
@@ -133,7 +133,7 @@ func chainWithDifferentOwner(diffDepth int) map[int]PSNode {
 		if k == diffDepth {
 			tty = "t1"
 		}
-		tree[pid] = PSNode{ppid: ppid, tty: tty}
+		tree[pid] = psNode{ppid: ppid, tty: tty}
 	}
 	return tree
 }
@@ -141,10 +141,10 @@ func chainWithDifferentOwner(diffDepth int) map[int]PSNode {
 // TestPtyOwnerDepthBoundary pins the 64-ancestor walk cap: the 64th ancestor is
 // still inspected (and can own the pty), but the 65th is not.
 func TestPtyOwnerDepthBoundary(t *testing.T) {
-	if got := PtyOwner(chainWithDifferentOwner(64), 1); got != 164 {
+	if got := ptyOwner(chainWithDifferentOwner(64), 1); got != 164 {
 		t.Fatalf("64th ancestor on another tty: owner = %d, want 164", got)
 	}
-	if got := PtyOwner(chainWithDifferentOwner(65), 1); got != 0 {
+	if got := ptyOwner(chainWithDifferentOwner(65), 1); got != 0 {
 		t.Fatalf("65th ancestor is beyond the 64-step cap: owner = %d, want 0", got)
 	}
 }

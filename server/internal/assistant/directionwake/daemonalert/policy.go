@@ -112,7 +112,7 @@ func CheckRequest(in assistantwire.DaemonAlertRequest) (assistantwire.DaemonAler
 }
 
 // Authorize applies the allowlist and every destination guard. It is fail-closed: missing facts, an unknown Space
-// lookup, a missing session or an inactive/non-direction record all reject.
+// lookup, a missing session or an ordinary target without a matching source grant all reject.
 func Authorize(a assistantwire.DaemonAlertObservation, mainID wireids.ConversationID, allowed []string, t assistantwire.DaemonAlertTarget) *assistantwire.DaemonAlertRejection {
 	id := a.ConversationID.String()
 	if id == "main" || (mainID != "" && id == mainID.String()) {
@@ -125,7 +125,7 @@ func Authorize(a assistantwire.DaemonAlertObservation, mainID wireids.Conversati
 		return failed("target_not_found", "active conversation not found")
 	}
 	if !t.Assistant || t.Pane || t.Deleted || t.Archived {
-		return failed("target_not_eligible", "conversation is not an active assistant direction")
+		return failed("target_not_eligible", "conversation is not an active assistant conversation")
 	}
 	if t.Guest || t.Background || t.Room || t.Aside || t.Outside || t.PlaceholderInactive {
 		return failed("target_not_eligible", "conversation kind cannot receive daemon alerts")
@@ -133,8 +133,9 @@ func Authorize(a assistantwire.DaemonAlertObservation, mainID wireids.Conversati
 	if !t.SpaceKnown || t.Space {
 		return failed("target_not_eligible", "Space conversations cannot receive daemon alerts")
 	}
-	if !t.DirectionSupervisor {
-		return failed("target_not_eligible", "target is not an active direction supervisor")
+	// A source label is caller-supplied. Only the owner-only local route authenticates the caller.
+	if !t.DirectionSupervisor && !Whitelisted(id+"@"+a.Source, allowed) {
+		return failed("target_not_eligible", "ordinary conversation requires an explicit source grant")
 	}
 	return nil
 }
@@ -188,7 +189,11 @@ func CheckTargets(in []string) ([]string, error) { return checkedTargets(in) }
 
 func checkedTargets(in []string) ([]string, error) {
 	out := NormalizeTargets(in)
-	for _, id := range out {
+	for _, entry := range out {
+		id, source, scoped := strings.Cut(entry, "@")
+		if scoped && (len(source) > SourceMost || !conversationIDRe.MatchString(source)) {
+			return nil, fmt.Errorf("invalid daemon alert source %q", source)
+		}
 		if !conversationIDRe.MatchString(id) {
 			return nil, fmt.Errorf("invalid conversation id %q", id)
 		}

@@ -115,6 +115,9 @@ export interface SettingsV2AssistantSnapshot {
   main_supervises_own_tasks?: boolean;
   agent_tasks?: boolean;
   orchestration_policy?: string;
+  permission_tier?: string;
+  permission_tier_explicit?: boolean;
+  permission_tiers?: string[];
   default_permission_mode?: string;
   meeting_attendance_default?: string;
   visual_answers_density?: string;
@@ -201,7 +204,7 @@ function categoryMultilingualTerms(id: SettingsV2CategoryId): string[] {
     case 'automation': return ['automation', '自动化', '自動化', 'schedules', 'routines', '定时任务', 'triage', 'watches', 'follow-up', 'orchestration', 'autonomous', '自主', 'done close', 'idle close', 'inbox automation', 'command source', 'run-script', 'zero-token', 'unread quiet', '已完成自动关闭', '空闲关闭', '收件箱自动化', '命令源', '脚本自动化', '未读折叠', '完了後停止', 'コマンドソース', 'スクリプト自動化', '未読折りたたみ'];
     case 'safety': return ['safety', 'permissions', '安全', '权限', '権限', 'approval', 'privacy', '隐私', 'ledger', 'authorizations'];
     case 'models': return ['models', '模型', 'モデル', 'launchers', 'providers', '启动器', 'ランチャー'];
-    case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli'];
+    case 'agents': return ['agents', 'agent', 'エージェント', 'claude', 'codex', 'agy', 'antigravity', 'folders', 'cli', 'template', 'templates', 'agent console', '模板', '控制台', 'テンプレート', 'コンソール'];
     case 'repositories': return ['repositories', 'repo', 'repos', 'git', 'github', 'gitlab', '代码库', '仓库', 'リポジトリ'];
     case 'skills': return ['skills', 'skill', 'cli', 'shared', 'saved prompts', '技能', '提示词', 'スキル', 'プロンプト'];
     case 'integrations': return ['integrations', '集成', '連携', 'channels', 'connectors', 'inbox sources', 'extensions', '频道', '连接器'];
@@ -308,6 +311,8 @@ const ENTRIES: SettingsV2EntryMeta[] = [
     searchTerms: ['codex', 'openai', 'cli'] },
   { id: 'phone_agy_config', category: 'agents', titleKey: 'phone_agy_config', assistantScoped: true, requiresPairedHub: true,
     searchTerms: ['agy', 'antigravity', 'cli'] },
+  { id: 'phone_agent_templates', category: 'agents', titleKey: 'native_templates_title', assistantScoped: false, requiresPairedHub: true,
+    searchTerms: ['template', 'templates', 'agent console', 'default', 'plain', 'short', '模板', '控制台', '精简', 'テンプレート', 'コンソール'] },
 
   // Capabilities > Repositories
   { id: 'repositories', category: 'repositories', titleKey: 'repos_title', assistantScoped: true, requiresPairedHub: true, routePage: 'v2_category:repositories',
@@ -380,6 +385,19 @@ function readRecordString(raw: Record<string, Object>, key: string): string | un
   return typeof val === 'string' ? val : undefined;
 }
 
+function readRecordStringArray(raw: Record<string, Object>, key: string): string[] | undefined {
+  const val = raw[key];
+  if (!Array.isArray(val)) return undefined;
+  const out: string[] = [];
+  for (let i = 0; i < (val as Object[]).length; i += 1) {
+    const item = (val as Object[])[i];
+    if (typeof item === 'string' && item.trim() !== '') {
+      out.push(item.trim());
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /** Converts a raw `/api/v1/assistant` payload record into a typed snapshot. */
 export function assistantSnapshotFromRecord(raw?: Record<string, Object> | null): SettingsV2AssistantSnapshot {
   if (!raw) return {};
@@ -399,6 +417,9 @@ export function assistantSnapshotFromRecord(raw?: Record<string, Object> | null)
     main_supervises_own_tasks: readRecordBool(raw, 'main_supervises_own_tasks'),
     agent_tasks: readRecordBool(raw, 'agent_tasks'),
     orchestration_policy: readRecordString(raw, 'orchestration_policy'),
+    permission_tier: readRecordString(raw, 'permission_tier'),
+    permission_tier_explicit: readRecordBool(raw, 'permission_tier_explicit'),
+    permission_tiers: readRecordStringArray(raw, 'permission_tiers'),
     default_permission_mode: readRecordString(raw, 'default_permission_mode'),
     meeting_attendance_default: readRecordString(raw, 'meeting_attendance_default'),
     visual_answers_density: readRecordString(raw, 'visual_answers_density')
@@ -681,7 +702,8 @@ export function modifiedSettingsV2Categories(
   if (ast.owner_reply_approval === true) {
     result.add('safety');
   }
-  if (ast.default_permission_mode && ast.default_permission_mode !== 'default') {
+  if ((ast.permission_tier && ast.permission_tier !== 'default') ||
+      (ast.default_permission_mode && ast.default_permission_mode !== 'default')) {
     result.add('safety');
   }
   if (ast.meeting_attendance_default && ast.meeting_attendance_default !== 'off') {

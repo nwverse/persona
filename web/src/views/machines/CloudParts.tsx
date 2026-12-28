@@ -3,7 +3,7 @@
 // destructive that says what may be lost and shows the instance's id back), and the list of instances to link.
 // Tokens and atoms only; every word comes from machines-cloud.
 import { t } from "../../i18n";
-import { actionLabel, confirmBody, gateOf, hostKey, hostName, lifecycleNotes, placeLine, primaryAddress, specLine, stateTone, stateWord, type CloudFailure } from "../../lib/cloud-hosts";
+import { actionLabel, confirmBody, gateOf, hostKey, hostName, placeLine, primaryAddress, specLine, stateTone, stateWord, type CloudFailure } from "../../lib/cloud-hosts";
 import type { CloudHost, CloudHostAction, CloudInstance, CloudInstanceState, CloudProviderProblem } from "../../lib/extension-wire";
 import { Button, Dialog, Loading, Pill } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -26,11 +26,10 @@ export function VendorBadge({ vendor, className }: { vendor: string; className?:
   );
 }
 
-/** Address, place and size, then the lifecycle notes: what is known, one line each. */
+/** Address, place and size: what is known, one line each. Its notes are the status tiles' (CloudRecovery.tsx). */
 export function InstanceFacts({ instance }: { instance: CloudInstance }) {
   const address = primaryAddress(instance);
   const facts = [placeLine(instance), specLine(instance.spec), instance.spec?.size].filter(Boolean);
-  const notes = lifecycleNotes(instance.lifecycle);
   return (
     <div className="min-w-0 text-label text-ink-2">
       {address && (
@@ -39,13 +38,6 @@ export function InstanceFacts({ instance }: { instance: CloudInstance }) {
         </p>
       )}
       {facts.length > 0 && <p className="truncate text-ink-3" data-testid="cloud-facts">{facts.join(" · ")}</p>}
-      {instance.state_detail && <p className="break-words text-ink-3">{instance.state_detail}</p>}
-      {notes.map((n) => (
-        <p key={n} className="flex items-start gap-1 text-orange" data-testid="cloud-note">
-          <Icon name="clock" size={12} className="mt-0.5 shrink-0" />
-          <span className="min-w-0">{n}</span>
-        </p>
-      ))}
     </div>
   );
 }

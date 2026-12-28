@@ -19,7 +19,9 @@ import {
   uIPlacementScope,
   type UIPlacementBucket,
 } from "../../../lib/ui-placements-wire";
+import { plainHTTPClipboard } from "../../../test/plain-http-clipboard";
 import { layoutHistoryStore } from "../interface-layout-history";
+import * as transfer from "../interface-layout-transfer";
 import {
   LAYOUT_TRANSFER_MAX_BYTES,
   LAYOUT_TRANSFER_SCHEMA,
@@ -123,7 +125,7 @@ let latestController: WorkbenchController | null = null;
 function ToolbarHarness() {
   const controller = useWorkbenchController();
   latestController = controller;
-  return <WorkbenchToolbar controller={controller} />;
+  return <WorkbenchToolbar controller={controller} onOpenTemplateDiff={() => {}} />;
 }
 
 function DialogHarness({ mode, onClose }: { mode: LayoutTransferMode; onClose: () => void }) {
@@ -175,7 +177,7 @@ afterEach(() => {
 });
 
 describe("WorkbenchToolbar Layout Tools menu & LayoutTransferDialog", () => {
-  it("places Export layout… and Import layout… in the Layout Tools (…) menu below Layout History and above the separator", async () => {
+  it("places Export layout… and Import layout… in the Layout Tools (…) menu below Layout History", async () => {
     act(() => root.render(<ToolbarHarness />));
 
     // Must not add persistent topbar buttons for export/import
@@ -192,11 +194,10 @@ describe("WorkbenchToolbar Layout Tools menu & LayoutTransferDialog", () => {
     const historyIdx = children.findIndex((el) => el.getAttribute("data-testid") === "uil-history-trigger");
     const exportIdx = children.findIndex((el) => el.getAttribute("data-testid") === "uil-export-layout-trigger");
     const importIdx = children.findIndex((el) => el.getAttribute("data-testid") === "uil-import-layout-trigger");
-    const sepIdx = children.findIndex((el) => el.getAttribute("role") === "separator");
     expect(historyIdx).toBeGreaterThan(-1);
     expect(exportIdx).toBe(historyIdx + 1);
     expect(importIdx).toBe(exportIdx + 1);
-    expect(sepIdx).toBe(importIdx + 1);
+    expect(importIdx).toBe(children.length - 1);
 
     // Clicking Export opens the lazy export dialog
     await act(async () => {
@@ -268,6 +269,16 @@ describe("WorkbenchToolbar Layout Tools menu & LayoutTransferDialog", () => {
     expect(copied).not.toContain("mgr-private-99");
     expect(copied).not.toContain("internal-secret-hub");
     expect(copied).not.toContain("privateSavedPrompts");
+
+    const plain = plainHTTPClipboard();
+    try {
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>('[data-testid="uil-export-copy-btn"]')!.click();
+      });
+      expect(plain.copied.map((text) => JSON.parse(text).schema)).toEqual([LAYOUT_TRANSFER_SCHEMA]);
+    } finally {
+      plain.restore();
+    }
 
     act(() => {
       document.querySelector<HTMLButtonElement>('[data-testid="uil-export-download-btn"]')!.click();
@@ -390,5 +401,175 @@ describe("WorkbenchToolbar Layout Tools menu & LayoutTransferDialog", () => {
     expect(document.querySelector<HTMLButtonElement>('[data-testid="uil-import-confirm-btn"]')!.disabled).toBe(true);
     expect(getSidebarPrefs()).toBeDefined();
     expect(getOverviewPrefs()).toBeDefined();
+  });
+
+  it("ignores stale async file reads superseded by pasted input and handles file.text() failures cleanly", async () => {
+    act(() => root.render(<DialogHarness mode="import" onClose={vi.fn()} />));
+
+    const input = document.querySelector<HTMLInputElement>('[data-testid="uil-import-file-input"]')!;
+    let resolveSlowFile!: (text: string) => void;
+    const slowFile = new File(["{}"], "slow.json", { type: "application/json" });
+    Object.defineProperty(slowFile, "text", {
+      value: () => new Promise<string>((resolve) => { resolveSlowFile = resolve; }),
+    });
+
+    const pastedJson = JSON.stringify({
+      schema: LAYOUT_TRANSFER_SCHEMA,
+      version: LAYOUT_TRANSFER_VERSION,
+      exported_at: "2026-12-23T09:00:00.000Z",
+      source_scope: WEB_REGULAR,
+      scopes: {
+        [WEB_REGULAR]: {
+          regions: [{ region_id: HEADER_REGION, entries: [{ id: TASKS_ID, visibility: "pinned" }] }],
+        },
+      },
+    });
+    const slowJson = JSON.stringify({
+      schema: LAYOUT_TRANSFER_SCHEMA,
+      version: LAYOUT_TRANSFER_VERSION,
+      exported_at: "2026-12-23T09:00:00.000Z",
+      source_scope: IOS_COMPACT,
+      scopes: {
+        [IOS_COMPACT]: {
+          regions: [{ region_id: HEADER_REGION, entries: [{ id: FILES_ID, visibility: "pinned" }] }],
+        },
+      },
+    });
+
+    Object.defineProperty(input, "files", { configurable: true, value: [slowFile] });
+    act(() => {
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    // User pastes JSON before slow.json finishes reading.
+    const textarea = document.querySelector<HTMLTextAreaElement>('[data-testid="uil-import-textarea"]')!;
+    act(() => {
+      setTextareaValue(textarea, pastedJson);
+    });
+    expect(document.querySelector('[data-testid="uil-import-source-bar"]')?.textContent).not.toContain("slow.json");
+
+    // Late resolution of slow.json must not clobber the pasted document.
+    await act(async () => {
+      resolveSlowFile(slowJson);
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-testid="uil-import-source-bar"]')?.textContent).not.toContain("slow.json");
+
+    // Reset back to source selector and test a failing file.text() read.
+    act(() => {
+      document.querySelector<HTMLButtonElement>('[data-testid="uil-import-replace-btn"]')!.click();
+    });
+    const freshInput = document.querySelector<HTMLInputElement>('[data-testid="uil-import-file-input"]')!;
+    const brokenFile = new File(["{}"], "broken.json", { type: "application/json" });
+    Object.defineProperty(brokenFile, "text", {
+      value: () => Promise.reject(new Error("I/O read failed")),
+    });
+    Object.defineProperty(freshInput, "files", { configurable: true, value: [brokenFile] });
+    await act(async () => {
+      freshInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-testid="uil-import-error"]')).not.toBeNull();
+  });
+
+  it("fences rapid double-clicks, blocks premature Escape close, handles unexpected throws, and guards unmount during import", async () => {
+    const onClose = vi.fn();
+    let resolveExec!: (res: transfer.LayoutImportExecutionResult) => void;
+    const execSpy = vi.spyOn(transfer, "executeLayoutImport").mockImplementation(
+      () => new Promise<transfer.LayoutImportExecutionResult>((resolve) => { resolveExec = resolve; }),
+    );
+
+    act(() => root.render(<DialogHarness mode="import" onClose={onClose} />));
+
+    const importJson = JSON.stringify({
+      schema: LAYOUT_TRANSFER_SCHEMA,
+      version: LAYOUT_TRANSFER_VERSION,
+      exported_at: "2026-12-23T09:00:00.000Z",
+      source_scope: WEB_REGULAR,
+      scopes: {
+        [WEB_REGULAR]: {
+          regions: [{ region_id: HEADER_REGION, entries: [{ id: TASKS_ID, visibility: "pinned" }] }],
+        },
+      },
+    });
+    act(() => {
+      setTextareaValue(document.querySelector<HTMLTextAreaElement>('[data-testid="uil-import-textarea"]')!, importJson);
+    });
+
+    // Two synchronous clicks + Escape before React flushes importing=true.
+    const confirmBtn = document.querySelector<HTMLButtonElement>('[data-testid="uil-import-confirm-btn"]')!;
+    act(() => {
+      confirmBtn.click();
+      confirmBtn.click();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Unmount while import is still in flight; late resolution must not call onClose.
+    act(() => root.unmount());
+    await act(async () => {
+      resolveExec({
+        allSucceeded: true,
+        public: { status: "succeeded", appliedScopes: [WEB_REGULAR], appliedOps: 1, totalOps: 1, batchesSent: 1 },
+        sidebar: { status: "skipped" },
+        overview: { status: "skipped" },
+      });
+      await Promise.resolve();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Remount and verify an unexpected rejection renders a failure report instead of an unhandled rejection.
+    root = createRoot(container);
+    execSpy.mockRejectedValueOnce(new Error("unexpected boom"));
+    act(() => root.render(<DialogHarness mode="import" onClose={onClose} />));
+    act(() => {
+      setTextareaValue(document.querySelector<HTMLTextAreaElement>('[data-testid="uil-import-textarea"]')!, importJson);
+    });
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-testid="uil-import-confirm-btn"]')!.click();
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-testid="uil-import-report"]')).not.toBeNull();
+    expect(document.querySelector<HTMLButtonElement>('[data-testid="uil-import-confirm-btn"]')!.disabled).toBe(false);
+  });
+
+  it("resets the copy feedback timer when Copy JSON is clicked again before expiry", async () => {
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: vi.fn(async () => {}) },
+      });
+      act(() => root.render(<DialogHarness mode="export" onClose={vi.fn()} />));
+
+      const copyBtn = document.querySelector<HTMLButtonElement>('[data-testid="uil-export-copy-btn"]')!;
+      await act(async () => {
+        copyBtn.click();
+        await Promise.resolve();
+      });
+      expect(copyBtn.textContent).toContain("Copied");
+
+      act(() => {
+        vi.advanceTimersByTime(1200);
+      });
+      await act(async () => {
+        copyBtn.click();
+        await Promise.resolve();
+      });
+
+      // Past the first click's 1800ms mark, but within the second click's 1800ms window.
+      act(() => {
+        vi.advanceTimersByTime(800);
+      });
+      expect(copyBtn.textContent).toContain("Copied");
+
+      act(() => {
+        vi.advanceTimersByTime(1100);
+      });
+      expect(copyBtn.textContent).not.toContain("Copied");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

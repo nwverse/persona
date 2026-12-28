@@ -1,6 +1,6 @@
 {
   "name": "agent_send",
-  "description": "Busy Agents may queue sends. /exit or /quit stops but keeps the tab. Reuse this Agent for same-feature follow-ups.\n\ndialog_open: retry with dismiss_notice only if Enter alone closes it. Permissions/pickers: notify user or use interaction_answer.\n\nHandoff: receiver confirms head or artifact_ref. Node ack starts result wait.\n\n`wait_seconds`: observe ≤50s inline after dispatch: completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.\n\nOrdinary non-handoff `reply_wake`: immediate (default), deferred or none (no reply-only wake, use agent_read). Completion/review/failure/blocked/question/decision signals unchanged.",
+  "description": "Busy Agents may queue sends. /exit or /quit stops but keeps the tab. Reuse this Agent for same-feature follow-ups.\n\ndialog_open: retry with dismiss_notice only if Enter alone closes it. Permissions/pickers: notify user or use interaction_answer.\n\nHandoff: receiver confirms head or artifact_ref. Node ack starts result wait.\n\n`wait_seconds`: observe ≤50s inline after dispatch: completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.\n\nNon-handoff `reply_wake`: immediate (default), deferred, none (agent_read only); omitted: owner default. Completion/review/failure/blocked/question/decision unchanged.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -155,12 +155,12 @@
           "object",
           "null"
         ],
-        "description": "Main/lead: supervise new work first with done_when. Repeat on open task: keep title, update criteria. Failed sends create none. Replies: omit/null. part_of/after: task_plan",
+        "description": "Supervise new work (done_when, opt part_of, create_only: fail if busy/assigned). Repeat: update criteria. Failed send creates none. Replies: omit/null. after: task_plan",
         "additionalProperties": false,
         "properties": {
           "title": {
             "type": "string",
-            "description": "the task in a short line (Chinese, under 20 characters)"
+            "description": "Short Chinese title (\u003c20 chars)"
           },
           "done_when": {
             "type": "array",
@@ -168,11 +168,17 @@
             "items": {
               "type": "string"
             },
-            "description": "Verifiable results"
+            "description": "Checks"
           },
           "expect_minutes": {
             "type": "integer",
-            "description": "Minutes without progress until considered stuck"
+            "description": "Stuck minutes"
+          },
+          "part_of": {
+            "type": "string"
+          },
+          "create_only": {
+            "type": "boolean"
           }
         }
       }

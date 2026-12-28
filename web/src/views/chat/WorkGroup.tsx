@@ -1,17 +1,16 @@
 // One folded execution summary while running or completed; manual expansion reveals its complete trace (#2602): with
 // intermediate narration and flat action groups, with one rail and one latest-text slot (#10247).
-import { lazy, memo, type ReactElement, type ReactNode, type RefObject, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentProps, lazy, memo, type ReactElement, type ReactNode, type RefObject, Suspense, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { childMachineOf, childSessionOf, isChildSessionStep } from "../../lib/child-cards";
 import { useSessionLive, useSessionLiveRetry } from "../../lib/live";
 import type { Item } from "../../lib/types";
 import { actionSummary, groupTitle, isThinkingOnlyGroup, thinkingOnlyTitle, nestedLineDefault, togglesLiveOverride, workLineOpen, workLineOpens, isAgentStep, isCollaborationStep, isPlanStep, isRowStep, isWorkflowStep, type AgentStatus, type ToolStep, type WorkGroupNode, type WorkLineStyle, type WorkNode } from "../../lib/work-groups";
 import type { WorkflowCalls } from "../../lib/workflow-reads";
-import type { Step } from "../../lib/turns";
+import type { Segment, Step } from "../../lib/turns";
 import { Collapse, cx, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
 export const WORK_GROUP_HEADER_BASE = "flex w-full min-w-0 items-center gap-1.5 py-[2px] text-left select-none [@media(pointer:coarse)]:-my-[7.5px] [@media(pointer:coarse)]:min-h-10";
-import { ActionRow } from "./ActionRow";
 import { useFreshWords } from "./fresh-words";
 import { inOpenedFold, openFoldRange, useExpanded, useLiveOverride } from "./expanded";
 import { useReveal } from "./search-reveal";
@@ -28,11 +27,33 @@ export { AwaitingMapContext };
 import { Answer } from "./SegmentView";
 import { NoticeRow, Thumb } from "./Steps";
 import { TurnStatusCapsule } from "./TurnStatusCapsule";
-import { TaskCardGroup } from "./TaskCard";
-import { WorkflowCallCard } from "./WorkflowCard";
 import { LiveThinking as LiveThinkingLine } from "./ThinkingCard";
 import { retryWords } from "./running-status-words";
 import { t } from "../../i18n";
+
+// Tool rows, workflow call cards and their grouped task shell stay behind the collapsed summary (super rule 2) and
+// preload on pointer/focus intent over the summary header so opening stays immediate without suspending the chat.
+export const workActionRow = onDemand(() => import("./ActionRow"));
+export const workWorkflowCard = onDemand(() => import("./WorkflowCard"));
+export const workTaskCard = onDemand(() => import("./TaskCard"));
+
+/** Preloads the opened-summary row and task card chunks (used by tests that assert synchronously after expand). */
+export const preloadWorkDetails = () => Promise.all([workActionRow.load(), workWorkflowCard.load(), workTaskCard.load()]);
+
+function ActionRow(props: ComponentProps<typeof import("./ActionRow").ActionRow>) {
+  const mod = workActionRow.useModule(true);
+  return mod ? <mod.ActionRow {...props} /> : null;
+}
+
+function WorkflowCallCard(props: ComponentProps<typeof import("./WorkflowCard").WorkflowCallCard>) {
+  const mod = workWorkflowCard.useModule(true);
+  return mod ? <mod.WorkflowCallCard {...props} /> : null;
+}
+
+function TaskCardGroup(props: ComponentProps<typeof import("./TaskCard").TaskCardGroup>) {
+  const mod = workTaskCard.useModule(true);
+  return mod ? <mod.TaskCardGroup {...props} /> : <>{props.children}</>;
+}
 
 // Subagent cards load when their row is drawn, including standalone collaboration rows.
 const SubagentCard = lazy(() => import("./SubagentCard").then((m) => ({ default: m.SubagentCard })));
@@ -72,6 +93,8 @@ export interface WorkProps {
   /** The chat's newest plan (latest-plan.ts, the pill's), set on its last exchange while it runs or once it was cut
    *  short: the outermost header shows it as a chip (PlanCard.tsx PlanHead). Every plan update is a row among the steps. */
   plan?: LatestPlan;
+  /** Loaded segments for resolving per-step jump anchors lazily inside PlanCard when the reveal flyout opens. */
+  planSegs?: readonly Segment[];
   /** The exchange ended in a model API error or an interruption (Segment.cut): the plan's chip stays while steps are left. */
   cut?: boolean;
   /** The outermost group's fold fetch failed and is waiting for manual retry: suppress the fold loading spinner. */
@@ -234,8 +257,15 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
   const rowsLive = p.nested ? Boolean(p.rowsLive) : g.live;
   const foldFailed = p.nested ? Boolean(p.foldFailed) : failed && !loading;
   const inside = useMemo(() => ({ ...p, nested: true, rowsLive, foldFailed }), [p, rowsLive, foldFailed]);
+  const preloadWorkIntent = () => {
+    void workActionRow.load().catch(() => {});
+    const tools = collectToolSteps(g.children);
+    if (tools.some((s) => drawnAsTask(s, p))) void workTaskCard.load().catch(() => {});
+    if (tools.some((s) => workflowCard(s, p))) void workWorkflowCard.load().catch(() => {});
+  };
   const toggle = () => {
     const next = !open;
+    if (next) preloadWorkIntent();
     setOpen(next);
     if (next) for (const f of foldsOf(g)) if (f.fold) openFoldRange(p.scope, f.seq, f.fold.through_seq);
   };
@@ -350,12 +380,16 @@ export const WorkGroup = memo(function WorkGroup({ g, p, limit, liveAnswerTarget
             opens={opens}
             open={open}
             onClick={toggle}
+            onIntent={opens ? preloadWorkIntent : undefined}
             title={titleText}
           />
         ) : (
           <button
             type="button"
             onClick={opens ? toggle : undefined}
+            onPointerEnter={opens ? preloadWorkIntent : undefined}
+            onPointerDown={opens ? preloadWorkIntent : undefined}
+            onFocus={opens ? preloadWorkIntent : undefined}
             disabled={!opens}
             aria-expanded={opens ? open : undefined}
             title={titleText}

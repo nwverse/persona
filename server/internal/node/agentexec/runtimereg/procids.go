@@ -1,7 +1,6 @@
 package runtimereg
 
 import (
-	"os"
 	"slices"
 	"sort"
 
@@ -106,6 +105,3 @@ func CleanSessionPIDs(pids map[string]int, self int, validID func(string) bool) 
 	}
 	return byPID, pidList
 }
-
-// DefaultSelfPID is the node process id used by the PID cleaners.
-func DefaultSelfPID() int { return os.Getpid() }

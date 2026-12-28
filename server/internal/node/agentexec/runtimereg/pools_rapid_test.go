@@ -1,10 +1,9 @@
-package runtimereg_test
+package runtimereg
 
 import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"pgregory.net/rapid"
 )
 
@@ -12,16 +11,16 @@ import (
 // written straight from the rule rather than sharing its implementation: trim
 // each name, keep a record iff it is well formed, and retain the first eight
 // accepted records.
-func oracleCleanPoolReports(in []runtimereg.PoolReport) []runtimereg.PoolReport {
-	var want []runtimereg.PoolReport
+func oracleCleanPoolReports(in []PoolReport) []PoolReport {
+	var want []PoolReport
 	for _, p := range in {
 		name := strings.TrimSpace(p.Name)
-		if name == "" || len(name) > runtimereg.MaxPoolNameLength || p.Limit <= 0 || p.Busy < 0 || p.Waiting < 0 {
+		if name == "" || len(name) > maxPoolNameLength || p.Limit <= 0 || p.Busy < 0 || p.Waiting < 0 {
 			continue
 		}
 		p.Name = name
 		want = append(want, p)
-		if len(want) == runtimereg.MaxPoolReports {
+		if len(want) == maxPoolReports {
 			break
 		}
 	}
@@ -34,7 +33,7 @@ func oracleCleanPoolReports(in []runtimereg.PoolReport) []runtimereg.PoolReport 
 func TestRapidCleanPoolReportsOracle(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		n := rapid.IntRange(0, 40).Draw(rt, "n")
-		in := make([]runtimereg.PoolReport, n)
+		in := make([]PoolReport, n)
 		for i := range in {
 			// Mix blank/overlong names and non-positive counts into the generator
 			// so the rejection branches are exercised, not only happy paths.
@@ -45,14 +44,14 @@ func TestRapidCleanPoolReportsOracle(t *testing.T) {
 			limit := rapid.IntRange(-2, 12).Draw(rt, "limit")
 			busy := rapid.IntRange(-2, 20).Draw(rt, "busy")
 			waiting := rapid.IntRange(-2, 20).Draw(rt, "waiting")
-			in[i] = runtimereg.PoolReport{Name: name, Limit: limit, Busy: busy, Waiting: waiting}
+			in[i] = PoolReport{Name: name, Limit: limit, Busy: busy, Waiting: waiting}
 		}
 
-		got := runtimereg.CleanPoolReports(in)
+		got := CleanPoolReports(in)
 		want := oracleCleanPoolReports(in)
 
-		if len(got) > runtimereg.MaxPoolReports {
-			t.Fatalf("clean returned %d pools, cap is %d", len(got), runtimereg.MaxPoolReports)
+		if len(got) > maxPoolReports {
+			t.Fatalf("clean returned %d pools, cap is %d", len(got), maxPoolReports)
 		}
 		if len(got) != len(want) {
 			t.Fatalf("clean kept %d, oracle kept %d for %+v", len(got), len(want), in)
@@ -70,7 +69,7 @@ func TestRapidCleanPoolReportsOracle(t *testing.T) {
 		}
 
 		// The cleaned report is already canonical: cleaning it again is a no-op.
-		if again := runtimereg.CleanPoolReports(got); len(again) != len(got) {
+		if again := CleanPoolReports(got); len(again) != len(got) {
 			t.Fatalf("clean is not idempotent: %d -> %d", len(got), len(again))
 		}
 	})

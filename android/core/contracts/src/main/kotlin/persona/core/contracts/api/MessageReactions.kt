@@ -1,0 +1,60 @@
+package persona.core.contracts.api
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+/** Reactions only require a proof for positional items. */
+val StarredSource.isVerifiedReactionSource: Boolean
+    get() = verifiedSource(allowStableFingerprint = true)
+
+@Serializable
+data class Reaction(
+    @SerialName("item_id") val itemId: String,
+    val actor: String,
+    val key: String,
+    val revision: Long,
+    @SerialName("source_fingerprint") val fingerprint: String = "",
+)
+
+/** Compatibility name for a reaction on the message-reactions API, not the group-collaboration wire type. */
+typealias MessageReaction = Reaction
+
+@Serializable
+data class ReactionPage(
+    val history: String,
+    val revision: Long,
+    @SerialName("can_write") val canWrite: Boolean,
+    val items: List<Reaction>,
+    @SerialName("next_cursor") val nextCursor: String? = null,
+)
+
+@Serializable
+data class ReactionChange(
+    val history: String,
+    @SerialName("item_id") val itemId: String,
+    @SerialName("op_id") val opId: String,
+    val key: String,
+    @SerialName("expected_item_revision") val expectedItemRevision: Long,
+    @SerialName("source_fingerprint") val fingerprint: String,
+)
+
+@Serializable
+data class ReactionReceipt(
+    val history: String,
+    val revision: Long,
+    @SerialName("base_revision") val baseRevision: Long,
+    val changed: Boolean,
+    val replayed: Boolean,
+    val item: Reaction? = null,
+)
+
+interface MessageReactionsApi {
+    suspend fun read(cursor: String?): ReactionPage
+    suspend fun write(change: ReactionChange, remove: Boolean): ReactionReceipt
+}
+
+interface ReactionCache {
+    suspend fun read(): ReactionPage?
+    suspend fun replace(page: ReactionPage)
+    suspend fun clear(history: String? = null)
+}

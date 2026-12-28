@@ -81,12 +81,6 @@ func (h *peer) linkTunnelURL() string {
 	return "https://" + auth
 }
 
-// hasMeshMembers reports whether this hub is the primary of a mesh with at
-// least one paired or known member hub. The record/view join is a Host leaf.
-func (h *peer) hasMeshMembers() bool {
-	return h.Host.HasMeshMembers()
-}
-
 // startLinkTunnelServer starts the primary hub's in-memory TLS server for tunneled Persona Link connections.
 // It opens no network listener; only streams hijacked from authenticated mesh peer links enter it.
 func (h *peer) startLinkTunnelServer(ctx context.Context) {
@@ -436,19 +430,22 @@ func (h *peer) serveLinkTunnelConnect(w http.ResponseWriter, r *http.Request) {
 
 	octx, ocancel := context.WithCancel(context.Background())
 	defer ocancel()
-	ms := h.Mesh
-	ms.Mu.Lock()
-	meshPut(&(*ms.Proxied), &ocancel, struct{}{})
-	ms.Mu.Unlock()
-	defer func() {
-		ms.Mu.Lock()
-		delete((*ms.Proxied), &ocancel)
-		ms.Mu.Unlock()
-	}()
+	defer h.TrackProxied(&ocancel)()
 
 	stopReq := context.AfterFunc(r.Context(), ocancel)
-	openTimer := time.AfterFunc(linkTunnelOpenWait, ocancel)
+	var openMu sync.Mutex
+	opened := false
+	openTimer := time.AfterFunc(linkTunnelOpenWait, func() {
+		openMu.Lock()
+		if !opened {
+			ocancel()
+		}
+		openMu.Unlock()
+	})
 	pipe, status, err := h.openLinkTunnel(octx, center, remoteIP(r))
+	openMu.Lock()
+	opened = true
+	openMu.Unlock()
 	openTimer.Stop()
 	reqCanceled := !stopReq()
 	if err != nil {
@@ -462,6 +459,11 @@ func (h *peer) serveLinkTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	if reqCanceled {
 		pipe.Close()
+		return
+	}
+	if octx.Err() != nil {
+		pipe.Close()
+		writeErr(w, http.StatusServiceUnavailable, errors.New("link tunnel canceled"))
 		return
 	}
 	defer pipe.Close()

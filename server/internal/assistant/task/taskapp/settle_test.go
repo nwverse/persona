@@ -1,12 +1,14 @@
 package taskapp
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -35,6 +37,126 @@ func TestProvenStoppedRow(t *testing.T) {
 				Archived: true,
 			},
 			want: true,
+		},
+		{
+			name: "archived unknown session with no active evidence",
+			row: proto.Session{
+				SessionID: "arch2", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true,
+			},
+			want: true,
+		},
+		{
+			name: "archived unknown session with queued input",
+			row: proto.Session{
+				SessionID: "arch3", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, QueuedRelayed: 1,
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session awaiting a reply",
+			row: proto.Session{
+				SessionID: "arch4", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, AwaitsReply: true,
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a working turn",
+			row: proto.Session{
+				SessionID: "arch5", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{Phase: proto.WorkWorking},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with running child work",
+			row: proto.Session{
+				SessionID: "arch6", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{Running: 1},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with undelivered input",
+			row: proto.Session{
+				SessionID: "arch7", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Undelivered: &[]proto.UndeliveredMessage{{State: proto.UndeliveredWaiting}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with terminal attach",
+			row: proto.Session{
+				SessionID: "arch8", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{Attach: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with plugin input",
+			row: proto.Session{
+				SessionID: "arch9", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{PluginInput: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with A2A wake",
+			row: proto.Session{
+				SessionID: "arch10", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{A2AWakeOnSend: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a running takeover",
+			row: proto.Session{
+				SessionID: "arch11", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{Takeover: &proto.CodexTakeover{Running: true}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with needs-you child work",
+			row: proto.Session{
+				SessionID: "arch12", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{NeedsYou: 1},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a running workflow status",
+			row: proto.Session{
+				SessionID: "arch13", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Workflows: []proto.Workflow{{Status: proto.WorkflowRunning}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a pending native archive",
+			row: proto.Session{
+				SessionID: "arch14", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, NativeArchive: &proto.NativeArchive{State: "pending"},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a usage-limit reset time",
+			row: proto.Session{
+				SessionID: "arch15", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{ResetsAt: now},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a turn-error reset time",
+			row: proto.Session{
+				SessionID: "arch16", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, TurnErrorResetsAt: &now,
+			},
+			want: false,
 		},
 		{
 			name: "node stopped terminal agent",
@@ -159,6 +281,11 @@ func TestProvenStoppedRow(t *testing.T) {
 				t.Fatalf("ProvenStoppedRow() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+	external := proto.Session{SessionID: "arch-external", Status: proto.StatusUnknown, Archived: true}
+	external.SetExternalTurn(true)
+	if ProvenStoppedRow(external) {
+		t.Fatal("an external active turn must keep an archived unknown row unproven")
 	}
 }
 
@@ -629,6 +756,34 @@ func TestDistinctActiveAgentCount(t *testing.T) {
 	}
 }
 
+func TestDeferredStartPreservesNewSettleTimer(t *testing.T) {
+	var timers SettleTimers[string]
+	defer timers.Stop()
+	start := time.Now()
+	arm := func(end time.Time) {
+		timers.Arm(t.Context(), "agent", end, end.Add(time.Hour), time.Hour, nil, func(context.Context, string) {
+			t.Error("unexpected settle callback")
+		})
+	}
+	arm(start.Add(-time.Second))
+	timers.CancelBefore("agent", start)
+	if _, _, _, ok := timers.Lookup("agent"); ok {
+		t.Fatal("the previous turn's timer survived a new start")
+	}
+	// A deferred start has just seen an empty slot. Its turn ends before it can cancel.
+	for _, end := range []time.Time{start, start.Add(time.Second)} {
+		arm(end)
+		timers.CancelBefore("agent", start)
+		if _, got, _, ok := timers.Lookup("agent"); !ok || !got.Equal(end) {
+			t.Fatalf("lost the settle timer for the turn ending at %v", end)
+		}
+	}
+	timers.Cancel("agent")
+	if _, _, _, ok := timers.Lookup("agent"); ok {
+		t.Fatal("unconditional cancellation left a pending timer")
+	}
+}
+
 func TestStoppableTimerDisarmsAndDrainsWithoutRace(t *testing.T) {
 	var tm StoppableTimer
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -705,5 +860,43 @@ func TestTaskAgentSettledWithLeftOverShells(t *testing.T) {
 				t.Errorf("after a done report: settled %v, want %v", got, tc.onEarly)
 			}
 		})
+	}
+}
+
+// A rule may refuse a task's Agent something in the middle of its turn. Persona says so there, and the turn stays the task's.
+func TestTaskTurnSourceKeepsATurnWithARefusal(t *testing.T) {
+	own := func(proto.Item, *proto.MessageSource) bool { return false }
+	refused := proto.Item{ID: "u1#0", Seq: 1, Role: "system", Kind: proto.KindNotice, Text: transcript.RefusedNotice}
+	if from, src := TaskTurnSource("Lead", []proto.Item{refused}, own); from != "" || src != "" {
+		t.Errorf("the turn is (%q, %q)", from, src)
+	}
+	words := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: prompts.RenderRefusedByPersona("Read only."), From: "OtherAgent"}
+	if _, src := TaskTurnSource("Lead", []proto.Item{words}, own); src != "peer" {
+		t.Errorf("another Agent's message with the same words: %q", src)
+	}
+}
+
+func TestTaskTurnSourcePictures(t *testing.T) {
+	own := func(proto.Item, *proto.MessageSource) bool { return false }
+	pic := func(from string, src *proto.MessageSource, inj *proto.Injected) proto.Item {
+		return proto.Item{ID: "p1#0", Seq: 1, Role: "user", Kind: proto.KindImage, From: from, Source: src, Injected: inj,
+			Image: &proto.Image{Mime: "image/png", Lazy: true}}
+	}
+	if from, src := TaskTurnSource("Lead", []proto.Item{pic("", nil, nil)}, own); from != "" || src != "" {
+		t.Fatalf("owner picture = (%q, %q), want empty", from, src)
+	}
+	if from, src := TaskTurnSource("Lead", []proto.Item{pic("OtherAgent", nil, nil)}, own); from != "OtherAgent" || src != "peer" {
+		t.Fatalf("peer picture = (%q, %q), want (OtherAgent, peer)", from, src)
+	}
+	if from, src := TaskTurnSource("Lead", []proto.Item{pic("", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "conv-side"}, nil)}, own); from != "conv-side" || src != "side-conversation" {
+		t.Fatalf("side-conversation picture = (%q, %q), want (conv-side, side-conversation)", from, src)
+	}
+	if _, src := TaskTurnSource("Lead", []proto.Item{pic("", nil, &proto.Injected{Kind: proto.InjectedSystem})}, own); src != "injected" {
+		t.Fatalf("injected picture source = %q, want injected", src)
+	}
+	toolImg := pic("OtherAgent", nil, nil)
+	toolImg.ToolUseID = "call-1"
+	if from, src := TaskTurnSource("Lead", []proto.Item{toolImg}, own); from != "" || src != "" {
+		t.Fatalf("tool-result image = (%q, %q), want empty", from, src)
 	}
 }

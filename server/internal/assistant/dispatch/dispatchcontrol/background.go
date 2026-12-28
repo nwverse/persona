@@ -10,6 +10,7 @@ import (
 	dw "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwait"
 	pg "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchwaitpg"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type backgroundDB interface {
@@ -104,10 +105,12 @@ func RecoverBackground(ctx context.Context, store any) error {
 // the wait registry, log a failure, then kick the wait sweep. The root owns the
 // sweep clock and logger because they are Service methods.
 func CompleteBackgroundSignal(ctx context.Context, store any, id bgjobwire.JobID, logf func(string, ...any), sweep func(context.Context, time.Time)) {
-	if err := CompleteBackground(ctx, store, id); err != nil {
+	if err := CompleteBackground(ctx, store, id); err != nil && logf != nil {
 		logf("background wait callback: %T", err)
 	}
-	sweep(ctx, time.Now())
+	if sweep != nil {
+		sweep(ctx, time.Now())
+	}
 }
 
 // CompleteBackground accepts a notification only as a hint. Re-read the
@@ -143,7 +146,9 @@ func BackgroundSweepHit(ctx context.Context, store any, hasBackground bool, todo
 	}
 	hit, err := BackgroundHit(ctx, store, todo, supervisor, attempt, job, deadline)
 	if err != nil {
-		logf("background wait status: %T", err)
+		if logf != nil {
+			logf("background wait status: %T", err)
+		}
 		return false, true
 	}
 	return hit, false
@@ -163,7 +168,7 @@ func BackgroundHit(ctx context.Context, store any, todo, supervisor, attempt, jo
 	cond := dw.Condition{Kind: dw.KindBackground, Reference: job, Trigger: dw.TriggerMatch, Target: string(bgjobwire.StateCompleted)}
 	revision := Digest(todo, supervisor, attempt)
 	action := Digest(revision, job)
-	mat := dw.KeyMaterial{TodoID: dw.TodoID(todo), Revision: revision, ActionKey: action, Generation: 1, Condition: cond, Baseline: "\x00"}
+	mat := dw.KeyMaterial{TodoID: wireids.TodoID(todo), Revision: revision, ActionKey: action, Generation: 1, Condition: cond, Baseline: "\x00"}
 	r, err := st.Load(ctx, dw.Key(mat))
 	if errors.Is(err, dw.ErrNotFound) {
 		if !time.Now().Before(deadline) {

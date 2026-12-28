@@ -765,9 +765,9 @@ func (s *Service) autopullDirectionActive(ctx context.Context, dirID string, ses
 	seenPlans := map[string]bool{}
 	var startedPlans []*TaskPlan
 	if st := s.store(); st != nil {
-		if rows, err := st.TaskPlans(ctx, dirID); err == nil {
+		if rows, err := db.StartedQueuedTaskPlans(ctx, st, dirID); err == nil {
 			for _, row := range rows {
-				if row.State == planStarted && !seenPlans[row.ID] {
+				if !seenPlans[row.ID] {
 					seenPlans[row.ID] = true
 					startedPlans = append(startedPlans, planFromRow(row))
 				}
@@ -814,13 +814,11 @@ func (s *Service) autopullPendingCards(recovery ...autopull.Recovery) autopull.P
 	for _, ix := range s.pendingQuestions() {
 		snap.AddInteraction(ix)
 	}
-	s.fleet.mu.Lock()
-	for _, p := range s.fleet.interactions {
-		if p != nil && (!p.claimed || p.prepared != nil) {
-			snap.AddInteraction(p.ix)
+	for _, v := range s.fleet.activeCardViews() {
+		if !v.Claimed() || v.HasPrepared() {
+			snap.AddInteraction(v.Ix())
 		}
 	}
-	s.fleet.mu.Unlock()
 	for _, ix := range s.workCards() {
 		snap.AddInteraction(ix)
 	}
@@ -879,14 +877,10 @@ func (s *Service) autopullRelayStatus(ctx context.Context, machine, dirID string
 		return assistantwire.SelfCheckAutopullLeaderBusy
 	}
 	if st := s.store(); st != nil {
-		if rows, err := st.TaskPlans(ctx, dirID); err != nil {
+		if open, err := db.HasOpenTaskPlan(ctx, st, dirID); err != nil {
 			return assistantwire.SelfCheckAutopullLeaderBusy
-		} else {
-			for _, row := range rows {
-				if row.State == planOpen {
-					return assistantwire.SelfCheckAutopullPendingDecision
-				}
-			}
+		} else if open {
+			return assistantwire.SelfCheckAutopullPendingDecision
 		}
 	}
 	return ""

@@ -2,7 +2,7 @@
 // running, each one of Overview's sections Arrange moves and hides (lib/overview-cards.ts). Read from what the hub already
 // serves: /metrics and each computer's day of samples, /usage/days and the usage windows, the knowledge lists, the
 // routines, the extensions and the hub's update status. Nothing here changes anything.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { api } from "../../lib/api";
 import { listExtensions, isProblem, type HubExtension } from "../../lib/extensions";
@@ -10,11 +10,12 @@ import { hubUpdate, type HubUpdateStatus } from "../../lib/hub-update";
 import { LIST_KINDS, type KBEntry, type KBKind, type KBList } from "../../lib/kb";
 import { formatRpm, formatTps, isMachineLive, useLiveRate } from "../../lib/live-rate";
 import { useMachineMetrics } from "../../lib/machine-metrics";
+import { useShownManager } from "../../lib/manager-choice";
 import { machineWithHub } from "../../lib/mesh";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { lastRunText, nextText, type Task } from "../../lib/routines";
 import { formatTokens } from "../../lib/tokens";
-import { ago, bytes } from "../../lib/format";
+import { ago } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { dayTotal, fetchUsageDays, type UsageDay } from "../../lib/usage-history";
 import { displayUsageAccounts, remainingTone, tightestRemaining, useUsageWindows } from "../../lib/usage-windows";
@@ -23,6 +24,8 @@ import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { lazyDialog } from "../LazyOverlay";
 import { clock, loadTone, Quiet, Rule } from "./MorningParts";
+import { KBStatsSummary } from "./KBStatsSummary";
+import { kbCountsPending, kbPendingRetryDelay, type KBStats } from "./kb-stats";
 import { FleetCpuChart } from "./charts/FleetCpuChart";
 import { PushGradingChart } from "./charts/PushGradingChart";
 import { TodoStatusChart } from "./charts/TodoStatusChart";
@@ -129,18 +132,33 @@ const partTotal = (t: TokenCounts) => dayTotal({ date: "", ...t });
 /** Yesterday's tokens by computer or by model (GET /usage/day, the hub's `usage_day`): the three largest, each a bar of
  *  its share. Nothing from a hub without it. */
 function YesterdayParts() {
+  const manager = useShownManager();
   const has = useStore((st) => st.features.includes("usage_day"));
-  const [day, setDay] = useState<UsageDayAnswer["usage"] | null>(null);
+  const [state, setState] = useState<{ manager: string; day: UsageDayAnswer["usage"] | null }>({ manager, day: null });
   const [by, setBy] = useState<"machines" | "models">("machines");
+  const generation = useRef(0);
   useEffect(() => {
     if (!has) return;
-    let alive = true;
-    void api<UsageDayAnswer>("/usage/day").then((r) => { if (alive) setDay(r.usage); }, () => {});
-    return () => { alive = false; };
-  }, [has]);
+    let cancelled = false;
+    const controller = new AbortController();
+    const req = ++generation.current;
+    setState((s) => (s.manager === manager ? s : { manager, day: null }));
+    void api<UsageDayAnswer>("/usage/day", { signal: controller.signal }).then(
+      (r) => {
+        if (cancelled || controller.signal.aborted || req !== generation.current) return;
+        setState({ manager, day: r.usage });
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [has, manager]);
+  const day = state.manager === manager ? state.day : null;
   const parts = day?.[by] ?? [];
   const total = day ? partTotal(day.total) : 0;
-  if (!day || total === 0 || parts.length === 0) return null;
+  if (!has || !day || total === 0 || parts.length === 0) return null;
   return (
     <div className="mt-3">
       <div className="mb-1.5 flex gap-3 text-label">
@@ -166,18 +184,36 @@ function YesterdayParts() {
 
 /** Yesterday's tokens, against the six days before it, as the seven-day stacked chart; then each account's room left and when it resets. */
 export function Tokens() {
-  const [days, setDays] = useState<UsageDay[] | null>(null);
+  const manager = useShownManager();
+  const [state, setState] = useState<{ manager: string; days: UsageDay[] | null }>({ manager, days: null });
   const live = useLiveRate();
+  const generation = useRef(0);
   useEffect(() => {
-    let alive = true;
-    const read = () => void fetchUsageDays(8).then((r) => { if (alive) setDays(r.days ?? []); }, () => {});
+    let cancelled = false;
+    let activeController: AbortController | null = null;
+    setState((s) => (s.manager === manager ? s : { manager, days: null }));
+    const read = () => {
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      const req = ++generation.current;
+      void fetchUsageDays(8, controller.signal).then(
+        (r) => {
+          if (cancelled || controller.signal.aborted || req !== generation.current) return;
+          setState({ manager, days: r.days ?? [] });
+        },
+        () => {},
+      );
+    };
     read();
     const every = setInterval(read, 10 * 60_000);
     return () => {
-      alive = false;
+      cancelled = true;
+      activeController?.abort();
       clearInterval(every);
     };
-  }, []);
+  }, [manager]);
+  const days = state.manager === manager ? state.days : null;
   const accounts = displayUsageAccounts(useUsageWindows()).filter((a) => a.windows.length);
   // the same seven buckets feed the headline comparison and the stacked chart (charts/token-week.ts)
   const buckets = useMemo(() => tokenWeekBuckets(days), [days]);
@@ -244,8 +280,6 @@ export function Tokens() {
 const KB_ICON: Record<KBKind, IconName> = { projects: "layers", topics: "light", chats: "chat", people: "person", docs: "read", meetings: "video", events: "calendar", recordings: "mic" };
 
 /** The knowledge base's last day: how many entries changed and the newest three. Read once when Overview opens. */
-type KBStats = { entries: { total: number }; disk?: { bytes: number }; search_index?: { ready: boolean; updated_at?: string } };
-
 export function Knowledge() {
   const [recent, setRecent] = useState<KBEntry[] | null>(null);
   const hasStats = useStore((st) => st.features.includes("kb_stats"));
@@ -253,8 +287,27 @@ export function Knowledge() {
   useEffect(() => {
     if (!hasStats) return;
     let alive = true;
-    void api<KBStats>("/kb/stats").then((r) => { if (alive) setStats(r); }, () => {});
-    return () => { alive = false; };
+    let pendingAttempt = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const load = () => {
+      void api<KBStats>("/kb/stats").then((r) => {
+        if (!alive) return;
+        setStats(r);
+        // A cold hub counts in the background; poll this small summary until the first real counts arrive, with
+        // exponential backoff while the response remains explicitly not ready.
+        if (kbCountsPending(r)) {
+          retry = setTimeout(load, kbPendingRetryDelay(pendingAttempt));
+          pendingAttempt++;
+        } else {
+          pendingAttempt = 0;
+        }
+      }, () => {});
+    };
+    load();
+    return () => {
+      alive = false;
+      if (retry) clearTimeout(retry);
+    };
   }, [hasStats]);
   useEffect(() => {
     const ctrl = new AbortController();
@@ -283,11 +336,7 @@ export function Knowledge() {
           })}
         </>
       ))}
-      {stats && (
-        <p className="mt-2 text-label text-ink-3">
-          {[t("overview-morning.kb_total", { count: stats.entries.total }), stats.disk && bytes(stats.disk.bytes), stats.search_index?.updated_at && t("overview-morning.kb_indexed", { time: ago(stats.search_index.updated_at) })].filter(Boolean).join(" · ")}
-        </p>
-      )}
+      {stats && <KBStatsSummary stats={stats} />}
     </section>
   );
 }

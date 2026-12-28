@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -203,7 +204,7 @@ func IsPureWakeRuntimeText(text string) bool {
 func isTransientSafetyReason(reason string) bool {
 	switch reason {
 	case "", "conversation_active", "conversation_recovering", "pending_interaction",
-		"user_paused", "session_offline_or_placeholder", "relay_state_unknown", "supervision_hold":
+		"user_paused", "session_offline_or_placeholder", "relay_state_unknown", "supervision_hold", "refused_turn":
 		return true
 	default:
 		return false
@@ -221,6 +222,7 @@ func ClassifyRecoverySafetyAt(snap ConversationPatrolSnapshot, now time.Time) Re
 		now = time.Now().UTC()
 	}
 	row := snap.row
+	waiting := proto.WaitingQueued(row)
 	switch {
 	case snap.missingResume:
 		return RecoverySafety{reason: ReasonMissingResumeKeyReviewRequired}
@@ -234,25 +236,26 @@ func ClassifyRecoverySafetyAt(snap ConversationPatrolSnapshot, now time.Time) Re
 		return RecoverySafety{reason: "conversation_active"}
 	case row.PendingSwitchValue() != nil || snap.logicalSwitchPending || snap.draining || logicalrow.HasPendingInput(&row):
 		return RecoverySafety{reason: "conversation_recovering"}
+	case safetyrefusal.Refused(row):
+		return RecoverySafety{reason: "refused_turn"} // what it would send starts one more refused turn
 	case !snap.managerQueueKnown:
 		return RecoverySafety{reason: "relay_state_unknown"}
 	case snap.isInboxOrGuest:
 		return RecoverySafety{reason: "inbox_or_guest_conversation"}
-	case snap.hasInDoubt || (row.Hierarchy != nil && len(row.Hierarchy.QueuedUnconfirmed) > 0):
+	case snap.hasInDoubt:
 		return RecoverySafety{reason: "in_doubt_delivery"}
 	case snap.hasUnsafeQueueItem:
 		return RecoverySafety{reason: "unsafe_queue_item"}
 	}
-	runtimeQueued := max(0, len(row.Queued)-int(row.QueuedRelayed))
 	hasSupervision := false
-	for i := 0; i < runtimeQueued && i < len(row.Queued); i++ {
-		pure, supervision := classifyPureWakeRuntimeText(row.Queued[i])
+	for _, text := range waiting {
+		pure, supervision := classifyPureWakeRuntimeText(text)
 		if !pure {
 			return RecoverySafety{reason: "unsafe_runtime_queue_stuck"}
 		}
 		hasSupervision = hasSupervision || supervision
 	}
-	if (hasSupervision || (runtimeQueued == 0 && snap.managerSupervisionOnly)) && supervisequeue.HoldForSessionAt(&row, true, false, now) {
+	if (hasSupervision || (len(waiting) == 0 && snap.managerSupervisionOnly)) && supervisequeue.HoldForSessionAt(&row, true, false, now) {
 		return RecoverySafety{reason: "supervision_hold"}
 	}
 	return RecoverySafety{safe: true}
@@ -351,7 +354,7 @@ func (p *ConversationPatrol) logLimited(key string, now time.Time, format string
 
 func (p *ConversationPatrol) observeSnap(snap ConversationPatrolSnapshot, now time.Time) (rtQ, mgrQ int, curRec bool, curBlocked string, rtSince, mgrSince time.Time) {
 	conv := snap.conv
-	rtQ = max(0, len(snap.row.Queued)-int(snap.row.QueuedRelayed))
+	rtQ = len(proto.WaitingQueued(snap.row))
 	mgrQ = snap.managerQueued
 	if !snap.managerQueueKnown {
 		mgrQ = max(snap.managerQueued, int(snap.row.QueuedRelayed))

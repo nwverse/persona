@@ -3,7 +3,7 @@
 import "./admission.css";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { useStore } from "../../lib/store";
 import { Button, IconButton, Loading, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -12,6 +12,7 @@ import { scrollBehavior } from "../../ui/stream/motion";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, RowFailed, SettingsHint, settingsInputClass } from "../settings/SettingsParts";
 import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
+import { plainErrorText } from "./plain-error-text";
 import {
   buildValidatedSettings,
   createWindowDraft,
@@ -144,6 +145,10 @@ function defaultProcsForMachine(defaults: AdmissionDefaults, machine?: Admission
   return defaults.max_claude_procs;
 }
 
+function serializeGlobalDraft(global: AdmissionDraft["global"]): string {
+  return serializeDraftForCompare({ global, machines: {} });
+}
+
 function serializeMachineDrafts(machines: AdmissionDraft["machines"]): string {
   return serializeDraftForCompare({ global: emptyMachineDraft(), machines });
 }
@@ -164,6 +169,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
   const [view, setView] = useState<AdmissionView | null>(null);
   const [draft, setDraft] = useState<AdmissionDraft>(() => settingsToDraft(null));
   const [savedSnapshot, setSavedSnapshot] = useState<string>(() => serializeDraftForCompare(settingsToDraft(null)));
+  const [savedGlobalSnapshot, setSavedGlobalSnapshot] = useState<string>(() => serializeGlobalDraft(emptyMachineDraft()));
   const [savedMachineSnapshot, setSavedMachineSnapshot] = useState<string>(() => serializeMachineDrafts({}));
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -192,6 +198,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
     setView(next);
     setDraft(nextDraft);
     setSavedSnapshot(serializeDraftForCompare(nextDraft));
+    setSavedGlobalSnapshot(serializeGlobalDraft(nextDraft.global));
     setSavedMachineSnapshot(serializeMachineDrafts(nextDraft.machines));
     setConflict(false);
     setSaveError("");
@@ -215,7 +222,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
 
       if (mode === "initial") setLoading(true);
       else setRefreshing(true);
-      setLoadError("");
+      // Keep a previous load error mounted while a retry/refresh is in flight; applyView clears it on success.
 
       try {
         const next = await fetchAdmissionView(manager, { signal: controller.signal, dedupe: false });
@@ -223,7 +230,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
         applyView(next);
       } catch (err) {
         if (!mountedRef.current || controller.signal.aborted || gen !== loadGenRef.current) return;
-        setLoadError(errorText(err));
+        setLoadError(plainErrorText(err));
       } finally {
         if (mountedRef.current && gen === loadGenRef.current) {
           setLoading(false);
@@ -240,11 +247,17 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
 
   const validation = useMemo(() => buildValidatedSettings(view?.settings, draft), [view?.settings, draft]);
   const dirty = useMemo(() => serializeDraftForCompare(draft) !== savedSnapshot, [draft, savedSnapshot]);
+  const globalDirty = useMemo(
+    () => serializeGlobalDraft(draft.global) !== savedGlobalSnapshot,
+    [draft.global, savedGlobalSnapshot],
+  );
   const machineDirty = useMemo(
     () => serializeMachineDrafts(draft.machines) !== savedMachineSnapshot,
     [draft.machines, savedMachineSnapshot],
   );
+  const globalHasOverrides = machineHasOverrides(draft.global);
   const anyMachineHasOverrides = Object.values(draft.machines).some(machineHasOverrides);
+  const hasGlobalIssues = validation.issues.some((issue) => issue.scope === "global");
   const hasMachineIssues = validation.issues.some((issue) => issue.scope !== "global");
 
   const machineEntries = useMemo(() => {
@@ -298,6 +311,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
     const reset = settingsToDraft(view.settings);
     setDraft(reset);
     setSavedSnapshot(serializeDraftForCompare(reset));
+    setSavedGlobalSnapshot(serializeGlobalDraft(reset.global));
     setSavedMachineSnapshot(serializeMachineDrafts(reset.machines));
     setSaveError("");
     setConflict(false);
@@ -325,7 +339,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
       if (isAdmissionConflictError(err)) {
         setConflict(true);
       } else {
-        setSaveError(t("settings-admission.save_failed", { error: errorText(err) }));
+        setSaveError(t("settings-admission.save_failed", { error: plainErrorText(err) }));
       }
     } finally {
       if (mountedRef.current && gen === loadGenRef.current) {
@@ -344,7 +358,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
     });
   };
 
-  if (loading && !view) {
+  if (loading && !view && !loadError) {
     return (
       <div className="sv2-admission-page px-1 py-4" data-settings-v2-page="automation-admission">
         <Loading />
@@ -359,6 +373,7 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
           <RowFailed
             text={t("settings-admission.load_failed", { error: loadError })}
             retry={t("settings-admission.refresh")}
+            busy={loading}
             onRetry={() => void load("initial")}
           />
         </Group>
@@ -512,6 +527,8 @@ function AdmissionSettingsInner({ manager }: { manager: string }) {
         title={t("settings-admission.section_global")}
         anchor="admission-global"
         footer={t("settings-admission.section_global_footer")}
+        collapsible
+        reveal={globalHasOverrides || globalDirty || hasGlobalIssues}
       >
         <ThresholdFieldsGrid
           scope="global"

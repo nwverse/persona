@@ -84,6 +84,7 @@ fun hubWebDestinationTitleRes(destination: HubWebDestination): Int = when (desti
     HubWebDestination.Inbox -> R.string.spacepro_nav_inbox
     HubWebDestination.Todos -> R.string.spacepro_nav_todos
     HubWebDestination.Knowledge -> R.string.spacepro_nav_knowledge
+    HubWebDestination.Overview -> R.string.spacepro_overview_title
     HubWebDestination.TokenUsage -> R.string.spacepro_nav_usage
     HubWebDestination.Machines -> R.string.spacepro_nav_machines_files
     HubWebDestination.Extensions -> R.string.spacepro_nav_extensions
@@ -95,7 +96,7 @@ fun hubWebDestinationIconRes(destination: HubWebDestination): Int = when (destin
     HubWebDestination.Inbox -> R.drawable.ic_spacepro_inbox
     HubWebDestination.Todos -> R.drawable.ic_spacepro_todos
     HubWebDestination.Knowledge -> R.drawable.ic_spacepro_knowledge
-    HubWebDestination.TokenUsage -> R.drawable.ic_spacepro_usage
+    HubWebDestination.Overview, HubWebDestination.TokenUsage -> R.drawable.ic_spacepro_usage
     HubWebDestination.Machines -> R.drawable.ic_spacepro_folder
     HubWebDestination.Extensions -> R.drawable.ic_spacepro_extensions
     HubWebDestination.Settings -> R.drawable.ic_spacepro_settings
@@ -131,6 +132,7 @@ internal fun PinnedHubTlsGate(
     reloadNonce: Int,
     @StringRes checkingTextRes: Int,
     modifier: Modifier = Modifier,
+    onPinStateChanged: ((HubWebPinState) -> Unit)? = null,
     content: @Composable (expectedPin: String?) -> Unit,
 ) {
     val palette = LocalSpatialPalette.current
@@ -144,6 +146,10 @@ internal fun PinnedHubTlsGate(
 
     var pinState by remember(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
         mutableStateOf(initialPinState)
+    }
+
+    LaunchedEffect(pinState, onPinStateChanged) {
+        onPinStateChanged?.invoke(pinState)
     }
 
     LaunchedEffect(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
@@ -267,6 +273,9 @@ internal fun createPinnedHubWebViewClient(
     hubFingerprint: String?,
     bootstrap: WebViewBootstrapHandoff? = null,
     onPageFinishedCallback: (WebView, String?) -> Unit = { _, _ -> },
+    onMainFrameError: () -> Unit = {},
+    onSslPinOverride: () -> Unit = {},
+    onSslErrorRejected: () -> Unit = {},
 ): WebViewClient = object : WebViewClient() {
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
         bootstrap?.interceptIfMatching(request, allowedHubUrl) ?: super.shouldInterceptRequest(view, request)
@@ -282,12 +291,25 @@ internal fun createPinnedHubWebViewClient(
         onPageFinishedCallback(view, url)
     }
 
+    override fun onReceivedError(
+        view: WebView,
+        request: WebResourceRequest,
+        error: android.webkit.WebResourceError,
+    ) {
+        if (request.isForMainFrame) {
+            onMainFrameError()
+        }
+        super.onReceivedError(view, request, error)
+    }
+
     override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
         val cert = error.certificate?.x509Certificate
         val pinned = cert != null && HubTlsPin.matchesSpki(cert.publicKey.encoded, hubFingerprint)
         if (pinned) {
+            onSslPinOverride()
             handler.proceed()
         } else {
+            onSslErrorRejected()
             handler.cancel()
         }
     }
@@ -586,7 +608,7 @@ private fun TokenUsageSummaryStrip(usage: TokenUsageSummary) {
     ) {
         UsageMetricPill(
             label = stringResource(R.string.spacepro_web_token_today),
-            value = formatCompactTokens(usage.todayTokens),
+            value = usage.sampleOn()?.total?.let(::formatCompactTokens) ?: stringResource(R.string.spacepro_overview_no_data),
             accent = palette.unreadText,
         )
         UsageMetricPill(

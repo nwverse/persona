@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -645,7 +646,7 @@ func boxAgent(sid string) proto.Session {
 }
 
 // onBoxTask puts agent sid of box on a new todo of origin ("": the user's own), supervised by origin when doneWhen is
-// given, closed when closed.
+// given, and marked done by the owner when closed (a failed start after the agent's round stays open since #42965).
 func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWhen ...string) Todo {
 	t.Helper()
 	ctx := t.Context()
@@ -660,7 +661,7 @@ func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWh
 		t.Fatal(err)
 	}
 	if closed {
-		if err := s.failTodo(ctx, todo.ID, "test"); err != nil {
+		if err := s.ownerDoneTodo(ctx, todo.ID, "test"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1152,11 +1153,11 @@ type restoredTodoCIStore struct {
 	todoStore
 	doneAt     time.Time
 	reopenedAt *time.Time
-	failTodo   bool
+	failTodo   atomic.Bool // flipped while settle timers read todos
 }
 
 func (s *restoredTodoCIStore) ListTodos(context.Context) ([]db.TodoRow, error) {
-	if s.failTodo {
+	if s.failTodo.Load() {
 		return nil, errors.New("todo database unavailable")
 	}
 	if s.doneAt.IsZero() {

@@ -29,7 +29,7 @@ func TestADesktopAppSpareIsOnlyTheAppsSessionClaude(t *testing.T) {
 		{"parked desktop spare", BgProc{pid: 42, sessionID: id, kind: "interactive", entrypoint: "claude-desktop", spare: true, parkedJobID: "job"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := DesktopAppSpare(tc.c); got != tc.app {
+			if got := desktopAppSpare(tc.c); got != tc.app {
 				t.Fatalf("DesktopAppSpare = %v, want %v", got, tc.app)
 			}
 			f := NewBgFlow(spareHost{live: []BgProc{tc.c}})

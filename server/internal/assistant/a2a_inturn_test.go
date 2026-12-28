@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -78,7 +79,7 @@ func TestDeliveredReportIsNotAttachedAgain(t *testing.T) {
 func TestConversationRelayReachesRunningTurnInTurn(t *testing.T) {
 	st := &spaceA2AStore{memA2AStore: newMemA2AStore(), rows: []db.Track{{Slug: "qa-notes", Kind: trackKindSpace, Title: "Notes", Template: trackTemplateSpace, Revision: 1}}}
 	s, f := newQuietServiceOn(t, st)
-	ctx := context.WithValue(t.Context(), ownerConfirmedKey{}, true)
+	ctx := outboundonce.WithOwnerConfirmed(t.Context())
 	target := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Agent: "claude", Space: "qa-notes", Status: proto.StatusWorking}
 	lead := target
 	lead.SessionID, lead.Status = "lead", proto.StatusIdle
@@ -181,10 +182,10 @@ func TestConversationRelayQuietDeadline(t *testing.T) {
 	s.keepRelayLater("conv1", m)
 	m.NoWake, m.DeferredWake, m.WakeAt, m.Text = false, true, now.Add(time.Minute), "deadline"
 	s.keepRelayLater("conv1", m)
-	if ok, _, _, _, _ := s.promoteFanoutWake(ctx, "lead", "conv1", now); ok || len(laterFor(s, "conv1")) != 2 || s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes) != "" {
+	if s.promoteFanoutWake(ctx, "lead", "conv1", now).Moved() || len(laterFor(s, "conv1")) != 2 || s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes) != "" {
 		t.Fatal("a quiet or future message entered the turn")
 	}
-	if ok, _, _, _, _ := s.promoteFanoutWake(ctx, "lead", "conv1", m.WakeAt); !ok {
+	if !s.promoteFanoutWake(ctx, "lead", "conv1", m.WakeAt).Moved() {
 		t.Fatal("missed wake deadline")
 	}
 	got := s.inTurnBlock(ctx, "conv1", true, inturn.MaxInlineToolResultBytes)

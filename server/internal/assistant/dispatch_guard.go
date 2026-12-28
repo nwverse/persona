@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -185,6 +186,21 @@ func (s *Service) pageRoutineGrant(ctx context.Context, machine, session, id, ro
 		}
 	}
 	return s.pageRoutine().Grant(ctx, machine, session, id, routinePage, action, pageID, listing)
+}
+
+// guardedPageRoutines exposes pageroutine.Component to views while preserving request-scoped discovery identity
+// caching through pageRoutineOf and pageRoutineGrant.
+type guardedPageRoutines struct {
+	*pageroutine.Component
+	s *Service
+}
+
+func (g guardedPageRoutines) Of(ctx context.Context, machine, session string) (string, string, bool, error) {
+	return g.s.pageRoutineOf(ctx, machine, session)
+}
+
+func (g guardedPageRoutines) Grant(ctx context.Context, machine, session, id, routinePage, action, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error) {
+	return g.s.pageRoutineGrant(ctx, machine, session, id, routinePage, action, pageID, listing)
 }
 
 func (s *Service) guardDeniedForDiscovery(ctx context.Context, machine, session string) map[string]bool {

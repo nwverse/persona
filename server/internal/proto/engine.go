@@ -1,5 +1,7 @@
 package proto
 
+import "github.com/nwverse/persona/server/internal/nodeproto"
+
 // Terminal engines: the terminal host(s) a machine's node drives, chosen per machine. EngineHerdrBoth runs classic
 // herdr and herdr-core side by side (docs/integrations/engines.md "Host sets"): a machine used both locally and through the Herdr
 // app's remote sessions.
@@ -35,6 +37,22 @@ const HostAgy = "agy"
 // node says per start host (launchers.list's host_runtime, #8140).
 func RuntimeEngine(engine string) bool {
 	return engine == EnginePaseo || engine == EngineCindy || engine == EngineT3Code
+}
+
+// RuntimeTakesSessionID: runtime runs a session under the id its start gives (session_id), and answers with it. A
+// private-chat visitor's start on one is kept as theirs under that id before the runtime is asked.
+func RuntimeTakesSessionID(runtime string) bool { return VisitorRuntimeCapability(runtime) != "" }
+
+// VisitorRuntimeCapability is what a computer announces that holds a visitor's start on runtime to the id it gives ("":
+// runtime takes none).
+func VisitorRuntimeCapability(runtime string) string {
+	switch runtime {
+	case "hermes", "kiro":
+		return nodeproto.VisitorGivenID
+	case "opencode":
+		return nodeproto.VisitorOpencode
+	}
+	return ""
 }
 
 // EngineNames are the engines a machine may use, with the names the app shows.

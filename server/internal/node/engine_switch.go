@@ -409,7 +409,7 @@ func (n *Node) startEngine(ctx context.Context, c *engineCarry, h *pendingHandof
 		resumeConv := ""
 		exec := fresh
 		if h.Resumed {
-			resumeConv = strings.TrimPrefix(p.parked, agyAgent+"-")
+			resumeConv = modelswitch.AgyResumeConversation(p.parked)
 			exec = p.resume
 		}
 		var s *proto.Session
@@ -553,21 +553,15 @@ var lateCodexWait = 5 * time.Minute
 // watchLateCodex keeps looking, in the background for lateCodexWait at most, for the thread of the fresh Codex a switch
 // started with prompt in its pane but did not see come up. Meanwhile the pane is no longer bound to the session
 // switched away from (its row would show the Codex, and a message to it be typed into it) and no other thread is
-// guessed for it (codexStarting). The thread, once it shows, is bound to the pane and takes the conversation
+// guessed for it (MarkStarting). The thread, once it shows, is bound to the pane and takes the conversation
 // (engineSwitched); a pane back at its shell (the Codex exited) ends the look.
 func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	p := c.plan
 	pane := p.a.PaneID
 	began := c.legs[len(c.legs)-1].Until // before the start: its thread began after it
 	n.mu.Lock()
-	if n.panes[pane] == c.id {
-		delete(n.panes, pane)
-		n.readonlyRegistryLocked().RevokePane(pane)
-	}
-	if n.codexStarting == nil {
-		n.codexStarting = map[string]bool{}
-	}
-	n.codexStarting[pane] = true
+	n.panes.ReleaseIf(n.paneGrantsLocked(), pane, c.id)
+	opening := n.panes.MarkStarting(pane)
 	n.mu.Unlock()
 	// The switch is dropped (applyEngineSwitch), yet a thread may still come: listed as waiting, a row of its own if need be.
 	looked := n.switches().looking(proto.Session{SessionID: c.id, Cwd: p.cwd, Launcher: p.own, Agent: p.from, Status: proto.StatusOffline,
@@ -582,7 +576,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.firstWait.Add(1)
 	go func() {
 		defer n.firstWait.Done()
-		defer func() { n.mu.Lock(); delete(n.codexStarting, pane); n.mu.Unlock(); looked(); n.notifySessions() }()
+		defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock(); looked(); n.notifySessions() }()
 		ctx, cancel := context.WithTimeout(context.Background(), lateCodexWait)
 		defer cancel()
 		for ctx.Err() == nil && !n.paneAtShell(ctx, pane) {
@@ -721,7 +715,7 @@ func (n *Node) engineSwitched(ctx context.Context, c *engineCarry, newID string)
 func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID string, old bool) {
 	p := c.plan
 	recorded := n.state.update(newID, func(v *sessionState) bool {
-		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly
+		v.EngineHistory, v.PendingSwitch, v.DispatchReadonly, v.BoundaryConstraints = slices.Clone(c.legs), nil, v.DispatchReadonly || c.prev.DispatchReadonly, proto.MergeBoundaryConstraints(v.BoundaryConstraints, c.prev.BoundaryConstraints)
 		if p.to == "codex" && c.ps.Model != "" && v.Model == "" {
 			v.Model = c.ps.Model // what a Resume of it runs (resumeOtherWith)
 		}
@@ -733,7 +727,7 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 	if !recorded {
 		// A session Persona has no record of (a parked Codex thread started elsewhere, a late thread): one now, or the
 		// conversation's chain would end at the session switched away from and both be rows.
-		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly}
+		st := sessionState{Pane: p.a.PaneID, Launcher: c.ps.Launcher, Cwd: p.cwd, StartedAt: time.Now().UTC(), EngineHistory: slices.Clone(c.legs), DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: proto.MergeBoundaryConstraints(n.sessionBoundaryConstraints(newID), c.prev.BoundaryConstraints)}
 		if newID == p.parked {
 			st.Cwd = p.parkedCwd
 		}
@@ -763,12 +757,8 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 			legID := agyAgent + "-" + c.agyConv
 			if _, exists := n.state.get(legID); !exists {
 				n.state.put(legID, sessionState{
-					Launcher:    p.own,
-					Cwd:         p.cwd,
-					Model:       c.prev.Model,
-					ModelEffort: c.prev.ModelEffort,
-					AppMode:     c.prev.AppMode,
-					StartedAt:   c.prev.StartedAt,
+					Launcher: p.own, Cwd: p.cwd, Model: c.prev.Model, ModelEffort: c.prev.ModelEffort,
+					AppMode: c.prev.AppMode, DispatchReadonly: c.prev.DispatchReadonly, BoundaryConstraints: c.prev.BoundaryConstraints.Clone(), StartedAt: c.prev.StartedAt,
 				})
 			}
 		}

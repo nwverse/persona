@@ -24,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -133,39 +132,9 @@ func (h *Sharing) shareManagerCapable(id string) bool {
 	return capable
 }
 
-// isDerivedMachine reports a machine only reachable through a member hub: either
-// marked derived in hub.json or whose kind is the via-hub path.
-func isDerivedMachine(m MachineView) bool {
-	if m == nil {
-		return false
-	}
-	return m.Derived() || m.Kind() == viaHubKind
-}
-
-// viaHubKind is the root machines.go viaHub constant value ("hub").
-const viaHubKind = "hub"
-
-func (h *Sharing) isAssistantSession(machine, session string) bool {
-	if machine == "" || session == "" {
-		return false
-	}
-	if h.host.IsMainOn(machine, session) {
-		return true
-	}
-	m := h.host.LocalMachine(machine)
-	if m == nil {
-		return false
-	}
-	for _, s := range m.KeptSessions() {
-		if s.SessionID == session {
-			return s.Assistant || m.IsAssistant(s)
-		}
-	}
-	return false
-}
 func (h *Sharing) forwardShareManagement(w http.ResponseWriter, r *http.Request) {
 	ShareHeaders(w)
-	if h.host.IsMember() && h.host.ClaimRoute(r) {
+	if h.host.IsMember() && IsClaimRoute(r) {
 		h.shareTransportError(w, r, http.StatusConflict, "member_hub")
 		return
 	}
@@ -183,77 +152,27 @@ func (h *Sharing) forwardShareManagement(w http.ResponseWriter, r *http.Request)
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
-	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") || len(r.Header.Values("Authorization")) != 1 || r.URL.Query().Has("token") {
-		h.shareTransportError(w, r, 403, "owner_enrollment_required")
-		return
-	}
-	s := h.host.OwnerAuth()
-	if s == nil {
-		h.shareTransportError(w, r, 503, "authority_unavailable")
-		return
-	}
-	// An admitted relay holds one database connection for its whole duration and
-	// takes up to two more briefly. Bounding concurrent relays keeps that well below
-	// the hub's pool, so sharing traffic can never starve every other hub query.
-	select {
-	case h.host.ManagementSlots() <- struct{}{}:
-		defer func() { <-h.host.ManagementSlots() }()
-	case <-time.After(3 * time.Second):
-		w.Header().Set("Retry-After", "1")
-		h.shareTransportError(w, r, 429, "busy")
-		return
-	case <-ctx.Done():
-		h.shareTransportError(w, r, 503, "authority_unavailable")
-		return
-	}
-	tokenHash := hashToken(strings.TrimPrefix(auth, "Bearer "))
-	var (
-		binding   db.OwnerBinding
-		release   func()
-		err       error
-		soleOwner bool
-	)
-	needsSingleOwnerFence := !h.host.IsMember() && !IsAssistantShareRoute(r) && ((r.Method == http.MethodPost && h.host.ClaimRoute(r)) ||
-		(r.Method == http.MethodGet && h.host.CatalogRoute(r)) ||
-		(r.Method == http.MethodPost && (r.URL.Path == "/api/v1/agent-shares" || strings.HasSuffix(r.URL.Path, "/share-preview"))))
-	admit := func() {
-		if needsSingleOwnerFence {
-			if fence := h.host.SingleOwnerClaim(); fence != nil {
-				binding, soleOwner, release, err = fence.AdmitOwnerWithSingleOwnerFence(ctx, h.host.HubID(), tokenHash)
-				return
-			}
+
+	var fence httpauth.ShareFence
+	if !h.host.IsMember() && !IsAssistantShareRoute(r) {
+		switch {
+		case (r.Method == http.MethodPost && IsClaimRoute(r)) ||
+			(r.Method == http.MethodGet && IsCatalogRoute(r)) ||
+			(r.Method == http.MethodPost && (r.URL.Path == "/api/v1/agent-shares" || strings.HasSuffix(r.URL.Path, "/share-preview"))):
+			fence.SingleOwnerClaim = true
+		case r.Method == http.MethodGet && IsClaimRoute(r):
+			fence.CheckSoleOwner = true
 		}
-		binding, release, err = s.AdmitOwner(ctx, h.host.HubID(), tokenHash)
 	}
-	admit()
-	// The owner of a single-owner hub shares from their own device on first use, with no administrator step
-	// (#26515, sharing_site.go): enrollment is audited, and hubs with two or more owners still need approval.
-	if errors.Is(err, db.ErrOwnerAdmission) && !h.host.IsMember() {
-		h.enrollOnFirstShare(ctx, r, tokenHash)
-		admit() // also after a concurrent first share enrolled this device
-	}
-	if err != nil {
-		h.shareTransportError(w, r, 403, "owner_enrollment_required")
+	c, release, status, code, retryAfter := h.host.AdmitShareManagement(ctx, r, fence)
+	if code != "" {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		h.shareTransportError(w, r, status, code)
 		return
 	}
 	defer release()
-	if !h.host.IsMember() && !IsAssistantShareRoute(r) && r.Method == http.MethodGet && h.host.ClaimRoute(r) {
-		if fence := h.host.SingleOwnerClaim(); fence != nil && binding.Subject != nil {
-			if ok, checkErr := fence.IsSoleOwnerSubject(ctx, h.host.HubID(), *binding.Subject); checkErr == nil {
-				soleOwner = ok
-			}
-		}
-	}
-	c := devicewire.Caller{
-		Kind:                 devicewire.CallerKindDevice,
-		Issuer:               h.host.HubID(),
-		CredentialID:         devicewire.CredentialID(binding.CredentialID),
-		OwnerSubject:         *binding.Subject,
-		BindingRevision:      binding.Revision,
-		AdmissionID:          devicewire.AdmissionID(rand.Text()),
-		SingleOwnerSelfClaim: soleOwner,
-	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil {
 		h.shareTransportError(w, r, 400, "invalid_request")
@@ -271,7 +190,7 @@ func (h *Sharing) forwardShareManagement(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if mgrBinding == nil {
-			if ab, ok := ms.(managerOwnerAutoBindStore); ok {
+			if ab, ok := ms.(ManagerOwnerAutoBindStore); ok {
 				mgrBinding, err = ab.EnsureSingleOwnerBuiltinManagerBinding(ctx, h.host.HubID(), id)
 				if err != nil {
 					h.shareTransportError(w, r, 503, "authority_unavailable")
@@ -334,38 +253,18 @@ func (h *Sharing) forwardShareManagement(w http.ResponseWriter, r *http.Request)
 	}
 	var a *devicewire.ShareAuthority
 	if machine != "" {
-		if h.host.IsMachineRevoked(wireids.MachineID(machine)) {
-			h.shareTransportError(w, r, 403, "machine_revoked")
+		_, authority, routeStatus, routeCode := h.host.ResolveMachineShareRoute(ctx, MachineRouteRequest{
+			Machine:         machine,
+			Session:         r.PathValue("sid"),
+			ExpectedManager: id,
+			AllowDerived:    !IsClaimRoute(r),
+			RejectAssistant: IsClaimRoute(r),
+		})
+		if routeCode != "" {
+			h.shareTransportError(w, r, routeStatus, routeCode)
 			return
 		}
-		m := h.host.LocalMachine(machine)
-		if h.host.MachineOwner(machine) != id || m == nil {
-			h.shareTransportError(w, r, 409, "authority_unavailable")
-			return
-		}
-		if h.host.ClaimRoute(r) {
-			if isDerivedMachine(m) {
-				h.shareTransportError(w, r, 409, "mesh_machine_unsupported")
-				return
-			}
-			if h.isAssistantSession(machine, r.PathValue("sid")) {
-				h.shareTransportError(w, r, 409, "source_unsupported")
-				return
-			}
-		}
-		if !isDerivedMachine(m) {
-			store := h.host.ShareRouting()
-			if store == nil {
-				h.shareTransportError(w, r, 503, "authority_unavailable")
-				return
-			}
-			route, err := store.ShareRouting(ctx, h.host.HubID(), machine, id)
-			if err != nil {
-				h.shareTransportError(w, r, 409, "authority_unavailable")
-				return
-			}
-			a = &route.Authority
-		}
+		a = authority
 	}
 	connected, capable := h.host.ManagerPresence(id)
 	if !connected {
@@ -425,8 +324,7 @@ func (h *Sharing) shareRelay(w http.ResponseWriter, r *http.Request, id string, 
 			return
 		}
 		if res.ShareAuthority != nil {
-			store := h.host.ShareRouting()
-			if store == nil || h.host.MachineOwner(res.ShareAuthority.Machine) != id || (a != nil && *a != *res.ShareAuthority) || store.VerifyShareAuthority(r.Context(), id, *res.ShareAuthority) != nil {
+			if !h.host.VerifyShareResponseAuthority(r.Context(), id, a, *res.ShareAuthority) {
 				if public {
 					ShareNotFound(w)
 				} else {
@@ -507,12 +405,7 @@ func (h *Sharing) forwardSharePublic(w http.ResponseWriter, r *http.Request) {
 		hash := sha256.Sum256([]byte(token))
 		tokenKey = hex.EncodeToString(hash[:])
 	}
-	now := time.Now()
-	peer, authenticated := h.host.SharingPeer(r, now)
-	if authenticated {
-		w.Header().Set(shareproof.Acknowledgement, shareproof.Accepted)
-	}
-	release, ok := h.host.IngressEnter(h.host.ShareSourceKey(peer), tokenKey, now)
+	release, ok := h.host.AdmitPublicIngress(w, r, tokenKey, time.Now())
 	if !ok {
 		w.Header().Set("Retry-After", "15")
 		h.shareTransportError(w, r, 429, "rate_limited")
@@ -526,13 +419,8 @@ func (h *Sharing) forwardSharePublic(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
-	store := h.host.ShareRouting()
-	if store == nil {
-		ShareNotFound(w)
-		return
-	}
-	id, err := store.ShareManagerByHandle(ctx, raw[:16])
-	if err != nil || !h.shareManagerCapable(id) {
+	id, ok := h.host.ResolvePublicShareManager(ctx, raw[:16])
+	if !ok {
 		ShareNotFound(w)
 		return
 	}
@@ -766,7 +654,7 @@ func (h *Sharing) AdminSessions(w http.ResponseWriter, r *http.Request) {
 	if h.host.MemberRefuses(w) {
 		return
 	}
-	session, ok := h.host.AdminSession(w, r)
+	adminHash, ok := h.host.AdmitAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -812,13 +700,9 @@ func (h *Sharing) AdminSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve owner labels and device names in 1 Hub DB query each.
-	labelBySub := map[string]string{}
-	if auth := h.host.OwnerAuth(); auth != nil && h.host.HubID() != "" {
-		if subs, err := auth.OwnerSubjects(ctx, h.host.HubID()); err == nil {
-			for _, s := range subs {
-				labelBySub[s.Subject] = s.Label
-			}
-		}
+	labelBySub, _ := h.host.OwnerSubjectLabels(ctx)
+	if labelBySub == nil {
+		labelBySub = map[string]string{}
 	}
 	deviceNameByID := map[string]string{}
 	if h.host.HasStore() {
@@ -844,7 +728,7 @@ func (h *Sharing) AdminSessions(w http.ResponseWriter, r *http.Request) {
 		if len(mids) == 1 {
 			filter = mids[0]
 		}
-		inv, ok := h.host.FetchManagerInventory(ctx, mgrID, session.IDHash, filter, false)
+		inv, ok := h.host.FetchManagerInventory(ctx, mgrID, adminHash, filter, false)
 		if !ok {
 			partial = true
 			continue
@@ -1000,7 +884,7 @@ func (h *Sharing) AdminSessionOwner(w http.ResponseWriter, r *http.Request) {
 	if h.host.MemberRefuses(w) {
 		return
 	}
-	session, ok := h.host.AdminSession(w, r)
+	adminHash, ok := h.host.AdmitAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -1008,37 +892,12 @@ func (h *Sharing) AdminSessionOwner(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(ctx)
 	machine := r.PathValue("mid")
-	if h.host.IsMachineRevoked(wireids.MachineID(machine)) {
-		h.shareTransportError(w, r, 403, "machine_revoked")
-		return
-	}
-	m := h.host.LocalMachine(machine)
-	if m == nil {
-		h.shareTransportError(w, r, 409, "authority_unavailable")
-		return
-	}
-	if isDerivedMachine(m) {
-		h.shareTransportError(w, r, 409, "mesh_machine_unsupported")
-		return
-	}
-	id := h.host.MachineOwner(machine)
-	connected, capable := h.host.ManagerPresence(id)
-	if !connected {
-		h.shareTransportError(w, r, 503, "authority_unavailable")
-		return
-	}
-	if !capable {
-		h.shareTransportError(w, r, 409, "manager_unsupported")
-		return
-	}
-	store := h.host.ShareRouting()
-	if store == nil {
-		h.shareTransportError(w, r, 503, "authority_unavailable")
-		return
-	}
-	route, err := store.ShareRouting(ctx, h.host.HubID(), machine, id)
-	if err != nil {
-		h.shareTransportError(w, r, 409, "authority_unavailable")
+	id, authority, routeStatus, routeCode := h.host.ResolveMachineShareRoute(ctx, MachineRouteRequest{
+		Machine:           machine,
+		CheckManagerFirst: true,
+	})
+	if routeCode != "" {
+		h.shareTransportError(w, r, routeStatus, routeCode)
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
@@ -1046,7 +905,7 @@ func (h *Sharing) AdminSessionOwner(w http.ResponseWriter, r *http.Request) {
 		h.shareTransportError(w, r, 400, "invalid_request")
 		return
 	}
-	caller := devicewire.Caller{Kind: devicewire.CallerKindAdmin, Issuer: h.host.HubID(), CredentialID: devicewire.CredentialID(session.IDHash), AdmissionID: devicewire.AdmissionID(rand.Text())}
+	caller := devicewire.Caller{Kind: devicewire.CallerKindAdmin, Issuer: h.host.HubID(), CredentialID: devicewire.CredentialID(adminHash), AdmissionID: devicewire.AdmissionID(rand.Text())}
 	if r.Method == http.MethodPost {
 		var p struct {
 			Subject string `json:"owner_subject"`
@@ -1055,27 +914,20 @@ func (h *Sharing) AdminSessionOwner(w http.ResponseWriter, r *http.Request) {
 			h.shareTransportError(w, r, 400, "invalid_request")
 			return
 		}
-		auth := h.host.OwnerAuth()
-		if auth == nil {
+		labels, err := h.host.OwnerSubjectLabels(ctx)
+		if errors.Is(err, ErrAuthorityUnavailable) {
 			h.shareTransportError(w, r, 503, "authority_unavailable")
 			return
 		}
-		subjects, err := auth.OwnerSubjects(ctx, h.host.HubID())
-		found := false
-		for _, s := range subjects {
-			if s.Subject == p.Subject {
-				found = true
-			}
-		}
-		if err != nil || !found {
+		if _, found := labels[p.Subject]; err != nil || !found {
 			h.shareTransportError(w, r, 400, "invalid_request")
 			return
 		}
 		caller.OwnerSubject = p.Subject
 	}
-	if h.isAssistantSession(machine, r.PathValue("sid")) {
+	if h.host.IsAssistantSession(machine, r.PathValue("sid")) {
 		h.shareTransportError(w, r, 409, "source_unsupported")
 		return
 	}
-	h.shareRelay(w, r, id, caller, &route.Authority, nil, body, false)
+	h.shareRelay(w, r, id, caller, authority, nil, body, false)
 }

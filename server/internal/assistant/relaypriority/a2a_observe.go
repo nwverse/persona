@@ -126,6 +126,9 @@ func a2aReadTurn(items []proto.Item, current bool) a2aTurnView {
 			out.failed = false
 			out.reply = ReplyText(item.Text)
 		}
+		if item.CodexHeartbeatQuiet { // it ended with nothing to say: no result, whatever it wrote on the way
+			out.reply = ""
+		}
 		if out.closed && item.ID == end && item.Kind == proto.KindNotice && item.Text == transcript.InterruptedNotice {
 			out.interrupted = true
 		}
@@ -349,6 +352,10 @@ func ObserveTask(taskState, taskID, inputID string, items []proto.Item, sess pro
 		state, text = "working", "The receiving session resumed work."
 	case turn.closed && !turn.current && turn.reply != "" && !staleReply:
 		state, text = FinalReply(taskID, turn.reply)
+	case turn.closed && !turn.current && turn.reply == "" && !staleReply && idle:
+		// The task's own turn already closed with no answer and a later episode follows it.
+		// There is nothing left to wait for; holding here left the task working forever.
+		state, text = "failed", "The receiving session ended its turn without a result."
 	case !turn.current && (!staleReply || !idle || staleHold):
 		// A newer turn is not attributable here; wait while active or within resume grace, then fail explicitly.
 		return "", "", stale, clearAt, false

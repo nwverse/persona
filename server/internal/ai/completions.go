@@ -42,7 +42,18 @@ func (c *Client) chatCompletionsWithBreakdown(ctx context.Context, hc *http.Clie
 	if c.cfg.ModelNoEffort && !r.thoughtThrough {
 		effort = ""
 	}
-	droppedEffort := OmitChatEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
+	effortKey := chatEffortCacheKey(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine)
+	droppedEffort := processChatEffortCache.omitChatEffort(effortKey, effort)
+	triedOffFallback := false
+	if droppedEffort && ChatNoThinking(effort) && !processChatEffortCache.allRejected(effortKey) {
+		fallback := chatOffFallback(c.cfg)
+		if fallback == "" && !c.cfg.ModelNoEffort {
+			fallback = processChatEffortCache.offFallback(effortKey)
+		}
+		if fallback != "" && !processChatEffortCache.omitChatEffort(effortKey, fallback) {
+			effort, droppedEffort, triedOffFallback = fallback, false, true
+		}
+	}
 	var effective string
 	if !droppedEffort {
 		effective = encodeReasoningEffort(body, "chat", c.cfg.Model, effort)
@@ -83,17 +94,51 @@ func (c *Client) chatCompletionsWithBreakdown(ctx context.Context, hc *http.Clie
 			// reject stream_options or reasoning_effort. Each such response leads to a modified request, not a replay
 			// of the rejected one, so X-Should-Retry: false forbids neither the modified request nor learning from it.
 			// Arbitrary 400s, non-off effort values, policy ceilings and started streams must never be replayed.
-			fieldRejected := ChatRejectsReasoningEffort(raw)
-			offValueRejected := !fieldRejected && ChatNoThinking(effort) && ChatRejectsNoEffortValue(raw)
-			if !droppedEffort && effort != "" && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) &&
-				(fieldRejected || offValueRejected) {
-				RememberChatEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, offValueRejected)
-				droppedEffort = true
-				effective = ""
-				delete(body, "reasoning_effort")
-				delete(body, "temperature")
-				logf("ai: chat/completions: gateway rejected reasoning_effort; retrying once without it")
-				continue
+			badRequest := resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity
+			effortForbidden := resp.StatusCode == http.StatusForbidden && ChatNoThinking(effort) && isEffortForbiddenError(raw)
+			fieldRejected := badRequest && ChatRejectsReasoningEffort(raw)
+			offValueRejected := !fieldRejected && ChatNoThinking(effort) && (badRequest && ChatRejectsNoEffortValue(raw) || effortForbidden)
+			fallbackValueRejected := !fieldRejected && triedOffFallback && badRequest && chatRejectsFallbackValue(raw)
+			if !droppedEffort && effort != "" && (fieldRejected || offValueRejected || fallbackValueRejected) {
+				switch {
+				case offValueRejected:
+					processChatEffortCache.rememberChatEffortRejection(effortKey, true)
+					delete(body, "reasoning_effort")
+					delete(body, "temperature")
+					if fallback := chatOffFallbackForRejection(c.cfg, raw, effortForbidden); fallback != "" &&
+						!processChatEffortCache.omitChatEffort(effortKey, fallback) {
+						if chatOffFallback(c.cfg) == "" {
+							processChatEffortCache.rememberOffFallback(effortKey, fallback)
+						}
+						effort = fallback
+						triedOffFallback = true
+						effective = encodeReasoningEffort(body, "chat", c.cfg.Model, effort)
+						logf("ai: chat/completions: gateway rejected reasoning_effort=none; retrying once at effort %s", effort)
+						continue
+					}
+					droppedEffort = true
+					effective = ""
+					logf("ai: chat/completions: gateway rejected reasoning_effort; retrying once without it")
+					continue
+				case fallbackValueRejected:
+					processChatEffortCache.rememberLevelRejection(effortKey, effort)
+					droppedEffort = true
+					triedOffFallback = false
+					effective = ""
+					delete(body, "reasoning_effort")
+					delete(body, "temperature")
+					logf("ai: chat/completions: gateway rejected fallback reasoning_effort; retrying once without it")
+					continue
+				default:
+					processChatEffortCache.rememberChatEffortRejection(effortKey, false)
+					droppedEffort = true
+					triedOffFallback = false
+					effective = ""
+					delete(body, "reasoning_effort")
+					delete(body, "temperature")
+					logf("ai: chat/completions: gateway rejected reasoning_effort; retrying once without it")
+					continue
+				}
 			}
 			if !renamedTokens && r.MaxTokens > 0 && resp.StatusCode == http.StatusBadRequest && ChatRequiresCompletionTokens(raw) {
 				renamedTokens = true
@@ -137,17 +182,50 @@ const (
 	chatEffortCompatLimit = 128
 )
 
-// chatEffortCompatibility separates a gateway that rejects the whole field from one that rejects only "none".
-// The latter must not suppress an explicit non-off level on a later call.
+// chatEffortCompatibility separates a gateway that rejects the whole field from one that rejects only "none"
+// (or a specific fallback tier), and remembers any learned lowest-tier fallback for thinking-off.
+// noneOnly must not suppress an explicit non-off level on a later call.
 type chatEffortCompatibility struct {
-	allUntil  time.Time
-	noneUntil time.Time
+	allUntil         time.Time
+	noneUntil        time.Time
+	offFallback      string
+	offFallbackUntil time.Time
+	efforts          map[string]time.Time
+}
+
+func (e *chatEffortCompatibility) latestUntil() time.Time {
+	latest := e.allUntil
+	if e.noneUntil.After(latest) {
+		latest = e.noneUntil
+	}
+	if e.offFallbackUntil.After(latest) {
+		latest = e.offFallbackUntil
+	}
+	for _, until := range e.efforts {
+		if until.After(latest) {
+			latest = until
+		}
+	}
+	return latest
+}
+
+func (e *chatEffortCompatibility) prune(current time.Time) bool {
+	for k, until := range e.efforts {
+		if !until.After(current) {
+			delete(e.efforts, k)
+		}
+	}
+	if !e.offFallbackUntil.After(current) {
+		e.offFallback = ""
+		e.offFallbackUntil = time.Time{}
+	}
+	return e.allUntil.After(current) || e.noneUntil.After(current) || len(e.efforts) > 0 || e.offFallbackUntil.After(current)
 }
 
 // chatEffortCache is one process-wide, hard-bounded map, not an allowance per connection.
 type chatEffortCache struct {
 	mu      sync.Mutex
-	entries map[string]chatEffortCompatibility
+	entries map[string]*chatEffortCompatibility
 }
 
 var processChatEffortCache chatEffortCache
@@ -156,8 +234,36 @@ func chatEffortCacheKey(baseURL, key, model, viaMachine string) string {
 	return gateKeyFor("chat", baseURL, key) + "\x00" + viaMachine + "\x00" + normalizeGateModel(model)
 }
 
+func (c *chatEffortCache) entryLocked(key string, current time.Time) *chatEffortCompatibility {
+	if c.entries == nil {
+		c.entries = map[string]*chatEffortCompatibility{}
+	}
+	for id, entry := range c.entries {
+		if !entry.prune(current) {
+			delete(c.entries, id)
+		}
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= chatEffortCompatLimit {
+		oldestID, oldest := "", current
+		for id, entry := range c.entries {
+			latest := entry.latestUntil()
+			if oldestID == "" || latest.Before(oldest) {
+				oldestID, oldest = id, latest
+			}
+		}
+		delete(c.entries, oldestID)
+	}
+	entry := c.entries[key]
+	if entry == nil {
+		entry = &chatEffortCompatibility{}
+		c.entries[key] = entry
+	}
+	return entry
+}
+
 // omitChatEffort says whether this connection/model already rejected the requested form of effort recently.
 func (c *chatEffortCache) omitChatEffort(key, effort string) bool {
+	effort = strings.ToLower(strings.TrimSpace(effort))
 	if effort == "" {
 		return false
 	}
@@ -168,46 +274,189 @@ func (c *chatEffortCache) omitChatEffort(key, effort string) bool {
 		return false
 	}
 	current := now()
-	if !entry.allUntil.After(current) && !entry.noneUntil.After(current) {
+	if !entry.prune(current) {
 		delete(c.entries, key)
 		return false
 	}
-	return entry.allUntil.After(current) || ChatNoThinking(effort) && entry.noneUntil.After(current)
+	if entry.allUntil.After(current) {
+		return true
+	}
+	if ChatNoThinking(effort) && entry.noneUntil.After(current) {
+		return true
+	}
+	if until, ok := entry.efforts[effort]; ok && until.After(current) {
+		return true
+	}
+	return false
+}
+
+func (c *chatEffortCache) allRejected(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	current := now()
+	if !entry.prune(current) {
+		delete(c.entries, key)
+		return false
+	}
+	return entry.allUntil.After(current)
+}
+
+func (c *chatEffortCache) offFallback(key string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return ""
+	}
+	current := now()
+	if !entry.prune(current) {
+		delete(c.entries, key)
+		return ""
+	}
+	if entry.allUntil.After(current) || !entry.offFallbackUntil.After(current) {
+		return ""
+	}
+	return entry.offFallback
 }
 
 // rememberChatEffortRejection learns only from an explicit rejection. noneOnly keeps explicit non-off levels eligible.
 func (c *chatEffortCache) rememberChatEffortRejection(key string, noneOnly bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = map[string]chatEffortCompatibility{}
-	}
 	current := now()
-	for id, entry := range c.entries {
-		if !entry.allUntil.After(current) && !entry.noneUntil.After(current) {
-			delete(c.entries, id)
-		}
-	}
-	if len(c.entries) >= chatEffortCompatLimit {
-		oldestID, oldest := "", current
-		for id, entry := range c.entries {
-			latest := entry.allUntil
-			if entry.noneUntil.After(latest) {
-				latest = entry.noneUntil
-			}
-			if oldestID == "" || latest.Before(oldest) {
-				oldestID, oldest = id, latest
-			}
-		}
-		delete(c.entries, oldestID)
-	}
-	entry := c.entries[key]
+	entry := c.entryLocked(key, current)
+	until := current.Add(chatEffortCompatTTL)
 	if noneOnly {
-		entry.noneUntil = current.Add(chatEffortCompatTTL)
+		entry.noneUntil = until
 	} else {
-		entry.allUntil = current.Add(chatEffortCompatTTL)
+		entry.allUntil = until
+		entry.offFallback = ""
+		entry.offFallbackUntil = time.Time{}
 	}
-	c.entries[key] = entry
+}
+
+func (c *chatEffortCache) rememberOffFallback(key, fallback string) {
+	fallback = lowestChatEffort([]string{fallback})
+	if fallback == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current := now()
+	entry := c.entryLocked(key, current)
+	if entry.allUntil.After(current) {
+		return
+	}
+	entry.offFallback = fallback
+	entry.offFallbackUntil = current.Add(chatEffortCompatTTL)
+}
+
+func (c *chatEffortCache) rememberLevelRejection(key, level string) {
+	level = strings.ToLower(strings.TrimSpace(level))
+	if level == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current := now()
+	entry := c.entryLocked(key, current)
+	if entry.efforts == nil {
+		entry.efforts = map[string]time.Time{}
+	}
+	entry.efforts[level] = current.Add(chatEffortCompatTTL)
+}
+
+func chatOffFallback(cfg Config) string {
+	if cfg.ModelNoEffort {
+		return ""
+	}
+	return lowestChatEffort(cfg.ModelEfforts)
+}
+
+func chatOffFallbackForRejection(cfg Config, raw []byte, forbiddenOff bool) string {
+	if cfg.ModelNoEffort {
+		return ""
+	}
+	if fallback := lowestChatEffort(cfg.ModelEfforts); fallback != "" {
+		return fallback
+	}
+	if fallback := lowestChatEffort(supportedEffortsFromError(raw)); fallback != "" {
+		return fallback
+	}
+	if forbiddenOff {
+		return "low"
+	}
+	return ""
+}
+
+// chatRejectsFallbackValue recognizes a value-level rejection of an auto-selected lowest effort fallback.
+// Call it only when triedOffFallback is true so explicit non-off user requests keep their original errors.
+func chatRejectsFallbackValue(raw []byte) bool {
+	if len(raw) == 0 || HasRecognizedErrorCode(raw) {
+		return false
+	}
+	var probe messagesErrorObject
+	if json.Unmarshal(raw, &probe) != nil {
+		return chatFallbackValueMessage(string(raw), "")
+	}
+	var parsed extractedMessagesError
+	parsed.collectObject(raw, 0)
+	if parsed.hasRecognizedCode || parsed.hasCeiling {
+		return false
+	}
+	for _, detail := range parsed.details {
+		for _, part := range detail.Loc {
+			if name, ok := part.(string); ok && strings.EqualFold(strings.TrimSpace(name), "reasoning_effort") {
+				if chatFallbackValueMessage(detail.Msg, "reasoning_effort") {
+					return true
+				}
+			}
+		}
+	}
+	if parsed.param != "" && !strings.EqualFold(strings.TrimSpace(parsed.param), "reasoning_effort") {
+		return false
+	}
+	if chatReasoningValueCode(parsed.code) {
+		if strings.EqualFold(strings.TrimSpace(parsed.param), "reasoning_effort") {
+			return true
+		}
+		for _, msg := range parsed.candidates() {
+			if chatFallbackValueMessage(msg, parsed.param) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, msg := range parsed.candidates() {
+		if chatFallbackValueMessage(msg, parsed.param) {
+			return true
+		}
+	}
+	return false
+}
+
+func chatFallbackValueMessage(message, param string) bool {
+	lower := strings.ToLower(message)
+	param = strings.ToLower(strings.TrimSpace(param))
+	if strings.Contains(lower, "reasoning_effort_above_ceiling") {
+		return false
+	}
+	for _, valueError := range []string{
+		"unsupported value", "invalid value", "supported values", "unsupported reasoning_effort", "invalid reasoning_effort",
+		"input should be", "not one of", "must be one of", "not a valid enum", "not a valid enumeration", "is invalid",
+	} {
+		if strings.Contains(lower, valueError) {
+			if param == "reasoning_effort" || strings.Contains(lower, "reasoning_effort") {
+				return true
+			}
+			return param == "" && len(supportedEffortsFromMessage(lower)) > 0
+		}
+	}
+	return false
 }
 
 // OmitChatEffort applies a connection's learned rejection to a probe as well as a real call.

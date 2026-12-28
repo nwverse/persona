@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,9 +42,7 @@ func newQuietTasks(t *testing.T, e *todoEnv) quietTasks {
 	task := func(title, origin string) Todo {
 		t.Helper()
 		got, err := e.s.createTaskTodo(ctx, title, "", origin, "", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		return got
 	}
 	q := quietTasks{chat: task("Book the movers", "conv2"), main: task("Renew the lease", "conv1"),
@@ -1163,7 +1162,7 @@ func TestProfileKeepsRegisteredSpaceConversations(t *testing.T) {
 	if !has(p, "space-a") || !has(p, "space-b") {
 		t.Fatalf("registered Space chats missing from keep: %+v", p)
 	}
-	if _, err := s.setArchived(ctx, "server", "space-b", true, titleByUser); err != nil {
+	if _, err := s.archive().Set(ctx, "server", "space-b", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}
 	s.invalidateSpaceCatalog()
@@ -1222,6 +1221,7 @@ func TestRegisteredUnlistedSpaceConversationIsReadableButNotWritable(t *testing.
 	database := todoTestDB(t)
 	e := newTodoEnv(t, database)
 	s, ctx := e.s, t.Context()
+	s.SetExtensions(platformtest.NewClaimedHealthCompatExt())
 	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-space" })
 	for _, id := range []string{"space-reader", "space-missing"} {
 		s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: id, Space: SpaceHealth}})

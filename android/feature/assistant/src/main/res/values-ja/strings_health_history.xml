@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Permanent host-owned Health read-only history & export (#41744). -->
+<resources>
+    <string name="assistant_health_readonly_banner_title">ヘルスケアはオフです</string>
+    <string name="assistant_health_readonly_banner_body">保存済みのヘルスケアのチャットと記録は、ここから閲覧・書き出しできます。</string>
+    <string name="assistant_health_extension_card_title">ヘルスケアホーム</string>
+    <string name="assistant_health_extension_card_body">日々の記録、傾向、同期したスマートフォンのヘルスケアデータを開きます。</string>
+    <string name="assistant_health_extension_card_action">ヘルスケアを開く</string>
+    <string name="assistant_health_records_section">保存済みの記録</string>
+    <string name="assistant_health_records_dataset_intake">摂取</string>
+    <string name="assistant_health_records_dataset_strength">筋トレ</string>
+    <string name="assistant_health_records_dataset_samples">サンプル</string>
+    <string name="assistant_health_records_export">書き出し</string>
+    <string name="assistant_health_records_exporting">書き出し中…</string>
+    <string name="assistant_health_records_export_ready">%1$s を準備しました（%2$d 件）</string>
+    <string name="assistant_health_records_export_saved">%1$s を保存しました</string>
+    <string name="assistant_health_records_export_failed">記録を書き出せませんでした：%1$s</string>
+    <string name="assistant_health_records_load_more">さらに読み込む</string>
+    <string name="assistant_health_records_loading">保存済みの記録を読み込み中…</string>
+    <string name="assistant_health_records_retry">再試行</string>
+    <string name="assistant_health_records_load_failed">保存済みの記録を読み込めませんでした：%1$s</string>
+    <string name="assistant_health_records_empty_title">保存済みの記録はありません</string>
+    <string name="assistant_health_records_empty_body">この分類に保存された記録がここに表示されます。</string>
+    <string name="assistant_health_records_deleted">削除済み</string>
+    <string name="assistant_health_records_warmup">ウォームアップ</string>
+    <string name="assistant_health_records_reps_format">%1$s × %2$d</string>
+    <string name="assistant_health_records_intake_fallback">摂取</string>
+    <string name="assistant_health_records_strength_fallback">種目</string>
+    <string name="assistant_health_records_sample_fallback">ヘルスケア記録</string>
+</resources>

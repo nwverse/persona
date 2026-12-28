@@ -124,11 +124,11 @@ export function notices(packages: Package[]): string {
     "text it is published with. Authors' email addresses are left out of the texts.",
   ].join("\n");
   const fontNotices = [
-    ["Inter", "inter", "https://github.com/rsms/inter"],
-    ["JetBrains Mono", "jetbrains-mono", "https://github.com/JetBrains/JetBrainsMono"],
-  ].map(([name, slug, source]) => [
+    ["Inter", "inter", "normal and italic", "https://github.com/rsms/inter"],
+    ["JetBrains Mono", "jetbrains-mono", "normal", "https://github.com/JetBrains/JetBrainsMono"],
+  ].map(([name, slug, styles, source]) => [
     "=".repeat(80),
-    `${name} (Fontsource 5.3.0 Latin variable subset)`,
+    `${name} (Fontsource 5.3.0 Latin variable subset, ${styles})`,
     "License: OFL-1.1",
     `Source: ${source}`,
     "",

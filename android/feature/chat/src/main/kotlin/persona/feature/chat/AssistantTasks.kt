@@ -58,6 +58,7 @@ import kotlinx.serialization.json.contentOrNull
 import persona.core.contracts.AgentState
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
+import persona.core.contracts.PlanTask
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
@@ -78,6 +79,7 @@ import persona.core.designsystem.Tokens
 import persona.core.designsystem.WorkflowIcon
 import persona.core.designsystem.rememberCopy
 import persona.core.designsystem.rememberOpenEdge
+import persona.core.designsystem.startFailureCodeLine
 import persona.core.designsystem.unfolding
 import persona.core.domain.sort.WorkflowSummary
 import persona.core.designsystem.icons.PhIcon
@@ -94,6 +96,8 @@ import persona.core.domain.tasks.InterruptResolution
 import persona.core.domain.tasks.TaskNow
 import persona.core.domain.tasks.TaskState
 import persona.core.domain.tasks.indexPendingCards
+import persona.core.domain.tasks.effectiveDoneAt
+import persona.core.domain.tasks.hasPriorAgentRound
 import persona.core.domain.tasks.isSupervisorHandling
 import persona.core.domain.tasks.ownerPendingCards
 import persona.core.domain.tasks.todoAgentState
@@ -499,14 +503,16 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
     val glass = PersonaTheme.style == persona.core.designsystem.AppStyle.Glass
     if (!plan.isPendingStart) {
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-            if (glass && plan.state != "started") GlassPlanNotStarted(plan.tasks.size)
-            else Text(pluralStringResource(if (plan.state == "started") R.plurals.chat_tasks_plan_started else R.plurals.chat_tasks_plan_dismissed,
-                plan.tasks.size, plan.tasks.size),
-                style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
-            plan.tasks.filter { it.error != null }.forEach {
-                // A blank reason from the hub says so instead of ending on the colon (#4498, iOS #4138).
-                val reason = it.error.orEmpty().trim().ifEmpty { stringResource(R.string.chat_tasks_plan_reason_unknown) }
-                Text(stringResource(R.string.chat_tasks_plan_task_failed, it.title, reason), style = PersonaTheme.type.caption, color = PersonaTheme.palette.danger.text)
+            val failed = plan.tasks.filter { it.error != null }
+            when {
+                plan.state == "started" -> PlanStartedHeading(plan.tasks.size, failed.size)
+                glass -> GlassPlanNotStarted(plan.tasks.size)
+                else -> Text(pluralStringResource(R.plurals.chat_tasks_plan_dismissed, plan.tasks.size, plan.tasks.size),
+                    style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
+            }
+            failed.forEach {
+                Text(stringResource(R.string.chat_tasks_plan_task_failed, it.title, planFailureReason(it)),
+                    style = PersonaTheme.type.caption, color = PersonaTheme.palette.danger.text)
             }
             // what Always made on this plan's suggested rule stays with it once it is started
             RuleSuggestionLine("plan:${plan.id}", null, host.tasks, host.onError, host.manager)
@@ -621,6 +627,35 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
     }
 }
 
+/** A started plan's line: a check only when every Agent started, else how many did. */
+@Composable
+private fun PlanStartedHeading(total: Int, failed: Int) {
+    val palette = PersonaTheme.palette
+    if (failed == 0) {
+        Text(pluralStringResource(R.plurals.chat_tasks_plan_started, total, total), Modifier.testTag("plan-started"),
+            style = PersonaTheme.type.callout, color = palette.ink2)
+        return
+    }
+    val none = failed >= total
+    Row(Modifier.testTag(if (none) "plan-started-none" else "plan-started-partial"), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+        JIcon(if (none) PhIcons.XCircle else PhIcons.WarningCircle, decorative = true, size = Tokens.Size.iconXS,
+            tint = if (none) palette.danger.dot else palette.cautionText)
+        Text(if (none) pluralStringResource(R.plurals.chat_tasks_plan_none_started, total, total)
+            else pluralStringResource(R.plurals.chat_tasks_plan_partly_started, total, total - failed, total),
+            style = PersonaTheme.type.callout, color = palette.ink2)
+    }
+}
+
+/** Why one planned task did not start: its code's words, else a known cause's, else what the hub wrote. */
+@Composable
+private fun planFailureReason(task: PlanTask): String {
+    // A blank reason from the hub says so instead of ending on the colon (#4498, iOS #4138).
+    val raw = task.error.orEmpty().trim()
+    return startFailureCodeLine(task.errorCode, task.errorArgs)
+        ?: if (raw.isEmpty()) stringResource(R.string.chat_tasks_plan_reason_unknown) else startFailureWhy(raw) ?: raw
+}
+
 // ── tasks ──
 
 @Composable
@@ -648,7 +683,8 @@ private fun TaskCard(todo: Todo, host: AssistantTaskHost, todos: List<Todo>) {
         state == TaskState.Failed -> stringResource(R.string.chat_tasks_now_failed, todo.startError.orEmpty().trim())
         supervisorHandling -> stringResource(R.string.chat_tray_supervisor_handling)
         progress != null -> progress.text
-        todo.agents.any { !it.startError.isNullOrBlank() } ->
+        todo.agents.any { !it.startError.isNullOrBlank() } &&
+            !todo.hasPriorAgentRound { key -> agents.firstOrNull { session -> session.key == key } } ->
             stringResource(R.string.chat_tasks_now_failed, todo.agents.first { !it.startError.isNullOrBlank() }.startError.orEmpty())
         prerequisiteWait != null -> prerequisiteWait.displayText()
         state == TaskState.NotStarted -> stringResource(R.string.chat_tasks_now_starting)
@@ -762,7 +798,9 @@ private fun ReceiptCard(item: FeedItem, host: AssistantTaskHost, todos: List<Tod
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
     // A done receipt ends a stretch of work, not the task: while its todo is open (the agent stopped unfinished, waits on
     // the user…) it says so, not "done"; done once the todo is done or its agent has an unread completion (#6153).
-    val stopped = !failed && todo != null && todo.doneAt == null && state != TaskState.Unread
+    val stopped = !failed && todo != null &&
+        todo.effectiveDoneAt { key -> host.sessions.firstOrNull { session -> session.key == key } } == null &&
+        state != TaskState.Unread
     val tone = if (failed) PersonaTheme.palette.danger else if (stopped) PersonaTheme.palette.idle else PersonaTheme.palette.done
     val summary = todo?.startError?.takeIf { failed && it.isNotBlank() }?.let { stringResource(R.string.chat_tasks_now_failed, it.trim()) } ?: item.field("summary")
     Row(Modifier.fillMaxWidth().clip(PersonaTheme.shapes.cardShape).background(PersonaTheme.palette.statusSurface).padding(Tokens.Space.l),
@@ -1000,8 +1038,8 @@ private fun InterruptBatchCard(batch: InterruptBatch, host: AssistantTaskHost, t
     val palette = PersonaTheme.palette
     val pending = batch.pending > 0
     val cause = causeLabel(batch.cause)
-    val title = batch.machine?.let { stringResource(R.string.chat_tasks_interrupt_batch_on, cause, it, batch.total) }
-        ?: stringResource(R.string.chat_tasks_interrupt_batch, cause, batch.total)
+    val title = batch.machine?.let { pluralStringResource(R.plurals.chat_tasks_interrupt_batch_on, batch.total, cause, it, batch.total) }
+        ?: pluralStringResource(R.plurals.chat_tasks_interrupt_batch, batch.total, cause, batch.total)
     val counts = if (pending) stringResource(R.string.chat_tasks_interrupt_counts, batch.resolved, batch.pending)
         else stringResource(R.string.chat_tasks_interrupt_all_handled)
     Column(Modifier.fillMaxWidth().clip(PersonaTheme.shapes.cardShape).background(if (pending) palette.statusSurface else palette.sunken)) {

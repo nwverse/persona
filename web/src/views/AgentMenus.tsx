@@ -39,6 +39,9 @@ export interface AgentRowMenuActions extends ArchiveCloseActions {
   onAttach?: (s: Session) => void | Promise<void>;
   onTogglePin?: (s: Session) => void | Promise<void>;
   onToggleMute?: (s: Session) => void | Promise<void>;
+  onSnooze?: (s: Session, until: string) => void | Promise<void>;
+  onUnsnooze?: (s: Session) => void | Promise<void>;
+  onCustomSnooze?: (s: Session) => void;
   onHandToPersona?: (s: Session, machineName?: string) => void | Promise<void>;
   onUnlinkTodo?: (s: Session, todoId: string) => void | Promise<void>;
   onCopy?: (text: string) => void | Promise<void>;
@@ -46,12 +49,12 @@ export interface AgentRowMenuActions extends ArchiveCloseActions {
 }
 export interface AgentRowMenuItemsOptions extends AgentRowMenuActions {
   pinned: boolean; muted: boolean; onRename: (s: Session) => void; onDelete: (s: Session) => void;
-  onLinkTodo?: (s: Session) => void; onMoveToDirection?: (s: Session) => void; canMoveToDirection?: boolean;
+  onLinkTodo?: (s: Session) => void;
   features?: readonly string[]; machineName?: string;
 }
 export interface AgentRowMenuProps extends AgentRowMenuActions {
   s: Session; anchor: HTMLElement; at?: MenuAt; onClose: () => void; onRename: (s: Session) => void; onDelete: (s: Session) => void;
-  onLinkTodo?: (s: Session) => void; onMoveToDirection?: (s: Session) => void; canMoveToDirection?: boolean;
+  onLinkTodo?: (s: Session) => void;
   pinned?: boolean; muted?: boolean; features?: readonly string[]; online?: boolean;
   machineName?: string; nodeDeps?: NodeActionDeps; nodeItems?: MenuItem[]; preloadDialogs?: boolean;
 }

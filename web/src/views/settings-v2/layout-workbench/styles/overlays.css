@@ -21,7 +21,7 @@
 .uil-float-bar-rich {
   width: auto;
   min-width: min(280px, calc(100vw - 24px));
-  max-width: min(384px, calc(100vw - 24px));
+  max-width: min(460px, calc(100vw - 24px));
 }
 
 .uil-float-card-head {
@@ -229,10 +229,18 @@
 .uil-float-seg {
   display: inline-flex;
   align-items: center;
+  flex-wrap: nowrap;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 1px;
   padding: 2px;
   border-radius: calc(var(--radius-control) - 2px);
   background: var(--field);
+}
+
+.uil-float-seg::-webkit-scrollbar {
+  display: none;
 }
 
 .uil-float-seg-btn {
@@ -247,6 +255,8 @@
   color: var(--ink-2);
   font-size: var(--text-submeta);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
@@ -1051,6 +1061,16 @@
   text-overflow: ellipsis;
 }
 
+.uil-undo-toast-wrap[data-with-note] {
+  width: max-content;
+}
+
+.uil-undo-toast-note {
+  display: block;
+  white-space: normal;
+  color: var(--ink-2);
+}
+
 .uil-undo-toast-scope {
   display: inline-flex;
   align-items: center;
@@ -1435,13 +1455,159 @@
   white-space: nowrap;
 }
 
+.uil-adopt-dormant-badge {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+
+.uil-adopt-row-impact {
+  display: block;
+  width: 100%;
+  font-size: var(--text-submeta);
+  color: var(--ink-2);
+  line-height: 1.4;
+}
+
+.uil-tl-takeover-dialog {
+  width: min(560px, calc(100vw - 24px));
+}
+
+.uil-tl-takeover-dialog .uil-copy-dialog-body {
+  overflow-y: auto;
+}
+
+.uil-tl-takeover-dialog .uil-adopt-group {
+  flex-shrink: 0;
+}
+
+/* On a phone the note and the buttons do not fit side by side in every language: the buttons take the next line. */
+.uil-tl-takeover-dialog .uil-copy-dialog-footer {
+  flex-wrap: wrap;
+}
+
+.uil-tl-takeover-dialog .uil-copy-dialog-actions {
+  margin-left: auto;
+}
+
+.uil-tl-takeover-impact-title {
+  font-size: var(--text-label);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.uil-tl-takeover-impact-desc {
+  margin: 2px 0 0;
+  font-size: var(--text-submeta);
+  color: var(--ink-2);
+  line-height: 1.45;
+}
+
+.uil-tl-takeover-inactive-desc {
+  margin: 0;
+  padding: 8px 10px 4px;
+  font-size: var(--text-submeta);
+  color: var(--ink-2);
+  line-height: 1.45;
+}
+
+.uil-tl-takeover-choice-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 10px;
+}
+
+.uil-tl-takeover-radio {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.uil-tl-takeover-radio[data-checked="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+
+.uil-tl-takeover-radio input[type="radio"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+}
+
+.uil-tl-takeover-radio-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.uil-tl-takeover-radio-title {
+  font-size: var(--text-label);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.uil-tl-takeover-radio-desc {
+  font-size: var(--text-submeta);
+  color: var(--ink-2);
+  line-height: 1.4;
+}
+
+.uil-tl-takeover-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: var(--text-submeta);
+  color: var(--ink-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.uil-tl-takeover-preview-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.uil-tl-takeover-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  font-size: var(--text-submeta);
+  color: var(--ink);
+}
+
+.uil-tl-takeover-preview-group {
+  border: 1px dashed color-mix(in srgb, var(--accent) 36%, var(--line));
+}
+
+.uil-tl-takeover-preview-chip {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: var(--text-submeta);
+  color: var(--ink-2);
+}
+
 .uil-adopt-row-diff {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 4px 5px;
   font-size: var(--text-submeta);
-  white-space: nowrap;
-  flex-shrink: 0;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .uil-adopt-val-from {
@@ -1464,11 +1630,72 @@
   white-space: nowrap;
 }
 
-/* Curated Layout Preset Preview & Confirmation Dialog (#36368 / #28869 Slice 3B) */
-.uil-preset-dialog {
-  width: min(540px, calc(100vw - 24px));
+/* The devices a planned change reaches, when they are not the ones being edited */
+.uil-plan-scope-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  white-space: nowrap;
 }
 
+/* What Standard and Compact show differently */
+.uil-copy-dialog.uil-template-diff {
+  width: min(560px, calc(100vw - 24px));
+  max-height: min(720px, calc(100dvh - 32px));
+}
+
+.uil-template-diff-scroll {
+  overflow: auto;
+  padding: 0 16px 16px;
+}
+
+.uil-template-diff table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-submeta);
+}
+
+.uil-template-diff th,
+.uil-template-diff td {
+  width: 27%;
+  padding: 6px 8px 6px 0;
+  color: var(--ink-2);
+  font-weight: 400;
+  text-align: start;
+  vertical-align: top;
+}
+
+.uil-template-diff thead th {
+  position: sticky;
+  top: 0;
+  padding-top: 10px;
+  background: var(--surface);
+  color: var(--ink-3);
+}
+
+.uil-template-diff td:first-child {
+  width: 46%;
+  color: var(--ink);
+}
+
+.uil-template-diff td[data-diff] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.uil-template-diff .uil-template-diff-region th {
+  padding-top: 12px;
+  color: var(--ink-3);
+}
+
+/* Shared intro, group header, and read-only row styles used by ServerPlanDialogs & BackgroundTakeoverDialog */
 .uil-preset-intro {
   display: flex;
   flex-direction: column;
@@ -1485,13 +1712,6 @@
   font-size: var(--text-label);
   color: var(--ink);
   line-height: 1.45;
-}
-
-.uil-preset-intro-scope {
-  margin: 0;
-  font-size: var(--text-submeta);
-  color: var(--ink-2);
-  line-height: 1.4;
 }
 
 .uil-preset-group-head {
@@ -1518,20 +1738,6 @@
 
 .uil-preset-row {
   cursor: default;
-}
-
-.uil-preset-global-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 17px;
-  padding: 0 6px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
-  background: var(--accent-tint);
-  color: var(--accent-ink);
-  font-size: var(--text-submeta);
-  font-weight: 500;
-  white-space: nowrap;
 }
 
 /* Multi-Region Overall Recommended Layout Update Dialog (#38412) */
@@ -1924,6 +2130,8 @@
   .uil-seg-btn,
   .uil-style-chip,
   .uil-linear-row,
+  .uil-slot-group,
+  .uil-dest-select,
   .uil-all-row,
   .uil-rpop-row,
   .uil-rpop-full-btn,
@@ -1941,12 +2149,10 @@
   .uil-composer-drop-slot,
   .uil-composer-hide-drop,
   .uil-pop-danger-link,
-  .uil-restore-confirm-btn,
   .uil-search-field,
   .uil-search-item,
   .uil-scope-switch-btn,
   .uil-copy-confirm-btn,
-  .uil-protected-undo-btn,
   .uil-adopt-review-btn,
   .uil-adopt-row,
   .uil-overall-adopt-quick-btn {

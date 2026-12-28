@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -98,14 +99,8 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	}
 	assignmentLauncherDefault := assignment != nil && assignment.LauncherDefaultModel && s.models().StartLauncher(ctx, assignment.Launcher) == parent.Launcher
 	parentModel := s.taskSpawnModel(ctx, machine, parent, assignment)
-	parentDefaults := assistantwire.LaunchDefaultsInput{
-		Machine:    machine,
-		Workdir:    parent.Cwd,
-		Launcher:   parent.Launcher,
-		Model:      parentModel,
-		Effort:     parent.Effort,
-		Capability: mode,
-	}
+	parentDefaults := assistantwire.LaunchDefaultsInput{Machine: machine, Workdir: parent.Cwd,
+		Launcher: parent.Launcher, Model: parentModel, Effort: parent.Effort, Capability: mode}
 	if parentResolved, ok := s.resolvedLaunchFor(ctx, machine, session); ok && (parent.Launcher == "" || parentResolved.LegacyLauncher == "" || parentResolved.LegacyLauncher == parent.Launcher) {
 		parentDefaults = parentResolved.DefaultsInput()
 		parentDefaults.Machine = machine
@@ -124,7 +119,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		Title: a.Title, Prompt: a.Prompt, Machine: machine, Cwd: parent.Cwd,
 		Launcher: parent.Launcher, Model: parentDefaults.Model, Effort: parent.Effort,
 		Permission: mode, Readonly: mode == "plan", preservePermission: true, spawnedSubagent: true,
-		LauncherDefaultModel: launcherDefault}
+		LauncherDefaultModel: launcherDefault, BoundaryConstraints: s.sessionBoundaryConstraints(ctx, machine, session)}
 	if roleReadonly {
 		child.Capability = "readonly"
 	}
@@ -133,9 +128,13 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 		return "", err
 	}
 	child.Tier = a.Tier
-	override := a.OverridesExecution()
+	guestDefault, err := s.models().VisitorAgentOverride(ctx, assistantwire.LaunchDraftInput{Preset: a.Tier, Model: a.Model})
+	if err != nil {
+		return "", err
+	}
+	override := a.OverridesExecution() || guestDefault
 	if override {
-		if child.Tier != "" {
+		if child.Tier != "" || guestDefault {
 			child.Launcher, child.Model, child.Effort = "", "", ""
 			child.LauncherDefaultModel = false
 		}
@@ -173,6 +172,9 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if !active || current.ID != t.ID {
 		err = errors.New("the caller's task changed or closed during the start")
 	} else {
+		s.restage(startCtx, t.ID, func(st *todoStage) {
+			st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, child.verifiedReportChannel)
+		})
 		err = s.linkTodoAgentWithSource(startCtx, t.ID, mid, sid, a.Title, child.Cwd, child.startedAgent, "", "spawned", machine+"/"+session)
 	}
 	if err != nil {

@@ -128,11 +128,11 @@ nonisolated struct ExtensionQuickActionStore: Sendable {
         memory = MemoryBox()
     }
 
-    func record(_ operationID: String) -> ExtensionQuickOperation? {
+    func savedOperation(_ operationID: String) -> ExtensionQuickOperation? {
         try? withFile(write: false) { $0[operationID] }
     }
 
-    func records() -> [ExtensionQuickOperation] {
+    func savedOperations() -> [ExtensionQuickOperation] {
         (try? withFile(write: false) { Array($0.values) }) ?? []
     }
 
@@ -264,7 +264,8 @@ nonisolated struct ExtensionQuickActionClient: Sendable {
         return snapshot
     }
 
-    func perform(extension extensionID: String, shortcut shortcutID: String, source: String? = nil,
+    /// Off the caller's actor, however it was called: the store's file and its lock are read and written on the way.
+    @concurrent func perform(extension extensionID: String, shortcut shortcutID: String, source: String? = nil,
                  input: ExtensionQuickInput? = nil, occurrenceRef: String? = nil,
                  operationID requestedID: String? = nil, now: Date? = nil) async throws -> ExtensionQuickReceipt {
         let now = now ?? clock()
@@ -279,7 +280,7 @@ nonisolated struct ExtensionQuickActionClient: Sendable {
         } else if occurrenceRef != nil {
             operationID = Self.deterministicOperation(scope: scope, extensionID: extensionID, shortcutID: shortcutID,
                                                       source: resolvedSource, occurrenceRef: occurrenceRef, input: input)
-        } else if let active = store.records().filter({
+        } else if let active = store.savedOperations().filter({
             $0.matches(base(operationID: "", extensionID: extensionID, shortcutID: shortcutID, source: resolvedSource,
                             occurrenceRef: occurrenceRef, input: input, declaration: declaration, now: now))
                 && [.preparing, .prepared, .executing, .uncertain].contains($0.phase)
@@ -290,7 +291,7 @@ nonisolated struct ExtensionQuickActionClient: Sendable {
         }
 
         var operation: ExtensionQuickOperation
-        if let old = store.record(operationID) {
+        if let old = store.savedOperation(operationID) {
             let expected = base(operationID: operationID, extensionID: extensionID, shortcutID: shortcutID,
                                 source: resolvedSource, occurrenceRef: occurrenceRef, input: input,
                                 declaration: declaration, now: now)
@@ -367,7 +368,7 @@ nonisolated struct ExtensionQuickActionClient: Sendable {
 
     private func execute(_ operation: inout ExtensionQuickOperation, place: ExtensionShortcutPlace,
                          allowRetryAfterNotFound: Bool) async throws -> ExtensionQuickReceipt {
-        if let current = store.record(operation.operationID), current.phase == .confirmed,
+        if let current = store.savedOperation(operation.operationID), current.phase == .confirmed,
            let receipt = current.receipt { return receipt }
         if let expires = operation.ticketExpiresAt, expires <= clock() {
             try block(&operation, kind: .ticketInvalid)
@@ -386,7 +387,7 @@ nonisolated struct ExtensionQuickActionClient: Sendable {
             return receipt
         } catch {
             if error is CancellationError { throw error }
-            if let current = store.record(operation.operationID), current.phase == .confirmed,
+            if let current = store.savedOperation(operation.operationID), current.phase == .confirmed,
                let receipt = current.receipt { return receipt }
             if Self.isAmbiguous(error) {
                 return try await recoverAfterUnknown(&operation, place: place,

@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/mcpserver"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/commandport"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -111,6 +112,9 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 	case ossandbox.Command:
 		stop()
 		return true, ossandbox.Run(rest)
+	case nodekit.VisitorRunCommand:
+		stop()
+		os.Exit(nodekit.RunVisitor(rest, os.Stderr))
 	case sandbox.AgentExecCommand:
 		stop()
 		return true, sandbox.RunAgentExec(rest)
@@ -229,10 +233,14 @@ func runNode(ctx context.Context, args []string, b Build) error {
 				os.Exit(1)
 			}
 			return err
+		case "protect":
+			return runNodeProtect(ctx, args[1:])
 		case "agy-hooks": // Persona's entries in the Antigravity CLI's hooks file (node/agyhooks.go)
 			return node.AgyHooksCommand(args[1:], os.Stdout)
 		case "jpeg-digest":
 			return jpegDigest(args[1:], os.Stdin, os.Stdout)
+		case "agy-processes": // for Antigravity's companion, when a conversation may have died at work
+			return agyProcesses(args[1:], os.Stdout)
 		case "agy-profile":
 			return runAgyProfile(ctx, args[1:], os.Stdin, os.Stdout)
 		case "agy-desktop-mcp": // Persona's scoped MCP entry in Antigravity's mcp_config.json (node/agy_desktop_mcp.go)
@@ -269,6 +277,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	stopSIGPIPE := handleStdioSIGPIPE()
 	defer stopSIGPIPE()
 	nodeerrors.Report(b.Version) // its error lines become error reports for the manager (internal/errreport/nodeerrors)
+	initLinuxMemoryProtection(ctx, "node", log.Printf)
 	n, err := node.New(b.Version, node.WithCodexUsageCLI(node.SystemCodexUsageCLI), bindMachineProbes, bindTelemetryRelay, bindStopLoss)
 	if err != nil {
 		return err

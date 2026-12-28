@@ -15,23 +15,21 @@ import (
 
 // A worker can hold the fallback that answered. Main and supervisor conversations keep their configured model (#12169).
 func TestAssistantStaysOnTheFallbackThatAnswered(t *testing.T) {
-	f := cliTest(t)
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+claudeLikeCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	f := cliTestBash(t) // without zsh it would skip, which is how its counts went stale
+	replaceFakeClaude(t, claudeLikeCLI)
 	configured := modelExecution{Model: "primary-model", Fingerprint: "fp-main"}
 	cwd := t.TempDir()
 	id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "original request", nil, "", "", configured)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cliWait(t, "the refusal to move to the fallback", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 2 })
+	cliWait(t, "the refusal to move to the fallback", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3 }) // the request, its retry, the fallback's
 	f.idle(t, id)
 	starts := strings.Count(f.file("cli-argv"), "\n")
 	if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "next message", nil, "", "", configured); err != nil {
 		t.Fatal(err)
 	}
-	cliWait(t, "the next message to be answered", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3 })
+	cliWait(t, "the next message to be answered", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 4 })
 	f.idle(t, id)
 	if got := strings.Count(f.file("cli-argv"), "\n"); got != starts {
 		t.Fatalf("the next message restarted the conversation (%d starts, was %d): %s", got, starts, f.file("cli-argv"))

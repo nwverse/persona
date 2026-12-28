@@ -1,4 +1,4 @@
-/* Settings v2 › Interface Layout Workbench: Single-Row Minimalist Topbar, Unified Pickers, Tools, History & Restore All Overlays. */
+/* Settings v2 › Interface Layout Workbench: Single-Row Minimalist Topbar, Unified Pickers, Tools & History Overlays. */
 
 .uil-workbench-topbar {
   display: flex;
@@ -45,6 +45,7 @@
 
 @media (max-width: 48rem) {
   .uil-topbar-row-single {
+    position: relative;
     flex-wrap: wrap;
     row-gap: 6px;
     column-gap: 6px;
@@ -57,6 +58,14 @@
 
   .uil-topbar-primary-right {
     margin-left: auto;
+  }
+
+  .uil-topbar-primary-right .uil-locate-wrap {
+    position: static;
+  }
+
+  .uil-topbar-primary-right .uil-locate-menu {
+    max-width: 100%;
   }
 
   .uil-bar-trigger {
@@ -87,8 +96,6 @@
   }
 
   .uil-search-wrap {
-    order: 4;
-    flex: 1 1 100%;
     max-width: none;
   }
 }
@@ -449,14 +456,6 @@
   color: var(--ink);
 }
 
-.uil-tools-menu .uil-locate-item.uil-tools-item-danger:hover:not(:disabled) {
-  color: var(--red);
-}
-
-.uil-tools-menu .uil-locate-item.uil-tools-item-danger:hover:not(:disabled) .uil-menu-item-icon {
-  color: var(--red);
-}
-
 /* Compact segmented switches (shared with RegionEditorBody / Popovers / Preview-Only panel) */
 .uil-seg {
   display: inline-flex;
@@ -500,6 +499,10 @@
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow-btn);
+}
+
+.uil-template-switch {
+  flex-shrink: 0;
 }
 
 .uil-seg-compact .uil-seg-btn {
@@ -577,8 +580,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.uil-history-popover,
-.uil-restore-popover {
+.uil-history-popover {
   width: 348px;
   max-width: calc(100vw - 24px);
   max-height: min(460px, calc(100dvh - 100px));
@@ -588,8 +590,7 @@
   overflow: hidden;
 }
 
-.uil-history-popover[data-align="right"],
-.uil-restore-popover[data-align="right"] {
+.uil-history-popover[data-align="right"] {
   left: auto;
   right: 0;
 }
@@ -827,47 +828,6 @@
   cursor: not-allowed;
 }
 
-.uil-restore-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px;
-}
-
-.uil-restore-summary {
-  margin: 0;
-  color: var(--ink);
-  font-size: var(--text-label);
-  line-height: 1.45;
-}
-
-.uil-restore-options {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--line);
-  background: var(--inset);
-}
-
-.uil-restore-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  color: var(--ink-2);
-  font-size: var(--text-submeta);
-  line-height: 1.4;
-  cursor: pointer;
-}
-
-.uil-restore-check input[type="checkbox"] {
-  margin-top: 2px;
-  flex-shrink: 0;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
 .uil-restore-reassurance {
   display: flex;
   align-items: flex-start;
@@ -883,42 +843,6 @@
 .uil-restore-reassurance svg {
   margin-top: 2px;
   color: var(--accent-ink);
-}
-
-.uil-restore-footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-  padding: 10px 12px;
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-}
-
-.uil-restore-confirm-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 28px;
-  padding: 0 11px;
-  border: none;
-  border-radius: var(--radius-control);
-  background: var(--danger-fill);
-  color: var(--mark-white);
-  font-size: var(--text-submeta);
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: opacity 120ms ease;
-}
-
-.uil-restore-confirm-btn:hover:not(:disabled) {
-  opacity: 0.9;
-}
-
-.uil-restore-confirm-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
 }
 
 /* Global Control & Page Search + Integrated Region Directory (#28869 Phase 12-1) */
@@ -1279,6 +1203,116 @@
 
   .uil-scope-mismatch {
     margin-left: 0;
+  }
+}
+
+/* Explicit sidebar layout mode switcher strip directly above the preview canvas */
+.uil-sidebar-mode-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-size: var(--text-submeta);
+}
+
+.uil-sidebar-mode {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+/* "Advanced options": its words and the shared switch. */
+.uil-advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin-left: auto;
+  color: var(--ink-2);
+  font-size: var(--text-label);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* Where the two may not fit side by side, the switch always has a line of its own: a count that appears beside it must
+ * not wrap the strip and move the canvas (#42754). */
+@media (max-width: 80rem) {
+  .uil-workbench .uil-advanced-toggle {
+    flex: 1 1 100%;
+  }
+}
+
+@media (max-width: 48rem) {
+  .uil-advanced-toggle {
+    flex: 1 1 100%;
+  }
+}
+
+.uil-sidebar-mode-label {
+  color: var(--ink-3);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.uil-sidebar-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--inset);
+}
+
+.uil-sidebar-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  border-radius: calc(var(--radius-control) - 2px);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.uil-sidebar-mode-btn:hover:not(:disabled):not([data-selected="true"]) {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.uil-sidebar-mode-btn[data-selected="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.uil-sidebar-mode-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+@media (max-width: 48rem) {
+  .uil-sidebar-mode-strip {
+    padding: 5px 10px;
+  }
+
+  .uil-sidebar-mode-seg {
+    max-width: 100%;
+    overflow-x: auto;
   }
 }
 

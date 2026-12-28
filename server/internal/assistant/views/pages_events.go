@@ -25,12 +25,12 @@ import (
 // most, and only as the window makes room. A change of the list is always told. A write (S3's page tool) calls
 // pageWritten; an owner's change of the places calls PagesListChanged.
 
-// pageChange is what changed of a -pages ui since it was last told.
-type pageChange uint8
+// PageChange is what changed of a -pages ui since it was last told.
+type PageChange uint8
 
 const (
 	// PageStatus: a page's footer status line (a tap's progress) and nothing else.
-	PageStatus pageChange = 1 << iota
+	PageStatus PageChange = 1 << iota
 	// PageContent: what a page draws (its contents, title, pin...).
 	PageContent
 	// indexTime: a time the index shows (a page's "Updated ...").
@@ -59,12 +59,12 @@ type pageEventQueue struct {
 }
 
 type pendingPageEvent struct {
-	change pageChange
+	change PageChange
 	since  time.Time
 }
 
 // add records that ui changed at now.
-func (q *pageEventQueue) add(ui string, c pageChange, now time.Time) {
+func (q *pageEventQueue) add(ui string, c PageChange, now time.Time) {
 	if q.pending == nil {
 		q.pending, q.last = map[string]pendingPageEvent{}, map[string]time.Time{}
 	}
@@ -171,7 +171,7 @@ func (c *Component) pageReadingChanged(p *db.AssistantPageRow) {
 }
 
 // PageChanged: ui of the pages changed as c says; the apps are told when its turn comes.
-func (s *Component) PageChanged(ui string, c pageChange) {
+func (s *Component) PageChanged(ui string, c PageChange) {
 	e := &s.pages.events
 	e.mu.Lock()
 	e.queue.add(ui, c, time.Now())

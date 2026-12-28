@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -573,7 +574,7 @@ func (s *Service) recordOutsideDecision(ctx context.Context, id string, a *accep
 	row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id, Question: a.Reason,
 		Choice: decisionText(choice), Source: db.DecisionManual, CreatedAt: at}
 	if a.ByDefault {
-		row.Source, row.Reason = db.DecisionAgent, defaultReason(s.botLang(ctx), s.location(ctx), a.Deadline)
+		row.Source, row.Reason = db.DecisionAgent, askround.DefaultReason(s.botLang(ctx), s.location(ctx), a.Deadline)
 	}
 	if ok, err := s.insertDecision(ctx, st, row); err != nil {
 		s.logf("outside decision %s: record answer: %v", a.OutsideID, err)
@@ -668,18 +669,19 @@ func (w *ownerOutsideWithdrawal) rollback(ctx context.Context) {
 	if w == nil || !w.saved {
 		return
 	}
-	b := &w.s.accept
-	b.mu.Lock()
-	if a := b.asks[w.id]; a != nil && a.OutsideID == w.outside {
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	w.s.accept.mu.Lock()
+	if a := w.s.accept.asks[w.id]; a != nil && a.OutsideID == w.outside {
 		*a = w.prev
 		if w.prevOutside != nil {
-			b.outside[w.outside] = w.prevOutside
+			w.s.accept.outside[w.outside] = w.prevOutside
 		}
-		if err := w.s.rollbackOutsideLocked(ctx, w.outside); err != nil {
+		if err := w.s.rollbackOutsideLocked(rbCtx, w.outside); err != nil {
 			w.s.logf("outside decision %s: rollback: %v", w.outside, err)
 		}
 	}
-	b.mu.Unlock()
+	w.s.accept.mu.Unlock()
 	w.saved = false
 }
 
@@ -705,16 +707,14 @@ func (w *ownerOutsideWithdrawal) notify(ctx context.Context) {
 // withdrawOutsideForOwnerBacking lets a direct owner to-do delete dismiss a pending outside decision.
 func (s *Service) withdrawOutsideForOwnerBacking(ctx context.Context, id string) error {
 	w, err := s.beginOwnerOutsideWithdraw(ctx, id)
-	if err != nil {
-		return err
-	}
-	if err := w.commit(ctx); err != nil {
+	if err == nil {
+		err = w.commit(ctx)
 		w.release()
-		return err
+		if err == nil {
+			w.notify(ctx)
+		}
 	}
-	w.release()
-	w.notify(ctx)
-	return nil
+	return err
 }
 
 func (s *Service) closeOutsideBacking(ctx context.Context, id string) {

@@ -108,6 +108,7 @@ func NewWithProxy(session, upstream string, proxy func(*http.Request) (*url.URL,
 			http.NotFound(w, r)
 			return
 		}
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		rp.ServeHTTP(w, r)
 	})}
 	go func() { _ = p.server.Serve(ln) }()
@@ -568,7 +569,7 @@ func (rt roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	stream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
-	var tap io.Writer = &responseTap{p: p, c: c, valid: valid, stream: stream}
+	var tap flushableTap = &responseTap{p: p, c: c, valid: valid, stream: stream}
 	if cloud {
 		tap = &cloudResponseTap{p: p, c: c, valid: valid, stream: stream}
 	}
@@ -579,7 +580,7 @@ func (rt roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	var closeOnce sync.Once
 	var closeErr error
 	resp.Body = &teeBody{
-		Reader: io.TeeReader(originalBody, tap),
+		Reader: &tapReader{r: originalBody, tap: tap},
 		Closer: closeFunc(func() error {
 			closeOnce.Do(func() {
 				p.mu.Lock()
@@ -639,6 +640,27 @@ func (b *boundedBuffer) snapshot() ([]byte, bool) {
 		return nil, true
 	}
 	return bytes.Clone(b.Bytes()), false
+}
+
+type flushableTap interface {
+	io.Writer
+	Flush()
+}
+
+type tapReader struct {
+	r   io.Reader
+	tap flushableTap
+}
+
+func (tr *tapReader) Read(p []byte) (int, error) {
+	n, err := tr.r.Read(p)
+	if n > 0 {
+		_, _ = tr.tap.Write(p[:n])
+	}
+	if errors.Is(err, io.EOF) {
+		tr.tap.Flush()
+	}
+	return n, err
 }
 
 type teeBody struct {
@@ -707,4 +729,20 @@ func (t *responseTap) Write(v []byte) (int, error) {
 		t.buf = nil
 	}
 	return n, nil
+}
+
+func (t *responseTap) Flush() {
+	if !t.valid || t.done || !t.stream || len(t.buf) == 0 {
+		return
+	}
+	line := bytes.TrimSpace(t.buf)
+	t.buf = nil
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return
+	}
+	payload := bytes.TrimSpace(line[5:])
+	if id, u, ok := t.p.provider().usage(payload, true); json.Valid(payload) && ok && id != "" && (u.CacheRead > 0 || u.CacheCreation > 0) {
+		t.p.candidate(id, t.c)
+		t.done = true
+	}
 }

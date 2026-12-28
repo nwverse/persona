@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -138,8 +139,19 @@ func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string,
 	}
 }
 
-// retryAcceptance posts unanswered ask cards and daily reminders. Save failures wait for the next tick; stale, ended,
-// offline, quiet-held or expired rounds gain no card, and the existing round keys prevent duplicate sends.
+// On a failed lookup the caller skips cleanup.
+// A persistent round stays available for reconciliation. Only a memory-only
+// book has no durable history to retain after the round ends.
+// A confirmed missing task or obsolete round releases its card in both books.
+func (s *Service) finishAskSweepLocked(ctx context.Context, id string) {
+	b := &s.accept
+	delete(b.asks, id)
+	s.saveAcceptLocked(ctx)
+	b.mu.Unlock()
+	s.boardChanged()
+}
+
+// retryAcceptance posts unanswered ask cards and daily reminders. Save failures wait for the next tick; stale, ended, offline, quiet-held or expired rounds gain no card, and the existing round keys prevent duplicate sends.
 func (s *Service) retryAcceptance(now time.Time) {
 	s.tasks.turns.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
 		b := &s.accept
@@ -148,24 +160,19 @@ func (s *Service) retryAcceptance(now time.Time) {
 			b.mu.Unlock()
 			return
 		}
-		var due []string
-		seen := map[string]time.Time{} // each due ask's AskedAt: the round the sweep judges
-		for id, a := range b.asks {
-			if acceptCardDue(a) {
-				due = append(due, id)
-				seen[id] = a.AskedAt
-			}
-		}
+		due, seen := records.DueRounds(b.asks, acceptCardDue, func(a *acceptAsk) time.Time { return a.AskedAt }) // each due ask's AskedAt: the round the sweep judges
 		b.mu.Unlock()
 		if len(due) == 0 {
 			return // nothing waits: the bot's status is not even asked for
 		}
-		slices.Sort(due)
 		st, stErr := s.chat().Status(ctx)
 		quiet, policy := s.quietModeOn(ctx), s.settings(ctx).OrchestrationPolicy
 		quietHolds := func(a *acceptAsk) bool { return quiet && !decideAsk(a) } // as quietHoldsAsk, read once for the sweep
 		for _, id := range due {
-			t, ok := s.todoNow(id)
+			t, ok, readErr := s.todo(ctx, id)
+			if readErr != nil {
+				continue
+			}
 			if f := s.acceptSweepHook; f != nil {
 				f(id)
 			}
@@ -183,10 +190,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			}
 			if !ok || acceptAskEndedForPolicy(a, t, policy) || acceptAskStale(a, t) {
 				// Gone, ended, or stale: drop without posting (as remindAcceptance does).
-				delete(b.asks, id)
-				s.saveAcceptLocked(ctx)
-				b.mu.Unlock()
-				s.boardChanged()
+				s.finishAskSweepLocked(ctx, id)
 				continue
 			}
 			late := now.Sub(maxTime(a.AskedAt, a.PushedAt)) > acceptPostWindow // PushedAt: held for a briefing first (decision_wait.go)
@@ -211,29 +215,33 @@ func (s *Service) retryAcceptance(now time.Time) {
 			}
 			cp := copyAcceptAsk(a)
 			b.mu.Unlock()
-			s.prepareDecisionTodoImages(t, &cp)
-			visualUpdated := s.prepareVisualEvidence(ctx, t, &cp)
+			s.reviewDismissals.actions.acquire(id)
+			visualUpdated, prepErr := s.prepareAskCard(ctx, t, &cp)
+			if prepErr != nil {
+				s.reviewDismissals.actions.release(id)
+				s.logf("task %s: acceptance story preparation: %v", id, prepErr)
+				continue
+			}
 			mid, err := s.chat().Post(ctx, larkhost.Target{}, "", s.acceptCard(ctx, t, cp, false), askSummary(s.botLang(ctx), &cp), acceptCardKey(id, cp.AskedAt))
 			if err != nil {
-				if visualUpdated {
-					// Persist newly uploaded img_keys even when card post fails transiently so the
-					// next retry tick reuses them instead of re-uploading to Feishu.
+				// Persist newly uploaded img_keys and the refreshed story even when the card post
+				// fails transiently, so the next retry uses the same evidence and current context.
+				if visualUpdated || decideAsk(&cp) {
 					b.mu.Lock()
-					if cur := b.asks[id]; cur != nil && cur.AskedAt.Equal(cp.AskedAt) {
-						cur.VisualEvidence = cp.VisualEvidence.Clone()
+					if cur := b.asks[id]; sameDecisionState(cur, &cp) {
+						cur.keepPrepared(&cp, visualUpdated)
 						s.saveAcceptLocked(ctx)
 					}
 					b.mu.Unlock()
 				}
+				s.reviewDismissals.actions.release(id)
 				s.logf("task %s: acceptance: %v (tried again on the next tick)", id, err)
 				continue
 			}
 			b.mu.Lock()
 			var done *acceptAsk
-			if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
-				if visualUpdated {
-					a.VisualEvidence = cp.VisualEvidence.Clone()
-				}
+			if a := b.asks[id]; sameDecisionState(a, &cp) {
+				a.keepPrepared(&cp, visualUpdated)
 				a.MessageID, a.Messages = mid, append(a.Messages, mid)
 				if cp.AcceptedAt.IsZero() && !a.AcceptedAt.IsZero() {
 					c := copyAcceptAsk(a) // passed while the card went out: it says so too (one passed before says so already)
@@ -245,6 +253,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			}
 			s.saveAcceptLocked(ctx)
 			b.mu.Unlock()
+			s.reviewDismissals.actions.release(id)
 			if done != nil {
 				if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
 					s.tasks.turns.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
@@ -273,16 +282,11 @@ func (s *Service) remindAcceptance(now time.Time) {
 			b.mu.Unlock()
 			return
 		}
-		var due []string
-		seen := map[string]time.Time{} // each due card's AskedAt: the round the sweep judges
-		for id, a := range b.asks {
+		due, seen := records.DueRounds(b.asks, func(a *acceptAsk) bool {
 			// A card again only for an ask that has a card; a card-less one (NoCard) is listed by the briefing and the board,
 			// and so is a conclusion: it was pushed once, and the next pushes are the briefing's (#1226).
-			if acceptReminderDue(a, today) {
-				due = append(due, id)
-				seen[id] = a.AskedAt
-			}
-		}
+			return acceptReminderDue(a, today)
+		}, func(a *acceptAsk) time.Time { return a.AskedAt }) // each due card's AskedAt: the round the sweep judges
 		b.mu.Unlock()
 		if len(due) == 0 {
 			return
@@ -296,9 +300,11 @@ func (s *Service) remindAcceptance(now time.Time) {
 			return
 		}
 		policy := s.settings(ctx).OrchestrationPolicy
-		slices.Sort(due)
 		for _, id := range due {
-			t, ok := s.todoNow(id)
+			t, ok, readErr := s.todo(ctx, id)
+			if readErr != nil {
+				continue
+			}
 			if f := s.acceptSweepHook; f != nil {
 				f(id)
 			}
@@ -311,10 +317,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 			}
 			if !ok || acceptAskEndedForPolicy(a, t, policy) || acceptAskStale(a, t) {
 				// Gone, ended, or stale: stop asking and drop it.
-				delete(b.asks, id)
-				s.saveAcceptLocked(ctx)
-				b.mu.Unlock()
-				s.boardChanged()
+				s.finishAskSweepLocked(ctx, id)
 				continue
 			}
 			cp := copyAcceptAsk(a)
@@ -349,8 +352,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 	})
 }
 
-// briefingClock is when the morning briefing goes out (the enabled "Morning briefing" routine's time), else acceptMorningHour: the
-// reminders come with it, and the briefing lists what waits (snapshotUnaccepted).
+// briefingClock is when the morning briefing goes out (the enabled "Morning briefing" routine's time), else acceptMorningHour: the reminders come with it, and the briefing lists what waits (snapshotUnaccepted).
 func (s *Service) briefingClock(ctx context.Context) (int, int) {
 	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
@@ -370,9 +372,7 @@ func (s *Service) briefingClock(ctx context.Context) (int, int) {
 	return acceptMorningHour, 0
 }
 
-// snapshotUnaccepted are the deployed tasks still waiting for the user to check them, oldest first, and how many there
-// are (the snapshot's "waiting for the user to verify", which the morning briefing brings up; scopeSnapshot shows a
-// conversation the oldest snapshotAcceptLimit of its own).
+// snapshotUnaccepted are the deployed tasks still waiting for the user to check them, oldest first, and how many there are (the snapshot's "waiting for the user to verify", which the morning briefing brings up; scopeSnapshot shows a conversation the oldest snapshotAcceptLimit of its own).
 func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([]prompts.SnapshotAccept, int) {
 	b := &s.accept
 	b.mu.Lock()

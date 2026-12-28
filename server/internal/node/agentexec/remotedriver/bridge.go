@@ -43,6 +43,9 @@ type Hello struct {
 	caps        Capabilities
 	descriptor  *proto.DriverDescriptorWire
 	displayName string
+	// extID is the authenticated relay extension that owns this connection.
+	// Empty for direct socket drivers, whose descriptor keeps its own ext id.
+	extID string
 	// serial is the node's monotonic connection order for this runtime. Zero
 	// means the legacy/test shape with no ordering fence (last attach wins).
 	serial int
@@ -59,6 +62,13 @@ func NewHello(runtimeID, agent, protocol, displayName string, caps Capabilities,
 		descriptor:  descriptor,
 		displayName: displayName,
 	}
+}
+
+// WithExtID stamps the authenticated relay extension on the hello. Attach
+// overwrites any ext id claimed by the descriptor payload with this value.
+func (h Hello) WithExtID(extID string) Hello {
+	h.extID = extID
+	return h
 }
 
 // Bridge attaches hello'd remote Drivers to one process agentexec.Registry
@@ -107,18 +117,13 @@ func NewBridge(registry *agentexec.Registry) *Bridge {
 // NodeHello is the node-side projection of one runtime.hello the Bridge needs.
 // Build it with NewNodeHello; the fields stay private and the wire-bool to
 // capability mapping stays inside remotedriver, so the node keeps passing its
-// parsed hello shape.
+// parsed hello shape. It carries the one Driver built for that hello.
 type NodeHello struct {
 	peer        *rpc.Peer
-	runtimeID   string
-	agent       string
+	driver      *Driver
 	displayName string
-	start       bool
-	send        bool
-	interrupt   bool
-	stop        bool
-	driverSPI   bool
 	descriptor  *proto.DriverDescriptorWire
+	extID       string
 	// serial is the node connection's monotonic order (runtimeConn.serial).
 	// Zero disables the late-attach ordering fence for callers/tests that do
 	// not supply one.
@@ -128,41 +133,48 @@ type NodeHello struct {
 // NewNodeHello builds the node hello projection. The trailing serial is the
 // node's monotonic connection order; pass 0 to keep last-attach-wins behavior.
 func NewNodeHello(peer *rpc.Peer, runtimeID, agent, displayName string, start, send, interrupt, stop, driverSPI bool, descriptor *proto.DriverDescriptorWire, serial int) NodeHello {
+	caps := Capabilities{}.
+		WithStart(start).
+		WithSend(send).
+		WithInterrupt(interrupt).
+		WithStop(stop).
+		WithDiscover(true).
+		WithModelInvoke(driverSPI).
+		WithUsage(driverSPI).
+		WithCheckpoint(driverSPI).
+		WithRestore(driverSPI)
 	return NodeHello{
 		peer:        peer,
-		runtimeID:   runtimeID,
-		agent:       agent,
+		driver:      New(NewPeerConn(peer, NewInfo(runtimeID, "", agent)), caps),
 		displayName: displayName,
-		start:       start,
-		send:        send,
-		interrupt:   interrupt,
-		stop:        stop,
-		driverSPI:   driverSPI,
 		descriptor:  descriptor,
 		serial:      serial,
 	}
 }
 
-// AttachNode maps the node hello capability bits and attaches Peer, tracking the
+// Driver is the connection's driver as of this hello, whether or not a bridge
+// ever attaches it. The zero NodeHello has none.
+func (h NodeHello) Driver() *Driver { return h.driver }
+
+// WithExtID carries the node's authenticated relay extension id. It is the
+// authoritative identity for descriptor projections; an empty id keeps the
+// descriptor payload's own ext id (direct socket drivers).
+func (h NodeHello) WithExtID(extID string) NodeHello {
+	h.extID = extID
+	return h
+}
+
+// AttachNode registers the hello's own Driver, tracking the
 // registration by peer so the node can revoke with the dying peer alone. A nil
 // Bridge or peer is a no-op success for callers that wire the registry lazily.
 func (b *Bridge) AttachNode(h NodeHello) (*Registration, error) {
 	if b == nil || h.peer == nil {
 		return nil, nil
 	}
-	caps := Capabilities{}.
-		WithStart(h.start).
-		WithSend(h.send).
-		WithInterrupt(h.interrupt).
-		WithStop(h.stop).
-		WithDiscover(true).
-		WithModelInvoke(h.driverSPI).
-		WithUsage(h.driverSPI).
-		WithCheckpoint(h.driverSPI).
-		WithRestore(h.driverSPI)
-	hello := NewHello(h.runtimeID, h.agent, "", h.displayName, caps, h.descriptor)
+	info := h.driver.Info()
+	hello := NewHello(info.RuntimeID(), info.Agent(), "", h.displayName, h.driver.Capabilities(), h.descriptor).WithExtID(h.extID)
 	hello.serial = h.serial
-	reg, err := b.Attach(NewPeerConn(h.peer, NewInfo(h.runtimeID, "", h.agent)), hello)
+	reg, err := b.attach(h.driver, hello)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +220,10 @@ type Registration struct {
 	driver      *Driver
 	key         agentexec.AdapterKey
 	displayName string
+	// extID is the authenticated relay publisher, or empty for a direct
+	// socket driver. Hot updates reapply it so a later payload cannot change
+	// the publisher identity.
+	extID string
 	// serial is the node connection order that produced this registration.
 	// It orders same-key reconnects so a late Attach from an older connection
 	// cannot preempt a newer owner. Zero is the legacy/test shape.
@@ -317,11 +333,17 @@ type tableSlot struct {
 	revoke  func(agentexec.Handle)
 }
 
-// Attach registers conn's Driver and descriptor into the registry according to
+// Attach registers a Driver of its own for conn; AttachNode registers the one the
+// node's connection already holds.
+func (b *Bridge) Attach(conn Conn, hello Hello) (*Registration, error) {
+	return b.attach(New(conn, hello.caps), hello)
+}
+
+// attach registers driver and its descriptor into the registry according to
 // the advertised caps. Builtin-owned tables are skipped (built-in priority)
 // rather than overwritten; the returned Registration still revokes the tables
 // this call did own.
-func (b *Bridge) Attach(conn Conn, hello Hello) (*Registration, error) {
+func (b *Bridge) attach(driver *Driver, hello Hello) (*Registration, error) {
 	if b == nil || b.registry == nil {
 		return nil, errors.New("remotedriver: bridge has no registry")
 	}
@@ -341,6 +363,11 @@ func (b *Bridge) Attach(conn Conn, hello Hello) (*Registration, error) {
 	desc.Identity.Family = family
 	desc.Identity.Protocol = protocol
 	desc.Identity.RuntimeID = agentexec.RuntimeID(hello.runtimeID)
+	if hello.extID != "" {
+		// The relay authenticated this extension; the payload cannot claim a
+		// different publisher identity.
+		desc.Identity.ExtID = agentexec.ExtensionID(hello.extID)
+	}
 	if desc.Presentation.DisplayName == "" {
 		desc.Presentation.DisplayName = hello.displayName
 	}
@@ -348,9 +375,8 @@ func (b *Bridge) Attach(conn Conn, hello Hello) (*Registration, error) {
 		desc.Presentation.DisplayName = hello.runtimeID
 	}
 
-	caps := hello.caps
-	driver := New(conn, caps)
-	reg := &Registration{driver: driver, key: key, displayName: desc.Presentation.DisplayName, serial: hello.serial}
+	caps := driver.Capabilities()
+	reg := &Registration{driver: driver, key: key, displayName: desc.Presentation.DisplayName, serial: hello.serial, extID: hello.extID}
 
 	slots := []tableSlot{
 		{"descriptors", true,
@@ -365,9 +391,9 @@ func (b *Bridge) Attach(conn Conn, hello Hello) (*Registration, error) {
 		{"interrupters", caps.Has(CapInterrupt),
 			func() (agentexec.Handle, error) { return b.registry.Interrupters.RegisterDynamic(key, driver) },
 			func(h agentexec.Handle) { _ = b.registry.Interrupters.Unregister(h) }},
-		{"stoppers", caps.Has(CapStop),
-			func() (agentexec.Handle, error) { return b.registry.Stoppers.RegisterDynamic(key, driver) },
-			func(h agentexec.Handle) { _ = b.registry.Stoppers.Unregister(h) }},
+		{"closers", caps.Has(CapStop),
+			func() (agentexec.Handle, error) { return b.registry.Closers.RegisterDynamic(key, driver) },
+			func(h agentexec.Handle) { _ = b.registry.Closers.Unregister(h) }},
 		{"discoverers", caps.Has(CapDiscover),
 			func() (agentexec.Handle, error) { return b.registry.Discoverers.RegisterDynamic(key, driver) },
 			func(h agentexec.Handle) { _ = b.registry.Discoverers.Unregister(h) }},

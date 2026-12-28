@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { hasForegroundWork, selectForegroundCompletion } from '../lib/turn-lifecycle.js'
+import { hasForegroundWork, joinedTurnFailure, selectForegroundCompletion } from '../lib/turn-lifecycle.js'
 
 const NOW = 1_900_000_000_000
 const REPLY = 'The foreground reply is complete.'
@@ -37,10 +37,14 @@ function runningToolFixture({ plannerStatus = 'DONE', results = [], reply = true
 }
 
 function backgroundResult(stepIndex = 12) {
+  return backgroundResultAt(stepIndex, 'RUNNING')
+}
+
+function backgroundResultAt(stepIndex, status) {
   return {
     step_index: stepIndex,
     type: 'GENERIC',
-    status: 'RUNNING',
+    status,
     created_at: iso(NOW - 25_000),
     content: `Tool is running as a background task with task id: ${TASK_ID}`,
   }
@@ -77,5 +81,43 @@ test('a running foreground sibling keeps a parallel tool step blocked', () => {
     const fx = runningToolFixture({ callCount: 2, results })
     assert.equal(hasForegroundWork(fx.turn, fx.exported), true)
     assert.equal(completion(fx), undefined)
+  }
+})
+
+test('a pending or queued background result notice does not count as foreground work', () => {
+  for (const status of ['PENDING', 'IN_PROGRESS', 'QUEUED']) {
+    const fx = runningToolFixture({ results: [backgroundResultAt(12, status)] })
+    assert.equal(hasForegroundWork(fx.turn, fx.exported), false, status)
+    assert.equal(completion(fx)?.index, 13, status)
+  }
+})
+
+// Which record says that a turn with a joined message is over (#41373). at: minutes; the error is dated 30.
+test('the record of a failed joined turn has all its messages and nothing newer than the error', () => {
+  const record = steps => steps.map(([type, at], step_index) => ({ step_index, type, status: 'DONE', content: type,
+    source: type === 'USER_INPUT' ? 'USER_EXPLICIT' : 'MODEL', created_at: new Date(Date.UTC(2026, 0, 5, 10, at)).toISOString() }))
+  const U = at => ['USER_INPUT', at], P = at => ['PLANNER_RESPONSE', at], E = at => ['ERROR_MESSAGE', at], S = at => ['SYSTEM_MESSAGE', at]
+  const over = (steps, { base = -1, inputs = 0, sent = 2, first = inputs + 1, ...turn } = {}) => !!joinedTurnFailure({
+    exportedBaseMax: base, exportBaseInputs: inputs, initialInputOrdinal: first, inputCount: inputs + sent, exportBranch: '',
+    foregroundAt: 0, streamingText: '', activeThoughtStep: null, pendingThought: '', liveSteps: [], ...turn,
+  }, { branch: '', history: '', steps: record(steps) })
+  assert.equal(over([U(1), P(2), E(30), U(10)]), true, 'recorded behind the error')
+  assert.equal(over([U(1), P(2), U(10), P(11), E(30)]), true, 'recorded before it')
+  assert.equal(over([U(1), E(20), P(21), E(30), U(10), S(31)]), true, 'after a retry, with a system message at the end')
+  assert.equal(over([U(1), P(2), E(30)]), false, 'the message is not there yet')
+  assert.equal(over([U(1), P(2), E(30), U(30)]), false, 'in the same second as the error')
+  assert.equal(over([U(1), P(2), E(30), U(31)]), false, 'newer than the error')
+  assert.equal(over([U(1), P(2), E(30), U(10), P(31)]), false, 'work behind the error')
+  assert.equal(over([U(1), P(2), U(10), P(11)]), false, 'no error')
+  assert.equal(over([U(1), P(2), E(30)], { sent: 1 }), false, 'no message joined')
+  const before = [U(1), P(2)]
+  assert.equal(over([...before, U(3), E(30), U(10)], { base: 1, inputs: 1 }), true, 'after an earlier turn')
+  assert.equal(over([...before, E(30), U(10)], { base: 1, inputs: 1 }), false, 'its own first message is missing')
+  // The message of the turn before was still missing when this one started: three are to come.
+  const late = { base: 1, inputs: 1, sent: 3, first: 3 }
+  assert.equal(over([...before, U(3), P(4), U(5), E(30)], late), false, 'the joined one is missing')
+  assert.equal(over([...before, U(3), P(4), U(5), E(30), U(10)], late), true, 'all three are there')
+  for (const state of [{ cancelled: true }, { failed: true }, { pendingDetach: true }, { compaction: {} }, { bgSettledIndex: 2 }, { exportBranch: 'other' }]) {
+    assert.equal(over([U(1), P(2), E(30), U(10)], state), false, JSON.stringify(state))
   }
 })

@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CancellationException
 import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.PlanUnverifiedCause
 import persona.core.contracts.PlanTask
 import persona.core.contracts.generated.TaskPermissionPreview
 import persona.core.contracts.TaskPlan
@@ -30,6 +31,20 @@ import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.formatExecutionRuntimeLine
 import persona.core.domain.tasks.isPermissionPreviewChanged
+
+/**
+ * Whether the hub explicitly allows the owner to confirm this unverified row on its displayed preview revision.
+ * Matches the protocol contract (permission-start `confirm_unverified`): reason unverified, `owner_confirmable`
+ * true, a non-blank revision, a non-plan requested mode, and the agent-unknown cause (a hub from before the cause
+ * field omits it). Any other row stays fail-closed non-confirmable.
+ */
+internal fun TaskPermissionPreview.isOwnerConfirmable(): Boolean =
+    reason?.trim() == "unverified" &&
+        ownerConfirmable == true &&
+        revision.isNotBlank() &&
+        requested.isNotBlank() &&
+        requested.trim() != "plan" &&
+        (unverifiedCause == null || unverifiedCause == PlanUnverifiedCause.AgentUnknown)
 
 /**
  * Coordinates permission preview, one-time mode overrides, partial starts, and stale 409 notices for one [TaskPlan].
@@ -51,6 +66,8 @@ internal class PlanPermissionController(
         private set
     private var reloadTick by mutableIntStateOf(0)
     private val overrides = mutableStateMapOf<Int, String>()
+    /** Owner confirmations by task index, holding the preview revision the owner confirmed. */
+    private val ownerConfirmed = mutableStateMapOf<Int, String>()
 
     val key: Any get() = Triple(plan.id, plan.state, reloadTick)
 
@@ -60,6 +77,35 @@ internal class PlanPermissionController(
     }
 
     fun overrideFor(index: Int): String? = overrides[index]
+
+    /** True only when the displayed preview row is unverified and the hub marked it owner-confirmable with a revision. */
+    fun ownerConfirmable(index: Int): Boolean = previewFor(index)?.isOwnerConfirmable() == true
+
+    /** True only while the owner's confirmation still matches the displayed preview row and its revision. */
+    fun isOwnerConfirmed(index: Int): Boolean {
+        val preview = previewFor(index) ?: return false
+        return preview.isOwnerConfirmable() && ownerConfirmed[index] == preview.revision
+    }
+
+    fun confirmOwner(index: Int) {
+        if (!isTaskPending(index)) return
+        val preview = previewFor(index) ?: return
+        if (!preview.isOwnerConfirmable()) return
+        ownerConfirmed[index] = preview.revision
+    }
+
+    fun cancelOwnerConfirm(index: Int) {
+        ownerConfirmed.remove(index)
+    }
+
+    private fun pruneOwnerConfirmed(loaded: PlanPermissionReview) {
+        ownerConfirmed.keys.toList().forEach { index ->
+            val row = loaded.permissions.getOrNull(index)
+            if (row == null || !row.isOwnerConfirmable() || row.revision != ownerConfirmed[index]) {
+                ownerConfirmed.remove(index)
+            }
+        }
+    }
 
     fun selectMode(index: Int, mode: String?) {
         if (!isTaskPending(index)) return
@@ -72,6 +118,7 @@ internal class PlanPermissionController(
             nextList[idx].permission != plan.tasks[idx].permission || nextList[idx] != plan.tasks[idx]
         }
         if (normalized == null) overrides.remove(index) else overrides[index] = normalized
+        ownerConfirmed.clear()
         edits = if (changed) nextList else null
         changedNotice = false
         reloadTick++
@@ -85,6 +132,8 @@ internal class PlanPermissionController(
 
     fun choiceFor(index: Int): ExecutionPermissionChoice? {
         val preview = previewFor(index) ?: return null
+        val confirmable = preview.isOwnerConfirmable()
+        val confirmed = confirmable && ownerConfirmed[index] == preview.revision
         return ExecutionPermissionChoice(
             effectiveMode = preview.effective,
             source = preview.source,
@@ -100,6 +149,12 @@ internal class PlanPermissionController(
             reason = preview.reason,
             overrideMode = null,
             revision = preview.revision,
+            requestedMode = preview.requested,
+            machineName = preview.machine.takeIf(String::isNotBlank)?.let(host.machineName),
+            launcher = preview.launcher.takeIf(String::isNotBlank),
+            unverifiedCause = preview.unverifiedCause?.raw,
+            ownerConfirmable = confirmable,
+            ownerConfirmed = confirmed,
         )
     }
 
@@ -124,6 +179,7 @@ internal class PlanPermissionController(
     fun applyEdits(nextEdits: List<PlanTask>) {
         edits = nextEdits
         overrides.clear()
+        ownerConfirmed.clear()
         changedNotice = false
         reloadTick++
     }
@@ -132,6 +188,7 @@ internal class PlanPermissionController(
         edits = null
         changedNotice = false
         overrides.clear()
+        ownerConfirmed.clear()
         reloadTick++
     }
 
@@ -142,6 +199,7 @@ internal class PlanPermissionController(
         try {
             val loaded = host.tasks.previewPlanPermissions(plan, edits, host.manager)
             review = loaded
+            pruneOwnerConfirmed(loaded)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
@@ -160,6 +218,10 @@ internal class PlanPermissionController(
         if (loading) return
         val currentReview = review ?: return
         val effectiveTaskEdits = overrideEdits ?: edits
+        val confirmIndices = currentReview.permissions.indices.filter { index ->
+            val preview = currentReview.permissions[index]
+            isTaskPending(index) && preview.isOwnerConfirmable() && ownerConfirmed[index] == preview.revision
+        }
         changedNotice = false
         host.tasks.startPlanWithPermissions(
             plan = plan,
@@ -175,6 +237,7 @@ internal class PlanPermissionController(
             edits = effectiveTaskEdits,
             permissions = currentReview.permissions,
             startReadyOnly = startReadyOnly,
+            confirmUnverified = confirmIndices,
             manager = host.manager,
         )
     }
@@ -243,5 +306,11 @@ internal fun PlanTaskPermissionSection(
         onSelectMode = { mode -> controller.selectMode(index, mode) },
         modifier = Modifier.fillMaxWidth(),
         testTagPrefix = "plan-task-perm-$index",
+        onConfirm = if (choice.ownerConfirmable && !choice.ownerConfirmed) {
+            { controller.confirmOwner(index) }
+        } else null,
+        onCancel = if (choice.ownerConfirmable && choice.ownerConfirmed) {
+            { controller.cancelOwnerConfirm(index) }
+        } else null,
     )
 }

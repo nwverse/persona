@@ -78,17 +78,17 @@ func DesktopModelsExecutable(home string, deps DesktopExecDeps) (string, error) 
 // ProfileModels queries the active gateway profile and falls back to its static
 // inference models when the gateway is unreachable.
 func (f *DesktopModelsFlow) ProfileModels(ctx context.Context, cfg AppConfig) []proto.AgentModel {
-	if models := f.QueryGatewayModels(ctx, cfg); len(models) > 0 {
+	if models := f.queryGatewayModels(ctx, cfg); len(models) > 0 {
 		return models
 	}
-	return StaticProfileModels(cfg)
+	return staticProfileModels(cfg)
 }
 
-// QueryGatewayModels asks the profile's inference gateway for /v1/models and
+// queryGatewayModels asks the profile's inference gateway for /v1/models and
 // maps the payload through the desktop catalog rules. It never logs the key.
-func (f *DesktopModelsFlow) QueryGatewayModels(ctx context.Context, cfg AppConfig) []proto.AgentModel {
-	base := strings.TrimRight(cfg.BaseURL(), "/")
-	if base == "" || cfg.APIKey() == "" {
+func (f *DesktopModelsFlow) queryGatewayModels(ctx context.Context, cfg AppConfig) []proto.AgentModel {
+	base := strings.TrimRight(cfg.baseURL, "/")
+	if base == "" || cfg.apiKey == "" {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), f.port.GatewayTimeout())
@@ -97,7 +97,7 @@ func (f *DesktopModelsFlow) QueryGatewayModels(ctx context.Context, cfg AppConfi
 	if err != nil {
 		return nil
 	}
-	apiKey := cfg.APIKey()
+	apiKey := cfg.apiKey
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("x-api-key", apiKey)
 	req.Header.Set("anthropic-version", "2023-06-01")
@@ -118,7 +118,7 @@ func (f *DesktopModelsFlow) QueryGatewayModels(ctx context.Context, cfg AppConfi
 		f.port.Logf("launcher %s: desktop gateway model list answered %d", DesktopLauncherName, resp.StatusCode)
 		return nil
 	}
-	return MapGatewayModels(io.LimitReader(resp.Body, 16<<20), cfg)
+	return mapGatewayModels(io.LimitReader(resp.Body, 16<<20), cfg)
 }
 
 // ListCLIModels asks the desktop CLI (or PATH claude) for its model list via a

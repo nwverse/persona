@@ -233,7 +233,19 @@ export interface DesktopTerminalLocal {
   close(handle: string): Promise<void>;
 }
 
+export interface DesktopSwitchHubResult {
+  readonly ok: boolean;
+  readonly cancelled?: boolean;
+  readonly error?: string;
+}
+
 export interface DesktopBridge {
+  /** Counts for retained Hubs, keyed by normalized Hub base address. Absent in older version-1 shells. */
+  hubBadges?(): Readonly<Record<string, number>>;
+  /** Retained Hub badge changes. Absent in older version-1 shells. */
+  onHubBadgesChange?(callback: (badges: Readonly<Record<string, number>>) => void): () => void;
+  /** Replace the hub window in its own persistent session. Absent in older version-1 shells. */
+  switchHub?(url: string): Promise<DesktopSwitchHubResult>;
   dictationSupported?(): boolean;
   startDictation?(options?: { readonly lang?: string }): Promise<{ readonly ok: boolean; readonly error?: DesktopDictationErrorCode }>;
   stopDictation?(): void;

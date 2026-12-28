@@ -13,8 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -26,7 +26,7 @@ import (
 //   - Persona opened it for an Agent: herdr's persona_tab mark, Orca's live mark or the original Orca terminal
 //     identity saved with the session (personatab.go);
 //   - no Agent is in it: the engine lists none there, no session the node tracks is bound to it, no failed start keeps
-//     it for a retry and no Codex waits for its thread there;
+//     it for a retry, and no Codex is starting or waits for its thread there;
 //   - only a shell is in front (herdr: pane.process_info), or, on Orca, Orca proves the shell at rest with nothing
 //     else in the terminal (terminal.inspectProcess, restingShell); an engine that cannot say has nothing closed;
 //   - no client has its terminal open;
@@ -308,7 +308,7 @@ func (n *Node) finishedAgentPaneLocked(h host.Host, p host.Agent, inUse map[stri
 	if id == "" {
 		return finishedPane{}, false // not one Persona opened for an Agent
 	}
-	if bound := n.panes[p.PaneID]; bound != "" {
+	if bound := n.panes.Session(p.PaneID); bound != "" {
 		if a, running := n.agents[bound]; running && (a.PaneID == "" || a.PaneID == p.PaneID) {
 			return finishedPane{}, false
 		}
@@ -324,7 +324,7 @@ func (n *Node) finishedAgentPaneLocked(h host.Host, p host.Agent, inUse map[stri
 			otherLive = true // the session moved to another pane; watching or starting it there does not hold this old shell
 		}
 	}
-	if _, kept := n.keptStarts[p.PaneID]; kept || n.codexWaiting[p.PaneID] != nil {
+	if _, kept := n.keptStarts[p.PaneID]; kept || n.panes.Wait(p.PaneID) != nil || n.panes.Starting(p.PaneID) {
 		return finishedPane{}, false
 	}
 	if n.terms[panePrefix+p.PaneID] != nil || (!otherLive && validID(id) && n.terms[id] != nil) {
@@ -341,10 +341,10 @@ func (n *Node) finishedAgentPaneLocked(h host.Host, p host.Agent, inUse map[stri
 // worktreeShellLocked: p is the first shell of an Agent's worktree (markWorktreeShell), with no Agent in it, not
 // bound to a session and nobody watching it. n.mu held.
 func (n *Node) worktreeShellLocked(p host.Agent, marks bool, inUse map[string]bool) bool {
-	if p.Agent != "" || inUse[p.PaneID] || n.panes[p.PaneID] != "" || n.terms[panePrefix+p.PaneID] != nil {
+	if p.Agent != "" || inUse[p.PaneID] || n.panes.Session(p.PaneID) != "" || n.terms[panePrefix+p.PaneID] != nil {
 		return false
 	}
-	if _, kept := n.keptStarts[p.PaneID]; kept || n.codexWaiting[p.PaneID] != nil {
+	if _, kept := n.keptStarts[p.PaneID]; kept || n.panes.Wait(p.PaneID) != nil || n.panes.Starting(p.PaneID) {
 		return false
 	}
 	if marks {
@@ -420,8 +420,8 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		}
 		defer unlock()
 		closed, err := n.closeStoppedOrca(ctx, h, c.id, c.p.PaneID, st, func() error {
-			if current, ok := n.finishedOrcaScreen(ctx, h, c.id, c.p.PaneID, st); !ok || current != screen {
-				return orcaTerminalRefusal()
+			if current, ok := n.finishedOrcaScreen(ctx, h, c.id, c.p.PaneID, st); !ok || current != screen || len(n.finishedPanes(time.Time{}, c.p.PaneID, nil)) != 1 {
+				return orca.TerminalChangedRefusal()
 			}
 			return nil
 		})
@@ -483,25 +483,21 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		log.Printf("finished terminal %s (session %s): close failed, trying again later: %v", p.PaneID, c.id, err)
 		return false
 	}
-	// Only detach this run's pane. Preserve any idle stop and its revision for Resume.
-	idleStop := st.StopCause == proto.StopIdle && st.StopCauseAt > n.bootAt.UnixNano()
-	if h, ok := c.h.(*herdrHost); ok && validID(c.id) && st.Pane == p.PaneID && !n.bootAt.IsZero() &&
-		(st.StartedAt.After(n.bootAt) || st.paneRun != nil && st.paneRun.Equal(n.bootAt)) && (st.StopCause == proto.StopUnknown || idleStop) && st.OrcaTerminal == nil &&
+	// Detach a verified reclaimed pane from this run or across a personad hot restart on the same host epoch.
+	if h, ok := c.h.(*herdrHost); ok && validID(c.id) && st.Pane == p.PaneID && st.OrcaTerminal == nil &&
+		nodekit.CanDetachReclaimedHerdrPane(st.StartedAt, st.RanAt, st.paneRun, st.StopCause, st.StopCauseAt, n.boot.node, n.restartBoundaryForPane(p.PaneID)) &&
 		!n.startingSession(c.id) && h.ReclaimedPaneGone(ctx, p.PaneID) && n.confirmHerdrPaneGone(ctx, c.id, p.PaneID) == nil && !n.startingSession(c.id) {
 		n.state.persistMu.Lock()
 		n.mu.Lock()
 		saved, persist, _ := n.state.updateRecordLocked(c.id, nil, func(v *sessionState) bool {
-			owner := n.panes[p.PaneID]
+			owner := n.panes.Session(p.PaneID)
 			if _, live := n.agents[c.id]; live || ctx.Err() != nil || !n.hostCurrent(c.h) || (owner != "" && owner != c.id) ||
 				v.paneRun != st.paneRun || v.Pane != st.Pane || v.OrcaTerminal != nil || v.Incarnation != st.Incarnation || v.CreationID != st.CreationID ||
 				!v.StartedAt.Equal(st.StartedAt) || v.RanAt != st.RanAt || v.StopCause != st.StopCause || v.StopCauseAt != st.StopCauseAt {
 				return false
 			}
 			v.Pane, v.ReclaimedHerdr, v.PersonaTab = "", true, false
-			if owner == c.id {
-				delete(n.panes, p.PaneID)
-				n.readonlyRegistryLocked().RevokePane(p.PaneID)
-			}
+			n.panes.ReleaseIf(n.paneGrantsLocked(), p.PaneID, c.id)
 			return true
 		})
 		n.mu.Unlock()
@@ -511,7 +507,7 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		n.state.persistMu.Unlock()
 	}
 	n.mu.Lock()
-	if owner := n.panes[p.PaneID]; owner == "" || owner == c.id {
+	if owner := n.panes.Session(p.PaneID); owner == "" || owner == c.id {
 		delete(n.finishedSince, p.PaneID)
 		delete(n.agentTerms, p.PaneID)
 		delete(n.agentRoots, p.PaneID)

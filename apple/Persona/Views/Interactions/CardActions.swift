@@ -50,19 +50,20 @@ nonisolated enum CardActions {
     /// `localOnly`: a stopped Agent's work card (`cardLocalOnly`, #6839): nothing it sends may reach the Agent, so it has
     /// no Skip and no answer of one's own, whatever the hub declares (a reason of this device's).
     static func agentCard(_ ix: Interaction, localOnly: Bool) -> AgentCard {
-        // A card its task's supervisor holds is read-only here: no way to answer it, also not on the computer.
-        let held = ix.supervisorHeld
+        // A card its task's supervisor holds, or one only another app takes the answer to (#41220), is read-only here:
+        // no Skip, no answer of one's own, and no Hand Back to Computer.
+        if ix.supervisorHeld || ix.answeredElsewhere { return AgentCard() }
         guard let actions = declared(ix.card) else {
             let question = ix.kind == .question
             return AgentCard(
                 skip: question && ix.canCancel == true && !localOnly ? Drawn() : nil,
                 // Persona's own question (`ask_user`) has no terminal to go back to.
-                handBack: Supervision.tool(ix.toolName, input: ix.toolInput) != "ask_user" && ix.noHandBack != true && !held ? Drawn() : nil,
+                handBack: Supervision.tool(ix.toolName, input: ix.toolInput) != "ask_user" && ix.noHandBack != true ? Drawn() : nil,
                 // The tool-loop check takes only its options and Skip: a typed answer is refused there.
                 writeOther: question && !localOnly && ix.toolName != Self.toolLoop ? Drawn() : nil)
         }
         return AgentCard(skip: localOnly ? nil : find(.skip, in: actions),
-                         handBack: held ? nil : find(.handBack, in: actions),
+                         handBack: find(.handBack, in: actions),
                          writeOther: localOnly ? nil : find(.writeOther, in: actions))
     }
 

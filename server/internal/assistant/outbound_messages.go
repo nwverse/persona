@@ -15,6 +15,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -42,11 +43,9 @@ const (
 func outboundVoiceGateMode(s *Service, ctx context.Context) proto.OutboundVoiceGateMode {
 	return outboundvoice.ResolveGateMode(s.settings(ctx).OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate)
 }
-
 func outboundComposeMode(s *Service, ctx context.Context) outboundcompose.Mode {
 	return outboundcompose.ResolveMode(s.settings(ctx).OutboundComposeMode, s.hello(ctx).Assistant.OutboundComposeMode)
 }
-
 func outboundDocBriefMode(s *Service, ctx context.Context) outboundcompose.Mode {
 	return outboundcompose.ResolveMode(s.settings(ctx).OutboundDocBriefMode, s.hello(ctx).Assistant.OutboundDocBriefMode)
 }
@@ -68,6 +67,9 @@ func (h outboundComposeHost) ComposeMode(ctx context.Context) outboundcompose.Mo
 func (h outboundComposeHost) DocBriefMode(ctx context.Context) outboundcompose.Mode {
 	return outboundDocBriefMode(h.s, ctx)
 }
+func (h outboundComposeHost) DocPreparePrivate(ctx context.Context, machine, session, content string) bool {
+	return h.s.outboundSessionRestricted(ctx, machine, session) || h.s.outboundShadowPrivacyBlocked(ctx, content)
+}
 func (h outboundComposeHost) Knowledge() (*kb.Engine, string) {
 	if h.s.knowledge == nil {
 		return nil, ""
@@ -84,18 +86,17 @@ func (h outboundComposeHost) ActiveTodoContext(ctx context.Context, machine, ses
 	}
 	return outboundcomposeadapt.NewTodoContext(t.ID, t.Title, t.Notes, t.Project, h.s.todoRestrictedForOutbound(ctx, machine, t)), true
 }
-
 func (s *Service) todoRestrictedForOutbound(ctx context.Context, machine string, t Todo) bool {
-	if s.ownerStyleTodoBlocked(ctx, t) || s.todoPolicyBlocked(ctx, machine, t) || s.todoPolicy(ctx, t).strictness() > 0 || (t.Origin != "" && s.selfPolicy(ctx, t.Origin).strictness() > 0) {
+	if s.ownerStyleTodoBlocked(ctx, t) || s.todoPolicyBlocked(ctx, machine, t) || s.todoPolicy(ctx, t).Strictness() > 0 || (t.Origin != "" && s.selfPolicy(ctx, t.Origin).Strictness() > 0) {
 		return true
 	}
 	for _, sp := range t.Spaces {
-		if s.trackPolicy(ctx, sp.Space).strictness() > 0 || (identity.SpaceAt(sp.Space) != "" && s.trackPolicy(ctx, identity.SpaceAt(sp.Space)).strictness() > 0) {
+		if s.trackPolicy(ctx, sp.Space).Strictness() > 0 || (identity.SpaceAt(sp.Space) != "" && s.trackPolicy(ctx, identity.SpaceAt(sp.Space)).Strictness() > 0) {
 			return true
 		}
 	}
 	for _, ag := range t.Agents {
-		if (ag.Cwd != "" && identity.SpaceAt(ag.Cwd) != "" && s.trackPolicy(ctx, identity.SpaceAt(ag.Cwd)).strictness() > 0) || (ag.SessionID != "" && s.selfPolicy(ctx, ag.SessionID).strictness() > 0) || (ag.MachineID != "" && ag.SessionID != "" && s.meetingHooks().JustMeNow(ag.MachineID, ag.SessionID)) {
+		if (ag.Cwd != "" && identity.SpaceAt(ag.Cwd) != "" && s.trackPolicy(ctx, identity.SpaceAt(ag.Cwd)).Strictness() > 0) || (ag.SessionID != "" && s.selfPolicy(ctx, ag.SessionID).Strictness() > 0) || (ag.MachineID != "" && ag.SessionID != "" && s.meetingHooks().JustMeNow(ag.MachineID, ag.SessionID)) {
 			return true
 		}
 	}
@@ -106,10 +107,12 @@ func (s *Service) outboundComposers() *outboundcomposeadapt.Component {
 	if c := s.backgroundComponents.outboundCompose.Load(); c != nil {
 		return c
 	}
-	c := outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithHookProviders(s.ext), outboundcomposeadapt.WithModuleSwitchOn(func(id string) bool { return s.moduleRuntime.Current().Switch().On(id) }))
-	if s.backgroundComponents.outboundCompose.CompareAndSwap(nil, c) {
-		return c
-	}
+	s.backgroundComponents.outboundCompose.CompareAndSwap(nil, outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithDocPolicy(outboundComposeHost{Base: s, s: s}), outboundcomposeadapt.WithHookProviders(s.ext), outboundcomposeadapt.WithModuleSwitchOn(func(id string) bool { return s.moduleRuntime.Current().Switch().On(id) }), outboundcomposeadapt.WithOwnerStyleSamples(func(ctx context.Context, ch, tgt, acct string, grp, bf bool, n int) ([]string, bool) {
+		if s.knowledge == nil {
+			return nil, false
+		}
+		return s.ownerstyle().PureOwnerSamplesForIM(ctx, ch, tgt, acct, grp, bf, n)
+	})))
 	return s.backgroundComponents.outboundCompose.Load()
 }
 
@@ -117,21 +120,23 @@ func (s *Service) outboundShadowPrivacyBlocked(ctx context.Context, text string)
 	privMode, err := s.outboundPrivacyMode(ctx)
 	return err != nil || privMode == privacyModel || outboundtext.PrivacySignal(text)
 }
-
-func (s *Service) recordNodeDocWrite(ctx context.Context, machine string, params json.RawMessage) {
-	sessionID, _, _ := outboundvoice.ParseNodeSentMeta(params)
-	if sessionID != "" {
-		if s.meetingHooks().JustMeNow(machine, sessionID) || s.selfPolicy(ctx, sessionID).strictness() > 0 || s.outboundSendBlocked(ctx, machine, sessionID) {
-			return
-		}
-		if c, ok := s.session(ctx, machine, sessionID); ok && s.trackPolicy(ctx, runSpace(c)).strictness() > 0 {
-			return
-		}
-		if t, open := s.openTodoOfAgent(machine, sessionID); open && s.todoRestrictedForOutbound(ctx, machine, t) {
-			return
-		}
+func (s *Service) outboundSessionRestricted(ctx context.Context, machine, session string) bool {
+	if session == "" {
+		return false
 	}
-	s.outboundComposers().RecordNodeDocWriteWithHook(ctx, params, outboundDocBriefMode(s, ctx))
+	if s.meetingHooks().JustMeNow(machine, session) || s.selfPolicy(ctx, session).Strictness() > 0 || s.outboundSendBlocked(ctx, machine, session) {
+		return true
+	}
+	if c, ok := s.session(ctx, machine, session); ok && s.trackPolicy(ctx, runSpace(c)).Strictness() > 0 {
+		return true
+	}
+	t, open := s.openTodoOfAgent(machine, session)
+	return open && s.todoRestrictedForOutbound(ctx, machine, t)
+}
+func (s *Service) recordNodeDocWrite(ctx context.Context, machine string, params json.RawMessage) {
+	if sessionID, _, _ := outboundvoice.ParseNodeSentMeta(params); !s.outboundSessionRestricted(ctx, machine, sessionID) {
+		s.outboundComposers().RecordNodeDocWriteWithHook(ctx, params, outboundDocBriefMode(s, ctx))
+	}
 }
 
 func (s *Service) snapshotInboxShadowLocked(it *InboxItem, owner string, from *SessionRef, version int, draft, ask string) outboundcomposeadapt.InboxShadowSnapshot {
@@ -159,10 +164,7 @@ func (s *Service) snapshotInboxShadowLocked(it *InboxItem, owner string, from *S
 }
 
 func (s *Service) enforceComposeInboxReply(ctx context.Context, snap outboundcomposeadapt.InboxShadowSnapshot) (outboundcomposeadapt.FrozenPublishResult, bool) {
-	if !snap.Valid() ||
-		(snap.Session() != "" && s.outboundSendBlocked(ctx, snap.Machine(), snap.Session())) ||
-		(snap.FromSession() != "" && s.outboundSendBlocked(ctx, snap.FromMachine(), snap.FromSession())) ||
-		s.outboundShadowPrivacyBlocked(ctx, snap.Draft()) {
+	if !snap.Valid() || (snap.Session() != "" && s.outboundSendBlocked(ctx, snap.Machine(), snap.Session())) || (snap.FromSession() != "" && s.outboundSendBlocked(ctx, snap.FromMachine(), snap.FromSession())) || s.outboundShadowPrivacyBlocked(ctx, snap.Draft()) {
 		return outboundcomposeadapt.FrozenPublishResult{}, false
 	}
 	return s.outboundComposers().ComposeInboxReply(ctx, snap), true
@@ -225,7 +227,7 @@ func checkMessageAuthorization(g StandingAuthorization) error {
 func validMessageChat(target string) bool { return outboundvoice.ValidMessageChat(target) }
 func messageTarget(thread string) string  { return outboundvoice.MessageTarget(thread) }
 
-// larkChatFeed is the chat a Lark thread names: "chat:<feed>", "chat:<account>:<feed>" (migratedThread).
+// larkChatFeed is the chat a Lark thread names: "chat:<feed>", "chat:<account>:<feed>" (record.MigratedThread).
 func larkChatFeed(thread string) (string, bool) { return outboundvoice.LarkChatFeed(thread) }
 
 func (s *Service) outboundIdentity(ctx context.Context) (string, error) {
@@ -404,13 +406,11 @@ func connectorMessage(target, text string) connector.InboxReply {
 // Called only after the suggestion has been persisted. Its normal version and
 // send-once guards still decide whether this exact draft can be consumed.
 func (s *Service) autoSendSuggestion(ctx context.Context, id string, version int) (bool, error) {
-	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[id]
+	it, ok := s.inboxItemCopy(id)
 	var target, machine, session, text string
 	var hasHardBlocks bool
-	if it != nil && it.open() && it.Source == "larkcli" && it.Connector != nil && it.Connector.CanReply {
-		g := currentSuggestion(it)
+	if ok && it.Open() && it.Source == "larkcli" && it.Connector != nil && it.Connector.CanReply {
+		g := record.CurrentSuggestion(&it)
 		if g != nil && g.Version == version && g.Kind == SuggestReply && g.Conversation == nil && !g.Handback && len(g.Changes) == 0 {
 			target = messageTarget(it.Connector.Thread)
 			text = g.Text
@@ -420,7 +420,6 @@ func (s *Service) autoSendSuggestion(ctx context.Context, id string, version int
 			}
 		}
 	}
-	b.mu.Unlock()
 	if target == "" {
 		return false, nil
 	}
@@ -485,7 +484,7 @@ func (s *Service) verifyOutboundReplyTarget(ctx context.Context, channel, identi
 }
 
 func (s *Service) outboundSendBlocked(ctx context.Context, machine, session string) bool {
-	if s.selfPolicy(ctx, session).ConfirmOutbound || s.meetingHooks().JustMeNow(machine, session) {
+	if s.selfPolicy(ctx, session).ConfirmsOutbound() || s.meetingHooks().JustMeNow(machine, session) {
 		return true
 	}
 	if t, open := s.openTodoOfAgent(machine, session); open && s.todoPolicyBlocked(ctx, machine, t) {
@@ -605,9 +604,9 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		if s.knowledge != nil {
 			eng, _ = s.knowledge.Get(ctx)
 		}
-		restricted := isOutwardReader(ctx) || s.selfPolicy(ctx, session).strictness() > 0 || s.meetingHooks().JustMeNow(machine, session)
+		restricted := isOutwardReader(ctx) || s.selfPolicy(ctx, session).Strictness() > 0 || s.meetingHooks().JustMeNow(machine, session)
 		if !restricted && session != "" {
-			if sess, ok := s.session(ctx, machine, session); ok && s.trackPolicy(ctx, runSpace(sess)).strictness() > 0 {
+			if sess, ok := s.session(ctx, machine, session); ok && s.trackPolicy(ctx, runSpace(sess)).Strictness() > 0 {
 				restricted = true
 			}
 		}
@@ -887,14 +886,14 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	unansweredText := "the approval was closed or unanswered before the owner decided: nothing was sent. Do not assume the owner declined and do not retry automatically."
 	buildCard := func(
 		cardCtx context.Context, inCard messageSendInput, prepCard outboundtext.Message,
-		composed bool, baselineText string, missingDecision, dialectResidual bool,
+		composed bool, baselineText string, missingDecision, dialectResidual bool, preSendWarnings []string,
 		createdAt time.Time, onFailure func(error), onApplied func(),
 	) (proto.Interaction, approvalops.Operation, func(context.Context)) {
 		lintReport, rawLintReport, draftSHA, summary, envPrep, approvedOpts, composeAnnotated := outboundvoice.BuildMessageSendCardArtifacts(
 			lang, gateMode, inCard.Channel, inCard.Target, chatTitle, inCard.ReplyTo, inCard.ReplyInThread, replyPreview,
 			inCard.SourceAccount, identity, defaultSender, prepOptions, protoOpts, prepCard,
 			lintSource, inCard.MsgType, inCard.AllowLong, needsPrivacyReview, autoFixes,
-			composed, baselineText, missingDecision, dialectResidual,
+			composed, baselineText, missingDecision, dialectResidual, preSendWarnings...,
 		)
 		if docBriefMode := outboundDocBriefMode(s, cardCtx); docBriefMode != outboundcompose.ModeOff {
 			if _, docHint := s.outboundComposers().CheckLocalDocLinks(cardCtx, docBriefMode, prepCard.EditableText, inCard.SourceAccount, s.outboundComposers().MessageSendCoreScope(inCard.Channel, inCard.Target, chatTitle, ownerName, prepOptions, defaultSender), lang, needsPrivacyReview || s.outboundShadowPrivacyBlocked(cardCtx, prepCard.EditableText)); docHint != "" { // re-judge privacy and target scope on the actual fan-out text
@@ -902,7 +901,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 			}
 		}
 		if coordKey := approvaldurable.TargetKeyFromMessageSend(inCard.Channel, inCard.Target, inCard.SourceAccount, defaultSender, prepOptions); coordKey.Valid() {
-			pendingCards := s.snapshotPendingMessageSendCards()
+			pendingCards := s.fleet.pendingSendCards()
 			coordView := s.approvalDurable().BuildCoordinationView(cardCtx, coordKey, a.ID, envPrep.DraftPayloadHash(), pendingCards, nil, createdAt)
 			if coordHint := history.FormatCardCoordinationHint(coordinationInputFromView(coordView), lang, s.location(cardCtx)); coordHint != "" {
 				summary = outboundvoice.PrependSummaryHint(lang, summary, coordHint)
@@ -954,14 +953,13 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	}
 
 	if hasDraft && composeMode != outboundcompose.ModeEnforce {
-		s.outboundComposers().ShadowMessageSendWithHook(ctx, composeMode, machine, session, a.ID, in.Channel, in.Target, in.SourceAccount, chatTitle, prepared.EditableText, in.SingleAsk, purpose.String(), identity, protoOpts, prepOptions, defaultSender, privacyBlocked, outboundtext.PreparedMentions(prepared.Bindings), in.ReplyTo, in.ReplyInThread, composeOrigin, a.EventID, ownerName)
+		s.outboundComposers().ShadowMessageSendWithIntent(ctx, composeMode, machine, session, sendID, a.ID, in.Channel, in.Target, in.SourceAccount, chatTitle, prepared.EditableText, in.SingleAsk, purpose, in.Verbatim, in.PriorThreadRef, msgIntent, identity, protoOpts, prepOptions, defaultSender, privacyBlocked, outboundtext.PreparedMentions(prepared.Bindings), in.ReplyTo, in.ReplyInThread, composeOrigin, a.EventID, ownerName)
 	}
-	composedApplied, missingDecision, dialectResidual, baselineForCard := false, false, false, prepared.EditableText
+	composedApplied, missingDecision, dialectResidual, baselineForCard, preSendWarnings := false, false, false, prepared.EditableText, []string(nil)
 	if composeMode == outboundcompose.ModeEnforce && s.outboundComposers().MessageSendEnforceEligible(a.EventID, in.Channel, in.Target, chatTitle, ownerName, identity, protoOpts, prepOptions, defaultSender, needsPrivacyReview, !autoSendEligible && privacyBlocked, autoSendEligible, composeOrigin) {
 		asyncReq := outboundcomposeadapt.BuildMessageSendAsyncRequest(
 			machine, session, sendID, a.ID, a.ID, in.Channel, in.Target, in.SourceAccount, chatTitle,
-			prepared.EditableText, in.SingleAsk, purpose, in.Verbatim, in.PriorThreadRef,
-			outboundtext.PreparedMentions(prepared.Bindings), in.ReplyTo, in.ReplyInThread, string(defaultSender), composeOrigin, composeMode,
+			prepared.EditableText, in.SingleAsk, purpose, in.Verbatim, in.PriorThreadRef, outboundtext.PreparedMentions(prepared.Bindings), in.ReplyTo, in.ReplyInThread, string(defaultSender), composeOrigin, composeMode,
 			outboundcomposeadapt.WithAsyncEventID(a.EventID), outboundcomposeadapt.WithAsyncIdentity(outboundcomposeadapt.ResolveMessageSendIdentity(identity, prepOptions, defaultSender)), outboundcomposeadapt.WithAsyncIntent(msgIntent), outboundcomposeadapt.WithAsyncGroupOptions(prepOptions, defaultSender),
 		)
 		if s.outboundComposers().CheckAsyncEligibility(asyncReq) {
@@ -1003,10 +1001,10 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 							return
 						}
 						inCard := in
-						wire, prepCard, applied := outboundvoice.ApplyFrozenOrDegradedMessageSendText(prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
+						wire, prepCard, applied := outboundvoice.ApplyFrozenOrDegradedMessageSendTextForChannel(in.Channel, prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
 						inCard.Text = wire
 						missingDec, dialectRes := frozen.EffectiveAnnotations(applied)
-						ix, op, _ := buildCard(baseCtx, inCard, prepCard, applied, prepared.EditableText, missingDec, dialectRes, fixedCreatedAt, nil, nil)
+						ix, op, _ := buildCard(baseCtx, inCard, prepCard, applied, prepared.EditableText, missingDec, dialectRes, frozen.EffectivePreSendWarnings(applied), fixedCreatedAt, nil, nil)
 						if pubErr := s.publishDetachedPreparedCard(baseCtx, ix, op, fixedCreatedAt); pubErr != nil {
 							if errors.Is(pubErr, approvaldurable.ErrWithdrawn) {
 								s.outboundComposers().RecordCardWithdrawnBeforeRender(a.EventID)
@@ -1032,18 +1030,19 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 				if freshID {
 					a.ID = "ix_" + randomHex(6)
 				}
+				preSendWarnings = s.outboundComposers().FallbackMissingRefWarnings(asyncReq)
 			} else {
 				unlockOrigin()
 				frozen := s.outboundComposers().ComposeSync(ctx, asyncReq)
-				in.Text, prepared, composedApplied = outboundvoice.ApplyFrozenOrDegradedMessageSendText(prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
-				missingDecision, dialectResidual = frozen.EffectiveAnnotations(composedApplied)
+				in.Text, prepared, composedApplied = outboundvoice.ApplyFrozenOrDegradedMessageSendTextForChannel(in.Channel, prepared, in.Mentions, in.Text, frozen.Composed(), frozen.DegradedExplicitIntent(), frozen.FinalText())
+				missingDecision, dialectResidual, preSendWarnings = frozen.EffectiveCardSignals(composedApplied)
 			}
 		}
 	}
 
 	var applyMu sync.Mutex
 	appliedOK, cardRegistered, applyFailure := false, false, error(nil)
-	ix, op, recordDecline := buildCard(ctx, in, prepared, composedApplied, baselineForCard, missingDecision, dialectResidual, time.Now().UTC().Truncate(time.Microsecond), func(err error) { applyMu.Lock(); applyFailure = err; applyMu.Unlock() }, func() { applyMu.Lock(); appliedOK = true; applyMu.Unlock() })
+	ix, op, recordDecline := buildCard(ctx, in, prepared, composedApplied, baselineForCard, missingDecision, dialectResidual, preSendWarnings, time.Now().UTC().Truncate(time.Microsecond), func(err error) { applyMu.Lock(); applyFailure = err; applyMu.Unlock() }, func() { applyMu.Lock(); appliedOK = true; applyMu.Unlock() })
 	outcome, err := s.waitPreparedCard(approvaldurable.WithOnRegistered(ctx, func() {
 		cardRegistered = true
 		unlockOrigin()

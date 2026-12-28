@@ -32,7 +32,7 @@ func (s *Service) ordinarySideEligible(ctx context.Context, id string) bool {
 	if id == "" || s.isLeaderRef(id) || s.supervisionRoleOf(ctx, id) != supervisionrole.RoleSide() {
 		return false
 	}
-	if _, reports := s.reporterOf(ctx, id); reports || s.isArchived(id) {
+	if _, reports := s.reporterOf(ctx, id); reports || s.archive().Has(id) {
 		return false
 	}
 	cfg := s.settings(ctx)
@@ -48,7 +48,11 @@ func (s *Service) ordinarySideEligible(ctx context.Context, id string) bool {
 		return false // a side chat never supervises anything (aside_policy.go)
 	}
 	c, ok := s.session(ctx, machine, id)
-	if !ok || !c.Assistant || c.IsDeleted() || c.Archived || runtimeSessionLacksSupervisionPolicy(c) {
+	if !ok || !c.Assistant || c.IsDeleted() || c.Archived || c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) ||
+		runtimeSessionLacksSupervisionPolicy(c) || isRouterSessionRestricted(ctx, s, id) {
+		return false
+	}
+	if _, worker := s.taskOf(ctx, machine, id); worker {
 		return false
 	}
 	if _, guest, err := s.guestOf(ctx, machine, id); err != nil || guest {

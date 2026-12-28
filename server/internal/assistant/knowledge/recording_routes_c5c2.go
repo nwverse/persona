@@ -52,10 +52,6 @@ type residentNowItem struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
-type residentNowConnectionHost interface {
-	RecordingNowConnectionIDs(context.Context) (map[string]bool, error)
-}
-
 type residentDayAudioUploadResponse struct {
 	DayAudioUpload bool `json:"day_audio_upload"`
 }
@@ -224,13 +220,12 @@ func (c *Component) recordingList(w http.ResponseWriter, r *http.Request, engine
 			fn(w, r)
 			return
 		}
-		connections, ok := c.host.(residentNowConnectionHost)
-		if !ok {
+		if c.recordingNowConnections == nil {
 			apierr.WriteCode(w, http.StatusServiceUnavailable, "recording_active_unavailable",
 				i18n.Err("assistant-space_recordings.unavailable"))
 			return
 		}
-		open, err := connections.RecordingNowConnectionIDs(r.Context())
+		open, err := c.recordingNowConnections(r.Context())
 		if err != nil {
 			apierr.WriteCode(w, http.StatusServiceUnavailable, "recording_active_unavailable",
 				i18n.Err("assistant-space_recordings.unavailable"))
@@ -329,10 +324,8 @@ func (c *Component) putDayAudioUpload(w http.ResponseWriter, r *http.Request, _ 
 	}
 	// The typed broadcast keeps the legacy event value for recording clients without adding another inline
 	// map event. Embedders without a broadcast port (unit fakes) simply skip the notification.
-	if publisher, ok := c.host.(interface {
-		BroadcastEvent(ctx context.Context, ev any)
-	}); ok {
-		publisher.BroadcastEvent(r.Context(), assistantwire.SettingsChangedEvent{Type: assistantwire.RecordingDayAudioChangedEventType})
+	if c.broadcastEvent != nil {
+		c.broadcastEvent(r.Context(), assistantwire.SettingsChangedEvent{Type: assistantwire.RecordingDayAudioChangedEventType})
 	}
 	apierr.WriteJSON(w, residentDayAudioUploadResponse{DayAudioUpload: enabled})
 }

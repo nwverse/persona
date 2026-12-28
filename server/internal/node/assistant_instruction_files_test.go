@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 const (
@@ -72,8 +74,8 @@ func readInstructionParts(t *testing.T, cwd, runtime string) []string {
 	return out
 }
 
-// The entry file and the launchers' native rule directories must reconstruct the manager's exact bytes. Antigravity
-// reads flat .agents/rules files with trigger: always_on on every turn; Claude Code reads .claude/rules automatically.
+// assistant.prepare keeps shared CLAUDE.md/AGENTS.md at the short constant stub, removes Persona-generated
+// numbered rule files, and stores the full lossless UTF-8 instructions in the per-directory prepared files.
 func TestAssistantPrepareBoundsEntryAndPreservesNativeRuleContent(t *testing.T) {
 	n := newInstructionNode(t)
 	notes := "关于我原文🙂：不要改写、不要摘要。"
@@ -83,83 +85,50 @@ func TestAssistantPrepareBoundsEntryAndPreservesNativeRuleContent(t *testing.T) 
 		t.Fatalf("fixture is only %d bytes", len(full))
 	}
 	cwd := prepareInstructionText(t, n, ".persona/assistant", full)
-	entry, err := os.ReadFile(filepath.Join(cwd, "AGENTS.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entry) >= 20000 {
-		t.Errorf("AGENTS.md is %d bytes, want below 20000", len(entry))
-	}
-	if !utf8.Valid(entry) {
-		t.Error("AGENTS.md is not valid UTF-8")
-	}
-	claudeEntry, err := os.ReadFile(filepath.Join(cwd, "CLAUDE.md"))
-	if err != nil || string(claudeEntry) != string(entry) {
-		t.Fatalf("CLAUDE.md and AGENTS.md differ: %q vs %q (%v)", claudeEntry, entry, err)
-	}
-	agyParts := readInstructionParts(t, cwd, ".agents")
-	claudeParts := readInstructionParts(t, cwd, ".claude")
-	if len(agyParts) < 2 || len(claudeParts) != len(agyParts) {
-		t.Fatalf("split parts: agy=%d claude=%d, want at least two in each", len(agyParts), len(claudeParts))
-	}
-	if got := string(entry) + strings.Join(agyParts, ""); got != full {
-		t.Errorf("Antigravity entry + native rules lost or changed content: got %d bytes, want %d", len(got), len(full))
-	}
-	if got := string(entry) + strings.Join(claudeParts, ""); got != full {
-		t.Errorf("Claude Code entry + native rules lost or changed content: got %d bytes, want %d", len(got), len(full))
-	}
-	for i := range agyParts {
-		if agyParts[i] != claudeParts[i] {
-			t.Errorf("part %d differs between native rule directories", i+2)
+	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+		entry, err := os.ReadFile(filepath.Join(cwd, name))
+		if err != nil || string(entry) != nodeassistant.SharedAssistantStub {
+			t.Fatalf("%s = %q, %v; want constant stub", name, entry, err)
 		}
 	}
-	if !strings.Contains(string(entry)+strings.Join(agyParts, ""), notes) {
-		t.Error("About me bytes changed")
+	for _, nonClaude := range []bool{false, true} {
+		got, ok := nodeassistant.ReadPreparedInstructions(cwd, nonClaude)
+		if !ok || got != full || !utf8.ValidString(got) || !strings.Contains(got, notes) {
+			t.Fatalf("prepared instructions (nonClaude=%v): ok=%v len=%d want %d", nonClaude, ok, len(got), len(full))
+		}
+	}
+	for _, rt := range []string{".agents", ".claude"} {
+		if parts := readInstructionParts(t, cwd, rt); len(parts) != 0 {
+			t.Errorf("%s has %d generated rule parts, want 0", rt, len(parts))
+		}
 	}
 }
 
-// The manager's real rendered instructions must come back byte for byte from the entry file plus the native rules.
-// "as rendered" is the full golden as it is today: one entry file while it fits a chunk, split parts once it grows.
-// "split" is two copies back to back, so real Markdown, CJK and code spans always land on both sides of a cut even
-// while the rendered text stays under one chunk (#24637 condensed it to 19,278 bytes, below the 19 KiB limit).
+// The manager's real rendered instructions must round-trip byte for byte through the prepared instruction files
+// while shared CLAUDE.md and AGENTS.md remain the short constant stub.
 func TestAssistantPrepareRealInstructionGolden(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "assistant", "testdata", "prompts", "assistant_claude_md.full.golden"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	split := strings.Repeat(string(raw), 2)
-	if len(split) <= assistantInstructionChunkBytes {
-		t.Fatalf("two copies of the real instruction fixture are only %d bytes (chunk limit %d); they no longer exercise splitting", len(split), assistantInstructionChunkBytes)
-	}
 	for _, tc := range []struct {
-		name      string
-		text      string
-		wantParts bool
+		name string
+		text string
 	}{
-		{"as rendered", string(raw), len(raw) > assistantInstructionChunkBytes},
-		{"split", split, true},
+		{"as rendered", string(raw)},
+		{"doubled", strings.Repeat(string(raw), 2)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newInstructionNode(t)
 			cwd := prepareInstructionText(t, n, ".persona/assistant", tc.text)
-			entry, err := os.ReadFile(filepath.Join(cwd, "AGENTS.md"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(entry) >= 20000 {
-				t.Errorf("real AGENTS.md is %d bytes, want below 20000", len(entry))
-			}
-			for _, runtime := range []string{".agents", ".claude"} {
-				parts := readInstructionParts(t, cwd, runtime)
-				if tc.wantParts && len(parts) == 0 {
-					t.Errorf("%s has no native rule parts for %d bytes of real instructions", runtime, len(tc.text))
-					continue
+			for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
+				if entry, err := os.ReadFile(filepath.Join(cwd, name)); err != nil || string(entry) != nodeassistant.SharedAssistantStub {
+					t.Errorf("%s = %q, %v; want constant stub", name, entry, err)
 				}
-				if !tc.wantParts && len(parts) != 0 {
-					t.Errorf("%s has %d native rule parts for %d bytes that fit one entry file", runtime, len(parts), len(tc.text))
-				}
-				if got := string(entry) + strings.Join(parts, ""); got != tc.text {
-					t.Errorf("%s changed the real instructions: got %d bytes, want %d", runtime, len(got), len(tc.text))
+			}
+			for _, nonClaude := range []bool{false, true} {
+				if got, ok := nodeassistant.ReadPreparedInstructions(cwd, nonClaude); !ok || got != tc.text {
+					t.Errorf("prepared (nonClaude=%v) changed instructions: ok=%v got %d want %d", nonClaude, ok, len(got), len(tc.text))
 				}
 			}
 		})
@@ -169,20 +138,27 @@ func TestAssistantPrepareRealInstructionGolden(t *testing.T) {
 func TestAssistantPrepareCleansOnlyItsOwnSplitRules(t *testing.T) {
 	n := newInstructionNode(t)
 	cwd := prepareInstructionText(t, n, ".persona/assistant", strings.Repeat("long static rule\n", 3000))
-	generated := filepath.Join(cwd, ".agents", "rules", testInstructionRuleName(2))
-	if _, err := os.Stat(generated); err != nil {
-		t.Fatalf("generated rule was not written: %v", err)
+	rulesDir := filepath.Join(cwd, ".agents", "rules")
+	if err := os.MkdirAll(rulesDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	custom := filepath.Join(cwd, ".agents", "rules", testInstructionRuleName(999999))
+	generated := filepath.Join(rulesDir, testInstructionRuleName(2))
+	if err := os.WriteFile(generated, []byte(nodeassistant.AntigravityInstructionHeader+testInstructionRuleMarker+"stale part\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	custom := filepath.Join(rulesDir, testInstructionRuleName(999999))
 	if err := os.WriteFile(custom, []byte("user-owned rule\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	const shorter = "# Short\n\nAbout me remains byte-for-byte.\n"
 	prepareInstructionText(t, n, ".persona/assistant", shorter)
 	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
-		if got, err := os.ReadFile(filepath.Join(cwd, name)); err != nil || string(got) != shorter {
-			t.Errorf("%s = %q, %v; want the original short instructions", name, got, err)
+		if got, err := os.ReadFile(filepath.Join(cwd, name)); err != nil || string(got) != nodeassistant.SharedAssistantStub {
+			t.Errorf("%s = %q, %v; want constant stub", name, got, err)
 		}
+	}
+	if got, ok := nodeassistant.ReadPreparedInstructions(cwd, false); !ok || got != shorter {
+		t.Errorf("prepared claude = %q (%v), want %q", got, ok, shorter)
 	}
 	if _, err := os.Stat(generated); !os.IsNotExist(err) {
 		t.Errorf("stale generated rule remains: %v", err)
@@ -211,7 +187,7 @@ func TestCodexStartAndResumeReceiveSplitInstructions(t *testing.T) {
 				t.Fatal(err)
 			}
 			for part, text := range map[int]string{2: second, 3: third} {
-				if err := os.WriteFile(filepath.Join(rules, testInstructionRuleName(part)), []byte(antigravityInstructionHeader+testInstructionRuleMarker+text), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(rules, testInstructionRuleName(part)), []byte(nodeassistant.AntigravityInstructionHeader+testInstructionRuleMarker+text), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -244,26 +220,6 @@ func TestCodexStartAndResumeReceiveSplitInstructions(t *testing.T) {
 	}
 }
 
-func TestInstructionDigestIncludesNativeRuleParts(t *testing.T) {
-	cwd := t.TempDir()
-	for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
-		if err := os.WriteFile(filepath.Join(cwd, name), []byte("same entry\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	before := instructionsDigest(cwd)
-	rules := filepath.Join(cwd, ".claude", "rules")
-	if err := os.MkdirAll(rules, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(rules, testInstructionRuleName(2)), []byte(testInstructionRuleMarker+"a changed later section\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if after := instructionsDigest(cwd); after == before {
-		t.Error("instruction digest did not change when a native rule part changed")
-	}
-}
-
 func TestInstructionRemainderRejectsDamagedGeneratedPart(t *testing.T) {
 	cwd := t.TempDir()
 	rules := filepath.Join(cwd, ".claude", "rules")
@@ -274,7 +230,7 @@ func TestInstructionRemainderRejectsDamagedGeneratedPart(t *testing.T) {
 	if err := os.WriteFile(generated, []byte("damaged generated content\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := assistantInstructionRemainder(cwd, false); err == nil {
+	if _, err := nodeassistant.AssistantInstructionRemainder(cwd, false); err == nil {
 		t.Error("a damaged contiguous generated part was silently ignored")
 	}
 	if err := os.WriteFile(generated, []byte(testInstructionRuleMarker+"complete remainder\n"), 0o600); err != nil {
@@ -283,7 +239,7 @@ func TestInstructionRemainderRejectsDamagedGeneratedPart(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(rules, testInstructionRuleName(999999)), []byte("user-owned rule\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := assistantInstructionRemainder(cwd, false)
+	got, err := nodeassistant.AssistantInstructionRemainder(cwd, false)
 	if err != nil || got != "complete remainder\n" {
 		t.Errorf("remainder = %q, %v; a user-owned non-generated file must be ignored", got, err)
 	}

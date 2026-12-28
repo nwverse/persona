@@ -22,7 +22,6 @@ import (
 	"time"
 
 	agytext "github.com/nwverse/persona/server/internal/node/agentexec/agy/agyfulltext"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/promptnotice"
 	"github.com/nwverse/persona/server/internal/transcript/diskindex"
 )
@@ -392,7 +391,7 @@ func WithPromptNotices(root *os.Root, steps []AgyStep) []AgyStep {
 	var out []AgyStep
 	for i := range steps {
 		step := &steps[i]
-		if step.Type() != "USER_INPUT" || step.Source() != "" && step.Source() != "USER_EXPLICIT" {
+		if !ExplicitInput(*step) {
 			continue
 		}
 		inputs++
@@ -423,11 +422,6 @@ func WithScreenErrors(steps, errs []AgyStep) []AgyStep {
 	return steps
 }
 
-// PrepareInputs is the input-marker composition kept for the read path.
-func PrepareInputMarkers(steps []AgyStep, steered *agyinput.Steered, retrySets ...*agyinput.Retries) []AgyStep {
-	return PrepareInputs(steps, steered, retrySets...)
-}
-
 // CheckpointStore is the durable checkpoint cache boundary the node supplies
 // (its node/transcriptindex singleton). The leaf never imports internal/node.
 type CheckpointStore interface {
@@ -436,7 +430,9 @@ type CheckpointStore interface {
 	Delete(key string)
 }
 
-const ckptVersion = 1
+// ckptVersion 2 invalidates pre-projection-v5 persisted folds whose native
+// revision could reflect obsolete in-place RUNNING completion digests.
+const ckptVersion = 2
 
 type ckpt struct {
 	Version  int         `json:"version"`

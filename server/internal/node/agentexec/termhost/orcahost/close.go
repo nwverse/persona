@@ -104,7 +104,7 @@ func RuntimeReplied(err error) bool {
 
 func (h *Host) IdleShellPID(ctx context.Context, terminal CloseTerminal) (int, bool) {
 	process, err := h.c.InspectProcess(ctx, terminal.Target())
-	if err != nil || !IdleShell(process) {
+	if err != nil || !idleShell(process) {
 		return 0, false
 	}
 	return process.ShellPID(), true

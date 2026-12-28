@@ -21,6 +21,8 @@ nonisolated enum ServerEvent: Sendable {
     /// features: what the hub supports beyond the first protocol (proto.Features); which hub it is and its group
     /// (docs/archive/operations/plan-hub-mesh.md 2.6); its build and protocol (docs/operations/hub-update.md).
     case hello(HubHello)
+    /// The features and public layout owner a hello to this connection would carry now, replacing the ones it had.
+    case featuresChanged([String], uiPlacementsOwner: UIPlacementOwnerRef?)
     case counts(CountsViewMessage)
     case machines([Machine])
     case sessions(machineID: String, [Session])
@@ -82,6 +84,7 @@ nonisolated enum ServerEvent: Sendable {
     case savedPrompts(manager: String?)
     /// An invalidation for the assistant's starred snapshots. The event does not carry saved text.
     case starredMessages(manager: String?)
+    case messageReactions(SessionKey, manager: String?, history: String?, revision: Int64?)
     /// The assistant notification log changed: clients re-read `GET /api/v1/assistant/notifications`.
     case assistantNotifications(manager: String?)
     /// The assistant's watches changed (created, paused, resumed, deleted or matched, #21594): Watching for You re-reads
@@ -121,12 +124,12 @@ nonisolated enum ServerEvent: Sendable {
     /// turned. No payload: the places (`GET /api/v1/extensions/-/ui`) are read again. A page's content comes as
     /// `extension_ui` with extension `-pages`.
     case assistantPages
-    case assistantFeed(FeedItem)
+    case assistantFeed(FeedItem, manager: String?)
     case assistantView(ExtensionAssistantView)
     case assistantViewAction(conversation: String, action: ExtensionViewAction)
     case assistantViewBlock(conversation: String, key: String)
     case assistantSurfaceStream(ExtensionSurfaceStreamEnvelope, rawFrame: Data?)
-    case taskPlan(TaskPlan)
+    case taskPlan(TaskPlan, manager: String?)
     case terminal(SessionKey, TerminalEvent)
     /// Folders a Files / Git pane watches (`fs_watch`) changed on the computer, or the Git status of `cwd` did (#2439,
     /// docs/protocol/protocol.md「File auto-refresh」).
@@ -349,6 +352,9 @@ nonisolated enum ServerEvent: Sendable {
                                              readOnly: (try? JSON.decoder.decode(HelloReadOnly.self, from: data))?.readOnly == true,
                                              uiPlacementsOwner: (try? JSON.decoder.decode(UIPlacementHello.self, from: data))?.owner,
                                              fp: e.fp, fpNext: e.fpNext))
+        case UIPlacementHello.featuresChangedType:
+            return .featuresChanged(e.features ?? [],
+                                    uiPlacementsOwner: (try? JSON.decoder.decode(UIPlacementHello.self, from: data))?.owner)
         case UIPlacementHello.invalidationType:
             return (try? JSON.decoder.decode(UIPlacementInvalidation.self, from: data)).map { .uiPlacementsChanged($0) }
         case CountsViewMessage.messageType: return (try? JSON.decoder.decode(CountsViewMessage.self, from: data)).map { .counts($0) }
@@ -416,6 +422,10 @@ nonisolated enum ServerEvent: Sendable {
         case "inbox": return .inbox
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
+        case MessageReactions.event:
+            guard let key else { return nil }
+            return .messageReactions(key, manager: e.manager?.string, history: e.history,
+                                     revision: e.revision?.string.flatMap(Int64.init))
         case "assistant_starred": return .starredMessages(manager: e.manager?.string)
         case "assistant_notifications": return .assistantNotifications(manager: e.manager?.string)
         case "assistant_watches": return .assistantWatches(manager: e.manager?.string)
@@ -444,7 +454,7 @@ nonisolated enum ServerEvent: Sendable {
         case "health_intake": return .healthIntake
         case "navigation": return .navigation(data)
         case "assistant_pages": return .assistantPages
-        case "assistant_feed": return e.item.map { .assistantFeed($0) }
+        case "assistant_feed": return e.item.map { .assistantFeed($0, manager: e.manager?.string) }
         case "assistant_view":
             guard let view = (try? JSON.decoder.decode(AssistantViewFrame.self, from: data))?.view, !view.id.isEmpty, view.version > 0,
                   !view.conversation.isEmpty, view.conversation == e.conversation else { return nil }
@@ -468,7 +478,7 @@ nonisolated enum ServerEvent: Sendable {
                 rawFrame = try? JSON.encoder.encode(frameVal)
             }
             return .assistantSurfaceStream(envelope, rawFrame: rawFrame)
-        case "task_plan": return e.plan.map { .taskPlan($0) }
+        case "task_plan": return e.plan.map { .taskPlan($0, manager: e.manager?.string) }
         case "fleet": return e.fleet.map { .fleet($0) }
         case "desktops": return .desktops(e.desktops ?? [])
         case "terminal":
@@ -519,6 +529,8 @@ nonisolated extension ServerEvent {
             return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter, tailBranches: tailBranches, fallback: fallback, batchMore: batchMore)
         case .screen(let key, let text, let status): return .screen(k(key), text: text, status: status)
         case .delta(let key, let text): return .delta(k(key), text: text)
+        case .messageReactions(let key, let manager, let history, let revision):
+            return .messageReactions(k(key), manager: manager, history: history, revision: revision)
         case .conversationDeleted(let key): return .conversationDeleted(k(key))
         case .live(let key, let live): return .live(k(key), live)
         case .interaction(let ix): var ix = ix; ix.group = group; return .interaction(ix)
@@ -529,7 +541,7 @@ nonisolated extension ServerEvent {
         case .sessionsDelta(let machine, let upsert, let remove):
             return .sessionsDelta(machineID: machine, upsert: upsert.map { var s = $0; s.group = group; return s }, remove: remove)
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
-        case .sessionsList, .hello, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
+        case .sessionsList, .hello, .featuresChanged, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
              .webBundleRevoked, .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings, .assistantSidebar, .modelProfile,
              .conversationTopics, .textLookupChanged, .navigation, .uiPlacementsChanged, .readSettings: return self
@@ -605,6 +617,7 @@ final class LiveConnection {
             extensionStreamFeatures = Set(hello.features)
             notifyExtensionStreams(.hello(Set(hello.features)))
         }
+        if case .featuresChanged(let features, _) = event { extensionStreamFeatures = Set(features) } // open pages keep their stream
         if case .interaction(let interaction) = event, interaction.toolName == "extension.ui" {
             notifyExtensionStreams(.hostInteraction(interaction))
         }
@@ -797,6 +810,7 @@ final class LiveConnection {
     /// Pass `force: true` only for an explicit user-triggered retry (e.g. "Retry Now") to re-check after updating.
     func reconnectNow(force: Bool = false) {
         guard config != nil else { return }
+        if force { onRetry?() }
         if incompatible != .ok {
             guard force else { return }
             clearIncompatibility()
@@ -956,6 +970,9 @@ final class LiveConnection {
 
     /// The hub `route` picked for the next attempt.
     @ObservationIgnored var onRoute: ((ServerConfig) -> Void)?
+    /// The person asked to try again (`reconnectNow(force: true)`): no address waits for its next recheck (the app's
+    /// `HubRoute.Backoff`, #41143).
+    @ObservationIgnored var onRetry: (() -> Void)?
     /// What an attempt came to at the address it went to (#11390): `answers` once it connects, and when it fails before
     /// connecting, why (`HubOutcome(failure:)`), with when the attempt began. A connected socket dropping is not an
     /// attempt: the next one says.
@@ -1071,7 +1088,7 @@ final class LiveConnection {
         if sessionList { features += ["sessions_list", SessionListChanges.feature] }
         if todoReceipts { features.append(SendReceipt.todoFeature) }
         if countsView { features.append(CountsViewMessage.feature) }
-        if uiPlacements { features.append(UIPlacementHello.feature) }
+        if uiPlacements { features += [UIPlacementHello.feature, UIPlacementHello.featuresChangedType] }
         if helloFeatures(RequestClientMetadata.current).contains(approvalMirrorsFeature) { features.append(approvalMirrorsFeature) }
         return [URLQueryItem(name: "features", value: features.joined(separator: ","))] + cursor.queryItems
     }
@@ -1308,7 +1325,7 @@ final class LiveConnection {
     /// restart coming.
     private func note(_ meta: FrameMeta) {
         if meta.type == "hello" {
-            resumed = meta.resumed && meta.eventStream != nil && meta.eventStream == cursor.stream
+            resumed = cursor.resumes(stream: meta.eventStream, resumed: meta.resumed)
             cursor = cursor.afterHello(stream: meta.eventStream, seq: meta.eventSeq, resumed: resumed)
         } else {
             cursor = cursor.afterEvent(meta.eventSeq)
@@ -1390,7 +1407,7 @@ final class LiveConnection {
         let client = RequestClientMetadata.current
         var features = Self.helloFeatures(client)
         if usesCountsView { features.append(CountsViewMessage.feature) }
-        if usesUIPlacements { features.append(UIPlacementHello.feature) }
+        if usesUIPlacements { features += [UIPlacementHello.feature, UIPlacementHello.featuresChangedType] }
         if followsMessaging { features.append(Self.larkViaMessagingFeature) }
         send(["type": "client_hello", "locale": LanguageStore.shared.launched,
               "features": features,
@@ -1416,11 +1433,13 @@ final class LiveConnection {
     /// card_compat.go), which every build before the ring draws.
     /// `tool_views` (out-of-band declarative UI views on tool results, e.g. UI version 12 maps) from the iOS app alone
     /// in this release; watch, widgets, extensions and un-updated apps omit it so hubs filter those fields out.
+    /// `visualizations` (the HTML pages a reply shows, `ReplyPageCard`, #41217) from the iOS app alone, which has the
+    /// sandbox they run in: any other app reads of the page in the reply's words.
     nonisolated static func helloFeatures(_ client: RequestClientMetadata) -> [String] {
         let iOSApp = RequestClientMetadata.Platform.iOS.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue
         let chatApps = [RequestClientMetadata.Platform.iOS, .macOS, .visionOS].map { $0.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue }
         return [HubNaming.feature]
-            + (client.platform == iOSApp ? ["elicitation", UndeliveredMessage.agentHoldFeature, SendReceipt.todoFeature, toolViewsFeature] : [])
+            + (client.platform == iOSApp ? ["elicitation", UndeliveredMessage.agentHoldFeature, SendReceipt.todoFeature, toolViewsFeature, replyPagesFeature] : [])
             + (chatApps.contains(client.platform) ? [cardRingFeature, "closeout.markdown.v1", approvalMirrorsFeature] : [])
     }
 
@@ -1433,6 +1452,8 @@ final class LiveConnection {
     nonisolated static let cardRingFeature = "persona_card_ring"
     /// The client_hello / X-Persona-Features feature that says this app draws `tool_views` inline in chats.
     nonisolated static let toolViewsFeature = "tool_views"
+    /// The client_hello / X-Persona-Features feature that says this app draws the HTML pages a reply shows.
+    nonisolated static let replyPagesFeature = "visualizations"
 
     /// Main-conversation display copies are sent only to clients that deduplicate their aggregate views.
     nonisolated static let approvalMirrorsFeature = "approval_mirrors"

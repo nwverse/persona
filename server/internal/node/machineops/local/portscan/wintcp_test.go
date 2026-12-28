@@ -45,8 +45,8 @@ func TestParseWinTCP4(t *testing.T) {
 		winTCP4Row(5, "127.0.0.1", 50000, 4242), // ESTABLISHED
 	)
 	want := []Listener{{pid: 4242, port: 5173, addr: "127.0.0.1"}, {pid: 4300, port: 8000, addr: "0.0.0.0"}}
-	if got := ParseWinTCP4(b); !slices.Equal(got, want) {
-		t.Fatalf("ParseWinTCP4:\n got %+v\nwant %+v", got, want)
+	if got := parseWinTCP4(b); !slices.Equal(got, want) {
+		t.Fatalf("parseWinTCP4:\n got %+v\nwant %+v", got, want)
 	}
 }
 
@@ -58,21 +58,21 @@ func TestParseWinTCP6(t *testing.T) {
 		winTCP6Row(winTCPListen, "fe80::1", 7, 9229, 4500),
 	)
 	want := []Listener{{pid: 4401, port: 3000, addr: "::1"}, {pid: 4401, port: 3000, addr: "::"}, {pid: 4500, port: 9229, addr: "fe80::1"}}
-	if got := ParseWinTCP6(b); !slices.Equal(got, want) {
-		t.Fatalf("ParseWinTCP6:\n got %+v\nwant %+v", got, want)
+	if got := parseWinTCP6(b); !slices.Equal(got, want) {
+		t.Fatalf("parseWinTCP6:\n got %+v\nwant %+v", got, want)
 	}
 }
 
 // A table cut short (or empty) gives the whole rows it has, never a read past the end.
 func TestParseWinTCPShort(t *testing.T) {
 	b := winTable(winTCP4Row(winTCPListen, "127.0.0.1", 5173, 1), winTCP4Row(winTCPListen, "127.0.0.1", 5174, 2))
-	if got := ParseWinTCP4(b[:len(b)-1]); len(got) != 1 || got[0].port != 5173 {
+	if got := parseWinTCP4(b[:len(b)-1]); len(got) != 1 || got[0].port != 5173 {
 		t.Fatalf("cut short: %+v", got)
 	}
-	if got := ParseWinTCP4(nil); got != nil {
+	if got := parseWinTCP4(nil); got != nil {
 		t.Fatalf("empty: %+v", got)
 	}
-	if got := ParseWinTCP6([]byte{9, 0, 0, 0}); got != nil {
+	if got := parseWinTCP6([]byte{9, 0, 0, 0}); got != nil {
 		t.Fatalf("a count with no rows: %+v", got)
 	}
 }
@@ -80,7 +80,7 @@ func TestParseWinTCPShort(t *testing.T) {
 // The process table from a snapshot: no terminals; a parent link only to a parent that started no later.
 func TestWinProcTable(t *testing.T) {
 	t0 := time.Date(2026, 11, 5, 9, 0, 0, 0, time.UTC)
-	procs := WinProcTable([]winEntry{
+	procs := winProcTable([]winEntry{
 		{pid: 4, ppid: 0, name: "System"},
 		{pid: 900, ppid: 4, name: "bash.exe", start: t0},
 		{pid: 950, ppid: 900, name: "claude.exe", start: t0.Add(time.Second)},
@@ -127,7 +127,7 @@ func TestPaneListenersFindWhatTheTreeLost(t *testing.T) {
 	panesOf := func(pid int) []string { asked[pid]++; return env[pid] }
 
 	owners := map[int]string{101: "orca:t1:l1"}
-	got := PaneListeners(all, owners, roots, panesOf)
+	got := paneListeners(all, owners, roots, panesOf)
 	want := []Listener{all[0], all[1], all[2], all[6]}
 	if !slices.Equal(got, want) {
 		t.Errorf("listeners:\n got %+v\nwant %+v", got, want)
@@ -144,7 +144,7 @@ func TestPaneListenersFindWhatTheTreeLost(t *testing.T) {
 		t.Errorf("environment read %v; want none for an owned process and one per process", asked)
 	}
 
-	if got := PaneListeners(all, map[int]string{101: "orca:t1:l1"}, roots, nil); !slices.Equal(got, all[:1]) {
+	if got := paneListeners(all, map[int]string{101: "orca:t1:l1"}, roots, nil); !slices.Equal(got, all[:1]) {
 		t.Errorf("without a reader: %+v", got)
 	}
 }

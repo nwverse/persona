@@ -216,6 +216,15 @@ func Automated(speaker string) bool { return speaker != norm.Me && automated.Mat
 // "以下是整理好的…"): text the user forwards or pastes with them in it is the assistant's, not the user's.
 var pasteFraming = regexp.MustCompile(`可以直接(转|发)给|下面这份|以下是(我)?(帮你|为你)?(整理|回复|草稿|改写|润色|生成)|文中的[“"]?我[”"]?是你|（?(由 ?)?AI ?(整理|生成|撰写)）`)
 
+// docHandoff are hand-over phrases an assistant writes when delivering a draft to the user. Plain document openings
+// ("Here is a summary", "Below is the outline", "以下是我整理的", "下面这份") do not match.
+var docHandoff = regexp.MustCompile(`(?i)可以直接[转发]给|(?:帮|为)你(?:整理|起草|草拟|写好|改写|润色|生成|回复)|` +
+	`文中的[“"]?我[”"]?是你|(?:drafted|prepared|organized|summarized|written)\b[^\n]{0,30}\bfor you\b|` +
+	`\b(?:you can|ready to) (?:directly )?(?:send|share|forward) (?:(?:this|it) )?(?:directly )?(?:to|with)\b`)
+
+// DocHandoff says whether a document line carries an assistant hand-over phrase addressed to the user.
+func DocHandoff(body string) bool { return docHandoff.MatchString(body) }
+
 // sectioned are the lines that make a text a structured write-up: Markdown headings and lists, 【…】 headings, "一、"
 // sections, **bold** spans.
 var sectioned = regexp.MustCompile(`(?m)^\s*(#{1,6} |[-*+] |\d+[.、] |【[^】\n]{1,24}】|[一二三四五六七八九十]+、)|\*\*[^*\n]+\*\*`)

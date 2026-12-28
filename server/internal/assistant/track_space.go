@@ -31,6 +31,22 @@ func (s *Service) spaceTrack(ctx context.Context, slug string) (trackEntry, bool
 	return e, true
 }
 
+// spaceCwd is the directory of space ("" the assistant's own) on d: the health space's, or a track's whose template is
+// space (spaceTrack, #13472); "" for a space that has none here, so nothing starts in the assistant's directory in
+// its stead.
+func (s *Service) spaceCwd(ctx context.Context, d Device, space string) string {
+	switch space {
+	case "":
+		return s.assistantCwd(d)
+	case SpaceHealth:
+		return s.healthCwd(d)
+	}
+	if e, ok := s.spaceTrack(ctx, space); ok {
+		return identity.StateDirOn(d.Home, d.DataDir, e.DirName)
+	}
+	return ""
+}
+
 // spaceExtensionBinding returns the durable claim pinned when the space was created; the manager verifies it.
 func (s *Service) spaceExtensionBinding(ctx context.Context, space string) (exttools.SpaceBinding, bool) {
 	e, ok := s.spaceTrack(ctx, space)
@@ -54,6 +70,9 @@ func (s *Service) extensionSpaceCall(ctx context.Context, machine, session strin
 	space, known := s.callerSpaceKnown(ctx, machine, session, false)
 	if machine == "" && session == "" {
 		known = true
+	}
+	if space == SpaceHealth { // the builtin Health space binds only to the exact claimed installation generation
+		return space, known, s.healthTell().HealthSpaceBinding(ctx, known, session)
 	}
 	binding, _ := s.spaceExtensionBinding(ctx, space)
 	return space, known, binding
@@ -80,7 +99,7 @@ func (s *Service) trackSpaceNode(machine string) bool {
 // spaceClaudeMD is the space baseline the node follows with the track's SPACE.md.
 func (s *Service) spaceClaudeMD(ctx context.Context, here string, e trackEntry, workGuide bool) string {
 	hello := s.hello(ctx)
-	d := prompts.AssistantSpaceClaudeMD{AutoCompact: s.automaticCompactPolicy(ctx, answerLanguage(hello.Locale)), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Title: oneLine(e.Title), DirName: e.DirName,
+	d := prompts.AssistantSpaceClaudeMD{AutoCompact: s.automaticCompactPolicy(ctx), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Title: oneLine(e.Title), DirName: e.DirName,
 		Language: answerLanguage(hello.Locale), WorkGuide: workGuide, CollaborationRoles: s.collaborationRolesEnabled(ctx)}
 	if e.Config.Domain == "general" && spaceprofileadapt.FromConfig(e.Slug, e.DirName, e.Config, "").Domain == "general" {
 		d.Notes = s.notes(ctx)

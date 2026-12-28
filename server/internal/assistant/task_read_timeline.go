@@ -12,16 +12,18 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/task/events"
 	"github.com/nwverse/persona/server/internal/assistant/task/events/eventsadapt"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 )
 
 func (s *Service) readTaskTimeline(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("id")
-	if !s.todosReadable(ctx, w) {
+	t, found, err := s.todo(ctx, id)
+	if err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return
 	}
-	t, found := s.todoNow(id)
 	if !found {
 		writeTaskNotFound(w)
 		return
@@ -68,6 +70,9 @@ func (s *Service) taskTimeline(ctx context.Context, t Todo, includeLineage, forE
 	recordWithCause(events.KindCreated(), t.CreatedAt, events.CauseKindTask(), predecessor)
 	started, delivered := false, false
 	if t.Brief != nil {
+		if err := records.BriefTimeline(ctx, s.todoDB(), t.Brief.ID, &t.Brief.Log); err != nil {
+			return assistantwire.TaskTimeline{}, err
+		}
 		for _, entry := range t.Brief.Log {
 			if entry.Todo != id {
 				continue

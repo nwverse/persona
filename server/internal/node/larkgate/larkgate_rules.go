@@ -296,13 +296,13 @@ func ClassifyGateAction(method, path string) (string, int) {
 	return "", larkgateport.BoundaryOrdinary
 }
 
-// GateRawRouteSuspectsOutbound is the fail-closed net for a gate route the strict parser rejects (dot segments,
+// gateRawRouteSuspectsOutbound is the fail-closed net for a gate route the strict parser rejects (dot segments,
 // encoded separators or other ambiguous encoding) or that decodes to a case variant the canonical table misses. It
 // best-effort unescapes (repeatedly, to see through double encoding) and cleans the route, then asks the outbound
 // taxonomy case-insensitively. Because the route was already rejected as ambiguous, a loose write-plus-keyword check
 // is enough to keep Full access from auto-approving it; it only answers yes for write methods carrying an
 // outward-message keyword, so a rejected read route keeps the ordinary unknown-command flow.
-func GateRawRouteSuspectsOutbound(method, rawRoute string) bool {
+func gateRawRouteSuspectsOutbound(method, rawRoute string) bool {
 	route := rawRoute
 	if i := strings.IndexAny(route, "?#"); i >= 0 {
 		route = route[:i]

@@ -8,17 +8,18 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/connector"
-	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/proto"
+	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/prompts"
 	"github.com/nwverse/persona-extensions/extensions/whatsapp/internal/wa/spec"
 )
 
 const catalogSource = spec.ID
 
-// Catalog exposes all read-only WhatsApp tools to Persona's source subscriptions.
+// Catalog exposes only strictly read-only WhatsApp tools to Persona's source subscriptions
+// (deliberately excluding whatsapp_agent_reply).
 func (c *Conn) Catalog(context.Context) ([]connector.CatalogSource, error) {
-	tools := c.Tools()
-	out := make([]connector.CatalogTool, 0, len(tools))
-	for _, t := range tools {
+	out := make([]connector.CatalogTool, 0, len(spec.ReadTools))
+	for _, name := range spec.ReadTools {
+		t := prompts.Tool(name)
 		out = append(out, connector.CatalogTool{
 			Name:        strings.TrimPrefix(t.Name, spec.ID+"_"),
 			Description: t.Description,
@@ -33,7 +34,7 @@ func (c *Conn) Catalog(context.Context) ([]connector.CatalogSource, error) {
 // subscription-friendly item records with globally unique `<chat>:<id>` identifiers.
 func (c *Conn) CatalogCall(ctx context.Context, q connector.CatalogQuery) (string, error) {
 	name := spec.ID + "_" + q.Tool
-	if q.Source != catalogSource || !slices.ContainsFunc(c.Tools(), func(t proto.Tool) bool { return t.Name == name }) {
+	if q.Source != catalogSource || !slices.Contains(spec.ReadTools, name) {
 		return "", fmt.Errorf("no tool %s in source %s", q.Tool, q.Source)
 	}
 	switch name {
@@ -79,7 +80,7 @@ func (c *Conn) catalogReadMessages(args json.RawMessage) (string, error) {
 	if c.store == nil {
 		return "", errNotConnected
 	}
-	a, err := parseToolArgs(args)
+	a, err := parseToolArgsFor("whatsapp_read_messages", args)
 	if err != nil {
 		return "", err
 	}
@@ -120,7 +121,7 @@ func (c *Conn) catalogSearchMessages(args json.RawMessage) (string, error) {
 	if c.store == nil {
 		return "", errNotConnected
 	}
-	a, err := parseToolArgs(args)
+	a, err := parseToolArgsFor("whatsapp_search_messages", args)
 	if err != nil {
 		return "", err
 	}

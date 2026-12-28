@@ -22,7 +22,7 @@ type (
 func (s *Service) briefTaskInfo(ctx context.Context, t schedule.Task) modapi.BriefTaskInfo {
 	label := t.Label()
 	fallbackLabel := label
-	if s.exitPolicy(ctx, label, t.SessionID, t.Space).Redact {
+	if s.exitPolicy(ctx, label, t.SessionID, t.Space).Redacts() {
 		fallbackLabel, _ = s.redactedNotice(ctx, s.lang(ctx), t.Space)
 	}
 	return modapi.BriefTaskInfo{
@@ -153,7 +153,7 @@ func (s *Service) briefAsked(f *briefFacts, shown []string) {
 		for _, id := range shown {
 			if a := b.asks[id]; a != nil && a.AskedAt.Equal(asked[id]) {
 				a.RemindedAt = time.Now().UTC()
-				a.ForBriefing = false // one that waited for a briefing is put to the owner on this card (decision_wait.go)
+				a.toldByBriefing()
 			}
 		}
 		s.saveAcceptLocked(ctx)

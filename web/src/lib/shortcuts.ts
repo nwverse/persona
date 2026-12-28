@@ -541,6 +541,8 @@ export interface DispatchEnv {
   bindings?: Bindings;
   /** A dialog or the palette is open: only the commands that work over them run. */
   overlay?: boolean;
+  /** Commands that still work while `overlay` is the narrow side panel alone (its own close/sidebar toggles). */
+  overlayExempt?: readonly string[];
 }
 
 /** Runs the command a keydown is for. true: it did, and the event is consumed (no browser action, no one else sees it). */
@@ -550,7 +552,7 @@ export function dispatchKey(e: Dispatchable, env: DispatchEnv = {}): boolean {
   if (herdrOwnsKey(e) && inFullSurface(e.target)) return false;
   const hit = matchShortcut(e, env.bindings, env.platform);
   if (!hit) return false;
-  if (env.overlay && !hit.def.overlay) return false;
+  if (env.overlay && !hit.def.overlay && !env.overlayExempt?.includes(hit.def.id)) return false;
   const run = handlers.get(hit.def.id);
   if (!run) return false;
   // held down: one toggle, not a flicker (the browser's own action for the chord is still held off)

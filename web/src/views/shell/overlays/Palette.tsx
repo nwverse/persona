@@ -8,7 +8,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { credentialOwner, subscribeCredentialOwner, enc, api } from "../../../lib/api";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
 import { createPortal } from "react-dom";
-import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../../../lib/format";
+import { sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, orderGroups, palettePages, palettePlaces, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PaletteNavPage, type PlaceHit, type PlaceInput, type TerminalHit } from "../../../lib/palette";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../../../lib/inbox";
@@ -25,7 +25,7 @@ import { supportsPagedAgents } from "../../../lib/runtime-list";
 import { SESSIONS_TODO_FEATURE } from "../../../lib/session-groups-held";
 import { pagedAgentList } from "../../../lib/sidebar-api";
 import { filterAgentList } from "../../../lib/agent-list-filters";
-import { noteArchived } from "../../../lib/agent-archives";
+import { noteArchived } from "../../../lib/agent-archive-state";
 import { conversationPage } from "../../../lib/conversation-page";
 import { conversationTitle } from "../../assistant/conversations";
 import { chatMatch, personaChatMatch } from "../../../lib/chat-match";
@@ -48,6 +48,7 @@ import { draftLine } from "../../../lib/row-line";
 import { SecondLine } from "../../../ui/SecondLine";
 import { Icon } from "../../../ui/icons";
 import { useEscapeClose, useModalFocus } from "../../../ui/overlay";
+import { When } from "../../../ui/When";
 import { useCloseOnBack } from "../../../lib/back-close";
 import { copyFileMention, FilesHeading, FilesNotice, FileResultRow, openFileHit, usePaletteFiles, type FileRow, type PaletteFiles } from "../../palette/FilesSection";
 import { AgentConditions } from "../../palette/AgentConditions";
@@ -570,9 +571,11 @@ function PaletteWithFiles(props: PaletteWithRuntimeProps) {
   const trees = panesByMachine ?? (treesState.scope === scope ? treesState.data : EMPTY_TREES);
   const machinePanes = useMemo<MachinePanes[]>(
     () =>
-      machines.flatMap((m) =>
-        trees[m.id] ? [{ mid: m.id, machine: machineWithHub(m.id, machines as Machine[]), spaces: buildTerminalTree(trees[m.id], bySession[m.id] ?? []), sessionIds: new Set((bySession[m.id] ?? []).map((x) => x.session_id)), homeSpace: trees[m.id].hosts.some((h) => h.abilities?.home_space === true) }] : [],
-      ),
+      machines.flatMap((m) => {
+        if (!trees[m.id]) return [];
+        const listed = (bySession[m.id] ?? []).filter((x) => !x.unlisted);
+        return [{ mid: m.id, machine: machineWithHub(m.id, machines as Machine[]), spaces: buildTerminalTree(trees[m.id], listed), sessionIds: new Set(listed.map((x) => x.session_id)), homeSpace: trees[m.id].hosts.some((h) => h.abilities?.home_space === true) }];
+      }),
     [machines, trees, bySession],
   );
   if (props.files !== undefined) {
@@ -1199,7 +1202,7 @@ function PaletteView({
                       <span className={ROW_TITLE}>{r.hit.item.title}</span>
                       <span className={ROW_DETAIL}>{[r.hit.item.sender, r.hit.item.preview].filter(Boolean).join(t("palette.sender_separator"))}</span>
                     </span>
-                    <span className={ROW_END}>{ago(r.hit.item.updated_at)}</span>
+                    <When at={r.hit.item.updated_at} className={ROW_END} />
                   </>
                 ) : (
                   <>
@@ -1290,7 +1293,7 @@ function PaletteView({
                     <span className={ROW_DETAIL}>{meta}</span>
                   )}
                 </span>
-                <span className={ROW_END}>{st === "offline" || h.assistant ? ago(h.s.updated_at) : STATE_LABEL[st]}</span>
+                {st === "offline" || h.assistant ? <When at={h.s.updated_at} className={ROW_END} /> : <span className={ROW_END}>{STATE_LABEL[st]}</span>}
               </button>
               ),
             };

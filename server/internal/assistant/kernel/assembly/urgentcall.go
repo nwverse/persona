@@ -42,6 +42,27 @@ type urgentCallPorts struct {
 
 // NewUrgentCall constructs urgent calls on the root's narrow ports.
 func NewUrgentCall(base platform.Base, routes platform.Routes, p UrgentCallPorts) *urgentcall.Component {
+	requirePorts("NewUrgentCall",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ChannelsCopied", p.ChannelsCopied != nil},
+		portCheck{"ChannelsPushed", p.ChannelsPushed != nil},
+		portCheck{"ExitRedacts", p.ExitRedacts != nil},
+		portCheck{"JustMeNow", p.JustMeNow != nil},
+		portCheck{"MainConversation", p.MainConversation != nil},
+		portCheck{"NorthStarNoted", p.NorthStarNoted != nil},
+		portCheck{"PendingIx", p.PendingIx != nil},
+		portCheck{"Presence", p.Presence != nil},
+		portCheck{"PushResult", p.PushResult != nil},
+		portCheck{"RecordNotify", p.RecordNotify != nil},
+		portCheck{"RedactedNotice", p.RedactedNotice != nil},
+		portCheck{"ReviewCallLive", p.ReviewCallLive != nil},
+		portCheck{"Ringer", p.Ringer != nil},
+		portCheck{"SelfSpace", p.SelfSpace != nil},
+		portCheck{"ToolsChanged", p.ToolsChanged != nil},
+		portCheck{"TrackRedacts", p.TrackRedacts != nil},
+		portCheck{"WorkEvent", p.WorkEvent != nil},
+	)
 	return urgentcall.New(urgentCallHost{Base: base, Routes: routes, urgentCallPorts: p})
 }
 

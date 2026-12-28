@@ -52,7 +52,7 @@ func ReceiveMessage(raw json.RawMessage) (channel.Message, error) {
 	if !channel.AllowedChannelPurpose(m.Purpose) {
 		return m, fmt.Errorf("purpose %q: lark.agent or assistant", m.Purpose)
 	}
-	m.ModelOverride = m.ModelOverride.Normalized()
+	m.ModelOverride = channel.NormalizedModelOverride(m.ModelOverride)
 	if m.TargetOverride != nil {
 		if err := m.TargetOverride.Check(); err != nil {
 			return m, err
@@ -188,4 +188,28 @@ func ReplyToolsHidden(machine, session string, aside bool) bool {
 func AnchorPresent(anchors channelroute.Anchors, canonicalMachine, session string) bool {
 	_, ok := anchors.Lookup(canonicalMachine, session)
 	return ok
+}
+
+// SendChannelReply validates the anchor and dispatches a channel reply, recording
+// the reply mark when send succeeds. Local assistant-directory images are read
+// only when the original request was verified as a private reply to the owner.
+func SendChannelReply(anchors channelroute.Anchors, machine, session string, aside bool, args json.RawMessage,
+	stillCurrent func(machine, session, id string, original assistantwire.ChannelAnchor) bool,
+	send func(contribution string, reply channel.SendParams, machine string, current func() bool) error,
+	noteReplied func(contribution, replyTo string),
+) (string, error) {
+	if aside {
+		session = ""
+	}
+	return anchors.SendReply(machine, session, args, func(original assistantwire.ChannelAnchor, id string, reply channel.SendParams) error {
+		localMachine := "" // files on its computer only in an answer the owner alone sees
+		if original.Private {
+			localMachine = machine
+		}
+		if err := send(original.Contribution, reply, localMachine, func() bool { return stillCurrent(machine, session, id, original) }); err != nil {
+			return err
+		}
+		noteReplied(original.Contribution, original.ReplyTo)
+		return nil
+	})
 }

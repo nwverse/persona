@@ -12,16 +12,19 @@ import (
 
 // Re-exported from recordingwire.
 const (
-	PartRoom       = recordingwire.PartRoom
-	PartAsks       = recordingwire.PartAsks
-	PartPrivate    = recordingwire.PartPrivate
-	PartFollowup   = recordingwire.PartFollowup
-	PartPhotos     = recordingwire.PartPhotos
-	PartArtifacts  = recordingwire.PartArtifacts
-	PartLines      = recordingwire.PartLines
-	PartTopics     = recordingwire.PartTopics
-	PartHighlights = recordingwire.PartHighlights
-	PartSpeakers   = recordingwire.PartSpeakers
+	PartRoom         = recordingwire.PartRoom
+	PartAsks         = recordingwire.PartAsks
+	PartPrivate      = recordingwire.PartPrivate
+	PartFollowup     = recordingwire.PartFollowup
+	PartPhotos       = recordingwire.PartPhotos
+	PartArtifacts    = recordingwire.PartArtifacts
+	PartLines        = recordingwire.PartLines
+	PartTopics       = recordingwire.PartTopics
+	PartHighlights   = recordingwire.PartHighlights
+	PartSpeakers     = recordingwire.PartSpeakers
+	PartExplainer    = recordingwire.PartExplainer
+	PartExplanations = recordingwire.PartExplanations
+	PartPrivateAsks  = recordingwire.PartPrivateAsks
 )
 
 // MeetingRoomLean is declared in recordingwire (docs/plans/plan-kb-recording-port.md).
@@ -45,7 +48,12 @@ func (s *Store) putMeeting(id string, m *Meeting) (bool, error) {
 	if _, err := os.Stat(s.path(KindRecording, id)); err != nil {
 		return false, nil
 	}
-	return true, writeRecordingFile(s.path(KindRecording, id, meetingFile), append(raw, '\n'))
+	if err := writeRecordingFile(s.path(KindRecording, id, meetingFile), append(raw, '\n')); err != nil {
+		return true, err
+	}
+	s.bumpMutationVersion()
+	s.bumpCountsVersion()
+	return true, nil
 }
 
 // The rules of meeting.json's parts and revisions, which the upload (the recording module's) applies too

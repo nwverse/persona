@@ -43,7 +43,7 @@ export class ReplyModelHistory {
   }
 
   capture(items: readonly TranscriptItem[], rows: readonly TranscriptDisplayRow[], start: number, running: boolean, agent: string): void {
-    let anchor = '', work = '', answer = '', seq = -1, hasInput = false, hidden = false;
+    let anchor = '', work = '', answer = '', turnModel = '', seq = -1, hasInput = false, hidden = false;
     for (let i = start; i < rows.length; i++) {
       const row = rows[i];
       if (row.kind === 'input' || row.kind === 'image') {
@@ -65,6 +65,7 @@ export class ReplyModelHistory {
       if (item.role === 'assistant' && typeof item.model === 'string' && item.model.trim() &&
         (!answer || item.seq >= seq) && modelDisplayName(item.model)) {
         answer = item.model;
+        turnModel = item.turn_model || '';
         seq = item.seq;
       }
     }
@@ -84,7 +85,7 @@ export class ReplyModelHistory {
         this.run = [];
       }
       if (this.fallback && !sameModelId(this.fallback, answer)) this.fallback = '';
-      const source: ReplySource = { answered: answer, agent, picked: this.pick, switched, fallback: !!this.fallback,
+      const source: ReplySource = { answered: answer, agent, picked: turnModel || this.pick, switched, fallback: !!this.fallback,
         currentRun: false, last: false };
       this.sources.set(anchor || work, source);
       this.run.push(source);
@@ -102,7 +103,7 @@ export class ReplyModelHistory {
   finish(): void {
     if (!this.answered || !this.run.length || this.pending !== undefined) return;
     this.run[this.run.length - 1].last = true;
-    if (!this.marked) this.run.forEach((reply: ReplySource) => { reply.currentRun = true; });
+    if (!this.marked) this.run.forEach((reply: ReplySource) => { reply.currentRun = !reply.picked; });
   }
 }
 
@@ -111,6 +112,39 @@ export interface ReplyLabel {
   picked: string;
   switched: boolean;
   mismatch: boolean;
+}
+
+const WINDOW_SUFFIX_RE = /\s*(?:\[\d+(?:\.\d+)?[km]\]|\(\s*\d+(?:\.\d+)?[km]\s+context\s*\))$/i;
+
+function ownReportedModel(reportedModels: JsonObject, key: string): string {
+  if (!key || !Object.prototype.hasOwnProperty.call(reportedModels, key)) return '';
+  const val = reportedModels[key];
+  if (typeof val !== 'string') return '';
+  return val.trim();
+}
+
+function expectedReportedModel(pick: string, reportedModels?: JsonObject): string {
+  const clean = cleanModelRef(pick);
+  if (!clean || !reportedModels) return '';
+  const base = clean.replace(WINDOW_SUFFIX_RE, '').trim();
+  const direct = ownReportedModel(reportedModels, clean) || (base && base !== clean ? ownReportedModel(reportedModels, base) : '');
+  if (direct) return direct;
+  const cleanLower = clean.toLowerCase();
+  const baseLower = base.toLowerCase();
+  for (const [k, v] of Object.entries(reportedModels)) {
+    const key = k.trim().toLowerCase();
+    if ((key === cleanLower || (baseLower && key === baseLower)) && typeof v === 'string') {
+      const trimmed = v.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '';
+}
+
+function matchesPickedModel(pick: string, answered: string, reportedModels?: JsonObject): boolean {
+  if (sameModelId(pick, answered)) return true;
+  const expected = expectedReportedModel(pick, reportedModels);
+  return !!expected && sameModelId(expected, answered);
 }
 
 // requested_model describes the latest run. model_pick is for the next send, not history.
@@ -127,6 +161,7 @@ export function replyLabel(source: ReplySource, session?: JsonObject): ReplyLabe
     orchestrated(source.agent, refusal.original_model)) picked = refusal.original_model;
   if (!modelDisplayName(picked)) picked = '';
   const automatic = orchestrated(source.agent, picked);
+  const reportedModels = session?.reported_models as JsonObject | undefined;
   return { answered: source.answered, picked, switched: source.switched && !!picked && !automatic,
-    mismatch: !!picked && !sameModelId(picked, source.answered) && (!automatic || source.fallback || fallback) };
+    mismatch: !!picked && !matchesPickedModel(picked, source.answered, reportedModels) && (!automatic || source.fallback || fallback) };
 }

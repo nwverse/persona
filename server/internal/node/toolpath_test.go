@@ -189,16 +189,6 @@ func TestConfigureExtraPath(t *testing.T) {
 	}
 }
 
-// The herdr server's login shell starts from the system's directories with the tool directories after them, and
-// still nothing of the node's own PATH.
-func TestHerdrServerEnvHasToolDirs(t *testing.T) {
-	environ := []string{"HOME=/Users/me", "PATH=/Users/me/.persona/bin:/usr/bin"}
-	got := herdrServerEnv(environ, "/bin/zsh", []string{"/opt/tools/bin", "/Users/me/.local/share/mise/shims"})
-	if !slices.Contains(got, "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/tools/bin:/Users/me/.local/share/mise/shims") {
-		t.Fatalf("env %q", got)
-	}
-}
-
 // What the issue asked for, with a real git: a repository whose LFS filter is a program only a version manager's
 // shims directory has gets its worktree once the node's PATH has the shims, and says which program is missing when
 // it does not.

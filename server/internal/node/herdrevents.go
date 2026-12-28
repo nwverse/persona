@@ -31,15 +31,9 @@ func newHerdrEvents() *herdrEvents { return &herdrEvents{Events: termherdr.NewEv
 
 func (e *herdrEvents) isLive() bool { return e.Events.IsLive() }
 
-// settle stays as a package name for white-box callers/tests; the pacing test
-// that shortens ListEvery lives in package herdr where the live core var is.
-const settle = termherdr.Settle
-
 func nextChange(ctx context.Context, tick <-chan time.Time, sigs map[string]*watcherSignals, listed time.Time) (map[string]bool, bool) {
 	return termherdr.NextChange(ctx, tick, sigs, listed)
 }
-
-func pace(sigs map[string]*watcherSignals, listed time.Time) { termherdr.Pace(sigs, listed) }
 
 // watchHerdr keeps the Herdr event subscription open; the loop is the extracted
 // core, the Node supplies hosts/panes/logging.

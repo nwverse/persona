@@ -27,6 +27,21 @@ def read(path):
     return (ROOT / path).read_text(encoding='utf-8')
 
 
+def live_scopes(path, text, scopes):
+    """The registered names the source still declares: those with a body the guard scans, and Swift settings
+    (`@StoredValue(key) private var name`), which have none, while a scanned region binds them as `$name`."""
+    source = guard.Source(text, Path(path).suffix[1:])
+    words, regions = source.words, list(guard.regions(path, source, scopes))
+    stored = set()
+    for index, word in enumerate(words):
+        if word == 'StoredValue' and words[index - 1] == '@':
+            end = source.after(index + 1, '(')
+            if words[end:end + 2] == ['private', 'var']:
+                stored.add(words[end + 2])
+    bound = {word[1:] for start, end, _ in regions for word in words[start:end] if word.startswith('$')}
+    return {scope for _, _, scope in regions} | stored & bound
+
+
 def toolbar(contents):
     return '.toolbar { ToolbarItemGroup(placement: .topBarTrailing) { ' + contents + ' } }'
 
@@ -52,10 +67,12 @@ class NativeHosts(unittest.TestCase):
         self.blocked(path, original, original.replace(anchor, replacement), expected)
 
     def test_real_native_baseline(self):
-        started = time.perf_counter()
+        # The budget is this process's CPU time: the shard runs its suites side by side, and a wall clock also counted
+        # the time this process waited for a core (#40574).
+        started = time.process_time()
         sources = {path: read(path) for path in CATALOG.native_paths}
         self.assertEqual(guard.compare(sources, dict(sources)), [])
-        self.assertLess(time.perf_counter() - started, 2)
+        self.assertLess(time.process_time() - started, 2)
 
     def test_swift_tool_views_with_extended_regex(self):
         path = guard.VIEWS + 'Chat/ToolViews.swift'
@@ -153,9 +170,16 @@ class NativeHosts(unittest.TestCase):
     def test_all_native_slot_declarations_are_live(self):
         for path, scopes in CATALOG.builders.items():
             with self.subTest(path=path):
-                source = guard.Source(read(path), Path(path).suffix[1:])
-                found = {scope for _, _, scope in guard.regions(path, source, scopes)}
-                self.assertLessEqual(scopes, found)
+                self.assertLessEqual(scopes, live_scopes(path, read(path), scopes))
+
+    def test_a_stored_setting_is_live_only_while_a_registered_region_binds_it(self):
+        path = guard.VIEWS + 'Settings/AppearanceSettingsView.swift'
+        scopes, source = CATALOG.builders[path], read(path)
+        self.assertIn('hideInlinePaste', live_scopes(path, source, scopes))
+        for old, new in (('isOn: $hideInlinePaste', 'isOn: $other'), ('var hideInlinePaste', 'var renamed')):
+            with self.subTest(old=old):
+                self.assertEqual(source.count(old), 1)
+                self.assertNotIn('hideInlinePaste', live_scopes(path, source.replace(old, new), scopes))
 
     def test_go_linktray_host_is_recognized_only_as_the_managed_ui_surface(self):
         # The Windows Link tray is a Go host: its catalog and embedded web sources are valid slot sources.
@@ -211,6 +235,14 @@ class NativeHosts(unittest.TestCase):
         exact = guard.snapshot(sources, CATALOG, guard.Source, set())
         covered = {path for path, scope, *_ in exact if scope != 'display'}
         self.assertEqual(set(sources) - covered, set())
+
+    def test_the_android_bots_section_compares_its_fold_and_open_actions(self):
+        path = 'android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt'
+        source = read(path)
+        for old in ('section.folded, onFold,', 'spoken, onOpen,'):
+            with self.subTest(old=old):
+                self.assertEqual(source.count(old), 1)
+                self.blocked(path, source, source.replace(old, old.split(',')[0] + ', onExtra,'), 'onExtra')
 
     def test_production_bindings_without_page_discovery(self):
         assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
@@ -334,7 +366,7 @@ class NativeHosts(unittest.TestCase):
         self.mutate(CHAT, 'ToolbarItemGroup(placement: .topBarTrailing) {', ' Button(action: extra) { Text(name) }', 'Button')
         self.mutate(CHAT, 'var moreMenuItems: some View {', ' Button("Extra") { open() }', 'Button')
         self.mutate('apple/Persona/Views/Chats/AgentActionMenu.swift', 'add(.pin, .session)', '\n add(.example)', 'example')
-        self.mutate('apple/Persona/Views/Assistant/AssistantTopBar.swift', 'var drawerRow: some View {',
+        self.mutate('apple/Persona/Views/Assistant/AssistantTopBar.swift', 'private var shellRow: some View {',
                     ' ShellCircleButton(symbol: icon, label: title, id: "new", action: run)', 'new')
 
     def test_status_menu_binds_each_item_to_its_selector_and_receiver(self):
@@ -400,7 +432,8 @@ class NativeHosts(unittest.TestCase):
 
     def test_apple_and_harmony_message_and_task_actions(self):
         swift = ' Button(action: extra) { Text(name) }'
-        self.mutate(guard.VIEWS + 'Chat/MessageMenu.swift', 'ForEach(actions) { action in', swift, 'Button')
+        self.mutate(guard.VIEWS + 'Chat/MessageMenu.swift',
+                    'ForEach(actions[start..<min(start + columns, actions.count)]) {', swift, 'Button')
         self.mutate('apple/Persona/Features/TasksKernel/CoreTasksListView.swift', '.pageToolbar {', swift, 'Button')
         self.mutate('apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift',
                     'ToolbarItem(placement: .primaryAction) {', swift, 'Button')
@@ -914,6 +947,85 @@ class BadgeExt extends AgentBrandBadge {}
         ):
             with self.subTest(source=source):
                 self.assertEqual(self._positional_entries(source), [])
+
+    def test_retiring_prompt_cache_chrome_placement_keeps_live_apple_projections_guarded(self):
+        # #41029: removing ConversationChromePlacement / showsPromptCacheNotice and its Mac editor
+        # branches must pass, while removing any surviving live placement projection still fails.
+        api_path = 'apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ConversationActionPlacements.swift'
+        hosts_path = 'apple/Packages/PersonaModuleAPI/Sources/PersonaModuleAPI/ShellHosts.swift'
+        mac_path = 'apple/Mac/Sources/PersonaMac/AppController.swift'
+
+        old_api = '''
+public enum AgyAccountsPlacement: String {
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+}
+public enum ConversationChromePlacement: String, CaseIterable, Sendable {
+    case promptCacheNotice = "core/conversation.prompt-cache-notice"
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) == .pinned }
+}
+'''
+        new_api = '''
+public enum AgyAccountsPlacement: String {
+    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+}
+'''
+        self.assertEqual(guard.compare({api_path: old_api}, {api_path: new_api}), [])
+        self.blocked(api_path, new_api, 'public enum AgyAccountsPlacement: String {}', 'shows')
+
+        old_hosts = '''
+public struct AppleShellPlacements {
+    public var showsPromptCacheNotice: Bool { ConversationChromePlacement.promptCacheNotice.shows(in: chrome) }
+    public var showsDirectionBadge: Bool { SidebarConversationPlacement.directionBadge.shows(in: sidebar) }
+}
+'''
+        new_hosts = '''
+public struct AppleShellPlacements {
+    public var showsDirectionBadge: Bool { SidebarConversationPlacement.directionBadge.shows(in: sidebar) }
+}
+'''
+        self.assertEqual(guard.compare({hosts_path: old_hosts}, {hosts_path: new_hosts}), [])
+        self.blocked(hosts_path, new_hosts, 'public struct AppleShellPlacements {}', 'shows')
+
+        old_mac = '''
+final class AppController {
+    func secondaryEditorValue() -> Value {
+        chromeGroup["actions"] = .list(ConversationChromePlacement.allCases.map { item in
+            row["visibility"] = .string(item.shows(in: shellPlacements.chrome) ? "pinned" : "hidden")
+            return .record(row)
+        })
+        return .list(groups.map { region in SidebarConversationPlacement.directionBadge.shows(in: shellPlacements.sidebar) })
+    }
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        if key == ConversationChromePlacement.region.id.rawValue {
+            switch choice {
+            case "retry": uiPlacements.retry()
+            default: let visibility = UIPlacementVisibility(rawValue: choice)
+            }
+            return
+        }
+        switch choice {
+        case "retry": uiPlacements.retry()
+        default: break
+        }
+    }
+}
+'''
+        new_mac = '''
+final class AppController {
+    func secondaryEditorValue() -> Value {
+        return .list(groups.map { region in SidebarConversationPlacement.directionBadge.shows(in: shellPlacements.sidebar) })
+    }
+    func editSecondaryPlacement(region key: String, id: String, choice: String) async {
+        switch choice {
+        case "retry": uiPlacements.retry()
+        default: break
+        }
+    }
+}
+'''
+        self.assertEqual(guard.compare({mac_path: old_mac}, {mac_path: new_mac}), [])
+        self.blocked(mac_path, new_mac, new_mac.replace('switch choice', 'switch mode'), 'choice')
+        self.blocked(mac_path, new_mac, new_mac.replace('.shows(in: shellPlacements.sidebar)', '.enabled'), 'shows')
 
 
 if __name__ == '__main__':

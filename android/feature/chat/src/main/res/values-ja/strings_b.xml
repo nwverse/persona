@@ -316,6 +316,7 @@
     <string name="chat_dictation_stop">音声入力を終了</string>
     <string name="chat_dictation_listening">聞き取り中…</string>
     <string name="chat_dictation_slide">左にスライドしてキャンセル</string>
+    <string name="chat_dictation_transcribing">文字起こし中…</string>
     <string name="chat_dictation_stopped">音声入力が停止しました。もう一度お試しください。</string>
     <string name="chat_dictation_permission">音声入力にはマイクの使用を許可してください。</string>
     <string name="chat_dictation_prompt">どうぞ。話した内容は入力欄に入ります</string>
@@ -342,7 +343,7 @@
     <string name="chat_extension_event_fallback">拡張機能イベント</string>
     <string name="chat_injected_view_request">タスクの依頼内容を見る</string>
     <string name="chat_read_only_history">過去のセッションは閲覧のみです。先にこのセッションを再開してください</string>
-    <string name="chat_modes_default">デフォルト権限</string>
+    <string name="chat_modes_default">リクエストごとに確認</string>
     <string name="chat_modes_default_detail">ファイルの編集やコマンドの実行前に毎回確認します</string>
     <string name="chat_modes_accept_edits">編集を自動承認</string>
     <string name="chat_modes_accept_edits_detail">ファイル編集は確認なし、コマンド実行は確認します</string>

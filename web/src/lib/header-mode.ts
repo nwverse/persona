@@ -115,7 +115,7 @@ export function modeMenuItems(s: Session, onPick: (mode: string) => void, opts: 
 /** The composer picker's symbol per known mode (#5324, cindy's: a raised hand, code, a list, sparkles, a warning
  *  triangle). An absent/empty/unreported mode keeps the raised hand, as iOS does, while the label names no mode (#5756).
  *  A known-but-unrecognised non-empty mode (the node's `dontAsk`, or a future mode) gets the neutral info glyph, distinct
- *  from the shield (listed "Launcher default"), the raised hand and the Full-access warning (#27077). */
+ *  from the shield (listed "Computer's setting"), the raised hand and the Full-access warning (#27077). */
 export function pickerIcon(mode: string | null | undefined): IconName {
   if (!mode) return "palm"; // not reported: absent, empty or null alike
   switch (mode) {
@@ -134,7 +134,7 @@ export function pickerIcon(mode: string | null | undefined): IconName {
   }
 }
 
-/** A session that lists its own modes (#8261) names its launcher's approval "Launcher default": the plain shield. It is
+/** A session that lists its own modes (#8261) names its launcher's approval "Computer's setting": the plain shield. It is
  *  not the symbol of Full access (#27077), which keeps the warning triangle so one icon never means two modes. */
 export const LISTED_DEFAULT_ICON: IconName = "shield";
 

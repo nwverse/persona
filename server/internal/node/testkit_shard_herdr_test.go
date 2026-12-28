@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -488,7 +489,7 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	f := newFakeHerdr(t, concurrent...)
 	n, home := testNode(t)
 	n.hosts, n.dir, n.bin = herdrHosts(&herdr.Client{Socket: f.sock}), filepath.Join(home, ".persona"), "/tmp/persona-test/personad"
-	n.panes, n.panePIDs, n.modes, n.driving = map[string]string{}, map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
+	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
 	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
 	for _, d := range []string{n.dir, filepath.Join(home, ".claude", "projects")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -931,11 +932,9 @@ func (fl *fakeLaunch) launch(_ context.Context, bin, sock string) (<-chan error,
 func withLaunchHerdr(t *testing.T, fl *fakeLaunch) {
 	t.Helper()
 	fl.t = t
-	prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, herdrReadyWait
-	launchHerdr = fl.launch
-	findHerdr = func(context.Context, string) string { return "/opt/test/bin/herdr" }
-	herdrReadyWait = 3 * time.Second
-	t.Cleanup(func() { launchHerdr, findHerdr, herdrReadyWait = prevLaunch, prevFind, prevWait })
+	prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, termherdr.ReadyWait
+	launchHerdr, findHerdr, termherdr.ReadyWait = fl.launch, func(context.Context, string) string { return "/opt/test/bin/herdr" }, 3*time.Second
+	t.Cleanup(func() { launchHerdr, findHerdr, termherdr.ReadyWait = prevLaunch, prevFind, prevWait })
 }
 
 // fakeLaunch counts starts of herdr's server and, unless fail says why not, serves its socket like a started one.

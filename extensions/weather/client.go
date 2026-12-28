@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The client for Open-Meteo: one request at a time, answers kept for 10 minutes (a refresh reads again), and a
@@ -41,9 +43,10 @@ const cacheFor = 10 * time.Minute
 var refreshFloor = 30 * time.Second
 
 var (
-	errSlow      = errors.New("Open-Meteo 回得太慢，过一会儿再试")
-	errBadAnswer = errors.New("Open-Meteo 的回答读不懂")
-	errNoCity    = errors.New("Open-Meteo 没搜到这个城市")
+	errWeatherRate = errors.New("Open-Meteo HTTP 429")
+	errSlow        = errors.New("Open-Meteo 回得太慢，过一会儿再试")
+	errBadAnswer   = errors.New("Open-Meteo 的回答读不懂")
+	errNoCity      = errors.New("Open-Meteo 没搜到这个城市")
 )
 
 // client is the HTTP client with its cache.
@@ -65,7 +68,7 @@ type cached struct {
 func newClient() *client {
 	// The default transport, so the proxy a sandboxed extension is given still applies.
 	return &client{forecast: forecastBase, air: airBase, geo: geoBase,
-		http: &http.Client{Timeout: 8 * time.Second}, gate: make(chan struct{}, 1), cache: map[string]cached{}}
+		http: ext.NewSafeHTTPClient(8 * time.Second), gate: make(chan struct{}, 1), cache: map[string]cached{}}
 }
 
 // reading is what get answers.
@@ -141,6 +144,8 @@ func (c *client) fetch(ctx context.Context, full string) ([]byte, error) {
 	switch {
 	case res.StatusCode == http.StatusNotFound:
 		return nil, errNoCity
+	case res.StatusCode == http.StatusTooManyRequests:
+		return nil, errWeatherRate
 	case res.StatusCode != http.StatusOK:
 		return nil, fmt.Errorf("Open-Meteo：HTTP %d", res.StatusCode)
 	case !validJSONObject(body):

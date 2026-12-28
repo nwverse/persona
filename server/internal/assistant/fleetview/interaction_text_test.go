@@ -24,10 +24,14 @@ func TestResolutionText(t *testing.T) {
 		{proto.Interaction{Kind: proto.IxPermission}, proto.Resolution{Allow: &yes, Always: true}, "已允许（本会话不再问）"},
 		{proto.Interaction{Kind: proto.IxPermission}, proto.Resolution{Allow: &no}, "已拒绝"},
 		{proto.Interaction{}, proto.Resolution{Dismiss: true}, "已忽略"},
+		{proto.Interaction{}, proto.Resolution{Approve: &yes}, "已批准"},
 	} {
 		if got := ResolutionText("", c.ix, c.r); got != c.want {
 			t.Errorf("%+v: %q, want %q", c.r, got, c.want)
 		}
+	}
+	if got := ResolutionText(i18n.En, proto.Interaction{}, proto.Resolution{Approve: &yes, Mode: "acceptEdits"}); got != "Approved, auto-accepting edits" {
+		t.Errorf("in English: %q", got)
 	}
 }
 
@@ -185,6 +189,9 @@ func TestEndedTextAndNonAppliedSyntheticDismissReasons(t *testing.T) {
 		{i18n.En, proto.DismissedWithdrawn, "This card was withdrawn", "Dismissed"},
 		{i18n.ZhHans, proto.DismissedWithdrawn, "这张卡片已经撤回了", "已忽略"},
 		{i18n.Ja, proto.DismissedWithdrawn, "このカードは取り下げられました", "無視しました"},
+		{i18n.En, proto.DismissedUnreadable, "Put away for now: this computer's terminal can't be read. It comes back if it is still being asked", "Dismissed"},
+		{i18n.ZhHans, proto.DismissedUnreadable, "现在读不到那台电脑的屏幕，先收起来了。读得到后，如果还在问会再出现", "已忽略"},
+		{i18n.Ja, proto.DismissedUnreadable, "このコンピューターの画面を読み取れないため、いったん片付けました。読み取れたときにまだ質問中なら、また表示します", "無視しました"},
 	} {
 		t.Run(string(tc.lang)+"/"+tc.reason, func(t *testing.T) {
 			gotAnswer := AnswerText(tc.lang, proto.Interaction{Kind: proto.IxPermission}, proto.Resolution{Dismiss: true, Reason: tc.reason})
@@ -234,6 +241,7 @@ func TestEndedReasonMeta(t *testing.T) {
 		{"not_applied", "cancelled", &proto.Resolution{Dismiss: true, Reason: "not_applied"}, "approval_not_applied", "not_applied", "assistant-answered.ended_not_applied"},
 		{"caller_gone", "cancelled", &proto.Resolution{Dismiss: true, Reason: "caller_gone"}, "approval_cancelled", "caller_gone", "assistant-answered.ended_caller_gone"},
 		{"withdrawn", "cancelled", &proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn}, "approval_cancelled", proto.DismissedWithdrawn, "assistant-feishu_cards.card_withdrawn"},
+		{"unreadable", "cancelled", &proto.Resolution{Dismiss: true, Reason: proto.DismissedUnreadable}, "terminal_unreadable", proto.DismissedUnreadable, "assistant-answered.ended_unreadable"},
 		{"plain_dismiss", "dismissed", &proto.Resolution{Dismiss: true}, "", "", ""},
 		{"cancelled_without_reason", "cancelled", &proto.Resolution{Dismiss: true}, "", "", ""},
 		{"question_cancel", "cancelled", &proto.Resolution{Cancel: true}, "", "", ""},

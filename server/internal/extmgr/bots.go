@@ -13,11 +13,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/botport"
-
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -112,12 +112,13 @@ type FeishuBotSettings struct {
 // BotFeatures are the parts that can be switched on one by one: kept here with the credentials, acted on by the
 // assistant (assistantwire.FeishuFeatures is the same).
 type BotFeatures struct {
-	Main     bool `json:"main"`      // messages go to Persona: the main conversation, unless the chat switched to another
-	Cards    bool `json:"cards"`     // questions and approvals of what the chat drives show there as cards
-	AllCards bool `json:"all_cards"` // and those of every agent and conversation
-	Pushes   bool `json:"pushes"`    // notify_user and scheduled tasks' results go there too
-	Sync     bool `json:"sync"`      // the main conversation's turns from elsewhere (the app, a task) are mirrored there
-	Agents   bool `json:"agents"`    // coding agents on every computer can be driven from the chat
+	Main         bool `json:"main"`          // messages go to Persona: the main conversation, unless the chat switched to another
+	Cards        bool `json:"cards"`         // questions and approvals of what the chat drives show there as cards
+	PersonaCards bool `json:"persona_cards"` // opt-in: questions and approvals of sessions started by Persona
+	AllCards     bool `json:"all_cards"`     // and those of every agent and conversation
+	Pushes       bool `json:"pushes"`        // notify_user and scheduled tasks' results go there too
+	Sync         bool `json:"sync"`          // the main conversation's turns from elsewhere (the app, a task) are mirrored there
+	Agents       bool `json:"agents"`        // coding agents on every computer can be driven from the chat
 	// Reports: how the main conversation's tasks go (done, waiting for the user, cut off) is told in the chat, a few
 	// at a time (#2768). On by default, and for settings saved before it: they have no such key.
 	Reports bool `json:"reports"`
@@ -219,7 +220,7 @@ type botHub struct {
 	base          context.Context
 	told          map[string]time.Time // sender -> when the bot last refused them (10-minute window)
 	pairTold      map[string]time.Time // sender -> when the pairing path last answered (short redelivery window)
-	names         map[string]string    // open id -> name
+	names         botguard.NameCache   // open id -> bounded contact display name cache
 	seen          []string             // the messages taken lately (Feishu delivers some again), memory only
 	seenEvents    []string             // schema-2.0 event ids taken lately (meetings), memory only
 	// meetingOffLogged records whether an ignored meeting invite has already been logged while features.meetings is off.

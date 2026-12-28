@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The central vector index (hub only).
@@ -128,7 +130,9 @@ func openVectorIndex(dir string, emb embedder) *vectorIndex {
 			var vf vecFile
 			if gob.NewDecoder(f).Decode(&vf) == nil && vf.Format == vecFormat && vf.Embedder == emb.ID() {
 				for _, s := range vf.Sessions {
-					v.sessions[vecKey(s.Machine, s.SessionID)] = s
+					if s != nil {
+						v.sessions[vecKey(s.Machine, s.SessionID)] = s
+					}
 				}
 			}
 			f.Close()
@@ -288,6 +292,13 @@ type sessionSet struct {
 // The returned bool is the commit decision. False means the live index was not changed; true is the single
 // linearization point after which callers must consistently save and timestamp even if cancellation arrives later.
 func (v *vectorIndex) refresh(ctx context.Context, sets []sessionSet) (bool, error) {
+	return v.refreshPaced(ctx, sets, pace{})
+}
+
+// refreshPaced is refresh with the host's pressure pace: at L1 it embeds at most pc.MaxChunks exchanges in
+// batches of at most pc.Batch with pc.Gap between batches, and commits what it embedded so the next refresh
+// continues; a zero pace is refresh at its own pace.
+func (v *vectorIndex) refreshPaced(ctx context.Context, sets []sessionSet, pc pace) (bool, error) {
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -347,10 +358,17 @@ func (v *vectorIndex) refresh(ctx context.Context, sets []sessionSet) (bool, err
 		}
 	}
 
-	// Embed what is new, newest sessions first, at most vecMaxPerRefresh per refresh for a remote endpoint.
+	// Embed what is new, newest sessions first, at most vecMaxPerRefresh per refresh for a remote endpoint. Under
+	// L1 the pass does less: a smaller cap and smaller batches, spaced apart.
 	limit := len(missing)
 	if _, isHash := v.emb.(hashEmbedder); !isHash {
 		limit = min(limit, vecMaxPerRefresh)
+	}
+	batchSize, gap := vecEmbedBatch, time.Duration(0)
+	if pc.Tier == ext.PressureL1 {
+		limit = min(limit, max(pc.MaxChunks, 1))
+		batchSize = min(max(pc.Batch, 1), batchSize)
+		gap = max(pc.Gap, 0)
 	}
 	// A batch the embedder refuses is retried one exchange at a time, and the exchanges that still fail are left
 	// for the next refresh, so one bad exchange does not hold back every later one. Two batches in a row that
@@ -361,6 +379,13 @@ func (v *vectorIndex) refresh(ctx context.Context, sets []sessionSet) (bool, err
 		if err == nil && len(vecs) != len(texts) {
 			err = fmt.Errorf("embedder returned %d vectors for %d texts", len(vecs), len(texts))
 		}
+		if err == nil {
+			for _, vec := range vecs {
+				if len(vec) == 0 || !finiteVector(vec) {
+					return nil, errors.New("embedder returned empty or non-finite vector")
+				}
+			}
+		}
 		return vecs, err
 	}
 	store := func(c chunkText, vec []float32) {
@@ -368,12 +393,18 @@ func (v *vectorIndex) refresh(ctx context.Context, sets []sessionSet) (bool, err
 		known[c.Hash] = vecChunk{Hash: c.Hash, Vec: q, Inv: inv}
 	}
 	failedBatches := 0
-	for i := 0; i < limit && failedBatches < 2; i += vecEmbedBatch {
+	for i := 0; i < limit && failedBatches < 2; i += batchSize {
 		if err := ctx.Err(); err != nil {
 			embedErr = err
 			break
 		}
-		batch := missing[i:min(i+vecEmbedBatch, limit)]
+		if i > 0 && gap > 0 {
+			if err := pc.wait(ctx, gap); err != nil {
+				embedErr = err
+				break
+			}
+		}
+		batch := missing[i:min(i+batchSize, limit)]
 		texts := make([]string, len(batch))
 		for j, c := range batch {
 			texts[j] = c.Text
@@ -456,30 +487,39 @@ func (v *vectorIndex) refresh(ctx context.Context, sets []sessionSet) (bool, err
 	return true, embedErr
 }
 func quantize(vec []float32) ([]int8, float32) {
-	var mx float32
+	var mx float64
 	for _, x := range vec {
-		mx = max(mx, float32(math.Abs(float64(x))))
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return make([]int8, len(vec)), 0
+		}
+		mx = max(mx, math.Abs(f))
 	}
 	if mx == 0 {
 		return make([]int8, len(vec)), 0
 	}
-	scale := 127 / mx
+	scale := 127.0 / mx
 	out := make([]int8, len(vec))
 	for i, x := range vec {
-		out[i] = int8(math.Round(float64(x * scale)))
+		q := math.Round(float64(x) * scale)
+		out[i] = int8(min(max(q, -127), 127))
 	}
-	return out, 1 / scale
+	return out, float32(mx / 127.0)
 }
 
 func dotQ(a []float32, b []int8, inv float32) float64 {
-	if len(a) != len(b) {
+	if len(a) != len(b) || inv == 0 || math.IsNaN(float64(inv)) || math.IsInf(float64(inv), 0) {
 		return 0
 	}
-	var s float32
+	var s float64
 	for i, x := range b {
-		s += a[i] * float32(x)
+		s += float64(a[i]) * float64(x)
 	}
-	return float64(s * inv)
+	res := s * float64(inv)
+	if math.IsNaN(res) || math.IsInf(res, 0) {
+		return 0
+	}
+	return res
 }
 
 // vecFilter is what a query's scan_sessions steps narrow the sessions to.
@@ -546,6 +586,9 @@ func (v *vectorIndex) search(qv []float32, f vecFilter, machineName func(string)
 	all = all[:min(len(all), vecTopSessions)]
 	out := map[string]map[string]semHint{}
 	lo, hi := v.emb.band()
+	if hi <= lo || math.IsNaN(lo) || math.IsNaN(hi) || math.IsInf(lo, 0) || math.IsInf(hi, 0) {
+		return out, scanned
+	}
 	for _, b := range all {
 		conf := math.Min(1, math.Max(0, (b.sim-lo)/(hi-lo)))
 		if conf < vecMinConfidence {
@@ -612,8 +655,8 @@ func (v *vectorIndex) semanticHints(ctx context.Context, prog SearchProgram, now
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	vecs, err := v.emb.Embed(cctx, []string{query})
 	cancel()
-	if err == nil && (len(vecs) != 1 || len(vecs[0]) == 0) {
-		err = errors.New("empty query vector")
+	if err == nil && (len(vecs) != 1 || len(vecs[0]) == 0 || !finiteVector(vecs[0])) {
+		err = errors.New("empty or invalid query vector")
 	}
 	if err != nil {
 		res.trace.Note = "查询向量化失败，本次只用关键词检索：" + clipRunes(err.Error(), 80)
@@ -661,6 +704,11 @@ func hintMap(list []semHint) map[string]semHint {
 	m := make(map[string]semHint, len(list))
 	for _, h := range list {
 		if h.SessionID != "" {
+			if math.IsNaN(h.Sim) || math.IsInf(h.Sim, -1) {
+				h.Sim = 0
+			} else if math.IsInf(h.Sim, 1) {
+				h.Sim = 1
+			}
 			h.Sim = math.Min(1, math.Max(0, h.Sim))
 			m[h.SessionID] = h
 		}

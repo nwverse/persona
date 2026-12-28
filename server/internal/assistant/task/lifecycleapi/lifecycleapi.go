@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/closeguard"
 	"github.com/nwverse/persona/server/internal/assistant/todo/closeguard/closeguardadapt"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -38,6 +40,245 @@ func WithOwnerOutsideWithdraw(ctx context.Context) context.Context {
 func HasOwnerOutsideWithdraw(ctx context.Context) bool {
 	v, _ := ctx.Value(ownerOutsideWithdrawKey{}).(bool)
 	return v
+}
+
+// OwnerReadCloseCtx attaches WithOwnerOutsideWithdraw for owner HTTP reads so close_guard
+// matches PATCH {done: true}'s role-scoped outside-decision withdrawal semantics.
+func OwnerReadCloseCtx(ctx context.Context, r *http.Request) context.Context {
+	if requestrole.Full(r) {
+		return WithOwnerOutsideWithdraw(ctx)
+	}
+	return ctx
+}
+
+// DecisionMatchesFinding reports whether any active decision in rows answers a NeedsUser finding ask.
+func DecisionMatchesFinding(rows []db.TodoDecisionRow, next, headline, reason string, askedAt time.Time, byDefault bool) bool {
+	return slices.ContainsFunc(rows, func(d db.TodoDecisionRow) bool {
+		return (d.Question == next || headline == next && d.Question == reason) &&
+			!d.CreatedAt.Before(askedAt.Truncate(time.Microsecond)) &&
+			(d.Source == db.DecisionManual || byDefault && d.Source == db.DecisionAgent)
+	})
+}
+
+// DropDecisionRecorded reports whether any active decision in rows authorizes dropping findingID.
+func DropDecisionRecorded(rows []db.TodoDecisionRow, dropID, findingID string, reportedAt time.Time) bool {
+	return slices.ContainsFunc(rows, func(d db.TodoDecisionRow) bool {
+		return taskapp.OwnerFindingDrop(d, dropID, findingID, reportedAt)
+	})
+}
+
+// DecodeInvestigationFindings validates the finding count and decodes each reported finding in order.
+func DecodeInvestigationFindings(in []json.RawMessage, max int, add func(id, summary, next, source string)) error {
+	if len(in) > max {
+		return fmt.Errorf("report at most %d investigation findings", max)
+	}
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		id, summary, next, source, err := taskapp.DecodeReportedFinding(raw, seen)
+		if err != nil {
+			return err
+		}
+		add(id, summary, next, source)
+	}
+	return nil
+}
+
+// ValidateFindingDropScope verifies that every dropped finding ID is valid, distinct, and present in the current report.
+func ValidateFindingDropScope(scope []string, hasCurrent func(string) bool) error {
+	if !taskapp.ValidFindingDropIDs(scope) {
+		return errors.New("drops_findings requires at most 30 distinct valid finding IDs across the options")
+	}
+	for _, id := range scope {
+		if !hasCurrent(id) {
+			return fmt.Errorf("drops_findings: %q is missing or changed in the current investigation report", id)
+		}
+	}
+	return nil
+}
+
+// ValidateReviewedFindings enforces single wait_target and stale-report explicit-disposition rules.
+func ValidateReviewedFindings(wasStale bool, waitIDs, missing []string) error {
+	if len(waitIDs) > 1 {
+		return fmt.Errorf("at most one investigation finding may use wait_target at a time (got %s); give follow_up_todo_id, done_evidence, owner_drop_decision_id, or needs_user_todo_id for the others",
+			strings.Join(waitIDs, ", "))
+	}
+	if wasStale && len(missing) > 0 {
+		return fmt.Errorf("stale investigation findings require fresh verification via rework or an explicit disposition "+
+			"(follow_up_todo_id, done_evidence, owner_drop_decision_id, needs_user_todo_id, or wait_target) for every finding: missing %s",
+			strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// AgentReconnectWaitOpen reports whether a recently reconnected machine is still within its orphan grace window.
+func AgentReconnectWaitOpen(connected, orphanObserved, now time.Time, wait time.Duration, hasOrphan bool) bool {
+	if connected.IsZero() {
+		return false
+	}
+	return now.Sub(connected) < wait || hasOrphan && (orphanObserved.IsZero() || connected.After(orphanObserved))
+}
+
+// InvestigationTransitionError formats the localized investigation review or open-findings guard error.
+func InvestigationTransitionError(supervisor any, reviewRequired bool, missing []string) error {
+	if reviewRequired {
+		if supervisor != nil {
+			return i18n.ErrEnglish("assistant-tasks.investigation_review_required_by_supervisor", i18n.Args{"supervisor": supervisor})
+		}
+		return i18n.ErrEnglish("assistant-tasks.investigation_review_required")
+	}
+	findings := strings.Join(missing, ", ")
+	if supervisor != nil {
+		return i18n.ErrEnglish("assistant-tasks.investigation_findings_open_by_supervisor", i18n.Args{"supervisor": supervisor, "findings": findings})
+	}
+	return i18n.ErrEnglish("assistant-tasks.investigation_findings_open", i18n.Args{"findings": findings})
+}
+
+// InvestigationReviewWake formats the dedupe key and detail for a supervisor review-blocked handoff wake.
+func InvestigationReviewWake(round int, version, confirmed uint64, stale bool, verdict string) (stateKey, detail string) {
+	stateKey = fmt.Sprintf("r%d|v%d|c%d|stale=%t", round, version, confirmed, stale)
+	state := "unconfirmed"
+	if stale {
+		state = "stale"
+	}
+	detail = fmt.Sprintf(
+		"Owner tried to accept or close this task, but closure was blocked because investigation findings (version %d, confirmed %d, %s) require supervisor review. Inspect the task and call task_review(verdict=%q, findings_review=...) to confirm or dispose of every finding so the owner can proceed.",
+		version, confirmed, state, verdict,
+	)
+	return stateKey, detail
+}
+
+// CheckInvestigationWakeCooldown returns the next wake sequence and whether the wake should be suppressed by cooldown.
+func CheckInvestigationWakeCooldown(prevKey string, prevAt time.Time, prevSeq uint64, hasPrev bool, stateKey string, now time.Time, cooldown time.Duration) (uint64, bool) {
+	if !hasPrev || prevKey != stateKey {
+		return 1, false
+	}
+	if now.Sub(prevAt) < cooldown {
+		return 0, true
+	}
+	return prevSeq + 1, false
+}
+
+type silentGuardKey struct{}
+
+// WithSilentGuard marks ctx so guard checks skip cosmetic supervisor-name lookups
+// when only the machine-readable guard code is needed.
+func WithSilentGuard(ctx context.Context) context.Context {
+	return context.WithValue(ctx, silentGuardKey{}, true)
+}
+
+// IsSilentGuard reports whether ctx carries WithSilentGuard.
+func IsSilentGuard(ctx context.Context) bool {
+	v, _ := ctx.Value(silentGuardKey{}).(bool)
+	return v
+}
+
+type decisionSnapshotKey struct{}
+
+type decisionSnapshot struct {
+	rows map[string][]db.TodoDecisionRow
+	err  error
+}
+
+// WithDecisionSnapshot attaches a pre-fetched map (or error) of live decisions per todo ID.
+func WithDecisionSnapshot(ctx context.Context, rows map[string][]db.TodoDecisionRow, err error) context.Context {
+	return context.WithValue(ctx, decisionSnapshotKey{}, decisionSnapshot{rows: rows, err: err})
+}
+
+// DecisionSnapshot returns the pre-fetched live decisions (or batch error) for todoID if present on ctx.
+func DecisionSnapshot(ctx context.Context, todoID string) ([]db.TodoDecisionRow, error, bool) {
+	snap, ok := ctx.Value(decisionSnapshotKey{}).(decisionSnapshot)
+	if !ok {
+		return nil, nil, false
+	}
+	if snap.err != nil {
+		return nil, snap.err, true
+	}
+	rows, found := snap.rows[todoID]
+	return rows, nil, found
+}
+
+type todoDecisionBatchLister interface {
+	ListTodoDecisionsByTodos(ctx context.Context, todoIDs []string) (map[string][]db.TodoDecisionRow, error)
+}
+
+// BatchListDecisions loads non-superseded decisions for every id in ids in one DB query when supported,
+// falling back to per-todo ListTodoDecisions for stores without batch support.
+func BatchListDecisions(ctx context.Context, store interface {
+	ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
+}, ids []string) (map[string][]db.TodoDecisionRow, error) {
+	if len(ids) == 0 || store == nil {
+		return nil, nil
+	}
+	if batch, ok := store.(todoDecisionBatchLister); ok {
+		return batch.ListTodoDecisionsByTodos(ctx, ids)
+	}
+	out := make(map[string][]db.TodoDecisionRow, len(ids))
+	for _, id := range ids {
+		rows, err := store.ListTodoDecisions(ctx, id, false)
+		if err != nil {
+			return nil, err
+		}
+		out[id] = rows
+	}
+	return out, nil
+}
+
+// PrefetchDecisions loads non-superseded decisions for ids, observes them on ctx when observe != nil,
+// rejects cache on error when reject != nil, and attaches the snapshot to ctx.
+func PrefetchDecisions(
+	ctx context.Context,
+	store interface {
+		ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
+	},
+	ids []string,
+	observe func(context.Context, map[string][]db.TodoDecisionRow, func(context.Context) map[string][]db.TodoDecisionRow),
+	reject func(context.Context),
+) context.Context {
+	ctx = WithSilentGuard(ctx)
+	if len(ids) == 0 || store == nil {
+		return ctx
+	}
+	rows, err := BatchListDecisions(ctx, store, ids)
+	if err != nil {
+		if reject != nil {
+			reject(ctx)
+		}
+		return WithDecisionSnapshot(ctx, nil, err)
+	}
+	if observe != nil {
+		observe(ctx, rows, func(ctx context.Context) map[string][]db.TodoDecisionRow {
+			cur, err := BatchListDecisions(ctx, store, ids)
+			if err != nil {
+				return nil
+			}
+			return cur
+		})
+	}
+	return WithDecisionSnapshot(ctx, rows, nil)
+}
+
+// UniqueNonEmpty appends non-empty deduplicated strings from add into dst using seen.
+func UniqueNonEmpty(seen map[string]bool, dst []string, values ...string) []string {
+	for _, id := range values {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			dst = append(dst, id)
+		}
+	}
+	return dst
+}
+
+// LiveDecisions resolves live decisions from ctx's pre-fetched snapshot or falls back to store.
+func LiveDecisions(ctx context.Context, store interface {
+	ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
+}, todoID string, noStoreErr error) ([]db.TodoDecisionRow, error) {
+	if rows, err, ok := DecisionSnapshot(ctx, todoID); ok {
+		return rows, err
+	}
+	if store == nil {
+		return nil, noStoreErr
+	}
+	return store.ListTodoDecisions(ctx, todoID, false)
 }
 
 // CheckPreWithdrawCAS rejects known-stale expected_version values before committing an outside-decision withdrawal.
@@ -113,9 +354,17 @@ func ServeDelete(
 		if !readable(r.Context(), w) {
 			return
 		}
+		decisionID, expectedVersion, ok := parseDeleteOwnerCancel(w, r)
+		if !ok {
+			return
+		}
+		ctx := WithOwnerCancelExpectedVersion(WithOwnerCancelDecision(r.Context(), decisionID), expectedVersion)
 		id := r.PathValue("id")
-		err := deleteAndReply(r.Context(), w, r, id)
+		err := deleteAndReply(ctx, w, r, id)
 		if err == nil {
+			return
+		}
+		if WriteVersionConflict(w, err) {
 			return
 		}
 		switch {
@@ -124,8 +373,14 @@ func ServeDelete(
 		case isStoreErr(err):
 			apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
 		case isOutsidePending(err):
-			notifyBlocked(r.Context(), id, err)
+			notifyBlocked(ctx, id, err)
 			apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
+		case errors.Is(err, db.ErrConcernUnreported):
+			apierr.Write(w, http.StatusConflict, err)
+		case errors.Is(err, db.ErrTodoStateConflict):
+			apierr.WriteCode(w, http.StatusConflict, "state_conflict", err)
+		case errors.Is(err, db.ErrCatchupInProgress):
+			apierr.WriteCode(w, http.StatusConflict, "catchup_in_progress", i18n.Err("assistant-todos.catchup_in_progress"))
 		default:
 			apierr.Write(w, http.StatusInternalServerError, err)
 		}
@@ -417,8 +672,99 @@ type CancelStore interface {
 	CancelTodo(ctx context.Context, id, reason string, expectedVersion *int64, updatedAt time.Time) (*db.TodoRow, error)
 }
 
+// CancelGuardedStore is the transactional cancel seam that re-runs guard under the DB row lock with live supervision and decisions.
+type CancelGuardedStore interface {
+	CancelTodoGuarded(ctx context.Context, id, reason string, expectedVersion *int64, updatedAt time.Time, guard func(ctx context.Context, cur db.TodoRow, sup *db.TodoSupervisionRow, decisions []db.TodoDecisionRow) error) (*db.TodoRow, error)
+}
+
+type todoVersionGetter interface {
+	GetTodo(ctx context.Context, id string) (*db.TodoRow, error)
+}
+
+// CheckCancelCAS validates expectedVersion against the persisted revision whenever expectedVersion is supplied,
+// before running cancel close guards or outside-decision withdrawal, so version_conflict is never shadowed
+// even when in-memory state lags the database.
+func CheckCancelCAS(ctx context.Context, store any, id string, expectedVersion *int64, currentRevision int64) error {
+	if expectedVersion == nil {
+		return nil
+	}
+	if getter, ok := store.(todoVersionGetter); ok {
+		row, err := getter.GetTodo(ctx, id)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return db.ErrTodoNotFound
+		}
+		return db.CheckExpectedVersion(expectedVersion, row.StateRevision)
+	}
+	return db.CheckExpectedVersion(expectedVersion, currentRevision)
+}
+
+// ChainReviewTxCheck composes two optional TodoReviewGuard.CheckTx callbacks in order.
+func ChainReviewTxCheck(prev, next func(context.Context, db.TodoReviewReads) error) func(context.Context, db.TodoReviewReads) error {
+	if prev == nil {
+		return next
+	}
+	if next == nil {
+		return prev
+	}
+	return func(ctx context.Context, reads db.TodoReviewReads) error {
+		if err := prev(ctx, reads); err != nil {
+			return err
+		}
+		return next(ctx, reads)
+	}
+}
+
+// WrapReviewCancelTxCheck reads the locked todo row, live decisions, and supervision inside a ReviewTodo
+// transaction and runs check with the in-transaction decision snapshot, locked row, and supervision row.
+func WrapReviewCancelTxCheck(id string, check func(context.Context, db.TodoRow, *db.TodoSupervisionRow) error) func(context.Context, db.TodoReviewReads) error {
+	return func(ctx context.Context, reads db.TodoReviewReads) error {
+		cur, ok, err := reads.TodoRowForReview(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return db.ErrTodoNotFound
+		}
+		decisions, err := reads.TodoDecisionsForReview(ctx, id)
+		if err != nil {
+			return err
+		}
+		supRow, hasSup, err := reads.TodoSupervisionForReview(ctx, id)
+		if err != nil {
+			return err
+		}
+		var sup *db.TodoSupervisionRow
+		if hasSup {
+			sup = &supRow
+		}
+		return check(WithDecisionSnapshot(ctx, map[string][]db.TodoDecisionRow{id: decisions}, nil), cur, sup)
+	}
+}
+
 // ExecuteCancel runs the guarded DB or store-less cancellation transition and returns the committed row.
 func ExecuteCancel(ctx context.Context, store any, id, reason string, expectedVersion *int64, now time.Time, readBase func() (db.TodoRow, bool, bool)) (*db.TodoRow, error) {
+	return ExecuteCancelGuarded(ctx, store, id, reason, expectedVersion, now, readBase, nil)
+}
+
+// WrapCancelDecisionGuard builds the transactional cancel guard callback that skips already-terminal rows
+// and binds the locked in-transaction decision list to ctx before running check with the locked row and supervision.
+func WrapCancelDecisionGuard(id string, check func(context.Context, db.TodoRow, *db.TodoSupervisionRow) error) func(context.Context, db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow) error {
+	return func(ctx context.Context, cur db.TodoRow, sup *db.TodoSupervisionRow, decisions []db.TodoDecisionRow) error {
+		if cur.DoneAt != nil && (cur.StartError == "" || cur.DoneBy == db.DoneByCancelled) {
+			return nil
+		}
+		return check(WithDecisionSnapshot(ctx, map[string][]db.TodoDecisionRow{id: decisions}, nil), cur, sup)
+	}
+}
+
+// ExecuteCancelGuarded runs the guarded DB or store-less cancellation transition, invoking guard under the DB row lock when supported.
+func ExecuteCancelGuarded(ctx context.Context, store any, id, reason string, expectedVersion *int64, now time.Time, readBase func() (db.TodoRow, bool, bool), guard func(ctx context.Context, cur db.TodoRow, sup *db.TodoSupervisionRow, decisions []db.TodoDecisionRow) error) (*db.TodoRow, error) {
+	if st, ok := store.(CancelGuardedStore); ok {
+		return st.CancelTodoGuarded(ctx, id, reason, expectedVersion, now, guard)
+	}
 	if st, ok := store.(CancelStore); ok {
 		return st.CancelTodo(ctx, id, reason, expectedVersion, now)
 	}
@@ -463,8 +809,16 @@ func ServeCancel(h Host) http.HandlerFunc {
 			apierr.Write(w, http.StatusBadRequest, db.ErrInvalidExpectedVersion)
 			return
 		}
+		ctx := r.Context()
+		if decisionID := strings.TrimSpace(string(in.OwnerCancelDecisionID)); decisionID != "" {
+			if !OwnPersonFullDevice(r) {
+				apierr.Write(w, http.StatusForbidden, errOwnerCancelRequiresDevice)
+				return
+			}
+			ctx = WithOwnerCancelDecision(ctx, decisionID)
+		}
 		id := r.PathValue("id")
-		err := h.CancelAndReply(r.Context(), w, r, id, reason, in.ExpectedVersion)
+		err := h.CancelAndReply(ctx, w, r, id, reason, in.ExpectedVersion)
 		if err != nil {
 			WriteCancelError(w, r, err)
 		}
@@ -518,6 +872,49 @@ func WriteCloseBlocked(w http.ResponseWriter, code, message string, blockers []a
 	})
 }
 
+// InvestigationGuardKey returns the i18n message key when err is an investigation closeout or handoff guard error.
+func InvestigationGuardKey(err error) string {
+	var message *i18n.Message
+	if errors.As(err, &message) && strings.HasPrefix(message.Key, "assistant-tasks.investigation_") {
+		return message.Key
+	}
+	return ""
+}
+
+// IsInvestigationGuardError reports whether err is an investigation closeout or handoff guard error.
+func IsInvestigationGuardError(err error) bool {
+	return InvestigationGuardKey(err) != ""
+}
+
+// IsInvestigationReviewRequiredError reports whether err requires supervisor review of investigation findings.
+func IsInvestigationReviewRequiredError(err error) bool {
+	k := InvestigationGuardKey(err)
+	return k == "assistant-tasks.investigation_review_required_by_supervisor" || k == "assistant-tasks.investigation_review_required"
+}
+
+// EvictCapped prunes expired entries and oldest entries until len(m) < limit.
+func EvictCapped[K comparable, V any](m map[K]V, limit int, expired func(V) bool, older func(a, b V) bool) {
+	if len(m) < limit {
+		return
+	}
+	for k, v := range m {
+		if expired(v) {
+			delete(m, k)
+		}
+	}
+	for len(m) >= limit {
+		var oldestK K
+		var oldestV V
+		first := true
+		for k, v := range m {
+			if first || older(v, oldestV) {
+				oldestK, oldestV, first = k, v, false
+			}
+		}
+		delete(m, oldestK)
+	}
+}
+
 // WriteCancelError maps cancellation errors to HTTP responses consistently across /todos and /tasks routes.
 func WriteCancelError(w http.ResponseWriter, r *http.Request, err error) {
 	if WriteVersionConflict(w, err) {
@@ -530,6 +927,10 @@ func WriteCancelError(w http.ResponseWriter, r *http.Request, err error) {
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, db.ErrConcernUnreported):
 		apierr.Write(w, http.StatusConflict, err)
+	case IsInvestigationGuardError(err):
+		apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
+	case errors.Is(err, db.ErrCatchupInProgress):
+		apierr.WriteCode(w, http.StatusConflict, "catchup_in_progress", i18n.Err("assistant-todos.catchup_in_progress"))
 	case errors.Is(err, db.ErrTodoWorkspaceReclaiming):
 		apierr.WriteCode(w, http.StatusConflict, "todo_workspace_reclaiming", i18n.Err("http-status.conflict"))
 	case errors.Is(err, db.ErrTodoStateConflict):
@@ -558,10 +959,15 @@ func WriteEditCommonError(w http.ResponseWriter, r *http.Request, err error) boo
 		routes.WriteTaskItemNotFound(w, r)
 	case errors.Is(err, db.ErrConcernUnreported):
 		apierr.Write(w, http.StatusConflict, err)
+	case errors.Is(err, db.ErrCatchupInProgress):
+		apierr.WriteCode(w, http.StatusConflict, "catchup_in_progress", i18n.Err("assistant-todos.catchup_in_progress"))
 	case errors.Is(err, db.ErrTodoWorkspaceReclaiming):
 		apierr.WriteCode(w, http.StatusConflict, "todo_workspace_reclaiming", i18n.Err("http-status.conflict"))
+	case errors.Is(err, db.ErrTodoStateConflict):
+		apierr.WriteCode(w, http.StatusConflict, "state_conflict", err)
 	case errors.Is(err, db.ErrInvalidExpectedVersion), errors.Is(err, db.ErrInvalidTodoWaitingKind),
-		errors.Is(err, db.ErrTodoWaitingOnTooLong), errors.Is(err, db.ErrTodoWaitingOnRequiresKind):
+		errors.Is(err, db.ErrTodoWaitingOnTooLong), errors.Is(err, db.ErrTodoWaitingOnRequiresKind),
+		errors.Is(err, assistantwire.ErrTodoCancelReasonTooLong):
 		apierr.Write(w, http.StatusBadRequest, err)
 	default:
 		return false
@@ -576,7 +982,7 @@ func ParsePatchRequest(
 	r *http.Request,
 	full, curOwnerRequested bool,
 	curWaitingKind, curWaitingOn string,
-) (edit db.TodoEdit, project *string, partOf, after json.RawMessage, force bool, forceReason string, requireGuard, ok bool) {
+) (edit db.TodoEdit, project *string, partOf, after json.RawMessage, force bool, forceReason, ownerCancelDecisionID string, requireGuard, ok bool) {
 	var in struct {
 		Title                 *string         `json:"title"`
 		Notes                 *string         `json:"notes"`
@@ -585,6 +991,7 @@ func ParsePatchRequest(
 		Force                 bool            `json:"force"`
 		ForceReason           string          `json:"force_reason"`
 		RequireCloseGuard     bool            `json:"require_close_guard"`
+		OwnerCancelDecisionID string          `json:"owner_cancel_decision_id"`
 		Project               *string         `json:"project"`
 		PartOf                json.RawMessage `json:"part_of"`
 		After                 json.RawMessage `json:"after"`
@@ -632,6 +1039,21 @@ func ParsePatchRequest(
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
+	if decisionID := strings.TrimSpace(in.OwnerCancelDecisionID); decisionID != "" {
+		if !OwnPersonFullDevice(r) {
+			apierr.Write(w, http.StatusForbidden, errOwnerCancelRequiresDevice)
+			return
+		}
+		if in.Done == nil || !*in.Done {
+			apierr.Write(w, http.StatusBadRequest, errOwnerCancelRequiresDone)
+			return
+		}
+		if hasNonClosePatchEdits(e, in.Project, in.PartOf, in.After, in.OwnerRequested, in.OwnerPriorityOverride, in.ItemType) {
+			apierr.Write(w, http.StatusBadRequest, errOwnerCancelConflictingEdits)
+			return
+		}
+		ownerCancelDecisionID = decisionID
+	}
 	if override, err := tododir.EditOwnerOverride(full, curOwnerRequested, in.OwnerRequested, in.OwnerPriorityOverride, e.Priority); err != nil {
 		apierr.Write(w, http.StatusForbidden, err)
 		return
@@ -660,7 +1082,7 @@ func ParsePatchRequest(
 		}
 		e.ItemType = &it
 	}
-	return e, in.Project, in.PartOf, in.After, in.Force, in.ForceReason, in.RequireCloseGuard, true
+	return e, in.Project, in.PartOf, in.After, in.Force, in.ForceReason, ownerCancelDecisionID, in.RequireCloseGuard, true
 }
 
 // ParseCreatePlan validates the shared POST /api/v1/todos and POST /api/v1/tasks metadata fields.

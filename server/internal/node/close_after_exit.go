@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
@@ -58,7 +59,7 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 	if err != nil {
 		return false, err
 	}
-	busy := terminalChangedRefusal
+	busy := orca.TerminalChangedRefusal
 	// closeIt closes just this pane (herdr removes its parent tab only if it becomes empty), after quitting the agent in
 	// it when quit. Snapshot checks and close are separate calls, not an atomic engine claim.
 	closeIt := func(quit, saveTail bool) (bool, error) {

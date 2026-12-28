@@ -18,6 +18,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -542,11 +543,11 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			reqs[0].Query != query || reqs[0].Auth != "Bearer test-token" {
 			t.Fatalf("upstream requests = %+v", reqs)
 		}
-		oldFields, _, ok := editableTextFields(body)
+		oldFields, _, ok := larkgate.EditableTextFields(body)
 		if !ok {
 			t.Fatal("original test body must be editable")
 		}
-		gotFields, gotText, ok := editableTextFields(reqs[0].Body)
+		gotFields, gotText, ok := larkgate.EditableTextFields(reqs[0].Body)
 		if !ok || gotText != edited {
 			t.Fatalf("upstream body text = %q (ok=%v), want %q; raw=%s", gotText, ok, edited, reqs[0].Body)
 		}
@@ -579,7 +580,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("reply card = %+v", cards)
 		}
 		reqs := r.api.requests()
-		fields, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body)
+		fields, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body)
 		if !ok || gotText != "edited reply" || string(fields["replyMode"]) != `"thread"` {
 			t.Fatalf("reply upstream body = %s", reqs[len(reqs)-1].Body)
 		}
@@ -596,7 +597,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("-d card = %+v", cards)
 		}
 		reqs = r.api.requests()
-		if _, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "edited via -d" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "edited via -d" {
 			t.Fatalf("-d upstream body = %s", reqs[len(reqs)-1].Body)
 		}
 
@@ -644,7 +645,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			t.Fatalf("runtime socket card = %+v", cards)
 		}
 		reqs = r.api.requests()
-		if _, gotText, ok := editableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "runtime socket edited" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[len(reqs)-1].Body); !ok || gotText != "runtime socket edited" {
 			t.Fatalf("runtime socket upstream body = %s", reqs[len(reqs)-1].Body)
 		}
 	})
@@ -682,7 +683,7 @@ func TestMCPGateToolEditableApprovalRewritesViaGateProxy(t *testing.T) {
 			if len(reqs) != i+1 || (tc.wantQuery != "" && reqs[i].Query != tc.wantQuery) || (tc.wantQuery == "" && reqs[i].Account != tc.wantAccount) {
 				t.Fatalf("%s upstream = %+v", tc.name, reqs)
 			}
-			if _, gotText, ok := editableTextFields(reqs[i].Body); !ok || gotText != tc.edited {
+			if _, gotText, ok := larkgate.EditableTextFields(reqs[i].Body); !ok || gotText != tc.edited {
 				t.Fatalf("%s upstream body = %s", tc.name, reqs[i].Body)
 			}
 			waitFor(t, tc.name+" LarkSent report", func() bool { return r.sentCount() == i+1 })
@@ -935,7 +936,7 @@ func TestMCPGateToolFailClosedEditDenyNotesAndDetachedStates(t *testing.T) {
 		if len(reqs) != 1 {
 			t.Fatalf("remembered allow upstream count = %d, want 1", len(reqs))
 		}
-		if _, gotText, ok := editableTextFields(reqs[0].Body); !ok || gotText != "original remembered" {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[0].Body); !ok || gotText != "original remembered" {
 			t.Fatalf("remembered allow upstream body = %s, want original unedited text", reqs[0].Body)
 		}
 		waitFor(t, "remembered LarkSent report", func() bool { return r2.sentCount() == 1 })
@@ -1084,7 +1085,7 @@ func TestMCPGateToolEditedExecutionErrorAndSubstitutedDetachedRetry(t *testing.T
 		if len(reqs) != 1 {
 			t.Fatalf("upstream requests = %d, want 1", len(reqs))
 		}
-		if _, gotText, ok := editableTextFields(reqs[0].Body); !ok || gotText != edited {
+		if _, gotText, ok := larkgate.EditableTextFields(reqs[0].Body); !ok || gotText != edited {
 			t.Fatalf("upstream body = %s, want %q", reqs[0].Body, edited)
 		}
 		waitFor(t, "detached substituted MCP LarkSent report", func() bool { return r.sentCount() == 1 })

@@ -78,7 +78,7 @@ func New(c Config) (core.Adapter, error) {
 	}
 	if a.http == nil {
 		pin := strings.TrimSpace(c.PinSHA256)
-		if pin != "" && !validPin(pin) {
+		if pin != "" && !core.ValidPin(pin) {
 			return nil, core.Failed("The certificate fingerprint is not a SHA-256 fingerprint (64 hex digits).")
 		}
 		a.http = core.NewHTTPClient(core.HTTPOptions{PinSHA256: pin})
@@ -114,7 +114,7 @@ func (a *adapter) call(ctx context.Context, acct account, act string, write bool
 	if write {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequest(method, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
 	if err != nil {
 		return nil, core.Failed("%s", core.T(loc, "The Virtualizor panel address is not a usable URL.",
 			"Virtualizor 面板地址不是可用的网址。"))

@@ -323,11 +323,8 @@ func (c *Component) MessageSendEnforceEligible(
 		))
 		return false
 	}
-	if needsPrivacyReview || shadowPrivacyBlocked {
-		return skip(FunnelReasonPrivacyBlocked, outboundreceipt.EligibilitySkippedOther)
-	}
-	if autoSendEligible {
-		return skip(FunnelReasonBotIdentity, outboundreceipt.EligibilitySkippedOther)
+	if reason, skipPre := airlockPreDispatchSkip(needsPrivacyReview, shadowPrivacyBlocked, autoSendEligible); skipPre {
+		return skip(reason, outboundreceipt.EligibilitySkippedOther)
 	}
 	ok, _, skipReason := c.messageSendComposeEligibility(identity, protoOpts, prepOptions, defaultSender, false, channel, target, chatTitle, ownerName)
 	if !ok {
@@ -402,14 +399,7 @@ func (c *Component) CheckAsyncEligibility(req AsyncPublishRequest) bool {
 }
 
 func mapEligibilitySkipReason(reason string) string {
-	switch strings.TrimSpace(reason) {
-	case "empty_draft":
-		return FunnelReasonEmptyCandidate
-	case "user_edited":
-		return FunnelReasonOwnerAuthored
-	default:
-		return FunnelReasonUnknown
-	}
+	return airlockEligibilitySkipReason(reason)
 }
 
 // RecordAuditedPreSend emits anonymous pre-transport funnel events for a committed audited send row:
@@ -573,16 +563,7 @@ func (c *Component) RecordAuditedSettlement(
 }
 
 func fastPathSkipReason(kind string) string {
-	switch strings.TrimSpace(kind) {
-	case "standing_authorization":
-		return FunnelReasonFastPathStanding
-	case outboundvoice.KindCompositeOneShot:
-		return FunnelReasonFastPathComposite
-	case "agent_communication":
-		return FunnelReasonFastPathDelegated
-	default:
-		return ""
-	}
+	return airlockFastPathSkipReason(kind)
 }
 
 func receiptFunnelReason(already bool, sendErr, errRefused, errUnavailable error) string {

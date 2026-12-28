@@ -43,6 +43,20 @@ func TestLogicalHandoffExecution(t *testing.T) {
 	if launcher != "primary-launcher" || model != "model-alpha" {
 		t.Fatalf("execution = (%q, %q), want (primary-launcher, model-alpha)", launcher, model)
 	}
+
+	// For an epoch-1 session the persisted row model is authoritative over a trailing transcript model.
+	_, model = logicalHandoffExecution(proto.Session{MachineID: "server", SessionID: "side-chat", Launcher: "agy", Model: "gemini-helium-high"}, c, items)
+	if model != "gemini-helium-high" {
+		t.Fatalf("handoff model = %q, want persisted row model gemini-helium-high", model)
+	}
+
+	// The early tail probe reads only the generic trailing-tool-handoff page.
+	if got := logicalhistory.EarlyHandoffTailLimit(proto.Session{Launcher: "agy", Model: "gemini-helium-high"}, c); got != 0 {
+		t.Fatalf("ordinary row needs no tail probe, got %d", got)
+	}
+	if got := logicalhistory.EarlyHandoffTailLimit(proto.Session{Launcher: "claude", TurnErrorAfterWork: true}, c); got != 40 {
+		t.Fatalf("trailing tool handoff needs a 40-item tail, got %d", got)
+	}
 }
 
 func TestLogicalPhysicalDeliveryRequiresPositiveRefusalEvidence(t *testing.T) {

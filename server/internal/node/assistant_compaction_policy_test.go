@@ -12,52 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-// What a launcher declares is all Persona applies (#3066): nothing written for one that declares nothing (Claude Code
-// and Codex compact by the model), a managed launcher's declared values written for the start; the idle threshold is
-// 75% of the declared window, else the default until a window is reported.
-func TestAssistantCompactionDeclared(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		c     assistantCompaction
-		env   []string
-		idle  int
-		codex int
-	}{
-		{"nothing declared", assistantCompaction{}, nil, 150_000, 0},
-		{"managed, nothing declared", assistantCompaction{pin: true}, nil, 150_000, 0},
-		{"shell launcher's own values are not written", assistantCompaction{window: 200_000, capacity: 1_000_000}, nil, 150_000, 0},
-		{"managed 200K", assistantCompaction{window: 200_000, capacity: 200_000, pin: true},
-			[]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000", "CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000"}, 150_000, 200_000},
-		{"managed 1M model", assistantCompaction{window: 1_000_000, capacity: 1_000_000, pin: true},
-			[]string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000", "CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000"}, 750_000, 1_000_000},
-		{"managed capacity only", assistantCompaction{capacity: 128_000, pin: true},
-			[]string{"CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000"}, 96_000, 0},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.c.env(); strings.Join(got, " ") != strings.Join(tt.env, " ") {
-				t.Fatalf("env %q, want %q", got, tt.env)
-			}
-			if got := tt.c.idle(); got != tt.idle {
-				t.Fatalf("idle %d, want %d", got, tt.idle)
-			}
-			if got := tt.c.codexLimit(); got != tt.codex {
-				t.Fatalf("codex limit %d, want %d", got, tt.codex)
-			}
-			p := &assistantProc{agent: "claude", compactIdleAt: tt.c.idle(), context: tt.c.idle() - 1}
-			if p.idleCompactable() {
-				t.Fatal("compacts below idle threshold")
-			}
-			p.context++
-			if !p.idleCompactable() {
-				t.Fatal("does not compact at idle threshold")
-			}
-		})
-	}
-}
 
 func TestAssistantProviderCapacity(t *testing.T) {
 	base := proto.ManagedLauncher{Name: "gateway", Model: "big", Models: []proto.ProviderModel{
@@ -77,7 +35,7 @@ func TestAssistantProviderCapacity(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			l := base
 			l.MaxContext, l.Env = tt.max, tt.env
-			if got := providerCapacity(l, tt.model); got != tt.want {
+			if got := nodeassistant.ProviderCapacity(l, tt.model); got != tt.want {
 				t.Fatalf("capacity %d, want %d", got, tt.want)
 			}
 			n := assistantNode(t)
@@ -208,9 +166,8 @@ func TestAssistantShellLauncherCompaction(t *testing.T) {
 					os.Unsetenv(k)
 				}
 				home := os.Getenv("HOME")
-				if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(tt.rc+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				writeFile(t, filepath.Join(home, ".zshrc"), tt.rc+"\n")
+				settleFile(t, filepath.Join(home, ".zshrc"))
 				n := codexTestNode(t)
 				n.dir = t.TempDir()
 				withFakeHub(t, n)
@@ -265,9 +222,8 @@ func TestAssistantLauncherTemporarySettings(t *testing.T) {
 	fakeClaudeHome(t, "printf '%s\\n' \"$@\" > \"$HOME/claude-args.part\"\nmv \"$HOME/claude-args.part\" \"$HOME/claude-args\"\nread line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	home := os.Getenv("HOME")
 	rc := `function testtemp { local f; f=$(mktemp "$HOME/launcher-XXXXXX"); printf '%s' '{"env":{"LAUNCHER":"yes"}}' > "$f"; ( trap 'rm -f -- "$f"' EXIT; command claude "$@" --settings "$f" ) }`
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(rc+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, ".zshrc"), rc+"\n")
+	settleFile(t, filepath.Join(home, ".zshrc"))
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
 	withFakeHub(t, n)
@@ -318,9 +274,8 @@ func TestAssistantUndeclaredPolicy(t *testing.T) {
 	home := os.Getenv("HOME")
 	rc := "function testproxy { command claude --model opus \"$@\"; }\nfunction testcodex { command codex \"$@\"; }\n" +
 		"function testcodexown { command codex -c model_auto_compact_token_limit=123456 \"$@\"; }\n"
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(rc), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, ".zshrc"), rc)
+	settleFile(t, filepath.Join(home, ".zshrc"))
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
 	n.setManaged([]proto.ManagedLauncher{

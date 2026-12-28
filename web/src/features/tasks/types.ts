@@ -37,6 +37,7 @@ import type {
 } from "../../lib/task-wait-wire";
 import type {
   AskResponse,
+  PRFacts,
   TaskResultReport,
   TodoAgent,
   TodoAsk,
@@ -380,10 +381,11 @@ export interface TaskStartFailure {
 }
 
 /** Full detail row returned inside GET /api/v1/tasks/{id} (`taskDetails.task`). */
-export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at" | "seen_at"> {
+export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_at" | "reopened_at" | "seen_at" | "origin" | "supervisor"> {
   notes: string;
   created_at: string;
   origin?: string;
+  supervisor?: string;
   plan_id?: string;
   done_at: string | null;
   done_by?: string;
@@ -413,6 +415,11 @@ export interface TaskDetailRow extends Omit<TaskSummary, "done_at" | "cancelled_
   result_report?: TaskResultReport | null;
   stage?: string;
   stage_kind?: string;
+  /** Observed PR/MR facts, optional for older managers. */
+  pr_url?: string;
+  pr_status?: PRFacts | null;
+  other_prs?: PRFacts[];
+  stage_done?: boolean;
   runtime_phase?: string;
   wait_state?: TaskWaitState | null;
   external_run?: TaskExternalRun | null;

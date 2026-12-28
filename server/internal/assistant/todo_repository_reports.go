@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -119,7 +120,7 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 	if !ok {
 		return "", db.ErrTodoNotFound
 	}
-	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, "", todo.Title, args); err != nil || !ok {
+	if ok, outcome, err := s.outboundGate().Confirm(ctx, machine, self, name, "", todo.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
 	if _, ok := s.store().(todoRepositoryImportStore); !ok {
@@ -223,7 +224,7 @@ func (s *Service) agentRepositoryTool(ctx context.Context, machine, session, nam
 
 // taskRepositoryReportLinks are the addresses in an agent's report, without the punctuation after them.
 func taskRepositoryReportLinks(text string) []string {
-	if block := deliveryCloseout(text); block != "" {
+	if block := closeout.DeliveryBlock(text); block != "" {
 		var artifacts []proto.WorkArtifact
 		for _, line := range strings.Split(block, "\n") {
 			if prefix := closeoutPRLine.FindString(line); prefix != "" {

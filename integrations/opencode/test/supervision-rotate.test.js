@@ -7,6 +7,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createOpencodeCompanion } from '../lib/companion.js'
@@ -39,14 +40,16 @@ function catalog() {
   }
 }
 
-async function fixture(t, { home = mkdtempSync(join(tmpdir(), 'opencode-rotate-')), db = catalog(), keep = false } = {}) {
+async function fixture(t, { home = mkdtempSync(join(tmpdir(), 'opencode-rotate-')), db = catalog(), keep = false, tools = false } = {}) {
   const cwd = join(home, '.persona', 'assistant')
   mkdirSync(cwd, { recursive: true })
   const record = join(home, 'record.jsonl')
   if (!existsSync(record)) writeFileSync(record, '')
   const failNew = join(home, 'fail-new')
   const env = { ...process.env, OPENCODE_CONFIG_CONTENT: '{}', FAKE_OPENCODE_RECORD: record, FAKE_OPENCODE_VERSION: '2.5.1', FAKE_OPENCODE_FAIL_NEW: failNew }
-  const node = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running'] })
+  const node = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', ...(tools ? ['visitor_run'] : [])] })
+  node.visitorRun = () => ['/usr/bin/env']
+  const personadBin = tools ? fileURLToPath(new URL('./fake-persona.mjs', import.meta.url)) : undefined
   const policyDir = join(home, 'policies')
   const store = createSupervisionStore({ home, env, bin: 'fake-probe', directory: policyDir,
     run: async (_, args, { env }) => {
@@ -58,7 +61,7 @@ async function fixture(t, { home = mkdtempSync(join(tmpdir(), 'opencode-rotate-'
     acpFactory: () => ({ ensureStarted: async () => ({ capabilities: { sessionCapabilities: {} }, agentInfo: { version: '2.5.1' } }), stop: async () => {} }),
   })
   const companion = createOpencodeCompanion({ home, env, bin: process.execPath, args: [fileURLToPath(new URL('./fake-acp-worker.mjs', import.meta.url))],
-    socketPath: node.path, retryMs: 20, pushDelayMs: 5, policyStore: store, openDb: db.openDb,
+    socketPath: node.path, retryMs: 20, pushDelayMs: 5, policyStore: store, openDb: db.openDb, personadBin,
     discoverModels: async () => [{ providerID: 'mock', id: 'one', name: 'One' }],
   })
   let stopped = false
@@ -319,4 +322,91 @@ test('rotated chain tracks current-segment revert consistently without falsely r
   const seg3PostRow = await f.node.peer.call('session.items', { session_id: id, limit: 50 })
   assert.equal(seg3PostRow.history, seg3PreFlush.history)
   assert.equal(f.companion.live.get(id).liveMode, true)
+})
+
+// Two conversations that have moved on, the owner's and a visitor's, with the background commands OpenCode kept.
+async function moved(t, ages, tools) {
+  const { db, ...rest } = catalog(), home = mkdtempSync(join(tmpdir(), 'opencode-rotate-list-')), cwd = join(home, '.persona', 'assistant')
+  db.exec(`create table job (notification_id text primary key, id text not null, session_id text not null, child_session_id text, kind text not null,
+    title text, status text not null, output text, error text, recovery text not null, time_created integer not null, time_updated integer not null)`)
+  // The owner's conversation has the id of its first native session; a visitor's has one that OpenCode never saw.
+  const conversations = { ses_owner: ['ses_owner', 'ses_owner2', 'ses_owner3'], 'opencode-01a20000-0000-7000-8000-0000000000a3': ['ses_visitor', 'ses_visitor2', 'ses_visitor3'] }
+  const job = (id, native, status, created, ended) => db.prepare('insert into job (notification_id, id, session_id, kind, status, recovery, time_created, time_updated) values (?,?,?,?,?,?,?,?)')
+    .run(`n-${id}`, id, native, 'shell', status, '{}', Date.now() - created, Date.now() - ended)
+  let f
+  const restart = async () => { await f?.stop(); f = await fixture(t, { home, db: { db, ...rest }, keep: true, tools }); return f }
+  await restart()
+  t.after(async () => { await f.stop(); removeHome(home) })
+  for (const [id, natives] of Object.entries(conversations)) {
+    for (const [i, native] of natives.entries()) {
+      db.prepare('insert into session_v2 (id, directory, title, time_created, time_updated) values (?,?,?,?,?)').run(native, cwd, `title of ${native}`, Date.now() - ages[0] + i * 60_000, Date.now() - ages[i])
+      rest.message(native, 1, 'user', `in ${native}`)
+      if (native !== id) await f.store.setNative(id, native, createHash('sha256').update('').digest('hex'))
+    }
+  }
+  // How id is listed by now: twice, as the first list may have been under way.
+  const row = async (id) => {
+    for (let i = 0; i < 2; i++) {
+      const before = f.node.all('runtime.sessions').length
+      await f.companion.runtime.pushNow()
+      await until('the list', () => f.node.all('runtime.sessions').length > before)
+    }
+    return f.node.last('runtime.sessions').sessions.find((r) => r.session_id === id)
+  }
+  return { db, conversations: Object.entries(conversations), job, restart, row }
+}
+
+test('a conversation is listed as its newest native session, with the commands of all of them', async (t) => {
+  const minute = 60_000, day = 24 * 60 * minute, since = (ms) => new Date(Date.now() - ms).toISOString()
+  const { db, conversations, job, restart } = await moved(t, [20 * day, 8 * day, 5 * minute])
+  for (const [id, natives] of conversations) {
+    job(`${id}-later`, natives[2], 'completed', 60 * minute, 5 * minute)
+    job(`${id}-sooner`, natives[1], 'error', 60 * minute, 10 * minute)
+    job(`${id}-stale`, natives[2], 'running', 60 * minute, minute)
+  }
+  for (const when of ['all kept', 'the first gone']) {
+    const f = await restart()
+    await until('the list', () => f.node.last('runtime.sessions')?.sessions.length)
+    const { sessions: rows } = f.node.last('runtime.sessions'), history = (await f.node.peer.call('sessions.history', { since: since(60 * minute) })).rows
+    for (const [id, natives] of conversations) {
+      for (const [where, from] of [['list', rows], ['history', history]]) {
+        const mine = from.filter((r) => r.session_id === id || natives.includes(r.session_id))
+        assert.deepEqual(mine.map((r) => [r.session_id, r.title]), [[id, `title of ${natives[2]}`]], `${when}: ${where}`)
+        assert.ok(mine[0].updated_at > since(6 * minute), `${when}: ${where}`)
+      }
+      if (when === 'all kept') assert.ok(history.find((r) => r.session_id === id).started_at < since(20 * day - minute / 2), 'it began with the first')
+      const row = rows.find((r) => r.session_id === id)
+      assert.deepEqual([row.status, row.background, row.background_ended.map((b) => b.id)], ['offline', undefined, [`${id}-sooner`, `${id}-later`]], when)
+      const { items } = await f.node.peer.call('session.items', { session_id: id, limit: 20 })
+      assert.deepEqual(items.map((i) => i.text), (when === 'all kept' ? natives : natives.slice(1)).map((native) => `in ${native}`))
+      db.prepare('delete from session_v2 where id = ?').run(natives[0])
+    }
+  }
+})
+
+test('a conversation that goes on keeps the title it is listed with, or the name it was given', async (t) => {
+  const { conversations, restart, row } = await moved(t, [3000, 2000, 1000], true), f = await restart()
+  for (const [id, natives] of conversations) {
+    const call = (method, params) => f.node.peer.call(method, { session_id: id, ...params })
+    const title = async () => (await row(id)).title
+    const listed = `title of ${natives[2]}`
+    assert.equal(await title(), listed)
+    await call('session.modes', { permission_mode: 'acceptEdits' })
+    assert.equal(await title(), listed, 'after a change of mode')
+    await call('session.send', { text: 'title:its own title' }); await f.settled(id)
+    assert.equal(await title(), 'its own title', 'OpenCode names it')
+    await call('session.rename', { title: 'the owner\'s name' })
+    await f.send(id, 'title:another title', 'POLICY_B'); await f.settled(id)
+    assert.notEqual(f.companion.live.get(id).native, natives[2], 'it moved on')
+    assert.equal(await title(), 'the owner\'s name')
+  }
+})
+
+test('only a command of its present native session runs in a conversation', async (t) => {
+  const { conversations, job, restart, row } = await moved(t, [3000, 2000, 1000], true), f = await restart()
+  for (const [id, natives] of conversations) {
+    for (const native of natives) job(`in ${native}`, native, 'running', 0, 0)
+    await f.node.peer.call('session.modes', { session_id: id, permission_mode: 'acceptEdits' })
+    assert.deepEqual((await row(id)).background?.map((b) => b.id), [`in ${natives[2]}`])
+  }
 })

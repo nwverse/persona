@@ -184,6 +184,9 @@ type taskTurnsDocView struct {
 		Key           string `json:"key"`
 		JudgeFailures int    `json:"judge_failures"`
 		JudgeError    string `json:"judge_error"`
+		Judged        *struct {
+			Err string `json:"err"`
+		} `json:"judged"` // nil: nothing was kept yet
 	} `json:"turns"`
 }
 

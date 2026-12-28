@@ -130,7 +130,7 @@ func TestColdTierSettleSubsetStreamingModes(t *testing.T) {
 		c := setupColdCurator(ApplicabilityMergeOn)
 		c.St.Lock()
 		run1 := &store.Run{ID: "partial-on", Counts: map[string]int{}}
-		c.settleSubsetStreaming("2026-12-06", run1, map[string]bool{"act-cold-ephem": true, "cls-cold-mix": true, "cls-cold-eg": true})
+		_ = c.settleSubsetStreaming(context.Background(), false, "2026-12-06", run1, map[string]bool{"act-cold-ephem": true, "cls-cold-mix": true, "cls-cold-eg": true})
 		if c.St.S.Entries["act-cold-ephem"].Status != entry.Stable {
 			c.St.Unlock()
 			t.Fatalf("partial settle flipped ephemeral to %q", c.St.S.Entries["act-cold-ephem"].Status)
@@ -146,7 +146,7 @@ func TestColdTierSettleSubsetStreamingModes(t *testing.T) {
 
 		// Now run full streaming settle (onlyIDs == nil).
 		run2 := &store.Run{ID: "full-on", Counts: map[string]int{}}
-		c.settleSubsetStreaming("2026-12-06", run2, nil)
+		_ = c.settleSubsetStreaming(context.Background(), false, "2026-12-06", run2, nil)
 		c.St.Unlock()
 		if c.St.S.Entries["act-cold-ephem"].Status != entry.Stable {
 			t.Fatalf("full streaming settle flipped ephemeral to %q", c.St.S.Entries["act-cold-ephem"].Status)
@@ -160,7 +160,7 @@ func TestColdTierSettleSubsetStreamingModes(t *testing.T) {
 	{
 		c := setupColdCurator(ApplicabilityMergeOn)
 		c.St.Lock()
-		c.settleSubsetStreaming("2026-12-06", &store.Run{ID: "full-cold-first", Counts: map[string]int{}}, nil)
+		_ = c.settleSubsetStreaming(context.Background(), false, "2026-12-06", &store.Run{ID: "full-cold-first", Counts: map[string]int{}}, nil)
 		c.St.Unlock()
 		if c.St.S.Entries["act-cold-ephem"].Status != entry.Stable {
 			t.Fatalf("cold-first full settle flipped ephemeral to %q", c.St.S.Entries["act-cold-ephem"].Status)
@@ -180,8 +180,8 @@ func TestColdTierSettleSubsetStreamingModes(t *testing.T) {
 		run1 := &store.Run{ID: "full-sh-1", Counts: map[string]int{}}
 		run2 := &store.Run{ID: "full-sh-2", Counts: map[string]int{}}
 		c.St.Lock()
-		c.settleSubsetStreaming("2026-12-06", run1, nil)
-		c.settleSubsetStreaming("2026-12-06", run2, nil)
+		_ = c.settleSubsetStreaming(context.Background(), false, "2026-12-06", run1, nil)
+		_ = c.settleSubsetStreaming(context.Background(), false, "2026-12-06", run2, nil)
 		c.St.Unlock()
 		for _, r := range []*store.Run{run1, run2} {
 			if got, ok := r.Counts["shadow_decision_panic"]; !ok || got != 0 {
@@ -1810,7 +1810,7 @@ func TestCurateShadowMatchesOffByteIdentical(t *testing.T) {
 			c := &Curator{St: st2, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return fixedNow }}
 			run = &store.Run{ID: "stream-parity", Counts: map[string]int{}}
 			c.St.Lock()
-			c.settleSubsetStreaming("2026-12-06", run, nil)
+			_ = c.settleSubsetStreaming(context.Background(), false, "2026-12-06", run, nil)
 			c.St.Unlock()
 			entriesJSON, eventsJSON = marshalStateAndEvents(t, c)
 			snaps = readJSONLLines[CurateShadowSnapshot](t, filepath.Join(c.St.Dir, ApplicabilityMergeShadowFile))

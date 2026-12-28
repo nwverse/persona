@@ -1,9 +1,10 @@
+import MarkdownUI
 import PersonaKit
 import SwiftUI
 import PersonaWire
 
-/// One personal agent session: its messages (oldest at the top, "Load Earlier" for older pages), tool calls as compact
-/// rows, and a send box. A send carries a fresh clientId; a retry reuses it, so the hub never sends twice. The bridge
+/// One personal agent session: its messages (oldest at the top, "Load Earlier" for older pages), the work between them as one
+/// collapsed line, and a send box. A send carries a fresh clientId; a retry reuses it, so the hub never sends twice. The bridge
 /// does not stream: replies arrive through the hub's `agents` events (it re-announces at 4s/15s/45s after a send).
 /// A message's long press copies, forwards or shares it; the top right opens Conversation Settings
 /// (`PersonalAgentConversation.swift`, #23197).
@@ -11,7 +12,10 @@ struct PersonalAgentSessionView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State var session: PersonalAgentSession
-    @State private var messages: [PersonalAgentMessage] = []
+    /// Finished line projection built incrementally off the main actor; compared by integer revision, never whole history.
+    @State private var transcript = PersonalAgentTranscript()
+    /// Opened step runs and individual steps, kept by step id across lazy scrolling and incremental updates.
+    @State private var openTools = OpenTools()
     @State private var cursor: String?
     @State private var hasMore = false
     @State private var loadingOlder = false
@@ -50,26 +54,33 @@ struct PersonalAgentSessionView: View {
                     if let error {
                         Label(error, systemImage: Theme.Icon.error).font(Theme.Font.caption).foregroundStyle(Theme.danger)
                     }
-                    ForEach(messages) { m in
-                        PersonalAgentBubble(message: m)
-                            .modifier(PersonalAgentMessagePress(text: m.plainText, forward: forwardAction(m)))
+                    ForEach(transcript.lines) { line in
+                        switch line {
+                        case .words(let m):
+                            PersonalAgentBubble(message: m)
+                                .modifier(PersonalAgentMessagePress(text: m.plainText, forward: forwardAction(m)))
+                        case .steps(id: _, let steps):
+                            PersonalAgentStepsLine(steps: steps)
+                        }
                     }
                     ForEach(pending) { p in pendingBubble(p) }
                     Color.clear.frame(height: Theme.Size.line).id("bottom")
                 }
                 .padding(Theme.Space.l)
             }
-            .onChange(of: messages.count + pending.count) { _, _ in
+            .onChange(of: transcript.tailRevision + pending.count) { _, _ in
                 withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
+        .environment(\.openTools, openTools)
+        .modifier(PersonalAgentReplyLinks())
         .safeAreaInset(edge: .bottom) { composer }
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
         .pageToolbar {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: Theme.Space.s) {
-                    PersonalAgentAvatar(session: session, size: 24, showsCharge: true)
+                    PersonalAgentAvatar(session: session, size: 24, surface: Theme.pageBackground, showsCharge: true)
                     Text(session.title).font(Theme.Font.heading).lineLimit(1)
                     if let charge = session.charge { PersonalAgentBattery(charge: charge) }
                 }
@@ -105,7 +116,9 @@ struct PersonalAgentSessionView: View {
     @ViewBuilder private var composer: some View {
         VStack(spacing: Theme.Space.xs) {
             if !session.canSend {
-                Text("You can't send messages to this session from Persona. Reply on the Lark gateway's web page.")
+                // An Orca bot is on no page of the Lark gateway's.
+                Text(session.bot == nil ? String(localized: "You can't send messages to this session from Persona. Reply on the Lark gateway's web page.")
+                    : String(localized: "This chat can't be messaged from Persona"))
                     .font(Theme.Font.caption).foregroundStyle(.secondary)
             }
             HStack(alignment: .bottom, spacing: Theme.Space.s) {
@@ -201,12 +214,10 @@ struct PersonalAgentSessionView: View {
         do {
             let page = try await api.personalAgentMessages(session.id)
             if let s = page.session { session = s }
-            // Older pages already loaded stay; the newest page replaces the tail it overlaps.
-            let newest = Set(page.messages.map(\.id))
-            let kept = messages.filter { !newest.contains($0.id) && ($0.position ?? .max) < (page.messages.first?.position ?? .max) }
-            messages = kept + page.messages
-            if cursor == nil || kept.isEmpty { cursor = page.nextCursor; hasMore = page.hasMore }
-            settlePending()
+            // Older pages already loaded stay; the newest page updates only the tail off the main actor.
+            let keptEarlier = await transcript.applyLatest(page.messages)
+            if cursor == nil || !keptEarlier { cursor = page.nextCursor; hasMore = page.hasMore }
+            settlePending(against: page.messages)
             error = nil
             let tail = page.messages.last?.id ?? ""
             if markRead || tail != readTail {
@@ -220,13 +231,14 @@ struct PersonalAgentSessionView: View {
 
     /// The stored copy of a sent message has no `local` field (observed 2026-10-31): a sent bubble goes away once a
     /// user message with the same words (as the agent chat compares them, `PendingMessage.same`) shows up after it was
-    /// sent.
-    private func settlePending() {
+    /// sent. Checked against the newest page only (O(page.count), never the whole history).
+    private func settlePending(against newest: [PersonalAgentMessage]) {
+        guard !pending.isEmpty else { return }
         pending.removeAll { p in
             guard p.state == .sent else { return false }
             let since = Int64((p.sentAt.timeIntervalSince1970 - 60) * 1000)
-            return messages.contains { $0.role == "user" && PendingMessage.same($0.plainText, p.text) && ($0.createTimeMs ?? 0) >= since }
-                || messages.contains { $0.local?.clientId == p.id }
+            return newest.contains { $0.role == "user" && PendingMessage.same($0.plainText, p.text) && ($0.createTimeMs ?? 0) >= since }
+                || newest.contains { $0.local?.clientId == p.id }
         }
     }
 
@@ -236,8 +248,7 @@ struct PersonalAgentSessionView: View {
         defer { loadingOlder = false }
         do {
             let page = try await api.personalAgentMessages(session.id, cursor: c)
-            let have = Set(messages.map(\.id))
-            messages = page.messages.filter { !have.contains($0.id) } + messages
+            await transcript.prependOlder(page.messages)
             cursor = page.nextCursor
             hasMore = page.hasMore
         } catch {
@@ -246,9 +257,14 @@ struct PersonalAgentSessionView: View {
     }
 }
 
-struct PersonalAgentBubble: View {
-    let message: PersonalAgentMessage
+/// A message's words: the user's own in a bubble as typed, an Agent's as its Markdown, with reactions and attachments.
+struct PersonalAgentBubble: View, Equatable {
+    nonisolated let message: PersonalAgentMessage
     private var mine: Bool { message.role == "user" }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message == rhs.message
+    }
 
     var body: some View {
         VStack(alignment: mine ? .trailing : .leading, spacing: Theme.Space.xs) {
@@ -259,43 +275,79 @@ struct PersonalAgentBubble: View {
 
     @ViewBuilder private func block(_ b: PersonalAgentBlock) -> some View {
         switch b.type {
-        case "text":
-            Text(b.text ?? "")
-                .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
-                .background(RoundedRectangle(cornerRadius: Theme.Radius.bubble)
-                    .fill(mine ? Theme.accent.opacity(0.18) : Theme.systemCard))
-        case "reaction" where !(b.emoji ?? "").isEmpty:
+        case "reaction":
             HStack(spacing: Theme.Space.xs) {
                 Text(b.emoji ?? "").font(Theme.Font.title)
                 Text("Reacted").font(Theme.Font.label).foregroundStyle(.secondary)
             }
             .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
             .background(Capsule().fill(Theme.Fill.chip))
-        case "tool-call", "tool-result":
-            DisclosureSection {
-                Text(Self.summary(b.raw)).font(Theme.Font.label.monospaced()).textSelection(.enabled)
-            } label: {
-                Label([b.name ?? b.type, b.status, b.summary].compactMap { $0 }.joined(separator: " · "),
-                      systemImage: b.type == "tool-call" ? Theme.Icon.unknownTool : "checkmark.rectangle")
-                    .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .padding(.horizontal, Theme.Space.m)
         case "attachment":
             PersonalAgentAttachmentView(attachment: PersonalAgentAttachment(b))
         default:
-            Text("[\(b.type)] " + Self.summary(b.raw)).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(3)
+            if mine {
+                Text(b.text ?? "")
+                    .readingContent()
+                    .padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s)
+                    .background(RoundedRectangle(cornerRadius: Theme.Radius.bubble).fill(Theme.accent.opacity(0.18)))
+            } else {
+                PersonalAgentReply(text: b.text ?? "")
+            }
+        }
+    }
+}
+
+/// An Agent's words, drawn as every other chat draws a reply: the app's Markdown view and theme, parsed once per text.
+struct PersonalAgentReply: View {
+    let text: String
+
+    var body: some View {
+        Markdown(MarkdownMemo.lines(text))
+            .markdownSoftBreakMode(.lineBreak)
+            .markdownTheme(.persona)
+            .readingContent()
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Parses the replies of `messages` off the main actor, so drawing them only looks the result up
+    /// (docs/apple/performance.md, P4).
+    nonisolated static func warmSync(_ messages: [PersonalAgentMessage]) {
+        for message in messages where message.role != "user" {
+            for block in message.blocks where block.type == "text" { _ = MarkdownMemo.lines(block.text ?? "") }
         }
     }
 
-    static func summary(_ v: JSONValue) -> String {
-        guard let d = try? JSONEncoder().encode(v), let s = String(data: d, encoding: .utf8) else { return "" }
-        return s.count > 2000 ? String(s.prefix(2000)) + "…" : s
+    @concurrent static func warm(_ messages: [PersonalAgentMessage]) async {
+        warmSync(messages)
+    }
+}
+
+/// A link in a reply opens inside the app, as in the other chats: one of Persona's own pages as the app's root opens it, a web
+/// page in the link sheet. A modifier of its own, so typing in the page's box does not hand every reply a new action.
+private struct PersonalAgentReplyLinks: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @State private var link: LinkTarget?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in follow(url) })
+            .sheet(item: $link) { LinkSheet(target: $0, key: model.assistantMain ?? model.assistantCurrent) }
+    }
+
+    private func follow(_ url: URL) -> OpenURLAction.Result {
+        if let opened = model.openOwnLink(url) {
+            if case .sheet(let page) = opened { model.linkSheet = page }
+            return .handled
+        }
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return .systemAction }
+        link = LinkTarget(url: url)
+        return .handled
     }
 }
 
 /// An attachment block (#31778): a picture with a safe https:// address is a reply picture (`ReplyPictureRun`: loaded
 /// through the hub's remote image route, its box its final size, a tap opens the viewer); anything else is a chip with
-/// its file name only, and a safe address it has opens in the browser.
+/// its file name only, and a safe address it has opens in the app's link sheet.
 struct PersonalAgentAttachmentView: View {
     let attachment: PersonalAgentAttachment
 
@@ -314,10 +366,15 @@ struct PersonalAgentAttachmentView: View {
     }
 
     private var chip: some View {
-        Label(label, systemImage: attachment.isImage ? Theme.Icon.photo : Theme.Icon.file)
-            .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
-            .background(Capsule().fill(Theme.Fill.chip))
+        Label {
+            Text(label)
+        } icon: {
+            let kind = attachment.isImage ? FileGlyph.image : FileGlyph(label)
+            ThemedIcon(kind.symbol).foregroundStyle(kind.tint.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary)) // the words' own gray
+        }
+        .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+        .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
+        .background(Capsule().fill(Theme.Fill.chip))
     }
 }
 

@@ -362,7 +362,7 @@ func (h *Hub) notifyArtifactStateSettled(op *artifactapp.Operation, ev assistant
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = h.meshCall(ctx, memberHubID, meshMethodArtifactsStateSettled, meshArtifactStateSettled{
+			_ = h.peerComponent().MeshCall(ctx, memberHubID, meshMethodArtifactsStateSettled, meshArtifactStateSettled{
 				ManagerID: memberMgrID,
 				Event:     ev,
 			}, nil)

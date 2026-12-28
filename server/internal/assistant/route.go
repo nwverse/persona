@@ -5,16 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -37,7 +40,7 @@ const (
 	// routeOfferKeep: an offer nobody answered in this long is dropped.
 	routeOfferKeep = 7 * 24 * time.Hour
 	// leadersMost is the hard limit on leaders, the same for every way one is made (setLeaders, the owner's taps).
-	leadersMost = 20
+	leadersMost = 100
 )
 
 // routeLeader is a current leader as the model and the rules see it.
@@ -100,8 +103,7 @@ func (s *Service) routeLeaders(ctx context.Context) []routeLeader {
 // ---- the offers ----
 
 func (s *Service) routeOffersLocked(ctx context.Context) bool {
-	b := &s.offers
-	if b.loaded {
+	if s.offers.loaded {
 		return true
 	}
 	m := map[string]*routeOffer{}
@@ -114,24 +116,18 @@ func (s *Service) routeOffersLocked(ctx context.Context) bool {
 	if m == nil {
 		m = map[string]*routeOffer{}
 	}
-	b.m, b.loaded = m, true
+	s.offers.m, s.offers.loaded = m, true
 	return true
 }
 
 func (s *Service) saveRouteOffersLocked(ctx context.Context) {
-	for id, o := range s.offers.m {
-		if !o.current() {
-			delete(s.offers.m, id)
+	maps.DeleteFunc(s.offers.m, func(_ string, o *routeOffer) bool { return !o.current() })
+	if st := s.store(); st != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := st.PutSetting(ctx, routeOffersKey, s.offers.m); err != nil {
+			s.logf("save route offers: %v", err)
 		}
-	}
-	st := s.store()
-	if st == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := st.PutSetting(ctx, routeOffersKey, s.offers.m); err != nil {
-		s.logf("save route offers: %v", err)
 	}
 }
 
@@ -181,12 +177,11 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
 	}
-	if project != "" { // checked before anything changes
-		slug, err := s.todoProject(ctx, project)
-		if err != nil {
+	if project != "" {
+		var err error
+		if project, err = s.todoProject(ctx, project); err != nil {
 			return nil, err
 		}
-		project = slug
 	}
 	// The leaders first (the limit is checked again there, against a tap at the same moment): what follows only adds to
 	// a direction that exists.
@@ -209,45 +204,23 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	}
 	if project == "" && newProject != "" {
 		if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
-			slug, err := e.Apply(kb.KindProject, newProject, kb.Update{Name: newProject, Kind: "long"})
-			if err != nil {
+			if slug, err := e.Apply(kb.KindProject, newProject, kb.Update{Name: newProject, Kind: "long"}); err != nil {
 				s.logf("direction %s: project %q: %v (filed under none)", short(id), newProject, err)
 			} else {
 				project = slug
 			}
 		}
 	}
-	now := time.Now().UTC()
-	b := &s.directions
-	b.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		b.mu.Unlock()
-		return nil, errors.New("the directions could not be read")
+	view, previouslyEndedAt, err := s.recordPromotedDirection(ctx, id, machine, project, title)
+	if err != nil {
+		return nil, err
 	}
-	d := b.m[id]
-	if d == nil {
-		d = &direction{MachineID: machine, At: now}
-		b.m[id] = d
+	if added {
+		convpins.FinishPinPromotion(context.WithoutCancel(ctx), id, short(id), previouslyEndedAt, s.directionTodoOps(), s.directionTreeSoon, s.directionsSoon)
 	} else {
-		if d.Outside == nil && d.MachineID == "" && machine != "" {
-			d.MachineID = machine
-		}
-		if d.EndedAt != nil { // a direction again: since now, keeping its name, project and last progress
-			d.At = now
-		}
+		s.directionTreeSoon()
+		s.directionsSoon()
 	}
-	d.By, d.EndedAt = directionByUser, nil
-	if project != "" {
-		d.Project = project
-	}
-	if t := clip(oneLine(title), directionNameMost); t != "" && d.Name == "" { // the name the owner accepted or gave (#3679)
-		d.Name, d.NameBy = t, directionByUser
-	}
-	s.saveDirectionsLocked(ctx)
-	view := leaderView{By: d.By, At: d.At}
-	view.ID, view.Project = id, d.Project
-	b.mu.Unlock()
-	s.directionTreeSoon()
 	if title = strings.TrimSpace(title); title != "" {
 		if by, _ := s.titleOf(id); by != titleByUser {
 			s.titleSet(c.MachineID, id, title, titleByAssistant)
@@ -261,15 +234,33 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		view.Name = nameOf(d, view.Title, pn, pok)
 	}
 	_, _ = s.takeRouteOffer(ctx, id)
-	s.directionsSoon()
 	return &view, nil
 }
 
-// endDirection takes leader id out of assistant.leaders: its record is ended
-// (directionsSync), its open tasks go to the main conversation's supervision as a transfer moves them
-// (handBackDirectionTasks), nothing is closed or deleted. Making it a direction again does not take them back. One that is no
-// leader is a no-op.
+func (s *Service) recordPromotedDirection(ctx context.Context, id, machine, project, title string) (view leaderView, prev time.Time, err error) {
+	now, b := time.Now().UTC(), &s.directions
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.directionsLocked(ctx) {
+		return view, prev, errors.New("the directions could not be read")
+	}
+	if b.m[id] == nil {
+		b.m[id] = &direction{MachineID: machine, At: now}
+	}
+	d := b.m[id]
+	prev = convpins.PromoteDirectionRecord(d.Outside != nil, &d.MachineID, &d.EndedAt, &d.LastEndedAt, &d.At, &d.By, &d.ConversationOnly, machine, directionByUser, now)
+	d.Project = cmp.Or(project, d.Project)
+	if t := clip(oneLine(title), directionNameMost); t != "" && d.Name == "" {
+		d.Name, d.NameBy = t, directionByUser
+	}
+	s.saveDirectionsLocked(ctx)
+	view.ID, view.Project, view.By, view.At = id, d.Project, d.By, d.At
+	return view, prev, nil
+}
+
+// endDirection takes leader id out of assistant.leaders and hands its open tasks back to main.
 func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
+	defer s.moduleRuntime.CommitWrite()() // fence the seat-ending CAS against ownership record commits
 	var ended bool
 	if _, err := s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
 		ended = convpins.End(&v.Leaders, id)
@@ -284,12 +275,18 @@ func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
 }
 
 func (s *Service) afterDirectionEnd(ctx context.Context, id string) {
-	s.finishEndedDirection(ctx, id)
+	s.endDirectionAfter(ctx, id, true)
+}
+func (s *Service) finishEndedDirection(ctx context.Context, id string) {
+	s.finishEndedDirectionWithHandBack(ctx, id, true)
+}
+func (s *Service) endDirectionAfter(ctx context.Context, id string, handBack bool) {
+	s.finishEndedDirectionWithHandBack(ctx, id, handBack)
 	s.settingsChanged(ctx)
 	s.directionsSoon()
 }
 
-func (s *Service) finishEndedDirection(ctx context.Context, id string) {
+func (s *Service) finishEndedDirectionWithHandBack(ctx context.Context, id string, handBack bool) {
 	if s.isLeader(ctx, id) {
 		return
 	}
@@ -297,20 +294,20 @@ func (s *Service) finishEndedDirection(ctx context.Context, id string) {
 	b.mu.Lock()
 	var cp *direction
 	if s.directionsLocked(ctx) {
-		record := b.m[id]
-		if record == nil {
-			now := b.clock()
-			record = &direction{At: now, EndedAt: &now}
-			b.m[id] = record
+		now := b.clock()
+		if b.m[id] == nil {
+			b.m[id] = &direction{At: now}
 		}
-		record.By = directionByUser
+		convpins.EndRecord(&b.m[id].EndedAt, &b.m[id].By, directionByUser, now)
 		s.saveDirectionsLocked(ctx)
-		copy := *record
+		copy := *b.m[id]
 		cp = &copy
 	}
 	b.mu.Unlock()
 	s.preserveDirectionTitleLockedCopy(ctx, s.settings(ctx), id, cp)
-	s.handBackDirectionTasks(ctx, id)
+	if handBack {
+		s.handBackDirectionTasks(ctx, id)
+	}
 }
 
 func (s *Service) preserveDirectionTitle(ctx context.Context, id string) {
@@ -325,8 +322,6 @@ func (s *Service) preserveDirectionTitle(ctx context.Context, id string) {
 	s.preserveDirectionTitleLockedCopy(ctx, s.settings(ctx), id, cp)
 }
 
-// preserveDirectionTitleLockedCopy copies a direction's current display name back to assistant.titles when it leaves
-// assistant.leaders so moving a conversation back from standing directions keeps the name the owner saw.
 func (s *Service) preserveDirectionTitleLockedCopy(ctx context.Context, cfg Settings, id string, cp *direction) {
 	if cp == nil || cp.Outside != nil {
 		return
@@ -338,107 +333,103 @@ func (s *Service) preserveDirectionTitleLockedCopy(ctx context.Context, cfg Sett
 	if cp.Project != "" {
 		pnames, pok = s.projectNames(ctx, cp.Project)
 	}
-	shown := strings.TrimSpace(nameOf(cp, curTitle, pnames, pok))
-	if shown == "" || shown == curTitle {
-		return
-	}
-	machine := cp.MachineID
-	if machine == "" {
-		machine = s.conversationMachine(ctx, id, cfg.MachineID)
-	}
-	if machine == "" {
-		machine = cfg.MachineID
-	}
-	by := titleByAssistant
-	if cp.Name != "" && cp.NameBy == directionByUser {
-		by = titleByUser
-	}
-	s.titleSet(machine, id, shown, by)
+	convpins.PreserveDirectionTitle(id, curTitle, nameOf(cp, curTitle, pnames, pok), cp.MachineID, cfg.MachineID, cp.Name, cp.NameBy, directionByUser, titleByAssistant,
+		func(cid, fallback string) string { return s.conversationMachine(ctx, cid, fallback) }, s.titleSet)
 }
 
-// handBackDirectionTasks returns the number of open tasks transferred to main when a direction ends.
-// Ending the direction or approving its removal from assistant.leaders authorizes the transfer.
-// Each task moves as it would through agent_transfer (transferTaskLocked). Its new assignment survives restarts,
-// its supervisor-held cards and queued signals follow it, and owner-escalated cards keep their state.
-// Making the same chat a direction again leaves those tasks with main.
-// Pinning and unpinning the chat never trigger a transfer.
-//
-// Its open tasks are the ones whose ledger names id (planned by it, transferred to it, or assigned to it by hand) and
-// that are not closed for good: a failed start still waits on the owner (the To-dos SOP keeps it open). The ledger's
-// supervisor rather than effectiveSupervisor: a pre-#5732 plan that named id is main's only while id leads
-// (legacyLeaderPlanSupervision), and once id does not its signals would go back to it. Not moved: closed tasks, other
-// leads' and main's own, the legacy background supervisor's, the owner's own to-dos (Move to leaves them too), and a
-// task leader's workers, whose ledger names their leader Agent: they stay with it, which reviews them, and what it
-// sends up goes to whoever supervises the task leader's own task, main once that moved (supervisorAboveTask).
-//
-// The target, main, is checked as a Move to's is (transferTarget: main passes; it refuses a lead whose runtime
-// cannot take supervision policy), and delivery keeps digestTarget's runtime boundary as after any transfer. A task
-// that cannot be moved (its ledger or the card checkpoint not writable) is logged and keeps its supervisor, and the
-// direction stays ended. Restoring the direction would leave the other tasks with main despite the restored role.
-// The owner can still move the remaining task with Move to.
+func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
+	return convpins.NewDirectionTodoOps(
+		s.ensureTodosLoaded, s.isLeader,
+		func() []tododir.ClaimCandidate {
+			all := s.treeTodos()
+			owners := s.directionOwners(all)
+			out := make([]tododir.ClaimCandidate, 0, len(all))
+			for _, item := range all {
+				t := item.Todo
+				if isAskTodo(t.ID) || isOutsideDecisionTodo(t.ID) || t.closedForGood() || t.Cancelled() {
+					continue
+				}
+				sup := supervisorOf(t)
+				if _, _, ref := parseLeaderRef(sup); ref {
+					sup = cmp.Or(owners.taskOwner(t), sup)
+				}
+				out = append(out, tododir.NewClaimCandidate(t.ID, t.PartOf, t.Origin, t.ConversationID, t.DirectionID, sup, t.CreatedAt, t.UpdatedAt))
+			}
+			return out
+		},
+		func(id string) []string {
+			var ids []string
+			s.todos.mu.RLock()
+			for _, t := range s.todos.todos {
+				if t != nil && !isAskTodo(t.ID) && !t.closedForGood() && supervisorOf(*t) == "" && t.DirectionID == id {
+					ids = append(ids, t.ID)
+				}
+			}
+			s.todos.mu.RUnlock()
+			return ids
+		},
+		func(tid, dir string) bool {
+			cur, ok := s.todoNow(tid)
+			return ok && !cur.closedForGood() && supervisorOf(cur) == "" && cur.DirectionID == dir
+		},
+		func(ctx context.Context, tid string, edit db.TodoEdit, check func() error) error {
+			_, err := s.editTodoChecked(ctx, tid, edit, false, todoBlockerBindings{}, func(Todo) error { return check() })
+			return err
+		},
+		s.logf,
+	).WithAfterClaim(func(ctx context.Context, dirID string, claimed []string) {
+		cfg, lists := s.settings(ctx), machineSessions{}
+		convpins.SuperviseClaimedDirectionTasks(ctx, dirID, claimed,
+			s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, dirID), dirID),
+			func(tid string) (bool, bool, bool, bool, bool, bool) {
+				cur, ok := s.todoNow(tid)
+				_, rep := s.reporterOf(ctx, cur.Origin)
+				return cur.Supervision != nil, cur.DoneAt != nil, cur.Cancelled(), slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool { return a.active() }), rep, ok
+			},
+			func(ctx context.Context, tid, dir string) (bool, error) {
+				return s.superviseTodoGuarded(ctx, tid, dir, nil, 0, true, "plan")
+			},
+			func(ctx context.Context, tid string) {
+				if updated, ok := s.todoNow(tid); ok && updated.DoneAt == nil {
+					s.watchTurn(ctx, updated, s.taskAgentsIn(ctx, updated, lists))
+				}
+			})
+	})
+}
+
 func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
 	cfg := s.settings(ctx)
-	main := cfg.Main
-	if id == "" || main == "" || id == main || slices.Contains(cfg.Leaders, id) {
-		return 0
-	}
-	if err := s.transferTarget(ctx, cfg, main); err != nil {
-		s.logf("direction %s ended: its open tasks keep it as supervisor: %v", short(id), err)
-		s.clearEndedDirectionLabels(ctx, id)
-		return 0
-	}
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		s.logf("direction %s ended: its open tasks keep it as supervisor, the to-dos could not be read: %v", short(id), err)
-		return 0
-	}
-	open := s.todosWhere(ctx, "*", func(t *Todo) bool {
-		return !t.closedForGood() && t.Supervision != nil && t.Supervision.Supervisor == id
-	})
-	moved := 0
-	for _, t := range open {
-		func() {
+	return convpins.HandBackDirectionTasks(ctx, id, short(id), cfg.Main, cfg.Leaders,
+		func(ctx context.Context, main string) error { return s.transferTarget(ctx, cfg, main) },
+		func(ctx context.Context, dir string) []Todo {
+			return s.todosWhere(ctx, "*", func(t *Todo) bool {
+				return !t.closedForGood() && t.Supervision != nil && t.Supervision.Supervisor == dir
+			})
+		},
+		func(t Todo) string { return t.ID },
+		func(ctx context.Context, tid, main, dir string) (bool, error) {
 			s.supervise.routingMu.Lock()
 			defer s.supervise.routingMu.Unlock()
-			cur, ok := s.todoNow(t.ID)
+			cur, ok := s.todoNow(tid)
 			if !ok || cur.closedForGood() {
-				return // closed meanwhile
+				return false, nil
 			}
-			// Only while id still supervises it: one moved meanwhile stays where it went.
-			if _, blockedBy, err := s.transferTaskLocked(ctx, cur, main, id); err != nil {
-				s.logf("direction %s ended: task %s keeps it as supervisor: %v (Move to moves it)", short(id), t.ID, err)
-			} else if blockedBy == "" {
-				moved++
-			}
-		}()
-	}
-	if moved > 0 {
-		s.logf("direction %s ended: %d open tasks are supervised by the main conversation now", short(id), moved)
-	}
-	s.clearEndedDirectionLabels(ctx, id)
-	return moved
+			_, blockedBy, err := s.transferTaskLocked(ctx, cur, main, dir)
+			return blockedBy == "", err
+		},
+		s.directionTodoOps(),
+	)
 }
 
-func (s *Service) clearEndedDirectionLabels(ctx context.Context, id string) {
-	if s.ensureTodosLoaded(ctx) != nil {
+func (s *Service) backfillPromotedDirectionTodos(ctx context.Context) {
+	leaders, ok := s.directionLeadIDs(ctx)
+	if !ok {
 		return
 	}
-	var ids []string
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t != nil && !isAskTodo(t.ID) && !t.closedForGood() && supervisorOf(*t) == "" && t.DirectionID == id {
-			ids = append(ids, t.ID)
-		}
-	}
-	s.todos.mu.RUnlock()
-	none := ""
-	for _, tid := range ids {
-		if cur, ok := s.todoNow(tid); !ok || cur.closedForGood() || supervisorOf(cur) != "" || cur.DirectionID != id {
-			continue
-		}
-		if _, err := s.editTodo(ctx, tid, db.TodoEdit{DirectionID: &none}); err != nil {
-			s.logf("direction %s ended: to-do %s keeps its label: %v", short(id), tid, err)
-		}
-	}
+	convpins.BackfillPromotedDirectionTodos(ctx, s.settings(ctx).Main, leaders, short, func(ctx context.Context, id string) (time.Time, time.Time, bool) {
+		d, known, loaded := s.directionSnapshot(ctx, id)
+		return d.At, convpins.DerefTime(d.LastEndedAt), loaded && known && d.Outside == nil && d.EndedAt == nil
+	}, s.directionTodoOps())
 }
 
 // routeRoutes are the owner's taps on a direction (docs/protocol/protocol.md "REST (App → hub)").
@@ -454,14 +445,9 @@ func (s *Service) routeRoutes() {
 		if !s.routeOffersLocked(ctx) {
 			return nil, false
 		}
-		list := make([]offerView, 0, len(b.m))
-		for id, o := range b.m {
-			if o.current() {
-				list = append(list, offerView{id, *o})
-			}
-		}
-		slices.SortFunc(list, func(a, b offerView) int { return b.At.Compare(a.At) })
-		return list, true
+		return convpins.OfferList(b.m, (*routeOffer).current,
+			func(id string, o *routeOffer) offerView { return offerView{id, *o} },
+			func(a, b offerView) int { return b.At.Compare(a.At) }), true
 	}, func(ctx context.Context, id string) (bool, error) {
 		o, err := s.takeRouteOffer(ctx, id)
 		return o != nil, err
@@ -530,12 +516,17 @@ func resolveEditableConversation(ctx context.Context, s *Service, value Settings
 }
 
 func (s *Service) editPin(ctx context.Context, command convpins.Command) (receipt assistantwire.ConversationPinReceipt, err error) {
+	var promotedMachine string
+	var promotedLeader bool
 	_, err = s.updateProfile(ctx, func(value *Settings, write settings.ProfileEdit) error {
 		value.PinnedConversations = value.normalizedPins()
-		receipt, err = command.Apply(ctx, write, &value.PinnedConversations, &value.Leaders, value.Main, value.BackgroundSupervisor, s.sameMachine, func(id string) (string, error) {
-			machine, _, _, err := resolveEditableConversation(ctx, s, *value, id, convpins.ErrRole, convpins.ErrMissing)
-			return machine, err
-		})
+		receipt, err = command.ApplyTracked(ctx, write, &value.PinnedConversations, &value.Leaders, value.Main, value.BackgroundSupervisor, s.sameMachine, func(id string) (string, error) {
+			if isRouterSessionRestricted(ctx, s, id) {
+				return "", convpins.ErrRole
+			}
+			promotedMachine, _, _, err = resolveEditableConversation(ctx, s, *value, id, convpins.ErrRole, convpins.ErrMissing)
+			return promotedMachine, err
+		}, &promotedLeader)
 		if err == nil && (receipt.Pinned || command.IsInternal()) && convpins.DropPlacement(&value.AgentConversations, string(receipt.ConversationID)) {
 			receipt.Changed = true
 		}
@@ -543,7 +534,12 @@ func (s *Service) editPin(ctx context.Context, command convpins.Command) (receip
 	}, profileEditOptions{changed: &receipt.Changed})
 	if err == nil {
 		ctx = context.WithoutCancel(ctx)
-		command.Finish(receipt, func(id string) { s.afterDirectionEnd(ctx, id) }, func() { s.publishSnapshot(ctx, false) })
+		command.FinishPin(receipt, promotedLeader, func(id string) {
+			if _, prev, err := s.recordPromotedDirection(ctx, id, promotedMachine, "", ""); err == nil {
+				convpins.FinishPinPromotion(ctx, id, short(id), prev, s.directionTodoOps(), s.directionTreeSoon, s.directionsSoon)
+			}
+		}, func(id string, handBack bool) { s.endDirectionAfter(ctx, id, handBack) },
+			func() { s.settingsChanged(ctx) }, func() { s.publishSnapshot(ctx, false) })
 	}
 	return receipt, err
 }
@@ -584,7 +580,16 @@ func (h directionHandoffHost) ValidateSource(ctx context.Context, oldID string) 
 }
 
 func (h directionHandoffHost) ReadContext(ctx context.Context, machine, oldID string) (string, []prompts.HandoffTurn, error) {
-	raw, err := h.s.prepareMainHandoff(ctx, machine, oldID)
+	s := h.s
+	read, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	params := map[string]any{"session_id": oldID}
+	if s.settings(ctx).MainHandoffSkipsBackground {
+		params["skip_background"] = true // a node from before it ignores the flag and hands over every round
+	}
+	var raw mainHandoff
+	err := s.call(read, machine, DeviceAssistantHandoff, params, &raw)
+	raw = boundLogicalHandoff(raw, true)
 	return raw.Summary, convpins.HandoffTurns(len(raw.Recent), func(i int) (string, string) { return raw.Recent[i].Role, raw.Recent[i].Text }), err
 }
 
@@ -617,7 +622,7 @@ func (h directionHandoffHost) StartReplacement(ctx context.Context, machine, tex
 func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine, newID, newMachine string, now time.Time, archiveOld bool, swap convpins.Swap) (string, string, bool, error) {
 	s := h.s
 	var dirName, project string
-	var nextArchives map[string]*convArchived
+	var filed archive.Edit // none while the old conversation is kept
 	_, err := s.updateProfile(context.WithoutCancel(ctx), func(v *Settings, write settings.ProfileEdit) error {
 		if err := swap.Guard(write); err != nil {
 			return err
@@ -631,14 +636,10 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 		if !archiveOld {
 			return nil
 		}
-		rows, err := convpins.Archives[convArchived](ctx, write, oldMachine, oldID, s.sameMachine)
-		if err != nil && !errors.Is(err, convpins.ErrArchived) {
-			return err
-		}
-		nextArchives = rows
 		convpins.DropPin(&v.PinnedConversations, oldID)
-		nextArchives[oldID] = &convArchived{MachineID: oldMachine, At: now, By: titleByUser}
-		return nil
+		var err error
+		filed, err = s.archive().StageEntry(ctx, write, archive.NewEntry(oldMachine, oldID, now, titleByUser))
+		return err
 	}, profileEditOptions{
 		leaders: func(leaders *[]string, _ settings.ProfileEdit) error { return convpins.Replace(leaders, oldID, newID) },
 		save: func(ctx context.Context, w settings.ProfileEdit, profile storedSettings) error {
@@ -686,24 +687,18 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 			}
 			nextDirs[oldID], nextDirs[newID] = &oldCopy, newDir
 			updates := map[string]any{settings.ProfileKey: profile, directionsKey: nextDirs}
-			if archiveOld {
-				updates[convpins.ArchiveKey] = nextArchives
-			}
-			if err := swap.Save(ctx, w, newID, func(pending convpins.Pending) error {
-				if pending != nil {
-					updates[convpins.DirectionHandoffsKey] = pending
-				}
-				return w.Put(ctx, updates)
+			if err := filed.Save(updates, func(rows map[string]any) error {
+				return swap.Save(ctx, w, newID, func(pending convpins.Pending) error {
+					if pending != nil {
+						rows[convpins.DirectionHandoffsKey] = pending
+					}
+					return w.Put(ctx, rows)
+				})
 			}); err != nil {
 				return err
 			}
-			b.m = nextDirs
+			b.m, b.loaded = nil, false
 			b.seats.Invalidate()
-			if archiveOld {
-				s.archived.mu.Lock()
-				s.archived.m, s.archived.loaded = nextArchives, true
-				s.archived.mu.Unlock()
-			}
 			dirName, project = newDir.Name, newDir.Project
 			return nil
 		},
@@ -715,12 +710,7 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 		s.logf("direction handoff %s -> %s: migrate model pin: %v", short(oldID), short(newID), err)
 	}
 	if archiveOld {
-		recordSessionSeenAt(s, ctx, oldMachine, oldID, time.Time{})
-		_ = s.call(ctx, oldMachine, "assistant.cache_clear", map[string]any{"session_id": oldID}, nil)
-		if database, ok := s.store().(*db.DB); ok {
-			_, _ = database.PauseConversationShares(context.WithoutCancel(ctx), oldMachine, oldID, "conversation_archived")
-		}
-		s.invalidateSpaceCatalog()
+		s.archive().Replaced(ctx, oldMachine, oldID)
 	}
 	return dirName, project, archiveOld, nil
 }

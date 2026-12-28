@@ -34,6 +34,11 @@ func (c *Curator) afterDailyCheckpointed(ctx context.Context, m model.Model, day
 	if dry {
 		return nil
 	}
+	t4a := time.Now()
+	if prog := passProgressOf(ctx); prog != nil {
+		prog.EnterStage(DailyStageS4a)
+	}
+	c.logf("daily %s stage S4a start", day)
 	cp.begin(DailyStageS4a)
 	// With a checkpoint the signals run keeps its side ledger in the checkpoint's staged copy, reset to the day's
 	// baseline on every attempt and promoted over signals.json only after the commit (promoteSignalsSide).
@@ -44,7 +49,10 @@ func (c *Curator) afterDailyCheckpointed(ctx context.Context, m model.Model, day
 	sio := storeIOOf(ctx)
 	so := signals.Options{Hub: c.Hub, Model: m, Tier: tier(c.Config().DailyTier),
 		Lang: c.language(), Loc: c.Loc, Now: c.now, Dir: sideDir, Observe: c.Observe, Run: run.ID, Logf: c.logf, Workers: c.Workers,
-		Unlocked: sio.do}
+		Unlocked: sio.do, Agents: c.Config().AgentFilter()}
+	if src := c.agentSource(); src != nil {
+		so.Items = src.SessionItems()
+	}
 	if cp != nil {
 		// A resumed Stage 4a reads the hub again but keeps only what the first read had (stage4a-frame.json): the
 		// requests are the first ones and are answered from the checkpoint. It runs again whole, also when it had
@@ -95,6 +103,12 @@ func (c *Curator) afterDailyCheckpointed(ctx context.Context, m model.Model, day
 		cp.writeGather(dailyGather{Completed: true, FoldBytes: res.FoldBytes, SegmentBytes: res.SegmentBytes, UserMsgs: res.UserMsgs, Missing: len(res.Missing)})
 	}
 	cp.complete(DailyStageS4a)
+	c.logf("daily %s stage S4a done: elapsed=%.1fs", day, time.Since(t4a).Seconds())
+	t4c := time.Now()
+	if prog := passProgressOf(ctx); prog != nil {
+		prog.EnterStage(DailyStageS4c)
+	}
+	c.logf("daily %s stage S4c start", day)
 	cp.begin(DailyStageS4c)
 	c.readings(ctx, day, sideDir, run)
 	if err := c.compileExits(ctx, m, run); err != nil {
@@ -108,6 +122,7 @@ func (c *Curator) afterDailyCheckpointed(ctx context.Context, m model.Model, day
 		return cerr
 	}
 	cp.complete(DailyStageS4c)
+	c.logf("daily %s stage S4c done: elapsed=%.1fs", day, time.Since(t4c).Seconds())
 	return nil
 }
 

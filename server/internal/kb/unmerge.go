@@ -44,7 +44,8 @@ type UserUpdate struct {
 	// conversation that writes to other people) rather than from the owner or the assistant. It may not ask for a
 	// rewrite now (ErrNotOwner), and a merge or unmerge it makes only marks the projects: their rewrite waits for the
 	// cooldown, as an automatic change's does. Not in the JSON: the caller sets it.
-	NotOwner bool `json:"-"`
+	NotOwner  bool `json:"-"`
+	LocalOnly bool `json:"-"`
 	// SensitiveCategories carries sensitive information categories detected by the caller's policy check (not on the
 	// wire). ApplyUser merges them into the add-only Tagging.SensitiveCategories field (separate from user-editable
 	// Tags), and for items (docs, meetings, events) maintains Sensitive=true and monotonic fail-closed Category.
@@ -68,6 +69,16 @@ type UserUpdate struct {
 
 // ApplyUser is Apply, or Unmerge when u asks for it.
 func (e *Engine) ApplyUser(kind, id string, u UserUpdate) (string, error) {
+	return e.applyUser(kind, id, u, false)
+}
+
+// ApplyUserWithRetain also publishes a receipt for a directly edited archive summary. Only the owner's main-space
+// tool may call it, since the archive writer's grant is for that space.
+func (e *Engine) ApplyUserWithRetain(kind, id string, u UserUpdate) (string, error) {
+	return e.applyUser(kind, id, u, !u.NotOwner)
+}
+
+func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, error) {
 	if len(u.RetireMemory) > 0 {
 		// RetireMemory is a memory.jsonl tombstone operation handled by the kb_update tool before ApplyUser. The HTTP
 		// entity update must not silently drop it; the owner DELETE route follows in a later PR (#33599).
@@ -84,13 +95,27 @@ func (e *Engine) ApplyUser(kind, id string, u UserUpdate) (string, error) {
 	if u.AckTimelineThrough != nil || u.AckTimelineHash != "" {
 		return e.ackStandaloneLocked(kind, id, u)
 	}
+	var saved string
+	var err error
 	if u.OpID != "" {
-		return e.replayUserUpdate(kind, id, u)
+		saved, err = e.replayUserUpdate(kind, id, u)
+	} else {
+		if err := e.pinExistingProject(kind, id, &u); err != nil {
+			return "", err
+		}
+		saved, err = e.applyUserLocked(kind, id, u)
 	}
-	if err := e.pinExistingProject(kind, id, &u); err != nil {
-		return "", err
+	if err == nil && retain && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
+		if err := e.Store.publishSummary(kind, saved, u.Summary); err != nil {
+			return saved, fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, saved, err)
+		}
 	}
-	return e.applyUserLocked(kind, id, u)
+	if err == nil && retain && kind == KindProject && u.Log != "" && !u.Unmerge && u.MergeInto == "" {
+		if err := e.Store.publishProjectLog(saved, u); err != nil {
+			return saved, fmt.Errorf("saved project log but its durable memory event failed: %w", err)
+		}
+	}
+	return saved, err
 }
 
 // Check a new update under applyMu. A replay already has a durable target
@@ -346,9 +371,10 @@ func (m *ProjectMerge) joined() []*[]string {
 	return []*[]string{&m.People, &m.Chats, &m.Items, &m.Dirs, &m.Keywords, &m.Moments, &m.Moved}
 }
 
-// unmergeLogs takes drop's lines out of keep's timeline, where mergeLogs put them. A line both had before the merge
-// (same minute, source and text) goes too; drop's timeline keeps it. A line one of others (projects still merged into
-// keep) has too stays.
+// unmergeLogs takes drop's lines out of keep's active log.md, where mergeLogs put them. Historical archive shards
+// under keep/logs/*.md stay untouched so shard entries are neither duplicated into log.md nor lost on unmerge.
+// A line both had in active log.md before the merge (same minute, source and text) goes too; drop's timeline keeps it.
+// A line one of others (projects still merged into keep) has too stays.
 func (e *Engine) unmergeLogs(keepSlug, dropSlug string, others []string) error {
 	theirs := map[string]bool{}
 	for _, l := range e.Store.projectLog(dropSlug, math.MaxInt) {
@@ -362,7 +388,7 @@ func (e *Engine) unmergeLogs(keepSlug, dropSlug string, others []string) error {
 	if len(theirs) == 0 {
 		return nil
 	}
-	lines := e.Store.projectLog(keepSlug, math.MaxInt)
+	lines := e.Store.projectActiveLog(keepSlug)
 	kept := slices.DeleteFunc(slices.Clone(lines), func(l string) bool { return theirs[l] })
 	if len(kept) == len(lines) {
 		return nil

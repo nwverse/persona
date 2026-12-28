@@ -8,11 +8,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// CheckClaudePluginImpl asks the injected plugin manager for status and, when fixing
+// CheckClaudePlugin asks the injected plugin manager for status and, when fixing
 // and the plugin is not current, installs it. The node root supplies the manager
 // and the resident keeper snapshot; this function owns the state classification
 // and report shape.
-func CheckClaudePluginImpl(ctx context.Context, lang i18n.Lang, fix bool,
+func CheckClaudePlugin(ctx context.Context, lang i18n.Lang, fix bool,
 	do func(context.Context, claudeplugin.Op) (proto.ClaudePlugin, error)) (Check, bool, bool) {
 	st, err := do(ctx, claudeplugin.OpStatus)
 	if err == nil && st.State == proto.ClaudePluginClaudeMissing {

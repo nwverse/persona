@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
@@ -13,23 +14,13 @@ import (
 var (
 	errNativeQuestionUnavailable  = codexq.ErrUnavailable
 	errCodexTerminalReview        = codexq.ErrTerminalReview
-	errCodexTerminalOnly          = codexq.ErrTerminalOnly
 	errCodexAnswerQueued          = codexq.ErrQueued
 	errCodexAnswerUnconfirmed     = codexq.ErrUnconfirmed
 	errInvalidCodexQuestionAnswer = codexq.ErrInvalidAnswer
 )
 
 func (s *Service) persistNativeIntent(ctx context.Context, ix proto.Interaction, intent *db.CodexQuestionIntent) error {
-	st, ok := s.store().(codexq.IntentStore)
-	if !ok {
-		return errNoTable
-	}
-	return codexq.PersistIntent(ctx, historyTimeout, st, ix, intent)
-}
-
-type nativeQuestionOutcome struct {
-	p *pending
-	codexq.Outcome
+	return codexq.PersistIntent(ctx, historyTimeout, s.store(), errNoTable, ix, intent)
 }
 
 func (p *pending) interruptAuthorized() bool {
@@ -52,26 +43,24 @@ type codexCard struct {
 
 func (s *Service) deliverCodexAnswer(ctx context.Context, p *pending, r proto.Resolution, by string) {
 	ix := p.ix
-	codexq.Deliver(ctx, ix, r, by, codexAnswerTimeout, p.answerInterrupt, p.answerRecheck, codexCard{s, p, ix, ix.MachineID})
+	codexq.Deliver(ctx, ix, r, by, codexAnswerTimeout, p.answerInterrupt, p.answerRecheck, p.answerSlot, codexCard{s, p, ix, ix.MachineID})
 }
 
-func (c codexCard) IsCurrent() bool {
-	c.s.fleet.mu.Lock()
-	defer c.s.fleet.mu.Unlock()
-	return c.s.fleet.interactions[c.ix.ID] == c.p
-}
+func (c codexCard) IsCurrent() bool { return c.s.fleet.isCurrentCard(c.p) }
 
-func (c codexCard) Show() { c.s.showCodexAnswer(c.p) }
+func (c codexCard) Show()   { c.s.showCodexAnswer(c.p) }
+func (c codexCard) Rested() { c.s.endDepartedCodexQuestions(c.machine) } // a session that ended during the attempt
 
 func (c codexCard) CallNode(ctx context.Context, params map[string]any) error {
 	return c.s.nodeCall(ctx, c.machine, "codex.answer", params, nil)
 }
 
 func (c codexCard) SetWait(reason string) bool {
-	c.s.fleet.mu.Lock()
-	defer c.s.fleet.mu.Unlock()
-	changed := c.p.answerWaitReason != reason
-	c.p.answerWaitReason = reason
+	var changed bool
+	c.s.fleet.withLock(func() {
+		changed = c.p.answerWaitReason != reason
+		c.p.answerWaitReason = reason
+	})
 	return changed
 }
 
@@ -79,17 +68,11 @@ func (c codexCard) LogWait(reason string) {
 	c.s.logf("Codex answer waiting session=%s card=%s reason=%s", c.ix.SessionID, c.ix.ID, reason)
 }
 
-func (c codexCard) MarkGone() {
-	c.s.fleet.mu.Lock()
-	if c.s.fleet.interactions[c.ix.ID] == c.p {
-		c.p.answerDelivery = c.p.answerDelivery.AfterAttempt(proto.AnswerUnconfirmed)
-	}
-	c.s.fleet.mu.Unlock()
-}
-
 func (c codexCard) MarkFailure(ctx context.Context, code string) {
-	c.s.fleet.mu.Lock()
-	if c.s.fleet.interactions[c.ix.ID] == c.p {
+	c.s.fleet.withLock(func() {
+		if !c.s.fleet.isCurrentCardLocked(c.p) {
+			return
+		}
 		if c.p.answerIntent != nil && (code == screen.InputDraft || code == screen.DialogOpen) {
 			if err := c.s.persistNativeIntent(ctx, c.ix, nil); err == nil {
 				c.p.answerIntent = nil
@@ -98,8 +81,7 @@ func (c codexCard) MarkFailure(ctx context.Context, code string) {
 			}
 		}
 		c.p.answerDelivery = c.p.answerDelivery.AfterAttempt(code)
-	}
-	c.s.fleet.mu.Unlock()
+	})
 }
 
 func (c codexCard) Finish(res proto.Resolution, who, failure string) {
@@ -107,96 +89,98 @@ func (c codexCard) Finish(res proto.Resolution, who, failure string) {
 }
 
 func (s *Service) showCodexAnswer(p *pending) {
-	s.fleet.mu.Lock()
-	ix := p.displayInteraction()
-	current := s.fleet.interactions[ix.ID] == p
-	s.fleet.mu.Unlock()
-	if current {
+	if ix, ok := s.fleet.cardDisplayIfCurrent(p); ok {
 		s.show(ix)
 	}
 }
 
-func (s *Service) recordCodexEndLocked(ix proto.Interaction, at time.Time) {
-	s.fleet.codexAnswered, s.fleet.codexEnded = codexq.RecordMapEnd(s.fleet.codexAnswered, s.fleet.codexEnded, ix, at)
-}
-
 // skipNativeCodexQuestionLocked retires the card on Persona. An async question is a message that Codex already
 // acknowledged, and its reply transports accept only actual user input. Serialize the durable write with rollout
-// reconciliation, so a scan cannot republish the same call while the owner is skipping it.
+// reconciliation, so a scan cannot republish the same call; a queued answer goes too, unless it is at the node now.
 func (s *Service) skipNativeCodexQuestionLocked(ctx context.Context, p *pending, r proto.Resolution, by string) ([]*pending, error) {
 	st := s.fleetStore()
 	if st == nil {
 		return nil, errNoTable
 	}
-	if err := codexq.PersistSkip(ctx, st, p.ix, r, by, historyTimeout); err != nil {
+	var same []*pending
+	var slots []chan struct{}
+	for _, open := range s.fleet.interactions {
+		if open.codex && open.ix.IsNativeCodexQuestion() && codexq.SameNativeCall(open.ix, p.ix) {
+			same, slots = append(same, open), append(slots, open.answerSlot)
+		}
+	}
+	if err := codexq.PersistSkip(ctx, st, p.ix, r, by, historyTimeout, slots...); err != nil {
 		return nil, err
 	}
 	now := time.Now()
-	var olderCards []*pending
-	for id, open := range s.fleet.interactions {
-		if !open.codex || !open.ix.IsNativeCodexQuestion() || !codexq.SameNativeCall(open.ix, p.ix) {
-			continue
-		}
-		open.stopReminderLocked()
-		delete(s.fleet.interactions, id)
-		s.recordCodexEndLocked(open.ix, now)
-		if open != p {
-			olderCards = append(olderCards, open)
-		}
+	for _, open := range same {
+		s.fleet.removeCardLocked(open)
+		s.fleet.recordCodexEndLocked(open.ix, now)
+		codexq.DropQueuedAnswer(&open.answerIntent, &open.answerDelivery, &open.answerWaitReason, open.answerRecheck)
 	}
-	return olderCards, nil
+	return slices.DeleteFunc(same, func(open *pending) bool { return open == p }), nil
 }
 
 func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure string) {
 	ix := p.ix
 	if ix.IsNativeCodexQuestion() && failure == "" {
 		told := redacted(ix, r)
-		s.settleNativeQuestion(nativeQuestionOutcome{p: p, Outcome: codexq.Settled(endStatus(r), by, &told)})
+		s.settleNativeQuestion(p, codexq.Settled(endStatus(r), by, &told))
 		return
 	}
-	s.fleet.mu.Lock()
-	if s.fleet.interactions[ix.ID] != p {
-		s.fleet.mu.Unlock()
+	var status string
+	var kept *proto.Resolution
+	var ok bool
+	s.fleet.withLock(func() {
+		if !s.fleet.isCurrentCardLocked(p) {
+			return
+		}
+		s.fleet.removeCardLocked(p)
+		p.answerDelivery = p.answerDelivery.AfterAttempt(failure)
+		status, kept = codexq.FinishState(failure, func() string { return endStatus(r) }, func() proto.Resolution { return redacted(ix, r) })
+		if kept != nil {
+			s.fleet.recordCodexEndLocked(ix, time.Now())
+			p.answeredBy, p.answeredReason, p.answeredWith = r.AnsweredBy, r.Reason, r.Answers
+		}
+		ok = true
+	})
+	if !ok {
 		return
 	}
-	delete(s.fleet.interactions, ix.ID)
-	p.answerDelivery = p.answerDelivery.AfterAttempt(failure)
-	status, kept := codexq.FinishState(failure, func() string { return endStatus(r) }, func() proto.Resolution { return redacted(ix, r) })
-	if kept != nil {
-		s.recordCodexEndLocked(ix, time.Now())
-		p.answeredBy, p.answeredReason, p.answeredWith = r.AnsweredBy, r.Reason, r.Answers
-	}
-	s.fleet.mu.Unlock()
 	if err := s.recordEndOccurrenceStrictBy(ix, status, by, kept); err != nil {
 		s.logf("record Codex answer delivery: %v", err)
 	}
 	s.notifyCodexSettled(p, ix, status, by, kept)
 }
 
-func (s *Service) settleNativeQuestion(out nativeQuestionOutcome) {
-	p, ix := out.p, out.p.ix
-	s.fleet.mu.Lock()
-	if s.fleet.interactions[ix.ID] != p || out.TurnAborted() && p.interruptAuthorized() {
-		s.fleet.mu.Unlock()
-		return
+func (s *Service) settleNativeQuestion(p *pending, out codexq.Outcome) {
+	ix := p.ix
+	switch taken := s.fleet.takeCardIf(p, func(*pending) bool { return s.endNativeLocked(p, out) }); {
+	case taken == nil:
+	case out.Status() == "resolved":
+		s.notifyCodexSettled(p, ix, out.Status(), out.By(), out.Resolution())
+	default:
+		s.finished(p)
 	}
-	if err := s.recordEndOccurrenceStrictBy(ix, out.Status(), out.By(), out.Resolution()); err != nil {
-		s.fleet.mu.Unlock()
+}
+
+// endNativeLocked saves out as the end of p's occurrence and reports whether it did; the caller holds the fleet lock and then takes the card out. A SessionOver outcome is not saved while an answer is at the node.
+func (s *Service) endNativeLocked(p *pending, out codexq.Outcome) bool {
+	release, free := out.Hold(p.answerSlot)
+	defer release()
+	if !free || !s.fleet.isCurrentCardLocked(p) || out.TurnAborted() && p.interruptAuthorized() {
+		return false
+	}
+	if err := s.recordEndOccurrenceStrictBy(p.ix, out.Status(), out.By(), out.Resolution()); err != nil {
 		s.logf("persist native question receipt: %v", err)
-		return
+		return false
 	}
-	delete(s.fleet.interactions, ix.ID)
-	s.recordCodexEndLocked(ix, time.Now())
-	p.answerDelivery = p.answerDelivery.AfterAttempt("")
+	s.fleet.recordCodexEndLocked(p.ix, time.Now())
+	out.Close(&p.answerIntent, &p.answerDelivery, &p.answerWaitReason, p.answerRecheck)
 	if res := out.Resolution(); res != nil {
 		p.answeredBy, p.answeredReason, p.answeredWith = res.AnsweredBy, res.Reason, res.Answers
 	}
-	s.fleet.mu.Unlock()
-	if out.Status() == "resolved" {
-		s.notifyCodexSettled(p, ix, out.Status(), out.By(), out.Resolution())
-		return
-	}
-	s.finished(p)
+	return true
 }
 
 func (s *Service) notifyCodexSettled(p *pending, ix proto.Interaction, status, by string, res *proto.Resolution) {
@@ -206,7 +190,7 @@ func (s *Service) notifyCodexSettled(p *pending, ix proto.Interaction, status, b
 	s.finished(p)
 	// Only the winning settlement owns the receipt. A native inventory update
 	// may settle the card on the bus reader, so never wait for a node call here.
-	if status == "resolved" && by == db.EndedByAssistant && res != nil && res.AnsweredBy == proto.AnsweredByAssistant && res.ReceiptMessage != "" {
+	if status == "resolved" && by == db.EndedByAssistant && !(ix.Kind == proto.IxPermission && res != nil && res.Allow != nil && *res.Allow) && res != nil && res.AnsweredBy == proto.AnsweredByAssistant && res.ReceiptMessage != "" {
 		go s.deliverAttribution(context.Background(), ix, res.ReceiptMessage, nil)
 	}
 	if res != nil {

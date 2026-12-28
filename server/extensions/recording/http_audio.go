@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/recording/audioport"
 	"github.com/nwverse/persona/server/extensions/recording/capturelive"
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
+	"github.com/nwverse/persona/server/extensions/recording/kbport"
 )
 
 const (
@@ -41,6 +43,9 @@ func (a *recordingAPI) registerAudioRoutes() {
 }
 
 func (a *recordingAPI) handleDayAudioComplete(w http.ResponseWriter, r *http.Request) {
+	if !requireFullCaller(w, r) {
+		return
+	}
 	result, err := a.app.kb.DayAudioSeal(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeDayAudioError(w, err)
@@ -88,6 +93,8 @@ func writeDayAudioError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusGone, "expired", "recording has expired")
 	case "kb_read_only":
 		writeAPIError(w, http.StatusForbidden, "kb_read_only", "knowledge base is read-only")
+	case "kb_disabled":
+		writeAPIError(w, http.StatusServiceUnavailable, "kb_disabled", "the knowledge base is off")
 	default:
 		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "day-audio state is unavailable")
 	}
@@ -302,6 +309,16 @@ func gapsInAudioSpans(held [][2]float64, from, to float64) [][2]float64 {
 	return out
 }
 
+// transcriptionGaps is the audio of a recording that ends at end (0: with its
+// last audio) the hub does not hold, given the spans it does; never nil.
+func transcriptionGaps(spans [][2]int64, end float64) [][2]float64 {
+	held := spansToSeconds(spans)
+	if gaps := gapsInAudioSpans(held, 0, audioGapsTo(held, end)); gaps != nil {
+		return gaps
+	}
+	return [][2]float64{}
+}
+
 func audioGapsTo(held [][2]float64, end float64) float64 {
 	if end > 0 {
 		if math.IsInf(end, 0) || end >= float64(maxAudioSeconds) {
@@ -326,6 +343,9 @@ func audioAt(v string) (float64, bool) {
 // ---- PUT /{id}/audio ----
 
 func (a *recordingAPI) handleAudioPut(w http.ResponseWriter, r *http.Request) {
+	if !requireFullCaller(w, r) {
+		return
+	}
 	if a.app.audio == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "audio storage is unavailable")
 		return
@@ -335,6 +355,9 @@ func (a *recordingAPI) handleAudioPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	// The final pass starts under the same lock: audio answered 200 is in it.
+	unlock := a.app.lockPhoneID(id)
+	defer unlock()
 	state, err := a.readAudioRecord(r.Context(), id)
 	if err != nil {
 		writeMeetingRouteError(w, err)
@@ -384,15 +407,11 @@ func (a *recordingAPI) handleAudioPut(w http.ResponseWriter, r *http.Request) {
 		writeAudioPutError(w, err)
 		return
 	}
-	held := spansToSeconds(st.Spans())
 	end := 0.0
 	if state.transcription != nil {
 		end = state.transcription.End
 	}
-	gaps := gapsInAudioSpans(held, 0, audioGapsTo(held, end))
-	if gaps == nil {
-		gaps = [][2]float64{}
-	}
+	gaps := transcriptionGaps(st.Spans(), end)
 	// Keep meeting.json's transcription gaps current (best effort, as legacy
 	// refreshGaps computes them even if the meeting write fails).
 	if writer, ok := a.app.docs.(audioTranscriptionWriter); ok && writer != nil {
@@ -569,7 +588,11 @@ func (p *phoneAudioSocket) closeWith(status websocket.StatusCode) {
 		p.writeMu.Lock()
 		p.closed = true
 		p.writeMu.Unlock()
-		_ = p.conn.Close(status, "")
+		if p.ctx.Err() != nil { // dropped: nobody is waited for
+			_ = p.conn.CloseNow()
+		} else {
+			_ = p.conn.Close(status, "")
+		}
 		p.cancel()
 	})
 }
@@ -639,7 +662,7 @@ func audioStateRefusalCode(state *audioRecordState, err error, stoppedFirst bool
 			return "recording_deleted"
 		case errors.Is(err, docwriter.ErrNotFound):
 			return "recording_not_found"
-		case errors.Is(err, docwriter.ErrReadOnly), strings.Contains(strings.ToLower(err.Error()), "read-only"):
+		case errors.Is(err, docwriter.ErrReadOnly), kbport.AsError(err) != nil && kbport.AsError(err).Code() == kbport.CodeReadOnly:
 			return "kb_read_only"
 		}
 		return "hub_failed"
@@ -665,7 +688,8 @@ func audioStateRefusalCode(state *audioRecordState, err error, stoppedFirst bool
 
 // stopPhoneAudio closes the recording's current phone audio socket for a hub
 // stop and waits (through the per-recording guard) until any in-flight PCM
-// write finished, so no frame or live feed starts after stop returns.
+// write finished, so no frame or live feed starts after stop returns. A
+// meeting bot's feed is told the same, so the bot leaves.
 func (app *runtimeApp) stopPhoneAudio(id, code string) {
 	unlock := app.lockPhoneID(id)
 	app.phoneMu.Lock()
@@ -681,9 +705,34 @@ func (app *runtimeApp) stopPhoneAudio(id, code string) {
 		}
 	}
 	unlock()
+	if app.capture != nil {
+		app.capture.EndFeeds(id, code)
+		go func() {
+			_ = app.capture.CloseLiveTranscription(context.Background(), id)
+		}()
+	}
 	if p != nil {
 		go p.fail(code)
 	}
+}
+
+// dropPhones ends the phones' sockets as a dropped link does: a phone connects again by itself and sends on from the end
+// of the stored audio. When it returns, the frame each was storing is stored and heard, and none is taken any more. A
+// phone that does not read holds up nothing: what is being written to it is given up.
+func (app *runtimeApp) dropPhones() {
+	app.phoneMu.Lock()
+	phones := maps.Clone(app.phones)
+	app.phoneMu.Unlock()
+	var stored sync.WaitGroup
+	for id, p := range phones {
+		p.cancel()
+		go p.closeNow()
+		stored.Go(func() {
+			defer app.lockPhoneID(id)()
+			p.markStopped("hub_failed")
+		})
+	}
+	stored.Wait()
 }
 
 // checkPhoneStopped re-reads the recording after a kb.changed event and stops
@@ -718,6 +767,9 @@ func (app *runtimeApp) checkPhoneStopped(ctx context.Context, id string) {
 }
 
 func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request) {
+	if !requireFullCaller(w, r) {
+		return
+	}
 	if a.app.audio == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "kb_unavailable", "audio storage is unavailable")
 		return
@@ -814,6 +866,9 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 		if writer, ok := a.app.docs.(audioTranscriptionWriter); ok && writer != nil {
 			_ = writer.MergeTranscriptionTimeline(ctx, id, &tl)
 		}
+		if a.app.capture != nil {
+			a.app.capture.TimelineTold(ctx, id, tl, false)
+		}
 	}
 	if state.transcription != nil && state.transcription.Problem != "" {
 		_ = p.writeJSON(map[string]any{"type": "problem", "code": state.transcription.Problem})
@@ -873,13 +928,6 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 	}()
 
 	pos := fromSamples
-	var openFrom *float64
-	openText := ""
-	mergeTimeline := func(tl *docwriter.MeetingTimeline) {
-		if writer, ok := a.app.docs.(audioTranscriptionWriter); ok && writer != nil {
-			_ = writer.MergeTranscriptionTimeline(ctx, id, tl)
-		}
-	}
 	for {
 		typ, raw, err := conn.Read(ctx)
 		if err != nil {
@@ -920,6 +968,7 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 				p.fail(audioSocketWriteErrorCode(err))
 				return
 			}
+			from := pos
 			pos += int64(len(raw) / 2)
 			// Ack the durably confirmed end: the end of the held span that
 			// contains the written sample, else the confirmed high-water.
@@ -937,15 +986,10 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 				if latest.transcription != nil {
 					end = latest.transcription.End
 				}
-				heldNow := spansToSeconds(synced.Spans())
-				gapsNow := gapsInAudioSpans(heldNow, 0, audioGapsTo(heldNow, end))
-				if gapsNow == nil {
-					gapsNow = [][2]float64{}
-				}
-				_ = writer.SetTranscriptionGaps(ctx, id, gapsNow)
+				_ = writer.SetTranscriptionGaps(ctx, id, transcriptionGaps(synced.Spans(), end))
 			}
 			if a.app.capture != nil {
-				a.app.capture.IngestPhoneAudio(ctx, id, raw)
+				a.app.capture.IngestPhoneAudio(ctx, id, from, raw)
 			}
 			unlock()
 			if err := p.writeJSON(map[string]any{"type": "ack", "at": sampleToSeconds(ackSamples)}); err != nil {
@@ -978,31 +1022,15 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 			}
 			pos = seekAudioSample(at)
 		case "role":
-			if hasAt {
-				mergeTimeline(&docwriter.MeetingTimeline{Roles: []docwriter.TimelineRole{{At: at, Attendance: f.Attendance}}})
+			if writer, ok := a.app.docs.(audioTranscriptionWriter); hasAt && ok && writer != nil {
+				_ = writer.MergeTranscriptionTimeline(ctx, id, &docwriter.MeetingTimeline{Roles: []docwriter.TimelineRole{{At: at, Attendance: f.Attendance}}})
+			}
+			if f.Attendance == "off" && a.app.capture != nil {
+				a.app.capture.ClearInterim(id)
 			}
 		case "speaking":
-			if hasAt && f.On != nil {
-				if *f.On {
-					if openFrom != nil && at > *openFrom+1.0/audioRate {
-						mergeTimeline(&docwriter.MeetingTimeline{Speaking: []docwriter.SpokenSpan{{Start: *openFrom, End: at, Text: openText}}})
-						openFrom = nil
-					}
-					if openFrom == nil {
-						openFrom = &at
-						openText = f.Text
-						if a.app.capture != nil {
-							a.app.capture.ClearInterim(id)
-						}
-					}
-				} else if openFrom != nil {
-					if f.Text != "" {
-						openText = f.Text
-					}
-					mergeTimeline(&docwriter.MeetingTimeline{Speaking: []docwriter.SpokenSpan{{Start: *openFrom, End: max(at, *openFrom), Text: openText}}})
-					openFrom = nil
-					openText = ""
-				}
+			if hasAt && f.On != nil && a.app.capture != nil {
+				a.app.capture.Speaking(ctx, id, p, *f.On, at, f.Text)
 			}
 		case "end":
 			if !hasAt {
@@ -1016,6 +1044,10 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 				return
 			}
 			_ = p.writeJSON(map[string]any{"type": "ack", "at": at})
+			if a.app.capture != nil {
+				_ = a.app.capture.CloseLiveTranscription(context.WithoutCancel(ctx), id)
+			}
+			a.detachPhone(id, p) // nothing more comes: the final pass need not wait for the close
 			a.app.kickFinal(ctx, id)
 			p.closeWith(websocket.StatusNormalClosure)
 			return
@@ -1045,7 +1077,16 @@ func (a *recordingAPI) attachPhone(id string, p *phoneAudioSocket) {
 	}
 }
 
+func (app *runtimeApp) hasAttachedPhone(id string) bool {
+	app.phoneMu.Lock()
+	defer app.phoneMu.Unlock()
+	return app.phones[id] != nil
+}
+
 func (a *recordingAPI) detachPhone(id string, p *phoneAudioSocket) {
+	if a.app.capture != nil {
+		a.app.capture.SpeakerGone(id, p)
+	}
 	a.app.phoneMu.Lock()
 	if a.app.phones[id] == p {
 		delete(a.app.phones, id)

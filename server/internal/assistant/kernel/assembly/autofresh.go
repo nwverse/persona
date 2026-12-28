@@ -43,6 +43,25 @@ type autoFreshPorts struct {
 
 // NewAutoFresh constructs the idle rotation on the root's narrow ports.
 func NewAutoFresh(base platform.Base, p AutoFreshPorts) *autofresh.Component {
+	requirePorts("NewAutoFresh",
+		portCheck{"Base", base != nil},
+		portCheck{"ConversationSwitchBusy", p.ConversationSwitchBusy != nil},
+		portCheck{"Convswitch", p.Convswitch != nil},
+		portCheck{"HasPendingMainInteraction", p.HasPendingMainInteraction != nil},
+		portCheck{"HistoryTimeout", p.HistoryTimeout != nil},
+		portCheck{"IsGuest", p.IsGuest != nil},
+		portCheck{"IsStopping", p.IsStopping != nil},
+		portCheck{"LogicalHistory", p.LogicalHistory != nil},
+		portCheck{"MainAutoCompact", p.MainAutoCompact != nil},
+		portCheck{"MeetingTurnNow", p.MeetingTurnNow != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"Policy", p.Policy != nil},
+		portCheck{"QueuedFor", p.QueuedFor != nil},
+		portCheck{"Roles", p.Roles != nil},
+		portCheck{"Rotates", p.Rotates != nil},
+		portCheck{"SegmentsEnabled", p.SegmentsEnabled != nil},
+		portCheck{"TargetMachine", p.TargetMachine != nil},
+	)
 	return autofresh.New(autoFreshHost{Base: base, autoFreshPorts: p})
 }
 

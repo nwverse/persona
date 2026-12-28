@@ -2,59 +2,22 @@ package node
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	machineops "github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sysmon"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Machine health (#20496, docs/server/machines.md "Health problems"): what keeps this computer from running Agents, a
-// disk nearly full, the user's processes or the node's open files near their limit (sysmon.Health). The cache and
-// refresh engine live in machineops (health.go); this shell keeps the Node fields and the coded start refusal.
+// Machine health (#20496, docs/server/machines.md "Health problems"): the cache and
+// refresh engine live in machineops (health.go); this shell keeps the Node field alias
+// and the coded start refusal.
 
-// healthEvery is the cache TTL; the canonical value lives with the engine.
-const healthEvery = machineops.HealthEvery
-
-// machineHealth is the node-visible alias for the engine's monitor, so the
-// white-box suite keeps its read/readDisk injection fields.
 type machineHealth = machineops.HealthMonitor
-
-// healthChanges/healthLine are the pure health-log rendering in node/netdiag; the lowercase wrappers keep the root
-// refresh loop and its tests on the old entry points.
-func healthChanges(before, after []proto.MachineProblem) []string {
-	return machineops.HealthChanges(before, after)
-}
-
-func healthLine(p proto.MachineProblem) string { return machineops.HealthLine(p) }
-
-// machineProblems is the health for the sample taken at now: read again when older than healthEvery.
-func (n *Node) machineProblems(now time.Time) []proto.MachineProblem {
-	return n.health.Problems(now, n.home, n.dir, n.logf)
-}
-
-// machineDisks are the writable disks the latest health read saw, with their free space: they go out with the sample
-// for the hub's free-disk line, and cost no read of their own.
-func (n *Node) machineDisks() []proto.DiskSpace {
-	return n.health.Disks()
-}
-
-// refreshHealth reads the health now, keeps it for the samples, and logs what appeared, changed or went away.
-func (n *Node) refreshHealth(now time.Time) []proto.MachineProblem {
-	return n.health.Refresh(now, n.home, n.dir, n.logf)
-}
-
-// healthPaths are the directories whose disks matter.
-func (n *Node) healthPaths() []sysmon.HealthPath {
-	return n.health.Paths(n.home, n.dir)
-}
-
-// noteWorkspace puts dir first among the directories whose disk is checked.
-func (n *Node) noteWorkspace(dir string) {
-	n.health.NoteWorkspace(dir)
-}
 
 // startHealthRefusal is the refusal of an Agent start in cwd that a critical problem would break; nil when none would.
 func (n *Node) startHealthRefusal(ctx context.Context, cwd string) error {
@@ -63,4 +26,42 @@ func (n *Node) startHealthRefusal(ctx context.Context, cwd string) error {
 		return nil
 	}
 	return refusal(proto.MachineUnhealthy, apierr.MachineProblemText(i18n.From(ctx), *blocking), apierr.MachineProblemData(*blocking))
+}
+
+// machineProcsOps is the node-side injection seam for process inspection and
+// signaling. RPC tests substitute deterministic functions; the guardrail engine
+// itself lives in machineops (process_kill.go).
+type machineProcsOps struct {
+	inspect    func(context.Context, int) (proto.MachineProcess, bool, string, error)
+	sendSignal func(int, string) error
+}
+
+func init() {
+	nodeRPC(proto.MethodMachineProcessKill, (*Node).machineProcessKill)
+}
+
+// machineProcessKill handles machine.process.kill with strict ownership and
+// Persona self-protection guardrails.
+func (n *Node) machineProcessKill(ctx context.Context, params json.RawMessage) (any, error) {
+	var p proto.MachineProcessKillParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, errors.New("bad machine.process.kill params")
+	}
+	deps := machineops.NewProcessKillDeps()
+	if ops := n.machineProcs; ops != nil {
+		deps = machineops.NewProcessKillDepsWith(ops.inspect, ops.sendSignal)
+	}
+	return machineops.KillProcess(ctx, p, deps)
+}
+
+// machine.storage.cleanup is the RPC entry point for the selective cleanup engine. The
+// validation, target scanning, command orchestration and accounting live in
+// machineops (storage_cleanup.go); this shell only decodes params and supplies the
+// node's real operating-system dependencies.
+func (n *Node) machineStorageCleanup(ctx context.Context, params json.RawMessage) (any, error) {
+	var p proto.StorageCleanupParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &rpc.Error{Code: machineops.StorageCodeBadRequest, Message: err.Error()}
+	}
+	return machineops.RunStorageCleanup(ctx, machineops.NewCleanupDeps(n.home, n.dir, n.logger), p)
 }

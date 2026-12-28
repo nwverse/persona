@@ -1273,7 +1273,7 @@ export struct AssistantPlanOutline {
             .layoutWeight(1)
         }
         .width('100%')
-        .padding({ left: 34, right: 12, top: 4, bottom: 4 })
+        .padding({ left: 42, right: Tokens.page, top: 4, bottom: 4 })
         .accessibilityGroup(true)
         .id('action-tray.original.' + entry.id)
       }

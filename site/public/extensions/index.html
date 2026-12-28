@@ -20,14 +20,17 @@
 <link rel="icon" href="/favicon.png" media="(prefers-color-scheme: light)">
 <link rel="icon" href="/favicon-dark.png" media="(prefers-color-scheme: dark)">
 <link rel="apple-touch-icon" href="/img/apple-touch-icon.png">
-<link rel="preload" href="/fonts/persona-serif.woff" as="font" type="font/woff" crossorigin>
+<link rel="preload" href="/fonts/persona-serif.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/extensions/catalog.json" as="fetch" crossorigin="anonymous">
 <script>document.documentElement.classList.add('js')</script>
 <style>
-@font-face{font-family:"Persona Serif";src:url(/fonts/persona-serif.woff) format("woff");font-weight:700;font-display:swap}
+@font-face{font-family:"Persona Serif";src:url(/fonts/persona-serif.woff2) format("woff2");font-weight:700;font-display:swap}
 @font-face{font-family:"JetBrains Mono";src:url(/fonts/jetbrains-mono-latin-400-normal.woff2) format("woff2");font-weight:400;font-display:swap}
 @font-face{font-family:"JetBrains Mono";src:url(/fonts/jetbrains-mono-latin-600-normal.woff2) format("woff2");font-weight:600;font-display:swap}
 @font-face{font-family:"Unbounded";src:url(/fonts/unbounded-latin-800-normal.woff2) format("woff2");font-weight:800;font-display:swap}
+@font-face{font-family:"Persona Serif Fallback";src:local("Noto Serif CJK SC Bold"),local("Source Han Serif SC Bold"),local("Songti SC Bold");font-weight:700;size-adjust:100%;ascent-override:115.1%;descent-override:28.6%;line-gap-override:0%}
+@font-face{font-family:"JetBrains Mono Fallback";src:local("Courier New"),local("Liberation Mono"),local("DejaVu Sans Mono");font-weight:400 600;size-adjust:100%;ascent-override:102%;descent-override:30%;line-gap-override:0%}
+@font-face{font-family:"Unbounded Fallback";src:local("Helvetica Bold"),local("Arial Bold"),local("Liberation Sans Bold");font-weight:800;size-adjust:134.6%;ascent-override:73.92%;descent-override:18.2%;line-gap-override:0%}
 
 /* The home page's palette and type (site/public/index.html), with a night variant below for the dark scheme. */
 :root{
@@ -58,10 +61,10 @@
   --sheet-shadow:0 40px 80px -30px rgba(23,22,29,.55);
   --backdrop:rgba(23,22,29,.42);
 
-  --serif:"Persona Serif","Noto Serif CJK SC","Source Han Serif SC","Songti SC",serif;
+  --serif:"Persona Serif","Persona Serif Fallback","Noto Serif CJK SC","Source Han Serif SC","Songti SC",serif;
   --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
-  --mono:"JetBrains Mono","Noto Sans Mono CJK SC",ui-monospace,SFMono-Regular,Menlo,monospace;
-  --mark:"Unbounded",var(--sans);
+  --mono:"JetBrains Mono","JetBrains Mono Fallback","Noto Sans Mono CJK SC",ui-monospace,SFMono-Regular,Menlo,monospace;
+  --mark:"Unbounded","Unbounded Fallback",var(--sans);
 
   --stroke:2.5px solid var(--ink);
   --lift:0 22px 34px -22px rgba(23,22,29,.45);
@@ -99,7 +102,10 @@ html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--sky);color:var(--ink);font:400 17px/1.75 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
 img{display:block;max-width:100%;height:auto}
-code{font-family:var(--mono)}
+h1,h2,h3{text-wrap:balance}
+p,.lede,.sec-lede,.cta-note{text-wrap:pretty}
+code{font-family:var(--mono);font-size:0.875em}
+pre code{font-size:inherit}
 button,input{font:inherit;color:inherit}
 :focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:6px}
 .wrap{width:var(--page);margin:0 auto}
@@ -127,8 +133,8 @@ button,input{font:inherit;color:inherit}
 
 /* ---------- type ---------- */
 h1,h2{font-family:var(--serif);font-weight:700;font-feature-settings:"palt";letter-spacing:-.01em;margin:0}
-h1{font-size:clamp(36px,5vw,64px);line-height:1.2;text-wrap:balance}
-h2{font-size:clamp(32px,4vw,52px);line-height:1.15;text-wrap:balance}
+h1{font-size:clamp(36px,5vw,64px);line-height:1.2}
+h2{font-size:clamp(32px,4vw,52px);line-height:1.15}
 
 /* ---------- hero ---------- */
 .hero{display:grid;grid-template-columns:minmax(0,1fr) 400px;gap:56px;align-items:end;padding:28px 0 56px}
@@ -141,6 +147,8 @@ h2{font-size:clamp(32px,4vw,52px);line-height:1.15;text-wrap:balance}
 .stats b{font:600 24px/1.1 var(--mono);letter-spacing:-.02em}
 .stats span{font-size:13px;line-height:1.4;color:var(--gray)}
 .stats li[hidden]{display:none}
+/* Size the pending row from the count badge, including its mobile type and padding. */
+.js .stats li:first-child[hidden]{display:flex;visibility:hidden}
 
 .how{position:relative;padding:24px 24px 22px;background:var(--night);color:#E9E8F0;border:var(--stroke);border-radius:var(--r);box-shadow:var(--lift)}
 .how h3{margin:0 0 14px;font-size:15px;font-weight:600;color:#9C9AB0;letter-spacing:.02em}
@@ -176,7 +184,7 @@ h2{font-size:clamp(32px,4vw,52px);line-height:1.15;text-wrap:balance}
 .search .clear svg{position:static;width:18px;height:18px;margin:0}
 .search.has .clear{display:grid}
 .search.has kbd{display:none}
-.row2{display:flex;align-items:center;gap:12px;margin:12px 0 0;min-width:0}
+.row2{display:flex;min-height:46px;align-items:center;gap:12px;margin:12px 0 0;min-width:0}
 .sort{display:inline-flex;flex:none;padding:3px;background:var(--paper);border:2px solid var(--ink);border-radius:999px}
 .sort[hidden]{display:none}
 .sort button{min-height:36px;padding:0 14px;border:0;border-radius:999px;background:transparent;font-size:15px;font-weight:600;color:var(--gray);cursor:pointer;white-space:nowrap}
@@ -331,6 +339,8 @@ dialog[open]::backdrop{animation:fade .28s ease both}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none !important;transition:none !important}
 }
+
+.stats b,.how li::before,.chip small,.result,.xc .meta,.rank,.dl,.facts b{font-variant-numeric:tabular-nums}
 </style>
 </head>
 <body>

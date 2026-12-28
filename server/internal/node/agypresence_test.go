@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -258,16 +259,11 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nodePeer)
-	companion.ready = true
-	companion.hello = runtimeHello{
-		Runtime: agyAgent,
-		Agent:   agyAgent,
-		Name:    "Antigravity",
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Rewind, hello.Caps.Fork = true, true, true, true
+	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+		t.Fatal(err)
 	}
-	companion.hello.Caps.Send = true
-	companion.hello.Caps.Interrupt = true
-	companion.hello.Caps.Rewind = true
-	companion.hello.Caps.Fork = true
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
 
 	// 1. A failed companion call must not mask a subsequent external write.
@@ -328,7 +324,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": acpRow}); err != nil {
 		t.Fatalf("unsettled interrupt refused: %v", err)
 	}
-	setNow(getNow().Add(agyExportSettleWindow + 5*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 5*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	mu.Lock()
 	interruptResult = map[string]any{"ok": true, "settled": true}
@@ -338,7 +334,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	}
 
 	// 5. After settled interrupt + 15s export settle window, an external terminal agy write IS refused.
-	setNow(getNow().Add(agyExportSettleWindow + 2*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 2*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	setNow(getNow().Add(time.Second))
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "External", "client_msg_id": "m3"}); refusalCode(err) != codeAgyInTerminal {
@@ -369,7 +365,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
 	newSend(nil, false)
 	oldInterrupt(nil, true)
-	setNow(getNow().Add(agyExportSettleWindow + 5*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 5*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, _, held := n.agyOpenCall("session.send", acpRow); held {
 		t.Fatal("stale settled interrupt cleared a newer active companion turn")
@@ -377,7 +373,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 8. Companion disconnect while a turn is active clears active state (never stuck active).
 	n.runtimes.remove(companion)
-	setNow(getNow().Add(agyExportSettleWindow + 2*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 2*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, _, held := n.agyOpenCall("session.send", acpRow); !held {
 		t.Fatal("external write after companion disconnect was not refused")

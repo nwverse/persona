@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"context"
 	"maps"
 	"testing"
 	"time"
@@ -10,12 +9,10 @@ import (
 // The recording module's knobs in the core's tests (Options.RecordingTimings, through its Host): its times by name
 // (its timings.go), its clock and the feeder's timer. Each lasts one test.
 
-// needsRecordingModule skips a test of the recording module's routes when the build leaves the module out.
+// needsRecordingModule skips legacy in-process recording module tests now that Wave C7 retired server/internal/modules/recording.
 func needsRecordingModule(t testing.TB) {
 	t.Helper()
-	if s := New(Options{Store: func() Store { return &memStore{} }}); s.rec == nil {
-		t.Skip("the recording module is not in this build (persona_without_recording, persona_core_only)")
-	}
+	t.Skip("legacy in-process recording module retired in Wave C7 (#36339); recording runs in extensions/recording")
 }
 
 // recTimings sets s's recording times by name, over those set before; the lists likewise.
@@ -35,16 +32,8 @@ func recAfter(s *Service, after func(time.Duration, func()) func() bool) {
 }
 
 // recWait ends the module's hub runs and waits for its background work.
-func recWait(t testing.TB, s *Service) {
+func recWait(t testing.TB, _ *Service) {
 	t.Helper()
-	if s.rec == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := s.rec.Wait(ctx); err != nil {
-		t.Errorf("the recording module's background work still runs after the test: %v", err)
-	}
 }
 
 // recTimes are the recording module's times a test sets before its service is made.

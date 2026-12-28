@@ -122,6 +122,30 @@ describe("projectOverviewHeader", () => {
     expect(projectOverviewHeader(snap, "regular").showFollowAll).toBe(false);
     expect(projectOverviewHeader(snap, "compact").showFollowAll).toBe(true);
   });
+
+  it("ignores region limit (including limit: 0) because overview header has no More menu", () => {
+    const snap = makeSnapshot([
+      {
+        scope: uIPlacementScope("global"),
+        region_id: uIPlacementRegionID(OVERVIEW_HEADER_REGION),
+        limit: 0,
+        entries: [webEntry(OVERVIEW_FOLLOW_ALL, "pinned")],
+      },
+    ]);
+    expect(projectOverviewHeader(snap, "regular").showFollowAll).toBe(true);
+    expect(projectOverviewHeader(snap, "compact").showFollowAll).toBe(true);
+
+    const hiddenWithLimit = makeSnapshot([
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(OVERVIEW_HEADER_REGION),
+        limit: 0,
+        entries: [{ id: uIPlacementID(OVERVIEW_FOLLOW_ALL), visibility: "hidden" }],
+      },
+    ]);
+    expect(projectOverviewHeader(hiddenWithLimit, "regular").showFollowAll).toBe(false);
+    expect(projectOverviewHeader(hiddenWithLimit, "compact").showFollowAll).toBe(true);
+  });
 });
 
 describe("Home core/overview.header runtime placement wiring", () => {

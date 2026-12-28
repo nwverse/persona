@@ -30,6 +30,10 @@ import persona.core.contracts.ServerEvent
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.WorkState
+import persona.core.contracts.JsonCodec
+import persona.core.contracts.agentReadVersion
+import persona.core.contracts.generated.AgentPhase
+import persona.core.contracts.generated.ReasonSeen
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferencesSnapshot
@@ -65,6 +69,21 @@ class AgentsJustFinishedTest {
             withTimeout(10_000) { current.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
         } }
         Dispatchers.resetMain()
+    }
+
+    @Test fun typedViewHonorsAnExactLocalMarkWithoutSilencingExplicitReminders() {
+        fun decode(reminder: Boolean) = JsonCodec.decodeFromString(Session.serializer(),
+            """{"machine_id":"machine","session_id":"chat","state":"unread","rev":9,
+                "runtime_marked_unread":$reminder,"view":{"phase":"done","reason":{"kind":"unseen"},"rank":20}}""")
+        val unread = decode(false)
+        val seen = AgentsPreferencesSnapshot(seen = mapOf(unread.key.path to unread.agentReadVersion))
+        val row = unread.listSession(seen)
+        assertFalse(row.unseen)
+        assertEquals(AgentPhase.Idle, row.phase)
+        assertTrue(row.view.reason is ReasonSeen)
+        assertTrue(decode(true).listSession(seen).unseen)
+        assertTrue(unread.copy(rev = 10).listSession(seen).unseen)
+        assertTrue(unread.listSession(AgentsPreferencesSnapshot()).unseen)
     }
 
     @Test fun openingItHoldsItsPlaceDrawnSeenUntilTheChatIsLeft() = runBlocking {

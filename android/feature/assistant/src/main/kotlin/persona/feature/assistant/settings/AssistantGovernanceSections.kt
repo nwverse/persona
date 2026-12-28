@@ -7,6 +7,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
@@ -33,6 +34,7 @@ internal class GovernanceActions(
     val onDeliveryGate: (String) -> Unit,
     val onAcceptLandingGuard: (AcceptLandingGuardSwitch, Boolean) -> Unit = { _, _ -> },
     val onWorkspacePreference: (String) -> Unit,
+    val onReplyWakeDefault: (String) -> Unit,
     val onTaskLessons: (Boolean) -> Unit,
     val onAgentTasks: (Boolean) -> Unit,
     val onWaitUntil: (Boolean) -> Unit,
@@ -109,6 +111,7 @@ internal fun LazyListScope.assistantGovernanceSections(
         config.deliveryGate != null ||
         AcceptLandingGuardSwitch.entries.any { it.value(config) != null } ||
         config.taskWorkspacePreference != null ||
+        config.agentReplyWakeDefault != null ||
         config.startRequestedTasks != null ||
         config.taskLessons != null ||
         config.agentTasks != null ||
@@ -230,6 +233,48 @@ internal fun LazyListScope.assistantGovernanceSections(
                     )
                 }
                 Caption(stringResource(R.string.assistant_governance_workspace_caption))
+            }
+        }
+
+        config.agentReplyWakeDefault?.let { mode ->
+            item("governance-reply-wake-default") {
+                val modes = AssistantGovernanceBounds.REPLY_WAKE_DEFAULTS
+                // Keep an unknown future hub value visible as itself instead of coercing it to "immediate".
+                val selected = modes.indexOf(mode)
+                Spacer(Modifier.height(Tokens.Space.s))
+                JCard(Modifier.testTag("governance-reply-wake-default")) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            stringResource(R.string.assistant_governance_reply_wake_default),
+                            style = PersonaTheme.type.label,
+                            color = PersonaTheme.palette.ink,
+                        )
+                        if (selected < 0) {
+                            Text(
+                                mode,
+                                modifier = Modifier.testTag("governance-reply-wake-default-current"),
+                                style = PersonaTheme.type.caption,
+                                color = PersonaTheme.palette.ink3,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(Tokens.Space.s))
+                    JSegmented(
+                        options = listOf(
+                            JSegment(stringResource(R.string.assistant_governance_reply_wake_immediate)),
+                            JSegment(stringResource(R.string.assistant_governance_reply_wake_deferred)),
+                            JSegment(stringResource(R.string.assistant_governance_reply_wake_none)),
+                        ),
+                        selected = selected,
+                        onSelect = { if (!busy) actions.onReplyWakeDefault(modes[it]) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Caption(stringResource(R.string.assistant_governance_reply_wake_caption))
             }
         }
 

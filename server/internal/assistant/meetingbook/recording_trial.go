@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/recordinghost"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // WriterSettingStore is the revision-checked Manager settings port. *db.DB implements it without any schema change.
@@ -239,48 +237,3 @@ func directoryIdentity(dir string) (string, error) {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
 	return hex.EncodeToString(sum[:]), nil
 }
-
-type legacyWriterControl struct{ layer recordinghost.Layer }
-
-func (c *legacyWriterControl) active(ctx context.Context) (int, error) {
-	if c == nil || c.layer == nil {
-		return 0, errors.New("legacy writer is unavailable")
-	}
-	capture := c.layer.Capture()
-	if capture == nil {
-		return 0, errors.New("legacy capture state is unavailable")
-	}
-	active, err := capture.ActiveCaptures(ctx, recordingwire.CaptureKind(""))
-	if err != nil {
-		return 0, err
-	}
-	return len(active), nil
-}
-
-func (c *legacyWriterControl) ActiveCount(ctx context.Context) (int, error) {
-	return c.active(ctx)
-}
-
-func (c *legacyWriterControl) DrainWriter(ctx context.Context) (DrainReceipt, error) {
-	active, err := c.active(ctx)
-	if err != nil {
-		return DrainReceipt{Mode: WriterLegacy, RunID: "legacy", Supported: true}, err
-	}
-	if active != 0 {
-		return DrainReceipt{Mode: WriterLegacy, RunID: "legacy", Supported: true, Drained: false,
-			SafeToCutover: false, Committing: true, ActiveCaptures: active}, nil
-	}
-	err = c.layer.Wait(ctx)
-	if err == nil {
-		active, err = c.active(ctx)
-	}
-	drained := err == nil && active == 0
-	return DrainReceipt{Mode: WriterLegacy, RunID: "legacy", Supported: true, Drained: drained,
-		SafeToCutover: drained, Committing: err != nil, ActiveCaptures: active, OpenFeeds: active}, err
-}
-
-func (c *legacyWriterControl) StopWriter(ctx context.Context, _ DrainReceipt) error {
-	return c.layer.Wait(ctx)
-}
-
-func (c *legacyWriterControl) RevokeWriter(context.Context) error { return nil }

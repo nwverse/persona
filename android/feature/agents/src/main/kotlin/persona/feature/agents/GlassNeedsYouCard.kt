@@ -34,6 +34,7 @@ import persona.core.domain.sort.NeedsYouRow
 import persona.core.domain.sort.displayTabName
 import persona.core.domain.sort.displayTitle
 import persona.feature.chat.AnswerDeliveryLine
+import persona.feature.chat.CardToReadNote
 import persona.feature.chat.SupervisorHeldNote
 import java.time.Instant
 
@@ -135,7 +136,8 @@ internal fun GlassNeedsYouCardRow(
     val res = agentResources()
     val expired = request.expired(now)
     val supervisorHeld = request.isSupervisorHeld
-    val effectiveReadOnly = readOnly || supervisorHeld
+    val terminalOnly = request.isTerminalOnly
+    val effectiveReadOnly = readOnly || supervisorHeld || terminalOnly
     val enabled = online && !effectiveReadOnly && approvable && !expired && !request.answerLocked && !RequestDeliveries.locks(delivery)
     val question = request.quickQuestion()
     val place = if (showsPlace) glassPlaceLine(request.sessionTitle, machine) else ""
@@ -217,6 +219,8 @@ internal fun GlassNeedsYouCardRow(
 
         if (supervisorHeld && !readOnly) {
             SupervisorHeldNote(compact = true)
+        } else if (terminalOnly && !readOnly) {
+            CardToReadNote(request)
         } else if (!effectiveReadOnly) {
             when (request.kind) {
                 "permission" -> {

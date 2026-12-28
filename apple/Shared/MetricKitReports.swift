@@ -54,7 +54,8 @@ nonisolated enum MetricKitReports {
         var images: Set<String>
         var pid: Int32
 
-        static var current: App { App(bundleIdentifier: Bundle.main.bundleIdentifier, images: ownImages, pid: getpid()) }
+        /// Its first use lists the app's extensions: read on `MetricKitReportWriter`'s queue.
+        static var thisProcess: App { App(bundleIdentifier: Bundle.main.bundleIdentifier, images: ownImages, pid: getpid()) }
     }
 
     /// The app's own images (`ErrorReports.appImages`) and its extensions' executables: a widget's crash is the app's code too.
@@ -71,7 +72,7 @@ nonisolated enum MetricKitReports {
 
     /// The report of `d`, or nil for a hang under `minimumHang`. The id comes from the diagnostic, so a payload the system
     /// delivers again is dropped by the hub; the version, build and system are the ones that crashed, not the running app's.
-    static func report(_ d: Diagnostic, app: App = .current) -> ExtensionErrorReport? {
+    static func report(_ d: Diagnostic, app: App = .thisProcess) -> ExtensionErrorReport? {
         let type: String
         var value: String?
         let message: String
@@ -483,23 +484,57 @@ nonisolated enum CallStackTree {
     }
 }
 
-#if canImport(MetricKit)
-/// Subscribes to MetricKit and writes the reports of its crash, hang and launch diagnostics to the error reports' queue,
-/// which sends them only while the hub takes error reports and drops them otherwise. An Objective-C exception's crash
-/// that the uncaught-exception handler already wrote (the same process, the same name) is not written again.
-nonisolated final class MetricKitReporter: NSObject, MXMetricManagerSubscriber, @unchecked Sendable {
-    static let shared = MetricKitReporter(queue: .shared)
-
+/// Writes the reports of MetricKit's diagnostics. It reads and writes files on a queue of its own, whatever thread the
+/// system calls the subscriber on. Building a report needs no large stack: `CallStackTree` reads without recursion.
+nonisolated struct MetricKitReportWriter: Sendable {
     let queue: ErrorReportQueue
     /// The processes that started the Sentry SDK (`SDKProcesses`).
     let sdkProcesses: URL
-    private let lock = NSLock()
-    private var started = false
+    private let files = DispatchQueue(label: "persona.error-reports.metrickit-files", qos: .utility)
 
     init(queue: ErrorReportQueue, sdkProcesses: URL = SDKProcesses.file) {
         self.queue = queue
         self.sdkProcesses = sdkProcesses
     }
+
+    /// Writes the reports of `diagnostics` and returns when they are on disk: MetricKit may not deliver a payload again
+    /// once the subscriber has returned. Never called on the main thread.
+    func write(_ diagnostics: [MetricKitReports.Diagnostic]) {
+        let done = DispatchSemaphore(value: 0)
+        files.async {
+            for d in diagnostics { writeUnlessReported(d) }
+            done.signal()
+        }
+        done.wait()
+    }
+
+    /// Writes `d`'s report unless it is a short hang, or an exception the handler wrote. While the Sentry SDK runs or is
+    /// to run (#35649), its own MetricKit integration takes the hang, CPU, disk-write, memory and launch diagnostics, and
+    /// its crash handler a crash of a process it ran in: only a crash of a process that never started it (one that died
+    /// before its first frame) is written, and the queue hands it to the SDK.
+    func writeUnlessReported(_ d: MetricKitReports.Diagnostic) {
+        if queue.sdkMayRun {
+            guard d.kind == .crash, let pid = d.pid, !SDKProcesses.started(pid, file: sdkProcesses) else { return }
+        }
+        if d.kind == .crash, let name = d.objcExceptionName, let pid = d.pid, queue.takeExceptionNote(pid: pid, name: name) { return }
+        guard let r = MetricKitReports.report(d) else { return }
+        queue.writeAndPrune(r)
+    }
+}
+
+#if canImport(MetricKit)
+/// Subscribes to MetricKit and writes the reports of its crash, hang and launch diagnostics to the error reports' queue,
+/// which sends them only while the hub takes error reports and drops them otherwise. An Objective-C exception's crash
+/// that the uncaught-exception handler already wrote (the same process, the same name) is not written again
+/// (`MetricKitReportWriter`).
+nonisolated final class MetricKitReporter: NSObject, MXMetricManagerSubscriber, @unchecked Sendable {
+    static let shared = MetricKitReporter(queue: .shared)
+
+    private let writer: MetricKitReportWriter
+    private let lock = NSLock()
+    private var started = false
+
+    init(queue: ErrorReportQueue) { writer = MetricKitReportWriter(queue: queue) }
 
     /// Subscribes once, on a utility queue (any caller, the main actor included). The system delivers what it has at a
     /// launch and about once a day.
@@ -514,24 +549,9 @@ nonisolated final class MetricKitReporter: NSObject, MXMetricManagerSubscriber, 
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
         guard !payloads.isEmpty else { return }
         let box = LargeStack.Box(payloads)
-        LargeStack.run(name: "persona.error-reports.metrickit", wait: true) { [self] in
-            for p in box.value {
-                for d in Self.diagnostics(p) { keep(d) }
-            }
+        LargeStack.run(name: "persona.error-reports.metrickit", wait: true) { [writer] in
+            for p in box.value { writer.write(Self.diagnostics(p)) }
         }
-    }
-
-    /// Writes `d`'s report unless it is a short hang, or an exception the handler wrote. While the Sentry SDK runs or is
-    /// to run (#35649), its own MetricKit integration takes the hang, CPU, disk-write, memory and launch diagnostics, and
-    /// its crash handler a crash of a process it ran in: only a crash of a process that never started it (one that died
-    /// before its first frame) is written, and the queue hands it to the SDK.
-    func keep(_ d: MetricKitReports.Diagnostic) {
-        if queue.sdkMayRun {
-            guard d.kind == .crash, let pid = d.pid, !SDKProcesses.started(pid, file: sdkProcesses) else { return }
-        }
-        if d.kind == .crash, let name = d.objcExceptionName, let pid = d.pid, queue.takeExceptionNote(pid: pid, name: name) { return }
-        guard let r = MetricKitReports.report(d) else { return }
-        queue.write(r)
     }
 
     private static func diagnostics(_ p: MXDiagnosticPayload) -> [MetricKitReports.Diagnostic] {

@@ -1,10 +1,16 @@
 package peer
 
 import (
+	"context"
+	"math"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // TestCCPluginSameEffortUpdatesTimeWithoutRebuildingList updates the effort observation only
@@ -44,7 +50,7 @@ func TestCCPluginLineSeen(t *testing.T) {
 		{`{"type":"queue-operation","operation":"dequeue","content":"merge it"}`, false},
 		{`{"type":"user","message":{"role":"user","content":"something else"},"origin":{"kind":"plugin","name":"persona","asUser":true}}`, false},
 	} {
-		if got := PluginLineSeen([]byte(c.line), needle); got != c.want {
+		if got := pluginLineSeen([]byte(c.line), needle); got != c.want {
 			t.Errorf("%s: %v", c.line, got)
 		}
 	}
@@ -136,17 +142,31 @@ func TestPluginRegistryStatusClosesEvictedDone(t *testing.T) {
 	}
 }
 
+func queuedSettingsForTest(r *PluginRegistry, id string) (PluginSettings, bool) {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	q, ok := r.Queued[id]
+	return q.Settings, ok
+}
+
+func hasQueuedForTest(r *PluginRegistry, id string) bool {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	_, ok := r.Queued[id]
+	return ok
+}
+
 func TestPluginRegistryQueueSettingsDropsExpiredEntryBeforeMerge(t *testing.T) {
 	t.Run("queued partial update ignores expired model", func(t *testing.T) {
 		var r PluginRegistry
 		r.Queued = map[string]pluginQueuedSettings{
 			"s1": {
 				Settings: PluginSettings{ID: "stale", Model: "claude-opus-stale"},
-				At:       time.Now().Add(-PluginQueuedTTL - time.Second),
+				At:       time.Now().Add(-pluginQueuedTTL - time.Second),
 			},
 		}
 		r.QueueSettings("s1", "", "high")
-		got, ok := r.QueuedSettingsForTest("s1")
+		got, ok := queuedSettingsForTest(&r, "s1")
 		if !ok {
 			t.Fatal("expected updated settings to be queued")
 		}
@@ -162,7 +182,7 @@ func TestPluginRegistryQueueSettingsDropsExpiredEntryBeforeMerge(t *testing.T) {
 		r.Queued = map[string]pluginQueuedSettings{
 			"s1": {
 				Settings: PluginSettings{ID: "stale", Model: "claude-opus-stale"},
-				At:       now.Add(-PluginQueuedTTL - time.Second),
+				At:       now.Add(-pluginQueuedTTL - time.Second),
 			},
 		}
 		r.QueueSettings("s1", "", "low")
@@ -185,7 +205,7 @@ func TestPluginRegistryQueueSettingsDropsExpiredEntryBeforeMerge(t *testing.T) {
 			},
 		}
 		r.QueueSettings("s1", "", "high")
-		got, ok := r.QueuedSettingsForTest("s1")
+		got, ok := queuedSettingsForTest(&r, "s1")
 		if !ok || got.Model != "claude-opus-fresh" || got.Effort != "high" {
 			t.Fatalf("fresh queued setting lost during merge: got (%+v, %v)", got, ok)
 		}
@@ -199,7 +219,7 @@ func TestPluginRegistryMoveQueuedSettingsHonorsTTLMergesAndWakesPollingTarget(t 
 		r.Queued = map[string]pluginQueuedSettings{
 			"old": {
 				Settings: PluginSettings{ID: "stale", Model: "claude-opus-stale"},
-				At:       now.Add(-PluginQueuedTTL - time.Second),
+				At:       now.Add(-pluginQueuedTTL - time.Second),
 			},
 			"new": {
 				Settings: PluginSettings{ID: "keep", Effort: "high"},
@@ -207,10 +227,10 @@ func TestPluginRegistryMoveQueuedSettingsHonorsTTLMergesAndWakesPollingTarget(t 
 			},
 		}
 		r.MoveQueuedSettings("old", "new")
-		if r.HasQueuedForTest("old") {
+		if hasQueuedForTest(&r, "old") {
 			t.Fatal("expired source entry was not removed")
 		}
-		got, ok := r.QueuedSettingsForTest("new")
+		got, ok := queuedSettingsForTest(&r, "new")
 		if !ok || got.Model != "" || got.Effort != "high" {
 			t.Fatalf("expired source corrupted fresh target: got (%+v, %v)", got, ok)
 		}
@@ -230,10 +250,10 @@ func TestPluginRegistryMoveQueuedSettingsHonorsTTLMergesAndWakesPollingTarget(t 
 			},
 		}
 		r.MoveQueuedSettings("old", "new")
-		if r.HasQueuedForTest("old") {
+		if hasQueuedForTest(&r, "old") {
 			t.Fatal("source entry remained queued")
 		}
-		got, ok := r.QueuedSettingsForTest("new")
+		got, ok := queuedSettingsForTest(&r, "new")
 		if !ok || got.Model != "claude-opus-newer" || got.Effort != "medium" {
 			t.Fatalf("merged settings = (%+v, %v), want Model=\"claude-opus-newer\" Effort=\"medium\"", got, ok)
 		}
@@ -250,7 +270,7 @@ func TestPluginRegistryMoveQueuedSettingsHonorsTTLMergesAndWakesPollingTarget(t 
 			},
 		}
 		r.MoveQueuedSettings("old", "new")
-		if r.HasQueuedForTest("old") || r.HasQueuedForTest("new") {
+		if hasQueuedForTest(&r, "old") || hasQueuedForTest(&r, "new") {
 			t.Fatal("migrated settings should be cleared from queue after immediate delivery")
 		}
 		select {
@@ -279,9 +299,118 @@ func TestPluginRegistryMoveQueuedSettingsHonorsTTLMergesAndWakesPollingTarget(t 
 			t.Fatalf("delivered settings to non-settings-capable poll: %+v", d)
 		default:
 		}
-		got, ok := r.QueuedSettingsForTest("new")
+		got, ok := queuedSettingsForTest(&r, "new")
 		if !ok || got.Model != "claude-opus-migrated" {
 			t.Fatalf("expected settings to remain queued on target, got (%+v, %v)", got, ok)
 		}
 	})
+}
+
+func TestClipReasonPreservesUTF8Boundary(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "3-byte rune crossing byte 64",
+			in:   strings.Repeat("a", 63) + "中",
+			want: strings.Repeat("a", 63),
+		},
+		{
+			name: "3-byte rune ending exactly at byte 64",
+			in:   strings.Repeat("a", 61) + "中x",
+			want: strings.Repeat("a", 61) + "中",
+		},
+		{
+			name: "4-byte rune crossing byte 64",
+			in:   strings.Repeat("a", 62) + "🚀tail",
+			want: strings.Repeat("a", 62),
+		},
+		{
+			name: "all multibyte runes",
+			in:   strings.Repeat("中", 30),
+			want: strings.Repeat("中", 21),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClipReason(tc.in)
+			if !utf8.ValidString(got) {
+				t.Fatalf("ClipReason(%q) produced invalid UTF-8: %q", tc.in, got)
+			}
+			if len(got) > 64 {
+				t.Fatalf("ClipReason len = %d, want <= 64", len(got))
+			}
+			if got != tc.want {
+				t.Fatalf("ClipReason = %q (len %d), want %q (len %d)", got, len(got), tc.want, len(tc.want))
+			}
+		})
+	}
+}
+
+func TestPermAttemptHandlesMinIntAndSignedPIDs(t *testing.T) {
+	for _, pid := range []int{0, 1, -42, math.MaxInt, math.MinInt} {
+		want := "p" + strconv.Itoa(pid) + ":req-1"
+		if got := PermAttempt(pid, "req-1"); got != want {
+			t.Fatalf("PermAttempt(%d, req-1) = %q, want %q", pid, got, want)
+		}
+	}
+}
+
+func TestPluginRegistryExpectInitializesNilAcksMap(t *testing.T) {
+	var r PluginRegistry
+	r.Sessions = map[string]*PluginSession{
+		"s1": {Pid: 42},
+	}
+	ch := r.Expect("s1", "mid-1")
+	want := PluginAck{Submitted: true, Reason: "ok"}
+	if !r.Acked("s1", 42, "mid-1", want) {
+		t.Fatal("Acked returned false after Expect on session with nil Acks map")
+	}
+	select {
+	case got := <-ch:
+		if got != want {
+			t.Fatalf("ack = %+v, want %+v", got, want)
+		}
+	default:
+		t.Fatal("expected ack on channel returned by Expect")
+	}
+}
+
+func TestHandOverAndTakenRespectWaitDeadline(t *testing.T) {
+	oldHandOverStep, oldTakenStep := handOverStep, takenStep
+	handOverStep, takenStep = 5*time.Second, 5*time.Second
+	t.Cleanup(func() {
+		handOverStep, takenStep = oldHandOverStep, oldTakenStep
+	})
+
+	var r PluginRegistry
+	start := time.Now()
+	if r.HandOver(context.Background(), "missing", 1, PluginDelivery{}, 0) {
+		t.Fatal("HandOver succeeded for missing session with zero wait")
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("HandOver overslept wait=0: elapsed=%v", elapsed)
+	}
+
+	start = time.Now()
+	if r.HandOver(context.Background(), "missing", 1, PluginDelivery{}, 10*time.Millisecond) {
+		t.Fatal("HandOver succeeded for missing session")
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("HandOver overslept wait=10ms: elapsed=%v", elapsed)
+	}
+
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"summary"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	if Taken(context.Background(), func() string { return path }, 0, "never appears", 10*time.Millisecond) {
+		t.Fatal("Taken returned true for missing message")
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("Taken overslept wait=10ms: elapsed=%v", elapsed)
+	}
 }

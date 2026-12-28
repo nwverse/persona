@@ -14,8 +14,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -251,10 +253,6 @@ func (n *Node) canContinueCodex(ctx context.Context) bool {
 }
 
 // The listing is advisory. Preparation and commit both inspect the actual writer and lock again.
-func (n *Node) codexTakeoverRow(id string, src codexSource, m quickMeta, running bool) *proto.CodexTakeover {
-	return n.codexTakeoverRowIn(id, src, m, running, nil)
-}
-
 func (n *Node) codexTakeoverRowIn(id string, src codexSource, m quickMeta, running bool, pass *codexListPass) *proto.CodexTakeover {
 	o := codexThreadOriginIn(src, pass)
 	if (!o.cli && !o.desktop && !o.interactive()) || o.exec || o.sub || o.parent != "" || o.guardian {
@@ -390,9 +388,7 @@ func (n *Node) takeoverWriters(src codexSource) ([]codexWriter, error) {
 		return n.takeovers.writers(src)
 	}
 	// Discovery's shared process snapshot lasts ten seconds, which is unsafe at a writer handoff.
-	procSnapshot.Lock()
-	procSnapshot.at = time.Time{}
-	procSnapshot.Unlock()
+	hostproc.InvalidateProcSnapshot()
 	n.codices.mu.Lock()
 	scan := n.codices.checked
 	n.codices.mu.Unlock()
@@ -441,7 +437,7 @@ func codexDiscoveryFromProcess(p codexProcess) codexdiscovery.Process {
 
 func (n *Node) sharedTakeoverCodex(ctx context.Context, src codexSource) ([]string, error) {
 	socket := filepath.Join(src.home, "app-server-control", "app-server-control.sock")
-	if _, err := codexSocketPath(socket); err != nil {
+	if _, err := codexdaemon.SocketPath(socket); err != nil {
 		dir := n.codexDaemonDir()
 		if dir == "" {
 			return nil, takeoverRefusal("shared_unavailable")

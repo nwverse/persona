@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,14 +17,28 @@ const GeminiProvider = "gemini"
 // ChannelSpec carries per-session / per-probe channel routing and credentials
 // to the Antigravity companion over the local runtime socket. Credentials stay
 // in memory and are never placed in process env, arguments, files or logs.
-type ChannelSpec = channelSpec
+type ChannelSpec = agentexec.ChannelSpec
 
-type channelSpec struct {
-	ID       string            `json:"id"`
-	AuthMode string            `json:"auth_mode"`
-	Rev      string            `json:"rev,omitempty"`
-	Scope    string            `json:"scope,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
+// ParseNativeAuthMode validates and canonicalizes a confirmed native Antigravity auth mode ("oauth" or "gemini-api-key").
+func ParseNativeAuthMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case proto.AgyAuthModeOAuth:
+		return proto.AgyAuthModeOAuth, true
+	case proto.AgyAuthModeGeminiAPIKey:
+		return proto.AgyAuthModeGeminiAPIKey, true
+	default:
+		return "", false
+	}
+}
+
+// NewNativeMigrateChannelSpec builds an explicit native Antigravity channel spec carrying migrate intent (#36259).
+// It leaves Env, Rev, and Scope empty so the companion routes strictly to its current native default pool.
+func NewNativeMigrateChannelSpec(authMode string) (*ChannelSpec, bool) {
+	canonical, ok := ParseNativeAuthMode(authMode)
+	if !ok {
+		return nil, false
+	}
+	return &ChannelSpec{ID: "native", AuthMode: canonical, Migrate: true}, true
 }
 
 // NewChannelSpec builds a channel spec from launcher id, revision and env.
@@ -49,7 +64,7 @@ func NewChannelSpec(id, rev string, envMap map[string]string) *ChannelSpec {
 	if rev == "" {
 		rev = ChannelEnvHash(envMap)
 	}
-	return &ChannelSpec{ID: id, AuthMode: authMode, Rev: rev, Env: envMap}
+	return &ChannelSpec{ID: agentexec.ChannelID(id), AuthMode: authMode, Rev: rev, Env: envMap}
 }
 
 // ChannelEnvHash is the stable 12-hex digest of an env map's sorted keys and

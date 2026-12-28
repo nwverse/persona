@@ -130,17 +130,8 @@ func (h *Manager) cua() cuaSettings { return h.machineExtension(cuaExtensionID) 
 
 // machineExtension is a built-in plugin that is turned on per Mac (cua, ego): on or not, its Macs, whether to ask first.
 func (h *Manager) machineExtension(id string) cuaSettings {
-	if h.extensions == nil || h.extensions.reg == nil {
-		return cuaSettings{}
-	}
-	// A snapshot, not the registry's shared *Extension: SetEnabled and SetConfig write its record under the
-	// registry lock while tells and refreshes read it here.
-	p := h.extensions.reg.Snapshot(id)
-	if p == nil || !p.Record.Enabled {
-		return cuaSettings{}
-	}
-	s := cuaSettings{On: true}
-	_ = json.Unmarshal(h.extensions.reg.Config(p), &s)
+	var s cuaSettings
+	s.On = h.deviceSettings(id).read(&s)
 	return s
 }
 
@@ -264,56 +255,26 @@ func (h *Manager) putComputer(w http.ResponseWriter, r *http.Request, m *Machine
 		return
 	}
 	if in.Enabled != nil {
-		if err := h.setExtensionMachine(r.Context(), cuaExtensionID, m.cfg.ID, *in.Enabled); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "machines", m.cfg.ID, *in.Enabled); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 	}
 	if in.NoAutoLock != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "no_auto_lock", m.cfg.ID, *in.NoAutoLock); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] no auto lock %v", m.cfg.ID, *in.NoAutoLock)
 	}
 	if in.ScreenX264 != nil {
-		if err := h.setExtensionList(r.Context(), cuaExtensionID, "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
+		if err := h.deviceSettings(cuaExtensionID).put(r.Context(), "screen_x264", m.cfg.ID, *in.ScreenX264); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		h.logf("[%s] live screen x264 %v", m.cfg.ID, *in.ScreenX264)
 	}
 	writeJSON(w, i18n.ComputerStatus(h.requestLang(r), h.refreshComputer(r.Context(), m)))
-}
-
-// setExtensionMachine turns a per-Mac plugin on or off for a machine: its config's machines (the machine page's switch,
-// the same as the plugin page's).
-func (h *Manager) setExtensionMachine(ctx context.Context, extension, machine string, on bool) error {
-	return h.setExtensionList(ctx, extension, "machines", machine, on)
-}
-
-// setExtensionList puts machine in, or takes it out of, the plugin's machine list key.
-func (h *Manager) setExtensionList(ctx context.Context, extension, key, machine string, on bool) error {
-	reg := h.extensions.reg
-	p := reg.Snapshot(extension)
-	if p == nil {
-		return i18n.ErrEnglish("hub-computer.err_no_extension", i18n.Args{"extension": extension})
-	}
-	cfg := map[string]any{}
-	saved, revision := reg.ConfigSnapshot(p)
-	_ = json.Unmarshal(p.Schema.Effective(saved), &cfg)
-	var list []string
-	if raw, err := json.Marshal(cfg[key]); err == nil {
-		_ = json.Unmarshal(raw, &list)
-	}
-	list = slices.DeleteFunc(list, func(id string) bool { return id == machine })
-	if on {
-		list = append(list, machine)
-	}
-	cfg[key] = list
-	raw, _ := json.Marshal(cfg)
-	_, err := reg.SaveConfig(ctx, extension, raw, "app", true, revision)
-	return err
 }
 
 // postComputerJob: POST /api/v1/machines/{mid}/computer/{install|grant|cancel}, the machine page's "Install Cua
@@ -439,6 +400,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if err != nil {
 		return proto.TextResult(err.Error(), true)
 	}
+	var reads *screenReads      // what this call read of the screen is read once (computer_reads.go)
 	if name == "computer_run" { // a fill's references: computer_secrets.go
 		if a.Script != "" && len(h.scriptSecretRefs(a.Script)) > 0 {
 			return proto.TextResult(`Nothing was filled: a script cannot take secret references; give steps, with {"secret": "op://…"} in a type_text or set_value step`, true)
@@ -455,6 +417,8 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 			return h.callComputerWithSecrets(ctx, m, sessionID, computerFillCall{app: a.App, pid: a.PID, win: a.WindowID,
 				steps: a.Steps, observe: a.Observe, delay: b.Delay}, refs)
 		}
+		reads = newScreenReads(h, m)
+		ctx = reads.with(ctx)
 	}
 	session := cuaConversationLabel(sessionID)
 	lcu := h.callBackend(m) == "lcu"
@@ -583,6 +547,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 		return declined(computerLogWhat(tool, a.Script, a.Steps), r)
 	}
 	if asked || h.cua().Confirm { // a card may have waited minutes: look again
+		reads.newEpoch() // at the Mac as it is now, not as it was before the card
 		if v := guard(tool, in); v.Why != "" {
 			return refuse(v)
 		}
@@ -599,9 +564,11 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	}
 
 	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
-		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, callMore, func(step json.RawMessage) protectedapps.Verdict {
+		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
+			reads.newEpoch() // the step before it ran: the screen may have changed
 			return guard("run_steps", map[string]any{"steps": []json.RawMessage{step}})
-		})
+		}
+		res, stopped, err = h.runStepsOneByOne(ctx, m, session, sessionID, a.Steps, a.Observe, callMore, oneByOne)
 	} else {
 		res, err = h.computerCallMore(ctx, m, session, sessionID, tool, in, callMore)
 	}

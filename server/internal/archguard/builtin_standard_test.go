@@ -29,6 +29,7 @@ func builtinDefaultOn(id string) bool {
 }
 
 func TestBuiltinStandardRegistrations(t *testing.T) {
+	t.Parallel()
 	// Account for each existing nonstandard entry point once, including calls
 	// inside the registry and the bridge from RegisterStandard to AddProgram.
 	remaining := map[string]int{
@@ -36,7 +37,6 @@ func TestBuiltinStandardRegistrations(t *testing.T) {
 		"internal/modules/all/voice.go builtinext.AddProgram":                                  1,
 		"internal/modules/all/voice.go builtinext.ProvideVoice":                                1,
 		"internal/modules/all/executionpools.go execpoolhost.Provide":                          1,
-		"internal/modules/all/health.go healthhost.Provide":                                    1,
 		"internal/modules/all/captures.go captureshost.Provide":                                1,
 		"internal/modules/all/knowledge_history.go knowledgeuihost.Provide":                    1,
 		"internal/modules/all/lark.go botport.Provide":                                         1,
@@ -48,7 +48,6 @@ func TestBuiltinStandardRegistrations(t *testing.T) {
 		"internal/modules/all/proposal_brief.go outboundcomposeadapt.RegisterModeBridgeTarget": 1,
 		"internal/modules/all/proposal_brief.go outboundhook.RegisterAnnotationHints":          1,
 		"internal/modules/all/provide.go kernel.Provide":                                       1,
-		"internal/modules/all/recording.go recordinghost.Provide":                              1,
 		"internal/extmgr/standard_builtin.go addStandardBuiltin":                               1,
 		"internal/extmgr/standard_builtin.go AddStandardBuiltin":                               1,
 		"internal/extmgr/extensions.go AddBuiltinTranslated":                                   3,

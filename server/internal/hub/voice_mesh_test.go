@@ -82,9 +82,7 @@ func startVoiceMeshHub(t *testing.T, id, name string, machines []MachineConfig, 
 	ctx, cancel := context.WithCancel(context.Background())
 	h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
 	h.initMesh(ctx)
-	h.mesh.mu.Lock()
-	h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 	h.startMesh(ctx)
 	mh.srv, mh.cancel = srv, cancel
 

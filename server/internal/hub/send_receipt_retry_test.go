@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -13,7 +15,8 @@ import (
 // receiptSentStore is sentStore with the apps' operation receipts (client_ops) as db.DB keeps them.
 type receiptSentStore struct {
 	*sentStore
-	ops *clientOpsStore
+	ops          *clientOpsStore
+	beforeReopen func() // runs before a receipt is taken back
 }
 
 func newReceiptSentStore() *receiptSentStore {
@@ -44,6 +47,9 @@ func (s *receiptSentStore) ForgetClientOp(_ context.Context, id string) error {
 	return nil
 }
 func (s *receiptSentStore) ReopenClientOp(_ context.Context, id, state string) (bool, error) {
+	if s.beforeReopen != nil {
+		s.beforeReopen()
+	}
 	s.ops.mu.Lock()
 	defer s.ops.mu.Unlock()
 	op, ok := s.ops.ops[id]
@@ -65,34 +71,27 @@ func TestMessageRetryAfterRefusalWithOpIDIsSent(t *testing.T) {
 	})
 }
 
-// Only a recorded failure that reached no session is reopened by its retry; one that may have typed something, a
-// delivered message, and a receipt a restart left without an answer are answered from their receipt.
-func TestMessageReceiptReopensOnlyWhatTypedNothing(t *testing.T) {
-	for _, tc := range []struct {
-		status int
-		body   string
-		want   bool
-	}{
-		{http.StatusOK, `{}`, false},
-		{http.StatusAccepted, `{"delivered":"later"}`, false},
-		{http.StatusConflict, `{"code":"runtime_error","error":"x"}`, true},
-		{http.StatusConflict, `{"code":"input_draft","delivered":"none"}`, true},
-		{http.StatusServiceUnavailable, `{"code":"node_unreachable"}`, true},
-		{http.StatusBadGateway, `{"code":"timeout","delivered":"unknown"}`, false},
-		{http.StatusConflict, `{"delivered":"yes"}`, false},
-	} {
-		if got := messageTypedNothing(tc.status, []byte(tc.body)); got != tc.want {
-			t.Errorf("typed nothing(%d, %s) = %v, want %v", tc.status, tc.body, got, tc.want)
-		}
-	}
-	// A receipt a restart left without an answer is not reopened: its outcome stays unknown.
+func TestMessageReceiptDoesNotReopenUnknownOrDelivered(t *testing.T) {
+	hub, node := quietRelayHub(t)
+	clientoptest.CheckOwnerInputMark(t, func(device, extension, body string) map[string]any {
+		who := principal{ID: device, Role: roleFull, Extension: extension}
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/server/main-0001/messages", strings.NewReader(body))
+		r.SetPathValue("sid", "main-0001")
+		hub.sendMessage(httptest.NewRecorder(), r.WithContext(context.WithValue(r.Context(), principalKey{}, who)), node.m)
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		return node.sends[len(node.sends)-1]
+	})
 	store := newReceiptSentStore()
 	h := &Hub{store: store}
 	store.ops.ops["x"] = db.ClientOp{ID: "x", Kind: "message", State: "unknown"}
-	if h.reopenMessageOp(&db.ClientOp{ID: "x", Kind: "message", State: "unknown"}) {
+	if _, ok := h.reopenMessageOp(&db.ClientOp{ID: "x", Kind: "message", State: "unknown"}); ok {
 		t.Fatal("reopened a receipt with no recorded answer")
 	}
-	if h.reopenMessageOp(&db.ClientOp{ID: "x", Kind: "message", State: "done", Result: json.RawMessage(`{"status":200,"body":"e30="}`)}) {
+	if _, ok := h.reopenMessageOp(&db.ClientOp{ID: "x", Kind: "message", State: "done", Result: json.RawMessage(`{"status":200,"body":"e30="}`)}); ok {
 		t.Fatal("reopened a delivered message")
 	}
 }
+
+// Only a recorded failure that reached no session is reopened by its retry; one that may have typed something, a
+// delivered message, and a receipt a restart left without an answer are answered from their receipt.

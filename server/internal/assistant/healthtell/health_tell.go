@@ -173,12 +173,8 @@ func (c *Component) Loop(ctx context.Context) {
 	}
 }
 
-type healthDisabledHost interface {
-	HealthDisabled() bool
-}
-
 func (c *Component) healthTellRound(ctx context.Context, st healthTellStore) bool {
-	if gate, ok := c.host.(healthDisabledHost); ok && gate.HealthDisabled() {
+	if c.isHealthDisabled() {
 		return false
 	}
 	newFailure := false

@@ -1,7 +1,9 @@
 package machinefile
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -100,4 +102,106 @@ func DirIsSameOrSubdir(dir, parent string, parentInfo os.FileInfo) bool {
 		}
 		cur = next
 	}
+}
+
+// DirectoryParent stops browsing at a filesystem root, including Windows drives and UNC shares.
+func DirectoryParent(path string) string {
+	path = filepath.Clean(path)
+	parent := filepath.Dir(path)
+	if parent == path {
+		return ""
+	}
+	return parent
+}
+
+// WithinTaskDirectory reports whether canonical path real is root or a descendant of root.
+func WithinTaskDirectory(root, real string) bool {
+	rel, err := filepath.Rel(root, real)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+// HomeSubChain checks whether clean absolute path target is strictly inside home (as written or
+// after following home's own symlinks via resolvedHome) and returns the matching home prefix and
+// relative path components.
+func HomeSubChain(target, home, resolvedHome string) (string, []string, bool) {
+	if home == "" {
+		return "", nil, false
+	}
+	candidates := []string{filepath.Clean(home)}
+	if resolvedHome != "" {
+		candidates = append(candidates, resolvedHome)
+	}
+	for _, h := range candidates {
+		rel, err := filepath.Rel(h, target)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return h, localpath.SplitPath(rel), true
+	}
+	return "", nil, false
+}
+
+// ProtectedFolderTop is the macOS TCC-protected folder's stable directory name
+// (Desktop, Documents, Downloads) that path lies under relative to home, or "" when none.
+// It is purely lexical and matches case-insensitively because macOS volumes are case-insensitive by default.
+func ProtectedFolderTop(path, home string) string {
+	if home == "" || path == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(home, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	top, _, _ := strings.Cut(rel, string(filepath.Separator))
+	switch {
+	case strings.EqualFold(top, "Desktop"):
+		return "Desktop"
+	case strings.EqualFold(top, "Documents"):
+		return "Documents"
+	case strings.EqualFold(top, "Downloads"):
+		return "Downloads"
+	default:
+		return ""
+	}
+}
+
+// ProtectedFolderLabel returns the legacy Chinese display label for a macOS protected folder name.
+func ProtectedFolderLabel(top string) string {
+	switch top {
+	case "Desktop":
+		return "桌面" // i18n-ignore
+	case "Documents":
+		return "文稿" // i18n-ignore
+	case "Downloads":
+		return "下载" // i18n-ignore
+	default:
+		return ""
+	}
+}
+
+// ExplainDeniedFor turns a macOS TCC permission error under Desktop/Documents/Downloads into
+// actionable Full Disk Access instructions for the launch path via ("ssh", "launchd", or "").
+// Other errors and other paths pass through unchanged.
+func ExplainDeniedFor(path, home, via, exe string, err error) error {
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	name := ProtectedFolderLabel(ProtectedFolderTop(path, home))
+	if name == "" {
+		return err
+	}
+	var how string
+	switch via {
+	case "ssh": // TCC holds what ssh starts to account against sshd-keygen-wrapper, not to personad
+		how = "打开 sshd-keygen-wrapper（Persona 经 ssh 在这台 Mac 上运行）" // i18n-ignore
+	case "launchd": // a LaunchAgent's program answers for itself and what it starts
+		if exe == "" {
+			exe = "personad"
+		}
+		how = "点「+」加上 " + exe + " 并打开它（Persona 后台服务由 launchd 启动，macOS 按这个服务运行的程序给权限；它更新后又读不了的话，把开关关了再打开）" // i18n-ignore
+	default:
+		how = "打开运行 Persona 的终端或 App" // i18n-ignore
+	}
+	return fmt.Errorf("macOS 不让 Persona 读「%s」文件夹里的文件。要读的话，在这台 Mac 的「系统设置 › 隐私与安全性 › 完全磁盘访问权限」里"+
+		"%s，或者把文件放到别的文件夹（%w）", name, how, err) // i18n-ignore
 }

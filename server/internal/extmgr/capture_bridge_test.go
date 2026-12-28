@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -22,7 +21,7 @@ func TestCaptureBridgeSeamConfigFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var _ recordinghost.Capture = capture
+	var _ recordingwire.Capture = capture
 	if err := capture.(interface{ Close() error }).Close(); err != nil {
 		t.Fatal(err)
 	}

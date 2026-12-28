@@ -95,16 +95,13 @@ func (c *Component) disabledPurposes(ctx context.Context) []string {
 	return ids
 }
 
-// PurposeDisabled says whether purpose id must not call a model. Besides the purpose's own switch, an optional host
-// gate carries the assistant's background master switches. Hosts without that gate keep their existing behavior.
+// PurposeDisabled says whether purpose id must not call a model. Besides the purpose's own switch, the injected
+// ConversationPolicyPort carries the assistant's background master switches.
 func (c *Component) PurposeDisabled(ctx context.Context, id string) bool {
 	if assistantwire.PurposeCanDisable(id) && slices.Contains(c.disabledPurposes(ctx), id) {
 		return true
 	}
-	gate, ok := c.host.(interface {
-		ModelPurposeAllowed(context.Context, string) bool
-	})
-	return ok && !gate.ModelPurposeAllowed(ctx, id)
+	return c.policy != nil && !c.policy.ModelPurposeAllowed(ctx, id)
 }
 
 // switchedPurposes is ids, the purposes switched off, with id switched off or back on, sorted.

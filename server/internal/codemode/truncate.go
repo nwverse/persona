@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"unicode/utf8"
 )
@@ -80,12 +82,17 @@ func marshalBounded(resp execResponse, maxBytes int) ([]byte, bool, error) {
 		resp.Stats.OriginalCounts = counts
 	}
 
-	// Trim errors list if it alone is huge.
-	if len(resp.Errors) > 8 {
-		resp.Errors = resp.Errors[:8]
-	}
-	for i := range resp.Errors {
-		resp.Errors[i].Error = truncateUTF8(resp.Errors[i].Error, 160)
+	// Trim errors list if it alone is huge (copy before mutating caller's slice).
+	if len(resp.Errors) > 0 {
+		trimmed := make([]callError, min(len(resp.Errors), 8))
+		copy(trimmed, resp.Errors)
+		for i := range trimmed {
+			trimmed[i].Error = truncateUTF8(trimmed[i].Error, 160)
+		}
+		resp.Errors = trimmed
+		if b, err := marshalWithSize(resp); err == nil && len(b) <= maxBytes {
+			return b, true, nil
+		}
 	}
 
 	// Try structural trimming of resp.Result when present.
@@ -216,7 +223,11 @@ func shrinkResultToFit(resp execResponse, maxBytes int) ([]byte, bool) {
 		for lo <= hi {
 			mid := (lo + hi) / 2
 			candidate := resp
-			candidate.Result = string(runes[:mid]) + "...(truncated)"
+			if mid < len(runes) {
+				candidate.Result = string(runes[:mid]) + "...(truncated)"
+			} else {
+				candidate.Result = string(runes[:mid])
+			}
 			b, err := marshalWithSize(candidate)
 			if err == nil && len(b) <= maxBytes {
 				best = b
@@ -231,11 +242,14 @@ func shrinkResultToFit(resp execResponse, maxBytes int) ([]byte, bool) {
 		return nil, false
 
 	case []any:
+		if len(v) == 0 {
+			return nil, false
+		}
 		capped := make([]any, len(v))
 		for i, elem := range v {
 			capped[i] = capStrings(elem, 240)
 		}
-		lo, hi := 0, len(capped)
+		lo, hi := 1, len(capped)
 		var best []byte
 		for lo <= hi {
 			mid := (lo + hi) / 2
@@ -269,19 +283,30 @@ func shrinkResultToFit(resp execResponse, maxBytes int) ([]byte, bool) {
 			{maxStr: 24, maxSlice: 0},
 		}
 		for _, step := range steps {
+			trimmed, ok := trimValue(v, step.maxStr, step.maxSlice, 0).(map[string]any)
+			if !ok {
+				continue
+			}
 			candidate := resp
-			candidate.Result = trimValue(v, step.maxStr, step.maxSlice, 0)
+			candidate.Result = trimmed
 			b, err := marshalWithSize(candidate)
 			if err == nil && len(b) <= maxBytes {
 				return b, true
 			}
+		}
+		// Dropping keys from an envelope would separate its counts from its content.
+		if key, _ := truncatedPayload(v); key != "" {
+			return nil, false
+		}
+		if len(v) == 0 {
+			return nil, false
 		}
 		keys := make([]string, 0, len(v))
 		for k := range v {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		lo, hi := 0, len(keys)
+		lo, hi := 1, len(keys)
 		var best []byte
 		for lo <= hi {
 			mid := (lo + hi) / 2
@@ -308,14 +333,60 @@ func shrinkResultToFit(resp execResponse, maxBytes int) ([]byte, bool) {
 	}
 }
 
-func trimValue(v any, maxStr, maxSlice, depth int) any {
-	if depth > 4 {
-		return "...(truncated)"
+// truncatedPayload returns the key and value of the collection inside a recovery
+// envelope made by exportBounded, or "" when v is ordinary data. It asks for the
+// whole shape so a tool's own "_truncated" field is left alone.
+func truncatedPayload(v map[string]any) (string, any) {
+	if v["_truncated"] != true || len(v) != 4 {
+		return "", nil
 	}
+	_, hasTotal := v["total"].(float64)
+	_, hasReturned := v["returned"].(float64)
+	if !hasTotal || !hasReturned {
+		return "", nil
+	}
+	if items, ok := v["items"].([]any); ok {
+		return "items", items
+	}
+	if object, ok := v["object"].(map[string]any); ok {
+		return "object", object
+	}
+	return "", nil
+}
+
+// trimEnvelope shortens the collection inside a recovery envelope and recounts
+// it, so total and returned stay true at every depth.
+func trimEnvelope(v map[string]any, key string, payload any, maxStr, maxSlice, depth int) map[string]any {
+	out := map[string]any{"_truncated": true, "total": v["total"], "returned": 0}
+	if object, ok := payload.(map[string]any); ok && len(object) > maxSlice {
+		kept := make(map[string]any, maxSlice)
+		for _, k := range slices.Sorted(maps.Keys(object))[:maxSlice] {
+			kept[k] = object[k]
+		}
+		payload = kept
+	}
+	trimmed := trimValue(payload, maxStr, maxSlice, depth+1)
+	switch x := trimmed.(type) {
+	case []any:
+		out["returned"] = len(x)
+	case map[string]any:
+		out["returned"] = len(x)
+	}
+	out[key] = trimmed
+	return out
+}
+
+func trimValue(v any, maxStr, maxSlice, depth int) any {
 	switch x := v.(type) {
 	case string:
+		if depth > maxTrimDepth {
+			return "...(truncated)"
+		}
 		return truncateUTF8(x, maxStr)
 	case []any:
+		if depth > maxTrimDepth {
+			return "...(truncated)"
+		}
 		limit := min(len(x), maxSlice)
 		out := make([]any, limit)
 		for i := range limit {
@@ -323,6 +394,12 @@ func trimValue(v any, maxStr, maxSlice, depth int) any {
 		}
 		return out
 	case map[string]any:
+		if key, payload := truncatedPayload(x); key != "" {
+			return trimEnvelope(x, key, payload, maxStr, maxSlice, depth)
+		}
+		if depth > maxTrimDepth {
+			return "...(truncated)"
+		}
 		out := make(map[string]any, len(x))
 		for k, val := range x {
 			out[k] = trimValue(val, maxStr, maxSlice, depth+1)
@@ -332,6 +409,10 @@ func trimValue(v any, maxStr, maxSlice, depth int) any {
 		return v
 	}
 }
+
+// maxTrimDepth is the deepest level whose content survives trimming. A recovery
+// envelope one level below it keeps its counts and drops its content.
+const maxTrimDepth = 4
 
 func capStrings(v any, maxStr int) any {
 	switch x := v.(type) {

@@ -32,7 +32,7 @@ func TestPeerKeyName(t *testing.T) {
 	if AuthRequired {
 		socket = `\\.\pipe\LOCAL\cc-msg-00112233445566778899aabbccddeeff`
 	}
-	if !PathUsable(socket) {
+	if !pathUsable(socket) {
 		t.Errorf("%s is not usable here", socket)
 	}
 }
@@ -123,5 +123,23 @@ func TestPeerTaken(t *testing.T) {
 	// A line from before the send offset must never count, even when present.
 	if Seen(p, 0, `old "hi"`) == false {
 		t.Fatal("the pre-send line should match at offset zero for the control")
+	}
+}
+
+func TestPeerSeenRejectsEmptyNeedle(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "s.jsonl")
+	lines := `{"type":"queue-operation","operation":"enqueue","content":"hello"}` + "\n" +
+		`{"type":"user","origin":{"kind":"peer","body":"hello"}}` + "\n"
+	if err := os.WriteFile(p, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if Seen(p, 0, "") {
+		t.Fatal("Seen matched with empty needle")
+	}
+	if lineSeen([]byte(`{"type":"queue-operation","operation":"enqueue","content":"hello"}`), "") {
+		t.Fatal("lineSeen matched queue-operation with empty needle")
+	}
+	if pluginLineSeen([]byte(`{"type":"queue-operation","operation":"enqueue","content":"hello"}`), "") {
+		t.Fatal("pluginLineSeen matched queue-operation with empty needle")
 	}
 }

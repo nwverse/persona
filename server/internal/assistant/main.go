@@ -408,8 +408,9 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			}
 			return calls
 		},
-		DialRelay: dialRelay,
-		Connected: func() bool { return bh.Client().Peer() != nil },
+		LocalLaunchers: func(ctx context.Context, machine string) bool { return svc.models().HasLocalLauncher(ctx, machine) },
+		DialRelay:      dialRelay,
+		Connected:      func() bool { return bh.Client().Peer() != nil },
 		// The official DeepSeek launchers' prepaid balances (#11825): the manager holds their sealed keys.
 		LauncherBalances:    func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.models().LauncherBalances(ctx) },
 		WriterEpoch:         leaseSession.Epoch,
@@ -421,7 +422,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		peers.SetStartGate(stageBReady)
 	}
 	assistantStore := repositorystore.New(database)
-	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
+	modulesOff := ReadStartupModules(ctx, assistantStore, o.KBDir, logf)
 	var stopForRestart func()
 	if managerhost.RestartSupervised(o.ID, deploy, os.Getpid()) {
 		stopForRestart = stop
@@ -473,6 +474,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
 		ModuleAliasesChanged: bh.PublishManagerStatus,
+		EnableModule:         func(ctx context.Context, id string) error { return svc.moduleChanges.Enable(ctx, svc.store(), id) },
 		Store:                database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token), HubRemote: deploy != "child",
 		WorkspaceTurns: func() extmgr.WorkspaceTurns {
 			return svc.workspaceTurns()

@@ -1,6 +1,8 @@
 package updateprogram
 
 import (
+	"slices"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -88,6 +90,16 @@ func ProjectIdleRefusal(err error, shown, sessionRows []BusyItem, deviceName str
 		code, titleKey = BusyMachineRedeploying, "busy_redeploying"
 	}
 	return []BusyItem{{MachineID: device, Machine: deviceName, Title: updateText(lang, titleKey), Code: code}}
+}
+
+// WaitEnded is why an update gave up while it was waiting for shown, the last look. When no conversation is among them,
+// it names the computer and that row's reason; busy, which says the assistant and agents were working, would be untrue.
+func WaitEnded(shown []BusyItem, busy error) error {
+	if len(shown) == 0 || slices.ContainsFunc(shown, func(b BusyItem) bool { return b.SessionID != "" || b.Machine == "" }) {
+		return busy
+	}
+	return i18n.Err("hub-selfupdate.err_waited_computer",
+		i18n.Args{"computer": i18n.Verbatim(shown[0].Machine), "reason": shown[0].Title})
 }
 
 // idleRefusalTextKey keeps node-level refusals understandable without exposing

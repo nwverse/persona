@@ -65,12 +65,36 @@ type Store interface {
 
 var _ Store = (*db.DB)(nil)
 
+// NodeCaller calls a computer's node RPC method (platform.Base.Call).
+type NodeCaller interface {
+	Call(ctx context.Context, device, method string, params, out any) error
+}
+
+// Option configures explicit collaborator ports on Words.
+type Option func(*Words)
+
+// WithNodeCaller wires the node RPC caller used by NodeLines to check whether the assistant's computer sent a line.
+func WithNodeCaller(caller NodeCaller) Option {
+	return func(w *Words) { w.caller = caller }
+}
+
 // Words is the queue as the manager holds it: it keeps no state of its own, so the manager makes one when it needs it.
 // The zero Words has no host and keeps nothing.
-type Words struct{ host Host }
+type Words struct {
+	host   Host
+	caller NodeCaller
+}
 
-// New is the queue over host.
-func New(host Host) Words { return Words{host: host} }
+// New is the queue over host with any explicit collaborator options.
+func New(host Host, opts ...Option) Words {
+	w := Words{host: host}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&w)
+		}
+	}
+	return w
+}
 
 func (w Words) store() Store {
 	if w.host == nil {

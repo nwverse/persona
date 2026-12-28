@@ -239,7 +239,7 @@ func TestWatcherLogsAFailedSnapshot(t *testing.T) {
 func TestReadUsageReadsTheRuntime(t *testing.T) {
 	runtime.GC() // the live heap is measured by a collection
 	u := readUsage()
-	if u.inUse == 0 || u.live == 0 || u.goroutines == 0 || u.live > u.inUse {
+	if u.inUse == 0 || u.live == 0 || u.heapAlloc == 0 || u.nextGC == 0 || u.totalAlloc == 0 || u.numGC == 0 || u.goroutines == 0 || u.live > u.inUse {
 		t.Fatalf("usage %+v", u)
 	}
 }
@@ -284,5 +284,51 @@ func TestSharedContainerBudget(t *testing.T) {
 		if limit != size/100*tc.percent || sharedGC(tc.e.lookup, policy) != tc.gc {
 			t.Errorf("%v: limit=%d policy=%q", tc.e, limit, policy)
 		}
+	}
+}
+
+func TestCgroupMemoryLimitNilReader(t *testing.T) {
+	if got, ok := CgroupMemoryLimit("/cg", []byte("0::/\n"), nil); got != 0 || ok {
+		t.Fatalf("CgroupMemoryLimit with nil reader = (%d, %v), want (0, false)", got, ok)
+	}
+}
+
+func TestWatcherBackwardClockDoesNotStallSnapshots(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "diagnostics")
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	writes := 0
+	var l logs
+	w := &watcher{
+		dir: dir, role: "assistant", pid: 7, threshold: 512 * mib,
+		now:   func() time.Time { return now },
+		read:  func() usage { return usage{inUse: 600 * mib, live: 500 * mib, goroutines: 10} },
+		write: func(string) error { writes++; return nil },
+		logf:  l.logf,
+	}
+
+	w.step()
+	if writes != 1 {
+		t.Fatalf("initial writes = %d, want 1", writes)
+	}
+
+	// Wall clock jumps backward by 1 hour: snapshot cooldown must not stall for 1h10m.
+	now = now.Add(-time.Hour)
+	w.step()
+	if writes != 2 {
+		t.Fatalf("writes after backward clock step = %d, want 2", writes)
+	}
+
+	// Within cooldown after the reset timestamp, snapshots remain throttled.
+	now = now.Add(cooldown - time.Second)
+	w.step()
+	if writes != 2 {
+		t.Fatalf("writes within cooldown after reset = %d, want 2", writes)
+	}
+
+	// Once cooldown elapses from the reset timestamp, snapshots fire again.
+	now = now.Add(time.Second)
+	w.step()
+	if writes != 3 {
+		t.Fatalf("writes after cooldown from reset = %d, want 3", writes)
 	}
 }

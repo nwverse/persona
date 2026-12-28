@@ -3,13 +3,13 @@ package node
 import (
 	"context"
 	"fmt"
-	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (c *codexConn) loadSpeedModels(ctx context.Context) {
-	call, cancel := context.WithTimeout(ctx, 20*time.Second)
+	call, cancel := context.WithTimeout(ctx, nodeassistant.CodexSpeedModelListTimeout)
 	defer cancel()
 	models, err := readCodexModels(call, c.call)
 	if err != nil {
@@ -31,26 +31,24 @@ func (c *codexConn) speedRow(s *proto.Session) {
 	c.mu.Lock()
 	permissions := c.permissions
 	control := permissions.Supported() && permissions.Mode() != "" && !c.closed
-	s.ServiceTier = c.serviceTier
-	meta, known := c.models[firstNonEmpty(procModel, c.speedModel, s.Model)]
+	serviceTier := c.serviceTier
+	meta, known := c.models[nodeassistant.CodexSpeedModel(procModel, c.speedModel, s.Model)]
 	c.mu.Unlock()
-	if control && s.SessionID != "" && c.p != nil && !c.p.guest && c.p.origin != originInbox {
+	if control && s.SessionID != "" && c.p != nil {
 		n := c.p.ownerOr(c.n)
 		st, _ := n.state.get(s.SessionID)
-		if !st.DispatchReadonly && !st.IsSubagent && st.Guest == nil && st.Origin != originInbox && !codexModeIsReadOnly(st.AppMode) && (!st.IsMain || n.policy.Snapshot().Config().WriteBoundary.IsZero()) {
+		if nodeassistant.CodexPermissionControlEligible(
+			control, s.SessionID, c.p.guest, c.p.origin == originInbox,
+			st.DispatchReadonly, st.IsSubagent, st.Guest != nil, st.Origin == originInbox,
+			st.AppMode, st.IsMain, n.policy.Snapshot().Config().WriteBoundary.IsZero(),
+		) {
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true}
 			}
 			permissions.Project(s, true)
 		}
 	}
-	s.ServiceTiers = codexSpeedChoices(meta.tiers)
-	if known && meta.levels != nil {
-		s.Efforts = meta.levels
-		if len(meta.levels) == 0 {
-			s.Effort = ""
-		}
-	}
+	nodeassistant.ProjectCodexSpeedRow(s, serviceTier, meta.tiers, meta.levels, known)
 }
 
 func (c *codexConn) setSpeed(ctx context.Context, tier string) error {
@@ -63,7 +61,7 @@ func (c *codexConn) setSpeed(ctx context.Context, tier string) error {
 	}
 	c.mu.Lock()
 	thread, revision := c.threadID, c.serviceTierRevision
-	model := firstNonEmpty(procModel, c.speedModel)
+	model := nodeassistant.CodexSpeedModel(procModel, c.speedModel, "")
 	tiers := c.models[model].tiers
 	c.mu.Unlock()
 	if model == "" && sessionID != "" {
@@ -76,17 +74,17 @@ func (c *codexConn) setSpeed(ctx context.Context, tier string) error {
 			}
 		}
 	}
-	native := codexNativeSpeed(tiers, tier)
-	if thread == "" || native == "" {
-		return fmt.Errorf("this model does not advertise the requested Codex speed")
+	native, err := nodeassistant.ResolveCodexSpeedUpdate(thread, tiers, tier)
+	if err != nil {
+		return err
 	}
 	call, cancel := context.WithTimeout(ctx, codexEffortTimeout)
 	defer cancel()
-	if err := c.call(call, "thread/settings/update", map[string]any{"threadId": thread, "serviceTier": native}, nil); err != nil {
+	if err := c.call(call, "thread/settings/update", nodeassistant.CodexSpeedUpdateParams(thread, native), nil); err != nil {
 		return fmt.Errorf("couldn't change Codex speed: %w", err)
 	}
 	c.mu.Lock()
-	if c.serviceTierRevision == revision {
+	if nodeassistant.ShouldCommitCodexServiceTier(c.serviceTierRevision, revision) {
 		c.serviceTier = tier
 		c.serviceTierRevision++
 	}

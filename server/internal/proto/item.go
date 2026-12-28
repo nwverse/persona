@@ -8,10 +8,12 @@ import (
 	_ "image/gif" // image sizes for lazy placeholders
 	_ "image/jpeg"
 	_ "image/png"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Item kinds.
@@ -23,9 +25,9 @@ const (
 	KindNotice     = "notice"
 	KindImage      = "image"
 	KindRecap      = "recap" // Claude Code's "while you were away" summary
-	// KindVisualization is a Codex visualize reference: a self-contained HTML fragment on the node's disk that the
-	// Codex client draws inline. The item carries the node-side path, never the bytes; clients fetch them through the
-	// session visualization route.
+	// KindVisualization is an HTML page the agent shows in its reply (Codex's visualize plugin, ::persona-visual, an Orca
+	// chat's inline visual). The item names the page, never carries it; clients fetch it through the session
+	// visualization route.
 	KindVisualization = "visualization"
 	// KindFold stands for a run of the agent's work left out of a page (Item.Fold); only for callers that ask
 	// (fold_work).
@@ -235,6 +237,10 @@ type FoldTask struct {
 type Image struct {
 	Mime string `json:"mime"`
 	Data string `json:"data"`
+	// OriginalPath is the absolute path of the preserved full-resolution original image on the conversation's
+	// machine (under ~/.persona/uploads/<YYYY-MM-DD>/), when the inline/transcript image is a model-sized copy
+	// or slice. Absent for older peers, un-compressed small images, or when no original was saved.
+	OriginalPath string `json:"original_path,omitempty"`
 	// Lazy: the hub left Data out (clients that asked for lazy_images); fetch it from
 	// GET /api/v1/sessions/{mid}/{sid}/items/{item id}/image when the image is shown. Size is the byte count.
 	// Width / Height (pixels) let the app reserve the image's space before the bytes arrive.
@@ -258,7 +264,7 @@ func (img *Image) Placeholder() *Image {
 	if img.Data == "" {
 		return img
 	}
-	lazy := &Image{Mime: img.Mime, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
+	lazy := &Image{Mime: img.Mime, OriginalPath: img.OriginalPath, Lazy: true, Size: len(img.Data) * 3 / 4, SourceMachine: img.SourceMachine, Version: img.ContentVersion()}
 	// Only the header is read: the decoder stops once it knows the size.
 	if c, _, err := image.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(img.Data))); err == nil {
 		lazy.Width, lazy.Height = c.Width, c.Height
@@ -363,8 +369,9 @@ type Item struct {
 	// and Claude put its words back into its input box. Set by the node on every item of the message (its words, its
 	// pictures), from the transcript and the terminal seen together, or from the file alone once a later message hangs
 	// beside it (transcript/withdrawn.go). The items stay for history and search; the apps do not draw them as a sent
-	// message, and the device that sent it gets the words back in its composer. Absent on anything else and from older
-	// nodes. docs/protocol/protocol.md "Withdrawn messages".
+	// message, and the device that sent it gets the words back in its composer. An item of the agent's that its row does
+	// not have any more is taken back the same way, without a text (an Orca chat's half-written page, #41424). Absent on
+	// anything else and from older nodes. docs/protocol/protocol.md "Withdrawn messages".
 	Withdrawn bool `json:"withdrawn,omitempty"`
 	// FullSize: Text was cut for pages and pushes (it ends in a "truncated, open for the full text" line, in Chinese); the whole of it, this many
 	// bytes, comes from GET /api/v1/sessions/{mid}/{sid}/items/{item id}/full.
@@ -407,13 +414,20 @@ type Item struct {
 	Compact *Compact `json:"compact,omitempty"`
 	// ModelRefusal preserves Claude Code's refusal record on a notice.
 	ModelRefusal *ModelRefusal `json:"model_refusal,omitempty"`
-	// CodexHeartbeatQuiet identifies a generated answer from a DONT_NOTIFY envelope, not model-written prose.
-	// It travels from the node to the hub so the hub can localize Text without guessing from its wording.
+	// CodexHeartbeatQuiet: the turn ended with nothing to say, and Text is the node's, not model-written prose: a Codex
+	// heartbeat's DONT_NOTIFY envelope, or a reply that was only Orca's NO_REPLY (#41190). No reader takes it for an
+	// answer. It travels from the node to the hub so the hub can localize Text without guessing from its wording.
 	CodexHeartbeatQuiet bool `json:"codex_heartbeat_quiet,omitempty"`
 	// Model is the model that wrote this assistant item as the transcript records it: Claude Code's message.model
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// RuntimePlaceholder marks an assistant item Claude Code itself wrote without a model (message.model
+	// "<synthetic>"), such as the whole-reply "No response requested." sentinel. It is provenance, not a display
+	// instruction; older nodes omit it and older clients ignore it.
+	RuntimePlaceholder bool `json:"runtime_placeholder,omitempty"`
+	// TurnModel is the request for this reply alone, when it overrides the conversation choice.
+	TurnModel string `json:"turn_model,omitempty"`
 	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
 	// ("Set model to …"): the id the switch passed (Persona's own live switch, a /model typed into the terminal), else
 	// the name the confirmation gives. The apps draw it as a marker on the next reply, never as a message the owner
@@ -439,8 +453,8 @@ type Item struct {
 	// reply. Text keeps the transcript's words, for the apps to show the original. Set by the node; absent for
 	// anything else, for text it cannot read, and from older nodes.
 	Botmux *Botmux `json:"botmux,omitempty"`
-	// Visualization is set on KindVisualization items: a Codex visualize marker's reference to an HTML fragment on
-	// the node. The bytes are not carried here; the session visualization route serves them after path checks.
+	// Visualization is set on KindVisualization items: the page they show. The bytes are not carried here; the session
+	// visualization route serves them after checking where they are.
 	Visualization *Visualization `json:"visualization,omitempty"`
 	// TTFTMS is the observed time-to-first-token in milliseconds from turn send/request start to the first
 	// assistant token/chunk during live streaming execution. Nil when not observed (such as historical replays).
@@ -456,6 +470,42 @@ type Item struct {
 	// (e.g. BotMux structured turn anchors). Never serialized over the wire.
 	RawTextSHA256        string `json:"-"`
 	RawTextTrimmedSHA256 string `json:"-"`
+	// MemoryInjections lists the sanitized reference memories automatically injected into this turn's model context
+	// (main and direction conversations). Absent when zero memories matched, gated off, or disabled.
+	MemoryInjections TurnMemoryInjections `json:"memory_injections,omitempty"`
+}
+
+// MemoryInjectionSource classifies where a per-turn recalled reference memory came from.
+type MemoryInjectionSource string
+
+const (
+	MemoryInjectionSourceLocalKB       MemoryInjectionSource = "local_kb"
+	MemoryInjectionSourceHindsight     MemoryInjectionSource = "hindsight"
+	MemoryInjectionSourceProjectShared MemoryInjectionSource = "project_shared"
+)
+
+// TurnMemoryInjection is one sanitized reference memory injected into a turn's model context.
+// It carries only user-safe summary prose and a closed source label (never raw credentials, internal entry IDs, or machine IDs).
+type TurnMemoryInjection struct {
+	Summary string                `json:"summary"`
+	Source  MemoryInjectionSource `json:"source"`
+}
+
+// TurnMemoryInjections is the ordered, sanitized memory snapshot for a single send.
+type TurnMemoryInjections []TurnMemoryInjection
+
+// Clone isolates a retained snapshot from changes to the original answer.
+func (m TurnMemoryInjections) Clone() TurnMemoryInjections { return slices.Clone(m) }
+
+// TurnMemoryRecord is one persisted turn's injected reference memories for a conversation.
+type TurnMemoryRecord struct {
+	ConversationID wireids.ConversationID
+	MachineID      wireids.MachineID
+	SessionID      wireids.SessionID
+	ClientMsgID    wireids.ClientMsgID
+	QueryHash      string
+	DeliveredAt    time.Time
+	Items          TurnMemoryInjections
 }
 
 type StoredItem struct {
@@ -467,8 +517,8 @@ type StoredItem struct {
 	ItemID      string `json:"item_id"`
 }
 
-// Visualization is one Codex visualize reference (the visualize plugin's in-conversation HTML contract): the
-// fragment's absolute path on the node, its display mode ("" for the regular 736 px surface, "wide" for up to
+// Visualization is one page of a reply: its absolute path on the node, or, for an Orca chat's inline visual, the bare
+// name of a file only Orca knows the folder of; its display mode ("" for the regular 736 px surface, "wide" for up to
 // 1024 px) and an optional title.
 type Visualization struct {
 	Path  string `json:"path"`
@@ -656,9 +706,14 @@ const (
 // TaskResultTurnID is the receipt identity of a specific task's completed Agent turn.
 type TaskResultTurnID string
 
+// ReactionID identifies a single manager-issued reaction wake.
+type ReactionID string
+
 // MessageSource preserves an input's provenance without changing the model's role.
 // ConversationID is a stable session id, never a peer's display name (Item.From).
 type MessageSource struct {
+	// TurnModel records the resolved request of a dedicated supervision turn in its native transcript.
+	TurnModel      string `json:"turn_model,omitempty"`
 	Kind           string `json:"kind"`
 	ConversationID string `json:"conversation_id,omitempty"`
 	Title          string `json:"title,omitempty"`
@@ -667,6 +722,8 @@ type MessageSource struct {
 	Push string `json:"push,omitempty"`
 	// ScheduleRunID correlates a reference-only prompt with the run that sent it.
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
+	// ReactionID binds an idle reaction wake to the manager's durable delivery.
+	ReactionID ReactionID `json:"reaction_id,omitempty"`
 	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
 	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
 	// OwnerSubscribed marks a source the owner asked to hear from (a routine, follow-up or watch), or a notice that
@@ -687,8 +744,9 @@ const (
 	SourceFollowup      = "followup"
 	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
+	SourceReaction      = "reaction"
 	SourceNotice        = "notice"         // a notice relayed by Persona
-	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat
+	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat, a run Orca started
 	// SourceMeeting is a batch of a recorded meeting the session attends (docs/assistant/meeting-minutes.md "Feeding
 	// the attending session"): other people's words, never the user's; Title is the meeting's name.
 	SourceMeeting = "meeting"
@@ -730,7 +788,7 @@ type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
 	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed|ask_todo_answered|ask_todo_defaulted|ask_todo_dropped; extension_event: info|warning|critical
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|refused|supervise|inbox|ask_answered|ask_expired|ask_closed|ask_todo_answered|ask_todo_defaulted|ask_todo_dropped; extension_event: info|warning|critical
 	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell

@@ -214,17 +214,11 @@ func ledgerStartOffsetFrom(path string, size int64, cutoff time.Time, small int6
 }
 
 // ledgerZst is a minimal ZstEngine: the plaintext tail-scan/head helpers carry
-// their real logic; compressed streaming is not exercised by these tests.
+// their real logic; compressed streaming is exercised by the node integration
+// tests bound to usagezst.
 type ledgerZst struct{}
 
 func (ledgerZst) IsZst(path string) bool { return strings.HasSuffix(path, ".zst") }
-func (ledgerZst) DefaultCacheLimit() int { return 100_000 }
-func (ledgerZst) NewBackfillBudget(int) Budget {
-	return nil
-}
-func (ledgerZst) NewBackfillState(Budget) BackfillState {
-	panic("ledgerZst.NewBackfillState not used by these tests")
-}
 func (z ledgerZst) StartOffsetFrom(path string, size int64, cutoff time.Time, small int64) (int64, int64) {
 	return ledgerStartOffsetFrom(path, size, cutoff, small)
 }
@@ -233,12 +227,6 @@ func (ledgerZst) StreamLive(string, int64, OpenFunc, func(io.Reader, func([]byte
 }
 func (ledgerZst) FirstTime(b []byte) time.Time { return ledgerFirstTime(b) }
 func (ledgerZst) FirstCwd(b []byte) string     { return ledgerFirstCwd(b) }
-func (ledgerZst) HeadCwd(string, OpenFunc, int) string {
-	panic("ledgerZst.HeadCwd not used by these tests")
-}
-func (ledgerZst) ReadHead(context.Context, string, OpenFunc, []byte, func(io.Reader) io.Reader, func(int)) (time.Time, string) {
-	panic("ledgerZst.ReadHead not used by these tests")
-}
 
 func ledgerRealPath(p string) string {
 	return localpath.ResolveExisting(p, filepath.EvalSymlinks)
@@ -413,7 +401,7 @@ func TestUsageStartOffset(t *testing.T) {
 	sb.WriteString(ledgerClaudeReply(now, "m1", "claude-opus-5-5", 1, 0, 0, 9))
 	p := filepath.Join(t.TempDir(), "big.jsonl")
 	os.WriteFile(p, []byte(sb.String()), 0o600)
-	off := StartOffset(p, int64(sb.Len()), cutoff)
+	off := startOffset(p, int64(sb.Len()), cutoff)
 	if off == 0 || off > int64(old) {
 		t.Fatalf("start offset = %d, want inside the old part (%d bytes)", off, old)
 	}
@@ -427,7 +415,7 @@ func TestUsageStartOffset(t *testing.T) {
 func TestEachLineSkipsHugeLines(t *testing.T) {
 	huge := strings.Repeat("y", MaxLine+10)
 	var got []string
-	n := EachLine(strings.NewReader("a\n"+huge+"\nb\npartial"), func(l []byte) { got = append(got, string(l)) })
+	n := eachLine(strings.NewReader("a\n"+huge+"\nb\npartial"), func(l []byte) { got = append(got, string(l)) })
 	if strings.Join(got, ",") != "a,b" || n != int64(len("a\n"+huge+"\nb\n")) {
 		t.Fatalf("lines = %v, consumed %d", got, n)
 	}
@@ -546,5 +534,42 @@ func TestUsageMeterCountsARequestAtItsMost(t *testing.T) {
 	}
 	if b := m.Buckets[Key{Minute: now.Unix() / 60 * 60, Model: "claude-opus-5-5", Launcher: "", Agent: tokenuse.Claude, Dir: ""}]; b == nil || b.Requests != 1 || b.Output != 9 || b.Input != 2 || b.CacheRead != 100 || len(b.Sessions) != 1 || b.Sessions["s1"].Output != 9 {
 		t.Fatalf("bucket = %+v, want one request at its most", b)
+	}
+}
+
+func TestMeterIgnoresOrphanLeadingMoreAndBackwardClockReport(t *testing.T) {
+	now := liveBase
+	m := NewMeter()
+	m.Live = newLiveRateAt(func() time.Time { return now })
+	cutoff := now.Add(-26 * time.Hour)
+
+	// An orphan leading More record on a fresh File must not create a phantom epoch-0 bucket.
+	var orphan tokenuse.Record
+	orphan.More = true
+	orphan.TimeNanos = liveNanos(now.Unix() - 2)
+	orphan.Agent = tokenuse.Claude
+	orphan.Tokens.Output = 42
+	uf := &File{Session: "s-orphan"}
+	m.Add(uf, orphan, cutoff)
+
+	if len(m.Buckets) != 0 {
+		t.Fatalf("orphan More created phantom buckets: %+v", m.Buckets)
+	}
+	if len(m.Dirty) != 0 {
+		t.Fatalf("orphan More dirtied buckets: %+v", m.Dirty)
+	}
+	if frame := m.Live.drain(now); frame != nil {
+		t.Fatalf("orphan More populated live ring: %+v", frame)
+	}
+
+	// Backward wall-clock step must not stall Meter.Report in the 1-minute quiet window.
+	if _, ok := m.Report(now); !ok {
+		t.Fatal("initial Report returned false")
+	}
+	if _, ok := m.Report(now.Add(30 * time.Second)); ok {
+		t.Fatal("Report within 1-minute quiet window should be suppressed")
+	}
+	if _, ok := m.Report(now.Add(-time.Hour)); !ok {
+		t.Fatal("Report suppressed on backward wall-clock step")
 	}
 }

@@ -56,6 +56,8 @@ struct ProviderWizard: View {
     @State private var showPickAdvanced = false
     /// The preset's More Options (name, display name, model), open.
     @State private var showPresetMore = false
+    /// The provider group open on the first step (its variants shown under it).
+    @State private var openPresetGroup: String?
     /// Where Back goes from the key step: the list, or "Where to get a model" it came from.
     @State private var keyFrom: ProviderWizardStep = .pick
     /// A signup page open in the app (「Key 从哪拿」, 「去开通」).
@@ -409,11 +411,12 @@ struct ProviderWizard: View {
             if !wizard.presetsLoaded {
                 ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Space.l)
             }
-            ForEach(wizard.presets) { p in
-                pickRow(title: p.title, detail: presetDetail(p), id: "wizard.preset.\(p.id)",
-                        badge: p.isBuiltin ? nil : String(localized: "Extensions")) {
-                    ThemedIcon(p.isBuiltin ? Theme.Icon.ai : Theme.Icon.plugins).foregroundStyle(Theme.accent)
-                } action: { pickPreset(p.id, from: .pick) }
+            ForEach(wizard.presetGroups) { g in
+                if let p = g.single {
+                    presetPickRow(p)
+                } else {
+                    presetGroupRow(g)
+                }
             }
             pickRow(title: String(localized: "Custom compatible gateway"), detail: String(localized: "A relay, a company gateway or any Anthropic-compatible service; you enter the address and auth yourself"),
                     id: "wizard.kind.custom") {
@@ -693,6 +696,56 @@ struct ProviderWizard: View {
             }
         } header: { Text("Where to get a model") } footer: {
             Text("Sign up on the provider's site and get an API key, then come back and paste it.")
+        }
+    }
+
+    /// One preset row on the first step: a built-in one says who it is for; an extension's its kind and host.
+    @ViewBuilder private func presetPickRow(_ p: LauncherPreset) -> some View {
+        pickRow(title: p.title, detail: presetDetail(p), id: "wizard.preset.\(p.id)",
+                badge: p.isBuiltin ? nil : String(localized: "Extensions")) {
+            ThemedIcon(p.isBuiltin ? Theme.Icon.ai : Theme.Icon.plugins).foregroundStyle(Theme.accent)
+        } action: { pickPreset(p.id, from: .pick) }
+    }
+
+    private func toggleExpanded(_ id: String) {
+        openPresetGroup = openPresetGroup == id ? nil : id
+    }
+
+    /// A provider group: one row, then its variants as a second step when opened.
+    private func presetGroupRow(_ g: LauncherPresetGroup) -> some View {
+        let open = openPresetGroup == g.id
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                toggleExpanded(g.id)
+            } label: {
+                HStack(spacing: Theme.Space.m) {
+                    ThemedIcon(Theme.Icon.ai).foregroundStyle(Theme.accent)
+                        .scaledFrame(width: Theme.Size.icon, height: Theme.Size.icon)
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(g.title).font(Theme.Font.heading).foregroundStyle(.primary).lineLimit(1)
+                        if let d = g.detail, !d.isEmpty {
+                            Text(d).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        Text(g.presets.map(\.variantTitle).joined(separator: " · "))
+                            .font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                    Spacer(minLength: Theme.Space.s)
+                    ThemedIcon(open ? Theme.Icon.expand : Theme.Icon.disclosure)
+                        .font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, Theme.Space.xxs)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("wizard.preset.group.\(g.id)")
+
+            if open {
+                ForEach(g.presets) { p in
+                    pickRow(title: p.variantTitle, detail: presetDetail(p), id: "wizard.preset.\(p.id)") {
+                        ThemedIcon(Theme.Icon.ai).foregroundStyle(Theme.accent)
+                    } action: { pickPreset(p.id, from: .pick) }
+                }
+            }
         }
     }
 

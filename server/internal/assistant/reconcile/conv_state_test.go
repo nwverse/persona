@@ -221,6 +221,19 @@ func TestDeriveConversationStateMatrix(t *testing.T) {
 			wantReadSuffix: " · execution=paused, queued=1, reason=runtime_queue_paused",
 		},
 		{
+			name: "unconfirmed_runtime_message_holds_nothing_back",
+			row: proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Queued: []string{"written, not confirmed"},
+				Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}},
+			wantState:      reconcile.StateIdle,
+			wantQueued:     1,
+			wantRuntimeQ:   1,
+			wantSwitchBlk:  true,
+			wantBusySwitch: true,
+			wantDrain:      true,
+			wantListMark:   "",
+			wantReadSuffix: "",
+		},
+		{
 			name:              "paused_manager_queue_only_still_accepts_drain",
 			row:               proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Queued: []string{"来自「Peer」：sync"}, QueuedRelayed: 1},
 			managerQueued:     1,
@@ -339,5 +352,25 @@ func TestDeriveConversationStateMatrix(t *testing.T) {
 				t.Fatalf("ReadHeaderSuffix(%q) = %q, want %q", tc.row.State, got, tc.wantReadSuffix)
 			}
 		})
+	}
+}
+
+// Messages that wait for something only a change of the conversation can bring do not keep it from being switched; anything
+// else that holds it still does, and what is queued is still counted.
+func TestHeldQueueDoesNotBlockASwitch(t *testing.T) {
+	idle := proto.Session{Status: proto.StatusIdle, State: proto.StateIdle}
+	starting, queued := idle, idle
+	starting.Starting = true
+	queued.Queued = []string{"typed"}
+	for name, tc := range map[string]struct {
+		row        proto.Session
+		held, want bool
+	}{
+		"queued": {idle, false, true}, "held": {idle, true, false}, "held, and it starts": {starting, true, true}, "held, and typed input waits": {queued, true, true},
+	} {
+		view := reconcile.DeriveConversationState(reconcile.NewConversationSignals(tc.row, false, 2, true, false, false, false, false, "").Held(tc.held))
+		if view.SwitchBlocked() != tc.want || view.ManagerQueued() != 2 {
+			t.Errorf("%s: switch blocked %v, want %v; %d queued", name, view.SwitchBlocked(), tc.want, view.ManagerQueued())
+		}
 	}
 }

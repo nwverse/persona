@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -90,7 +91,7 @@ func TestRuntimePlanSanitizationAndForwarding(t *testing.T) {
 		}
 		bigSteps[i] = proto.PlanStep{Text: fmt.Sprintf("Task %d", i+1), Status: st}
 	}
-	bigOut := runtimePlan(&proto.PlanInfo{Done: 6, Total: 18, Current: "Task 7", Items: bigSteps, At: at})
+	bigOut := runtimeextras.PlanInfo(&proto.PlanInfo{Done: 6, Total: 18, Current: "Task 7", Items: bigSteps, At: at})
 	if bigOut == nil || bigOut.Total != 18 || len(bigOut.Items) != proto.PlanItemsMax || bigOut.Items[0].Text != "Task 4" || bigOut.Items[3].Text != "Task 7" {
 		t.Fatalf("windowed runtime plan = %+v", bigOut)
 	}

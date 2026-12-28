@@ -106,6 +106,7 @@ export struct FoldInspectorPanel {
   @Param codeWindowPoppedOut: boolean = false;
   @Param screenWindowPoppedOut: boolean = false;
   @Param screenWindowMachineId: string = '';
+  @Param screenWindowScope: string = '';
   @Param showShortcutHints: boolean = false;
   @Param paneFocused: boolean = false;
   @Param isTriFold: boolean = false;
@@ -690,6 +691,12 @@ export struct FoldInspectorPanel {
       : this.model.machines;
   }
 
+  /** The open screen window is this computer's: same hub, assistant and id, with the owner togglePopOutWindow would use. */
+  private screenWindowIsFor(machine: ResourceRow): boolean {
+    const owner = this.model.directoryOwnerFor(machine) || this.detailModel || this.model;
+    return this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id && this.screenWindowScope === owner.scope();
+  }
+
   private machineSummary(machine: ResourceRow): MachineSessionSummary {
     let needsYou = 0;
     let working = 0;
@@ -952,6 +959,8 @@ export struct FoldInspectorPanel {
           .minFontScale(Tokens.typeMinScale('label'))
           .maxFontScale(Tokens.typeMaxScale('label'))
           .fontColor(Colors.secondary)
+          .constraintSize({ maxWidth: '48%' })
+          .flexShrink(1)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(value)
@@ -1075,7 +1084,7 @@ export struct FoldInspectorPanel {
           .fontColor(this.workbenchTab === index ? Colors.ink : Colors.secondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        if (this.showShortcutHints && !this.isCompactPane) {
+        if (this.showShortcutHints && !this.isCompactPane && this.env.fontScale < 1.3) {
           Text('⌘' + String(index + 1))
             .fontSize(Tokens.cappedFontVp('badge', this.env.fontScale, this.isCompactPane))
             .fontFamily('monospace')
@@ -1930,6 +1939,8 @@ export struct FoldInspectorPanel {
                         Haptics.selection();
                         this.onPopOutScreenWindow(machine);
                       })
+                      .visibility(this.model.screenShareAllowedFor(machine) || this.screenWindowIsFor(machine)
+                        ? Visibility.Visible : Visibility.None)
                       .id('fold.workbench.machine.popout.' + machine.id)
                     }
                   }.width('100%').alignItems(VerticalAlign.Center)

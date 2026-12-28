@@ -46,10 +46,11 @@ func okrCycleRequest(direction, tenure, id string, status okrwire.CycleStatus) o
 			DefinitionVersion: "v1",
 		}},
 		Series: []okrwire.MetricSeries{{
-			ID:             "primary",
-			MetricID:       "latency",
-			EnvFingerprint: "linux-amd64",
-			Role:           okr.SeriesPrimary,
+			ID:              "primary",
+			MetricID:        "latency",
+			EnvFingerprint:  "linux-amd64",
+			Role:            okr.SeriesPrimary,
+			ExpectedCadence: 24 * time.Hour,
 		}},
 	}
 }
@@ -238,7 +239,7 @@ func TestOKRObservationIdempotencyAndServerAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second observation: %v", err)
 	}
-	if written.NetChange != -20 || written.VerifiedSelf != 0 || written.Unverified != -20 {
+	if written.NetChange == nil || *written.NetChange != -20 || written.VerifiedSelf != 0 || written.Unverified != -20 {
 		t.Fatalf("server reconciliation = net %v self %v unverified %v, want -20/0/-20", written.NetChange, written.VerifiedSelf, written.Unverified)
 	}
 
@@ -246,7 +247,7 @@ func TestOKRObservationIdempotencyAndServerAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("same payload replay: %v", err)
 	}
-	if !replayed.Replayed || replayed.ObservationID != written.ObservationID || replayed.NetChange != written.NetChange {
+	if !replayed.Replayed || replayed.ObservationID != written.ObservationID || replayed.NetChange == nil || *replayed.NetChange != *written.NetChange {
 		t.Fatalf("replay = %+v, want original result marked replayed", replayed)
 	}
 	observations, err := store.loadObservations(ctx, "dir", "tenure", "cycle")
@@ -362,7 +363,11 @@ func TestOKRHistoryPagination(t *testing.T) {
 	}
 }
 
-type okrTargetConfig struct{ modapi.WorkspaceConfigPort }
+type okrTargetConfig struct {
+	modapi.WorkspaceConfigPort
+	// authority overrides the default live-seat check so tests can script every rejection class.
+	authority func(context.Context, modapi.ToolCall, modapi.WorkspaceDirectionID) (modapi.WorkspaceTenureID, error)
+}
 
 func (okrTargetConfig) CheckTarget(http.ResponseWriter, *http.Request) bool { return true }
 
@@ -371,9 +376,91 @@ func (okrTargetConfig) Direction(_ context.Context, id modapi.WorkspaceDirection
 	case "missing":
 		return modapi.WorkspaceDirection{}, errors.New("not visible")
 	case "ended":
-		return modapi.WorkspaceDirection{ID: id, EndedAt: time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)}, nil
+		return modapi.WorkspaceDirection{ID: id, TenureID: "tenure-1", EndedAt: time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)}, nil
 	default:
-		return modapi.WorkspaceDirection{ID: id}, nil
+		// A conversation-backed direction: its lead session is the direction id itself.
+		return modapi.WorkspaceDirection{ID: id, TenureID: "tenure-1"}, nil
+	}
+}
+
+// AuthorizeDirectionLead mirrors the manager's live-seat predicate for the default test seat.
+func (c okrTargetConfig) AuthorizeDirectionLead(ctx context.Context, call modapi.ToolCall, id modapi.WorkspaceDirectionID) (modapi.WorkspaceTenureID, error) {
+	if c.authority != nil {
+		return c.authority(ctx, call, id)
+	}
+	view, err := c.Direction(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if call.Session == "" || !view.EndedAt.IsZero() || view.TenureID == "" {
+		return "", modapi.ErrWorkspaceLeadUnauthorized
+	}
+	session := view.SessionID
+	if session == "" {
+		session = modapi.WorkspaceSessionID(view.ID)
+	}
+	if call.Session != session {
+		return "", modapi.ErrWorkspaceLeadUnauthorized
+	}
+	if view.MachineID != "" && (call.Machine == "" || call.Machine != view.MachineID) {
+		return "", modapi.ErrWorkspaceLeadUnauthorized
+	}
+	return view.TenureID, nil
+}
+
+// okrConfirmGovernance is the owner-approval seam fake; it records the exact confirmed tool call.
+type okrConfirmGovernance struct {
+	modapi.WorkspaceGovernancePort
+	mu    sync.Mutex
+	calls []modapi.ToolCall
+	tools []string
+	deny  bool
+}
+
+func (g *okrConfirmGovernance) ConfirmWrite(_ context.Context, call modapi.ToolCall, tool string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls = append(g.calls, call)
+	g.tools = append(g.tools, tool)
+	if g.deny {
+		return errors.New("owner did not confirm the write")
+	}
+	return nil
+}
+
+func (g *okrConfirmGovernance) confirmCalls() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.calls)
+}
+
+func okrGovernance(h *customHost) *okrConfirmGovernance {
+	todos, ok := h.todos.(*spyTodoPort)
+	if !ok {
+		return nil
+	}
+	g, _ := todos.governance.(*okrConfirmGovernance)
+	return g
+}
+
+// okrLeadToolCall builds a valid native lead-seat call for the direction encoded in raw arguments,
+// covering both the flat and nested cycle save shapes.
+func okrLeadToolCall(raw []byte) modapi.ToolCall {
+	var head struct {
+		DirectionID string `json:"direction_id"`
+		Cycle       *struct {
+			DirectionID string `json:"direction_id"`
+		} `json:"cycle"`
+	}
+	_ = json.Unmarshal(raw, &head)
+	direction := head.DirectionID
+	if direction == "" && head.Cycle != nil {
+		direction = head.Cycle.DirectionID
+	}
+	return modapi.ToolCall{
+		Machine: "hub-machine",
+		Session: modapi.WorkspaceSessionID(direction),
+		Args:    modapi.ToolArgs(raw),
 	}
 }
 
@@ -381,7 +468,7 @@ func newOKRAPIHost(t *testing.T, records modapi.RecordsPort) *customHost {
 	t.Helper()
 	h := &customHost{
 		mux:     http.NewServeMux(),
-		todos:   &spyTodoPort{config: okrTargetConfig{}},
+		todos:   &spyTodoPort{config: okrTargetConfig{}, governance: &okrConfirmGovernance{}},
 		records: records,
 	}
 	if err := (Module{}).Register(h); err != nil {
@@ -502,7 +589,7 @@ func TestOKRHTTPAndMCPPaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, err := tool.Run(ctx, modapi.ToolCall{Args: modapi.ToolArgs(raw)})
+		result, err := tool.Run(ctx, okrLeadToolCall(raw))
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -530,7 +617,7 @@ func TestOKRHTTPAndMCPPaths(t *testing.T) {
 	if err := json.Unmarshal([]byte(toolBoard), &board); err != nil {
 		t.Fatal(err)
 	}
-	if len(board.Metrics) != 1 || len(board.Metrics[0].Series) != 1 || board.Metrics[0].Series[0].Current != 90 {
+	if len(board.Metrics) != 1 || len(board.Metrics[0].Series) != 1 || board.Metrics[0].Series[0].Current == nil || *board.Metrics[0].Series[0].Current != 90 {
 		t.Fatalf("MCP observation did not update board: %+v", board.Metrics)
 	}
 }

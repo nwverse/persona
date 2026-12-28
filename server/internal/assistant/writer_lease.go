@@ -98,10 +98,16 @@ func drainServiceWork(s *Service, timeout time.Duration, stopping bool) bool {
 	}
 	var stage2 []func()
 	if stopping {
-		stage1 = append(stage1, s.stopSuperviseTimers, s.approvals.Sends.Stop, func() { waitTaskTimers(s) })
+		stage1 = append(stage1, s.stopSuperviseTimers, s.approvals.Sends.Stop, func() { waitTaskTimers(s) }, func() { s.flushQuietNotices(context.Background()); s.stopQuietTimers() })
 		stage2 = []func(){s.waitInboxTaskTerminal}
+	} else {
+		stage1 = append(stage1, func() { s.flushQuietNotices(context.Background()) })
 	}
-	if writerlease.DrainOrdered(timeout, stage1, stage2) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	drained := writerlease.DrainOrdered(timeout, stage1, stage2)
+	// Seal even on producer timeout. Handover only waits for the current batch.
+	if s.notifs.pushes.Drain(ctx, stopping) && drained {
 		return true
 	}
 	s.logf("drain: timed out after %s waiting for in-flight work (%d scheduled task(s), %d relay handler(s) still running)",

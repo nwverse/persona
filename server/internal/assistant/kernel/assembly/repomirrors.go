@@ -22,6 +22,12 @@ type repoMirrorsPorts struct {
 
 // NewRepoMirrors constructs repository mirroring on the root's narrow ports.
 func NewRepoMirrors(base platform.Base, p RepoMirrorsPorts) *repomirrors.Component {
+	requirePorts("NewRepoMirrors",
+		portCheck{"Base", base != nil},
+		portCheck{"ManagerIdentity", p.ManagerIdentity != nil},
+		portCheck{"MirrorSource", p.MirrorSource != nil},
+		portCheck{"WriteRepositoryError", p.WriteRepositoryError != nil},
+	)
 	return repomirrors.New(repoMirrorsHost{Base: base, repoMirrorsPorts: p})
 }
 

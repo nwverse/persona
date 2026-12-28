@@ -15,11 +15,15 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/roundread"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -115,10 +119,11 @@ type directionTreeBook struct {
 	wakeTimer *time.Timer
 	// sessions and machines: the directions' sessions in the tree told last, and their computers (directionSessionsOn).
 	// A build that cannot place sessions keeps those (directionTree).
-	sessions  map[string][]directionSession
-	machines  map[string]bool
-	flight    todolist.InFlight[string, *directionTreeResult]
-	hotFlight todolist.InFlight[string, []byte]
+	sessions      map[string][]directionSession
+	machines      map[string]bool
+	sessionFilter sidebar.SessionChangeFilter
+	flight        todolist.InFlight[string, *directionTreeResult]
+	hotFlight     todolist.InFlight[string, []byte]
 }
 
 type directionTreeResult struct {
@@ -195,6 +200,7 @@ func (s *Service) directionTreeSoon() {
 	b := &s.dtree
 	b.mu.Lock()
 	b.gen++
+	fleetinventory.PrepareDirectionTreeSoonLocked(&b.mu, directionTreeSettle, &b.timer, b.armed)
 	s.directionTreeScheduleLocked()
 	b.mu.Unlock()
 	b.flight.Invalidate()
@@ -211,47 +217,32 @@ func (s *Service) directionTreeScheduleLocked() {
 		return
 	}
 	b.armed = true
-	after := b.after
-	if after != nil {
-		after(directionTreeSettle, func() { s.directionTreeSync(context.Background()) })
-		return
-	}
-	b.runs.Add(1)
-	b.timer = time.AfterFunc(directionTreeSettle, func() {
-		defer b.runs.Done()
-		b.mu.Lock()
-		b.timer = nil
-		b.mu.Unlock()
-		s.directionTreeSync(context.Background())
-	})
+	fleetinventory.ArmDirectionTreeTimer(&b.mu, directionTreeSettle, s.store(), s.runCtx(), b.after, &b.runs,
+		func(t *time.Timer) { b.timer = t }, func() { b.mu.Lock(); b.timer = nil; b.mu.Unlock() }, s.directionTreeSync)
 }
 
 // directionTreeSessions schedules a rebuild when machine d can affect an open task or direction session.
 // directionTreeStop stops the tree's pending timers and waits for a comparison already running.
 func (s *Service) directionTreeStop() {
 	b := &s.dtree
-	b.mu.Lock()
-	if b.timer != nil && b.timer.Stop() {
-		b.runs.Done()
-		b.armed = false
-	}
-	b.timer = nil
-	if b.wakeTimer != nil {
-		b.wakeTimer.Stop()
-	}
-	b.wakeTimer, b.wake = nil, time.Time{}
-	b.mu.Unlock()
-	b.runs.Wait()
+	fleetinventory.StopDirectionTreeTimers(&b.mu, &s.fleet.mu, &b.mu, &b.timer, &b.armed, &b.runs, &b.wakeTimer, &b.wake)
 }
 
 func (s *Service) directionTreeSessions(d DeviceSessions) {
+	if !s.dtree.sessionFilter.Changed(s.canonical(d.MachineID), d.Sessions) {
+		return
+	}
 	if s.todoRunsOn(d.MachineID) || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions) {
-		s.directionTreeSoon()
+		if fleetinventory.TreeSessionsChanged(&s.dtree.mu, s.canonical(d.MachineID), d.Sessions) {
+			fleetinventory.NoteSessionTreeTrigger(&s.dtree.mu)
+			s.directionTreeSoon()
+		}
 	}
 }
 
 // directionSessionsOn reports whether machine may hold a session visible on the display tree.
 func (s *Service) directionSessionsOn(ctx context.Context, machine string, list []proto.Session) bool {
+	ctx = fleetinventory.BackgroundDeletionContext(ctx)
 	machine = s.canonical(machine)
 	if s.directionTreeMachine(machine) {
 		return true
@@ -294,27 +285,24 @@ func (s *Service) directionTreeMachine(machine string) bool {
 	return seen
 }
 
+func bgDeletionReadCtx(ctx context.Context) context.Context {
+	return fleetinventory.DeletionReadContext(ctx)
+}
+func bgDeletionCacheTTL(ctx context.Context, base time.Duration) time.Duration {
+	return fleetinventory.DeletionCacheTTL(ctx, base)
+}
+func cachedDeletedConversationsFor(s *Service, ctx context.Context, machine string, ids []string, far map[string]string) (map[string]deletedConversation, bool) {
+	return fleetinventory.CachedDeletedByOrigin(ctx, s.deletedConversationsSnapshot, machine, ids, far, lookupRuntimeListID)
+}
+
 // directionTreeSync rebuilds and broadcasts {"type":"directions"} when the digest changes after to-dos load.
 func (s *Service) directionTreeSync(ctx context.Context) {
 	b := &s.dtree
-	b.mu.Lock()
-	b.armed = false
-	if b.busy {
-		b.pending = true
-		b.mu.Unlock()
+	finish, ok := fleetinventory.BeginDirectionTreeSync(&b.mu, &b.armed, &b.busy, &b.pending, s.directionTreeScheduleLocked)
+	if !ok {
 		return
 	}
-	b.busy = true
-	b.mu.Unlock()
-	defer func() {
-		b.mu.Lock()
-		b.busy = false
-		if b.pending {
-			b.pending = false
-			s.directionTreeScheduleLocked()
-		}
-		b.mu.Unlock()
-	}()
+	defer finish()
 	if !s.todosLoaded() {
 		return
 	}
@@ -322,6 +310,7 @@ func (s *Service) directionTreeSync(ctx context.Context) {
 	if result == nil {
 		return
 	}
+	fleetinventory.DirectionTreeSyncDone(ctx, &b.mu)
 	b.mu.Lock()
 	if b.gen != result.gen || b.latest != result {
 		s.directionTreeScheduleLocked()
@@ -378,7 +367,7 @@ func (s *Service) directionTreeReadUncoalesced(ctx context.Context) *directionTr
 		b.mu.Lock()
 		expired := !result.until.IsZero() && !time.Now().Before(result.until)
 		stale := gen != b.gen || expired
-		if stale && attempt+1 < directionTreeMaxBuilds {
+		if stale && attempt+1 < fleetinventory.DirectionTreeMaxBuilds(ctx, directionTreeMaxBuilds) {
 			b.mu.Unlock()
 			continue
 		}
@@ -391,6 +380,9 @@ func (s *Service) directionTreeReadUncoalesced(ctx context.Context) *directionTr
 		} else {
 			if !expired && (b.latest == nil || result.gen > b.latest.gen) {
 				b.latest = result
+				if fleetinventory.BGThrottleEnabled() {
+					s.directionTreeAtLocked(result.until)
+				}
 			}
 			s.directionTreeScheduleLocked()
 		}
@@ -615,17 +607,9 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 	for _, task := range tb.todos {
 		privacyIDs = append(privacyIDs, fleetinventory.TaskPrivacyIDs(task.Origin, task.ConversationID, task.Agents, func(a TodoAgent) string { return a.SessionID })...)
 	}
-	for key := range tb.sessions {
-		privacyIDs = append(privacyIDs, key[1])
-	}
-	for _, rows := range [][]treeDirection{out.Directions, out.Conversations} {
-		for _, row := range rows {
-			privacyIDs = append(privacyIDs, row.ID)
-			for _, session := range row.Sessions {
-				privacyIDs = append(privacyIDs, session.SessionID)
-			}
-		}
-	}
+	addPrivacyID := func(id string) bool { privacyIDs = append(privacyIDs, id); return false }
+	visitTreeRows(out.Directions, nil, addPrivacyID)
+	visitTreeRows(out.Conversations, nil, addPrivacyID)
 	if snap := s.todoIndexSnapshot(); snap.HasClosedAgentIndex() {
 		var closedIDs map[string]bool
 		noteSess := func(sid string) bool {
@@ -760,6 +744,7 @@ func (s *Service) directionTreeAtLocked(at time.Time) {
 			return
 		}
 		b.wake, b.wakeTimer = time.Time{}, nil
+		fleetinventory.PromoteDirectionTreeLocked(&b.mu, directionTreeSettle, &b.timer, b.armed)
 		s.directionTreeScheduleLocked()
 	}
 	if b.after != nil {
@@ -824,9 +809,12 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
 	loc := zoneOf(cfg.Timezone)
-	tb := newTreeBuild(s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, loc, cfg, states)
+	tb, pipelineErr := newTreeBuild(ctx, s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, loc, cfg, states)
+	if pipelineErr != nil {
+		s.logf("direction tree role pipelines: %v", pipelineErr)
+	}
 	tb.result = directionTreeResult{projects: projects, names: projectNames, namesOK: namesOK,
-		partial: !settingsOK || leadersErr != nil || reviewErr != nil || stateErr != nil || startErr != nil}
+		partial: !settingsOK || leadersErr != nil || reviewErr != nil || stateErr != nil || pipelineErr != nil || startErr != nil}
 	tb.effectiveDirs = effectiveDirs
 	return tb, cfg, names
 }
@@ -1026,10 +1014,11 @@ type treeBuild struct {
 	placed        map[string]todoTriage
 	views         map[string]assistantwire.TodoSummary
 	waits         map[string]*assistantwire.TodoWait
-	reviewing     map[string]bool    // pending review in the To-dos board projection
-	carried       map[string]bool    // open PartOf steps already rolled up onto an open top-level parent
-	heldOnly      map[[2]string]bool // canonical (machine, session) waiting only on Delegating cards
-	open          []string           // the ids the To-dos page counts open, by id
+	reviewing     map[string]bool                        // pending review in the To-dos board projection
+	carried       map[string]bool                        // open PartOf steps already rolled up onto an open top-level parent
+	attention     map[string]taskview.DirectionAttention // canonical rows and pipeline-owned needs_you attention
+	heldOnly      map[[2]string]bool                     // canonical (machine, session) waiting only on Delegating cards
+	open          []string                               // the ids the To-dos page counts open, by id
 	reached       map[string]bool
 	now           time.Time
 	result        directionTreeResult
@@ -1062,8 +1051,8 @@ type treeAttach struct {
 	agent [2]string
 }
 
-func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lists map[string][]proto.Session,
-	cards map[[2]string][]proto.Interaction, heldOnly map[[2]string]bool, reached map[string]bool, now time.Time, loc *time.Location, cfg Settings, states map[string]assistantwire.TodoDisplayState) *treeBuild {
+func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, all []listedTodo, lists map[string][]proto.Session,
+	cards map[[2]string][]proto.Interaction, heldOnly map[[2]string]bool, reached map[string]bool, now time.Time, loc *time.Location, cfg Settings, states map[string]assistantwire.TodoDisplayState) (*treeBuild, error) {
 	tb := &treeBuild{s: s, main: main, leads: leads, todos: map[string]listedTodo{}, views: map[string]assistantwire.TodoSummary{},
 		waits: map[string]*assistantwire.TodoWait{}, carried: map[string]bool{}, heldOnly: heldOnly, reached: reached, now: now,
 		sessions: map[[2]string]proto.Session{}, lists: lists, listed: map[string]bool{}, codexKid: map[[2]string][]proto.Session{},
@@ -1105,6 +1094,8 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 		}
 		facts[i] = f
 	}
+	// Hydrate role pipelines from the sessions and cards this build already read, rather than reading runs again.
+	pipelineErr := s.projectRolePipelines(ctx, all, facts, todoRunInputs{sessions: tb.sessions, cards: cards}, now)
 	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
 		tb.views[all[i].ID] = v
 		if wait != nil {
@@ -1117,12 +1108,14 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 			tb.reviewing[all[i].ID] = true
 		}
 	})
+	tb.attention = taskview.FoldDirectionAttention(tb.s.taskManagerID(), facts,
+		func(i int) *assistantwire.RolePipelineSummary { return all[i].RolePipeline }, tb.views, tb.waits, now)
 	tb.placed = make(map[string]todoTriage, len(all))
 	for _, t := range all {
 		v := tb.views[t.ID]
 		tb.index(t)
 		tb.placed[t.ID] = todoTriageFromProjectionView(t, v, look)
-		if projectionViewCountsAsOpen(v) && v.Reason != assistantwire.TodoReasonCanWait {
+		if workspace.ViewCountsAsOpen(v) && v.Reason != assistantwire.TodoReasonCanWait {
 			tb.open = append(tb.open, t.ID)
 		}
 	}
@@ -1161,16 +1154,17 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 	}
 	for _, id := range tb.open {
 		t := tb.todos[id]
-		if todoCarriedByParent(t.Todo, topOpen[t.PartOf]) {
+		childNeedsYou := tb.views[id].Section == assistantwire.TodoListSectionNeedsYou || tb.attention[id].PipelineNeedsYou()
+		if workspace.ViewCarriedByParent(t.PartOf, t.ID, topOpen[t.PartOf], tb.attention[t.PartOf].Canonical(), childNeedsYou, isOutsideDecisionTodo(t.ID)) {
 			tb.carried[t.ID] = true
 		}
 	}
-	return tb
+	return tb, pipelineErr
 }
 
 // treeGoing: a Codex sub-agent session not finished (working, or waiting for the owner).
 func treeGoing(c proto.Session) bool {
-	st := triageStateOf(c)
+	st := todoruntime.ShownState(c)
 	return st == proto.StateWorking || st == proto.StateNeedsYou
 }
 
@@ -1282,7 +1276,10 @@ func (tb *treeBuild) stateWithRunning(t listedTodo, running bool) string {
 	v, hasView := tb.views[t.ID]
 	needsYou := tr.Section == triageWaiting
 	if hasView {
-		needsYou = projectionViewNeedsYou(v, t.Quiet) && !tb.carried[t.ID]
+		needsYou = workspace.ViewNeedsYou(v, t.Quiet) && !tb.carried[t.ID]
+		if !needsYou && !t.Quiet && !tb.carried[t.ID] && tb.attention[t.ID].PipelineNeedsYou() {
+			needsYou = true
+		}
 	}
 	ask := triageOpenAsk(t.Ask)
 	verifyAsk := ask != nil && (ask.Outcome == "" || ask.Outcome == outcomeDone)
@@ -1366,16 +1363,12 @@ func (tb *treeBuild) tree(names, conversations map[string]string) directionTree 
 }
 
 func (tb *treeBuild) taskKeepsConversation(t Todo, origin string) bool {
-	// Ending a direction hands its existing work back to main. A new task from the same chat can still live there.
-	for _, id := range [...]string{origin, t.Origin, tb.effectiveDirs[t.ID]} {
-		if id == "" || id == tb.main || slices.Contains(tb.leads, id) {
-			continue
+	return convpins.TaskKeepsConversation(origin, t.Origin, tb.effectiveDirs[t.ID], tb.main, tb.taskOwner(t), tb.leads, t.CreatedAt, func(id string) (bool, *time.Time) {
+		if d := tb.s.directionOf(id); d != nil {
+			return true, d.EndedAt
 		}
-		if d := tb.s.directionOf(id); d != nil && (d.EndedAt == nil || !t.CreatedAt.After(*d.EndedAt)) {
-			return false
-		}
-	}
-	return true
+		return false, nil
+	})
 }
 
 func (d *treeDirection) sortTasks() {
@@ -1452,7 +1445,7 @@ func (tb *treeBuild) agents(id string, seen map[[2]string]bool) []treeAgent {
 func (tb *treeBuild) sessionNode(machine, id, title, agent string) treeAgent {
 	n := treeAgent{MachineID: machine, SessionID: id, Title: title, Agent: agent}
 	if c, ok := tb.sessions[[2]string{machine, id}]; ok {
-		st := triageStateOf(c)
+		st := todoruntime.ShownState(c)
 		if st == proto.StateNeedsYou && tb.heldOnly[[2]string{tb.s.canonical(machine), id}] {
 			st = proto.StateWorking
 		}

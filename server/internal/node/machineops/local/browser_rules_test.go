@@ -69,12 +69,12 @@ func TestKeepMoveCandidatePins(t *testing.T) {
 // the first candidate the occupied predicate rejects.
 func TestNextKeepCandidateWalksOccupied(t *testing.T) {
 	occupied := map[string]bool{"a 2.txt": true, "a 3.txt": true}
-	got, ok := NextKeepCandidate("a.txt", false, func(c string) bool { return occupied[c] }, 2, 1000)
+	got, ok := nextKeepCandidate("a.txt", false, func(c string) bool { return occupied[c] }, 2, 1000)
 	if !ok || got != "a 4.txt" {
 		t.Fatalf("next = %q,%v want a 4.txt,true", got, ok)
 	}
 	// An immediately free name is chosen.
-	got, ok = NextKeepCandidate("b.txt", false, func(string) bool { return false }, 2, 1000)
+	got, ok = nextKeepCandidate("b.txt", false, func(string) bool { return false }, 2, 1000)
 	if !ok || got != "b 2.txt" {
 		t.Fatalf("next = %q,%v want b 2.txt", got, ok)
 	}

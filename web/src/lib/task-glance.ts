@@ -4,16 +4,18 @@
 // nobody sent is left out, never guessed. Pure: no store, no clock of its own (views/assistant/TaskGlance.tsx draws it).
 import { formatDate, t } from "../i18n";
 import { agentName, sessionAgent } from "./agent-kind";
+import { normalizeRoleHandle, roleMention } from "./collaboration-role-reads";
 import type { PlanTask } from "./feed";
 import { ago, baseName } from "./format";
 import { modelDisplayName } from "./model-display";
+import { effortTitle } from "./session-actions";
 import { reviewState, type Supervision } from "./supervision";
 import { checklist } from "./supervision-more";
 import { waitSummary } from "./state-label-more";
 import { stateName } from "./state-labels";
 import type { CoreTaskNeedsKind, TaskPlannedRun } from "./task-core-wire";
 import { taskWait } from "./task-wait-info";
-import { isCancelled, todoDueBy, todoDueDay, type Todo, type TodoAgent, type TodoStatus } from "./todos";
+import { isCancelled, isClosedForHistory, todoDueBy, todoDueDay, type Todo, type TodoAgent, type TodoStatus } from "./todos";
 import type { Machine, Session } from "./types";
 
 export type GlanceTone = "working" | "attention" | "danger" | "success" | "idle";
@@ -51,9 +53,13 @@ export interface GlanceStatus {
 }
 
 export interface GlanceWho {
+  /** Collaboration role handle (e.g. "@dev", "@fast") named by the plan. */
+  role?: string;
   /** "Claude Code", "Codex": the Agent's own name. */
   runtime: string;
   model?: string;
+  /** Reasoning effort label (e.g. "Medium", "High"), when chosen or resolved. */
+  effort?: string;
   machine?: string;
   offline?: boolean;
   folder?: string;
@@ -136,7 +142,7 @@ export function glanceProgress(sup: Supervision | undefined, lead: Session | und
 /** Whether an ask has words of its own. One this build does not know, or that the card says as another state, reads as
  *  the owner being needed. A plain table, so the wire's own lists stay out of the first screen. */
 const WORDED: Readonly<Record<CoreTaskNeedsKind, boolean>> = {
-  question: true, plan: true, tool: true, secret: true, form: true, decision: true, signin: true, steps_proposed: true, duplicate: true, verify: false, retry: false,
+  question: true, plan: true, tool: true, secret: true, form: true, terminal: true, decision: true, signin: true, steps_proposed: true, duplicate: true, verify: false, retry: false,
 };
 
 const needsWords = (ask: GlanceAsk) => ask && WORDED[ask]
@@ -215,6 +221,75 @@ const CLOSED: ReadonlySet<GlanceState["kind"]> = new Set(["done", "cancelled", "
 
 const folderOf = (cwd?: string) => baseName(cwd) || undefined;
 
+const LAUNCHER_DEFAULT = "launcher_default";
+const UNSPECIFIED = new Set(["default", "auto", LAUNCHER_DEFAULT]);
+
+const firstOf = (values: (string | undefined)[], map?: (raw: string) => string | undefined): string | undefined => {
+  for (const raw of values) {
+    const trimmed = raw?.trim();
+    if (!trimmed) continue;
+    const out = map ? map(trimmed) : trimmed;
+    if (out) return out;
+  }
+  return undefined;
+};
+
+function plannedRole(run?: TaskPlannedRun, planned?: PlanTask): string | undefined {
+  const raw = firstOf([run?.preset, ...(planned?.resolved ? [planned.resolved.preset] : [planned?.dispatch?.tier, planned?.tier])]);
+  if (!raw) return undefined;
+  const handle = normalizeRoleHandle(raw);
+  return handle ? roleMention(handle) : raw;
+}
+
+function plannedModel(run?: TaskPlannedRun, planned?: PlanTask): string | undefined {
+  const resolved = planned?.resolved;
+  return firstOf(
+    resolved
+      ? resolved.sources?.model === LAUNCHER_DEFAULT ? [run?.model] : [run?.model, resolved.actual_model, resolved.model, resolved.wire_model]
+      : [run?.model, planned?.dispatch?.actual_model, planned?.dispatch?.model, planned?.model],
+    (s) => (UNSPECIFIED.has(s.toLowerCase()) ? undefined : modelDisplayName(s) || undefined),
+  );
+}
+
+const formatEffort = (raw: string): string | undefined => {
+  const n = raw.toLowerCase();
+  if (UNSPECIFIED.has(n)) return undefined;
+  const titled = effortTitle(n);
+  return titled === n ? raw : titled;
+};
+
+function plannedEffort(run?: TaskPlannedRun, planned?: PlanTask): string | undefined {
+  const runEffort = run?.effort?.trim();
+  if (runEffort) return formatEffort(runEffort);
+  const resolved = planned?.resolved;
+  if (resolved?.sources?.effort === LAUNCHER_DEFAULT) return undefined;
+  return firstOf(
+    resolved ? [resolved.effort, resolved.wire_effort] : [planned?.dispatch?.effort, planned?.effort],
+    formatEffort,
+  );
+}
+
+/** Formats who runs or will run a task: "@dev · Codex · GPT-5.4 (Medium)", omitting absent parts cleanly. */
+export function glanceWhoEngine(who: Pick<GlanceWho, "role" | "runtime" | "model" | "effort">): string {
+  const role = who.role?.trim() || "";
+  const runtime = who.runtime?.trim() || "";
+  const model = who.model?.trim() || "";
+  const effort = who.effort?.trim() || "";
+  const withEffort = (target: string) => {
+    if (!effort || !target) return target;
+    const suffix = `(${effort})`;
+    if (target.toLowerCase().endsWith(suffix.toLowerCase())) return target;
+    return t("task-glance.who_with_effort", { target, effort });
+  };
+  if (model) {
+    return [role, runtime, withEffort(model)].filter(Boolean).join(" · ");
+  }
+  if (runtime) {
+    return [role, withEffort(runtime)].filter(Boolean).join(" · ");
+  }
+  return role ? withEffort(role) : "";
+}
+
 /** Who works on it: the Agent in the lead (else the last one that did), and how many others work beside it. Before
  *  anyone does, who the plan names: `run` as the manager says it, else a plan the app has loaded. Absent when nobody is
  *  named. */
@@ -235,11 +310,25 @@ export function glanceWho(agents: readonly TodoAgent[], lead: Session | undefine
     };
   }
   // a closed task has nobody to come, even when its plan named someone
-  const runtime = !CLOSED.has(state.kind) && (run?.runtime || planned?.resolved?.runtime || planned?.resolved?.agent || planned?.launcher);
-  if (!runtime) return undefined;
+  if (CLOSED.has(state.kind)) return undefined;
+  const resolved = planned?.resolved;
+  const rawRuntime = firstOf(
+    resolved ? [run?.runtime, resolved.runtime, resolved.agent] : [run?.runtime],
+    (s) => (s.toLowerCase() === "unknown" ? undefined : s),
+  ) || (resolved ? resolved.legacy_launcher?.trim() : firstOf([planned?.dispatch?.launcher, planned?.launcher]));
+  const role = plannedRole(run, planned);
+  const model = plannedModel(run, planned);
+  const effort = plannedEffort(run, planned);
+  if (!rawRuntime && !role && !model) return undefined;
   return {
-    runtime: agentName(runtime), model: modelDisplayName(run ? run.model : planned?.model) || undefined, ...machineOf(run?.machine_id ?? planned?.machine), folder: folderOf(planned?.cwd),
-    more: 0, planned: state.kind === "start_failed" ? "was" : "will",
+    ...(role ? { role } : {}),
+    runtime: rawRuntime ? agentName(rawRuntime) : "",
+    model,
+    ...(effort ? { effort } : {}),
+    ...machineOf(run?.machine_id ?? planned?.machine),
+    folder: folderOf(planned?.cwd),
+    more: 0,
+    planned: state.kind === "start_failed" ? "was" : "will",
   };
 }
 
@@ -284,7 +373,7 @@ export function todoGlanceState(todo: Todo, facts: TodoGlanceFacts): GlanceState
   if (facts.superseded) return { kind: "superseded", text: facts.superseded };
   if (isCancelled(todo)) return { kind: "cancelled", at: todo.cancelled_at ?? todo.done_at ?? undefined };
   if (status === "failed" || facts.failure || !todo.done_at && view?.reason === "failed_start") return { kind: "start_failed", reason: facts.failure, at: todo.done_at ?? undefined };
-  if (todo.done_at) return { kind: "done", at: todo.done_at };
+  if (isClosedForHistory(todo)) return { kind: "done", at: todo.done_at ?? undefined };
   if (reviewState(todo) === "user_check") return { kind: "verify" };
   const ask = view?.asks?.[0];
   if (view?.section === "needs_you" || view?.section === "can_wait" || status === "needs_you") {

@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona-extensions/extensions/voice/internal/i18n"
 )
 
 // declared is the names of the function tools a session start declares.
@@ -315,4 +318,10 @@ func TestSearchKnowledgeKind(t *testing.T) {
 	if len(got) != 2 || got[0] != "kind=recordings&q=vendor+cap&results=1" || got[1] != "q=vendor&results=1" {
 		t.Fatalf("queries %q", got)
 	}
+}
+
+// runTool is what the model is told of hubTool.
+func runTool(ctx context.Context, hub *hubClient, l i18n.Lang, name, args string) string {
+	out, _ := hubTool(ctx, hub, l, name, args)
+	return out
 }

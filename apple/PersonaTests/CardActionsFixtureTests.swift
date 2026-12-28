@@ -131,6 +131,12 @@ final class CardActionsFixtureTests: XCTestCase {
         XCTAssertNil(stopped.writeOther, c.name)
         XCTAssertEqual(stopped.handBack, drawn.handBack, c.name)
         if ix.supervisorHeld { XCTAssertEqual(drawn, CardActions.AgentCard(), "\(c.name): a held card is read-only") }
+        if ix.answeredElsewhere { XCTAssertEqual(drawn, CardActions.AgentCard(), "\(c.name): a card answered in another app is read-only") }
+        if c.name == "answered-in-another-app" {
+            XCTAssertEqual(ix.terminalOnly, true)
+            XCTAssertEqual(ix.answerIn, .orca)
+            XCTAssertEqual(ix.readInApp, .orca)
+        }
     }
 
     // MARK: Without the hub's card

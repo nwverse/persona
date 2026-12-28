@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -125,8 +126,8 @@ func TestParseGateCallRejectsTraversalAndAmbiguousPaths(t *testing.T) {
 		"//secrets/key",
 	}
 	for _, raw := range bad {
-		if _, _, ok := parseGateCall(g, []string{http.MethodGet, raw}, nil, nil, t.TempDir(), nil); ok {
-			t.Errorf("parseGateCall accepted ambiguous/traversal path %q", raw)
+		if _, _, ok := larkgate.ParseGateCall(g, []string{http.MethodGet, raw}, nil, nil, t.TempDir(), nil); ok {
+			t.Errorf("ParseGateCall accepted ambiguous/traversal path %q", raw)
 		}
 	}
 	for _, good := range []string{
@@ -134,8 +135,8 @@ func TestParseGateCallRejectsTraversalAndAmbiguousPaths(t *testing.T) {
 		"/agent/v1/conversations/a%20b/messages?limit=10",
 		"conversations/feed-1/messages/",
 	} {
-		if _, _, ok := parseGateCall(g, []string{http.MethodGet, good}, nil, nil, t.TempDir(), nil); !ok {
-			t.Errorf("parseGateCall rejected legitimate path %q", good)
+		if _, _, ok := larkgate.ParseGateCall(g, []string{http.MethodGet, good}, nil, nil, t.TempDir(), nil); !ok {
+			t.Errorf("ParseGateCall rejected legitimate path %q", good)
 		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -300,7 +301,7 @@ func TestASymlinkedSettingsFileStaysASymlink(t *testing.T) {
 	if err := os.Symlink(real, link); err != nil {
 		t.Skip("no symlinks here")
 	}
-	if _, err := installGlobalHooks(settingsFile(dir), testGlobalCmd); err != nil {
+	if _, err := installGlobalHooks(claude.ResolveSettingsFile(dir), testGlobalCmd); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := os.Lstat(link); st.Mode()&os.ModeSymlink == 0 {
@@ -478,10 +479,7 @@ func TestReportOnlyReportsAndNeverAsks(t *testing.T) {
 	if path != "/work/t.jsonl" {
 		t.Errorf("transcript path = %q", path)
 	}
-	n.mu.Lock()
-	bound := len(n.panes)
-	n.mu.Unlock()
-	if bound != 0 {
+	if boundTo(n, "p_1") != "" {
 		t.Error("a report-only hook bound a pane to the session")
 	}
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Interaction } from "../../lib/types";
-import { AWAIT_MS, awaitingTurn, cardFold, cardLine, COMMAND_DOCK_MAX, DESKTOP_CARD_DOCK_MAX, DOCK_MAX, dockMaxHeight, INPUT_MAX, isTaskNoticeStep, nextWaiting, pickupStateForWait, turnStart, visibleShare, showsAnswered } from "./dock";
+import { AWAIT_MS, awaitingTurn, cardLine, COMMAND_DOCK_MAX, DESKTOP_CARD_DOCK_MAX, DOCK_MAX, dockMaxHeight, INPUT_MAX, isTaskNoticeStep, pickupStateForWait, turnStart, visibleShare } from "./dock";
+import { cardFold, nextWaiting, showsAnswered } from "./dock-cards";
 
 describe("visibleShare", () => {
   it("is a share of the visible height, capped when asked", () => {
@@ -115,7 +116,7 @@ describe("turnStart", () => {
 describe("awaitingTurn (#3654)", () => {
   const at = Date.parse("2026-11-05T10:00:00Z");
   const user = { id: "u1", text: "hi", images: [], contexts: [], ts: "2026-11-05T10:00:00Z" };
-  const seg = (o: Record<string, unknown> = {}) => ({ user, steps: [], ...o }) as never;
+  const seg = (o: Record<string, unknown> = {}) => ({ input: user, steps: [], ...o }) as never;
 
   it("is on while your message is the newest thing and the hub has not said working", () => {
     expect(awaitingTurn(seg(), "idle", at + 2_000)).toBe(true);

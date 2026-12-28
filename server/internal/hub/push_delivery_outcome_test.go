@@ -451,21 +451,21 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 
 		wpSrv := newFakePushService(t)
 		w := env.h.push.web
-		w.client = wpSrv.srv.Client()
+		w.SetHTTPClient(wpSrv.srv.Client())
 		host, _ := url.Parse(wpSrv.srv.URL)
-		w.check = func(raw string) (string, error) {
+		w.SetEndpointChecker(func(raw string) (string, error) {
 			if u, err := url.Parse(raw); err == nil && u.Host == host.Host {
 				return u.Hostname(), nil
 			}
 			return webpush.CheckEndpoint(raw)
-		}
-		w.retryWaits = nil
+		})
+		w.SetRetryWaits(nil)
 		b := wpSrv.browser(t, "/push/browser-1")
-		keys, err := w.key(context.Background())
+		keys, err := w.Key(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.subscribe(webSub{
+		if err := w.Subscribe(webSub{
 			Device:   "browser-1",
 			Endpoint: b.Sub.Endpoint,
 			P256DH:   b.Sub.P256DH,

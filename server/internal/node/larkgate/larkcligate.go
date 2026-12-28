@@ -84,23 +84,23 @@ type LarkDownloadOpts struct {
 // ParseLarkCLI reads `lark-cli <words…> [flags]`: the words name the command (`im +messages-send`, `api POST
 // /open-apis/…`), the flags are its input. ok is false when the gate cannot tell what the command is.
 func ParseLarkCLI(args []string, risk LarkRisk, remote bool) (c LarkCall, deny string, ok bool) {
-	return ParseLarkCLIWithOpts(args, risk, LarkDownloadOpts{Remote: remote})
+	return parseLarkCLIWithOpts(args, risk, LarkDownloadOpts{Remote: remote})
 }
 
 // ParseLarkCLIArgs skips shell-expansion heuristics only for actual runtime argv.
 func ParseLarkCLIArgs(args []string, risk LarkRisk, remote, actual bool) (c LarkCall, deny string, ok bool) {
-	return ParseLarkCLIArgsWithOpts(args, risk, LarkDownloadOpts{Remote: remote}, actual)
+	return parseLarkCLIArgsWithOpts(args, risk, LarkDownloadOpts{Remote: remote}, actual)
 }
 
 func SplitLarkCLIArgs(args []string) ([]string, []string, bool) {
 	return larkgateport.SplitCLIArgs(args, LarkCLIKnownBoolFlags, LarkCLIKnownValueFlags)
 }
 
-func ParseLarkCLIWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpts) (c LarkCall, deny string, ok bool) {
-	return ParseLarkCLIArgsWithOpts(args, risk, opts, false)
+func parseLarkCLIWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpts) (c LarkCall, deny string, ok bool) {
+	return parseLarkCLIArgsWithOpts(args, risk, opts, false)
 }
 
-func ParseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpts, actual bool) (c LarkCall, deny string, ok bool) {
+func parseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpts, actual bool) (c LarkCall, deny string, ok bool) {
 	c = LarkCall{Gate: -1, CLI: true, Method: "CLI", Args: args}
 	// The command words are collected with Cobra/pflag interspersed semantics: a flag may sit between the domain,
 	// resource and verb (`im --as user +messages-send`), and a bare value flag consumes the next token. Stopping at
@@ -154,8 +154,8 @@ func ParseLarkCLIArgsWithOpts(args []string, risk LarkRisk, opts LarkDownloadOpt
 			return c, "", false
 		}
 		c.Path = path.Clean(endpoint.Path)
-		c.Query, c.Body = endpoint.RawQuery, FlagValue(flags, "--data")
-		if params := FlagValue(flags, "--params"); params != "" {
+		c.Query, c.Body = endpoint.RawQuery, flagValue(flags, "--data")
+		if params := flagValue(flags, "--params"); params != "" {
 			c.Query = params
 		}
 	default:
@@ -733,9 +733,9 @@ func LarkCLIDynamicFlagsUnsafe(flags []string) bool {
 	return false
 }
 
-// FlagValue follows pflag's last-value semantics, including --name=value. A value flag consumes
+// flagValue follows pflag's last-value semantics, including --name=value. A value flag consumes
 // its next argument even when that argument starts with a dash; -- ends flag parsing.
-func FlagValue(flags []string, name string) string {
+func flagValue(flags []string, name string) string {
 	value := ""
 	for i := 0; i < len(flags); i++ {
 		f := flags[i]

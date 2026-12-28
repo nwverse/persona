@@ -285,8 +285,29 @@ data class HubManager(
     @SerialName("capabilities_catalog_v1") val capabilitiesCatalogV1: Boolean = false,
     /** Assistant integrations projection (`/api/v1/assistant/integrations`) support; absent (false) on older managers. */
     @SerialName("integrations_projection_v1") val integrationsProjectionV1: Boolean = false,
+    /** Per-manager negotiated history timeline metadata and `fold_classes` support (`assistant_timeline_v1`). */
+    @SerialName("assistant_timeline_v1") val assistantTimelineV1: Boolean? = null,
 ) {
     val isInstalling: Boolean get() = !installing.isNullOrBlank()
+}
+
+/**
+ * Whether the Manager that serves the target conversation's history supports `fold_classes` (`assistant_timeline_v1`).
+ * `hello.features` only reflects the default manager (`extensions_link.go`), so a conversation owned by a different
+ * manager must prove support through its own roster entry instead of inheriting the default manager's flag (#37328).
+ */
+fun targetHistorySupportsTimeline(
+    helloFeatures: Collection<String>,
+    targetManagerId: String?,
+    defaultManagerId: String = ManagerRoster.ASSISTANT_MANAGER,
+    roster: ManagerRoster? = null,
+): Boolean {
+    val defaultOwner = defaultManagerId.ifBlank { ManagerRoster.ASSISTANT_MANAGER }
+    val target = targetManagerId?.takeIf(String::isNotBlank) ?: defaultOwner
+    val manager = roster?.manager(target)
+    if (manager?.assistantTimelineV1 != null) return manager.assistantTimelineV1
+    if (target != defaultOwner) return false
+    return persona.core.contracts.AssistantTimelineFeature in helloFeatures
 }
 
 /**

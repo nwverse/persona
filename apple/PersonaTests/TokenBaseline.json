@@ -189,7 +189,7 @@
   },
   "PersonaWatch\/PersonaWatchApp.swift" : {
     "fixedFrame" : 4,
-    "padding" : 3,
+    "padding" : 1,
     "rawSymbol" : 10
   }
 }

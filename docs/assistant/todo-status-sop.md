@@ -88,7 +88,9 @@ Apple (`apple/Shared/TodoTriage.swift`) and Android (`TodoTriage.kt` in `android
 parked rule and naming alignment; #5929 records the parity gap. This web fix does not claim native-client delivery.
 
 **A failed start** stays open with execution state `start_failed`. Rule 1 keeps it in Waiting for you so the owner can
-retry or remove it. The v1 API gives the failure time through `done_at` alongside `start_error`. When the
+retry or remove it. The v1 API gives the failure time through `done_at` alongside `start_error`. A start fails from
+every open execution state: a to-do that was parked, asked something or went to review while its Agent was starting still
+records the failure and tells its supervisor. Only a to-do closed or cancelled meanwhile, or one a newer start has, does not. When the
 same piece of work finished in a related to-do (the same plan, PR, issue or title: its row), there is nothing left to
 retry: rule 1a files it with that work and it counts as closed, on the page, the sidebar's badge and the assistant's
 entries alike (`supersededFailedStarts` in each copy). A failed start that still waits on the owner reads as one on every
@@ -435,7 +437,8 @@ redesign changes them:
   offers nothing on the lock screen. A decision is `open` when it cannot be undone, other people will see it, or its recommendation requires the owner’s terminal (the
   manager's `askRisk`, also written on the list's `ask`, one rule for every place that answers it); a retry is
   `safe`; a run's ask is what its pending card asks (`question`, `plan`, `tool`, `form` or `secret`, the card's id as
-  `interaction`; the session's own card before Persona's about its turn, then the oldest), `safe` only when a
+  `interaction`; the session's own card before Persona's about its turn, then the oldest), or `terminal` when the hub
+  holds no card and only its terminal can answer it, `safe` only when a
   notification may answer that card too (one question with options, not a Just me turn's or a health conversation's,
   and its asker did not say going ahead cannot be undone. The hub and Android omit option actions for an explicitly
   irreversible question. See `docs/protocol/protocol.md`, "Answering a question from its notification").

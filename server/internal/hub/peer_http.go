@@ -1,20 +1,17 @@
 package hub
 
 import (
-	"cmp"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +36,13 @@ const (
 	hdrPeerTunnel = "X-Persona-Peer-Tunnel" // a raw-TLS Persona Link tunnel: "<primary hub_id>", asked by hdrPeerFrom
 	hdrPeerClient = "X-Persona-Peer-Client" // the observed client IP for a tunneled Persona Link connection
 	hdrPeerFrom   = "X-Persona-Peer-From"
+	// hdrPeerLocal marks a request originated on a member hub's loopback with that member's master token (for example
+	// the member's local voice subprocess querying sessions/machines while the primary is online but its voice is
+	// unavailable). Stripped unconditionally from client requests and trusted only from a paired member of this group.
+	hdrPeerLocal = "X-Persona-Peer-Local"
+	// The primary's verdict on a forwarded request's credential (federation/peer_identity.go).
+	hdrPeerAuth     = federation.PeerAuthHeader
+	peerAuthRefused = federation.PeerAuthRefused
 )
 
 type meshTTLKey struct{}
@@ -48,6 +52,38 @@ type incomingPeerKey struct{}
 type incomingPeerConn struct {
 	net.Conn
 	link *peerLink
+}
+
+// forwardedLocalKey marks a peer-forwarded request that originated on a member hub's own loopback with its master token.
+type forwardedLocalKey struct{}
+
+func forwardedLocal(r *http.Request) bool {
+	ok, _ := r.Context().Value(forwardedLocalKey{}).(bool)
+	return ok
+}
+
+// peerIdentityOf is what this hub's verdict tells a member about p.
+func peerIdentityOf(p principal) federation.PeerIdentity {
+	id := federation.PeerIdentity{Role: p.Role, ID: p.ID, Name: p.Name, RegisteredDevice: p.registeredDevice,
+		ExpiresAt: p.ExpiresAt, Pair: p.PairHash != ""}
+	if p.signed != nil {
+		signed := federation.SignedClient(*p.signed) // a field missing on either side does not compile
+		id.Signed = &signed
+	}
+	return id
+}
+
+// principalOfPeer is the caller the primary verified, as this member serves it.
+func principalOfPeer(id federation.PeerIdentity) principal {
+	p := principal{ID: id.ID, Name: id.Name, Role: id.Role, registeredDevice: id.RegisteredDevice, ExpiresAt: id.ExpiresAt}
+	if id.Pair {
+		p.PairHash = "peer"
+	}
+	if id.Signed != nil {
+		signed := signedClient(*id.Signed)
+		p.signed = &signed
+	}
+	return p
 }
 
 // forwardedKey marks a request a member passed on: the source it judged (ingress.go reads it).
@@ -250,7 +286,7 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		h.serveTunnelOpen(w, r, compat.Header(r.Header, hdrPeerFrom))
+		h.peerComponent().ServeTunnelOpen(w, r, compat.Header(r.Header, hdrPeerFrom))
 		return
 	}
 	fs, ok := parseForwardedSource(compat.Header(r.Header, hdrPeerSource))
@@ -284,9 +320,7 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(context.WithValue(r.Context(), forwardedLocalKey{}, true))
 		}
 	}
-	verdict := &peerAuthVerdict{}
-	r = r.WithContext(context.WithValue(r.Context(), peerAuthVerdictKey{}, verdict))
-	h.privateNetworkOnly(api).ServeHTTP(&peerAuthWriter{ResponseWriter: w, verdict: verdict}, r)
+	h.privateNetworkOnly(api).ServeHTTP(federation.WithPeerVerdict(w, r))
 }
 
 func parseForwardedSource(v string) (forwardedSource, bool) {
@@ -310,7 +344,7 @@ func parseForwardedSource(v string) (forwardedSource, bool) {
 
 // meshForwardTo passes the request on toward hub `to`; false (nothing written) when there is no way there.
 func (h *Hub) meshForwardTo(w http.ResponseWriter, r *http.Request, to string) bool {
-	l := h.nextLink(to)
+	l := h.peerComponent().NextLink(to)
 	if l == nil || l.Proxy == nil {
 		return false
 	}
@@ -372,14 +406,9 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 			tlsWord = "tls"
 		}
 		ctx, cancel := context.WithCancel(r.Context())
-		ms := &h.mesh
-		ms.mu.Lock()
-		meshPut(&ms.proxied, &cancel, struct{}{})
-		ms.mu.Unlock()
+		untrack := h.peerComponent().TrackProxied(&cancel)
 		defer func() {
-			ms.mu.Lock()
-			delete(ms.proxied, &cancel)
-			ms.mu.Unlock()
+			untrack()
 			cancel()
 		}()
 		forward := r.WithContext(ctx)
@@ -408,14 +437,14 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 			return
 		}
 		tok, _, _ := httpauth.Credential(r)
-		accepted := func(p principal) {
-			h.cachePeerAuth(tok, p)
-			h.devtok.vouched.add(cred, time.Now(), p.ExpiresAt)
+		accepted := func(id federation.PeerIdentity) {
+			h.peerComponent().RememberIdentity(tok, id)
+			h.devtok.vouched.add(cred, time.Now(), id.ExpiresAt)
 		}
 		cw := &codeWriter{ResponseWriter: w, onPeerAuth: accepted}
 		to.verdict = func(raw string) {
-			if p, ok := decodePeerAuth(raw); ok {
-				accepted(p)
+			if id, ok := federation.DecodePeerAuth(raw); ok {
+				accepted(id)
 			}
 		}
 		forward = forward.WithContext(context.WithValue(forward.Context(), toClientKey{}, to))
@@ -584,9 +613,85 @@ func (h *Hub) forwardToCenter(w http.ResponseWriter, r *http.Request) {
 		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
 		return
 	}
-	name := cmp.Or(h.hubNameOf(c), shortID(c))
-	writeCode(w, http.StatusServiceUnavailable, "center_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.center_unreachable", i18n.Args{"name": name}),
-		map[string]any{"center": map[string]any{"hub_id": c, "name": name}})
+	h.peerComponent().WriteCenterUnreachable(w, r)
+}
+
+// admitFallback admits a request this member answers in the primary's stead: by a credential of its own (local), by
+// what the primary said just now (verified) or, with the primary unreachable, by what it said before. nil: answered.
+// The primary's signed verdict belongs only to this response: a signature never enters the remembered identities nor
+// selects a different manager.
+func (h *Hub) admitFallback(w http.ResponseWriter, r *http.Request, verified *federation.PeerIdentity, unreachable bool, replay func()) (admitted *http.Request, local, isSigned bool) {
+	tok, signed, cleaned := httpauth.Credential(r)
+	if signed {
+		manager := namedManager(r)
+		if verified == nil || verified.Signed == nil || time.Now().Unix() >= verified.Signed.Exp ||
+			manager != "" && !h.knownManager(r.Context(), manager) {
+			replay()
+			return nil, false, false
+		}
+	} else if tok == "" {
+		if unreachable {
+			h.securityError(w, r, http.StatusUnauthorized, "", 0)
+		} else {
+			replay()
+		}
+		return nil, false, false
+	}
+	var p principal
+	if tok != "" {
+		p, local, _ = h.lookupToken(r.Context(), tok)
+	}
+	if !local {
+		switch {
+		case verified != nil:
+			p = principalOfPeer(*verified)
+		case unreachable && !signed:
+			known, _ := h.peerComponent().KnownIdentity(tok)
+			p = principalOfPeer(known)
+		}
+		if p.Role != roleFull || h.isDeviceRevoked(p.ID) {
+			replay()
+			return nil, false, false
+		}
+	}
+	if h.sourceOf(r) == sourcePublic && p.ID == "" {
+		h.securityError(w, r, http.StatusForbidden, "master_token_local_only", 0)
+		return nil, false, false
+	}
+	if !allowed(p, r.Method, r.URL.Path) {
+		writeErr(w, http.StatusForbidden, errors.New("this device can only read and answer"))
+		return nil, false, false
+	}
+	if !local {
+		r = cleaned
+	}
+	if r = h.admitClient(w, r, p); r == nil {
+		return nil, false, false
+	}
+	return r, local, principalOf(r.Context()).signed != nil
+}
+
+// localAuthedAPIHandler returns the member hub's local post-auth API handler (quiesceGate -> extensionAPIs -> api).
+func (h *Hub) localAuthedAPIHandler() http.Handler {
+	api, _ := h.mesh.localAuthedAPI.Load().(http.Handler)
+	return api
+}
+
+// stripUnknownLocalManager removes X-Persona-Manager / ?manager= if the request names a manager not present on this
+// member hub (for example a center-only manager cached by a client before fallback), so fallback routes to this
+// member's local default voice extension.
+func (h *Hub) stripUnknownLocalManager(r *http.Request) *http.Request {
+	named := namedManager(r)
+	if named == "" || h.knownManager(r.Context(), named) {
+		return r
+	}
+	r2 := r.Clone(r.Context())
+	r2.Header.Del(ManagerHeader)
+	if q := r2.URL.Query(); q.Has(ManagerQuery) {
+		q.Del(ManagerQuery)
+		r2.URL.RawQuery = q.Encode()
+	}
+	return r2
 }
 
 func isArtifactAPIRoute(path string) bool {
@@ -609,7 +714,7 @@ func isPublicArtifactStateRoute(path string) bool { return artifactrules.IsPubli
 type codeWriter struct {
 	http.ResponseWriter
 	code       int
-	onPeerAuth func(principal)
+	onPeerAuth func(federation.PeerIdentity)
 	// onRefused runs on a final answer whose verdict is peerAuthRefused (a 401, or 403 extension_token_local_only);
 	// true: it answered instead, and the center's answer is dropped.
 	onRefused func() bool
@@ -631,8 +736,8 @@ func (c *codeWriter) WriteHeader(code int) {
 		if raw == peerAuthRefused {
 			refused = true
 		} else if c.onPeerAuth != nil {
-			if p, ok := decodePeerAuth(raw); ok {
-				c.onPeerAuth(p)
+			if id, ok := federation.DecodePeerAuth(raw); ok {
+				c.onPeerAuth(id)
 			}
 		}
 	}
@@ -663,169 +768,42 @@ func (c *codeWriter) Flush() { _ = http.NewResponseController(c.ResponseWriter).
 
 // dropProxiedApps cuts every request this hub is passing on (the center changed).
 func (h *Hub) dropProxiedApps() {
-	ms := &h.mesh
-	ms.mu.Lock()
-	proxied := ms.proxied
-	ms.proxied = nil
-	ms.mu.Unlock()
-	for cancel := range proxied {
-		(*cancel)()
-	}
+	h.peerComponent().DropProxied()
 }
 
-// The admin page's peers API (docs/archive/operations/plan-hub-mesh.md 2.7): registerPeerAdmin registers the routes
-// on the admin mux, behind the admin login.
-
-// peerItem is one paired hub as the admin page lists it.
-type peerItem struct {
-	HubID           string     `json:"hub_id"`
-	Name            string     `json:"name"`
-	State           string     `json:"state"` // connected | connecting | offline | refused
-	Address         string     `json:"address,omitempty"`
-	RTTMS           *int       `json:"rtt_ms,omitempty"`
-	Since           *time.Time `json:"since,omitempty"`
-	Error           string     `json:"error,omitempty"`
-	Machines        int        `json:"machines"`                   // the computers in its hub.json (a member's go through it to the center)
-	MachinesRelayed int        `json:"machines_relayed,omitempty"` // of Machines, separate relayed (derived) computers on this hub
-	MachinesDirect  int        `json:"machines_direct,omitempty"`  // of Machines, already reached directly on this hub (folded by machine_uid)
-	Role            string     `json:"role"`                       // center | member (plan-hub-center.md 6)
-}
-
-type discoveredHub struct {
-	HubID     string    `json:"hub_id"`
-	Name      string    `json:"name"`
-	Addresses []string  `json:"addresses"`
-	TLSPort   int       `json:"tls_port,omitempty"`
-	FP        string    `json:"fp"`
-	Version   string    `json:"version,omitempty"`
-	Seen      time.Time `json:"-"`
-}
-
+// registerPeerAdmin mounts the signed-in administrator peers/mesh/routes endpoints through the federation package,
+// which owns registration, request validation and error mapping (docs/archive/operations/plan-hub-mesh.md 2.7).
 func (h *Hub) registerPeerAdmin(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/admin/peers", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"peers": h.peerItems(), "discovered": h.discoveredHubs()})
-	})
-	mux.HandleFunc("POST /api/v1/admin/peers/code", func(w http.ResponseWriter, r *http.Request) {
-		code, err := h.newPeerCode(r.Context())
-		if err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, errNoTLS) {
-				status = http.StatusConflict
-			}
-			writeErr(w, status, err)
-			return
-		}
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, code)
-	})
-	mux.HandleFunc("POST /api/v1/admin/peers", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Code string `json:"code"`
-		}
-		if err := decodeJSONBody(w, r, &req, 16<<10); err != nil || strings.TrimSpace(req.Code) == "" {
-			writeBodyErr(w, err, errors.New("code is required"))
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		p, err := h.joinPeer(ctx, req.Code)
-		if err != nil {
-			status := http.StatusBadGateway
-			if errors.Is(err, errNoTLS) {
-				status = http.StatusConflict
-			}
-			writeErr(w, status, err)
-			return
-		}
-		// The link comes up within moments: answer with it when it does.
-		deadline := time.Now().Add(5 * time.Second)
-		for h.peerLinkTo(p.HubID) == nil && time.Now().Before(deadline) {
-			select {
-			case <-ctx.Done():
-			case <-h.meshWait():
-			case <-time.After(200 * time.Millisecond):
-			}
-		}
-		for _, it := range h.peerItems() {
-			if it.HubID == p.HubID {
-				writeJSON(w, it)
-				return
-			}
-		}
-		writeJSON(w, peerItem{HubID: p.HubID, Name: p.Name, State: "connecting"})
-	})
-	mux.HandleFunc("POST /api/v1/admin/peers/probe", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Address string `json:"address"`
-		}
-		if err := decodeJSONBody(w, r, &req, 4<<10); err != nil || strings.TrimSpace(req.Address) == "" {
-			writeBodyErr(w, err, errors.New("address is required"))
-			return
-		}
-		info, err := federation.ProbeHub(r.Context(), req.Address)
-		if err != nil {
-			writeErr(w, http.StatusBadGateway, err)
-			return
-		}
-		writeJSON(w, info)
-	})
-	mux.HandleFunc("DELETE /api/v1/admin/peers/{hub_id}", func(w http.ResponseWriter, r *http.Request) {
-		ok, err := h.unpairPeer(r.Context(), r.PathValue("hub_id"), true)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
-			return
-		}
-		if !ok {
-			writeErr(w, http.StatusNotFound, errors.New("not paired with that hub"))
-			return
-		}
-		writeJSON(w, map[string]any{"ok": true})
-	})
-	mux.HandleFunc("GET /api/v1/admin/routes", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, h.meshRoutes())
-	})
-	mux.HandleFunc("GET /api/v1/admin/mesh", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, h.meshSummary())
-	})
-	// Set as center (plan-hub-center.md 2): {"confirm": true} when the center now in place cannot be reached.
-	mux.HandleFunc("POST /api/v1/admin/peers/{hub_id}/center", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Confirm bool `json:"confirm"`
-		}
-		// No body means confirm=false; a malformed or oversized one is refused rather than read as that.
-		if err := decodeJSONBody(w, r, &req, 4<<10); err != nil && !errors.Is(err, io.EOF) {
-			writeBodyErr(w, err, err)
-			return
-		}
-		target := r.PathValue("hub_id")
-		if target != h.hubID() && !h.inGroup(target) {
-			writeErrCode(w, http.StatusNotFound, "not_in_group", i18n.Err("hub-peer_admin.not_in_group"))
-			return
-		}
-		if _, err := h.setCenter(r.Context(), target, req.Confirm); err != nil {
-			if errors.Is(err, errMeshElection) {
-				writeErrCode(w, http.StatusInternalServerError, "election_failed", err)
-				return
-			}
-			code := "unreachable"
-			if errors.Is(err, errCenterOffline) {
-				code = "confirm_required"
-			}
-			writeErrCode(w, http.StatusConflict, code, err)
-			return
-		}
-		writeJSON(w, h.meshSummary())
-	})
+	federation.RegisterAdminRoutes(mux, h.peerAdminDeps())
 }
 
-// meshHubItem is a hub of the group as the admin page lists it.
-type meshHubItem struct {
-	HubID  string `json:"hub_id"`
-	Name   string `json:"name"`
-	Role   string `json:"role"`
-	Online bool   `json:"online"`
-	Self   bool   `json:"self,omitempty"`
-	Paired bool   `json:"paired,omitempty"` // paired with this hub directly
+// peerAdminDeps binds the federation admin routes to this Hub's pairing, mesh and HTTP-framing state.
+func (h *Hub) peerAdminDeps() federation.AdminDeps {
+	return federation.AdminDeps{
+		Peers:            func() []peerItem { return h.peerComponent().PeerItems() },
+		Discovered:       h.discoveredHubs,
+		Join:             h.joinPeer,
+		NewCode:          h.newPeerCode,
+		Unpair:           h.unpairPeer,
+		LinkTo:           h.peerLinkTo,
+		WaitMesh:         h.meshWait,
+		HubID:            h.hubID,
+		InGroup:          h.inGroup,
+		SetCenter:        h.setCenter,
+		CenterOffline:    errCenterOffline,
+		WriteMeshSummary: func(w http.ResponseWriter) { writeJSON(w, h.meshSummary()) },
+		Routes:           func() federation.MeshRoutes { return h.peerComponent().MeshRoutes() },
+		CLIAuthorized: func(r *http.Request) bool {
+			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			return remoteIP(r).IsLoopback() && tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(h.cfg.Token)) == 1
+		},
+		RegisterCLI: func(mux *http.ServeMux) {
+			httpauth.RegisterDRRoutes(mux, h.drHandlerDeps)
+			httpauth.RegisterTLSRoutes(mux, h.tlsHandlerDeps)
+			httpauth.RegisterNodeRevokeCLIRoutes(mux, h.machineRevokeDeps)
+		},
+		WrapCLI: func(mux *http.ServeMux) http.Handler { return jsonRouteErrors(mux) },
+	}
 }
 
 // meshSummary is GET /api/v1/admin/mesh: this hub's role, the center, the term, and every hub of the group.
@@ -834,7 +812,7 @@ func (h *Hub) meshSummary() map[string]any {
 	if g.Center != self {
 		role = "member"
 	}
-	center := map[string]any{"hub_id": g.Center, "name": h.hubNameOf(g.Center), "online": g.Center == self || h.meshView().reachable(g.Center)}
+	center := map[string]any{"hub_id": g.Center, "name": h.hubNameOf(g.Center), "online": g.Center == self || h.topologyView().Reachable(g.Center)}
 	hubs := []meshHubItem{}
 	for _, mh := range h.meshHubs() {
 		it := meshHubItem{HubID: mh.HubID, Name: mh.Name, Role: "member", Online: mh.Online, Self: mh.Self}
@@ -850,32 +828,17 @@ func (h *Hub) meshSummary() map[string]any {
 // inGroup: hub is paired with this one, or can be reached (through another hub of the group).
 func (h *Hub) inGroup(hub string) bool {
 	_, ok := h.pairedWith(hub)
-	return ok || h.meshView().reachable(hub)
+	return ok || h.topologyView().Reachable(hub)
 }
 
 // peerCLIRoutes serve the peers API to `personad hub pair --peer` and `personad hub peer …` on the hub's machine, under
 // /api/v1/admin/cli/: the master token, over loopback (like the admin UI's reload), no admin session.
 func (h *Hub) peerCLIRoutes(open *http.ServeMux) {
-	peers := http.NewServeMux()
-	h.registerPeerAdmin(peers)
-	httpauth.RegisterDRRoutes(peers, h.drHandlerDeps)
-	httpauth.RegisterTLSRoutes(peers, h.tlsHandlerDeps)
-	httpauth.RegisterNodeRevokeCLIRoutes(peers, h.machineRevokeDeps)
-	open.Handle("/api/v1/admin/cli/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !remoteIP(r).IsLoopback() || tok == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(h.cfg.Token)) != 1 {
-			writeErrCode(w, http.StatusForbidden, "forbidden", errors.New("the peers command line needs the master token over loopback"))
-			return
-		}
-		r2 := r.Clone(r.Context())
-		r2.URL.Path = strings.Replace(r.URL.Path, "/api/v1/admin/cli/", "/api/v1/admin/", 1)
-		r2.URL.RawPath = ""
-		jsonRouteErrors(peers).ServeHTTP(w, r2)
-	}))
+	federation.RegisterCLIRoutes(open, h.peerAdminDeps())
 }
 
-func (h *Hub) peerItems() []peerItem {
-	v, idx := h.meshView(), peercount.NewIndex()
+// indexPeerMachines records this hub's current machines for the federation peer-count projection.
+func (h *Hub) indexPeerMachines(idx *peercount.Index) {
 	for _, m := range h.machinesNow() {
 		if !h.machineLeaving(m.cfg.ID) {
 			m.mu.Lock()
@@ -883,87 +846,18 @@ func (h *Hub) peerItems() []peerItem {
 			m.mu.Unlock()
 		}
 	}
-	ms := &h.mesh
-	ms.mu.Lock()
-	out := make([]peerItem, 0, len(ms.peers))
-	for id, p := range ms.peers {
-		it := peerItem{HubID: id, Name: p.Name, State: "connecting", Role: "member"}
-		if v != nil && v.hubs[id] != nil && v.hubs[id].rec.Name != "" {
-			it.Name = v.hubs[id].rec.Name
-		}
-		if l := ms.links[id]; l != nil && l.Ctx.Err() == nil {
-			since := l.Since
-			it.State, it.Address, it.Since = "connected", l.Address, &since
-			if rtt := l.RTTMS(); rtt > 0 {
-				it.RTTMS = &rtt
-			}
-		} else if st, ok := ms.dialErr[id]; ok && st.Error != "" {
-			it.State, it.Error = "offline", st.Error
-			if st.Refused {
-				it.State = "refused"
-			}
-		}
-		if id == ms.group.Center {
-			it.Role = "center"
-		}
-		if r := ms.records[id]; r != nil {
-			it.Machines = len(r.Machines)
-			it.MachinesRelayed, it.MachinesDirect = idx.Count(id, len(r.Machines), func(i int) string { return r.Machines[i].ID })
-		}
-		out = append(out, it)
-	}
-	ms.mu.Unlock()
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Name < out[j].Name || out[i].Name == out[j].Name && out[i].HubID < out[j].HubID
-	})
-	return out
 }
 
-// meshRoutes is GET /api/v1/admin/routes: how every hub of the group is reached, and every computer with its paths.
-func (h *Hub) meshRoutes() map[string]any {
-	v := h.meshView()
-	type hubRoute struct {
-		HubID     string `json:"hub_id"`
-		Name      string `json:"name"`
-		Reachable bool   `json:"reachable"`
-		Hops      int    `json:"hops"`
-		RTTMS     *int   `json:"rtt_ms,omitempty"`
-		Next      string `json:"next,omitempty"`
-		Self      bool   `json:"self,omitempty"`
-		Center    bool   `json:"center,omitempty"`
-	}
-	type machineRoute struct {
-		ID    string     `json:"id"`
-		UID   string     `json:"machine_uid,omitempty"`
-		Name  string     `json:"name"`
-		Paths []pathInfo `json:"paths"`
-	}
-	out := map[string]any{"hubs": []hubRoute{}, "machines": []machineRoute{}}
-	if v == nil {
-		return out
-	}
-	center := h.centerID()
-	var hubs []hubRoute
-	for id, vh := range v.hubs {
-		hr := hubRoute{HubID: id, Name: vh.rec.Name, Reachable: vh.reachable, Hops: vh.hops, Next: vh.next, Self: id == v.self, Center: id == center}
-		if vh.rtt >= 0 {
-			rtt := vh.rtt
-			hr.RTTMS = &rtt
-		}
-		hubs = append(hubs, hr)
-	}
-	sort.Slice(hubs, func(i, j int) bool {
-		return hubs[i].Hops < hubs[j].Hops || hubs[i].Hops == hubs[j].Hops && hubs[i].HubID < hubs[j].HubID
-	})
-	machines := []machineRoute{}
+// routeMachines is the local-computer rows of the admin routing picture, in the apps' machine-list order.
+func (h *Hub) routeMachines() []federation.RouteMachine {
+	var out []federation.RouteMachine
 	for _, m := range h.machineList() {
 		mm := h.localMachine(m.ID)
 		if mm == nil {
 			continue
 		}
-		machines = append(machines, machineRoute{ID: m.ID, UID: m.MachineUID, Name: m.Name, Paths: h.pathInfos(mm)})
+		out = append(out, federation.RouteMachine{ID: m.ID, UID: m.MachineUID, Name: m.Name, Paths: h.pathInfos(mm)})
 	}
-	out["hubs"], out["machines"] = hubs, machines
 	return out
 }
 

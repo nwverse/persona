@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,7 +36,7 @@ func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
 	}
 	n.mu.Lock()
 	m := n.modes["a"]
-	m.Model.At = time.Now().Add(-2 * pendingModelTTL)
+	m.Model.At = time.Now().Add(-2 * modelswitch.PendingModelTTL)
 	n.modes["a"] = m
 	n.mu.Unlock()
 	if got := n.shownModel("a", "claude-sonnet-4"); got != "claude-sonnet-4" {
@@ -229,7 +230,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		n.mu.Lock()
 		m := n.modes[sidA]
 		late := *m.Awaited
-		late.At = time.Now().Add(-2 * awaitedModelTTL)
+		late.At = time.Now().Add(-2 * modelswitch.AwaitedModelTTL)
 		m.Awaited = &late
 		n.modes[sidA] = m
 		n.mu.Unlock()
@@ -250,7 +251,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := file.WriteString(`{"type":"summary","summary":"` + strings.Repeat("x", modelRecordMost) + `"}` + "\n"); err != nil {
+		if _, err := file.WriteString(`{"type":"summary","summary":"` + strings.Repeat("x", modelswitch.ModelRecordMost) + `"}` + "\n"); err != nil {
 			t.Fatal(err)
 		}
 		file.Close()

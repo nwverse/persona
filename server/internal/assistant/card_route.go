@@ -58,12 +58,12 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction, un
 		return proto.Resolution{}, false, nil
 	}
 	sess, ok := s.nodeSession(s.canonical(ix.MachineID), ix.SessionID)
-	loop, write, read := dispatchcap.NativeClaims(ix)
+	loop, write, read, externalRead := dispatchcap.NativeClaims(ix)
 	bound := ok && !persona && sess.Cwd != "" && sess.Cwd == ix.Cwd
 	safe := false
 	if ix.Kind == proto.IxPermission && !persona && tool == "Bash" {
 		var ask bool // an inspection its computer did not prove goes to a person at every level, never a denial
-		if safe, ask, *unconfirmed = dispatchcap.BashInspection(ix, bound && loop, read); ask || s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) {
+		if safe, ask, *unconfirmed = dispatchcap.BashInspectionWithNodeProof(ix, bound && loop, read, bound && externalRead); ask || s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) {
 			return proto.Resolution{}, false, nil
 		}
 	}
@@ -79,7 +79,17 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction, un
 	switch {
 	case rule.Verdict == "allow":
 		allow := true
-		r = proto.Resolution{Allow: &allow}
+		if ix.Kind == proto.IxPlan {
+			mode := proto.ModeBypass
+			if ix.PlanThen != "" && ix.PlanThen != proto.ModePlan {
+				mode = ix.PlanThen
+			} else if ok && sess.PermissionMode != "" && sess.PermissionMode != proto.ModePlan {
+				mode = sess.PermissionMode
+			}
+			r = proto.Resolution{Approve: &allow, Mode: mode}
+		} else {
+			r = proto.Resolution{Allow: &allow}
+		}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
 		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, rule.Reason)
 	case rule.Verdict == "deny":
@@ -127,12 +137,16 @@ func (s *Service) directSessionLevel(ctx context.Context, ix proto.Interaction) 
 		return capabilityadapt.ResolvedLevel(capability, legacyMode).Level
 	}
 	if st := s.custodyStore(); st != nil {
-		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil && dispatchcap.CustodyRowPromotesReadonly(row.Origin, row.ResolvedLaunch, lvl) {
-			return capabilityadapt.Level(true, "").Level, nil
+		if row, err := st.Custody(ctx, machine, ix.SessionID); err == nil && row != nil {
+			if mode, ro, ok := dispatchcap.SessionOverride(ix, sess.PermissionMode, row.Origin, row.ResolvedLaunch, nil, lvl); ok {
+				return capabilityadapt.Level(ro, mode).Level, nil
+			}
 		}
 	}
-	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok && dispatchcap.LinkPromotesReadonly(link.Origin, link.ResolvedLaunch, lvl) {
-		return capabilityadapt.Level(true, "").Level, nil
+	if link, ok := s.lookupSubagentLink(ctx, machine, ix.SessionID); ok {
+		if mode, ro, ok := dispatchcap.SessionOverride(ix, sess.PermissionMode, link.Origin, nil, link.ResolvedLaunch, lvl); ok {
+			return capabilityadapt.Level(ro, mode).Level, nil
+		}
 	}
 	return capabilityadapt.Level(false, sess.PermissionMode).Level, nil
 }
@@ -168,60 +182,55 @@ func (s *Service) cardDispatch(ctx context.Context, ix proto.Interaction) string
 	return dispatch
 }
 
-// dispatchForCard reports the recorded dispatch and whether the Node requires an owner answer.
+// dispatchForCard reports the recorded dispatch, also of an owner's card, and whether only the owner answers.
 func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (dispatch string, ownerOnly bool) {
 	machine, session := s.canonical(ix.MachineID), ix.SessionID
 	if session == "" || s.supervisorConversation(ctx, session) {
 		return "", false
 	}
-	parent := s.nativeCodexParent(ctx, ix)
-	// Shared requests use codex- IDs, while confirmPlan uses a stable ix_ ID.
-	unverifiedObserver := parent == "" && ix.Agent == "codex" && (strings.HasPrefix(ix.ID, "codex-") ||
-		ix.Kind == proto.IxPlan && ix.ToolName == "ExitPlanMode" && strings.HasPrefix(ix.ID, "ix_"))
-	if unverifiedObserver && ix.Kind == proto.IxPermission {
-		return "", true // Even a direct dispatch cannot deliver a supervisor decision without a native parent.
+	parent, answerable := s.nativeCodexRoute(ctx, ix)
+	// The node of a shared Codex takes a supervisor's decision for a permission that it verified or offered. Its questions and
+	// plans are the owner's: a supervisor's answer would look given here and never arrive (resolveAnswerAt refuses it).
+	ownerOnly = parent == "" && cardpolicy.CodexObserverCard(ix)
+	if ownerOnly && ix.Kind == proto.IxPermission && (!answerable || !s.dispatchedAgent(ctx, machine, session)) {
+		return "", true
 	}
+	ownerOnly = ownerOnly && (ix.Kind == proto.IxQuestion || ix.Kind == proto.IxPlan)
 	if s.dispatchedAgent(ctx, machine, session) {
-		return session, false
+		return session, ownerOnly
 	}
-	dispatch = cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
+	return cardpolicy.CodexDispatchAncestor(session, parent, custodyDepth, func(id string) (proto.Session, bool) {
 		return s.nodeSession(machine, id)
 	}, func(id string) bool {
 		return s.ensureTodosLoaded(ctx) == nil && s.dispatchedAgent(ctx, machine, id)
-	})
-	if !unverifiedObserver || dispatch != "" {
-		return dispatch, unverifiedObserver
-	}
-	row, listed := s.nodeSession(machine, session)
-	return "", listed && row.Agent == "codex" && row.IsSubagent && !row.IsDeleted() && row.ParentMachineID() == "" &&
-		(row.SourceKind == "codex_app_server" || row.SourceKind == "codex_history")
+	}), ownerOnly
 }
 
 type nativeCodexCardKey struct{}
 
-// nativeCodexCard binds the parent and supervisor decision to one node request, outside the public Resolution.
+// nativeCodexCard binds route facts to one authenticated node request outside Resolution.
 type nativeCodexCard struct {
-	parent     string
-	supervised atomic.Bool
+	parent                  string
+	answerable, declineOkay bool
+	supervised              atomic.Bool
 }
 
-func (s *Service) nativeCodexParent(ctx context.Context, ix proto.Interaction) string {
+func (s *Service) nativeCodexRoute(ctx context.Context, ix proto.Interaction) (string, bool) {
 	if card, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard); card != nil {
-		return card.parent
+		return card.parent, card.answerable
 	}
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
-	if p := s.fleet.interactions[ix.ID]; p != nil && p.nativeCodex != nil && p.ix.SessionID == ix.SessionID &&
-		p.ix.MachineID == ix.MachineID && p.ix.CreatedAt.Equal(ix.CreatedAt) {
-		return p.nativeCodex.parent
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.nativeCodex != nil && p.ix.SessionID == ix.SessionID && p.ix.MachineID == ix.MachineID && p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		return p.nativeCodex.parent, p.nativeCodex.answerable
 	}
-	return ""
+	return "", false
 }
 
 // routeCard announces a card after checking fixed routes and standing authorizations.
 func (s *Service) routeCard(ix proto.Interaction) {
-	// The owner answers this in Orca. Do not delegate it, route it to a supervisor, or fold a quiet task's
-	// copy into the main conversation: an answer from there cannot be written back.
+	// The owner answers this themselves. Do not delegate it, route it to a supervisor, or fold a quiet task's
+	// copy into the main conversation: an answer from there would reach the bot as the owner's own words.
 	if orcaOwnerItemCard(ix) {
 		if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
 			s.tellApps(ix)

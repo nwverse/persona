@@ -18,13 +18,20 @@ import {
   useDirectionsMaxVisible,
 } from "../lib/sidebar-directions";
 import type { Session } from "../lib/types";
+import { usePublicUIPlacements, type PublicPlacements } from "../lib/ui-placements-client";
 import { useFolded } from "../lib/use-folded";
+import { NARROW, useMedia } from "../lib/viewport";
 import { Collapse, cx, SidebarFoldChevron } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { StateTally } from "../ui/StatusMark";
+import { SECTION_ADD_BASE } from "./SectionAdd";
 import type { GoFn, RegFn } from "./SidebarParts";
 import { SubHeading, unreadShown, useSidebarConversationsPlacement } from "./shell/navigation/SidebarRows";
-import { NAV_CONVERSATION_DIRECTION_TODOS } from "./sidebar-placements";
+import {
+  NAV_CONVERSATION_CREATE_DIRECTION,
+  NAV_CONVERSATION_DIRECTION_TODOS,
+  projectSidebarConversations,
+} from "./sidebar-placements";
 
 // Loaded only when a row expands, keeping the cold first screen lean.
 const SidebarDirectionContents = lazy(() => import("./SidebarDirectionContents"));
@@ -165,12 +172,21 @@ export type SidebarDirectionsSectionProps = {
   counts?: ReadonlyMap<string, LeaderCounts>;
   /** Optional controlled maximum visible directions before overflow folding (`0` = unlimited). Reads browser preference when omitted. */
   maxVisible?: number;
+  /** Controlled overflow fold state, so the section header and the rendered rows share one visible partition. */
+  overflowOpen?: boolean;
+  onOverflowOpenChange?: (open: boolean) => void;
   /** Browser-local fold key for whole-section collapse (defaults to `"directions"`). */
   foldKey?: string;
   /** Section container marker (`"directions"` default; `"pinned"` sets `data-pinned-conversations` for unified Pinned). */
   dataAttr?: "directions" | "pinned";
   /** Optional custom item renderer (used by orthogonal Pinned to mix direction rows and ordinary pinned chats with shared drag-and-drop). */
   renderItem?: (entry: SidebarDirectionEntry, dragHeaderProps?: DirectionDragHeaderProps) => React.ReactNode;
+  /** Optional handler to open the Create Direction dialog from the section heading when enabled in Interface Layout. */
+  onCreateDirection?: () => void;
+  /** Optional UI placement ID for the create-direction trigger (defaults to `NAV_CONVERSATION_CREATE_DIRECTION`). */
+  createPlacementId?: string;
+  /** Optional controlled public UI placements snapshot (skips global store in tests). */
+  placements?: PublicPlacements;
 };
 
 /** Controlled pinned-directions section reusable across default sidebar and web_shells hosts. */
@@ -191,20 +207,36 @@ export function SidebarDirectionsSection({
   activeId,
   counts,
   maxVisible,
+  overflowOpen: controlledOverflowOpen,
+  onOverflowOpenChange,
   foldKey = DIRECTIONS_FOLD_KEY,
   dataAttr = "directions",
   renderItem,
+  onCreateDirection,
+  createPlacementId,
+  placements,
 }: SidebarDirectionsSectionProps) {
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const convPlacement = useMemo(
+    () => projectSidebarConversations(placements ?? publicPlacements, narrow ? "compact" : "regular"),
+    [placements, publicPlacements, narrow],
+  );
+  const createAllowed = Boolean(
+    onCreateDirection && (!createPlacementId || createPlacementId === NAV_CONVERSATION_CREATE_DIRECTION),
+  );
   const storedMaxVisible = useDirectionsMaxVisible();
   const effectiveMaxVisible = maxVisible ?? storedMaxVisible;
   const holdsActive = Boolean(activeId && directions.some((d) => d.id === activeId));
   const [sectionFolded, toggleSection] = useFolded(foldKey, false, {
     holds: holdsActive ? activeId : false,
   });
-  const [overflowOpen, setOverflowOpen] = useState(false);
-  if (overflowOpen && (effectiveMaxVisible <= 0 || directions.length <= effectiveMaxVisible)) {
-    setOverflowOpen(false);
-  }
+  const [localOverflowOpen, setLocalOverflowOpen] = useState(false);
+  const overflowOpen = controlledOverflowOpen ?? localOverflowOpen;
+  const setOverflowOpen = onOverflowOpenChange ?? setLocalOverflowOpen;
+  useEffect(() => {
+    if (overflowOpen && (effectiveMaxVisible <= 0 || directions.length <= effectiveMaxVisible)) setOverflowOpen(false);
+  }, [overflowOpen, effectiveMaxVisible, directions.length, setOverflowOpen]);
   const { visible, hidden, hasOverflow } = useMemo(
     () => partitionVisibleDirections(directions, effectiveMaxVisible, overflowOpen, activeId),
     [directions, effectiveMaxVisible, overflowOpen, activeId],
@@ -238,14 +270,36 @@ export function SidebarDirectionsSection({
       setDrop(null);
     }
   }, [canReorder]);
-  if (directions.length === 0) return null;
+  const createAction = createAllowed && convPlacement.showCreateDirection ? (
+    <button
+      type="button"
+      data-sidebar-create-direction=""
+      data-ui-placement={NAV_CONVERSATION_CREATE_DIRECTION}
+      onClick={onCreateDirection}
+      title={t("sidebar.new_direction")}
+      aria-label={t("sidebar.new_direction")}
+      className={cx(SECTION_ADD_BASE, "text-ink-3 [@media(pointer:coarse)]:size-11")}
+    >
+      <Icon name="plus" size={12} stroke={2} />
+    </button>
+  ) : undefined;
+  if (directions.length === 0) return createAction ? (
+    <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })}>
+      <div data-conv-heading="" className="flex items-center gap-1 px-2 py-0.5">
+        <div role="heading" aria-level={3} className="min-w-0 flex-1 truncate text-submeta font-semibold text-ink-3">
+          {label}
+        </div>
+        {createAction}
+      </div>
+    </div>
+  ) : null;
   const activeDrop = canReorder ? drop : null;
   const sectionTally = sectionCounts && hasFoldedCounts(sectionCounts)
     ? <StateTally chats counts={sectionCounts} />
     : undefined;
   return (
     <div {...(dataAttr === "pinned" ? { "data-pinned-conversations": "" } : { "data-directions-section": "" })}>
-      <SubHeading label={label} folded={sectionFolded} onToggle={toggleSection} tally={sectionTally} />
+      <SubHeading label={label} folded={sectionFolded} onToggle={toggleSection} tally={sectionTally} trailing={createAction} />
       <Collapse open={!sectionFolded} sidebarFold>
         <div
           className="sidebar-indent"
@@ -357,7 +411,7 @@ export function SidebarDirectionsSection({
               type="button"
               data-directions-overflow-toggle=""
               aria-expanded={overflowOpen}
-              onClick={() => setOverflowOpen((open) => !open)}
+              onClick={() => setOverflowOpen(!overflowOpen)}
               className="relative z-10 flex w-full sidebar-row items-center gap-1 rounded-row px-2 text-left text-label font-medium text-ink-3 transition-colors hover:bg-hover hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent motion-reduce:transition-none [@media(pointer:coarse)]:min-h-11"
             >
               <span className="min-w-0 truncate">

@@ -6,10 +6,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { credentialOwner, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { clearInstanceHighlights, clearSelectionOver, setInstanceHighlights, supportsCustomHighlight } from "../../lib/comment-highlights";
 import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
-import { textQuote, type TextAnchor } from "../../lib/comments";
-import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
+import { type TextAnchor } from "../../lib/comments";
+import { textQuote } from "../../lib/comments-code";
+import { addQuote, getQuotes, removeQuote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
+import { cancelNote, setCommentImages, setNote } from "../../lib/comment-draft-edits";
 import { focusComposer } from "../../lib/card-keys";
-import { selectionAutofocusLab } from "../../lib/labs";
+import { selectionAutofocusLab } from "../../lib/selection-autofocus";
 import { dataSaverEnabled } from "../../lib/lazy-page";
 import { uiLabPreference } from "../../lib/ui-lab-preferences";
 import { useLinkManager, useShownManager } from "../../lib/manager-choice";
@@ -26,6 +28,7 @@ import { useChatActions } from "./chat-actions";
 import { currentLanguage, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
 import { whenComposer } from "../../lib/link-more";
+import { noteTranslationOff } from "../../lib/translation-switch";
 import type { DraftQuote } from "../../lib/drafts";
 
 interface Box {
@@ -63,6 +66,19 @@ function pointIn(range: Range, x: number, y: number): boolean {
   return [...range.getClientRects()].some((r) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 2);
 }
 
+/** The tall table whose header holds the words: that header stays at the top of the chat as the table scrolls
+ *  (ui/table-head.css), so its words are placed, and jumped to, where it is at rest, at the table's top. */
+function tableOfHead(range: Range): HTMLElement | null | undefined {
+  const at = range.commonAncestorContainer;
+  return (at instanceof Element ? at : at.parentElement)?.closest("[data-tall-table] > table > thead")?.parentElement;
+}
+
+/** How far down its table that header is now. */
+function headMoved(range: Range): number {
+  const table = tableOfHead(range);
+  return table ? table.firstElementChild!.getBoundingClientRect().top - table.getBoundingClientRect().top - table.clientTop : 0;
+}
+
 const DOT = 16;
 const FLASH_MS = 1400;
 const MAX_TRANSLATION_RUNES = 32_000; // POST /translate/message counts Unicode code points.
@@ -83,6 +99,10 @@ function sameRange(a: Range, b: Range): boolean {
   );
 }
 
+// When the translation switch was last read, by owner and manager: opening chats one after another asks once a minute.
+const switchReadAt = new Map<string, number>();
+const SWITCH_FRESH_MS = 60_000;
+
 function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
   const rects = range.getClientRects();
   const first = rects.length ? rects[0] : range.getBoundingClientRect();
@@ -96,7 +116,7 @@ function rectInBounds(range: Range, bounds: DOMRect): CommentBarAnchor | null {
  *  drawn (ChatView landRow); without it, the scroller's own smooth scroll. */
 export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   scroller: RefObject<HTMLDivElement | null>;
-  jump?: (words: Range, topOffset: number) => void;
+  jump?: (words: HTMLElement | Range, topOffset: number) => void;
   visitMessage?: (anchor: TextAnchor | undefined, flash: (range?: Range) => void, active: () => boolean, quote: string) => void;
   onAddImages?: CommentImagePicker;
 }) {
@@ -135,12 +155,20 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
     if (!canCheckTranslation || !getToken()) return;
     let active = true;
     void modelPurpose("translate", manager).then(({ purpose }) => {
-      if (active) setTranslationAvailableFor(purpose?.effective?.provider && !purpose.provider_incompatible ? capabilityKey : undefined);
+      if (active) setTranslationAvailableFor(purpose?.effective?.provider && !purpose.provider_incompatible && !purpose.disabled ? capabilityKey : undefined);
     }, () => {
       if (active) setTranslationAvailableFor(undefined);
     });
     return () => { active = false; };
   }, [canCheckTranslation, capabilityKey, manager]);
+
+  // The Translate button under each reply only listens (lib/translation-switch.ts): the chat reads the switch for them.
+  useEffect(() => {
+    if (!getToken() || Date.now() - (switchReadAt.get(`${owner} ${manager}`) ?? 0) < SWITCH_FRESH_MS) return;
+    switchReadAt.set(`${owner} ${manager}`, Date.now());
+    void (async () => noteTranslationOff(manager, (await modelPurpose("translate", manager)).purpose?.disabled === true))()
+      .catch(() => {}); // unknown: the buttons stay, and the hub says so when one is pressed
+  }, [owner, manager]);
 
   const translateSelection = useCallback(async (active: () => boolean) => {
     const { translateSelectionText } = await import("../../lib/selection-translation");
@@ -597,9 +625,10 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       if (!range || range.collapsed || !el.contains(range.commonAncestorContainer)) continue;
       nextRanges.set(m.id, range);
       if (m.id === null && nativeHighlight) continue;
+      const moved = headMoved(range);
       const rects = Array.from(range.getClientRects?.() ?? [])
         .filter((r) => r.width > 0 && r.height > 0)
-        .map((r) => ({ x: Math.round(r.left - base.left + el.scrollLeft), y: Math.round(r.top - base.top + el.scrollTop), w: Math.round(r.width), h: Math.round(r.height) }));
+        .map((r) => ({ x: Math.round(r.left - base.left + el.scrollLeft), y: Math.round(r.top - moved - base.top + el.scrollTop), w: Math.round(r.width), h: Math.round(r.height) }));
       if (rects.length) out.push({ id: m.id, n: m.n, rects });
     }
     rangesNow.current = nextRanges;
@@ -703,7 +732,7 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       (cur.range.startContainer.isConnected && cur.range.endContainer.isConnected ? cur.range : null);
     if (liveRange) {
       if (navigationNow.current.jump) {
-        navigationNow.current.jump(liveRange, -el.clientHeight / 3);
+        navigationNow.current.jump(tableOfHead(liveRange) ?? liveRange, -el.clientHeight / 3);
       } else {
         const target =
           liveRange.startContainer.nodeType === Node.ELEMENT_NODE

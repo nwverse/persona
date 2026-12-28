@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -139,6 +140,18 @@ func TestFollowupKeepsModelScope(t *testing.T) {
 	parent.Tier = "deep"
 	setTasks(c, parent)
 	check("server", "chat", follow, true)
+	var stored any // the source as the queue kept it
+	if raw, err := json.Marshal(follow); err != nil || json.Unmarshal(raw, &stored) != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []any{follow, stored} {
+		if !c.KeepsFollowupModel(ctx, "server", "chat", map[string]any{"message_source": source}) {
+			t.Fatalf("the follow-up %v of a task with its own tier follows the default", source)
+		}
+	}
+	if c.KeepsFollowupModel(ctx, "server", "chat", map[string]any{"text": "typed by the owner"}) {
+		t.Fatal("a message that is no follow-up keeps the task's model")
+	}
 	check("other", "chat", follow, false)
 	check("server", "chat", nil, false)
 	check("server", "chat", TaskMessageSource(Task{Repeat: RepeatDaily}), false)

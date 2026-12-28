@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -16,6 +17,11 @@ var requestWords = lazyre.New(`^invalid launcher |^invalid session id |^invalid 
 	`^unsupported agent type |^permission mode and effort are only supported for Claude starts|` +
 	`^普通 Agent 的启动只支持|^新建 Codex 的思考(强度|深度)由其启动器管理`) // i18n-ignore: legacy node replies
 
+// A terminal exit can include the command, a wrapped path and a shell prompt.
+// Match the diagnostic itself, never a path or a flag echoed by the shell.
+var workspaceArgError = lazyre.New(`(?i)ignoring --add-dir[[:space:]]*\(|` +
+	`error: (?:a value is required for|invalid value '[^'\n]*' for|the argument) ['"]--(?:add-dir|sandbox|ask-for-approval|cd)(?:['"]|[[:space:]]|=)`)
+
 func requestRejected(text string) bool {
 	switch text {
 	case assistantwire.ConfigDirClaudeOnly,
@@ -25,7 +31,7 @@ func requestRejected(text string) bool {
 		"新しいCodexの思考レベルはランチャーで管理されます。継承に戻してください":      // i18n-ignore: effort validation
 		return true
 	}
-	return requestWords.MatchString(text)
+	return requestWords.MatchString(text) || workspaceArgError.MatchString(text)
 }
 
 func resumeFailed(msg string) bool {
@@ -79,9 +85,9 @@ var (
 	routeWords = lazyre.New(`(?i)bare claude model name|cannot be routed|no account match|` +
 		`model[^.\n]{0,60}(not found|not supported|not available|does not exist|unknown)|unknown model|invalid model`)
 	authWords = lazyre.New(`(?i)` + credentialWords +
-		`|\b40[13]\b|unauthori[sz]ed|permission_error|forbidden|verification[ _-]?required`)
+		`|unauthori[sz]ed|permission_error|forbidden|verification[ _-]?required`)
 	signInWords = lazyre.New(`(?i)` + credentialWords +
-		`|missing bearer|401\s+unauthori[sz]ed|\bunauthori[sz]ed\b|no oauth token|codex_not_logged_in|sign in|please log in`)
+		`|missing bearer|\bunauthori[sz]ed\b|no oauth token|codex_not_logged_in|sign in|please log in`)
 	outdatedWords = lazyre.New(`(?i)unknown option|unrecognized option|unexpected argument|method not found|` +
 		`please (update|upgrade)|(update|upgrade) (claude|codex|your)|` +
 		`version[^.\n]{0,40}(too old|no longer supported|not supported|outdated)|minimum (required )?version|requires (a )?newer`)
@@ -124,7 +130,7 @@ func launcherHint(text string, exhausted bool) Fact {
 		f.kind = KindUpstreamUnavailable()
 	case routeWords.MatchString(text):
 		f.kind = KindModelRoute()
-	case authWords.MatchString(text):
+	case httpstatus.Has(text, "401", "403"), authWords.MatchString(text):
 		f.kind = KindAuth()
 		f.signInHint = signInWords.MatchString(text)
 	case outdatedWords.MatchString(text):

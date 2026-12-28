@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -137,7 +138,7 @@ func (n *Node) startWhenConfigured(ctx context.Context) {
 	go n.herdrAtStart(ctx)
 	go n.pollAgents(ctx)
 	go n.watchCodexCards(ctx)
-	go n.sweepFits(ctx) // a terminal an earlier run left at a phone's size gets its size back (terminal_fit.go)
+	go n.termManager().SweepFits(ctx) // a terminal an earlier run left at a phone's size gets its size back (termhost/fitmgr.go)
 	n.watchEngine(ctx)
 }
 
@@ -313,6 +314,7 @@ func (n *Node) syncExtraEngineHostsLocked(on bool) (changed bool, terms map[stri
 // hosts drops its answer (n.engEpoch).
 func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 	gone := func(pane string) bool { return slices.Contains(kinds, host.ParsePane(pane).Kind) }
+	resolved := n.resolveCodexRows(nil)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.engEpoch++
@@ -340,13 +342,14 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 			delete(n.agyCleared, pane)
 		}
 	}
+	n.onAgentsList = maps.Clone(n.onAgentsList) // a list being built still reads the old one
 	for id, a := range n.agents {
 		if gone(a.PaneID) {
 			delete(n.agents, id)
 			delete(n.onAgentsList, id)
 		}
 	}
-	n.revokeExitedReadonlyReportsLocked()
+	n.revokeExitedReadonlyReportsLocked(resolved)
 	return terms
 }
 
@@ -403,10 +406,10 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.eng.name, n.eng.set = engine, &c
 	n.mu.Lock()
 	n.engEpoch++
-	epoch := n.engEpoch
+	gen := n.outsideListGen.Add(1) // a list begun before the switch is not published after it
 	n.agentsGen++
 	n.hostAgents, n.hostAgyRaw, n.hostLayoutSeq, n.hostAgentsSeq, n.layouts, n.agents, n.panePIDs, n.codexPanePIDs, n.lastList = nil, nil, nil, nil, nil, map[string]host.Agent{}, map[string]panePID{}, nil, ""
-	n.revokeExitedReadonlyReportsLocked()
+	n.revokeExitedReadonlyReportsLocked(readonlyreport.CodexSessions{}) // no row is left to resolve
 	n.processSessions, n.lastPanes, n.onAgentsList, n.agyBound, n.agyReports, n.agyCleared = nil, nil, nil, nil, nil, nil
 	n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
 	terms := n.terms
@@ -425,19 +428,14 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	// The new engine's list goes to the hub when it is ready, not before the reply: building it asks the engine, scans
 	// processes and reads every agent's transcript, which on a machine with dozens of agents and cold caches took
 	// longer than the hub's 30 s for engine.use, and the app's engine picker waits on that call (#635). Built outside
-	// n.eng.use, so a list finished after a later switch is dropped: it would cover the newer engine's until the next
-	// poll (the hub would see sessions vanish and finish).
+	// n.eng.use, so a list finished after a later switch is dropped (the hub would see the newer engine's sessions vanish
+	// and finish). Any other move of the generation drops it too; the poll, listing every second, then sends its rows.
 	// On the connection's ctx, not engine.use's: that one ends with the reply (#2645), which is before the list is built.
 	n.engLists.Add(1)
 	go func() {
 		defer n.engLists.Done()
 		list, incomplete := n.sessionListWithCompleteness(rpc.ConnContext(ctx), true)
-		n.mu.Lock()
-		current := n.engEpoch == epoch
-		n.mu.Unlock()
-		if current {
-			n.publish(list, incomplete)
-		}
+		n.publishGen(list, gen, incomplete)
 	}()
 	return nil
 }

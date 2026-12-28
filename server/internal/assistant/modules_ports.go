@@ -41,7 +41,8 @@ func (s *Service) modulePorts() modapi.Ports {
 		Todos:           briefTodoPort{s: s},
 		Prompts:         briefPromptPort{},
 		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}, ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
-		Records:         kernel.NewRecordBackend(s.managerIdentity(), s.currentStore),
+		Records:         schedule.NewOwnedRecordBackend(schedule.NewOwnedServices(s.schedule, &s.moduleRuntime, workspaceConfigPort{s: s}), kernel.NewRecordBackend(s.managerIdentity(), s.currentStore)),
+		Schedules:       schedule.NewOwnedScheduleBackend(schedule.NewOwnedServices(s.schedule, &s.moduleRuntime, workspaceConfigPort{s: s})),
 	}
 }
 func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runner {
@@ -211,7 +212,9 @@ type briefTodoPort struct{ s *Service }
 func (p briefTodoPort) InventoryLoaded() bool             { return p.s.todosLoaded() }
 func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
 func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
-	return workspaceConfigPort{s: p.s}
+	authority := kernel.NewWorkspaceLeadAuthority(workspaceConfigPort{s: p.s}, p.s.sameMachine)
+	store, _ := p.s.store().(schedule.MergeProofStore)
+	return schedule.NewMergeConfig(authority, store, p.s.mergeDirection)
 }
 
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
@@ -220,7 +223,7 @@ func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodo
 	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
 		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
-			ID: t.ID, Title: t.Title, Stage: t.Stage, StageKind: t.StageKind,
+			ID: t.ID, Title: t.Title, Stage: t.displayStage(currentDelivery(t)), StageKind: t.StageKind,
 			CreatedAt: t.CreatedAt, Active: st == "working" || st == "waiting", // under way either way (#3274)
 		})
 	}
@@ -334,7 +337,7 @@ func (h secondOpinionHost) IsolatedSpace(ctx context.Context, machine, session s
 	space, ok := h.s.selfSpace(ctx, session)
 	_, guest, err := h.s.guestOf(ctx, machine, session)
 	p := h.s.trackPolicy(ctx, space)
-	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.NoKBWrite && p.ConfirmOutbound
+	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.DeniesKBWrite() && p.ConfirmsOutbound()
 }
 func (h secondOpinionHost) OwnerTurn(ctx context.Context, machine, session string) bool {
 	return h.s.verifiedOwnerRequestTurn(ctx, machine, session)

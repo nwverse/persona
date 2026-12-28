@@ -61,6 +61,14 @@ func requireOKRFloat(t *testing.T, name string, got, want float64) {
 	}
 }
 
+func requireOKRFloatPtr(t *testing.T, name string, got *float64, want float64) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("%s = nil, want %v", name, want)
+	}
+	requireOKRFloat(t, name, *got, want)
+}
+
 func requireWindow(t *testing.T, state okrwire.SeriesState, window string, wantDelta float64, wantEvents int) okrwire.WindowSummary {
 	t.Helper()
 	for _, summary := range state.Windows {
@@ -197,7 +205,7 @@ func TestPilotCodeScaleConcurrentRevertAndLateData(t *testing.T) {
 	mustIngest(ingest(15, now.Add(-17*time.Hour), 37000, "loc-15"))
 
 	state := boardSeries(t, store, direction, tenure, "loc", "s_loc")
-	requireOKRFloat(t, "current before late data", state.Current, 37000)
+	requireOKRFloatPtr(t, "current before late data", state.Current, 37000)
 	foundGap := false
 	for _, breakpoint := range state.Breakpoints {
 		if breakpoint.Reason == okrwire.BreakpointMissingIntermediate {
@@ -218,8 +226,8 @@ func TestPilotCodeScaleConcurrentRevertAndLateData(t *testing.T) {
 	}
 
 	state = boardSeries(t, store, direction, tenure, "loc", "s_loc")
-	requireOKRFloat(t, "current", state.Current, 37040)
-	requireOKRFloat(t, "net", state.NetChange, 200)
+	requireOKRFloatPtr(t, "current", state.Current, 37040)
+	requireOKRFloatPtr(t, "net", state.NetChange, 200)
 	requireOKRFloat(t, "self", state.VerifiedSelf, -490)
 	requireOKRFloat(t, "external", state.VerifiedExternal, 650)
 	requireOKRFloat(t, "unverified", state.Unverified, 40)
@@ -252,8 +260,8 @@ func TestPilotCodeScaleConcurrentRevertAndLateData(t *testing.T) {
 		t.Fatalf("freshness/collection = %s/%s, want fresh/active", state.FreshnessState, state.CollectionState)
 	}
 	shellState := boardSeries(t, store, direction, tenure, "shells", "s_shells")
-	requireOKRFloat(t, "protocol shells current", shellState.Current, 440)
-	requireOKRFloat(t, "protocol shells net", shellState.NetChange, 20)
+	requireOKRFloatPtr(t, "protocol shells current", shellState.Current, 440)
+	requireOKRFloatPtr(t, "protocol shells net", shellState.NetChange, 20)
 	if !shellState.Conserves() {
 		t.Fatalf("protocol-shell reconciliation does not conserve: %+v", shellState.Reconciliation)
 	}
@@ -360,9 +368,9 @@ func TestPilotBenchmarkNoisePersistentBudgetEnvironmentAndOffline(t *testing.T) 
 		t.Fatal(err)
 	}
 	stateA := boardSeries(t, store, direction, tenure, "p95", "s-a")
-	requireOKRFloat(t, "environment A current", stateA.Current, 1050)
+	requireOKRFloatPtr(t, "environment A current", stateA.Current, 1050)
 	stateB := boardSeries(t, store, direction, tenure, "p95", "s-b")
-	requireOKRFloat(t, "environment B current", stateB.Current, 1200)
+	requireOKRFloatPtr(t, "environment B current", stateB.Current, 1200)
 	wrongEnv := benchmarkArtifactRequest(direction, tenure, cycle, "p95-wrong-env", "chrome-mac", now.Add(-30*time.Minute), "s-a", 900)
 	if _, err := store.ingestArtifact(ctx, wrongEnv); !errors.Is(err, errOKRInvalid) {
 		t.Fatalf("wrong environment error = %v, want invalid", err)
@@ -396,7 +404,7 @@ func TestPilotBenchmarkNoisePersistentBudgetEnvironmentAndOffline(t *testing.T) 
 		t.Fatal(err)
 	}
 	state = boardSeries(t, store, direction, tenure, "p95", "s-a")
-	requireOKRFloat(t, "recovered current", state.Current, 890)
+	requireOKRFloatPtr(t, "recovered current", state.Current, 890)
 	if state.BudgetStatus != okrwire.BudgetWithin || state.BudgetAnomaly != okrwire.BudgetAnomalyNone {
 		t.Fatalf("recovery budget = %s/%s, want within/none", state.BudgetStatus, state.BudgetAnomaly)
 	}

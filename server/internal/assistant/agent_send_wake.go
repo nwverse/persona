@@ -62,6 +62,20 @@ func (s *Service) waitAgentReply(ctx context.Context, receipt, inputID string, w
 	text, _ := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, target, questionSummary)
 	return text
 }
+
+// resolveSendReplyWake is the root's fact gathering for an omitted reply_wake;
+// the decision itself lives in agentwait.ResolveDefaultReplyWake.
+func (s *Service) resolveSendReplyWake(ctx context.Context, self, machine, session string, omitted, handoff bool, target proto.Session) (agentwait.ReplyWakePolicy, bool) {
+	cfg := s.settings(ctx)
+	facts := agentwait.NewDefaultReplyWakeFacts(
+		omitted, handoff, false, cfg.AgentReplyWakeDefault, s.supervisionMode(ctx), false, target.Loop != nil)
+	if t, ok := s.taskOf(ctx, machine, session); ok {
+		facts = facts.WithSupervisedTask(s.effectiveSupervisor(ctx, cfg, t) == self, t.Supervision.parking() != nil)
+	}
+	policy, applied := agentwait.ResolveDefaultReplyWake(facts)
+	return policy, applied
+}
+
 func (s *Service) trackAgentSendReplyWait(ctx context.Context, self, machine string, pre proto.Session, sentAt time.Time, inputIDs ...string) {
 	s.trackAgentSendReplyWaitWithPolicy(ctx, self, machine, pre, sentAt, agentwait.NewReplyWakePolicy(agentwait.ReplyWakeImmediate), inputIDs...)
 }
@@ -656,23 +670,17 @@ func (s *Service) consumePendingAgentSendReplyTarget(self string, ref SessionRef
 		}
 	}
 
-	r := &s.relays
-	r.mu.Lock()
-	if s.relayLocked(context.Background()) && len(r.st.SupervisePending) > 0 {
-		previous := maps.Clone(r.st.SupervisePending)
-		next := maps.Clone(previous)
-		dirty := false
-		for id, cur := range next {
+	if err := s.superviseOutbox().Register(context.Background(), func(pending map[string]superviseSignal) (dirty bool) {
+		for id, cur := range pending {
 			if cur.Kind != sigAgentSendReplies || cur.To != self || liveOwned(cur) {
 				continue
 			}
 			if entry, ok := narrowedByID[id]; ok && cur.Key == entry.oldKey {
-				next[id] = entry.rep
-				dirty = true
+				pending[id], dirty = entry.rep, true
 				continue
 			}
 			if del, ok := deletedByID[id]; ok && cur.Key == del.Key {
-				delete(next, id)
+				delete(pending, id)
 				dirty = true
 				continue
 			}
@@ -682,25 +690,14 @@ func (s *Service) consumePendingAgentSendReplyTarget(self string, ref SessionRef
 			}
 			markRetracted(cur)
 			b.forgetToldLocked(cur)
-			if drop {
-				delete(next, id)
-			} else {
-				next[id] = narrowed
-			}
-			dirty = true
-		}
-		if dirty {
-			if len(next) == 0 {
-				next = nil
-			}
-			r.st.SupervisePending = next
-			if err := s.saveRelayLocked(); err != nil {
-				r.st.SupervisePending = previous
-				s.logf("supervise: could not update pending agent_send_replies after read: %v", err)
+			if pending[id], dirty = narrowed, true; drop {
+				delete(pending, id)
 			}
 		}
+		return dirty
+	}); err != nil {
+		s.logf("supervise: could not update pending agent_send_replies after read: %v", err)
 	}
-	r.mu.Unlock()
 }
 func (s *Service) retractPendingAgentSendRepliesForTodo(self, todoID string, at time.Time) {
 	prefix := todoID + "|" + sigAgentSendReplies + "@"
@@ -725,33 +722,18 @@ func (s *Service) retractPendingAgentSendRepliesForTodo(self, todoID string, at 
 		b.forgetToldLocked(cur)
 		retracted = append(retracted, cur)
 	}
-	r := &s.relays
-	r.mu.Lock()
-	if s.relayLocked(context.Background()) && len(r.st.SupervisePending) > 0 {
-		previous := maps.Clone(r.st.SupervisePending)
-		next := maps.Clone(previous)
-		dirty := false
-		for id, cur := range next {
-			if !matches(id, cur) {
-				continue
-			}
-			delete(next, id)
-			b.forgetToldLocked(cur)
-			retracted = append(retracted, cur)
-			dirty = true
-		}
-		if dirty {
-			if len(next) == 0 {
-				next = nil
-			}
-			r.st.SupervisePending = next
-			if err := s.saveRelayLocked(); err != nil {
-				r.st.SupervisePending = previous
-				s.logf("supervise: could not retract pending agent_send_replies for %s: %v", todoID, err)
+	if err := s.superviseOutbox().Register(context.Background(), func(pending map[string]superviseSignal) (dirty bool) {
+		for id, cur := range pending {
+			if matches(id, cur) {
+				delete(pending, id)
+				b.forgetToldLocked(cur)
+				retracted, dirty = append(retracted, cur), true
 			}
 		}
+		return dirty
+	}); err != nil {
+		s.logf("supervise: could not retract pending agent_send_replies for %s: %v", todoID, err)
 	}
-	r.mu.Unlock()
 	if len(retracted) > 0 {
 		w.mu.Lock()
 		for _, g := range retracted {
@@ -771,7 +753,7 @@ func (s *Service) agentSendReplyStillValid(g superviseSignal, triedQueued bool) 
 	w := &s.tasks.agentSendWaits
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !triedQueued {
+	if !triedQueued && g.Rewound.IsZero() {
 		if w.handled.IsRetracted(g.id(), g.Key) {
 			return superviseSignal{}, false
 		}

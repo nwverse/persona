@@ -77,6 +77,7 @@ import persona.core.domain.answer.waitingCard
 import persona.core.domain.tasks.TaskNow
 import persona.core.domain.tasks.TaskState
 import persona.core.domain.tasks.TasksStore
+import persona.core.domain.tasks.belongsToConversation
 import persona.core.domain.tasks.indexPendingCards
 import persona.core.domain.tasks.isSupervisorHandling
 import persona.core.domain.tasks.isRemovable
@@ -161,7 +162,7 @@ private fun TaskDetailSheet(todoId: String, host: AssistantTaskHost, onDismiss: 
             if (state.isRemovable) TaskMoreButton { menu = true }
             JIconButton(PhIcons.X, stringResource(R.string.chat_task_detail_close), onDismiss)
         }
-        TaskDetail(todo, state, host, onDismiss, onRemove = { menu = true })
+        TaskDetail(detail, todo, state, host, onDismiss, onRemove = { menu = true })
     }
     if (menu && todo != null) TaskRemoveConfirmation(todo, host, onDismiss = { menu = false }, onRemoved = onDismiss)
 }
@@ -192,7 +193,7 @@ private fun TaskDetailPage(todoId: String, host: AssistantTaskHost, onDismiss: (
         ) {
             if (todo == null || state == null) {
                 TaskMissing(detail)
-            } else TaskDetail(todo, state, host, onDismiss, onRemove = { menu = true }, gap = Tokens.Space.l)
+            } else TaskDetail(detail, todo, state, host, onDismiss, onRemove = { menu = true }, gap = Tokens.Space.l)
         }
     }
     if (menu && todo != null) TaskRemoveConfirmation(todo, host, onDismiss = { menu = false }, onRemoved = onDismiss)
@@ -206,7 +207,8 @@ private fun TaskDetailPage(todoId: String, host: AssistantTaskHost, onDismiss: (
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColumnScope.TaskDetail(
-    todo: Todo, state: TaskState, host: AssistantTaskHost, onDismiss: () -> Unit, onRemove: () -> Unit, gap: Dp = Tokens.Space.flush,
+    lookup: TaskDetailLookup, todo: Todo, state: TaskState, host: AssistantTaskHost, onDismiss: () -> Unit,
+    onRemove: () -> Unit, gap: Dp = Tokens.Space.flush,
 ) {
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
     val plans by host.tasks.plans.collectAsStateWithLifecycle()
@@ -280,6 +282,10 @@ private fun ColumnScope.TaskDetail(
                         verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) { actions() }
                 }
             })
+            // Until the detail is in, no agent only means none was listed.
+            lookup.loading -> JEmptyState(stringResource(DesignR.string.designsystem_loading), "", icon = PhIcons.ListChecks)
+            lookup.retry != null -> JEmptyState(stringResource(DesignR.string.designsystem_load_failed), "", icon = PhIcons.ListChecks,
+                action = { JButton(stringResource(DesignR.string.designsystem_retry), onClick = lookup.retry) })
             else -> JEmptyState(stringResource(R.string.chat_task_detail_starting), stringResource(R.string.chat_task_detail_starting_body), icon = PhIcons.GearSix)
         }
     }
@@ -293,11 +299,16 @@ private fun rememberTaskDetail(todoId: String, tasks: TasksStore): TaskDetailLoo
     val ready by tasks.todosReady.collectAsStateWithLifecycle()
     val todo = todos.firstOrNull { it.id == todoId }
     var request by remember(tasks, todoId) { mutableStateOf(0) }
-    var settled by remember(tasks, todoId, todo, ready, request) { mutableStateOf(false) }
-    var failed by remember(tasks, todoId, todo, ready, request) { mutableStateOf(false) }
+    // A listed row can be a summary without its agents: it is read once per revision while it is open.
+    val narrow = todo != null && tasks.needsDetail(todo)
+    val wanted = todo == null || narrow
+    // Only a row the list does not have waits on the list being in; a listed one must not be asked for twice over it.
+    val listIn = todo == null && ready
+    var settled by remember(tasks, todoId, wanted, todo?.updatedAt, listIn, request) { mutableStateOf(false) }
+    var failed by remember(tasks, todoId, wanted, todo?.updatedAt, listIn, request) { mutableStateOf(false) }
     LaunchedEffect(tasks, todoId) { tasks.reloadTodos() }
-    LaunchedEffect(tasks, todoId, todo == null, ready, request) {
-        if (todo != null) return@LaunchedEffect
+    LaunchedEffect(tasks, todoId, wanted, todo?.updatedAt, listIn, request) {
+        if (!wanted) return@LaunchedEffect
         try {
             val _ = tasks.readTodo(todoId)
         } catch (cancelled: CancellationException) {
@@ -307,7 +318,8 @@ private fun rememberTaskDetail(todoId: String, tasks: TasksStore): TaskDetailLoo
         }
         settled = true
     }
-    return TaskDetailLookup(todo, loading = todo == null && !settled, retry = if (failed) ({ request++ }) else null)
+    return TaskDetailLookup(todo, loading = wanted && !settled,
+        retry = if (failed && wanted) ({ request++ }) else null)
 }
 
 /** Feedback for an exact read of a task that was outside the list window. */
@@ -562,7 +574,8 @@ private fun TaskDetailActionRow(
 /**
  * Tasks shown in [conversation]'s task board and counted by the tray's "All N" action, matching
  * [persona.core.domain.tasks.assistantEntries] and web `taskInConversation`: the main conversation
- * watches every task; any other conversation watches tasks it originated or currently supervises.
+ * watches every task; any other conversation watches tasks it originated, currently supervises, or
+ * owns as a direction.
  */
 internal fun conversationTaskBoardTodos(
     todos: List<Todo>,
@@ -570,7 +583,7 @@ internal fun conversationTaskBoardTodos(
     main: String?,
 ): List<Todo> {
     val isMain = !main.isNullOrBlank() && main == conversation
-    return todos.filter { isMain || it.origin == conversation || it.supervision?.supervisor == conversation }
+    return todos.filter { it.belongsToConversation(conversation, everyTodo = isMain) }
 }
 
 /** "All" (iOS TaskBoardSheet): the conversation's tasks by where they are, then the agents no task stands for. */

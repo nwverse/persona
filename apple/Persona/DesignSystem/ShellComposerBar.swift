@@ -6,6 +6,16 @@ import PersonaWire
 import SwiftUI
 import UIKit
 
+#if os(iOS)
+extension EnvironmentValues {
+    /// True when the composer sits in a narrow column (e.g., beside an open `ChatWorkspaceSplit` panel), so
+    /// single-line mode collapses `ComposerModesSlot` and prioritizes the send/stop controls against clipping (P0-2).
+    @Entry var composerNarrowColumn = false
+    /// Reflects `ChatView`'s wide reading measure toggle (760 pt vs 1024 pt) for `ComposerPageEditor` (P1-1).
+    @Entry var chatWideWidth = false
+}
+#endif
+
 enum ComposerPresentation: Equatable {
     case line, capsule, card
 
@@ -32,6 +42,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     @Binding var text: String
     @Binding var selection: TextSelection?
     #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var widthClass
     var focused: Binding<Bool>
     #else
     var focused: FocusState<Bool>.Binding
@@ -146,8 +157,13 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
 
     private var fieldMinimumHeight: CGFloat {
         #if os(iOS)
+        // Compact expanded single-line height keeps vertical space for the chat viewport when the keyboard is up,
+        // while preserving room for the top-trailing expand button whenever a long draft offers it.
+        if expanded && !offersEnlarge {
+            return Theme.Size.well
+        }
         // Even when quotes compress the text, the corner button's target must stay above the toolbar.
-        Theme.Size.tapTarget + (offersEnlarge ? Theme.Space.xs : 0)
+        return Theme.Size.tapTarget + (offersEnlarge ? Theme.Space.xs : 0)
         #else
         Theme.Size.tapTarget
         #endif
@@ -183,7 +199,9 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
 
     private var onPhone: Bool {
         #if os(iOS)
-        UIDevice.current.userInterfaceIdiom == .phone
+        // Use horizontalSizeClass instead of userInterfaceIdiom so unfolded iPhone Duo (regular width) gets the
+        // full expanded Web-aligned composer bar while folded cover screen (compact width) keeps the compact capsule.
+        widthClass == .compact
         #else
         false
         #endif
@@ -234,69 +252,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         let _ = PerfTrace.body("ShellComposerBar")
         #endif
         // One layout for both shapes (`ComposerBoxLayout`, #7278): the field, then the box's leading and trailing corners.
-        // Each control is one view in both shapes and moves with the box; what only the card has fades in and out in place.
-        let box = ComposerBoxLayout(open: expanded, spacing: Theme.Space.xs, rowGap: Theme.Space.xs + Theme.Space.s + Theme.Space.xs,
-                                    rowLeading: Theme.Space.s, rowTrailing: sendInset, rowBottom: sendInset) {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(spacing: 0) {
-                    if expanded, let quotes, !quotes.wrappedValue.isEmpty {
-                        QuoteBar(refs: quotes, compactReplies: onPhone)
-                            .padding(.leading, onPhone ? Theme.Space.s : Theme.Space.l)
-                            .padding(.trailing, Theme.Space.s)
-                            .padding(.top, onPhone ? Theme.Space.s : Theme.Space.m)
-                            .transition(quoteTransition)
-                    }
-                }
-                #if os(iOS)
-                .clipped() // the quotes slide in from under the box's top edge (Telegram's reply bar)
-                .animation(reduceMotion ? nil : Theme.Motion.composerAccessory, value: quotes?.wrappedValue.isEmpty == false)
-                #endif
-                field
-                    #if os(iOS)
-                    // Prefer the native, line-limited text region over surrounding content without forcing UIKit's size.
-                    .layoutPriority(1)
-                    .animation(Theme.Motion.state, value: offersEnlarge)
-                    #endif
-            }
-            plus
-            HStack(spacing: Theme.Space.xs) {
-                if expanded, showsModel, let modesTitle {
-                    ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, modes: modes)
-                }
-                // While the agent works, voice and stop share the line and dictation waits in the card's row.
-                // The one voice entry (#26755, #27743): a tap opens the dictation bar, a hold dictates while held.
-                if showsMic { mic }
-                // One place for send and what it replaces, so they swap over each other rather than side by side. The line
-                // has it only for voice and stop: empty, it would still take the row's spacing.
-                if expanded || voice != nil || stop != nil {
-                    ZStack(alignment: .trailing) {
-                        if expanded, let gate {
-                            SendGateButton(gate: gate)
-                        } else if expanded, canSend {
-                            HStack(spacing: Theme.Space.flush) {
-                                ComposerRoundButton(symbol: Theme.Icon.send, label: String(localized: "Send"), id: "shell-composer-send",
-                                                    pressScales: telegramMotion, prominent: onPhone) { endDictation(then: sendTyped) }
-                                    .keyboardShortcut(sendShortcut)
-                            }
-                            .transition(reduceMotion ? .opacity : telegramMotion ? .composerSend : .scale.combined(with: .opacity))
-                        } else if voice != nil || stop != nil {
-                            HStack(spacing: Theme.Space.xs) {
-                                if let voice { voiceButton(voice) }
-                                if let stop { stopButton(stop) }
-                            }
-                            .transition(reduceMotion ? .opacity : telegramMotion ? .composerSwapped : .scale.combined(with: .opacity))
-                        }
-                    }
-                    .animation(swapMotion, value: canSend)
-                }
-            }
-        }
         #if os(iOS)
         // Under the bar the one-line composer stays in place, so the capsule keeps its size and the field its text. Out
         // of the accessibility tree, children and all (hiding the row alone left the text view UIKit draws in it), once
         // the bar's spring has run: rebuilding the tree on the tap's frame made it the longest one of the bar opening.
         let layered = ZStack {
-            box
+            composerBox()
                 .opacity(barOn ? 0 : 1)
                 .allowsHitTesting(!barOn)
                 .accessibilityElement(children: rowOutOfTree ? .ignore : .contain)
@@ -310,7 +271,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         }
         let erased = AnyView(layered)
         #else
-        let erased = AnyView(box)
+        let erased = composerBox()
         #endif
         // Erased (#6735): generic, so every intermediate of the chain below took a run-time-sized stack slot holding the box.
         let input = erased
@@ -424,6 +385,71 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         #endif
     }
 
+    /// Isolated stack segment for the generic composer layout (`MainPagesStackTests`, #6735).
+    @inline(never) private func composerBox() -> AnyView {
+        // Each control is one view in both shapes and moves with the box; what only the card has fades in and out in place.
+        let cardBottomInset = flat ? Theme.Space.xs : sendInset
+        return AnyView(ComposerBoxLayout(open: expanded, spacing: Theme.Space.xs, rowGap: Theme.Space.xs + Theme.Space.s + Theme.Space.xs,
+                                         rowLeading: Theme.Space.s, rowTrailing: sendInset, rowBottom: cardBottomInset) {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(spacing: 0) {
+                    if expanded, let quotes, !quotes.wrappedValue.isEmpty {
+                        QuoteBar(refs: quotes, compactReplies: onPhone)
+                            .padding(.leading, onPhone ? Theme.Space.s : Theme.Space.l)
+                            .padding(.trailing, Theme.Space.s)
+                            .padding(.top, onPhone ? Theme.Space.s : Theme.Space.m)
+                            .transition(quoteTransition)
+                    }
+                }
+                #if os(iOS)
+                .clipped() // the quotes slide in from under the box's top edge (Telegram's reply bar)
+                .animation(reduceMotion ? nil : Theme.Motion.composerAccessory, value: quotes?.wrappedValue.isEmpty == false)
+                #endif
+                field
+                    #if os(iOS)
+                    // Prefer the native, line-limited text region over surrounding content without forcing UIKit's size.
+                    .layoutPriority(1)
+                    .animation(Theme.Motion.state, value: offersEnlarge)
+                    #endif
+            }
+            plus
+            HStack(spacing: Theme.Space.xs) {
+                if (expanded || !onPhone), showsModel, let modesTitle {
+                    ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, expanded: expanded, modes: modes)
+                        .layoutPriority(0)
+                }
+                // While the agent works, voice and stop share the line and dictation waits in the card's row.
+                // The one voice entry (#26755, #27743): a tap opens the dictation bar, a hold dictates while held.
+                if showsMic { mic }
+                // One place for send and what it replaces, so they swap over each other rather than side by side. The line
+                // has it only for voice and stop: empty, it would still take the row's spacing.
+                if expanded || voice != nil || stop != nil {
+                    ZStack(alignment: .trailing) {
+                        if expanded, let gate {
+                            SendGateButton(gate: gate)
+                        } else if expanded, canSend {
+                            HStack(spacing: Theme.Space.flush) {
+                                ComposerRoundButton(symbol: Theme.Icon.send, label: String(localized: "Send"), id: "shell-composer-send",
+                                                    pressScales: telegramMotion, prominent: onPhone) { endDictation(then: sendTyped) }
+                                    .keyboardShortcut(sendShortcut)
+                            }
+                            .transition(reduceMotion ? .opacity : telegramMotion ? .composerSend : .scale.combined(with: .opacity))
+                        } else if voice != nil || stop != nil {
+                            HStack(spacing: Theme.Space.xs) {
+                                if let voice { voiceButton(voice) }
+                                if let stop { stopButton(stop) }
+                            }
+                            .transition(reduceMotion ? .opacity : telegramMotion ? .composerSwapped : .scale.combined(with: .opacity))
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                    .animation(swapMotion, value: canSend)
+                }
+            }
+        })
+    }
+
     /// The draft's field: one view in both shapes, so focus and the IME's marked text survive the change.
     private var field: some View {
         #if os(iOS)
@@ -470,7 +496,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         }
         .padding(.leading, expanded ? Theme.Space.l : Theme.Space.xs)
         .padding(.trailing, fieldRightInset)
-        .padding(.top, expanded ? Theme.Space.l : 0)
+        .padding(.top, expanded ? Theme.Space.s : 0)
         .scaledFrame(minHeight: fieldMinimumHeight)
         .overlay {
             if holdFieldToTranscribe {
@@ -869,15 +895,21 @@ extension ShellComposerBar where Top == EmptyView {
 private struct ComposerModesSlot<Modes: View & Equatable>: View {
     let title: SessionModes.ComposerTitle
     let disclosure: Bool
+    var expanded: Bool = true
     let modes: () -> Modes
     #if os(iOS)
     @Environment(\.composerPlacement) private var placement
+    @Environment(\.composerNarrowColumn) private var narrowColumn
     #endif
 
     var body: some View {
         #if os(iOS)
-        let compact = ComposerModelVariant(in: placement) == .compact
-        MenuIsland(content: ComposerModesMenu(title: title, disclosure: disclosure, items: modes(), compact: compact))
+        if !expanded && narrowColumn {
+            EmptyView()
+        } else {
+            let compact = ComposerModelVariant(in: placement) == .compact
+            MenuIsland(content: ComposerModesMenu(title: title, disclosure: disclosure, items: modes(), compact: compact))
+        }
         #else
         ComposerModesMenu(title: title, disclosure: disclosure, items: modes())
         #endif
@@ -897,6 +929,10 @@ struct ComposerModesMenu<Items: View & Equatable>: View, Equatable {
     let disclosure: Bool
     let items: Items
     var compact = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.islandColorScheme) private var islandColorScheme
+
+    private var effectiveColorScheme: ColorScheme { islandColorScheme ?? colorScheme }
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         guard a.title == b.title, a.disclosure == b.disclosure, a.compact == b.compact else { return false }
@@ -905,8 +941,9 @@ struct ComposerModesMenu<Items: View & Equatable>: View, Equatable {
 
     var body: some View {
         Menu { items } label: {
-            ComposerModelLabel(title: title, disclosure: disclosure, compact: compact)
+            ComposerModelLabel(title: title, disclosure: disclosure, compact: compact, resolvedScheme: effectiveColorScheme)
         }
+        .id(effectiveColorScheme)
         .menuStyle(.button)
         .buttonStyle(.plain)
         .accessibilityLabel("Model and thinking effort")
@@ -919,12 +956,44 @@ struct ComposerModelLabel: View {
     let title: SessionModes.ComposerTitle
     let disclosure: Bool
     let compact: Bool
+    /// Optional explicit scheme passed from `ComposerModesMenu` (which reads `islandColorScheme ?? colorScheme`),
+    /// bypassing any stale `UITraitCollection` colorScheme bridged into UIKit `Menu` labels during appearance switches.
+    var resolvedScheme: ColorScheme? = nil
     @Environment(\.buiTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.islandColorScheme) private var islandColorScheme
+
+    /// Resolves a concrete, non-dynamic RGBA color for the current `ColorScheme` so UIKit-backed `Menu` labels
+    /// inside nested `UIHostingController`s (`MenuIsland`) or Liquid Glass surfaces on iOS 27 never fall back to
+    /// light-mode black ink when rendering in dark mode.
+    static func resolvedPrimaryInk(for scheme: ColorScheme, theme: BUITheme? = nil, usesBeautifulUI: Bool = AppStyle.current.usesBeautifulUI) -> Color {
+        let base: Color = (usesBeautifulUI ? theme?.colors.ink : nil) ?? Theme.primaryText
+        return resolvedColor(base, for: scheme)
+    }
+
+    static func resolvedSecondaryInk(for scheme: ColorScheme, theme: BUITheme? = nil, usesBeautifulUI: Bool = AppStyle.current.usesBeautifulUI) -> Color {
+        let base: Color = (usesBeautifulUI ? theme?.colors.ink2 : nil) ?? Theme.Reply.secondaryInk
+        return resolvedColor(base, for: scheme)
+    }
+
+    private static func resolvedColor(_ color: Color, for scheme: ColorScheme) -> Color {
+        #if os(iOS) || os(visionOS)
+        let traits = UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light)
+        return Color(uiColor: UIColor(color).resolvedColor(with: traits))
+        #else
+        return color
+        #endif
+    }
+
+    private var effectiveColorScheme: ColorScheme { resolvedScheme ?? islandColorScheme ?? colorScheme }
+    private var primaryInk: Color { Self.resolvedPrimaryInk(for: effectiveColorScheme, theme: theme) }
+    private var secondaryInk: Color { Self.resolvedSecondaryInk(for: effectiveColorScheme, theme: theme) }
 
     var body: some View {
         if compact {
             ThemedIcon(Theme.Icon.model)
                 .font(Theme.Font.bodyStrong)
+                .foregroundStyle(primaryInk)
                 .scaledFrame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget)
                 .contentShape(.circle)
         } else {
@@ -933,36 +1002,38 @@ struct ComposerModelLabel: View {
     }
 
     /// The model button's face, ChatGPT's: the model in the text's ink, a little bold, then the effort in the quieter
-    /// ink, a space apart, on one line; a long model name is cut at its end, the effort stays. Its trailing room is the
-    /// round button's, so the gap to the mic matches the mic's to send / stop (#1117).
+    /// ink, a space apart, on one line; when the full model name overflows available horizontal space and a shorter
+    /// compact name exists (`title.compactModel`, #42572), switches automatically to the compact name before falling
+    /// back to trailing ellipsis. The effort, chevron, and marks always stay intact. Its trailing room is the round
+    /// button's, so the gap to the mic matches the mic's to send / stop (#1117).
     private var label: some View {
         HStack(spacing: Theme.Space.xs) {
-            Text(title.model)
-                .font(Theme.Font.secondaryStrong)
-                .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink : Color.primary)
-                .truncationMode(.tail)
+            modelNameView
             if let effort = title.effort {
                 Text(effort)
                     .font(Theme.Font.secondary)
-                    .foregroundStyle(AppStyle.current.usesBeautifulUI ? theme.colors.ink2 : Color.secondary)
+                    .foregroundStyle(secondaryInk)
                     .fixedSize()
             }
             if disclosure {
                 ThemedIcon(Theme.Icon.expand)
                     .font(Theme.Font.label)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryInk)
                     .fixedSize()
                     .accessibilityHidden(true)
             }
             if let change = title.effortChange {
                 ThemedIcon(change.symbol)
                     .font(Theme.Font.label)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(secondaryInk)
+                    .fixedSize()
                     .accessibilityHidden(true)
             }
             // Claude Code's ultracode on, or a Codex thread at "ultra" (#1307): read out with the title (`spoken`).
             if title.mark != nil {
-                UltracodeMark(font: Theme.Font.labelStrong, spoken: nil).transition(.opacity)
+                UltracodeMark(font: Theme.Font.labelStrong, spoken: nil)
+                    .fixedSize()
+                    .transition(.opacity)
             }
         }
         .animation(UltracodeMark.motion, value: title.mark)
@@ -971,6 +1042,28 @@ struct ComposerModelLabel: View {
         .padding(.trailing, Theme.Space.xs)
         .scaledFrame(minHeight: Theme.Size.tapTarget)
         .contentShape(.capsule)
+    }
+
+    @ViewBuilder private var modelNameView: some View {
+        if let short = title.compactModel, !short.isEmpty, short != title.model {
+            FirstFitting {
+                Text(title.model)
+                    .font(Theme.Font.secondaryStrong)
+                    .foregroundStyle(primaryInk)
+                    .lineLimit(1)
+                Text(short)
+                    .font(Theme.Font.secondaryStrong)
+                    .foregroundStyle(primaryInk)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .firstFittingText(title.model)
+        } else {
+            Text(title.model)
+                .font(Theme.Font.secondaryStrong)
+                .foregroundStyle(primaryInk)
+                .truncationMode(.tail)
+        }
     }
 }
 
@@ -1270,6 +1363,7 @@ private struct ComposerPageEditor: View {
     var stop: (() -> Void)?
     var quotes: Binding<[ContextRef]>?
     var collapse: () -> Void
+    @Environment(\.chatWideWidth) private var wideWidth
     var send: () -> Void
     @FocusState private var focused: Bool
     /// Sent once: a second tap or ⌘⏎ before the page is gone does not send again.
@@ -1329,7 +1423,7 @@ private struct ComposerPageEditor: View {
                             // Where the text view's first line starts: its inset, then its line padding.
                             Text(placeholder)
                                 .font(Theme.Font.body)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(Color.secondary.opacity(0.85))
                                 .padding(.top, Theme.Space.s)
                                 .padding(.leading, Theme.Space.xs + Theme.Space.xxs)
                                 .allowsHitTesting(false)
@@ -1353,7 +1447,7 @@ private struct ComposerPageEditor: View {
                 .padding(.horizontal, Theme.Space.l)
                 .padding(.vertical, Theme.Space.s)
             }
-            .frame(maxWidth: ChatView.readableWidth) // an iPad's page: the conversation's measure, not the window's
+            .frame(maxWidth: wideWidth ? ChatView.wideReadableWidth : ChatView.readableWidth) // an iPad's page: the conversation's measure, not the window's
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .themedPage()
             .toolbar(.hidden, for: .navigationBar)

@@ -6,7 +6,8 @@ import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
 import { clickLink, linkHref, prefetchLink } from "../lib/link-more";
-import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef, windowsFilePath } from "../lib/files";
+import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
+import { linkLine } from "../lib/file-links";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
 import { useStore, type State } from "../lib/store";
@@ -16,7 +17,9 @@ import type { Session } from "../lib/types";
 import { useReviewSourceContext } from "./review-source-context";
 import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv } from "./tableCopy";
-import { pinTableScrollbar } from "./table-scrollbar";
+import { pinTableScrollbar, SCROLL_BOXES } from "./table-scrollbar";
+import "./table-head.css";
+import "./table-tools.css";
 import { writeRichClipboard } from "./richClipboard";
 import { t } from "../i18n";
 import { Icon, type IconName } from "./icons";
@@ -37,10 +40,10 @@ import { StreamChunk } from "./stream/Chunk";
 import { longMarkdownBlocks, splitChunks, type LongMarkdownBlock } from "./stream/chunks";
 import { codeHighlight, hasLanguageFence, HighlightWanted, useAskHighlight, useBlockHighlight, useHighlight } from "./stream/highlight";
 import { useKatexStyle, useMath } from "./stream/math";
-import { useReplyMotion } from "./stream/motion";
+import { useReplyMotion } from "./stream/reply-motion";
 import { repairStreamingMarkdown } from "./stream/repair";
 import { remarkSoftBreaks, replyBreaks } from "./reply-breaks";
-import { useThrottledText } from "./stream/throttle";
+import { useThrottledText } from "./stream/throttled-text";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
 import { getCompiledMarkdown, getPreparedMarkdown, markdownCache, markdownKey, rememberCompiledMarkdown, rememberPreparedMarkdown } from "./markdown-cache";
@@ -57,6 +60,7 @@ import { renderMarkdown } from "./markdown-render";
 import { compileInWorker, markdownWorkerSupported } from "./markdown-worker";
 import { useBlockShare } from "./block-share";
 import { CodeTerminal, isShellLanguage } from "./code-terminal";
+import { SLOP } from "../lib/drawer";
 
 export { trimURL, splitCode, normalizeMath, linkify, hasMath } from "./markdown-syntax";
 export { rehypeTableBreaks } from "./markdown-rehype";
@@ -531,14 +535,18 @@ export function cellFits(node: unknown): boolean {
   return Boolean(node) && walk(node as HastNode);
 }
 
+/** Whether the page has text selected: a click that ends a selection is the selection's, not a copy. */
+function hasTextSelection(): boolean {
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  return sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
+}
+
 function handleInlineCodeCopy(e: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) {
   // Ignore fenced code blocks and code inside links.
   const el = e.currentTarget;
   if (el.closest("pre, a")) return;
   if ("key" in e && e.key !== "Enter" && e.key !== " ") return;
-  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
-  const hasSelection = sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
-  if (!("key" in e) && hasSelection) return;
+  if (!("key" in e) && hasTextSelection()) return;
   e.preventDefault?.();
   const text = el.textContent ?? "";
   if (!text) return;
@@ -563,17 +571,24 @@ function textOf(node: React.ReactNode): string {
   return "";
 }
 
+// What a click in a code block's body leaves to itself rather than copying the block.
+const BODY_CONTROLS = "a, button, input, select, textarea, label, summary, [role='button'], [role='link'], [contenteditable='true']";
+
 // A fenced block colors itself once the grammars are in and it is near the viewport (stream/highlight.ts, #2465): its
 // <code> takes rehype-highlight's classes and tokens. Copying takes its text, which highlighting does not change.
 function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: string }) {
+  const label = lang || codeLanguage(children);
   const blockRef = useRef<HTMLDivElement>(null);
   const pre = useRef<HTMLPreElement>(null);
   const code = Array.isArray(children) ? (children.length === 1 ? children[0] : null) : children;
   const lit = useBlockHighlight(pre, isValidElement(code) ? codeClass(code) : undefined, textOf(children));
-  const [wrapped, setWrapped] = useState(false);
+  // Verse starts wrapped; every other fence starts unwrapped. Keep an explicit click separate from that default so a
+  // streaming block whose language arrives after it first mounted ("" → poetry) still adopts the verse default.
+  const verse = label === "poetry" || label === "poem";
+  const [wrappedOverride, setWrapped] = useState<boolean | null>(null);
+  const wrapped = wrappedOverride ?? verse;
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
-  const label = lang || codeLanguage(children);
   // a chat's Put in terminal (ui/code-terminal.ts) on a shell's block, once the reply is written: after Copy and Wrap in
   // the DOM (drawn left of them, so neither moves when it comes), saying what happened under the bar
   const chat = useContext(CodeTerminal);
@@ -589,6 +604,19 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
     setCopied(true);
     window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  // a click or tap on the block's body copies it as Copy does (#34241): only one that stayed where it went down (a drag
+  // selects or scrolls), left nothing selected, was not a long press (its menu) or taken by the page to scroll, and did
+  // not land on a link or control in the block
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const handleBodyClick = (e: React.MouseEvent<HTMLPreElement>) => {
+    const start = press.current;
+    press.current = null;
+    if (!start || e.defaultPrevented || e.button !== 0 || Math.hypot(e.clientX - start.x, e.clientY - start.y) >= SLOP) return;
+    const hit = (e.target as Element).closest(BODY_CONTROLS);
+    if ((hit && e.currentTarget.contains(hit)) || hasTextSelection()) return;
+    handleCopy();
   };
 
   // a title bar on top, as Telegram draws it (#2984): the language, line-wrap toggle, and Copy. The bar and the notice
@@ -624,7 +652,7 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
               title={t("ui-markdown.toggle_wrap")}
               aria-pressed={wrapped}
               data-code-wrap
-              onClick={() => setWrapped((w) => !w)}
+              onClick={() => setWrapped(!wrapped)}
               className={`touch-hit inline-flex min-h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 py-0.5 transition-colors duration-150 ${
                 wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
               }`}
@@ -653,25 +681,35 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
         </div>
         {terminal && <div ref={setNotice} data-code-notice="" />}
       </div>
-      <pre ref={pre}>{lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}</pre>
+      <pre
+        ref={pre}
+        onPointerDown={(e) => (press.current = e.button === 0 ? { x: e.clientX, y: e.clientY } : null)}
+        onPointerCancel={() => (press.current = null)}
+        onContextMenu={() => (press.current = null)}
+        onClick={handleBodyClick}
+      >
+        {lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}
+      </pre>
     </div>
   );
 }
 
-// The same hover button as a code block, on the table's corner. The wrap is only a positioning box: the table
+// The same buttons as on a code block, on the table's corner. The wrap is only a positioning box: the table
 // keeps its width, scroll and margin (styles.css passes the prose edge rule through). The button is out of the
 // table, so a copy does not pick it up as a cell, and it stays put while a wide table scrolls. It is the control's
 // own 24px, not the 44px touch pad: it sits on a cell, and that pad would take the tap meant for a corner link.
 // It never covers header words (audit item 77): the last header cell keeps room for it (styles.css), and it sits on a
 // cap the header row's height and color, so a wide table's header words scrolled under it fade out at the edge
-// instead of running under the button. The cap shows with the button: on hover and on keyboard focus, not on any focus
-// (a button keeps the focus after a click, and the cap would stay over the header with the button taking no clicks).
+// instead of running under the button. The cap shows with the button (table-tools.css): while the mouse is on the header
+// row, on keyboard focus anywhere in the table, and always on a touch screen; not on any focus (a button keeps the focus
+// after a click, and the cap would stay over the header with the button taking no clicks).
 // The first placement is the ResizeObserver's first report (after layout, before paint), not a read in the effect: that
 // read laid out every table's exchange when a long chat opened, the ones skipped off screen too (#2905). A table in a
 // skipped exchange is placed when the exchange is drawn; the button only shows on hover, so it is there before it is seen.
 // The same report says whether the table overflows its column; a wide one in a chat gets a horizontal scrollbar pinned to
-// the chat's bottom edge while its own is below it (table-scrollbar.ts).
-interface TableCapWrite { pin: () => void; place: () => void }
+// the chat's bottom edge while its own is below it (table-scrollbar.ts). And it says whether the table is taller than the
+// area it scrolls in: the header row of one that is stays at the top of that area, with the buttons (table-head.css).
+interface TableCapWrite { pin?: () => void; place: () => void }
 /** What each observed element's table reads; one ResizeObserver for every table on the page. Its report reads every
  *  table it names first, then moves the scrollbars, then writes every cap: a long chat's tables were each read after
  *  the last one's writes, and each read laid the page out again, two layouts a table when a chat with tables opened. */
@@ -682,7 +720,7 @@ function observeTableCap(els: (Element | null)[], read: () => TableCapWrite | nu
     const reads = new Set<() => TableCapWrite | null>();
     for (const e of entries) for (const r of tableCaps.get(e.target) ?? []) reads.add(r);
     const writes = [...reads].map((r) => r()).filter((w): w is TableCapWrite => w !== null);
-    for (const w of writes) w.pin();
+    for (const w of writes) w.pin?.();
     for (const w of writes) w.place();
   });
   const observer = tableCapObserver;
@@ -713,6 +751,15 @@ function setStyle(el: HTMLElement, key: "top" | "right" | "height", value: strin
   if (el.style[key] !== value) el.style[key] = value;
 }
 
+/** Marks a tall table and sets how far down it its header row can go (table-head.css); 0 for any other table. On the
+ *  wrap, not the table: a copied table is the table's own markup. */
+function setHeadTravel(wrap: HTMLElement, travel: number) {
+  const value = travel > 0 ? `${travel}px` : "";
+  if (wrap.style.getPropertyValue("--head-travel") === value) return;
+  wrap.style.setProperty("--head-travel", value);
+  wrap.toggleAttribute("data-tall-table", value !== "");
+}
+
 function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"table">) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
@@ -725,6 +772,20 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
     const cap = capRef.current;
     if (!table || !cap) return;
     const pin = pinTableScrollbar(table);
+    // How tall the table was at its own last report, and how far its header can go: a report of the area it scrolls in
+    // compares that height, and never reads a table again. A long document's tables off screen are not laid out.
+    let tall = 0;
+    let travel = 0;
+    // That area is looked up each time (a fold that opens is no longer one): the chat or a box in it, else the window.
+    const headTravel = () => tall > (table.closest(SCROLL_BOXES) ?? document.documentElement).clientHeight ? travel : 0;
+    const areaResized = (): TableCapWrite | null => {
+      if (!tall || !cap.parentElement) return null;
+      const host = cap.parentElement;
+      const far = headTravel();
+      return { place: () => setHeadTravel(host, far) };
+    };
+    const areas: Element[] = [document.documentElement];
+    for (let box = table.closest(SCROLL_BOXES); box; box = box.parentElement?.closest(SCROLL_BOXES) ?? null) areas.push(box);
     // Every read first, the writes after: the cap's placement, read in the same report as every other table's.
     const read = (): TableCapWrite | null => {
       const host = cap.parentElement;
@@ -735,30 +796,37 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
       // the header row, its bottom line left showing
       const head = table.rows[0];
       const height = head ? Math.max(0, head.offsetHeight - 1) : undefined;
+      tall = table.offsetHeight;
+      travel = table.tHead ? table.clientHeight - table.tHead.offsetHeight : 0;
+      const far = headTravel();
       return {
         pin: () => pin?.update(wide),
         place: () => {
+          host.toggleAttribute("data-wide-table", wide);
           setStyle(cap, "top", `${top}px`);
           setStyle(cap, "right", `${gap}px`);
           if (height !== undefined) setStyle(cap, "height", `${height}px`);
+          setHeadTravel(host, far);
         },
       };
     };
     if (typeof ResizeObserver === "undefined") {
       const write = read();
-      write?.pin();
+      write?.pin?.();
       write?.place();
       return pin?.stop;
     }
     const stop = observeTableCap([table, cap.parentElement], read);
+    const stopAreas = observeTableCap(areas, areaResized);
     return () => {
       stop();
+      stopAreas();
       pin?.stop();
     };
   }, []);
-  const tableTool = "flex size-6 shrink-0 items-center justify-center rounded-chip bg-surface text-ink-3 shadow-btn pointer-events-none group-hover/table:pointer-events-auto hover:text-ink focus-visible:pointer-events-auto [@media(hover:none)]:pointer-events-auto";
+  const tableTool = "flex size-6 shrink-0 items-center justify-center rounded-chip bg-surface text-ink-3 shadow-btn pointer-events-none hover:text-ink [@media(hover:none)]:pointer-events-auto";
   return (
-    <div ref={wrapRef} className="md-table group/table relative min-w-0 max-w-full">
+    <div ref={wrapRef} className="md-table relative min-w-0 max-w-full">
       <table {...rest} ref={tableRef}>
         {children}
       </table>
@@ -767,8 +835,8 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
         data-table-copy
         className={
           canShare
-            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
-            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
+            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 dark:to-hover [@media(hover:none)]:opacity-100"
+            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 dark:to-hover [@media(hover:none)]:opacity-100"
         }
       >
         {canShare && (

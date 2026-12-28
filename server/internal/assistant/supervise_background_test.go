@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -606,10 +607,10 @@ func TestExistingBackgroundStaysBuiltIn(t *testing.T) {
 	cfg := s.settings(ctx)
 	failSupervisionIf(t, slices.Contains(cfg.Leaders, "bg1") || s.isLeader(ctx, "bg1") || s.supervises(ctx, "bg1"), "the background supervisor is a leader")
 	failSupervisionIf(t, !slices.Contains(keptSessions(cfg, nil, nil, nil, nil, nil), SessionRef{MachineID: "server", SessionID: "bg1"}), "the background supervisor is not kept listed")
-	if changed, err := s.setArchived(ctx, "server", "bg1", true, titleByUser); !errors.Is(err, errArchiveBackground) || changed || s.isArchived("bg1") {
+	if changed, err := s.archive().Set(ctx, "server", "bg1", true, titleByUser); !errors.Is(err, archive.ErrBackground) || changed || s.archive().Has("bg1") {
 		t.Fatalf("archiving the background supervisor: changed=%t err=%v", changed, err)
 	}
-	if changed, err := s.setArchived(ctx, "box", "s1", true, titleByUser); err == nil || changed || s.isArchived("s1") {
+	if changed, err := s.archive().Set(ctx, "box", "s1", true, titleByUser); err == nil || changed || s.archive().Has("s1") {
 		t.Fatalf("archiving without a store: changed=%t err=%v", changed, err)
 	}
 	raw, _ := json.Marshal([]string{"bg1"})
@@ -1046,12 +1047,12 @@ func TestGoldenBackgroundSupervisor(t *testing.T) {
 		BackgroundStarted: "a1b2c3d4-0000-4000-8000-000000000009", Snapshot: "（快照）"}))
 	bare := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s := newTestService(t, bare)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	setSettings(t, s, func(v *Settings) { v.PromptRuntimeSlim = ptr(false) })
 	off := s.claudeMD(context.Background(), "server", false)
 	s.noBackground = false
 	on := s.claudeMD(context.Background(), "server", false)
-	golden(t, "assistant_claude_md.background", on)
+	golden(t, "assistant_claude_md.background", strings.ReplaceAll(on, s.knowledge.Dir(), "<hub>/data"))
 	for _, common := range []string{off, on} {
 		failSupervisionIf(t, !strings.Contains(common, "主管派的任务归该主管"), "shared CLAUDE.md lost the direction ownership rule")
 		failSupervisionIf(t, strings.Contains(common, "cost_of_waiting") || strings.Contains(common, "visibility: \"silent\""), "shared CLAUDE.md still contains detailed supervision handling")

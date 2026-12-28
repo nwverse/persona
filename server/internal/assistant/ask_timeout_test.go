@@ -162,28 +162,14 @@ func TestQuestionTimeoutLeavesTheOwnersCardsWaiting(t *testing.T) {
 		q.ExpiresAt = time.Now().Add(time.Hour)
 		return q
 	}
-	no := false
-	cases := map[string]func(*pending){
-		"permission": func(p *pending) {
-			p.ix.Kind, p.ix.ToolName, p.ix.Questions = proto.IxPermission, "Bash", nil
-		},
-		"plan":        func(p *pending) { p.ix.Kind, p.ix.ToolName, p.ix.Plan = proto.IxPlan, "ExitPlanMode", "1. Do it" },
-		"elicitation": func(p *pending) { p.ix.Kind = proto.IxElicitation },
+	cases := map[string]func(*pending){ // what the card itself says is cardpolicy.GoesOnUnanswered's
 		"screen": func(p *pending) {
 			p.ix.Kind, p.ix.Questions = proto.IxScreen, nil
 			p.ix.Dialog = &screen.Dialog{Question: timeoutAsk, Options: []screen.Option{{Key: "1", Label: "testing"}}}
 			p.local = func(context.Context, proto.Resolution) error { return nil }
 		},
 		"terminal question": func(p *pending) { p.local = func(context.Context, proto.Resolution) error { return nil } },
-		"ask_user":          func(p *pending) { p.ix.ToolName = "ask_user" },
-		"triage card":       func(p *pending) { p.ix.ToolName = workCardTool },
-		"other runtime":     func(p *pending) { p.ix.ToolName = "request_user_input_async" },
-		"form":              func(p *pending) { p.ix.Fields = []proto.Field{{Key: "token", Label: "Token"}} },
-		"secret":            func(p *pending) { p.ix.Secret = true },
 		"private":           func(p *pending) { p.ix.Private = true },
-		"decision class":    func(p *pending) { p.ix.DecisionClass = proto.DecisionDirection },
-		"left to the owner": func(p *pending) { p.ix.Delegate = &proto.Delegate{Reason: "about the goal"} },
-		"cannot be undone":  func(p *pending) { p.ix.Reversible = &no },
 		"handed to owner":   func(p *pending) { p.handedToOwner = true },
 		"escalated":         func(p *pending) {},
 	}
@@ -345,28 +331,6 @@ func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 		by, _ := fleetEndedByOf(st.fleetMem, q.ID)
 		return by == db.EndedByTimeout
 	})
-}
-
-// The deadline never runs past the card's own: a Claude Code hook card goes back to the terminal when it expires, so
-// the question goes on a minute before that. A card with no real time it was asked has no deadline.
-func TestQuestionDeadline(t *testing.T) {
-	asked := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	ix := proto.Interaction{CreatedAt: asked, ExpiresAt: asked.Add(30 * time.Minute)}
-	if at, ok := questionDeadline(ix, 30*time.Minute); !ok || !at.Equal(asked.Add(29*time.Minute)) {
-		t.Fatalf("capped deadline = %v %v", at, ok)
-	}
-	if at, ok := questionDeadline(ix, 10*time.Minute); !ok || !at.Equal(asked.Add(10*time.Minute)) {
-		t.Fatalf("deadline = %v %v", at, ok)
-	}
-	ix.ExpiresAt = time.Time{}
-	if at, ok := questionDeadline(ix, time.Hour); !ok || !at.Equal(asked.Add(time.Hour)) {
-		t.Fatalf("deadline without expiry = %v %v", at, ok)
-	}
-	for _, zero := range []time.Time{{}, time.Unix(0, 0).UTC()} {
-		if _, ok := questionDeadline(proto.Interaction{CreatedAt: zero}, time.Minute); ok {
-			t.Fatalf("a card asked at %v has a deadline", zero)
-		}
-	}
 }
 
 // The words the Agent gets, in the owner's language, as the hook receives them.

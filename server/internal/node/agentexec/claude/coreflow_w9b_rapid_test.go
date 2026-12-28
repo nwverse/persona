@@ -139,17 +139,17 @@ func TestCoreFlowPowerShellPath(t *testing.T) {
 	sep := string(os.PathListSeparator)
 
 	// No settings PATH: the process PATH is the base and the prefix is prepended.
-	if got := ResolvePowerShellPath("", "/usr/bin"+sep+"/bin", pwsh, false); got != prefix+sep+"/usr/bin"+sep+"/bin" {
+	if got := resolvePowerShellPath("", "/usr/bin"+sep+"/bin", pwsh, false); got != prefix+sep+"/usr/bin"+sep+"/bin" {
 		t.Fatalf("prepend got %q", got)
 	}
 	// The prefix already leads (case-insensitively): no duplicate.
 	already := prefix + sep + "/usr/bin"
-	if got := ResolvePowerShellPath("", already, pwsh, false); got != already {
+	if got := resolvePowerShellPath("", already, pwsh, false); got != already {
 		t.Fatalf("already-first must be unchanged, got %q", got)
 	}
 	// A settings PATH overrides the process PATH as the base; the prefix is still prepended.
 	settingsBase := "/settings/bin" + sep + "/x"
-	got := ResolvePowerShellPath(settingsBase, "/proc/bin", pwsh, true)
+	got := resolvePowerShellPath(settingsBase, "/proc/bin", pwsh, true)
 	if want := prefix + sep + settingsBase; got != want {
 		t.Fatalf("settings base got %q want %q", got, want)
 	}
@@ -158,7 +158,7 @@ func TestCoreFlowPowerShellPath(t *testing.T) {
 	}
 	// Case-insensitive first-segment match still counts as already present.
 	upper := strings.ToUpper(prefix) + sep + "/usr/bin"
-	if got := ResolvePowerShellPath("", upper, pwsh, false); got != upper {
+	if got := resolvePowerShellPath("", upper, pwsh, false); got != upper {
 		t.Fatalf("case-insensitive prefix must not duplicate, got %q", got)
 	}
 }
@@ -208,11 +208,12 @@ func TestCoreFlowManagedEnvLayersOrder(t *testing.T) {
 
 // TestCoreFlowPolicyPaths pins platform inputs and ordering.
 func TestCoreFlowPolicyPaths(t *testing.T) {
-	got := PolicyPaths("/profile", []string{"/mac/managed.json"}, []string{"/mac/d"}, `C:\PF`)
+	got := PolicyPaths("/profile", []string{"/linux/managed.json"}, []string{"/linux/d"},
+		[]string{"/mac/managed.json"}, []string{"/mac/d"}, `C:\PF`)
 	wantPrefix := []string{
 		filepath.Join("/profile", "remote-settings.json"),
-		"/etc/claude-code/managed-settings.json",
-		"/etc/claude-code/managed-settings.d",
+		"/linux/managed.json",
+		"/linux/d",
 		"/mac/managed.json",
 		"/mac/d",
 		filepath.Join(`C:\PF`, "ClaudeCode", "managed-settings.json"),
@@ -289,11 +290,11 @@ func TestCoreFlowOnboardingReadyAggregation(t *testing.T) {
 
 // TestCoreFlowMessageStrings pins the exact user-facing refusal wording anchors.
 func TestCoreFlowMessageStrings(t *testing.T) {
-	msg := NotSignedInMessage("claude-work")
+	msg := notSignedInMessage("claude-work")
 	if !strings.Contains(msg, `launcher "claude-work"`) || !strings.Contains(msg, "claude auth login") {
 		t.Fatalf("default message missing anchors: %q", msg)
 	}
-	guessed := GuessedLauncherSignInMessage("claude", []string{"claude-work"})
+	guessed := guessedLauncherSignInMessage("claude", []string{"claude-work"})
 	if !strings.Contains(guessed, "launchers here: claude-work") || !strings.Contains(guessed, "plain `claude`") {
 		t.Fatalf("guessed message missing anchors: %q", guessed)
 	}

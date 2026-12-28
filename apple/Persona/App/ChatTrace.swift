@@ -114,6 +114,7 @@ final class ChatTrace {
             case .tools(let steps): "tools\(steps.count)"
             case .notice(let i): (i.wake == true ? "wake" : "n") + "\(i.seq)"
             case .image(let i): "img\(i.seq)"
+            case .page(let i): "page\(i.seq)"
             case .recap(let i): "recap\(i.seq)"
             case .backgroundFold(let i): "bg\(i.seq)"
             }

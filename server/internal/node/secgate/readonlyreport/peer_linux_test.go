@@ -86,7 +86,7 @@ func (p peerPrograms) start(path string, args ...string) int {
 		if err = cmd.Start(); err == nil || !errors.Is(err, syscall.ETXTBSY) {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond) // sleep-ok: real-time backoff while another fork still holds the program open for writing (ETXTBSY); nothing signals its release
 	}
 	if err != nil {
 		p.t.Fatalf("start %s: %v", path, err)
@@ -116,7 +116,7 @@ func TestLinuxPeerIsTheRunningBinary(t *testing.T) {
 	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
 	reg := New()
 	t.Cleanup(func() { reg.RevokeAll() })
-	token, err := reg.Issue(issued, presence)
+	token, err := reg.Issue(issued)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,14 +221,13 @@ func TestLinuxIssuedBinaryStaysHeld(t *testing.T) {
 	current := filepath.Join(dir, "v2", "personad")
 	programs.install(issued)
 	programs.install(current)
-	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
 	reg := New()
 	t.Cleanup(func() { reg.RevokeAll() })
-	token, err := reg.Issue(issued, presence)
+	token, err := reg.Issue(issued)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.Issue(issued, presence); err != nil {
+	if _, err := reg.Issue(issued); err != nil {
 		t.Fatal(err)
 	}
 	if len(reg.held) != 1 {

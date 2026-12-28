@@ -1,6 +1,10 @@
 package desktop
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -25,20 +29,20 @@ func TestDesktopSessionsTakeTheNewestCopyWithoutOtherWord(t *testing.T) {
 		b = "0b0b0b0b-0000-4000-8000-000000000002"
 	)
 	at := time.Now()
-	entry := func(transcript string, age time.Duration, prior ...string) DesktopEntryFile {
-		return DesktopEntryFile{Entry: ClaudeDesktopEntry{Transcript: transcript, Local: "local_s", Prior: prior}, Mtime: at.Add(-age)}
+	entry := func(transcript string, age time.Duration, prior ...string) desktopEntryFile {
+		return desktopEntryFile{Entry: claudeDesktopEntry{Transcript: transcript, Local: "local_s", Prior: prior}, Mtime: at.Add(-age)}
 	}
 	for _, tc := range []struct {
 		name string
-		read []DesktopEntryFile
+		read []desktopEntryFile
 		head string
 	}{
-		{"newest", []DesktopEntryFile{entry(a, time.Hour), entry(b, time.Minute)}, b},
-		{"newest, read first", []DesktopEntryFile{entry(b, time.Minute), entry(a, time.Hour)}, b},
-		{"named earlier", []DesktopEntryFile{entry(a, time.Hour, b), entry(b, time.Minute)}, a},
-		{"loop", []DesktopEntryFile{entry(a, time.Hour, b), entry(b, time.Minute, a)}, b},
+		{"newest", []desktopEntryFile{entry(a, time.Hour), entry(b, time.Minute)}, b},
+		{"newest, read first", []desktopEntryFile{entry(b, time.Minute), entry(a, time.Hour)}, b},
+		{"named earlier", []desktopEntryFile{entry(a, time.Hour, b), entry(b, time.Minute)}, a},
+		{"loop", []desktopEntryFile{entry(a, time.Hour, b), entry(b, time.Minute, a)}, b},
 	} {
-		s := Sessions(tc.read)
+		s := desktopSessions(tc.read)
 		if len(s) != 1 {
 			t.Fatalf("%s: %d sessions", tc.name, len(s))
 		}
@@ -51,7 +55,7 @@ func TestDesktopSessionsTakeTheNewestCopyWithoutOtherWord(t *testing.T) {
 		}
 	}
 	// Entries with no id of the app's are sessions of their own.
-	s := Sessions([]DesktopEntryFile{{Entry: ClaudeDesktopEntry{Transcript: a}, Path: "x"}, {Entry: ClaudeDesktopEntry{Transcript: b}, Path: "y"}})
+	s := desktopSessions([]desktopEntryFile{{Entry: claudeDesktopEntry{Transcript: a}, Path: "x"}, {Entry: claudeDesktopEntry{Transcript: b}, Path: "y"}})
 	if len(s) != 2 {
 		t.Fatalf("entries without an id: %d sessions", len(s))
 	}
@@ -113,5 +117,74 @@ func TestFoldDesktopEarlierKeepsWhatItDoesNotOwn(t *testing.T) {
 	live := proto.Session{SessionID: archivedOld, Agent: "claude", Status: proto.StatusWorking, SourceKind: proto.SourceClaudeDesktop}
 	if got := copiesByID(FoldEarlier([]proto.Session{rest(now), live}, earlier, before, nil)); len(got) != 2 {
 		t.Error("a running claude of an archived session's earlier transcript went")
+	}
+}
+
+// TestReadIndexResolvesStaleCopiesAndArchivedHead is the pure catalog half of
+// multi-copy resolution: stale copies written later across accounts/builds still
+// resolve to the current transcript (lastAssistantCliSessionId counts as an
+// earlier transcript), and archiving the newest copy hides every transcript.
+func TestReadIndexResolvesStaleCopiesAndArchivedHead(t *testing.T) {
+	const (
+		local  = "0a0a0a0a-0000-4000-8000-000000000001"
+		oldest = "0a0a0a0a-0000-4000-8000-000000000002"
+		last   = "0a0a0a0a-0000-4000-8000-000000000003"
+		now    = "0a0a0a0a-0000-4000-8000-000000000004"
+		other  = "0a0a0a0a-0000-4000-8000-000000000005"
+	)
+	first, third := t.TempDir(), t.TempDir()
+	writeCopy := func(appDir, account, org, loc, transcript string, archived bool, prior []string, extra string, age time.Duration) {
+		t.Helper()
+		dir := filepath.Join(appDir, "claude-code-sessions", account, org)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		priorJSON, _ := json.Marshal(prior)
+		body := fmt.Sprintf(`{"sessionId":"local_%s","cliSessionId":%q,"isArchived":%v,"priorCliSessionIds":%s,"title":"t","cwd":"/src/app"%s}`,
+			loc, transcript, archived, priorJSON, extra)
+		p := filepath.Join(dir, "local_"+loc+".json")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now().Add(-age)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCopy(third, "account", "org", local, now, false, []string{oldest}, `,"lastAssistantCliSessionId":"`+last+`"`, 30*time.Minute)
+	writeCopy(third, "account2", "org", local, last, false, []string{oldest}, "", time.Minute)
+	writeCopy(first, "account3", "org2", local, last, false, nil, "", time.Minute)
+	writeCopy(third, "account", "org", other, other, false, nil, "", time.Hour)
+	writeCopy(third, "account2", "org", other, other, false, nil, "", time.Hour)
+
+	x := readIndexDirs([]string{first, third})
+	if !x.Listed(now) || x.Listed(last) || x.Listed(oldest) || !x.Listed(other) {
+		t.Fatalf("listed: now %v, last %v, oldest %v, other %v", x.Listed(now), x.Listed(last), x.Listed(oldest), x.Listed(other))
+	}
+	for t2, a := range x.About {
+		if a.Local == "local_"+local && t2 != now {
+			t.Errorf("the session's entry is read for %s too", t2)
+		}
+	}
+	if x.About[now].Local != "local_"+local {
+		t.Errorf("about = %+v", x.About[now])
+	}
+	for _, id := range []string{last, oldest} {
+		if got := x.Earlier[id]; len(got) != 1 || got[0] != (ClaudeDesktopNow{Transcript: now}) {
+			t.Errorf("earlier[%s] = %v", id, got)
+		}
+	}
+	if got := x.Before[now]; !slices.Equal(got, []string{last, oldest}) {
+		t.Errorf("before = %v, want the last one first", got)
+	}
+	if len(x.Before[other]) != 0 || len(x.Earlier[other]) != 0 {
+		t.Errorf("a session whose copies agree went on from %v", x.Before[other])
+	}
+
+	writeCopy(first, "account4", "org", local, now, false, []string{oldest}, "", 40*time.Minute)
+	writeCopy(third, "account", "org", local, now, true, []string{oldest}, `,"lastAssistantCliSessionId":"`+last+`"`, 0)
+	x = readIndexDirs([]string{first, third})
+	if x.Listed(now) || !x.Hidden(now, nil) || !x.Hidden(last, nil) || !x.Hidden(oldest, nil) {
+		t.Fatalf("archived: listed %v, earlier %v", x.Listed(now), x.Earlier)
 	}
 }

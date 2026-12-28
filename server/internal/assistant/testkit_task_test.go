@@ -312,9 +312,9 @@ func toolListed(tools []proto.Tool, name string) bool {
 	return false
 }
 
-// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing.
+// withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing (#39824).
 func withOptIn(disabled ...string) []string {
-	return append(slices.Clone(disabled), modapi.OptInModules()...)
+	return append(slices.Clone(disabled), slices.DeleteFunc(append([]string{"external-review"}, modapi.OptInModules()...), func(id string) bool { return slices.Contains(disabled, id) })...)
 }
 
 const testChannel = `{"base_url":"https://gw.example.com","api_key":"` + fakeKey + `",
@@ -2083,11 +2083,9 @@ type containerTestHarness struct {
 	startCalls   int
 	lastPrepare  taskworkspace.Request
 	lastStart    struct {
-		cwd         string
-		host        string
-		prompt      string
-		workspace   taskworkspace.Request
-		workspaceID string
+		cwd, host, prompt string
+		workspace         taskworkspace.Request
+		workspaceID, opID string
 	}
 	physical map[string]*taskworkspace.Record
 	failNext error
@@ -2203,6 +2201,7 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 				Host        string                `json:"host"`
 				Prompt      string                `json:"prompt"`
 				WorkspaceID string                `json:"workspace_id"`
+				OpID        string                `json:"op_id"`
 				Workspace   taskworkspace.Request `json:"backend_workspace"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
@@ -2210,11 +2209,9 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 			}
 			h.mu.Lock()
 			h.startCalls++
-			h.lastStart.cwd = in.Cwd
-			h.lastStart.host = in.Host
-			h.lastStart.prompt = in.Prompt
+			h.lastStart.cwd, h.lastStart.host, h.lastStart.prompt = in.Cwd, in.Host, in.Prompt
 			h.lastStart.workspace = in.Workspace
-			h.lastStart.workspaceID = in.WorkspaceID
+			h.lastStart.workspaceID, h.lastStart.opID = in.WorkspaceID, in.OpID
 			fail := h.failNext
 			h.failNext = nil
 			sid := fmt.Sprintf("sess_container_%d", h.startCalls)
@@ -2295,7 +2292,7 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 			agentLinks++
 		}
 	}
-	if agentLinks != 1 || !item.open() {
+	if agentLinks != 1 || !item.Open() {
 		t.Fatalf("Inbox detail needs exactly one live Agent link and must remain open: %d, %+v", agentLinks, item)
 	}
 }
@@ -2307,10 +2304,10 @@ func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *
 		t.Fatal(err)
 	}
 	it := &InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: TierAction, Last: "1"}
-	s.inbox.mu.Lock()
-	s.inbox.items[id] = it
+	s.inbox.Hold()
+	s.inbox.look().Items()[id] = it
 	s.inbox.noteHandoff(it, SessionRef{MachineID: machine, SessionID: conversation}, namedClientID(id), time.Now())
-	s.inbox.mu.Unlock()
+	s.inbox.Release()
 	if s.saveInbox(ctx, []*InboxItem{it})[id] {
 		t.Fatal("save handed item")
 	}
@@ -2739,9 +2736,6 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	old := quietNoticeDelay
 	quietNoticeDelay = 30 * time.Millisecond
 	t.Cleanup(func() { quietNoticeDelay = old })
-	reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-	agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	f.settings = &Settings{Timezone: "Asia/Shanghai"}
@@ -2750,6 +2744,7 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	f.ownModels = true
 	h := &successorGateHub{Hub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
 	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	shortAgentReach(s)
 	t.Cleanup(s.stopQuietTimers)
 	shortSupervise(t, s)
 	f.hello.Assistant.MachineID = "server"

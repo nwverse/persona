@@ -1,0 +1,134 @@
+{
+  "cases": [
+    {
+      "name": "take_over_timeline_keep_inactive_and_edit",
+      "input": {
+        "layout": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "baseline": [],
+          "overrides": [],
+          "timeline": {
+            "baseline": [],
+            "overrides": [
+              {
+                "scope": "web:regular",
+                "entries": [
+                  {
+                    "class_id": "mode_change",
+                    "position": "inside"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "patch": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "operations": [
+            {
+              "op": "take_over_timeline",
+              "revision": "r1",
+              "recommendation_digest": "timeline-recommendation-v2",
+              "keep_inactive_choices": true
+            },
+            {
+              "op": "set_timeline_position",
+              "scope": "global",
+              "class_id": "supervision",
+              "position": "outside"
+            },
+            {
+              "op": "set_timeline_scene",
+              "scope": "web:regular",
+              "initial_disclosure": "expanded",
+              "grouping": "same_class",
+              "style": "card"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "already_adopted_rejection": {
+          "code": "revision_conflict",
+          "reread": true
+        },
+        "client_gates": [
+          {
+            "has_timeline_v2": true,
+            "timeline_adopted": true,
+            "history_fold_classes": true,
+            "use_timeline_folding": true
+          },
+          {
+            "has_timeline_v2": false,
+            "timeline_adopted": true,
+            "history_fold_classes": true,
+            "use_timeline_folding": false
+          },
+          {
+            "has_timeline_v2": true,
+            "timeline_adopted": false,
+            "history_fold_classes": true,
+            "use_timeline_folding": false
+          },
+          {
+            "has_timeline_v2": true,
+            "timeline_adopted": true,
+            "history_fold_classes": false,
+            "use_timeline_folding": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "take_over_timeline_discard_inactive",
+      "input": {
+        "layout": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "baseline": [],
+          "overrides": [],
+          "timeline": {
+            "baseline": [],
+            "overrides": []
+          }
+        },
+        "patch": {
+          "owner": {
+            "kind": "hub_public",
+            "hub_scope": "example-hub",
+            "manager_id": "layout-manager"
+          },
+          "revision": "r1",
+          "operations": [
+            {
+              "op": "take_over_timeline",
+              "revision": "r1",
+              "recommendation_digest": "timeline-recommendation-v2"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "already_adopted_rejection": {
+          "code": "revision_conflict",
+          "reread": true
+        }
+      }
+    }
+  ]
+}

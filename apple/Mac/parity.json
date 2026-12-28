@@ -172,8 +172,9 @@
     "execution-pools": {
       "status": "web"
     },
-    "health": {
-      "status": "web"
+    "external-review": {
+      "status": "web",
+      "note": "Opt-in external reviews module (Review Center and snapshot sharing); no Mac screen."
     },
     "lark": {
       "status": "web"

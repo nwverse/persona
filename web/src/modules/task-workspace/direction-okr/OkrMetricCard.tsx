@@ -21,6 +21,8 @@ import {
   formatOkrDelta,
   formatOkrPercent,
   formatOkrValue,
+  hasOkrBaselineValue,
+  hasOkrCurrentMeasurement,
   isDeltaImprovement,
   isDeltaRegression,
   isOkrTimedWindowAvailable,
@@ -97,9 +99,12 @@ export function OkrMetricCard({
     [windowValues],
   );
 
-  const remaining = seriesState ? remainingToTarget(metric, seriesState.current) : null;
-  const barPct = progressBarPercent(seriesState?.progress_ratio);
+  const hasCurrent = hasOkrCurrentMeasurement(seriesState);
+  const hasBaseline = hasOkrBaselineValue(metric, seriesState);
+  const remaining = hasCurrent && seriesState ? remainingToTarget(metric, seriesState.current) : null;
+  const barPct = hasCurrent ? progressBarPercent(seriesState?.progress_ratio) : 0;
   const isStaleOrOffline =
+    !hasCurrent ||
     threeAxis.freshness === "stale" ||
     threeAxis.freshness === "missing" ||
     threeAxis.freshness === "untrusted" ||
@@ -281,18 +286,19 @@ export function OkrMetricCard({
             <span
               className="tw-okr-current-val"
               data-stale={threeAxis.freshness === "stale" ? "true" : "false"}
+              data-empty={hasCurrent ? "false" : "true"}
               data-testid="tw-okr-current-value"
             >
-              {seriesState && seriesState.measurement_trust !== "missing"
+              {hasCurrent && seriesState
                 ? formatOkrValue(seriesState.current, metric.unit)
-                : "—"}
+                : t("task-workspace.okr_no_data")}
             </span>
             {metric.target !== undefined && (
               <span className="text-meta text-ink-3">
                 / {formatOkrValue(metric.target, metric.unit)}
               </span>
             )}
-            {threeAxis.freshness === "stale" && (
+            {threeAxis.freshness === "stale" && hasCurrent && (
               <span className="text-submeta text-attention">
                 ({t("task-workspace.okr_last_valid_label")})
               </span>
@@ -309,7 +315,9 @@ export function OkrMetricCard({
             <span className="tw-okr-ratio-primary tabular-nums">
               {seriesState?.target_status === "incomparable"
                 ? t("task-workspace.okr_incomparable")
-                : formatOkrPercent(seriesState?.progress_ratio, 0)}
+                : hasCurrent
+                  ? formatOkrPercent(seriesState?.progress_ratio, 0)
+                  : "—"}
             </span>
           </div>
           <div className="tw-okr-ratio-cell" data-testid="tw-okr-actual-rate">
@@ -317,7 +325,7 @@ export function OkrMetricCard({
               {t("task-workspace.okr_dim_actual_change")}
             </span>
             <span className="tw-okr-ratio-secondary tabular-nums">
-              {formatOkrChangeRate(seriesState?.change_rate)}
+              {hasCurrent ? formatOkrChangeRate(seriesState?.change_rate) : "—"}
             </span>
           </div>
         </div>
@@ -350,14 +358,14 @@ export function OkrMetricCard({
         <div className="tw-okr-facts-strip tabular-nums">
           <span>
             <span className="text-ink-3">{t("task-workspace.okr_fact_baseline")} </span>
-            <span className="font-medium text-ink">
-              {formatOkrValue(seriesState.baseline, metric.unit)}
+            <span className="font-medium text-ink" data-testid="tw-okr-baseline-value">
+              {hasBaseline ? formatOkrValue(seriesState.baseline, metric.unit) : "—"}
             </span>
           </span>
           <span>
             <span className="text-ink-3">{t("task-workspace.okr_fact_net_change")} </span>
-            <span className="font-medium text-ink">
-              {formatOkrDelta(seriesState.net_change, metric.unit)}
+            <span className="font-medium text-ink" data-testid="tw-okr-net-change-value">
+              {hasCurrent ? formatOkrDelta(seriesState.net_change, metric.unit) : "—"}
             </span>
           </span>
           {remaining !== null && (
@@ -402,7 +410,7 @@ export function OkrMetricCard({
             className="tw-okr-pill"
             data-tone={
               seriesState.change_significance === "confirmed_change"
-                ? isDeltaRegression(seriesState.net_change, metric.direction)
+                ? isDeltaRegression(seriesState.net_change ?? 0, metric.direction)
                   ? "danger"
                   : "green"
                 : seriesState.change_significance === "pending_retest"
@@ -418,7 +426,7 @@ export function OkrMetricCard({
                     required: seriesState.noise.required_windows,
                   })
                 : seriesState.change_significance === "confirmed_change"
-                  ? isDeltaRegression(seriesState.net_change, metric.direction)
+                  ? isDeltaRegression(seriesState.net_change ?? 0, metric.direction)
                     ? t("task-workspace.okr_sig_confirmed_regression")
                     : t("task-workspace.okr_sig_confirmed_change")
                   : t("task-workspace.okr_sig_observing")}
@@ -569,9 +577,11 @@ export function OkrMetricCard({
               })}{" "}
             </span>
             <span className="font-medium text-ink">
-              {windowValues?.delta == null
-                ? t("task-workspace.okr_window_unavailable")
-                : formatOkrDelta(windowValues.delta, metric.unit)}
+              {!hasCurrent
+                ? t("task-workspace.okr_no_data")
+                : windowValues?.delta == null
+                  ? t("task-workspace.okr_window_unavailable")
+                  : formatOkrDelta(windowValues.delta, metric.unit)}
             </span>
           </span>
           {windowValues?.eventCount != null && (

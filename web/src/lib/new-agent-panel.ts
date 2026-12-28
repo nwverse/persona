@@ -252,12 +252,12 @@ export function formChoice(config: PanelConfig): ModelChoice {
 
 /** The pill: the engine and provider of the launcher that runs, the model it runs (its list's name for it), the effort
  *  it starts with (the one picked, else the model settings' on their launcher); `loading` while that launcher's list is
- *  read the first time, `failed` when that failed. */
-export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: ModelList; choice: ModelChoice; configured: ModelBinding | null; fallback: string; startHost?: string }): PillSetup & { loading: boolean; failed: boolean } {
+ *  read the first time, `failed` when that failed. `expected`: the launcher to come, for its mark until `runs` is known. */
+export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: ModelList; choice: ModelChoice; configured: ModelBinding | null; fallback: string; expected?: string; startHost?: string }): PillSetup & { loading: boolean; failed: boolean } {
   const { runs, list: e, choice } = o;
   if (choice.runtime || choice.channel) return { engine: choice.runtime ?? "", provider: choice.channel ?? "", model: modelLabel(choice.model), ...(choice.effort ? { effort: choice.effort } : {}), loading: false, failed: false };
   const list = e.list;
-  const agent = launcherAgent(runs, o.launchers, list);
+  const agent = launcherAgent(runs || o.expected || "", o.launchers, list);
   const l = o.launchers.find((x) => x.name === runs);
   const nativeOmp = nativeOmpStart(agent, l, o.startHost);
   const followed = nativeOmp && choice.launcher ? {} : followedBinding(runs, o.configured);

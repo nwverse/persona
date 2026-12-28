@@ -588,6 +588,20 @@ describe("a combination's three levels", () => {
     expect(host.textContent).toContain("Runs at high.");
   });
 
+  it("names a missing engine and each way out as people call them", async () => {
+    const blocked: CombinationVerdict = {
+      spec: { runtime: "agy", channel: "native:agy" }, level: "blocked", recommended: false,
+      reasons: [{ code: "runtime_not_ready", dimension: "runtime", text: "Mac doesn't have agy." }],
+      alternatives: [{ runtime: "cursor", channel: "native:cursor" }, { runtime: "claude", channel: "shell:my-claude" }, { runtime: "claude", channel: "gw", model: "m1" }],
+    };
+    await act(async () => root.render(<VerdictNote verdict={blocked} catalog={catalog} machine="mac" />));
+    expect($('[data-verdict="blocked"]')?.textContent).toContain(t("execution.runtime_missing", { machine: "Mac", runtime: "Antigravity" }));
+    expect([0, 1, 2].map((i) => testId(`verdict-alternative-${i}`)?.textContent)).toEqual(["Cursor", "Claude Code · my-claude", "Model One · Claude Code · Team gateway"]);
+    // the hub's words stand where the computer has no name here
+    await act(async () => root.render(<VerdictNote verdict={blocked} catalog={catalog} machine="other" />));
+    expect(host.textContent).toContain("Mac doesn't have agy.");
+  });
+
   it("blocks a form's confirm and hands back an alternative as a launcher pick", async () => {
     validate = (body) => {
       const spec = body.spec as CombinationVerdict["spec"];

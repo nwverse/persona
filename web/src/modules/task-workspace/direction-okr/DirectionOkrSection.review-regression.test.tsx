@@ -25,6 +25,7 @@ import {
   buildTrendPoints,
   deriveThreeAxisStatus,
   filterTrendWindow,
+  hasOkrCurrentMeasurement,
   resolveOkrWindowValues,
 } from "./okr-model";
 
@@ -874,5 +875,95 @@ describe("DirectionOkrSection review regressions", () => {
     });
     const reopened = host.querySelector<HTMLInputElement>('[data-testid="tw-okr-adjust-input"]');
     expect(reopened?.value).toBe("");
+  });
+
+  it("8: omitted current/net_change and definition-migration fallbacks render No data instead of baseline", async () => {
+    const metric = makeMetric("m_nodata", "Cold start P95");
+    metric.baseline = 640;
+    metric.target = 400;
+    metric.budget_limit = 500;
+    const missingSeries = makeSeries("s_missing", "m_nodata", {
+      baseline: 640,
+      current: undefined,
+      net_change: undefined,
+      verified_self: 0,
+      verified_external: 0,
+      unverified: 0,
+      progress_ratio: undefined,
+      change_rate: undefined,
+      measurement_trust: "missing",
+      target_status: "no_measurement",
+      budget_status: "unknown",
+      change_significance: "observing",
+      attribution_status: "none",
+      current_observation_id: undefined,
+      last_measured_at: undefined,
+      freshness_state: "missing",
+      collection_state: "offline",
+      recent_entries: [],
+      windows: defaultWindows().map((w) => ({ ...w, available: false, delta: 0 })),
+    });
+    const board = makeBoard({
+      metrics: [makeMetricBoard(metric, missingSeries)],
+    });
+
+    mockFetch((url) => {
+      if (url.pathname.includes("/guidance")) return json(makeGuidance(board));
+      return json(board);
+    });
+
+    await render();
+
+    const currentEl = host.querySelector('[data-testid="tw-okr-current-value"]');
+    expect(currentEl?.textContent).toBe(enTaskWorkspace.okr_no_data);
+    expect(currentEl?.getAttribute("data-empty")).toBe("true");
+    expect(host.querySelector('[data-testid="tw-okr-target-progress"]')?.textContent).toContain("—");
+    expect(host.querySelector('[data-testid="tw-okr-actual-rate"]')?.textContent).toContain("—");
+    expect(host.querySelector('[data-testid="tw-okr-attr-net"]')?.textContent).toContain("—");
+    expect(host.querySelector('[data-testid="tw-okr-attr-self"]')?.textContent).toContain("—");
+    expect(host.querySelector('[data-testid="tw-okr-window-delta"]')?.textContent).toContain(
+      enTaskWorkspace.okr_no_data,
+    );
+    expect(host.textContent).toContain("640 ms");
+    expect(host.querySelector('[data-testid="tw-okr-trend-chart"] svg')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-okr-axis-freshness"]')?.textContent).toContain(
+      enTaskWorkspace.okr_data_missing,
+    );
+    expect(host.querySelector('[data-testid="tw-okr-axis-collection"]')?.textContent).toContain(
+      enTaskWorkspace.okr_collection_offline,
+    );
+
+    const axes = deriveThreeAxisStatus(metric, missingSeries, CONTROLS, NOW_MS);
+    expect(axes.freshness).toBe("missing");
+    expect(axes.budgetExcess).toBeNull();
+    expect(buildTrendPoints(missingSeries)).toEqual([]);
+    expect(resolveOkrWindowValues(missingSeries, "all")).toMatchObject({
+      available: false,
+      delta: null,
+    });
+
+    // Legacy definition-migration payload carrying numeric baseline fallback without a backing observation.
+    const migrationFallback = makeSeries("s_mig", "m_nodata", {
+      baseline: 640,
+      current: 640,
+      net_change: 0,
+      measurement_trust: "definition_changed",
+      target_status: "not_configured",
+      current_observation_id: undefined,
+      recent_entries: [],
+      freshness_state: "missing",
+    });
+    expect(hasOkrCurrentMeasurement(migrationFallback)).toBe(false);
+
+    // Definition-changed series with an earlier comparable current observation keeps that reading.
+    const migrationMeasured = makeSeries("s_mig_ok", "m_nodata", {
+      baseline: 640,
+      current: 510,
+      net_change: -130,
+      measurement_trust: "definition_changed",
+      target_status: "incomparable",
+      current_observation_id: "obs_prev",
+    });
+    expect(hasOkrCurrentMeasurement(migrationMeasured)).toBe(true);
   });
 });

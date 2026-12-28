@@ -89,14 +89,22 @@ import { HubRepository, segment } from './HubRepository';
 import { backgroundActivityFolded, backgroundActivityFoldPatch, backgroundActivityPlacementVisibility, composerModelVariantPatch, conversationHeaderPatch, conversationPlacementPatch, conversationPlacementReset } from '../core/ConversationPlacements';
 import type { ComposerModelChoice, ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
 import { savedPromptPlacementPatch, savedPromptPlacementReset } from '../core/SavedPromptPlacements';
-import type { OverallAdoptionIdentity, UIPlacementChoice, UIPlacementFormFactor, UIPlacementRegion } from '../core/UIPlacementProjection';
+import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { UIPlacementReads } from '../core/UIPlacementReads';
 import type { UIPlacementEditorStatus, UIPlacementOverallOutcome, UIPlacementUndoOutcome } from '../core/UIPlacementReads';
 import { publicPlacementAccess, UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
-import { secondaryPlacementPatch, secondaryPlacementReset } from '../core/SecondaryPlacements';
-import type { SecondaryPlacementGroup, SecondaryPlacementSection } from '../core/SecondaryPlacements';
+import {
+  resolveHarmonyTimelineReadPolicy,
+  sessionHistorySupportsFoldClasses,
+  transcriptFoldModeKey,
+  type HarmonyTimelineReadPolicy,
+  type ManagerTimelineCapability,
+  type TranscriptTimelineQuery,
+} from '../core/TimelinePolicy';
+import { isSidebarThreeColumnActive, secondaryPlacementPatch, secondaryPlacementReset, sidebarConversationsVariantPatch } from '../core/SecondaryPlacements';
+import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConversationVariantChoice } from '../core/SecondaryPlacements';
 import type { UIPlacementAccess, UIPlacementRead } from '../core/UIPlacementsLegacyCompat';
-import type { UIPlacementOwnerRef, UIPlacementPatch } from './UIPlacementsWire';
+import type { UIPlacementOwnerRef, UIPlacementPatch, UIPlacementPlan, UIPlacementPlanSource } from './UIPlacementsWire';
 import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
 import { parseAssistantActionSource } from '../core/CardReplyPlace';
 import type { CardReplyParsed } from '../core/CardReplyPlace';
@@ -129,7 +137,9 @@ import {
   EXTERNAL_REVIEW_MODULE_FEATURE,
   LARK_MODULE_FEATURE,
   MAIL_MODULE_FEATURE,
+  SCREEN_SHARE_MODULE_FEATURE,
   WEEKLY_REVIEW_MODULE_FEATURE,
+  extractPublishedModules,
   hasRegisteredPushRoute,
   isHubModuleAllowed,
   isHubPageHidden,
@@ -138,15 +148,13 @@ import {
 } from '../core/HubModules';
 import { buildNextSuggestionsPayload, parseAssistantNextSuggestions, resolveAuthoritativeNextSuggestions } from '../core/NextSuggestions';
 import { decodeContinuationState } from '../core/ContinuationState';
-import { buildTimelineHighlightsTogglePayload } from '../core/LabsSettings';
 import {
   assistantProfilePathForManager,
   buildCollaborationRolesTogglePayload,
-  buildIntelligentUIV1TogglePayload,
-  buildVisualAnswersDensityPayload,
   collaborationRolesFlag,
   isConfigurationConflict,
   isIntelligentUIV1Supported,
+  isSidebarDerivedNavEnabled,
   isVisualAnswersDensitySupported,
   resolveIntelligentUIV1Enabled,
   resolveVisualAnswersDensity
@@ -192,6 +200,8 @@ import { ClientConnectionController, type ClientConnectionHost } from './ClientC
 import { ClientSessionStore, type ClientSessionStoreHost, type HeldActionReceipt } from './ClientSessionStore';
 import { ClientResourceController, type ClientResourceHost } from './ClientResourceController';
 import { ClientInteractionController, type ClientInteractionHost } from './ClientInteractionController';
+import { ClientHealthSnapshotStorage } from './ClientHealthSnapshotStorage';
+import { ClientAssistantLabsController } from './ClientAssistantLabsController';
 import { ClientMessagingController, type ClientMessagingHost } from './ClientMessagingController';
 
 export type {
@@ -224,43 +234,6 @@ interface ComposerSessionSnapshot {
   raw: string;
   data: Record<string, Object>;
   capabilities: EffectiveSessionCapabilities;
-}
-
-class LocalHealthSnapshotStorage implements HealthSnapshotBacking {
-  private readonly store: LocalStore;
-  private readonly scope: string;
-  private readonly epoch: number;
-  private readonly current: () => boolean;
-  constructor(store: LocalStore, scope: string, current: () => boolean) {
-    this.store = store;
-    this.scope = scope;
-    this.current = current;
-    this.epoch = store.revision('health:watch:types:' + scope);
-  }
-  private ownsKey(key: string): boolean {
-    return key === 'health:watch:types:' + this.scope || key === 'health:snapshot:' + this.scope + ':summary' ||
-      key.startsWith('health:watch:snapshot:' + this.scope + ':');
-  }
-  private accepts(key: string): boolean {
-    return this.current() && this.store.accepts(key, this.epoch) && this.ownsKey(key);
-  }
-  async get(key: string): Promise<string> {
-    if (!this.accepts(key)) return '';
-    const value = await this.store.get(key);
-    return this.accepts(key) ? value : '';
-  }
-  async put(key: string, value: string): Promise<void> {
-    if (!this.accepts(key)) throw new Error('scope_retired');
-    await this.store.put(key, value, this.epoch);
-  }
-  async remove(key: string): Promise<void> {
-    if (this.accepts(key)) await this.store.remove(key, this.epoch);
-  }
-  async removeForCleanup(key: string): Promise<void> {
-    // Account switching has already made current() false, but this key still names the exact
-    // retired scope and epoch. Remove only that old row; never touch the replacement scope.
-    if (this.ownsKey(key)) await this.store.remove(key, this.epoch);
-  }
 }
 
 export class SideLandingTarget {
@@ -610,13 +583,7 @@ export class ClientModel {
     if (this.profile.id === targetProfileId && (!targetManagerId || this.profile.manager === targetManagerId)) return true;
     const saved = this.profiles.find((item: HubProfile): boolean => item.id === targetProfileId);
     if (!saved || this.forgettingProfiles.has(saved.id) || this.cleanupProfiles.has(saved.id)) return false;
-    const profile = new HubProfile(saved.id, saved.name, saved.baseUrl);
-    profile.addresses = saved.addresses.slice();
-    profile.manualAddressOrder = saved.manualAddressOrder;
-    profile.viaAddresses = (saved.viaAddresses || []).slice();
-    profile.hubId = saved.hubId;
-    profile.pin = saved.pin;
-    profile.manager = targetManagerId || saved.manager;
+    const profile = saved.clone(targetManagerId || saved.manager);
     await this.selectProfile(profile, this.profile.id === saved.id && this.profile.manager === profile.manager, true);
     return this.profile.id === targetProfileId && (!targetManagerId || this.profile.manager === targetManagerId);
   }
@@ -686,6 +653,28 @@ export class ClientModel {
   }
   larkModuleAllowed(): boolean {
     return this.demo || isHubModuleAllowed(LARK_MODULE_FEATURE, this.features, this.rememberedHubModules);
+  }
+  /** The module flags the default assistant runs with now, from the roster; the hub fills its hello from the same one. */
+  defaultManagerModules(): string[] | null {
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    return entry ? extractPublishedModules(Wire.strings(entry.data(), 'module_features')) : null;
+  }
+  /**
+   * Computers' live screens: off only when this hub publishes module flags without `module.screen-share`. A restarted
+   * assistant changes the roster but sends no new hello, so the roster is read first. While that assistant is offline
+   * its last known flags stand: the hello may be older than them.
+   */
+  screenShareModuleAllowed(): boolean {
+    if (this.demo) return true;
+    const running = this.defaultManagerModules();
+    if (running) return running.includes(SCREEN_SHARE_MODULE_FEATURE);
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    const offline = !!entry && !Wire.bool(entry.data(), 'online') && this.rememberedHubModules !== null;
+    return isHubModuleAllowed(SCREEN_SHARE_MODULE_FEATURE, offline ? [] : this.features, this.rememberedHubModules);
+  }
+  /** The same for one computer, by the hub it belongs to. */
+  screenShareAllowedFor(machine: ResourceRow): boolean {
+    return (this.directoryOwnerFor(machine) || this).screenShareModuleAllowed();
   }
   inboxPageVisible(): boolean {
     return this.demo || !parseHiddenHubPages(this.sidebarConfig).has('inbox');
@@ -815,10 +804,11 @@ export class ClientModel {
   @Trace mainMachineId: string = '';
   /** Legacy assistant profile fold switch; the server omits it for the default folded behavior. */
   @Trace mainBackgroundFolded: boolean = true;
+  @Trace legacySidebarDerivedNavServer: boolean = false;
   /** Device form factor used to resolve form-scoped placement layers; updated by the conversation shell. */
   private backgroundFoldFormFactor: UIPlacementFormFactor = 'compact';
-  /** Last effective fold value already pushed to the transcript; the first sync only seeds it. */
-  private backgroundFoldApplied: boolean | undefined = undefined;
+  /** Last effective fold/timeline mode key already pushed to the transcript; the first sync only seeds it. */
+  private backgroundFoldAppliedKey: string | undefined = undefined;
   @Trace launchDisplayRevision: number = 0;
   @Trace sidebarConfig: string = '';
   @Trace private chatTotal: SidebarChatTotal | undefined = undefined;
@@ -872,23 +862,20 @@ export class ClientModel {
   conversationPinsSupported(): boolean { return this.sessionStore.conversationPinsSupported(); }
   conversationPinsOrthogonal(): boolean { return this.sessionStore.conversationPinsOrthogonal(); }
   pinnedConversationIds(): string[] { return this.sessionStore.pinnedConversationIds(); }
-  applyNavigationConfig(data: Record<string, Object>, fromServer: boolean = true): void {
-    this.sessionStore.applyNavigationConfig(data, fromServer);
-  }
+  applyNavigationConfig(data: Record<string, Object>, fromServer: boolean = true): void { this.sessionStore.applyNavigationConfig(data, fromServer); }
   sidebarPagesConfig(): SidebarPagesConfig { return this.sessionStore.sidebarPagesConfig(); }
   sidebarOmitted(): string[] { return this.sessionStore.sidebarOmitted(); }
+  sidebarEnabled(): string[] { return this.sessionStore.sidebarEnabled(); }
   supportsSidebarVisibility(): boolean { return this.sessionStore.supportsSidebarVisibility(); }
+  supportsSidebarVisibilityV2(): boolean { return this.sessionStore.supportsSidebarVisibilityV2(); }
   canEditSidebarVisibility(): boolean { return this.sessionStore.canEditSidebarVisibility(); }
-  setSidebarOmitted(key: string, omitted: boolean): Promise<boolean> {
-    return this.sessionStore.setSidebarOmitted(key, omitted);
-  }
-  arrangedSidebarSpaces(available: string[]): string[] {
-    return this.sessionStore.arrangedSidebarSpaces(available);
-  }
+  canEditSidebarVisibilityV2(): boolean { return this.sessionStore.canEditSidebarVisibilityV2(); }
+  setSidebarOmitted(key: string, omitted: boolean): Promise<boolean> { return this.sessionStore.setSidebarOmitted(key, omitted); }
+  setSidebarEnabled(key: string, enabled: boolean): Promise<boolean> { return this.sessionStore.setSidebarEnabled(key, enabled); }
+  resetSidebarVisibility(): Promise<boolean> { return this.sessionStore.resetSidebarVisibility(); }
+  arrangedSidebarSpaces(available: string[]): string[] { return this.sessionStore.arrangedSidebarSpaces(available); }
   isDirectoryChildOf(parent: ClientModel): boolean { return this.sessionStore.isDirectoryChildOf(parent); }
-  saveNavigationPatch(options: NavigationPatchOptions): Promise<boolean> {
-    return this.sessionStore.saveNavigationPatch(options);
-  }
+  saveNavigationPatch(options: NavigationPatchOptions): Promise<boolean> { return this.sessionStore.saveNavigationPatch(options); }
   private preferenceTask: Promise<void> = Promise.resolve();
   private async changePreferences(action: () => Promise<void>): Promise<void> { const task = this.preferenceTask.then(action, action); this.preferenceTask = task.catch((): void => {}); await task; }
   @Trace language: string = 'default';
@@ -1112,8 +1099,7 @@ export class ClientModel {
       view.networkOnline = this.networkOnline; view.networkBearer = this.networkBearer;
       view.profiles = this.profiles.slice(); view.directoryParent = this; this.views.set(key, view);
     }
-    const profile = new HubProfile(source.id, source.name, source.baseUrl);
-    profile.addresses = source.addresses.slice(); profile.manualAddressOrder = source.manualAddressOrder; profile.viaAddresses = (source.viaAddresses || []).slice(); profile.hubId = source.hubId; profile.pin = source.pin; profile.manager = manager;
+    const profile = source.clone(manager);
     await view.selectProfile(profile, true);
     this.publishDirectory();
     if (!this.owns(generation, scope) || this.forgettingProfiles.has(source.id) || view.retired || !view.connected) throw new Error(view.error || 'request_updated');
@@ -1177,12 +1163,25 @@ export class ClientModel {
   private readonly sessionStore: ClientSessionStore;
   private readonly resources: ClientResourceController;
   private readonly interactions: ClientInteractionController;
+  private readonly assistantLabs: ClientAssistantLabsController;
   private readonly messaging: ClientMessagingController;
   constructor(local: LocalStore = new LocalStore()) {
     this.local = local;
     this.offlineOutbox = new OfflineOutboxQueue(local);
     this.resources = new ClientResourceController(this, this.resourcesHost());
     this.interactions = new ClientInteractionController(this, this.interactionsHost());
+    this.assistantLabs = new ClientAssistantLabsController(this, {
+      repository: (): HubRepository | undefined => this.repository,
+      nextRevision: (): number => ++this.assistantLabsRevision,
+      revision: (): number => this.assistantLabsRevision,
+      owns: (generation: number, scope: string): boolean => this.owns(generation, scope),
+      noteSettingsAccepted: (): void => { this.assistantSettingsRevision++; },
+      refresh: (): void => {
+        if (this.demo) this.refreshDemo();
+        else this.queueRefresh(true);
+      },
+      failure: (error: Error): void => this.failure(error)
+    });
     this.messaging = new ClientMessagingController(this, this.messagingHost());
     this.sessionStore = new ClientSessionStore(this, this.sessionStoreHost());
     this.connection = new ClientConnectionController(this, this.connectionHost(), this.sessionStore);
@@ -1456,6 +1455,10 @@ export class ClientModel {
       (): Promise<string> => this.ensureDeviceId()
     );
   }
+  /** Whether the owner switched translation off, read as a conversation opens. */
+  readTranslationSwitch(): void {
+    if (this.connected && !this.demo) void replyTranslationStore.readSwitch(this.translationOwner());
+  }
   toggleReplyTranslation(rowId: string, text: string, historical: boolean = false): void {
     replyTranslationStore.toggle(this.translationOwner(), rowId, text, this.replyTranslationTarget(), historical);
   }
@@ -1479,7 +1482,7 @@ export class ClientModel {
   owns(generation: number, scope: string): boolean { return !this.retired && generation === this.generation && scope === this.scope(); }
   selectedScreenMachine(): ResourceRow | undefined {
     const chat = this.selected, profile = this.profile;
-    if (!this.connected || this.demo || !this.isChat() || !chat.machine || !profile.id ||
+    if (!this.connected || this.demo || !this.screenShareModuleAllowed() || !this.isChat() || !chat.machine || !profile.id ||
       (chat.group && chat.group !== profile.id) || (chat.manager && chat.manager !== profile.manager)) return undefined;
     const machine = ResourceRow.ownedMachine(this.machines, chat.machine, profile.id, profile.manager);
     if (!machine?.supportsScreen()) return undefined;
@@ -1594,7 +1597,7 @@ export class ClientModel {
   private demoTransition: Promise<void> | undefined;
   private demoTransitionGeneration: number = -1;
   private demoContinuation: string = '';
-  private async saveProfiles(demoGeneration?: number): Promise<void> {
+  private async saveProfiles(demoGeneration?: number, targetActive: string = 'demo'): Promise<void> {
     // A concurrent rename or reconnect must not queue a live selection behind the Demo commit.
     while (demoGeneration === undefined && this.demoTransition) {
       const transition = this.demoTransition;
@@ -1611,7 +1614,7 @@ export class ClientModel {
       raw = await this.local.get('profiles');
     }
     const saved = Wire.parse(raw);
-    saved['active'] = 'demo';
+    saved['active'] = targetActive;
     const values = new Map<string, string>(), expected = new Map<string, string>();
     values.set('profiles', JSON.stringify(saved)); expected.set('profiles', raw);
     await this.local.updateRecords('profiles', this.local.revision('profiles'), values, [], current, expected);
@@ -1695,7 +1698,7 @@ export class ClientModel {
     return this.connection.selectListedManager(id, sourceScope);
   }
   selectManager(id: string): Promise<void> { return this.connection.selectManager(id); }
-  forgetProfile(id: string): Promise<void> { return this.connection.forgetProfile(id); }
+  forgetProfile(id: string): Promise<void> { return this.demo && id === 'demo' ? this.exitDemo() : this.connection.forgetProfile(id); }
   private event(payload: string): void { this.connection.event(payload); }
   private queueRefresh(background: boolean = false): void { this.sessionStore.queueRefresh(background); }
   refresh(directoryEvent: boolean = false): Promise<void> {
@@ -1731,18 +1734,93 @@ export class ClientModel {
     this.syncTranscriptBackgroundFold();
   }
 
+  /** True when `row` is a direction (leader) conversation belonging to this profile/manager. */
+  isDirectionActivityRow(row: ResourceRow): boolean {
+    if (row.kind !== 'conversation' || !row.id) return false;
+    if ((row.group && row.group !== this.profile.id) || (row.manager && row.manager !== this.profile.manager)) return false;
+    const leaders = Wire.strings(Wire.parse(this.sidebarConfig), 'leaders');
+    return leaders.includes(row.id);
+  }
+
+  private managerTimelineCapabilities(): ManagerTimelineCapability[] {
+    return (this.managers || []).map((row: ResourceRow): ManagerTimelineCapability => {
+      const data = row.data();
+      const features = Array.isArray(data['features']) ? Wire.strings(data, 'features') : undefined;
+      return {
+        id: row.id,
+        online: Wire.has(data, 'online') ? Wire.bool(data, 'online') : undefined,
+        assistantTimelineV1: Wire.has(data, 'assistant_timeline_v1') ? Wire.bool(data, 'assistant_timeline_v1') : undefined,
+        foldClasses: Wire.has(data, 'fold_classes') ? Wire.bool(data, 'fold_classes') : undefined,
+        features,
+      };
+    });
+  }
+
+  sessionSupportsTimelineFoldClasses(row: ResourceRow): boolean {
+    const sessionManager = row.manager || Wire.text(row.data(), 'manager') || '';
+    return sessionHistorySupportsFoldClasses(
+      sessionManager,
+      this.profile.manager,
+      this.rosterDefaultId,
+      this.managerTimelineCapabilities(),
+      this.features || [],
+    );
+  }
+
+  /**
+   * Read-only timeline policy for `row` (#37328): requires `ui_placements_timeline_v2` on the
+   * public placement owner, `layout.timeline.adopted === true`, `fold_classes` support on `row`'s
+   * history Manager, and main/direction scope (excluding full log, drawer, and detached main chat).
+   */
+  timelineReadPolicyFor(row: ResourceRow, fullLog: boolean = false, notificationDrawer: boolean = false): HarmonyTimelineReadPolicy | undefined {
+    const isMain = this.isMainActivityRow(row);
+    const isDirection = !isMain && this.isDirectionActivityRow(row);
+    const manager = row.manager || Wire.text(row.data(), 'manager') || '';
+    const detachMainBackground = isMain && this.mainBackgroundToNotificationsFor(manager);
+    return resolveHarmonyTimelineReadPolicy(
+      this.publicPlacementRead,
+      this.backgroundFoldFormFactor,
+      this.sessionSupportsTimelineFoldClasses(row),
+      {
+        rowKind: row.kind,
+        isMain,
+        isDirection,
+        fullLog,
+        notificationDrawer,
+        detachMainBackground,
+      },
+    );
+  }
+
+  transcriptTimelineQueryFor(row: ResourceRow, fullLog: boolean = false, notificationDrawer: boolean = false): TranscriptTimelineQuery | undefined {
+    const policy = this.timelineReadPolicyFor(row, fullLog, notificationDrawer);
+    if (!policy) return undefined;
+    return {
+      foldClasses: policy.foldClasses,
+      timelineMeta: true,
+      policyKey: policy.key,
+    };
+  }
+
   private syncTranscriptBackgroundFold(): void {
     const enabled = this.backgroundFoldEnabled();
-    this.transcript?.setBackgroundFoldEnabled?.(enabled);
+    const timeline = this.selected?.id ? this.transcriptTimelineQueryFor(this.selected) : undefined;
+    const modeKey = transcriptFoldModeKey(enabled, timeline);
+    if (this.transcript?.setBackgroundFoldMode) {
+      this.transcript.setBackgroundFoldMode(enabled, timeline);
+    } else {
+      this.transcript?.setBackgroundFoldEnabled?.(enabled);
+      this.transcript?.setTimelineQuery?.(timeline);
+    }
     // The first sync seeds the value the transcript was constructed with; only a real policy change
-    // re-reads the open chat with the new fold_background hint (mirrors Android
+    // re-reads the open chat with the new fold hint (mirrors Android
     // HubChatRepository.setBackgroundFoldRequest: same value is a no-op, a change dispatches FetchLatest).
-    if (this.backgroundFoldApplied === undefined) {
-      this.backgroundFoldApplied = enabled;
+    if (this.backgroundFoldAppliedKey === undefined) {
+      this.backgroundFoldAppliedKey = modeKey;
       return;
     }
-    if (this.backgroundFoldApplied === enabled) return;
-    this.backgroundFoldApplied = enabled;
+    if (this.backgroundFoldAppliedKey === modeKey) return;
+    this.backgroundFoldAppliedKey = modeKey;
     this.reloadOpenChatForBackgroundFold();
   }
 
@@ -1851,6 +1929,11 @@ export class ClientModel {
     }
   }
 
+  async editTimelinePlacement(patch: UIPlacementPatch | undefined): Promise<boolean> {
+    if (!patch || !this.connected || this.viewerRole !== 'full') return false;
+    return this.placementReads.patch(patch);
+  }
+
   async resetConversationPlacements(formFactor: UIPlacementFormFactor, section: ConversationPlacementSection): Promise<void> {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
@@ -1862,10 +1945,15 @@ export class ClientModel {
     await this.placementReads.retry();
   }
 
-  async applyOverallRecommendation(formFactor: UIPlacementFormFactor, selectedKeys: string[],
-    regions?: UIPlacementRegion[], expected?: OverallAdoptionIdentity): Promise<UIPlacementOverallOutcome> {
+  async fetchUIPlacementPlan(formFactor: UIPlacementFormFactor, source: UIPlacementPlanSource): Promise<UIPlacementPlan | undefined> {
+    if (!this.connected || this.viewerRole !== 'full') return undefined;
+    return this.placementReads.fetchPlan(formFactor, source);
+  }
+
+  async applyOverallRecommendation(plan: UIPlacementPlan | undefined,
+    selectedKeys: readonly string[]): Promise<UIPlacementOverallOutcome> {
     if (!this.connected || this.viewerRole !== 'full') return 'unavailable';
-    return this.placementReads.applyRecommendationAdoption(formFactor, selectedKeys, regions, expected);
+    return this.placementReads.applyRecommendationAdoption(plan, selectedKeys);
   }
 
   async undoPublicProtectedPlacement(): Promise<UIPlacementUndoOutcome> {
@@ -1878,6 +1966,22 @@ export class ClientModel {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
     const patch = secondaryPlacementPatch(read, formFactor, section, id, choice);
+    if (patch) await this.placementReads.patch(patch);
+  }
+
+  sidebarThreeColumnEnabled(formFactor: UIPlacementFormFactor = this.backgroundFoldFormFactor): boolean {
+    return isSidebarThreeColumnActive(
+      this.publicPlacementRead,
+      formFactor,
+      this.legacySidebarDerivedNavServer,
+      isSidebarDerivedNavEnabled(),
+    );
+  }
+
+  async editSidebarConversationVariant(formFactor: UIPlacementFormFactor, choice: SidebarConversationVariantChoice): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = sidebarConversationsVariantPatch(read, formFactor, choice);
     if (patch) await this.placementReads.patch(patch);
   }
 
@@ -1897,7 +2001,7 @@ export class ClientModel {
     return !!row && Wire.bool(row.data(), UI_PLACEMENTS_FEATURE);
   }
 
-  private connectPrivatePlacements(hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean): void {
+  private connectPrivatePlacements(hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean, reconnected: boolean): void {
     // Directory views can have live connections to other assistants. Only the selected assistant owns shortcuts.
     if (this.detached) return;
     const owner = this.privatePlacementOwner();
@@ -1912,7 +2016,7 @@ export class ClientModel {
     }, async (patch: UIPlacementPatch): Promise<Record<string, Object> | undefined> => {
       const value = current() ? await repo.patchPrivateUIPlacements(manager, patch) : undefined;
       return current() ? value : undefined;
-    });
+    }, undefined, reconnected);
   }
 
   private updatePrivatePlacementAvailability(): void {
@@ -2017,135 +2121,15 @@ export class ClientModel {
   }
   clearTimelineHighlightsConflict(): void { this.timelineHighlightsConflict = false; }
   async setTimelineHighlights(value: boolean): Promise<boolean> {
-    if ((!this.connected && !this.demo) || !this.repository || this.timelineHighlightsSaving) return false;
-    if (!this.timelineHighlightsSupported) return false;
-    const expected = this.timelineHighlights;
-    if (expected === value) return true;
-    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
-    const rev = ++this.assistantLabsRevision;
-    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
-    const payload = buildTimelineHighlightsTogglePayload(value, expected);
-    this.timelineHighlightsSaving = true;
-    this.timelineHighlightsError = '';
-    this.timelineHighlightsConflict = false;
-    this.timelineHighlights = value;
-    try {
-      const result = await repo.call(path, 'PUT', payload, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
-      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
-      const resultManager = Wire.text(result, 'manager');
-      if (manager && resultManager && resultManager !== manager || result['timeline_highlights'] !== value) {
-        this.timelineHighlights = expected;
-        this.timelineHighlightsError = 'failed';
-        return false;
-      }
-      this.acceptAssistantSettings(result, true);
-      this.assistantSettingsRevision++;
-      if (this.demo) this.refreshDemo();
-      else this.queueRefresh(true);
-      return true;
-    } catch (error) {
-      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
-      this.timelineHighlights = expected;
-      if (error instanceof HttpFailure && (error.status === 409 || error.code === 'configuration_conflict')) {
-        this.timelineHighlightsConflict = true;
-        this.timelineHighlightsError = 'labs_conflict_notice';
-        this.refreshAssistantSettings().catch((): void => {});
-      } else {
-        this.timelineHighlightsError = error instanceof Error ? error.message : 'failed';
-        this.failure(error as Error);
-      }
-      return false;
-    } finally {
-      if (this.owns(generation, scope) && rev === this.assistantLabsRevision) this.timelineHighlightsSaving = false;
-    }
+    return this.assistantLabs.setTimelineHighlights(value);
   }
   clearIntelligentUIV1Conflict(): void { this.intelligentUIV1Conflict = false; }
   async setIntelligentUIV1(value: boolean): Promise<boolean> {
-    if ((!this.connected && !this.demo) || !this.repository || this.intelligentUIV1Saving) return false;
-    if (!this.intelligentUIV1Supported) return false;
-    const expected = this.intelligentUIV1;
-    if (expected === value) return true;
-    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
-    const rev = ++this.assistantLabsRevision;
-    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
-    const payload = buildIntelligentUIV1TogglePayload(value, expected);
-    this.intelligentUIV1Saving = true;
-    this.intelligentUIV1Error = '';
-    this.intelligentUIV1Conflict = false;
-    this.intelligentUIV1 = value;
-    try {
-      const result = await repo.call(path, 'PUT', payload, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
-      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
-      const resultManager = Wire.text(result, 'manager');
-      if (manager && resultManager && resultManager !== manager || result['intelligent_ui_v1'] !== value) {
-        this.intelligentUIV1 = expected;
-        this.intelligentUIV1Error = 'failed';
-        return false;
-      }
-      this.acceptAssistantSettings(result, true);
-      this.assistantSettingsRevision++;
-      if (this.demo) this.refreshDemo();
-      else this.queueRefresh(true);
-      return true;
-    } catch (error) {
-      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
-      this.intelligentUIV1 = expected;
-      if (error instanceof HttpFailure && (error.status === 409 || error.code === 'configuration_conflict')) {
-        this.intelligentUIV1Conflict = true;
-        this.intelligentUIV1Error = 'labs_conflict_notice';
-        this.refreshAssistantSettings().catch((): void => {});
-      } else {
-        this.intelligentUIV1Error = error instanceof Error ? error.message : 'failed';
-        this.failure(error as Error);
-      }
-      return false;
-    } finally {
-      if (this.owns(generation, scope) && rev === this.assistantLabsRevision) this.intelligentUIV1Saving = false;
-    }
+    return this.assistantLabs.setIntelligentUIV1(value);
   }
   clearVisualAnswersDensityConflict(): void { this.visualAnswersDensityConflict = false; }
   async setVisualAnswersDensity(value: VisualAnswersDensity): Promise<boolean> {
-    if ((!this.connected && !this.demo) || !this.repository || this.visualAnswersDensitySaving) return false;
-    if (!this.visualAnswersDensitySupported) return false;
-    const expected = this.visualAnswersDensity;
-    if (expected === value) return true;
-    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
-    const rev = ++this.assistantLabsRevision;
-    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
-    const payload = buildVisualAnswersDensityPayload(value, expected);
-    this.visualAnswersDensitySaving = true;
-    this.visualAnswersDensityError = '';
-    this.visualAnswersDensityConflict = false;
-    this.visualAnswersDensity = value;
-    try {
-      const result = await repo.call(path, 'PUT', payload, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
-      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
-      const resultManager = Wire.text(result, 'manager');
-      if (manager && resultManager && resultManager !== manager || result['visual_answers_density'] !== value) {
-        this.visualAnswersDensity = expected;
-        this.visualAnswersDensityError = 'failed';
-        return false;
-      }
-      this.acceptAssistantSettings(result, true);
-      this.assistantSettingsRevision++;
-      if (this.demo) this.refreshDemo();
-      else this.queueRefresh(true);
-      return true;
-    } catch (error) {
-      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
-      this.visualAnswersDensity = expected;
-      if (error instanceof HttpFailure && (error.status === 409 || error.code === 'configuration_conflict')) {
-        this.visualAnswersDensityConflict = true;
-        this.visualAnswersDensityError = 'labs_conflict_notice';
-        this.refreshAssistantSettings().catch((): void => {});
-      } else {
-        this.visualAnswersDensityError = error instanceof Error ? error.message : 'failed';
-        this.failure(error as Error);
-      }
-      return false;
-    } finally {
-      if (this.owns(generation, scope) && rev === this.assistantLabsRevision) this.visualAnswersDensitySaving = false;
-    }
+    return this.assistantLabs.setVisualAnswersDensity(value);
   }
   private collaborationRolesManager(): string {
     return this.profile.manager || this.collaborationRolesManagerId || this.rosterDefaultId;
@@ -2494,6 +2478,9 @@ export class ClientModel {
 
   acceptAssistantSettings(assistant: Record<string, Object>, confirmedEdit: boolean = false, fullSnapshot: boolean = false): void {
     this.acceptConversationOrder(assistant, fullSnapshot);
+    if (fullSnapshot || Wire.has(assistant, 'sidebar_derived_nav')) {
+      this.legacySidebarDerivedNavServer = Wire.bool(assistant, 'sidebar_derived_nav', false);
+    }
     if (fullSnapshot || Wire.has(assistant, 'main_background_folded')) {
       const nextBackgroundFolded = Wire.bool(assistant, 'main_background_folded', true);
       const previousBackgroundFolded = this.mainBackgroundFolded;
@@ -3319,7 +3306,9 @@ export class ClientModel {
     const heldIds = new Set(this.heldMessages().map((item: HeldAgentMessage): string => item.id)), scope = this.scope(), generation = this.generation, target = this.target();
     const repo = this.repository;
     const current = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo;
-    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target && (this.echoedMessages.has(entry.id) || heldIds.has(entry.id)));
+    const echoedLower = this.echoedMessageIdsLower();
+    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target &&
+      (this.echoedMessages.has(entry.id) || echoedLower.has(entry.id.trim().toLowerCase()) || heldIds.has(entry.id)));
     this.publishMessages();
     if (matched.length) {
       Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo, generation))).then(async (): Promise<void> => {
@@ -3422,8 +3411,9 @@ export class ClientModel {
     if (!this.transcript || this.transcriptKey !== target || !this.transcriptOwner?.()) {
       this.closeTranscript(); this.transcriptKey = target;
       const initialBackgroundFold = this.backgroundFoldEnabled();
-      // The new transcript is built with this hint, so it is the baseline for change detection.
-      this.backgroundFoldApplied = initialBackgroundFold;
+      const initialTimeline = this.transcriptTimelineQueryFor(row);
+      // The new transcript is built with this mode, so it is the baseline for change detection.
+      this.backgroundFoldAppliedKey = transcriptFoldModeKey(initialBackgroundFold, initialTimeline);
       chatTrace.noteStoreMade(target, 0, 0);
       this.transcriptOwner = ownsChat;
       const active = (): boolean => this.transcriptOwner === ownsChat && ownsChat();
@@ -3455,6 +3445,7 @@ export class ClientModel {
         this.publishMessages();
       }, true, {
         backgroundFold: initialBackgroundFold,
+        timeline: initialTimeline,
         onLoadState: (state: TranscriptLoadState): void => {
           if (active()) this.applyTranscriptLoadState(state);
         }
@@ -4125,7 +4116,7 @@ export class ClientModel {
   }
   healthSnapshotBacking(): HealthSnapshotBacking {
     const scope = this.scope(), pairing = this.pairingRevision();
-    return new LocalHealthSnapshotStorage(this.local, scope, (): boolean =>
+    return new ClientHealthSnapshotStorage(this.local, scope, (): boolean =>
       !!this.profile.id && !this.demo && !this.retired && !this.pairingRequired && this.scope() === scope && this.pairingRevision() === pairing);
   }
 
@@ -4714,7 +4705,7 @@ export class ClientModel {
   offersHeldAction(message: ChatMessage, retry: boolean): boolean {
     const expected = message.held;
     if (!expected || message.ownerTarget !== this.target() || !this.connected || this.demo || !this.profile.id ||
-      this.echoedMessages.has(expected.id)) return false;
+      this.echoedMessages.has(expected.id) || this.echoedMessageIdsLower().has(expected.id.trim().toLowerCase())) return false;
     const selected = this.selected, row = this.heldSourceRow(selected), data = row.data(), capabilities = this.capabilities();
     if (selected.kind === 'conversation') {
       if (capabilities.readOnly || !(selected.session || selected.id) || (selected.group && selected.group !== this.profile.id) ||
@@ -5142,6 +5133,10 @@ export class ClientModel {
     if (demo) void this.refreshTodayTokens(demo, this.generation, this.scope());
   }
   async useDemo(preserveContinuation: boolean = false): Promise<void> {
+    if (this.demoTransition && this.demoTransitionGeneration === -1) {
+      const exiting = this.demoTransition;
+      try { await exiting; } catch (_) {}
+    }
     if (this.demoTransition && this.demoTransitionGeneration === this.generation) {
       if (preserveContinuation) this.demoContinuation = this.pendingContinuation;
       return this.demoTransition;
@@ -5179,28 +5174,17 @@ export class ClientModel {
     this.publishedImageLimits = {};
     this.namingAgentKeys = [];
     this.demo = true; this.pairingRequired = false; this.connected = true; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; this.hubCompatDetail = ''; if (!this.detached) replyTranslationStore.resetAll(); this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';
-    this.resetCollaborationRoles();
-    this.features = [];
-    this.rememberedHubModules = null;
-    this.sessionStore.resetNavigation('localOnly', false);
-    this.todayTokens = 0;
-    this.sessionStore.invalidateTodayTokens();
-    this.resetWidgetMeetings();
-    this.questionReadsBook.reset();
-    this.questionReadsRevision++;
-    this.countsViews = {}; this.countsRevision++; this.pushGradingEnabled = undefined;
-    this.sessionStore.resetDisplayState(true);
+    this.resetCollaborationRoles(); this.features = []; this.rememberedHubModules = null;
+    this.sessionStore.resetNavigation('localOnly', false); this.todayTokens = 0; this.sessionStore.invalidateTodayTokens();
+    this.resetWidgetMeetings(); this.questionReadsBook.reset(); this.questionReadsRevision++;
+    this.countsViews = {}; this.countsRevision++; this.pushGradingEnabled = undefined; this.sessionStore.resetDisplayState(true);
     void this.loadBotmuxDisplayMode();
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     this.interjectBackground = false; this.interjectBackgroundSupported = false; this.interjectBackgroundSaving = false; this.interjectBackgroundError = ''; this.interjectBackgroundRevision++;
     this.todosV2Prefs = defaultClientTodosV2Prefs();
-    this.timelineHighlights = false; this.timelineHighlightsSupported = true;
-    this.timelineHighlightsSaving = false; this.timelineHighlightsConflict = false; this.timelineHighlightsError = '';
-    this.timelineHighlightsEventConversation = ''; this.timelineHighlightsRevision++;
-    this.intelligentUIV1 = false; this.intelligentUIV1Supported = true;
-    this.intelligentUIV1Saving = false; this.intelligentUIV1Conflict = false; this.intelligentUIV1Error = '';
-    this.visualAnswersDensity = 'auto'; this.visualAnswersDensitySupported = true;
-    this.visualAnswersDensitySaving = false; this.visualAnswersDensityConflict = false; this.visualAnswersDensityError = '';
+    this.timelineHighlights = false; this.timelineHighlightsSupported = true; this.timelineHighlightsSaving = false; this.timelineHighlightsConflict = false; this.timelineHighlightsError = ''; this.timelineHighlightsEventConversation = ''; this.timelineHighlightsRevision++;
+    this.intelligentUIV1 = false; this.intelligentUIV1Supported = true; this.intelligentUIV1Saving = false; this.intelligentUIV1Conflict = false; this.intelligentUIV1Error = '';
+    this.visualAnswersDensity = 'auto'; this.visualAnswersDensitySupported = true; this.visualAnswersDensitySaving = false; this.visualAnswersDensityConflict = false; this.visualAnswersDensityError = '';
     this.labsSeen = null; this.todosV2Saving = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.demoRepository = new DemoRepository(this.local); this.repository = this.demoRepository;
@@ -5210,46 +5194,52 @@ export class ClientModel {
     void this.clearOnDemo(true);
     this.refreshDemo(); this.error = ''; this.section = 0;
   }
-  releaseTerminal(): void { this.workspace?.hide(); this.terminalControl = false; }
-  background(keepTransportAlive: boolean = false): Promise<void> {
-    return this.connection.background(keepTransportAlive);
+  private async exitDemo(): Promise<void> {
+    while (this.demoTransition) {
+      const pending = this.demoTransition;
+      try { await pending; } catch (_) {}
+      if (pending === this.demoTransition) break;
+    }
+    if (!this.demo || this.retired) return;
+    this.demoTransitionGeneration = -1;
+    const transition = (async (): Promise<void> => {
+      this.clearOwnerExtras(); this.sessionToken = ''; this.sessionGeneration = '';
+      if (this.pendingShareHandoff) { void this.pendingShareHandoff.release(); this.pendingShareHandoff = undefined; }
+      this.ssh.stop(); this.stopReconnect(); this.closePendingRoute(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch((): void => {});
+      this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close();
+      this.demoRepository = undefined; this.repository = undefined;
+      const generation = ++this.generation; this.selectionGeneration++;
+      this.placementReads.disconnect(); this.privatePlacementReads.disconnect(); this.publishedImageLimits = {}; this.namingAgentKeys = [];
+      this.demo = false; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++;
+      this.clearPendingShareDraft(); this.pendingShareTodo = undefined; this.pendingShareTodoLocationPrefix = ''; this.error = '';
+      this.connection.resetDisconnectedState(true);
+      await this.clearOnDemo(false);
+      if (this.retired || generation !== this.generation) return;
+      if (!this.detached && (this.context || this.profiles.length)) await this.saveProfiles(generation, '').catch((): void => {});
+      if (this.retired || generation !== this.generation) return;
+      const next = this.profiles.find((item: HubProfile): boolean => !this.cleanupProfiles.has(item.id));
+      if (next) { this.pairingRequired = false; await this.selectProfile(next, false, true); }
+      else { this.pairingRequired = true; this.section = 0; this.publishDirectory(); }
+    })();
+    this.demoTransition = transition;
+    try { await transition; } finally { if (this.demoTransition === transition) this.demoTransition = undefined; }
   }
+  releaseTerminal(): void { this.workspace?.hide(); this.terminalControl = false; }
+  background(keepTransportAlive: boolean = false): Promise<void> { return this.connection.background(keepTransportAlive); }
   suspendBackgroundTransport(): void { this.connection.suspendBackgroundTransport(); }
   activateForeground(): void { this.connection.activateForeground(); }
   foregrounded(): Promise<void> { return this.connection.foregrounded(); }
   shutdown(): Promise<void> { return this.connection.shutdown(); }
-  updateHubAddresses(hubId: string, addresses: string[]): Promise<boolean> {
-    return this.connection.updateHubAddresses(hubId, addresses);
-  }
-  readHubAccessSummary(hubId: string): Promise<Record<string, Object>> {
-    return this.connection.readHubAccessSummary(hubId);
-  }
-  updateHubAccess(hubId: string, nextAccess: HubAccess | undefined): Promise<boolean> {
-    return this.connection.updateHubAccess(hubId, nextAccess);
-  }
-
+  updateHubAddresses(hubId: string, addresses: string[]): Promise<boolean> { return this.connection.updateHubAddresses(hubId, addresses); }
+  readHubAccessSummary(hubId: string): Promise<Record<string, Object>> { return this.connection.readHubAccessSummary(hubId); }
+  updateHubAccess(hubId: string, nextAccess: HubAccess | undefined): Promise<boolean> { return this.connection.updateHubAccess(hubId, nextAccess); }
   private computerStatusCache: BoundedLruMap<string, CachedComputerStatus> = new BoundedLruMap<string, CachedComputerStatus>(COMPUTER_STATUS_CACHE_LIMIT);
-  cachedComputerStatus(row: ResourceRow, maxAgeMs: number = 30000): Record<string, Object> | undefined {
-    return this.sessionStore.cachedComputerStatus(row, maxAgeMs);
-  }
-  updateComputerStatusCache(row: ResourceRow, data: Record<string, Object>): void {
-    this.sessionStore.updateComputerStatusCache(row, data);
-  }
-  invalidateComputerStatus(machineId: string): void {
-    this.sessionStore.invalidateComputerStatus(machineId);
-  }
-  prefetchComputerStatus(row: ResourceRow, force: boolean = false): Promise<Record<string, Object> | undefined> {
-    return this.sessionStore.prefetchComputerStatus(row, force);
-  }
-  testHubAddress(url: string): Promise<Record<string, Object>> {
-    return this.connection.testHubAddress(url);
-  }
-
-  archiveScope(): string {
-    const hubId = this.demo ? 'demo' : this.profile.id;
-    const managerId = this.demo ? 'demo' : this.profile.manager;
-    return hubId ? this.archiveStore.scopeFor(hubId, managerId) : '';
-  }
+  cachedComputerStatus(row: ResourceRow, maxAgeMs: number = 30000): Record<string, Object> | undefined { return this.sessionStore.cachedComputerStatus(row, maxAgeMs); }
+  updateComputerStatusCache(row: ResourceRow, data: Record<string, Object>): void { this.sessionStore.updateComputerStatusCache(row, data); }
+  invalidateComputerStatus(machineId: string): void { this.sessionStore.invalidateComputerStatus(machineId); }
+  prefetchComputerStatus(row: ResourceRow, force: boolean = false): Promise<Record<string, Object> | undefined> { return this.sessionStore.prefetchComputerStatus(row, force); }
+  testHubAddress(url: string): Promise<Record<string, Object>> { return this.connection.testHubAddress(url); }
+  archiveScope(): string { const hubId = this.demo ? 'demo' : this.profile.id; return hubId ? this.archiveStore.scopeFor(hubId, this.demo ? 'demo' : this.profile.manager) : ''; }
 
   async clearOnDemo(reopenForDemo: boolean = false): Promise<void> {
     await this.archiveStore.clearOnDemo().catch((): void => {});
@@ -5887,7 +5877,7 @@ export class ClientModel {
       dispatchCallEvent: (type: string, data: Record<string, Object>): void => this.callEvent?.(type, data),
       eventListeners: (): Set<(payload: string, type: string) => void> => this.eventListeners,
       peerSessionStore: (view: ClientModel): ClientSessionStore => view.sessionStore,
-      connectPrivatePlacements: (hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean): void => this.connectPrivatePlacements(hello, repo, connectionCurrent),
+      connectPrivatePlacements: (hello: Record<string, Object>, repo: HubRepository, connectionCurrent: () => boolean, reconnected: boolean): void => this.connectPrivatePlacements(hello, repo, connectionCurrent, reconnected),
       hydrateSessionListAfterHello: (generation: number, scope: string): Promise<void> => this.hydrateSessionListAfterHello(generation, scope),
       privatePlacementOwner: (): UIPlacementOwnerRef => this.privatePlacementOwner(),
       refreshLoadedCollaborationRoles: (view?: ClientModel): void => (view || this).refreshLoadedCollaborationRoles(),

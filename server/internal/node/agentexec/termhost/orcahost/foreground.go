@@ -89,10 +89,10 @@ func (h *Host) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, er
 	if !p.Known() {
 		return false, fmt.Errorf("%w in %s (%s)", errOrcaCannotTell, pane.ID, p.Unverified())
 	}
-	return IdleShell(p), nil
+	return idleShell(p), nil
 }
 
-func IdleShell(p *orcart.Process) bool {
+func idleShell(p *orcart.Process) bool {
 	return p.Known() && p.IdleShell() && p.Foreground() == "" && !p.HasChildren()
 }
 

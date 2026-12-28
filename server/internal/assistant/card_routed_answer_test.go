@@ -585,7 +585,7 @@ func TestRoutedApprovalOfUnlistedSourceAnswersFromCard(t *testing.T) {
 			want = errors.New("that interaction belongs to an assistant conversation; only the user answers it")
 		case what == "unattended": // its Allow is checked again against the routine's current turn
 			want = errors.New("cannot approve this interaction without its current unattended input")
-		case what == "just me" && e.s.rec == nil:
+		case what == "just me" && !e.s.recordingModuleOn():
 			want = nil // this build has no recording module, so no Just me turn
 		}
 		if err := answer("conv1", machine, ix.SessionID, ix, what == "unattended"); want != nil && (err == nil || err.Error() != want.Error()) {

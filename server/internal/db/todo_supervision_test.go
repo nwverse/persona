@@ -578,3 +578,453 @@ func TestRetryTodoAndReopenPreserveAcceptedAndCancelled(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewTodoCheckTxRunsBeforeWritesAndRollsBackClosure(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "review-checktx"
+	createTodoState(t, d, id, at)
+	createTodoState(t, d, "carrier-target", at)
+	initial := TodoSupervisionRow{TodoID: id, Supervisor: "main", State: "pending_review", UpdatedAt: at,
+		AutoReview: json.RawMessage(`{"id":"rv_a","state":"blocking","round":0}`)}
+	if err := d.PutTodoSupervision(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	if inserted, err := d.InsertTodoDecision(ctx, TodoDecisionRow{ID: "dec_old", TodoID: id, Choice: "通过，结项", Source: DecisionCard, SourceMachine: "box", SourceSession: "conv1", CreatedAt: at}); err != nil || !inserted {
+		t.Fatalf("insert dec_old: inserted=%v err=%v", inserted, err)
+	}
+	if inserted, err := d.InsertTodoDecision(ctx, TodoDecisionRow{ID: "dec_new", TodoID: id, Choice: "通过，结项", Source: DecisionCard, SourceMachine: "box", SourceSession: "conv1", SupersedesID: "dec_old", CreatedAt: at.Add(time.Microsecond)}); err != nil || !inserted {
+		t.Fatalf("insert dec_new: inserted=%v err=%v", inserted, err)
+	}
+	next := initial
+	next.State, next.Reviews, next.UpdatedAt = "accepted", json.RawMessage(`[{"verdict":"accepted"}]`), at.Add(time.Second)
+	notice := func(noticeID string) *FeedRow {
+		return &FeedRow{ID: noticeID, Conversation: "main", At: at.Add(2 * time.Second), Kind: "notice", Ref: id, Body: json.RawMessage(`{"text":"Reviewed"}`)}
+	}
+	observed := ""
+	refused := errors.New("owner decision dec_old is no longer in effect")
+	_, closed, err := d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(2*time.Second), &next, notice("checktx-refused"), TodoReviewGuard{
+		CoveredBy: "carrier-target",
+		CheckTx: func(ctx context.Context, reads TodoReviewReads) error {
+			row, ok, err := reads.TodoSupervisionForReview(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("missing ledger")
+			}
+			observed = row.State
+			rows, err := reads.TodoDecisionsForReview(ctx, id)
+			if err != nil {
+				return err
+			}
+			for _, d := range rows {
+				if d.ID == "dec_old" {
+					return nil
+				}
+			}
+			return refused
+		},
+	}, nil)
+	if closed || !errors.Is(err, refused) || observed != "pending_review" {
+		t.Fatalf("refused commit = closed:%v err:%v observed:%q", closed, err, observed)
+	}
+	stored, err := d.GetTodo(ctx, id)
+	if err != nil || stored.DoneAt != nil || stored.DoneBy != "" || stored.CoveredBy != "" {
+		t.Fatalf("rollback leaked task closure or covered_by: %+v %v", stored, err)
+	}
+	ledger, err := d.ListTodoSupervision(ctx)
+	if err != nil || len(ledger) != 1 || ledger[0].State != "pending_review" || !ledger[0].UpdatedAt.Equal(at) {
+		t.Fatalf("rollback leaked ledger write: %+v %v", ledger, err)
+	}
+	if result, err := d.FeedItem(ctx, "checktx-refused"); err != nil || result != nil {
+		t.Fatalf("rollback leaked notice: %+v %v", result, err)
+	}
+
+	refusedReview := errors.New("the independent auto-review changed while accepting task")
+	observedRound := -1
+	_, closed, err = d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(2*time.Second), &next, notice("checktx-review-refused"), TodoReviewGuard{
+		CoveredBy: "carrier-target",
+		CheckTx: func(ctx context.Context, reads TodoReviewReads) error {
+			row, ok, err := reads.TodoSupervisionForReview(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errors.New("missing ledger")
+			}
+			var ar struct {
+				ID    string `json:"id"`
+				Round int    `json:"round"`
+			}
+			if err := json.Unmarshal(row.AutoReview, &ar); err != nil {
+				return err
+			}
+			observedRound = ar.Round
+			if ar.ID != "rv_old" || ar.Round != 1 || row.Round != 1 {
+				return refusedReview
+			}
+			return nil
+		},
+	}, nil)
+	if closed || !errors.Is(err, refusedReview) || observedRound != 0 {
+		t.Fatalf("refused review-change commit = closed:%v err:%v round:%d", closed, err, observedRound)
+	}
+	stored, err = d.GetTodo(ctx, id)
+	if err != nil || stored.DoneAt != nil || stored.CoveredBy != "" {
+		t.Fatalf("review-change refusal leaked task closure or covered_by: %+v %v", stored, err)
+	}
+	ledger, err = d.ListTodoSupervision(ctx)
+	if err != nil || len(ledger) != 1 || ledger[0].State != "pending_review" || !ledger[0].UpdatedAt.Equal(at) {
+		t.Fatalf("review-change refusal leaked ledger write: %+v %v", ledger, err)
+	}
+	if result, err := d.FeedItem(ctx, "checktx-review-refused"); err != nil || result != nil {
+		t.Fatalf("review-change refusal leaked notice: %+v %v", result, err)
+	}
+
+	refusedGuard := errors.New("close guard refused after tentative writes")
+	_, closed, err = d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(2*time.Second), &next, notice("checktx-guard-refused"), TodoReviewGuard{CoveredBy: "carrier-target"}, func() error {
+		return refusedGuard
+	})
+	if closed || !errors.Is(err, refusedGuard) {
+		t.Fatalf("guard-refused commit = closed:%v err:%v", closed, err)
+	}
+	stored, err = d.GetTodo(ctx, id)
+	if err != nil || stored.DoneAt != nil || stored.CoveredBy != "" {
+		t.Fatalf("guard refusal leaked closure or covered_by: %+v %v", stored, err)
+	}
+	ledger, err = d.ListTodoSupervision(ctx)
+	if err != nil || len(ledger) != 1 || ledger[0].State != "pending_review" || !ledger[0].UpdatedAt.Equal(at) {
+		t.Fatalf("guard refusal leaked ledger write: %+v %v", ledger, err)
+	}
+	if result, err := d.FeedItem(ctx, "checktx-guard-refused"); err != nil || result != nil {
+		t.Fatalf("guard refusal leaked notice: %+v %v", result, err)
+	}
+
+	successNotice := notice("checktx-success")
+	row, closed, err := d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(3*time.Second), &next, successNotice, TodoReviewGuard{
+		CoveredBy: "carrier-target",
+		CheckTx: func(ctx context.Context, reads TodoReviewReads) error {
+			row, ok, err := reads.TodoSupervisionForReview(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !ok || row.State != "pending_review" {
+				return errors.New("CheckTx must observe the pre-write ledger")
+			}
+			return nil
+		},
+	}, nil)
+	if err != nil || !closed || row == nil || row.DoneAt == nil || row.DoneBy != DoneByReview {
+		t.Fatalf("successful commit = %+v closed:%v err:%v", row, closed, err)
+	}
+	stored, err = d.GetTodo(ctx, id)
+	if err != nil || stored.DoneAt == nil || stored.CoveredBy != "carrier-target" {
+		t.Fatalf("successful commit lost covered_by: %+v %v", stored, err)
+	}
+	ledger, err = d.ListTodoSupervision(ctx)
+	if err != nil || len(ledger) != 1 || ledger[0].State != "accepted" {
+		t.Fatalf("successful commit lost ledger: %+v %v", ledger, err)
+	}
+	if result, err := d.FeedItem(ctx, "checktx-success"); err != nil || result == nil || result.Ref != id {
+		t.Fatalf("successful commit lost notice: %+v %v", result, err)
+	}
+}
+
+func TestReviewTodoCheckTxRunsBeforeDeliveryWrites(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "review-delivery-checktx"
+	createTodoState(t, d, id, at)
+	createTodoState(t, d, "delivery-carrier", at)
+	initial := TodoSupervisionRow{TodoID: id, Supervisor: "main", State: "pending_review", UpdatedAt: at}
+	if err := d.PutTodoSupervision(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	next := initial
+	next.State, next.Reviews, next.UpdatedAt = "accepted", json.RawMessage(`[{"verdict":"accepted"}]`), at.Add(time.Second)
+	notice := func(noticeID string) *FeedRow {
+		return &FeedRow{ID: noticeID, Conversation: "main", At: at.Add(2 * time.Second), Kind: "notice", Ref: id, Body: json.RawMessage(`{"text":"Reviewed"}`)}
+	}
+	refused := errors.New("owner decision is no longer in effect")
+	completionCalls := 0
+	_, closed, err := d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(2*time.Second), &next, notice("delivery-refused"), TodoReviewGuard{
+		Stage:     &TodoReviewStage{},
+		CoveredBy: "delivery-carrier",
+		CheckCompletion: func(TaskBriefRow, json.RawMessage) error {
+			completionCalls++
+			return nil
+		},
+		CheckTx: func(context.Context, TodoReviewReads) error { return refused },
+	}, nil)
+	if closed || !errors.Is(err, refused) || completionCalls != 0 {
+		t.Fatalf("CheckTx failure = closed:%v err:%v completionCalls:%d", closed, err, completionCalls)
+	}
+	stored, err := d.GetTodo(ctx, id)
+	if err != nil || stored.DoneAt != nil || stored.DoneBy != "" || stored.CoveredBy != "" {
+		t.Fatalf("CheckTx refusal leaked task closure or covered_by: %+v %v", stored, err)
+	}
+	ledger, err := d.ListTodoSupervision(ctx)
+	if err != nil || len(ledger) != 1 || ledger[0].State != "pending_review" || !ledger[0].UpdatedAt.Equal(at) {
+		t.Fatalf("CheckTx refusal leaked ledger write: %+v %v", ledger, err)
+	}
+	if result, err := d.FeedItem(ctx, "delivery-refused"); err != nil || result != nil {
+		t.Fatalf("CheckTx refusal leaked notice: %+v %v", result, err)
+	}
+	var settingsCount int
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM settings WHERE key IN ($1, 'assistant')`, TodoStagesKey).Scan(&settingsCount); err != nil || settingsCount != 0 {
+		t.Fatalf("CheckTx ran after delivery writes created settings rows: count=%d err=%v", settingsCount, err)
+	}
+
+	completionCalls = 0
+	row, closed, err := d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(3*time.Second), &next, notice("delivery-success"), TodoReviewGuard{
+		Stage:     &TodoReviewStage{},
+		CoveredBy: "delivery-carrier",
+		CheckCompletion: func(TaskBriefRow, json.RawMessage) error {
+			completionCalls++
+			return nil
+		},
+		CheckTx: func(ctx context.Context, reads TodoReviewReads) error {
+			row, ok, err := reads.TodoSupervisionForReview(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !ok || row.State != "pending_review" {
+				return errors.New("CheckTx must observe the pre-write ledger")
+			}
+			return nil
+		},
+	}, nil)
+	if err != nil || !closed || row == nil || row.DoneAt == nil || row.DoneBy != DoneByReview || completionCalls != 1 {
+		t.Fatalf("delivery-guarded commit = %+v closed:%v err:%v completionCalls:%d", row, closed, err, completionCalls)
+	}
+	stored, err = d.GetTodo(ctx, id)
+	if err != nil || stored.DoneAt == nil || stored.CoveredBy != "delivery-carrier" {
+		t.Fatalf("delivery-guarded commit lost covered_by: %+v %v", stored, err)
+	}
+	if err := d.pool.QueryRow(ctx, `SELECT count(*) FROM settings WHERE key IN ($1, 'assistant')`, TodoStagesKey).Scan(&settingsCount); err != nil || settingsCount != 2 {
+		t.Fatalf("delivery validation settings rows = %d err=%v, want 2", settingsCount, err)
+	}
+	ledger, err = d.ListTodoSupervision(ctx)
+	if err != nil || len(ledger) != 1 || ledger[0].State != "accepted" {
+		t.Fatalf("delivery-guarded commit lost ledger: %+v %v", ledger, err)
+	}
+	if result, err := d.FeedItem(ctx, "delivery-success"); err != nil || result == nil || result.Ref != id {
+		t.Fatalf("delivery-guarded commit lost notice: %+v %v", result, err)
+	}
+}
+
+func TestReviewTodoCoveredByTargetInvalidRollsBackWholeCommit(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "cover-source"
+	createTodoState(t, d, id, at)
+	createTodoState(t, d, "cover-target", at)
+	initial := TodoSupervisionRow{TodoID: id, Supervisor: "main", State: "pending_review", UpdatedAt: at}
+	if err := d.PutTodoSupervision(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	next := initial
+	next.State, next.Reviews, next.UpdatedAt = "accepted", json.RawMessage(`[{"verdict":"accepted"}]`), at.Add(time.Second)
+	notice := func(noticeID string) *FeedRow {
+		return &FeedRow{ID: noticeID, Conversation: "main", At: at.Add(2 * time.Second), Kind: "notice", Ref: id, Body: json.RawMessage(`{"text":"Reviewed"}`)}
+	}
+	assertRolledBack := func(t *testing.T, noticeID string) {
+		t.Helper()
+		stored, err := d.GetTodo(ctx, id)
+		if err != nil || stored.DoneAt != nil || stored.DoneBy != "" || stored.CoveredBy != "" {
+			t.Fatalf("failed covered_by leaked task closure or edge: %+v %v", stored, err)
+		}
+		ledger, err := d.ListTodoSupervision(ctx)
+		if err != nil || len(ledger) != 1 || ledger[0].State != "pending_review" || !ledger[0].UpdatedAt.Equal(at) {
+			t.Fatalf("failed covered_by leaked ledger write: %+v %v", ledger, err)
+		}
+		if result, err := d.FeedItem(ctx, noticeID); err != nil || result != nil {
+			t.Fatalf("failed covered_by leaked notice: %+v %v", result, err)
+		}
+	}
+
+	// A target closed before the commit is refused inside the transaction.
+	done := true
+	if _, err := d.EditTodo(ctx, "cover-target", TodoEdit{Done: &done}, at); err != nil {
+		t.Fatal(err)
+	}
+	_, closed, err := d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(2*time.Second), &next, notice("cover-closed-refused"), TodoReviewGuard{CoveredBy: "cover-target"}, nil)
+	if closed || !errors.Is(err, ErrTodoCoveredByInvalid) {
+		t.Fatalf("closed covered_by target = closed:%v err:%v", closed, err)
+	}
+	assertRolledBack(t, "cover-closed-refused")
+
+	// A missing target is refused inside the transaction.
+	_, closed, err = d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(2*time.Second), &next, notice("cover-missing-refused"), TodoReviewGuard{CoveredBy: "never-created-carrier"}, nil)
+	if closed || !errors.Is(err, ErrTodoCoveredByInvalid) {
+		t.Fatalf("missing covered_by target = closed:%v err:%v", closed, err)
+	}
+	assertRolledBack(t, "cover-missing-refused")
+
+	// Another transaction closes the target after the pre-check while this review waits on its row lock.
+	createTodoState(t, d, "cover-target-live", at)
+	holder, err := d.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, `UPDATE todos SET done_at = $2, done_by = $3 WHERE id = $1`, "cover-target-live", at, DoneByReview); err != nil {
+		_ = holder.Rollback(ctx)
+		t.Fatal(err)
+	}
+	early := make(chan error, 1)
+	go func() {
+		_, _, err := d.ReviewTodo(ctx, id, "Reviewed", true, at.Add(2*time.Second), &next, notice("cover-race-refused"), TodoReviewGuard{CoveredBy: "cover-target-live"}, nil)
+		early <- err
+	}()
+	waitForPGBackendLock(t, d, ctx, "%FROM todos WHERE id = $1 FOR UPDATE%", early)
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-early; !errors.Is(err, ErrTodoCoveredByInvalid) {
+		t.Fatalf("concurrently closed covered_by target = %v", err)
+	}
+	assertRolledBack(t, "cover-race-refused")
+
+	// SetTodoCoveredBy validates the target in the same transaction as its edge write.
+	createTodoState(t, d, "cover-edge-source", at)
+	createTodoState(t, d, "cover-edge-target", at)
+	if _, err := d.SetTodoCoveredBy(ctx, "cover-edge-source", "cover-edge-target", at); err != nil {
+		t.Fatalf("SetTodoCoveredBy open target: %v", err)
+	}
+	if _, err := d.EditTodo(ctx, "cover-edge-target", TodoEdit{Done: &done}, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SetTodoCoveredBy(ctx, "cover-edge-source", "cover-edge-target", at); !errors.Is(err, ErrTodoCoveredByInvalid) {
+		t.Fatalf("SetTodoCoveredBy closed target = %v", err)
+	}
+	if _, err := d.SetTodoCoveredBy(ctx, "cover-edge-source", "cover-edge-missing", at); !errors.Is(err, ErrTodoCoveredByInvalid) {
+		t.Fatalf("SetTodoCoveredBy missing target = %v", err)
+	}
+	stored, err := d.GetTodo(ctx, "cover-edge-source")
+	if err != nil || stored.CoveredBy != "cover-edge-target" {
+		t.Fatalf("failed SetTodoCoveredBy changed existing edge: %+v %v", stored, err)
+	}
+}
+
+func TestPutTodoSupervisionClearStartFailureTransitionsExecutionAndClearsLegacyFields(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+
+	for _, tc := range []struct {
+		name      string
+		clear     bool
+		state     string
+		review    string
+		wantExec  string
+		wantDone  bool
+		wantError bool
+	}{
+		{
+			name:     "clear_parked_covered_by",
+			clear:    true,
+			state:    "parked",
+			review:   `[{"at":"2026-12-27T10:00:00Z","verdict":"parked","reason":"covered by carrier","waiting_on":"covered_by","evidence":{"kind":"covered_by","target":"carrier-1"}}]`,
+			wantExec: "waiting_external",
+		},
+		{
+			name:     "clear_needs_user",
+			clear:    true,
+			state:    "needs_user",
+			review:   `[{"at":"2026-12-27T10:00:00Z","verdict":"needs_user","reason":"choose next step"}]`,
+			wantExec: "waiting_owner",
+		},
+		{
+			name:      "rework_preserves_start_failed_even_with_clear_timestamp",
+			clear:     true,
+			state:     "rework",
+			review:    `[{"at":"2026-12-27T10:00:00Z","verdict":"rework","note":"try again"}]`,
+			wantExec:  "start_failed",
+			wantDone:  true,
+			wantError: true,
+		},
+		{
+			name:      "preserve_without_clear_timestamp",
+			clear:     false,
+			state:     "parked",
+			review:    `[{"at":"2026-12-27T10:00:00Z","verdict":"parked","by":"todo_wait","reason":"paint shop","waiting_on":"external_event"}]`,
+			wantExec:  "start_failed",
+			wantDone:  true,
+			wantError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "clear-start-fail-" + tc.name
+			createTodoState(t, d, id, at)
+			failedRow, err := d.FailTodo(ctx, id, "task_workspace_worktree_in_use: busy", at.Add(time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var clearAt *time.Time
+			if tc.clear {
+				clearAt = failedRow.DoneAt
+			}
+			ledger := TodoSupervisionRow{
+				TodoID:     id,
+				Supervisor: "main",
+				State:      tc.state,
+				Reviews:    json.RawMessage(tc.review),
+				UpdatedAt:  at.Add(2 * time.Minute),
+				StateGuard: TodoSupervisionGuard{ClearStartFailureAt: clearAt},
+			}
+			if err := d.PutTodoSupervision(ctx, ledger); err != nil {
+				t.Fatalf("PutTodoSupervision: %v", err)
+			}
+			gotState := readTodoState(t, d, id)
+			if gotState.State.Lifecycle != "open" || gotState.State.ExecutionState != tc.wantExec {
+				t.Fatalf("state = (%s, %s), want (open, %s)", gotState.State.Lifecycle, gotState.State.ExecutionState, tc.wantExec)
+			}
+			row, err := d.GetTodo(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (row.DoneAt != nil) != tc.wantDone || (row.StartError != "") != tc.wantError {
+				t.Fatalf("todo row DoneAt=%v StartError=%q, want done=%v err=%v", row.DoneAt, row.StartError, tc.wantDone, tc.wantError)
+			}
+		})
+	}
+
+	t.Run("stale_clear_start_failure_at_rejected_after_newer_retry_failure", func(t *testing.T) {
+		id := "clear-start-fail-stale-attempt"
+		createTodoState(t, d, id, at)
+		firstFail, err := d.FailTodo(ctx, id, "first launch failed", at.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := d.RetryTodo(ctx, id, at.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		secondFail, err := d.FailTodo(ctx, id, "second launch failed", at.Add(3*time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		staleLedger := TodoSupervisionRow{
+			TodoID:     id,
+			Supervisor: "main",
+			State:      "needs_user",
+			Reviews:    json.RawMessage(`[{"at":"2026-12-27T10:05:00Z","verdict":"needs_user","reason":"stale escalation"}]`),
+			UpdatedAt:  at.Add(4 * time.Minute),
+			StateGuard: TodoSupervisionGuard{ClearStartFailureAt: firstFail.DoneAt},
+		}
+		if err := d.PutTodoSupervision(ctx, staleLedger); !errors.Is(err, ErrTodoStateConflict) {
+			t.Fatalf("stale ClearStartFailureAt error = %v, want ErrTodoStateConflict", err)
+		}
+		gotState := readTodoState(t, d, id)
+		if gotState.State.ExecutionState != "start_failed" {
+			t.Fatalf("stale review cleared newer start_failed: state=%+v", gotState.State)
+		}
+		row, err := d.GetTodo(ctx, id)
+		if err != nil || row.StartError != "second launch failed" || !sameMoment(row.DoneAt, secondFail.DoneAt) {
+			t.Fatalf("newer failure row corrupted: row=%+v err=%v", row, err)
+		}
+	})
+}

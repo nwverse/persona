@@ -130,15 +130,17 @@ func TestReadLiveAgyDesktopHub(t *testing.T) {
 	t.Cleanup(func() { agyDesktopBridgePlatform = oldPlat })
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", dir)
 
-	for _, plat := range []string{"linux", "windows"} {
+	for _, plat := range []string{"windows", "freebsd"} {
 		agyDesktopBridgePlatform = plat
 		if _, ok := findAgyDesktopHub(); ok {
 			t.Fatalf("findAgyDesktopHub returned true on %s", plat)
 		}
 	}
-	agyDesktopBridgePlatform = "darwin"
-	if got, ok := findAgyDesktopHub(); !ok || got.HTTPPort != livePort {
-		t.Fatalf("findAgyDesktopHub on darwin = %+v, %v; want port %d", got, ok, livePort)
+	for _, plat := range []string{"darwin", "linux"} {
+		agyDesktopBridgePlatform = plat
+		if got, ok := findAgyDesktopHub(); !ok || got.HTTPPort != livePort {
+			t.Fatalf("findAgyDesktopHub on %s = %+v, %v; want port %d", plat, got, ok, livePort)
+		}
 	}
 
 	// Once the listener closes (Desktop exited), detection immediately reports false.
@@ -236,14 +238,14 @@ func TestReadLiveAgyDesktopHubNewest(t *testing.T) {
 	}
 }
 
-func TestAgyDesktopBridgeDisabledOnNonMacOSAndWhenDesktopAbsent(t *testing.T) {
+func TestAgyDesktopBridgeDisabledOnUnsupportedPlatformAndWhenDesktopAbsent(t *testing.T) {
 	oldPlat, oldFind, oldCmd, oldProbe := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery
 	t.Cleanup(func() {
 		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery = oldPlat, oldFind, oldCmd, oldProbe
 	})
 	agyDesktopBridgeProbeEvery = 30 * time.Second
 
-	for _, plat := range []string{"linux", "windows"} {
+	for _, plat := range []string{"windows", "freebsd"} {
 		t.Run(plat, func(t *testing.T) {
 			agyDesktopBridgePlatform = plat
 			var probed atomic.Int32
@@ -273,33 +275,35 @@ func TestAgyDesktopBridgeDisabledOnNonMacOSAndWhenDesktopAbsent(t *testing.T) {
 		})
 	}
 
-	t.Run("darwin_without_desktop", func(t *testing.T) {
-		agyDesktopBridgePlatform = "darwin"
-		var probed atomic.Int32
-		findAgyDesktopHub = func() (agyDesktopHub, bool) {
-			probed.Add(1)
-			return agyDesktopHub{}, false
-		}
-		started := make(chan struct{}, 1)
-		agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
-			started <- struct{}{}
-			return nil, errors.New("should not start")
-		}
-		synctest.Test(t, func(t *testing.T) {
-			host := testRuntimeHost(t, "test", "runtime.sock")
-			host.setAgyDesktopBridge(true)
-			defer host.setAgyDesktopBridge(false)
-			synctest.Wait()
-			if probed.Load() == 0 {
-				t.Fatal("did not probe for Antigravity Desktop on darwin")
+	for _, plat := range []string{"darwin", "linux"} {
+		t.Run(plat+"_without_desktop", func(t *testing.T) {
+			agyDesktopBridgePlatform = plat
+			var probed atomic.Int32
+			findAgyDesktopHub = func() (agyDesktopHub, bool) {
+				probed.Add(1)
+				return agyDesktopHub{}, false
 			}
-			select {
-			case <-started:
-				t.Fatal("started desktop companion when Antigravity Desktop was absent")
-			default:
+			started := make(chan struct{}, 1)
+			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+				started <- struct{}{}
+				return nil, errors.New("should not start")
 			}
+			synctest.Test(t, func(t *testing.T) {
+				host := testRuntimeHost(t, "test", "runtime.sock")
+				host.setAgyDesktopBridge(true)
+				defer host.setAgyDesktopBridge(false)
+				synctest.Wait()
+				if probed.Load() == 0 {
+					t.Fatalf("did not probe for Antigravity Desktop on %s", plat)
+				}
+				select {
+				case <-started:
+					t.Fatalf("started desktop companion on %s when Antigravity Desktop was absent", plat)
+				default:
+				}
+			})
 		})
-	})
+	}
 }
 
 func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
@@ -338,7 +342,7 @@ func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
 		defer host.setAgyDesktopBridge(false)
 		defer host.setAgyBridge(false)
 		defer host.setOpencodeBridge(false)
-		if enable && plat == "darwin" {
+		if enable && agyDesktopBridgeSupportedPlatform(plat) {
 			select {
 			case <-started:
 				return true
@@ -353,13 +357,19 @@ func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
 	}
 
 	if runListen(t, "darwin", false) {
-		t.Fatal("started desktop bridge without EnableAutoCompanions")
+		t.Fatal("started desktop bridge without EnableAutoCompanions on darwin")
 	}
-	if runListen(t, "linux", true) {
-		t.Fatal("started desktop bridge on linux with EnableAutoCompanions")
+	if runListen(t, "linux", false) {
+		t.Fatal("started desktop bridge without EnableAutoCompanions on linux")
+	}
+	if runListen(t, "windows", true) {
+		t.Fatal("started desktop bridge on windows with EnableAutoCompanions")
 	}
 	if !runListen(t, "darwin", true) {
 		t.Fatal("did not start desktop bridge on darwin with EnableAutoCompanions")
+	}
+	if !runListen(t, "linux", true) {
+		t.Fatal("did not start desktop bridge on linux with EnableAutoCompanions")
 	}
 }
 

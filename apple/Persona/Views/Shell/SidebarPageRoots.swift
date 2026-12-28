@@ -2,7 +2,7 @@ import SwiftUI
 
 /// What the page beside the Sidebar layout's column shows at its root (#8359, docs/design/sidebar-navigation.md option 3):
 /// the main conversation, or one thing the sidebar opened (a place, `ShellRoute`; Health or Messages, `SidebarRoute`; an
-/// Agent's chat, `SessionKey`; or another page the Agents list opens: a space, Personal Agents, a machine…). Each is a
+/// Agent's chat, `SessionKey`; or another page the Agents list opens: a space, Bots, a machine…). Each is a
 /// root of its own, as a system sidebar's items are: choosing one replaces the page, it is not pushed over the conversation.
 enum SidebarPageRoot: Hashable {
     case conversation
@@ -176,9 +176,35 @@ struct SidebarAgentsRootPage: View {
         case let r as MachineUsageMapRoute: UsageMapView(route: r)
         case is PersonalAgentsRoute: PersonalAgentListView()
         case let s as PersonalAgentSession: PersonalAgentSessionView(session: s).id(s.id)
-        case let r as TodoDetailRoute: TodoDetailView(todoID: r.id)
+        case let r as TodoDetailRoute: DuoDirectionTodoRootView(todoID: r.id, path: $path)
+        case let r as DirectionPageRoute:
+            DirectionPage(id: r.id)
+                .environment(\.pushInboxChat) { key in
+                    path.append(key)
+                }
         default: EmptyView()
         }
+    }
+}
+
+/// Hosts a Direction to-do directly in the main canvas beside the persistent regular-width sidebar (no modal `.sheet`),
+/// pushing linked Agent chats straight into the same full-width canvas with native Back and backing-to-do context.
+private struct DuoDirectionTodoRootView: View {
+    @Environment(\.unifiedSidebar) private var unified
+    let todoID: String
+    @Binding var path: NavigationPath
+
+    var body: some View {
+        TodoDetailView(
+            todoID: todoID,
+            openDetail: { path.append($0) },
+            onOpenAgent: { key in
+                let title = TodoStore.shared.todo(id: todoID)?.title ?? ""
+                unified?.chatBackingTodo = .init(key: key, todoID: todoID, title: title, directionID: unified?.activeDirectionID)
+                path.append(key)
+            }
+        )
+        .id(todoID)
     }
 }
 

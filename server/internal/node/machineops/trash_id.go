@@ -56,17 +56,17 @@ type trashedRecord struct {
 	bytes int64
 }
 
-// TrashLedger remembers only the items this flow moved, so purge can delete
+// trashLedger remembers only the items this flow moved, so purge can delete
 // exactly those and nothing the user put in the trash themselves.
-type TrashLedger struct {
+type trashLedger struct {
 	mu      sync.Mutex
 	trashed map[string]trashedRecord
 	order   []string
 }
 
-// Remember records an id this flow put in the trash, evicting the oldest past
+// remember records an id this flow put in the trash, evicting the oldest past
 // trashRecordMost.
-func (l *TrashLedger) Remember(id, real string, bytes int64) {
+func (l *trashLedger) remember(id, real string, bytes int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.trashed == nil {
@@ -82,8 +82,8 @@ func (l *TrashLedger) Remember(id, real string, bytes int64) {
 	}
 }
 
-// Take forgets id and reports whether this flow had put it in the trash.
-func (l *TrashLedger) Take(id string) (real string, bytes int64, ok bool) {
+// take forgets id and reports whether this flow had put it in the trash.
+func (l *trashLedger) take(id string) (real string, bytes int64, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	t, ok := l.trashed[id]

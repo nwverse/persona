@@ -9,11 +9,11 @@ import (
 	"unsafe"
 )
 
-// ProcfsProcs lists processes from <root>/<pid>/stat. It runs every port sweep over every process
+// procfsProcs lists processes from <root>/<pid>/stat. It runs every port sweep over every process
 // on the machine, so it reads the stat files into one reused buffer through openat on the root's
-// descriptor instead of os.ReadFile: a process costs its directory name and the string ParseProcStat
+// descriptor instead of os.ReadFile: a process costs its directory name and the string parseProcStat
 // copies out, not an *os.File, a path and a buffer each.
-func ProcfsProcs(root string) (map[int]Proc, error) {
+func procfsProcs(root string) (map[int]Proc, error) {
 	dir, err := os.Open(root)
 	if err != nil {
 		return nil, err
@@ -35,7 +35,7 @@ func ProcfsProcs(root string) (map[int]Proc, error) {
 		if buf, err = readFileAt(dirfd, path, buf[:0]); err != nil {
 			continue // the process exited since the directory was read
 		}
-		if ppid, tty, cmd, ok := ParseProcStat(buf); ok {
+		if ppid, tty, cmd, ok := parseProcStat(buf); ok {
 			procs[pid] = Proc{ppid: ppid, tty: tty, cmd: cmd}
 		}
 	}

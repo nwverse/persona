@@ -473,7 +473,7 @@ func TestSourcePermissionLargePromptAndLongTurnTranscript(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "cli", "busy", nil, map[string]any{"procStart": start})
 	args := json.RawMessage(`{"machine_id":"box","cwd":"/code/app","launcher":"agy","permission_mode":"bypassPermissions","message_id":"m-long-1","text":"check"}`)
 
-	// 1. User prompt > 8 KB (skipped by quickLine fast path) + tool_result with permissionDecision and no permissionMode.
+	// 1. User prompt > 8 KB (skipped by transcripttail.Line's fast path) + tool_result with permissionDecision and no permissionMode.
 	bigPrompt := strings.Repeat("a", 12<<10)
 	writeTranscript(t, home, home, sidA, time.Now(),
 		`{"type":"user","uuid":"u1","isSidechain":false,"timestamp":"2026-11-30T19:00:00Z","sessionId":"`+sidA+`","message":{"role":"user","content":"`+bigPrompt+`"},"permissionMode":"bypassPermissions"}`,
@@ -566,7 +566,7 @@ func TestSourcePermissionCLICallAndStalePaneAfterClear(t *testing.T) {
 	writeOutsideClaude(t, home, sidA, "cli", "busy", nil, map[string]any{"procStart": start})
 	// Simulate stale pane binding from before /clear, while sessions/<pid>.json now names sidA.
 	n.mu.Lock()
-	n.panes = map[string]string{"w1:p1": sidB}
+	n.panes = boundPanes(map[string]string{"w1:p1": sidB})
 	n.mu.Unlock()
 	origEnv := paneEnvOfPID
 	t.Cleanup(func() { paneEnvOfPID = origEnv })

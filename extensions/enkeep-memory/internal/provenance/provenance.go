@@ -73,6 +73,86 @@ func SystemCodeStrict(ref, kind string) string {
 	return ""
 }
 
+// DirectHumanSourceClass returns the direct human-authored source code
+// (entry.SrcAssistant, entry.SrcAsk, or entry.SrcChat) when (source, ref)
+// matches the explicit direct-channel allowlist:
+//   - S1 assistant conversations (matched by entry.SrcAssistant, or legacy
+//     empty source with "chats/persona-*" ref)
+//   - S2 ask-user cards (entry.SrcAsk or "asks/*")
+//   - S8 instant-messaging chats ("chats/<im>-*")
+//
+// Agent sessions (S3), code-hosting comments ("chats/github-*"), mail,
+// structured ledger entries (S12), and unrecognized channels return "".
+func DirectHumanSourceClass(source, ref string) string {
+	src := strings.TrimSpace(source)
+	ref = strings.TrimSpace(ref)
+	switch src {
+	case entry.SrcAgent:
+		return ""
+	case entry.SrcAssistant:
+		return entry.SrcAssistant
+	case entry.SrcAsk:
+		return entry.SrcAsk
+	case entry.SrcChat:
+		if isDirectInstantChatRef(ref) {
+			return entry.SrcChat
+		}
+		return ""
+	case "":
+		if ref == "" {
+			return ""
+		}
+		code := SystemCodeStrict(ref, "")
+		if code == "" {
+			code = SystemCodeStrict(strings.ToLower(ref), "")
+		}
+		switch code {
+		case entry.SrcAssistant, entry.SrcAsk:
+			return code
+		case entry.SrcChat:
+			if isDirectInstantChatRef(ref) {
+				return entry.SrcChat
+			}
+		}
+	}
+	return ""
+}
+
+// IsAgentSessionEvidence reports whether (source, ref) identifies an S3 agent
+// session evidence row. Explicit non-S3 sources (such as legacy S1 assistant
+// conversations whose ref starts with "agents/") return false.
+func IsAgentSessionEvidence(source, ref string) bool {
+	src := strings.TrimSpace(source)
+	if src == entry.SrcAgent {
+		return true
+	}
+	if src != "" {
+		return false
+	}
+	ref = strings.TrimSpace(ref)
+	return SystemCodeStrict(ref, "") == entry.SrcAgent ||
+		SystemCodeStrict(strings.ToLower(ref), "") == entry.SrcAgent
+}
+
+func isDirectInstantChatRef(ref string) bool {
+	tail, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(ref)), "chats/")
+	if !ok {
+		return false
+	}
+	ch, rest, ok := strings.Cut(tail, "-")
+	if !ok || rest == "" {
+		return false
+	}
+	switch ch {
+	case "lark", "larksync", "feishu",
+		"wechat", "openwechat", "wx", "weixin",
+		"imessage", "telegram", "tg", "whatsapp",
+		"signal", "slack", "discord", "dingtalk", "qq", "orca":
+		return true
+	}
+	return false
+}
+
 // SplitRef splits a history queue reference into its KB entity kind, entity id,
 // and normalized "<kind>/<id>" reference.
 //

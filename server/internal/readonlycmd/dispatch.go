@@ -3,9 +3,11 @@ package readonlycmd
 import (
 	"encoding/json"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -465,10 +467,47 @@ func (policy scope) scratchMaskState(name, root string) (string, bool) {
 		if policy.logicalRoot != "" && policy.scratchLexState != "" && within(name, policy.logicalRoot) {
 			return policy.scratchLexState, true
 		}
-		return "", false
+		return policy.scratchAliasState(name)
 	}
 	if state, _, ok := managedScratchState(root); ok && within(name, root) {
 		return state, true
+	}
+	return "", false
+}
+
+// scratchAliasState recognizes an alternate lexical alias (such as macOS /var -> /private/var
+// combined with a symlinked $HOME, or a second symlink to the same home directory) that resolves
+// physically to both the verified policy.scratchState and policy.root.
+func (policy scope) scratchAliasState(name string) (string, bool) {
+	if !policy.local() || policy.scratchState == "" || !filepath.IsAbs(name) || hasDotDotSegment(name) {
+		return "", false
+	}
+	relRoot, err := filepath.Rel(policy.scratchState, policy.root)
+	if err != nil || !filepath.IsLocal(relRoot) || relRoot == "." {
+		return "", false
+	}
+	cleanName := filepath.Clean(name)
+	slash := filepath.ToSlash(cleanName)
+	needle := "/" + filepath.ToSlash(relRoot)
+	for off := 0; off < len(slash); {
+		rel := strings.Index(slash[off:], needle)
+		if rel < 0 {
+			return "", false
+		}
+		idx := off + rel
+		end := idx + len(needle)
+		if end == len(slash) || slash[end] == '/' {
+			candState := filepath.FromSlash(slash[:idx])
+			candRoot := filepath.Join(candState, relRoot)
+			if candState != "" && filepath.IsAbs(candState) && within(cleanName, candRoot) {
+				if physState, ok := physicalPath(candState); ok && physState == policy.scratchState {
+					if physRoot, ok := physicalPath(candRoot); ok && physRoot == policy.root {
+						return candState, true
+					}
+				}
+			}
+		}
+		off = idx + 1
 	}
 	return "", false
 }
@@ -484,7 +523,11 @@ func (policy scope) managedStateFor(root string) string {
 }
 
 func (policy scope) inRootScope(target string) bool {
-	return within(target, policy.root) || policy.logicalRoot != "" && within(target, policy.logicalRoot)
+	if within(target, policy.root) || policy.logicalRoot != "" && within(target, policy.logicalRoot) {
+		return true
+	}
+	_, aliased := policy.scratchAliasState(target)
+	return aliased
 }
 
 func localScope(cwd string, stateDirs ...string) (scope, bool) {
@@ -581,6 +624,43 @@ func physicalPath(name string) (string, bool) {
 func within(target, root string) bool {
 	rel, err := filepath.Rel(root, target)
 	return err == nil && filepath.IsLocal(rel)
+}
+
+// HasProtectedPathArgument detects protected paths in literal argv, including
+// path values embedded in options and URLs.
+func HasProtectedPathArgument(arg string) bool {
+	if decoded, err := url.PathUnescape(arg); err == nil {
+		arg = decoded
+	}
+	for _, value := range strings.FieldsFunc(arg, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("=,:@\"'{}[];|&?#", r)
+	}) {
+		if protectedArgumentPath(value) {
+			return true
+		}
+		// Short options can carry an attached path, for example -f./file.
+		if len(value) > 2 && value[0] == '-' && value[1] != '-' && protectedArgumentPath(value[2:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func protectedArgumentPath(value string) bool {
+	value = normalizeReadonlySlash(value)
+	if protected(value) {
+		return true
+	}
+	slash := "/" + strings.ToLower(value) + "/"
+	if strings.Contains(slash, "/proc/") && strings.Contains(slash, "/environ/") {
+		return true
+	}
+	for _, seg := range strings.Split(value, "/") {
+		if readonlyCredentialSegment(seg) || strings.EqualFold(seg, ".lark-cli") || strings.EqualFold(seg, ".envrc") {
+			return true
+		}
+	}
+	return false
 }
 
 func protected(name string) bool {

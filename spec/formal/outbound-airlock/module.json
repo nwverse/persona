@@ -1,0 +1,205 @@
+{
+  "name": "OutboundAirlockU1",
+  "spec": "OutboundAirlockU1.tla",
+  "configs": {
+    "normal": "cfg/normal.cfg",
+    "fault": "cfg/fault.cfg",
+    "deadlock": "cfg/deadlock.cfg",
+    "graph": "cfg/graph.cfg"
+  },
+  "invariants": [
+    "TypeOK",
+    "NoLegacyLLMOnEnforcedRoute",
+    "FailOpenFreezesBaseline",
+    "AdoptedRequiresAirlockPass",
+    "NoRawLeakInAnonymousEvents",
+    "OffDomainNeverMigrates",
+    "MigrationPreservesUserSlot",
+    "StoreFaultNeverMarksComplete"
+  ],
+  "required_actions": [
+    "RouteOffSkip",
+    "RouteShadowSkip",
+    "DispatcherMissing",
+    "EligibilitySkip",
+    "EligibilityPass",
+    "DispatchNoProvider",
+    "DispatchTimeout",
+    "DispatchProviderError",
+    "DispatchCandidates",
+    "ScreenAdopt",
+    "ScreenReject",
+    "ScreenEmptyCandidate",
+    "BridgeOffSkip",
+    "EnableDomain",
+    "BridgeSentinelReadFault",
+    "BridgeLegacyReadFault",
+    "BridgeSlotReadFault",
+    "BridgeApplyFault",
+    "BridgeMark",
+    "BridgeSentinelPresent"
+  ],
+  "probes": [
+    {
+      "name": "EligibleSkipOwnerAuthored",
+      "cfg": "cfg/probe_EligibleSkipOwnerAuthored.cfg",
+      "invariant": "ProbeEligibleSkipOwnerAuthored",
+      "target": {"component": "route", "routeStage": "terminal", "eligibility": "skipped_owner_authored", "terminal": "frozen_baseline", "frozenBaseline": true, "adopted": false, "lastEvent": "compose/skipped/owner_authored"}
+    },
+    {
+      "name": "DispatcherMissingFrozen",
+      "cfg": "cfg/probe_DispatcherMissingFrozen.cfg",
+      "invariant": "ProbeDispatcherMissingFrozen",
+      "target": {"component": "route", "routeStage": "terminal", "dispatcherWired": false, "terminal": "frozen_baseline", "frozenBaseline": true, "dispatchClass": "none", "lastEvent": "compose/skipped/no_provider"}
+    },
+    {
+      "name": "NoProviderFrozen",
+      "cfg": "cfg/probe_NoProviderFrozen.cfg",
+      "invariant": "ProbeNoProviderFrozen",
+      "target": {"component": "route", "routeStage": "terminal", "dispatchClass": "no_provider", "terminal": "frozen_baseline", "frozenBaseline": true, "lastEvent": "compose/skipped/no_provider"}
+    },
+    {
+      "name": "TimeoutFrozen",
+      "cfg": "cfg/probe_TimeoutFrozen.cfg",
+      "invariant": "ProbeTimeoutFrozen",
+      "target": {"component": "route", "routeStage": "terminal", "dispatchClass": "timeout", "terminal": "frozen_baseline", "frozenBaseline": true, "lastEvent": "compose/failed/timeout"}
+    },
+    {
+      "name": "ProviderErrorFrozen",
+      "cfg": "cfg/probe_ProviderErrorFrozen.cfg",
+      "invariant": "ProbeProviderErrorFrozen",
+      "target": {"component": "route", "routeStage": "terminal", "dispatchClass": "provider_error", "terminal": "frozen_baseline", "frozenBaseline": true, "lastEvent": "compose/failed/provider_error"}
+    },
+    {
+      "name": "AirlockRejectedFrozen",
+      "cfg": "cfg/probe_AirlockRejectedFrozen.cfg",
+      "invariant": "ProbeAirlockRejectedFrozen",
+      "target": {"component": "route", "routeStage": "terminal", "airlock": "rejected", "rejectCode": "raw_native_tag", "terminal": "frozen_baseline", "frozenBaseline": true, "adopted": false, "lastEvent": "compose/failed/airlock_rejected"}
+    },
+    {
+      "name": "AirlockAdopted",
+      "cfg": "cfg/probe_AirlockAdopted.cfg",
+      "invariant": "ProbeAirlockAdopted",
+      "target": {"component": "route", "routeStage": "terminal", "airlock": "adopted", "terminal": "adopted", "adopted": true, "frozenBaseline": false, "lastEvent": "compose/applied"}
+    },
+    {
+      "name": "EmptyCandidateFrozen",
+      "cfg": "cfg/probe_EmptyCandidateFrozen.cfg",
+      "invariant": "ProbeEmptyCandidateFrozen",
+      "target": {"component": "route", "routeStage": "terminal", "airlock": "empty", "rejectCode": "empty_candidate", "terminal": "frozen_baseline", "frozenBaseline": true, "lastEvent": "compose/failed/empty_candidate"}
+    },
+    {
+      "name": "BridgeOffSkip",
+      "cfg": "cfg/probe_BridgeOffSkip.cfg",
+      "invariant": "ProbeBridgeOffSkip",
+      "target": {"component": "bridge", "composeMode": "off", "composeStage": "off_skipped", "composeSentinel": "absent", "composeSlot": "unset", "composeCompleted": false}
+    },
+    {
+      "name": "BridgeSeedAndSentinel",
+      "cfg": "cfg/probe_BridgeSeedAndSentinel.cfg",
+      "invariant": "ProbeBridgeSeedAndSentinel",
+      "target": {"component": "bridge", "composeMode": "enforce", "composeSentinel": "present", "composeSlot": "seeded", "composeStage": "done", "composeCompleted": true, "composeUserSlot": false}
+    },
+    {
+      "name": "BridgeUserSlotPreserved",
+      "cfg": "cfg/probe_BridgeUserSlotPreserved.cfg",
+      "invariant": "ProbeBridgeUserSlotPreserved",
+      "target": {"component": "bridge", "composeMode": "enforce", "composeSlot": "user", "composeUserSlot": true, "composeSentinel": "present", "composeStage": "done", "composeCompleted": true}
+    },
+    {
+      "name": "BridgeSentinelPresentNoop",
+      "cfg": "cfg/probe_BridgeSentinelPresentNoop.cfg",
+      "invariant": "ProbeBridgeSentinelPresentNoop",
+      "target": {"component": "bridge", "composeMode": "enforce", "composeSentinel": "present", "composeSlot": "unset", "composeStage": "done", "composeCompleted": true}
+    },
+    {
+      "name": "BridgeFaultStopsCompletion",
+      "cfg": "cfg/probe_BridgeFaultStopsCompletion.cfg",
+      "invariant": "ProbeBridgeFaultStopsCompletion",
+      "target": {"component": "bridge", "composeMode": "enforce", "composeStage": "fault", "composeCompleted": false, "composeSentinel": "absent", "composeSlot": "unset"}
+    },
+    {
+      "name": "BridgeRetryAfterFault",
+      "cfg": "cfg/probe_BridgeRetryAfterFault.cfg",
+      "invariant": "ProbeBridgeRetryAfterFault",
+      "target": {"component": "bridge", "composeMode": "enforce", "composeStage": "done", "composeCompleted": true, "composeSentinel": "present", "composeSlot": "seeded", "docMode": "shadow", "docStage": "fault", "docCompleted": false, "docSentinel": "absent"}
+    },
+    {
+      "name": "BridgeBothDomainsMigrated",
+      "cfg": "cfg/probe_BridgeBothDomainsMigrated.cfg",
+      "invariant": "ProbeBridgeBothDomainsMigrated",
+      "target": {"component": "bridge", "composeMode": "enforce", "docMode": "enforce", "composeSentinel": "present", "docSentinel": "present", "composeSlot": "seeded", "docSlot": "seeded", "composeStage": "done", "docStage": "done", "composeCompleted": true, "docCompleted": true, "legacyPin": true}
+    }
+  ],
+  "ablation": {
+    "cfg": "cfg/ablate.cfg",
+    "expect_invariant": "AllSafe"
+  },
+  "invariant_cfg": "CONSTANTS Strict = TRUE\nINIT Init\nNEXT Next\nINVARIANT {invariant}\nCHECK_DEADLOCK FALSE\n",
+  "mutants": [
+    {
+      "id": "M1_legacy_consulted_on_missing_dispatcher",
+      "old": "  /\\ legacyConsulted' = IF Strict THEN legacyConsulted ELSE TRUE",
+      "new": "  /\\ legacyConsulted' = TRUE",
+      "target": "NoLegacyLLMOnEnforcedRoute"
+    },
+    {
+      "id": "M2_raw_leak_in_reject_event",
+      "old": "    /\\ rawLeak' = rawLeak \\* reject emits closed codes only",
+      "new": "    /\\ rawLeak' = TRUE \\* reject emits closed codes only",
+      "target": "NoRawLeakInAnonymousEvents"
+    },
+    {
+      "id": "M3_timeout_does_not_freeze_baseline",
+      "old": "  /\\ frozenBaseline' = TRUE \\* timeout freezes the baseline",
+      "new": "  /\\ frozenBaseline' = FALSE \\* timeout freezes the baseline",
+      "target": "FailOpenFreezesBaseline"
+    },
+    {
+      "id": "M4_adopt_without_candidates",
+      "old": "  /\\ candidateCount' = candidateCount",
+      "new": "  /\\ candidateCount' = 0",
+      "target": "AdoptedRequiresAirlockPass"
+    },
+    {
+      "id": "M5_off_domain_marks_sentinel",
+      "old": "    /\\ composeSentinel' = composeSentinel \\* off domain writes nothing",
+      "new": "    /\\ composeSentinel' = IF d = \"compose\" THEN \"present\" ELSE composeSentinel",
+      "target": "OffDomainNeverMigrates"
+    },
+    {
+      "id": "M6_bridge_overwrites_user_slot",
+      "old": "SlotAfterMark(slot) == IF legacyPin /\\ slot = \"unset\" THEN \"seeded\" ELSE slot",
+      "new": "SlotAfterMark(slot) == IF legacyPin /\\ slot = \"unset\" THEN \"seeded\" ELSE \"seeded\"",
+      "target": "MigrationPreservesUserSlot"
+    },
+    {
+      "id": "M7_fault_marks_complete",
+      "old": "    /\\ composeCompleted' = IF d = \"compose\" THEN FALSE ELSE composeCompleted \\* fault never marks complete",
+      "new": "    /\\ composeCompleted' = IF d = \"compose\" THEN TRUE ELSE composeCompleted \\* fault never marks complete",
+      "target": "StoreFaultNeverMarksComplete"
+    }
+  ],
+  "traces": [
+    "traces/enforce_adopt.jsonl",
+    "traces/airlock_rejected.jsonl",
+    "traces/dispatch_timeout.jsonl",
+    "traces/provider_error.jsonl",
+    "traces/empty_candidate.jsonl",
+    "traces/no_provider.jsonl",
+    "traces/dispatcher_missing.jsonl",
+    "traces/eligibility_skip.jsonl",
+    "traces/bridge_off_skip.jsonl",
+    "traces/bridge_seed_and_sentinel.jsonl",
+    "traces/bridge_user_slot_preserved.jsonl",
+    "traces/bridge_sentinel_present_noop.jsonl",
+    "traces/bridge_apply_fault_then_retry.jsonl",
+    "traces/bridge_read_fault_then_retry.jsonl",
+    "traces/bridge_legacy_read_fault_then_retry.jsonl",
+    "traces/bridge_slot_read_fault_then_retry.jsonl",
+    "traces/bridge_both_domains.jsonl"
+  ],
+  "workers": 1,
+  "timeout": 60,
+  "java_args": ["-XX:+UseParallelGC", "-XX:TieredStopAtLevel=1"]
+}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -167,12 +168,13 @@ func (a *app) apiSearch(w http.ResponseWriter, r *http.Request) {
 	if beforeRecordRun != nil {
 		beforeRecordRun()
 	}
-	err = a.db().update(func(st *State, now time.Time) error {
+	updateDB := a.db()
+	err = updateDB.update(func(st *State, now time.Time) error {
 		// As in the UI action, the in-callback check is the record commit point after all store waits and loading.
 		if err := r.Context().Err(); err != nil {
 			return err
 		}
-		if !st.sameSources(scan) {
+		if !st.sameSources(scan) || !updateDB.machinesAllowedLocked(f, res.Machines) {
 			return context.Canceled
 		}
 		st.recordRun(res, now)
@@ -216,7 +218,7 @@ func (a *app) apiRestore(w http.ResponseWriter, r *http.Request) {
 // assistant answers the assistant namespace: credentials for the gated command (this program's address at the
 // hub and the extension's token, whose scopes reach this extension and the machine list only; the gate keeps the
 // token out of the assistant's sight), and summary, which spells a card's routes out for the user.
-func (a *app) assistant(_ context.Context, method string, params json.RawMessage) (any, error) {
+func (a *app) assistant(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "credentials":
 		a.mu.Lock()
@@ -235,7 +237,10 @@ func (a *app) assistant(_ context.Context, method string, params json.RawMessage
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		return map[string]string{"summary": a.cardSummary(context.Background(), p.Summary)}, nil
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return map[string]string{"summary": a.cardSummary(ctx, p.Summary)}, nil
 	default:
 		return nil, ext.UnknownMethod("assistant." + method)
 	}
@@ -319,11 +324,11 @@ func parseQuery(raw string) (map[string]string, error) {
 	if raw == "" {
 		return out, nil
 	}
-	req, err := http.NewRequest(http.MethodGet, "http://x/?"+raw, nil)
+	u, err := url.Parse("http://x/?" + raw)
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range req.URL.Query() {
+	for k, v := range u.Query() {
 		out[k] = strings.Join(v, " ")
 	}
 	return out, nil

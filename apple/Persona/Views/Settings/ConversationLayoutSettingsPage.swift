@@ -5,7 +5,9 @@ import SwiftUI
 
 struct ConversationLayoutSettingsPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var widthClass
     @State private var showRecommendationSheet = false
+    @State private var showTimelineSheet = false
     @State private var undoNotice: String?
     @StoredValue("layoutRecommendation.ignored.ios:compact") private var ignoredIPhone = ""
     @StoredValue("layoutRecommendation.ignored.ios:regular") private var ignoredIPad = ""
@@ -16,13 +18,13 @@ struct ConversationLayoutSettingsPage: View {
         let editor = reader?.editor(in: ConversationHeaderPlacement.region.id)
         SettingsForm {
             Section {
-                if let reader, let editor {
-                    let plan = reader.recommendationUpdatePlan
-                    if editor.status == .ready, plan.available, !plan.changes.isEmpty,
-                       ignoredDigest(scope: scope) != plan.recommendationDigest {
-                        recommendationUpdateRow(plan: plan)
+                if let reader, let editor, reader.planSupported, let plan = reader.recommendationPlan,
+                   editor.status == .ready, plan.hasAnyChanges,
+                   reader.recommendationDigest.isEmpty || ignoredDigest(scope: scope) != reader.recommendationDigest {
+                    recommendationUpdateRow(plan: plan)
+                    if !reader.recommendationDigest.isEmpty {
                         Button {
-                            dismiss(plan.recommendationDigest, scope: scope)
+                            dismiss(reader.recommendationDigest, scope: scope)
                         } label: {
                             Text("Ignore This Version").lineLimit(1)
                         }
@@ -34,6 +36,18 @@ struct ConversationLayoutSettingsPage: View {
                 }
                 if let editor, editor.status == .ready, editor.feedback != nil {
                     LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                } else if let reader, let editor, editor.canRetry {
+                    LayoutPlacementStatus(editor: editor, id: "layout-recommendation-status")
+                    Button("Try Again") { reader.retry() }
+                        .accessibilityIdentifier("layout-recommendation-retry")
+                } else if let reader, let editor, editor.status == .ready,
+                          reader.planSupported, reader.recommendationPlanStatus == .failed {
+                    Text("Couldn't load recommended layout updates.")
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("layout-recommendation-plan-failed")
+                    Button("Try Again") { retry(reader) }
+                        .accessibilityIdentifier("layout-recommendation-plan-retry")
                 }
                 if let undoNotice {
                     Text(verbatim: undoNotice)
@@ -46,6 +60,18 @@ struct ConversationLayoutSettingsPage: View {
                     LabeledContent("Hub", value: model.groupName(hub.group))
                 }
                 LayoutScopeNote()
+                if UIDevice.current.userInterfaceIdiom == .phone && widthClass == .regular {
+                    Label {
+                        Text("Unfolded wide display active: multi-column views and expanded composer adapt automatically while compact layout controls apply when folded.")
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        ThemedIcon(Theme.Icon.info)
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .accessibilityIdentifier("layout-duo-scope-note")
+                }
             }
             Section("Conversation [Interface Layout]") {
                 group(.header)
@@ -56,6 +82,11 @@ struct ConversationLayoutSettingsPage: View {
                     Text("Message Blocks & Order")
                 }
                 .accessibilityIdentifier("conversation-layout-message-blocks")
+                if reader?.timelineEditor.available == true {
+                    TimelineLayoutEntryRow {
+                        showTimelineSheet = true
+                    }
+                }
                 group(.composer)
                 NavigationLink {
                     SavedPromptLayoutSettings()
@@ -66,12 +97,6 @@ struct ConversationLayoutSettingsPage: View {
             }
             Section {
                 if scope == .iPhone { group(.phoneTabs) }
-                NavigationLink {
-                    SecondaryLayoutRegionView(region: .sidebarConversations)
-                } label: {
-                    Text("Conversation Rows")
-                }
-                .accessibilityIdentifier("interface-layout-sidebar-conversations")
                 #if canImport(PersonaNavigationSchedules)
                 NavigationLink {
                     SidebarPagesSettingsView()
@@ -114,6 +139,11 @@ struct ConversationLayoutSettingsPage: View {
                 LayoutRecommendationSheet(reader: reader)
             }
         }
+        .sheet(isPresented: $showTimelineSheet) {
+            if let reader = model.hub?.uiPlacementEditor {
+                TimelineLayoutSettingsSheet(reader: reader)
+            }
+        }
         .onChange(of: reader?.protectedUndo) { _, undo in
             if undo != nil { undoNotice = nil }
         }
@@ -132,7 +162,11 @@ struct ConversationLayoutSettingsPage: View {
         showRecommendationSheet = true
     }
 
-    private func recommendationUpdateRow(plan: UIPlacementRecommendationPlan) -> some View {
+    private func retry(_ reader: UIPlacementReader) {
+        reader.retryRecommendationPlan()
+    }
+
+    private func recommendationUpdateRow(plan: UIPlacementPlan) -> some View {
         let summary = summaryText(plan)
         return Button {
             expand()
@@ -165,11 +199,12 @@ struct ConversationLayoutSettingsPage: View {
         .accessibilityIdentifier("layout-recommendation-update")
     }
 
-    private func summaryText(_ plan: UIPlacementRecommendationPlan) -> String {
-        var parts = [String(localized: "\(plan.changes.count) changes"),
+    private func summaryText(_ plan: UIPlacementPlan) -> String {
+        var parts = [String(localized: "\(plan.totalChangeCount) changes"),
                      String(localized: "Ready to apply: \(plan.safeCount)")]
-        if plan.overrideCount > 0 {
-            parts.append(String(localized: "Custom settings kept: \(plan.overrideCount)"))
+        let customCount = plan.overrideCount + plan.dormantCount
+        if customCount > 0 {
+            parts.append(String(localized: "Custom settings kept: \(customCount)"))
         }
         return parts.joined(separator: " · ")
     }
@@ -605,6 +640,7 @@ struct LayoutPlacementStatus: View {
             switch editor?.feedback {
             case .conflict: String(localized: "The layout changed. Review the latest setting and try again.")
             case .saveFailed: String(localized: "Your change could not be confirmed. Try again.")
+            case .tooLarge: String(localized: "Too many layout changes to save at once. Select fewer changes and try again.")
             case nil: nil
             }
         }
@@ -635,6 +671,7 @@ extension MessageFooterPlacement {
         case .forward: "Forward [Message Menu]"
         case .shareImage: "Share as Image…"
         case .star: "Star"
+        case .react: "React to Message"
         case .edit: "Edit [Message Menu 051836]"
         case .selectText: "Select Text [Message Menu 4d8efc]"
         case .rewindConversation: "Rewind Chat Only"

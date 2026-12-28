@@ -1165,12 +1165,13 @@ func TestFallbackTaskLauncherJudgesTheLauncherResolveLaunchStarts(t *testing.T) 
 	t.Run("pooled task skips a computer without the pool's launcher", func(t *testing.T) {
 		e := setup(t)
 		ctx := context.Background()
-		// linux-idle has the least load but only claude, the agent.new launcher; the task joins the codex pool.
+		// linux-idle ranks first but has only claude, the agent.new launcher; the task joins the codex pool. The hub comes
+		// next: automatic placement ranks it with the other computers (#39793).
 		e.f.Hub.(*fakeHub).zshrc = map[string][]proto.Launcher{"linux-idle": {{Name: "claude"}}}
 		planID := createFallbackPlan(t, e, queuedFallbackTask(t, nil))
 
 		e.s.sweepPendingPlacement(ctx)
-		p := fallbackStartedOn(t, e, planID, "linux-heavy")
+		p := fallbackStartedOn(t, e, planID, "hub-1")
 		if got := placementAuditHitKeys(t, p.Tasks[0].Placement, "linux-idle"); !slices.Contains(got, "launcher_missing") {
 			t.Fatalf("linux-idle audit hits = %v, want launcher_missing", got)
 		}

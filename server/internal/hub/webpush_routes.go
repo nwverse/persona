@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/push"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/webpush"
 )
 
@@ -22,7 +23,7 @@ type webPushListed = push.Listed
 // webPushStatusOf is device's subscription now.
 func (h *Hub) webPushStatusOf(device string) push.Status {
 	w := h.push.webPusher()
-	s, ok := w.get(device)
+	s, ok := w.Get(device)
 	if !ok {
 		return push.Status{}
 	}
@@ -32,15 +33,15 @@ func (h *Hub) webPushStatusOf(device string) push.Status {
 	}
 	created, updated := s.CreatedAt, s.UpdatedAt
 	return push.Status{Subscribed: true, Service: webpush.Service(host), Host: host, Browser: s.Browser,
-		Current: s.Key != "" && s.Key == w.currentKey(), Endpoint: s.Endpoint, CreatedAt: &created, UpdatedAt: &updated,
-		Delivery: w.delivery(device)}
+		Current: s.Key != "" && s.Key == w.CurrentKey(), Endpoint: s.Endpoint, CreatedAt: &created, UpdatedAt: &updated,
+		Delivery: w.Delivery(device)}
 }
 
 // webPushList is every subscribed browser, renewed last first.
 func (h *Hub) webPushList() []push.Listed {
 	out := []push.Listed{}
 	w := h.push.webPusher()
-	for _, s := range w.list() {
+	for _, s := range w.List() {
 		st := h.webPushStatusOf(s.Device)
 		out = append(out, push.Listed{Device: s.Device, Browser: s.Browser, Service: st.Service, Current: st.Current, UpdatedAt: s.UpdatedAt, Delivery: st.Delivery})
 	}
@@ -66,29 +67,28 @@ func (h *Hub) webPushDeps() push.WebDeps {
 		UserLang:   h.userLang,
 		Status:     h.webPushStatusOf,
 		Get: func(device string) (push.Subscription, bool) {
-			return h.push.webPusher().get(device)
+			return h.push.webPusher().Get(device)
 		},
 		Key: func(ctx context.Context) (string, error) {
-			key, err := h.push.webPusher().key(ctx)
+			key, err := h.push.webPusher().Key(ctx)
 			return key.Public, err
 		},
 		CheckEndpoint: func(endpoint string) (string, error) {
-			return h.push.webPusher().check(endpoint)
+			return h.push.webPusher().CheckEndpoint(endpoint)
 		},
 		Subscribe: func(s push.Subscription) error {
-			return h.push.webPusher().subscribe(s)
+			return h.push.webPusher().Subscribe(s)
 		},
 		Unsubscribe: func(device, credential, endpoint string) (bool, error) {
-			return h.push.webPusher().unsubscribe(device, credential, endpoint)
+			return h.push.webPusher().Unsubscribe(device, credential, endpoint)
 		},
 		Push: func(ctx context.Context, s push.Subscription, plaintext []byte, m webpush.Message) (int, error) {
-			return h.push.webPusher().push(ctx, s, plaintext, m)
+			return h.push.webPusher().Push(ctx, s, plaintext, m)
 		},
 		TestTimeout: func() time.Duration {
-			w := h.push.webPusher()
-			return webPushTimeout*time.Duration(len(w.retryWaits)+1) + 5*time.Second
+			return h.push.webPusher().TestTimeout()
 		},
-		IsCredentialRevoked: func(err error) bool { return errors.Is(err, errCredentialRevoked) },
-		IsOwned:             func(err error) bool { return errors.Is(err, errWebPushOwned) },
+		IsCredentialRevoked: func(err error) bool { return errors.Is(err, pushapp.ErrCredentialRevoked) },
+		IsOwned:             func(err error) bool { return errors.Is(err, pushapp.ErrWebPushOwned) },
 	}
 }

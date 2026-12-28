@@ -241,26 +241,158 @@ nonisolated enum LarkAgentFeed {
     }
 }
 
-/// The personal Agents the Messages page lists: the hub's list (Removed ones left out), read again on its `agents`
-/// events. A failed read keeps the last list.
+/// The personal Agents the Messages page lists: the hub's list (Removed ones left out), kept current on its `agents`
+/// events via paged `since` deltas where supported. A failed read keeps the last list.
 @MainActor @Observable final class LarkAgentFeedModel {
     private(set) var sessions: [PersonalAgentSession] = []
+    @ObservationIgnored private var connection: PersonalAgentEntryModel.Connection?
+    @ObservationIgnored private var listRevision: String?
+    @ObservationIgnored private var requestID: UInt64 = 0
+    @ObservationIgnored private let sync: PersonalAgentSync?
 
-    init(sessions: [PersonalAgentSession] = []) { self.sessions = sessions }
+    init(sessions: [PersonalAgentSession] = [], sync: PersonalAgentSync? = nil) {
+        self.sessions = sessions
+        self.sync = sync
+    }
 
     /// Subscribes before the first read, so a change during it is not missed.
     func watch(_ api: APIClient?) async {
-        guard let api else { sessions = []; return }
-        let changes = PersonalAgentSync.shared.changes()
+        guard let api else {
+            connection = nil
+            listRevision = nil
+            requestID &+= 1
+            if !sessions.isEmpty { sessions = [] }
+            return
+        }
+        let changes = (sync ?? .shared).changes()
         await refresh(api)
-        for await _ in changes {
+        for await change in changes {
             guard !Task.isCancelled else { return }
-            await refresh(api)
+            await apply(change, api: api)
         }
     }
 
+    /// Full read (initial load, empty `agents` event, reconnect): loads every page and records the revision.
     func refresh(_ api: APIClient) async {
-        guard let list = try? await api.personalAgentSessions(), !Task.isCancelled else { return }
-        if list != sessions { sessions = list }
+        await loadFull(api)
+    }
+
+    /// Named-session events read only changes since the last revision; empty events re-read the whole list.
+    func apply(_ change: PersonalAgentChange, api: APIClient) async {
+        if change.everything || connection != PersonalAgentEntryModel.Connection(api) || listRevision == nil {
+            await loadFull(api)
+        } else {
+            await loadDelta(api)
+        }
+    }
+
+    private func loadFull(_ api: APIClient) async {
+        let key = PersonalAgentEntryModel.Connection(api)
+        if connection != key {
+            connection = key
+            listRevision = nil
+            if !sessions.isEmpty { sessions = [] }
+        }
+        requestID &+= 1
+        let mine = requestID
+        for attempt in 0..<2 {
+            do {
+                var page = try await api.personalAgentListPage(SessionListQuery(), limit: SessionListQuery.completePageSize)
+                guard !Task.isCancelled, connection == key, requestID == mine else { return }
+                var collected = page.sessions
+                if page.isPaged {
+                    var cursors = Set<String>()
+                    while page.hasMore == true {
+                        guard let next = page.nextCursor, cursors.insert(next).inserted else {
+                            throw APIError(status: 0, message: "Invalid list cursor")
+                        }
+                        let more = try await api.personalAgentListPage(SessionListQuery(), cursor: next, limit: SessionListQuery.completePageSize)
+                        guard !Task.isCancelled, connection == key, requestID == mine else { return }
+                        guard more.revision == page.revision else {
+                            throw APIError(status: 409, message: "List snapshot changed")
+                        }
+                        collected += more.sessions
+                        page.hasMore = more.hasMore
+                        page.nextCursor = more.nextCursor
+                    }
+                }
+                guard !Task.isCancelled, connection == key, requestID == mine else { return }
+                let list = Self.unique(collected)
+                listRevision = page.isPaged ? page.revision : nil
+                if list != sessions { sessions = list }
+                return
+            } catch let error as APIError where error.status == 409 && attempt == 0 {
+                guard !Task.isCancelled, connection == key, requestID == mine else { return }
+                continue
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func loadDelta(_ api: APIClient) async {
+        let key = PersonalAgentEntryModel.Connection(api)
+        guard connection == key, let since = listRevision else {
+            await loadFull(api)
+            return
+        }
+        requestID &+= 1
+        let mine = requestID
+        do {
+            var next: String?
+            var cursors = Set<String>()
+            var upserts: [String: PersonalAgentSession] = [:]
+            var upsertOrder: [String] = []
+            var removals = Set<String>()
+            var target: String?
+            repeat {
+                let page = try await api.personalAgentListPage(SessionListQuery(), cursor: next, since: since, limit: SessionListQuery.completePageSize)
+                guard !Task.isCancelled, connection == key, requestID == mine else { return }
+                if !page.isPaged {
+                    let list = Self.unique(page.sessions)
+                    listRevision = nil
+                    if list != sessions { sessions = list }
+                    return
+                }
+                if let target, target != page.revision { throw APIError(status: 409, message: "List delta changed") }
+                target = page.revision
+                for row in page.sessions {
+                    if upserts[row.id] == nil { upsertOrder.append(row.id) }
+                    upserts[row.id] = row
+                }
+                removals.formUnion(page.remove ?? [])
+                if page.hasMore == true {
+                    guard let cursor = page.nextCursor, cursors.insert(cursor).inserted else {
+                        throw APIError(status: 409, message: "Invalid list cursor")
+                    }
+                    next = cursor
+                } else {
+                    next = nil
+                }
+            } while next != nil
+            guard !Task.isCancelled, connection == key, requestID == mine else { return }
+            var existingIDs = Set<String>()
+            var updated = sessions.compactMap { row -> PersonalAgentSession? in
+                guard !removals.contains(row.id) else { return nil }
+                existingIDs.insert(row.id)
+                return upserts[row.id] ?? row
+            }
+            for id in upsertOrder where !existingIDs.contains(id) && !removals.contains(id) {
+                if let row = upserts[id] { updated.append(row) }
+            }
+            listRevision = target
+            if updated != sessions { sessions = updated }
+        } catch let error as APIError where error.status == 409 {
+            guard !Task.isCancelled, connection == key, requestID == mine else { return }
+            listRevision = nil
+            await loadFull(api)
+        } catch {
+            // Keep the last list and revision on transient errors.
+        }
+    }
+
+    private static func unique(_ list: [PersonalAgentSession]) -> [PersonalAgentSession] {
+        var seen = Set<String>()
+        return list.filter { seen.insert($0.id).inserted }
     }
 }

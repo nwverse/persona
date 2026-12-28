@@ -139,8 +139,8 @@ func (s *Service) inboxtranslate() *inboxtranslate.Component {
 		ModelJSON: s.inboxModelJSON,
 		Models:    s.models,
 		MailGeneration: func(folder string) uint32 {
-			s.inbox.mu.Lock()
-			defer s.inbox.mu.Unlock()
+			s.inbox.Hold()
+			defer s.inbox.Release()
 			return s.inbox.mailBaselines[folder+"#e"]
 		},
 		StoredMailTranslation: s.storedMailTranslation,
@@ -149,19 +149,19 @@ func (s *Service) inboxtranslate() *inboxtranslate.Component {
 }
 
 // storedMailTranslation returns the translation the matching inbox item keeps for this mail UID, made by the model
-// fingerprint names. It reads the inbox book under its lock.
+// fingerprint names ("": any). It reads the inbox book under its lock.
 func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.InboxMailRef, target, fingerprint string) (inboxtranslate.MailTranslation, bool) {
 	if s.inboxReady(ctx) != nil {
 		return inboxtranslate.MailTranslation{}, false
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, it := range b.items {
+	b.Hold()
+	defer b.Release()
+	for _, it := range b.Held().Items() {
 		m := it.Mail
-		if t := it.Translations[target]; m != nil && m.folderKey() == assistantwire.MailFolderKey(ref.AccountID, ref.Mailbox) && len(m.UIDs) > 0 &&
-			m.UIDs[len(m.UIDs)-1] == ref.UID && t != nil && t.Of == it.Last && t.Text != "" && t.ModelFingerprint == fingerprint {
-			return inboxtranslate.MailTranslation{Subject: t.Subject, Text: t.Text, Clipped: t.Clipped, ModelFingerprint: fingerprint}, true
+		if t := it.Translations[target]; m != nil && m.FolderKey() == assistantwire.MailFolderKey(ref.AccountID, ref.Mailbox) && len(m.UIDs) > 0 &&
+			m.UIDs[len(m.UIDs)-1] == ref.UID && t != nil && t.Of == it.Last && t.Text != "" && (fingerprint == "" || t.ModelFingerprint == fingerprint) {
+			return inboxtranslate.MailTranslation{Subject: t.Subject, Text: t.Text, Clipped: t.Clipped, ModelFingerprint: t.ModelFingerprint}, true
 		}
 	}
 	return inboxtranslate.MailTranslation{}, false
@@ -281,19 +281,15 @@ func (s *Service) sendFromCard(ctx context.Context, cardID, itemID string, send 
 		return InboxItem{}, false, err
 	}
 	if sent {
-		b.mu.Lock()
-		if ib := b.items[itemID]; ib != nil {
-			it = ib.listed()
-		}
-		b.mu.Unlock()
+		it, _ = b.SnapshotItemListed(itemID)
 		return it, true, nil
 	}
 	// A card put in before its item was filed ("Done", "Ignore", read elsewhere, archived) is not a way to reply to it:
 	// the reply would go out unasked and the item's mark would become "Replied". Moved back to the inbox, it sends.
-	b.mu.Lock()
-	ib := b.items[itemID]
-	filed := ib != nil && !ib.open()
-	b.mu.Unlock()
+	b.Hold()
+	ib := b.Held().Items()[itemID]
+	filed := ib != nil && !ib.Open()
+	b.Release()
 	if filed {
 		return InboxItem{}, false, errInboxItemDone
 	}

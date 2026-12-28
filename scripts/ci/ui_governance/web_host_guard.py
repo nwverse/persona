@@ -944,8 +944,45 @@ def page_entries(files, parse, owners, catalog, read=None, previous=None, *,
                 if child and child != path and child not in owners.pages and not owners.internal(child):
                     mounts.setdefault(child, []).append((path, item))
 
-    extracted = {child: refs[0] for child, refs in mounts.items()
-                 if len(refs) == 1 and summaries[child]["entries"]}
+    # A child with one base mount keeps that attribution when it gains callers. Match the original
+    # caller/import/binding, but always use the current item (including its current condition). Any
+    # additional mount stays outside `extracted` and is charged independently.
+    previous_mounts = {}
+    if previous is not None:
+        for prev_path, prev_text in previous.items():
+            if prev_path in owners.pages:
+                continue
+            prev_module = parse(prev_path, prev_text)
+            for prev_item in prev_module["entries"]:
+                prev_local = prev_item["local"]
+                if prev_local not in prev_module["imports"] or prev_item.get("shadowed"):
+                    continue
+                prev_specifier, _ = prev_module["imports"][prev_local]
+                prev_child = next((p for p in prior_locate(prev_path, prev_specifier) if p in previous), None)
+                if prev_child and prev_child != prev_path and prev_child not in owners.pages and not owners.internal(prev_child):
+                    previous_mounts.setdefault(prev_child, []).append((prev_path, prev_item))
+
+    extracted = {}
+    for child, refs in mounts.items():
+        if len(refs) == 1:
+            if summaries[child]["entries"]:
+                extracted[child] = refs[0]
+            continue
+        if previous is None:
+            continue
+        prior_child = previous_key(child) or child
+        old_refs = previous_mounts.get(prior_child, [])
+        if len(old_refs) != 1:
+            continue
+        old_path, old_item = old_refs[0]
+        old_module = parse(old_path, previous[old_path])
+        old_binding = bind(old_path, old_module, old_item["local"], prior_locate)
+        matches = [ref for ref in refs
+                   if (previous_key(ref[0]) or ref[0]) == old_path
+                   and ref[1]["local"] == old_item["local"]
+                   and bind(ref[0], summaries[ref[0]], ref[1]["local"], locate) == old_binding]
+        if len(matches) == 1:
+            extracted[child] = matches[0]
     frames = {child: ref for child, ref in extracted.items()
               if child in catalog.banner_hosts and ref[1].get("banner")}
     prior_scene_choices, prior_scene_samples = set(), set()
@@ -1231,9 +1268,10 @@ def compare(base, head):
 
 
 def check(change, config, discover=(), owners=None, catalog=None, *, exact=True, extended=False, moves=None,
-          canon=None):
+          canon=None, retired_paths=()):
     """Read just the two reachable graphs. A child-only edit can affect an unchanged host."""
     touched = set(change.touched)
+    retired_paths = set(retired_paths)
     if not discover and not any(caller_path(path) or path.endswith(".ts") for path in touched):
         return []
 
@@ -1242,9 +1280,12 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
     moves = moves or {}
     reverse = {new: old for old, new in moves.items()}
     moved, aliases = (reverse, moves) if extended else (moves, reverse)
-    callers = touched - aliases.keys()
+    # A source whose deletion is verified by the candidate retirement ledger is not host-checked
+    # against the base catalog: the base catalog still pins its slots until the same change removes them.
+    callers = (touched - aliases.keys()) - retired_paths
 
     def read(paths, merged=False):
+        paths = [path for path in paths if path not in retired_paths]
         actual = {moved.get(p, p) if merged != extended else p: p for p in paths}
         updated = touched.intersection(actual) if merged else set()
         blobs = change.repo.blobs(change.base, [path for path in actual if path not in updated])
@@ -1306,22 +1347,30 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
             # merged Web registry: a PR cannot invent a hidden default for itself.
             base_registry = read([parity.WEB]).get(parity.WEB, "")
             merged_registry = merged([parity.WEB]).get(parity.WEB, base_registry)
-            tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.CATALOG])
-            catalog_paths = {p for p in tree.decode("utf-8", "surrogateescape").split("\0")
-                             if parity.catalog_source(p)}
-            # A feature PR adds its own region to an existing catalog file; include
-            # touched catalog sources so the merged tree carries the new entry.
-            catalog_paths |= {p for p in change.touched if parity.catalog_source(p)}
-            go_base = change.repo.blobs(change.base, sorted(catalog_paths))
-            go_merged = merged(sorted(catalog_paths))
+            gen_merged = merged([parity.CATALOG_GEN]).get(parity.CATALOG_GEN)
+            gen_base = read([parity.CATALOG_GEN]).get(parity.CATALOG_GEN)
+            gen_data = gen_merged if parity.CATALOG_GEN in change.touched else (gen_merged or gen_base)
             go_sources = {}
-            for path in catalog_paths:
-                data = go_merged.get(path) or go_base.get(path)
-                if data is None:
-                    continue
-                if isinstance(data, bytes):
-                    data = data.decode("utf-8", "replace")
-                go_sources[path] = source_without_comments(data)
+            if gen_data is not None:
+                if isinstance(gen_data, bytes):
+                    gen_data = gen_data.decode("utf-8", "replace")
+                go_sources[parity.CATALOG_GEN] = gen_data
+            else:
+                tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.CATALOG])
+                catalog_paths = {p for p in tree.decode("utf-8", "surrogateescape").split("\0")
+                                 if parity.catalog_source(p)}
+                # A feature PR adds its own region to an existing catalog file; include
+                # touched catalog sources so the merged tree carries the new entry.
+                catalog_paths |= {p for p in change.touched if parity.catalog_source(p)}
+                go_base = change.repo.blobs(change.base, sorted(catalog_paths))
+                go_merged = merged(sorted(catalog_paths))
+                for path in catalog_paths:
+                    data = go_merged.get(path) if path in change.touched else (go_merged.get(path) or go_base.get(path))
+                    if data is None:
+                        continue
+                    if isinstance(data, bytes):
+                        data = data.decode("utf-8", "replace")
+                    go_sources[path] = source_without_comments(data)
             # The hidden-by-default policy is enforced independently by the parity
             # snapshot/policy check that runs before this guard; here we only read
             # the effective Go defaults to corroborate the typed binding.

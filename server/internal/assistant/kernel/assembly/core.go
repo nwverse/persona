@@ -139,3 +139,17 @@ func (h memoryMergeHost) SpaceCwd(ctx context.Context, d assistantwire.Device, s
 func (h memoryMergeHost) TellMerged(ctx context.Context, n assistantwire.Notification) {
 	h.Push(platform.WithCardSource(ctx, platform.CardSourceMemoryMerge), n)
 }
+
+type portCheck struct {
+	name string
+	ok   bool
+}
+
+// requirePorts fails fast at construction time when any required platform or collaborator port is omitted.
+func requirePorts(ctor string, checks ...portCheck) {
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly." + ctor + ": missing required port " + check.name)
+		}
+	}
+}

@@ -31,6 +31,7 @@ type viewInput struct {
 	LastCheck              time.Time
 	NewestImage            string
 	Process                ProcessView
+	FrontWait              *FrontWaitView
 	Layers                 func() *assistantwire.RedactedUpdateLayers
 
 	DevelopmentProgress *update.DevelopmentProgress
@@ -69,8 +70,9 @@ func BuildStatusView(in ViewInput) StatusView {
 		State: in.State, Progress: in.Progress, Busy: in.Busy, Error: in.Error,
 		Auto:       in.Settings.auto() && selfUpdates,
 		AutoNotice: selfUpdates && !in.Settings.AutoNoticeSeen, HideUpdateNotice: in.Settings.HideUpdateNotice, Confirmed: in.Confirmed,
-		AutoUpdateNodes: in.NodesEnabled, UpdateURL: source.URL, UpdateFrom: source.From, UpdateProxy: ProxyShown(source.Proxy),
-		Process: in.Process}
+		CheckIntervalMinutes: in.Settings.CheckIntervalMinutes,
+		AutoUpdateNodes:      in.NodesEnabled, UpdateURL: source.URL, UpdateFrom: source.From, UpdateProxy: ProxyShown(source.Proxy),
+		Process: in.Process, FrontProcessWait: in.FrontWait}
 	if p := in.DevelopmentProgress; p != nil && p.Phase == in.State {
 		progress := *p
 		progress.ElapsedSeconds = max(progress.ElapsedSeconds, int64(time.Since(in.DevelopmentStarted)/time.Second))
@@ -80,6 +82,7 @@ func BuildStatusView(in ViewInput) StatusView {
 	v.Layers = in.Layers()
 	v.Backup = in.Settings.DevelopmentBackup
 	dv := &DevelopmentView{Configured: in.DevelopmentAvailable(), Branch: "main", CurrentCommit: in.Build.Commit,
+		CurrentCommitAt:  PublicUpdateTimestamp(in.Build.CommitTime),
 		CurrentUpdatedAt: CurrentUpdatedAt(in.Settings.History, in.Version, in.Build.Number)}
 	if !dv.Configured {
 		dv.Why = in.DevelopmentWhy()
@@ -124,7 +127,8 @@ func BuildStatusView(in ViewInput) StatusView {
 	if r := in.Release; r != nil {
 		v.Latest = &LatestView{Version: r.Manifest.Version, Build: r.Manifest.Build,
 			Notes: installupgrade.ProjectReleaseNotesForHub(r.Manifest.Notes, in.Version, in.UpgradeBridge != nil),
-			Newer: in.Build.Newer(r.Manifest.Build), Bad: slices.Contains(in.Settings.Bad, r.Manifest.Build)}
+			Newer: in.Build.Newer(r.Manifest.Build), Bad: slices.Contains(in.Settings.Bad, r.Manifest.Build),
+			BuiltinExtensions: r.Manifest.BuiltinExtensions}
 		if r.Development != nil {
 			v.Latest.Commit, v.Latest.Branch = r.Development.Commit, r.Development.Branch
 			v.Latest.UpdatedAt = r.Development.UpdatedAt
@@ -181,6 +185,9 @@ func BuildStatusView(in ViewInput) StatusView {
 }
 
 func (s settings) auto() bool { return s.Auto == nil || *s.Auto }
+
+// AutoEnabled reports whether automatic updates are on; an unset choice defaults to on.
+func (s Settings) AutoEnabled() bool { return s.auto() }
 
 // DockerImage is the image this Docker hub runs: the compose file's PERSONA_IMAGE, else the one it was built as.
 func DockerImage(buildImage string) (update.Image, error) {

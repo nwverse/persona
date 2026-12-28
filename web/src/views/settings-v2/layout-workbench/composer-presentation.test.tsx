@@ -46,7 +46,6 @@ import {
   buildEntryVariantOps,
   buildResetEntryOps,
   buildResetRegionOps,
-  buildScopeResetPlan,
   entryChoicesAt,
   resolveWorkbenchRegion,
 } from "../interface-layout-model";
@@ -72,7 +71,7 @@ const SIX_CONTROLS: readonly {
   variants: readonly string[];
 }[] = [
   { id: "core/composer.context-meter", slot: "bottom-bar", variants: ["bar", "ring", "percent"] },
-  { id: "core/composer.model", slot: "in-composer", variants: ["full", "compact"] },
+  { id: "core/composer.model", slot: "in-composer", variants: ["full", "model", "compact"] },
   { id: "core/composer.status-quota", slot: "bottom-bar", variants: ["summary", "percent"] },
   { id: "core/composer.status-workspace", slot: "bottom-bar", variants: ["workspace-branch", "branch", "compact"] },
   { id: "core/composer.status-source", slot: "bottom-bar", variants: ["label", "icon"] },
@@ -176,6 +175,20 @@ function makeUnifiedSnapshot(opts?: {
       { scope: REGULAR_SCOPE, region_id: ACTIONS_REGION, entries: effectiveEntries },
       { scope: COMPACT_SCOPE, region_id: ACTIONS_REGION, entries: effectiveEntries },
     ],
+  };
+}
+
+/** A hub from before the templates: it releases the context meter as a bar in the status bar. */
+function releasingMeterBelow(snapshot: client.PublicPlacements): client.PublicPlacements {
+  return {
+    ...snapshot,
+    resolved: [{
+      scope: REGULAR_SCOPE, region_id: ACTIONS_REGION, count_rule: "overflow",
+      entries: [{
+        id: uIPlacementID("core/composer.context-meter"), visibility: "pinned", source: "released",
+        slot: uIPlacementSlotID("bottom-bar"), variant: uIPlacementEntryVariantID("bar"),
+      }],
+    }],
   };
 }
 
@@ -283,7 +296,7 @@ describe("Phase 11-6: Composer slot & entry variant model helpers", () => {
     ]);
 
     // 2. Unadopted ContextMeter -> ring variant: adopts ONLY context-meter binding + set_entry_variant(ring).
-    const ringOps = buildEntryVariantOps(snap, ACTIONS_REGION, meter, "ring");
+    const ringOps = buildEntryVariantOps(snap, ACTIONS_REGION, meter, "ring", REGULAR_SCOPE);
     expect(ringOps).toEqual([
       {
         op: "adopt_recommendation",
@@ -398,21 +411,6 @@ describe("Phase 11-6: Composer slot & entry variant model helpers", () => {
       { op: "clear_override", target: { region_id: ACTIONS_REGION, id: "core/composer.status-workspace" }, leaf: "slot" },
       { op: "clear_override", target: { region_id: ACTIONS_REGION, id: "core/composer.status-workspace" }, leaf: "entry_variant" },
     ]);
-
-    // Restore All plan using resolved regions includes merged status-workspace overrides.
-    const plan = buildScopeResetPlan({
-      regions: WORKBENCH_REGIONS.map((r) => resolveWorkbenchRegion(r, snap, REGULAR_SCOPE, "regular").region),
-      publicSnapshot: snap,
-      canWritePublic: true,
-      privateSnapshot: undefined,
-      canWritePrivate: false,
-      privateItemIds: [],
-      scope: REGULAR_SCOPE,
-      sidebarCustomized: false,
-      overviewCustomized: false,
-    });
-    expect(plan.publicRegionCount).toBe(1);
-    expect(plan.publicOps).toEqual(regionReset);
   });
 });
 
@@ -444,7 +442,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
   });
 
   it("unifies Composer & Status Bar, updates ChatScene immediately on 4-destination & all 6 variant switches, and resets cleanly", async () => {
-    let currentSnap = makeUnifiedSnapshot({
+    let currentSnap = releasingMeterBelow(makeUnifiedSnapshot({
       adoptedIds: [
         "core/composer.open-attachments",
         "core/composer.model",
@@ -453,7 +451,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
         "core/composer.status-workspace",
         "core/composer.status-quota",
       ],
-    });
+    }));
     const usePublic = vi.spyOn(client, "usePublicUIPlacements").mockImplementation(() => currentSnap);
     const patchSpy = vi.spyOn(client, "patchPublicUIPlacements").mockImplementation(async ({ operations }) => {
       currentSnap = {
@@ -566,8 +564,9 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
         ?.getAttribute("data-context-variant"),
     ).toBe("bar");
 
-    // 6. Verify all 5 other controls expose exact server variants in RegionEditorBody and update preview live.
+    // 6. Verify all 5 other controls stay compact until selected, then expose exact server variants inline and update preview live.
     const variantChecks: readonly [string, string][] = [
+      ["core/composer.model", "model"],
       ["core/composer.model", "compact"],
       ["core/composer.status-quota", "percent"],
       ["core/composer.status-workspace", "branch"],
@@ -575,7 +574,16 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
       ["core/composer.permission-mode", "compact"],
     ];
     for (const [entryId, nextVariant] of variantChecks) {
-      const btn = composerCard.querySelector<HTMLButtonElement>(`[data-entry-variant-btn="${entryId}:${nextVariant}"]`);
+      let btn = composerCard.querySelector<HTMLButtonElement>(`[data-entry-variant-btn="${entryId}:${nextVariant}"]`);
+      if (!btn) {
+        const toggle = composerCard.querySelector<HTMLButtonElement>(`[data-deck-row-toggle="${entryId}"]`);
+        expect(toggle).not.toBeNull();
+        await act(async () => {
+          toggle!.click();
+        });
+        await flush(2);
+        btn = composerCard.querySelector<HTMLButtonElement>(`[data-entry-variant-btn="${entryId}:${nextVariant}"]`);
+      }
       expect(btn).not.toBeNull();
       await act(async () => {
         btn!.click();
@@ -589,9 +597,9 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
   }, 15_000);
 
   it("reverts optimistic preview and shows a clear error banner when PATCH fails", async () => {
-    const authoritative = makeUnifiedSnapshot({
+    const authoritative = releasingMeterBelow(makeUnifiedSnapshot({
       adoptedIds: ["core/composer.context-meter", "core/composer.model"],
-    });
+    }));
     vi.spyOn(client, "usePublicUIPlacements").mockReturnValue(authoritative);
 
     let rejectPatch!: (err: unknown) => void;
@@ -642,11 +650,12 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     expect(banner).not.toBeNull();
     expect(banner?.textContent).toContain("Could not save your layout change");
 
-    // Buttons are NOT stuck disabled after failure.
-    const destBtn = host.querySelector<HTMLButtonElement>(
-      '[data-dest-btn="core/composer.context-meter:in-composer"]',
+    // Destination selector is NOT stuck disabled after failure.
+    const destSelect = host.querySelector<HTMLSelectElement>(
+      '[data-dest-select="core/composer.context-meter"]',
     )!;
-    expect(destBtn.disabled).toBe(false);
+    expect(destSelect).not.toBeNull();
+    expect(destSelect.disabled).toBe(false);
   });
 
   it("degrades smoothly on legacy V1 Hub without ui_placements_entry_presentation_v1 (keeps dual regions, zero slot/variant controls)", async () => {
@@ -667,6 +676,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
 
     // Zero destination or entry-variant controls anywhere in Feed.
     expect(host.querySelector("[data-dest-btn]")).toBeNull();
+    expect(host.querySelector("[data-dest-select]")).toBeNull();
     expect(host.querySelector("[data-entry-variant-btn]")).toBeNull();
 
     // Clicking ContextMeter opens classic 36px FloatBar without rich destination/variant buttons.

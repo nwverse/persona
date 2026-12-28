@@ -75,21 +75,37 @@ func (s *IMAP) ListMessages(ctx context.Context, opts ListOptions) (*ListResult,
 
 	var all []MailSummary
 	hasMore, headersOnly := false, false
+	hasErr := false
 	for _, r := range results {
 		if r.err != nil {
-			// Never expose an incomplete merged page as a success, including to older clients which do not
-			// understand partial-result metadata. Upstream error text can contain account or credential data.
-			return nil, ErrIncompleteSearch
+			hasErr = true
+			if errors.Is(r.err, context.DeadlineExceeded) {
+				if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+					return nil, context.DeadlineExceeded
+				}
+			}
+			continue
 		}
 		all = append(all, r.res.Messages...)
 		hasMore = hasMore || r.res.HasMore
 		headersOnly = headersOnly || r.res.HeadersOnly
 	}
+	if hasErr {
+		// Never expose an incomplete merged page as a success, including to older clients which do not
+		// understand partial-result metadata. Upstream error text can contain account or credential data.
+		return nil, ErrIncompleteSearch
+	}
 	sort.SliceStable(all, func(i, j int) bool {
 		if all[i].Date != all[j].Date {
 			return all[i].Date > all[j].Date // RFC3339 sorts lexicographically
 		}
-		return all[i].UID > all[j].UID
+		if all[i].UID != all[j].UID {
+			return all[i].UID > all[j].UID
+		}
+		if all[i].AccountID != all[j].AccountID {
+			return all[i].AccountID < all[j].AccountID
+		}
+		return all[i].Mailbox < all[j].Mailbox
 	})
 	if len(all) > limit {
 		all = all[:limit]
@@ -105,7 +121,7 @@ type uidSearch struct {
 	// scannedTo is set when a local search stopped before the oldest message: it is the lowest UID looked at, and
 	// the messages below it have not been looked at yet.
 	scannedTo imap.UID
-	// headersOnly: the server found nothing, so the headers were matched here (searchLocally).
+	// headersOnly: the headers were matched here (searchLocally).
 	headersOnly bool
 }
 
@@ -119,10 +135,20 @@ func (s *IMAP) searchUIDs(ctx context.Context, c *imapclient.Client, a *MailAcco
 	if query != "" && a.Provider == ProviderGmail {
 		// Gmail query syntax needs X-GM-RAW, which the IMAP client library
 		// cannot express; use a short-lived raw connection.
-		if uids, err := s.GmailSearch(ctx, a, mailbox, query, beforeUID); err == nil {
+		uids, err := s.GmailSearch(ctx, a, mailbox, query, beforeUID)
+		if err == nil {
 			return uidSearch{uids: uids}, nil
 		}
+		if abortErr := searchAbortError(ctx, err); abortErr != nil {
+			return uidSearch{}, abortErr
+		}
 		s.host.Logf("mail: X-GM-RAW search failed, falling back to TEXT search")
+	}
+	// QQ Mail may stall on non-ASCII TEXT or return every UID for ASCII.
+	// Check the actual server, since account domains can override the preset.
+	host := strings.TrimSuffix(strings.TrimSpace(a.IMAPHost), ".")
+	if query != "" && a.Provider != ProviderGmail && strings.EqualFold(host, qqPreset().IMAPHost) {
+		return s.searchLocally(c, beforeUID, query, want, started)
 	}
 	criteria := belowUID(beforeUID)
 	if query != "" {
@@ -148,6 +174,23 @@ func (s *IMAP) searchUIDs(ctx context.Context, c *imapclient.Client, a *MailAcco
 	uids := data.AllUIDs()
 	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
 	return uidSearch{uids: uids}, nil
+}
+
+// searchAbortError returns the context error when a Gmail search error must not
+// fall back to TEXT search: the context has ended, its deadline has already been
+// reached before ctx.Err() ran, or the search returned a context cancellation or
+// deadline error.
+func searchAbortError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		return context.DeadlineExceeded
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
 }
 
 // belowUID selects the messages with a UID lower than beforeUID (all of them for 0).
@@ -282,7 +325,15 @@ func (s *IMAP) listOne(ctx context.Context, a *MailAccount, mailbox string, limi
 			return FailedAt("select "+mailbox, err)
 		}
 		if res == nil || res.UIDValidity != sel.UIDValidity {
-			found, err := s.searchUIDs(ctx, c, a, mailbox, beforeUID, query, limit+1, started)
+			searchCtx := ctx
+			var cancelSearch context.CancelFunc
+			if d, ok := ctx.Deadline(); !ok || deadline.Before(d) {
+				searchCtx, cancelSearch = context.WithDeadline(ctx, deadline)
+			}
+			found, err := s.searchUIDs(searchCtx, c, a, mailbox, beforeUID, query, limit+1, started)
+			if cancelSearch != nil {
+				cancelSearch()
+			}
 			if err != nil {
 				return FailedAt("search", err)
 			}

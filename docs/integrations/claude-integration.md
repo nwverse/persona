@@ -464,7 +464,7 @@ usage record is bypassed — the MCP server unpacks the envelope and runs the or
 `mcp.call` chain under its real name.
 
 - **The card shows the real action.** The node hook unpacks the meta-call before building the card
-  (`node/hooks.go`, shared pure mapping in `server/internal/compat/mcp.go`): the card title, summary and risk
+  (`node/hook_permission.go`, shared pure mapping in `server/internal/compat/mcp.go`): the card title, summary and risk
   classification use the inner tool name and arguments (for example `mail_send` with its recipients), and the same
   canonical name drives tool-view correlation, runtime permission cards and the Codex live-tool status row. A
   malformed envelope or empty inner name falls back to the meta name instead of guessing.
@@ -766,7 +766,7 @@ engine: the same pick, the same message that carries it out, the same time bound
   does not keep the handoff for the next message. The late-Codex watcher belongs to its connection's Node: a resident
   node that reconnects within those five minutes loses the late join, and the conversation is two rows. A hidden
   earlier Codex thread still takes a message sent to its id directly (the web opens the conversation's row instead).
-  While the watcher looks, its pane counts as a Codex starting (`codexStarting`: a node self-update waits) and it
+  While the watcher looks, its pane counts as a Codex starting (`PaneBook.MarkStarting`: a node self-update waits) and it
   answers Codex's trust and update screens there, for up to five minutes.
 
 ## Live status and model retries (#887)
@@ -1113,7 +1113,7 @@ It also lists the transcript every unarchived session of the index runs, however
 
 ### Unread when a turn ends unseen (#6477)
 
-A desktop app session's finished turn is Unread on the phone, and its finished push follows the hub's usual rules, as for a Codex App chat or a Claude in Tern (`node/claudedesktop_unread.go`).
+A desktop app session's finished turn is Unread on the phone, and its finished push follows the hub's usual rules, as for a Codex App chat or a Claude in Tern (`node/agentexec/claude/desktop/seen.go`).
 Before, its status file's `idle` was listed `idle`, which the hub takes as seen: no Unread, no push.
 
 - **What the app keeps:** no read state on disk. Its index records when it last brought a session into view (`lastFocusedAt`) and when a turn of it last began or ended (`lastTurnEdgeAt`).
@@ -1257,6 +1257,14 @@ Test results:
   Node therefore follows the pane after every allow it hands a hook; a dialog still there lists the Agent as blocked and the phone gets the
   dialog itself as a screen card (`docs/protocol/agent-states.md`, "An allow Claude did not take"). The screen card's `rev` leaves the
   countdown out (#571), so the answer holds while it ticks.
+- **Ordinary `PermissionRequest` allows must omit unmodified `updatedInput`** (#43204, measured on 2.1.353 with isolated `CLAUDE_CONFIG_DIR`):
+  when a `PermissionRequest` hook returns `decision: {behavior: "allow", updatedInput: <same tool_input>}`, Claude Code treats the call as a
+  rewritten input and re-runs `safetyCheck` / `circuitBreaker: "dangerousRemoval"` (for example zsh `${(f)x}` expansion or `false && rm -rf <workspace>`),
+  immediately rejecting the already-approved call (`is_error: true`, `toolDenialKind: "permission-rule"`). Returning plain `{behavior: "allow"}`
+  (plus `updatedPermissions` when Always Allow is chosen) lets Claude Code accept the hook decision directly for both safety checks and
+  default-mode built-in / MCP / folded `persona_tool_call` calls. Keep `updatedInput` only where the hook genuinely supplies or rewrites input:
+  `AskUserQuestion` (`updatedInput.answers`), `ExitPlanMode` (`updatedInput` + `setMode`), and edited `PreToolUse` Lark sends. The `#3752`
+  terminal screen-card fallback (`allowwatch.go`) stays in place for dialogs Claude still does not release via hook allow.
 - **ExitPlanMode uses PermissionRequest, not PreToolUse** (PreToolUse matcher does not trigger in bypass mode).
   - Approval: `decision: {behavior: "allow", updatedInput: <original input>, updatedPermissions: [{type: "setMode", mode: "bypassPermissions", destination: "session"}]}`. **Plain `{behavior: "allow"}` does not work; TUI still asks “Would you like to proceed?”**
   - **The mode after the plan (#3784)**: a session started in plan mode records the mode it goes on in once its plan is approved (`plan_then` on `session.start`, kept in the node's session state): what a writable start with no mode of its own would run in (the assistant's default permission mode, else the computer's Claude Code `permissions.defaultMode`, else Ask every step), filled in by the manager for the apps' New Agent, `task_plan`, `agent_start` and dispatched tasks. The plan interaction carries the recorded mode as `plan_then`; the card shows that one following mode, and the manager and node both prefer it over a mode sent by an older client, so the answer's history and Claude's `setMode` agree (Allow All when none was recorded and the answer names no mode, as before). The terminal's own dialog may decide the plan while the card still waits, so the node watches the footer from the moment the card is raised until the card is answered, for at most 10 minutes (a plan approved there with "manually approve" is followed at once by a permission dialog that hides the footer until it is answered): once the footer shows a mode other than plan, the plan was approved there, and the node presses the session over to the recorded mode when the dialog picked another (`server/internal/node/planthen.go`). A plan sent back stays in plan mode and is left alone. When the recorded mode is Allow All the session is started with `--allow-dangerously-skip-permissions` beside `--permission-mode plan`, so that mode is in its shift+tab cycle: the hook's `setMode`, the correction above and a later `…/modes` call can all reach it. The same watch runs for every plan card, with or without a recorded mode: the plan dialog hides the footer, so once the footer is back the terminal decided the plan (approved or sent back) and the card that still waited is withdrawn as `dismissed` (decided on the computer), where a hook that merely went away is `cancelled`. So a plan's history says where it was decided: `resolved` with the user's answer on a card, `dismissed` with `answered_by: "terminal"` when the terminal decided it (approved or sent back), and `answered_by: "assistant"` when a supervising conversation answered.
@@ -1570,30 +1578,11 @@ After a turn, Claude Code may draw a dim (SGR 2) next-message suggestion in an e
 - Node (`node/suggestion.go`): on Claude working / blocked → idle / done, read visible screen at 0 / 2 / 5 / 10 seconds (2.1.312 suggestions usually appear within seconds). Stop once found, store `proto.Session.Suggestion`; stop if draft exists. Clear on working again or Persona send / key input. No extra high-frequency screen reads.
 - Short replies such as “ok” may lack suggestions; replies outlining next steps usually have one (tested “add all three to the README”).
 
-## Expired prompt cache (#18249)
+## Expired prompt cache (#18249, UI removed in #41029)
 
-Claude Code's prompt cache lasts five minutes or an hour after the request that last read or wrote it. An Agent idle
-longer than that writes its whole context to the cache again with the next message: at the built-in catalog's prices
-a cache write is 1.25 times (five minutes) or twice (an hour) the input price, a cache hit a twentieth to a tenth of
-it, so a one-line follow-up into a large idle session costs many times a normal turn.
+The client composer notice originally introduced in #18249 has been removed from all clients (Web, Apple iOS/macOS, and HarmonyOS; Android never shipped it) in #41029.
 
-- Node (`transcript.Meta.ContextAt` / `CacheTTL`, `node/contextwindow.go`): the latest main-thread reply's time and the
-  lifetime the latest reply that wrote to the cache reports in `message.usage.cache_creation` (any
-  `ephemeral_1h_input_tokens`: an hour; a split with none: five minutes; no split, as through some gateways:
-  `unreported`, taken as an hour). With a context of at least 100,000 tokens the session carries `prompt_cache`
-  (`docs/protocol/protocol.md`, `schema/wire/prompt-cache.schema.json`). Claude Code writes the hour only for
-  subscribers or with `ENABLE_PROMPT_CACHING_1H` (#13879); an API key or a gateway gets five minutes.
-- Clients (`web/src/views/chat/PromptCacheNotice.tsx`, `apple/Persona/Views/Chat/PromptCacheNote.swift`): in an Agent's
-  chat, never the assistant's conversations (their cache keepalive refreshes the main and lead conversations, #12786),
-  once `expires_at` has passed and the Agent is not working: one line over the composer that says how long it idled,
-  about how many tokens the next message rewrites and, when the catalog prices the model, about how much more it costs
-  (the rewrite at the lifetime's write price minus the same tokens read; an unreported lifetime at the cheaper
-  five-minute price). Nothing blocks sending. Continue in a new chat (`POST …/continue-in-new-chat`, no model call) is
-  the cheapest way on; Compact first sends `/compact`, which reads the whole context once too and pays off over a long
-  continuation; × hides the line on that device until a later reply's cache expires. `spec/fixtures/prompt-cache` pins
-  the expiry and the estimate for both clients. It replaces the context restart notice while it shows.
-- Later runtimes: a node that reads another agent's cache lifetime (Codex's `cached_input_tokens` and its own expiry)
-  fills the same `prompt_cache`; the clients need no change.
+- Node (`transcript.Meta.ContextAt` / `CacheTTL`, `node/contextwindow.go`) and Hub (`Session.prompt_cache`, `schema/wire/prompt-cache.schema.json`) retain `prompt_cache` emission and pass-through solely as a deprecated rolling-upgrade compatibility field for older supported clients until those clients are retired (`docs/protocol/protocol.md`).
 
 ## Refusal fallback notices and unavailable models (#2203)
 

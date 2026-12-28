@@ -1,6 +1,7 @@
 // Manager-scoped optimistic mutations load only when needed. Keep the menu imports compatible.
 import { api, credentialOwner, enc, getToken, onCredentialChange } from "./api";
-import { conversationPinsSupported } from "./assistant-conversation-pins";
+import { conversationPinsOrthogonal, conversationPinsSupported } from "./assistant-conversation-pins";
+import { refreshDirectionTree } from "./direction-tree";
 import { currentHeaders, onDefaultManager, onManagerChoice, ownerHeaders, sameManager, shownManager } from "./manager-choice";
 import { getState, patchAssistant, refreshAssistant } from "./store";
 import type { AssistantInfo, ConversationPin, ConversationPinReceipt, EndAndPinReceipt, Session } from "./types";
@@ -98,8 +99,10 @@ function optimisticPinList(
 }
 
 /**
- * Pins or unpins an ordinary Persona conversation with immediate optimistic feedback,
- * rollback on error, and authoritative Manager reconciliation. Never writes `conversation_order`.
+ * Pins or unpins a Persona conversation with immediate optimistic feedback, rollback on error,
+ * and authoritative Manager reconciliation. Pinning atomically adds to both `pinned_conversations`
+ * and `leaders`; unpinning atomically drops both without handing active tasks back to main (#44826).
+ * Never writes `conversation_order`.
  */
 export async function setConversationPinned(s: Session, pin: boolean): Promise<ConversationPinReceipt> {
   const st = getState();
@@ -114,10 +117,22 @@ export async function setConversationPinned(s: Session, pin: boolean): Promise<C
   pendingByTarget.set(targetKey, seq);
 
   const beforePins = assistant?.pinned_conversations;
+  const beforeLeaders = assistant?.leaders;
+  const orthogonal = conversationPinsOrthogonal(assistant);
+  const wasLeader = Boolean(beforeLeaders?.includes(s.session_id));
   const nextPins = optimisticPinList(beforePins, s, pin);
-  const patched = Boolean(assistant) && !samePins(beforePins, nextPins);
-  if (patched) {
-    patchAssistant({ pinned_conversations: nextPins });
+  const nextLeaders = pin && orthogonal
+    ? (wasLeader ? beforeLeaders : [...(beforeLeaders ?? []), s.session_id])
+    : !pin && wasLeader
+      ? (beforeLeaders ?? []).filter((id) => id !== s.session_id)
+      : beforeLeaders;
+  const pinsPatched = Boolean(assistant) && !samePins(beforePins, nextPins);
+  const leadersPatched = Boolean(assistant) && !sameStrings(beforeLeaders, nextLeaders);
+  if (pinsPatched || leadersPatched) {
+    patchAssistant({
+      ...(pinsPatched ? { pinned_conversations: nextPins } : {}),
+      ...(leadersPatched ? { leaders: nextLeaders } : {}),
+    });
   }
 
   try {
@@ -131,9 +146,24 @@ export async function setConversationPinned(s: Session, pin: boolean): Promise<C
     if (isScopeCurrent(scope) && pendingByTarget.get(targetKey) === seq) {
       const cur = getState().assistant;
       if (cur) {
-        const reconciled = optimisticPinList(cur.pinned_conversations, s, receipt.pinned);
-        if (!samePins(cur.pinned_conversations, reconciled)) {
-          patchAssistant({ pinned_conversations: reconciled });
+        const reconciledPins = optimisticPinList(cur.pinned_conversations, s, receipt.pinned);
+        const shouldEnd = !pin && (receipt.ended === true || (receipt.ended === undefined && wasLeader));
+        const shouldPromote = pin && conversationPinsOrthogonal(cur) && receipt.pinned;
+        const reconciledLeaders = shouldPromote
+          ? (cur.leaders?.includes(s.session_id) ? cur.leaders : [...(cur.leaders ?? []), s.session_id])
+          : shouldEnd
+            ? (cur.leaders ?? []).filter((id) => id !== s.session_id)
+            : !pin && receipt.ended === false && leadersPatched && beforeLeaders && sameStrings(cur.leaders, nextLeaders)
+              ? beforeLeaders
+              : cur.leaders;
+        const patch: Partial<AssistantInfo> = {};
+        if (!samePins(cur.pinned_conversations, reconciledPins)) patch.pinned_conversations = reconciledPins;
+        if (!sameStrings(cur.leaders, reconciledLeaders)) patch.leaders = reconciledLeaders;
+        if (Object.keys(patch).length > 0) {
+          patchAssistant(patch);
+        }
+        if (shouldEnd || (shouldPromote && !wasLeader)) {
+          void refreshDirectionTree({ force: true }).catch(() => {});
         }
       }
     }
@@ -141,10 +171,22 @@ export async function setConversationPinned(s: Session, pin: boolean): Promise<C
   } catch (error) {
     if (isScopeCurrent(scope) && pendingByTarget.get(targetKey) === seq) {
       const cur = getState().assistant;
-      if (patched && cur && samePins(cur.pinned_conversations, nextPins)) {
-        patchAssistant({ pinned_conversations: beforePins });
+      if (cur) {
+        const rollback: Partial<AssistantInfo> = {};
+        if (pinsPatched && samePins(cur.pinned_conversations, nextPins)) {
+          rollback.pinned_conversations = beforePins;
+        }
+        if (leadersPatched && sameStrings(cur.leaders, nextLeaders)) {
+          rollback.leaders = beforeLeaders;
+        }
+        if (Object.keys(rollback).length > 0) {
+          patchAssistant(rollback);
+        }
       }
       await refreshAssistant().catch(() => {});
+      if (leadersPatched) {
+        void refreshDirectionTree({ force: true }).catch(() => {});
+      }
     }
     throw error;
   } finally {

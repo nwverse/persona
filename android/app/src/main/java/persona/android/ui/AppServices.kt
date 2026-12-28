@@ -79,6 +79,8 @@ class ShellSession(
     val assistantManagement: AssistantManagement? = null,
     /** Selected hub group review & second-opinion API; null in demo mode. */
     val review: ReviewApi? = null,
+    /** Dictation the selected hub transcribes; null in demo mode. */
+    val dictation: persona.core.contracts.api.HubDictation? = null,
     /** Scoped Tasks Kernel clients; null in demo mode. */
     val coreTasksApi: CoreTasksApi? = null,
     val personalTodosApi: PersonalTodosApi? = null,
@@ -273,7 +275,7 @@ class AppServices @Inject constructor(
                     computers = computers, listAdapter = app.agentListAdapter, knowledgeNamespace = stack.namespace,
                     savedPromptsConnection = socket, hostAbilities = shell.hostAbilities, sidebarNavigation = stack.sidebarNavigation,
                     countsViews = stack.countsViews, assistantManagement = stack.bindings.assistantManagement,
-                    review = stack.bindings.review, coreTasksApi = stack.coreTasksApi,
+                    review = stack.bindings.review, dictation = stack.bindings.dictation, coreTasksApi = stack.coreTasksApi,
                     personalTodosApi = stack.personalTodosApi, assistantModulesApi = stack.assistantModulesApi,
                     capabilitiesCatalogApi = stack.capabilitiesCatalogApi,
                     integrationsProjectionApi = stack.integrationsProjectionApi, panes = shell.panes,
@@ -462,6 +464,9 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
         routed { delegate }.editProjectLesson(projectId, lessonId, text)
     override suspend fun deleteProjectLesson(projectId: String, lessonId: String) =
         routed { delegate }.deleteProjectLesson(projectId, lessonId)
+    override suspend fun projectMemory(projectId: String) = routed { delegate }.projectMemory(projectId)
+    override suspend fun retireProjectMemory(projectId: String, recordId: String, reason: String) =
+        routed { delegate }.retireProjectMemory(projectId, recordId, reason)
     override suspend fun makeMinutes(id: String) = routed { delegate }.makeMinutes(id)
     override suspend fun addMinutesTodos(id: String, version: Int, actions: List<String>) =
         routed { delegate }.addMinutesTodos(id, version, actions)
@@ -484,6 +489,23 @@ internal class OnlyWithRoute(private val delegate: KnowledgeRepository, private 
     override suspend fun joinLarkMeeting(request: LarkMeetingJoinRequest) = routed { delegate }.joinLarkMeeting(request)
     override suspend fun larkMeetingJoinStatus(recordingId: LarkJoinRecordingID) = routed { delegate }.larkMeetingJoinStatus(recordingId)
     override suspend fun configureFeishuMeetingPermissions() = routed { delegate }.configureFeishuMeetingPermissions()
+    override suspend fun meetingsUpcoming(days: Int, from: String?) =
+        routed { delegate }.meetingsUpcoming(days, from)
+    override suspend fun meetingsCalendarGrant(provider: MeetingProviderID) =
+        routed { delegate }.meetingsCalendarGrant(provider)
+    override suspend fun meetingsJoin(request: MeetingJoinRequest) =
+        routed { delegate }.meetingsJoin(request)
+    override suspend fun meetingsJoinStatus(id: MeetingJoinID) =
+        routed { delegate }.meetingsJoinStatus(id)
+    override suspend fun meetingsCancelJoin(id: MeetingJoinID) =
+        routed { delegate }.meetingsCancelJoin(id)
+    override suspend fun meetingsBookings() = routed { delegate }.meetingsBookings()
+    override suspend fun meetingsBook(request: MeetingBookingRequest) =
+        routed { delegate }.meetingsBook(request)
+    override suspend fun meetingsSkipBooking(id: MeetingBookingID, eventId: MeetingEventID?) =
+        routed { delegate }.meetingsSkipBooking(id, eventId)
+    override suspend fun meetingsCancelBooking(id: MeetingBookingID, repeat: MeetingBookingRepeat) =
+        routed { delegate }.meetingsCancelBooking(id, repeat)
 }
 
 @Module

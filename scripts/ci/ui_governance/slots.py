@@ -89,6 +89,12 @@ def migrations(records, paths):
 RETIREMENT_FIELDS = {"path", "slots", "reason", "issue"}
 RETIREMENT_KEY_FIELDS = ("client", "surface", "adapter", "role", "symbol")
 _ISSUE_REF = re.compile(r"(?:#\d+|/issues/\d+)")
+# The Web conversation-header graph stores caller/child path lists as 7-tuples
+# (client, surface, adapter, role, field, "[]", path) rather than (client, surface, adapter, path, role, symbol).
+WEB_HEADER_PATH_LIST_KEYS = {
+    ("web", "conversation-header", "react", "builders", "callers"),
+    ("web", "conversation-header", "react", "bindings", "children"),
+}
 
 
 def retirement_records(records):
@@ -130,7 +136,10 @@ def retirement_records(records):
             if values[3] not in ROLES:
                 raise ValueError(f"{PATH}: retirement {old} uses unknown role {values[3]!r}")
             client, surface, adapter, role, symbol = values
-            keys.append((client, surface, adapter, old, role, symbol))
+            if values in WEB_HEADER_PATH_LIST_KEYS:
+                keys.append((client, surface, adapter, role, symbol, "[]", old))
+            else:
+                keys.append((client, surface, adapter, old, role, symbol))
         if len(set(keys)) != len(keys):
             raise ValueError(f"{PATH}: duplicate slot key in retirement {old}")
         if old in ledger:
@@ -261,6 +270,27 @@ class Catalog:
         removed = self.entries - candidate.entries
         problems = []
         paths = self.source_paths
+        # Clean up a manifest symbol that is absent from both the trusted base and merged sources.
+        # This cannot authorize deleting a live control in the same change (present in `before`),
+        # nor introducing a new control while dropping its registration (present in `after`).
+        stale = set()
+        for entry in removed:
+            if (len(entry) != 6 or entry[4] not in ROLES or before is None or after is None):
+                continue
+            path, name = entry[3], entry[5]
+            prior, current = before.get(path), after.get(path)
+            if (not isinstance(prior, bytes) or not prior.strip()
+                    or not isinstance(current, bytes) or not current.strip()
+                    or path.endswith(".html")):
+                continue
+            prior_symbols = {part for token in tokens(prior.decode("utf-8", "replace"))
+                             for part in token[0].split(".")}
+            current_symbols = {part for token in tokens(current.decode("utf-8", "replace"))
+                               for part in token[0].split(".")}
+            parts = set(name.split("."))
+            if not (parts <= prior_symbols) and not (parts <= current_symbols):
+                stale.add(entry)
+        removed.difference_update(stale)
         for old, new in candidate.moves_from(self).items():
             prior = (before or {}).get(old)
             source = (after or {}).get(new)

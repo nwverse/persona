@@ -36,6 +36,24 @@ type rulebooksPorts struct {
 
 // NewRulebooks constructs the managed rulebooks component on the root's narrow ports.
 func NewRulebooks(base platform.Base, p RulebooksPorts) *rulebooks.Component {
+	requirePorts("NewRulebooks",
+		portCheck{"Base", base != nil},
+		portCheck{"NodeCall", p.NodeCall != nil},
+		portCheck{"Running", p.Running != nil},
+		portCheck{"StoreInstalled", p.StoreInstalled != nil},
+		portCheck{"SavedRulebooks", p.SavedRulebooks != nil},
+		portCheck{"SavedFactbooks", p.SavedFactbooks != nil},
+		portCheck{"SaveRulebooks", p.SaveRulebooks != nil},
+		portCheck{"SaveFactbooks", p.SaveFactbooks != nil},
+		portCheck{"SettingsChanged", p.SettingsChanged != nil},
+		portCheck{"OwnMachine", p.OwnMachine != nil},
+		portCheck{"MainConversation", p.MainConversation != nil},
+		portCheck{"OwnerReader", p.OwnerReader != nil},
+		portCheck{"IsLeader", p.IsLeader != nil},
+		portCheck{"DirectionProject", p.DirectionProject != nil},
+		portCheck{"EntriesReadAccess", p.EntriesReadAccess != nil},
+		portCheck{"EntriesChanged", p.EntriesChanged != nil},
+	)
 	return rulebooks.New(rulebooksHost{Base: base, rulebooksPorts: p})
 }
 
@@ -125,6 +143,18 @@ type tonecardsPorts struct {
 // NewTonecards constructs the tone cards component on the root's narrow ports; the same adapter answers its Chats
 // port.
 func NewTonecards(p TonecardsPorts) *tonecards.Component {
+	requirePorts("NewTonecards",
+		portCheck{"Store", p.Store != nil},
+		portCheck{"Now", p.Now != nil},
+		portCheck{"Owner", p.Owner != nil},
+		portCheck{"AssistantName", p.AssistantName != nil},
+		portCheck{"Lang", p.Lang != nil},
+		portCheck{"AskOwner", p.AskOwner != nil},
+		portCheck{"Proposal", p.Proposal != nil},
+		portCheck{"Changed", p.Changed != nil},
+		portCheck{"InternalSources", p.InternalSources != nil},
+		portCheck{"OwnerDays", p.OwnerDays != nil},
+	)
 	h := tonecardsHost{tonecardsPorts: p}
 	return tonecards.New(h).SetChats(h)
 }

@@ -85,6 +85,26 @@ private const val RANK_SEEN = 40
 private const val RANK_IDLE_HOST_UNKNOWN = 41
 private const val RANK_IDLE_NOT_RUNNING = 42
 
+/** Shared with the chat's scroll receipt and the saved marks from older Android builds. */
+val Session.agentReadVersion: String get() = "${updatedAt.orEmpty()}|${rev ?: ""}"
+
+/** The phone has already seen this exact reply while the session list still shows the previous view.
+ * Keep a question, independent side chats, and any newer work. The original hub row stays intact. */
+fun Session.withLocalAgentRead(seen: Map<String, String>): Session {
+    if (seen.isEmpty() || runtimeMarkedUnread || (updatedAt.isNullOrBlank() && rev == null)) return this
+    val sent = view
+    if (sent != null && sent.phase != AgentPhase.Done) return this
+    val unread = agentState == AgentState.Unread
+    if (!unread && sent?.reason !is ReasonJustFinished && work?.justFinished != true) return this
+    if (seen[key.path] != agentReadVersion) return this
+    val readView = when (val reason = sent?.reason) {
+        is ReasonUnseen, is ReasonJustFinished -> AgentView(AgentPhase.Idle, ReasonSeen(), rank = RANK_SEEN)
+        is ReasonAsks -> sent.copy(reason = reason.copy(unseen = null), rank = RANK_DONE_ASKS)
+        else -> sent
+    }
+    return copy(state = if (unread) AgentState.Idle.wire else state, view = readView, work = work?.copy(justFinished = false))
+}
+
 private class WaitingRow(val cards: Int, val counted: Boolean, val held: Boolean = false)
 
 private fun waiting(row: WaitingRow): AgentView {
@@ -139,7 +159,7 @@ private fun turnView(s: Session, state: String): AgentView {
     }
 }
 
-private val Session.listed: Boolean get() = !assistant && !hiddenByDirectory
+private val Session.listed: Boolean get() = !assistant && !hiddenByDirectory && !hiddenInAgents
 
 /** The parent this row is folded under on its own computer; a cross-computer parent leaves it a row of its own. */
 private val Session.localParent: String? get() {

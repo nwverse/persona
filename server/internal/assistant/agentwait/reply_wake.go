@@ -92,6 +92,17 @@ func (m ReplyWakeMode) String() string {
 	return m.name
 }
 
+// DefaultPolicy resolves the assistant setting used when a send omits reply_wake.
+// Empty or unknown values fall back to immediate so a corrupt setting never changes
+// the upstream default.
+func DefaultPolicy(raw string) ReplyWakePolicy {
+	mode, known := ParseReplyWakeMode(raw)
+	if !known {
+		mode = ReplyWakeImmediate
+	}
+	return NewReplyWakePolicy(mode)
+}
+
 // IsZero lets encoding/json omit the immediate value on older wire shapes.
 func (m ReplyWakeMode) IsZero() bool { return m.name == "" }
 

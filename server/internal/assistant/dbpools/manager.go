@@ -5,9 +5,6 @@ package dbpools
 
 import (
 	"context"
-	"fmt"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -22,32 +19,20 @@ type managerLimits struct {
 	control    int32
 	lease      int32
 	extension  int32
+	send       int32
 }
 
 // LoadManagerLimits reads and validates the environment overrides for the manager pools.
 func LoadManagerLimits() (managerLimits, error) {
-	limits := managerLimits{foreground: 12, background: 6, control: 2, lease: 1, extension: 4}
-	for _, setting := range []struct {
-		name  string
-		limit *int32
-	}{
-		{"PERSONA_MANAGER_DB_FOREGROUND_CONNS", &limits.foreground},
-		{"PERSONA_MANAGER_DB_BACKGROUND_CONNS", &limits.background},
-		{"PERSONA_MANAGER_DB_CONTROL_CONNS", &limits.control},
-		{"PERSONA_MANAGER_DB_LEASE_CONNS", &limits.lease},
-		{"PERSONA_MANAGER_DB_EXTENSION_CONNS", &limits.extension},
-	} {
-		value := strings.TrimSpace(identity.Getenv(setting.name))
-		if value == "" {
-			continue
-		}
-		size, err := strconv.ParseInt(value, 10, 32)
-		if err != nil || size < 1 {
-			return managerLimits{}, fmt.Errorf("%s must be a positive integer", setting.name)
-		}
-		*setting.limit = int32(size)
+	limits, err := db.ManagerPoolLimitsFromLookup(identity.Getenv)
+	if err != nil {
+		return managerLimits{}, err
 	}
-	return limits, nil
+	return managerLimits{
+		foreground: limits[db.PoolForeground], background: limits[db.PoolBackground],
+		control: limits[db.PoolControl], lease: limits[db.PoolLease],
+		extension: limits[db.PoolExtension], send: limits[db.PoolSend],
+	}, nil
 }
 
 // Options configures the manager connection pools.
@@ -56,6 +41,7 @@ func (limits managerLimits) Options(logf func(string, ...any)) []db.OpenOption {
 		db.WithPoolRole(db.PoolForeground), db.WithMaxConns(limits.foreground),
 		db.WithRolePool(db.PoolBackground, limits.background), db.WithRolePool(db.PoolControl, limits.control),
 		db.WithRolePool(db.PoolLease, limits.lease), db.WithRolePool(db.PoolExtension, limits.extension),
+		db.WithRolePool(db.PoolSend, limits.send),
 		db.WithLogf(logf),
 	}
 }
@@ -67,7 +53,7 @@ func (limits managerLimits) CheckCapacity(ctx context.Context, d *db.DB, logf fu
 	defer cancel()
 	c, err := d.CheckPoolCapacity(ctx)
 	if err != nil {
-		wanted := int64(limits.foreground) + int64(limits.background) + int64(limits.control) + int64(limits.lease) + int64(limits.extension)
+		wanted := int64(limits.foreground) + int64(limits.background) + int64(limits.control) + int64(limits.lease) + int64(limits.extension) + int64(limits.send)
 		logf("database: could not check max_connections for the %d connections of the pools (continuing): %v", wanted, err)
 		return
 	}

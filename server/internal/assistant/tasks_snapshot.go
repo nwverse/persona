@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -62,7 +63,7 @@ func (s *Service) snapshotOpenTodos(ctx context.Context, web string) ([]prompts.
 	})
 	out := make([]prompts.SnapshotOpenTodo, 0, len(list))
 	for _, t := range list {
-		out = append(out, livesnapshot.SnapshotOpenTodoRow(t.ID, t.Title, todoLink(web, t.ID), todoOwner(t), t.DoneAt != nil))
+		out = append(out, livesnapshot.SnapshotOpenTodoRow(t.ID, t.Title, todoLink(web, t.ID), todoOwner(t), t.failedStart() && !t.hasPriorAgentRound()))
 	}
 	return out, len(out)
 }
@@ -90,22 +91,18 @@ func snapshotFailedStartsWithConfig(failed []Todo, all []listedTodo, now time.Ti
 			applyTodoProjectionSettings(&f, cfg)
 			v = projection.View(f, now)
 		}
-		if projectionViewCountsAsOpen(v) {
+		if workspace.ViewCountsAsOpen(v) {
 			open[t.ID] = true
 		}
 	}
 	return open
 }
 
-// askedInSnapshot are the question to-dos the snapshot's own line (snapshotAsked) shows. Only those stay out of the
-// roster and the task list: one whose ask record was pruned (askround.Keep, askround.Max), or that line no longer shows, is
-// an ordinary to-do and is listed like any other, so no open to-do drops out of both.
+// askedInSnapshot excludes every eligible open ask from the ordinary rosters, not only the bounded
+// snapshot lines; a pruned ask record is listed as an ordinary to-do but closing it needs confirmation.
 func (s *Service) askedInSnapshot(ctx context.Context) map[string]bool {
-	out := map[string]bool{}
-	for _, a := range s.snapshotAsked(ctx) {
-		out[a.TodoID] = true
-	}
-	return out
+	lines, _ := s.snapshotAskedLines(ctx, 0, false)
+	return livesnapshot.AskedIDs(lines)
 }
 
 // snapshotTasks are the open todos plus recent conversation tasks that have ended, the highest-priority first: all of
@@ -260,6 +257,8 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			children[parentID] = children[parentID].RollState(row.st)
 		}
 	}
+	type origin struct{ id, title, link string }
+	origins := map[string]origin{} // each conversation looked up once for all the tasks it handed out
 	for _, row := range rows {
 		t, agents, st := row.todo, row.agents, row.st
 		if t.DoneAt == nil {
@@ -300,13 +299,18 @@ func (s *Service) snapshotTasksIncludingRecent(ctx context.Context, web string, 
 			task.Last = clip(oneLine(t.StartError), 80) // why it did not start, for the morning brief (#4124)
 		}
 		task.Link = todoLink(web, t.ID)
-		task.OriginID, task.OriginTitle, task.OriginLink = s.originAttribution(ctx, t, web)
+		from, known := origins[t.Origin]
+		if !known {
+			from.id, from.title, from.link = s.originAttribution(ctx, t, web)
+			origins[t.Origin] = from
+		}
+		task.OriginID, task.OriginTitle, task.OriginLink = from.id, from.title, from.link
 		if t.Supervision != nil && t.Supervision.Supervisor != "" && t.Supervision.Supervisor != cfg.Main {
 			task.SupervisedElsewhere = true
 		}
 		if t.Cancelled() {
 			task.CancelledReason = clip(oneLine(cmp.Or(t.CancelledReason, t.DoneReason)), 80)
-			if t.DoneBy != db.DoneByCancelled && t.Supervision != nil {
+			if !projection.DirectCancelOverride(t.DoneBy, t.DoneReason) && t.Supervision != nil {
 				for i := len(t.Supervision.Reviews) - 1; i >= 0; i-- {
 					if r := t.Supervision.Reviews[i]; r.Verdict == reviewCancelled && r.Note != "" && projection.ReviewCancelApplies(r.At, t.ReopenedAt) {
 						task.CancelledReason = clip(oneLine(r.Note), 80)
@@ -400,14 +404,7 @@ func (s *Service) taskStartInFlight(id string) bool {
 	if busy {
 		return true
 	}
-	s.rolePipelines.mu.Lock()
-	defer s.rolePipelines.mu.Unlock()
-	for k, on := range s.rolePipelines.starting {
-		if on && k.todoID == id {
-			return true
-		}
-	}
-	return false
+	return s.rolePipelines.StartingFor(id)
 }
 
 func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prompts.SnapshotTask {
@@ -428,7 +425,7 @@ func reported(task *prompts.SnapshotTask, p *TaskProgress, lead proto.Session, l
 }
 
 func taskState(t Todo, agents []proto.Session) string {
-	return livesnapshot.TaskStatus(t.failedStart(), t.DoneAt != nil, t.Cancelled(), t.Supervision.state(t), reviewTimedOut, agents, time.Now())
+	return livesnapshot.TaskStatus(t.failedStart() && !t.hasPriorAgentRound(), t.closedForGood(), t.Cancelled(), t.Supervision.state(t), reviewTimedOut, agents, time.Now())
 }
 
 // snapshotDoneRule reuses the clients' triage decision table for owner decisions and the two open-at-rest Done
@@ -473,6 +470,5 @@ const taskStateSeenOpen = "seen_open"
 var (
 	snapshotPlan   = livesnapshot.Plan
 	taskLead       = livesnapshot.Lead
-	agentWaits     = livesnapshot.AgentWaits
 	taskStateLabel = livesnapshot.TaskStateLabel
 )

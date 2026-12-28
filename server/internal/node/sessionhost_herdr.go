@@ -11,18 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
-// The pty session host, cursor bookkeeping and pane stream live in termhost/herdr; aliases keep handover wiring and white-box tests on historical names, and herdrPanes is the narrow PaneSource adapter.
-type herdrSessionHost = termherdr.SessionHost
+// The pty session host, cursor bookkeeping and pane stream live in termhost/herdr; herdrPanes is the narrow PaneSource adapter.
 
-type herdrPaneSource = termherdr.PaneSource
-
-type herdrPaneBlob = termherdr.PaneBlob
-
-func newHerdrSessionHost(src herdrPaneSource) *herdrSessionHost {
-	return termherdr.NewSessionHost(src)
-}
-
-// herdrPanes is herdrPaneSource over the node's herdr host and its named sessions.
+// herdrPanes is termherdr.PaneSource over the node's herdr host and its named sessions.
 type herdrPanes struct{ h *herdrHost }
 
 func (p herdrPanes) AgentPanes(ctx context.Context) ([]host.Agent, error) { return p.h.Agents(ctx) }
@@ -72,10 +63,7 @@ func (p herdrPanes) ClosePane(ctx context.Context, pane string) error {
 // PTYHandoverSupported: this image lists herdr panes in handover snapshots and takes them over (pty_handover).
 const PTYHandoverSupported = true
 
-// handoverTargetPTY records whether the image the next hot exit hands over to takes herdr panes over.
-var handoverTargetPTY atomic.Bool
-
-func SetHandoverTargetPTY(ok bool) { handoverTargetPTY.Store(ok) }
+func SetHandoverTargetPTY(ok bool) { termherdr.SetHandoverTargetPTY(ok) }
 
 // handoverHerdr is n's herdr host for the resident hot exit, nil when it drives none.
 var handoverHerdr atomic.Pointer[herdrHost]
@@ -97,46 +85,31 @@ func exitHerdr(procs []*assistantProc) *herdrHost {
 	return handoverHerdr.Load()
 }
 
-// handoverSessionHosts is the one registration point of the session hosts a handover coordinator lists.
-func handoverSessionHosts(stdio sessionhost.Host, pty *herdrSessionHost) []sessionhost.Host {
-	return termherdr.HandoverHosts(stdio, pty)
-}
-
 // ptyHostOver is the pty host over herdrs, nil when there is no herdr host; optional marks the writing side's host (a herdr that does not answer holds no panes).
-func ptyHostOver(herdrs *herdrHost, optional bool) *herdrSessionHost {
+func ptyHostOver(herdrs *herdrHost, optional bool) *termherdr.SessionHost {
 	if herdrs == nil {
 		return nil
 	}
-	pty := newHerdrSessionHost(herdrPanes{h: herdrs})
+	pty := termherdr.NewSessionHost(herdrPanes{h: herdrs})
 	pty.SetOptional(optional)
 	return pty
 }
 
 // handoverWriteHosts lists the pty host only when the image the snapshot is for takes herdr panes over.
 func handoverWriteHosts(stdio sessionhost.Host, herdr *herdrHost) []sessionhost.Host {
-	target := handoverTargetPTY.Load()
+	target := termherdr.HandoverTargetPTY()
 	if !target {
-		return writeSessionHosts(stdio, nil, false)
+		return termherdr.WriteHosts(stdio, nil, false)
 	}
-	return writeSessionHosts(stdio, ptyHostOver(herdr, true), target)
+	return termherdr.WriteHosts(stdio, ptyHostOver(herdr, true), target)
 }
 
 // handoverReadHosts takes a written snapshot over (Resume, TakeBack) via n's herdr.
 func handoverReadHosts(stdio sessionhost.Host, snap sessionhost.Snapshot, herdr *herdrHost) []sessionhost.Host {
-	if !snapshotListsHerdr(snap) {
-		return handoverSessionHosts(stdio, nil)
+	if !termherdr.SnapshotListsPTY(snap) {
+		return termherdr.HandoverHosts(stdio, nil)
 	}
-	return readSessionHosts(stdio, ptyHostOver(herdr, false), snap)
+	return termherdr.ReadHosts(stdio, ptyHostOver(herdr, false), snap)
 }
-
-func readSessionHosts(stdio sessionhost.Host, pty *herdrSessionHost, snap sessionhost.Snapshot) []sessionhost.Host {
-	return termherdr.ReadHosts(stdio, pty, snap)
-}
-
-func writeSessionHosts(stdio sessionhost.Host, pty *herdrSessionHost, targetPTY bool) []sessionhost.Host {
-	return termherdr.WriteHosts(stdio, pty, targetPTY)
-}
-
-func snapshotListsHerdr(snap sessionhost.Snapshot) bool { return termherdr.SnapshotListsPTY(snap) }
 
 func isPTYEntry(e sessionhost.Hosted) bool { return termherdr.IsPTYEntry(e) }

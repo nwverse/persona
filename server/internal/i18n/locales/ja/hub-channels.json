@@ -11,6 +11,8 @@
   "feature_main_description": "メッセージはメインチャットに入ります。/new で新しいチャット、/list で最近のチャットを選択、/main でメインに戻ります",
   "feature_cards": "質問と承認",
   "feature_cards_description": "Larkから操作しているチャットで回答や承認が必要になるとカードを送ります",
+  "feature_persona_cards": "Personaが起動したエージェントの質問",
+  "feature_persona_cards_description": "Personaが起動したエージェントやタスクの質問と承認だけをカードで送り、手動で開いたセッションはLarkに送りません",
   "feature_all_cards": "すべてのエージェントの質問",
   "feature_all_cards_description": "お使いのコンピューター上のすべてのエージェントの質問と承認をカードで送ります",
   "feature_pushes": "通知もLarkに送る",

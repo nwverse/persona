@@ -37,6 +37,7 @@ describe("conversation origins (docs/protocol/protocol.md「Origin of assistant 
     expect(parseOriginFilter(undefined)).toBe("all");
     expect(parseOriginFilter("bogus")).toBe("all");
     expect(parseOriginFilter("mine")).toBe("mine");
+    expect(parseOriginFilter("directions")).toBe("all");
     expect(parseOriginFilter("inbox")).toBe("inbox");
     expect(matchesOrigin(conv("a", { origin: "inbox" }), "mine")).toBe(false);
     expect(matchesOrigin(conv("a", { origin: "channel" }), "mine")).toBe(true);

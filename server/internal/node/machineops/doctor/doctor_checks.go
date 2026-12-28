@@ -21,10 +21,6 @@ import (
 
 const doctorDialTimeout = 3 * time.Second
 
-func checkNodeSocket(ctx context.Context, path string) Check {
-	return checkNodeSocketIn(ctx, path, i18n.Default)
-}
-
 func checkNodeSocketIn(ctx context.Context, path string, lang i18n.Lang) Check {
 	c := Check{Name: "node.sock"}
 	if _, err := os.Stat(path); err != nil {
@@ -48,10 +44,6 @@ func checkNodeSocketIn(ctx context.Context, path string, lang i18n.Lang) Check {
 	}
 	c.Status, c.Detail = DoctorOK, i18n.T(lang, "node-doctor.node_socket_ok")
 	return c
-}
-
-func checkRuntimeSocket(ctx context.Context, path string) Check {
-	return checkRuntimeSocketIn(ctx, path, i18n.Default)
 }
 
 // This probe checks the endpoint. Instance readiness comes from a runtime.hello
@@ -97,23 +89,38 @@ func (o Options) claudeProbe() func(context.Context) (string, bool) {
 	}
 }
 
-func checkClaudeVersion(ctx context.Context, ask func(context.Context) (string, bool)) Check {
-	return checkClaudeVersionIn(ctx, ask, i18n.Default)
-}
-
 // pluginMinVersion is the first Claude Code taken to know --plugin-dir; keep it
 // in sync with node.agentplugin's gate (the two checks must agree).
 var pluginMinVersion = [3]int{2, 1, 0}
 
-// versionAtLeast says whether version v ("2.1.318", "2.1.0-beta") is min or
+// versionAtLeast says whether version v ("2.1.318", "2.1.0-beta", "v2.1.3+build") is min or
 // later; false when it is not one. The node root keeps the same comparator for
 // its start gates; this copy keeps the diagnostic core node-free.
 func versionAtLeast(v string, min [3]int) bool {
-	parts := strings.SplitN(strings.SplitN(v, "-", 2)[0], ".", 3)
+	fields := strings.Fields(v)
+	if len(fields) == 0 {
+		return false
+	}
+	tok := fields[0]
+	if strings.HasPrefix(tok, "v") || strings.HasPrefix(tok, "V") {
+		tok = tok[1:]
+	}
+	if i := strings.IndexAny(tok, "-+"); i >= 0 {
+		tok = tok[:i]
+	}
+	parts := strings.Split(tok, ".")
 	if len(parts) != 3 {
 		return false
 	}
 	for i, p := range parts {
+		if len(p) == 0 {
+			return false
+		}
+		for j := 0; j < len(p); j++ {
+			if p[j] < '0' || p[j] > '9' {
+				return false
+			}
+		}
 		n, err := strconv.Atoi(p)
 		if err != nil {
 			return false
@@ -149,12 +156,8 @@ func checkClaudeVersionIn(ctx context.Context, ask func(context.Context) (string
 	return c
 }
 
-// checkHerdr dials herdr's API socket. The engine is chosen by the hub when it connects and is not kept on this
+// checkHerdrIn dials herdr's API socket. The engine is chosen by the hub when it connects and is not kept on this
 // machine, so a socket that is not there is a warning: it only matters when herdr is this machine's engine.
-func checkHerdr(ctx context.Context, path string) Check {
-	return checkHerdrIn(ctx, path, i18n.Default)
-}
-
 func checkHerdrIn(ctx context.Context, path string, lang i18n.Lang) Check {
 	c := Check{Name: "herdr"}
 	if path == "" {
@@ -200,17 +203,13 @@ func checkOrcaIn(ctx context.Context, orca func(context.Context) proto.Engine, l
 	return c, true
 }
 
-// checkGlobalPermissionHooks looks at the user's own settings.json for synchronous PermissionRequest hooks (other
+// checkGlobalPermissionHooksIn looks at the user's own settings.json for synchronous PermissionRequest hooks (other
 // tools put them there) and says how many; it never changes the file. One whose program is in a package of an
 // extension installed on this computer (dataDir's node-plugins, extensionHookOwner) is that extension's, named and
 // not warned about (#11973).
-func checkGlobalPermissionHooks(configDir, dataDir string, lang i18n.Lang, owner func(dataDir, program string) string) Check {
-	return checkGlobalPermissionHooksIn(configDir, dataDir, lang, owner)
-}
-
 func checkGlobalPermissionHooksIn(configDir, dataDir string, lang i18n.Lang, owner func(dataDir, program string) string) Check {
 	if owner == nil {
-		owner = extensionHookOwner
+		owner = func(dir, prog string) string { return ExtensionHookOwner(dir, prog, nil) }
 	}
 	c := Check{Name: "global-permission-hooks", Items: []string{}}
 	settingsPath := filepath.Join(configDir, "settings.json")
@@ -234,7 +233,7 @@ func checkGlobalPermissionHooksIn(configDir, dataDir string, lang i18n.Lang, own
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
-	if json.Unmarshal(b, &f) != nil {
+	if json.Unmarshal(trimUTF8BOM(b), &f) != nil {
 		c.Status, c.Detail = DoctorWarn, i18n.T(lang, "node-doctor.global_hooks_invalid")
 		c.Hint = i18n.T(lang, "node-doctor.global_hooks_invalid_hint")
 		return c

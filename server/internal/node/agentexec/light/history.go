@@ -11,15 +11,14 @@ package light
 
 import (
 	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
 )
 
-// FullEvery bounds how often the uncapped catalog is rescanned. History pages and old-session item reads share the
+// fullEvery bounds how often the uncapped catalog is rescanned. History pages and old-session item reads share the
 // cache; a changed file is picked up on the next scan after the TTL.
-const FullEvery = 30 * time.Second
+const fullEvery = 30 * time.Second
 
 // FullIndex is the uncapped scan of one agent directory's sessions tree.
 type fullIndex struct {
@@ -48,8 +47,10 @@ func (d *FullIndex) Sessions(dir string) []DiskSession {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.clock()
-	if d.Dir == dir && now().Sub(d.At) < FullEvery {
-		return d.Order
+	if d.Dir == dir && !d.At.IsZero() {
+		if elapsed := now().Sub(d.At); elapsed >= 0 && elapsed < fullEvery {
+			return d.Order
+		}
 	}
 	if d.Dir != dir {
 		d.entries, d.ByID, d.Order = nil, nil, nil
@@ -57,7 +58,7 @@ func (d *FullIndex) Sessions(dir string) []DiskSession {
 	if d.entries == nil {
 		d.entries = map[string]diskEntry{}
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "*", "*.jsonl"))
+	files, err := sessionJSONLFiles(dir)
 	if err != nil {
 		return d.Order
 	}

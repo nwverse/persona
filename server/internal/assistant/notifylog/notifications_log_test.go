@@ -63,18 +63,14 @@ func (h *fakeHost) LockedSchedule(context.Context) (*schedule.Schedule, error) {
 // testLog is the log on a fake Host with an empty schedule, its routes served on a mux as the Service serves them.
 type testLog struct {
 	*Component
-	h     *fakeHost
-	mux   *http.ServeMux
-	lock  *sync.Mutex
-	items *[]assistantwire.NotificationRecord
+	h   *fakeHost
+	mux *http.ServeMux
 }
 
 func newTestLog(t *testing.T) *testLog {
 	t.Helper()
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), sched: &schedule.Schedule{Loaded: true}}
-	var mu sync.Mutex
-	var items []assistantwire.NotificationRecord
-	l := &testLog{Component: New(h, &mu, &items), h: h, mux: http.NewServeMux(), lock: &mu, items: &items}
+	l := &testLog{Component: New(h), h: h, mux: http.NewServeMux()}
 	l.Routes()
 	for _, p := range h.Patterns() {
 		l.mux.HandleFunc(p, h.Route(p))
@@ -375,11 +371,11 @@ func TestNotificationsLogFailedLoadDoesNotOverwritePersistedLog(t *testing.T) {
 	if got := st.Puts() - seeded; got != 0 {
 		t.Fatalf("PutSetting called %d time(s) after failed load, want 0", got)
 	}
-	l.lock.Lock()
+	l.mu.Lock()
 	loaded := l.loaded
-	memLen := len(*l.items)
-	saveErr := l.SaveLocked(ctx, time.Now().UTC())
-	l.lock.Unlock()
+	memLen := len(l.items)
+	saveErr := l.saveLocked(ctx, time.Now().UTC())
+	l.mu.Unlock()
 	if loaded || memLen != 0 {
 		t.Fatalf("expected unloaded empty cache after failed load, got loaded=%v len=%d", loaded, memLen)
 	}
@@ -485,9 +481,7 @@ func TestNotificationsLogScheduledRunsStartHandledUnlessTheyNeedTheOwner(t *test
 		t.Fatalf("a reopened run should stay unhandled, got %+v", ack)
 	}
 	// The reopen outlives a restart of the manager (it is in the persisted book).
-	l.lock.Lock()
-	l.loaded, *l.items, l.ackedRuns, l.reopenedRuns = false, nil, nil, nil
-	l.lock.Unlock()
+	l.Unload()
 	if ack := listNotificationsForTest(t, l)["run:ok1"].Ack; ack.Handled() {
 		t.Fatalf("a reopened run should stay unhandled after a reload, got %+v", ack)
 	}

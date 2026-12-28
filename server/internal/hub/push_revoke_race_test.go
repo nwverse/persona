@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
 
 func storeHasDevice(t *testing.T, store Store, deviceID string) (db.Device, bool) {
@@ -352,15 +353,15 @@ func TestSignedOutDoesNotClobberNewerCredentialForSameDeviceID(t *testing.T) {
 func TestWebPushSubscribeRejectsRevokedCredential(t *testing.T) {
 	h, _ := newPushRevokeTestHub(t)
 	h.revoked("cred_web_revoked")
-	err := h.push.web.subscribe(webSub{
+	err := h.push.web.Subscribe(webSub{
 		Device:     "web-1",
 		Credential: "cred_web_revoked",
 		Endpoint:   "https://fcm.googleapis.com/revoked",
 	})
-	if !errors.Is(err, errCredentialRevoked) {
-		t.Fatalf("webPusher.subscribe err = %v, want %v", err, errCredentialRevoked)
+	if !errors.Is(err, pushapp.ErrCredentialRevoked) {
+		t.Fatalf("webPusher.subscribe err = %v, want %v", err, pushapp.ErrCredentialRevoked)
 	}
-	if _, ok := h.push.web.get("web-1"); ok {
+	if _, ok := h.push.web.Get("web-1"); ok {
 		t.Fatal("revoked credential's web push subscription was stored")
 	}
 }
@@ -373,8 +374,8 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 	base := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	for i := range webPushMax {
 		ts := base.Add(time.Duration(i) * time.Minute)
-		h.push.web.now = func() time.Time { return ts }
-		if err := h.push.web.subscribe(webSub{
+		h.push.web.SetClock(func() time.Time { return ts })
+		if err := h.push.web.Subscribe(webSub{
 			Device:     fmt.Sprintf("web-%02d", i),
 			Credential: fmt.Sprintf("cred-valid-%02d", i),
 			Endpoint:   fmt.Sprintf("https://fcm.googleapis.com/valid-%02d", i),
@@ -382,7 +383,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 			t.Fatalf("seed web-%02d: %v", i, err)
 		}
 	}
-	h.push.web.now = func() time.Time { return base.Add(time.Hour) }
+	h.push.web.SetClock(func() time.Time { return base.Add(time.Hour) })
 
 	putEntered := make(chan struct{})
 	releasePut := make(chan struct{})
@@ -402,7 +403,7 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 
 	subDone := make(chan error, 1)
 	go func() {
-		subDone <- h.push.web.subscribe(webSub{
+		subDone <- h.push.web.Subscribe(webSub{
 			Device:     "web-revoked-new",
 			Credential: "cred_web_inflight",
 			Endpoint:   "https://fcm.googleapis.com/revoked-new",
@@ -442,16 +443,16 @@ func TestWebPushSubscribeInFlightDuringRevocationRollsBackWithoutPublishing(t *t
 		t.Fatal("h.revoked did not complete")
 	}
 
-	if !errors.Is(err, errCredentialRevoked) {
-		t.Fatalf("subscribe err = %v, want %v", err, errCredentialRevoked)
+	if !errors.Is(err, pushapp.ErrCredentialRevoked) {
+		t.Fatalf("subscribe err = %v, want %v", err, pushapp.ErrCredentialRevoked)
 	}
-	if _, ok := h.push.web.get("web-revoked-new"); ok {
+	if _, ok := h.push.web.Get("web-revoked-new"); ok {
 		t.Fatal("revoked web push subscription leaked into w.subs")
 	}
-	if _, ok := h.push.web.get("web-00"); !ok {
+	if _, ok := h.push.web.Get("web-00"); !ok {
 		t.Fatal("oldest valid web push subscription web-00 was evicted by a revoked subscribe")
 	}
-	if got := len(h.push.web.list()); got != webPushMax {
+	if got := len(h.push.web.List()); got != webPushMax {
 		t.Fatalf("len(w.list()) = %d, want %d", got, webPushMax)
 	}
 

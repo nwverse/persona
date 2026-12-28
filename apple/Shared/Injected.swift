@@ -81,11 +81,12 @@ nonisolated enum Supervision {
         return (!silent || attention) && reply.map(showReply) == true
     }
 
-    /// Finished assistant words for the owner, as the hub's formal reply (#38608): no progress narration, heartbeat,
+    /// Finished assistant answer for the owner (words or HTML page, #38608, #41874): no progress narration, heartbeat,
     /// runtime placeholder or retrying error.
     static func isFormalReply(_ item: Item) -> Bool {
         guard isAnswerText(item), item.narration != true, item.codexHeartbeatQuiet != true, item.isError != true,
               item.modelRefusal == nil else { return false }
+        if item.kind == .visualization { return true }
         let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasSuffix("（正在重试）") { return false } // i18n-ignore: transcript marker
         let bare = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。!！ ")) // i18n-ignore: punctuation
@@ -103,6 +104,12 @@ nonisolated enum Supervision {
     /// The last call that closed the round quietly: a `supervision_finish` recorded silent (not a no-op or downgraded
     /// one), or a scheduled run's `schedule_run_quiet` when every such call was confirmed.
     static func quietClose(_ items: [Item], results: [String: Item]) -> Item? {
+        #if (os(iOS) || os(visionOS)) && !SHARE_EXTENSION
+        // A reaction wake requires the same complete evidence as the activity projection.
+        if let first = items.first, MessageSource.of(first)?.kind == "reaction" {
+            return SilentReaction.close(items, results: results, pending: nil)
+        }
+        #endif
         var finish: Item?, quietRun: Item?, unconfirmedRun = false
         for use in items where use.kind == .toolUse {
             let name = bareTool(use)
@@ -130,7 +137,7 @@ nonisolated enum Supervision {
         if item.kind == .fold { return item.fold?.isBackground != true }
         guard item.kind == .toolUse else { return false }
         let name = bareTool(item)
-        return name != "supervision_finish" && name != "schedule_run_quiet"
+        return name != "supervision_finish" && name != "schedule_run_quiet" && name != "message_react"
     }
 
     private static func bareTool(_ use: Item) -> String? {
@@ -167,8 +174,7 @@ nonisolated enum Supervision {
     }
 
     static func isAnswerText(_ item: Item) -> Bool {
-        item.kind == .text && item.role == "assistant" &&
-            !(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        item.hasAnswerContent
     }
 }
 

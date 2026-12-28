@@ -42,10 +42,20 @@ nonisolated extension ChatRow {
 
     var isUserInput: Bool { userInput != nil }
 
+    /// The item of an assistant answer row (words or HTML page, matching `ItemKind.answerKinds`, #41874).
+    var answerItem: Item? {
+        switch self {
+        case .assistant(let i), .page(let i): i
+        default: nil
+        }
+    }
+
+    var isAnswer: Bool { answerItem != nil }
+
     /// The transcript items the row was built from.
     var items: [Item] {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i), .backgroundFold(let i): [i]
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): [i]
         case .tools(let steps): steps.flatMap { step in
             switch step {
             case .call(let call): [call.use] + [call.result].compactMap { $0 }
@@ -63,6 +73,8 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
     case tools([ToolStep])
     case notice(Item)
     case image(Item)
+    /// An HTML page the reply shows (`Item.visualization`, #41217): part of the answer, never of the work.
+    case page(Item)
     case recap(Item)
     /// A server-side cross-turn background fold placeholder (`Item.fold.scope == "background"`): one compact row
     /// between exchanges, expanded on demand.
@@ -78,7 +90,7 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 
     var id: String {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i), .backgroundFold(let i): i.id
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i), .backgroundFold(let i): i.id
         case .tools(let steps): "tools-" + (steps.first?.id ?? "")
         }
     }
@@ -87,14 +99,14 @@ nonisolated enum ChatRow: Identifiable, Hashable, Sendable {
 nonisolated extension ChatRow {
     var firstTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
         case .backgroundFold(let i): i.ts
         case .tools(let steps): steps.lazy.compactMap(\.firstTS).first
         }
     }
     var lastTS: Date? {
         switch self {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): i.ts
+        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .page(let i), .recap(let i): i.ts
         case .backgroundFold(let i): i.fold?.until ?? i.ts
         case .tools(let steps): steps.reversed().lazy.compactMap(\.lastTS).first
         }
@@ -348,6 +360,7 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
               Supervision.lastFormalReply(items) == nil else { return false }
         let entry = opening.userInput?.entry
         let stretch = [opening] + rest.dropFirst().prefix { row in
+            if case .backgroundFold = row { return false }
             if case .notice(let item) = row { return item.wake != true }
             guard let input = row.userInput, input.entry != entry else { return true }
             return input.queued == true && isAutomatedInput(input)
@@ -361,20 +374,122 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
         return (reply.seq, reply.part) > (closed.seq, closed.part)
     }
 
+    /// Whether an adjacent pair belongs to one transcript input record. The server and Android use this before
+    /// client IDs or entry prefixes can join multipart text and image rows.
+    private static func sameTurnInputRecord(_ previous: Item, _ candidate: Item) -> Bool {
+        guard isTurnInput(previous), isTurnInput(candidate) else { return false }
+        let previousPrefix = turnInputPrefix(previous)
+        let candidatePrefix = turnInputPrefix(candidate)
+        if previous.seq > 0 && candidate.seq > 0 {
+            guard previous.seq == candidate.seq else { return false }
+            return previousPrefix.isEmpty || candidatePrefix.isEmpty || previousPrefix == candidatePrefix
+        }
+        return previous.seq == 0 && candidate.seq == 0 &&
+            !previousPrefix.isEmpty && previousPrefix == candidatePrefix && previous.id != candidate.id
+    }
+
+    private static func turnInputPrefix(_ item: Item) -> String {
+        let id = item.id
+        guard let separator = id.lastIndex(of: "#"), separator > id.startIndex else { return "" }
+        return String(id[..<separator])
+    }
+
+    private static func isTurnInput(_ item: Item) -> Bool {
+        item.role == "user" && item.queued != true && item.toolUseID == nil &&
+            (item.kind == .text || item.kind == .image)
+    }
+
+    /// Multipart compatibility after record boundaries match. A tagged send can only be continued by a plain image;
+    /// a later text send starts a separate message even when its entry prefix is shared.
+    private static func sameTurnInputGroupMember(
+        groupClientID: String,
+        groupSource: MessageSource?,
+        groupRelayID: String,
+        groupHasNonImage: Bool,
+        candidate: Item,
+    ) -> Bool {
+        let candidateClientID = candidate.clientMsgID ?? ""
+        let candidateSource = MessageSource.of(candidate)
+        let candidateRelayID = MessageSource.relayID(candidate)
+
+        switch true {
+        case !groupClientID.isEmpty && !candidateClientID.isEmpty:
+            guard groupClientID == candidateClientID else { return false }
+        case !groupClientID.isEmpty && candidateClientID.isEmpty:
+            guard candidate.kind == .image, candidateSource == nil, candidateRelayID.isEmpty else { return false }
+        case groupClientID.isEmpty && !candidateClientID.isEmpty:
+            guard !groupHasNonImage, groupSource == nil, groupRelayID.isEmpty else { return false }
+        default:
+            break
+        }
+
+        if !groupRelayID.isEmpty && !candidateRelayID.isEmpty {
+            guard groupRelayID == candidateRelayID else { return false }
+        } else if groupClientID.isEmpty && candidateClientID.isEmpty {
+            if !groupRelayID.isEmpty, candidate.kind != .image { return false }
+            if !candidateRelayID.isEmpty, groupHasNonImage { return false }
+        }
+
+        // Two present sources must agree: matching provenance continues the record, a different source starts a new
+        // message. This precedes the client-id and image-only fallbacks, matching the server and Android ordering.
+        if let groupSource, let candidateSource { return groupSource == candidateSource }
+        if !groupClientID.isEmpty || !candidateClientID.isEmpty { return true }
+        if let groupSource { return candidate.kind == .image }
+        if let candidateSource { return !groupHasNonImage }
+        return true
+    }
+
     /// `ended`: the inputs written after a turn's closing record (`inputsAfterTurnEnd`).
     static func build(_ rows: [ChatRow], ended: Set<String> = []) -> [ChatBlock] {
         var blocks: [ChatBlock] = []
         var current: Turn?
         // Where the owner's latest input opened in `current.ordered`; nil when the exchange is not the owner's.
         var ownerStart: Int?
+        // Server-compatible multipart identity for the owner input currently opening the turn.
+        var ownerGroupStarted = false
+        var ownerGroupClientID = ""
+        var ownerGroupSource: MessageSource?
+        var ownerGroupRelayID = ""
+        var ownerGroupHasNonImage = false
+        // A Persona-written input's image/text blocks share one transcript entry even when an image carries no source.
+        var automatedEntry: String?
+
+        func resetOwnerGroup() {
+            ownerGroupStarted = false
+            ownerGroupClientID = ""
+            ownerGroupSource = nil
+            ownerGroupRelayID = ""
+            ownerGroupHasNonImage = false
+            automatedEntry = nil
+        }
+
+        func startOwnerGroup(_ item: Item) {
+            ownerGroupStarted = true
+            ownerGroupClientID = item.clientMsgID ?? ""
+            ownerGroupSource = MessageSource.of(item)
+            ownerGroupRelayID = MessageSource.relayID(item)
+            ownerGroupHasNonImage = item.kind != .image
+        }
+
+        func updateOwnerGroup(_ item: Item) {
+            if ownerGroupClientID.isEmpty, let clientID = item.clientMsgID, !clientID.isEmpty {
+                ownerGroupClientID = clientID
+            }
+            if ownerGroupSource == nil { ownerGroupSource = MessageSource.of(item) }
+            if ownerGroupRelayID.isEmpty { ownerGroupRelayID = MessageSource.relayID(item) }
+            if item.kind != .image { ownerGroupHasNonImage = true }
+        }
 
         func close() {
             ownerStart = nil
+            resetOwnerGroup()
             guard var t = current else { return }
             // The answer is the last thing the assistant said; everything before it is process.
+            // Prefer the last text reply when a reply has companion pages, falling back to a page-only answer (#41874).
             // (Steps after the final words, rare trailing tool calls, stay in the process.)
             t.steps = t.process
-            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } }) {
+            if let i = t.process.lastIndex(where: { if case .assistant = $0 { true } else { false } })
+                ?? t.process.lastIndex(where: \.isAnswer) {
                 t.answer = t.process.remove(at: i)
             }
             blocks.append(.turn(t))
@@ -386,27 +501,56 @@ nonisolated enum ChatBlock: Identifiable, Hashable, Sendable {
         var supervisionRound = false
         for (n, row) in rows.enumerated() {
             if let item = row.userInput {
-                let sameMessage = current?.ordered.last?.isUserInput == true && item.entry == messageEntry
+                let sameEntry = current?.ordered.last?.isUserInput == true && item.entry == messageEntry
                 let supervision = Injected.of(item)?.isSupervision == true
                 let automated = isAutomatedInput(item)
-                if automated, !sameMessage, !ended.contains(item.id), let turn = current, let start = ownerStart,
+                let sameAutomatedEntry = sameEntry && (automated || automatedEntry == item.entry)
+                let ownerRecord = !automated && item.queued != true && !sameAutomatedEntry
+                let previousUserInput = current?.ordered.last?.userInput
+                let previousIsOwnerRecord = previousUserInput.map {
+                    !isAutomatedInput($0) && $0.queued != true
+                } ?? false
+                let sameOwnerGroup = ownerRecord && ownerGroupStarted && previousIsOwnerRecord &&
+                    (previousUserInput.map { previous in
+                        sameTurnInputRecord(previous, item) &&
+                            sameTurnInputGroupMember(
+                                groupClientID: ownerGroupClientID,
+                                groupSource: ownerGroupSource,
+                                groupRelayID: ownerGroupRelayID,
+                                groupHasNonImage: ownerGroupHasNonImage,
+                                candidate: item,
+                            )
+                    } ?? false)
+                if automated, !sameEntry, !ended.contains(item.id), let turn = current, let start = ownerStart,
                    continuesOwnerTurn(turn.ordered[start...], trailing: turn.trailing, rest: rows[n...]) {
                     current!.users.append(row)
                     current!.ordered.append(row)
                     current!.continued.insert(item.id)
                     messageEntry = item.entry
+                    automatedEntry = item.entry
                     continue
                 }
-                if current != nil, sameMessage || (item.queued == true && !supervision && !supervisionRound) {
-                    if !sameMessage, !automated { ownerStart = current!.ordered.count }
+                if current != nil,
+                   sameAutomatedEntry || sameOwnerGroup ||
+                   (item.queued == true && !supervision && !supervisionRound) {
+                    if !sameOwnerGroup, !sameEntry, !automated { ownerStart = current!.ordered.count }
                     current!.users.append(row)
                     current!.ordered.append(row)
+                    if ownerRecord {
+                        updateOwnerGroup(item)
+                    } else if item.queued == true && !automated {
+                        resetOwnerGroup()
+                    } else if sameAutomatedEntry {
+                        automatedEntry = item.entry
+                    }
                 } else {
                     close()
                     current = Turn(id: row.id, users: [row], ordered: [row])
                     ownerStart = automated ? nil : 0
+                    if ownerRecord { startOwnerGroup(item) } else { resetOwnerGroup() }
+                    if automated { automatedEntry = item.entry }
                 }
-                if !sameMessage { supervisionRound = supervision }
+                if !sameEntry { supervisionRound = supervision }
                 messageEntry = item.entry
                 continue
             }
@@ -628,6 +772,9 @@ final class ChatStore {
     private(set) var anchored = false
     /// Session-memory expansion of server background folds keyed by `fold.id` (never written to the chat cache).
     private(set) var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    /// Session-memory authoritative timeline display metadata keyed by `TimelineEntryMeta.id` (never cached on disk).
+    private(set) var timelineEntries: [TimelineEntryMeta] = []
+    private(set) var timelineEntriesVersion = 0
     /// Snapshot of transcript window flags matching the currently published `blocks`.
     private(set) var blocksWindow = BlocksWindowSnapshot()
     /// True when the latest committed page was a degraded fallback snapshot (`fallback == true`).
@@ -733,6 +880,22 @@ final class ChatStore {
     /// case): a failed message goes by the phone's own times, not by when the computer wrote a copy (a queued message
     /// is written when the agent takes it in, minutes later; its clock may differ) (#6023). This run's only.
     @ObservationIgnored private(set) var writtenAt: [String: Date] = [:]
+    func forgetWritten(_ id: UUID) { writtenAt[id.uuidString] = nil }
+    /// Whether the chat's hub can say what became of a message (`client_ops`), or has not said yet; set by the app.
+    @ObservationIgnored var hubKeepsReceipts: (() -> Bool)?
+
+    /// The hub has it: the line with its words was its copy (`PendingMessage.wordsSeen`).
+    @discardableResult func settleSeen(_ id: UUID) -> PendingMessage? {
+        guard let i = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        let p = pending.remove(at: i)
+        if let at = p.createdAt { writtenAt[id.uuidString] = at }
+        onArrived?()
+        onArrivedMessages?([p])
+        return p
+    }
+    /// A line with its words and no `client_msg_id` came in. It took the bubble of a message whose request was still out: how the
+    /// send ends says whether that was its copy (`AppModel.echoed`). A failed one keeps its bubble (`AppModel.askAboutFailed`).
+    @ObservationIgnored var onEchoed: ((PendingMessage) -> Void)?
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
     @ObservationIgnored var onArrived: (() -> Void)?
     /// Pending messages removed because their transcript copy arrived (for outbox receipt reconciliation, and the app's
@@ -1396,6 +1559,10 @@ final class ChatStore {
         partial = false
         historyNotFound = false
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -1580,7 +1747,7 @@ final class ChatStore {
         }
         if !pending.isEmpty { // the real message arrived: drop the local copy, one per message
             let before = pending.count
-            var arrived: [PendingMessage] = []
+            var arrived: [PendingMessage] = [], saysSeen = false
             let priorUserTextsBySlot: [PriorUserSlot: [String]] = replacedByID.isEmpty ? [:] :
                 Dictionary(grouping: replacedByID.values.filter {
                     $0.role == "user" && $0.kind == .text && Injected.of($0) == nil && MessageSource.of($0) == nil
@@ -1597,9 +1764,19 @@ final class ChatStore {
                    priorTexts.contains(where: { Self.matchesPriorUserText($0, it) }) {
                     continue
                 }
-                if let i = pending.firstIndex(where: { PendingMessage.arrived($0, as: it) }) {
+                // One whose words were seen already takes no second line, but its own.
+                if let i = pending.firstIndex(where: {
+                    ($0.wordsSeen != true || PendingMessage.tied(it, to: $0.id) == true) && PendingMessage.arrived($0, as: it)
+                }) {
+                    if it.clientMsgID == nil, pending[i].onlyHere, pending[i].dispatched == true, hubKeepsReceipts?() == true {
+                        pending[i].wordsSeen = true
+                        saysSeen = true
+                        if pending[i].state == .failed { onEchoed?(pending[i]) }
+                        continue
+                    }
                     let p = pending.remove(at: i)
                     arrived.append(p)
+                    if p.state == .sending, it.clientMsgID == nil { onEchoed?(p) }
                     if sendFeedback?.id == p.id { sendFeedback?.echo(sequence: it.seq) }
                     if let at = p.createdAt {
                         if writtenAt.count >= 500 { writtenAt = writtenAt.filter { $0.value > at.addingTimeInterval(-86400) } }
@@ -1617,10 +1794,8 @@ final class ChatStore {
                 }
                 pending.removeAll { p in arrived.contains { $0.id == p.id } }
             }
-            if pending.count != before {
-                onArrived?()
-                onArrivedMessages?(arrived)
-            }
+            if pending.count != before || saysSeen { onArrived?() }
+            if pending.count != before { onArrivedMessages?(arrived) }
         }
         let echoedClientIDs = added.compactMap(\.clientMsgID)
         if !echoedClientIDs.isEmpty { onEchoClientMsgIDs?(echoedClientIDs) }
@@ -2044,14 +2219,16 @@ final class ChatStore {
         }
     }
 
-    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at. Every way
-    /// items come in (a page, a push, the disk cache, the background sync) passes here, so the view feedback goes too.
+    /// Lazy images learn where to fetch their bytes from, and so do those a fold says its work looked at and the HTML pages
+    /// a reply shows. Every way items come in (a page, a push, the disk cache, the background sync) passes here, so the
+    /// view feedback goes too.
     nonisolated static func withImageRefs(_ items: [Item], _ key: SessionKey) -> [Item] {
         let items = withoutViewFeedback(items)
-        guard items.contains(where: { $0.image?.lazy == true || $0.fold?.images?.isEmpty == false }) else { return items }
+        guard items.contains(where: { $0.image?.lazy == true || $0.visualization != nil || $0.fold?.images?.isEmpty == false }) else { return items }
         return items.map { it in
             var it = it
             if it.image?.lazy == true { it.image?.ref = ImageRef.make(key, item: it.id) }
+            it.visualization?.ref = ImageRef.make(key, item: it.id)
             if let images = it.fold?.images {
                 it.fold?.images = images.map { im in
                     var im = im
@@ -2106,6 +2283,10 @@ final class ChatStore {
         opened = [:]
         branchGroupsByItemID = [:]
         backgroundFoldStates = [:]
+        if !timelineEntries.isEmpty {
+            timelineEntries = []
+            timelineEntriesVersion &+= 1
+        }
         newestFrom = latest.first.map { ($0.seq, $0.part) }
         if fallback {
             // Degraded fallback pages never claim authoritative anchor, clear page errors, or lock upward paging.
@@ -2191,6 +2372,35 @@ final class ChatStore {
     }
 
     // MARK: Server background fold expansion (session memory)
+
+    func recordTimelineEntries(_ entries: [TimelineEntryMeta]?, replace: Bool = false) {
+        if replace {
+            let next = entries ?? []
+            guard next != timelineEntries else { return }
+            timelineEntries = next
+            timelineEntriesVersion &+= 1
+            return
+        }
+        guard let entries, !entries.isEmpty else { return }
+        var byID = Dictionary(uniqueKeysWithValues: timelineEntries.map { ($0.id, $0) })
+        var order = timelineEntries.map(\.id)
+        var changed = false
+        for entry in entries {
+            if let existing = byID[entry.id] {
+                if existing != entry {
+                    byID[entry.id] = entry
+                    changed = true
+                }
+            } else {
+                byID[entry.id] = entry
+                order.append(entry.id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        timelineEntries = order.compactMap { byID[$0] }
+        timelineEntriesVersion &+= 1
+    }
 
     func setBackgroundFoldLoading(_ id: String) {
         if backgroundFoldStates[id] != .loading { backgroundFoldStates[id] = .loading }
@@ -2333,9 +2543,28 @@ final class ChatStore {
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
         var unpairedPlans: Set<String> = []
+        var uses = Set<String>()
+        var ambiguous = Set<String>()
+        var open = Set<String>()
+        var opening: String?
+        var incomplete = Set<String>()
         for it in items {
+            if it.isUserInput || it.kind == .fold {
+                open.removeAll(keepingCapacity: true)
+                opening = it.isUserInput ? it.id : nil
+            }
+            // Ordinary orphan results do not render a row. Preserve the missing pair on
+            // the opening input so projecting a truncated page cannot hide an escalation.
+            if it.kind == .toolResult, let opening, it.toolUseID.map(open.contains) != true {
+                incomplete.insert(opening)
+            }
             guard let tid = it.toolUseID else { continue }
+            if it.kind == .toolUse {
+                if !uses.insert(tid).inserted { ambiguous.insert(tid) }
+                open.insert(tid)
+            }
             if it.kind == .toolResult {
+                if open.remove(tid) == nil { ambiguous.insert(tid) }
                 results[tid, default: []].append(it)
                 if it.planSnapshot != nil { unpairedPlans.insert(tid) }
             }
@@ -2365,6 +2594,7 @@ final class ChatStore {
                 let agent = it.toolName == "Agent" || it.toolName == "Task"
                 var call = ToolCall(use: it, result: deliveries.last, results: agent ? deliveries : [],
                                     agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" })
+                if let id = it.toolUseID, ambiguous.contains(id) { call.use.ambiguousReactionPair = true }
                 call.images = it.toolUseID.flatMap { images[$0] } ?? []
                 call.toolViews = deliveries.flatMap { $0.toolViews ?? [] }
                 run.append(.call(call))
@@ -2393,10 +2623,14 @@ final class ChatStore {
             default:
                 if run.isEmpty { flushThoughts(asRows: true) } else { flushThoughts(asRows: false); flushRun() }
                 switch it.kind {
-                case .text: rows.append(it.role == "user" ? .user(it) : .assistant(it))
+                case .text:
+                    var item = it
+                    if incomplete.contains(item.id) { item.ambiguousReactionPair = true }
+                    rows.append(item.role == "user" ? .user(item) : .assistant(item))
                 case .notice: rows.append(.notice(it))
                 case .recap: rows.append(.recap(it))
                 case .image: rows.append(.image(it))
+                case .visualization: rows.append(.page(it))
                 default: break
                 }
             }
@@ -2509,6 +2743,8 @@ nonisolated enum ScreenParser {
         /// A permission prompt for a shell command, as the hub reads it (#5266): nil for any other dialog, and from a hub
         /// before it.
         var commandAsk: CommandAsk?
+        /// Warning and live countdown carried on any screen dialog, including generic cards without `command` (#23311).
+        var notice: ScreenNotice?
 
         init(header: String?, question: String, detail: String?, options: [Option]) {
             self.header = header
@@ -2699,7 +2935,8 @@ nonisolated enum ChatCache {
     /// Bump it whenever the item structure or the text the hub gives an item changes.
     // v27 omits private extension cards from the transcript. Discard pre-filter disk copies.
     // v28: folds carry optional scope/rounds/categories for server background placeholders (Phase 4A).
-    static let folder = "chats-v28"
+    // v29: the HTML pages a reply shows are items of their own kind (#41217); older copies kept them as unknown ones.
+    static let folder = "chats-v29"
 
     /// Once per launch, before the first copy is read or written (a static let runs once, on whichever thread asks first).
     private static let dropOlder: Void = {
@@ -3151,11 +3388,26 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     var waitsForSwitch: Bool? = nil
     /// Persisted once the handoff send has been dispatched to the Hub so reconnect/relaunch checks receipts before retry.
     var switchDispatched: Bool? = nil
+    /// Whether a request with it ever left for the hub. false: never, so nothing in the chat can be it (`arrived`). It turns
+    /// true, on disk too, before the first request leaves, and stays so for a message sent again after an unknown outcome:
+    /// the first try's copy may still come in. nil where it is not known (an outbox saved before this was kept).
+    var dispatched: Bool?
+    /// A line of the chat with its words and no id came in, and nobody knows whether it is this message (a request left, no
+    /// answer came): the hub is asked before it goes again or its bubble does (`AppModel.askAboutSeen`).
+    var wordsSeen: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, steer, delivery, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
-        case switchIntent, waitsForSwitch, switchDispatched
+        case switchIntent, waitsForSwitch, switchDispatched, dispatched, wordsSeen
+    }
+
+    /// The hub refused it with nothing typed, and answers its id with that refusal from then on: it goes again as a message
+    /// that has not been out yet.
+    mutating func renewAfterRefusal() {
+        id = UUID()
+        refused = nil
+        dispatched = false
     }
 
     /// Only on this phone as far as it knows: failed, or waiting for the network. Deleting it (its long press, its mark's
@@ -3183,9 +3435,12 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// id, whatever its role, kind or words (a rewritten text, the notice `/compact` became), and no other: two "Continue"
     /// each take their own bubble. One it tied to none: a user message that arrived after it was written (two minutes'
     /// slack for the computer's clock), with its text — when the page cut a long one, its start. An older message with
-    /// the same words (a second "Continue") is not it: the bubble of one never sent stayed gone.
+    /// the same words (a second "Continue") is not it: the bubble of one never sent stayed gone. Nor is any item one that
+    /// never left this device (`dispatched`): the same words typed on the computer while the phone was offline took it for
+    /// arrived, and it was never sent. Nor one the hub refused with nothing typed: its bubble is where Retry is.
     static func arrived(_ p: PendingMessage, as item: Item) -> Bool {
         if let tied = tied(item, to: p.id) { return tied }
+        if p.dispatched == false || p.refused == true { return false }
         guard item.role == "user", item.kind == .text, Injected.of(item) == nil, MessageSource.of(item) == nil else { return false }
         if let created = p.createdAt, let ts = item.ts, ts < created.addingTimeInterval(-120) { return false }
         guard item.fullSize != nil else { return same(item.text ?? "", p.text) }

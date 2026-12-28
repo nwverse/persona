@@ -3,6 +3,8 @@ package assistant
 import (
 	"context"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 )
 
 // Only a confirmed send from this task's supervisor resets its unattended-stop clock.
@@ -24,7 +26,7 @@ func (s *Service) noteTaskFollowup(ctx context.Context, self, mid, sid string) {
 	v.FollowedUpAt = &now
 	// UpdatedAt identifies the review round. A send is follow-up, not a new review.
 	if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
-		if err := st.PutTodoSupervision(ctx, v.row(t.ID)); err != nil {
+		if err := records.SaveReviews(ctx, st, v.row(t.ID), &v.Reviews); err != nil {
 			s.logf("task %s: record supervisor follow-up: %v", t.ID, err)
 			return
 		}
@@ -33,6 +35,7 @@ func (s *Service) noteTaskFollowup(ctx context.Context, self, mid, sid string) {
 	if cur := s.todos.todos[t.ID]; cur != nil && cur.Supervision != nil {
 		next := cur.Supervision.clone()
 		next.FollowedUpAt = &now
+		next.Reviews = v.Reviews
 		cur.Supervision = next
 	}
 	s.todos.mu.Unlock()

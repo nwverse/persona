@@ -4,16 +4,29 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 )
 
-// TailBlockSize is the backward-read block size for log tailing.
-const TailBlockSize int64 = 32 << 10
+// tailBlockSize is the backward-read block size for log tailing.
+const tailBlockSize int64 = 32 << 10
 
 // TailWindow reads the last bounded window of a size-byte file and trims it to the requested number
 // of lines. It returns the selected bytes, the absolute offset of buf[0] in the file and whether the
 // trim landed on an exact line boundary. The read is bounded by maxBytes and walks backwards in
-// TailBlockSize chunks.
+// tailBlockSize chunks.
 func TailWindow(r io.ReaderAt, size int64, lines, maxBytes int) (buf []byte, offset int64, trimmedByLines bool, err error) {
+	if size <= 0 {
+		return nil, 0, true, nil
+	}
+	if lines <= 0 {
+		return nil, size, true, nil
+	}
+	if maxBytes <= 0 {
+		return nil, size, false, nil
+	}
+	if r == nil {
+		return nil, 0, false, errors.New("nil reader")
+	}
 	maxBytes64 := int64(maxBytes)
 	readStart := max(int64(0), size-maxBytes64)
 	pos := size
@@ -25,7 +38,7 @@ func TailWindow(r io.ReaderAt, size int64, lines, maxBytes int) (buf []byte, off
 	targetNewlines := lines
 
 	for pos > readStart {
-		step := min(TailBlockSize, pos-readStart)
+		step := min(tailBlockSize, pos-readStart)
 		pos -= step
 		chunk := make([]byte, step)
 		nr, rerr := r.ReadAt(chunk, pos)
@@ -33,8 +46,21 @@ func TailWindow(r io.ReaderAt, size int64, lines, maxBytes int) (buf []byte, off
 			return nil, 0, false, rerr
 		}
 		chunk = chunk[:nr]
-		if len(chunks) == 0 && len(chunk) > 0 && chunk[len(chunk)-1] == '\n' {
-			targetNewlines = lines + 1
+		if len(chunk) == 0 {
+			if totalRead > 0 {
+				pos += step
+				break
+			}
+			continue
+		}
+		if totalRead == 0 {
+			if chunk[len(chunk)-1] == '\n' && lines < math.MaxInt {
+				targetNewlines = lines + 1
+			}
+		} else if int64(len(chunk)) < step {
+			// A short read before an already-collected suffix would leave an unread gap; stop cleanly.
+			pos += step
+			break
 		}
 		chunks = append(chunks, chunk)
 		totalRead += int64(len(chunk))

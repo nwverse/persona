@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -11,8 +12,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,10 +65,9 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	if c.p.agent == "codex" && c.p.model.Model == "" && (c.p.launcher == "" || c.p.launcher == "codex") {
-		if err := validateCodexConfigModel(firstNonEmpty(init.CodexHome, n.codexHome())); err != nil {
-			return err
-		}
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.p.agent, c.p.launcher, c.p.model.Model, resume, firstNonEmpty(init.CodexHome, n.codexHome()), c.p.cmd, validateCodexConfigModel, n.managedLauncher, managedEnv, c.call)
+	if err != nil {
+		return err
 	}
 	if !c.p.visitor {
 		// The extensions' skills are installed for Claude under .claude/skills (assistantLarkEnv); Codex reads the same format.
@@ -130,25 +132,27 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			params["approvalPolicy"], params["sandbox"] = "on-request", "workspace-write"
 		}
 	}
-	if c.p.model.Model != "" {
-		params["model"] = c.p.model.Model
+	if startModel != "" {
+		params["model"] = startModel
 	}
 	if !c.p.visitor {
-		// AGENTS.md supplies the bounded entry. Codex has no native .agents/rules loader, so the exact remainder
-		// travels on both start and resume through its authoritative developer-instruction channel.
-		remainder, err := assistantInstructionRemainder(cwd, true)
+		remainder, err := nodeassistant.CodexFallbackRemainder(c.p.model.FixedInstructions, cwd)
 		if err != nil {
 			return err
 		}
 		memoryPrompt := ""
-		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
-			memoryPrompt = codexMemoryPrompt(c.memDir)
+		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+			var cfg proto.AssistantLark
+			if oneMemory(cwd) {
+				cfg = n.assistantLark(ctx)
+			}
+			memoryPrompt = sessionassistant.CodexMemoryPrompt(c.memDir, cfg)
 		}
 		system := c.p.model.systemLayer()
 		if c.p.agent == "codex" && c.p.origin != originInbox {
 			system = n.localSystemLayer(cwd, c.p.model)
 		}
-		if dev := prompts.RenderCodexInstructions(memoryPrompt, joinInstructionRemainderAndPolicy(remainder, system)); dev != "" {
+		if dev := prompts.RenderCodexInstructions(memoryPrompt, nodeassistant.JoinInstructionRemainderAndPolicy(remainder, system)); dev != "" {
 			params["developerInstructions"] = dev
 		}
 	}
@@ -313,28 +317,6 @@ func codexPolicy(mode string) (approval, sandbox string) {
 	return codex.ThreadPolicy(mode)
 }
 
-// The legacy turn builder and its source-permission attestor consume the same
-// parameter map. Only this boundary converts the typed native sandbox.
-func codexTurnPayload(policy codex.Turn) (string, map[string]any) {
-	approval, s := policy.ProjectTurn()
-	sandbox := map[string]any{"type": s.Type}
-	if s.NetworkAccess != nil {
-		sandbox["networkAccess"] = *s.NetworkAccess
-	}
-	if s.WritableRoots != nil {
-		sandbox["writableRoots"] = *s.WritableRoots
-		sandbox["excludeSlashTmp"] = *s.ExcludeSlashTmp
-		sandbox["excludeTmpdirEnvVar"] = *s.ExcludeTmpdirEnvVar
-	}
-	return approval, sandbox
-}
-
-func applyCodexTurn(params map[string]any, policy codex.Turn) {
-	if approval, sandbox := codexTurnPayload(policy); approval != "" {
-		params["approvalPolicy"], params["sandboxPolicy"] = approval, sandbox
-	}
-}
-
 // Validate the live Codex model, not the launcher's name or the model of
 // the previous rollout. A stopped conversation is checked again at delivery.
 func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort string) error {
@@ -443,23 +425,16 @@ func (c *codexConn) checkModelEffort(model, effort string) error {
 // live is the optional <persona-context> block (assistant_context.go).
 func (c *codexConn) deliver(ctx context.Context, live, text string, images []proto.Image, skills ...assistantskills.Entry) error {
 	n := c.p.ownerOr(c.n)
-	input := []map[string]any{}
-	for _, skill := range skills {
-		input = append(input, map[string]any{"type": "skill", "name": skill.Name, "path": skill.Path})
-	}
-	if live != "" {
-		input = append(input, map[string]any{"type": "text", "text": live, "text_elements": []any{}})
-	}
-	if strings.TrimSpace(text) != "" || len(images) == 0 {
-		input = append(input, map[string]any{"type": "text", "text": text, "text_elements": []any{}})
-	}
 	// Local files: the rollout records their paths, which the app shows as thumbnails (transcript/codex.go).
 	paths, err := n.saveImages(images)
 	if err != nil {
 		return err
 	}
-	for _, p := range paths {
-		input = append(input, map[string]any{"type": "localImage", "path": p})
+	wireText := n.attachOriginalImageNotes(text, images)
+	inputRaw := nodeassistant.W123BuildCodexInput(live, wireText, skills, paths)
+	var input []map[string]any
+	if err := json.Unmarshal(inputRaw, &input); err != nil {
+		return err
 	}
 	if c.p.agent == "codex" {
 		c.p.settingsMu.Lock()
@@ -500,7 +475,15 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if turn != "" {
 		// Older Assistant sends omit the choice and merge into the live turn.
 		if explicitQueue(ctx) || waiting || c.p.compactionInProgress() || n.steerBlocked(sessionID) {
-			return c.queueInput(ctx, thread, input)
+			if err := c.queueInput(ctx, thread, input); err != nil {
+				return err
+			}
+			// Optimistic projection until the thread/queue/changed refresh lands: the list must
+			// show the queued message immediately (#40262). Keep the full wire text (context
+			// included) so Send-now planning matches; projection strips the context block.
+			n.appendCodexQueueText(thread, nodeassistant.CodexInputTextRaw(inputRaw))
+			n.refreshAssistantCodexQueue(c, thread)
+			return nil
 		}
 		err := c.call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
 		if err == nil {
@@ -517,32 +500,19 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if useEffort {
 		effort = modelEffort
 	}
-	params := map[string]any{"threadId": thread, "input": input}
-	if c.p.model.IsRouter() {
-		nodekit.ApplyCodexRouterTurn(params)
-	} else {
-		applyCodexTurn(params, permissions.ForTurn(mode, c.memDir))
+	paramsRaw, err := nodeassistant.W123CodexTurnParams(ctx, w123CodexBoundaryPolicies{c: c}, thread, inputRaw,
+		model, effort, mode, c.memDir, execution.IsRouter(), writeBoundary, permissions)
+	if err != nil {
+		return err
 	}
-	if writeBoundary && !codexModeIsReadOnly(mode) { // a read-only turn writes nothing: no roots to look up
-		params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
-		roots, err := n.codexBoundaryRoots(ctx, true, c.p.cwd, c.p.writeLaunchPolicy)
-		if err != nil {
-			return err
-		}
-		if len(roots) > 0 {
-			params["approvalPolicy"], params["sandboxPolicy"] = "on-request", codexBoundaryPolicy(roots)
-		}
-	}
-	if model != "" {
-		params["model"] = model
+	var params map[string]any
+	if err := json.Unmarshal(paramsRaw, &params); err != nil {
+		return err
 	}
 	if c.p.agent == "codex" {
 		if err := c.checkModelEffort(model, effort); err != nil {
 			return err
 		}
-	}
-	if effort != "" && effort != effortAuto { // auto: the model's own default, which is no effort at all for Codex
-		params["effort"] = effort
 	}
 	var res struct {
 		Turn struct {
@@ -678,4 +648,18 @@ func (n *Node) codexAssistantTitle(id string) *nodekit.CodexThreadTitle {
 	p.cx.mu.Lock()
 	defer p.cx.mu.Unlock()
 	return p.cx.title
+}
+
+type w123CodexBoundaryPolicies struct{ c *codexConn }
+
+func (d w123CodexBoundaryPolicies) BoundaryTurnPolicy(ctx context.Context) (json.RawMessage, error) {
+	n := d.c.p.ownerOr(d.c.n)
+	roots, err := n.codexBoundaryRoots(ctx, true, d.c.p.cwd, d.c.p.writeLaunchPolicy)
+	if err != nil {
+		return nil, err
+	}
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	return nodeassistant.W123CodexRaw(codexBoundaryPolicy(roots)), nil
 }

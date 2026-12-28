@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Sync the canonical cross-client UX invariants block into colocated REVIEW.md files (#39657 step 2).
 
-``docs/review/ux-invariants.md`` is the single editable source of U1-U6, R4-R5 and the shared UX review
+``docs/review/ux-invariants.md`` is the single editable source of U1-U7, R4-R5 and the shared UX review
 boundaries. The block between the ``persona-ux-invariants`` markers is copied byte-for-byte into every
 client and server UI-projection ``REVIEW.md`` that carries the controlled block. Everything outside a
 target's markers (the platform-specific rules and any handwritten notes) is preserved untouched, at the

@@ -1,10 +1,14 @@
 package assistant
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,12 +29,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Test helpers of the repo_pr tests that tests in other files also use. A testkit_*_test.go file
-// holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
-// build tag, so every shard build of this package compiles it.
+// Test helpers of the repo_pr tests that tests in other files also use. A testkit_*_test.go file holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard build tag, so every shard build of this package compiles it.
 
-// fakeForge is GitHub as a deploy check sees it: one PR (merged or not, its merge commit) and which hub commits
-// contain it.
+func visualTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 20, G: 130, B: 240, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// fakeForge is GitHub as a deploy check sees it: one PR (merged or not, its merge commit) and which hub commits contain it.
 type fakeForge struct {
 	mu            sync.Mutex
 	merged        bool
@@ -42,19 +54,8 @@ type fakeForge struct {
 	issueState    string            // default issue state ("open" when empty)
 	issueStates   map[string]string // optional per-issue states keyed by "owner/repo#number"
 	issueStateErr error
-	// ownedPRs maps "owner/repo#number" to whether the viewer opened it; a missing key means ownership is unknown
-	// (known=false), so the gate keeps its conservative delivery default.
-	ownedPRs     map[string]bool
-	calls        int
-	compareCalls int
-}
-
-// PROwnedByViewer is githubForge.PROwnedByViewer in tests; a missing key reads as unknown, never foreign.
-func (f *fakeForge) PROwnedByViewer(_ context.Context, repo string, number int) (bool, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	owned, known := f.ownedPRs[repo+"#"+strconv.Itoa(number)]
-	return owned, known, nil
+	calls         int
+	compareCalls  int
 }
 
 func (f *fakeForge) IssueState(_ context.Context, repo string, number int) (string, error) {
@@ -125,8 +126,7 @@ const (
 	mergeSHA = "bbbbbbb2222222222222222222222222222222bb"
 )
 
-// deployService is acceptService (owner-asked tasks are only the big ones) with the hub running oldHub and PR 9 of o/r
-// merged as mergeSHA, in newHub and not in oldHub.
+// deployService is acceptService (owner-asked tasks are only the big ones) with the hub running oldHub and PR 9 of o/r merged as mergeSHA, in newHub and not in oldHub.
 func deployService(t *testing.T) (*Service, *fakeHub, func() []string, *runningHub, *fakeForge) {
 	t.Helper()
 	s, f, posts := acceptService(t, repositorystore.New(todoTestDB(t)))
@@ -498,8 +498,7 @@ func repositoryAddCall(ctx context.Context, s *Service, name, args string) proto
 
 const acmeProviderID = "ext:acme-code/acme"
 
-// acmeProvider is a repository provider extension on code.acme.test (ssh.acme.test for git): it answers like the
-// extensions' manager does, re-checking its own answers, and records every call.
+// acmeProvider is a repository provider extension on code.acme.test (ssh.acme.test for git): it answers like the extensions' manager does, re-checking its own answers, and records every call.
 type acmeProvider struct {
 	mu        sync.Mutex
 	installed bool

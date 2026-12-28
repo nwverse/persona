@@ -21,6 +21,9 @@
     <string name="shortcuts_needs_app_question">これは質問です。Personaを開いて回答してください。</string>
     <string name="shortcuts_needs_app_screen">ターミナルが入力を待っています。Personaを開いてください。</string>
     <string name="shortcuts_needs_app">Personaを開いて対応してください。</string>
+    <string name="shortcuts_needs_app_in_app">このバージョンの %1$s では、回答できるのは %1$s だけです。コンピューターの %1$s か、そのスマートフォンアプリで回答してください。</string>
+    <string name="shortcuts_needs_app_terminal_only">このセッションはここでは回答できません。コンピューターで回答してください。</string>
+    <string name="shortcuts_needs_app_hooks">元の Codex ターミナルでフックを確認してください。</string>
     <string name="shortcuts_error_generic">エラーが発生しました。しばらくしてからもう一度お試しください。</string>
     <string name="shortcuts_error_gone">これはすでに対応済みです。</string>
     <string name="shortcuts_error_prompt_changed">ターミナルのダイアログが変わりました。Personaを開いて新しい内容を確認してください。</string>

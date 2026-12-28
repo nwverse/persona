@@ -320,13 +320,7 @@ func (n *Node) restartClearedSession(ctx context.Context, p *sessionClearLaunch,
 	}
 	// A pane can outlive its process's cached identity. Drop the binding only after confirming that the shell is back.
 	n.mu.Lock()
-	if n.panes[a.PaneID] == p.id {
-		delete(n.panes, a.PaneID)
-	}
-	if w := n.codexWaiting[a.PaneID]; w != nil && w.id == p.id {
-		delete(n.codexWaiting, a.PaneID)
-	}
-	n.readonlyRegistryLocked().RevokePane(a.PaneID)
+	n.panes.ClearPane(n.paneGrantsLocked(), a.PaneID, p.id)
 	if p.engine == agyAgent {
 		candidates := append([]string(nil), p.agyCleared...)
 		p.agyCleared = nil
@@ -478,7 +472,7 @@ func keepClearMetadata(ctx context.Context, st *sessionState) {
 	if p := clearingSession(ctx); p != nil {
 		old := p.previous
 		st.InheritedTitle = p.title
-		st.PersonaTab, st.DispatchReadonly = old.PersonaTab, st.DispatchReadonly || old.DispatchReadonly
+		st.PersonaTab, st.DispatchReadonly, st.BoundaryConstraints = old.PersonaTab, st.DispatchReadonly || old.DispatchReadonly, proto.MergeBoundaryConstraints(st.BoundaryConstraints, old.BoundaryConstraints)
 		st.TaskID, st.WorkspaceID, st.WorkspaceHost, st.WorkspaceLabel = old.TaskID, old.WorkspaceID, old.WorkspaceHost, old.WorkspaceLabel
 		st.SideOf, st.IsSubagent = old.SideOf, old.IsSubagent
 		st.ParentSessionID, st.ParentMachineID, st.SubagentOrigin = old.ParentSessionID, old.ParentMachineID, old.SubagentOrigin

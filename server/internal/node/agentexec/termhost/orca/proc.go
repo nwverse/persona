@@ -102,8 +102,8 @@ func isClaudeCmd(argv []string) bool {
 	return false
 }
 
-// AgentOfCmd identifies the agent from its command line.
-func AgentOfCmd(argv []string) string {
+// agentOfCmd identifies the agent from its command line.
+func agentOfCmd(argv []string) string {
 	if isClaudeCmd(argv) {
 		return "claude"
 	}
@@ -125,11 +125,11 @@ func AgentOfCmd(argv []string) string {
 	return ""
 }
 
-// AgentOfCmdWithAgy is AgentOfCmd for Orca's scans on Linux and macOS, which also take the Antigravity CLI: without it
+// agentOfCmdWithAgy is agentOfCmd for Orca's scans on Linux and macOS, which also take the Antigravity CLI: without it
 // an agy in an Orca terminal was no agent pane, so its conversation had no pane to go to and every message to it was
-// refused (#16531). Tern and Rex keep AgentOfCmd as it is.
-func AgentOfCmdWithAgy(argv []string) string {
-	if k := AgentOfCmd(argv); k != "" {
+// refused (#16531). Tern and Rex keep agentOfCmd as it is.
+func agentOfCmdWithAgy(argv []string) string {
+	if k := agentOfCmd(argv); k != "" {
 		return k
 	}
 	if len(argv) > 0 && progName(argv[0]) == agentAgy {
@@ -138,8 +138,8 @@ func AgentOfCmdWithAgy(argv []string) string {
 	return ""
 }
 
-// SortProcs orders each pane's processes: Claude first, then the lowest pid (a wrapper before the program it starts).
-func SortProcs(m map[string][]Proc) {
+// sortProcs orders each pane's processes: Claude first, then the lowest pid (a wrapper before the program it starts).
+func sortProcs(m map[string][]Proc) {
 	for _, ps := range m {
 		slices.SortFunc(ps, func(a, b Proc) int {
 			if (a.agent == "claude") != (b.agent == "claude") {

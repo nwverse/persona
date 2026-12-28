@@ -911,11 +911,6 @@ type rtxHistoryRow struct {
 	Title     string `json:"title"`
 }
 
-type rtxInterruptReply struct {
-	OK      bool `json:"ok"`
-	Settled bool `json:"settled"`
-}
-
 func (a *rtxAttachment) call(t *testing.T, method string, params, out any) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1260,11 +1255,11 @@ func TestRealTraexBinarySevenPhaseE2E(t *testing.T) {
 		if !ok {
 			t.Fatal("sender missing")
 		}
-		status, err := sender.Send(context.Background(), binding, agentexec.Delivery{
+		status, err := sender.Send(context.Background(), binding, agentexec.SendRequest{Delivery: agentexec.Delivery{
 			ClientMsgID: wireids.ClientMsgID("msg-watch-2"), Text: "watch followup marker",
-		})
-		if err != nil || status != "delivered" {
-			t.Fatalf("Send = %q, %v", status, err)
+		}})
+		if err != nil || status.Outcome != agentexec.SendDelivered {
+			t.Fatalf("Send = %+v, %v", status, err)
 		}
 		rtxWaitItemsText(t, h, newSID, "watch followup marker", 15*time.Second)
 	})
@@ -1353,7 +1348,7 @@ func TestRealTraexBinarySevenPhaseE2E(t *testing.T) {
 		rtxWaitAuditMethod(t, procA, "thread/settings/update", 15*time.Second)
 
 		// Interrupt a long turn through the registry Interrupter (the real
-		// Bridge call), then verify the wire settlement and app-server signal.
+		// Bridge call): it says settled only once the turn has completed.
 		longSID := "rtx-long-0002"
 		longBinding, err := starter.Start(context.Background(), rtxPlan(key, "traex"),
 			rtxStartParams(longSID, "/work/int", "long-run task please"))
@@ -1361,16 +1356,18 @@ func TestRealTraexBinarySevenPhaseE2E(t *testing.T) {
 			t.Fatalf("long start: %v", err)
 		}
 		rtxWaitDelta(t, h, longSID, "working", 15*time.Second)
-		if err := interrupter.Interrupt(context.Background(), longBinding); err != nil {
-			t.Fatalf("Interrupter.Interrupt: %v", err)
+		if outcome, err := interrupter.Interrupt(context.Background(), longBinding, agentexec.InterruptRequest{}); err != nil || outcome != agentexec.InterruptSettled {
+			t.Fatalf("Interrupter.Interrupt = %v, %v, want settled", outcome, err)
 		}
 		rtxWaitAuditMethod(t, procA, "turn/interrupt", 15*time.Second)
-		// The plugin's interrupt reply settles only after turn/completed; query
-		// the wire directly for the explicit settled flag.
-		var ir rtxInterruptReply
-		attA.call(t, "session.interrupt", map[string]any{"session_id": longSID}, &ir)
-		if !ir.OK || !ir.Settled {
-			t.Fatalf("interrupt reply = %+v, want ok+settled", ir)
+		// With that turn over, another interrupt is accepted but claims nothing
+		// about a turn. The plugin forgets the turn before it pushes the end of
+		// the stream, so wait for that first.
+		rtxWaitEmptyDelta(t, h, longSID)
+		var again map[string]any
+		attA.call(t, "session.interrupt", map[string]any{"session_id": longSID}, &again)
+		if _, settled := again["settled"]; again["ok"] != true || settled {
+			t.Fatalf("interrupt reply after the turn ended = %v, want ok without settled", again)
 		}
 
 		// Stop/close a dedicated session.
@@ -1418,7 +1415,7 @@ func TestRealTraexBinarySevenPhaseE2E(t *testing.T) {
 		rtxWaitDelta(t, h, "rtx-conc-b", "concurrency beta marker", 20*time.Second)
 		// A follow-up send on one session stays isolated.
 		if _, err := sender.Send(context.Background(), agentexec.Binding{SessionID: "rtx-conc-a"},
-			agentexec.Delivery{ClientMsgID: "msg-conc-a2", Text: "alpha second"}); err != nil {
+			agentexec.SendRequest{Delivery: agentexec.Delivery{ClientMsgID: "msg-conc-a2", Text: "alpha second"}}); err != nil {
 			t.Fatalf("concurrent send: %v", err)
 		}
 		rtxWaitDelta(t, h, "rtx-conc-a", "alpha second", 15*time.Second)

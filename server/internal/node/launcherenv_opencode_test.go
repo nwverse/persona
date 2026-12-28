@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,9 +52,9 @@ func TestCodexManagedEnvAndLaunchArgsStripLegacyResponsesSuffix(t *testing.T) {
 		t.Fatalf("codexCatalogInputOf = %+v, %v", catIn, ok)
 	}
 
-	piProv, ok := piProviderOf(legacy)
+	piProv, ok := light.ProviderOf(legacy)
 	if !ok || piProv.BaseURL != "https://gw.example/v1" {
-		t.Fatalf("piProviderOf = %+v, %v", piProv, ok)
+		t.Fatalf("light.ProviderOf = %+v, %v", piProv, ok)
 	}
 }
 
@@ -74,8 +76,8 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	if !slices.Equal(env, wantEnv) {
 		t.Fatalf("managedEnv = %v, want %v", env, wantEnv)
 	}
-	if !slices.Contains(envClearFor(oc), openCodeSessionEnv) {
-		t.Fatalf("envClearFor missing %s: %v", openCodeSessionEnv, envClearFor(oc))
+	if !slices.Contains(modelswitch.EnvClearFor(oc), openCodeSessionEnv) {
+		t.Fatalf("envClearFor missing %s: %v", openCodeSessionEnv, modelswitch.EnvClearFor(oc))
 	}
 
 	argv := launchArgv("codex", []string{"exec", "hi"}, nil, "", "gpt-5.4", env, "")
@@ -131,8 +133,8 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	}
 
 	// pi provider registration also carries x-opencode-session on OpenCode Go Codex and Claude entries.
-	piProv, ok := piProviderOf(oc)
+	piProv, ok := light.ProviderOf(oc)
 	if !ok || piProv.Headers[modelhttp.OpenCodeSessionHeader] != wantSession {
-		t.Fatalf("piProviderOf = %+v, %v", piProv, ok)
+		t.Fatalf("light.ProviderOf = %+v, %v", piProv, ok)
 	}
 }

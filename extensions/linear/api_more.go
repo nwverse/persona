@@ -14,7 +14,7 @@ const issueListFields = `id identifier title priority url dueDate createdAt upda
 
 // graphError maps Linear's GraphQL error envelope onto the extension's errors, preferring the
 // message Linear marks as safe to show a person.
-func graphError(envelope graphResponse) error {
+func graphError(envelope graphResponse, secret string) error {
 	first := envelope.Errors[0]
 	switch strings.ToUpper(first.Extensions.Code) {
 	case "RATELIMITED":
@@ -26,10 +26,14 @@ func graphError(envelope graphResponse) error {
 	if first.Extensions.UserPresentableMessage != "" {
 		msg = first.Extensions.UserPresentableMessage
 	}
+	msg = sanitizeSecret(msg, secret)
 	if strings.Contains(strings.ToLower(msg), "not found") {
 		return fmt.Errorf("%w: %s", errNotFound, clipText(msg, 200))
 	}
-	return errors.New("Linear rejected the operation: " + clipText(msg, 200))
+	if strings.EqualFold(first.Extensions.Code, "INTERNAL_SERVER_ERROR") {
+		return errors.New("Linear failed: " + clipText(msg, 200)) // may have been applied
+	}
+	return fmt.Errorf("%w: %s", errRejected, clipText(msg, 200))
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
@@ -347,8 +351,11 @@ func (c *client) mutate(ctx context.Context, doc, field string, vars map[string]
 		return nil, err
 	}
 	res, ok := out[field]
-	if !ok || !res.Success {
+	if !ok {
 		return nil, fmt.Errorf("Linear did not complete %s", field)
+	}
+	if !res.Success {
+		return nil, fmt.Errorf("%w: Linear did not complete %s", errRejected, field)
 	}
 	switch entity {
 	case "project":

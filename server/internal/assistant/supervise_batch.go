@@ -3,14 +3,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 )
 
-const maxSupervisionBatchMinutes = 1440
+const maxSupervisionBatchMinutes = settings.MaxSupervisionBatchMinutes
 
 // syncBatchInterval releases optional deadlines when batching is switched off. The next routing pass applies the
 // ordinary recipient cooldown instead; a disabled hour-long batch must not survive as a routine cooldown. b.mu is held.
@@ -57,10 +56,7 @@ func (s *Service) toldRecipient(to string, now time.Time) {
 // supervisionBatchMinutesOf is the additional per-recipient routine batching interval. Zero keeps the legacy shared
 // gather and spacing exactly as they were. Invalid saved values fail back to that behavior.
 func supervisionBatchMinutesOf(v Settings) int {
-	if v.SupervisionBatchMinutes == nil || *v.SupervisionBatchMinutes < 0 || *v.SupervisionBatchMinutes > maxSupervisionBatchMinutes {
-		return 0
-	}
-	return *v.SupervisionBatchMinutes
+	return settings.SupervisionBatchMinutesOf(v.SupervisionBatchMinutes)
 }
 
 // digestWaitWithBatch is digestWait while optional batching is off. With it on, recipient batch deadlines replace the
@@ -225,29 +221,17 @@ func (s *Service) schedulePendingSupervision() {
 }
 
 func (s *Service) setSupervisionBatchMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var input *int
-	if err := json.Unmarshal(raw, &input); err != nil || input == nil || *input < 0 || *input > maxSupervisionBatchMinutes {
-		return nil, i18n.Err("assistant-settings_tool.bad_supervision_batch_minutes")
-	}
-	value := *input
 	before := supervisionBatchMinutesOf(s.settings(ctx))
-	if value == before {
-		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.supervision_batch_minutes_unchanged")}, nil
+	prepared, err := settings.PrepareSupervisionBatchMinutes[Settings](raw, before, s.lang(ctx),
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged,
+		func(context.Context) { s.rescheduleSupervision() },
+		func(v Settings) any { return v.SupervisionBatchMinutes },
+		func(v *Settings, value int) error {
+			v.SupervisionBatchMinutes = &value
+			return nil
+		})
+	if err != nil {
+		return nil, err
 	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	savedMsg := i18n.T(s.lang(ctx), "assistant-settings_tool.supervision_batch_minutes_saved", i18n.Args{"value": value})
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_supervision_batch_minutes", i18n.Args{"before": before, "after": value})
-	}, apply: func(ctx context.Context) (string, error) {
-		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.SupervisionBatchMinutes = &value; return nil }); err != nil {
-			return "", err
-		}
-		s.settingsChanged(ctx)
-		s.rescheduleSupervision()
-		return savedMsg, nil
-	}, reversible: s.settingsReversible(ctx, before, value, func(v Settings) any { return v.SupervisionBatchMinutes },
-		func(v *Settings) error { v.SupervisionBatchMinutes = &value; return nil }, savedMsg,
-		func(context.Context) { s.rescheduleSupervision() })}, nil
+	return s.preparedOwnChange(ctx, prepared), nil
 }

@@ -17,6 +17,17 @@
   "desc_minimax": "国内直接开通，按量付费",
   "name_minimax_intl": "MiniMax 国际版",
   "desc_minimax_intl": "minimax.io，海外账号和支付方式",
+  "name_volcengine": "火山方舟",
+  "desc_volcengine": "火山引擎方舟平台，国内直接开通，按量付费",
+  "name_volcengine_coding": "火山方舟 Coding Plan",
+  "desc_volcengine_coding": "火山方舟 Coding Plan 订阅套餐，使用套餐专用 Key，额度只在本套餐接口扣除",
+  "name_volcengine_agent": "火山方舟 Agent Plan",
+  "desc_volcengine_agent": "火山方舟 Agent Plan 订阅套餐，使用套餐专用 Key，额度只在本套餐接口扣除",
+  "group_volcengine": "火山方舟",
+  "group_desc_volcengine": "火山引擎方舟平台，按量付费和套餐使用各自独立的 Key",
+  "variant_volcengine": "按量付费",
+  "variant_volcengine_coding": "Coding Plan",
+  "variant_volcengine_agent": "Agent Plan",
   "name_grok": "Grok",
   "desc_grok": "xAI，海外账号和支付方式；不能用于主对话和 Agents"
 }

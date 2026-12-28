@@ -33,6 +33,8 @@ type Input struct {
 	ToolName             string            `json:"tool_name"`
 	ToolInput            Payload           `json:"tool_input"`
 	ToolResponse         Payload           `json:"tool_response,omitempty"`
+	FailureDetail        string            `json:"error,omitempty"`
+	IsInterrupt          bool              `json:"is_interrupt,omitempty"`
 	ToolUseID            ToolUseID         `json:"tool_use_id"`
 	Message              string            `json:"message"`
 	LastAssistantMessage string            `json:"last_assistant_message"`

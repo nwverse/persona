@@ -7,6 +7,7 @@ import persona.core.contracts.PushInterceptsResponse
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.generated.RolePipelineRecoveryKind
 import persona.core.contracts.generated.TodoBoardProjection
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoSharedBlocker
@@ -73,6 +74,9 @@ interface TasksApi {
     suspend fun todoHistory(cursor: TodoHistoryCursor): TodoHistoryPage = TodoHistoryPage(emptyList())
     /** A single to-do, including one beyond the default list window. */
     suspend fun todo(id: String): Todo? = null
+
+    /** True when [todo] is a narrow list summary whose detail has not been read at this revision. */
+    fun todoNeedsDetail(todo: Todo): Boolean = false
     suspend fun todoHandoffs(id: String): List<TodoContextHandoff> = emptyList()
     suspend fun requestTodoHandoff(id: String, request: TodoHandoffRequest): TodoContextHandoff =
         throw UnsupportedOperationException("To-do handoffs unavailable")
@@ -103,7 +107,7 @@ interface TasksApi {
     suspend fun todoReport(todoId: String, reportId: String, manager: String? = null): TodoReportContent =
         throw UnsupportedOperationException("Task reports unavailable")
     suspend fun patchTodo(id: String, title: String? = null, notes: String? = null, done: Boolean? = null): Todo = error("patchTodo not implemented")
-    /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE …/{id}/seen`). */
+    /** Files a Just finished to-do under Done, or removes only that seen mark for Undo (`PUT` / `DELETE .../{id}/seen`). */
     suspend fun setTodoSeen(id: String, seen: Boolean): Todo = error("setTodoSeen not implemented")
     /** Moves a to-do's due date (`PATCH /api/v1/todos/{id}` with `due_at` or `due_date`, the other cleared; #2045). */
     suspend fun setTodoDue(id: String, due: persona.core.contracts.TodoDue): Todo = error("setTodoDue not implemented")
@@ -164,13 +168,18 @@ interface TasksApi {
         tasks: List<persona.core.contracts.PlanTask>? = null,
     ): persona.core.contracts.generated.PlanPermissionReview =
         throw UnsupportedOperationException("Plan permission preview unavailable")
-    /** Starts a plan (or resumes deferred tasks) with a confirmed permission snapshot. */
+    /**
+     * Starts a plan (or resumes deferred tasks) with a confirmed permission snapshot. [confirmUnverified] names the
+     * indices of owner-confirmable unverified rows the owner explicitly confirmed on this displayed preview revision
+     * (permission-start `confirm_unverified`).
+     */
     suspend fun startPlanWithPermissions(
         id: String,
         remember: Boolean,
         tasks: List<persona.core.contracts.PlanTask>? = null,
         permissions: List<persona.core.contracts.generated.TaskPermissionPreview> = emptyList(),
         startReadyOnly: Boolean = false,
+        confirmUnverified: List<Int> = emptyList(),
     ): TaskPlan = if (tasks == null) startPlan(id, remember) else startPlan(id, remember, tasks)
     suspend fun dismissPlan(id: String): TaskPlan
     /**
@@ -245,7 +254,7 @@ interface TasksApi {
      * the answers again and makes the rule only if they still earn it. 404: not earned any more, or already answered.
      */
     suspend fun ruleAlways(suggestionId: String): persona.core.contracts.RuleSuggestionMade = error("Rule suggestions unavailable")
-    /** "Not now": the line is not shown for its kind and scope for 30 days (`…/rule-suggestions/{id}/not-now`). */
+    /** "Not now": the line is not shown for its kind and scope for 30 days (`.../rule-suggestions/{id}/not-now`). */
     suspend fun ruleNotNow(suggestionId: String): Unit = error("Rule suggestions unavailable")
     /** Sends text straight to a task's agent; the answer is the conversation's new `routed` item. */
     suspend fun route(conversation: String, todoId: String, text: String): FeedItem
@@ -293,8 +302,42 @@ interface TasksApi {
     suspend fun viewHtmlAction(conversation: String, key: String, input: persona.core.contracts.generated.ExtensionAssistantHTMLActionInput): AssistantViewAnswer =
         error("viewHtmlAction not implemented")
 
-    /** Hot-swaps the active role of a running role-orchestration pipeline (`POST /api/v1/tasks/{id}/pipeline/hot-swap`). */
-    suspend fun hotSwapRolePipeline(todoId: String, manager: String?, role: String, reason: String? = null) = Unit
+    /**
+     * Hot-swaps the active role of a running role-orchestration pipeline (`POST /api/v1/tasks/{id}/pipeline/hot-swap`,
+     * with the legacy `/todos/{id}/pipeline/hot-swap` twin). Carries the optimistic revision and idempotency key when known.
+     */
+    suspend fun hotSwapRolePipeline(
+        todoId: String,
+        manager: String?,
+        role: String,
+        reason: String? = null,
+        expectedRevision: Int? = null,
+        idempotencyKey: String? = null,
+    ) = Unit
+
+    /**
+     * Applies one server-recommended recovery action (`POST /api/v1/tasks/{id}/pipeline/recover`, with the legacy
+     * `/todos/{id}/pipeline/recover` twin), carrying the optimistic revision and idempotency key when known.
+     */
+    suspend fun recoverRolePipeline(
+        todoId: String,
+        manager: String?,
+        action: RolePipelineRecoveryKind,
+        expectedRevision: Int? = null,
+        idempotencyKey: String? = null,
+        note: String? = null,
+    ) = Unit
+
+    /** Cancels a pipeline (`POST /api/v1/tasks/{id}/pipeline/cancel`, with the legacy twin). */
+    suspend fun cancelRolePipeline(
+        todoId: String,
+        manager: String?,
+        expectedRevision: Int? = null,
+        idempotencyKey: String? = null,
+    ) = Unit
+
+    /** Continues a blocked pipeline whose rework budget ran out (`POST /api/v1/tasks/{id}/pipeline/resume`, legacy twin). */
+    suspend fun resumeRolePipeline(todoId: String, manager: String?) = Unit
 }
 
 /** An owner's answer to a decision (`POST /api/v1/todos/{id}/accept`): an option by its label, or a fixed response. */

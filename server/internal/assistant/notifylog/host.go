@@ -41,14 +41,12 @@ type Host interface {
 	LockedSchedule(ctx context.Context) (*schedule.Schedule, error)
 }
 
-// Component is the notifications log on a Host, with the state the Service held before the move. The log's lock and
-// its records stay the root's (push_delivery_followup.go): the root's delivery follow-ups, owner quotes and
-// snapshot read take the same lock, the follow-ups mark the records in place, and a test of the to-do lane reads the records there.
-// New is handed both.
+// Component is the notifications log on a Host. It is the sole owner of its mutex, durable notification records,
+// lock-free snapshot view, and deduplicated background warm-read state.
 type Component struct {
 	host  Host
-	mu    *sync.Mutex
-	items *[]assistantwire.NotificationRecord
+	mu    sync.Mutex
+	items []assistantwire.NotificationRecord
 
 	loaded                  bool
 	ackedRuns               map[string]time.Time
@@ -65,9 +63,12 @@ type Component struct {
 	// view is the log as of its last change, for readers that must not wait on mu while a Postgres write holds it
 	// (View). nil until the log has been read once.
 	view atomic.Pointer[notificationView]
+
+	warmMu sync.Mutex
+	warmCh chan struct{} // closed when an in-flight background load finishes; nil when idle
 }
 
-// New is the notifications log on h, kept in items under mu, which the Service holds.
-func New(h Host, mu *sync.Mutex, items *[]assistantwire.NotificationRecord) *Component {
-	return &Component{host: h, mu: mu, items: items}
+// New constructs the notifications log on h.
+func New(h Host) *Component {
+	return &Component{host: h}
 }

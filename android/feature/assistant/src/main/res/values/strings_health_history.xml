@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Permanent host-owned Health read-only history & export (#41744). -->
+<resources>
+    <string name="assistant_health_readonly_banner_title">Health is turned off</string>
+    <string name="assistant_health_readonly_banner_body">Your saved health chats and records stay available here to read and export.</string>
+    <string name="assistant_health_extension_card_title">Health home</string>
+    <string name="assistant_health_extension_card_body">Open your Health dashboard for daily tracking, trends, and synced phone data.</string>
+    <string name="assistant_health_extension_card_action">Open Health</string>
+    <string name="assistant_health_records_section">Saved records</string>
+    <string name="assistant_health_records_dataset_intake">Intake</string>
+    <string name="assistant_health_records_dataset_strength">Strength</string>
+    <string name="assistant_health_records_dataset_samples">Samples</string>
+    <string name="assistant_health_records_export">Export</string>
+    <string name="assistant_health_records_exporting">Exporting…</string>
+    <string name="assistant_health_records_export_ready">Prepared %1$s (%2$d records)</string>
+    <string name="assistant_health_records_export_saved">Saved %1$s</string>
+    <string name="assistant_health_records_export_failed">Couldn\'t export records: %1$s</string>
+    <string name="assistant_health_records_load_more">Load more</string>
+    <string name="assistant_health_records_loading">Loading saved records…</string>
+    <string name="assistant_health_records_retry">Try again</string>
+    <string name="assistant_health_records_load_failed">Couldn\'t load saved records: %1$s</string>
+    <string name="assistant_health_records_empty_title">No saved records</string>
+    <string name="assistant_health_records_empty_body">Records stored for this category will appear here.</string>
+    <string name="assistant_health_records_deleted">Removed</string>
+    <string name="assistant_health_records_warmup">Warm-up</string>
+    <string name="assistant_health_records_reps_format">%1$s × %2$d</string>
+    <string name="assistant_health_records_intake_fallback">Intake</string>
+    <string name="assistant_health_records_strength_fallback">Exercise</string>
+    <string name="assistant_health_records_sample_fallback">Health record</string>
+</resources>

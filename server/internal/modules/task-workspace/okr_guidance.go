@@ -23,6 +23,10 @@ type okrDirectionReader interface {
 	Direction(context.Context, modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error)
 }
 
+func okrGuidancePrefix(direction string) []byte {
+	return []byte("g/" + okrIDHash(direction) + "/")
+}
+
 func okrGuidanceKey(direction, tenure string) string {
 	return "g/" + okrIDHash(direction) + "/" + okrIDHash(tenure)
 }
@@ -716,6 +720,7 @@ func cycleRequestFromProposal(direction, tenure string, proposal okrwire.Proposa
 	return okrwire.CycleSaveRequest{
 		DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
 		ExpectedRevision: expectedCycle, Cycle: draft.Cycle, Metrics: draft.Metrics, Series: draft.Series,
+		Measurement: draft.Measurement,
 	}
 }
 

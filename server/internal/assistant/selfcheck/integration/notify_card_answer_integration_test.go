@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -46,8 +47,7 @@ func newCardAnswerEnv(t *testing.T, conversations ...string) *cardAnswerEnv {
 // newCardAnswerEnvOn is newCardAnswerEnv with the computer node, and what seed writes before the Manager starts.
 func newCardAnswerEnvOn(t *testing.T, node *grouptest.Node, seed func(*testing.T, *db.DB)) *cardAnswerEnv {
 	t.Helper()
-	baseDSN := requireRealPostgres(t)
-	hubProc := newRealHubProc(t, baseDSN, []map[string]any{{"id": "m1", "name": "m1", "kind": "link"}}, func(ctx context.Context, d *db.DB) {
+	hubProc := newRealHubProc(t, []map[string]any{{"id": "m1", "name": "m1", "kind": "link"}}, func(ctx context.Context, d *db.DB) {
 		seedRealBusIdentity(ctx, d, realManagerID, realManagerToken)
 		for _, dev := range []struct {
 			token string
@@ -62,7 +62,7 @@ func newCardAnswerEnvOn(t *testing.T, node *grouptest.Node, seed func(*testing.T
 			}
 		}
 	})
-	managerDB, err := db.Open(context.Background(), ownRealDatabase(t, baseDSN), db.ManagerSet)
+	managerDB, err := db.Open(context.Background(), pooltest.Migrated(t, db.ManagerSet, false), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,9 +25,11 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/modules/voice"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -79,10 +81,28 @@ func TestAvatarVideoSocketThroughTheManager(t *testing.T) {
 	go func() { _ = vs.Serve(ln) }()
 	t.Cleanup(func() { _ = vs.Close() })
 
-	// The manager, with the extension served at its socket as a hub.json entry is (the built-in voice program is one
-	// the manager starts on a socket of its own: the same proxy).
-	ext := extmgr.New(extmgr.Options{Dir: t.TempDir(), Logf: func(f string, a ...any) { fmt.Fprintf(logs, "manager: "+f+"\n", a...) },
-		Config: &extmgr.Config{Extensions: []extmgr.ExtensionConfig{{ID: "talk", Kind: "voice", Socket: sock}}}})
+	// Only the socket serves this call. Starting a standard built-in here would run the test binary again.
+	var off []string
+	for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+		if program.EnabledByDefault {
+			off = append(off, program.Module)
+		}
+	}
+	opts := extmgr.Options{
+		Dir:     t.TempDir(),
+		Modules: moduleswitch.Off(off...),
+		Logf:    func(f string, a ...any) { fmt.Fprintf(logs, "manager: "+f+"\n", a...) },
+		Config:  &extmgr.Config{Extensions: []extmgr.ExtensionConfig{{ID: "talk", Kind: "voice", Socket: sock}}},
+	}
+	for _, program := range builtinext.StandardExtensions(opts.Modules) {
+		if program.EnabledByDefault {
+			t.Fatalf("standard built-in %q is still enabled", program.Subcommand)
+		}
+	}
+	if _, ok := builtinext.VoiceExtension(opts.Modules); !ok {
+		t.Fatal("the voice module must stay enabled")
+	}
+	ext := extmgr.New(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	ran := make(chan struct{})
 	go func() { defer close(ran); _ = ext.Run(ctx) }()

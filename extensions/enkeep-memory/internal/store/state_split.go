@@ -1306,6 +1306,7 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 			}
 			st.Entries[id] = e
 			if opts.slimServeEntries {
+				e.SealFullTextPrivacyHints()
 				if meta, stripped := stripEntryColdFieldsInPlace(e); stripped {
 					coldLazyMap[id] = meta
 				}
@@ -1365,11 +1366,26 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 		st.msSidecar = nil
 	}
 
-	missing := 0
 	var lazyMeta map[string]lazyEvidenceMeta
+	var quoteLookup entry.SessionHintLookup
 	if opts.lazyEvidence {
-		lazyMeta = map[string]lazyEvidenceMeta{}
+		if len(st.SeenSessions) == 0 && !st.quoteHintsWarmed {
+			tmp := &State{}
+			for _, f := range []string{LedgerSeenSessionsFile, LedgerSeenArchiveFile} {
+				if _, ok := man.Files[f]; ok {
+					if b, rerr := os.ReadFile(splitPath(dir, f)); rerr == nil {
+						_ = decodeSeenSessions(b, tmp)
+					}
+				}
+			}
+			if len(tmp.SeenSessions) > 0 {
+				tmp.captureSeenSessionHotSummaries()
+				st.ShareQuoteHintsFrom(tmp)
+			}
+		}
+		lazyMeta, quoteLookup = map[string]lazyEvidenceMeta{}, st.QuoteHintLookup()
 	}
+	missing := 0
 	visit := func(id string, ev []entry.Evidence) {
 		e := st.Entries[id]
 		if e == nil {
@@ -1377,7 +1393,7 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 			return
 		}
 		if opts.lazyEvidence {
-			lazyMeta[id] = makeLazyEvidenceMeta(e, ev)
+			lazyMeta[id] = makeLazyEvidenceMeta(e, ev, quoteLookup)
 			return
 		}
 		e.Evidence = ev
@@ -1400,6 +1416,8 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 	if st.transient == nil {
 		st.transient = &serveTransientCache{}
 	}
+	st.ensureReadCacheLocked()
+	st.wireReadCacheToSidecars()
 	st.MinReaderVersion = mark.BaseMinReaderVersion
 	st.splitMark = nil
 	return rt, nil
@@ -1935,7 +1953,7 @@ func (rt *splitRuntime) writeSidecarsToManifestCtx(ctx context.Context, p *SaveS
 			}
 			if dom.file == LedgerKBProjectsFile {
 				if p.st.stagedKBCache != nil {
-					b = mergeKBProjectsCache(b, p.st.stagedKBCache)
+					b = mergeKBProjectsCachePreservingUnchanged(rt.dir, b, p.st.stagedKBCache)
 				} else {
 					b = preserveKBProjectsCacheOnSave(rt.dir, b)
 				}
@@ -2478,12 +2496,16 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 		hasDone:        snap.hasDone,
 		stagedOff:      snap.stagedOff,
 		frozen:         s.publishedGen,
+		fastSeenGen:    snap.fastSeenGen,
 	}
 
 	abort := func(cause error) (*SplitMigrateReport, error) {
 		if upgrading {
 			_ = os.Remove(pending)
 			_ = os.Remove(pendingMan)
+			if rt.ev != nil && rt.ev != prevRT.ev {
+				_ = rt.ev.Close()
+			}
 			if rt.hot != nil {
 				_ = rt.hot.Close()
 			}
@@ -2666,12 +2688,20 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 	rt.ms.finishCommit()
 	s.split = rt
 	s.splitOn.Store(true)
+	if s.S != nil && s.S.Exits != nil {
+		s.kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	} else {
+		s.kbProjects = nil
+	}
+	s.kbProjectsLoaded = true
 	s.S.evSidecar = rt.ev
 	s.S.hotSidecar = rt.hot
 	s.S.msSidecar = rt.ms
 	if s.S.transient == nil {
 		s.S.transient = &serveTransientCache{}
 	}
+	s.S.ensureReadCacheLocked()
+	s.S.wireReadCacheToSidecars()
 	if !upgrading {
 		s.initLedgerSlotsLocked(rt, false)
 	} else {
@@ -2713,7 +2743,7 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 	s.lastSavedSeq = p.seq
 	s.stateSaveCount.Add(1)
 	s.truncateHistoryStageIfCovered(p.stagedOff)
-	s.markFastSeenSyncedAfterSaveLocked()
+	s.markFastSeenSyncedAfterSaveLocked(p.fastSeenGen, p.seq)
 	s.ensureClaimsWrittenMarkerLocked()
 	if snap.hasDone {
 		if err := s.saveDoneIndexIfLoaded(); err != nil {
@@ -3122,6 +3152,9 @@ func RehydrateSplitWithOptions(dir string, opts SplitRehydrateOptions) (*SplitRe
 	}
 	_ = SyncDir(dir)
 	if rt != nil {
+		if rt.ev != nil {
+			_ = rt.ev.Close()
+		}
 		if rt.hot != nil {
 			_ = rt.hot.Close()
 		}

@@ -1,10 +1,12 @@
 // Actions and node controls for an Agent row's menu, loaded on first open.
+import { placementMenuItem } from "../lib/ui-placement-menu";
 import { useEffect, useMemo } from "react";
 import { t } from "../i18n";
 import { offerSessionDelete } from "../lib/agent-archives";
-import { canMarkAgentSeen, canPromoteUnread, flipMute, flipPin, handToPersona, interruptAgent, keepInUnread } from "../lib/agent-actions";
+import { canMarkAgentSeen, canPromoteUnread, flipMute, flipPin, handToPersona, interruptAgent, keepInUnread, snoozeAgent, unsnoozeAgent } from "../lib/agent-actions";
+import { isSessionSnoozed } from "../lib/session-snooze";
+import { snoozePresetUntil } from "../lib/session-snooze-presets";
 import { errorText } from "../lib/api";
-import { canFileSessionToDirection } from "../lib/direction-sessions-gate";
 import { ownRow } from "../lib/folded-rows";
 import { resumeCommand, sessionCanRename, sessionMenuActions } from "../lib/format";
 import { machineWithHub } from "../lib/mesh";
@@ -23,7 +25,7 @@ import { PHONE, useMedia } from "../lib/viewport";
 import { copyText, toast, type MenuItem } from "../ui/atoms";
 import { archiveCloseItems, runControlled } from "./agent-menu-layout";
 import { isSpatialUi, openAgentSpatial, type AgentRowMenuItemsOptions, type AgentRowMenuProps, type NoticeTone } from "./AgentMenus";
-import { AGENT_ROW_PROMOTE_UNREAD, AGENT_ROW_SELECT, applyAgentRowMenuPlacements, projectAgentRowMenu } from "./agents/agent-row-menu-placements";
+import { AGENT_ROW_MENU_KEY_TO_ID, AGENT_ROW_PROMOTE_UNREAD, AGENT_ROW_SELECT, AGENT_ROW_SNOOZE, applyAgentRowMenuPlacements, projectAgentRowMenu } from "./agents/agent-row-menu-placements";
 import { isSelectableAgentSession } from "../lib/agent-selection-key";
 import { isMovedToAgents } from "../lib/conversation-placement";
 import { preloadSessionDialogs } from "./chat/SessionDialogs";
@@ -36,15 +38,15 @@ export function agentRowMenuItems(
   s: Session,
   o: AgentRowMenuItemsOptions & { placements?: PublicPlacements; formFactor?: UIPlacementFormFactor },
 ): MenuItem[] {
-  const { onRename, onDelete, onLinkTodo, onMoveToDirection } = o;
+  const { onRename, onDelete, onLinkTodo } = o;
   // "Live link" shows when the chat's ⋯ shows it (sessionMenuActions), and does the same (#3405); so do Archive and Close…
   // A child can make its parent row look busy or unread. These actions target the Agent itself.
   const own = ownRow(s);
   const allowed = sessionMenuActions(own);
   const features = o.features ?? getState().features;
   const copy = (text: string) => (o.onCopy ? runControlled(() => o.onCopy!(text), o.onNotice) : void copyText(text));
-  const showMoveToDirection = Boolean(onMoveToDirection && (o.canMoveToDirection ?? canFileSessionToDirection(s, { features })));
-  const projected = projectAgentRowMenu(o.placements, o.formFactor ?? "regular");
+  const formFactor = o.formFactor ?? "regular";
+  const projected = projectAgentRowMenu(o.placements, formFactor);
   const items: MenuItem[] = [
     // in a browser, the row's page in a tab of its own (the user, 2026-12-11): host-owned navigation, as the row's own
     // link (⌘-click, a middle click) is, so not a placement entry; lib/open-in-tab.ts, none in the desktop app
@@ -135,10 +137,6 @@ export function agentRowMenuItems(
       // projected core/agents.row-unlink-todo menu row
       { key: "unlink-todo", label: t("agentmenus.unlink"), icon: "x" as const, onSelect: () => (o.onUnlinkTodo ? runControlled(() => o.onUnlinkTodo!(s, s.todo!.id), o.onNotice) : void unlinkTodo(s, s.todo!.id, o.onNotice)) },
     ] : []),
-    ...(showMoveToDirection ? [
-      // projected core/agents.row-move-direction menu row
-      { key: "move-to-direction", label: t("agentmenus.move_to_direction"), icon: "folder" as const, ...(!onLinkTodo ? { divider: true } : {}), onSelect: () => onMoveToDirection!(s) },
-    ] : []),
     ...(s.cwd ? [
       // projected core/agents.row-copy-folder menu row
       { key: "cwd", label: t("agentmenus.copy_folder"), icon: "folder" as const, accel: "c", onSelect: () => copy(s.cwd) },
@@ -169,6 +167,22 @@ export function agentRowMenuItems(
       },
     });
   }
+  if (projected.showSnooze && (!s.assistant || Boolean(s.listed_in_agents))) {
+    const snoozed = isSessionSnoozed(own);
+    // projected core/agents.row-snooze menu row
+    items.push({
+      key: "snooze",
+      placementId: AGENT_ROW_SNOOZE,
+      label: snoozed ? t("agentmenus.snooze_active") : t("agentmenus.snooze"),
+      icon: "clock",
+      onSelect: () => {
+        if (o.onCustomSnooze) return o.onCustomSnooze(own);
+        if (snoozed) return o.onUnsnooze ? runControlled(() => o.onUnsnooze!(own), o.onNotice) : unsnoozeAgent(own, o.onNotice);
+        const until = snoozePresetUntil("2h");
+        return o.onSnooze ? runControlled(() => o.onSnooze!(own, until), o.onNotice) : snoozeAgent(own, until, o.onNotice);
+      },
+    });
+  }
   if (projected.showSelect && o.onSelectRow && isSelectableAgentSession(s)) {
     // projected core/agents.row-select menu row
     items.push({
@@ -179,7 +193,10 @@ export function agentRowMenuItems(
       onSelect: () => o.onSelectRow!(s),
     });
   }
-  return applyAgentRowMenuPlacements(items, projected);
+  return applyAgentRowMenuPlacements(items, projected).map((item) => {
+    const id = AGENT_ROW_MENU_KEY_TO_ID[item.key];
+    return id ? placementMenuItem(formFactor, "core/agents.row-menu", id, "direct", item) : item;
+  });
 }
 
 async function unlinkTodo(s: Session, todo: string, onNotice?: (message: string, tone: NoticeTone) => void) {
@@ -221,7 +238,7 @@ function AgentRowMenuView({ s, anchor, at, onClose, pinned, muted, features, onl
   const before = useMemo(
     () => agentRowMenuItems(s, { pinned, muted, features, placements: publicPlacements, formFactor, ...o }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `o` carries inline callbacks per render; recompute cleanly with placement changes
-    [s, pinned, muted, features, publicPlacements, formFactor, o.onRename, o.onDelete, o.onLinkTodo, o.onMoveToDirection, o.onSelectRow],
+    [s, pinned, muted, features, publicPlacements, formFactor, o.onRename, o.onDelete, o.onLinkTodo, o.onSelectRow, o.onCustomSnooze, o.onSnooze, o.onUnsnooze],
   );
   const place = at ?? { anchor };
   const menuKey = `${s.machine_id}/${s.session_id}`;

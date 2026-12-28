@@ -524,7 +524,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 			if cwdChanged || LarkSegmentChangesDir(s.Words, len(words)) {
 				callOpts.Cwd = ""
 			}
-			c, deny, ok := ParseLarkCLIWithOpts(args, risk, callOpts)
+			c, deny, ok := parseLarkCLIWithOpts(args, risk, callOpts)
 			if deny != "" {
 				v.Deny = deny
 				return v
@@ -589,7 +589,7 @@ func ClassifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk Lark
 				v.Other, v.Unknown = true, true
 				v.Unread = append(v.Unread, gate)
 				v.NonCallMentionsGateOrCLI = true
-				if len(args) >= 2 && GateRawRouteSuspectsOutbound(args[0], args[1]) {
+				if len(args) >= 2 && gateRawRouteSuspectsOutbound(args[0], args[1]) {
 					// The strict parser rejected the route (traversal, encoded separator or bad encoding), but its
 					// best-effort form is a send/reply/comment/mail shape. Full access must not auto-approve it.
 					v.SuspectOutbound = true

@@ -75,7 +75,7 @@ func synthTieredClass(f entry.Facet, typ, text, sit, choice, obj string, st entr
 	}
 }
 
-// TestStreamingRecallAndReadOnlyPassEqualFullAcrossBatches verifies that recallStreamingBatch and
+// TestStreamingRecallAndReadOnlyPassEqualFullAcrossBatches verifies that recallStreamingBatchCtx and
 // SimulateDailyReadOnlyPassDetailed produce 100% bit-for-bit identical candidates, match counts, and
 // HitSetSHA256 compared to full AcquireCold across multiple streaming batches (> 1,100 cold entries,
 // > recallAll=60 candidates per action, mixed types/objects/origins/scopes/facets).
@@ -183,7 +183,10 @@ func TestStreamingRecallAndReadOnlyPassEqualFullAcrossBatches(t *testing.T) {
 	}
 	reS.Lock()
 	streamPass := SimulateDailyReadOnlyPassDetailed(reS.S, asOf)
-	streamRecalled := recallStreamingBatch(reS.S, probeActions, recallTop)
+	streamRecalled, err := recallStreamingBatchCtx(context.Background(), nil, false, reS.S, probeActions, recallTop)
+	if err != nil {
+		t.Fatalf("recallStreamingBatchCtx: %v", err)
+	}
 	if reS.ColdLoaded() {
 		t.Fatal("streaming pass loaded cold tier")
 	}
@@ -685,7 +688,7 @@ func TestSettleSubsetStreamingRecordsClaimsShadowDiffWithoutPayload(t *testing.T
 	func() {
 		st2.Lock()
 		defer st2.Unlock()
-		c.settleSubsetStreaming(today, run, nil)
+		_ = c.settleSubsetStreaming(context.Background(), false, today, run, nil)
 	}()
 
 	assertClaimsShadowDiffRecorded(t, run, logs.String(), id, text, oldDec, newDec, "claims_expired")

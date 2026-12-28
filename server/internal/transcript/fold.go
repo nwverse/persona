@@ -50,9 +50,57 @@ func FoldWork(items []proto.Item) []proto.Item {
 }
 
 // FoldWorkLatest is FoldWork for the latest page: its newest commentary may still be the running turn's current
-// answer, so it stays visible until a final answer follows it.
+// answer, so it stays visible until a final answer follows it. A thought the page ends on (LastSaid) stays too: a chat
+// read from its runtime's own record may have only its start so far, and gets it again as it grows
+// (docs/integrations/orca.md "What a journal's rows become"). In the fold it would take the fold's place then, and every
+// other step with it.
 func FoldWorkLatest(items []proto.Item) []proto.Item {
+	if i := LastSaid(items); i >= 0 && items[i].Kind == proto.KindThinking {
+		return append(foldWork(items[:i], true), items[i:]...)
+	}
 	return foldWork(items, true)
+}
+
+// FoldWorkForward is FoldWork for a page read forward (after_seq), whose reader takes the words of every page in turn:
+// all assistant text stays, Codex commentary too, and only the work between two of them folds. A call and its result
+// that the page or a paragraph separates stay as they are, for the reader to pair.
+func FoldWorkForward(items []proto.Item) []proto.Item {
+	var out []proto.Item
+	start := 0
+	for i, item := range items {
+		if item.Kind == proto.KindText && item.Role == "assistant" {
+			if i > start {
+				out = append(out, foldWorkSlice(items, start, i, false, nil)...)
+			}
+			out = append(out, item)
+			start = i + 1
+		}
+	}
+	return append(out, foldWorkSlice(items, start, len(items), false, nil)...)
+}
+
+// FoldNodeAfterPage folds an annotated after_seq page for the node when the internal session.items RPC params carry
+// both fold_work and fold_after. Requiring fold_after gates rolling upgrades in both directions: an older or
+// rolled-back hub that still caches after_seq+fold_work sends only fold_work and receives unfolded raw rows.
+func FoldNodeAfterPage(page []proto.Item, rawParams json.RawMessage) []proto.Item {
+	var q struct {
+		FoldWork  bool `json:"fold_work"`
+		FoldAfter bool `json:"fold_after"`
+	}
+	if err := json.Unmarshal(rawParams, &q); err != nil || !q.FoldWork || !q.FoldAfter {
+		return page
+	}
+	return FoldWorkForward(page)
+}
+
+// LastSaid is the last of items that is no notice, -1 for none: only that one can still be growing.
+func LastSaid(items []proto.Item) int {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].Kind != proto.KindNotice {
+			return i
+		}
+	}
+	return -1
 }
 
 // FoldPage keeps Claude's public paragraphs in order on both initial and older pages.
@@ -76,18 +124,7 @@ func (f *File) FoldPage(items []proto.Item, latest bool) []proto.Item {
 		}
 		return foldWorkKeeping(items, latest, opening)
 	}
-	var out []proto.Item
-	start := 0
-	for i, item := range items {
-		if item.Kind == proto.KindText && item.Role == "assistant" {
-			if i > start {
-				out = append(out, foldWorkSlice(items, start, i, false, nil)...)
-			}
-			out = append(out, item)
-			start = i + 1
-		}
-	}
-	return append(out, foldWorkSlice(items, start, len(items), false, nil)...)
+	return FoldWorkForward(items)
 }
 
 // A call whose result is not in the page (still running) and a result whose call is not (on an older page) are not
@@ -198,7 +235,7 @@ func foldWorkSlice(fullItems []proto.Item, segStart, segEnd int, latestPage bool
 			keepNotification := !result.IsError && name == "notify_user"
 			keepPlan := !result.IsError && alertName == "task_plan"
 			keepQuiet := alertName == "schedule_run_quiet"
-			return !keepNotification && !keepPlan && !keepQuiet && !silentSupervisionFinish(name, *result) && use.ToolName != claudeDesktopWrapUp &&
+			return !keepNotification && !keepPlan && !keepQuiet && !IsSilentRoundReceipt(name, *result) && use.ToolName != claudeDesktopWrapUp &&
 				(use.ToolName != claudeDesktopPlan || taskObject(use.ToolInput)["items"] != nil)
 		}
 		return false

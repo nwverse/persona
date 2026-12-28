@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/subscriptions/shaping"
 )
 
 // Push sources (#3848, docs/extensions/subscriptions.md "Push sources"): a subscription its device fills itself, from
@@ -95,6 +96,10 @@ func (s *Service) Push(ctx context.Context, by Actor, in PushRequest) (PushResul
 	if len(in.Items) > pushItemsMost {
 		return PushResult{}, errorf(http.StatusRequestEntityTooLarge, CodeBadRequest, "at most 20 items a push")
 	}
+	// One push at a time: sample now under pushMu so overlapping requests cannot observe
+	// out-of-order timestamps, duplicate items add once, and the hourly count holds.
+	s.pushMu.Lock()
+	defer s.pushMu.Unlock()
 	now := s.now()
 	items := make([]Item, 0, len(in.Items))
 	for _, p := range in.Items {
@@ -104,12 +109,20 @@ func (s *Service) Push(ctx context.Context, by Actor, in PushRequest) (PushResul
 		}
 		items = append(items, it)
 	}
-	// One push at a time: two pushes of the same item add it once, and the hourly count holds.
-	s.pushMu.Lock()
-	defer s.pushMu.Unlock()
-	sent := slices.DeleteFunc(s.pushed[by.ID], func(t time.Time) bool { return now.Sub(t) >= time.Hour })
-	if len(sent)+len(items) > pushPerHourMost {
+	sent := slices.DeleteFunc(s.pushed[by.ID], func(t time.Time) bool {
+		return now.Sub(t) >= time.Hour
+	})
+	for i, t := range sent {
+		if t.After(now) {
+			sent[i] = now
+		}
+	}
+	if len(sent) == 0 {
+		delete(s.pushed, by.ID)
+	} else {
 		s.pushed[by.ID] = sent
+	}
+	if len(sent)+len(items) > pushPerHourMost {
 		retry := time.Hour - now.Sub(sent[0])
 		return PushResult{}, &Error{Status: http.StatusTooManyRequests, Code: CodeRateLimited,
 			Message: "too many items from this device in an hour", RetryAfter: retry.Seconds()}
@@ -119,13 +132,8 @@ func (s *Service) Push(ctx context.Context, by Actor, in PushRequest) (PushResul
 		return PushResult{}, err
 	}
 	if len(items) == 0 {
-		s.pushed[by.ID] = sent
 		return PushResult{Subscription: shown(*cur)}, nil
 	}
-	for range items {
-		sent = append(sent, now)
-	}
-	s.pushed[by.ID] = sent
 	uids := make([]string, len(items))
 	for i, it := range items {
 		uids[i] = it.UID
@@ -154,6 +162,13 @@ func (s *Service) Push(ctx context.Context, by Actor, in PushRequest) (PushResul
 	if !ok {
 		return PushResult{}, errorf(http.StatusInternalServerError, CodeCallFailed, "the items could not be kept")
 	}
+	for range items {
+		sent = append(sent, now)
+	}
+	if s.pushed == nil {
+		s.pushed = map[string][]time.Time{}
+	}
+	s.pushed[by.ID] = sent
 	next, fresh = committed.Sub, committed.Items
 	if len(fresh) > 0 {
 		s.o.Logf("subscription %s: %d pushed, %d new", cur.ID, len(items), len(fresh))
@@ -219,7 +234,7 @@ func pushedItem(p PushItem, now time.Time) (Item, bool) {
 	if title == "" {
 		return Item{}, false
 	}
-	title = clip(title, titleMax)
+	title = clip(title, shaping.TitleMax)
 	app := clip(oneLine(p.App), pushAppMost)
 	when := now
 	if p.Time != nil && !p.Time.IsZero() && !p.Time.After(now.Add(pushAhead)) {
@@ -230,7 +245,7 @@ func pushedItem(p PushItem, now time.Time) (Item, bool) {
 		key = hashOf(app, title, body, when.Truncate(time.Minute).Format(time.RFC3339))[:32]
 	}
 	it := Item{UID: "push:" + key, Thread: "app:" + hashOf(app, title)[:16], Title: title, Sender: app, Time: &when,
-		Body: clip(body, bodyMax), Kind: wire.ConnectorSubscriptionKindSubNotice}
+		Body: clip(body, shaping.BodyMax), Kind: wire.ConnectorSubscriptionKindSubNotice}
 	if u, err := url.Parse(strings.TrimSpace(p.Link)); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(p.Link) <= pushLinkMost {
 		it.Link = u.String()
 	}

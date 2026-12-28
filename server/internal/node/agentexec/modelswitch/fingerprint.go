@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"maps"
 	"os"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,7 +16,7 @@ import (
 // provider environment with session-model-only variables removed plus the
 // declared context window.
 func ModelStartKey(l proto.ManagedLauncher, model string) []byte {
-	env, window := ModelStartEnv(l, model)
+	env, window := modelStartEnv(l, model)
 	raw, _ := json.Marshal(struct {
 		Env    map[string]string
 		Window int
@@ -25,8 +24,8 @@ func ModelStartKey(l proto.ManagedLauncher, model string) []byte {
 	return raw
 }
 
-// ModelStartEnv builds the process-key environment and window for l on model.
-func ModelStartEnv(l proto.ManagedLauncher, model string) (map[string]string, int) {
+// modelStartEnv builds the process-key environment and window for l on model.
+func modelStartEnv(l proto.ManagedLauncher, model string) (map[string]string, int) {
 	env := ProviderEnv(l, model, "", true)
 	gateway := !AnthropicEndpoint(ManagedBaseURL(l))
 	explicitEnv := map[string]bool{}
@@ -91,8 +90,8 @@ func ProcessKeyDiffCategory(before, after Execution, beforeFingerprint, afterFin
 		return "execution_fields" + changedNames
 	}
 	if hasCatalog {
-		eb, wb := ModelStartEnv(catalog, before.Model)
-		ea, wa := ModelStartEnv(catalog, after.Model)
+		eb, wb := modelStartEnv(catalog, before.Model)
+		ea, wa := modelStartEnv(catalog, after.Model)
 		if wb != wa {
 			return "window"
 		}
@@ -108,34 +107,4 @@ func ProcessKeyDiffCategory(before, after Execution, beforeFingerprint, afterFin
 		}
 	}
 	return "catalog_rev"
-}
-
-// ChangedExecutionFields is a small local JSON field diff used by tests and the
-// root ProcessKeyDiff wrapper; the root still uses nodekit.ChangedFields for the
-// exact diagnostic format. This exists so leaf-side callers can classify.
-func ChangedExecutionFields(before, after Execution) (string, bool) {
-	rb, _ := json.Marshal(before)
-	ra, _ := json.Marshal(after)
-	if string(rb) == string(ra) {
-		return "", false
-	}
-	var b, a map[string]json.RawMessage
-	if json.Unmarshal(rb, &b) != nil || json.Unmarshal(ra, &a) != nil {
-		return "", true
-	}
-	var fields []string
-	for k, v := range b {
-		if w, ok := a[k]; !ok || string(v) != string(w) {
-			fields = append(fields, k)
-		}
-	}
-	for k := range a {
-		if _, ok := b[k]; !ok {
-			fields = append(fields, k)
-		}
-	}
-	if len(fields) == 0 {
-		return "", true
-	}
-	return ": " + strings.Join(fields, ","), true
 }

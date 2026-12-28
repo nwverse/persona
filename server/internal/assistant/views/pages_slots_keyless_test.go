@@ -575,7 +575,11 @@ func TestPageKeysUpdateBeforeFill(t *testing.T) {
 // createHost is the pages host with no routine to describe on a draft's preview and nobody to tell of its card.
 type createHost struct{ *pagesHost }
 
-func (createHost) PageRoutineRule(context.Context, string, i18n.Lang) string { return "" }
+type createPageRoutines struct{ pagesHostRoutines }
+
+func (createPageRoutines) Rule(context.Context, string, i18n.Lang) string { return "" }
+
+func (createHost) PageRoutines() PageRoutines { return createPageRoutines{} }
 
 func (createHost) BroadcastFeedItem(context.Context, string, assistantwire.FeedItem) {}
 

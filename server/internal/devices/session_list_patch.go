@@ -2,6 +2,7 @@ package devices
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -10,6 +11,60 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// SessionDelta describes which sessions changed between consecutive snapshots of a machine's list.
+// When IsFull is true, consumers must treat the entire session list as dirty.
+type SessionDelta struct {
+	revision     uint64
+	full         bool
+	changed      map[string]struct{}
+	removed      map[string]struct{}
+	orderChanged bool
+}
+
+// NewFullSessionDelta returns a full-refresh SessionDelta at revision rev.
+func NewFullSessionDelta(rev uint64) SessionDelta {
+	return SessionDelta{revision: rev, full: true}
+}
+
+// NewPatchSessionDelta returns an incremental SessionDelta for a single patch step.
+func NewPatchSessionDelta(rev uint64, changed, removed map[string]struct{}, orderChanged bool) SessionDelta {
+	return SessionDelta{revision: rev, changed: changed, removed: removed, orderChanged: orderChanged}
+}
+
+// Revision returns the machine deltaRevision associated with this delta.
+func (d SessionDelta) Revision() uint64 { return d.revision }
+
+// IsFull reports whether consumers must treat the entire session list as dirty.
+func (d SessionDelta) IsFull() bool { return d.full }
+
+// Changed returns the set of session IDs added or modified in this delta.
+func (d SessionDelta) Changed() map[string]struct{} { return d.changed }
+
+// Removed returns the set of session IDs removed in this delta.
+func (d SessionDelta) Removed() map[string]struct{} { return d.removed }
+
+// OrderChanged reports whether the session list ordering changed.
+func (d SessionDelta) OrderChanged() bool { return d.orderChanged }
+
+// WithChanged returns a copy of d with id marked changed, never mutating a shared map.
+func (d SessionDelta) WithChanged(id string) SessionDelta {
+	if id == "" || d.full {
+		return d
+	}
+	next := maps.Clone(d.changed)
+	if next == nil {
+		next = make(map[string]struct{}, 4)
+	}
+	next[id] = struct{}{}
+	d.changed = next
+	return d
+}
+
+// AsFull returns a full-refresh delta preserving d's revision.
+func (d SessionDelta) AsFull() SessionDelta {
+	return SessionDelta{revision: d.revision, full: true}
+}
 
 // listBase is what a node's sessions.patch applies to (nodeproto.SessionListPatch, #18637): the rows of the last list
 // the node wrote, as it wrote them, by id and in order, and the patches applied since that list came whole. A patch
@@ -72,10 +127,11 @@ func (b *listBase) attached() {
 }
 
 // apply rebuilds the whole list's sessions.changed params from a sessions.patch, and when every patched row decodes
-// cleanly returns the assembled decoded sessions and row strings so onEvent avoids re-scanning unchanged rows.
+// cleanly returns the assembled decoded sessions, row strings, and the exact SessionDelta so downstream consumers can
+// avoid re-processing unchanged rows.
 // nil full when the patch does not apply: no base, a base it did not count, a row it does not have, an id given
 // twice or a row given for an id it does not list; ask is then true the first time (sessions.resync).
-func (b *listBase) apply(params json.RawMessage) (full []byte, list []proto.Session, raws []string, ask bool) {
+func (b *listBase) apply(params json.RawMessage) (full []byte, list []proto.Session, raws []string, delta SessionDelta, ask bool) {
 	var p struct {
 		Base  *int                       `json:"base"`
 		Rows  map[string]json.RawMessage `json:"rows"`
@@ -84,9 +140,9 @@ func (b *listBase) apply(params json.RawMessage) (full []byte, list []proto.Sess
 	err := json.Unmarshal(params, &p)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	fail := func() ([]byte, []proto.Session, []string, bool) {
+	fail := func() ([]byte, []proto.Session, []string, SessionDelta, bool) {
 		ask, b.asked = !b.asked, true
-		return nil, nil, nil, ask
+		return nil, nil, nil, SessionDelta{full: true}, ask
 	}
 	if err != nil || p.Base == nil || !b.known || *p.Base != b.patches {
 		return fail()
@@ -113,6 +169,10 @@ func (b *listBase) apply(params json.RawMessage) (full []byte, list []proto.Sess
 		list = make([]proto.Session, 0, len(order))
 		raws = make([]string, 0, len(order))
 	}
+	var changed map[string]struct{}
+	if len(p.Rows) > 0 {
+		changed = make(map[string]struct{}, len(p.Rows))
+	}
 	seen := make(map[string]bool, len(order))
 	used := 0
 	for i, id := range order {
@@ -125,6 +185,7 @@ func (b *listBase) apply(params json.RawMessage) (full []byte, list []proto.Sess
 		}
 		if row, ok := p.Rows[id]; ok {
 			full, used = append(full, row...), used+1
+			changed[id] = struct{}{}
 			if canReuse {
 				var s proto.Session
 				if json.Unmarshal(row, &s) == nil {
@@ -149,7 +210,24 @@ func (b *listBase) apply(params json.RawMessage) (full []byte, list []proto.Sess
 	if used != len(p.Rows) {
 		return fail()
 	}
-	return append(full, "]}"...), list, raws, false
+	var removed map[string]struct{}
+	if p.Order != nil {
+		for _, id := range b.ids {
+			if !seen[id] {
+				if removed == nil {
+					removed = make(map[string]struct{}, 4)
+				}
+				removed[id] = struct{}{}
+			}
+		}
+	}
+	delta = SessionDelta{
+		full:         !canReuse,
+		changed:      changed,
+		removed:      removed,
+		orderChanged: p.Order != nil && !slices.Equal(b.ids, order),
+	}
+	return append(full, "]}"...), list, raws, delta, false
 }
 
 // Older nodes that only send whole lists cannot be asked to replay one.

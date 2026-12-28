@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +52,10 @@ func kbdocConflict(field, msg string) error {
 func kbdocUnavailable(msg string) error {
 	return &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: msg}
 }
+
+// errKBDocReadOnly is ErrReadOnly with the store port's code.
+var errKBDocReadOnly = fmt.Errorf("%w: %w", ErrReadOnly, kbdocUnavailable("knowledge base is read-only"))
+
 func kbdocStoreError(err error) error {
 	return &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: err.Error()}
 }
@@ -154,7 +159,7 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 	}
 	st := k.e.Store
 	if st.ReadOnly() {
-		return kbdoc.CommitReceipt{}, kbdocUnavailable("knowledge base is read-only")
+		return kbdoc.CommitReceipt{}, errKBDocReadOnly
 	}
 
 	now := k.e.now()
@@ -208,12 +213,12 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		}
 	}
 
-	// BaseRevision is the record revision the caller based the commit on;
-	// zero means create-only, as the DTO states.
+	// BaseRevision is the record's number the caller based the commit on
+	// (kbdocToken); zero means create-only, as the DTO states.
 	switch {
 	case c.BaseRevision == 0 && exists:
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "base revision 0 requires a new domain")
-	case c.BaseRevision > 0 && (!exists || existing.Revision != c.BaseRevision):
+	case c.BaseRevision > 0 && (!exists || kbdocToken(existing) != c.BaseRevision):
 		return kbdoc.CommitReceipt{}, kbdocConflict("base_revision", "domain revision does not match the base")
 	}
 	create := !exists
@@ -248,11 +253,16 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 			core = existing
 		}
 	}
+	if exists {
+		core.Conv = existing.Conv // a meta part lacks it, and without it transcript.md loses the hub's sentences
+	}
 	if haveSegments {
-		// A segments part replaces the transcript of record; keep the meta
-		// counts consistent with the commit the phone path performs.
+		// A segments part replaces the upload's text; keep the meta counts
+		// consistent with the transcript of record commitRecording renders.
 		core.Segments = len(segs)
-		core.Chars = recordingwire.RecordChars(segs)
+		st.recFilesMu.RLock()
+		core.Chars = recordingwire.RecordChars(st.recordLocked(core, segs))
+		st.recFilesMu.RUnlock()
 		coreChanged = true
 	} else if exists {
 		// A meta-only commit must not blank the stored segments.json when the
@@ -335,9 +345,9 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 
 	if coreChanged {
 		if create {
-			core.Revision = 1
+			numberKBDocCommit(core, nil, false)
 		} else {
-			core.Revision = existing.Revision + 1
+			numberKBDocCommit(core, existing, haveSegments && core == existing)
 		}
 		if err := st.commitRecording(core, segs); err != nil {
 			return kbdoc.CommitReceipt{}, mapKBDocCommitError(err)
@@ -396,6 +406,9 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 			}
 			changed = true
 		case kbdoc.DocRecap:
+			if err := k.writeRecapText(rid, p.Content); err != nil {
+				return kbdoc.CommitReceipt{}, err
+			}
 			if err := k.writeDomainPart(rid, recordingwire.RecapFile, p.Content); err != nil {
 				return kbdoc.CommitReceipt{}, err
 			}
@@ -471,10 +484,10 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 
 	rev := int64(0)
 	if existing != nil {
-		rev = existing.Revision
+		rev = kbdocToken(existing)
 	}
 	if coreChanged {
-		rev = core.Revision
+		rev = kbdocToken(core)
 	}
 	receipt = kbdoc.CommitReceipt{
 		DomainID:    c.DomainID,
@@ -521,6 +534,12 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		// still have to be purged rather than lingering until periodic cleanup.
 		st.SearchIndexPurge()
 	}
+	if slices.Contains(bookParts, PartPhotos) {
+		// As UpdateBook does. The commit stands, and what is left goes with the next change of the photos.
+		if err := st.dropDeletedPhotos(rid); err != nil {
+			k.e.logf("recording %s: deleted photos: %v", rid, err)
+		}
+	}
 	if len(bookParts) > 0 {
 		k.e.meetingChanged(rid, bookParts)
 	}
@@ -532,6 +551,19 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		st.notify(KindRecording, rid, "summary")
 	}
 	return receipt, nil
+}
+
+// writeRecapText writes recap.md, the words of a recap that search finds, from recap.json's content; none for one
+// without words.
+func (k *KBDoc) writeRecapText(rid string, recap []byte) error {
+	var d struct {
+		Markdown string `json:"markdown"`
+	}
+	if err := json.Unmarshal(recap, &d); err != nil || strings.TrimSpace(d.Markdown) == "" {
+		_, err := k.deleteDomainPart(rid, recordingwire.RecapMarkdown)
+		return err
+	}
+	return k.writeDomainPart(rid, recordingwire.RecapMarkdown, []byte(strings.TrimSpace(d.Markdown)+"\n"))
 }
 
 // writeDomainPart durably writes one whole document file under the domain with
@@ -583,7 +615,7 @@ func (k *KBDoc) deleteDomainPart(rid, name string) (bool, error) {
 func mapKBDocCommitError(err error) error {
 	switch {
 	case errors.Is(err, ErrReadOnly):
-		return kbdocUnavailable("knowledge base is read-only")
+		return errKBDocReadOnly
 	case errors.Is(err, ErrRecordingDeleted):
 		return kbdocLegacyFailure(ErrRecordingDeleted)
 	default:
@@ -617,6 +649,9 @@ func (k *KBDoc) UpdateBook(ctx context.Context, id kbdoc.DomainID, p kbdoc.BookP
 	// directly while already holding it).
 	st.recMu.Lock()
 	newRev, parts, err := k.applyBookPatch(rid, r.StartedAt, p)
+	if err == nil && p.Book == kbdoc.BookPhotos {
+		err = st.dropDeletedPhotos(rid) // after the book: a delete tried again finishes what a failure left
+	}
 	st.recMu.Unlock()
 	if err != nil {
 		return 0, err
@@ -676,7 +711,7 @@ func (k *KBDoc) applyPhotosBook(rid string, start time.Time, p kbdoc.BookPatch) 
 	b.Rev = p.Revision + 1
 	if err := st.putPhotosLocked(rid, &b, start, st.Zone()); err != nil {
 		if errors.Is(err, ErrReadOnly) {
-			return 0, kbdocUnavailable("knowledge base is read-only")
+			return 0, errKBDocReadOnly
 		}
 		return 0, kbdocStoreError(err)
 	}
@@ -708,7 +743,7 @@ func (k *KBDoc) applyArtifactsBook(rid string, start time.Time, p kbdoc.BookPatc
 	b.Rev = p.Revision + 1
 	if err := st.putArtifactsLocked(rid, &b, start, st.Zone()); err != nil {
 		if errors.Is(err, ErrReadOnly) {
-			return 0, kbdocUnavailable("knowledge base is read-only")
+			return 0, errKBDocReadOnly
 		}
 		return 0, kbdocStoreError(err)
 	}
@@ -1248,7 +1283,7 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 		// Store.Recording's ok=false behavior used by the previous resolution.
 		return kbdoc.Snapshot{}, kbdocNotFound("domain_id", "no such domain")
 	}
-	snap := kbdoc.Snapshot{DomainID: id, Revision: r.Revision, UpdatedAt: r.Updated}
+	snap := kbdoc.Snapshot{DomainID: id, Revision: kbdocToken(&r), UpdatedAt: r.Updated}
 
 	for _, kind := range ordered {
 		raw, err := st.recordingReadLocked(rid, kbdocDocFile[kind])
@@ -1256,7 +1291,7 @@ func (k *KBDoc) ReadSnapshot(ctx context.Context, id kbdoc.DomainID, kinds ...kb
 			return kbdoc.Snapshot{}, kbdocStoreError(err)
 		}
 		if raw != nil {
-			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)})
+			snap.Parts = append(snap.Parts, kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, snap.Revision)})
 		}
 	}
 	// Every book and the asset manifest are read fail-closed: an unreadable
@@ -1317,7 +1352,7 @@ func (k *KBDoc) ReadPart(ctx context.Context, id kbdoc.DomainID, kind kbdoc.DocK
 	if raw == nil {
 		return kbdoc.DocPart{}, kbdocNotFound("part", fmt.Sprintf("%s part does not exist", kind))
 	}
-	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, r.Revision)}, nil
+	return kbdoc.DocPart{Kind: kind, Content: raw, Revision: kbdocPartRevision(kind, raw, kbdocToken(r))}, nil
 }
 
 // ReadBook reads exactly one structured book (photos, artifacts or meeting) for
@@ -1361,7 +1396,7 @@ func (k *KBDoc) ReadBook(ctx context.Context, id kbdoc.DomainID, book kbdoc.Book
 }
 
 // kbdocPartRevision is the CAS token a part carries in a snapshot. Most parts
-// share the core record revision; the meeting part's token is the meeting
+// share the record's own number (kbdocToken); the meeting part's token is the meeting
 // book's monotonic revision sum, computed from the same raw bytes so content and
 // token come from one read.
 func kbdocPartRevision(kind kbdoc.DocKind, raw []byte, coreRev int64) int64 {
@@ -1512,7 +1547,7 @@ func (k *KBDoc) List(ctx context.Context, q kbdoc.ListQuery) (kbdoc.ListPage, er
 		r := items[i]
 		page.Items = append(page.Items, kbdoc.Snapshot{
 			DomainID:  kbdoc.DomainID(r.ID),
-			Revision:  r.Revision,
+			Revision:  kbdocToken(r),
 			UpdatedAt: r.Updated,
 		})
 	}

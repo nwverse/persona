@@ -221,7 +221,7 @@ func TestDeliveryRolePRStillBlocksAcceptance(t *testing.T) {
 }
 
 func TestBoundDeliveryRoleSurvivesDifferentForgeAuthor(t *testing.T) {
-	s, todo, forge := linkRoleTask(t)
+	s, todo, _ := linkRoleTask(t)
 	ctx := context.Background()
 	if _, err := s.importReportedLinksWithRoles(ctx, todo.ID, []string{foreignPR}, "pull_request", nil,
 		map[string]string{foreignPR: repository.LinkRoleDelivery}, nil); err != nil {
@@ -231,7 +231,6 @@ func TestBoundDeliveryRoleSurvivesDifferentForgeAuthor(t *testing.T) {
 	if got := todoNow(s, todo.ID).PRURL; got != foreignPR {
 		t.Fatalf("stage PR = %q, want foreign PR %q", got, foreignPR)
 	}
-	forge.ownedPRs = map[string]bool{"o/r#6206": false} // known, opened by another author
 	if _, err := acceptReview(s, todo.ID, nil); err == nil || !strings.Contains(err.Error(), "not merged yet") {
 		t.Fatalf("bound delivery PR should block acceptance before merge: %v", err)
 	}
@@ -324,7 +323,6 @@ func TestBoundMultiRepoDeliveryPrecedesSinglePRRecovery(t *testing.T) {
 	s.hub.(*fakeHub).setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: "<closeout status=\"done\" merged=\"yes\" deployed=\"n/a\">\n" +
 		"artifact: pr " + ownDeliveryPR + "\nartifact: pr " + secondPR + "\n</closeout>"})
 	s.deploy.forge = multiRepoDeliveryForge{forge}
-	forge.ownedPRs = map[string]bool{"o/r#21": false, "o/client#32": false}
 	if _, err := acceptReview(s, todo.ID, nil); err == nil || !strings.Contains(err.Error(), secondPR) {
 		t.Fatalf("unmerged PR in the second repository should block acceptance: %v", err)
 	}
@@ -346,12 +344,11 @@ func TestBoundMultiRepoDeliveryPrecedesSinglePRRecovery(t *testing.T) {
 
 // A previously verified delivery remains required when the forge cannot confirm its owner again.
 func TestUnknownOwnershipKeepsDeliveryGate(t *testing.T) {
-	s, todo, forge := linkRoleTask(t)
+	s, todo, _ := linkRoleTask(t)
 	ctx := context.Background()
 	if err := s.importTodoRepositoryLinks(ctx, todo.ID, []string{foreignPR}, repositorystore.VerifiedReportSource); err != nil {
 		t.Fatal(err)
 	}
-	forge.ownedPRs = map[string]bool{} // no key: unknown ownership
 	if _, err := acceptReview(s, todo.ID, nil); err == nil ||
 		!strings.Contains(err.Error(), "not merged yet") {
 		t.Fatalf("unknown-ownership PR lost the delivery gate: %v", err)

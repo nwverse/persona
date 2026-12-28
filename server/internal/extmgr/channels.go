@@ -260,7 +260,7 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 	}
 	f := v.Features
 	out.Features = []channel.Feature{
-		{ID: "main", On: f.Main}, {ID: "cards", On: f.Cards}, {ID: "all_cards", On: f.AllCards},
+		{ID: "main", On: f.Main}, {ID: "cards", On: f.Cards}, {ID: "persona_cards", On: f.PersonaCards}, {ID: "all_cards", On: f.AllCards},
 		{ID: "pushes", On: f.Pushes}, {ID: "sync", On: f.Sync}, {ID: "agents", On: f.Agents},
 		{ID: "reports", On: f.Reports}, {ID: "board", On: f.Board}, {ID: "only_conclusions", On: f.OnlyConclusions},
 		{ID: "report_steps", On: f.ReportSteps}, {ID: "answer_new_card", On: f.AnswerNewCard},
@@ -510,7 +510,7 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 		patch := make(map[string]bool, len(features)+1)
 		for id, on := range features {
 			switch id {
-			case "main", "cards", "all_cards", "pushes", "sync", "agents", "reports", "board", "workbench",
+			case "main", "cards", "persona_cards", "all_cards", "pushes", "sync", "agents", "reports", "board", "workbench",
 				"only_conclusions", "report_steps", "answer_new_card", "topic_cot", "dm_cot", "cot_answer",
 				"read_group", "read_group_direct", "agent_done", "meetings":
 				patch[id] = on
@@ -518,8 +518,8 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 				return errors.New(i18n.T(h.botLang(ctx), "hub-channels.no_feature", i18n.Args{"feature": id}))
 			}
 		}
-		// Enabling all cards also enables cards; disabling it leaves cards unchanged.
-		if patch["all_cards"] {
+		// Enabling persona_cards or all_cards also enables cards; disabling either leaves cards unchanged.
+		if patch["all_cards"] || patch["persona_cards"] {
 			patch["cards"] = true
 		}
 		raw, err := json.Marshal(patch)

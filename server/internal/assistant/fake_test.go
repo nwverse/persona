@@ -250,7 +250,7 @@ type modelCall struct{ System, User string }
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
 	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
-		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true},
+		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true, IncompleteSessions: true},
 		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
 }
 
@@ -523,6 +523,8 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	var a map[string]any
 	_ = json.Unmarshal(p.Params, &a)
 	switch p.Method {
+	case devicewire.MethodResumeSessionOnce:
+		return nil, &rpc.Error{Code: "unknown_method", Message: "unknown method " + p.Method}
 	case proto.MethodWatchCheck:
 		return json.Marshal(proto.RoutineCheckResult{ExitCode: 0, OutputHash: strings.Repeat("0", 64)})
 	case "fs.stat":
@@ -791,7 +793,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		return json.Marshal(map[string]any{"session": sess, "instead": instead})
 	case "session.interrupt": // a node whose agent's turn ended (settled); tests answer otherwise through f.nodes
 		return json.RawMessage(`{"ok":true,"settled":true}`), nil
-	case DeviceSessionSend:
+	case DeviceSessionSend, proto.MethodSessionSendUnseen:
 		if f.failSend != nil {
 			return nil, f.failSend
 		}
@@ -1475,6 +1477,7 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	bindRelayTimings(t, &s.relays)
 	t.Cleanup(func() { stopRelayCallbacks(&s.relays) })
 	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal(); todosFlush.Delete(s) })
+	t.Cleanup(func() { endLoops(s) })
 	last := new(sync.Map)                                         // under 0, the push still settling: todosPushSoon arms one at a time
 	if s.tpush.SetAfterIfNil(func(d time.Duration, send func()) { // a cleanup's todosTold sends it sooner
 		run := sync.OnceFunc(send) // once: at d, or from todosTold if sooner
@@ -1512,6 +1515,29 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 		setSettings(t, s, func(v *Settings) { *v = *f.settings })
 	}
 	return s
+}
+
+// endLoops ends what a manager keeps until it exits, once s's test is over: far-off timers and watchers that each hold all
+// of s, so that the thousands of services the package's tests make stayed in memory with them. The run context ends, so
+// no timer is armed again; a channel run's watcher ends at its next tick, as for any run that was dropped.
+func endLoops(s *Service) {
+	ctx, cancel := context.WithCancel(s.runCtx())
+	cancel()
+	s.running.Store(&ctx)
+	s.chans.mu.Lock()
+	s.chans.st.Runs = nil
+	s.chans.mu.Unlock()
+	s.dtree.mu.Lock()
+	if s.dtree.wakeTimer != nil {
+		s.dtree.wakeTimer.Stop()
+	}
+	s.dtree.mu.Unlock()
+	s.fleet.mu.Lock()
+	for _, p := range s.fleet.interactions {
+		p.stopReminderLocked()
+	}
+	s.fleet.mu.Unlock()
+	s.agentNaming().StopPassTimer()
 }
 
 // setSettings changes s's own settings, and the hub is told (the snapshot's profile).

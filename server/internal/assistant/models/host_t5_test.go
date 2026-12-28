@@ -372,7 +372,7 @@ func putMachineKeysT5(t *testing.T, s *Component, keys ...MachineKey) {
 	}
 }
 
-// withFreshGatewayCatalogT5 is the root's withFreshGatewayCatalog (testkit_models): launcher with a gateway catalog
+// withFreshGatewayCatalogT5 is launcher with a gateway catalog
 // read just now that lists its own model.
 func withFreshGatewayCatalogT5(t *testing.T, launcher StoredLauncher) StoredLauncher {
 	t.Helper()

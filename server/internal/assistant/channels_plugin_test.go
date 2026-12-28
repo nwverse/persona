@@ -333,10 +333,10 @@ func TestChannelAnswerSuccessKeepsSameIDReplacementAsk(t *testing.T) {
 		t.Fatalf("the first answer removed the replacement ask: %+v", kept)
 	}
 	s.chans.mu.Lock()
-	ended, _, ok := s.chans.mem.LastEnded("examplechat")
+	ended := s.chans.mem.EndedAsks("examplechat", s.chans.clock())
 	s.chans.mu.Unlock()
-	if !ok || ended == nil || !ended.CreatedAt.Equal(replacementAt) {
-		t.Fatalf("the first answer removed the replacement ended marker: %+v, present=%v", ended, ok)
+	if len(ended) != 1 || !ended[0].CreatedAt.Equal(replacementAt) {
+		t.Fatalf("the first answer removed the replacement ended marker: %+v", ended)
 	}
 	if got := noteTexts(notes); !strings.Contains(got, "还有 1 个在等你回复") {
 		t.Fatalf("the preserved replacement was not counted as still waiting: %q", got)
@@ -550,7 +550,7 @@ func TestMentionChannelAskAgainStaysPublic(t *testing.T) {
 		r, live = s.channelRunByID("examplechat_om_public")
 		return live != nil
 	})
-	if !s.askAgain(ctx, r, live, 0, "", false) {
+	if !s.askAgain(ctx, r, live, channel.Reading{}) {
 		t.Fatal("the public turn was not asked again")
 	}
 	f.mu.Lock()

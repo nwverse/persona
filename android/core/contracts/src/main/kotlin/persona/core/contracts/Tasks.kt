@@ -311,6 +311,8 @@ data class Todo(
     @WireTime @SerialName("seen_at") val seenAt: String? = null,
     /** Why the task's agent did not start (#1077): the hub ended the todo with it; "Retry" clears it (#1396). */
     @SerialName("start_error") val startError: String? = null,
+    /** Authoritative superseded state for this failed start; absent from older managers. */
+    @SerialName("failed_start_superseded") val failedStartSuperseded: Boolean? = null,
     /** Opened from the main conversation while "Notify main-chat tasks only in the main chat" was on (#1731): not in the to-dos badge. */
     val quiet: Boolean = false,
     val agents: List<TodoAgent> = emptyList(),
@@ -338,6 +340,8 @@ data class Todo(
     /** An open task whose latest review waits on the owner: that review's time, and the owner's Don't handle for exactly
      *  that review (web #4874, docs/protocol/protocol.md `GET /api/v1/todos`); null otherwise and from an older hub. */
     @SerialName("decision_review") val decisionReview: DecisionReview? = null,
+    /** A decision the owner put off on the hub (`decision_later`); null on older hubs or when not deferred. */
+    @SerialName("decision_later") val decisionLater: TodoDecisionLater? = null,
     @SerialName("pr_url") val prUrl: String? = null,
     @SerialName("pr_status") val prStatus: TodoPRStatus? = null,
     @SerialName("other_prs") val otherPrs: List<TodoPRStatus>? = null,
@@ -461,6 +465,15 @@ data class TodoOrphaned(val reason: String? = null, @WireTime val since: String?
 data class DecisionReview(
     @WireTime @SerialName("review_at") val reviewAt: String? = null,
     @SerialName("dismissal_id") val dismissalId: String? = null,
+)
+
+/** A decision the owner put off on the hub (`decision_later` on a task row): the round it covers and when it returns.
+ *  Null on older hubs and once the round changed. */
+@Serializable
+data class TodoDecisionLater(
+    @WireTime @SerialName("round_at") val roundAt: String? = null,
+    @WireTime @SerialName("later_until") val laterUntil: String? = null,
+    val receipt: String? = null,
 )
 
 /**

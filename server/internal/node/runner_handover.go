@@ -107,6 +107,8 @@ type runnerRecord struct {
 	WritePolicy     proto.AssistantWriteBoundary  `json:"write_policy,omitzero"`
 	Categories      string                        `json:"categories,omitempty"`
 	CategoriesSet   bool                          `json:"categories_known,omitempty"`
+	CategoriesFile  string                        `json:"categories_file,omitempty"`
+	CategoriesLive  bool                          `json:"categories_live,omitempty"`
 	Guest           bool                          `json:"guest,omitempty"`
 	Visitor         bool                          `json:"visitor,omitempty"`
 	Origin          string                        `json:"origin,omitempty"`
@@ -117,6 +119,7 @@ type runnerRecord struct {
 	InitSeen        bool                          `json:"init_seen,omitempty"`
 	Lifecycle       bool                          `json:"lifecycle,omitempty"`
 	TUI             bool                          `json:"tui,omitempty"`
+	InputJournal    string                        `json:"input_journal,omitempty"`
 	CacheBase       string                        `json:"cache_base,omitempty"`
 	Gate            bool                          `json:"gate,omitempty"`
 	Leases          []runnerGateLease             `json:"leases,omitempty"`

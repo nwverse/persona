@@ -55,7 +55,7 @@ func newWorkspaceTestService(t *testing.T) (*Service, *workspaceTestHost, *recor
 	t.Helper()
 	h := &workspaceTestHost{testHost: testHost{store: &testStore{}}, checkOK: true, readText: "live evidence"}
 	s := &Service{}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	rec := &record{Key: "u_guest/oc_dm", ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac",
 		SessionID: "sess_dm", RequestID: "om_1", State: stateAsked, Mode: "all_confirm",
 		Review: "rules", At: time.Now(), ExpiresAt: time.Now().Add(time.Hour),

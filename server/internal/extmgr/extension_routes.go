@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -43,6 +44,8 @@ type ExtensionDetail struct {
 	PendingPermissions []extension.PermissionLine `json:"pending_permissions,omitempty"`
 	PendingDigest      string                     `json:"pending_permissions_digest,omitempty"`
 	PendingVersion     string                     `json:"pending_version,omitempty"`
+	// MemoryInstallation lets the owner pin a memory provider in manager.json.
+	MemoryInstallation *memoryhost.Installation `json:"memory_installation,omitempty"`
 	// UI are the pages it draws, opened from its settings (plugin_page, and nav_page also on the main navigation;
 	// POST /api/v1/plugins/{id}/-/ui/{ui}).
 	UI []UIPlace `json:"ui,omitempty"`
@@ -201,6 +204,10 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 		d.Form = nodeConfirmForm(l, form, m, d.Name)
 	}
 	caller := principalOf(ctx)
+	if (caller.Owner || caller.Admin) && caller.Extension == "" && extension.DeclaresMemorySources(p) &&
+		!p.Record.InstalledAt.IsZero() && p.Record.GrantedDigest != "" {
+		d.MemoryInstallation = &memoryhost.Installation{InstalledAt: p.Record.InstalledAt, PermissionDigest: p.Record.GrantedDigest}
+	}
 	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "", extwire.UIPlatform(caller.Client), caller.UICapabilities)) {
 		if u.Extension == p.Record.ID && extension.FullPage(u.Placement) {
 			d.UI = append(d.UI, u)
@@ -425,6 +432,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	h.eventGrantRoutes(api, full)
 	h.assistantDataRoutes(api, full)
 	h.workspaceRoutes(api, full)
+	h.writeApprovalRoutes(api, full)
+	h.healthClaimRoutes(api, full)
 	// Installing, upgrading and removing run or delete code on this machine: the master token over loopback only.
 	owner := func(f http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -562,6 +571,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		preserveEntries := r.URL.Query().Get("preserve_entries") == "1"
 		preserveLists := r.URL.Query().Get("entry_lists") != "1" || preserveEntries
 		preserveObjects := r.URL.Query().Get("object_lists") != "1" || preserveEntries
+		before := reg.Snapshot(p.Record.ID)
 		cleared, err := reg.SaveConfigPreserving(r.Context(), p.Record.ID, in.Config, actor(r), preserveLists, preserveObjects, revision)
 		if err != nil {
 			var fe *extension.FieldError
@@ -609,6 +619,9 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		d := ps().detail(r.Context(), p)
 		if len(cleared) > 0 {
 			d.SecretsCleared = cleared
+		}
+		if before != nil && before.Record.Enabled && !p.Record.Enabled { // only another repository address does that
+			d.Warnings = append(slices.Clone(d.Warnings), i18n.T(h.contextLang(r.Context()), "extension-status.repository_address_moved"))
 		}
 		writeExtensionJSON(w, r, detailOut(r, d))
 	}))
@@ -776,6 +789,10 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		r = h.installConsent(w, r, in.PreviewID, in.Digest, in.DiscardRetained)
 		if r != nil {
+			if err := h.saveConfirmedBuiltin(r.Context(), r.PathValue("id"), in.PreviewID, in.Digest, actorOr(r, "personad extension")); err != nil {
+				writeExtensionChangeError(w, r, http.StatusConflict, "upgrade_failed", err)
+				return
+			}
 			h.installRequest(w, r, r.PathValue("id"), in.PreviewID, in.Digest, in.Bundle, in.Async, "upgrade_failed")
 		}
 	})
@@ -829,7 +846,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), p)))
 	}))
 	api.HandleFunc("DELETE /api/v1/extensions/{id}/-/{$}", func(w http.ResponseWriter, r *http.Request) {
-		if !marketOr(w, r, fromMarket(r)) {
+		if !marketOr(w, r, func() bool { return deviceCanUninstall(ps().reg.Snapshot(r.PathValue("id"))) }) {
 			return
 		}
 		id, q, who := r.PathValue("id"), r.URL.Query(), actorOr(r, "personad extension")

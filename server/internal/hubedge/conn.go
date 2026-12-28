@@ -297,11 +297,12 @@ func (s *Slot) RefreshEdge(ctx context.Context, control string, ready func(conte
 	if err := s.idleReason(); err != nil {
 		return fmt.Errorf("%w: %s", ErrBusy, err)
 	}
-	if ready == nil || !ready(ctx) {
-		return ErrBusy
-	}
-	if err := ctx.Err(); err != nil {
+	passed := ready != nil && ready(ctx)
+	if err := ctx.Err(); err != nil { // a check cut short says nothing
 		return err
+	}
+	if !passed {
+		return ErrNotReady
 	}
 	return s.switchRequest(ctx, Msg{T: MsgRefreshEdge})
 }

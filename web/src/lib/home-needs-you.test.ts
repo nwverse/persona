@@ -158,11 +158,34 @@ describe("decisionFreshness grouping", () => {
     expect(verdict.reasons).toEqual(["aged"]);
   });
 
-  it("uses the fourteen-day boundary inclusively and keeps just-under fourteen days current", () => {
-    const atBoundary = makeTodo("boundary", { created_at: new Date(NOW - 14 * DAY).toISOString(), updated_at: new Date(NOW - 14 * DAY).toISOString() });
-    const justUnder = makeTodo("under", { created_at: new Date(NOW - (14 * DAY - 3600_000)).toISOString(), updated_at: new Date(NOW - (14 * DAY - 3600_000)).toISOString() });
+  it("uses the seven-day boundary inclusively and keeps just-under seven days current", () => {
+    const atBoundary = makeTodo("boundary", { created_at: new Date(NOW - 7 * DAY).toISOString(), updated_at: new Date(NOW - 7 * DAY).toISOString() });
+    const justUnder = makeTodo("under", { created_at: new Date(NOW - (7 * DAY - 3600_000)).toISOString(), updated_at: new Date(NOW - (7 * DAY - 3600_000)).toISOString() });
     expect(decisionFreshness(atBoundary, NOW).group).toBe("recheck");
     expect(decisionFreshness(justUnder, NOW).group).toBe("current");
+  });
+
+  it("moves a 49h needs_recheck ask to recheck on an older hub without server freshness", () => {
+    const todo = makeTodo("needs-recheck-49h", {
+      lifecycle_state: "needs_recheck",
+      ask: { outcome: "decide", verdict: "ok", asked_at: new Date(NOW - 49 * 3600_000).toISOString() },
+    });
+    expect(decisionFreshness(todo, NOW)).toEqual({ group: "recheck", reasons: ["needs_recheck_age"] });
+  });
+
+  it("trusts the server-owned freshness field when a new hub sends it", () => {
+    const serverCurrent = makeTodo("server-current", {
+      freshness: "current",
+      lifecycle_state: "needs_recheck",
+      ask: { outcome: "decide", verdict: "ok", asked_at: new Date(NOW - 30 * DAY).toISOString() },
+    });
+    const serverRecheck = makeTodo("server-recheck", {
+      freshness: "recheck",
+      freshness_reason: "needs_recheck_age",
+      ask: { outcome: "decide", verdict: "ok", asked_at: new Date(NOW - 3600_000).toISOString() },
+    });
+    expect(decisionFreshness(serverCurrent, NOW)).toEqual({ group: "current", reasons: [] });
+    expect(decisionFreshness(serverRecheck, NOW)).toEqual({ group: "recheck", reasons: ["needs_recheck_age"] });
   });
 
   it.each(["active", "needs_recheck", ""] as const)(
@@ -174,7 +197,10 @@ describe("decisionFreshness grouping", () => {
         last_reviewed_at: new Date(NOW - 6 * 3600_000).toISOString(),
         ask: { outcome: "decide", verdict: "pick", asked_at: new Date(NOW - 21 * DAY).toISOString() },
       });
-      expect(decisionFreshness(todo, NOW)).toEqual({ group: "recheck", reasons: ["aged"] });
+      expect(decisionFreshness(todo, NOW)).toEqual({
+        group: "recheck",
+        reasons: state === "needs_recheck" ? ["needs_recheck_age", "aged"] : ["aged"],
+      });
     },
   );
 
@@ -188,7 +214,8 @@ describe("decisionFreshness grouping", () => {
   });
 
   it("does not treat an unknown lifecycle state as an explicit verdict", () => {
-    const todo = makeTodo("unknown-state", { lifecycle_state: "something_new" });
+    const recent = new Date(NOW - 3600_000).toISOString();
+    const todo = makeTodo("unknown-state", { created_at: recent, updated_at: recent, lifecycle_state: "something_new" });
     expect(decisionFreshness(todo, NOW).group).toBe("current");
   });
 });

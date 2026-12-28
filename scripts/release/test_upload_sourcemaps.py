@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """upload_sourcemaps.py: when it uploads a web build's source maps, under which release and names, how it hands
 sentry-cli the configuration, and that a deploy never stops for them. A stand-in for sentry-cli records each call."""
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,7 @@ class Calls:
 class UploadTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.maps = self.dir / "maps"
         (self.maps / "assets").mkdir(parents=True)
         (self.maps / "assets" / "main-P3jYeJwi.js").write_text("x")

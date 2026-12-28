@@ -20,7 +20,9 @@ import (
 )
 
 // ownerWords is the queue of the owner's words (ownerwords) with this service as its host; it holds no state.
-func (s *Service) ownerWords() ownerwords.Words { return ownerwords.New(s) }
+func (s *Service) ownerWords() ownerwords.Words {
+	return ownerwords.New(s, ownerwords.WithNodeCaller(s))
+}
 
 // ownerWordsProgress is the owner's-words progress card's port (ownerwords/progress), whose form a view action may be.
 func (s *Service) ownerWordsProgress() modapi.OwnerWordsProgressPort {
@@ -171,7 +173,7 @@ func (h ownerWordsHost) AwaySetting(ctx context.Context) []byte {
 	return moduleStored(h.s.settings(ctx), modapi.OwnerWordsProgressAwayKey)
 }
 func (h ownerWordsHost) ArchiveConversation(ctx context.Context, machine, id string) (bool, error) {
-	return h.s.setArchived(ctx, machine, id, true, titleByAssistant)
+	return h.s.archive().Set(ctx, machine, id, true, titleByAssistant)
 }
 func (h ownerWordsHost) DrawCard(ctx context.Context, machine, conversation, id string, v wire.View, show bool) error {
 	if !show {

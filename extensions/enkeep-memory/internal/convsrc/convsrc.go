@@ -11,11 +11,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,9 +45,25 @@ const (
 
 // Turn is one message of a conversation.
 type Turn struct {
-	At   time.Time
-	User bool // the user's; otherwise the assistant's
-	Text string
+	At         time.Time
+	User       bool // the user's; otherwise the assistant's
+	Text       string
+	Origin     string // optional platform #43490 message origin (human_direct | channel_human | alert | cron ...)
+	SenderKind string // optional platform #43490 sender kind (human | bot | agent | system)
+}
+
+func (s *Source) isDirectOwnerTurn(chat string, t Turn) bool {
+	o, sk := strings.ToLower(strings.TrimSpace(t.Origin)), strings.ToLower(strings.TrimSpace(t.SenderKind))
+	if o != "" {
+		return (o == "human_direct" || o == "channel_human") && (sk == "" || sk == "human")
+	}
+	if sk != "" {
+		return sk == "human"
+	}
+	s.mu.Lock()
+	c, ok := s.known[chat]
+	s.mu.Unlock()
+	return !ok || c.Origin == "" || UserOrigin(c.Origin)
 }
 
 // Session is one conversation.
@@ -89,7 +107,11 @@ func (s *Source) logf(format string, args ...any) {
 }
 
 func (s *Source) entry(c Conversation) wire.KBEntry {
-	return wire.KBEntry{Kind: "chats", ID: Prefix + c.ID, Name: s.name(c), Updated: c.Updated, Source: "persona", Extra: "assistant"}
+	extra := "assistant"
+	if c.unverified {
+		extra = "assistant:unverified"
+	}
+	return wire.KBEntry{Kind: "chats", ID: Prefix + c.ID, Name: s.name(c), Updated: c.Updated, Source: "persona", Extra: extra}
 }
 
 func (s *Source) name(c Conversation) string {
@@ -114,18 +136,40 @@ func (s *Source) Get(ctx context.Context, kind, id string) (wire.KBDetail, error
 	return wire.KBDetail{Kind: kind, ID: id, Meta: meta}, nil
 }
 
+// ClearProbeCache releases in-memory conversation turns cached during Stage-1 probing.
+func (s *Source) ClearProbeCache() {
+	s.mu.Lock()
+	for id, c := range s.known {
+		c.probed = nil
+		s.known[id] = c
+	}
+	s.mu.Unlock()
+}
+
 // Day reads one conversation's turns in the local day.
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	if !strings.HasPrefix(chat, Prefix) {
-		return s.Source.Day(ctx, chat, day)
+		return kbsrc.DayCall(ctx, s.Source, chat, day)
 	}
 	start, err := time.ParseInLocation("2006-01-02", day, s.Loc)
 	if err != nil {
 		return wire.KBDayResult{}, err
 	}
-	ts, err := s.R.Messages(ctx, strings.TrimPrefix(chat, Prefix), start, start.AddDate(0, 0, 1))
-	if err != nil {
-		return wire.KBDayResult{}, err
+	end := start.AddDate(0, 0, 1)
+	s.mu.Lock()
+	c, ok := s.known[chat]
+	s.mu.Unlock()
+	var ts []Turn
+	if ok && c.probed != nil && start.Equal(c.probedStart) && end.Equal(c.probedEnd) {
+		ts = c.probed
+	} else {
+		ts, err = s.R.Messages(ctx, strings.TrimPrefix(chat, Prefix), start, end)
+		if err != nil {
+			return wire.KBDayResult{}, err
+		}
+		if ok && c.unverified && !hasRealUserTurn(ts) {
+			return wire.KBDayResult{}, kbsrc.ErrNotFound
+		}
 	}
 	if len(ts) == 0 {
 		return wire.KBDayResult{}, kbsrc.ErrNotFound
@@ -135,11 +179,22 @@ func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, e
 		who := "我"
 		if !t.User {
 			who = voice.AI
+		} else if !s.isDirectOwnerTurn(chat, t) {
+			who = "其他会话"
 		}
 		r.Messages = append(r.Messages, wire.KBDayMessage{N: len(r.Messages) + 1, Text: t.At.In(s.Loc).Format("15:04") + " " + who + ": " + t.Text})
 	}
 	return r, nil
 }
+
+// PerRPCBoundedRecent marks Source as bounding each RPC individually via kbsrc.ReadHooks.
+func (*Source) PerRPCBoundedRecent() {}
+
+// PerPageBoundedList marks Source as forwarding per-page bounded List calls.
+func (*Source) PerPageBoundedList() {}
+
+// PerPageBoundedDay marks Source as bounding each Day page individually via ReadHooks.
+func (*Source) PerPageBoundedDay() {}
 
 // Recent adds the conversations active in [since, until). A reader that cannot be read now is reported and left
 // out: the other sources still go through.
@@ -150,48 +205,32 @@ func (s *Source) Recent(ctx context.Context, since, until time.Time) ([]wire.KBE
 // RecentForKinds is Recent restricted to the requested kinds (nil or empty behaves identically to Recent).
 // Assistant conversations are only queried when "chats" is requested (or kinds is empty).
 func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kinds []string) ([]wire.KBEntry, error) {
-	var (
-		out []wire.KBEntry
-		err error
-	)
-	if len(kinds) == 0 {
-		out, err = s.Source.Recent(ctx, since, until)
-	} else {
-		if kr, ok := s.Source.(interface {
-			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
-		}); ok {
-			out, err = kr.RecentForKinds(ctx, since, until, kinds)
-		} else {
-			raw, rerr := s.Source.Recent(ctx, since, until)
-			err = rerr
-			if err == nil {
-				want := make(map[string]bool, len(kinds))
-				for _, k := range kinds {
-					want[k] = true
-				}
-				for _, e := range raw {
-					if want[e.Kind] {
-						out = append(out, e)
-					}
-				}
-			}
-		}
-	}
+	out, err := kbsrc.RecentForKinds(ctx, s.Source, since, until, kinds)
 	if err != nil {
 		return out, err
 	}
-	wantChats := len(kinds) == 0
-	for _, k := range kinds {
-		if k == "chats" {
-			wantChats = true
-			break
-		}
-	}
+	wantChats := len(kinds) == 0 || slices.Contains(kinds, "chats")
 	if wantChats {
-		cs, cerr := s.R.Conversations(ctx, since, until)
+		if err := kbsrc.CheckYield(ctx); err != nil {
+			return out, err
+		}
+		t0 := time.Now()
+		cs, pages, cerr := kbsrc.RunSource(ctx, "assistant.conversations", false, func(c context.Context) ([]Conversation, error) {
+			return s.R.Conversations(c, since, until)
+		})
+		if errors.Is(cerr, errListIncomplete) {
+			kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs incomplete=true", len(cs), pages, time.Since(t0).Seconds())
+		} else {
+			kbsrc.Logf(ctx, "source=assistant.conversations count=%d pages=%d elapsed=%.2fs", len(cs), pages, time.Since(t0).Seconds())
+		}
 		if cerr != nil {
+			if errors.Is(cerr, ErrAway) || kbsrc.IsYieldError(cerr) {
+				return out, cerr
+			}
+			if yErr := kbsrc.CheckYield(ctx); yErr != nil {
+				return out, yErr
+			}
 			s.logf("Persona conversations not read: %v", cerr)
-			return out, nil
 		}
 		s.mu.Lock()
 		for _, c := range cs {

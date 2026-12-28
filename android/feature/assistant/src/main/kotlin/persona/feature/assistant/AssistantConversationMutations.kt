@@ -56,6 +56,7 @@ internal class AssistantConversationMutations(
         interaction: ConversationArchiveCoordinator.Interaction,
     ) {
         // No hub management (demo / unavailable): keep the old silent no-op instead of showing an Undo notice.
+        if (session.unlisted) return
         management ?: return
         archiveCoordinator.archive(session.key, archivedWords, undoWords, interaction)
     }
@@ -67,6 +68,7 @@ internal class AssistantConversationMutations(
     }
 
     fun togglePin(session: Session, currentlyPinned: Boolean, currentPins: List<ConversationPin>) {
+        if (session.unlisted) return
         val api = management ?: return
         val nextPins = if (currentlyPinned) {
             currentPins.filterNot { it.conversationId == session.sessionId }
@@ -90,62 +92,6 @@ internal class AssistantConversationMutations(
                 throw cancelled
             } catch (error: Exception) {
                 updatePins(currentPins)
-                assistantAttempt { repository.refresh() }
-                failed(error)
-            }
-        }
-    }
-
-    fun setLeader(session: Session, leaders: List<String>) {
-        val api = management ?: return
-        val leader = session.sessionId in leaders
-        scope.launch {
-            try {
-                if (leader) api.endDirection(session.key) else api.makeDirection(session.key)
-                notifySuccess(resources.getString(
-                    if (leader) R.string.assistant_ended_direction_notice else R.string.assistant_made_direction_notice,
-                ))
-                assistantAttempt { repository.refresh() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                failed(error)
-            }
-        }
-    }
-
-    fun endDirectionAndPin(session: Session) {
-        val api = management ?: return
-        scope.launch {
-            try {
-                api.endDirectionAndPin(session.key)
-                notifySuccess(resources.getString(R.string.assistant_converted_to_pin_notice))
-                assistantAttempt { repository.refresh() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                assistantAttempt { repository.refresh() }
-                failed(error)
-            }
-        }
-    }
-
-    fun fileToDirection(session: Session, directionId: String, directionName: String?) {
-        val api = management ?: return
-        scope.launch {
-            try {
-                api.fileSessionToDirection(session.key, directionId)
-                notifySuccess(
-                    if (directionId.isBlank()) {
-                        resources.getString(R.string.assistant_direction_removed_notice)
-                    } else {
-                        resources.getString(R.string.assistant_direction_filed_notice, directionName ?: directionId)
-                    },
-                )
-                assistantAttempt { repository.refresh() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
                 assistantAttempt { repository.refresh() }
                 failed(error)
             }

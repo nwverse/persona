@@ -39,6 +39,7 @@ func TestCanonicalizeLogicalInputParams(t *testing.T) {
 		{"orchestrator": map[string]any{"planner": "second", "executor": "first"}},
 		{"agy_mode": "boost"},
 		{"agy_mode": "teamwork"},
+		{"lang": "ja"},
 	} {
 		attempt := maps.Clone(input)
 		maps.Copy(attempt, policy)

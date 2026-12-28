@@ -40,14 +40,14 @@ func TestLarkGateATSReadLoops(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cwd := t.TempDir()
-			v := classifyLark(tc.command, cfg.Gates, cwd, nil)
+			v := larkgate.ClassifyLark(tc.command, cfg.Gates, cwd, nil)
 			_, write, _ := larkgate.GateWriteDepth(cfg.Gates, tc.command, 0)
 			if v.Deny != "" || v.Unknown || v.Unparsed || v.Unsure || !larkgate.WholeCommandReads(cfg.Gates, v, write) {
 				t.Errorf("verdict = %+v, write fallback = %t; want a classified read", v, write)
 			}
 			var paths []string
 			for _, c := range v.Calls {
-				if c.Method != http.MethodGet || larkDecision(cfg, c) != "allow" {
+				if c.Method != http.MethodGet || larkgate.LarkDecision(cfg, c) != "allow" {
 					t.Errorf("call = %+v; want an allowed GET", c)
 				}
 				paths = append(paths, c.Path)

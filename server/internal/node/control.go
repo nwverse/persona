@@ -16,6 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -264,10 +268,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
-	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !codexModeIsReadOnly(mode) {
-		for _, repo := range backend.Repositories() {
-			argv = append(argv, "--add-dir", repo.CommonDir)
-		}
+	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !execution.EnforceReadonly {
+		argv = codexcli.WorktreeArgs(argv, mode, backend.Repositories(), codexValueFlags)
 	}
 	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
 		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
@@ -476,7 +478,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	modelArg := n.claudeModelArg(launcher, execution.Model)
 	managed, managedHere := n.managedLauncher(launcher)
-	if resume == "" && !visitor && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
+	// A local launcher's program maps model aliases itself.
+	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
 		var aliases proto.ModelAliases
 		if execution.ModelAliases != nil {
 			aliases = *execution.ModelAliases
@@ -534,7 +537,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	enforceReadonly := execution.EnforceReadonly || (resume != "" && hasPrev && prev.DispatchReadonly)
 	effectiveMode, storedMode, planThen, resumeMode, explicitMode, acceptBypass := secgate.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
 		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
-	}, permissionModes)
+	}, proto.PermissionModes)
 	if visitor {
 		effectiveMode, storedMode, planThen, resumeMode, explicitMode, acceptBypass = proto.ModeDefault, proto.ModeDefault, "", proto.ModeDefault, false, false
 	}
@@ -549,7 +552,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		}
 	}
 	lineSpec.Mode, lineSpec.DispatchReadonly, lineSpec.Visitor = effectiveMode, enforceReadonly, visitor
-	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
+	line := n.claudeCommandLine(lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
@@ -642,7 +645,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return nil, b.CwdMismatch()
 	}
 	n.bindPane(pane, id)
-	n.state.confirmPaneRun(id, pane, n.bootAt)
+	n.state.confirmPaneRun(id, pane, n.boot.node)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])
 	spec.Mode, spec.PlanThen, spec.DispatchReadonly, spec.Visitor = resumeMode, planThen, enforceReadonly, visitor // it resumes in the mode it started in (claudeResumeArgv, #18250)
@@ -779,7 +782,7 @@ func (n *Node) retypeStart(ctx context.Context, pane string, typed *typedStart) 
 	if err := n.settleShell(ctx, pane); err != nil {
 		return err
 	}
-	if shown, err := n.readPane(ctx, pane, "visible", 60); err == nil && shellContinuation.MatchString(lastLine(shown)) {
+	if shown, err := n.readPane(ctx, pane, "visible", 60); err == nil && nodekit.ShellContinuation(lastLine(shown)) {
 		_ = n.sendKeys(ctx, pane, "ctrl+c")
 		if err := n.settleShell(ctx, pane); err != nil {
 			return err
@@ -804,7 +807,7 @@ func (n *Node) startTabFailed(ctx context.Context, launch host.Launcher, created
 		}
 		return withKeptTab(e, pane, n.keepStartTab(launch, created, ws, id))
 	}
-	var stalled *claudeStalled
+	var stalled *claude.Stalled
 	var rejected *startLineRejected
 	switch {
 	case rpcCode(err) == proto.CodeShellWaiting:
@@ -869,7 +872,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if !validNodeLauncherName(launcher) {
+	if !validNodeLauncherName(launcher) && n.runtimeOf(launcher) == nil {
 		return "", "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if resume != "" && !validID(resume) {
@@ -965,7 +968,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 	}
 	base := filepath.Base(cwd)
 	for _, w := range wss {
-		if w.Label == base {
+		if orcahost.StandsForFolder(w, base) {
 			return w.ID, nil
 		}
 	}
@@ -976,7 +979,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 // engines.changed), other than missing: what an engine_missing refusal offers to switch to. Nothing is probed here.
 func (n *Node) otherAvailableEngines(missing string) []string {
 	var others []string
-	for _, id := range proto.AvailableEngineHosts(n.engRep.found()) {
+	for _, id := range proto.AvailableEngineHosts(n.engRep.Found()) {
 		if id != missing {
 			others = append(others, id)
 		}
@@ -1065,6 +1068,11 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		}()
 	}
 	if !live {
+		if before == nil {
+			if handled, err := n.closeOutsideClaudeCLI(ctx, id); handled {
+				return err
+			}
+		}
 		if mine {
 			_, err := n.closeAfterExit(ctx, id, st, before)
 			if err == nil {

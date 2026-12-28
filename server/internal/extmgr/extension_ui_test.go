@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	pserve "github.com/nwverse/persona/server/internal/extension/serve"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -697,68 +696,48 @@ func TestExtensionUIVersion3(t *testing.T) {
 	}
 }
 
-func TestCheckView(t *testing.T) {
-	ratio := 0.4
-	ok := extension.View{Sections: []extension.Section{{Items: []extension.UIElem{
-		{Type: "text", Text: "x"}, {Type: "progress", Label: "l", Ratio: &ratio, Tone: "caution"},
-		{Type: "row", Title: "r", Badge: &extension.Badge{Text: "b", Tone: "danger"}, Action: &extension.UIAction{ID: "a"}},
-		{Type: "link", Title: "l", URL: "https://example.com"}, {Type: "field", Name: "f", Label: "F", Kind: "choice", Choices: []extension.UIChoice{{Value: "1"}}},
-		{Type: "divider"},
-		{Type: "chart", Kind: "bar", Unit: "tokens", Stacked: true, Series: []extension.ChartSeries{
-			{Name: "in", Tone: "positive", Points: []extension.ChartPoint{{Label: "一", Value: 1}, {Label: "二", Value: -2, Display: "-2"}}},
-			{Name: "out", Points: []extension.ChartPoint{{Label: "一", Value: 3}, {Label: "二", Value: 4}}}}},
-		{Type: "stat_grid", Stats: []extension.Stat{{Label: "a", Value: "1"}, {Label: "b", Value: "2", Detail: "+3%", Tone: "positive"}}},
-		{Type: "segmented", Name: "range", Value: "7d", Action: &extension.UIAction{ID: "range"}, Choices: []extension.UIChoice{{Value: "1d", Title: "今天"}, {Value: "7d", Title: "7 天"}}}}}}}
-	if err := extension.CheckView(&ok); err != nil {
+func TestSetBadgeSilentlyDropsDisabledFullUIContribution(t *testing.T) {
+	var logs []string
+	reg := extension.NewRegistry(t.TempDir(), nil, nil, 0)
+	manifest, err := extension.Parse([]byte(fmt.Sprintf(`{
+		"manifest_version": 1,
+		"id": "rsshub",
+		"name": "RSSHub",
+		"version": "0.2.3",
+		"engines": {"plugin_protocol": 1},
+		"runtime": {"command": {%q: "bin/rsshub"}},
+		"activation_events": ["on_startup"],
+		"contributes": {
+			"ui": [{"id": "feeds", "placement": "nav_page", "title": "Feeds"}]
+		}
+	}`, runtime.GOOS+"-"+runtime.GOARCH)))
+	if err != nil {
 		t.Fatal(err)
 	}
-	bad := map[string]extension.UIElem{
-		"unknown type":   {Type: "html"},
-		"tone":           {Type: "metric", Label: "a", Value: "b", Tone: "#ff0000"},
-		"http link":      {Type: "link", Title: "x", URL: "http://example.com"},
-		"secret value":   {Type: "field", Name: "s", Label: "S", Kind: "secret", Value: "leak"},
-		"button":         {Type: "button", Title: "x"},
-		"ratio":          {Type: "progress", Label: "x", Ratio: func() *float64 { v := 1.5; return &v }()},
-		"long text":      {Type: "text", Text: strings.Repeat("长", extension.StringMost+1)},
-		"empty choices":  {Type: "field", Name: "c", Label: "C", Kind: "choice"},
-		"action without": {Type: "row", Title: "x", Action: &extension.UIAction{}},
-		"chart kind":     {Type: "chart", Kind: "pie", Series: []extension.ChartSeries{{Points: []extension.ChartPoint{{Label: "a", Value: 1}}}}},
-		"chart empty":    {Type: "chart", Kind: "bar"},
-		"chart labels": {Type: "chart", Kind: "line", Series: []extension.ChartSeries{
-			{Name: "a", Points: []extension.ChartPoint{{Label: "x", Value: 1}}}, {Name: "b", Points: []extension.ChartPoint{{Label: "y", Value: 1}}}}},
-		"chart unnamed": {Type: "chart", Kind: "line", Series: []extension.ChartSeries{
-			{Points: []extension.ChartPoint{{Label: "x", Value: 1}}}, {Points: []extension.ChartPoint{{Label: "x", Value: 1}}}}},
-		"chart tone":    {Type: "chart", Kind: "bar", Series: []extension.ChartSeries{{Tone: "blue", Points: []extension.ChartPoint{{Label: "x"}}}}},
-		"segment one":   {Type: "segmented", Name: "r", Action: &extension.UIAction{ID: "r"}, Choices: []extension.UIChoice{{Value: "a"}}, Value: "a"},
-		"segment value": {Type: "segmented", Name: "r", Action: &extension.UIAction{ID: "r"}, Choices: []extension.UIChoice{{Value: "a"}, {Value: "b"}}, Value: "c"},
-		"segment act":   {Type: "segmented", Name: "r", Choices: []extension.UIChoice{{Value: "a"}, {Value: "b"}}, Value: "a"},
-		"stats empty":   {Type: "stat_grid"},
-		"stats many":    {Type: "stat_grid", Stats: make([]extension.Stat, extension.StatsMost+1)},
-		"table cells":   {Type: "table", Columns: []wire.TableColumn{{Title: "a"}, {Title: "b"}}, Rows: [][]string{{"1"}}},
-		"row pictures":  {Type: "row", Title: "x", Icon: "doc", Avatar: &wire.Avatar{Text: "A"}},
-		"avatar empty":  {Type: "row", Title: "x", Avatar: &wire.Avatar{}},
-		"md http link":  {Type: "markdown", Text: "[x](http://example.com)"},
-		"md image":      {Type: "markdown", Text: "![x](https://example.com/a.png)"},
-		"md too long":   {Type: "markdown", Text: strings.Repeat("长", extension.MarkdownMost+1)},
-		"empty button":  {Type: "empty", Title: "x", Button: &wire.EmptyButton{Title: "y"}},
-		"push state":    {Type: "row", Title: "x", Action: &extension.UIAction{ID: "x", Push: &extension.Push{State: strings.Repeat("s", extension.StateMost+1)}}},
+	if err := reg.AddStandardBuiltin(manifest, true, nil); err != nil {
+		t.Fatal(err)
 	}
-	md := extension.View{Sections: []extension.Section{{Items: []extension.UIElem{{Type: "markdown", Text: "a `![not](an image)` b, [ok](https://example.com)"}}}}}
-	if err := extension.CheckView(&md); err != nil {
-		t.Errorf("an https link: %v", err)
+	ext := reg.Get("rsshub")
+	if ext == nil {
+		t.Fatal("missing rsshub extension in registry")
 	}
-	twice := extension.View{Sections: []extension.Section{{Items: []extension.UIElem{{Type: "text", Text: "a", Key: "k"}, {Type: "text", Text: "b", Key: "k"}}}}}
-	if extension.CheckView(&twice) == nil {
-		t.Error("a key twice: drawn")
+	ext.Full = manifest
+	ext.Manifest = &extension.Manifest{ID: "rsshub", Contributes: map[string]json.RawMessage{}}
+
+	ps := &extensions{
+		reg: reg,
+		logf: func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		},
 	}
-	filter := extension.View{Sections: []extension.Section{}, Filter: &wire.Filter{Name: "f", Value: "z", Action: extension.UIAction{ID: "f"},
-		Choices: []extension.UIChoice{{Value: "a"}, {Value: "b"}}}}
-	if extension.CheckView(&filter) == nil {
-		t.Error("a filter's value not among its choices: drawn")
+
+	ps.setBadge("rsshub", json.RawMessage(`{"contribution":"feeds","text":"3","tone":"info"}`))
+	if len(logs) != 0 {
+		t.Fatalf("unexpected log for disabled UI contribution: %v", logs)
 	}
-	for name, e := range bad {
-		if err := extension.CheckView(&extension.View{Sections: []extension.Section{{Items: []extension.UIElem{e}}}}); err == nil {
-			t.Errorf("%s: drawn", name)
-		}
+
+	ps.setBadge("rsshub", json.RawMessage(`{"contribution":"ghost","text":"1","tone":"info"}`))
+	if len(logs) != 1 || !strings.Contains(logs[0], `ui.badge for "ghost", which it does not have: dropped`) {
+		t.Fatalf("expected warning log for unknown contribution, got: %v", logs)
 	}
 }

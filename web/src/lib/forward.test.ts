@@ -202,6 +202,7 @@ describe("the card and the route", () => {
 
   it("shows the first lines without blank ones", () => {
     expect(forwardSummary("\n a \n\n b\n")).toBe("a\nb");
+    expect(forwardSummary("**Done** in `RetryPolicy`\n> > ## 3 tries")).toBe("Done in RetryPolicy\n3 tries"); // #41717: no raw marks
     expect(forwardSummary("  ")).toBe(t("chat-forward.no_content"));
   });
 

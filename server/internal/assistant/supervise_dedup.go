@@ -63,12 +63,7 @@ func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, str
 		return string(key), hex.EncodeToString(sum[:])
 	}
 	if g.Kind == sigIdle && g.Handoff {
-		// Each handoff wake carries its own event identity independent of the worker's
-		// last transcript or rendered entry, so ordinary idle turns cannot suppress it
-		// and ackSupervisionDedupLocked resolves the exact same key without re-rendering.
-		key, _ := json.Marshal([]string{g.Todo, g.Kind, "handoff", g.Key})
-		sum := sha256.Sum256(key)
-		return string(key), hex.EncodeToString(sum[:])
+		return supervisequeue.HandoffFingerprint(g.Todo, g.Kind, g.Key)
 	}
 	if g.Kind == sigStaleTodo {
 		// Keep the current stagnation phase in one stable slot without sharing the long durable-wake condition that
@@ -225,28 +220,21 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 	// Read the outbox once for the whole batch. Only real delivery or queue admission acknowledges a stretch. An exact
 	// outbox member under the fingerprint's Key may have crashed after reservation. A different Key retries only while
 	// that fingerprint's stretch is still one of its unacknowledged predecessors; a real predecessor ACK removes it.
-	r := &s.relays
-	r.mu.Lock()
-	if !s.relayLocked(ctx) {
-		r.mu.Unlock()
-		return nil, signals, nil, errors.New("load supervision outbox")
-	}
-	pending := maps.Clone(r.st.SupervisePending)
-	queued := make(map[[3]string]bool)
-	for _, messages := range r.st.Queue {
-		for _, msg := range messages {
-			if msg.Tool != superviseTool || msg.Withdrawn {
-				continue
-			}
-			batch, _ := decodeDigestSignals(msg.Signals)
+	var pending map[string]superviseSignal
+	queued, onWay := make(map[[3]string]bool), []superviseSignal{}
+	if !s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, entries map[string]superviseSignal) {
+		pending = maps.Clone(entries)
+		for msg, batch := range queuedSupervision(queues) {
 			for _, g := range batch {
-				if g.Key != "" {
+				if g.Key != "" && !msg.Withdrawn {
 					queued[queuedSignalKey(g)] = true
+					onWay = append(onWay, g)
 				}
 			}
 		}
+	}) {
+		return nil, signals, nil, errors.New("load supervision outbox")
 	}
-	r.mu.Unlock()
 	var resumingIDs [][2]string
 	resuming := delivery == leaderResumeDelivery
 	for i, entry := range entries {
@@ -262,8 +250,18 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		} else if owned {
 			continue
 		}
-		key, hash := digestFingerprint(entry, signals[i])
 		current, undelivered := pending[signals[i].id()]
+		short := "rewound|" + signals[i].own()
+		if !signals[i].Rewound.IsZero() { // the message that left the fingerprint is gone: this one leaves its key, as it has no words
+			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
+			out, kept, outKeys = append(out, entry), append(kept, signals[i]), append(outKeys, "")
+			continue
+		}
+		again := signals[i].Key != "" && next[short].Hash == signals[i].Key && !current.Untold // after that window, still without the words
+		if again && window > 0 && now.Sub(next[short].At) < window {
+			continue
+		}
+		key, hash := digestFingerprint(entry, signals[i])
 		seen, ok := next[key]
 		if !ok && signals[i].Kind == sigReport && strings.HasPrefix(signals[i].Key, "missing-delivery-pr:") {
 			legacy := signals[i]
@@ -280,7 +278,7 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 			altKey, _ := digestFingerprint(entry, alt)
 			seen, ok = next[altKey]
 		}
-		if ok && seen.Hash == hash && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
+		if ok && seen.Hash == hash && !current.Untold && (seen.Permanent || seen.Stale || seen.Todo != "" && (!seen.Routine || !policy.Enabled) || (!policy.Enabled || window > 0) && now.Sub(seen.At) < window) {
 			if seen.Permanent && seen.Key == "" {
 				continue // a delivered PR head is told once for good; a reserved Key still owes a delivery
 			}
@@ -295,6 +293,23 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 					signals[i].Todo, signals[i].Kind, signals[i].Key, seen.At.UTC().Format(time.RFC3339Nano), seen.Key)
 				continue
 			}
+		}
+		other := signals[i]
+		other.Key += "'"
+		otherKey, _ := digestFingerprint(entry, other)
+		news := ok && seen.Hash != hash || !ok && otherKey != key // a kind that remembers each key apart was never told of this one
+		onItsWay := func(q superviseSignal) bool { return !q.Rewound.IsZero() && q.sameAgent(signals[i]) }
+		if again || !news && (current.Untold || slices.ContainsFunc(onWay, onItsWay)) { // the words are, or may be, those of the message that is gone
+			entry, signals[i].Detail, signals[i].Rewound = entry.AfterRewind(), "", now.UTC() // also where it is written anew: in the queue, or put back
+			next[short] = superviseFingerprint{Hash: signals[i].Key, At: now.UTC(), Todo: signals[i].Todo}
+		} else if current.Untold { // news: nothing about it was rewound, also when it is put back or this manager ends
+			signals[i].Untold = false
+			s.updateSupervisePending(func(pending map[string]superviseSignal) {
+				if cur := pending[signals[i].id()]; cur.Key == signals[i].Key {
+					cur.Untold = false
+					pending[cur.id()] = cur
+				}
+			})
 		}
 		id := [2]string{key, hash}
 		if _, ok := b.resuming[id]; ok && delivery != digestDelivery {
@@ -563,8 +578,8 @@ func (s *Service) clearTaskBoundSignalDedup(ctx context.Context, todoID, kind st
 
 // retractSuperviseSignal removes a superseded generation. An empty key looks for a stale pending wake under the
 // same id, such as one restored after a restart or still waiting in durable SupervisePending before restore runs.
-// A completion of the expanded batch can already be pending there.
-func (s *Service) retractSuperviseSignal(g superviseSignal) {
+// A completion of the expanded batch can already be pending there. False: the outbox could not be saved without it.
+func (s *Service) retractSuperviseSignal(g superviseSignal) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -573,16 +588,17 @@ func (s *Service) retractSuperviseSignal(g superviseSignal) {
 	if g.Key == "" {
 		if pending {
 			if _, valid := s.agentSendReplyStillValid(cur, false); valid {
-				return
+				return true
 			}
 			g.Key = cur.Key
 		} else {
-			if old, removed, ok := s.retractStaleSupervisePending(id); !ok {
+			old, removed, ok := s.retractStaleSupervisePending(id)
+			if !ok {
 				s.logf("supervise: could not retract superseded %s signal", g.Kind)
 			} else if removed {
 				b.forgetToldLocked(old)
 			}
-			return
+			return ok
 		}
 	}
 	if pending && cur.Key == g.Key {
@@ -590,36 +606,29 @@ func (s *Service) retractSuperviseSignal(g superviseSignal) {
 		clearEmptyBatchBucketLocked(b, cur.batchTo)
 	}
 	b.forgetToldLocked(g)
-	if !s.updateSupervisePending(func(pending map[string]superviseSignal) {
+	saved := s.updateSupervisePending(func(pending map[string]superviseSignal) {
 		ackSupervisePendingLocked(pending, []superviseSignal{g})
-	}) {
+	})
+	if !saved {
 		s.logf("supervise: could not retract superseded %s signal", g.Kind)
 	}
+	return saved
 }
 
-func (s *Service) retractStaleSupervisePending(id string) (superviseSignal, bool, bool) {
-	r := &s.relays
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
+func (s *Service) retractStaleSupervisePending(id string) (stale superviseSignal, removed, ok bool) {
+	err := s.superviseOutbox().Register(context.Background(), func(pending map[string]superviseSignal) bool {
+		cur, waits := pending[id]
+		if _, valid := s.agentSendReplyStillValid(cur, false); !waits || valid {
+			return false
+		}
+		stale, removed = cur, true
+		ackSupervisePendingLocked(pending, []superviseSignal{cur})
+		return true
+	})
+	if err != nil {
 		return superviseSignal{}, false, false
 	}
-	cur, ok := r.st.SupervisePending[id]
-	if _, valid := s.agentSendReplyStillValid(cur, false); !ok || valid {
-		return superviseSignal{}, false, true
-	}
-	previous := maps.Clone(r.st.SupervisePending)
-	next := maps.Clone(previous)
-	ackSupervisePendingLocked(next, []superviseSignal{cur})
-	if len(next) == 0 {
-		next = nil
-	}
-	r.st.SupervisePending = next
-	if err := s.saveRelayLocked(); err != nil {
-		r.st.SupervisePending = previous
-		return superviseSignal{}, false, false
-	}
-	return cur, true, true
+	return stale, removed, true
 }
 
 // restoreDeferred is restoreDigest for signals that cannot go at now, each held (supervisequeue.Hold) for its backoff
@@ -670,12 +679,14 @@ func (s *Service) restoreDigest(signals []superviseSignal, at, prev time.Time) {
 			continue
 		}
 		cur, newer := b.pending[g.id()]
-		if !newer {
+		if cur = cur.over(g); !newer {
 			b.pending[g.id()] = g
 		} else if g.Kind == sigInbox && cur.Key != g.Key {
 			b.pending[g.id()] = joinInbox(g, cur) // the newer item, with the messages of both
 		} else if g.Kind == sigOutageRecovery {
 			b.pending[g.id()] = joinOutageRecovery(g, cur)
+		} else {
+			b.pending[g.id()] = cur
 		}
 		if p := b.pending[g.id()]; newer && p.Key == g.Key {
 			if p.deadlineWake() && g.NotBefore.After(p.NotBefore) {

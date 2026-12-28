@@ -27,10 +27,17 @@ type queuedModel struct {
 type QueuedModel = queuedModel
 
 func (q *queuedModel) Failed(reason string) *queuedModel {
+	if q == nil {
+		return nil
+	}
 	if q.Error != "" {
 		return q
 	}
 	failed := *q
+	if q.ConfirmationOffset != nil {
+		off := *q.ConfirmationOffset
+		failed.ConfirmationOffset = &off
+	}
 	failed.Error = reason
 	return &failed
 }
@@ -70,7 +77,7 @@ func RunModelCommand(ctx context.Context, p ModelCommandPort, id, pane, model, c
 		if offset >= 0 {
 			recorded, _ = ModelRecorded(record, offset, model)
 		}
-		if !recorded && ClassifyModelScreen(before, model, cmd, "", true, false) != PollConfirmed {
+		if !recorded && classifyModelScreen(before, model, cmd, "", true, false) != pollConfirmed {
 			return ModelOutcome("", model)
 		}
 		p.NoteModel(id, model, from)
@@ -109,16 +116,16 @@ func RunModelCommand(ctx context.Context, p ModelCommandPort, id, pane, model, c
 			queued.ConfirmationOffset = &recordFrom
 			return p.DialogRefusal(s)
 		}
-		switch ClassifyModelScreen(s, model, cmd, before, queued != nil, false) {
-		case PollPicker:
+		switch classifyModelScreen(s, model, cmd, before, queued != nil, false) {
+		case pollPicker:
 			if p.InputHeld(id, s) {
 				return p.DialogRefusal(s)
 			}
 			_ = p.Escape(ctx, pane)
 			return fmt.Errorf("Claude Code 打开了模型选择器而没有直接切换，已取消")
-		case PollConfirmed:
+		case pollConfirmed:
 			last, confirmed = s, true
-		case PollContinue:
+		case pollContinue:
 			last = s
 			if queued != nil {
 				continue
@@ -140,7 +147,7 @@ func RunModelCommand(ctx context.Context, p ModelCommandPort, id, pane, model, c
 	if !recorded && !confirmed {
 		// A previous /model acknowledgement in scrollback is not evidence
 		// for a queued command that never appeared on the screen.
-		if queued != nil && (last == before || !strings.Contains(strings.Join(strings.Fields(last), " "), cmd)) {
+		if queued != nil && (last == before || lastModelCommandIndex(strings.Join(strings.Fields(last), " "), cmd) < 0) {
 			last = ""
 		}
 		if err := ModelOutcome(last, model); err != nil {

@@ -52,6 +52,7 @@ vi.mock("../assistant/Tasks", () => ({
 
 const store = await import("../../lib/store");
 const { setToken } = await import("../../lib/api");
+const { outboxKey } = await import("../../lib/outbox");
 const { t } = await import("../../i18n");
 const { ChatView } = await import("../shell/chat/ChatView");
 const { resetStalePullsForTests } = await import("./useTranscript");
@@ -532,16 +533,20 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     return { newestReads, afterReads, setPage: (items: Item[]) => { page = items; } };
   }
 
-  async function acceptSend(body?: { waits_on_computer?: boolean; queued?: boolean }, beforeReply?: () => Promise<void>) {
+  async function startSend(queue = false) {
     hub.expectSend("send", sent);
     const box = host.querySelector<HTMLTextAreaElement>("[data-chat-dock] textarea")!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box, sent);
       box.dispatchEvent(new Event("input", { bubbles: true }));
     });
-    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-composer.send")}"]`)!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${queue ? t("chat-composer.queue") : t("chat-composer.send")}"]`)!.click());
     await settle();
     expect(hub.inFlight("messages", "send")).toBe(true);
+  }
+
+  async function acceptSend(body?: { waits_on_computer?: boolean; queued?: boolean }, beforeReply?: () => Promise<void>) {
+    await startSend();
     await beforeReply?.();
     await act(async () => hub.reply({ device: hub.device, write: "send", status: 200, body }));
     await settle();
@@ -610,6 +615,89 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     expect(host.textContent).toContain(answer.text);
     expect(newestReads).toHaveLength(3);
     expect(afterReads).toHaveLength(0);
+  });
+
+  it.each(["matching", "other", "untagged"])("recovers only its own queued input while the POST is still pending (%s id)", async (kind) => {
+    const prefix = [question, answer];
+    const { newestReads, setPage } = await mountMain("working", prefix);
+    await startSend(true);
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const header = () => host.querySelector("[data-queue-header]")?.textContent;
+    const queued = () => host.querySelector("[data-queue-row]")?.textContent;
+    try {
+      expect(header()).toContain(t("chat-segmentview.sending"));
+      const input = hub.tie({ ...followUp, text: sent, ts: new Date().toISOString(), client_msg_id: kind === "matching" ? "send" : kind === "other" ? "other" : undefined });
+      const reply = { ...answer, id: "a#14", seq: 14, text: "Saved reply", ts: input.ts };
+      setPage([...prefix, input, reply]);
+      await settle(61_000);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await settle(2200);
+      expect(hub.inFlight("messages", "send")).toBe(true);
+      if (kind === "matching") {
+        expect(queued()).toBeUndefined();
+        expect(host.textContent).toContain(reply.text);
+      } else {
+        expect(queued()).toContain(sent);
+        expect(header()).toContain(t("chat-queuepanel.unconfirmed"));
+      }
+      expect(newestReads.length).toBeGreaterThan(1);
+      expect(hub.seen.filter((entry) => entry.post === "messages")).toHaveLength(1);
+    } finally {
+      const result = kind === "matching" ? { status: 200, body: { queued: true } } : { status: 400, body: { delivered: "none" } };
+      await act(async () => hub.reply({ device: hub.device, write: "send", ...result }));
+      await settle();
+      await act(async () => { await vi.dynamicImportSettled(); });
+    }
+    if (kind === "matching") expect(queued()).toBeUndefined();
+    else expect(host.querySelector("[data-outbox]")?.textContent).toContain(sent);
+  });
+
+  async function unrelatedProgress() {
+    await act(async () => hub.push({
+      type: "items", machine_id: MID, session_id: SID, history: "h1", from_seq: 11, to_seq: 12,
+      items: [{ ...answer, text: "Finishing earlier work" }],
+    }));
+    await settle(2100);
+  }
+
+  it.each(["send", "queued send", "dequeue"])("recovers a missing %s after unrelated live progress", async (kind) => {
+    const prefix = [question, answer];
+    const { newestReads, setPage } = await mountMain("idle", prefix);
+    const echo = await acceptSend({ queued: kind !== "send" });
+    if (kind === "dequeue") {
+      const row = store.getSession(MID, SID)!;
+      for (const queued of [[sent], []]) {
+        await act(async () => {
+          hub.apply({ session: { state: "working", queued } });
+          hub.push({ type: "sessions", machine_id: MID, sessions: [{ ...row, status: "working", state: "working", queued }] });
+        });
+        await settle();
+        if (queued.length) {
+          await settle(2100);
+          expect(newestReads).toHaveLength(1);
+        }
+      }
+    }
+    await unrelatedProgress();
+    expect(newestReads).toHaveLength(1);
+    const reply: Item = { ...answer, id: "a#14", seq: 14, text: "Recovered answer", ts: echo.ts };
+    setPage([...prefix, hub.tie(echo), reply]);
+    await settle(4200);
+    expect(host.querySelector('[data-user-bubble][data-items="u#13"]')?.textContent).toContain(sent);
+    expect(host.textContent).toContain(reply.text);
+    await settle(125_000);
+    expect(newestReads).toHaveLength(2);
+  });
+
+  it("keeps an unconfirmed send visible after unrelated live progress", async () => {
+    const { newestReads } = await mountMain("idle", [question, answer]);
+    await acceptSend();
+    await unrelatedProgress();
+    await settle(61_000);
+    expect(host.querySelector("[data-outbox]")?.textContent).toContain(sent);
+    expect(host.querySelector('[data-in-doubt="unknown"]')).not.toBeNull();
+    expect(host.querySelector('[data-user-bubble][data-items="u#13"]')).toBeNull();
+    expect(newestReads.length).toBeGreaterThan(1);
   });
 
   it("recovers the persisted echo after a send returns 200 without any live delivery", async () => {
@@ -716,10 +804,14 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     const echo = await acceptSend();
     expect(host.textContent).toContain(sent);
     await settle(61_000);
-    // Since #39326 a send the hub never confirmed stays, as an unconfirmed bubble (Check / Copy / Resend / Delete).
+    // Since #39326 an accepted send without an echo stays, as an unconfirmed bubble. Since #40427 it waits to be read, with
+    // Check but no Resend, while the hub's row is older than the send: an idle row from before it is not the end of its turn.
     const unconfirmed = host.querySelector<HTMLElement>("[data-outbox]");
     expect(unconfirmed?.textContent).toContain(sent);
-    expect(unconfirmed?.querySelector('[data-in-doubt="unknown"]')?.textContent).toContain(t("lib-outbox.delivery_unknown"));
+    const status = unconfirmed?.querySelector('[data-in-doubt="unknown"]');
+    expect(status?.textContent).toContain(t("lib-outbox.delivered_waiting_echo"));
+    expect(status?.textContent).toContain(t("chat-outboxbubbles.check"));
+    expect(status?.querySelector('[data-testid="outbox-resend"]')).toBeNull();
     expect(newestReads).toHaveLength(6);
 
     const work = [...prefix, hub.tie(echo), ...narratedWork(14)];
@@ -740,6 +832,28 @@ describe("ChatView catches up when the main chat's live delivery goes quiet", ()
     await settle(125_000);
     expect(newestReads).toHaveLength(8);
     expect(afterReads).toHaveLength(0);
+  });
+
+  it("keeps a repeated message and its failure when another message's outbox entry changes on the way", async () => {
+    const at = (ago: number) => new Date(Date.now() - ago).toISOString();
+    // An earlier copy of the same words that the hub could not tie to a send, as one typed at the computer.
+    await mountMain("idle", [question, { ...followUp, id: "older#0", seq: 12, text: sent, ts: at(20_000) }, { ...answer, seq: 13, ts: at(10_000) }]);
+    const own = () => [...host.querySelectorAll("[data-user-bubble]:not([data-items])")].filter((el) => el.textContent?.includes(sent));
+    await startSend();
+    expect(own()).toHaveLength(1);
+
+    const elsewhere = { id: "elsewhere", text: "Sent from another page", images: [], at: Date.now(), state: "sending" as const };
+    await act(async () => store.setOutbox(outboxKey(MID, SID), [elsewhere]));
+    await settle();
+    const kept = own().length;
+    expect(host.textContent).toContain(elsewhere.text);
+    await act(async () => hub.reply({ device: hub.device, write: "send", status: 400 }));
+    await settle();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const failed = [...host.querySelectorAll("[data-outbox]")].find((el) => el.textContent?.includes(sent));
+    await act(async () => store.setOutbox(outboxKey(MID, SID), []));
+    expect(kept).toBe(1);
+    expect(failed?.querySelector('[role="alert"]')?.textContent).toContain(t("chat-outboxbubbles.retry"));
   });
 
   it.each(["visible", "hidden"] as const)("recovers a queued send whose enqueue and dequeue share one frame (%s queue strip)", async (strip) => {

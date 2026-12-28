@@ -1,9 +1,11 @@
 // Package supervisionpolicy is the policy an assistant conversation's process starts with (docs/assistant/assistant.md
 // "Role-scoped supervision instructions (#8251)", internal/prompts/assistant/supervision_instructions.md): on each
 // send, start, warm start and refresh the manager decides whether the conversation supervises (the main conversation,
-// the background supervisor, a direction's leader, or a side conversation with an open task of its own) and as which
+// the background supervisor, a direction's leader, or any eligible side conversation) and as which
 // role, and writes that role's policy, the leader's direct launch and the conversation's tone card into the node's
-// parameters, overwriting whatever the caller put there. A role change waits for a send that finds the conversation
+// parameters, overwriting whatever the caller put there. A side conversation carries the fixed conditional safety
+// instruction regardless of its open tasks (#41245); whether a supervision call is authorized is decided live by the
+// hub. A role change waits for a send that finds the conversation
 // idle. It also says which runtime sessions take a separate policy at all. It moved out of the root package as one
 // component (docs/server/architecture.md "The assistant root package"; the move plan on #19908): it reaches the rest
 // of the assistant only through its Host, and the root reaches it only through its exported names. The settings, the
@@ -22,23 +24,23 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Settings is one snapshot of the assistant's settings, as the policy reads them. The root answers it with a row over
-// its Settings, read once per call, and takes that row back in DirectionMachine and LeaderPolicy, so one decision
-// reads one snapshot.
+// Settings is one snapshot of the assistant's settings, as the policy reads them. The root's Settings implements it
+// directly (the Sup-prefixed getters avoid its field names), read once per call; DirectionMachine and LeaderPolicy
+// receive the same snapshot back.
 type Settings interface {
-	// Main is the owner's main conversation's id; "" when there is none.
-	Main() string
-	// MainMachine is the computer the main conversation is routed to (the setting, else the assistant's computer).
-	MainMachine() string
-	// Machine is the assistant's computer.
-	Machine() string
-	// Background is the background supervisor's conversation id; "" when there is none.
-	Background() string
-	// BackgroundMachine is the computer the background supervisor's conversation runs on, as the settings name it.
-	BackgroundMachine() string
-	// PolicyFor is role's policy as these settings select it (guided or autonomous orchestration, the direct
+	// SupMain is the owner's main conversation's id; "" when there is none.
+	SupMain() string
+	// SupMainMachine is the computer the main conversation is routed to (the setting, else the assistant's computer).
+	SupMainMachine() string
+	// SupMachine is the assistant's computer.
+	SupMachine() string
+	// SupBackground is the background supervisor's conversation id; "" when there is none.
+	SupBackground() string
+	// SupBackgroundMachine is the computer the background supervisor's conversation runs on, as the settings name it.
+	SupBackgroundMachine() string
+	// SupPolicyFor is role's policy as these settings select it (guided or autonomous orchestration, the direct
 	// prompt profile, the saved lead acceptance override).
-	PolicyFor(role supervisionrole.Role) string
+	SupPolicyFor(role supervisionrole.Role) string
 }
 
 // Host is what the policy takes from the rest of the assistant (docs/server/architecture.md "The assistant root
@@ -53,6 +55,10 @@ type Host interface {
 	Settings(ctx context.Context) Settings
 	// SupervisionRoleOf is conversation id's role in the supervisor registry.
 	SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role
+	// SideEligible reports whether a non-main/background/leader Assistant conversation has an open task or active
+	// direction notes. A role already registered (WorkingSupervisionRole) is OR-ed by the decision, keeping the fixed
+	// side safety instruction stable across task close/transfer (#41245); per-call authorization stays live.
+	SideEligible(ctx context.Context, machine, id string) (bool, error)
 	// SameMachine says whether a and b name one computer.
 	SameMachine(a, b string) bool
 	// DirectionMachine is the computer hosting conversation id under cfg, a snapshot Settings answered.
@@ -61,9 +67,6 @@ type Host interface {
 	IsBackgroundCallerOn(ctx context.Context, machine, session string) bool
 	// IsBackgroundSession says that conversation id is a background supervisor.
 	IsBackgroundSession(ctx context.Context, id string) bool
-	// OwnsOpenSupervision says that conversation id supervises an open to-do. Its error is the to-do book's failure to
-	// load: ownership is then unknown.
-	OwnsOpenSupervision(ctx context.Context, id string) (bool, error)
 	// GuestOf says that machine's session is a guest's conversation; an error when the guests cannot be read.
 	GuestOf(ctx context.Context, machine, session string) (bool, error)
 	// LeadIdle says that a send now finds conversation c idle, as its computer lists it (known false: not listed).
@@ -90,8 +93,8 @@ type Host interface {
 	TwinPlace(sessionID string, twin bool) (place assistantwire.TonePlace, first proto.ToneCardRef, known, busy bool)
 	// ToneRevision is the tone cards' revision; 0 while no set was ever saved.
 	ToneRevision(ctx context.Context) assistantwire.ToneRevision
-	// ToneBlock is the tone card block for the conversation v describes (tonecards.Component.SessionBlock).
-	ToneBlock(ctx context.Context, v tonecards.Session) (block, owner string, carries bool)
+	// ToneBlock is the tone card block for the conversation v describes (tonecards.Component.SessionBlockCleared).
+	ToneBlock(ctx context.Context, v tonecards.Session) (block, owner string, carries, ownerCleared bool)
 }
 
 // Startup marks a manager-authorized start before its conversation id exists: the start's context carries the
@@ -119,5 +122,5 @@ func (s *Component) FollowsSetting(ctx context.Context, id string) bool {
 		return true
 	}
 	cfg := s.host.Settings(ctx)
-	return id != cfg.Main() && id == cfg.Background()
+	return id != cfg.SupMain() && id == cfg.SupBackground()
 }

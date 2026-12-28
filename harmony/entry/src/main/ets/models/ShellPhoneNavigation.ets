@@ -90,17 +90,44 @@ export class ShellPhoneNavigation {
     const groupId = owner.profile.id || (owner.demo ? 'demo' : '');
     return conversationTopicsStore.cell(groupId, convId).badge.shown;
   }
+  peerTrailingChromeWidth(): number {
+    const action = this.peerActionSize();
+    const gap = this.compactChromeGap();
+    const shortcutGap = Math.max(gap, Tokens.spaceS);
+    const shortcutSize = Math.max(action, Tokens.touch);
+    const topicsReserve = this.hasCompactTopicsBadge() ? (this.host.environment.isCompactSlab ? 38 : Tokens.controlBar) + shortcutGap : 0;
+    const showPinned = this.host.phonePeer() && this.compactPeerIndex() === 0 || this.host.phoneTop() === 'conversation';
+    const pinnedCount = showPinned ? this.host.pinnedCount() : 0;
+    const pinnedReserve = pinnedCount * (shortcutSize + shortcutGap);
+    return action + gap + topicsReserve + pinnedReserve;
+  }
+  peerSegmentFitsCentered(): boolean {
+    const action = this.peerActionSize();
+    const gap = this.compactChromeGap();
+    const symmetricHalf = Math.max(action + gap, this.peerTrailingChromeWidth());
+    const centeredBudget = this.compactBarHorizontalPadding() * 2 + symmetricHalf * 2 + 8 + gap * 2;
+    return (this.phoneWidth - centeredBudget) / 2 >= 44;
+  }
   peerSegmentWidth(): number {
     const action = this.peerActionSize();
     const gap = this.compactChromeGap();
-    const paletteReserve = this.host.phonePeer() && this.host.model.profile.id ? action + gap : 0;
-    const topicsReserve = this.hasCompactTopicsBadge() ? (this.host.environment.isCompactSlab ? 38 : Tokens.controlBar) + gap : 0;
+    const shortcutGap = Math.max(gap, Tokens.spaceS);
+    const shortcutSize = Math.max(action, Tokens.touch);
+    const paletteReserve = 0; // Compact headers omit the duplicate quick-palette button.
+    const topicsReserve = this.hasCompactTopicsBadge() ? (this.host.environment.isCompactSlab ? 38 : Tokens.controlBar) + shortcutGap : 0;
     const showPinned = this.host.phonePeer() && this.compactPeerIndex() === 0 || this.host.phoneTop() === 'conversation';
     const pinnedCount = showPinned ? this.host.pinnedCount() : 0;
-    const pinnedReserve = pinnedCount * (action + gap);
-    const chromeBudget = this.compactBarHorizontalPadding() * 2 + 2 * action + paletteReserve + topicsReserve + pinnedReserve + 8 + gap * 4;
+    const pinnedReserve = pinnedCount * (shortcutSize + shortcutGap);
+    const leftSide = action + gap;
+    const rightSide = leftSide + paletteReserve + topicsReserve + pinnedReserve;
+    const symmetricHalf = Math.max(leftSide, rightSide);
+    const symmetricBudget = this.compactBarHorizontalPadding() * 2 + symmetricHalf * 2 + 8 + gap * 2;
+    const centeredRoom = (this.phoneWidth - symmetricBudget) / 2;
+    const chromeBudget = centeredRoom >= 44
+      ? symmetricBudget
+      : this.compactBarHorizontalPadding() * 2 + leftSide + rightSide + paletteReserve + topicsReserve + 8 + gap * 2 - (paletteReserve + topicsReserve);
     const room = (this.phoneWidth - chromeBudget) / 2;
-    return Math.max(44, Math.min(PhoneStyle.formSize(98,114,this.host.environment.fontScale), room));
+    return Math.max(44, Math.min(PhoneStyle.formSize(82,96,this.host.environment.fontScale), room));
   }
   compactFormHeight(): number | SheetSize {
     if (!this.fullHeightPhone()) return SheetSize.LARGE;

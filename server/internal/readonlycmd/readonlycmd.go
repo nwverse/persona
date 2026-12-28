@@ -41,10 +41,19 @@ func (policy scope) evaluate(raw json.RawMessage, cwd string, external ExternalC
 // SafeCard cannot inspect a remote filesystem. Require the node's proof for
 // loop paths and still check the expanded commands against the card policy.
 func SafeCard(raw json.RawMessage, cwd string, loopVerified bool) bool {
-	return scope{rootHint: cwd}.evaluatePaths(raw, cwd, nil, func(string) bool { return loopVerified }).Allowed
+	return SafeCardWithExternal(raw, cwd, loopVerified, nil)
+}
+
+// SafeCardWithExternal also applies the manager's proof for configured read-only commands.
+func SafeCardWithExternal(raw json.RawMessage, cwd string, loopVerified bool, external ExternalClassifier) bool {
+	return scope{rootHint: cwd}.evaluatePaths(raw, cwd, external, func(string) bool { return loopVerified }).Allowed
 }
 
 func (policy scope) evaluatePaths(raw json.RawMessage, cwd string, external ExternalClassifier, check func(string) bool) Verdict {
+	return policy.evaluatePathsWithGlob(raw, cwd, external, check, policy.local())
+}
+
+func (policy scope) evaluatePathsWithGlob(raw json.RawMessage, cwd string, external ExternalClassifier, check func(string) bool, allowInnerGlob bool) Verdict {
 	value, ok := shellread.InputCommand(raw, false)
 	var line string
 	syntax := Verdict{Code: "deny_shell_syntax", Subject: "Bash"}
@@ -64,7 +73,7 @@ func (policy scope) evaluatePaths(raw json.RawMessage, cwd string, external Exte
 			return policy.readPath(target, cwd, false)
 		}
 	}
-	segments, ok := shellread.CheckedPipelineWithOptions(line, stdinStage, check, inputCheck, policy.local())
+	segments, ok := shellread.CheckedPipelineWithOptions(line, stdinStage, check, inputCheck, allowInnerGlob)
 	verdict := syntax
 	if ok {
 		// Node-local dispatch can propagate a validated literal `cd` through the
@@ -437,6 +446,7 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 	rest := args[i+1:]
 	afterDashDash := false
 	grepHasPattern := false
+	grepPathSep := false
 	grepLongValueFlags := map[string]bool{
 		"--after-context": true, "--before-context": true, "--context": true,
 		"--max-count": true, "--max-depth": true, "--threads": true,
@@ -740,8 +750,14 @@ func (policy scope) safeReadonlyGit(args []string, cwd string) bool {
 				}
 				continue
 			}
-			if sub == "grep" && !grepHasPattern {
+		}
+		if sub == "grep" {
+			if !grepHasPattern {
 				grepHasPattern = true
+				continue
+			}
+			if afterDashDash && !grepPathSep && a == "--" {
+				grepPathSep = true
 				continue
 			}
 		}
@@ -2447,18 +2463,47 @@ func readonlyCredentialSegment(seg string) bool {
 // safeReadonlyFilterWithFiles accepts a stdin-only jq/yq/sed/awk filter or one
 // followed by one or more safe workspace file operands (with optional `--`).
 func (policy scope) safeReadonlyFilterWithFiles(words []string, cwd string) bool {
-	query := shellread.StreamFilter
 	if words[0] == "yq" {
-		query = shellread.YqQuery
+		if shellread.YqQuery(words) {
+			return true
+		}
+		if policy.stdinOnly {
+			return false
+		}
+		files, ok := shellread.YqFiles(words[1:])
+		if !ok || len(files) == 0 {
+			return false
+		}
+		for _, f := range files {
+			if !policy.readPath(f, cwd, false) {
+				return false
+			}
+		}
+		return true
 	}
+	if words[0] == "jq" {
+		if shellread.StreamFilter(words) {
+			return true
+		}
+		if policy.stdinOnly {
+			return false
+		}
+		files, ok := shellread.JqFiles(words[1:])
+		if !ok || len(files) == 0 {
+			return false
+		}
+		for _, f := range files {
+			if !policy.readPath(f, cwd, false) {
+				return false
+			}
+		}
+		return true
+	}
+	query := shellread.StreamFilter
 	if query(words) {
 		return true
 	}
 	splitQuery := query
-	if words[0] == "jq" {
-		// File-bearing jq invocations must provide an explicit filter before file operands.
-		splitQuery = shellread.JqFilterWithExpr
-	}
 	isAwk := words[0] == "awk"
 	for split := len(words) - 1; split >= 2; split-- {
 		if !splitQuery(words[:split]) {

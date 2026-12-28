@@ -176,7 +176,10 @@ local sign-in, nothing broken, so it is never `failing`, never repaired and neve
 an explicit sign-in check found it signed out within the last hour (`LauncherHealth.SignedOut`, `HealthSignedOutTrust`):
 the node's zero-model sign-in pre-check (`claude auth status --json`, Codex's login status, Antigravity's token file; a
 check's `not_logged_in` flag; Codex's login status only for an OpenAI model provider, since it knows nothing of a custom
-provider's `env_key` or `auth` command, #32720) or a start the node refused by code (`claude_not_logged_in`, `codex_not_logged_in`). The
+provider's `env_key` or `auth` command, #32720), a start the node refused by code (`claude_not_logged_in`, `codex_not_logged_in`),
+or a native launcher's `model.run` RPC refused by the node with `model_run_logged_out` (#41475). Model configuration
+shows this confirmed state for API purposes on that computer and launcher. A successful later run clears the sign-in
+record. Neither result supersedes a newer check, and an error inferred from answer text never confirms sign-out. The
 check's time is kept with the records (`signed_out` in the stored book), never on the wire. A `not_logged_in` read off
 an error's words alone (a turn's or a start's "Not logged in · Please run /login", an older node's check) hides nothing
 and keeps no work off the channel until such a check confirms it, and a check that cannot tell (a timeout, a CLI too old
@@ -644,6 +647,29 @@ concurrency refusal can still queue it there. It retains the launch claim rules 
 When the manager releases a task, it checks the saved to-do while committing a launch claim and again just before sending the start to the computer. A completed,
 cancelled, or already linked task leaves the queue. If a restart or disconnect leaves the launch outcome unknown, the card asks the
 owner to check the computer and Persona does not replay the launch automatically.
+
+#### Bind an extension usage source
+
+`quota_pool.source` also takes a direct usage source that an installed extension contributes
+(`docs/extensions/extensions.md`, "Usage extensions"). Its ID is `extension:<extension>/<contribution>`: the
+extension's manifest `id` and the `id` of its `usage` item with `direct: true`. Each part has 1 to 32 characters from
+`a-z`, `0-9`, `_` and `-`, starting with a letter or digit.
+
+```json
+{"quota_pool": {"source": "extension:example-usage/team_pool", "provider": "claude"}}
+```
+
+`provider` is `claude`, `codex`, `antigravity` or `auto` (the launcher's own provider), and must match the provider the
+extension reports for the accounts. A channel's `quota` takes the same source and provider. Any other source with `:`, `/` or a
+space is refused.
+
+An extension source has no account list, so the 30-minute wait above does not apply to it: that wait
+supports `relay` sources only. Its accounts' windows feed the check before every plan task start instead
+(`docs/assistant/model-profiles.md`, "Plan task dispatch"). When every account of the provider has a fresh window at 100% use with
+a known reset, the task stays unstarted and reports the earliest recovery. It can start when any account has room, has no
+usable reading, or has an out-of-date one: more than 6 hours old, including one over 3 days old that the usage bars no
+longer list, or from a source whose last read failed. A launcher with no binding does not
+read the source, unless it uses the same gateway address as a bound one.
 
 ## Not done
 

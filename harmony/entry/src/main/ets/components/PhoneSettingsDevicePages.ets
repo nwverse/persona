@@ -29,6 +29,7 @@ import {
 import { Haptics } from '../platform/Haptics';
 import { ResourceRow } from '../models/Wire';
 import { BlockedCodexDirsSheet } from './BlockedCodexDirsSheet';
+import { HealthKitSyncCard } from './health/HealthKitSyncCard';
 import { LicenseNotices } from './LicenseNotices';
 import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
 
@@ -395,6 +396,10 @@ export struct PhoneSettingsDevicePages {
           this.action(tr('diagnostics'),'settings.about.diagnostics',()=>this.onOpen('diagnostics'))
           this.action(tr('open_source_licenses'),'settings.about.licenses',()=>{this.licenses=true;})
         } else if (this.page==='phone_health_reports') {
+          HealthKitSyncCard({ model: this.model, embedded: true })
+          if (!this.model.demo && this.model.profile.id !== 'demo') {
+            Divider().strokeWidth(Tokens.divider).color(Colors.divider)
+          }
           Row({ space: 10 }) {
             Column({ space: 2 }) {
               Text(tr('phone_auto_workout_reports'))

@@ -24,8 +24,8 @@ const SlowSnapshot = 10 * time.Second
 // is a variable so tests can shorten the pacing window.
 var ListEvery = time.Second
 
-// Settle is how long a burst of events is let arrive before the one snapshot.
-const Settle = 50 * time.Millisecond
+// settle is how long a burst of events is let arrive before the one snapshot.
+const settle = 50 * time.Millisecond
 
 // WatcherSignals is one watcher host's stream liveness and its change channel
 // (buffered 1). Every field is unexported; construct with NewWatcherSignals.
@@ -183,7 +183,7 @@ func NextChange(ctx context.Context, tick <-chan time.Time, sigs map[string]*Wat
 	if chosen > 1 {
 		// The select took this host's marker: it is kicked though it has none left to drain (#751).
 		kicked[kinds[chosen-2]] = true
-		Pace(sigs, listed)
+		pace(sigs, listed)
 	}
 	// What came meanwhile goes into the same snapshot.
 	for kind, sig := range sigs {
@@ -197,25 +197,25 @@ func NextChange(ctx context.Context, tick <-chan time.Time, sigs map[string]*Wat
 	return kicked, true
 }
 
-// Pace waits settle, then until ListEvery after the last rebuild unless a host's
+// pace waits settle, then until ListEvery after the last rebuild unless a host's
 // change is urgent (a card's).
-func Pace(sigs map[string]*WatcherSignals, listed time.Time) {
+func pace(sigs map[string]*WatcherSignals, listed time.Time) {
 	start := time.Now()
 	until := listed.Add(ListEvery)
-	if until.Before(start.Add(Settle)) {
-		until = start.Add(Settle)
+	if until.Before(start.Add(settle)) {
+		until = start.Add(settle)
 	}
 	for {
 		now := time.Now()
-		if !now.Before(until) || now.Sub(start) >= Settle && AnyUrgent(sigs) {
+		if !now.Before(until) || now.Sub(start) >= settle && anyUrgent(sigs) {
 			return
 		}
-		time.Sleep(min(until.Sub(now), Settle/2))
+		time.Sleep(min(until.Sub(now), settle/2))
 	}
 }
 
-// AnyUrgent reports whether any host has a pending urgent card change.
-func AnyUrgent(sigs map[string]*WatcherSignals) bool {
+// anyUrgent reports whether any host has a pending urgent card change.
+func anyUrgent(sigs map[string]*WatcherSignals) bool {
 	for _, sig := range sigs {
 		if sig.Urgent() {
 			return true

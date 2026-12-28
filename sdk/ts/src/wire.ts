@@ -870,7 +870,11 @@ export interface RepositoryProviderItem {
   name: string;
   /**
    * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-   * not an IP address, and not a host the built-in GitHub and GitLab read.
+   * not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+   * from the official market (the hub checks its signature). config:<field> is the host of the https address the user
+   * writes in configuration field <field> (format uri, no default, also in permissions.network): one that is reserved
+   * or that another extension claims is not saved, and changing the address deletes the extension's secrets and
+   * switches it off until the user turns it on again. Hubs before it refuse the manifest.
    */
   hosts: string[];
   /**
@@ -3260,7 +3264,8 @@ export function parseLarkTokenType(raw: string): LarkTokenType | UnknownLarkToke
 /**
  * lark_tokens.tenant's parameters: the app whose tenant access token the hub needs now (it keeps the answer until
  * expires_in runs out, then asks again). Only the manager calls it. domain is the open platform's base URL the hub
- * calls with the token: https://open.feishu.cn, https://open.larksuite.com or a private deployment's.
+ * calls with the token: https://open.feishu.cn/ or https://open.larksuite.com/ for the public endpoints, or a private
+ * deployment URL.
  */
 export interface LarkTenantTokenParams {
   contribution: string;
@@ -8920,10 +8925,13 @@ export function channelMachineID(raw: string): ChannelMachineID {
 
 /**
  * error.code a program answers besides the base ErrorCode: cannot_send, nowhere to send to yet (before the owner's
- * first message). Another failure of channel.send is tried again after 1, 2 and 4 seconds with the same ref.
+ * first message); no_buttons, the chat app took no buttons and nothing was sent, so the hub asks in text. no_buttons
+ * is for a send known not to have arrived: with buttons, another failure is not tried again, since the question could
+ * then be there twice. Without buttons, another failure of channel.send is tried again after 1, 2 and 4 seconds with
+ * the same ref.
  */
-export type ChannelErrorCode = "cannot_send" | (string & {});
-export const CHANNEL_ERROR_CODES = ["cannot_send"] as const;
+export type ChannelErrorCode = "cannot_send" | "no_buttons" | (string & {});
+export const CHANNEL_ERROR_CODES = ["cannot_send", "no_buttons"] as const;
 
 /**
  * ChannelStatusParams.state: bound and taking messages, not bound or not set up, or in error (say why in error).
@@ -8932,8 +8940,8 @@ export type ChannelState = "connected" | "not_connected" | "error" | (string & {
 export const CHANNEL_STATES = ["connected", "not_connected", "error"] as const;
 
 /**
- * What a message the hub sends is: the turn's answer, a note of the hub's own, a question (asks: text), a push the
- * owner did not ask for.
+ * What a message the hub sends is: the turn's answer, a note of the hub's own, a question (asks: text or buttons), a
+ * push the owner did not ask for.
  */
 export type ChannelSendKind = "answer" | "note" | "ask" | "push" | (string & {});
 export const CHANNEL_SEND_KINDS = ["answer", "note", "ask", "push"] as const;
@@ -8980,6 +8988,12 @@ export interface ChannelMessage {
   chat_members?: number;
   /** Opaque topic or thread identifier within chat_id for conversation routing. */
   topic_id?: string;
+  /**
+   * For a verified visitor request inside a group topic, the chat app id of the topic root message; for a group
+   * message outside a topic, the request's own id. Routing metadata for the isolated visitor session; never owner
+   * context.
+   */
+  topic_root?: string;
   /**
    * Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
    * instructions.
@@ -9079,6 +9093,10 @@ export interface ChannelGuestIdentity {
   version: number;
   sender_id: string;
   chat_id: string;
+  /**
+   * How the visitor request was triggered: an explicit agent prefix, a verified mention, or (version 2 with the
+   * plain-DM opt-in enabled) an ordinary direct message.
+   */
   trigger: string;
   request_id: string;
 }
@@ -9129,6 +9147,22 @@ export interface ChannelSendParams {
    * MB each. text may then be empty. They belong to this ref: sent once with it, like the text.
    */
   images?: ChannelBlob[];
+  /**
+   * The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
+   * in full, so it still reads without them.
+   */
+  ask?: ChannelAsk;
+}
+
+/**
+ * The buttons of a question: the program draws actions in this order under the message and decides nothing about
+ * them. A title may be a shortened option; text has it in full. An action with confirm asks the owner to confirm with
+ * that sentence before it counts.
+ */
+export interface ChannelAsk {
+  /** The hub's name for this card, opaque to the program. It only matches a press to its card and grants nothing. */
+  token: string;
+  actions: MessagingAction[];
 }
 
 /**
@@ -9136,6 +9170,68 @@ export interface ChannelSendParams {
  */
 export interface ChannelSendResult {
   message_id?: string;
+}
+
+/**
+ * What became of a press. answered: it counted. processing: it was taken and its result is not known yet;
+ * channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action pressed
+ * again with confirmed counts. over: the question is over or never had this button; take the buttons off and leave
+ * the text. refused: it did not count now; the buttons stay.
+ */
+export type ChannelPressStatus = "answered" | "processing" | "confirm" | "over" | "refused";
+export const CHANNEL_PRESS_STATUSES: readonly ChannelPressStatus[] = ["answered", "processing", "confirm", "over", "refused"];
+
+/** A ChannelPressStatus this app does not know, kept as it came. */
+export interface UnknownChannelPressStatus {
+  unknown: string;
+}
+
+/** A raw ChannelPressStatus: one this app knows, or UnknownChannelPressStatus with the raw value. */
+export function parseChannelPressStatus(raw: string): ChannelPressStatus | UnknownChannelPressStatus {
+  const known = CHANNEL_PRESS_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownChannelPressStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An ID: ChannelMessageID.
+ */
+export type ChannelMessageID = string & { readonly __brand: "ChannelMessageID" };
+/** A ChannelMessageID from its raw string. */
+export function channelMessageID(raw: string): ChannelMessageID {
+  return raw as ChannelMessageID;
+}
+
+/**
+ * channel.press (capabilities.asks buttons): the owner pressed a button of a question (ChannelAsk). The program only
+ * reports it; the hub decides whether it counts. Send it once: a press that got no answer may have counted.
+ */
+export interface ChannelPressParams {
+  contribution: string;
+  /** The message the button is on (ChannelSendResult.message_id). */
+  message_id: ChannelMessageID;
+  /** ChannelAsk.token of that message. */
+  token: string;
+  /** The id of the action pressed. */
+  action: string;
+  /**
+   * The program's word that the chat app named the bound owner as the one who pressed, in the chat they bound. The
+   * hub refuses a press without it.
+   */
+  owner: boolean;
+  /** The owner pressed again after a confirm answer. */
+  confirmed?: boolean;
+}
+
+/**
+ * What to show the owner about a press, in their language.
+ */
+export interface ChannelPressResult {
+  status: ChannelPressStatus;
+  text: string;
 }
 
 /**
@@ -9147,7 +9243,8 @@ export interface ChannelTypingParams {
 }
 
 /**
- * channel.edit (capabilities.progress): replace the text of a message sent before.
+ * channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a message sent before. On a
+ * message sent with ask it also removes the buttons: the question is over and text says how it ended.
  */
 export interface ChannelEditParams {
   contribution: string;
@@ -9423,7 +9520,9 @@ export interface KBEntryRef {
  * kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds: one feed for a
  * curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true, filtering and
  * descending ordering use modified_at (falling back to updated) so redone historical minutes or updated periodic
- * documents are discovered incrementally.
+ * documents are discovered incrementally. With by_observed true, they use max(updated, seen), the first-discovery
+ * time, so documents stored after their own date are found when they arrived; entries without a first-seen timestamp
+ * fall back to updated. by_observed and by_modified cannot both be true (invalid_params).
  */
 export interface KBRecentParams {
   /** An RFC 3339 time. */
@@ -9437,6 +9536,11 @@ export interface KBRecentParams {
   offset?: number;
   /** When true, filter and sort by modified_at (falling back to updated) instead of updated. */
   by_modified?: boolean;
+  /**
+   * When true, filter and sort by max(updated, seen) (first discovery in the KB) instead of updated; entries without
+   * seen fall back to updated. Cannot be combined with by_modified.
+   */
+  by_observed?: boolean;
 }
 
 export interface KBRecentResult {
@@ -11020,10 +11124,11 @@ export interface SupervisorProjectionTrackSupervisor {
  * (the manager is away: try again); model_unavailable (nothing to call for this extension: the user picks a model for
  * it in Settings › Model configuration); model_paused (the connection is held for quota or load, nothing was sent;
  * data ModelPause: try again after until); model_failed (the upstream failed the request: an error status or a
- * dropped connection); model_refused (the model declined to answer this input, a refusal or a content filter: sending
- * it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past
- * timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after one more try;
- * data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+ * dropped connection; data ModelFailed when the failure carried an upstream HTTP status code); model_refused (the
+ * model declined to answer this input, a refusal or a content filter: sending it again unchanged gets the same
+ * answer, so split it, drop a part or report it; data ModelRefusal); timeout (past timeout_seconds); invalid_output
+ * (with json_schema, the reply was still not JSON matching it after one more try; data ModelInvalidOutput);
+ * image_input_unsupported (the selected model or launcher does not accept image input; data
  * ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
  * or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
  * answers with its own code and data).
@@ -11224,6 +11329,11 @@ export interface ModelAttempt {
   message: string;
   /** model_paused: when its connection lets go, an RFC 3339 time. */
   until?: string;
+  /**
+   * Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503) when the failure carried one; omitted
+   * otherwise.
+   */
+  http_status?: number;
   seconds: number;
   usage: ModelUsage;
 }
@@ -11233,6 +11343,14 @@ export interface ModelAttempt {
  */
 export interface ModelNotOffered {
   model: string;
+}
+
+/**
+ * Optional data of model_failed when the upstream failure carried an HTTP status code.
+ */
+export interface ModelFailed {
+  /** Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503). */
+  http_status?: number;
 }
 
 /**
@@ -11450,6 +11568,12 @@ export interface AssistantConversation {
    */
   space?: string;
   /**
+   * The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+   * health space; omitted when space has no explicit domain, for the main conversation, for direction-leader
+   * conversations, or on older hubs.
+   */
+  space_domain?: string;
+  /**
    * The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
    * ordinary conversations without that binding.
    */
@@ -11504,6 +11628,11 @@ export interface AssistantSessionPlace {
    * empty.
    */
   space?: string;
+  /**
+   * The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+   * health space; omitted when space is empty, unset, not found, or on older hubs.
+   */
+  space_domain?: string;
   /** The bound knowledge-base project slug of a direction-leader conversation. */
   project?: string;
 }
@@ -13645,6 +13774,12 @@ export interface RepoPRStatusParams {
 }
 
 /**
+ * Whether an open pull request is still a draft or ready to be reviewed and merged.
+ */
+export type RepoPRReadiness = "draft" | "ready" | (string & {});
+export const REPO_PRREADINESSES = ["draft", "ready"] as const;
+
+/**
  * The pull request's state; the rest when the source says it. A value that breaks its rule is dropped, a state
  * outside the enum fails the answer.
  */
@@ -13662,6 +13797,13 @@ export interface RepoPRStatusResult {
   author?: string;
   /** Whether the account the program uses opened it; left out when it cannot tell. */
   viewer_is_author?: boolean;
+  /**
+   * Whether an open request is a draft; left out when the source does not say, which leaves it unknown. Dropped on
+   * one that is closed or merged.
+   */
+  readiness?: RepoPRReadiness;
+  /** When it merged, an RFC 3339 time (merged only). */
+  merged_at?: string;
 }
 
 /**
@@ -13741,6 +13883,28 @@ export type MemoryErrorCode = "not_ready" | "failed" | (string & {});
 export const MEMORY_ERROR_CODES = ["not_ready", "failed"] as const;
 
 /**
+ * The authoritative platform caller scene controlling access to life and health memories. Empty or unrecognized
+ * scenes fail closed to work_space.
+ */
+export type MemoryCallerScene = "owner_main" | "owner_leader" | "owner_private_space" | "work_space" | "dev_agent_handoff" | "outward" | "lockscreen_push" | "third_party_ext";
+export const MEMORY_CALLER_SCENES: readonly MemoryCallerScene[] = ["owner_main", "owner_leader", "owner_private_space", "work_space", "dev_agent_handoff", "outward", "lockscreen_push", "third_party_ext"];
+
+/** A MemoryCallerScene this app does not know, kept as it came. */
+export interface UnknownMemoryCallerScene {
+  unknown: string;
+}
+
+/** A raw MemoryCallerScene: one this app knows, or UnknownMemoryCallerScene with the raw value. */
+export function parseMemoryCallerScene(raw: string): MemoryCallerScene | UnknownMemoryCallerScene {
+  const known = MEMORY_CALLER_SCENES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryCallerScene = { unknown: raw };
+  return unknown;
+}
+
+/**
  * memory.entries: one page of the contribution's entries, most important first (standing ones first, then by rank,
  * then newest). Read-only: answering changes nothing in the program's state.
  */
@@ -13757,6 +13921,10 @@ export interface MemoryEntriesParams {
   query?: string;
   projects?: string[];
   layers?: string[];
+  /** The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync. */
+  caller_scene?: MemoryCallerScene;
+  /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */
+  authorized_tiers?: string[];
   /** The previous page's after, to read on; empty for the first page. */
   after?: string;
 }
@@ -13834,6 +14002,8 @@ export interface MemoryEntry {
   layer?: string;
   domain?: string;
   source_ref?: string;
+  source_refs?: string[];
+  observation?: boolean;
   /** RFC 3339 timestamp. */
   updated_at?: string;
   speaker_verified?: boolean;
@@ -14251,6 +14421,8 @@ export interface MemoryTensionBriefParams {
   domain: MemoryBriefDomain;
   space?: string;
   is_owner_private_space?: boolean;
+  /** The authoritative platform caller scene controlling access to life and health memories. */
+  caller_scene?: MemoryCallerScene;
   projects?: string[];
   /** The current question or fork, not an entire conversation transcript. */
   current_fork: string;
@@ -14415,6 +14587,220 @@ export interface MemoryLedgerFeedbackResult {
   accepted: number;
   deduped: number;
   rejected?: MemoryFeedbackRejection[];
+}
+
+/**
+ * A stable opaque identifier for one unified memory recall item.
+ */
+export type MemoryRecallItemID = string & { readonly __brand: "MemoryRecallItemID" };
+/** A MemoryRecallItemID from its raw string. */
+export function memoryRecallItemID(raw: string): MemoryRecallItemID {
+  return raw as MemoryRecallItemID;
+}
+
+/**
+ * An open task-type token passed through from the platform to a memory source without platform-side allowlisting.
+ */
+export type MemoryRecallTaskType = string & { readonly __brand: "MemoryRecallTaskType" };
+/** A MemoryRecallTaskType from its raw string. */
+export function memoryRecallTaskType(raw: string): MemoryRecallTaskType {
+  return raw as MemoryRecallTaskType;
+}
+
+/**
+ * An optional subtype token refined by the memory source within a recall item kind.
+ */
+export type MemoryRecallSubKind = string & { readonly __brand: "MemoryRecallSubKind" };
+/** A MemoryRecallSubKind from its raw string. */
+export function memoryRecallSubKind(raw: string): MemoryRecallSubKind {
+  return raw as MemoryRecallSubKind;
+}
+
+/**
+ * Why the platform requested unified memory recall.
+ */
+export type MemoryRecallTrigger = "turn_open" | "phase_shift" | "tool_error" | "miss_retry";
+export const MEMORY_RECALL_TRIGGERS: readonly MemoryRecallTrigger[] = ["turn_open", "phase_shift", "tool_error", "miss_retry"];
+
+/** A MemoryRecallTrigger this app does not know, kept as it came. */
+export interface UnknownMemoryRecallTrigger {
+  unknown: string;
+}
+
+/** A raw MemoryRecallTrigger: one this app knows, or UnknownMemoryRecallTrigger with the raw value. */
+export function parseMemoryRecallTrigger(raw: string): MemoryRecallTrigger | UnknownMemoryRecallTrigger {
+  const known = MEMORY_RECALL_TRIGGERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallTrigger = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Canonical kind of a recalled dynamic memory item. Unknown future values are retained on the wire.
+ */
+export type MemoryRecallKind = "workflow_card" | "tool_pitfall" | "stance_tension" | "rule_scoped" | "entity_fact" | "person_profile";
+export const MEMORY_RECALL_KINDS: readonly MemoryRecallKind[] = ["workflow_card", "tool_pitfall", "stance_tension", "rule_scoped", "entity_fact", "person_profile"];
+
+/** A MemoryRecallKind this app does not know, kept as it came. */
+export interface UnknownMemoryRecallKind {
+  unknown: string;
+}
+
+/** A raw MemoryRecallKind: one this app knows, or UnknownMemoryRecallKind with the raw value. */
+export function parseMemoryRecallKind(raw: string): MemoryRecallKind | UnknownMemoryRecallKind {
+  const known = MEMORY_RECALL_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Lifecycle status of a recalled item. Consumers only inject active items.
+ */
+export type MemoryRecallItemStatus = "active" | "candidate" | "dormant" | "retired";
+export const MEMORY_RECALL_ITEM_STATUSES: readonly MemoryRecallItemStatus[] = ["active", "candidate", "dormant", "retired"];
+
+/** A MemoryRecallItemStatus this app does not know, kept as it came. */
+export interface UnknownMemoryRecallItemStatus {
+  unknown: string;
+}
+
+/** A raw MemoryRecallItemStatus: one this app knows, or UnknownMemoryRecallItemStatus with the raw value. */
+export function parseMemoryRecallItemStatus(raw: string): MemoryRecallItemStatus | UnknownMemoryRecallItemStatus {
+  const known = MEMORY_RECALL_ITEM_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallItemStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Kind of privacy-minimized recall closure feedback.
+ */
+export type MemoryRecallFeedbackKind = "miss_report" | "expand_request";
+export const MEMORY_RECALL_FEEDBACK_KINDS: readonly MemoryRecallFeedbackKind[] = ["miss_report", "expand_request"];
+
+/** A MemoryRecallFeedbackKind this app does not know, kept as it came. */
+export interface UnknownMemoryRecallFeedbackKind {
+  unknown: string;
+}
+
+/** A raw MemoryRecallFeedbackKind: one this app knows, or UnknownMemoryRecallFeedbackKind with the raw value. */
+export function parseMemoryRecallFeedbackKind(raw: string): MemoryRecallFeedbackKind | UnknownMemoryRecallFeedbackKind {
+  const known = MEMORY_RECALL_FEEDBACK_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallFeedbackKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Compact trigger metadata attached to a recalled item.
+ */
+export interface MemoryRecallTriggerIndex {
+  task_types?: MemoryRecallTaskType[];
+  task_hint?: string;
+  tool_scopes?: string[];
+  error_sigs?: string[];
+  entities?: string[];
+}
+
+/**
+ * One compact dynamic memory item returned by memory.recall.
+ */
+export interface MemoryRecallItem {
+  id: MemoryRecallItemID;
+  text: string;
+  status: MemoryRecallItemStatus;
+  origin_space?: string;
+  standing?: boolean;
+  rank?: number;
+  domain?: MemoryBriefDomain;
+  subjects?: string[];
+  source_ref?: string;
+  updated_at?: string;
+  speaker_verified?: boolean;
+  supersedes?: string;
+  kind: MemoryRecallKind;
+  sub_kind?: MemoryRecallSubKind;
+  triggers?: MemoryRecallTriggerIndex;
+  expand_body?: string;
+  lineage_key?: string;
+  ttl_policy?: string;
+  do_instead?: string;
+  task_type?: MemoryRecallTaskType;
+  steps?: string[];
+  anti_patterns?: string[];
+  verified?: boolean;
+  score?: number;
+}
+
+/**
+ * A content-free closure event optionally returned by memory.recall on miss_retry.
+ */
+export interface MemoryRecallFeedback {
+  session_hash: string;
+  trigger: MemoryRecallTrigger;
+  task_type?: MemoryRecallTaskType;
+  missed_item_id_or_hint?: string;
+  catalog_handle?: string;
+  injected_ids?: MemoryRecallItemID[];
+  kind: MemoryRecallFeedbackKind;
+  day?: string;
+}
+
+/**
+ * memory.recall: a read-only unified recall request across turn_open, phase_shift, tool_error and miss_retry
+ * triggers. The platform fills contribution from the manifest, passes through inferred task_type without
+ * allowlisting, and sets is_owner_private_space to true only when the session is affirmatively verified as the
+ * owner's private personal space.
+ */
+export interface MemoryRecallParams {
+  /** The memory_sources item's id. */
+  contribution: string;
+  session_id?: MemoryBriefSessionID;
+  trigger: MemoryRecallTrigger;
+  domain?: MemoryBriefDomain;
+  space?: string;
+  is_owner_private_space?: boolean;
+  /** The authoritative platform caller scene controlling access to life and health memories. */
+  caller_scene?: MemoryCallerScene;
+  /** Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes. */
+  authorized_tiers?: string[];
+  projects?: string[];
+  query?: string;
+  task_type?: MemoryRecallTaskType;
+  tool_scopes?: string[];
+  error_sig?: string;
+  kinds?: MemoryRecallKind[];
+  entities?: string[];
+  exclude_ids?: MemoryRecallItemID[];
+  catalog_handle?: string;
+  item_ids?: MemoryRecallItemID[];
+  /** Dynamic recall byte ceiling requested for this trigger. */
+  max_bytes?: number;
+  /** Caller-side work budget in milliseconds. */
+  budget_ms?: number;
+  tension_active?: boolean;
+}
+
+/**
+ * Bounded unified recall response. items is always an array, including an empty array when nothing matches or when
+ * recall degrades.
+ */
+export interface MemoryRecallResult {
+  items: MemoryRecallItem[];
+  total_bytes: number;
+  degraded?: boolean;
+  warnings?: string[];
+  trace_id?: MemoryTraceID;
+  feedback?: MemoryRecallFeedback;
 }
 
 /**
@@ -16750,6 +17136,7 @@ export const CALLS: Record<string, Call> = {
   "sent.record": { from: "program", params: "ConnectorSentRecordParams", result: "Empty" },
   "connector.changed": { from: "program", params: "ConnectorChangedEvent", event: true },
   "channel.receive": { from: "program", params: "ChannelReceiveParams", result: "Empty" },
+  "channel.press": { from: "program", params: "ChannelPressParams", result: "ChannelPressResult" },
   "channel.status": { from: "program", params: "ChannelStatusParams", result: "Empty" },
   "channel.send": { from: "hub", params: "ChannelSendParams", result: "ChannelSendResult" },
   "channel.typing": { from: "hub", params: "ChannelTypingParams", result: "Empty" },

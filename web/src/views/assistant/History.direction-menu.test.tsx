@@ -97,18 +97,19 @@ afterEach(async () => {
   document.querySelectorAll("[data-menu-leaving]").forEach((el) => el.remove());
 });
 
-describe("History direction assignment menu lifecycle (#38815)", () => {
-  it("closes the row menu before opening DirectionAssignmentDialog so no stray menu remains", async () => {
+describe("History unified pin menu and retired direction filter (#44826)", () => {
+  it("exposes instant Pin/Unpin without direction-filing menu items or DirectionAssignmentDialog", async () => {
     hub.fetched = [conv("main", { title: "Persona" }), conv("lead", { title: "Product direction" })];
     hub.state = {
       features: ["conversation_pins_orthogonal"],
       assistant: {
         machine_id: "server",
         main: "main",
+        conversation_pins_supported: true,
         conversation_pins_orthogonal: true,
         conversations: hub.fetched,
         leaders: ["lead"],
-        pinned_conversations: [],
+        pinned_conversations: [{ conversation_id: "lead", machine_id: "server" }],
       },
       sessions: { server: hub.fetched },
     };
@@ -126,32 +127,43 @@ describe("History direction assignment menu lifecycle (#38815)", () => {
     act(() => moreBtn!.click());
     await flush();
 
-    expect(document.querySelector('[role="menu"]')).not.toBeNull();
-    const dirItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-      (el) => el.textContent?.includes(t("conversation-menu.direction_settings")),
-    );
-    expect(dirItem).toBeDefined();
-
-    act(() => dirItem!.click());
-    await flush();
-
-    // The row menu must be closed as soon as DirectionAssignmentDialog opens.
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-    expect(document.querySelector("[data-direction-assignment-dialog]")).not.toBeNull();
-
-    // Ending the direction from the dialog closes cleanly without resurrecting or flashing the row menu.
-    const endTrigger = document.querySelector<HTMLButtonElement>("[data-direction-end-trigger]");
-    expect(endTrigger).not.toBeNull();
-    act(() => endTrigger!.click());
-    await flush();
-
-    const endConfirm = document.querySelector<HTMLButtonElement>("[data-direction-end-confirm]");
-    expect(endConfirm).not.toBeNull();
-    act(() => endConfirm!.click());
-    await flush();
-
+    const menuItems = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent ?? "");
+    expect(menuItems.some((txt) => txt.includes(t("conversation-menu.unpin")))).toBe(true);
     expect(document.querySelector("[data-direction-assignment-dialog]")).toBeNull();
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-    expect(document.querySelector("[data-menu-leaving]")).toBeNull();
+  });
+
+  it("omits the Directions filter chip and falls back /history/directions to All (#44826)", async () => {
+    hub.fetched = [
+      conv("main", { title: "Persona" }),
+      conv("lead-1", { title: "Release direction" }),
+      conv("lead-2", { title: "Infra direction" }),
+      conv("plain", { title: "Ordinary note" }),
+    ];
+    hub.state = {
+      features: ["conversation_pins_orthogonal"],
+      assistant: {
+        machine_id: "server",
+        main: "main",
+        conversation_pins_orthogonal: true,
+        conversations: hub.fetched,
+        leaders: ["lead-1", "lead-2"],
+        pinned_conversations: [{ conversation_id: "lead-1", machine_id: "server" }],
+      },
+      sessions: { server: hub.fetched },
+    };
+
+    act(() => root.render(<History onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector("[data-history-directions-filter]")).toBeNull();
+
+    // Legacy /history/directions links safely fall back to showing all chats.
+    act(() => root.render(<History origin="directions" onToggleSidebar={() => {}} />));
+    await flush();
+
+    expect(host.querySelector("[data-history-directions-filter]")).toBeNull();
+    const hrefs = [...host.querySelectorAll<HTMLAnchorElement>("a[href*='/persona/']")].map((a) => a.getAttribute("href"));
+    expect(hrefs).toContain("/persona/lead-1");
+    expect(hrefs).toContain("/persona/plain");
   });
 });

@@ -290,9 +290,11 @@ nonisolated struct TaskPlan: Codable, Hashable, Identifiable, Sendable {
     var space: String?
     /// Why an open plan waits and which tasks have a useful trust rule to remember (#17853); nil from an older hub.
     var start: PlanStartView?
+    /// The manager whose plan this is on a multi-manager hub; stamped from the feed owner or event envelope when absent.
+    var manager: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, conversation, tasks, state, suggestion, space, start
+        case id, conversation, tasks, state, suggestion, space, start, manager
         case createdAt = "created_at", updatedAt = "updated_at"
     }
 
@@ -464,6 +466,26 @@ nonisolated enum InterruptLook: Equatable, Sendable {
 }
 
 /// An item the hub inserted into an assistant conversation; drawn among the transcript's lines by `at`.
+/// One live task card in a conversation's feed (`task_cards` on the feed response), as the hub projects it.
+nonisolated struct FeedTaskCard: Codable, Hashable, Identifiable, Sendable {
+    var id: String
+    var todoID: String?
+    var planID: String?
+    var index: Int?
+    var at: Date?
+    var updatedAt: Date?
+    var state: String
+    var reason: String?
+    var receiptID: String?
+    var reportID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, index, at, state, reason
+        case todoID = "todo_id", planID = "plan_id", updatedAt = "updated_at"
+        case receiptID = "receipt_id", reportID = "report_id"
+    }
+}
+
 nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     enum Kind: String, Codable, Sendable {
         case plan, task, answered, receipt, routed, today, message, view, notice, review, report, brief, unknown
@@ -484,12 +506,30 @@ nonisolated struct FeedItem: Codable, Hashable, Identifiable, Sendable {
     var todoWriteSeq: UInt64?
     var body: JSONValue?
     /// Item ID this feed entry is attributed after when projected inside a historical branch (`after_item_id`, #18238).
+    /// Also the U7 causal anchor: the transcript item after which the card renders (`docs/protocol/protocol.md`,
+    /// "Chat feed causal anchors").
     var afterItemID: String? = nil
+    /// Optional U7 causal turn identity (`turn_id`); nil from older hubs and legacy rows.
+    var turnID: String? = nil
+    /// Optional U7 positive per-conversation feed causal sequence (`causal_seq`); nil for legacy rows.
+    var causalSeq: Int? = nil
+    /// Optional U7 positive causal generation of the conversation that wrote the card (`causal_epoch`).
+    var causalEpoch: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, conversation, at, kind, ref, body
         case todoWriteSeq = "todo_write_seq"
         case afterItemID = "after_item_id"
+        case turnID = "turn_id", causalSeq = "causal_seq", causalEpoch = "causal_epoch"
+    }
+
+    /// Whether the hub supplied any optional U7 causal field on this card (older hubs omit all of them).
+    var hasCausalFields: Bool {
+        if let afterItemID, !afterItemID.isEmpty { return true }
+        if let turnID, !turnID.isEmpty { return true }
+        if let causalSeq, causalSeq > 0 { return true }
+        if let causalEpoch, causalEpoch > 0 { return true }
+        return false
     }
 
     /// A plan card carries the plan in its body: drawn even when the `task_plan` event for it was missed or raced.
@@ -811,6 +851,16 @@ nonisolated struct DecisionReview: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey { case reviewAt = "review_at", dismissalID = "dismissal_id" }
 }
 
+/// A decision the owner put off (`decision_later` on a task row): the round it covers and when it returns. Nil on older
+/// hubs and once the round changed.
+nonisolated struct TodoDecisionLater: Codable, Hashable, Sendable {
+    var roundAt: String?
+    var laterUntil: String?
+    var receipt: String?
+
+    enum CodingKeys: String, CodingKey { case roundAt = "round_at", laterUntil = "later_until", receipt }
+}
+
 /// What the hub last read of one pull request (`pr_status` / `other_prs`, docs/protocol/protocol.md "Tasks and the chat feed").
 nonisolated struct TodoPRStatus: Codable, Hashable, Sendable {
     var url: String
@@ -873,17 +923,24 @@ nonisolated struct CoreTaskSummaryWire: Decodable, Sendable {
     var quiet: Bool?
     var askPending: Bool?
     var idle: CoreTaskIdle?
+    var working: CoreTaskWorking?
+    var needs: CoreTaskNeeds?
+    var failedStartSuperseded: Bool?
     var rolePipeline: RolePipelineSummary?
     var wait: CoreTaskWait?
     var effectiveDirectionID: String?
     var effectiveDirectionName: String?
+    /// The conversation that started the task, when it has one (absent from older managers).
+    var origin: String?
+    /// The conversation supervising the task, when one is set (absent from older managers).
+    var supervisor: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, manager, title, phase, project, priority, quiet, wait
+        case id, manager, title, phase, project, priority, quiet, wait, needs, working, origin, supervisor
         case updatedAt = "updated_at", createdAt = "created_at", doneAt = "done_at"
         case cancelledAt = "cancelled_at", dueAt = "due_at", rolePipeline = "role_pipeline"
         case effectiveDirectionID = "effective_direction_id", effectiveDirectionName = "effective_direction_name"
-        case askPending = "ask_pending", idle
+        case askPending = "ask_pending", idle, failedStartSuperseded = "failed_start_superseded"
     }
 
     init(from decoder: Decoder) throws {
@@ -902,10 +959,15 @@ nonisolated struct CoreTaskSummaryWire: Decodable, Sendable {
         quiet = try? c.decodeIfPresent(Bool.self, forKey: .quiet)
         askPending = try? c.decodeIfPresent(Bool.self, forKey: .askPending)
         idle = try? c.decodeIfPresent(CoreTaskIdle.self, forKey: .idle)
+        working = try? c.decodeIfPresent(CoreTaskWorking.self, forKey: .working)
+        needs = try? c.decodeIfPresent(CoreTaskNeeds.self, forKey: .needs)
+        failedStartSuperseded = try? c.decodeIfPresent(Bool.self, forKey: .failedStartSuperseded)
         rolePipeline = try? c.decodeIfPresent(RolePipelineSummary.self, forKey: .rolePipeline)
         wait = try? c.decodeIfPresent(CoreTaskWait.self, forKey: .wait)
         effectiveDirectionID = try? c.decodeIfPresent(String.self, forKey: .effectiveDirectionID)
         effectiveDirectionName = try? c.decodeIfPresent(String.self, forKey: .effectiveDirectionName)
+        origin = try? c.decodeIfPresent(String.self, forKey: .origin)
+        supervisor = try? c.decodeIfPresent(String.self, forKey: .supervisor)
     }
 }
 
@@ -1069,18 +1131,41 @@ private nonisolated func todoPriority(_ raw: String?) -> String? {
 
 extension CoreTaskSummaryWire {
     nonisolated func todo() -> TodoItem {
+        func clean(_ raw: String?) -> String? {
+            let text = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return text.isEmpty ? nil : text
+        }
+        let direction = clean(effectiveDirectionID)
+        // Server attribution fields win; an older Hub that omits them keeps the resolved direction as the legacy home.
+        let home = clean(origin) ?? direction
+        let supervising = clean(supervisor)
+        let reviewing = phase == "working" && working?.reason == .reviewing
+        let narrowSupervision: TaskSupervision?
+        if phase == "pending_review" {
+            narrowSupervision = TaskSupervision(supervisor: supervising ?? direction ?? "", state: "user_check")
+        } else if reviewing {
+            narrowSupervision = TaskSupervision(supervisor: supervising ?? direction ?? "", state: "pending_review")
+        } else if let supervising {
+            narrowSupervision = TaskSupervision(supervisor: supervising)
+        } else {
+            narrowSupervision = nil
+        }
         var item = TodoItem(id: id, title: title ?? "", notes: nil, doneAt: todoDate(doneAt),
                             createdAt: todoDate(createdAt), updatedAt: todoDate(updatedAt),
                             cancelledAt: todoDate(cancelledAt), agents: [], quiet: quiet ?? false,
+                            supervision: narrowSupervision,
                             dueAt: todoDate(dueAt), priority: todoPriority(priority),
                             manager: manager.flatMap { $0.isEmpty ? nil : $0 },
                             project: project.flatMap { $0.isEmpty ? nil : $0 },
                             wait: wait?.todoWait, rolePipeline: rolePipeline,
-                            effectiveDirectionID: effectiveDirectionID.flatMap { $0.isEmpty ? nil : $0 })
+                            effectiveDirectionID: direction)
+        item.origin = home
         item.itemType = .task
         item.corePhase = phase
         item.askPending = askPending
         item.coreIdle = idle
+        item.coreNeeds = needs
+        item.failedStartSuperseded = failedStartSuperseded
         return item
     }
 }
@@ -1289,6 +1374,8 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     var manager: String?
     /// The round of a decision that waits on the owner (`decision_review`): what Later / Don't handle on its row refer to.
     var decisionReview: DecisionReview?
+    /// A decision the owner put off on the hub (`decision_later`); nil on older hubs or when not deferred.
+    var decisionLater: TodoDecisionLater?
     /// The knowledge-base project it belongs to (#2581, docs/assistant/todos.md "Project"): its slug; nil for none.
     var project: String?
     /// The hub's completion check of its last stretch of work (#3180, docs/assistant/todos.md "Automatic completion"):
@@ -1318,14 +1405,19 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// Owning direction conversation (`direction_id`) and effective direction (`effective_direction_id`); nil when unset.
     var directionID: String?
     var effectiveDirectionID: String?
-    /// Core Task phase scalar (`phase` on `TaskSummary` and the Core detail row); nil for legacy `/todos` rows and
-    /// Personal To-dos module items.
+    /// Core Task phase scalar (`phase` on `TaskSummary` and the Core detail row). A legacy structured row can carry the
+    /// same key with a different vocabulary, so start-failure derivation uses only Core-specific companions, never this
+    /// scalar alone.
     var corePhase: String?
     /// Whether a Core Task currently has an open ask awaiting the owner (`ask_pending`).
     var askPending: Bool?
     /// Why an idle Core task is idle. The server omits it both for Someday and for older managers, so its presence is
     /// positive evidence that a cached legacy Someday mark is stale; absence alone never clears that mark.
     var coreIdle: CoreTaskIdle?
+    /// The Core task's most urgent owner need and its authoritative failed-start supersession marker; both are absent
+    /// from older managers and from legacy structured phase values.
+    var coreNeeds: CoreTaskNeeds?
+    var failedStartSuperseded: Bool?
     /// True only on the narrow row built from a Core `TaskWritten` receipt, so a write folds its authoritative scalars
     /// onto the loaded row instead of replacing its rich fields. Never encoded into caches.
     var coreWriteReceipt = false
@@ -1337,9 +1429,10 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         case id, title, notes, origin, kind, agents, spaces, quiet, stage, supervision, priority, ask, delivery, lineage, manager, orphaned, project, check, after, wait
         case prerequisites
         case audience, brief
-        case decisionReview = "decision_review", itemType = "item_type", goalReview = "goal_review"
+        case decisionReview = "decision_review", decisionLater = "decision_later", itemType = "item_type", goalReview = "goal_review"
         case rolePipeline = "role_pipeline", directionID = "direction_id", effectiveDirectionID = "effective_direction_id"
-        case corePhase = "phase", askPending = "ask_pending", coreIdle = "idle"
+        case corePhase = "phase", askPending = "ask_pending", coreIdle = "idle", coreNeeds = "needs"
+        case failedStartSuperseded = "failed_start_superseded"
         case doneAt = "done_at", createdAt = "created_at", updatedAt = "updated_at", reopenedAt = "reopened_at", seenAt = "seen_at", planID = "plan_id", startError = "start_error",
              doneBy = "done_by", doneReason = "done_reason", cancelledAt = "cancelled_at", cancelledReason = "cancelled_reason", prURL = "pr_url", dueAt = "due_at", dueDate = "due_date",
              prStatus = "pr_status", otherPRs = "other_prs", remindAt = "remind_at", remindedAt = "reminded_at", partOf = "part_of", restoredAt = "restored_at",
@@ -1354,7 +1447,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
          supervision: TaskSupervision? = nil, dueAt: Date? = nil, dueDate: String? = nil, remindAt: Date? = nil,
          remindedAt: Date? = nil, priority: String? = nil, ask: TodoAsk? = nil, reopenedAt: Date? = nil,
          delivery: TodoDelivery? = nil, lineage: [TodoLineageStep]? = nil, manager: String? = nil, seenAt: Date? = nil,
-         decisionReview: DecisionReview? = nil, orphaned: TodoOrphaned? = nil, project: String? = nil, kind: String? = nil, check: TodoCheck? = nil,
+         decisionReview: DecisionReview? = nil, decisionLater: TodoDecisionLater? = nil, orphaned: TodoOrphaned? = nil, project: String? = nil, kind: String? = nil, check: TodoCheck? = nil,
          partOf: String? = nil, after: [String]? = nil, restoredAt: Date? = nil, somedayUntil: Date? = nil, scheduleOnly: Bool? = nil,
          stageKind: String? = nil, stageDone: Bool = false, wait: TodoWait? = nil, goalReview: TodoGoalReview? = nil,
          rolePipeline: RolePipelineSummary? = nil, directionID: String? = nil, effectiveDirectionID: String? = nil) {
@@ -1391,6 +1484,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         self.manager = manager
         self.seenAt = seenAt
         self.decisionReview = decisionReview
+        self.decisionLater = decisionLater
         self.orphaned = orphaned
         self.project = project
         self.kind = kind
@@ -1460,6 +1554,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         manager = try c.decodeIfPresent(String.self, forKey: .manager)
         // New: only on an open task whose latest review needs the owner; one that does not decode is as if there were none.
         decisionReview = (try? c.decodeIfPresent(DecisionReview.self, forKey: .decisionReview)) ?? nil
+        decisionLater = (try? c.decodeIfPresent(TodoDecisionLater.self, forKey: .decisionLater)) ?? nil
         // New (#3618): absent from older hubs; one that does not decode is as if there were none.
         orphaned = (try? c.decodeIfPresent(TodoOrphaned.self, forKey: .orphaned)) ?? nil
         // New (#2581): absent with none and from older hubs; "" is none too.
@@ -1489,13 +1584,30 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         corePhase = (try? c.decodeIfPresent(String.self, forKey: .corePhase)) ?? nil
         askPending = (try? c.decodeIfPresent(Bool.self, forKey: .askPending)) ?? nil
         coreIdle = (try? c.decodeIfPresent(CoreTaskIdle.self, forKey: .coreIdle)) ?? nil
+        coreNeeds = (try? c.decodeIfPresent(CoreTaskNeeds.self, forKey: .coreNeeds)) ?? nil
+        failedStartSuperseded = (try? c.decodeIfPresent(Bool.self, forKey: .failedStartSuperseded)) ?? nil
     }
 
     /// An ended task cannot keep an old decision card alive.
-    var openAsk: TodoAsk? { doneAt == nil && ask?.askedAt.isEmpty == false ? ask : nil }
+    var openAsk: TodoAsk? { effectiveDoneAt == nil && ask?.askedAt.isEmpty == false ? ask : nil }
+    /// The hub's deferred decision covering this row's current round (Web `activeDecisionLater`): nil when dismissed,
+    /// on an older hub, or after a newer round started. Rounds compare as instants so an offset timestamp (for example
+    /// `+08:00`) still matches the same UTC round; malformed legacy strings fall back to raw equality.
+    var activeDecisionLater: TodoDecisionLater? {
+        guard (decisionReview?.dismissalID ?? "").isEmpty else { return nil }
+        let round = ask?.askedAt ?? decisionReview?.reviewAt ?? ""
+        guard !round.isEmpty, let later = decisionLater, let laterRound = later.roundAt, !laterRound.isEmpty else { return nil }
+        let matches: Bool
+        if let ordered = JSON.compareOccurrenceTimes(laterRound, round) {
+            matches = ordered == .orderedSame
+        } else {
+            matches = laterRound == round
+        }
+        return matches ? later : nil
+    }
     /// "Nobody is working on this" and why, for an open to-do the hub found orphaned (the web's `orphanedLine`); nil
     /// for every other.
-    var orphanedLine: String? { doneAt == nil ? orphaned?.line : nil }
+    var orphanedLine: String? { effectiveDoneAt == nil ? orphaned?.line : nil }
     var activeAgents: [Agent] { agents.filter(\.isActive) }
     /// Write replies can omit the effective type and the brief included with a list row.
     mutating func keepListClassification(from previous: TodoItem) {
@@ -1530,12 +1642,60 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
         return now < until
     }
 
-    /// The hub ended it because its agent did not start.
-    var failedToStart: Bool { !(startError ?? "").isEmpty }
+    /// The hub's diagnostic for an Agent start that failed. It can describe a later round even after earlier work ran.
+    var hasStartFailureDiagnostic: Bool { !(startError ?? "").isEmpty }
+    private func hasPriorAgentRound(lookup: TodosLogic.SessionLookup?) -> Bool {
+        agents.contains { agent in
+            guard !agent.sessionID.isEmpty, agent.dismissedAt == nil, (agent.startError ?? "").isEmpty else { return false }
+            if let session = lookup?(agent.machineID, agent.sessionID), !(session.startError ?? "").isEmpty { return false }
+            return true
+        }
+    }
+    private var hasExplicitInitialStartFailure: Bool {
+        failedStartSuperseded == false || (coreNeeds?.kind == .retry && failedStartSuperseded == nil)
+    }
+
+    /// The hub marked this failed start as covered, either on its view or on its additive summary scalar.
+    func isSuperseded(view: TodoSummary?) -> Bool {
+        failedStartSuperseded == true || view?.isSuperseded == true
+    }
+
+    /// The hub ended the task because its first Agent did not start, not because a later retry failed (#39513).
+    var failedToStart: Bool { failedToStart(view: nil) }
+    func failedToStart(view: TodoSummary?, lookup: TodosLogic.SessionLookup? = nil) -> Bool {
+        if view?.reason == .failedStart || hasExplicitInitialStartFailure { return true }
+        if coreIdle?.reason == .startFailed {
+            return hasStartFailureDiagnostic || failedStartSuperseded == nil
+        }
+        // Core's authoritative current idle reason wins over a retained detail diagnostic. Never interpret a legacy
+        // structured phase (preparing/reviewing/done) as this Core-only vocabulary.
+        if coreIdle != nil { return false }
+        if let view {
+            if view.phase == .ready { return false }
+            switch view.reason {
+            case .finishedUnseen, .finishedRecent, .finishedSeen: return false
+            default: break
+            }
+        }
+        // Every legal legacy prior state, including working and needs_you, is protected by the same prior-round fact.
+        return hasStartFailureDiagnostic && !hasPriorAgentRound(lookup: lookup)
+    }
+
+    var hasFollowUpStartDiagnostic: Bool { hasFollowUpStartDiagnostic(view: nil) }
+    func hasFollowUpStartDiagnostic(view: TodoSummary?, lookup: TodosLogic.SessionLookup? = nil) -> Bool {
+        hasStartFailureDiagnostic && !failedToStart(view: view, lookup: lookup)
+    }
+
+    /// FailTodo leaves a failure clock in done_at on legacy rows. It is not completion when an earlier round survives.
+    var effectiveDoneAt: Date? { effectiveDoneAt(view: nil) }
+    func effectiveDoneAt(view: TodoSummary?, lookup: TodosLogic.SessionLookup? = nil) -> Date? {
+        hasFollowUpStartDiagnostic(view: view, lookup: lookup) ? nil : doneAt
+    }
+
     /// Only the exact kind is a concern; missing and future kinds stay ordinary to-dos.
     var isConcern: Bool { kind == "concern" }
     /// The hub marked it done because its task's work was judged finished; reopening undoes it.
-    var autoDone: Bool { doneAt != nil && doneBy == "auto" }
+    var autoDone: Bool { effectiveDoneAt != nil && doneBy == "auto" }
     /// Cancellation is not completion, including the legacy supervision-only form (#5732).
     var isCancelled: Bool { cancelledAt != nil || doneBy == "cancelled" || doneBy == "review" && reviewState == .cancelled }
     var cancellationReason: String? { isCancelled ? cancelledReason ?? doneReason : nil }
@@ -1544,7 +1704,7 @@ nonisolated struct TodoItem: Codable, Hashable, Identifiable, Sendable {
     /// while the task is neither working nor done and its check, newer than its latest reopen, found it not done; nil
     /// with no check, or one that says done or unsure. `working`: whether the task's row says it works.
     func stoppedReason(working: Bool) -> String? {
-        guard let check, !check.verdict.isEmpty, doneAt == nil, !working else { return nil }
+        guard let check, !check.verdict.isEmpty, effectiveDoneAt == nil, !working else { return nil }
         if check.verdict == "done" || check.verdict == "unsure" { return nil }
         if let reopenedAt, !((check.at ?? .distantPast) >= reopenedAt) { return nil }
         return (check.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1815,12 +1975,14 @@ nonisolated struct DockAgent: Hashable, Identifiable, Sendable {
     var todoID: String?
     var activity: AssistantTrayActivity
     var backgroundWaiting: Bool
+    /// The manager whose session this is on a multi-manager hub; nil for unstamped/default items.
+    var manager: String? = nil
 
     var id: SessionKey { key }
     var isWaiting: Bool { state == .needsYou }
 
     init(key: SessionKey, title: String, state: AgentState, since: Date? = nil, todoID: String? = nil,
-         activity: AssistantTrayActivity = .init(), backgroundWaiting: Bool = false) {
+         activity: AssistantTrayActivity = .init(), backgroundWaiting: Bool = false, manager: String? = nil) {
         self.key = key
         self.title = title
         self.state = state
@@ -1828,6 +1990,7 @@ nonisolated struct DockAgent: Hashable, Identifiable, Sendable {
         self.todoID = todoID
         self.activity = activity
         self.backgroundWaiting = backgroundWaiting
+        self.manager = manager
     }
 
     /// The agents going on in a session list (Persona's own conversations are not agents): waiting for the user
@@ -1844,7 +2007,8 @@ nonisolated struct DockAgent: Hashable, Identifiable, Sendable {
         }
         return going
             .map { DockAgent(key: $0.key, title: $0.displayTitle, state: $0.state, since: $0.stateSince, todoID: $0.todo?.id,
-                             activity: AssistantTrayActivity(sessions: [$0]), backgroundWaiting: $0.waitsToBeWoken) }
+                             activity: AssistantTrayActivity(sessions: [$0]), backgroundWaiting: $0.waitsToBeWoken,
+                             manager: $0.manager) }
             .sorted { a, b in
                 if a.state.priority != b.state.priority { return a.state.priority < b.state.priority }
                 if a.since != b.since { return (a.since ?? .distantPast) > (b.since ?? .distantPast) }
@@ -1875,9 +2039,11 @@ nonisolated enum TaskState: String, Sendable, CaseIterable {
     case needsYou, working, unread, waiting, followup, notStarted, done, failed
 
     /// `agents`: the states of the agents that do not wait to be woken; `waiting`: whether one does.
-    init(todo: TodoItem, agents: [AgentState], waiting: Bool = false) {
-        if todo.failedToStart { self = .failed; return }
-        if todo.doneAt != nil { self = .done; return }
+    init(todo: TodoItem, agents: [AgentState], waiting: Bool = false, view: TodoSummary? = nil,
+         lookup: TodosLogic.SessionLookup? = nil) {
+        if todo.isSuperseded(view: view) { self = .done; return }
+        if todo.failedToStart(view: view, lookup: lookup) { self = .failed; return }
+        if todo.effectiveDoneAt(view: view, lookup: lookup) != nil { self = .done; return }
         if todo.openAsk != nil { self = .needsYou; return }
         let has = Set(agents)
         if has.contains(.needsYou) { self = .needsYou }
@@ -1885,14 +2051,21 @@ nonisolated enum TaskState: String, Sendable, CaseIterable {
         else if has.contains(.working) { self = .working }
         else if waiting { self = .waiting }
         else if !agents.isEmpty { self = .followup }
+        else if todo.hasFollowUpStartDiagnostic(view: view, lookup: lookup) {
+            if view?.phase == .working { self = .working }
+            else if view?.phase == .needsYou { self = .needsYou }
+            else if view?.phase == .waiting { self = .waiting }
+            else { self = .followup }
+        }
         else { self = .notStarted }
     }
 
     /// From the task's agents as the app has them: one that waits to be woken makes it waiting, not stopped (#3274).
-    init(todo: TodoItem, sessions: [Session]) {
+    init(todo: TodoItem, sessions: [Session], view: TodoSummary? = nil) {
         let waits = sessions.filter(\.waitsToBeWoken)
         let others = sessions.filter { !$0.waitsToBeWoken }.map(\.state)
-        self.init(todo: todo, agents: others, waiting: !waits.isEmpty)
+        self.init(todo: todo, agents: others, waiting: !waits.isEmpty, view: view,
+                  lookup: TodosLogic.makeSessionLookup(sessions))
     }
 
     /// The agent state whose tone and mark the task borrows.
@@ -2045,12 +2218,21 @@ nonisolated extension APIClient {
         /// nil: legacy hub; empty: the frozen recovery window is complete.
         var nextCursor: String?
         var clearFloorAt: Date?
+        /// Exclusive lower bound of the conversation's clear floor (`clear_floor_seq`); nil when no clear floor is active.
+        var clearFloorSeq: Int?
+        /// Authoritative per-entry display metadata returned when `timeline_meta=1` is requested.
+        var timelineEntries: [TimelineEntryMeta]?
+        /// The conversation's live task cards (full set on every read; nil on an older hub).
+        var taskCards: [FeedTaskCard]?
 
         enum CodingKeys: String, CodingKey {
             case items, plans, views
             case nextCursor = "next_cursor", clearFloorAt = "clear_floor_at"
+            case clearFloorSeq = "clear_floor_seq"
             case viewActions = "view_actions"
             case viewBlocks = "view_blocks"
+            case timelineEntries = "timeline_entries"
+            case taskCards = "task_cards"
         }
     }
 
@@ -2058,6 +2240,8 @@ nonisolated extension APIClient {
     /// The list's answer: the rows, each row's `view` beside it (keyed by the row's id, not in `TodoItem`: a change to a
     /// view alone changes no fact), and the list's `counts` (#10226; docs/protocol/protocol.md, the list's row).
     nonisolated private struct TodosResponse: Decodable, Sendable {
+        var cursor: String?
+        var hasMore: Bool
         var todos: [TodoItem]
         var views: [String: TodoSummary] = [:]
         var counts: TodoCounts?
@@ -2085,10 +2269,16 @@ nonisolated extension APIClient {
                 due = read.flatMap { found in found.groups.contains { TodoBoardDueKey.all.contains($0.key) } ? found : nil }
             }
         }
-        enum CodingKeys: String, CodingKey { case todos, counts, board, todoWriteSeq = "todo_write_seq" }
+        enum CodingKeys: String, CodingKey {
+            case todos, counts, board, todoWriteSeq = "todo_write_seq"
+            case closedCursor = "closed_next_cursor", closedMore = "closed_has_more"
+            case cursor = "next_cursor", more = "has_more"
+        }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            cursor = try c.decodeIfPresent(String.self, forKey: .closedCursor) ?? c.decodeIfPresent(String.self, forKey: .cursor)
+            hasMore = try c.decodeIfPresent(Bool.self, forKey: .closedMore) ?? c.decodeIfPresent(Bool.self, forKey: .more) ?? false
             let rows = try c.decode([Listed].self, forKey: .todos)
             todos = rows.map(\.todo)
             for row in rows { if let view = row.view { views[row.todo.id] = view } }
@@ -2124,7 +2314,8 @@ nonisolated extension APIClient {
     static let feedFullFeature = "feed_full"
 
     /// A conversation's feed after `since` (nil: all of it), with the plans its `plan` items name.
-    func feed(conversation: String, since: Date? = nil, cursor: String? = nil, beforeClear: Bool = false) async throws -> FeedResponse {
+    func feed(conversation: String, since: Date? = nil, cursor: String? = nil,
+              beforeClear: Bool = false, timelineMeta: Bool = false) async throws -> FeedResponse {
         let id = conversation.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))) ?? conversation
         var query: [String: String]
         if let cursor {
@@ -2134,6 +2325,7 @@ nonisolated extension APIClient {
             if let since { query["since"] = Self.feedTime.string(from: since) }
         }
         if beforeClear { query["before_clear"] = "1" }
+        if timelineMeta { query["timeline_meta"] = "1" }
         let data = try await request("GET", "/api/v1/assistant/conversations/\(id)/feed", query: query,
                                      extraHeaders: ["X-Persona-Features": Self.feedFullFeature])
         return try JSON.decoder.decode(FeedResponse.self, from: data)
@@ -2324,15 +2516,41 @@ nonisolated extension APIClient {
     }
 
     private func legacyTodos(etag: String?) async throws -> TodosPage {
-        let answer = try await conditionalGet("/api/v1/todos", query: [:], etag: etag,
-                                              headers: [Self.todoRevisionHeader, Self.todoWriteSeqHeader])
+        // The merged multi-manager envelope has only one cursor. Never truncate that read.
+        let scoped = managerID?.isEmpty == false || managerTaskRouteFeatures.count == 1
+        let headers = [Self.todoRevisionHeader, Self.todoWriteSeqHeader]
+        let answer: (data: Data?, etag: String?, headers: [String: String])
+        do {
+            answer = try await conditionalGet("/api/v1/todos", query: scoped ? ["closed_limit": "50"] : [:],
+                                              etag: etag, headers: headers)
+        } catch let error as APIError where scoped && error.status == 400 && error.fields["code"] == "invalid_todo_closed_limit" {
+            answer = try await conditionalGet("/api/v1/todos", query: [:], etag: etag, headers: headers)
+        }
         let writeSeq = answer.headers[Self.todoWriteSeqHeader].flatMap { UInt64($0) }
         guard let data = answer.data else {
             return TodosPage(list: nil, etag: answer.etag, revision: answer.headers[Self.todoRevisionHeader], writeSeq: writeSeq)
         }
-        let read = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(TodosResponse.self, from: data) }.value
-        return TodosPage(list: read.todos, views: read.views, counts: read.counts, due: read.due, etag: answer.etag,
-                         revision: answer.headers[Self.todoRevisionHeader], writeSeq: writeSeq ?? read.todoWriteSeq)
+        var read = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(TodosResponse.self, from: data) }.value
+        var seen = Set<String>()
+        var ids = Set(read.todos.map(\.id))
+        while scoped && (read.hasMore || read.cursor?.isEmpty == false) {
+            let incomplete = APIError(status: 502, message: String(localized: "The task list couldn't be read completely. [Tasks]"),
+                                      fields: ["code": "task_list_incomplete"])
+            guard let cursor = read.cursor, !cursor.isEmpty, seen.count < Self.coreTaskPageLimit - 1,
+                  seen.insert(cursor).inserted else { throw incomplete }
+            let next = try await conditionalGet("/api/v1/todos", query: ["limit": "200", "cursor": cursor], etag: nil)
+            guard let data = next.data else { throw incomplete }
+            let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(TodosResponse.self, from: data) }.value
+            for row in page.todos where ids.insert(row.id).inserted {
+                read.todos.append(row)
+                read.views[row.id] = page.views[row.id]
+            }
+            read.cursor = page.cursor
+            read.hasMore = page.hasMore
+        }
+        return TodosPage(list: read.todos, views: read.views, counts: read.counts, due: read.due,
+                         etag: seen.isEmpty ? answer.etag : nil, revision: seen.isEmpty ? answer.headers[Self.todoRevisionHeader] : nil,
+                         writeSeq: writeSeq ?? read.todoWriteSeq)
     }
 
     /// The headers a capable hub tags the to-do list and its revision with (#13804).

@@ -2,11 +2,14 @@ package bgjob
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
 )
@@ -18,6 +21,9 @@ type reconcileFixture struct {
 	eligible  map[string]bool
 	saves     int
 	readError error
+	// uniqueActive refuses a second enabled, uncompleted job with the same dedup key as Postgres's unique index does
+	// (supervised_jobs, db.TestSupervisedJobsEpochAndUniqueSource): with code 23505.
+	uniqueActive bool
 }
 
 func newReconcileFixture(snapshots ...w.JobSnapshot) *reconcileFixture {
@@ -55,6 +61,13 @@ func (f *reconcileFixture) Setting(_ context.Context, key string, out any) (bool
 }
 
 func (f *reconcileFixture) SaveSupervisedJob(_ context.Context, j w.Job) error {
+	if f.uniqueActive && j.Enabled && j.ObservedState != w.StateCompleted {
+		for id, other := range f.jobs {
+			if id != string(j.ID) && other.DedupKey == j.DedupKey && other.Enabled && other.ObservedState != w.StateCompleted {
+				return &pgconn.PgError{Code: "23505"}
+			}
+		}
+	}
 	cur, ok := f.jobs[string(j.ID)]
 	if ok && cur.Revision != j.Revision {
 		return errors.New("revision conflict")
@@ -384,3 +397,29 @@ func equalTime(a, b *time.Time) bool {
 }
 
 const day = 24 * time.Hour
+
+// A source the history reconcile has registered refuses a second, manual registration of it: the unique index answers
+// 23505, bgjob_register reports job_already_registered, and the reconcile's registration stays as it was. This is why
+// waitcheck.Probe registers its job before the background loops (and their reconcile) start.
+func TestManualRegistrationOfAReconciledSourceIsAlreadyRegistered(t *testing.T) {
+	now := time.Date(2026, 12, 26, 6, 0, 0, 0, time.UTC)
+	f := newReconcileFixture(w.JobSnapshot{JobKey: "logs", State: w.StateUnavailable})
+	f.uniqueActive = true
+	f.caller = w.Caller{Session: "main", Leader: true, Trusted: true}
+	m := reconcileModule(f)
+	m.reconcileHistorySources(t.Context(), f, now)
+	if len(f.jobs) != 1 {
+		t.Fatalf("reconcile registered %d jobs, want 1", len(f.jobs))
+	}
+	before := make(map[string]w.Job, len(f.jobs))
+	for id, j := range f.jobs {
+		before[id] = j
+	}
+	args := json.RawMessage(`{"title":"probe logs","probe_kind":"builtin","probe_target":"kb_history","probe_spec":{"source":"logs"}}`)
+	if _, err := m.call(t.Context(), "bgjob_register", args); err == nil || err.Error() != "job_already_registered" {
+		t.Fatalf("manual registration of a reconciled source: %v, want job_already_registered", err)
+	}
+	if !reflect.DeepEqual(f.jobs, before) {
+		t.Fatalf("the refused registration changed the reconcile's: %+v, was %+v", f.jobs, before)
+	}
+}

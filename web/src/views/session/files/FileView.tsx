@@ -3,19 +3,12 @@
 // Text files come a page (2 MB) at a time; only the lines on screen are rendered, so big files stay smooth.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
-import { downloadHubFile, isHubApiURL, signURL, useSignedURL } from "../../../lib/url-sign";
+import { downloadHubFile, isHubApiURL, useSignedURL } from "../../../lib/url-sign";
 import { moduleOn, useModuleStates } from "../../../core/module-host";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
-import {
-  dirName,
-  extOf,
-  fileName,
-  isMachineRef,
-  joinPath,
-  linkLine,
-  resolveRef,
-  type FileContent,
-} from "../../../lib/files";
+import { dirName, extOf, fileName, joinPath, type FileContent } from "../../../lib/files";
+import { isMachineRef, resolveRef } from "../../../lib/machine-refs";
+import { linkLine } from "../../../lib/file-links";
 import { markdownChunks, simplifyHTML } from "../../../lib/markdown-doc";
 import {
   base64Bytes,
@@ -26,15 +19,17 @@ import {
 } from "../../../lib/file-panels";
 import { extendStates, languageOf, lexLine, type Lang, type LexState, type Token } from "../../../lib/files-syntax";
 import { addCodeComment, commentKey, markedLines } from "../../../lib/comment-target";
-import { codeQuote, rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
+import { rangeLabel, relativeTo, type MarkdownAnchor } from "../../../lib/comments";
+import { codeQuote } from "../../../lib/comments-code";
 import { useQuotes } from "../../../lib/drafts";
 import { bytes, shortPath, WINDOWS_PATH } from "../../../lib/format";
 import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { Markdown } from "../../../ui/Markdown";
-import { MarkdownFileLinks } from "../../../ui/markdown-context";
+import { MarkdownFileImages, MarkdownFileLinks, type MarkdownImageProps } from "../../../ui/markdown-context";
+import { SignedImg } from "../../../ui/SignedImg";
 import { ImageViewer, type ViewerImage } from "../../chat/ImageViewer";
-import { useImagePinch, viewTransform } from "./image-pinch";
+import { useImagePinch, viewStyle } from "./image-pinch";
 import { PanelHeader, type PanelHeaderTitleButton } from "../../../ui/PanelHeader";
 import { TOKEN_CLASS } from "./file-data";
 import { GutterNumber, LineBox, useLinePick, type LinePick } from "./LineComment";
@@ -102,7 +97,10 @@ export function fileURL(mid: string, path: string, cwd?: string, offset = 0) {
 
 /** Where the browser can show a binary file itself (an image, a PDF): file/download inline, or the old base64. */
 function inlineSrc(mid: string, f: FileContent, cwd?: string): string {
-  if (typeof f.text === "string") return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(f.text)}`; // an SVG, read as text
+  if (typeof f.text === "string") {
+    if (f.truncated) return fileDownloadURL(mid, f.path, cwd, { inline: true });
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(f.text)}`; // an SVG, read as text
+  }
   return f.stream ? fileDownloadURL(mid, f.path, cwd, { inline: true }) : `data:${f.mime};base64,${f.data ?? ""}`;
 }
 
@@ -984,7 +982,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
             {n}
           </span>
         ))}
-        {/* toggles wrapping within the current code preview */}
+        {/* Code previews share this wrapping preference in browser storage. */}
         <button
           type="button"
           aria-label={t("ui-markdown.toggle_wrap")}
@@ -1110,18 +1108,48 @@ function MoreButton({ doc, file }: { doc: FileDoc; file: FileContent }) {
 
 const images = new Map<string, Promise<string | null>>();
 
+function isMarkdownImageFile(f: FileContent): boolean {
+  if (f.mime?.startsWith("image/")) return true;
+  // Rolling-upgrade compatibility: older nodes normalize UTF-8 SVG responses to text/plain.
+  return typeof f.text === "string" && extOf(f.name) === "svg";
+}
+
 /** An image a Markdown file refers to, read from the same machine (cached for the page's life). */
 function machineImage(mid: string, path: string): Promise<string | null> {
   const key = `${mid}\u0000${path}`;
   let p = images.get(key);
   if (!p) {
     if (images.size > 64) images.clear();
-    p = api<FileContent>(fileURL(mid, path))
-      .then((f) => (f.mime?.startsWith("image/") ? inlineSrc(mid, f) : null))
-      .catch(() => null);
-    images.set(key, p);
+    const req: Promise<string | null> = api<FileContent>(fileURL(mid, path))
+      .then((f) => (isMarkdownImageFile(f) ? inlineSrc(mid, f) : null))
+      .catch(() => {
+        if (images.get(key) === req) images.delete(key);
+        return null;
+      });
+    p = req;
+    images.set(key, req);
   }
   return p;
+}
+
+function MachineMarkdownImage({
+  mid,
+  path,
+  node: _node,
+  src: _src,
+  title,
+  ...rest
+}: MarkdownImageProps & { mid: string; path: string }) {
+  const [resolved, setResolved] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    let cancelled = false;
+    setResolved(undefined);
+    void machineImage(mid, path).then((url) => {
+      if (!cancelled) setResolved(url ?? undefined);
+    });
+    return () => { cancelled = true; };
+  }, [mid, path]);
+  return <SignedImg {...rest} src={resolved} title={title || path} data-machine={path} />;
 }
 
 const MARKDOWN_JUMP_BYTES = 8 << 20;
@@ -1217,22 +1245,17 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
     }
   }, [base, onOpenPath]);
 
-  // Relative images point at the machine, not at this page: swap them for the bytes read from there before paint.
-  useLayoutEffect(() => {
-    for (const img of box.current?.querySelectorAll("img") ?? []) {
-      const src = img.getAttribute("src");
-      if (!src || img.dataset.machine || !isMachineRef(src)) continue;
-      const p = resolveRef(base, src);
-      img.dataset.machine = p;
-      img.removeAttribute("src");
-      img.title = p;
-      void machineImage(mid, p)
-        .then((url) => (url ? signURL(url).catch(() => null) : null))
-        .then((url) => {
-          if (url && img.dataset.machine === p) img.src = url;
-        });
-    }
-  }, [chunks, mid, base]);
+  // Resolve relative images declaratively via context so async Web Worker compilation never misses mounted <img> nodes.
+  const renderFileImage = useCallback(
+    (props: MarkdownImageProps) => {
+      const src = typeof props.src === "string" ? props.src : "";
+      if (!src || !isMachineRef(src)) return undefined;
+      const resolved = resolveRef(base, src);
+      if (!resolved) return undefined;
+      return <MachineMarkdownImage {...props} mid={mid} path={resolved} />;
+    },
+    [mid, base],
+  );
 
   // Keep fragment links in the viewer.
   const click = (e: React.MouseEvent) => {
@@ -1250,11 +1273,13 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
           <div className="flex flex-col gap-4 px-4 py-5 @min-[420px]/file-md:px-7">
             <div ref={box} className="contents">
               <MarkdownFileLinks.Provider value={openFile}>
-                {chunks.map((c, i) => (
-                  <div key={i} data-markdown-chunk style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
-                    <Markdown text={c} />
-                  </div>
-                ))}
+                <MarkdownFileImages.Provider value={renderFileImage}>
+                  {chunks.map((c, i) => (
+                    <div key={i} data-markdown-chunk style={{ contentVisibility: "auto", containIntrinsicSize: "auto 480px" }}>
+                      <Markdown text={c} />
+                    </div>
+                  ))}
+                </MarkdownFileImages.Provider>
               </MarkdownFileLinks.Provider>
             </div>
             {doc.next > 0 && (
@@ -1321,7 +1346,6 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
         style={{ backgroundImage: "conic-gradient(var(--field) 25%, var(--inset) 0 50%, var(--field) 0 75%, var(--inset) 0)", backgroundSize: "20px 20px" }}
         {...pinch.handlers}
       >
-        {/* opens the currently previewed image at full size */}
         <button
           type="button"
           // zoomed, a click ends a drag; at fit it opens the full-screen viewer as before
@@ -1338,7 +1362,7 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
               onLoad={(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
               onError={failed}
               className="block max-h-full max-w-full origin-top-left shadow-hairline"
-              style={{ ...(dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" as const } : {}), transform: viewTransform(pinch.view) }}
+              style={{ ...(dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" as const } : {}), ...viewStyle(pinch.view) }}
             />
           )}
         </button>

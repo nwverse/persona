@@ -1936,7 +1936,7 @@ export struct SessionTools {
       if (this.workspace.fileTransfer.journalError) Text(tr('file_transfer_journal_unavailable'))
         .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontColor(Colors.danger)
         }.width('100%').alignItems(HorizontalAlign.Start)
-      }.width('100%').layoutWeight(1).align(Alignment.TopStart).scrollBar(BarState.Auto)
+      }.width('100%').layoutWeight(1).align(Alignment.TopStart).scrollBar(BarState.Off)
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) } }) {
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('cancel')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('cancel', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('cancel')).bindTips(tr('cancel')).flexShrink(0).onClick(() => this.transferOpen = false)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('file_transfer_confirm_send')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('file_transfer_confirm_send', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('file_transfer_confirm_send')).bindTips(tr('file_transfer_confirm_send')).flexShrink(0)

@@ -23,17 +23,47 @@ final class MockTransport: HubTransporting {
 }
 
 final class HubClientTests: XCTestCase {
-    func testSidebarOmissionsOnlyReadEntryPreferences() async throws {
+    func testSidebarVisibilityReadsAndMutatesEnabledAndOmittedIncludingSettings() async throws {
         let transport = MockTransport([
-            (200, #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["settings","inbox"]}"#),
+            (200, #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["settings","inbox"],"sidebar_enabled":["knowledge","schedules","settings"]}"#),
             (200, #"{"pages":{"hidden":["inbox"]}}"#),
+            (200, #"{"sidebar_enabled":["kb","settings"]}"#),
+            (200, #"{"sidebar_enabled":["kb"]}"#),
+            (200, #"{"sidebar_enabled":[],"sidebar_omitted":[]}"#),
         ])
         let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
-        let omitted = try await client.sidebarOmissions()
-        XCTAssertEqual(omitted, ["inbox"])
+        client.noteHello(features: ["navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"])
+        XCTAssertTrue(client.supportsSidebarVisibilityV1)
+        XCTAssertTrue(client.supportsSidebarVisibilityV2)
+
+        let visibility = try await client.sidebarVisibility()
+        XCTAssertEqual(visibility.omitted, ["settings", "inbox"])
+        XCTAssertEqual(visibility.enabled, ["kb", "routines", "settings"])
         XCTAssertEqual(transport.requests.first?.url?.path, "/api/v1/navigation")
-        let legacy = try await client.sidebarOmissions()
-        XCTAssertEqual(legacy, [])
+
+        let legacy = try await client.sidebarVisibility()
+        XCTAssertEqual(legacy.omitted, [])
+        XCTAssertEqual(legacy.enabled, [])
+
+        let enabled = try await client.patchSidebarPage(.enable, page: "settings")
+        XCTAssertEqual(enabled.enabled, ["kb", "settings"])
+        XCTAssertEqual(transport.requests[2].httpMethod, "PATCH")
+        let enableBody = try JSONDecoder().decode([String: String].self, from: try XCTUnwrap(transport.requests[2].httpBody))
+        XCTAssertEqual(enableBody, ["op": "enable_page", "page": "settings"])
+
+        let disabled = try await client.patchSidebarPage(.disable, page: "settings")
+        XCTAssertEqual(disabled.enabled, ["kb"])
+        let disableBody = try JSONDecoder().decode([String: String].self, from: try XCTUnwrap(transport.requests[3].httpBody))
+        XCTAssertEqual(disableBody, ["op": "disable_page", "page": "settings"])
+
+        let reset = try await client.resetSidebarVisibility(includeEnabled: true)
+        XCTAssertEqual(reset.enabled, [])
+        XCTAssertEqual(reset.omitted, [])
+        XCTAssertEqual(transport.requests[4].httpMethod, "PUT")
+        let resetObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(transport.requests[4].httpBody)) as? [String: Any])
+        XCTAssertEqual(Set(resetObj.keys), ["sidebar_enabled", "sidebar_omitted"])
+        XCTAssertEqual(resetObj["sidebar_enabled"] as? [String], [])
+        XCTAssertEqual(resetObj["sidebar_omitted"] as? [String], [])
     }
 
     func testPlacementReadUsesThePublicRouteAndOptsIntoInvalidations() async throws {
@@ -86,6 +116,24 @@ final class HubClientTests: XCTestCase {
         let query = "view=ui_placements_entry_presentation_v1"
         XCTAssertEqual(transport.requests.map { $0.url?.query }, [query, nil, query, nil])
         XCTAssertEqual(transport.requests.map(\.httpMethod), ["GET", "GET", "PATCH", "PATCH"])
+    }
+
+    func testPublicPlanAndApplyPatchShareTimelineV1QueryWithoutResolved() async throws {
+        let transport = MockTransport(Array(repeating: (200, "{}"), count: 3))
+        let client = HubClient(base: URL(string: "https://hub.example.com")!, token: "t", transport: transport)
+        let hello = UIPlacementHello(features: [
+            UIPlacementHello.feature,
+            UIPlacementHello.entryPresentationFeature,
+            UIPlacementHello.resolvedFeature,
+            UIPlacementHello.planFeature,
+            UIPlacementHello.timelineV1Feature,
+        ], owner: nil)
+        _ = try await client.placements(hello: hello)
+        _ = try await client.placementPlan(scope: .mac, source: UIPlacementPlanSource(kind: .recommendation), hello: hello)
+        _ = try await client.placements(UIPlacementPatch(), hello: hello)
+        XCTAssertEqual(transport.requests[0].url?.query, "resolved=macos&timeline=1&view=ui_placements_entry_presentation_v1")
+        XCTAssertEqual(transport.requests[1].url?.query, "scope=macos:regular&source=recommendation&timeline=1&view=ui_placements_entry_presentation_v1")
+        XCTAssertEqual(transport.requests[2].url?.query, "timeline=1&view=ui_placements_entry_presentation_v1")
     }
 
     func testPrivatePlacementsAndPromptLibraryUseIndependentAssistantRoutes() async throws {

@@ -22,6 +22,14 @@ a migration is gap-checked when the base ref does not have it, whatever its vers
 "Such a table" is one N-1 may already read. A table is exempt only in the file that creates it: a later migration that
 alters it is checked, because the creating migration may have shipped by then.
 
+A narrow, audited exception applies only when a new `CHECK ... IN (...)` has exactly the value set every N-1 writer
+can produce and the `ADD` action explicitly carries `NOT VALID` after the check expression. Comments and quoted text do
+not satisfy that requirement; without a real `NOT VALID`, even the exact value set fails `add_check_constraint` because
+PostgreSQL would scan the existing table while adding the constraint. The current exception is
+`dispatch_wait_wake_outbox.outcome IN ('hit')`: the outbox insert is reachable only after the open-to-hit CAS, and
+shipped N-1 releases write that same value. The Python and Go checkers keep the exception table exact, so adding
+another value, another column or another table still fails.
+
 **What "shipped" means.** The base is the tip of `CI_BASE_SHA` (else the default branch), not the merge-base: a PR from an
 older main is judged against the current main. Python takes the shipped set from the base's files. Go has no base at test
 time, so it reads `server/internal/db/migration_grandfathered.go`, a generated snapshot of every migration on main when it
@@ -54,7 +62,8 @@ or trigger created outside the migrations (no server code creates one today).
 
 `scripts/ci/n1_compat.py` runs in the `build` lane of `scripts/ci/server.sh`:
 
-1. Picks the previous stable release (`N1_PREVIOUS_TAG`, else the newest `vX.Y.Z` tag not at HEAD). Tags must be fetched.
+1. Picks the previous stable release (`N1_PREVIOUS_TAG`, else the newest `vX.Y.Z` tag not at HEAD). Tags must be fetched;
+   the `build` shards of `.github/workflows/server-test.yml` fetch the two newest.
 2. Starts a disposable Postgres (or uses `PERSONA_N1_DATABASE_URL`).
 3. Replays the frozen wire corpora on this checkout. For `v0.16.0`, it also records the typed messages and node
    handshake in the tag's worktree and compares them with the frozen entries. Live app captures are separate:
@@ -65,8 +74,9 @@ or trigger created outside the migrations (no server code creates one today).
    migrations) and `SettingsPrefix` must read.
 
 Not covered: the previous release's full `server/internal/db` test suite against this schema (its test runner creates its own
-database), the running Hub and Managers, or business writes. Use the opt-in `client-compat` scenario in
-`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks.
+database), the running Hub and Managers, or business writes. On a checkout whose Hub still accepts every client, use the opt-in `client-compat` scenario in
+`docs/operations/testing.md`, "Controlled upgrade cutover drill", for the live upgrade and rollback checks. To rehearse raising
+the client minimum from 2 to 3, use `client-protocol-3` in the same section.
 
 ## 3. Settings shapes
 

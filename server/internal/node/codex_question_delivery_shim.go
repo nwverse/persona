@@ -6,7 +6,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -127,7 +130,7 @@ func (n *Node) deliverCodexQuestion(ctx context.Context, session string, card *c
 	} else if joined {
 		err = n.sendCodex(ctx, session, msg, nil)
 	} else {
-		err = n.codexType(ctx, card.pane, msg, codexBoxShows)
+		err = n.codexType(ctx, card.pane, msg, codexstart.BoxShows)
 	}
 	if err != nil {
 		if interrupt {
@@ -208,13 +211,9 @@ func (n *Node) interruptCodexAnswer(ctx context.Context, session, pane string, j
 		if err != nil {
 			return err
 		}
-		if t.turn == "" {
-			t.turn = c.activeTurn(ctx, t.id)
-		}
-		if t.turn != "" {
-			if err := c.wire.call(ctx, "turn/interrupt", map[string]any{"threadId": t.id, "turnId": t.turn}, nil); err != nil {
-				return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
-			}
+		_, err = c.turns.Interrupt(ctx, agentexec.SessionBinding(t.id), agentexec.InterruptRequest{})
+		if err != nil && !errors.Is(err, codexdaemon.ErrNoTurn) {
+			return refusal(proto.AnswerUnconfirmed, "The interrupt was not confirmed. Check the Agent before trying again.", nil)
 		}
 	} else {
 		s, err := n.codexScreen(ctx, pane)

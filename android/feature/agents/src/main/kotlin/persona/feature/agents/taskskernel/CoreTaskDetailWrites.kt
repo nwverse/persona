@@ -27,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -56,6 +57,7 @@ import persona.core.designsystem.DecisionVisualEvidenceSection
 import persona.core.designsystem.TodoCardLinks
 import persona.core.designsystem.ExecutionPermissionBox
 import persona.core.designsystem.ExecutionPermissionChoice
+import persona.core.designsystem.ExecutionPermissionSurface
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.formatExecutionRuntimeLine
 import persona.core.designsystem.GroupPosition
@@ -142,6 +144,7 @@ internal fun CoreTaskAskCardHost(
     onAnsweredFeedback: (TodoAskAnswered, String, String?) -> Unit,
     onDismissDecision: () -> Unit,
     onOpenTerminal: ((SessionKey) -> Unit)?,
+    machines: List<Machine> = emptyList(),
 ) {
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
@@ -268,6 +271,7 @@ internal fun CoreTaskAskCardHost(
         todoId = address.id.raw,
         manager = address.manager.raw.takeIf(String::isNotBlank),
         loadImageBytes = { _, imageId, _ -> controller.api.image(address, imageId) },
+        machines = machines,
     )
 }
 
@@ -383,6 +387,17 @@ private fun FindingDropScope(label: String, ids: List<String>) {
 }
 
 /**
+ * The display name for a machine id in this task-detail scope, falling back to the raw id when no loaded machine
+ * matches (including a hub-group suffixed id matching the group's plain machine id).
+ */
+internal fun coreTaskMachineDisplayName(machines: List<Machine>, machineId: String?): String? {
+    val raw = machineId?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val match = machines.firstOrNull { it.id == raw }
+        ?: machines.firstOrNull { GroupKeys.raw(it.id) == GroupKeys.raw(raw) }
+    return match?.name?.trim()?.takeIf(String::isNotBlank) ?: raw
+}
+
+/**
  * Interactive pending ask card supporting options, quick responses, free-text reply, explicit decline,
  * and decide-later dismissal.
  */
@@ -406,6 +421,7 @@ internal fun CoreTaskAskCard(
     todoId: String? = null,
     manager: String? = null,
     loadImageBytes: (suspend (todoId: String, imageId: String, manager: String?) -> ByteArray)? = null,
+    machines: List<Machine> = emptyList(),
 ) {
     val askedAt = ask.askedAt.takeIf(String::isNotBlank) ?: return
     val decisionAskId = CoreTaskDetailFormat.decisionAskId(ask)
@@ -504,16 +520,22 @@ internal fun CoreTaskAskCard(
                 val options = ask.options.orEmpty()
                 val executionChoices = options.mapIndexed { idx, opt ->
                     opt.executionPermission?.let { ep ->
+                        val machineName = coreTaskMachineDisplayName(machines, ep.machine)
                         ExecutionPermissionChoice(
                             effectiveMode = ep.mode,
                             source = ep.source,
                             roleLabel = ep.roleLabel?.takeIf(String::isNotBlank) ?: ep.roleHandle?.takeIf(String::isNotBlank),
-                            runtimeLine = formatExecutionRuntimeLine(ep.machine, ep.host, ep.agent, ep.launcher),
+                            runtimeLine = formatExecutionRuntimeLine(machineName, ep.host, ep.agent, ep.launcher),
                             workspace = ep.workspace?.takeIf(String::isNotBlank),
                             allowedModes = ep.allowedModes,
                             reason = ep.reason,
                             overrideMode = executionOverrides[idx],
                             revision = ep.revision,
+                            requestedMode = ep.mode,
+                            machineName = machineName,
+                            launcher = ep.launcher?.takeIf(String::isNotBlank),
+                            unverifiedCause = ep.unverifiedCause?.raw,
+                            surface = ExecutionPermissionSurface.Decision,
                         )
                     }
                 }

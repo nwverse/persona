@@ -667,7 +667,7 @@ func TestRunDailyReadFailureDoesNotRewriteItemsSidecar078(t *testing.T) {
 		dayErr    error
 		wantMatch error
 	}{
-		{name: "transient_timeout", dayErr: context.DeadlineExceeded, wantMatch: context.DeadlineExceeded},
+		{name: "transient_timeout", dayErr: context.DeadlineExceeded, wantMatch: ErrDailyStage1ReadTimeout},
 		{name: "assistant_away", dayErr: fmt.Errorf("%w: computer offline", convsrc.ErrAway), wantMatch: ErrModelDown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -15,7 +15,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -156,6 +155,7 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		if err := db.pruneIndexes(st, cfg.Machines, changed); err != nil {
 			return err
 		}
+		db.setMachinesLocked(cfg.Machines)
 		if isValidScope(cfg.DefaultScope) {
 			st.DefaultScope = cfg.DefaultScope
 		}
@@ -180,8 +180,17 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	}
 	a.hubURL, a.token = strings.TrimRight(in.Hub.URL, "/"), in.Hub.Token
 	a.hub, a.fleet = hub, nil
+	// One pacer for both background loops: an L2 wait seen by one holds the other, and both read the hub's grade
+	// through the typed Hub.HostPressure (fail-open to L0 on a hub without host.pressure).
+	var ph PressureHub
 	if hub != nil {
-		a.fleet = newFleet(rpcNodes{hub: hub}, &hubClient{base: a.hubURL, token: a.token, client: &http.Client{Timeout: 10 * time.Second}}, db.dir, cfg.Machines)
+		ph = hub
+	}
+	pacer := newHostPacer(ph)
+	a.vec.setPacer(pacer)
+	if hub != nil {
+		a.fleet = newFleet(rpcNodes{hub: hub}, &hubClient{base: a.hubURL, token: a.token, client: ext.NewSafeHTTPClient(10 * time.Second)}, db.dir, cfg.Machines)
+		a.fleet.pacer = pacer
 	}
 	a.stop = make(chan struct{})
 	go watch(a.store, hub, a.stop)
@@ -210,6 +219,11 @@ func (a *app) scanState() *State {
 // With vectors on, the hub first finds the semantically closest sessions of those computers in its central
 // index and hands each computer its share (vectors.go).
 func (a *app) execute(ctx context.Context, st *State, prog SearchProgram, now time.Time) *ExecutionResult {
+	res, _ := a.executeWithFleet(ctx, st, prog, now)
+	return res
+}
+
+func (a *app) executeWithFleet(ctx context.Context, st *State, prog SearchProgram, now time.Time) (*ExecutionResult, *fleet) {
 	a.mu.Lock()
 	f := a.fleet
 	a.mu.Unlock()
@@ -217,9 +231,9 @@ func (a *app) execute(ctx context.Context, st *State, prog SearchProgram, now ti
 		sem := a.vec.hints(ctx, st, f, prog, now, nil)
 		local := *st
 		local.semHints, local.semActive = sem.hints[""], sem.hints != nil
-		return sem.apply(ExecuteProgramContext(ctx, &local, prog, now))
+		return sem.apply(ExecuteProgramContext(ctx, &local, prog, now)), f
 	}
-	return a.searchTargets(ctx, f, st, prog, now, filterTargets(f.targets(ctx), programMachine(prog)))
+	return a.searchTargets(ctx, f, st, prog, now, filterTargets(f.targets(ctx), programMachine(prog))), f
 }
 
 // searchTargets fans prog out to targets, with the vector stage over exactly those computers.

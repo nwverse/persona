@@ -216,15 +216,21 @@ func (h *staleAcceptHub) DeviceCall(ctx context.Context, p assistant.DeviceCall)
 }
 
 type staleTodoDetail struct {
-	ID          string     `json:"id"`
-	Title       string     `json:"title"`
-	DoneAt      *time.Time `json:"done_at"`
+	ID     string     `json:"id"`
+	Title  string     `json:"title"`
+	DoneAt *time.Time `json:"done_at"`
+	Check  *struct {
+		WorkSince time.Time `json:"work_since"`
+	} `json:"check"`
 	Supervision *struct {
 		Supervisor string     `json:"supervisor"`
 		State      string     `json:"state"`
 		Round      int        `json:"round"`
 		ResumedAt  *time.Time `json:"resumed_at"`
-		Reviews    []struct {
+		Waits      *struct {
+			Work time.Time `json:"work"`
+		} `json:"waits"`
+		Reviews []struct {
 			At      string `json:"at"`
 			Verdict string `json:"verdict"`
 		} `json:"reviews"`
@@ -332,7 +338,8 @@ func setupSupervisedStaleEnv(t *testing.T, initialJudge string) (*assistant.Serv
 		SessionID: "wrk00001", MachineID: "box", Agent: "claude",
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app", UpdatedAt: time.Now(),
 	})
-	s := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf})
+	s := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
+	t.Cleanup(s.Close)
 	if _, err := runToolOn(t, s, "server", "main0001", "agent_send", map[string]any{
 		"machine": "box", "session_id": "wrk00001", "text": "Fix the bug",
 		"task": map[string]any{"title": "Fix bug", "done_when": []string{"tests pass"}},
@@ -491,7 +498,8 @@ func TestStaleAcceptRefusedForTaskLeaderWorker(t *testing.T) {
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app", PaneID: "%1", UpdatedAt: time.Now(),
 	})
 	devs := &staleAcceptDevices{Devices: devices.New(devices.Options{}), hub: hub}
-	s := newService(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return st }, Logf: t.Logf})
+	s := newService(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
+	t.Cleanup(s.Close)
 	ctx := t.Context()
 
 	// Adopt lead0001 as a task leader.

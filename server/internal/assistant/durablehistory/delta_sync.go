@@ -504,11 +504,7 @@ func (c *Component) syncActiveConversationDelta(k searchKey) {
 			return
 		}
 		c.startDeltaUpgrade(ctx, st, k.machine, k.session, res.updated, res)
-		if hook, ok := c.host.(interface {
-			AfterHistorySync(context.Context, PageStore, string, proto.Session)
-		}); ok {
-			hook.AfterHistorySync(ctx, st, k.machine, listed)
-		}
+		c.notifyAfterHistorySync(ctx, st, k.machine, listed)
 		if res.commitPending {
 			// Only the committed prefix landed; the live projection tail is not yet exported. Do not clear the
 			// change as synced: wake the sweep so a later pass settles the replacement.

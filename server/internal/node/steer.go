@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -60,7 +62,8 @@ func (n *Node) steerRuntime(ctx context.Context, h *runtimeConn, id string, assi
 		return false, refusal("steer_interrupt_failed", i18n.T(i18n.From(ctx), "rpc-errors.steer_interrupt_failed"), nil)
 	}
 	return false, interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
-		return n.interruptRuntimeTurn(ctx, h, id, false)
+		outcome, err := n.interruptRuntimeTurn(ctx, h, id, false, "steer", "steer_interrupt")
+		return outcome == agentexec.InterruptSettled, err
 	}, func(context.Context) bool {
 		current, ok := h.row(id)
 		return ok && steerrest.AtRest(current.Status)
@@ -121,6 +124,6 @@ func (n *Node) steerOutside(ctx context.Context, id string) error {
 		return false, err
 	}, func(context.Context) bool {
 		cur, ok := n.outsideClaude(id)
-		return ok && claudeBgStatus[cur.Status] == proto.StatusIdle
+		return ok && claude.MapBgStatus(cur.Status) == proto.StatusIdle
 	})
 }

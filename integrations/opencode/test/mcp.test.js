@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { request } from 'node:http'
-import { createMcpProxy, extractShellGates, matchShellGate } from '../lib/mcp.js'
+import { createGateRules, createMcpProxy, extractShellGates, matchShellGate } from '../lib/mcp.js'
 
 async function postJson(url, headers, body) {
   const res = await fetch(url, {
@@ -67,9 +67,9 @@ test('createMcpProxy enforces Bearer auth, method checks, route isolation, alloc
   const badAuth = await fetch(route.url, { method: 'POST', headers: { Authorization: 'Bearer wrong' }, body: '{}' })
   assert.equal(badAuth.status, 401)
 
-  // Unknown route returns 404; GET returns 405; DELETE returns 204.
+  // Unknown route returns 401; GET returns 405; DELETE returns 204.
   const unknown = await fetch(route.url.replace(/\/mcp\/.*$/, '/mcp/nope'), { method: 'POST', headers: route.headersObject, body: '{}' })
-  assert.equal(unknown.status, 404)
+  assert.equal(unknown.status, 401)
   const getRes = await fetch(route.url, { method: 'GET', headers: route.headersObject })
   assert.equal(getRes.status, 405)
   const delRes = await fetch(route.url, { method: 'DELETE', headers: route.headersObject })
@@ -111,6 +111,10 @@ test('createMcpProxy enforces Bearer auth, method checks, route isolation, alloc
   const agentList = await postJson(agentRoute.url, agentRoute.headersObject, { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} })
   assert.deepEqual(agentList.json.result.tools.map((x) => x.name), ['report_to_supervisor'])
 
+  for (const [to, by] of [[route, agentRoute], [agentRoute, route]]) {
+    assert.equal((await postJson(to.url, by.headersObject, { jsonrpc: '2.0', id: 6, method: 'tools/list' })).status, 401)
+  }
+
   // Releasing a route removes it.
   route.release()
   const gone = await postJson(route.url, route.headersObject, { jsonrpc: '2.0', id: 5, method: 'ping' })
@@ -148,6 +152,16 @@ test('extractShellGates and matchShellGate detect gated commands, shell syntax, 
   assert.equal(matchShellGate('echo my-send-mail-helper', gates), undefined)
   assert.equal(matchShellGate('ls -la', gates), undefined)
   assert.equal(matchShellGate('', gates), undefined)
+})
+
+test('an empty list says nothing of the commands it gates', async () => {
+  const lists = [[], [{ name: 'mail_send', shell: ['send-mail'] }], []]
+  const gates = createGateRules(() => ({ hubConnected: true, tools: async () => lists.shift() }), () => {})
+  await gates.refresh()
+  assert.equal(gates.ready, false)
+  await gates.refresh()
+  await gates.refresh()
+  assert.equal(gates.ready && gates.match('send-mail --to alice')?.name, 'mail_send')
 })
 
 test('stale forSession release preserves replaced route and non-object JSON-RPC or array arguments are handled cleanly', async (t) => {

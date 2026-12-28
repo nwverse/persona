@@ -248,6 +248,50 @@ nonisolated struct ExportRedactSummary: Equatable, Sendable {
     }
 }
 
+/// Identifies which piece of an export failed the local privacy scan.
+nonisolated enum ExportRedactionTarget: Equatable, Sendable {
+    case title
+    case message(id: String, index: Int, total: Int, author: String)
+}
+
+/// Thrown when a conversation title or message cannot finish the local privacy scan.
+/// Never carries unscanned plaintext, and always blocks export (including Original mode) until resolved.
+nonisolated struct ExportRedactionError: Error, Equatable, Sendable, LocalizedError {
+    enum Reason: Equatable, Sendable {
+        case scanTimedOut
+        case scanFailed
+    }
+
+    var target: ExportRedactionTarget
+    var reason: Reason
+
+    var failedMessageID: String? {
+        if case .message(let id, _, _, _) = target { return id }
+        return nil
+    }
+
+    var errorDescription: String? {
+        switch (target, reason) {
+        case (.title, .scanTimedOut):
+            String(localized: "The conversation title took too long to scan for private details, so it wasn't shared unscanned. Turn off Title and Date or remove blocked terms, then try again. [Share Export]")
+        case (.title, .scanFailed):
+            String(localized: "Couldn't finish scanning the conversation title for private details, so it wasn't shared unscanned. Turn off Title and Date, then try again. [Share Export]")
+        case (.message(_, let index, let total, let author), .scanTimedOut):
+            if total > 1 {
+                String(localized: "Message \(index) of \(total) (\(author)) took too long to scan for private details, so it wasn't shared unscanned. Close this sheet and deselect that message, or remove blocked terms, then try again. [Share Export]")
+            } else {
+                String(localized: "Message \(index) (\(author)) took too long to scan for private details, so it wasn't shared unscanned. Close this sheet and deselect this message, or split it into shorter messages, then try again. [Share Export]")
+            }
+        case (.message(_, let index, let total, let author), .scanFailed):
+            if total > 1 {
+                String(localized: "Couldn't finish scanning message \(index) of \(total) (\(author)) for private details, so it wasn't shared unscanned. Close this sheet and deselect that message, then try again. [Share Export]")
+            } else {
+                String(localized: "Couldn't finish scanning message \(index) (\(author)) for private details, so it wasn't shared unscanned. Close this sheet and deselect this message, then try again. [Share Export]")
+            }
+        }
+    }
+}
+
 /// Output of `ExportRedactor.redactMessages`: sanitized title, sanitized messages (with anonymized authors when enabled),
 /// and the combined detection/active summary across all inputs.
 nonisolated struct ExportRedactedBundle: Equatable, Sendable {
@@ -297,15 +341,16 @@ nonisolated enum ExportRedactor {
     }
 
     /// Redacts a single string according to `options`.
-    /// - In `.off` mode, returns original text while still returning full detection counts in `summary.totalByCategory`.
+    /// - In `.off` mode, still runs the full scan so detection counts remain accurate and unscanned text is never exported silently.
     /// - In `.semantic` mode, replaces active matches with localized placeholders (escaping `<`/`>` outside code spans when `escapeMarkdownSemantic` is true).
     /// - In `.solidMask` / `.mosaicMask` mode, irreversibly replaces active matches with zero-plaintext `ExportMaskToken` markers.
     static func redact(
         _ text: String,
         options: ShareRedact.Options,
-        escapeMarkdownSemantic: Bool = false
+        escapeMarkdownSemantic: Bool = false,
+        until deadline: ContinuousClock.Instant? = BoundedRegex.deadline()
     ) throws -> (text: String, summary: ShareRedactSummary) {
-        let analysis = try ShareRedact.analyze(text, options: options)
+        let analysis = try ShareRedact.analyze(text, options: options, until: deadline)
         guard options.mode != .off, !analysis.matches.isEmpty else {
             return (text, analysis.summary)
         }
@@ -339,37 +384,82 @@ nonisolated enum ExportRedactor {
     }
 
     /// Redacts the conversation title and every message, anonymizes senders when requested, and sums category counts.
+    /// Any scan timeout or failure throws an `ExportRedactionError` identifying the failing item so unscanned text is never shared silently.
     static func redactMessages(
         _ messages: [ExportMessage],
         title: String,
         options: ShareRedact.Options,
         anonymizeSenders: Bool,
         userFallback: String? = nil,
-        assistantFallback: String = officialAssistantLabel
+        assistantFallback: String = officialAssistantLabel,
+        deadline: (@Sendable (ExportRedactionTarget) -> ContinuousClock.Instant?)? = nil
     ) throws -> ExportRedactedBundle {
+        let resolveDeadline: (ExportRedactionTarget) -> ContinuousClock.Instant? = deadline ?? { _ in BoundedRegex.deadline() }
         var summaries: [ShareRedactSummary] = []
         let redactedTitle: String
         if title.isEmpty {
             redactedTitle = ""
         } else {
-            let t = try redact(title, options: options, escapeMarkdownSemantic: false)
+            let t = try redactTarget(
+                title,
+                target: .title,
+                options: options,
+                escapeMarkdownSemantic: false,
+                until: resolveDeadline(.title)
+            )
             redactedTitle = t.text
             summaries.append(t.summary)
         }
         let userLabel = userFallback ?? anonymousUserLabel()
         var out: [ExportMessage] = []
         out.reserveCapacity(messages.count)
-        for m in messages {
-            let r = try redact(m.text, options: options, escapeMarkdownSemantic: !m.isUser)
+        for (offset, m) in messages.enumerated() {
+            let senderRole: ShareRedact.SenderRole = m.isUser ? .user : .assistant
+            let fallback = m.isUser ? userLabel : assistantFallback
+            let displayAuthor = ShareRedact.anonymizeSender(
+                role: senderRole,
+                name: m.author,
+                anonymous: anonymizeSenders,
+                fallback: fallback
+            )
+            let target = ExportRedactionTarget.message(
+                id: m.id,
+                index: offset + 1,
+                total: messages.count,
+                author: displayAuthor
+            )
+            let r = try redactTarget(
+                m.text,
+                target: target,
+                options: options,
+                escapeMarkdownSemantic: !m.isUser,
+                until: resolveDeadline(target)
+            )
             summaries.append(r.summary)
             var copy = m
             copy.text = r.text
-            let senderRole: ShareRedact.SenderRole = m.isUser ? .user : .assistant
-            let fallback = m.isUser ? userLabel : assistantFallback
-            copy.author = ShareRedact.anonymizeSender(role: senderRole, name: m.author, anonymous: anonymizeSenders, fallback: fallback)
+            copy.author = displayAuthor
             out.append(copy)
         }
         return ExportRedactedBundle(title: redactedTitle, messages: out, summary: combine(summaries))
+    }
+
+    private static func redactTarget(
+        _ text: String,
+        target: ExportRedactionTarget,
+        options: ShareRedact.Options,
+        escapeMarkdownSemantic: Bool,
+        until deadline: ContinuousClock.Instant?
+    ) throws -> (text: String, summary: ShareRedactSummary) {
+        do {
+            return try redact(text, options: options, escapeMarkdownSemantic: escapeMarkdownSemantic, until: deadline)
+        } catch let error as CancellationError {
+            throw error
+        } catch ShareRedact.ScanError.deadlineExceeded {
+            throw ExportRedactionError(target: target, reason: .scanTimedOut)
+        } catch {
+            throw ExportRedactionError(target: target, reason: .scanFailed)
+        }
     }
 
     static func containsMask(_ text: String) -> Bool {
@@ -495,9 +585,7 @@ enum PickQuestions {
         var out: [String: [String]] = [:]
         var waiting: [String] = [] // asked, no reply yet: they go with the next reply
         for case .turn(let t) in blocks {
-            let replies = (t.process + [t.answer].compactMap { $0 }).compactMap { row -> String? in
-                if case .assistant(let item) = row { item.id } else { nil }
-            }
+            let replies = (t.process + [t.answer].compactMap { $0 }).compactMap { $0.answerItem?.id }
             let questions = waiting + t.users.compactMap { $0.pickBar?.id }
             guard !replies.isEmpty else {
                 waiting = questions

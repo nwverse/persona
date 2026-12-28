@@ -1,6 +1,7 @@
 package curate
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"sync/atomic"
@@ -122,7 +123,7 @@ func TestColdLookupBatch_NoPerMissFullScan(t *testing.T) {
 	func() {
 		st2.Lock()
 		defer st2.Unlock()
-		c.settleSubsetStreaming(today, run, nil)
+		_ = c.settleSubsetStreaming(context.Background(), false, today, run, nil)
 	}()
 
 	if got := scans.Load(); got > 2 {

@@ -225,10 +225,6 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 				}
 			}
 			v.Reviews = append(v.Reviews, pr)
-			if len(v.Reviews) > 20 {
-				copy(v.Reviews, v.Reviews[len(v.Reviews)-20:])
-				v.Reviews = v.Reviews[:20]
-			}
 			v.State = reviewParked
 			cr = &v.Reviews[len(v.Reviews)-2]
 		} else {

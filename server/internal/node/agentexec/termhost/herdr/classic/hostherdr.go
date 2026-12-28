@@ -174,9 +174,8 @@ func (h *Host) SendText(ctx context.Context, pane host.PaneRef, text string) err
 	return herdrBeforeInput(HerdrPaneError(t.c.PaneSendText(ctx, t.id, text)))
 }
 
-// SendKeys presses the keys in order: by name, but home, end, page up and page down, which herdr 0.9 has no name for
-// (send-keys answers invalid_key), go as the bytes an xterm sends for them (orcaKeyBytes) through pane.send_text,
-// which writes them as they are (ctrl+End brings a scrolled-up Claude Code back to its end, #4537).
+// SendKeys presses the keys in order: by name, but the ones herdr cannot press by name (herdrUnnamedKey) go as the bytes
+// an xterm sends for them (KeyBytes) through pane.send_text, which writes them as they are.
 func (h *Host) SendKeys(ctx context.Context, pane host.PaneRef, keys ...string) error {
 	t, err := h.Target(ctx, pane.ID)
 	if err != nil {
@@ -192,7 +191,7 @@ func (h *Host) SendKeys(ctx context.Context, pane host.PaneRef, keys ...string) 
 		return err
 	}
 	for _, k := range keys {
-		b, ok := HerdrUnnamedKey(k)
+		b, ok := herdrUnnamedKey(k)
 		if !ok {
 			named = append(named, k)
 			continue
@@ -207,10 +206,15 @@ func (h *Host) SendKeys(ctx context.Context, pane host.PaneRef, keys ...string) 
 	return flush()
 }
 
-// HerdrUnnamedKey is the bytes of a key herdr has no name for (home, end, pageup, pagedown, with any modifiers);
-// false for the others, which go by name.
-func HerdrUnnamedKey(k string) (string, bool) {
+// herdrUnnamedKey is the bytes of a key herdr cannot press by name; false for the others, which go by name. herdr 0.9 has
+// no name for home, end, pageup and pagedown, with any modifiers (send-keys answers invalid_key; ctrl+End brings a
+// scrolled-up Claude Code back to its end, #4537). herdr 0.8.0 takes shift+tab but types a plain tab, so an agent's
+// permission mode never changed.
+func herdrUnnamedKey(k string) (string, bool) {
 	name := strings.ToLower(strings.TrimSpace(k))
+	if name == "shift+tab" || name == "backtab" {
+		return KeyBytes(name)
+	}
 	switch name[strings.LastIndex(name, "+")+1:] {
 	case "home", "end", "pageup", "pagedown":
 		return KeyBytes(name)
@@ -270,7 +274,7 @@ func (h *Host) PromptPlatform(ctx context.Context, pane host.PaneRef, text strin
 		// pending managed launch. Only the reported compatible CLI may take a paste.
 		if he.Message == "agent "+t.id+" is not an active named agent" {
 			a, getErr := t.c.AgentGet(ctx, t.id)
-			if getErr == nil && NormalizeHerdrAgent(a.Agent) == traexAgent && !a.LaunchPending && a.AgentStatus != "blocked" {
+			if getErr == nil && normalizeHerdrAgent(a.Agent) == traexAgent && !a.LaunchPending && a.AgentStatus != "blocked" {
 				err = host.Mark(err, host.ErrNoAgent)
 			}
 		}
@@ -407,7 +411,7 @@ func (h *Host) PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, er
 		}
 		if _, shellAlive := procs[shellPID]; shellAlive {
 			for pid, pr := range procs {
-				if pid != shellPID && pr.PPID() == shellPID && !ShellPromptHelper(pr.Cmd()) {
+				if pid != shellPID && pr.PPID() == shellPID && !shellPromptHelper(pr.Cmd()) {
 					return false, nil
 				}
 			}
@@ -440,6 +444,31 @@ func (h *Host) ServerID(ctx context.Context, pane host.PaneRef) string {
 		return ""
 	}
 	return t.c.ServerID()
+}
+
+// ServerStartedAtCached returns the socket bind time of the herdr server pane belongs to without blocking on a live
+// `herdr session list` probe. Returns the zero Time when the server is unknown or its socket cannot be stated.
+func (h *Host) ServerStartedAtCached(pane string) time.Time {
+	if h == nil {
+		return time.Time{}
+	}
+	session, _ := herdr.SplitID(pane)
+	if session == "" {
+		if h.c == nil {
+			return time.Time{}
+		}
+		return h.c.ServerStartedAt()
+	}
+	if h.named == nil {
+		return time.Time{}
+	}
+	h.named.Mu.Lock()
+	ns := h.named.Sessions[session]
+	h.named.Mu.Unlock()
+	if ns == nil || ns.c == nil {
+		return time.Time{}
+	}
+	return ns.c.ServerStartedAt()
 }
 
 // ServerVersion is herdr.Client.ServerVersion of the server the pane is in; "" when it cannot tell.

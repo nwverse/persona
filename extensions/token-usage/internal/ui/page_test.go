@@ -532,3 +532,34 @@ func httpErr(t *testing.T, status int) error {
 	}
 	return err
 }
+
+func TestGatewayLookupDoesNotBlockLocalCard(t *testing.T) {
+	a := newApp(t, false)
+	calls := 0
+	a.hub = hub.New("http://hub.example", "fixture", func(ctx context.Context, method string, out any) error {
+		calls++
+		card := make(chan error, 1)
+		go func() {
+			v, err := a.Card(&ext.UIRequest{})
+			if err == nil {
+				err = wire.CheckView(v)
+			}
+			card <- err
+		}()
+		select {
+		case err := <-card:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("local card waited for gateway accounts")
+		}
+		return errNoGateway
+	})
+	render(t, a, "")
+	render(t, a, `{"tab":"detail"}`)
+	render(t, a, `{"tab":"budget"}`)
+	if calls != 1 {
+		t.Fatalf("gateway lookups %d, want one for the overview only", calls)
+	}
+}

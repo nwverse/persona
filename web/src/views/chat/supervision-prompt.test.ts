@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { parseSupervisionPrompt, readSupervisionPrompt, supervisionFallbackText } from "./supervision-prompt";
+import { parseSupervisionPrompt, readSupervisionPrompt } from "./supervision-prompt";
+import { supervisionFallbackText } from "./supervision-prompt-text";
 
 function golden(name: string) {
   return readFileSync(new URL(`../../../../server/internal/assistant/testdata/prompts/${name}.golden`, import.meta.url), "utf8");

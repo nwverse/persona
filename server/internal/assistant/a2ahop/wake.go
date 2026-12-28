@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -278,8 +277,7 @@ func (s *Engine) A2ACheckHop(ctx context.Context, from, to a2aRef) (int, bool, e
 	now := time.Now().UTC()
 	settings := s.settings(ctx)
 	fromMain := settings.Main != "" && settings.Main == from.Session
-	maxHops := autonomy.RelayMaxHops(settings.OrchestrationPolicy, relayMaxHops)
-	return s.d.CheckHop(ctx, from, to, now, fromMain, maxHops, func(hp Hop, lastReset string) (string, bool, bool) {
+	return s.d.CheckHop(ctx, from, to, now, fromMain, settings.RelayMaxHops, func(hp Hop, lastReset string) (string, bool, bool) {
 		return s.A2AVerifyExternalOwnerTurn(ctx, from, hp, lastReset)
 	})
 }

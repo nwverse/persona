@@ -112,6 +112,20 @@ internal data class ExtensionNotificationPageResolution(
     val requiresHttp: Boolean get() = record?.action != null
 }
 
+/**
+ * Health extension home (`health/home`) automatically falls back to the underlying legacy Health space when an older
+ * or unmigrated Manager reports the extension UI missing/unsupported without an explicit client-upgrade message (#41744).
+ */
+internal fun shouldAutoFallbackHealthExtensionHome(
+    extensionId: String,
+    uiId: String,
+    state: ExtensionViewState,
+): Boolean = extensionId == "health" &&
+    uiId == "home" &&
+    state.unsupported &&
+    state.view == null &&
+    state.unsupportedMessage == null
+
 /** A route is only navigation; the process-local record is what proves which declared action, if any, may run. */
 internal suspend fun resolveExtensionNotificationPage(
     token: String,
@@ -337,6 +351,13 @@ fun ExtensionUiPage(extensions: ExtensionManagement?, extensionId: String, uiId:
         { model.covered(); onPush(it) }, onAsk, onCompose, onSettings, onPhoneSettings, onConversation, onOpenTask),
         onPop = back, onOpenTarget = routeOpenTarget,
         uploadSpec = cachedUploadSpec, allowUpload = extensionId != SUBSCRIPTIONS_UI && !DashboardPages.httpOnly(extensionId))
+    var fallbackTriggered by remember(model, extensionId, uiId) { mutableStateOf(false) }
+    LaunchedEffect(model, extensionId, uiId, state.unsupported, state.view, state.unsupportedMessage) {
+        if (!fallbackTriggered && shouldAutoFallbackHealthExtensionHome(extensionId, uiId, state)) {
+            fallbackTriggered = true
+            back()
+        }
+    }
     var notificationActionStarted by remember(model) { mutableStateOf(false) }
     LaunchedEffect(model, notification) {
         val execution = notification?.execution

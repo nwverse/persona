@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // Embedders for the hub's central vector index (vectors.go).
@@ -55,8 +57,12 @@ func newEmbedder(mode, url, model string) embedder {
 		if url == "" || model == "" {
 			return nil
 		}
-		return &httpEmbedder{url: url, model: model, key: os.Getenv("PERSONA_SEARCH_AS_CODE_EMBED_KEY"),
-			client: &http.Client{Timeout: 60 * time.Second}}
+		return &httpEmbedder{
+			url:    url,
+			model:  model,
+			key:    os.Getenv("PERSONA_SEARCH_AS_CODE_EMBED_KEY"),
+			client: ext.NewSafeHTTPClient(60 * time.Second),
+		}
 	}
 	return nil
 }
@@ -152,19 +158,36 @@ func hashFeatures(low string) []feature {
 	return out
 }
 
+func finiteVector(v []float32) bool {
+	for _, x := range v {
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
+	}
+	return true
+}
+
 func normalize(v []float32) {
 	var n float64
-	for _, x := range v {
-		n += float64(x) * float64(x)
+	for i, x := range v {
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			v[i] = 0
+			continue
+		}
+		n += f * f
 	}
-	if n == 0 {
+	if n == 0 || math.IsNaN(n) || math.IsInf(n, 0) {
 		return
 	}
-	inv := float32(1 / math.Sqrt(n))
+	norm := math.Sqrt(n)
 	for i := range v {
-		v[i] *= inv
+		v[i] = float32(float64(v[i]) / norm)
 	}
 }
+
+var maxEmbedBody = int64(64 << 20)
 
 type httpEmbedder struct {
 	url, model, key string
@@ -189,16 +212,19 @@ func (e *httpEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode/100 != 2 {
 		return nil, fmt.Errorf("embedding endpoint: HTTP %d", resp.StatusCode)
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbedBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxEmbedBody {
+		return nil, fmt.Errorf("embedding endpoint: response too large (>%d bytes)", maxEmbedBody)
+	}
 	var out struct {
 		Data []struct {
-			Index     int       `json:"index"`
+			Index     *int      `json:"index"`
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
 	}
@@ -208,11 +234,40 @@ func (e *httpEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, 
 	if len(out.Data) != len(texts) {
 		return nil, errors.New("embedding endpoint: wrong number of vectors")
 	}
+	hasIndex, missingIndex := false, false
+	for _, d := range out.Data {
+		if d.Index != nil {
+			hasIndex = true
+		} else {
+			missingIndex = true
+		}
+	}
+	if hasIndex && missingIndex {
+		return nil, errors.New("embedding endpoint: inconsistent vector indices")
+	}
 	vecs := make([][]float32, len(texts))
+	dim := 0
 	for i, d := range out.Data {
-		j := d.Index
-		if j < 0 || j >= len(texts) || vecs[j] != nil {
-			j = i
+		if len(d.Embedding) == 0 {
+			return nil, errors.New("embedding endpoint: empty vector")
+		}
+		if dim == 0 {
+			dim = len(d.Embedding)
+		} else if len(d.Embedding) != dim {
+			return nil, errors.New("embedding endpoint: inconsistent vector dimensions")
+		}
+		if !finiteVector(d.Embedding) {
+			return nil, errors.New("embedding endpoint: non-finite vector component")
+		}
+		j := i
+		if hasIndex {
+			j = *d.Index
+			if j < 0 || j >= len(texts) {
+				return nil, fmt.Errorf("embedding endpoint: invalid vector index %d", j)
+			}
+			if vecs[j] != nil {
+				return nil, fmt.Errorf("embedding endpoint: duplicate vector index %d", j)
+			}
 		}
 		normalize(d.Embedding)
 		vecs[j] = d.Embedding

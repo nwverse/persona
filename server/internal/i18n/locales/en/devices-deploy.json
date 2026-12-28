@@ -28,6 +28,8 @@
   "idle_check_failed": "Could not check whether this computer is idle: {err}",
   "open_package_failed": "Could not open the Persona update package: {err}",
   "prepare_failed": "Could not prepare the Persona update: {err}",
+  "bootstrap_size_cliff": "node_update_bootstrap_size_cliff: Persona on this computer is an older version that only accepts remote updates up to {limit} MiB, but the target build is {size} MiB. Upgrade Persona on this computer once through its original install or SSH channel and restart Persona’s background service; subsequent remote updates will work automatically.",
+  "bootstrap_size_cliff_ssh_failed": "node_update_bootstrap_size_cliff: Persona on this computer is an older version that only accepts remote updates up to {limit} MiB (target build is {size} MiB), and automatic SSH fallback failed: {err}. Upgrade Persona on this computer once manually and restart Persona’s background service.",
   "bad_transaction": "Persona on this computer returned an invalid update transaction.",
   "bad_offset": "Persona on this computer returned an invalid update transfer offset.",
   "read_package_failed": "Could not read the Persona update package: {err}",

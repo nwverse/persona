@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -404,8 +405,6 @@ func newRouteEnvWith(t *testing.T, st Store, leaders bool, server func(convs []p
 
 func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []proto.Session), agentDirs *memAgentDirs) *routeEnv {
 	t.Helper()
-	old := askHoldFor
-	t.Cleanup(func() { askHoldFor = old }) // after the fleet drains below (Cleanup is LIFO), never beside a late digest
 	var ft *fleetTest
 	if st == nil {
 		ft = newFleetTest(t)
@@ -426,7 +425,6 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 	shortSupervise(t, s)
 	stopHolds(t, s)
 	noDirectionsTimers(s)
-	askHoldFor = time.Hour // tests move cards up by hand (askTick)
 	ctx := context.Background()
 	f.hello.Assistant.MachineID = "server"
 	f.known["conv1"], f.known["lead1"] = true, true
@@ -562,17 +560,11 @@ func (e *routeEnv) lastShown(id string) proto.Interaction {
 // noticeWith waits for a message into conversation to that says want, and answers it.
 func (e *routeEnv) noticeWith(to, want string) string {
 	e.t.Helper()
-	var got string
-	waitFor(e.t, to+" told "+want, func() bool {
-		for _, n := range e.f.noticesTo(to) {
-			if strings.Contains(n, want) {
-				got = n
-				return true
-			}
-		}
-		return false
-	})
-	return got
+	var told []string
+	has := func(n string) bool { return strings.Contains(n, want) }
+	defer func() { e.t.Logf("%s was told (%d): %q", to, len(told), told) }() // also when the wait below fails
+	waitFor(e.t, to+" told "+want, func() bool { told = e.f.noticesTo(to); return slices.ContainsFunc(told, has) })
+	return told[slices.IndexFunc(told, has)]
 }
 
 // settleService waits until s's supervision messages due have gone out. Taking the digest lock for each observation
@@ -629,7 +621,7 @@ func newAskRig(t *testing.T) *askRig {
 	mem := newFleetMem()
 	s := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: testLogf(t), Devices: hookDevs(r.d, r)}))
 	s.fleet.interactions = map[string]*pending{}
-	s.setLarkNow(func() time.Time { return r.now })
+	s.setLarkNow(func() time.Time { return *r.now.Load() })
 	var mu sync.Mutex
 	updates := []string{}
 	r.f.answerApp(AppFeishu, FeishuUpdateCard, func(p json.RawMessage) (any, error) {
@@ -664,7 +656,7 @@ func (a *askRig) ask(t *testing.T) (ix proto.Interaction, done chan string) {
 		if qs := a.s.pendingQuestions(); len(qs) == 1 {
 			ix = qs[0]
 			if _, up := a.s.pendingIx(ix.ID); up {
-				keepChatCard(a.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: "om_run", Ix: ix, At: a.now})
+				keepChatCard(a.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: "om_run", Ix: ix, At: *a.now.Load()})
 				return ix, done
 			}
 		}

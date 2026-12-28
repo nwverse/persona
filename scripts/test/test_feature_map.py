@@ -1,6 +1,6 @@
 """Validate docs/feature-map.md without introducing a second metadata format.
 
-A doc is cited by its section, `docs/x.md` ("Section"), resolved as scripts/test/test_doc_sections.py resolves quoted
+A doc is cited by its section, `docs/README.md` ("Layout"), resolved as scripts/test/test_doc_sections.py resolves quoted
 section names; never by line number. Line numbers in the large docs moved every day while the map kept them: on
 2026-12-06, 70 of the map's 127 doc anchors pointed at other text, and this test only noticed the one that fell on a
 blank line.
@@ -36,7 +36,7 @@ def cells(line):
     return [part.strip() for part in line.strip().strip("|").split("|")]
 
 
-# A doc section, as the map writes it: `docs/x.md` ("Section").
+# A doc section, as the map writes it: `docs/README.md` ("Layout").
 DOC_SECTION = re.compile(r'`([A-Za-z0-9_+@./-]+\.md)` \("([^"]+)"\)')
 # A doc cited by line, in backticks or in prose ("docs/x.md:19-21"): refused (name its section).
 DOC_LINE = re.compile(r"(?<![A-Za-z0-9_+@./-])([A-Za-z0-9_+@./-]+\.md):(\d+(?:-\d+)?)")

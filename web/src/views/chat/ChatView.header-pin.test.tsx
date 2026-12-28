@@ -137,7 +137,7 @@ describe("conversation header pin", () => {
   ])("hides both actions for %s", async (_, changes, info, readOnly) => {
     render({ ...chat, ...changes }, info, readOnly);
     await open();
-    for (const label of [t("chat-chatview.pin"), t("chat-chatview.unpin"), t("conversation-menu.convert_to_pin")]) {
+    for (const label of [t("chat-chatview.pin"), t("chat-chatview.unpin")]) {
       expect(row(label)).toBeUndefined();
       expect(button(label)).toBeNull();
     }
@@ -149,6 +149,22 @@ describe("conversation header pin", () => {
     await click(row(t("chat-chatview.pin"))!);
     expect(writes).toEqual(["POST /api/v1/assistant/conversations/trip/pin"]);
     expect(store.getState().assistant?.leaders).toEqual(["trip"]);
+  });
+
+  it("unpins a pinned conversation immediately without confirmation (#44826)", async () => {
+    render(chat, {
+      leaders: ["trip"],
+      pinned_conversations: [{ conversation_id: "trip", machine_id: "hub" }],
+      conversation_pins_orthogonal: true,
+    }, false, true);
+    await open();
+    const unpinRow = row(t("chat-chatview.unpin"))!;
+    expect(unpinRow).toBeDefined();
+    await click(unpinRow);
+    expect(writes).toEqual(["DELETE /api/v1/assistant/conversations/trip/pin"]);
+    expect(store.getState().assistant?.pinned_conversations).toEqual([]);
+    expect(store.getState().assistant?.leaders).toEqual([]);
+    expect(mocks.toast).toHaveBeenCalledWith(t("conversation-menu.unpinned", { title: "Trip" }), "ok");
   });
 
   it("rejects a stale menu click before loading the write action", async () => {

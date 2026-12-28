@@ -7,21 +7,21 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-// Agent is the TRAE CLI runtime/agent identity.
-const Agent = "traex"
+// agent is the TRAE CLI runtime/agent identity.
+const agent = "traex"
 
-// ForegroundSource / MultiWriterSource label where a traex session observation
+// foregroundSource / multiWriterSource label where a traex session observation
 // came from (foreground argv vs the shared multi-writer).
 const (
-	ForegroundSource  = "traex:foreground"
-	MultiWriterSource = "traex:multi-writer"
+	foregroundSource  = "traex:foreground"
+	multiWriterSource = "traex:multi-writer"
 )
 
-// ResumeSource is the node's synthetic source for a custom:persona resume.
-const ResumeSource = "custom:persona"
+// resumeSource is the node's synthetic source for a custom:persona resume.
+const resumeSource = "custom:persona"
 
-// AppServerName reports whether a process/image name looks like a TRAE app-server.
-func AppServerName(name string) bool {
+// appServerName reports whether a process/image name looks like a TRAE app-server.
+func appServerName(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	return strings.Contains(lower, "app-server") ||
 		strings.Contains(lower, "app_server") ||
@@ -33,14 +33,14 @@ func AppServerArgs(argv []string) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	if AppServerName(filepath.Base(argv[0])) {
+	if appServerName(filepath.Base(argv[0])) {
 		return true
 	}
 	args := UnwrapRunner(argv)
 	if len(args) == 0 {
 		return false
 	}
-	if AppServerName(filepath.Base(args[0])) {
+	if appServerName(filepath.Base(args[0])) {
 		return true
 	}
 	for i := 1; i < len(args); i++ {
@@ -49,7 +49,7 @@ func AppServerArgs(argv []string) bool {
 			return false
 		}
 		if strings.HasPrefix(arg, "-") {
-			if !strings.Contains(arg, "=") && FlagTakesValue(arg) && i+1 < len(args) {
+			if !strings.Contains(arg, "=") && flagTakesValue(arg) && i+1 < len(args) {
 				i++
 			}
 			continue
@@ -61,65 +61,274 @@ func AppServerArgs(argv []string) bool {
 }
 
 // UnwrapRunner strips leading `env` or script-runtime wrappers so subcommand
-// parsing sees the CLI itself.
+// parsing sees the CLI itself. Inline eval/module/check/stdin invocations
+// return nil so trailing script arguments are never mistaken for a CLI command.
 func UnwrapRunner(argv []string) []string {
 	args := argv
 	for len(args) > 0 {
-		base := strings.ToLower(strings.TrimSuffix(filepath.Base(args[0]), ".exe"))
-		switch base {
-		case "env":
-			i := 1
-			for i < len(args) {
-				a := args[i]
-				if a == "--" {
-					i++
-					break
-				}
-				if strings.HasPrefix(a, "-") {
-					if (a == "-u" || a == "-C" || a == "-S") && i+1 < len(args) {
-						i += 2
-						continue
-					}
-					i++
-					continue
-				}
-				if strings.Contains(a, "=") {
-					i++
-					continue
-				}
-				break
-			}
-			if i >= len(args) {
-				return nil
-			}
-			args = args[i:]
-		case "node", "bun", "deno", "python", "python3":
-			i := 1
-			for i < len(args) {
-				a := args[i]
-				if a == "--" {
-					i++
-					break
-				}
-				if strings.HasPrefix(a, "-") {
-					if (a == "-r" || a == "--require" || a == "--import" || a == "-e" || a == "-c" || a == "-m") && i+1 < len(args) {
-						i += 2
-						continue
-					}
-					i++
-					continue
-				}
-				break
-			}
-			if i >= len(args) {
-				return nil
-			}
-			args = args[i:]
+		base := strings.TrimSuffix(strings.ToLower(filepath.Base(args[0])), ".exe")
+		switch {
+		case base == "env":
+			args = unwrapEnv(args)
+		case base == "node" || base == "nodejs":
+			args = unwrapJSRuntime(args, false)
+		case base == "bun":
+			args = unwrapJSRuntime(args, true)
+		case base == "deno":
+			args = unwrapDeno(args)
+		case isPythonRuntime(base):
+			args = unwrapPython(args)
 		default:
 			return args
 		}
 	}
 	return args
+}
+
+func unwrapEnv(args []string) []string {
+	i := 1
+	afterOpts := false
+	for i < len(args) {
+		a := args[i]
+		if !afterOpts {
+			if a == "--" {
+				afterOpts = true
+				i++
+				continue
+			}
+			if a == "-" {
+				// POSIX `env -` clears the environment (equivalent to `-i`).
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "--") {
+				if a == "--unset" || a == "--chdir" || a == "--split-string" || a == "--argv0" {
+					if i+1 >= len(args) {
+						return nil
+					}
+					i += 2
+					continue
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				if envShortFlagNeedsValue(a) {
+					if i+1 >= len(args) {
+						return nil
+					}
+					i += 2
+					continue
+				}
+				i++
+				continue
+			}
+		}
+		if isEnvAssignment(a) {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
+		return nil
+	}
+	return args[i:]
+}
+
+func envShortFlagNeedsValue(flag string) bool {
+	for j := 1; j < len(flag); j++ {
+		switch flag[j] {
+		case 'u', 'C', 'S', 'a':
+			return j == len(flag)-1
+		}
+	}
+	return false
+}
+
+func isEnvAssignment(arg string) bool {
+	eq := strings.IndexByte(arg, '=')
+	return eq > 0 && !strings.ContainsAny(arg[:eq], `/\`)
+}
+
+func unwrapJSRuntime(args []string, isBun bool) []string {
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 >= len(args) {
+				return nil
+			}
+			return args[i+1:]
+		}
+		if a == "-" {
+			return nil
+		}
+		if strings.HasPrefix(a, "-") {
+			if isJSInlineFlag(a, isBun) {
+				return nil
+			}
+			if !strings.Contains(a, "=") && jsFlagTakesValue(a, isBun) {
+				if i+1 >= len(args) {
+					return nil
+				}
+				i++
+			}
+			continue
+		}
+		return args[i:]
+	}
+	return nil
+}
+
+func isJSInlineFlag(flag string, isBun bool) bool {
+	if flag == "--eval" || flag == "--print" || strings.HasPrefix(flag, "--eval=") || strings.HasPrefix(flag, "--print=") {
+		return true
+	}
+	if !isBun && flag == "--check" {
+		return true
+	}
+	if len(flag) < 2 || flag[0] != '-' || flag[1] == '-' || strings.Contains(flag, "=") {
+		return false
+	}
+	for j := 1; j < len(flag); j++ {
+		switch flag[j] {
+		case 'r', 'C':
+			return false
+		case 'c':
+			if isBun {
+				return false
+			}
+			return true
+		case 'e', 'p':
+			return true
+		}
+	}
+	return false
+}
+
+func jsFlagTakesValue(flag string, isBun bool) bool {
+	if isBun && (flag == "-c" || flag == "--config") {
+		return true
+	}
+	switch flag {
+	case "-r", "--require", "--import", "--loader", "--experimental-loader", "--preload",
+		"-C", "--conditions", "--env-file", "--env-file-if-exists",
+		"--title", "--max-old-space-size":
+		return true
+	}
+	return false
+}
+
+func unwrapDeno(args []string) []string {
+	sawRun := false
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 >= len(args) {
+				return nil
+			}
+			return args[i+1:]
+		}
+		if a == "-" {
+			return nil
+		}
+		if strings.HasPrefix(a, "-") {
+			if !strings.Contains(a, "=") && denoFlagTakesValue(a) {
+				if i+1 >= len(args) {
+					return nil
+				}
+				i++
+			}
+			continue
+		}
+		if !sawRun {
+			switch a {
+			case "eval", "repl", "check", "test":
+				return nil
+			case "run":
+				sawRun = true
+				continue
+			}
+		}
+		return args[i:]
+	}
+	return nil
+}
+
+func denoFlagTakesValue(flag string) bool {
+	switch flag {
+	case "-c", "--config", "--import-map", "--env-file", "--preload",
+		"--lock", "--cert", "--ext", "--location", "--seed", "--v8-flags":
+		return true
+	}
+	return false
+}
+
+func isPythonRuntime(base string) bool {
+	if base == "python" || base == "python3" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(base, "python3.")
+	if !ok || rest == "" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func unwrapPython(args []string) []string {
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 >= len(args) {
+				return nil
+			}
+			return args[i+1:]
+		}
+		if a == "-" {
+			return nil
+		}
+		if strings.HasPrefix(a, "--") {
+			if a == "--check-hash-based-pycs" {
+				if i+1 >= len(args) {
+					return nil
+				}
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			inline, needsVal := pythonShortFlag(a)
+			if inline {
+				return nil
+			}
+			if needsVal {
+				if i+1 >= len(args) {
+					return nil
+				}
+				i++
+			}
+			continue
+		}
+		return args[i:]
+	}
+	return nil
+}
+
+func pythonShortFlag(flag string) (inline, needsVal bool) {
+	for j := 1; j < len(flag); j++ {
+		switch flag[j] {
+		case 'c', 'm':
+			return true, false
+		case 'W', 'X':
+			return false, j == len(flag)-1
+		}
+	}
+	return false, false
 }
 
 // IsProgram reports whether name is a TRAE CLI program (any shipped alias/ext).
@@ -136,8 +345,8 @@ func IsProgram(name string) bool {
 	return false
 }
 
-// FlagTakesValue reports whether a TRAE CLI flag consumes the next argument.
-func FlagTakesValue(flag string) bool {
+// flagTakesValue reports whether a TRAE CLI flag consumes the next argument.
+func flagTakesValue(flag string) bool {
 	switch flag {
 	case "-c", "--config", "-C", "--cd", "--cwd", "-m", "--model", "-p", "--profile",
 		"-s", "--sandbox", "--sandbox-mode", "-a", "--ask-for-approval", "--approval-policy",
@@ -149,8 +358,8 @@ func FlagTakesValue(flag string) bool {
 	return false
 }
 
-// ResumeFlag parses one resume flag at *i, advancing *i when it takes a value.
-func ResumeFlag(args []string, i *int, inResume bool) (string, bool) {
+// resumeFlag parses one resume flag at *i, advancing *i when it takes a value.
+func resumeFlag(args []string, i *int, inResume bool) (string, bool) {
 	arg := args[*i]
 	prefixes := []string{"--resume=", "--resume-session-id="}
 	flags := []string{"--resume", "--resume-session-id"}
@@ -207,7 +416,7 @@ func ResumedIDFromArgs(argv []string, allowAnyProgram bool, isManaged, isShell f
 			continue
 		}
 		if !afterDoubleDash {
-			if id, handled := ResumeFlag(args, &i, inResume); handled {
+			if id, handled := resumeFlag(args, &i, inResume); handled {
 				return id
 			}
 			if !inResume {
@@ -216,7 +425,7 @@ func ResumedIDFromArgs(argv []string, allowAnyProgram bool, isManaged, isShell f
 					continue
 				}
 				if strings.HasPrefix(arg, "-") {
-					if !strings.Contains(arg, "=") && FlagTakesValue(arg) && i+1 < len(args) {
+					if !strings.Contains(arg, "=") && flagTakesValue(arg) && i+1 < len(args) {
 						i++
 					}
 					continue
@@ -224,7 +433,7 @@ func ResumedIDFromArgs(argv []string, allowAnyProgram bool, isManaged, isShell f
 				return ""
 			}
 			if strings.HasPrefix(arg, "-") {
-				if !strings.Contains(arg, "=") && FlagTakesValue(arg) && i+1 < len(args) {
+				if !strings.Contains(arg, "=") && flagTakesValue(arg) && i+1 < len(args) {
 					i++
 				}
 				continue

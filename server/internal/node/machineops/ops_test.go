@@ -122,7 +122,7 @@ func TestCLIAllReadOnlyDomains(t *testing.T) {
 	fp := &fakeProvider{}
 	run := func(args ...string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
-		code := MainWithProvider(context.Background(), "test-v1", fp, args, strings.NewReader(""), &stdout, &stderr)
+		code := mainWithProvider(context.Background(), "test-v1", fp, args, strings.NewReader(""), &stdout, &stderr)
 		return code, stdout.String(), stderr.String()
 	}
 
@@ -194,7 +194,7 @@ func TestCLIRejectsMutatingFileAndInvalidCommands(t *testing.T) {
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
-		code := MainWithProvider(context.Background(), "test", fp, args, strings.NewReader(""), &stdout, &stderr)
+		code := mainWithProvider(context.Background(), "test", fp, args, strings.NewReader(""), &stdout, &stderr)
 		if code != exitUsage {
 			t.Errorf("%v: exit=%d, want %d (stdout=%q stderr=%q)", args, code, exitUsage, stdout.String(), stderr.String())
 		}
@@ -202,7 +202,7 @@ func TestCLIRejectsMutatingFileAndInvalidCommands(t *testing.T) {
 	// Subcommand -h exits 0 with no stderr.
 	for _, sub := range []string{"storage", "hotspots", "toolchain", "network", "ports", "processes", "services", "service-logs", "mcp", "skill"} {
 		var stdout, stderr bytes.Buffer
-		code := MainWithProvider(context.Background(), "test", fp, []string{sub, "-h"}, strings.NewReader(""), &stdout, &stderr)
+		code := mainWithProvider(context.Background(), "test", fp, []string{sub, "-h"}, strings.NewReader(""), &stdout, &stderr)
 		if code != exitOK || stderr.Len() != 0 || stdout.Len() == 0 {
 			t.Errorf("%s -h: code=%d stdout=%q stderr=%q", sub, code, stdout.String(), stderr.String())
 		}
@@ -214,7 +214,7 @@ func TestCLISkillOptInInstallStatusUninstallAndConflict(t *testing.T) {
 	fp := &fakeProvider{}
 	run := func(args ...string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
-		code := MainWithProvider(context.Background(), "test", fp, args, strings.NewReader(""), &stdout, &stderr)
+		code := mainWithProvider(context.Background(), "test", fp, args, strings.NewReader(""), &stdout, &stderr)
 		return code, stdout.String(), stderr.String()
 	}
 
@@ -279,8 +279,8 @@ func TestMCPServerReadOnlyToolsAndSafetyBoundaries(t *testing.T) {
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
-	if err := ServeMCP(context.Background(), "1.2.3", fp, strings.NewReader(in), &out); err != nil {
-		t.Fatalf("ServeMCP: %v", err)
+	if err := serveMCP(context.Background(), "1.2.3", fp, strings.NewReader(in), &out); err != nil {
+		t.Fatalf("serveMCP: %v", err)
 	}
 
 	byID := map[string]mcpResponse{}
@@ -327,8 +327,8 @@ func TestMCPServerReadOnlyToolsAndSafetyBoundaries(t *testing.T) {
 			}
 		}
 	}
-	if !slices.Equal(listedNames, ReadOnlyToolNames) {
-		t.Fatalf("tools/list = %v, want %v", listedNames, ReadOnlyToolNames)
+	if !slices.Equal(listedNames, readOnlyToolNames) {
+		t.Fatalf("tools/list = %v, want %v", listedNames, readOnlyToolNames)
 	}
 
 	// Verify all 8 read-only calls succeeded.
@@ -364,7 +364,7 @@ func TestMCPCancellationDropsResponse(t *testing.T) {
 	var out bytes.Buffer
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeMCP(context.Background(), "dev", fp, pr, &out)
+		done <- serveMCP(context.Background(), "dev", fp, pr, &out)
 	}()
 
 	_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"machine_ops_storage","arguments":{}}}`+"\n")
@@ -374,7 +374,7 @@ func TestMCPCancellationDropsResponse(t *testing.T) {
 	_ = pw.Close()
 
 	if err := <-done; err != nil {
-		t.Fatalf("ServeMCP: %v", err)
+		t.Fatalf("serveMCP: %v", err)
 	}
 	text := out.String()
 	if strings.Contains(text, `"id":100`) {
@@ -386,9 +386,9 @@ func TestMCPCancellationDropsResponse(t *testing.T) {
 }
 
 func TestLocalProviderSmoke(t *testing.T) {
-	p := NewLocalProvider()
+	p := newLocalProvider()
 	var stdout, stderr bytes.Buffer
-	code := MainWithProvider(context.Background(), "dev", p, []string{"storage"}, strings.NewReader(""), &stdout, &stderr)
+	code := mainWithProvider(context.Background(), "dev", p, []string{"storage"}, strings.NewReader(""), &stdout, &stderr)
 	if code != exitOK {
 		t.Fatalf("local storage failed: code=%d stderr=%q", code, stderr.String())
 	}
@@ -404,7 +404,7 @@ func TestLocalProviderSmoke(t *testing.T) {
 func TestCLIProviderErrorReturnsExitFailed(t *testing.T) {
 	fp := &fakeProvider{storageErr: errors.New("boom")}
 	var stdout, stderr bytes.Buffer
-	code := MainWithProvider(context.Background(), "dev", fp, []string{"storage"}, strings.NewReader(""), &stdout, &stderr)
+	code := mainWithProvider(context.Background(), "dev", fp, []string{"storage"}, strings.NewReader(""), &stdout, &stderr)
 	if code != exitFailed || !strings.Contains(stderr.String(), "boom") {
 		t.Fatalf("expected exit 1 with boom, got code=%d stderr=%q", code, stderr.String())
 	}
@@ -458,7 +458,7 @@ func TestMCPCancellationPreservesReusedRequestID(t *testing.T) {
 		var out bytes.Buffer
 		done := make(chan error, 1)
 		go func() {
-			done <- ServeMCP(context.Background(), "dev", p, pr, &out)
+			done <- serveMCP(context.Background(), "dev", p, pr, &out)
 		}()
 		var (
 			waitOnce sync.Once
@@ -500,7 +500,7 @@ func TestMCPCancellationPreservesReusedRequestID(t *testing.T) {
 		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":2,"method":"ping"}`+"\n")
 		_ = pw.Close()
 		if err := waitServe(); err != nil {
-			t.Fatalf("ServeMCP: %v", err)
+			t.Fatalf("serveMCP: %v", err)
 		}
 		text := out.String()
 		if strings.Contains(text, `"id":1`) {
@@ -522,7 +522,7 @@ func TestMCPEnvelopeContextAndBoundsHardening(t *testing.T) {
 		var out bytes.Buffer
 		done := make(chan error, 1)
 		go func() {
-			done <- ServeMCP(context.Background(), "1.0.0", fp, pr, &out)
+			done <- serveMCP(context.Background(), "1.0.0", fp, pr, &out)
 		}()
 
 		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"machine_ops_storage","arguments":{}}}`+"\n")
@@ -544,7 +544,7 @@ func TestMCPEnvelopeContextAndBoundsHardening(t *testing.T) {
 		_ = pw.Close()
 
 		if err := <-done; err != nil {
-			t.Fatalf("ServeMCP: %v", err)
+			t.Fatalf("serveMCP: %v", err)
 		}
 
 		var nullErrs int
@@ -583,12 +583,12 @@ func TestMCPEnvelopeContextAndBoundsHardening(t *testing.T) {
 		fp := &fakeProvider{}
 		var out bytes.Buffer
 		in := `{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n" + `{bad json` + "\n"
-		err := ServeMCP(ctx, "1.0.0", fp, strings.NewReader(in), &out)
+		err := serveMCP(ctx, "1.0.0", fp, strings.NewReader(in), &out)
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("ServeMCP(canceled) = %v, want context.Canceled", err)
+			t.Fatalf("serveMCP(canceled) = %v, want context.Canceled", err)
 		}
 		if out.Len() != 0 {
-			t.Fatalf("ServeMCP(canceled) wrote output: %q", out.String())
+			t.Fatalf("serveMCP(canceled) wrote output: %q", out.String())
 		}
 	})
 
@@ -601,8 +601,8 @@ func TestMCPEnvelopeContextAndBoundsHardening(t *testing.T) {
 			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"machine_ops_processes","arguments":{"limit":999}}}`,
 		}, "\n") + "\n"
 		var out bytes.Buffer
-		if err := ServeMCP(context.Background(), "1.0.0", fp, strings.NewReader(in), &out); err != nil {
-			t.Fatalf("ServeMCP: %v", err)
+		if err := serveMCP(context.Background(), "1.0.0", fp, strings.NewReader(in), &out); err != nil {
+			t.Fatalf("serveMCP: %v", err)
 		}
 		byID := map[string]mcpResponse{}
 		sc := bufio.NewScanner(bytes.NewReader(out.Bytes()))
@@ -629,12 +629,12 @@ func TestMCPEnvelopeContextAndBoundsHardening(t *testing.T) {
 		}
 
 		var stdout, stderr bytes.Buffer
-		if code := MainWithProvider(context.Background(), "dev", fp, []string{"processes", "--limit", "0"}, strings.NewReader(""), &stdout, &stderr); code != exitUsage {
+		if code := mainWithProvider(context.Background(), "dev", fp, []string{"processes", "--limit", "0"}, strings.NewReader(""), &stdout, &stderr); code != exitUsage {
 			t.Fatalf("CLI processes --limit 0 exit=%d, want %d", code, exitUsage)
 		}
 		stdout.Reset()
 		stderr.Reset()
-		if code := MainWithProvider(context.Background(), "dev", fp, []string{"processes", "--limit", "999"}, strings.NewReader(""), &stdout, &stderr); code != exitOK || fp.processesParams.Limit != 300 {
+		if code := mainWithProvider(context.Background(), "dev", fp, []string{"processes", "--limit", "999"}, strings.NewReader(""), &stdout, &stderr); code != exitOK || fp.processesParams.Limit != 300 {
 			t.Fatalf("CLI processes --limit 999 code=%d limit=%d, want 0 and 300", code, fp.processesParams.Limit)
 		}
 	})

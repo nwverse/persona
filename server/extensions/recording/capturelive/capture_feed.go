@@ -9,7 +9,13 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 )
+
+// speakRealtimeRefused is a bot's word that the meeting's live audio was refused
+// to it: none will come.
+const speakRealtimeRefused = "realtime_refused"
 
 // feedConn is one OpenFeed WebSocket connection: the extension-side server
 // counterpart of meetingbook.captureBridgeFeed. It speaks the same JSON event
@@ -28,9 +34,10 @@ type feedConn struct {
 	started bool
 	ended   bool
 	pos     int64
-	// lineCursor is how many projection lines this feed has already received
-	// through broadcast; End flushes only the remainder to avoid duplicates.
-	lineCursor int
+	// lineNext is the live log position after the last one this feed knows: the
+	// ready frame's next, or a line it was sent. End flushes only what follows.
+	lineNext int
+	speech   feedSpeech
 }
 
 // handleFeed implements GET /capture/recordings/{id}/feed.
@@ -77,7 +84,15 @@ func (s *Service) handleFeed(w http.ResponseWriter, r *http.Request, id string) 
 		s.feedMu.Lock()
 		delete(s.feeds, f)
 		s.feedMu.Unlock()
+		s.SpeakerGone(id, f)
+		f.saySpeech(func(sp *feedSpeech) { *sp = feedSpeech{} })
 	}()
+	// Asked once EndFeeds knows this feed: a stop stored before is seen here, and a later one tells the feed itself.
+	if s.stopped != nil && s.stopped(ctx, id) {
+		_ = f.writeEvent(feedEvent{Type: "error", Code: codeRecordingStopped, Fatal: true})
+		_ = conn.Close(websocket.StatusNormalClosure, codeRecordingStopped)
+		return
+	}
 
 	// The feed starts with the ready frame carrying the resume offset. The
 	// Core client treats "ready" as the first event and updates its position.
@@ -98,7 +113,10 @@ func (s *Service) handleFeed(w http.ResponseWriter, r *http.Request, id string) 
 	if gaps == nil {
 		gaps = [][2]float64{}
 	}
-	next := s.feedNext(id)
+	next := len(s.storedLive(ctx, id))
+	f.mu.Lock()
+	f.lineNext = max(f.lineNext, next)
+	f.mu.Unlock()
 	// Ready uses the explicit non-omitempty shape the Core client's fake and
 	// the Wave C1a contract freeze (from/gaps/next always present).
 	if err := f.writeJSONFrame(feedReadyWire{Type: "ready", From: from, Gaps: gaps, Next: next}); err != nil {
@@ -139,8 +157,11 @@ func (f *feedConn) handleFrame(frame feedFrame) bool {
 		f.mu.Lock()
 		f.started = true
 		f.mu.Unlock()
-		// Timeline is accepted but the live runtime applies it through the
-		// transcription pipeline; no frame is required in reply beyond ready.
+		// No frame is required in reply beyond ready.
+		if tl, ok := docwriter.ParseTimeline(frame.Timeline); ok {
+			f.s.joinTimeline(f.ctx, f.id, tl)
+			f.s.TimelineTold(f.ctx, f.id, tl, false)
+		}
 		return true
 	case "seek":
 		if frame.At == nil || !finiteTime(*frame.At) {
@@ -158,13 +179,27 @@ func (f *feedConn) handleFrame(frame feedFrame) bool {
 				st.attendance = frame.Attendance
 			}
 			f.s.recMu.Unlock()
+			f.s.joinTimeline(f.ctx, f.id, docwriter.MeetingTimeline{Roles: []docwriter.TimelineRole{{At: *frame.At, Attendance: frame.Attendance}}})
+			if frame.Attendance == "off" {
+				f.s.ClearInterim(f.id)
+			}
 		}
 		return true
 	case "speaking":
-		// Speaking spans feed the echo/timeline pipeline; acknowledgement is
-		// not part of the feed protocol (the client never waits on it).
+		// Acknowledgement is not part of the feed protocol (the client never
+		// waits on it).
+		if frame.At != nil && finiteTime(*frame.At) && frame.On != nil {
+			f.s.Speaking(f.ctx, f.id, f, *frame.On, *frame.At, frame.Text)
+		}
 		return true
-	case "can_speak", "speak_unavailable":
+	case "speak_unavailable":
+		f.saySpeech(func(sp *feedSpeech) { sp.why = frame.Reason })
+		if frame.Reason == speakRealtimeRefused {
+			f.s.fallBackNow(f.id)
+		}
+		return true
+	case "can_speak":
+		f.saySpeech(func(sp *feedSpeech) { sp.can = frame.On != nil && *frame.On })
 		return true
 	case "end":
 		return f.handleEnd(frame)
@@ -189,34 +224,21 @@ func (f *feedConn) handleEnd(frame feedFrame) bool {
 	f.ended = true
 	f.mu.Unlock()
 
-	if err := f.s.persistLiveProjectionAtEnd(f.ctx, f.id); err != nil {
-		code := codeUnavailable
-		if we, ok := asWireError(err); ok {
-			code = we.Code()
-		}
-		_ = f.writeEvent(feedEvent{Type: "error", Code: code, Fatal: true})
-		_ = f.conn.Close(websocket.StatusInternalError, code)
-		return false
-	}
-
-	// Flush only lines this feed has not already streamed (broadcast lines
-	// advance lineCursor), so End never duplicates an earlier line.
+	// Flush only lines this feed does not know yet, so End never duplicates an
+	// earlier line. What the phone's text filled is no line of the hub's.
 	f.mu.Lock()
-	cursor := f.lineCursor
+	next := f.lineNext
 	f.mu.Unlock()
-	f.s.recMu.RLock()
-	st := f.s.recs[f.id]
-	var finalLines []liveSegment
-	if st != nil && cursor < len(st.live) {
-		finalLines = append([]liveSegment(nil), st.live[cursor:]...)
-	}
-	f.s.recMu.RUnlock()
-	for i, line := range finalLines {
-		ev := feedEvent{Type: "line", N: cursor + i + 1, Start: line.Start, End: line.End, Text: line.Text}
+	for i, line := range f.s.storedLive(f.ctx, f.id) {
+		if i < next || line.Source == sourceDevice {
+			continue
+		}
+		ev := feedEvent{Type: "line", N: i, Start: line.Start, End: line.End, Text: line.Text}
 		if err := f.writeEvent(ev); err != nil {
 			return false
 		}
 	}
+	_ = f.s.CloseLiveTranscription(context.WithoutCancel(f.ctx), f.id)
 	// Terminal end ack carries the end timestamp (Wave C1a ordering).
 	if err := f.writeEvent(feedEvent{Type: "ack", At: at}); err != nil {
 		return false
@@ -264,7 +286,7 @@ func (s *Service) acceptFeedAudio(f *feedConn, pcm []byte) bool {
 	pos := f.pos
 	f.mu.Unlock()
 	s.bumpAudioPos(f.id, pos)
-	s.writeLiveAudio(f.ctx, f.id, pcm)
+	s.writeLiveAudio(f.ctx, f.id, from, pcm)
 	_ = f.writeEvent(feedEvent{Type: "ack", At: float64(pos) / audioRate})
 	return true
 }
@@ -288,7 +310,7 @@ func (f *feedConn) writeJSONFrame(v any) error {
 	}
 	if ev, ok := v.(feedEvent); ok && ev.Type == "line" {
 		f.mu.Lock()
-		f.lineCursor++
+		f.lineNext = max(f.lineNext, ev.N+1)
 		f.mu.Unlock()
 	}
 	return nil
@@ -308,6 +330,23 @@ func (f *feedConn) writeEvent(ev feedEvent) error {
 func (s *Service) emitEventSink(id string, ev feedEvent) {
 	if s.eventSink != nil {
 		s.eventSink(id, ev)
+	}
+}
+
+// EndFeeds tells recording id's open feeds that they are over for code (recording_stopped: the hub ended it, so the
+// bot leaves) and closes them. No audio is taken from them after it.
+func (s *Service) EndFeeds(id, code string) {
+	s.feedMu.Lock()
+	var feeds []*feedConn
+	for f := range s.feeds {
+		if f.id == id {
+			feeds = append(feeds, f)
+		}
+	}
+	s.feedMu.Unlock()
+	for _, f := range feeds {
+		_ = f.writeEvent(feedEvent{Type: "error", Code: code, Fatal: true})
+		go func() { _ = f.conn.Close(websocket.StatusNormalClosure, code) }() // waits for the peer's close
 	}
 }
 
@@ -333,15 +372,6 @@ func (s *Service) feedReadyState(ctx context.Context, id string) (int64, float64
 		return 0, 0, nil, err
 	}
 	return pos, float64(pos) / audioRate, gapPairs, nil
-}
-
-func (s *Service) feedNext(id string) int {
-	s.recMu.RLock()
-	defer s.recMu.RUnlock()
-	if st := s.recs[id]; st != nil {
-		return st.liveNext
-	}
-	return 0
 }
 
 // mathRound rounds seconds to whole samples.

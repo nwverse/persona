@@ -31,8 +31,9 @@ func FoldIDAlias(args json.RawMessage, canonical, alias string) (json.RawMessage
 	} else {
 		for k := range top {
 			if k != alias && strings.EqualFold(k, canonical) {
-				canonKey = k
-				break
+				if canonKey == "" || k < canonKey {
+					canonKey = k
+				}
 			}
 		}
 	}
@@ -147,12 +148,44 @@ func TaskListPageError(code string, err error) error {
 	return fmt.Errorf("%s: %w", code, err)
 }
 
+// normalizeAgentReadArgs applies every alias fold the agent_read handler performs, in the same order and against the
+// same bytes. A fold that re-marshals the top-level map sorts keys, which changes which case-insensitive duplicate
+// key the struct decoder resolves; the live authorization gate must decode the result of this exact sequence, not a
+// second hand-written subset (#41795).
+func normalizeAgentReadArgs(args json.RawMessage) (json.RawMessage, error) {
+	norm, err := FoldIDAlias(args, "session_id", "id")
+	if err != nil {
+		return nil, err
+	}
+	return FoldIDAlias(norm, "turns", "tail")
+}
+
 // DecodeAgentReadArgs resolves the short names before checking the full argument set.
 func DecodeAgentReadArgs(args json.RawMessage, input any) error {
 	const params = "machine*, session_id*, turns, mode, include_tools, max_bytes, offset"
-	norm, err := FoldIDAlias(args, "session_id", "id")
+	norm, err := normalizeAgentReadArgs(args)
 	if err != nil {
 		return FormatTaskArgsError("agent_read", err, params)
 	}
-	return DecodeTaskArgsWithAlias(norm, input, "turns", "tail", params)
+	return DecodeTaskArgs(norm, input, params)
+}
+
+// DecodeAgentReadTarget applies the same normalization as DecodeAgentReadArgs and reads only the target fields. The
+// decoder mirrors DecodeTaskArgs (a single JSON value), so when the handler successfully resolves a target the gate
+// extracts the identical machine/session pair even for duplicate case-insensitive keys after a map re-ordering. An
+// unparseable or targetless payload leaves validation to the tool itself (#41737, #41795).
+func DecodeAgentReadTarget(args json.RawMessage) (machine, sessionID string, err error) {
+	norm, err := normalizeAgentReadArgs(args)
+	if err != nil {
+		return "", "", err
+	}
+	var target struct {
+		Machine   string `json:"machine"`
+		SessionID string `json:"session_id"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(norm))
+	if err := dec.Decode(&target); err != nil {
+		return "", "", err
+	}
+	return target.Machine, target.SessionID, nil
 }

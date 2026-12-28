@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -124,6 +126,149 @@ func DecodeMeta(d wire.KBDetail) Meta {
 	return m
 }
 
+// AggregateRecentSource marks a Source whose Recent/RecentForKinds bounds each RPC via ReadHooks.
+type AggregateRecentSource interface{ PerRPCBoundedRecent() }
+
+// PerPageBoundedList marks a Source whose List bounds each page individually via ReadHooks.
+type PerPageBoundedList interface{ PerPageBoundedList() }
+
+// PerPageBoundedDay marks a Source whose Day bounds each page individually via ReadHooks.
+type PerPageBoundedDay interface{ PerPageBoundedDay() }
+
+// DayCall invokes src.Day, wrapping it in RunRPC when src does not bound pages itself.
+func DayCall(ctx context.Context, src Source, chat, day string) (wire.KBDayResult, error) {
+	if _, ok := src.(PerPageBoundedDay); ok {
+		return src.Day(ctx, chat, day)
+	}
+	return RunRPC(ctx, "kb.day", true, func(c context.Context) (wire.KBDayResult, error) {
+		return src.Day(c, chat, day)
+	})
+}
+
+// ReadHooks carries per-RPC/source bounding, pause/yield checks, checkpoints, and timing logs.
+type ReadHooks struct {
+	RunRPC     func(ctx context.Context, kind string, required bool, fn func(context.Context) error) error
+	RunSource  func(ctx context.Context, kind string, required bool, fn func(context.Context) error) error
+	CheckYield func(ctx context.Context) error
+	Logf       func(format string, args ...any)
+	LoadSource func(key string, dst any) bool
+	SaveSource func(key string, val any)
+}
+
+type readHooksKey struct{}
+type pageCountKey struct{}
+
+// WithReadHooks attaches h to ctx for composite Stage-1 reads.
+func WithReadHooks(ctx context.Context, h ReadHooks) context.Context {
+	return context.WithValue(ctx, readHooksKey{}, h)
+}
+
+func hooksOf(ctx context.Context) (h ReadHooks) {
+	if ctx != nil {
+		h, _ = ctx.Value(readHooksKey{}).(ReadHooks)
+	}
+	return h
+}
+
+// RunRPC executes one bounded platform call via ReadHooks and counts pages for RunSource.
+func RunRPC[T any](ctx context.Context, kind string, required bool, fn func(context.Context) (T, error)) (out T, err error) {
+	if ctx != nil {
+		if n, _ := ctx.Value(pageCountKey{}).(*int); n != nil {
+			*n++
+		}
+	}
+	if h := hooksOf(ctx); h.RunRPC != nil {
+		err = h.RunRPC(ctx, kind, required, func(c context.Context) error { out, err = fn(c); return err })
+		return out, err
+	}
+	return fn(ctx)
+}
+
+// RunSource bounds one multi-page source under its aggregate source ceiling and counts its RunRPC calls.
+func RunSource[T any](ctx context.Context, kind string, required bool, fn func(context.Context) (T, error)) (out T, pages int, err error) {
+	pctx := context.WithValue(ctx, pageCountKey{}, &pages)
+	if h := hooksOf(pctx); h.RunSource != nil {
+		err = h.RunSource(pctx, kind, required, func(c context.Context) error {
+			out, err = fn(c)
+			return err
+		})
+		return out, pages, err
+	}
+	out, err = fn(pctx)
+	return out, pages, err
+}
+
+// LoadSourceCheckpoint restores a saved Stage-1 source payload when available.
+func LoadSourceCheckpoint(ctx context.Context, key string, dst any) bool {
+	h := hooksOf(ctx)
+	return h.LoadSource != nil && h.LoadSource(key, dst)
+}
+
+// SaveSourceCheckpoint atomically persists a Stage-1 source payload.
+func SaveSourceCheckpoint(ctx context.Context, key string, val any) {
+	if h := hooksOf(ctx); h.SaveSource != nil {
+		h.SaveSource(key, val)
+	}
+}
+
+type yieldError struct{ err error }
+
+func (e yieldError) Error() string { return e.err.Error() }
+func (e yieldError) Unwrap() error { return e.err }
+
+// IsYieldError reports whether err came from a CheckYield hook (pause, suspend, or cancellation).
+func IsYieldError(err error) bool {
+	var y yieldError
+	return errors.As(err, &y)
+}
+
+// CheckYield checks pause, cancellation, and host-pressure yield via ReadHooks.
+func CheckYield(ctx context.Context) error {
+	if h := hooksOf(ctx); h.CheckYield != nil {
+		if err := h.CheckYield(ctx); err != nil {
+			return yieldError{err: err}
+		}
+		return nil
+	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+
+// Logf emits a content-free per-source timing line via ReadHooks when installed.
+func Logf(ctx context.Context, format string, args ...any) {
+	if h := hooksOf(ctx); h.Logf != nil {
+		h.Logf(format, args...)
+	}
+}
+
+// RecentForKinds queries src for kinds (empty means all), bounding non-aggregate sources as one kb.recent RPC.
+func RecentForKinds(ctx context.Context, src Source, since, until time.Time, kinds []string) ([]wire.KBEntry, error) {
+	if err := CheckYield(ctx); err != nil {
+		return nil, err
+	}
+	call := func(c context.Context) ([]wire.KBEntry, error) {
+		if len(kinds) == 0 {
+			return src.Recent(c, since, until)
+		}
+		if kr, ok := src.(interface {
+			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
+		}); ok {
+			return kr.RecentForKinds(c, since, until, kinds)
+		}
+		raw, err := src.Recent(c, since, until)
+		return slices.DeleteFunc(slices.Clone(raw), func(e wire.KBEntry) bool { return !slices.Contains(kinds, e.Kind) }), err
+	}
+	if _, perRPC := src.(AggregateRecentSource); perRPC {
+		return call(ctx)
+	}
+	t0 := time.Now()
+	out, err := RunRPC(ctx, "kb.recent", true, call)
+	Logf(ctx, "source=kb.recent count=%d elapsed=%.2fs", len(out), time.Since(t0).Seconds())
+	return out, err
+}
+
 // Hub is the knowledge base over the extension's connection to the hub. Ext is the extension's id: its person
 // profiles are read back under "ext:<id>".
 type Hub struct {
@@ -131,20 +276,37 @@ type Hub struct {
 	Ext string
 }
 
+// PerRPCBoundedRecent marks Hub as bounding each KB RPC individually via ReadHooks.
+func (Hub) PerRPCBoundedRecent() {}
+
+// PerPageBoundedList marks Hub as bounding each List page individually via ReadHooks.
+func (Hub) PerPageBoundedList() {}
+
+// PerPageBoundedDay marks Hub as bounding Day calls via ReadHooks.
+func (Hub) PerPageBoundedDay() {}
+
 func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
-	var out []wire.KBEntry
-	offset := 0
-	for {
-		r, err := h.H.KBList(ctx, wire.KBListParams{Kind: kind, Limit: 200, Offset: offset})
-		if err != nil {
-			return out, mapErr(err)
+	t0 := time.Now()
+	out, pages, err := RunSource(ctx, "kb.list:"+kind, kind != "people", func(c context.Context) (items []wire.KBEntry, err error) {
+		for offset := 0; ; {
+			if err = CheckYield(c); err != nil {
+				return items, err
+			}
+			r, rerr := RunRPC(c, "kb.list:"+kind, kind != "people", func(rc context.Context) (wire.KBListResult, error) {
+				return h.H.KBList(rc, wire.KBListParams{Kind: kind, Limit: 200, Offset: offset})
+			})
+			if rerr != nil {
+				return items, mapErr(rerr)
+			}
+			items = append(items, r.Items...)
+			if r.NextOffset == nil || *r.NextOffset <= offset {
+				return dedupe(items), nil
+			}
+			offset = *r.NextOffset
 		}
-		out = append(out, r.Items...)
-		if r.NextOffset == nil || *r.NextOffset <= offset {
-			return dedupe(out), nil
-		}
-		offset = *r.NextOffset
-	}
+	})
+	Logf(ctx, "source=kb.list:%s count=%d pages=%d elapsed=%.2fs", kind, len(out), pages, time.Since(t0).Seconds())
+	return out, err
 }
 
 // RecordingRecentChars is the upper bound passed to kb.get(recent_chars) for recordings so retained
@@ -164,15 +326,72 @@ func (h Hub) Recent(ctx context.Context, since, until time.Time) ([]wire.KBEntry
 	return h.RecentForKinds(ctx, since, until, nil)
 }
 
-// RecentForKinds queries kb.recent restricted to kinds (nil or empty queries all KB kinds).
+// RecentForKinds queries kb.recent restricted to kinds (nil or empty queries all KB kinds). For documents and
+// meetings it then asks for what the hub first stored in the window as well (see recentObserved): their own time is
+// when they were written, which says nothing of when they reached the knowledge base.
+//
+// until bounds the plain query, and the by-observed one too unless the caller bounds that alone with
+// WithObservedUntil: a daily pass lists chats open-ended (a chat is read by day, whenever it was active since the
+// day began) but must list what the hub took in only up to the end of its day.
 func (h Hub) RecentForKinds(ctx context.Context, since, until time.Time, kinds []string) ([]wire.KBEntry, error) {
+	tBase := time.Now()
+	out, basePages, err := RunSource(ctx, "kb.recent", true, func(c context.Context) ([]wire.KBEntry, error) {
+		return h.recentPaged(c, recentBase(since, until, kinds), "kb.recent")
+	})
+	Logf(ctx, "source=kb.recent pages=%d count=%d elapsed=%.2fs", basePages, len(out), time.Since(tBase).Seconds())
+	if err != nil {
+		return out, err
+	}
+	obs := observedKindsOf(kinds)
+	if len(obs) == 0 {
+		return out, nil
+	}
+	obsUntil := until
+	if obsUntil.IsZero() {
+		obsUntil, _ = ObservedUntil(ctx)
+	}
+	tObs := time.Now()
+	extra, obsPages, err := RunSource(ctx, "kb.observed", true, func(c context.Context) ([]wire.KBEntry, error) {
+		return h.recentObserved(c, since, obsUntil, obs, out)
+	})
+	Logf(ctx, "source=kb.observed pages=%d count=%d elapsed=%.2fs", obsPages, len(extra), time.Since(tObs).Seconds())
+	if err != nil {
+		return out, err
+	}
+	return dedupe(append(out, extra...)), nil
+}
+
+type observedUntilKey struct{}
+
+// WithObservedUntil bounds the by-observed part of RecentForKinds to entries the hub took in before until, while the
+// plain part keeps the bounds of the call. Without it, a daily pass for a past day (a backfill, a rerun, a pass that
+// ran late) would list every document taken in since the day began, and the cap on the newest of them would leave out
+// the day's own.
+func WithObservedUntil(ctx context.Context, until time.Time) context.Context {
+	return context.WithValue(ctx, observedUntilKey{}, until)
+}
+
+// ObservedUntil is the bound WithObservedUntil put on ctx.
+func ObservedUntil(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(observedUntilKey{}).(time.Time)
+	return t, ok
+}
+
+func recentBase(since, until time.Time, kinds []string) wire.KBRecentParams {
 	p := wire.KBRecentParams{Since: since.UTC().Format(time.RFC3339), Kinds: kinds, Limit: 200}
 	if !until.IsZero() {
 		p.Until = until.UTC().Format(time.RFC3339)
 	}
-	var out []wire.KBEntry
+	return p
+}
+
+func (h Hub) recentPaged(ctx context.Context, p wire.KBRecentParams, rpcKind string) (out []wire.KBEntry, err error) {
 	for {
-		r, err := h.H.KBRecent(ctx, p)
+		if err = CheckYield(ctx); err != nil {
+			return out, err
+		}
+		var r wire.KBRecentResult
+		r, err = RunRPC(ctx, rpcKind, true, func(c context.Context) (wire.KBRecentResult, error) { return h.H.KBRecent(c, p) })
 		if err != nil {
 			return out, mapErr(err)
 		}
@@ -184,8 +403,134 @@ func (h Hub) RecentForKinds(ctx context.Context, since, until time.Time, kinds [
 	}
 }
 
+// ObservedKinds are the kinds listed by when the hub observed them as well as by their own time.
+var ObservedKinds = []string{"docs", "meetings"}
+
+func observedKindsOf(kinds []string) []string {
+	if len(kinds) == 0 {
+		return ObservedKinds
+	}
+	var out []string
+	for _, k := range ObservedKinds {
+		if slices.Contains(kinds, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+const (
+	// ObservedBackfillCap is the most entries one read adds through the fallback for a hub without by_observed: the
+	// newest observed first. It bounds one day's extra reads, so a hub that stored a large import at once cannot
+	// flood a day's pass.
+	ObservedBackfillCap = 30
+	// observedBackfillPages bounds the fallback's kb.list paging (200 entries a page).
+	observedBackfillPages = 5
+	// observedUnsupportedFor is how long a hub's refusal of by_observed is remembered before it is tried again (the
+	// hub may be upgraded meanwhile).
+	observedUnsupportedFor = 30 * time.Minute
+)
+
+// observedUnsupported remembers the hubs (by connection) that refused by_observed, until when.
+var observedUnsupported sync.Map // *ext.Hub to time.Time
+
+func observedRefused(h *ext.Hub) bool {
+	v, ok := observedUnsupported.Load(h)
+	if !ok {
+		return false
+	}
+	if time.Now().Before(v.(time.Time)) {
+		return true
+	}
+	observedUnsupported.Delete(h)
+	return false
+}
+
+// recentObserved adds, for documents and meetings, the entries the hub stored in [since, until) although their own
+// time is earlier (a document written the day before and synced today). A hub with by_observed lists them by
+// kb.recent. A hub before it refuses the parameter (invalid_params); the call is then not repeated for a while and
+// kb.list's observed_since stands in for it: bounded (ObservedBackfillCap entries, a few pages) and not repeating
+// what base, the plain kb.recent answer, already has. A refusal of that too (a hub even older) adds nothing.
+func (h Hub) recentObserved(ctx context.Context, since, until time.Time, kinds []string, base []wire.KBEntry) (extra []wire.KBEntry, err error) {
+	if !observedRefused(h.H) {
+		p := recentBase(since, until, kinds)
+		p.ByObserved = true
+		items, rerr := h.recentPaged(ctx, p, "kb.recent(by_observed)")
+		if rerr == nil {
+			return items, nil
+		}
+		if !invalidParams(rerr) {
+			return nil, rerr
+		}
+		observedUnsupported.Store(h.H, time.Now().Add(observedUnsupportedFor))
+	}
+	have := make(map[string]bool, len(base))
+	for _, e := range base {
+		have[e.Kind+"/"+e.ID] = true
+	}
+	for _, kind := range kinds {
+		offset := 0
+		for page := 0; page < observedBackfillPages; page++ {
+			if err = CheckYield(ctx); err != nil {
+				return nil, err
+			}
+			var r wire.KBListResult
+			r, err = RunRPC(ctx, "kb.list:"+kind+":observed_since", true, func(c context.Context) (wire.KBListResult, error) {
+				return h.H.KBList(c, wire.KBListParams{Kind: kind, Limit: 200, Offset: offset, ObservedSince: since.UTC().Format(time.RFC3339)})
+			})
+			if err != nil {
+				if invalidParams(err) {
+					return nil, nil
+				}
+				return nil, mapErr(err)
+			}
+			for _, e := range r.Items {
+				if e.Kind == "" {
+					e.Kind = kind
+				}
+				if have[e.Kind+"/"+e.ID] || (!until.IsZero() && !ObservedAt(e).Before(until)) {
+					continue
+				}
+				have[e.Kind+"/"+e.ID] = true
+				extra = append(extra, e)
+			}
+			if r.NextOffset == nil || *r.NextOffset <= offset {
+				break
+			}
+			offset = *r.NextOffset
+		}
+	}
+	sort.SliceStable(extra, func(i, j int) bool {
+		if ti, tj := ObservedAt(extra[i]), ObservedAt(extra[j]); !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return extra[i].Kind+"/"+extra[i].ID < extra[j].Kind+"/"+extra[j].ID
+	})
+	if len(extra) > ObservedBackfillCap {
+		extra = extra[:ObservedBackfillCap]
+	}
+	return extra, nil
+}
+
+// ObservedAt is when the hub took an entry in, as kb.list's observed_since reads it: the later of its own time and
+// when it was first stored. A body fetched later is not in it: the hub does not list by that time there, so a day that
+// put an entry off for it would find no later listing that returns it.
+func ObservedAt(e wire.KBEntry) time.Time {
+	if e.Seen.After(e.Updated) {
+		return e.Seen
+	}
+	return e.Updated
+}
+
+func invalidParams(err error) bool {
+	var e *ext.Error
+	return errors.As(err, &e) && e.Code == wire.KBErrorCodeInvalidParams
+}
+
 func (h Hub) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
-	r, err := h.H.KBDay(ctx, wire.KBDayParams{ID: chat, Day: day})
+	r, err := RunRPC(ctx, "kb.day", true, func(c context.Context) (wire.KBDayResult, error) {
+		return h.H.KBDay(c, wire.KBDayParams{ID: chat, Day: day})
+	})
 	return r, mapReadErr(err)
 }
 

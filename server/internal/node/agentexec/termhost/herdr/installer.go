@@ -13,6 +13,7 @@ package herdr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,25 +27,22 @@ var ErrInstalling = errors.New("herdr install in progress")
 // the binary is now resolvable. It runs in the background goroutine.
 type InstallJob func(ctx context.Context) error
 
+type installAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 // Installer serializes Herdr installs for one Node.
 type Installer struct {
 	auto atomic.Bool // hub.json machines[].herdr_autoinstall: node starts may install too
 
-	mu   sync.Mutex
-	done chan struct{}  // the install running, nil when none
-	err  error          // the last install's error
-	bg   sync.WaitGroup // background installs (the start included); tests wait on it
+	mu      sync.Mutex
+	current *installAttempt // the install running, nil when none
+	err     error           // the last install's error
+	bg      sync.WaitGroup  // background installs (the start included); tests wait on it
 
 	// installTimeout bounds one background install.
 	installTimeout time.Duration
-}
-
-// NewInstaller returns an Installer bounded by installTimeout for one download.
-func NewInstaller(installTimeout time.Duration) *Installer {
-	if installTimeout <= 0 {
-		installTimeout = 15 * time.Minute
-	}
-	return &Installer{installTimeout: installTimeout}
 }
 
 // SetAuto records the hub's herdr_autoinstall word.
@@ -58,7 +56,7 @@ func (i *Installer) Auto() bool { return i.auto.Load() }
 func (i *Installer) Status() (running bool, err error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.done != nil, i.err
+	return i.current != nil, i.err
 }
 
 // WaitBackground waits for every background install (and its post-install
@@ -71,13 +69,16 @@ func (i *Installer) WaitBackground() { i.bg.Wait() }
 // successful install the background goroutine runs afterInstall (the node
 // starts the freshly installed server for askers that stopped waiting).
 func (i *Installer) Ensure(ctx context.Context, wait time.Duration, job InstallJob, afterInstall func(context.Context)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	i.mu.Lock()
-	done := i.done
-	if done == nil {
-		done = make(chan struct{})
-		i.done, i.err = done, nil
+	attempt := i.current
+	if attempt == nil {
+		attempt = &installAttempt{done: make(chan struct{})}
+		i.current, i.err = attempt, nil
 		i.bg.Add(1)
-		go i.run(job, afterInstall, done)
+		go i.run(job, afterInstall, attempt)
 	}
 	i.mu.Unlock()
 
@@ -87,10 +88,8 @@ func (i *Installer) Ensure(ctx context.Context, wait time.Duration, job InstallJ
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
-	case <-done:
-		i.mu.Lock()
-		defer i.mu.Unlock()
-		return i.err
+	case <-attempt.done:
+		return attempt.err
 	case <-timer.C:
 		return ErrInstalling
 	case <-ctx.Done():
@@ -100,7 +99,7 @@ func (i *Installer) Ensure(ctx context.Context, wait time.Duration, job InstallJ
 
 // run performs one install, publishes the outcome and releases waiters, then
 // starts the server in the background when the install succeeded.
-func (i *Installer) run(job InstallJob, afterInstall func(context.Context), done chan struct{}) {
+func (i *Installer) run(job InstallJob, afterInstall func(context.Context), attempt *installAttempt) {
 	defer i.bg.Done()
 	timeout := i.installTimeout
 	if timeout <= 0 {
@@ -108,11 +107,23 @@ func (i *Installer) run(job InstallJob, afterInstall func(context.Context), done
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	err := job(ctx)
-	i.mu.Lock()
-	i.err, i.done = err, nil
-	i.mu.Unlock()
-	close(done)
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("herdr install panic: %v", r)
+			}
+			attempt.err = err
+			i.mu.Lock()
+			i.err = err
+			if i.current == attempt {
+				i.current = nil
+			}
+			i.mu.Unlock()
+			close(attempt.done)
+		}()
+		err = job(ctx)
+	}()
 	if err == nil && afterInstall != nil {
 		afterInstall(ctx)
 	}

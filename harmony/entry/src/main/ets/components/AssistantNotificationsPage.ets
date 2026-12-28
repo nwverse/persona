@@ -1425,7 +1425,7 @@ export struct AssistantNotificationsPage {
           .padding(Tokens.spaceL)
         }
         .layoutWeight(1)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
       }
     }
     .width('100%')

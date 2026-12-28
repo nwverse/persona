@@ -53,6 +53,28 @@ test('failed dispatch and foreign snapshots leave both memory and disk unchanged
   assert.equal(snapshot(), prior)
 })
 
+test('markers and receipts change in one write, also right after a restart and without a queue', () => {
+  const { open, snapshot, failing } = fixture()
+  const a = { text: 'A', images: [], clientMsgId: 'a' }, b = { text: 'B', images: [], clientMsgId: 'b' }
+  const queue = open()
+  queue.replace('s', [], [a, b])
+  queue.dispatch('s', a, { cursor: 1 })
+  const next = open(), [first, second] = next.restore('s')
+  next.remark('s', new Map([[first, { cursor: 2 }], [second, { cursor: 3 }]]), [{ onceId: 'note' }])
+  const [one, two] = open().restore('s')
+  assert.deepEqual([one.dispatch, two.dispatch], [{ cursor: 2 }, undefined], 'only a dispatched input has a marker to change')
+  const prior = snapshot()
+  failing(true)
+  assert.throws(() => next.remark('s', new Map()))
+  failing(false)
+  assert.equal(snapshot(), prior)
+  const empty = fixture()
+  empty.open().remark('s', new Map(), [{ onceId: 'note' }])
+  const reopened = empty.open()
+  assert.deepEqual(reopened.restore('s'), [])
+  assert.deepEqual(reopened.state('s').receipts, [{ onceId: 'note' }])
+})
+
 test('the first edit after a restart cannot overwrite an unread queue or another owner', () => {
   const { open, snapshot } = fixture()
   const first = { text: 'First', images: [], clientMsgId: 'one' }

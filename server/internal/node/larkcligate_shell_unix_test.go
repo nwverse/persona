@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -93,11 +94,11 @@ func TestTrustedPATHResolvesSymlinkedHomeAndCLIBinDir(t *testing.T) {
 	cfg := proto.AssistantLark{CLI: &proto.LarkCLI{Bin: cliBin}}
 	// Command uses symlinked /home/u/... path while cfg.CLI.Bin uses real /real/home/u/... path.
 	symlinkVal := filepath.Join(linkHome, ".nvm", "versions", "node", "v22.0.0", "bin") + ":$PATH"
-	if !trustedPATH(symlinkVal, n.larkTrustedPATH(cfg)) {
+	if !larkgate.TrustedPATH(symlinkVal, n.larkTrustedPATH(cfg)) {
 		t.Fatalf("symlinked lark-cli bin dir %q was not trusted against %q", symlinkVal, cliBin)
 	}
 	// Untrusted directory outside PATH / login PATH / lark-cli bin dir must still be rejected.
-	if trustedPATH(filepath.Join(root, "evil", "bin")+":$PATH", n.larkTrustedPATH(cfg)) {
+	if larkgate.TrustedPATH(filepath.Join(root, "evil", "bin")+":$PATH", n.larkTrustedPATH(cfg)) {
 		t.Fatal("untrusted directory was accepted")
 	}
 }

@@ -2,10 +2,17 @@ package transcript
 
 import (
 	"github.com/nwverse/persona-extensions/extensions/voice/internal/compat"
+	proto "github.com/nwverse/persona-extensions/extensions/voice/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/voice/internal/lazyre"
 	"html"
 	"strings"
 )
+
+// DisplayUserPrompt also handles a stored preview cut inside an automatic
+// block. Its source can still be loaded through the item's existing reference.
+func DisplayUserPrompt(it proto.Item) string {
+	return stripAutomaticPromptContext(it.Text, it.FullSize > 0 || it.Stored != nil && !it.Stored.Complete)
+}
 
 var automaticContextOpen = lazyre.New(`^<` + compat.ContextPattern() + `\b([^<>]*)>`)
 

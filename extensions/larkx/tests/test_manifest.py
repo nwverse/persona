@@ -30,6 +30,15 @@ class ManifestTest(unittest.TestCase):
             "agent_reply_suffix": "channel",
             "agent_mention": "channel",
             "agent_trusted_rules": "channel",
+            "guest_dm_plain": "advanced",
+            "guest_group_scope": "advanced",
+            "guest_groups": "advanced",
+            "guest_excluded_groups": "advanced",
+            "guest_topic_allow": "advanced",
+            "guest_topic_deny": "advanced",
+            "guest_topic_overrides": "advanced",
+            "guest_sender_rules": "advanced",
+            "guest_group_rules": "advanced",
             "guest_dm_enabled": "channel",
             "guest_dm_allowed_senders": "channel",
             "guest_dm_allowed_chats": "channel",
@@ -165,13 +174,22 @@ class ManifestTest(unittest.TestCase):
         self.assertNotIn("default", item)
         self.assertEqual(item["required"], ["sender_id", "scope"])
         props = item["properties"]
-        self.assertEqual(set(props), {"sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention"})
+        self.assertEqual(
+            set(props),
+            {"sender_id", "scope", "chat_id", "prefixes", "allow_mention", "require_mention", "allow_bot"},
+        )
         for sub_name, sub_field in props.items():
             with self.subTest(subfield=sub_name):
                 self.assertIn(sub_field["type"], ("string", "boolean", "integer", "number"))
         self.assertEqual(props["sender_id"]["type"], "string")
         self.assertEqual(props["sender_id"]["minLength"], 1)
         self.assertEqual(props["sender_id"]["maxLength"], 200)
+        import re
+        sender_re = re.compile(props["sender_id"]["pattern"])
+        self.assertIsNotNone(sender_re.fullmatch("*"))
+        self.assertIsNotNone(sender_re.fullmatch("u_trusted_1"))
+        for bad_sender in ("", "ou_*", "*123", "**", "bad id", " * "):
+            self.assertIsNone(sender_re.fullmatch(bad_sender), bad_sender)
         self.assertEqual([choice["const"] for choice in props["scope"]["oneOf"]], ["chat", "dm", "group", "all"])
         self.assertEqual(props["chat_id"]["type"], "string")
         self.assertEqual(props["chat_id"]["maxLength"], 200)
@@ -179,9 +197,34 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(props["prefixes"]["maxLength"], 500)
         self.assertEqual(props["allow_mention"]["type"], "boolean")
         self.assertEqual(props["require_mention"]["type"], "boolean")
+        self.assertEqual(props["allow_bot"]["type"], "boolean")
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["agent_trusted_rules"]
+                self.assertTrue(labels["title"])
+                self.assertTrue(labels["description"])
+                self.assertEqual(set(labels["properties"]), set(props))
+                self.assertIn("*", labels["properties"]["sender_id"]["description"])
+                self.assertTrue(labels["properties"]["allow_bot"]["title"])
+                self.assertTrue(labels["properties"]["allow_bot"]["description"])
         import sys
         scripts_dir = Path(__file__).resolve().parents[3] / "scripts" / "extensions"
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
         import config_form
         config_form.check(self.manifest)
+
+    def test_guest_rules_are_optional_localized_scalar_rows(self):
+        for key, identity in (("guest_sender_rules", "sender_id"), ("guest_group_rules", "chat_id")):
+            field = self.manifest["configuration"]["properties"][key]
+            self.assertEqual(field["default"], [])
+            self.assertEqual(field["items"]["required"], [identity])
+            props = field["items"]["properties"]
+            self.assertEqual(props["mode"]["enum"], ["inherit", "off", "shadow", "all_confirm", "auto"])
+            for language in ("en", "zh-Hans", "ja"):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"][key]
+                self.assertTrue(labels["description"])
+                self.assertEqual(set(labels["properties"]), set(props))
+                self.assertTrue(all(item["title"] for item in labels["properties"].values()))

@@ -9,6 +9,7 @@ import { useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type 
 import { api, enc } from "../../../lib/api";
 import { stampedHeaders } from "../../../lib/manager-choice";
 import { PickerMenu, type PickerButton } from "../../chat/PickerMenu";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { useSkillCatalog, type CatalogMemory, type SkillCatalogState } from "../../chat/useSkillCatalog";
 import { SkillDetail, SkillRow } from "../../chat/SkillRow";
 import { SkillCatalogStatus } from "../../chat/SkillCatalogStatus";
@@ -779,7 +780,7 @@ function ComposerPanelView({
       const target = e.target as Element | null;
       if (root.current?.contains(target)) return;
       if (from === "plus") {
-        if (target?.closest?.('[data-composer-plus],[data-ui-placement^="core/composer.reference-"],[role="dialog"],[role="menu"]')) return;
+        if (target?.closest?.('[data-composer-plus],[data-ui-placement^="core/composer.reference-"]') || overlayAbove(root.current)) return;
       } else if (target?.closest?.("[data-composer-input]")) {
         return;
       }
@@ -900,7 +901,7 @@ function ComposerPanelView({
       onBlur={(e) => {
         const related = e.relatedTarget as Element | null;
         if (from === "plus") {
-          if (!root.current?.contains(related) && !related?.closest?.('[role="dialog"],[role="menu"]')) onClose(false);
+          if (!root.current?.contains(related) && !overlayAbove(root.current)) onClose(false);
         } else if (!root.current?.contains(related) && !related?.closest?.("[data-composer-input]")) {
           onClose(false);
         }

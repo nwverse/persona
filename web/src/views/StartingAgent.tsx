@@ -1,10 +1,11 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { errorText } from "../lib/api";
 import { directoryKey } from "../lib/workspace-directory";
 import { shortPath } from "../lib/format";
 import { deliverLaunch, dismissLaunch, type AgentLaunch } from "../lib/new-agent";
 import { namedLauncher, providerIdNote, providerLabel, providerTitle, useProviderNames, type Named } from "../lib/provider-names";
 import { navigate, type Route } from "../lib/router";
+import { afterLead, messageLead, startingMessage, withLead } from "../lib/starting-message";
 import { useStore, putLaunch } from "../lib/store";
 import { releaseAttachments, type LocalAttachment } from "../lib/attachments";
 import { ViewableAttachmentTray } from "../ui/ViewableAttachmentTray";
@@ -12,6 +13,7 @@ import { Button, Loading } from "../ui/atoms";
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { t } from "../i18n";
+import { StartingCarried } from "./StartingCarried";
 
 // the question the start's terminal tab stopped on, answered from here (#10365): only for such a failure
 const ShellQuestion = lazy(() => import("./ShellQuestionCard"));
@@ -171,6 +173,9 @@ export function StartingAgentView({
   onViewList,
   onDismiss,
 }: StartingAgentViewProps) {
+  const { blocks, words } = useMemo(() => startingMessage(launch.text), [launch.text]);
+  // what the message carries in front is kept as it is; only the words are offered to edit
+  const lead = useMemo(() => messageLead(launch.text), [launch.text]);
   return (
     <div className="flex h-full min-w-0 flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
@@ -181,7 +186,10 @@ export function StartingAgentView({
         <div className="mx-auto flex w-full max-w-[760px] flex-col gap-7 px-5 pt-6 pb-10 sm:px-8">
           {(launch.text || launch.attachments.length > 0) && <div className="flex flex-col items-end gap-1.5 pl-[12%]">
             <ViewableAttachmentTray attachments={launch.attachments} onRemove={editable ? onRemoveAttachment : undefined} />
-            {launch.text && <div className="max-w-full rounded-[14px] bg-user-bubble px-3.5 py-2 text-[14px] leading-[1.55] whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">{launch.text}</div>}
+            {(words || blocks.length > 0) && <div className="flex max-w-full min-w-0 flex-col gap-1.5 rounded-[14px] bg-user-bubble px-3.5 py-2 text-[14px] leading-[1.55] whitespace-pre-wrap text-ink [overflow-wrap:anywhere]" data-starting-message>
+              {blocks.length > 0 && <StartingCarried blocks={blocks} />}
+              {words && <span>{words}</span>}
+            </div>}
           </div>}
           {launch.phase === "failed" ? <div role="alert" className="flex flex-col items-start gap-3">
             <p className="text-[13px] text-red">{launch.error}</p>
@@ -195,7 +203,7 @@ export function StartingAgentView({
                 {directoryKey(folder.trim()) === null && <span className="text-red">{t("newagent.folder_absolute_required")}</span>}
               </label>}
               <label className="text-[12px] text-ink-2">{t("startingagent.launcher_label")}<input value={launcher} onChange={(e) => onLauncherChange(e.target.value)} className="mt-1 w-full rounded-control bg-inset px-3 py-2 font-mono text-[12px] text-ink shadow-hairline outline-none" /></label>
-              <label className="text-[12px] text-ink-2">{t("startingagent.first_message")}<textarea value={text} onChange={(e) => onTextChange(e.target.value)} rows={3} className="mt-1 w-full resize-none rounded-control bg-inset px-3 py-2 text-[13px] text-ink shadow-hairline outline-none" /></label>
+              <label className="text-[12px] text-ink-2">{t("startingagent.first_message")}<textarea value={afterLead(text, lead)} onChange={(e) => onTextChange(withLead(lead, e.target.value))} rows={3} className="mt-1 w-full resize-none rounded-control bg-inset px-3 py-2 text-[13px] text-ink shadow-hairline outline-none" /></label>
             </div>}
             {launch.draft && <pre className="max-h-40 max-w-full overflow-auto rounded-control bg-inset px-3 py-2 text-[12px] whitespace-pre-wrap text-ink-2">{launch.draft}</pre>}
             <div className="flex flex-wrap gap-2">

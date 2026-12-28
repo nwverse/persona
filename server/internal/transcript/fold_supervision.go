@@ -416,14 +416,55 @@ func CompletedSilentSupervisionRound(items []proto.Item) bool {
 	if promotedSupervisionRound(items, uses) {
 		return false
 	}
+	if silentSupervisionRoundHasToolError(items) {
+		return false
+	}
+	if silentSupervisionRoundHasInvalidReceipt(items, uses) {
+		return false
+	}
 	return silentSupervisionFinishIndex(items, uses) >= 0
+}
+
+// silentSupervisionRoundHasToolError reports any failed tool result in the round.
+// A round with a tool failure is not a clean silent completion, so its trailing
+// errors must stay visible instead of being folded as empty-generation noise.
+func silentSupervisionRoundHasToolError(items []proto.Item) bool {
+	for _, it := range items {
+		if it.Kind == proto.KindToolResult && it.IsError && it.ToolUseID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// silentSupervisionRoundHasInvalidReceipt reports a noop/downgraded
+// supervision_finish receipt in the round. Such a receipt is not a clean silent
+// completion even if a later valid receipt is also present.
+func silentSupervisionRoundHasInvalidReceipt(items []proto.Item, uses map[string]proto.Item) bool {
+	for _, it := range items {
+		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
+			continue
+		}
+		use, ok := uses[it.ToolUseID]
+		if !ok {
+			continue
+		}
+		name, _ := supervisionToolCall(use)
+		if supervisionToolName(name) != "supervision_finish" {
+			continue
+		}
+		_, noop, downgraded, ok := supervisionFinishReceipt(it)
+		if ok && (noop || downgraded) {
+			return true
+		}
+	}
+	return false
 }
 
 // silentSupervisionFinishIndex returns the index of the last paired successful
 // supervision_finish(visibility="silent") tool result in items, or -1 if none
-// occurred or if an InterruptedNotice preceded it. An InterruptedNotice or
-// empty-reply/generation error emitted after the silent receipt is trailing
-// noise from a completed silent round rather than an interrupted turn.
+// occurred, if an InterruptedNotice preceded it, or if subsequent tool work
+// resumed after the receipt without another valid silent finish.
 func silentSupervisionFinishIndex(items []proto.Item, uses map[string]proto.Item) int {
 	silentIdx := -1
 	for i, it := range items {
@@ -433,22 +474,30 @@ func silentSupervisionFinishIndex(items []proto.Item, uses map[string]proto.Item
 			}
 			continue
 		}
-		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
+		if it.Kind == proto.KindToolUse {
+			silentIdx = -1
 			continue
 		}
-		if use, ok := uses[it.ToolUseID]; ok {
-			name, _ := supervisionToolCall(use)
-			if silentSupervisionFinish(name, it) {
-				silentIdx = i
+		if it.Kind != proto.KindToolResult {
+			continue
+		}
+		if !it.IsError && it.ToolUseID != "" {
+			if use, ok := uses[it.ToolUseID]; ok {
+				name, _ := supervisionToolCall(use)
+				if silentSupervisionFinish(name, it) {
+					silentIdx = i
+					continue
+				}
 			}
 		}
+		silentIdx = -1
 	}
 	return silentIdx
 }
 
 func silentFinishTailNoiseText(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || trimmed == InterruptedNotice {
+	if trimmed == "" {
 		return true
 	}
 	lower := strings.ToLower(trimmed)
@@ -456,9 +505,7 @@ func silentFinishTailNoiseText(text string) bool {
 	if strings.Contains(lower, "response encountered a generation error") {
 		return true
 	}
-	return lower == "no response returned. please try again." ||
-		lower == "no response returned." ||
-		strings.HasPrefix(lower, "the stream was interrupted")
+	return lower == "no response returned. please try again." || lower == "no response returned."
 }
 
 func silentFinishTailNoiseItem(it proto.Item) bool {
@@ -490,7 +537,7 @@ func promotedSupervisionRound(items []proto.Item, uses map[string]proto.Item) bo
 	return false
 }
 
-var supervisionTools = []string{"notify_user", "ask_user", "urgent_call", "supervision_finish", "task_review", "ask_escalate"}
+var supervisionTools = []string{"notify_user", "ask_user", "urgent_call", "supervision_finish", "task_review", "ask_escalate", "message_react"}
 
 // ToolUseMayAffectSupervision reports whether a call can affect a supervision
 // round's visibility, including a dispatcher call with an incomplete stored item.
@@ -559,19 +606,32 @@ func supervisionToolName(name string) string {
 	return bare
 }
 
-func supervisionFinishVisibility(result proto.Item) string {
-	var disposition struct {
+func supervisionFinishReceipt(result proto.Item) (visibility string, noop, downgraded bool, ok bool) {
+	var receipt struct {
 		Visibility string `json:"visibility"`
+		Noop       bool   `json:"noop"`
+		Downgraded bool   `json:"downgraded"`
 	}
-	if json.Unmarshal([]byte(StripToolResultTimestampHeaders(result.Text)), &disposition) != nil {
+	if json.Unmarshal([]byte(StripToolResultTimestampHeaders(result.Text)), &receipt) != nil {
+		return "", false, false, false
+	}
+	return receipt.Visibility, receipt.Noop, receipt.Downgraded, true
+}
+
+func supervisionFinishVisibility(result proto.Item) string {
+	visibility, _, _, ok := supervisionFinishReceipt(result)
+	if !ok {
 		return ""
 	}
-	return disposition.Visibility
+	return visibility
 }
 
 func silentSupervisionFinish(toolName string, result proto.Item) bool {
-	return !result.IsError && toolName == "supervision_finish" &&
-		supervisionFinishVisibility(result) == "silent"
+	if result.IsError || toolName != "supervision_finish" {
+		return false
+	}
+	visibility, noop, downgraded, ok := supervisionFinishReceipt(result)
+	return ok && visibility == "silent" && !noop && !downgraded
 }
 
 // internalAskEscalateResult reports whether a successful ask_escalate tool result stayed

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
@@ -43,22 +44,33 @@ func TestAssistantPreparePinnedSkillInstructions(t *testing.T) {
 		}
 		return string(b)
 	}
+	readPrep := func(dir string, nonClaude bool) string {
+		t.Helper()
+		got, ok := nodeassistant.ReadPreparedInstructions(dir, nonClaude)
+		if !ok {
+			t.Fatalf("missing prepared instructions (nonClaude=%v)", nonClaude)
+		}
+		return got
+	}
 	cwd := prepare()
-	if read(cwd, "CLAUDE.md") != claude || read(cwd, "AGENTS.md") != agents {
+	if read(cwd, "CLAUDE.md") != nodeassistant.SharedAssistantStub || read(cwd, "AGENTS.md") != nodeassistant.SharedAssistantStub {
+		t.Fatal("shared CLAUDE.md/AGENTS.md did not keep constant stub")
+	}
+	if readPrep(cwd, false) != claude || readPrep(cwd, true) != agents {
 		t.Fatal("the default prepare changed instruction bytes")
 	}
 	pins := assistantwire.PinnedSkillSelection{Names: []string{"review", "persona-settings"}, Language: "en"} // settings_v2 omitted: provisioned
 	params["pinned_skills"] = pins
 	prepare()
-	actual := strings.TrimPrefix(read(cwd, "CLAUDE.md"), claude)
+	actual := strings.TrimPrefix(readPrep(cwd, false), claude)
 	report := n.cliCapabilities(assistantwire.CLICapabilitiesRequest{Launcher: "codex", PinnedSkills: pins}).SkillSummaries
 	if report == nil || len(actual) != report.Bytes || !strings.Contains(actual, "Check the change's behavior.") || !strings.Contains(actual, "reset any Persona setting.") ||
-		strings.Contains(actual, "PRIVATE BODY") || read(cwd, "AGENTS.md") != agents+actual {
+		strings.Contains(actual, "PRIVATE BODY") || readPrep(cwd, true) != agents+actual {
 		t.Fatal("prepared instructions disagree with the redacted byte report")
 	}
 	delete(params, "pinned_skills")
 	prepare()
-	if read(cwd, "CLAUDE.md") != claude || read(cwd, "AGENTS.md") != agents {
+	if readPrep(cwd, false) != claude || readPrep(cwd, true) != agents {
 		t.Fatal("unpinning did not restore the original instruction bytes")
 	}
 }

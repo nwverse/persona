@@ -59,6 +59,7 @@ import { useFoldScroll } from "./fold-scroll";
 import { useChatContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
 import { Icon } from "../../ui/icons";
+import { rowLoading } from "../../ui/row-loading";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
@@ -80,9 +81,12 @@ import {
   MESSAGE_WORK_STEPS,
 } from "./message-process-blocks-placements";
 
-// a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
-const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
+// a finished reply's Sources row (#9132) and per-turn memory capsule: share one lazy chunk, loaded only when used
+const loadTurnSources = () => import("./TurnSources");
+const TurnSources = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnSources })));
+const TurnMemoryInjections = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnMemoryInjections })));
 // Source messages load when the transcript contains an automatic or relayed input.
+const RewindSlot = lazy(() => import("./RewindSlot").then((m) => ({ default: m.RewindSlot })));
 const SourceMessage = lazy(() => import("./SourceMessage").then((m) => ({ default: m.SourceMessage })));
 // botmux sessions as in Lark: only a botmux session's chat needs them
 const BotmuxPart = lazy(() => import("./BotmuxMessages"));
@@ -203,13 +207,13 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
   const feedback = useMessageFeedback(mid, sid, msg.client_msg_id ?? msg.id?.replace(/^(pending:|outbox:)/, "") ?? "");
   // A transcript echo confirms delivery. A short-lived send receipt cannot tell how long this turn is running.
   const waiting = confirmed && turnLive && msg.queued;
-  const delivery = waiting && <span className="text-label text-right text-ink-2">{t("chat-segmentview.queued")}</span>;
+  const { opening, inQueue } = useChatContext();
+  const delivery = waiting && !inQueue?.includes(msg.id) && <span className="text-label text-right text-ink-2">{t("chat-segmentview.queued")}</span>;
   // the chat's last message keeps its time on screen under the bubble (#5285); a hover shows the others' beside it
   const pinned = useIsLatestMessage(msg.ts) && !local && !waiting;
   const editNode = confirmed && chat?.inPlaceEdit?.targetId === msg.id ? chat.inPlaceEdit.node : undefined;
   const switcher = confirmed && !editNode ? chat?.branchSwitchers?.[msg.id] : undefined;
   // the message an extension opened the conversation with (#3758)
-  const { opening } = useChatContext();
   const openedBy = opening && opening.id === msg.id ? opening : undefined;
   const botmuxDecoded = Boolean(msg.botmux) && useBotmuxMode() !== "all";
   const rawTexts = useMemo(() => msg.rawInput?.filter((item) => item.kind === "text") ?? [], [msg.rawInput]);
@@ -253,8 +257,8 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
     return (
       <div className={attached ? "flex w-full min-w-0 flex-col items-start gap-1.5" : "ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5"}
         data-user-bubble data-from-card={fromCard.view} data-items={[msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
-        {msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.images.length > 0 && <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {contexts.length > 0 && <ContextGroup contexts={contexts} />}
         <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
@@ -269,7 +273,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
       ts={pending || starting ? undefined : msg.ts} mid={mid} sid={sid} own={own} dimmed={Boolean(dimmed && !starting)}
       gutterState={starting ? undefined : gutterState} gutterProcessing={feedback === "processing"} inline={inline} images={msg.images} />;
     const imageOnlyRewind = !editNode && !displayText && forwards.length === 0 && msg.images.length > 0 && !local && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
-    const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />;
+    const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} raw={msg.rawInput} mid={mid} sid={sid} />;
     return (
       <div ref={bubbleRef} className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={confirmed ? [msg.id, ...msg.images.map((i) => i.id)].join(" ") : undefined}>
         {imageOnlyRewind ? (
@@ -277,7 +281,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
             {imageStrip}
           </MessageActions>
         ) : imageStrip}
-        {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
+        {msg.photos && <AttachedPhotos paths={msg.photos} raw={msg.rawInput} mid={mid} sid={sid} />}
         {/* the composer's order (#29430): pictures, files, context chips, then forwards, quotes and comments in the bubble */}
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         {remaining.length > 0 && <ContextGroup contexts={remaining} />}
@@ -528,6 +532,7 @@ export const SegmentView = memo(function SegmentView({
   dockTurnClock,
   liveLabel,
   plan,
+  planSegs,
   launcher,
 }: {
   seg: Segment;
@@ -556,8 +561,10 @@ export const SegmentView = memo(function SegmentView({
   /** The chat's newest plan (latest-plan.ts, the pill's), passed to its last exchange only: its outermost header shows
    *  it as a chip while the exchange runs, or once it was cut short (PlanCard.tsx PlanHead). */
   plan?: LatestPlan;
+  /** Loaded chat segments forwarded only to the exchange showing `plan` so PlanReveal can anchor earlier-exchange steps. */
+  planSegs?: readonly Segment[];
 }) {
-  const { preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
+  const { watchSegment, preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
   const processBlocks = useMessageProcessBlocks();
   const turnDone = !live && !seg.turnContinues;
   const showFinishedDetails = turnDone && !trace;
@@ -580,11 +587,13 @@ export const SegmentView = memo(function SegmentView({
     [own, nesting, placed, collaborationRoles, mid],
   );
   const turnStart = seg.user?.ts ?? seg.start;
+  const ownPlanSegs = useMemo(() => (plan ? planSegs ?? [seg] : undefined), [plan, planSegs, seg]);
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), !turnDone, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles: rolesOn, manager, turnLive: live, plan: live || seg.cut ? plan : undefined, cut: seg.cut, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, rolesOn, manager, plan, seg.cut, liveLabel]);
+    const activePlan = live || seg.cut ? plan : undefined;
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles: rolesOn, manager, turnLive: live, plan: activePlan, planSegs: activePlan ? ownPlanSegs : undefined, cut: seg.cut, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, rolesOn, manager, plan, ownPlanSegs, seg.cut, liveLabel]);
   const identity = segmentIdentity(seg);
   const resolvedLineId = lineId ?? identity;
   const workIdentity = processBlocks.combineThinkingAndWork ? identity : `${identity}:work`;
@@ -626,7 +635,7 @@ export const SegmentView = memo(function SegmentView({
   }, [processBlocks.combineThinkingAndWork, processBlocks.showWorkSteps, steps, live, turnStart, newWords, identity, seg.cut, collaborationRoles, workOpen, scope]);
   const thinkingProps = useMemo<WorkProps>(() => ({ ...p, thinkingBlock: true }), [p]);
   const workOnlyProps = useMemo<WorkProps>(() => ({ ...p, hideThinking: true }), [p]);
-  useCallSeeker(scope, nodes);
+  useCallSeeker(scope, processBlocks.combineThinkingAndWork ? nodes : workOnlyNodes);
   // the pictures the agent looked at this turn, between its work and its last words
   const images = useMemo(() => turnImages(seg, getState().machines.find((m) => m.id === mid)?.name), [seg, mid]);
   // The same text slot serves the preview, trailing live narration, and final reply.
@@ -659,6 +668,11 @@ export const SegmentView = memo(function SegmentView({
   // starts inside it (no message of the user's): edits before the page would be missing from its counts
   // (and only while Settings › Agents › "Changed files after each reply" is on: off by default, lib/turn-changes-shown.ts)
   const cardOn = useTurnChangesShown();
+  const memoryInjections = useStore((s) =>
+    s.assistant?.memory_turn_display !== false && !trace && seg.user && isOwnMessage(seg.user) && seg.memoryInjections?.length
+      ? seg.memoryInjections
+      : undefined,
+  );
   const counted = processBlocks.showTurnChanges && cardOn && showFinishedDetails && lineStyle === "agents" && Boolean(seg.user);
   // the session's folder from the store, so the card follows it when it comes in after the transcript
   const cwd = useStore(() => (counted ? getSession(mid, sid)?.cwd : undefined));
@@ -695,6 +709,7 @@ export const SegmentView = memo(function SegmentView({
   // short-lived owner. Reserve its collapsed height until the permanent row takes over.
   const mounted = !preparingWindow || !internalReview || live;
   const [reviewOpen, setReviewOpen] = useExpanded(`${scope}review:${seg.id}`);
+  const rewindsHere = Boolean(useChatActions()?.rewind?.open);
   useReveal(scope, internalReview ? revealIds : [], () => {
     if (reviewOpen) return;
     setReviewOpen(true);
@@ -706,6 +721,8 @@ export const SegmentView = memo(function SegmentView({
       {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
     </>
   );
+  // A message the owner did not type has no menu of its own: "Rewind to here" goes with it (RewindSlot).
+  const rewindHere = rewindsHere && !approvalResult && seg.user && !isOwnMessage(seg.user) && <Suspense fallback={null}><RewindSlot msg={seg.user} trace={trace} /></Suspense>;
   const segmentBody = (
     <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
@@ -721,11 +738,17 @@ export const SegmentView = memo(function SegmentView({
             </Suspense>
           )
           : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
-          : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={!turnDone} />} /></Suspense>
+          : seg.user.botmux ? <Suspense fallback={rowLoading}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={!turnDone} />} /></Suspense>
           : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} />
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
           : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={(live || seg.turnWaiting === true) && !seg.steps.length && !seg.answer} />))}
+      {rewindHere}
+      {memoryInjections && (
+        <Suspense fallback={null}>
+          <TurnMemoryInjections memories={memoryInjections} />
+        </Suspense>
+      )}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
       {seg.modelChange?.refusal && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}
@@ -778,7 +801,7 @@ export const SegmentView = memo(function SegmentView({
     </Fragment>
   );
   return (
-    <section className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
+    <section ref={watchSegment} className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
       {mounted ? (
         internalReview ? (
           <div data-internal-card-review={internalReview.source} className="rounded-control border border-line bg-inset/60 px-3 py-2">

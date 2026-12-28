@@ -3,7 +3,8 @@ import { t } from "../../i18n";
 import { credentialOwner, errorText } from "../../lib/api";
 import { defaultManager } from "../../lib/manager-choice";
 import { preloadRoutedAnswer, sendRouted } from "../../lib/feed";
-import { personalVerificationAsk, type Todo } from "../../lib/todos";
+import { type Todo } from "../../lib/todos";
+import { personalVerificationAsk } from "../../lib/todos-ask";
 import { CardOption } from "../../ui/CardHead";
 import { DisclosureSection } from "../../ui/DisclosureSection";
 import { Button, Dialog, toast } from "../../ui/atoms";
@@ -20,7 +21,7 @@ export function TaskGoal({ todo }: { todo: Todo }) {
 }
 
 /** Whole-task feedback uses the existing task route; an open verification round keeps its asked_at guard. */
-export function GoalReturn({ todo, disabled, option, onBusyChange }: { todo: Todo; disabled?: boolean; /** Drawn as one of the card's answer rows (card audit P1). */ option?: { detail: string }; onBusyChange?: (busy: boolean) => void }) {
+export function GoalReturn({ todo, disabled, option, onBusyChange, onReturned }: { todo: Todo; disabled?: boolean; /** Drawn as one of the card's answer rows (card audit P1). */ option?: { detail: string }; onBusyChange?: (busy: boolean) => void; onReturned?: () => void }) {
   const ask = personalVerificationAsk(todo);
   const origin = todo.origin;
   const [target, setTarget] = useState<{ askedAt?: string; owner: string; todoId: string; origin: string; manager?: string }>();
@@ -39,6 +40,7 @@ export function GoalReturn({ todo, disabled, option, onBusyChange }: { todo: Tod
         verification: !!target.askedAt,
       });
       setTarget(undefined); setReason("");
+      onReturned?.();
     } catch (error) { toast(errorText(error), "error"); }
     finally { admitted.current = false; setBusy(false); onBusyChange?.(false); }
   };

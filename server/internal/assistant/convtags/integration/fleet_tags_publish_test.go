@@ -287,6 +287,35 @@ func (d *partialSnapshotDevices) AtomicSessionsSnapshot(dst []proto.Session, id 
 	return list, ok, d.complete.Load()
 }
 
+// olderHub is a hub that does not announce incomplete_sessions, as one older than #41555.
+type olderHub struct{ *fleetCaptureHub }
+
+func (h olderHub) Hello(ctx context.Context) (w.Hello, error) {
+	hello, err := h.fleetCaptureHub.Hello(ctx)
+	hello.IncompleteSessions = false
+	return hello, err
+}
+
+// A hub that does not announce incomplete_sessions is sent no partial machine list, which could make it prune what
+// it keeps; it gets the list once a complete one is seen (#41687: "When the Hub does not advertise
+// incomplete_sessions, the manager now rejects any live partial snapshot fail-closed").
+func TestFleetPartialListWaitsForACompleteOneOnAHubWithoutIncompleteSessions(t *testing.T) {
+	n := g.Inventory("mac", "chat")
+	hub := &fleetCaptureHub{Node: n, notify: make(chan struct{}, 16)}
+	devs := &partialSnapshotDevices{Devices: n.Fleet()}
+	s := assistant.New(assistant.Options{Store: func() assistant.Store { return new(g.Store) }, Hub: olderHub{hub}, Devices: devs})
+
+	pushNodeSessions(t, s, n)
+	select {
+	case <-hub.notify:
+		t.Fatalf("a partial list reached a hub without incomplete_sessions: %d publications", hub.count())
+	case <-time.After(200 * time.Millisecond):
+	}
+	devs.complete.Store(true)
+	pushNodeSessions(t, s, n)
+	hub.waitCount(t, 1)
+}
+
 func TestFleetUnknownTagsTrackedOnPartialLogicalPublication(t *testing.T) {
 	// A partial snapshot (complete=false) can still publish rows on a machine's first delivery.
 	// Recovery must still republish "tags":[] once the tag book loads (#38511).

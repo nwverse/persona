@@ -27,6 +27,17 @@ type infoTagPorts struct {
 
 // NewInfoTag constructs information tagging on the root's narrow ports.
 func NewInfoTag(base platform.Base, sessions platform.SessionLookup, p InfoTagPorts) *infotag.Component {
+	requirePorts("NewInfoTag",
+		portCheck{"Base", base != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"Answers", p.Answers != nil},
+		portCheck{"Categories", p.Categories != nil},
+		portCheck{"ConversationSpace", p.ConversationSpace != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"TrackFloor", p.TrackFloor != nil},
+		portCheck{"TrackFocus", p.TrackFocus != nil},
+		portCheck{"Waiting", p.Waiting != nil},
+	)
 	return infotag.New(infoTagHost{Base: base, SessionLookup: sessions, infoTagPorts: p})
 }
 

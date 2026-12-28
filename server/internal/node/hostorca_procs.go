@@ -79,19 +79,6 @@ func agentOfCmd(argv []string) string {
 	return ""
 }
 
-// orcaAgentOfCmd is agentOfCmd for Orca's scans on Linux and macOS, which also take the Antigravity CLI. The
-// execution package keeps its own copy for the moved scanner; the node-side close inspection keeps using this one so
-// the Windows program normalization is unchanged.
-func orcaAgentOfCmd(argv []string) string {
-	if k := agentOfCmd(argv); k != "" {
-		return k
-	}
-	if len(argv) > 0 && progName(argv[0]) == agyAgent {
-		return agyAgent
-	}
-	return ""
-}
-
 // scanOrcaProcs lists this user's supported agent processes in front in Orca's terminals. Linux and the macOS/ps path
 // are implemented in the orca execution package; Windows reads the process table through scanOrcaProcsOS here.
 func scanOrcaProcs() (map[string][]orcaProc, error) {

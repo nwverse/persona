@@ -433,12 +433,19 @@ func (e *Engine) knownProjects(text string) []prompts.KnownProject {
 // evolveProject merges a mention into its project (creating it at now), links the chat and its people when link says
 // so, and logs the update dated at, when the messages it tells of were written (timelineAt).
 func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return ""
-	}
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
+	slug, _ := e.evolveProjectLocked(name, kind, aliases, myRole, c, link, update, at, now)
+	return slug
+}
+
+// evolveProjectLocked is evolveProject's body; the caller holds Store.applyMu. It also returns the people whose
+// project link changed, for derived-score invalidation.
+func (e *Engine) evolveProjectLocked(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) (string, []string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", nil
+	}
 	p := e.FindProject(name)
 	if p == nil {
 		for _, a := range aliases {
@@ -451,19 +458,19 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 		p = e.findRepoParentProject(name)
 	}
 	if p != nil && p.Status == "ignored" {
-		return ""
+		return "", nil
 	}
 	if p == nil {
 		if e.ProjectsExistingOnly != nil && e.ProjectsExistingOnly() {
-			return ""
+			return "", nil
 		}
 		if isCasualChat(c) || isSinglePRorIssueFragment(name) {
-			return ""
+			return "", nil
 		}
 		name = shownName(name) // not 「X（a、b）」 as a new project's name (#5824)
 		slug := Slug(name)
 		if slug == "" {
-			return ""
+			return "", nil
 		}
 		p = &Project{Slug: slug, Name: name, Kind: "short", Status: "active", Created: now}
 	}
@@ -477,7 +484,7 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 				e.logf("project %s: %v", p.Slug, err)
 			}
 		}
-		return p.Slug
+		return p.Slug, nil
 	}
 	if kind == "short" || kind == "long" {
 		if p.Kind == "" || p.Kind == "short" {
@@ -505,8 +512,9 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 		}
 	}
 	_ = e.Store.PutProject(p)
+	var linkedPeople []string
 	for _, pid := range people {
-		_, _, _ = e.Store.updatePerson(pid, false, nil, func(per *Person) bool {
+		_, written, _ := e.Store.updatePerson(pid, false, nil, func(per *Person) bool {
 			if per.Status == "ignored" || per.Status == "self" {
 				return false
 			}
@@ -514,8 +522,11 @@ func (e *Engine) evolveProject(name, kind string, aliases []string, myRole strin
 			per.Projects = addUnique(per.Projects, p.Slug)
 			return len(per.Projects) != n
 		})
+		if written {
+			linkedPeople = append(linkedPeople, pid)
+		}
 	}
-	return p.Slug
+	return p.Slug, linkedPeople
 }
 
 // chatHasOwnerSpeech reports whether this chat contains an owner-authored message. Legacy metadata may only identify

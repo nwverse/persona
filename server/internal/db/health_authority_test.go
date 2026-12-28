@@ -96,7 +96,7 @@ func TestHealthAuthorityAllLegacyWritesBlockedOutsideLegacy(t *testing.T) {
 				}
 			}
 			keys := []string{"health.intake", "health.items", "health.intake.water_reminder",
-				"health.intake.water_import", "health.archive", "health.training_chat", "health.main_chat",
+				"health.intake.water_import", "health.archive", "health.offline_cache", "health.training_chat", "health.main_chat",
 				"health.workout.receipt.00000000-0000-4000-8000-000000000001"}
 			for _, key := range keys {
 				if _, err := d.pool.Exec(ctx, `INSERT INTO settings (key, value) VALUES ($1, 'true')`, key); err == nil ||
@@ -415,5 +415,30 @@ func TestHealthAuthorityMissingSingletonAndGuardFailClosed(t *testing.T) {
 	}
 	if _, err := d.HealthAuthoritySnapshot(ctx); !errors.Is(err, ErrHealthAuthorityUnavailable) {
 		t.Fatalf("missing singleton snapshot error = %v", err)
+	}
+}
+
+// Any one table of the retired module is enough to show Health was in use; an empty database shows nothing.
+func TestHasLegacyHealthRecords(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	check := func(step string, want bool) {
+		t.Helper()
+		if got, err := d.HasLegacyHealthRecords(ctx); err != nil || got != want {
+			t.Fatalf("%s: records = %t, %v, want %t", step, got, err, want)
+		}
+	}
+	check("new database", false)
+	for _, row := range []struct{ table, insert string }{
+		{"health_intake", `INSERT INTO health_intake(id,kind,amount,at) VALUES (gen_random_uuid(),'water',250,now())`},
+		{"health_tells", `INSERT INTO health_tells(id,client_id,text) VALUES ('tell-test','client-tell-test','synthetic')`},
+	} {
+		if _, err := d.pool.Exec(ctx, row.insert); err != nil {
+			t.Fatalf("%s: %v", row.table, err)
+		}
+		check(row.table, true)
+		if _, err := d.pool.Exec(ctx, "DELETE FROM "+row.table); err != nil {
+			t.Fatal(err)
+		}
+		check(row.table+" emptied", false)
 	}
 }

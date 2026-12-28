@@ -166,6 +166,8 @@ var readOnlyManagerEpochMethods = map[string]bool{
 	"preview.servers":               true,
 	"assistant.segment.check":       true,
 	"assistant.segment.receipt":     true,
+	"checkpoint.list":               true,
+	"checkpoint.preview":            true,
 }
 
 // IsReadOnlyManagerEpochMethod reports whether method is explicitly allowlisted as read-only
@@ -198,7 +200,7 @@ func IsHeadlessReloadMethod(method string) bool {
 func ApplyManagerFeatures(
 	features []string,
 	once *sync.Once,
-	toolVisibility, netTunnel, routeLeases, listPatch, goalWait *atomic.Bool,
+	toolVisibility, netTunnel, routeLeases, listPatch, goalWait, firstTry *atomic.Bool,
 ) {
 	if len(features) == 0 || once == nil {
 		return
@@ -209,6 +211,7 @@ func ApplyManagerFeatures(
 		routeLeases.Store(slices.Contains(features, nodeproto.SessionRouteLeases))
 		listPatch.Store(slices.Contains(features, nodeproto.SessionListPatch))
 		goalWait.Store(slices.Contains(features, assistantwire.NodeGoalWait))
+		firstTry.Store(slices.Contains(features, nodeproto.NotifyFirstTry))
 	})
 }
 

@@ -33,12 +33,6 @@ const (
 // database is under pressure. It is not a read failure: the persisted checkpoint is kept and the next sweep resumes.
 var errSearchYielded = errors.New("searchindex: yielded background work")
 
-// pressureHost is an optional Host capability: true while the database is under load that background index work
-// should leave alone. It is optional so a minimal Host (tests) needs nothing and is never under pressure.
-type pressureHost interface {
-	SearchLoadPressure(ctx context.Context) bool
-}
-
 // ForegroundRead marks one interactive history read in flight until done is called. Background indexing and replay
 // yield while any foreground read is active. It is safe to call on a zero Component.
 func (c *Component) ForegroundRead() func() {
@@ -65,8 +59,8 @@ func (c *Component) ForegroundReadActive() bool {
 	return c.search.foreground > 0
 }
 
-// SetPressureCheck installs an additional database-pressure signal besides the optional Host's
-// SearchLoadPressure: while it returns true background indexing yields before its next unit of work.
+// SetPressureCheck installs a database-pressure signal: while it returns true background indexing yields before its
+// next unit of work.
 func (c *Component) SetPressureCheck(fn func(context.Context) bool) {
 	c.search.mu.Lock()
 	c.search.init()
@@ -75,7 +69,7 @@ func (c *Component) SetPressureCheck(fn func(context.Context) bool) {
 }
 
 // paused reports whether background index work should yield now: a foreground history read is active, a
-// pressure hold is in effect, or the Host's optional pressure signal (or a test hook) says the database is loaded.
+// pressure hold is in effect, or the explicit pressure signal or background database pool says the database is loaded.
 func (c *Component) paused(ctx context.Context) bool {
 	now := time.Now()
 	c.search.mu.Lock()
@@ -92,13 +86,10 @@ func (c *Component) paused(ctx context.Context) bool {
 	return c.searchLoadPressure(ctx)
 }
 
-// searchLoadPressure checks the optional Host pressure signal and, for a real database store, the background pool's
-// saturation: a saturated foreground pool does not starve background work (it has its own pool), and interactive
-// history reads yield through ForegroundRead instead.
+// searchLoadPressure checks, for a real database store, the background pool's saturation: a saturated foreground pool
+// does not starve background work (it has its own pool), and interactive history reads yield through ForegroundRead
+// instead.
 func (c *Component) searchLoadPressure(ctx context.Context) bool {
-	if h, ok := c.host.(pressureHost); ok && h.SearchLoadPressure(ctx) {
-		return true
-	}
 	stats, ok := c.host.Store().(interface{ PoolStats() db.PoolStatsReport })
 	if !ok {
 		return false

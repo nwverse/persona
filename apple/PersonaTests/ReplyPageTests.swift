@@ -1,0 +1,434 @@
+import Foundation
+import Synchronization
+import Testing
+import UIKit
+@testable import Persona
+import PersonaWire
+
+/// The HTML pages a reply shows (`visualization` items, #41217): what the item says, where its card stands, how the page is
+/// read, and what the card says without one. The scheme runs in zh-Hans.
+@MainActor struct ReplyPageTests {
+    private func decode(_ json: String) throws -> Item { try JSON.decoder.decode(Item.self, from: Data(json.utf8)) }
+
+    /// A page of the reply at `seq`, `page` its `visualization` object as the hub sends it.
+    private func page(_ seq: Int, _ part: Int = 1, _ page: String = #"{"path":"latency-by-region.html","title":"Latency by region"}"#) throws -> Item {
+        try decode("{\"id\":\"\(seq)#\(part)\",\"seq\":\(seq),\"role\":\"assistant\",\"kind\":\"visualization\",\"visualization\":\(page)}")
+    }
+
+    private func item(_ seq: Int, _ kind: ItemKind, role: String = "assistant", text: String? = nil, tool: String? = nil,
+                      input: JSONValue? = nil, id: String? = nil) -> Item {
+        Item(id: "\(seq)#0", seq: seq, ts: nil, role: role, kind: kind, text: text, toolUseID: id, toolName: tool, toolInput: input,
+             isError: nil, image: nil)
+    }
+
+    // MARK: The item
+
+    @Test func aPageKeepsItsKindAndItsName() throws {
+        let orca = try page(2, 1, #"{"path":"latency-by-region.html","title":" Latency\n by region "}"#)
+        #expect(orca.kind == .visualization)
+        #expect(orca.visualization?.name == "Latency by region" && orca.visualization?.wide == false)
+        let codex = try page(2, 1, #"{"path":"/home/example/.codex/visualizations/2026/12/24/s1/chart.html","mode":"wide"}"#)
+        #expect(codex.visualization?.name == "chart.html" && codex.visualization?.wide == true)
+        #expect(try page(2, 1, #"{"path":"C:\\pages\\errors.html","title":""}"#).visualization?.name == "errors.html")
+        #expect(try JSON.decoder.decode(Item.self, from: JSON.encoder.encode(orca)) == orca, "the chat's cache keeps it")
+    }
+
+    @Test func anOddPageNeverCostsTheItem() throws {
+        for odd in [#""n/a""#, "[]", "3", #"{"path":7,"title":false,"mode":[]}"#] {
+            let item = try page(2, 1, odd)
+            #expect(item.kind == .visualization && item.visualization?.name == "", "\(odd)")
+        }
+        #expect(try decode(#"{"id":"m","seq":1,"role":"assistant","kind":"text","text":"Hi"}"#).visualization == nil)
+    }
+
+    @Test func itsPageIsReadFromItsOwnChat() throws {
+        let stamped = ChatStore.withImageRefs([try page(2)], SessionKey(group: "work", machineID: "studio", sessionID: "s1"))
+        #expect(stamped.first?.visualization?.ref == "work|studio/s1/2#1")
+    }
+
+    // MARK: Where its card stands
+
+    private func kinds(_ lines: [ChatLine]) -> [String] {
+        lines.map { line in
+            switch line.content {
+            case .row(.user): "user"
+            case .row(.assistant): "answer"
+            case .row(.page(let item)): "page " + item.id
+            case .work(_, let items, _, _, _): "work \(items.count)"
+            case .turnChanges: "changes"
+            default: "other"
+            }
+        }
+    }
+
+    private func lines(_ items: [Item], live: String? = nil) -> [ChatLine] {
+        ChatLines(openWork: [], includeTurnChanges: true, turnChangesCwd: "/home/example/app")
+            .build(ChatStore.rebuild(items, settled: nil).blocks, live: live)
+    }
+
+    private var asked: Item { item(1, .text, role: "user", text: "Which region is slow?") }
+    private func call(_ seq: Int) -> [Item] {
+        [item(seq, .toolUse, tool: "Bash", id: "t\(seq)"), item(seq + 1, .toolResult, role: "user", text: "ok", id: "t\(seq)")]
+    }
+
+    @Test func aReplysPagesFollowItsWords() throws {
+        let reply = [asked] + call(2) + [item(4, .text, text: "Europe is."), try page(4), try page(4, 2)]
+        #expect(kinds(lines(reply)) == ["user", "work 1", "answer", "page 4#1", "page 4#2"])
+        #expect(kinds(lines(reply, live: "1#0")) == ["user", "work 1", "answer", "page 4#1", "page 4#2"], "while the turn runs too")
+    }
+
+    @Test func aPageShownOnTheWayStaysOutOfTheWork() throws {
+        let reply = [asked, item(2, .text, text: "The first numbers:"), try page(2)] + call(3) + [item(5, .text, text: "Europe is.")]
+        #expect(kinds(lines(reply)) == ["user", "work 2", "page 2#1", "answer"])
+    }
+
+    @Test func aPageAloneIsAnAnswer() throws {
+        let reply = [asked, try page(2)]
+        #expect(kinds(lines(reply)) == ["user", "page 2#1"])
+    }
+
+    @Test func whatFollowsAnAnswerStillFollowsItsPages() throws {
+        let edit = [item(2, .toolUse, tool: "Edit", input: .object(["file_path": .string("/home/example/app/main.swift"), "old_string": .string("a"),
+                                                                     "new_string": .string("b")]), id: "e"),
+                    item(3, .toolResult, role: "user", text: "ok", id: "e")]
+        let done = [asked] + edit + [item(4, .text, text: "Done.")]
+        #expect(kinds(lines(done)) == ["user", "work 1", "answer", "changes"])
+        let shown = done + [try page(4)]
+        #expect(kinds(lines(shown)) == ["user", "work 1", "answer", "page 4#1", "changes"])
+    }
+
+    @Test func aPageAloneEndsTheWaitForAReply() throws {
+        var feedback = ChatSendFeedback(id: UUID(), startedAt: .now, afterSequence: 1)
+        feedback.echo(sequence: 2)
+        let reply = try page(3)
+        #expect(feedback.answered(by: reply))
+    }
+
+    // MARK: Reading it
+
+    private final class Reads: Sendable { let count = Mutex(0) }
+
+    @Test func aPageIsReadOnceAndKeepsItsHeight() async throws {
+        let pages = ReplyPages(), ref = "studio/s1/2#1"
+        let reads = Reads()
+        for _ in 0 ..< 2 {
+            let html = try await pages.read(ref) { reads.count.withLock { $0 += 1 }; return "<h1>Latency</h1>" }
+            #expect(html == "<h1>Latency</h1>")
+        }
+        #expect(reads.count.withLock { $0 } == 1 && pages.page(ref) == "<h1>Latency</h1>")
+        #expect(pages.height(ref) == nil)
+        pages.keep(220, for: ref)
+        #expect(pages.height(ref) == 220)
+        await #expect(throws: URLError.self) { _ = try await pages.read("studio/s1/3#1") { throw URLError(.timedOut) } }
+        let again = try await pages.read("studio/s1/3#1") { "now" }
+        #expect(again == "now", "a read that failed is tried again")
+    }
+
+    @Test func thePageComesFromItsItemsRoute() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/sessions/studio/s1/items/2%231/visualization") { _ in Data("<h1>Latency</h1>".utf8) }
+        let html = try await hub.client.replyPage(ref: "studio/s1/2#1")
+        #expect(html == "<h1>Latency</h1>")
+        await #expect(throws: APIError.self) { _ = try await hub.client.replyPage(ref: "studio") }
+    }
+
+    /// Its doctype comes first, or its body would be as tall as its window; the policy still comes before anything of the page.
+    @Test func aPageIsLoadedAsADocumentOfItsOwn() {
+        let page = sandboxDocument("<h1>Latency</h1>", standards: true), card = sandboxDocument("<h1>Latency</h1>", standards: false)
+        #expect(page == "<!doctype html>\n" + card)
+        #expect(card.hasPrefix(#"<meta http-equiv="Content-Security-Policy" content="default-src 'none';"#) && card.hasSuffix("<h1>Latency</h1>"))
+    }
+
+    @Test func theIPhoneAppSaysItDrawsThem() {
+        #expect(LiveConnection.helloFeatures(RequestClientMetadata(platform: .iOS, surface: .app, version: "1")).contains("visualizations"))
+        for other in [RequestClientMetadata(platform: .macOS, surface: .app, version: "1"), RequestClientMetadata(platform: .visionOS, surface: .app, version: "1"),
+                      RequestClientMetadata(platform: .watchOS, surface: .app, version: "1"), RequestClientMetadata(platform: .iOS, surface: .systemExtension, version: "1")] {
+            #expect(!LiveConnection.helloFeatures(other).contains("visualizations"), "\(other.value)")
+        }
+    }
+
+    /// Every read of items says so too: one may reach the hub before the socket's hello, and what it brings is kept.
+    @Test func everyReadOfItemsSaysIt() async throws {
+        let hub = FakeHub(), key = SessionKey(machineID: "studio", sessionID: "s1")
+        let items = "/api/v1/sessions/studio/s1/items", whole = items + "/2%231/full"
+        hub.on("GET", items, json: #"{"items":[],"has_more":false}"#)
+        hub.on("GET", whole, json: #"{"id":"2#1","seq":2,"role":"assistant","kind":"visualization","visualization":{"path":"chart.html"}}"#)
+        _ = try await hub.client.items(key, beforeSeq: nil)
+        _ = try await hub.client.items(key, afterSeq: 1)
+        _ = try await hub.client.itemRange(key, from: 1, through: 2)
+        let linked = try await hub.client.fullItem(key, id: "2#1")
+        #expect(linked.kind == .visualization)
+        let reads = hub.sent("GET", items) + hub.sent("GET", whole)
+        #expect(reads.count == 4)
+        for read in reads { #expect(read.headers["X-Persona-Features"] == "tool_views, visualizations", "\(read.path) \(read.query)") }
+    }
+
+    // MARK: Without a page
+
+    @Test func theReaderIsToldOnlyWhatTheyCanActOn() {
+        let away = "Orca isn’t running on that computer. Open Orca there to see this page."
+        #expect(ReplyPageCard.remedy(APIError(status: 409, message: away, fields: ["code": "runtime_away", "reason": "orca_away_page"])) == away)
+        #expect(ReplyPageCard.remedy(APIError(status: 502, message: "offline", fields: ["code": "node_unreachable", "user_message": "Studio is offline."])) == "Studio is offline.")
+        #expect(ReplyPageCard.remedy(APIError(status: 404, message: "Not found", fields: ["code": "not_found"])) == nil)
+        #expect(ReplyPageCard.remedy(URLError(.timedOut)) == nil)
+    }
+
+    @Test func theWatchNamesThePage() throws {
+        let shown = WatchMessage.latest([asked, item(2, .text, text: "Europe is."), try page(2)])
+        #expect(shown.map(\.text) == ["Which region is slow?", "Europe is.", "[页面：Latency by region]"])
+    }
+
+    // MARK: Shared answer model (#41874)
+
+    @Test func sharedAnswerKindsCoverTextAndPages() throws {
+        let viz = try page(4)
+        let words = item(4, .text, text: "Europe is.")
+        let blank = item(4, .text, text: "  \n ")
+        let tool = item(2, .toolUse, tool: "Bash", id: "t2")
+
+        #expect(ItemKind.answerKinds == [.text, .visualization])
+        #expect(words.isAnswer && words.hasAnswerContent)
+        #expect(viz.isAnswer && viz.hasAnswerContent)
+        #expect(blank.isAnswer && !blank.hasAnswerContent)
+        #expect(!asked.isAnswer && !asked.hasAnswerContent)
+        #expect(!tool.isAnswer && !tool.hasAnswerContent)
+
+        #expect(ChatRow.assistant(words).isAnswer && ChatRow.assistant(words).answerItem?.id == words.id)
+        #expect(ChatRow.page(viz).isAnswer && ChatRow.page(viz).answerItem?.id == viz.id)
+        #expect(!ChatRow.user(asked).isAnswer && ChatRow.user(asked).answerItem == nil)
+
+        // Turn.answer prefers words when both exist, and uses the page when the reply is page-only.
+        let pageOnlyBlocks = ChatStore.rebuild([asked, viz], settled: nil).blocks
+        if case .turn(let turn)? = pageOnlyBlocks.first {
+            #expect(turn.answer?.answerItem?.id == viz.id)
+        } else {
+            Issue.record("expected a turn for page-only reply")
+        }
+        let wordsAndPageBlocks = ChatStore.rebuild([asked, words, viz], settled: nil).blocks
+        if case .turn(let turn)? = wordsAndPageBlocks.first {
+            #expect(turn.answer?.answerItem?.id == words.id)
+        } else {
+            Issue.record("expected a turn for words+page reply")
+        }
+
+        // TurnUsage attaches answerID to a page-only answer, updates past narration, and stays on words for words+page.
+        var pageWithUsage = try page(4)
+        pageWithUsage.usage = [TokenUsage(model: "claude-opus-5-5", input: 10, output: 20, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0)]
+        var laterPageWithUsage = try page(5)
+        laterPageWithUsage.usage = pageWithUsage.usage
+        #expect(chatUsage([asked, pageWithUsage]).first?.answerID == pageWithUsage.id)
+        #expect(chatUsage([asked, item(2, .text, text: "Checking...")] + call(3) + [laterPageWithUsage]).first?.answerID == laterPageWithUsage.id)
+        #expect(chatUsage([asked, words, pageWithUsage]).first?.answerID == words.id)
+
+        // ReplyUsageText.timings recognizes page answer rows.
+        let pageTimings = ReplyUsageText.timings(lines([asked, viz]))
+        #expect(pageTimings.contains { $0.replyID == viz.id })
+
+        // CardSource anchors a pending question to a preceding page when there are no words.
+        var ix = Interaction(id: "ix-page", machineID: "m", sessionID: "s", kind: .question)
+        ix.toolUseID = "ask-1"
+        ix.questions = [Question(question: "Approve?", header: nil, multiSelect: false, options: [])]
+        let askCall = item(5, .toolUse, tool: "AskUserQuestion", input: .object(["questions": .array([.object(["question": .string("Approve?")])])]), id: "ask-1")
+        #expect(CardSource.item(for: ix, in: [asked, viz, askCall]) == viz.id)
+
+        // AskPersonaText returns page placeholders for page-only and words+page replies.
+        #expect(AskPersonaText.answer(in: [asked, viz]) == "[页面：Latency by region]")
+        #expect(AskPersonaText.answer(in: [asked, words, viz]) == "Europe is.\n\n[页面：Latency by region]")
+    }
+
+    @Test func pageOnlyEditTurnEmitsTurnChangesAndMinimalWorkBelow() throws {
+        let edit = [
+            item(2, .toolUse, tool: "Edit",
+                 input: .object(["file_path": .string("/home/example/app/main.swift"), "old_string": .string("a"), "new_string": .string("b")]),
+                 id: "e1"),
+            item(3, .toolResult, role: "user", text: "ok", id: "e1"),
+        ]
+        let pageOnlyEdit = [asked] + edit + [try page(4)]
+        #expect(kinds(lines(pageOnlyEdit)) == ["user", "work 1", "page 4#1", "changes"])
+
+        // Narration + tool + page-only final answer folds narration into work and puts work below the page in minimalReplies.
+        let narrated = [asked, item(2, .text, text: "Inspecting data...")] + call(3) + [try page(5)]
+        let blocks = ChatStore.rebuild(narrated, settled: nil).blocks
+        let built = ChatLines(openWork: [], minimalReplies: true).build(blocks, live: nil)
+        #expect(kinds(built) == ["user", "page 5#1", "work 2"])
+
+        // Removing a closeout-only text line promotes its companion page to standalone and keeps its read mark.
+        let closeout = item(4, .text, text: "<closeout status=\"done\">\ndid: Done\n</closeout>")
+        let companion = try page(4)
+        let rawLines = lines([asked, closeout, companion])
+        let pageBefore = try #require(rawLines.first { $0.id == companion.id })
+        #expect(pageBefore.pageOwnerID == closeout.id)
+        let stripped = ChatLines.hidingCloseout(rawLines)
+        let pageAfter = try #require(stripped.first { $0.id == companion.id })
+        #expect(!stripped.contains { $0.id == closeout.id })
+        #expect(pageAfter.pageOwnerID == nil)
+        #expect(pageAfter.questionReadPart?.firstID == companion.id)
+        #expect(pageAfter.questionReadPart?.lastID == companion.id)
+    }
+
+    // MARK: Copy, Share, Forward, Quote & Select (#41874)
+
+    @Test func pageNamesAndWithPageNamesMatchAndroidWording() throws {
+        let reply = item(2, .text, text: "Europe is slow.")
+        let firstPage = try page(2, 1)
+        let secondPage = try page(2, 2, #"{"path":"errors.html"}"#)
+        let untitled = try page(2, 3, #"{"path":""}"#)
+        let otherTurn = try page(9, 1, #"{"path":"other.html","title":"Other"}"#)
+
+        #expect(ReplyPage.pageNames(for: reply, in: [reply, firstPage, secondPage, otherTurn]) == "[页面：Latency by region]\n[页面：errors.html]")
+        #expect(ReplyPage.pageNames(for: reply, in: [otherTurn]) == "")
+        #expect(ReplyPage.withPageNames("Europe is slow.", reply: reply, in: [reply, firstPage]) == "Europe is slow.\n\n[页面：Latency by region]")
+        #expect(ReplyPage.withPageNames("**Slow.**\n", reply: reply, in: [reply, firstPage]) == "**Slow.**\n\n[页面：Latency by region]")
+        // Leading indentation stays; only trailing whitespace is trimmed when appending pages.
+        #expect(ReplyPage.withPageNames("    val x = 1\n", reply: reply, in: [reply, firstPage]) == "    val x = 1\n\n[页面：Latency by region]")
+        #expect(ReplyPage.withPageNames("  - outer\n    - inner  \n", reply: reply, in: [reply, firstPage, secondPage])
+            == "  - outer\n    - inner\n\n[页面：Latency by region]\n[页面：errors.html]")
+        #expect(ReplyPage.withPageNames("", reply: reply, in: [reply, firstPage, secondPage]) == "[页面：Latency by region]\n[页面：errors.html]")
+        #expect(ReplyPage.withPageNames("   \n  ", reply: reply, in: [reply, firstPage]) == "[页面：Latency by region]")
+        // Page-only item never duplicates its own label and falls back to localized "Page" when untitled.
+        #expect(ReplyPage.withPageNames(firstPage.pageLabel, reply: firstPage, in: [firstPage, secondPage]) == "[页面：Latency by region]")
+        #expect(ReplyPage.withPageNames("", reply: firstPage, in: [firstPage]) == "[页面：Latency by region]")
+        #expect(ReplyPage.withPageNames("", reply: untitled, in: [untitled]) == "[页面：页面]")
+        // Replies without pages remain completely untouched, including trailing spaces.
+        #expect(ReplyPage.withPageNames("  Plain. ", reply: reply, in: [reply]) == "  Plain. ")
+        #expect(ReplyPage.withPageNames("", reply: reply, in: [reply]) == "")
+    }
+
+    @Test func messageActionsIncludeCompanionPagesAndWorkOnPageOnlyReplies() throws {
+        let board = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: board.name) }
+
+        let words = item(2, .text, text: "Europe is.")
+        let firstPage = try page(2, 1)
+        let secondPage = try page(2, 2, #"{"path":"errors.html"}"#)
+        let plain = item(4, .text, text: "  Plain. ")
+        let soloPage = try page(6, 1)
+        let transcript = [asked, words, firstPage, secondPage, plain, soloPage]
+
+        let menu = MessageMenu()
+        defer { menu.clearCopyToast() }
+        menu.items = { transcript }
+        var quoted: [(text: String, id: String, isUser: Bool)] = []
+        menu.quote = { text, id, isUser, _ in quoted.append((text, id, isUser)) }
+
+        // Words + two companion pages: Copy, Quote, and Share Text append page names; Share card stays clean.
+        let wordsBar = MessageBarInfo(id: words.id, text: words.text ?? "", isUser: false, date: words.ts, pending: false, starItem: words)
+        let wordsActions = MessageActionBar.actions(for: wordsBar, menu: menu, placement: nil, pasteboard: board)
+        wordsActions.first { $0.placement == .copy }?.perform()
+        #expect(board.string == "Europe is.\n\n[页面：Latency by region]\n[页面：errors.html]")
+        wordsActions.first { $0.placement == .quote }?.perform()
+        #expect(quoted.last?.text == "Europe is.\n\n[页面：Latency by region]\n[页面：errors.html]")
+        wordsActions.first { $0.placement == .shareImage }?.perform()
+        #expect(menu.sharing?.text == "Europe is.")
+        #expect(menu.sharing?.plainText == "Europe is.\n\n[页面：Latency by region]\n[页面：errors.html]")
+
+        // Reply without pages: Copy, Quote, and Share leave text untouched.
+        let plainBar = MessageBarInfo(id: plain.id, text: plain.text ?? "", isUser: false, date: plain.ts, pending: false, starItem: plain)
+        let plainActions = MessageActionBar.actions(for: plainBar, menu: menu, placement: nil, pasteboard: board)
+        plainActions.first { $0.placement == .copy }?.perform()
+        #expect(board.string == "  Plain. ")
+        plainActions.first { $0.placement == .shareImage }?.perform()
+        #expect(menu.sharing?.text == "  Plain. ")
+        #expect(menu.sharing?.sharedText == nil)
+
+        // Page-only reply: Copy, Quote, Share, Forward, and Select Messages all work.
+        let pageBar = MessageBarInfo(id: soloPage.id, text: soloPage.pageLabel, isUser: false, date: soloPage.ts, pending: false, starItem: soloPage)
+        let soloLines = lines([asked, soloPage])
+        menu.select = { _ in }
+        menu.selectable = { id in ChatView.pickTargetID(for: id, in: soloLines) != nil }
+        #expect(MessageActionBar.selects(id: soloPage.id, menu: menu, pending: false))
+
+        let shareOnlyActions = MessageActionBar.actions(for: pageBar, menu: menu, placement: nil, pasteboard: board)
+        shareOnlyActions.first { $0.placement == .copy }?.perform()
+        #expect(board.string == "[页面：Latency by region]")
+        shareOnlyActions.first { $0.placement == .quote }?.perform()
+        #expect(quoted.last?.text == "[页面：Latency by region]" && quoted.last?.id == soloPage.id)
+        shareOnlyActions.first { $0.placement == .shareImage }?.perform()
+        #expect(menu.sharing?.text == "[页面：Latency by region]")
+        #expect(menu.sharing?.plainText == "[页面：Latency by region]")
+
+        var forwarded: [MessageBarInfo] = []
+        menu.forward = { forwarded.append($0) }
+        let forwardActions = MessageActionBar.actions(for: pageBar, menu: menu, placement: nil, pasteboard: board)
+        forwardActions.first { $0.placement == .forward }?.perform()
+        #expect(forwarded.map(\.id) == [soloPage.id])
+    }
+
+    @Test func forwardDraftIncludesCompanionPagesAndWorksForPageOnlyReplies() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        let key = SessionKey(machineID: "studio", sessionID: "s1")
+        let menu = MessageMenu()
+
+        let words = item(2, .text, text: "Europe is.")
+        let companion = try page(2, 1)
+        let soloPage = try page(4, 1, #"{"path":"errors.html","title":"Error rate"}"#)
+        let plain = item(6, .text, text: "Plain. ")
+        let transcript = [asked, words, companion, soloPage, plain]
+        _ = model.chat(key).apply(transcript, span: ItemSpan(history: "sample", from: 0, to: 6))
+
+        // Words + companion page
+        let wordsBar = try #require(ChatRow.assistant(words).pickBar)
+        let wordsDraft = ChatView.forwardDraft(wordsBar, key: key, model: model, menu: menu)
+        let expectedWords = "Europe is.\n\n[页面：Latency by region]"
+        #expect(wordsDraft.previews.map(\.text) == [expectedWords])
+        let wordsSent = try await wordsDraft.complete()
+        #expect(wordsSent.refs.map(\.text) == [expectedWords])
+        #expect(wordsDraft.share?.text == "Europe is.")
+        #expect(wordsDraft.share?.plainText == expectedWords)
+
+        // Page-only reply
+        let pageBar = try #require(ChatRow.page(soloPage).pickBar)
+        let pageDraft = ChatView.forwardDraft(pageBar, key: key, model: model, menu: menu)
+        let expectedPage = "[页面：Error rate]"
+        #expect(pageDraft.previews.map(\.text) == [expectedPage])
+        let pageSent = try await pageDraft.complete()
+        #expect(pageSent.refs.map(\.text) == [expectedPage])
+        #expect(pageDraft.share?.text == expectedPage)
+        #expect(pageDraft.share?.plainText == expectedPage)
+
+        // Reply without pages stays untouched
+        let plainBar = try #require(ChatRow.assistant(plain).pickBar)
+        let plainDraft = ChatView.forwardDraft(plainBar, key: key, model: model, menu: menu)
+        #expect(plainDraft.pieces.first?.raw == "Plain. ")
+        #expect(plainDraft.share?.sharedText == nil)
+    }
+
+    @Test func selectMessagesAndPickQuestionsCoverPageOnlyAndCompanionPages() throws {
+        // Page-only reply is pickable on its own and brings its turn's question.
+        let soloPage = try page(2)
+        let soloBlocks = ChatStore.rebuild([asked, soloPage], settled: nil).blocks
+        let soloLines = ChatLines(openWork: []).build(soloBlocks, live: nil)
+        let soloLine = try #require(soloLines.first { $0.id == soloPage.id })
+        #expect(soloLine.pageOwnerID == nil)
+        #expect(ChatView.pickBar(soloLine)?.id == soloPage.id)
+        #expect(ChatView.pickBar(soloLine)?.text == "[页面：Latency by region]")
+        #expect(ChatView.pickMark(soloLine))
+        #expect(ChatView.pickTargetID(for: soloPage.id, in: soloLines) == soloPage.id)
+        #expect(PickQuestions.map(soloBlocks)[soloPage.id] == [asked.id])
+
+        // Words + companion page: companion shares owner pick id with no duplicate mark, and resolves back to owner.
+        let words = item(5, .text, text: "Europe is.")
+        let companion = try page(5, 1)
+        let earlyPage = try page(2, 1, #"{"path":"early.html","title":"Draft chart"}"#)
+        let mixedItems = [asked, earlyPage] + call(3) + [words, companion]
+        let mixedBlocks = ChatStore.rebuild(mixedItems, settled: nil).blocks
+        let mixedLines = ChatLines(openWork: []).build(mixedBlocks, live: nil)
+
+        let wordsLine = try #require(mixedLines.first { $0.id == words.id })
+        let companionLine = try #require(mixedLines.first { $0.id == companion.id })
+        let earlyLine = try #require(mixedLines.first { $0.id == earlyPage.id })
+
+        #expect(companionLine.pageOwnerID == words.id)
+        #expect(ChatView.pickBar(companionLine)?.id == words.id)
+        #expect(!ChatView.pickMark(companionLine))
+        #expect(ChatView.pickMark(wordsLine))
+        #expect(ChatView.pickTargetID(for: companion.id, in: mixedLines) == words.id)
+        // A page shown on the way before tools stays standalone.
+        #expect(earlyLine.pageOwnerID == nil)
+        #expect(ChatView.pickBar(earlyLine)?.id == earlyPage.id)
+        #expect(ChatView.pickMark(earlyLine))
+        #expect(PickQuestions.map(mixedBlocks)[words.id] == [asked.id])
+    }
+}

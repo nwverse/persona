@@ -95,7 +95,10 @@ struct DirectionBadgeSettingsPreview: View {
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if shown {
-                    DirectionRowIndicator()
+                    ThemedIcon(Theme.Icon.directions)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(Color.secondary)
+                        .accessibilityHidden(true)
                 }
                 Spacer(minLength: 0)
             }
@@ -176,6 +179,32 @@ struct ComposerGlowSettingsPreview: View {
                     Capsule().strokeBorder(Theme.Shell.composerStroke, lineWidth: Theme.Size.rule)
                 }
             }
+        }
+    }
+}
+
+struct InlinePasteSettingsPreview: View {
+    var hidden: Bool
+
+    var body: some View {
+        SettingsChoicePreview(title: String(localized: "Hide Paste Button in Chat"), identifier: "settings-preview-inline-paste",
+                              selected: hidden) { hideButton in
+            HStack(spacing: Theme.Space.xs) {
+                Text("Message [Settings Preview]").foregroundStyle(Theme.Reply.secondaryInk)
+                Spacer(minLength: 0)
+                if !hideButton {
+                    Text("Paste")
+                        .font(Theme.Font.captionStrong)
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, Theme.Space.xs)
+                        .background(Theme.accentTint, in: Capsule())
+                }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .padding(.horizontal, Theme.Space.s)
+            .padding(.vertical, Theme.Space.xs)
+            .background(Theme.Shell.composer, in: Capsule())
         }
     }
 }

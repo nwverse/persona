@@ -38,6 +38,7 @@ import { ClientModel } from '../models/ClientModel';
 import { AssistantFeedModel, DecisionImageFetchResult } from '../models/AssistantFeed';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Tokens } from '../design/Tokens';
+import { plainPreview } from '../core/AgentRowPreview';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
@@ -906,7 +907,7 @@ export function trayRowContent(entry: TaskTrayRow, environment: NativeEnvironmen
           .width(Tokens.spaceL).flexShrink(0).accessibilityLevel('no')
       }
     }.alignItems(VerticalAlign.Center).constraintSize({ maxWidth: '38%' }).flexShrink(0)
-  }.width('100%').padding({ left: 12, right: 16, top: 7, bottom: 7 }).constraintSize({ minHeight: note() ? 54 : Tokens.touch }).alignItems(VerticalAlign.Center)
+  }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: 8, bottom: 8 }).constraintSize({ minHeight: note() ? 54 : Tokens.touch }).alignItems(VerticalAlign.Center)
 }
 
 @ComponentV2
@@ -1019,17 +1020,17 @@ export struct AssistantTrayPanel {
         return startFailureRowLine(rawErr, startFailureStrings());
       }
       if (todoIsHeldDelivery(entry.data) && entry.note) {
-        return entry.note;
+        return plainPreview(entry.note);
       }
       const headline = this.todoDecisionHeadline(entry.data);
-      if (headline) return headline;
+      if (headline) return plainPreview(headline);
       if (entry.bucket === 'progress') {
-        const detail = entry.waitingForOwner ? tr('tray_waiting_answer') : entry.note;
+        const detail = entry.waitingForOwner ? tr('tray_waiting_answer') : plainPreview(entry.note);
         const stepsLine = formatRowStepsLine(this.rowStepsFor(entry), detail);
         if (stepsLine) return stepsLine;
       }
     }
-    return entry.waitingForOwner ? tr('tray_waiting_answer') : entry.note;
+    return entry.waitingForOwner ? tr('tray_waiting_answer') : plainPreview(entry.note);
   }
   private trayDetail(entry: TaskTrayRow): string {
     const state=entry.kind==='message' ? tr('tray_draft_reply') : entry.status==='needs_you' ? tr('needs_you') : this.rowState(entry);
@@ -1204,7 +1205,7 @@ export struct AssistantTrayPanel {
                 .fontColor(Colors.needs)
                 .width('100%')
               if (this.feed.decisionBlocker(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))?.dialog) {
-                Text(this.feed.decisionBlocker(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))!.dialog)
+                Text(this.feed.decisionBlocker(this.feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))?.dialog || '')
                   .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('label'))
                   .maxFontScale(Tokens.typeMaxScale('label'))
@@ -1333,7 +1334,7 @@ export struct AssistantTrayPanel {
             .fontColor(Colors.ink)
             .width('100%')
           if (parseAcceptanceRecheck(todo)) {
-            Text(tr(acceptanceRecheckDetailKey(parseAcceptanceRecheck(todo)!.queued)))
+            Text(tr(acceptanceRecheckDetailKey(parseAcceptanceRecheck(todo)?.queued === true)))
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1527,7 +1528,7 @@ export struct AssistantTrayPanel {
       }.width('100%')
     }
     .width('100%')
-    .padding({ left: 34, right: 12, top: 4, bottom: 10 })
+    .padding({ left: 42, right: Tokens.page, top: 4, bottom: 10 })
     .alignItems(HorizontalAlign.Start)
     .id('action-tray.todo-expanded.' + entry.id)
   }
@@ -1651,7 +1652,7 @@ export struct AssistantTrayPanel {
         .flexShrink(1)
         .id('action-tray.title')
       this.headerButtons()
-    }.width('100%').padding({ left: Tokens.spaceM }).constraintSize({ minHeight: Tokens.controlBar })
+    }.width('100%').padding({ left: Tokens.page, right: Tokens.fine }).constraintSize({ minHeight: Tokens.controlBar })
       .onAreaChange((_old: Area, area: Area): void => { this.headerHeight = Math.ceil(Number(area.height)); })
   }
 
@@ -1669,24 +1670,24 @@ export struct AssistantTrayPanel {
             if (this.trayBucket === 'summary') {
               if (this.summaryProgressView()) {
                 Column({ space: Tokens.spaceS }) {
-                  if (this.summaryProgressView()!.status) {
-                    Text(this.summaryProgressView()!.status)
+                  if (this.summaryProgressView()?.status) {
+                    Text(this.summaryProgressView()?.status || '')
                       .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('caption'))
                       .maxFontScale(Tokens.typeMaxScale('caption'))
                       .fontColor(Colors.secondary)
                       .width('100%')
-                      .padding({ left: 12, right: 12, top: 2 })
+                      .padding({ left: Tokens.page, right: Tokens.page, top: 2 })
                       .id('action-tray.summary-status')
                   }
-                  ForEach([this.summaryProgressView()!], (summaryView: PinnedProgressView) => {
+                  ForEach(this.summaryProgressView() ? [this.summaryProgressView()!] : [], (summaryView: PinnedProgressView) => {
                     this.summaryStrip(summaryView, this.trayOwner)
                   }, (summaryView: PinnedProgressView): string => this.summarySnapshotKey(summaryView, this.trayOwner))
                   AssistantViewCard({
                     model: this.model,
                     feed: this.feed,
-                    item: summaryEnvelopeItem(this.summaryProgressView()!),
-                    cardKey: this.summaryProgressView()!.id,
+                    item: summaryEnvelopeItem(this.summaryProgressView()),
+                    cardKey: this.summaryProgressView()?.id || '',
                     active: this.active && this.trayOpen && this.trayBucket === 'summary',
                     showTitle: false,
                     stripLeadingStatus: true,
@@ -1714,7 +1715,7 @@ export struct AssistantTrayPanel {
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
                   .fontWeight(FontWeight.Medium).fontColor(Colors.secondary).textAlign(TextAlign.Start)
-                  .padding({left:12,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
+                  .padding({left:Tokens.page,right:Tokens.page,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
                 this.taskRow(row)
               }, (row: TaskTrayRow): string => this.trayOwner + ':' + row.bucket + ':' + row.key() + ':' + row.title + ':' +
                 row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' +
@@ -1740,10 +1741,9 @@ export struct AssistantTrayPanel {
         .align(Alignment.TopStart).scrollBar(BarState.Auto).fadingEdge(true).id('action-tray.rows')
       if (this.pinnedTrayPlan) this.pinnedPlanActions(this.pinnedTrayPlan!,this.trayOwner)
     }.width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: Tokens.spaceS }).margin({ bottom: Tokens.spaceL })
-      .backgroundColor(Colors.styleID === 'glass' ? Colors.glassSurface : Colors.surface)
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
-      .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.environment.dark),radius:Tokens.radiusSheetCard})
-      .borderRadius(Tokens.radiusSheetCard)
+      .backgroundColor(this.environment.dark ? Colors.sheetCard : Colors.surface)
+      .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.environment.dark),radius:Tokens.radiusPanel})
+      .borderRadius(Tokens.radiusPanel)
       .shadow(PhoneStyle.floatingElevation(this.environment.dark))
       .transition(Motion.slideFade(this.environment.reduceMotion, 8))
       .id('chat.tasks.tray')

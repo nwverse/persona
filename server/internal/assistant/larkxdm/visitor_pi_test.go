@@ -14,7 +14,7 @@ func TestPiVisitorStarts(t *testing.T) {
 	ctx := t.Context()
 	h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
 	s := &Service{}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	runs := func(_ context.Context, _, launcher string) (string, string, bool) {
 		return map[string]string{"pi": "pi", "pi-web": "pi", "other": "pi", "codex": "codex"}[launcher], "", true
 	}
@@ -40,7 +40,7 @@ func TestPiVisitorStarts(t *testing.T) {
 			t.Fatal(e)
 		}
 		restarted := &Service{}
-		restarted.Bind(h)
+		restarted.Bind(h, WithWorkspaceHost(h))
 		if r, e := restarted.VisitorKept(ctx, tc.id); r != root || e != nil {
 			t.Fatalf("after restart: %q %v", r, e)
 		}
@@ -68,7 +68,7 @@ func TestPiVisitorConflictingAnswers(t *testing.T) {
 	ctx := t.Context()
 	h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
 	s := &Service{}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	known := func(id string) (bool, error) { return id == "owner", nil }
 	visitor := func(raw string) error {
 		res, e := s.KeepAnswer(ctx, "root", "box", assistantwire.DeviceSessionStart, map[string]any{"launcher": "pi", "session_id": "given"}, json.RawMessage(raw), nil, known)
@@ -112,7 +112,7 @@ func TestPiVisitorConflictingAnswers(t *testing.T) {
 func TestPiVisitorInterleavedClaims(t *testing.T) {
 	h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
 	s := &Service{}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	answer := func(root string, known func(string) (bool, error)) error {
 		_, err := s.KeepAnswer(t.Context(), root, "box", "session.start", map[string]any{"launcher": "pi", "session_id": "given-" + root}, json.RawMessage(`{"session":{"session_id":"shared"}}`), nil, known)
 		return err
@@ -135,7 +135,7 @@ func TestPiVisitorFailureContainment(t *testing.T) {
 			st := &flakyStore{testStore: &testStore{}}
 			h := storeHost{stopHost{testHost: &testHost{store: st.testStore}, stopped: &[]string{}}, st}
 			s := &Service{}
-			s.Bind(h)
+			s.Bind(h, WithWorkspaceHost(h))
 			if err := st.PutSetting(ctx, sessionsKey, map[string]*record{"dm": {
 				FullSession: true, MachineID: "box", SessionID: "given", State: stateAsked,
 			}}); err != nil {
@@ -176,7 +176,7 @@ func TestPiVisitorFailureContainment(t *testing.T) {
 			}
 			st.unsaved = false
 			after := &Service{}
-			after.Bind(h)
+			after.Bind(h, WithWorkspaceHost(h))
 			if s.HasFullSession(ctx, "actual") || after.HasFullSession(ctx, "actual") || !after.HasFullSession(ctx, "given") {
 				t.Fatal("failed launch retained the DM reply target")
 			}

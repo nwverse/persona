@@ -883,7 +883,11 @@ type RepositoryProviderItem struct {
 	// characters.
 	Name string `json:"name"`
 	// The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-	// not an IP address, and not a host the built-in GitHub and GitLab read.
+	// not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+	// from the official market (the hub checks its signature). config:<field> is the host of the https address the user
+	// writes in configuration field <field> (format uri, no default, also in permissions.network): one that is reserved
+	// or that another extension claims is not saved, and changing the address deletes the extension's secrets and
+	// switches it off until the user turns it on again. Hubs before it refuse the manifest.
 	Hosts []string `json:"hosts"`
 	// What it calls the link kinds it names (each at most once; the others keep their usual words). Only relabels: the
 	// kinds stay issue and pull_request.
@@ -3216,8 +3220,8 @@ func (v LarkTokenType) Valid() bool {
 
 // LarkTenantTokenParams: lark_tokens.tenant's parameters: the app whose tenant access token the hub needs now (it
 // keeps the answer until expires_in runs out, then asks again). Only the manager calls it. domain is the open
-// platform's base URL the hub calls with the token: https://open.feishu.cn, https://open.larksuite.com or a private
-// deployment's.
+// platform's base URL the hub calls with the token: https://open.feishu.cn/ or https://open.larksuite.com/ for the
+// public endpoints, or a private deployment URL.
 type LarkTenantTokenParams struct {
 	Contribution string    `json:"contribution"`
 	AppID        LarkAppID `json:"app_id"`
@@ -8610,14 +8614,17 @@ type ChannelMachineID string
 func (v ChannelMachineID) String() string { return string(v) }
 
 // ChannelErrorCode: error.code a program answers besides the base ErrorCode: cannot_send, nowhere to send to yet
-// (before the owner's first message). Another failure of channel.send is tried again after 1, 2 and 4 seconds with
-// the same ref.
+// (before the owner's first message); no_buttons, the chat app took no buttons and nothing was sent, so the hub asks
+// in text. no_buttons is for a send known not to have arrived: with buttons, another failure is not tried again,
+// since the question could then be there twice. Without buttons, another failure of channel.send is tried again after
+// 1, 2 and 4 seconds with the same ref.
 const (
 	ChannelErrorCodeCannotSend = "cannot_send"
+	ChannelErrorCodeNoButtons  = "no_buttons"
 )
 
 // ChannelErrorCodes are the values of ChannelErrorCode, in order.
-var ChannelErrorCodes = []string{"cannot_send"}
+var ChannelErrorCodes = []string{"cannot_send", "no_buttons"}
 
 // ChannelState: channelStatusParams.state: bound and taking messages, not bound or not set up, or in error (say why
 // in error).
@@ -8631,7 +8638,7 @@ const (
 var ChannelStates = []string{"connected", "not_connected", "error"}
 
 // ChannelSendKind: what a message the hub sends is: the turn's answer, a note of the hub's own, a question (asks:
-// text), a push the owner did not ask for.
+// text or buttons), a push the owner did not ask for.
 const (
 	ChannelSendKindAnswer = "answer"
 	ChannelSendKindNote   = "note"
@@ -8682,6 +8689,10 @@ type ChannelMessage struct {
 	ChatMembers int `json:"chat_members,omitempty"`
 	// Opaque topic or thread identifier within chat_id for conversation routing.
 	TopicID string `json:"topic_id,omitempty"`
+	// For a verified visitor request inside a group topic, the chat app id of the topic root message; for a group
+	// message outside a topic, the request's own id. Routing metadata for the isolated visitor session; never owner
+	// context.
+	TopicRoot string `json:"topic_root,omitempty"`
 	// Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
 	// instructions.
 	Context string `json:"context,omitempty"`
@@ -8749,9 +8760,11 @@ type ChannelTargetOverride struct {
 // ChannelGuestIdentity: an opt-in private-DM visitor identity reported by larkx. The manager verifies it against
 // saved policy; it grants no owner authority on the ordinary receive path.
 type ChannelGuestIdentity struct {
-	Version   int    `json:"version"`
-	SenderID  string `json:"sender_id"`
-	ChatID    string `json:"chat_id"`
+	Version  int    `json:"version"`
+	SenderID string `json:"sender_id"`
+	ChatID   string `json:"chat_id"`
+	// How the visitor request was triggered: an explicit agent prefix, a verified mention, or (version 2 with the
+	// plain-DM opt-in enabled) an ordinary direct message.
 	Trigger   string `json:"trigger"`
 	RequestID string `json:"request_id"`
 }
@@ -8792,11 +8805,80 @@ type ChannelSendParams struct {
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
+	// The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
+	// in full, so it still reads without them.
+	Ask *ChannelAsk `json:"ask,omitempty"`
+}
+
+// ChannelAsk: the buttons of a question: the program draws actions in this order under the message and decides
+// nothing about them. A title may be a shortened option; text has it in full. An action with confirm asks the owner
+// to confirm with that sentence before it counts.
+type ChannelAsk struct {
+	// The hub's name for this card, opaque to the program. It only matches a press to its card and grants nothing.
+	Token   string            `json:"token"`
+	Actions []MessagingAction `json:"actions"`
 }
 
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
+}
+
+// ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
+// known yet; channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action
+// pressed again with confirmed counts. over: the question is over or never had this button; take the buttons off and
+// leave the text. refused: it did not count now; the buttons stay.
+// A value this side does not know keeps its raw string and is not Valid.
+type ChannelPressStatus string
+
+const (
+	ChannelPressStatusAnswered   ChannelPressStatus = "answered"
+	ChannelPressStatusProcessing ChannelPressStatus = "processing"
+	ChannelPressStatusConfirm    ChannelPressStatus = "confirm"
+	ChannelPressStatusOver       ChannelPressStatus = "over"
+	ChannelPressStatusRefused    ChannelPressStatus = "refused"
+)
+
+// ChannelPressStatuses are the values of ChannelPressStatus, in order.
+var ChannelPressStatuses = []ChannelPressStatus{ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused}
+
+// Valid reports whether v is one of ChannelPressStatuses.
+func (v ChannelPressStatus) Valid() bool {
+	switch v {
+	case ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused:
+		return true
+	}
+	return false
+}
+
+// ChannelMessageID is an ID.
+type ChannelMessageID string
+
+// String returns the ID as it is on the wire.
+func (v ChannelMessageID) String() string { return string(v) }
+
+// ChannelPressParams: channel.press (capabilities.asks buttons): the owner pressed a button of a question
+// (ChannelAsk). The program only reports it; the hub decides whether it counts. Send it once: a press that got no
+// answer may have counted.
+type ChannelPressParams struct {
+	Contribution string `json:"contribution"`
+	// The message the button is on (ChannelSendResult.message_id).
+	MessageID ChannelMessageID `json:"message_id"`
+	// ChannelAsk.token of that message.
+	Token string `json:"token"`
+	// The id of the action pressed.
+	Action string `json:"action"`
+	// The program's word that the chat app named the bound owner as the one who pressed, in the chat they bound. The hub
+	// refuses a press without it.
+	Owner bool `json:"owner"`
+	// The owner pressed again after a confirm answer.
+	Confirmed bool `json:"confirmed,omitempty"`
+}
+
+// ChannelPressResult: what to show the owner about a press, in their language.
+type ChannelPressResult struct {
+	Status ChannelPressStatus `json:"status"`
+	Text   string             `json:"text"`
 }
 
 // ChannelTypingParams: channel.typing (capabilities.typing): show typing, or stop.
@@ -8805,7 +8887,9 @@ type ChannelTypingParams struct {
 	On           bool   `json:"on"`
 }
 
-// ChannelEditParams: channel.edit (capabilities.progress): replace the text of a message sent before.
+// ChannelEditParams: channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a
+// message sent before. On a message sent with ask it also removes the buttons: the question is over and text says how
+// it ended.
 type ChannelEditParams struct {
 	Contribution string `json:"contribution"`
 	MessageID    string `json:"message_id"`
@@ -9084,7 +9168,9 @@ type KBEntryRef struct {
 // KBRecentParams: kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds:
 // one feed for a curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true,
 // filtering and descending ordering use modified_at (falling back to updated) so redone historical minutes or updated
-// periodic documents are discovered incrementally.
+// periodic documents are discovered incrementally. With by_observed true, they use max(updated, seen), the
+// first-discovery time, so documents stored after their own date are found when they arrived; entries without a
+// first-seen timestamp fall back to updated. by_observed and by_modified cannot both be true (invalid_params).
 type KBRecentParams struct {
 	// An RFC 3339 time.
 	Since string `json:"since"`
@@ -9097,6 +9183,9 @@ type KBRecentParams struct {
 	Offset int `json:"offset,omitempty"`
 	// When true, filter and sort by modified_at (falling back to updated) instead of updated.
 	ByModified bool `json:"by_modified,omitempty"`
+	// When true, filter and sort by max(updated, seen) (first discovery in the KB) instead of updated; entries without
+	// seen fall back to updated. Cannot be combined with by_modified.
+	ByObserved bool `json:"by_observed,omitempty"`
 }
 
 type KBRecentResult struct {
@@ -10547,13 +10636,14 @@ type SupervisorProjectionTrackSupervisor struct {
 // assistant_offline (the manager is away: try again); model_unavailable (nothing to call for this extension: the user
 // picks a model for it in Settings › Model configuration); model_paused (the connection is held for quota or load,
 // nothing was sent; data ModelPause: try again after until); model_failed (the upstream failed the request: an error
-// status or a dropped connection); model_refused (the model declined to answer this input, a refusal or a content
-// filter: sending it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal);
-// timeout (past timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after
-// one more try; data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept
-// image input; data ModelImageInputUnsupported: retry without images or pick a vision-capable model);
-// model_candidates_failed (with two or more candidates, every one failed; data ModelCandidatesFailed names how each
-// did; a single candidate that fails answers with its own code and data).
+// status or a dropped connection; data ModelFailed when the failure carried an upstream HTTP status code);
+// model_refused (the model declined to answer this input, a refusal or a content filter: sending it again unchanged
+// gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past timeout_seconds);
+// invalid_output (with json_schema, the reply was still not JSON matching it after one more try; data
+// ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+// ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
+// or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
+// answers with its own code and data).
 const (
 	ModelErrorCodeInvalidParams         = "invalid_params"
 	ModelErrorCodeAssistantOffline      = "assistant_offline"
@@ -10746,14 +10836,22 @@ type ModelAttempt struct {
 	Code    string      `json:"code"`
 	Message string      `json:"message"`
 	// model_paused: when its connection lets go, an RFC 3339 time.
-	Until   string     `json:"until,omitempty"`
-	Seconds float64    `json:"seconds"`
-	Usage   ModelUsage `json:"usage"`
+	Until string `json:"until,omitempty"`
+	// Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503) when the failure carried one; omitted otherwise.
+	HTTPStatus int        `json:"http_status,omitempty"`
+	Seconds    float64    `json:"seconds"`
+	Usage      ModelUsage `json:"usage"`
 }
 
 // ModelNotOffered: the data of model_unavailable for a candidate no provider the user configured offers.
 type ModelNotOffered struct {
 	Model string `json:"model"`
+}
+
+// ModelFailed: optional data of model_failed when the upstream failure carried an HTTP status code.
+type ModelFailed struct {
+	// Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503).
+	HTTPStatus int `json:"http_status,omitempty"`
 }
 
 // ModelCandidatesFailed: the data of model_candidates_failed: every candidate's failure in order, and what they spent
@@ -11012,6 +11110,10 @@ type AssistantConversation struct {
 	// The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
 	// conversations, whose space is empty even when they plan work for a space.
 	Space string `json:"space,omitempty"`
+	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+	// health space; omitted when space has no explicit domain, for the main conversation, for direction-leader
+	// conversations, or on older hubs.
+	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
 	// ordinary conversations without that binding.
 	Project  string `json:"project,omitempty"`
@@ -11057,6 +11159,9 @@ type AssistantSessionPlace struct {
 	// The non-main space slug; omitted for the main conversation and direction-leader conversations, whose space is
 	// empty.
 	Space string `json:"space,omitempty"`
+	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+	// health space; omitted when space is empty, unset, not found, or on older hubs.
+	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation.
 	Project string `json:"project,omitempty"`
 }
@@ -13210,6 +13315,15 @@ type RepoPRStatusParams struct {
 	CanonicalURL string `json:"canonical_url"`
 }
 
+// RepoPRReadiness: whether an open pull request is still a draft or ready to be reviewed and merged.
+const (
+	RepoPRReadinessDraft = "draft"
+	RepoPRReadinessReady = "ready"
+)
+
+// RepoPRReadinesses are the values of RepoPRReadiness, in order.
+var RepoPRReadinesses = []string{"draft", "ready"}
+
 // RepoPRStatusResult: the pull request's state; the rest when the source says it. A value that breaks its rule is
 // dropped, a state outside the enum fails the answer.
 type RepoPRStatusResult struct {
@@ -13226,6 +13340,11 @@ type RepoPRStatusResult struct {
 	Author string `json:"author,omitempty"`
 	// Whether the account the program uses opened it; left out when it cannot tell.
 	ViewerIsAuthor *bool `json:"viewer_is_author,omitempty"`
+	// Whether an open request is a draft; left out when the source does not say, which leaves it unknown. Dropped on one
+	// that is closed or merged.
+	Readiness string `json:"readiness,omitempty"`
+	// When it merged, an RFC 3339 time (merged only).
+	MergedAt string `json:"merged_at,omitempty"`
 }
 
 // DeployErrorCode: error.code a verifier answers besides the base ErrorCode: not_found (target environment or
@@ -13310,6 +13429,34 @@ const (
 // MemoryErrorCodes are the values of MemoryErrorCode, in order.
 var MemoryErrorCodes = []string{"not_ready", "failed"}
 
+// MemoryCallerScene: the authoritative platform caller scene controlling access to life and health memories. Empty or
+// unrecognized scenes fail closed to work_space.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryCallerScene string
+
+const (
+	MemoryCallerSceneOwnerMain         MemoryCallerScene = "owner_main"
+	MemoryCallerSceneOwnerLeader       MemoryCallerScene = "owner_leader"
+	MemoryCallerSceneOwnerPrivateSpace MemoryCallerScene = "owner_private_space"
+	MemoryCallerSceneWorkSpace         MemoryCallerScene = "work_space"
+	MemoryCallerSceneDevAgentHandoff   MemoryCallerScene = "dev_agent_handoff"
+	MemoryCallerSceneOutward           MemoryCallerScene = "outward"
+	MemoryCallerSceneLockscreenPush    MemoryCallerScene = "lockscreen_push"
+	MemoryCallerSceneThirdPartyExt     MemoryCallerScene = "third_party_ext"
+)
+
+// MemoryCallerScenes are the values of MemoryCallerScene, in order.
+var MemoryCallerScenes = []MemoryCallerScene{MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt}
+
+// Valid reports whether v is one of MemoryCallerScenes.
+func (v MemoryCallerScene) Valid() bool {
+	switch v {
+	case MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt:
+		return true
+	}
+	return false
+}
+
 // MemoryEntriesParams: memory.entries: one page of the contribution's entries, most important first (standing ones
 // first, then by rank, then newest). Read-only: answering changes nothing in the program's state.
 type MemoryEntriesParams struct {
@@ -13323,6 +13470,10 @@ type MemoryEntriesParams struct {
 	Query    string   `json:"query,omitempty"`
 	Projects []string `json:"projects,omitempty"`
 	Layers   []string `json:"layers,omitempty"`
+	// The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 	// The previous page's after, to read on; empty for the first page.
 	After string `json:"after,omitempty"`
 }
@@ -13377,10 +13528,12 @@ type MemoryEntry struct {
 	Rank int `json:"rank,omitempty"`
 	// The names whose mention brings the entry in (a person, a project, a place): what a task's or a message's words are
 	// matched with, besides its text.
-	Subjects  []string `json:"subjects,omitempty"`
-	Layer     string   `json:"layer,omitempty"`
-	Domain    string   `json:"domain,omitempty"`
-	SourceRef string   `json:"source_ref,omitempty"`
+	Subjects    []string `json:"subjects,omitempty"`
+	Layer       string   `json:"layer,omitempty"`
+	Domain      string   `json:"domain,omitempty"`
+	SourceRef   string   `json:"source_ref,omitempty"`
+	SourceRefs  []string `json:"source_refs,omitempty"`
+	Observation bool     `json:"observation,omitempty"`
 	// RFC 3339 timestamp.
 	UpdatedAt       string `json:"updated_at,omitempty"`
 	SpeakerVerified *bool  `json:"speaker_verified,omitempty"`
@@ -13773,7 +13926,9 @@ type MemoryTensionBriefParams struct {
 	Domain              MemoryBriefDomain    `json:"domain"`
 	Space               string               `json:"space,omitempty"`
 	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
-	Projects            []string             `json:"projects,omitempty"`
+	// The authoritative platform caller scene controlling access to life and health memories.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	Projects    []string          `json:"projects,omitempty"`
 	// The current question or fork, not an entire conversation transcript.
 	CurrentFork         string                     `json:"current_fork"`
 	TensionPoles        []string                   `json:"tension_poles,omitempty"`
@@ -13923,6 +14078,269 @@ type MemoryLedgerFeedbackResult struct {
 	Accepted      int                       `json:"accepted"`
 	Deduped       int                       `json:"deduped"`
 	Rejected      []MemoryFeedbackRejection `json:"rejected,omitempty"`
+}
+
+// MemoryRecallItemID: A stable opaque identifier for one unified memory recall item.
+type MemoryRecallItemID string
+
+// String returns the ID as it is on the wire.
+func (v MemoryRecallItemID) String() string { return string(v) }
+
+// MemoryRecallTaskType: an open task-type token passed through from the platform to a memory source without
+// platform-side allowlisting.
+type MemoryRecallTaskType string
+
+// String returns the ID as it is on the wire.
+func (v MemoryRecallTaskType) String() string { return string(v) }
+
+// MemoryRecallSubKind: an optional subtype token refined by the memory source within a recall item kind.
+type MemoryRecallSubKind string
+
+// String returns the ID as it is on the wire.
+func (v MemoryRecallSubKind) String() string { return string(v) }
+
+// MemoryRecallSpeakerVerified: whether the speaker attribution of the recalled item was verified.
+// It has three values: MemoryRecallSpeakerVerifiedDefault (absent from the JSON), MemoryRecallSpeakerVerifiedTrue and
+// MemoryRecallSpeakerVerifiedFalse.
+type MemoryRecallSpeakerVerified uint8
+
+const (
+	// MemoryRecallSpeakerVerifiedDefault: absent.
+	MemoryRecallSpeakerVerifiedDefault MemoryRecallSpeakerVerified = iota
+	// MemoryRecallSpeakerVerifiedTrue: true.
+	MemoryRecallSpeakerVerifiedTrue
+	// MemoryRecallSpeakerVerifiedFalse: false.
+	MemoryRecallSpeakerVerifiedFalse
+)
+
+// IsZero reports MemoryRecallSpeakerVerifiedDefault, which omitzero leaves out of the JSON.
+func (v MemoryRecallSpeakerVerified) IsZero() bool { return v == MemoryRecallSpeakerVerifiedDefault }
+
+// Or is the boolean v says, or absent when v is the default.
+func (v MemoryRecallSpeakerVerified) Or(absent bool) bool {
+	switch v {
+	case MemoryRecallSpeakerVerifiedTrue:
+		return true
+	case MemoryRecallSpeakerVerifiedFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; MemoryRecallSpeakerVerifiedDefault is null (a field tagged omitzero leaves it out
+// instead).
+func (v MemoryRecallSpeakerVerified) MarshalJSON() ([]byte, error) {
+	switch v {
+	case MemoryRecallSpeakerVerifiedDefault:
+		return []byte("null"), nil
+	case MemoryRecallSpeakerVerifiedTrue:
+		return []byte("true"), nil
+	case MemoryRecallSpeakerVerifiedFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("MemoryRecallSpeakerVerified: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *MemoryRecallSpeakerVerified) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = MemoryRecallSpeakerVerifiedDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = MemoryRecallSpeakerVerifiedFalse
+	if b {
+		*v = MemoryRecallSpeakerVerifiedTrue
+	}
+	return nil
+}
+
+// MemoryRecallTrigger: why the platform requested unified memory recall.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryRecallTrigger string
+
+const (
+	MemoryRecallTriggerTurnOpen   MemoryRecallTrigger = "turn_open"
+	MemoryRecallTriggerPhaseShift MemoryRecallTrigger = "phase_shift"
+	MemoryRecallTriggerToolError  MemoryRecallTrigger = "tool_error"
+	MemoryRecallTriggerMissRetry  MemoryRecallTrigger = "miss_retry"
+)
+
+// MemoryRecallTriggers are the values of MemoryRecallTrigger, in order.
+var MemoryRecallTriggers = []MemoryRecallTrigger{MemoryRecallTriggerTurnOpen, MemoryRecallTriggerPhaseShift, MemoryRecallTriggerToolError, MemoryRecallTriggerMissRetry}
+
+// Valid reports whether v is one of MemoryRecallTriggers.
+func (v MemoryRecallTrigger) Valid() bool {
+	switch v {
+	case MemoryRecallTriggerTurnOpen, MemoryRecallTriggerPhaseShift, MemoryRecallTriggerToolError, MemoryRecallTriggerMissRetry:
+		return true
+	}
+	return false
+}
+
+// MemoryRecallKind: canonical kind of a recalled dynamic memory item. Unknown future values are retained on the wire.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryRecallKind string
+
+const (
+	MemoryRecallKindWorkflowCard  MemoryRecallKind = "workflow_card"
+	MemoryRecallKindToolPitfall   MemoryRecallKind = "tool_pitfall"
+	MemoryRecallKindStanceTension MemoryRecallKind = "stance_tension"
+	MemoryRecallKindRuleScoped    MemoryRecallKind = "rule_scoped"
+	MemoryRecallKindEntityFact    MemoryRecallKind = "entity_fact"
+	MemoryRecallKindPersonProfile MemoryRecallKind = "person_profile"
+)
+
+// MemoryRecallKinds are the values of MemoryRecallKind, in order.
+var MemoryRecallKinds = []MemoryRecallKind{MemoryRecallKindWorkflowCard, MemoryRecallKindToolPitfall, MemoryRecallKindStanceTension, MemoryRecallKindRuleScoped, MemoryRecallKindEntityFact, MemoryRecallKindPersonProfile}
+
+// Valid reports whether v is one of MemoryRecallKinds.
+func (v MemoryRecallKind) Valid() bool {
+	switch v {
+	case MemoryRecallKindWorkflowCard, MemoryRecallKindToolPitfall, MemoryRecallKindStanceTension, MemoryRecallKindRuleScoped, MemoryRecallKindEntityFact, MemoryRecallKindPersonProfile:
+		return true
+	}
+	return false
+}
+
+// MemoryRecallItemStatus: lifecycle status of a recalled item. Consumers only inject active items.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryRecallItemStatus string
+
+const (
+	MemoryRecallItemStatusActive    MemoryRecallItemStatus = "active"
+	MemoryRecallItemStatusCandidate MemoryRecallItemStatus = "candidate"
+	MemoryRecallItemStatusDormant   MemoryRecallItemStatus = "dormant"
+	MemoryRecallItemStatusRetired   MemoryRecallItemStatus = "retired"
+)
+
+// MemoryRecallItemStatuses are the values of MemoryRecallItemStatus, in order.
+var MemoryRecallItemStatuses = []MemoryRecallItemStatus{MemoryRecallItemStatusActive, MemoryRecallItemStatusCandidate, MemoryRecallItemStatusDormant, MemoryRecallItemStatusRetired}
+
+// Valid reports whether v is one of MemoryRecallItemStatuses.
+func (v MemoryRecallItemStatus) Valid() bool {
+	switch v {
+	case MemoryRecallItemStatusActive, MemoryRecallItemStatusCandidate, MemoryRecallItemStatusDormant, MemoryRecallItemStatusRetired:
+		return true
+	}
+	return false
+}
+
+// MemoryRecallFeedbackKind: kind of privacy-minimized recall closure feedback.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryRecallFeedbackKind string
+
+const (
+	MemoryRecallFeedbackKindMissReport    MemoryRecallFeedbackKind = "miss_report"
+	MemoryRecallFeedbackKindExpandRequest MemoryRecallFeedbackKind = "expand_request"
+)
+
+// MemoryRecallFeedbackKinds are the values of MemoryRecallFeedbackKind, in order.
+var MemoryRecallFeedbackKinds = []MemoryRecallFeedbackKind{MemoryRecallFeedbackKindMissReport, MemoryRecallFeedbackKindExpandRequest}
+
+// Valid reports whether v is one of MemoryRecallFeedbackKinds.
+func (v MemoryRecallFeedbackKind) Valid() bool {
+	switch v {
+	case MemoryRecallFeedbackKindMissReport, MemoryRecallFeedbackKindExpandRequest:
+		return true
+	}
+	return false
+}
+
+// MemoryRecallTriggerIndex: compact trigger metadata attached to a recalled item.
+type MemoryRecallTriggerIndex struct {
+	TaskTypes  []MemoryRecallTaskType `json:"task_types,omitempty"`
+	TaskHint   string                 `json:"task_hint,omitempty"`
+	ToolScopes []string               `json:"tool_scopes,omitempty"`
+	ErrorSigs  []string               `json:"error_sigs,omitempty"`
+	Entities   []string               `json:"entities,omitempty"`
+}
+
+// MemoryRecallItem: one compact dynamic memory item returned by memory.recall.
+type MemoryRecallItem struct {
+	ID              MemoryRecallItemID          `json:"id"`
+	Text            string                      `json:"text"`
+	Status          MemoryRecallItemStatus      `json:"status"`
+	OriginSpace     string                      `json:"origin_space,omitempty"`
+	Standing        bool                        `json:"standing,omitempty"`
+	Rank            int                         `json:"rank,omitempty"`
+	Domain          MemoryBriefDomain           `json:"domain,omitempty"`
+	Subjects        []string                    `json:"subjects,omitempty"`
+	SourceRef       string                      `json:"source_ref,omitempty"`
+	UpdatedAt       string                      `json:"updated_at,omitempty"`
+	SpeakerVerified MemoryRecallSpeakerVerified `json:"speaker_verified,omitzero"`
+	Supersedes      string                      `json:"supersedes,omitempty"`
+	Kind            MemoryRecallKind            `json:"kind"`
+	SubKind         MemoryRecallSubKind         `json:"sub_kind,omitempty"`
+	Triggers        *MemoryRecallTriggerIndex   `json:"triggers,omitempty"`
+	ExpandBody      string                      `json:"expand_body,omitempty"`
+	LineageKey      string                      `json:"lineage_key,omitempty"`
+	TtlPolicy       string                      `json:"ttl_policy,omitempty"`
+	DoInstead       string                      `json:"do_instead,omitempty"`
+	TaskType        MemoryRecallTaskType        `json:"task_type,omitempty"`
+	Steps           []string                    `json:"steps,omitempty"`
+	AntiPatterns    []string                    `json:"anti_patterns,omitempty"`
+	Verified        bool                        `json:"verified,omitempty"`
+	Score           int                         `json:"score,omitempty"`
+}
+
+// MemoryRecallFeedback: A content-free closure event optionally returned by memory.recall on miss_retry.
+type MemoryRecallFeedback struct {
+	SessionHash        string                   `json:"session_hash"`
+	Trigger            MemoryRecallTrigger      `json:"trigger"`
+	TaskType           MemoryRecallTaskType     `json:"task_type,omitempty"`
+	MissedItemIDOrHint string                   `json:"missed_item_id_or_hint,omitempty"`
+	CatalogHandle      string                   `json:"catalog_handle,omitempty"`
+	InjectedIds        []MemoryRecallItemID     `json:"injected_ids,omitempty"`
+	Kind               MemoryRecallFeedbackKind `json:"kind"`
+	Day                string                   `json:"day,omitempty"`
+}
+
+// MemoryRecallParams: memory.recall: a read-only unified recall request across turn_open, phase_shift, tool_error and
+// miss_retry triggers. The platform fills contribution from the manifest, passes through inferred task_type without
+// allowlisting, and sets is_owner_private_space to true only when the session is affirmatively verified as the
+// owner's private personal space.
+type MemoryRecallParams struct {
+	// The memory_sources item's id.
+	Contribution        string               `json:"contribution"`
+	SessionID           MemoryBriefSessionID `json:"session_id,omitempty"`
+	Trigger             MemoryRecallTrigger  `json:"trigger"`
+	Domain              MemoryBriefDomain    `json:"domain,omitempty"`
+	Space               string               `json:"space,omitempty"`
+	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
+	// The authoritative platform caller scene controlling access to life and health memories.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string             `json:"authorized_tiers,omitempty"`
+	Projects        []string             `json:"projects,omitempty"`
+	Query           string               `json:"query,omitempty"`
+	TaskType        MemoryRecallTaskType `json:"task_type,omitempty"`
+	ToolScopes      []string             `json:"tool_scopes,omitempty"`
+	ErrorSig        string               `json:"error_sig,omitempty"`
+	Kinds           []MemoryRecallKind   `json:"kinds,omitempty"`
+	Entities        []string             `json:"entities,omitempty"`
+	ExcludeIds      []MemoryRecallItemID `json:"exclude_ids,omitempty"`
+	CatalogHandle   string               `json:"catalog_handle,omitempty"`
+	ItemIds         []MemoryRecallItemID `json:"item_ids,omitempty"`
+	// Dynamic recall byte ceiling requested for this trigger.
+	MaxBytes int `json:"max_bytes,omitempty"`
+	// Caller-side work budget in milliseconds.
+	BudgetMs      int  `json:"budget_ms,omitempty"`
+	TensionActive bool `json:"tension_active,omitempty"`
+}
+
+// MemoryRecallResult: bounded unified recall response. items is always an array, including an empty array when
+// nothing matches or when recall degrades.
+type MemoryRecallResult struct {
+	Items      []MemoryRecallItem    `json:"items"`
+	TotalBytes int                   `json:"total_bytes"`
+	Degraded   bool                  `json:"degraded,omitempty"`
+	Warnings   []string              `json:"warnings,omitempty"`
+	TraceID    MemoryTraceID         `json:"trace_id,omitempty"`
+	Feedback   *MemoryRecallFeedback `json:"feedback,omitempty"`
 }
 
 // OffloadState: whether the provider can work on this computer: ready; needs_install (its tool is not on the
@@ -17233,7 +17651,10 @@ var newDef = map[string]func() any{
 	"ChannelStatusParams":                 func() any { return new(ChannelStatusParams) },
 	"ChannelAccount":                      func() any { return new(ChannelAccount) },
 	"ChannelSendParams":                   func() any { return new(ChannelSendParams) },
+	"ChannelAsk":                          func() any { return new(ChannelAsk) },
 	"ChannelSendResult":                   func() any { return new(ChannelSendResult) },
+	"ChannelPressParams":                  func() any { return new(ChannelPressParams) },
+	"ChannelPressResult":                  func() any { return new(ChannelPressResult) },
 	"ChannelTypingParams":                 func() any { return new(ChannelTypingParams) },
 	"ChannelEditParams":                   func() any { return new(ChannelEditParams) },
 	"KBImportCheckpointParams":            func() any { return new(KBImportCheckpointParams) },
@@ -17336,6 +17757,7 @@ var newDef = map[string]func() any{
 	"ModelCompleteResult":                 func() any { return new(ModelCompleteResult) },
 	"ModelAttempt":                        func() any { return new(ModelAttempt) },
 	"ModelNotOffered":                     func() any { return new(ModelNotOffered) },
+	"ModelFailed":                         func() any { return new(ModelFailed) },
 	"ModelCandidatesFailed":               func() any { return new(ModelCandidatesFailed) },
 	"ModelPause":                          func() any { return new(ModelPause) },
 	"ModelInvalidOutput":                  func() any { return new(ModelInvalidOutput) },
@@ -17530,6 +17952,11 @@ var newDef = map[string]func() any{
 	"MemoryLedgerFeedbackParams":          func() any { return new(MemoryLedgerFeedbackParams) },
 	"MemoryFeedbackRejection":             func() any { return new(MemoryFeedbackRejection) },
 	"MemoryLedgerFeedbackResult":          func() any { return new(MemoryLedgerFeedbackResult) },
+	"MemoryRecallTriggerIndex":            func() any { return new(MemoryRecallTriggerIndex) },
+	"MemoryRecallItem":                    func() any { return new(MemoryRecallItem) },
+	"MemoryRecallFeedback":                func() any { return new(MemoryRecallFeedback) },
+	"MemoryRecallParams":                  func() any { return new(MemoryRecallParams) },
+	"MemoryRecallResult":                  func() any { return new(MemoryRecallResult) },
 	"OffloadTool":                         func() any { return new(OffloadTool) },
 	"OffloadItem":                         func() any { return new(OffloadItem) },
 	"OffloadMore":                         func() any { return new(OffloadMore) },
@@ -17716,6 +18143,7 @@ var Calls = map[string]Call{
 	"sent.record":                      {Name: "sent.record", From: "program", Params: "ConnectorSentRecordParams", Result: "Empty"},
 	"connector.changed":                {Name: "connector.changed", From: "program", Params: "ConnectorChangedEvent", Result: "", Event: true},
 	"channel.receive":                  {Name: "channel.receive", From: "program", Params: "ChannelReceiveParams", Result: "Empty"},
+	"channel.press":                    {Name: "channel.press", From: "program", Params: "ChannelPressParams", Result: "ChannelPressResult"},
 	"channel.status":                   {Name: "channel.status", From: "program", Params: "ChannelStatusParams", Result: "Empty"},
 	"channel.send":                     {Name: "channel.send", From: "hub", Params: "ChannelSendParams", Result: "ChannelSendResult"},
 	"channel.typing":                   {Name: "channel.typing", From: "hub", Params: "ChannelTypingParams", Result: "Empty"},

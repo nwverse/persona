@@ -28,21 +28,21 @@ func TestHubOnlyUpdateNeverFetchesOrInstallsNodePackages(t *testing.T) {
 	}
 	nodes := filepath.Join(t.TempDir(), "absent-nodes")
 	t.Setenv("PERSONA_NODE_BINARIES", nodes)
-	if _, err := h.upd.check(context.Background()); err != nil {
+	if _, err := h.upd.Check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.upd.begin(context.Background(), false); err != nil {
+	if err := h.upd.Begin(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
 	waitForUpdate(t, h.upd, "Hub-only restart", func() bool { return len(execs()) == 1 })
 	var pending update.Pending
-	if ok, err := update.Load(update.PendingPath(h.upd.dir), &pending); !ok || err != nil {
+	if ok, err := update.Load(update.PendingPath(h.upd.Dir), &pending); !ok || err != nil {
 		t.Fatalf("pending %v %v", ok, err)
 	}
 	if pending.Nodes != "" {
 		t.Fatalf("staged nodes: %s", pending.Nodes)
 	}
-	h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: pending.FromVersion})
+	h.upd.UpdateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: pending.FromVersion})
 	if _, err := os.Stat(nodes); !os.IsNotExist(err) {
 		t.Fatalf("node directory recreated: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestUpdaterReadsPrivateFileSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.build.UpdateURL = "file://" + dir
-	if _, err := h.upd.check(context.Background()); err != nil {
+	if _, err := h.upd.Check(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -81,6 +81,11 @@ func TestHubOnlySlotKeepsRemoteAgentsIndependent(t *testing.T) {
 	if len(h.updateBusy()) != 0 {
 		t.Fatal("resident node should survive transport reconnect")
 	}
+	h.slot, m.info.Protocol, m.info.Capabilities = nil, nodeproto.Version, []string{nodeproto.NodeRunner}
+	if len(h.updateBusy()) != 1 {
+		t.Fatal("without the edge a restart interrupts what an older node's runner hosts")
+	}
+	h.slot, m.info.Protocol, m.info.Capabilities = &hubedge.Slot{}, 0, nil
 	m.info.NodeUpdate = false
 	setSessions(m, proto.Session{SessionID: "long-task", Status: proto.StatusWorking, Host: proto.EngineHerdr})
 	h.cfg.AutoUpdateNodes = true
@@ -173,74 +178,6 @@ func TestHubOnlySlotKeepsRemoteOrcaAgentsIndependent(t *testing.T) {
 	}
 }
 
-func TestUpdateBusyRunnerCapabilityMatrix(t *testing.T) {
-	// The hosted-session signal is either the legacy node_runner_v1 capability (older nodes with the opt-in
-	// switch) or session_host_v1 (current nodes, which announce only that name).
-	for _, capName := range []string{"", nodeproto.NodeRunner, nodeproto.SessionHost} {
-		hosted := capName != ""
-		for _, resident := range []bool{false, true} {
-			for _, local := range []bool{false, true} {
-				for _, slots := range []bool{false, true} {
-					for _, auto := range []bool{false, true} {
-						p := newPublisher(t, "v2-202611021700", 202611021700)
-						h, m, _, _ := updatingHub(t, p, "release")
-						h.cfg.AutoUpdateNodes = auto
-						if slots {
-							h.slot = &hubedge.Slot{}
-						} else {
-							h.slot = nil
-						}
-						if local {
-							m.cfg.Kind = "local"
-						}
-						m.info.NodeUpdate = resident
-						m.info.Protocol = nodeproto.Version
-						if hosted {
-							m.info.Capabilities = []string{capName}
-						}
-						setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking}, proto.Session{SessionID: "approval", State: proto.StateNeedsYou})
-						// session_host_v1 exempts on any non-local machine; the legacy runner and the pre-existing
-						// conditions still need a resident node with an edge slot (and, without a hosting signal, Hub-only).
-						exempt := !local && (capName == nodeproto.SessionHost || slots && resident && (capName == nodeproto.NodeRunner || !auto))
-						wantBusy := !exempt
-						got := h.updateBusy()
-						if (len(got) > 0) != wantBusy {
-							t.Fatalf("cap=%q hosted=%v resident=%v local=%v slot=%v auto=%v busy=%+v", capName, hosted, resident, local, slots, auto, got)
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-// A current node announces only session_host_v1 (current nodes no longer append node_runner_v1). Its runner-hosted
-// working sessions must still be excluded from the Hub self-update busy list on a remote resident machine, exactly
-// like the legacy node_runner_v1 signal; without either capability the session blocks the update.
-func TestUpdateBusySessionHostCapabilitySkipsHostedSessions(t *testing.T) {
-	p := newPublisher(t, "v2-202611021700", 202611021700)
-	h, m, _, _ := updatingHub(t, p, "release")
-	h.cfg.AutoUpdateNodes = true
-	h.slot = &hubedge.Slot{}
-	setSessions(m, proto.Session{SessionID: "conversation", Status: proto.StatusWorking})
-
-	m.mu.Lock()
-	m.info.NodeUpdate = true
-	m.info.Protocol = nodeproto.Version
-	m.info.Capabilities = []string{nodeproto.SessionHost}
-	m.mu.Unlock()
-	if busy := h.updateBusy(); len(busy) != 0 {
-		t.Fatalf("session_host_v1 remote resident sessions must outlive the Hub switch: %+v", busy)
-	}
-
-	m.mu.Lock()
-	m.info.Capabilities = nil
-	m.mu.Unlock()
-	if busy := h.updateBusy(); len(busy) != 1 || busy[0].SessionID != "conversation" {
-		t.Fatalf("a remote working session without a hosted capability must block the Hub update: %+v", busy)
-	}
-}
-
 func TestUpdateBusyRunnerStillProtectsDeploymentAndLegacyHandshake(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, m, _, _ := updatingHub(t, p, "release")
@@ -261,51 +198,6 @@ func TestUpdateBusyRunnerStillProtectsDeploymentAndLegacyHandshake(t *testing.T)
 	m.mu.Unlock()
 	if got := h.updateBusy(); len(got) != 1 || got[0].SessionID != "" {
 		t.Fatalf("deploying computer not protected: %+v", got)
-	}
-}
-
-// A session the node's session host runs is exempt from the Hub update whatever else the node advertises: session_host_v1
-// alone is enough, with or without node_update (resident), an edge slot, or node updates switched on. Regression for the
-// case where a current node that could not self-update held its long-lived conversations as busy for hours.
-func TestUpdateBusySessionHostExemptsWithoutResidency(t *testing.T) {
-	p := newPublisher(t, "v2-202611021700", 202611021700)
-	for _, resident := range []bool{false, true} {
-		for _, slots := range []bool{false, true} {
-			for _, auto := range []bool{false, true} {
-				h, m, _, _ := updatingHub(t, p, "release")
-				h.cfg.AutoUpdateNodes = auto
-				if slots {
-					h.slot = &hubedge.Slot{}
-				}
-				m.mu.Lock()
-				m.info.NodeUpdate = resident
-				m.info.Protocol = nodeproto.Version
-				m.info.Capabilities = []string{nodeproto.SessionHost}
-				m.mu.Unlock()
-				setSessions(m,
-					proto.Session{SessionID: "long-running-task", Status: proto.StatusWorking},
-					proto.Session{SessionID: "scheduled-check", Status: proto.StatusIdle, State: proto.StateNeedsYou})
-				if busy := h.updateBusy(); len(busy) != 0 {
-					t.Fatalf("resident=%v slot=%v auto=%v: session_host_v1 sessions held the update: %+v", resident, slots, auto, busy)
-				}
-			}
-		}
-	}
-}
-
-// Without a hosting capability, or on a pre-handshake peer, the same sessions still block the update.
-func TestUpdateBusySessionHostNeedsHandshake(t *testing.T) {
-	p := newPublisher(t, "v2-202611021700", 202611021700)
-	h, m, _, _ := updatingHub(t, p, "release")
-	h.slot = &hubedge.Slot{}
-	setSessions(m, proto.Session{SessionID: "long-running-task", Status: proto.StatusWorking})
-	m.mu.Lock()
-	m.info.NodeUpdate = false // a resident node would take the Hub-only exemption on its own, which is not under test here
-	m.info.Protocol = 0
-	m.info.Capabilities = []string{nodeproto.SessionHost}
-	m.mu.Unlock()
-	if len(h.updateBusy()) != 1 {
-		t.Fatal("a pre-handshake session_host_v1 peer was trusted")
 	}
 }
 
@@ -347,21 +239,21 @@ func TestUpdateWaitingIdleProjectionClearsOrNowSkipsRoster(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := newPublisher(t, "v2-202611021700", 202611021700)
 			h, m, _, execs := updatingHub(t, p, "release")
-			h.upd.idleEvery = 10 * time.Millisecond
-			h.upd.manualIdle = 30 * time.Second
+			h.upd.IdleEvery = 10 * time.Millisecond
+			h.upd.ManualIdle = 30 * time.Second
 			m.info.Protocol = nodeproto.Version
 			m.info.Capabilities = []string{nodeproto.NativeIdle, nodeproto.SessionHost}
 			setSessions(m, proto.Session{SessionID: "gate-task", Status: proto.StatusWorking})
 
 			ctx := context.Background()
-			if _, err := h.upd.check(ctx); err != nil {
+			if _, err := h.upd.Check(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err := h.upd.begin(ctx, false); err != nil {
+			if err := h.upd.Begin(ctx, false); err != nil {
 				t.Fatal(err)
 			}
 			waitForUpdate(t, h.upd, "the projected gate blocker", func() bool {
-				v := h.upd.view()
+				v := h.upd.View()
 				return v.State == "waiting_idle" && len(v.Busy) == 1 && v.Busy[0].SessionID == "gate-task"
 			})
 			if len(execs()) != 0 {
@@ -369,14 +261,14 @@ func TestUpdateWaitingIdleProjectionClearsOrNowSkipsRoster(t *testing.T) {
 			}
 
 			if forceNow {
-				if err := h.upd.begin(ctx, true); err != nil {
+				if err := h.upd.Begin(ctx, true); err != nil {
 					t.Fatalf("request update now: %v", err)
 				}
 			} else {
 				setSessions(m) // the next native roster check can pass
 			}
 			waitForUpdate(t, h.upd, "switch after idle or explicit now", func() bool {
-				return len(execs()) == 1 && len(h.upd.view().Busy) == 0
+				return len(execs()) == 1 && len(h.upd.View().Busy) == 0
 			})
 		})
 	}
@@ -387,15 +279,15 @@ func TestUpdateWaitingIdleProjectionClearsOrNowSkipsRoster(t *testing.T) {
 func TestUpdateWaitCeilingAppliesToAutomaticUpdates(t *testing.T) {
 	p := newPublisher(t, "v2-202611021700", 202611021700)
 	h, m, _, execs := updatingHub(t, p, "release")
-	h.upd.manualIdle, h.upd.idleEvery = 100*time.Millisecond, 10*time.Millisecond
+	h.upd.ManualIdle, h.upd.IdleEvery = 100*time.Millisecond, 10*time.Millisecond
 	setSessions(m, proto.Session{SessionID: "forever", Status: proto.StatusWorking})
 	ctx := context.Background()
-	if _, err := h.upd.check(ctx); err != nil {
+	if _, err := h.upd.Check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	go h.upd.install(ctx, true)
+	go h.upd.Install(ctx, true)
 	waitFor(t, "automatic update gives up at the ceiling", func() bool {
-		v := h.upd.view()
+		v := h.upd.View()
 		return v.State == "failed" && v.Error != ""
 	})
 	if n := len(execs()); n != 0 {

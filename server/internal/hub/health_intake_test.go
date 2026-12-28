@@ -216,7 +216,7 @@ func healthBroadcastRelayAndWidgetRevision(t *testing.T, typ string) {
 	h := newTestHub(t)
 	app := wsApp(t, h)
 	fleetBefore, _ := json.Marshal(h.live.snapshot())
-	signalsBefore := len(h.live.signal)
+	signalsBefore := len(h.live.Signal())
 	if !managerMessageTypes[typ] {
 		t.Fatal("intake is not a manager message")
 	}
@@ -231,22 +231,22 @@ func healthBroadcastRelayAndWidgetRevision(t *testing.T, typ string) {
 	case <-time.After(time.Second):
 		t.Fatal("open app did not receive intake invalidation")
 	}
-	if h.live.widgets.intake.Load() != 1 {
+	if h.live.IntakeRevision() != 1 {
 		t.Fatal("no widget revision for default manager intake")
 	}
 	fleetAfter, _ := json.Marshal(h.live.snapshot())
-	if string(fleetBefore) != string(fleetAfter) || len(h.live.signal) != signalsBefore {
+	if string(fleetBefore) != string(fleetAfter) || len(h.live.Signal()) != signalsBefore {
 		t.Fatal("intake changed fleet content or signalled a Live Activity update")
 	}
 	select {
-	case <-h.live.widgetChanges:
+	case <-h.live.WidgetChanges():
 	default:
 		t.Fatal("no widget-only wake signal")
 	}
 	if err := h.relayBroadcastFrom("m-0d0d0d", event); err != nil {
 		t.Fatal(err)
 	}
-	if h.live.widgets.intake.Load() != 1 {
+	if h.live.IntakeRevision() != 1 {
 		t.Fatal("another manager's message changed the default intake revision")
 	}
 	// Routing and hello features follow the user's selected default, which may differ
@@ -260,13 +260,13 @@ func healthBroadcastRelayAndWidgetRevision(t *testing.T, typ string) {
 	if err := h.relayBroadcastFrom("m-0d0d0d", event); err != nil {
 		t.Fatal(err)
 	}
-	if h.live.widgets.intake.Load() != 2 {
+	if h.live.IntakeRevision() != 2 {
 		t.Fatal("the selected default did not advance intake")
 	}
 	if err := h.relayBroadcastFrom(assistantwire.AssistantID, event); err != nil {
 		t.Fatal(err)
 	}
-	if h.live.widgets.intake.Load() != 2 {
+	if h.live.IntakeRevision() != 2 {
 		t.Fatal("the previous default still advances intake")
 	}
 }

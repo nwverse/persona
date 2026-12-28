@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,8 +43,14 @@ func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLau
 		s.setPlanThen(ctx, string(r.Machine), params, r.Capability)
 	}
 	mid, companion := string(r.Machine), r.Host == "companion"
+	if err := s.enforceStartBoundarySupport(ctx, mid, &r, params); err != nil {
+		return proto.Session{}, err
+	}
 	var res struct {
 		Session proto.Session `json:"session"`
+	}
+	if err := agentdelivery.PassToSuccessor(ctx); err != nil { // an owner's answer that this start takes with it
+		return proto.Session{}, err
 	}
 	err := s.call(ctx, mid, DeviceSessionStart, params, &res)
 	if custody.confirmed == nil && companionAway(err, companion) && params["permission_mode"] != "plan" && params["enforce_readonly"] != true {
@@ -94,6 +101,7 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 	}
 	s.fleet.subagents[key] = cur
 	s.fleet.subagentsMu.Unlock()
+	s.larkModule().AskSessionVerified(machine, []string{session})
 	raw, err := json.Marshal(r)
 	if meta.ParentSession == "" || err != nil {
 		return
@@ -112,8 +120,13 @@ func (s *Service) recordCustodyResolvedLaunch(ctx context.Context, machine, sess
 }
 
 func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
+	w, _, ok := s.resolvedLaunchWithOrigin(ctx, machine, session)
+	return w, ok
+}
+
+func (s *Service) resolvedLaunchWithOrigin(ctx context.Context, machine, session string) (assistantwire.ResolvedLaunchWire, string, bool) {
 	if machine == "" || session == "" {
-		return assistantwire.ResolvedLaunchWire{}, false
+		return assistantwire.ResolvedLaunchWire{}, "", false
 	}
 	machine = s.canonical(machine)
 	if st, ok := s.store().(custodyStore); ok && st != nil {
@@ -123,7 +136,7 @@ func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string
 				if out.Todo == "" && row.TodoID != "" {
 					out.Todo = row.TodoID
 				}
-				return out, true
+				return out, row.Origin, true
 			}
 		}
 	}
@@ -131,7 +144,7 @@ func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string
 	link, ok := s.fleet.subagents[[2]string{machine, session}]
 	s.fleet.subagentsMu.RUnlock()
 	if ok && link.ResolvedLaunch != nil && link.ResolvedLaunch.Runtime != "" {
-		return *link.ResolvedLaunch, true
+		return *link.ResolvedLaunch, link.Origin, true
 	}
-	return assistantwire.ResolvedLaunchWire{}, false
+	return assistantwire.ResolvedLaunchWire{}, "", false
 }

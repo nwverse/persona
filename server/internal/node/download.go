@@ -28,7 +28,7 @@ func (n *Node) readFileChunk(p proto.FileChunkRequest) (*proto.FileChunk, error)
 	if !workspace.InsideVisible(absPath(path), p.Within, n.home, n.realPath) {
 		return nil, readMissing(os.ErrNotExist)
 	}
-	revision := fileRevision(st)
+	revision := workspace.FileRevision(st)
 	if p.Revision != "" && p.Revision != revision {
 		return nil, errFileChanged
 	}
@@ -38,7 +38,7 @@ func (n *Node) readFileChunk(p proto.FileChunkRequest) (*proto.FileChunk, error)
 	out := &proto.FileChunk{Path: path, Name: filepath.Base(path), Size: st.Size(),
 		Modified: st.ModTime(), Revision: revision, Offset: p.Offset, Within: p.Within}
 	if p.Length == 0 { // the first call, for what the hub sends as Content-Type: sniff when the name says nothing
-		out.Mime = fileMime(path, readHead(f))
+		out.Mime = workspace.FileMime(path, workspace.ReadHead(f))
 		return out, nil
 	}
 	out.Data = make([]byte, min(int64(p.Length), st.Size()-p.Offset))

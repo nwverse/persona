@@ -21,12 +21,11 @@ import (
 func BenchmarkPeerMemberForward(b *testing.B) {
 	h := &Hub{cfg: &Config{}, store: newMeshStore()}
 	h.public.id = "member"
-	h.mesh.running = true
-	h.mesh.group.Center = "center"
+	h.peerComponent().SetRunningGroup(true, meshGroup{Center: "center"})
 	l := &peerLink{H: h, HubID: "center", Ctx: context.Background()}
 	h.setupPeerHTTP(l)
-	h.mesh.links = map[string]*peerLink{"center": l}
-	h.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{"center": {next: "center", reachable: true}}})
+	h.peerComponent().SetLink("center", l)
+	h.mesh.view.Store(newTopologyView("member", map[string]*topologyViewHub{"center": {Next: "center", Reachable: true}}))
 	l.Proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ready"))}, nil
 	})
@@ -51,9 +50,9 @@ func TestPeerForwardHonorsIncomingNeighbor(t *testing.T) {
 		t.Fatal("forwarded back toward the incoming neighbor")
 		return nil, nil
 	})
-	h.mesh.links["neighbor"] = out
-	h.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{"primary": {next: "neighbor", reachable: true}}})
-	h.mesh.group.Center = "primary"
+	h.peerComponent().SetLink("neighbor", out)
+	h.mesh.view.Store(newTopologyView("member", map[string]*topologyViewHub{"primary": {Next: "neighbor", Reachable: true}}))
+	h.peerComponent().SetGroupState(meshGroup{Center: "primary"})
 	old := historyLink(h, "neighbor", "neighbor", "current")
 	for _, upgrade := range []bool{false, true} {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/example", nil)
@@ -151,9 +150,9 @@ func TestMeshWorkersStopWithTheirGeneration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &historyHandoverStore{meshStore: newMeshStore()}
 		h := historyHub("a", s)
-		h.mesh.ctx = t.Context()
-		h.mesh.group.Center = "other"
-		h.mesh.view.Store(&meshView{self: "a", hubs: map[string]*viewHub{"other": {reachable: true, next: "other"}}})
+		h.peerComponent().SetContext(t.Context())
+		h.peerComponent().SetGroupState(meshGroup{Center: "other"})
+		h.mesh.view.Store(newTopologyView("a", map[string]*topologyViewHub{"other": {Reachable: true, Next: "other"}}))
 		h.handOverCredentials()
 		synctest.Wait()
 		if s.attempts != 1 || h.mesh.handoverRetry == nil {
@@ -165,30 +164,26 @@ func TestMeshWorkersStopWithTheirGeneration(t *testing.T) {
 			t.Fatal("handover retried after shutdown")
 		}
 		h = historyHub("a", newMeshStore())
-		h.mesh.ctx = t.Context()
+		h.peerComponent().SetContext(t.Context())
 		winner := historyLink(h, "other", "a", "current")
-		h.mesh.links["other"] = winner
-		h.startPairedDialer(h.mesh.peers["other"])
-		old := h.mesh.dialers["other"]
-		first := h.mesh.peers["other"]
-		h.mesh.mu.Lock()
-		p := h.mesh.peers["other"]
+		h.peerComponent().SetLink("other", winner)
+		first, _ := h.pairedWith("other")
+		h.startPairedDialer(first)
+		old := h.peerComponent().Dialer("other")
+		p := first
 		p.CredentialID = "replacement"
-		h.mesh.peers["other"] = p
-		h.mesh.mu.Unlock()
-		h.startPairedDialer(h.mesh.peers["other"])
-		current := h.mesh.dialers["other"]
+		h.peerComponent().SetPeer(p)
+		h.startPairedDialer(p)
+		current := h.peerComponent().Dialer("other")
 		h.startPairedDialer(first) // an earlier committed readback arrived late
 		<-old.Done
-		if current == old || h.mesh.dialers["other"] != current {
+		if current == old || h.peerComponent().Dialer("other") != current {
 			t.Fatal("old dialer removed its successor")
 		}
-		h.mesh.mu.Lock()
-		delete(h.mesh.peers, "other")
-		h.mesh.mu.Unlock()
+		h.peerComponent().DeletePeer("other")
 		winner.Cancel(nil)
 		<-current.Done
-		meshEqual(t, "dialer slots after exit", len(h.mesh.dialers), 0)
+		meshEqual(t, "dialer slots after exit", h.peerComponent().DialerCount(), 0)
 	})
 }
 
@@ -196,7 +191,7 @@ func TestPeerFallbackRespondsAcrossPrimaryChange(t *testing.T) {
 	for _, path := range []string{"/api/v1/extensions", "/api/v1/extensions/voice/info"} {
 		t.Run(path, func(t *testing.T) {
 			h := historyMember(historyHub("primary", newMeshStore()))
-			l := h.mesh.links["primary"]
+			l := h.peerComponent().Link("primary")
 			entered, release := make(chan struct{}), make(chan struct{})
 			l.RPC, _ = testRPCPair(t, nil, func(context.Context, string, json.RawMessage) (any, error) {
 				close(entered)

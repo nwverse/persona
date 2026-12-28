@@ -76,7 +76,7 @@ func TestMachineStorageCleanupValidationAndPreviewAndExecute(t *testing.T) {
 		t.Fatal("expected confirmation_required error")
 	} else {
 		var re *rpc.Error
-		if !errors.As(err, &re) || re.Code != StorageCodeConfirmNeeded {
+		if !errors.As(err, &re) || re.Code != storageCodeConfirmNeeded {
 			t.Fatalf("unexpected error: %v", err)
 		}
 	}

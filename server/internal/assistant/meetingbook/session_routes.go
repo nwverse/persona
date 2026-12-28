@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -218,6 +220,7 @@ func (b *sessionRouteHost) registerRecordingKBDocRoutes(mux *http.ServeMux) {
 			return store.List(ctx, req)
 		})
 	})
+	mux.HandleFunc("/recording/kbdoc/calendar", b.handleRecordingCalendar)
 	mux.HandleFunc("/recording/kbdoc/aux/read", b.handleRecordingAuxRead)
 	mux.HandleFunc("/recording/kbdoc/aux/write", b.handleRecordingAuxWrite)
 	mux.HandleFunc("/recording/kbdoc/day-audio/read", b.handleRecordingDayAudioRead)
@@ -239,6 +242,15 @@ func writeRecordingKBDocError(w http.ResponseWriter, err error) {
 		writeDomainBridgeError(w, http.StatusGone, "recording_deleted", "recording was deleted")
 		return
 	}
+	// What the owner set, not a failure that passes: the phone stops sending and says so.
+	if errors.Is(err, kb.ErrReadOnly) {
+		writeDomainBridgeError(w, http.StatusForbidden, assistantwire.CodeKBReadOnly, "knowledge base is read-only")
+		return
+	}
+	if errors.Is(err, kbwire.ErrKBOff) {
+		writeDomainBridgeError(w, http.StatusServiceUnavailable, assistantwire.CodeKBDisabled, "knowledge base is off")
+		return
+	}
 	code := kbdoc.ErrorCodeOf(err)
 	status := http.StatusServiceUnavailable
 	message := "knowledge base is unavailable"
@@ -254,7 +266,6 @@ func writeRecordingKBDocError(w http.ResponseWriter, err error) {
 		message = "recording document revision or idempotency key conflicts"
 	case kbdoc.CodeUnavailable:
 		status = http.StatusServiceUnavailable
-		message = "knowledge base is read-only or unavailable"
 	default:
 		code = kbdoc.CodeUnavailable
 	}
@@ -275,7 +286,7 @@ const recordingAuxMost = 16 << 20
 
 func recordingAuxFile(raw string) (recordingwire.File, bool) {
 	switch recordingwire.File(raw) {
-	case recordingwire.FileLive, recordingwire.FileHubSegments, recordingwire.FileSpeakerTurns:
+	case recordingwire.FileLive, recordingwire.FileHubSegments, recordingwire.FileSpeakerTurns, recordingwire.FileRecapNotes:
 		return recordingwire.File(raw), true
 	default:
 		return "", false
@@ -313,7 +324,7 @@ func recordingAuxIDAndFile(rawID, rawFile string) (recordingwire.ID, recordingwi
 	}
 	file, ok := recordingAuxFile(rawFile)
 	if !ok {
-		return "", "", &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "file", Message: "must be live.json, hub_segments.json or speaker_turns.json"}
+		return "", "", &kbdoc.Error{Code: kbdoc.CodeInvalidParams, Field: "file", Message: "must be live.json, hub_segments.json, speaker_turns.json or recap_notes.json"}
 	}
 	return id, file, nil
 }
@@ -459,7 +470,7 @@ func (b *sessionRouteHost) handleRecordingAuxWrite(w http.ResponseWriter, r *htt
 		return
 	}
 	if core.ReadOnly() {
-		writeRecordingKBDocError(w, &kbdoc.Error{Code: kbdoc.CodeUnavailable, Message: "knowledge base is read-only"})
+		writeRecordingKBDocError(w, kb.ErrReadOnly)
 		return
 	}
 	if err := recordingAuxExists(core, id); err != nil {
@@ -513,8 +524,12 @@ func (b *sessionRouteHost) handleRecordingAuxWrite(w http.ResponseWriter, r *htt
 		parts = []recordingwire.MeetingPart{recordingwire.MeetingPartTranscription}
 	case recordingwire.FileSpeakerTurns:
 		parts = []recordingwire.MeetingPart{recordingwire.MeetingPartSpeakers}
+	case recordingwire.FileRecapNotes:
+		parts = nil // the writer's own: no client shows them
 	}
-	core.MeetingChanged(id, parts)
+	if parts != nil {
+		core.MeetingChanged(id, parts)
+	}
 	writeSessionResult(w, http.StatusOK, recordingAuxWriteResponse{SHA256: recordingFileSHA(req.Data), Bytes: len(req.Data)})
 }
 
@@ -618,6 +633,8 @@ func writeRecordingDayAudioError(w http.ResponseWriter, err error) {
 		writeDomainBridgeError(w, http.StatusGone, "expired", "recording has expired")
 	case errors.Is(err, kb.ErrReadOnly):
 		writeDomainBridgeError(w, http.StatusForbidden, "kb_read_only", "knowledge base is read-only")
+	case errors.Is(err, kbwire.ErrKBOff):
+		writeDomainBridgeError(w, http.StatusServiceUnavailable, assistantwire.CodeKBDisabled, "knowledge base is off")
 	default:
 		writeDomainBridgeError(w, http.StatusServiceUnavailable, "kb_unavailable", "day-audio state is unavailable")
 	}
