@@ -420,4 +420,95 @@ func TestEndFeedsRejectsPostStopAudioAndSerializesInFlightAppend(t *testing.T) {
 			t.Fatal("live transcription session opened by in-flight frame was left open after EndFeeds + CloseLiveTranscription")
 		}
 	})
+
+	t.Run("concurrent EndFeeds callers both wait for in-flight append before returning", func(t *testing.T) {
+		s, rawAudio, _ := newTestService(t)
+		gated := &blockingAudioStore{
+			fakeAudio: rawAudio,
+			entered:   make(chan struct{}),
+			release:   make(chan struct{}),
+		}
+		s.audio = gated
+		tr := &countingTranscriber{}
+		s.transcriber = tr
+
+		c := dialFeed(t, s, "rec-stop-concurrent")
+		_ = readFeedEvent(t, c)
+
+		c.writeBinary([]byte{1, 0, 2, 0})
+		select {
+		case <-gated.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for acceptFeedAudio to enter Append")
+		}
+
+		firstDone := make(chan struct{})
+		go func() {
+			s.EndFeeds("rec-stop-concurrent", codeRecordingStopped)
+			_ = s.CloseLiveTranscription(context.Background(), "rec-stop-concurrent")
+			close(firstDone)
+		}()
+
+		// Wait until the first EndFeeds has marked the feed stopping (so hasActiveFeed is false).
+		waitDeadline := time.NewTimer(5 * time.Second)
+		waitTick := time.NewTicker(2 * time.Millisecond)
+		for s.hasActiveFeed("rec-stop-concurrent") {
+			select {
+			case <-waitTick.C:
+			case <-waitDeadline.C:
+				waitTick.Stop()
+				close(gated.release)
+				t.Fatal("hasActiveFeed stayed true while first EndFeeds was waiting on in-flight append")
+			}
+		}
+		waitTick.Stop()
+		waitDeadline.Stop()
+
+		// A concurrent second EndFeeds (e.g., stopIfGone racing stopPhoneAudio) must ALSO block
+		// until acceptFeedAudio completes rather than returning early with an empty map snapshot.
+		secondDone := make(chan struct{})
+		go func() {
+			s.EndFeeds("rec-stop-concurrent", codeRecordingStopped)
+			_ = s.CloseLiveTranscription(context.Background(), "rec-stop-concurrent")
+			close(secondDone)
+		}()
+
+		probe := time.NewTimer(40 * time.Millisecond)
+		select {
+		case <-firstDone:
+			probe.Stop()
+			close(gated.release)
+			t.Fatal("first EndFeeds returned while acceptFeedAudio was still in flight")
+		case <-secondDone:
+			probe.Stop()
+			close(gated.release)
+			t.Fatal("second concurrent EndFeeds returned while acceptFeedAudio was still in flight")
+		case <-probe.C:
+		}
+
+		close(gated.release)
+		for _, ch := range []chan struct{}{firstDone, secondDone} {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for concurrent EndFeeds + CloseLiveTranscription")
+			}
+		}
+
+		if s.hasActiveFeed("rec-stop-concurrent") {
+			t.Fatal("hasActiveFeed remained true after concurrent EndFeeds completed")
+		}
+		tr.mu.Lock()
+		sessions := append([]*blockingLiveSession(nil), tr.sessions...)
+		tr.mu.Unlock()
+		if len(sessions) != 1 {
+			t.Fatalf("dials = %d, want 1", len(sessions))
+		}
+		sessions[0].mu.Lock()
+		closed := sessions[0].closed
+		sessions[0].mu.Unlock()
+		if !closed {
+			t.Fatal("live transcription session was left open after concurrent EndFeeds + CloseLiveTranscription")
+		}
+	})
 }

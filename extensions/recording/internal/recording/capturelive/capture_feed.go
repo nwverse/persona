@@ -34,6 +34,8 @@ type feedConn struct {
 
 	audioMu sync.Mutex // serializes acceptFeedAudio with EndFeeds
 
+	stopping bool // guarded by s.feedMu: set when EndFeeds begins stopping this feed
+
 	mu      sync.Mutex
 	started bool
 	ended   bool
@@ -384,12 +386,14 @@ func (s *Service) emitEventSink(id string, ev feedEvent) {
 
 // EndFeeds tells recording id's open feeds that they are over for code (recording_stopped: the hub ended it, so the
 // bot leaves) and closes them. No audio is taken from them after it.
+// Matched feeds stay in s.feeds until their in-flight acceptFeedAudio finishes and f.stopped is set so concurrent
+// EndFeeds callers (for example stopIfGone racing stopPhoneAudio) also wait before calling CloseLiveTranscription.
 func (s *Service) EndFeeds(id, code string) {
 	s.feedMu.Lock()
 	var feeds []*feedConn
 	for f := range s.feeds {
 		if f.id == id {
-			delete(s.feeds, f)
+			f.stopping = true
 			feeds = append(feeds, f)
 		}
 	}
@@ -403,17 +407,21 @@ func (s *Service) EndFeeds(id, code string) {
 		f.ended = true
 		f.mu.Unlock()
 		f.audioMu.Unlock()
-		_ = f.writeFatalEvent(feedEvent{Type: "error", Code: code, Fatal: true})
-		go func() { _ = f.conn.Close(websocket.StatusNormalClosure, code) }() // waits for the peer's close
+		s.feedMu.Lock()
+		delete(s.feeds, f)
+		s.feedMu.Unlock()
+		if err := f.writeFatalEvent(feedEvent{Type: "error", Code: code, Fatal: true}); err != io.ErrClosedPipe {
+			go func() { _ = f.conn.Close(websocket.StatusNormalClosure, code) }() // waits for the peer's close
+		}
 	}
 }
 
-// hasActiveFeed reports whether id has an open feed connection.
+// hasActiveFeed reports whether id has an open feed connection that is not already stopping.
 func (s *Service) hasActiveFeed(id string) bool {
 	s.feedMu.Lock()
 	defer s.feedMu.Unlock()
 	for f := range s.feeds {
-		if f.id == id {
+		if f.id == id && !f.stopping {
 			return true
 		}
 	}
