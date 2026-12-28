@@ -3,7 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { credentialOwner, setToken } from "../../../lib/api";
-import type { AttentionReply, Capture, SpaceRecordingRow, Task } from "../../../lib/space-entries";
+import type { AttentionReply, Capture, SpaceRecordingRow } from "../../../lib/space-entries";
+type Task = Awaited<ReturnType<typeof import("../../../lib/space-entries").listAssistantTasks>>[number];
 import { createPrng } from "../../../test/mbt-engine";
 
 interface Deferred<T> {
@@ -329,7 +330,7 @@ describe("SpaceEntriesSection scope and credential fencing", () => {
         }
       };
 
-      for (let step = 0; step < 45; step++) {
+      for (let step = 0; step < 60; step++) {
         captureNewBatches();
         const openBatches = batches.filter((b) => b.items.some((d) => !d.settled));
         const choice = rng.int(4);
@@ -344,7 +345,7 @@ describe("SpaceEntriesSection scope and credential fencing", () => {
           activeTokenIdx = nextTokenIdx;
           await act(async () => setToken(tokens[activeTokenIdx]!));
         } else if (openBatches.length > 0) {
-          const batch = rng.bool(0.5) ? openBatches[openBatches.length - 1]! : rng.pick(openBatches);
+          const batch = rng.bool(0.35) ? openBatches[openBatches.length - 1]! : rng.pick(openBatches);
           const curOwner = credentialOwner();
           const isStale = batch.owner !== curOwner || batch.items.some((d) => d.signal?.aborted);
           const recsBySlug: Record<string, number> = {};
