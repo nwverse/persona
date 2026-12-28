@@ -32,16 +32,10 @@ export function ExternalSourceConnections({ manager, kind, id, title, compactEmp
   const disconnect = disconnectState?.scope === targetScope ? disconnectState.value : undefined;
   const setEdit = (value: ExternalBinding | "new" | undefined) =>
     setEditState(value === undefined ? undefined : { scope: targetScope, value });
-  const setDisconnect = (value: ExternalBinding | undefined) =>
-    setDisconnectState(value === undefined ? undefined : { scope: targetScope, value });
   const { busy, error, write, clearError } = useExternalWrite(`${targetScope}\0${disconnect?.id ?? ""}`);
-  const openDisconnect = (binding: ExternalBinding) => {
+  const setDisconnect = (value: ExternalBinding | undefined) => {
     clearError();
-    setDisconnect(binding);
-  };
-  const closeDisconnect = () => {
-    clearError();
-    setDisconnect(undefined);
+    setDisconnectState(value === undefined ? undefined : { scope: targetScope, value });
   };
   const list = useExternalRead(useCallback((signal: AbortSignal) =>
     listExternalBindings(manager, { target_kind: kind, target_id: id }, signal), [manager, kind, id]));
@@ -83,7 +77,7 @@ export function ExternalSourceConnections({ manager, kind, id, title, compactEmp
                 <span className="min-w-0 flex-1 text-meta text-ink [overflow-wrap:anywhere]">{label}</span>
                 <div className="ml-auto flex flex-wrap justify-end gap-1">
                   <Button tone="quiet" className="min-h-11" onClick={() => setEdit(binding)}>{t("external-sources.edit")}</Button>
-                  <Button tone="quiet" className="min-h-11" onClick={() => openDisconnect(binding)}>{t("external-sources.disconnect")}</Button>
+                  <Button tone="quiet" className="min-h-11" onClick={() => setDisconnect(binding)}>{t("external-sources.disconnect")}</Button>
                 </div>
               </div>
             );
@@ -96,15 +90,15 @@ export function ExternalSourceConnections({ manager, kind, id, title, compactEmp
       )}
       {disconnect && (
         <Dialog open title={t("external-sources.disconnect_title")}
-          onClose={() => { if (!busy) closeDisconnect(); }}
+          onClose={() => { if (!busy) setDisconnect(undefined); }}
           footer={<>
-            <Button tone="quiet" className="min-h-11" disabled={busy} onClick={closeDisconnect}>{t("common.cancel")}</Button>
+            <Button tone="quiet" className="min-h-11" disabled={busy} onClick={() => setDisconnect(undefined)}>{t("common.cancel")}</Button>
             <Button tone="danger" className="min-h-11" busy={busy} onClick={() => {
               const targetManager = manager;
               const bindingId = disconnect.id;
               void write(
                 () => deleteExternalBinding(targetManager, bindingId),
-                () => { closeDisconnect(); list.retry(); toast(t("external-sources.disconnected"), "ok"); },
+                () => { setDisconnect(undefined); list.retry(); toast(t("external-sources.disconnected"), "ok"); },
               );
             }}>{t("external-sources.disconnect")}</Button>
           </>}>

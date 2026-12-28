@@ -392,7 +392,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			msg := "this device can only read and answer"
 			if p.Role == roleLink || p.Role == roleLinkPair {
 				msg = "a Persona Link credential only opens its machine's link"
-			} else if p.Role == rolePeer || p.Role == rolePeerPair {
+			} else if p.Role == federation.RolePeer || p.Role == federation.RolePeerPair {
 				msg = "a peer credential only opens the mesh link"
 			}
 			writeErr(w, http.StatusForbidden, errors.New(msg))
@@ -541,13 +541,13 @@ func requestLogPath(p string) (path string, hideQuery bool) {
 	if strings.HasPrefix(p, publicshare.PagePrefix) || strings.HasPrefix(p, publicshare.Prefix) {
 		return publicshare.RedactPath(p), true
 	}
-	if rest, ok := strings.CutPrefix(p, installScriptPath); ok {
+	if rest, ok := strings.CutPrefix(p, federation.InstallScriptPath); ok {
 		code, tail, _ := strings.Cut(rest, "/")
 		if code != "" {
 			if tail != "" {
 				tail = (&url.URL{Path: "/" + tail}).EscapedPath()
 			}
-			return installScriptPath + "<code>" + tail, true
+			return federation.InstallScriptPath + "<code>" + tail, true
 		}
 		return p, true
 	}
@@ -827,9 +827,8 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if !cached.Served() {
 		// One remote read per page and read fence, shared by the requests asking for it meanwhile (sessioncache Read).
 		var err error
-		res, err = h.sessionCache.Read(ctx, key, session, cacheQuery, func(ctx context.Context) (p sessioncache.Page, err error) {
-			err = m.call(ctx, "session.items", params, &p)
-			return p, err
+		res, err = h.sessionCache.Read(ctx, key, session, cacheQuery, func(ctx context.Context) (sessioncache.Page, error) {
+			return sessioncache.ReadItemsPage(ctx, params, m.indexWarmUntil, m.call)
 		})
 		if err != nil {
 			callErr(w, r, err)
@@ -2933,7 +2932,7 @@ func (h *Hub) admitClient(w http.ResponseWriter, r *http.Request, who principal)
 	ctx := context.WithValue(r.Context(), principalKey{}, who)
 	r = r.WithContext(context.WithValue(ctx, requestClientKey{}, client))
 	switch who.Role {
-	case roleLink, roleLinkPair, rolePeer, rolePeerPair, roleExtension:
+	case roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair, roleExtension:
 		return r
 	}
 	if h.stopping.Load() || h.quiesce.switching.Load() {
