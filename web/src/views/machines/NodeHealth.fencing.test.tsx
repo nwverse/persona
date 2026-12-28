@@ -110,6 +110,10 @@ const flush = async () => {
     await Promise.resolve();
     await Promise.resolve();
   });
+  const showAll = host.querySelector<HTMLButtonElement>('button[aria-controls^="checks-"][aria-expanded="false"]');
+  if (showAll) {
+    await act(async () => showAll.click());
+  }
 };
 
 const buttonsByText = (label: string) =>
@@ -393,6 +397,10 @@ describe("NodeHealth concurrency and scope fencing", () => {
           if (fail) req!.reject(new Error(`err-${tag}`));
           else req!.resolve(req!.kind === "fix" ? fixedReport(tag) : fixableReport(tag));
           await flush();
+
+          if (!fail && sameScope) {
+            expect(host.textContent).toContain(req!.kind === "fix" ? `clean:${tag}` : `stale:${tag}`);
+          }
 
           if (req!.kind === "fix") {
             if (sameScope) {
