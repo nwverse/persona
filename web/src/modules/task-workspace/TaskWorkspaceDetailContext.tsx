@@ -133,24 +133,21 @@ export function TaskWorkspaceDetailContext({
   const quickAddTitle = taskState.key === scopeKey ? taskState.quickAddTitle : "";
   const quickAddBusy = taskState.key === scopeKey ? taskState.quickAddBusy : false;
 
-  const setTool = useCallback(
-    (next: OrchestrationTool | null) => {
-      setTaskState((prev) =>
-        prev.key === scopeKey
-          ? { ...prev, tool: next }
-          : {
-              key: scopeKey,
-              hierarchy: null,
-              moduleUnavailable: false,
-              tool: next,
-              quickAddOpen: false,
-              quickAddTitle: "",
-              quickAddBusy: false,
-            },
-      );
-    },
-    [scopeKey],
-  );
+  const setTool = (next: OrchestrationTool | null) => {
+    setTaskState((prev) =>
+      prev.key === scopeKey
+        ? { ...prev, tool: next }
+        : {
+            key: scopeKey,
+            hierarchy: null,
+            moduleUnavailable: false,
+            tool: next,
+            quickAddOpen: false,
+            quickAddTitle: "",
+            quickAddBusy: false,
+          },
+    );
+  };
 
   const [doneOverride, setDoneOverride] = useState<{ scopeKey: string; open: boolean } | null>(null);
   const quickAddInputRef = useRef<HTMLInputElement>(null);
