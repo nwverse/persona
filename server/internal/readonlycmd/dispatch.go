@@ -755,8 +755,36 @@ func (policy scope) readPath(arg, cwd string, recursive bool) (allowed bool) {
 	if strings.ContainsRune(arg, '*') && !strings.ContainsAny(arg, "?[]{}$~\\") {
 		return policy.readGlobPath(arg, cwd, recursive)
 	}
+	return policy.readLiteralPath(arg, cwd, recursive)
+}
+
+func (policy scope) readLiteralPath(arg, cwd string, recursive bool) bool {
 	if !policy.validPathSyntax(arg, cwd, true) {
 		return false
+	}
+	return policy.readResolvedPath(arg, cwd, recursive)
+}
+
+func (policy scope) readExpandedPath(arg, cwd string, recursive bool) bool {
+	if arg == "" || strings.ContainsRune(arg, '\x00') || hasWindowsDrivePrefix(arg) || isUnsafeCrossOSOrUNCPath(arg) {
+		return false
+	}
+	if readonlyGuardedDir(policy.mask(cwd)) || readonlyGuardedTarget(policy.mask(arg), policy.mask(cwd)) {
+		return false
+	}
+	for _, seg := range strings.Split(normalizeReadonlySlash(policy.mask(arg)), "/") {
+		if seg == ".." || readonlyCredentialSegment(seg) {
+			return false
+		}
+	}
+	return policy.readResolvedPath(arg, cwd, recursive)
+}
+
+func (policy scope) readResolvedPath(arg, cwd string, recursive bool) bool {
+	for _, seg := range strings.Split(normalizeReadonlySlash(arg), "/") {
+		if seg != "." && seg != ".." && (strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ")) {
+			return false
+		}
 	}
 	target, ok := policy.resolve(arg, cwd)
 	if !ok || !recursive {
@@ -876,7 +904,7 @@ func (policy scope) readGlobPath(arg, cwd string, recursive bool) bool {
 		return safeUnmatchedGlobLeaf(wildSegs[0])
 	}
 	for _, m := range matches {
-		if !policy.readPath(m, cwd, recursive) {
+		if !policy.readExpandedPath(m, cwd, recursive) {
 			return false
 		}
 	}
@@ -924,7 +952,7 @@ func (policy scope) expandReadonlyGlob(resolvedDir, relPrefix, cwd string, wildS
 				matches = append(matches, relNext)
 				return true
 			}
-			if !policy.readPath(relNext, cwd, false) {
+			if !policy.readExpandedPath(relNext, cwd, false) {
 				return false
 			}
 			info, err := os.Stat(next)
@@ -965,7 +993,7 @@ func (policy scope) expandReadonlyGlob(resolvedDir, relPrefix, cwd string, wildS
 				continue
 			}
 			if entry.Type()&os.ModeSymlink != 0 {
-				if !policy.readPath(relNext, cwd, false) {
+				if !policy.readExpandedPath(relNext, cwd, false) {
 					return false
 				}
 				info, err := os.Stat(next)
@@ -983,7 +1011,7 @@ func (policy scope) expandReadonlyGlob(resolvedDir, relPrefix, cwd string, wildS
 			if !entry.IsDir() {
 				continue
 			}
-			if !policy.readPath(relNext, cwd, false) {
+			if !policy.readExpandedPath(relNext, cwd, false) {
 				return false
 			}
 			if !walk(next, relNext, idx+1) {
