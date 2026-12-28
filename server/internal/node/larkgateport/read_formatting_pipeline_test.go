@@ -24,7 +24,7 @@ func validTestTimeout(s string) bool {
 	return s == "30" || s == "10s"
 }
 
-func TestReadFormattingPipelineRejectsUnsafeFilterArgs(t *testing.T) {
+func TestReadFormattingPipelineFilterArgumentBoundaries(t *testing.T) {
 	gates := testReadPipelineGates()
 
 	unsafe := []struct {
@@ -96,7 +96,7 @@ func TestReadFormattingPipelineRejectsUnsafeFilterArgs(t *testing.T) {
 	}
 }
 
-func TestReadFormattingPipelineRejectsFileOperandsProperty(t *testing.T) {
+func TestReadFormattingPipelineRejectsSampledFileOperands(t *testing.T) {
 	gates := testReadPipelineGates()
 	rapid.Check(t, func(t *rapid.T) {
 		path := rapid.SampledFrom([]string{
