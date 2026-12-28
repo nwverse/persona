@@ -50,20 +50,26 @@ export struct HTMLFileView {
     this.attached = false;
     this.docPending = false;
     this.allowBlankLoad = false;
+    this.stopController();
+  }
+
+  private stopController(): void {
     try {
       this.controller.stop();
     } catch (_) {}
   }
 
-  private rebuildWebView(): void {
+  private resetWebView(): void {
     this.attached = false;
     this.docPending = false;
     this.allowBlankLoad = true;
-    try {
-      this.controller.stop();
-    } catch (_) {}
     this.controller = new webview.WebviewController();
     this.webGeneration++;
+  }
+
+  private rebuildWebView(): void {
+    this.stopController();
+    this.resetWebView();
   }
 
   @Monitor('html', 'dir')
@@ -78,18 +84,6 @@ export struct HTMLFileView {
   @Monitor('env.dark')
   themeChanged(): void {
     if (!this.mounted || !this.inlined) return;
-    this.rebuildWebView();
-  }
-
-  private toggleScripts(): void {
-    if (!this.mounted) return;
-    this.scriptsEnabled = !this.scriptsEnabled;
-    this.rebuildWebView();
-  }
-
-  private toggleNetwork(): void {
-    if (!this.mounted) return;
-    this.networkEnabled = !this.networkEnabled;
     this.rebuildWebView();
   }
 
@@ -211,7 +205,10 @@ export struct HTMLFileView {
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .constraintSize({ minHeight: 34 })
           .onClick((): void => {
-            this.toggleScripts();
+            if (!this.mounted) return;
+            this.scriptsEnabled = !this.scriptsEnabled;
+            this.stopController();
+            this.resetWebView();
           })
           .id('file.html.scripts')
 
@@ -223,7 +220,10 @@ export struct HTMLFileView {
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .constraintSize({ minHeight: 34 })
           .onClick((): void => {
-            this.toggleNetwork();
+            if (!this.mounted) return;
+            this.networkEnabled = !this.networkEnabled;
+            this.stopController();
+            this.resetWebView();
           })
           .id('file.html.network')
       }

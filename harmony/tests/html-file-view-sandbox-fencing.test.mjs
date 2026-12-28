@@ -136,24 +136,20 @@ function createHarness() {
       }
     }
   };
-  const toggleScripts = () => {
-    if (typeof view.toggleScripts === 'function') {
-      view.toggleScripts();
-    } else {
-      view.scriptsEnabled = !view.scriptsEnabled;
-      view.attached = false;
-      view.webGeneration++;
-    }
+  const extractButtonOnClick = (buttonId) => {
+    const idIdx = source.indexOf(`.id('${buttonId}')`);
+    assert.ok(idIdx > 0, `Missing button ${buttonId} in HTMLFileView.ets`);
+    const marker = '.onClick((): void => {';
+    const clickIdx = source.lastIndexOf(marker, idIdx);
+    const closeIdx = source.lastIndexOf('})', idIdx);
+    assert.ok(clickIdx > 0 && closeIdx > clickIdx, `Missing onClick handler for ${buttonId}`);
+    const body = source.slice(clickIdx + marker.length, closeIdx);
+    return new Function(body);
   };
-  const toggleNetwork = () => {
-    if (typeof view.toggleNetwork === 'function') {
-      view.toggleNetwork();
-    } else {
-      view.networkEnabled = !view.networkEnabled;
-      view.attached = false;
-      view.webGeneration++;
-    }
-  };
+  const scriptsOnClick = extractButtonOnClick('file.html.scripts');
+  const networkOnClick = extractButtonOnClick('file.html.network');
+  const toggleScripts = () => scriptsOnClick.call(view);
+  const toggleNetwork = () => networkOnClick.call(view);
 
   return {
     view,
