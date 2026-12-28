@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -48,7 +49,9 @@ func TestStreamHelperProcess(t *testing.T) {
 		if ready := os.Getenv("PERSONA_STREAM_HELPER_READY_FILE"); ready != "" {
 			_ = os.WriteFile(ready, []byte("ok"), 0o600)
 		}
-		select {}
+		stop := make(chan os.Signal, 1)
+		signal.Notify(stop, os.Interrupt)
+		<-stop
 	}
 	conn, err := net.Dial("tcp", flag("--connect"))
 	if err != nil {
