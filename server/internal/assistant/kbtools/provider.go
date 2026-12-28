@@ -2,6 +2,7 @@ package kbtools
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -74,7 +75,46 @@ func recallPrimaryFacts(ctx context.Context, reader memorySearchReader, p wire.M
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, includeAssistantOnly)
+	classifyPrimaryReads(ctx, reads)
 	return mergePrimaryRecall(ctx, reads, true)
+}
+
+// classifyPrimaryReads records the dominant provider-read reason for the
+// automatic-injection trace. It inspects error classes and result shapes only,
+// never query or entry content.
+func classifyPrimaryReads(ctx context.Context, reads []extmgr.MemorySourceRead) {
+	if injectTraceFrom(ctx) == nil {
+		return
+	}
+	switch {
+	case ctx.Err() == context.DeadlineExceeded:
+		noteInjectReason(ctx, injectTimeout)
+	case slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool {
+		return errors.Is(r.Err, extmgr.ErrSourceBackoff)
+	}):
+		noteInjectReason(ctx, injectSourceBackoff)
+	case slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool {
+		return r.Err != nil
+	}):
+		noteInjectReason(ctx, injectSourceUnavailable)
+	case len(reads) == 0:
+		noteInjectReason(ctx, injectSourceUnavailable)
+	case !hasReturnedEntries(reads):
+		// A healthy source that answered with no entries is a confirmed empty
+		// result, distinct from a failed or incomplete strict read.
+		noteInjectReason(ctx, injectSourceEmpty)
+	}
+}
+
+func hasReturnedEntries(reads []extmgr.MemorySourceRead) bool {
+	for _, r := range reads {
+		for _, page := range r.Pages {
+			if len(page.Entries) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func mergePrimaryRecall(ctx context.Context, reads []extmgr.MemorySourceRead, strict bool) (memoryapp.Merged, bool) {

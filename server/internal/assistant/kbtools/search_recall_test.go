@@ -698,7 +698,7 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}, true}
 	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation", func(context.Context, string) bool { t.Fatal("local query sent to remote screen"); return false })
-	if len(got) != 3 || !strings.Contains(got[2].Assistant("").Text, "Inference from "+ref) || !strings.HasSuffix(got[2].Assistant("").Text, "Prefer rail") || got[1].Assistant("").Text != "Pack lightly" {
+	if len(got) != 3 || strings.Contains(got[2].Assistant("").Text, "Inference from") || strings.Contains(got[2].Assistant("").Text, ref) || got[2].PromptText("en") == got[2].Assistant("").Text || !strings.HasSuffix(got[2].PromptText("en"), "Prefer rail") || got[1].Assistant("").Text != "Pack lightly" {
 		t.Fatalf("ranked facts: %v", got)
 	}
 }
@@ -799,7 +799,7 @@ func TestRecallExactIdentifiersAndDirectEvidence(t *testing.T) {
 		}
 		hits := c.searchRecall(t.Context(), h.e, tc.q, "", true, 10)
 		facts := c.MainFacts(t.Context(), tc.q, nil)
-		if len(hits) != want || len(facts) != want || hits[0].Text != tc.right || facts[0].Assistant("").Text != tc.right || !strings.Contains(hits[want-1].Text, "Inference from") || !strings.Contains(facts[want-1].Assistant("").Text, "Inference from") {
+		if len(hits) != want || len(facts) != want || hits[0].Text != tc.right || facts[0].Assistant("").Text != tc.right || strings.Contains(hits[want-1].Text, "Inference from") || strings.Contains(facts[want-1].Assistant("").Text, "Inference from") {
 			t.Fatalf("query %q: hits=%v facts=%v", tc.q, hits, facts)
 		}
 	}

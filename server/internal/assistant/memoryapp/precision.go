@@ -14,14 +14,24 @@ import (
 var recallNumber = lazyre.New(`[0-9]{5,}`)
 
 func (e Entry) evidenceText() string {
-	if e.record.Observation {
-		return strings.TrimPrefix(e.record.Text, inferencePrefix(e.record.SourceRefs))
-	}
+	// Source coordinates are structured fields, never part of the searched text:
+	// an internal ref prefix polluted term scoring and leaked ids into prompts.
 	return e.record.Text
 }
 
-func inferencePrefix(refs []string) string {
-	return "[Inference from " + strings.Join(refs, ", ") + "] "
+// inferredMarker marks a synthesized observation for the model without naming
+// its internal source coordinates. It is model-facing data, not user UI copy.
+const inferredMarker = "[Inferred summary, not a verbatim quote] "
+
+// PromptText is the entry text as it reaches a model prompt. Inferred records
+// carry a short content-kind marker; SourceRefs remain available structurally
+// for authorization and the UI, never embedded in the text.
+func (e Entry) PromptText(lang string) string {
+	text := e.Guarded(lang)
+	if e.record.Observation {
+		text = inferredMarker + text
+	}
+	return text
 }
 
 // RankedRecall keeps semantic-only hits. Prefer direct evidence, then refine

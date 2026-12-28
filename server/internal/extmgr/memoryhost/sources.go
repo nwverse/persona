@@ -323,7 +323,10 @@ func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene
 	}
 	if lease.order > st.settled {
 		st.probing = false
-		if tried && !errors.Is(parentErr, context.Canceled) {
+		// A deadline owned by the caller (for example the handoff budget) is a
+		// local scheduling timeout, not a source failure: counting it would let
+		// one short-budget scene trip the shared breaker for every caller.
+		if tried && !errors.Is(parentErr, context.Canceled) && !errors.Is(parentErr, context.DeadlineExceeded) {
 			st.settled = lease.order
 			if read.Err == nil {
 				st.failures, st.retryAt = 0, time.Time{}
@@ -556,12 +559,17 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 		}
 		if r.Err != nil {
 			r.Pages, r.Drops = nil, nil
-			if !errors.Is(r.Err, ErrSourceBackoff) && !errors.Is(r.Err, ErrReadNotGranted) {
-				if cfg == nil {
-					ps.logf("plugin %s: memory.entries: none of its entries used this time: %v", r.Extension, r.Err)
-				} else {
-					ps.logf("plugin %s: memory.entries: configured source unavailable", r.Extension)
-				}
+			switch {
+			case errors.Is(r.Err, ErrSourceBackoff):
+				// A skipped source is otherwise invisible: record the reason with
+				// extension/contribution only, never entry text or query content.
+				ps.logf("plugin %s contribution %s: memory.entries skipped: source backing off, no cached answer",
+					r.Extension, r.Contribution)
+			case errors.Is(r.Err, ErrReadNotGranted):
+			case cfg == nil:
+				ps.logf("plugin %s: memory.entries: none of its entries used this time: %v", r.Extension, r.Err)
+			default:
+				ps.logf("plugin %s: memory.entries: configured source unavailable", r.Extension)
 			}
 		} else if cfg != nil {
 			budget -= trimMemoryEngineRead(&r, scene.Space, min(budget, targets[i].binding.MaxBytes), !primaryOnly)

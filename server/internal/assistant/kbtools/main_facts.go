@@ -104,20 +104,27 @@ func privateFactText(text string) bool {
 // MainFacts is only for an authenticated owner turn in the main conversation.
 // Keep this read separate from shared scene reads and the standing cache.
 func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, recent ...func(context.Context) []string) []memoryapp.Entry {
-	return c.mainFacts(ctx, query, screen, localMainFacts, recent...)
+	ctx, finish := BeginAutoInject(ctx)
+	entries := c.mainFacts(ctx, query, screen, localMainFacts, recent...)
+	finish(c.logf, len(entries))
+	return entries
 }
 
 func (c *Component) mainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, search func(context.Context, *kb.Engine, string) []memoryapp.Entry, recent ...func(context.Context) []string) []memoryapp.Entry {
+	ctx = withInjectTrace(ctx)
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
 	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
+		noteInjectReason(ctx, injectCallerDenied)
 		return nil
 	}
 	caller := kbrel.CallerFromContext(ctx)
 	if !memoryPersonal(ctx) || requestrole.Outward(ctx) || meetingtools.IsRoomScope(ctx) || caller != nil && (!caller.Known || caller.Guest || caller.Space != "") {
+		noteInjectReason(ctx, injectCallerDenied)
 		return nil
 	}
 	if len(query) > 2048 || !memoryQueryAllowed(query) || skipFactTurn(query) || kb.AutomatedStatus(query) {
+		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
@@ -125,6 +132,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	lookup := query
 	if needsRecentSubject(query) {
 		if !recentTurnAvailable(recent) {
+			noteInjectReason(ctx, injectRecentUnavailable)
 			return nil
 		}
 		historyCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -132,26 +140,31 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		valid := historyCtx.Err() == nil
 		stop()
 		if !valid {
+			noteInjectReason(ctx, injectTimeout)
 			return nil
 		}
 		subject := recentFactSubject(turns, query)
 		if subject == "" {
+			noteInjectReason(ctx, injectRecentUnavailable)
 			return nil
 		}
 		lookup = subject + " " + query
 	}
 	local, ok := reader.(interface{ LocalPrimaryMemory() bool })
 	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, query) || ctx.Err() != nil) {
+		noteInjectReason(ctx, injectScreenDenied)
 		return nil
 	}
 	e, err := c.host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil || ctx.Err() != nil {
+		noteInjectReason(ctx, injectKnowledgeDown)
 		return nil
 	}
 	// Conversation context stays on the hub. Never forward earlier turns.
 	version := e.Store.MutationVersion()
 	project, _ := ctx.Value(memoryProjectKey{}).(string)
 	if project != "" && (!workerProject(e, project) || e.ArchiveHidden(kb.KindProject, project)) {
+		noteInjectReason(ctx, injectProjectHidden)
 		return nil
 	}
 	deadline, _ := ctx.Deadline()
@@ -175,14 +188,25 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		case out = <-semantic:
 			semantic = nil
 		case <-ctx.Done():
+			noteInjectReason(ctx, injectTimeout)
 			return nil
 		}
 	}
 	if personal {
 		out = memoryapp.FuseMainFacts(lookup, rows, out, project)
 	}
-	if ctx.Err() != nil || version != e.Store.MutationVersion() {
+	if ctx.Err() != nil {
+		noteInjectReason(ctx, injectTimeout)
 		return nil
+	}
+	if version != e.Store.MutationVersion() {
+		// The knowledge base was written during the read; the whole round is
+		// discarded so stale facts never reach the prompt.
+		noteInjectReason(ctx, injectKBChanged)
+		return nil
+	}
+	if len(out) == 0 && len(rows) == 0 {
+		noteInjectReason(ctx, injectEmpty)
 	}
 	return out
 }
@@ -217,6 +241,7 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 	}
 	merged, ok := recallPrimaryFacts(ctx, reader, params, personal)
 	if !ok {
+		classifyPrimaryRead(ctx)
 		return nil
 	}
 	checks := projectChecks{}
@@ -224,6 +249,7 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 	var out []memoryapp.Entry
 	for _, entry := range merged.MainRecall(lookup) {
 		if ctx.Err() != nil {
+			noteInjectReason(ctx, injectTimeout)
 			return nil
 		}
 		if !entry.AutoFact() {
@@ -261,9 +287,29 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 		}
 	}
 	if ctx.Err() != nil {
+		noteInjectReason(ctx, injectTimeout)
 		return nil
 	}
-	return memoryapp.MainFactCandidates(lookup, out)
+	out = memoryapp.MainFactCandidates(lookup, out)
+	if len(out) == 0 {
+		noteInjectReason(ctx, injectCandidatesFiltered)
+	}
+	return out
+}
+
+// classifyPrimaryRead turns a failed strict primary read into one closed
+// reason code. It never includes the query or provider error text.
+func classifyPrimaryRead(ctx context.Context) {
+	switch {
+	case ctx.Err() == context.DeadlineExceeded:
+		noteInjectReason(ctx, injectTimeout)
+	case ctx.Err() != nil:
+		noteInjectReason(ctx, injectCallerDenied)
+	default:
+		// recallPrimaryFacts hides per-source errors; infer the broad class from
+		// the read shape below when available.
+		noteInjectReason(ctx, injectSourceIncomplete)
+	}
 }
 
 // Match demonstrative follow-ups, never infer a topic from another session.
