@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -234,30 +236,77 @@ func TestTaskWorkspaceHistoryPostgres(t *testing.T) {
 	request[struct{}](t, off, http.MethodGet, prefix+"/history", "full", nil, http.StatusNotFound)
 }
 
+type boardReadSpy struct {
+	detailReads
+	briefs, coldStates, liveStates atomic.Int32
+}
+
+func (s *boardReadSpy) TaskBriefsByID(ctx context.Context, ids []string) ([]db.TaskBriefRow, error) {
+	s.briefs.Add(int32(len(ids)))
+	return s.Store.TaskBriefsByID(ctx, ids)
+}
+
+func (s *boardReadSpy) ListTodoStateChanges(ctx context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
+	if records.HeaderOnly(ctx) {
+		for _, id := range ids {
+			if strings.HasPrefix(id, "todo_cold_") {
+				s.coldStates.Add(1)
+			} else {
+				s.liveStates.Add(1)
+			}
+		}
+	}
+	return s.Store.ListTodoStateChanges(ctx, ids, known)
+}
+
 func TestWorkspaceBoardColdHeadersMatchFullRead(t *testing.T) {
 	st := newWindowStore(t)
 	ctx := t.Context()
-	mustSeedSetting(t, st.PutSetting(ctx, db.ModulesSettingKey, assistant.ModuleSwitch{Enabled: []string{"task-workspace"}}))
+	mustSeedSetting(t, st.PutSetting(ctx, db.ModulesSettingKey, assistant.ModuleSwitch{Enabled: []string{"task-workspace", modapi.PersonalTodosModule}}))
 	const cold = 64
 	for i := range cold {
-		st.closed(t, fmt.Sprintf("todo_closed_%03d", i))
+		st.closed(t, fmt.Sprintf("todo_cold_%03d", i))
 	}
 	now := time.Now().UTC()
-	mustSeedSetting(t, st.CreateTodo(ctx, db.TodoRow{ID: "todo_active", Title: "Active work", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
+	old := now.Add(-30 * 24 * time.Hour)
+	for _, row := range []db.TodoRow{
+		{ID: "todo_active", ItemType: db.ItemTypeTask},
+		{ID: "todo_recent", ItemType: db.ItemTypeTask, DoneAt: &now},
+		{ID: "todo_cold_cancel", ItemType: db.ItemTypeTask, DoneAt: &old, DoneBy: db.DoneByCancelled},
+		{ID: "todo_cold_criteria", DoneAt: &old},
+		{ID: "todo_open_criteria"},
+		{ID: "todo_personal", ItemType: db.ItemTypePersonal},
+	} {
+		row.Title, row.CreatedAt, row.UpdatedAt = row.ID, old, old
+		mustSeedSetting(t, st.CreateTodo(ctx, row))
+		if row.ItemType != db.ItemTypeTask {
+			id := "brief_" + row.ID
+			_, err := st.CreateTaskBrief(ctx, db.TaskBriefRow{ID: id, Brief: []byte(`{"goal":"Verify the sample","done_when":["Reviewed"]}`), CreatedAt: old, UpdatedAt: old})
+			mustSeedSetting(t, err)
+			_, err = st.LinkTaskBriefTodo(ctx, db.TaskBriefTodoRow{BriefID: id, TodoID: row.ID, LinkedAt: old})
+			mustSeedSetting(t, err)
+		}
+	}
 	var details atomic.Int32
-	store := detailReads{st.Store, func(ids []string) { details.Add(int32(len(ids))) }}
+	store := &boardReadSpy{detailReads: detailReads{st.Store, func(ids []string) { details.Add(int32(len(ids))) }}}
 	svc := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store },
 		ModulesOff: assistant.ReadModuleSwitch(ctx, st, t.Logf), Logf: t.Logf})
 	start := time.Now()
 	board := request[modapi.WorkspaceBoard](t, svc, http.MethodGet, modapi.TaskWorkspacePath+"/board", "full", nil, 200)
-	elapsed, reads := time.Since(start), details.Swap(0)
+	elapsed, reads, briefs := time.Since(start), details.Swap(0), store.briefs.Swap(0)
+	coldStates, liveStates := store.coldStates.Load(), store.liveStates.Load()
 	full := request[w.TodoBoardRead](t, svc, http.MethodGet, "/api/v1/todos", "full", nil, 200)
-	t.Logf("board took %v, detail rows read: board=%d full=%d", elapsed, reads, details.Load())
-	if reads != 0 || details.Load() < cold || elapsed >= 3*time.Second {
+	t.Logf("board took %v, details=%d, briefs=%d, cold states=%d, live states=%d, full details=%d", elapsed, reads, briefs, coldStates, liveStates, details.Load())
+	if reads != 0 || briefs != 0 || coldStates != 0 || liveStates != 4 || details.Load() < cold || elapsed >= 3*time.Second {
 		t.Fatalf("unexpected board read cost for %d cold tasks", cold)
 	}
-	if full.Board == nil || board.Counts.Done != cold || board.Counts.OpenTotal != 1 ||
+	if full.Board == nil || board.Counts.Done != cold+2 || board.Counts.Cancelled != 1 || board.Counts.OpenTotal != 3 ||
 		!reflect.DeepEqual(board.StatusGroups, full.Board.StatusGroups) || !reflect.DeepEqual(board.SidebarTree, full.Board.SidebarTree) {
 		t.Fatalf("header projection differs from the full board: %+v", board.Counts)
+	}
+	for id, want := range map[wireids.TodoID]w.TodoBoardItemType{"todo_open_criteria": w.TodoBoardItemTypeTask, "todo_personal": w.TodoBoardItemTypePersonal} {
+		if !slices.ContainsFunc(board.SidebarTree, func(node w.TodoBoardSidebarNode) bool { return node.TodoID == id && node.ItemType == want }) {
+			t.Fatalf("missing %s with type %s", id, want)
+		}
 	}
 }

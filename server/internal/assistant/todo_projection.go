@@ -88,7 +88,6 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		return todoProjection{err: err}
 	}
 	populateTodoRepoGates(list, reposByTodo)
-	populateTodoItemTypes(list, reposByTodo)
 	targets := s.populateTodoReadiness(ctx, list, states, bounded, queueIDs)
 	if err := s.populateTodoStartWaits(ctx, list, states, now, bounded, queueIDs); err != nil {
 		return todoProjection{err: err}
@@ -128,8 +127,6 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		}
 		row := &list[i]
 		p.tasks[i].summary.RolePipeline = row.RolePipeline
-		p.tasks[i].listed, p.tasks[i].own = assistantwire.ListedTaskRow(row.hasChildren,
-			workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0), checklist, row.isConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx)), row.isConcern() || isAskTodo(row.ID)
 		var mode assistantwire.CompletionMode
 		id := b.links[f.ID].Brief
 		brief := b.briefs[id]
@@ -144,9 +141,9 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		} else if known {
 			f.WorkModeNow, mode = assistantwire.WorkMode(head.WorkMode), assistantwire.CompletionMode(head.CompletionMode)
 		}
-		if head.HasCriteria {
-			p.tasks[i].listed, row.ItemType = true, cmp.Or(row.Todo.ItemType, db.ItemTypeTask)
-		}
+		work := row.classifyTask(head.HasCriteria || len(reposByTodo[row.ID]) > 0)
+		p.tasks[i].listed = assistantwire.ListedTaskRow(row.hasChildren, work, checklist, row.isConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
+		p.tasks[i].own = row.isConcern() || isAskTodo(row.ID)
 		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
 	}
 	b.mu.Unlock()
@@ -236,10 +233,17 @@ func (s *Service) populateTodoStartWaits(ctx context.Context, rows []listedTodo,
 
 func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now time.Time) (map[string]assistantwire.TodoDisplayState, error) {
 	st, ok := s.store().(records.TodoStateReader)
-	if !ok || len(list) == 0 {
+	ids := make([]string, 0, len(list))
+	header, cutoff := records.HeaderOnly(ctx), now.Add(-records.ResidentAge)
+	for i := range list {
+		if row := &list[i]; !header || !row.closedForGood() || !row.DoneAt.Before(cutoff) {
+			ids = append(ids, row.ID)
+		}
+	}
+	if !ok || len(ids) == 0 {
 		return nil, nil
 	}
-	states, err := records.States(ctx, &s.todos.mu, &s.todos.history, st, todoQueuedPlanIDs(list))
+	states, err := records.States(ctx, &s.todos.mu, &s.todos.history, st, ids)
 	if err != nil {
 		return nil, err
 	}

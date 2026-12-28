@@ -28,7 +28,8 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 	s := port.s
 	cfg := s.todoListSettings(ctx)
 	cfg.TasksKernel = labsPreference{state: labsOn}
-	rows, err := s.collectTodoReadRows(records.WithHeaderOnly(ctx), false, false, nil, zoneOf(cfg.Timezone))
+	ctx = records.WithHeaderOnly(ctx)
+	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return workspaceRead{}, err
 	}
