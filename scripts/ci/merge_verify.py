@@ -2643,11 +2643,10 @@ def verify_go(
         mod_direct = direct_pkgs.get(mod_dir, set())
         mod_api = api_changed_pkgs.get(mod_dir, set())
 
-        # 2a. Keep explicit Windows targets here unless the broader Windows vet will include them.
+        # 2a. Cross-GOOS vet: non-Windows targets for changed platform-specific files (A3/A3c), plus
+        # GOOS=windows GOARCH=amd64 go vet over changed package groups and direct importers (P2-3/V3).
         cross_targets = detect_cross_goos_targets(tree, mod_dir, go_paths)
-        declared_goos = extension_declared_goos(mod_dir, mod_root)
-        run_module_windows_vet = declared_goos is None or "windows" in declared_goos
-        explicit_win_pkgs = cross_targets.pop("windows", []) if run_module_windows_vet else []
+        explicit_win_pkgs = cross_targets.pop("windows", [])
         for target_goos, target_pkgs in cross_targets.items():
             remaining = deadline - time.monotonic()
             budget = min(build_timeout, remaining)
@@ -2676,21 +2675,26 @@ def verify_go(
             out(f"merge verify: GOOS={target_goos} go vet ({len(target_pkgs)} pkg(s)) in {mod_dir} "
                 f"passed ({time.monotonic() - started:.1f}s)")
 
-        if _host_goos() != "windows" and not run_module_windows_vet:
-            out(f"merge verify: module-wide GOOS=windows go vet skipped in {mod_dir}: "
-                f"persona-extension.json targets only {', '.join(sorted(declared_goos))}")
-        elif _host_goos() != "windows":
-            whole_mod, win_groups, win_exact = select_windows_vet_patterns(
-                mod_dir, go_paths, mod_direct, mod_api, cross_module_api_imports,
-                dir_to_import, import_to_rel, reverse_importers,
-                explicit_windows_pkgs=explicit_win_pkgs,
-            )
-            remaining = deadline - time.monotonic()
-            win_api_imports = {dir_to_import[p] for p in mod_api if p in dir_to_import} | cross_module_api_imports
-            win_targets, win_skip_note = _resolve_windows_vet_targets(
-                mod_dir, mod_root, vet_env, whole_mod, win_groups, win_exact,
-                timeout=min(build_timeout, remaining), api_imports=win_api_imports, api_rel_pkgs=mod_api,
-            )
+        if _host_goos() != "windows":
+            declared_goos = extension_declared_goos(mod_dir, mod_root)
+            run_module_windows_vet = declared_goos is None or "windows" in declared_goos
+            win_skip_note = None
+            if run_module_windows_vet:
+                whole_mod, win_groups, win_exact = select_windows_vet_patterns(
+                    mod_dir, go_paths, mod_direct, mod_api, cross_module_api_imports,
+                    dir_to_import, import_to_rel, reverse_importers,
+                    explicit_windows_pkgs=explicit_win_pkgs,
+                )
+                remaining = deadline - time.monotonic()
+                win_api_imports = {dir_to_import[p] for p in mod_api if p in dir_to_import} | cross_module_api_imports
+                win_targets, win_skip_note = _resolve_windows_vet_targets(
+                    mod_dir, mod_root, vet_env, whole_mod, win_groups, win_exact,
+                    timeout=min(build_timeout, remaining), api_imports=win_api_imports, api_rel_pkgs=mod_api,
+                )
+            else:
+                out(f"merge verify: module-wide GOOS=windows go vet skipped in {mod_dir}: "
+                    f"persona-extension.json targets only {', '.join(sorted(declared_goos))}")
+                win_targets = list(explicit_win_pkgs)
             if win_skip_note:
                 out(f"merge verify: {win_skip_note}")
             elif win_targets:
