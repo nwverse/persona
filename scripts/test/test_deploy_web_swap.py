@@ -84,6 +84,66 @@ class WebSwapTests(unittest.TestCase):
     def test_upload_web_sends_this_script(self):
         self.assertIn('$(cat ../scripts/deploy/web-swap.sh)', DEPLOY.read_text())
 
+    def test_rejects_missing_empty_relative_or_root_persona_home(self):
+        base_env = {k: v for k, v in os.environ.items() if k != 'PERSONA_HOME'}
+        for label, value in (
+            ('unset', None),
+            ('empty', ''),
+            ('relative', 'relative/state'),
+            ('root', '/'),
+            ('slashes', '///'),
+        ):
+            with self.subTest(case=label):
+                env = dict(base_env) if value is None else {**base_env, 'PERSONA_HOME': value}
+                res = subprocess.run(
+                    ['/bin/sh', str(SWAP)],
+                    input=tarball(build(1)),
+                    cwd=self.home,
+                    env=env,
+                    capture_output=True,
+                )
+                self.assertNotEqual(res.returncode, 0, f'expected failure for PERSONA_HOME={value!r}')
+                self.assertIn(b'PERSONA_HOME', res.stderr)
+
+    def test_rolls_back_previous_web_dir_when_swap_move_fails(self):
+        self.deploy(build(1))
+        real_mv = shutil.which('mv')
+        bin_dir = self.home / 'fake-bin'
+        bin_dir.mkdir()
+        counter = self.home / 'mv-count'
+        fake_mv = bin_dir / 'mv'
+        fake_mv.write_text(
+            '#!/bin/sh\n'
+            f'c=0; [ -f "{counter}" ] && c=$(cat "{counter}")\n'
+            'c=$((c + 1))\n'
+            f'printf "%s" "$c" > "{counter}"\n'
+            'if [ "$c" -eq 2 ]; then echo "simulated mv failure" >&2; exit 1; fi\n'
+            f'exec "{real_mv}" "$@"\n',
+            encoding='utf-8',
+        )
+        fake_mv.chmod(0o755)
+        env = {**os.environ, 'PERSONA_HOME': str(self.home), 'PATH': f'{bin_dir}:{os.environ.get("PATH", "")}'}
+        res = subprocess.run(['/bin/sh', str(SWAP)], input=tarball(build(2)), env=env, capture_output=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue((self.home / 'web/index.html').is_file(), 'previous web/ must be restored on swap failure')
+        self.assertEqual((self.home / 'web/index.html').read_text(), 'build 1')
+        self.assertFalse((self.home / 'web.new').exists())
+
+    def test_assets_own_ignores_symlinks_and_paths_outside_assets(self):
+        self.deploy(build(1))
+        secret = self.home / 'hub.json'
+        secret.write_text('{"secret": true}\n', encoding='utf-8')
+        link = self.home / 'web/assets/link.js'
+        link.symlink_to(secret)
+        (self.home / 'web/.assets-own').write_text(
+            '../hub.json\nassets/../../hub.json\nassets/link.js\nassets/main-1.js\n',
+            encoding='utf-8',
+        )
+        self.deploy(build(2))
+        self.assertIn('assets/main-1.js', self.served())
+        self.assertNotIn('assets/link.js', self.served())
+        self.assertFalse((self.home / 'web/hub.json').exists())
+
 
 if __name__ == '__main__':
     unittest.main()
