@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -276,13 +277,26 @@ func (c *Client) callAsUser(ctx context.Context, userToken, op, method, path str
 	return c.callWithToken(ctx, strings.TrimSpace(userToken), op, method, path, in, out)
 }
 
+// RequestNotSent marks failures before dispatch, including token acquisition.
+type RequestNotSent struct{ Err error }
+
+func (e *RequestNotSent) Error() string { return e.Err.Error() }
+func (e *RequestNotSent) Unwrap() error { return e.Err }
+
+func joinPreflightError(op string, err error) error {
+	if op == "bot_join_meeting" {
+		return &RequestNotSent{Err: err}
+	}
+	return err
+}
+
 func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, path string, in, out any) error {
 	var payload []byte
 	if in != nil {
 		var err error
 		payload, err = json.Marshal(in)
 		if err != nil {
-			return err
+			return joinPreflightError(op, err)
 		}
 	}
 
@@ -293,7 +307,7 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 			var err error
 			tok, lastGen, err = c.tenantTokenGen(ctx, attempt > 0, lastGen)
 			if err != nil {
-				return err
+				return joinPreflightError(op, err)
 			}
 		}
 
@@ -303,7 +317,7 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		}
 		req, err := http.NewRequestWithContext(ctx, method, c.domain+path, bodyReader)
 		if err != nil {
-			return redactFeishuError(err, c.appSecret, tok)
+			return joinPreflightError(op, redactFeishuError(err, c.appSecret, tok))
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		if len(payload) > 0 {
@@ -311,6 +325,10 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "dial" {
+				return joinPreflightError(op, redactFeishuError(err, c.appSecret, tok))
+			}
 			return redactFeishuError(err, c.appSecret, tok)
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
@@ -321,7 +339,7 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		if len(raw) > responseLimit {
 			return fmt.Errorf("feishu %s: response exceeded %d bytes", op, responseLimit)
 		}
-		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if (resp.StatusCode >= 300 && resp.StatusCode < 400) || (op == "bot_join_meeting" && resp.StatusCode >= 500) {
 			return fmt.Errorf("feishu %s: HTTP %d: %s", op, resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 

@@ -502,11 +502,11 @@ func (m *Manager) JoinByNumber(ctx context.Context, bot store.BotConfig, client 
 func (m *Manager) JoinByNumberWithOptions(ctx context.Context, bot store.BotConfig, client *feishu.Client, meetingNo, password, topic string, opts JoinOptions) (store.MeetingRecord, error) {
 	no := feishu.ExtractMeetingNo(meetingNo)
 	if no == "" {
-		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu meeting number %q (expected 9 digits)", meetingNo)
+		return store.MeetingRecord{}, &feishu.RequestNotSent{Err: fmt.Errorf("invalid Feishu meeting number %q (expected 9 digits)", meetingNo)}
 	}
 	summaryChatID := strings.TrimSpace(opts.SummaryChatID)
 	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
-		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", opts.SummaryChatID)
+		return store.MeetingRecord{}, &feishu.RequestNotSent{Err: fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", opts.SummaryChatID)}
 	}
 	return m.join(ctx, bot, client, "", no, password, topic, "", "", "", summaryChatID, strings.TrimSpace(opts.CalendarEventID), opts.CalendarStartAt)
 }
@@ -514,7 +514,7 @@ func (m *Manager) JoinByNumberWithOptions(ctx context.Context, bot store.BotConf
 func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID, summaryChatID, calendarEventID string, calendarStartAt time.Time) (store.MeetingRecord, error) {
 	summaryChatID = strings.TrimSpace(summaryChatID)
 	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
-		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", summaryChatID)
+		return store.MeetingRecord{}, &feishu.RequestNotSent{Err: fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", summaryChatID)}
 	}
 	lockKey := meetingNo
 	if lockKey == "" {
@@ -528,14 +528,14 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 			m.backfillSessionSummaryChatID(existing, summaryChatID)
 		}
 		rec := existing.recordSnapshot()
-		return rec, fmt.Errorf("bot %q is already attending meeting %s", bot.ID, rec.MeetingID)
+		return rec, &feishu.RequestNotSent{Err: fmt.Errorf("bot %q is already attending meeting %s", bot.ID, rec.MeetingID)}
 	}
 	if joiningKey, joining := m.joiningByBot[bot.ID]; joining {
 		if summaryChatID != "" && lockKey != "" && joiningKey == lockKey {
 			m.recordJoiningSummaryChatLocked(lockKey, summaryChatID)
 		}
 		m.mu.Unlock()
-		return store.MeetingRecord{}, fmt.Errorf("bot %q is already joining a meeting", bot.ID)
+		return store.MeetingRecord{}, &feishu.RequestNotSent{Err: fmt.Errorf("bot %q is already joining a meeting", bot.ID)}
 	}
 	if lockKey != "" {
 		if holder := m.activeByMeeting[lockKey]; holder != nil {
@@ -544,14 +544,14 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 				m.backfillSessionSummaryChatID(holder, summaryChatID)
 			}
 			rec := holder.recordSnapshot()
-			return rec, fmt.Errorf("meeting %s is already attended by bot %q (single-bot arbitration)", lockKey, holder.bot.ID)
+			return rec, &feishu.RequestNotSent{Err: fmt.Errorf("meeting %s is already attended by bot %q (single-bot arbitration)", lockKey, holder.bot.ID)}
 		}
 		if holderBot, joining := m.joiningByMeeting[lockKey]; joining {
 			if summaryChatID != "" {
 				m.recordJoiningSummaryChatLocked(lockKey, summaryChatID)
 			}
 			m.mu.Unlock()
-			return store.MeetingRecord{}, fmt.Errorf("meeting %s is already being joined by bot %q (single-bot arbitration)", lockKey, holderBot)
+			return store.MeetingRecord{}, &feishu.RequestNotSent{Err: fmt.Errorf("meeting %s is already being joined by bot %q (single-bot arbitration)", lockKey, holderBot)}
 		}
 	}
 	m.joiningByBot[bot.ID] = lockKey
@@ -1269,9 +1269,14 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 				CalendarStartAt: mt.StartAt,
 			})
 			if err != nil {
-				// A structured rejection (e.g. 121014 "not started") is known not
-				// to have joined: refund the attempt so later scans can retry.
-				m.rollbackJoinAttempt(occ)
+				var unsent *feishu.RequestNotSent
+				var rejected *feishu.APIError
+				if errors.As(err, &unsent) || (errors.As(err, &rejected) && rejected.Code != 0) {
+					m.rollbackJoinAttempt(occ)
+				} else {
+					// Feishu may have admitted the bot before the response was lost.
+					m.markJoinOutcome(occ, "unknown")
+				}
 				m.logf("feishu-bots [%s]: auto-join meeting %s (%s) skipped: %v", bot.ID, mt.MeetingNo, mt.Summary, err)
 				continue
 			}

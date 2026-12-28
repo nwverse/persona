@@ -149,8 +149,9 @@ func (m *Manager) autoJoinBlocked(occ calendarOccurrence) (bool, string) {
 		if rec.Attempts >= calendarAutoAttemptLimit {
 			return true, "attempt_limit"
 		}
-		// A pending/unknown attempt without any end evidence means the bot may
-		// already be in the meeting: do not re-issue a join after restart.
+		// A pending attempt may still be in flight. A completed unknown
+		// outcome can retry within the limit. A pending request may
+		// still succeed, so do not re-issue it after restart.
 		if rec.Attempts > 0 && rec.LastStatus == "pending" {
 			return true, "attempt_unknown"
 		}
@@ -236,8 +237,7 @@ func (m *Manager) noteJoinAttempt(occ calendarOccurrence) error {
 	})
 }
 
-// rollbackJoinAttempt reverses the consumed attempt for an explicitly rejected
-// request (a structured Feishu API error), which is known not to have joined.
+// rollbackJoinAttempt reverses the consumed attempt for an unsent or explicitly rejected join.
 func (m *Manager) rollbackJoinAttempt(occ calendarOccurrence) {
 	_ = m.updateAutoJoinRecord(occ, func(rec *store.AutoJoinRecord) {
 		if rec.Attempts > 0 {

@@ -461,7 +461,7 @@ type AutoJoinRecord struct {
 	// API refusal), as opposed to an ambiguous poll false-end.
 	DefinitiveEnd bool `json:"definitive_end,omitempty"`
 	// LastStatus mirrors the latest join outcome for diagnostics:
-	// pending | active | ended | left | failed.
+	// pending | unknown | active | ended | left | failed | legacy_ended.
 	LastStatus string `json:"last_status,omitempty"`
 	// UpdatedAt drives time-based pruning.
 	UpdatedAt time.Time `json:"updated_at,omitzero"`

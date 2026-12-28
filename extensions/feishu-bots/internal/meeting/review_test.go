@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -636,4 +638,66 @@ func TestReviewActiveLedgerBlocksRepeatScan(t *testing.T) {
 	if rec.LastStatus != "active" || rec.Attempts != 1 {
 		t.Fatalf("repeat scan mutated ledger=%+v", rec)
 	}
+}
+
+type joinTransport func(*http.Request) (*http.Response, error)
+
+func (f joinTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAutoJoinFailureBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		body   string
+		refund bool
+	}{
+		{"timeout", context.DeadlineExceeded, 0, "", false},
+		{"disconnect", io.ErrUnexpectedEOF, 0, "", false},
+		{"malformed", nil, 200, "{", false},
+		{"missing_id", nil, 200, `{"code":0,"data":{}}`, false},
+		{"server_error", nil, 503, `{"code":121014}`, false},
+		{"not_started", nil, 200, `{"code":121014}`, true},
+		{"dial", &net.OpError{Op: "dial", Net: "tcp", Err: io.EOF}, 0, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := setupProbe(t)
+			var calls atomic.Int32
+			p.c.WithHTTP(&http.Client{Transport: joinTransport(func(r *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(r.URL.Path, "/join") || calls.Add(1) > 6 {
+					return http.DefaultTransport.RoundTrip(r)
+				}
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})})
+			for i := 0; i < 6; i++ {
+				p.check(p.scan(), 0)
+				if i == 0 {
+					p.boot()
+				}
+			}
+			rec, ok := p.m.store.GetAutoJoinRecord(autoJoinKey("a", p.event, "", p.at))
+			if tc.refund {
+				p.check(int(calls.Load()), 6)
+				p.check(p.scan(), 1)
+				return
+			}
+			if !ok || calls.Load() != 2 || rec.Attempts != 2 || rec.LastStatus != "unknown" {
+				t.Fatalf("calls=%d attempts=%d status=%q", calls.Load(), rec.Attempts, rec.LastStatus)
+			}
+		})
+	}
+}
+
+func TestAutoJoinLocalConflictRefunds(t *testing.T) {
+	p := setupProbe(t)
+	p.m.joiningByMeeting[no] = "other"
+	for i := 0; i < 3; i++ {
+		p.check(p.scan(), 0)
+	}
+	p.check(int(p.count.Load()), 0)
+	delete(p.m.joiningByMeeting, no)
+	p.check(p.scan(), 1)
 }
