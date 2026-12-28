@@ -126,11 +126,16 @@ func EnqueueNoted[M, R any](ctx context.Context, r Receiver[M], record Record[R]
 	return true, nil
 }
 
+type queueRecord[M any] struct{ Queues[M] }
+
+func (q queueRecord[M]) Entries() map[string][]M           { return q.All() }
+func (q queueRecord[M]) SetEntries(entries map[string][]M) { q.SetAll(entries) }
+
 // EnqueueWithStoppedHead stores the sender notice and a retirement-only head
 // in the same write. A restart after the sender consumed the notice must not
 // enqueue it again. The receiver and the stopped queue must be distinct.
-func EnqueueWithStoppedHead[M any](ctx context.Context, r Receiver[M], queues Record[[]M], target string, matches func(M) bool, stopped, notice M) bool {
-	ok, err := EnqueueNoted(ctx, r, queues, func(all map[string][]M, _ []M) (map[string][]M, M, bool, bool) {
+func EnqueueWithStoppedHead[M any](ctx context.Context, r Receiver[M], queues Queues[M], target string, matches func(M) bool, stopped, notice M) bool {
+	ok, err := EnqueueNoted(ctx, r, queueRecord[M]{queues}, func(all map[string][]M, _ []M) (map[string][]M, M, bool, bool) {
 		q := all[target]
 		if len(q) == 0 || !matches(q[0]) {
 			return nil, notice, false, false

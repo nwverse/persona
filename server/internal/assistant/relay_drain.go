@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
@@ -707,7 +708,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				var lookWait time.Duration
 				landed, lookWait = s.lookForRelay(machine, id, &msg)
 				if !landed && msg.From != id && supervisequeue.WithdrawalExpired((*relayMessage)(&msg), b.clock()) {
-					stale = stopWithdrawnRelay(ctx, s, id, original)
+					r := relay.NewReceiver(&b.mu, relayReceiver{s: s, to: msg.From, now: b.clock().UTC()})
+					stale = stopWithdrawnRelay(ctx, s, r, id, original)
 					keep, retry = !stale, relayWriteBackoff
 				} else if !landed && supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit) {
 					confirmExhausted, stale = true, true
