@@ -267,7 +267,10 @@ func TestServedPublishInvalidationBetweenVersionAndSnapshotAndBeforeSwap(t *test
 				a.waitWarmPool()
 				restore()
 			}
-			if a.publishedServed("") != nil {
+			a.pubMu.Lock()
+			published, floor := a.servedPub.published, a.servedPub.floor
+			a.pubMu.Unlock()
+			if published != nil && published.version < floor {
 				t.Fatalf("stale build installed after invalidation at %s", stage)
 			}
 			ids := resultIDs(readServedPage(t, a, memsrc.Params{}))
@@ -599,6 +602,7 @@ func TestRecallBuilderExitsWhileWarmIsBlockedAndNextBuildRuns(t *testing.T) {
 	var builds atomic.Int32
 	a.onRecallIndexBuildStart = func() { builds.Add(1) }
 	a.scheduleRecallIndexBuild()
+	a.servedChanged(false, "test")
 	select {
 	case <-warmEntered:
 	case <-time.After(10 * time.Second):
