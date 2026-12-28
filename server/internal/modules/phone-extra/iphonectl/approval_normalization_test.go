@@ -19,10 +19,10 @@ func TestApprovalNormalizesCustomWordsAndAppBundleIDs(t *testing.T) {
 			},
 		}
 		cases := []struct {
-			name  string
-			step  Step
-			el    Element
-			want  Sensitivity
+			name string
+			step Step
+			el   Element
+			want Sensitivity
 		}{
 			{
 				name: "payment custom phrase with mixed case and extra spaces",
