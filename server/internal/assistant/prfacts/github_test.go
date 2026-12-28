@@ -715,10 +715,14 @@ func TestReadGitHubChecksPendingWorkflowRunWithoutMatchingJob(t *testing.T) {
 		"2026-12-28T08:11:26Z", "2026-12-28T08:11:26Z", 10, 1000)
 	newOtherJob := checkRunJSON(201, "Python Static Delta Guards", "completed", "success",
 		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
+	newUnrelatedJob := checkRunJSON(203, "Core UI Governance", "completed", "success",
+		"2026-12-28T08:16:05Z", "2026-12-28T08:16:22Z", 20, 2000)
 	newSameName := checkRunJSON(202, "Go archguard Delta Gate", "in_progress", "",
 		"2026-12-28T08:35:38Z", "", 20, 2000)
 	realFailure := checkRunJSON(301, "TestDistBudget measured ceiling", "completed", "failure",
 		"2026-12-28T08:17:24Z", "2026-12-28T08:18:45Z", 30, 3000)
+	ranCancelledGate := checkRunJSON(104, "Python Static Delta Guards", "completed", "cancelled",
+		"2026-12-28T18:54:35Z", "2026-12-28T18:57:36Z", 10, 1000)
 	timeoutGate := checkRunJSON(103, "iOS build", "completed", "cancelled",
 		"2026-12-28T08:00:00Z", "2026-12-28T08:30:00Z", 10, 1000)
 
@@ -760,8 +764,23 @@ func TestReadGitHubChecksPendingWorkflowRunWithoutMatchingJob(t *testing.T) {
 			wantDigest: "go archguard checks:cancelled,go archguard delta gate:cancelled", wantCount: 2, wantReqs: 1,
 		},
 		{
-			name: "real timeout cancellation is not waiting even while replacement runs",
+			name: "ran job cancelled after minutes while replacement run is active",
+			runs: []string{newUnrelatedJob, ranCancelledGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is waiting while replacement runs",
 			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "in_progress",
+			wantChecks: "pending", wantReqs: 1,
+		},
+		{
+			name: "real timeout cancellation is failure after replacement completes without same-name check",
+			runs: []string{newOtherJob, timeoutGate}, newWorkflow: 1001, newStatus: "completed",
+			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 1,
+		},
+		{
+			name:       "timeout cancellation without replacement run fails immediately",
+			runs:       []string{timeoutGate},
 			wantChecks: "failure", wantID: 103, wantDigest: "ios build:cancelled", wantCount: 1, wantReqs: 0,
 		},
 		{

@@ -487,8 +487,9 @@ func (w githubWorkflowIdentities) checkSuiteID(r githubCheckRun) int64 {
 }
 
 // hasActiveNewerWorkflowRun reports whether the same workflow on this head has a newer run that GitHub has not
-// completed. A replacement run can be active for a while before a gated job creates its check run, so absence of
-// the same check name is not proof that the cancelled run was the final result.
+// completed. A replacement run can be active for a while before a gated job creates its check run, and an older
+// job can have executed for minutes before concurrency cancellation, so neither check-name absence nor run age
+// proves that the cancelled run was the final result.
 func (w githubWorkflowIdentities) hasActiveNewerWorkflowRun(cancelled githubCheckRun) bool {
 	workflowID := w.workflowID(cancelled)
 	if workflowID <= 0 {
@@ -596,11 +597,10 @@ func checkRunExecuted(r githubCheckRun) bool {
 }
 
 // hasSupersededCancelledCandidate reports whether runs contains a completed GitHub Actions
-// "cancelled" check run with either a newer same-name run in another suite or, for a run that
-// never started, any newer executed check in another suite. The latter only makes /actions/runs
-// resolve the workflow: the replacement workflow can already be running while a gated job's check
-// run has not been created yet. Used to avoid extra /actions/runs API calls when no cancellation
-// can possibly be superseded.
+// "cancelled" check run with either a newer same-name run in another suite or any newer executed
+// check in another suite. The latter makes /actions/runs resolve the workflow: the replacement
+// workflow can already be running while a gated job's check run has not been created yet. Used to
+// avoid extra /actions/runs API calls when no cancellation can possibly be superseded.
 func hasSupersededCancelledCandidate(runs []githubCheckRun) bool {
 	byName := make(map[string][]githubCheckRun)
 	var cancelled []githubCheckRun
@@ -630,11 +630,9 @@ func hasSupersededCancelledCandidate(runs []githubCheckRun) bool {
 		}
 		// A replacement workflow can already have other jobs while a gated job's check run is still absent. Resolve
 		// workflow identity from /actions/runs only when there is a newer cross-suite executed check to investigate.
-		if checkRunNeverRan(run) {
-			for _, other := range newerExecuted {
-				if !sameCheckSuite(other, run, githubWorkflowIdentities{}) && compareCheckRunOrder(other, run) > 0 {
-					return true
-				}
+		for _, other := range newerExecuted {
+			if !sameCheckSuite(other, run, githubWorkflowIdentities{}) && compareCheckRunOrder(other, run) > 0 {
+				return true
 			}
 		}
 	}
@@ -664,8 +662,10 @@ func checkRunWorkflowGroupKey(r githubCheckRun, workflows githubWorkflowIdentiti
 // Trade-offs:
 //   - Workflow identity: GitHub Actions runs are grouped by (github-actions, workflow_id, name)
 //     resolved from /actions/runs?head_sha=... so a passing job in a different workflow never hides
-//     a cancelled or timed-out job of the same name. Non-Actions apps and any run whose workflow
-//     identity cannot be resolved (including lookup failures) are never dropped.
+//     a cancelled or timed-out job of the same name. While a newer run of that workflow is unfinished,
+//     every older cancelled run on the same head is reported as pending, regardless of whether the old
+//     job ran before cancellation. Non-Actions apps and any run whose workflow identity cannot be
+//     resolved (including lookup failures) are never dropped.
 //   - Same check suite: never folded here; GitHub's filter=latest already keeps the latest attempt
 //     within one check suite, so same-suite duplicates (such as matrix siblings) remain independent.
 //   - Same-workflow timeout rerun and multi-event triggers: GitHub Actions reports job-level
@@ -692,8 +692,7 @@ func filterSupersededCancelledCheckRuns(runs []githubCheckRun, workflows githubW
 	kept := make([]githubCheckRun, 0, len(runs))
 	activeReplacementByWorkflow := map[int64]bool{}
 	for _, run := range runs {
-		if run.Status == "completed" && strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled") &&
-			checkRunNeverRan(run) {
+		if run.Status == "completed" && strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled") {
 			if wfID := workflows.workflowID(run); wfID > 0 && workflows.hasActiveNewerWorkflowRun(run) {
 				activeReplacementByWorkflow[wfID] = true
 			}
@@ -712,7 +711,7 @@ func filterSupersededCancelledCheckRuns(runs []githubCheckRun, workflows githubW
 				if superseded {
 					continue
 				}
-				if checkRunNeverRan(run) && activeReplacementByWorkflow[workflows.workflowID(run)] {
+				if activeReplacementByWorkflow[workflows.workflowID(run)] {
 					// The replacement workflow is still active, but this job's check run may not have been created yet.
 					// Report waiting rather than failure; if the replacement completes without the job, the next poll
 					// fails closed and keeps the cancelled run.
