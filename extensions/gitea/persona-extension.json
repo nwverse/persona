@@ -8,7 +8,7 @@
   "publisher": "nwverse",
   "homepage": "https://github.com/nwverse/persona-extensions/blob/main/extensions/gitea/README.md",
   "tags": ["Gitea", "代码评审", "PR", "自托管"],
-  "engines": {"plugin_protocol": 1},
+  "engines": {"persona": ">=202612280452", "plugin_protocol": 1},
   "runtime": {
     "command": {
       "linux-amd64": "bin/gitea-linux-amd64",

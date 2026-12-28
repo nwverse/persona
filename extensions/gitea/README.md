@@ -28,7 +28,7 @@ The extension is also a [repository source](../../docs/extensions/repository-pro
 
 ## Server version
 
-This version needs the first published Persona server build that accepts a repository host from a setting, named by `engines.persona` in the manifest. An older server cannot read this version. It is offered the previous release (0.1.8 or its latest patch) instead, and an extension already installed there keeps working.
+This version requires Persona server 202612280452 or newer (Persona 0.28.0). An older server cannot read this version. It is offered the previous release (0.1.8 or its latest patch) instead, and an extension already installed there keeps working.
 
 ## Writes
 

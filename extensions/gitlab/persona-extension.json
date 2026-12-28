@@ -8,7 +8,7 @@
   "publisher": "nwverse",
   "homepage": "https://github.com/nwverse/persona-extensions/blob/main/extensions/gitlab/README.md",
   "tags": ["GitLab", "合并请求", "代码评审", "自托管"],
-  "engines": {"plugin_protocol": 1},
+  "engines": {"persona": ">=202612280452", "plugin_protocol": 1},
   "runtime": {
     "command": {
       "linux-amd64": "bin/gitlab-linux-amd64",
