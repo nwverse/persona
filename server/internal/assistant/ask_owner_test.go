@@ -318,6 +318,7 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	card := func(id, kind, tool, plan string) proto.Interaction {
 		ix := askQuestion(id, "worker-1")
 		ix.Agent, ix.Kind, ix.ToolName, ix.Plan, ix.SessionTitle = "codex", kind, tool, plan, "Worker"
+		ix.Questions = map[bool][]proto.Question{false: ix.Questions}[kind == proto.IxPlan] // a plan asks nothing else
 		return ix
 	}
 	plan, question, muted := card("ix_0a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode", "1. Read the notes"), card("codex-quiet", proto.IxQuestion, "request_user_input", ""),
