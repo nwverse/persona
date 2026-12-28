@@ -23,17 +23,16 @@ type stepRequest struct {
 }
 
 type stepSource struct {
-	Ref         string                  `json:"ref"`
-	ApprovedAt  time.Time               `json:"approved_at"` // fixed across waits and restarts
-	State       string                  `json:"state,omitempty"`
-	Requeue     bool                    `json:"requeue,omitempty"`
-	ModeChanged bool                    `json:"mode_changed,omitempty"`
-	Anchors     bool                    `json:"anchors,omitempty"`
-	Local       bool                    `json:"local,omitempty"`
-	Limit       int                     `json:"limit"`
-	Settings    history.KBHistorySource `json:"settings"` // RunLast and DeferChats contain chat refs only
-	Chats       []stepChat              `json:"chats"`
-	Search      []stepSearch            `json:"search,omitempty"`
+	Zone       string                  `json:"zone"` // required IANA name, never Local
+	Ref        string                  `json:"ref"`
+	ApprovedAt time.Time               `json:"approved_at"` // fixed across waits and restarts
+	State      string                  `json:"state,omitempty"`
+	Anchors    bool                    `json:"anchors,omitempty"`
+	Local      bool                    `json:"local,omitempty"`
+	Limit      int                     `json:"limit"`
+	Settings   history.KBHistorySource `json:"settings"` // RunLast and DeferChats contain chat refs only
+	Chats      []stepChat              `json:"chats"`
+	Search     []stepSearch            `json:"search,omitempty"`
 }
 
 // Each search boundary belongs to one source, time range and fill mode.
@@ -48,28 +47,44 @@ type stepSearch struct {
 	Order   string    `json:"order,omitempty"`
 }
 
+// Step positions project the existing checkpoint. Kind gives the
+// evidence for a center. A reaction never opens a context window.
+type stepPositions struct {
+	*history.PositionState
+	Anchors []stepAnchor `json:"anchors,omitempty"`
+}
+
+type stepAnchor struct {
+	history.PositionAnchor
+	Kind string `json:"kind"` // mine, mention or reaction
+}
+
 type stepChat struct {
-	Ref          string                 `json:"ref"`
-	Kind         string                 `json:"kind"`
-	Estimate     int                    `json:"estimate"` // zero when unknown
-	Read         int                    `json:"read"`
-	Interrupted  bool                   `json:"interrupted,omitempty"` // paused by stopped or source_stop
-	Plan         history.ReadPlan       `json:"plan"`
-	Cutoff       time.Time              `json:"cutoff,omitzero"`
-	State        string                 `json:"state,omitempty"`
-	Before       string                 `json:"before,omitempty"`    // reference to the current backward boundary
-	Positions    *history.PositionState `json:"positions,omitempty"` // zero-based relative message positions
-	Ring         []stepMessage          `json:"ring,omitempty"`      // buffered messages, newest first
-	Older        int                    `json:"older,omitempty"`
-	OlderMention int                    `json:"older_mention,omitempty"`
-	RetryAt      time.Time              `json:"retry_at,omitzero"`
-	Retries      int                    `json:"retries,omitempty"`
-	Stalls       int                    `json:"stalls,omitempty"`
-	ZeroYield    int                    `json:"zero_yield,omitempty"`
-	RetryLast    int64                  `json:"retry_last,omitempty"`
+	Requeue      bool             `json:"requeue,omitempty"`
+	ModeChanged  bool             `json:"mode_changed,omitempty"`
+	Ref          string           `json:"ref"`
+	Kind         string           `json:"kind"`
+	Estimate     int              `json:"estimate"` // zero when unknown
+	Read         int              `json:"read"`
+	Interrupted  bool             `json:"interrupted,omitempty"` // paused by stopped or source_stop
+	Plan         history.ReadPlan `json:"plan"`
+	Cutoff       time.Time        `json:"cutoff,omitzero"`
+	State        string           `json:"state,omitempty"`
+	Before       string           `json:"before,omitempty"`    // reference to the current backward boundary
+	Positions    *stepPositions   `json:"positions,omitempty"` // zero-based relative message positions
+	Ring         []stepMessage    `json:"ring,omitempty"`      // buffered messages, newest first
+	Older        int              `json:"older,omitempty"`
+	OlderMention int              `json:"older_mention,omitempty"`
+	RetryAt      time.Time        `json:"retry_at,omitzero"`
+	Retries      int              `json:"retries,omitempty"`
+	Stalls       int              `json:"stalls,omitempty"`
+	ZeroYield    int              `json:"zero_yield,omitempty"`
+	RetryLast    int64            `json:"retry_last,omitempty"`
 }
 
 type stepMessage struct {
+	Kind     string    `json:"kind,omitempty"`     // search hit only, same vocabulary as stepAnchor
+	Excluded bool      `json:"excluded,omitempty"` // a full row explicitly fails the mention rule
 	Ref      string    `json:"ref"`
 	Chat     string    `json:"chat,omitempty"`     // approved chat reference for a source search hit
 	Position *int64    `json:"position,omitempty"` // absent for an opaque position
@@ -87,6 +102,10 @@ type stepMessage struct {
 // ends when there is no newer cursor. Otherwise Edge carries only a numeric
 // boundary strictly on the requested side. Around omits End and Edge.
 // A response cannot supply its own page evidence.
+// A connector error has no rows. Reason holds the normalized code,
+// Deferred and Unreadable are false. RetryAfterMS is optional. No raw
+// connector text is sent. An advancing empty page clears both Deferred
+// and Reason before projection.
 type stepPage struct {
 	Ref          string        `json:"ref"`
 	Chat         string        `json:"chat,omitempty"`   // read
@@ -143,8 +162,11 @@ type stepResponse struct {
 	// only exclusions. A reacted message can be kept on its own.
 	// For anchors send only page and optionally partial. The host merges
 	// actual hits by chat and position and advances the search boundary.
-	// Partial abandons that range for backward reading. Positional commits
-	// require an inclusive Cover proved by this page and forbid Finish.
+	// Partial abandons a refused or stuck range for backward reading.
+	// A refused search committed without Partial retains the parent so
+	// the program can request smaller periods. See testdata/step_results.json.
+	// Positional commits forbid Finish and require an inclusive Cover
+	// except when a removed center leaves no eligible range to cover.
 	// The Finish flag is required only on a terminal backward commit.
 	// Only the host derives cursors, counts, identity and body.
 	Page    string    `json:"page,omitempty"`
@@ -161,15 +183,17 @@ type stepResponse struct {
 	// Completed searches must span Cutoff through ApprovedAt and every
 	// in-scope window must be covered. Zero hits require no window.
 	//
-	// wait ends the round without advancing. wake_at must be in the future.
-	// Echo Page if pending (retry that checkpoint), otherwise omit Page.
+	// wait echoes the pending Page, if any. A future wake_at delays the
+	// chat or source. Without a page, wake_at is required. With a page,
+	// omitting wake_at puts the page down. Only the issued page determines
+	// the outcome and scope. A productive page cannot be put down.
 	// done ends a round with no pending page and changes no chat state.
 	UntilWait time.Time `json:"wake_at,omitzero"`
 }
 
 // One page (sources shortened to the fields needed for this example):
 //
-//	{"version":1,"round":"r","now":"2026-01-01T00:00:00Z","sources":[{"ref":"s","approved_at":"2026-01-01T00:00:00Z","limit":20,"settings":{},"chats":[{"ref":"c","kind":"dm","estimate":0,"read":0,"plan":{"read":true,"whole":true}}]}]}
+//	{"version":1,"round":"r","now":"2026-01-01T00:00:00Z","sources":[{"ref":"s","zone":"Asia/Shanghai","approved_at":"2026-01-01T00:00:00Z","limit":20,"settings":{},"chats":[{"ref":"c","kind":"dm","estimate":0,"read":0,"plan":{"read":true,"whole":true}}]}]}
 //	{"version":1,"round":"r","op":"read","chat":"c","limit":20}
 //
 // The next request carries the same facts plus this page:
@@ -194,10 +218,20 @@ type stepResponse struct {
 // A source search, its page, and the commit that saves both chats' hits:
 //
 //  {"version":1,"round":"r","op":"anchors","source":"s","since":"2025-12-01T00:00:00Z","until":"2026-01-01T00:00:00Z","local":false,"limit":20}
-//  {"ref":"p","source":"s","op":"anchors","more":true,"next":"n","order":"desc","messages":[{"ref":"m1","chat":"a","position":7,"at":"2025-12-31T12:00:00Z","mine":true},{"ref":"m2","chat":"b","position":3,"at":"2025-12-30T12:00:00Z","mention":true}]}
+//  {"ref":"p","source":"s","op":"anchors","more":true,"next":"n","order":"desc","messages":[{"ref":"m1","kind":"mine","chat":"a","position":7,"at":"2025-12-31T12:00:00Z","mine":true},{"ref":"m2","kind":"mention","chat":"b","position":3,"at":"2025-12-30T12:00:00Z","mention":true}]}
 //  {"version":1,"round":"r","op":"commit","page":"p"}
 //
 // The source now includes this search entry. Continue with before="n"
 // and the same range, or commit a search page with partial=true to stop.
 //
 //  {"since":"2025-12-01T00:00:00Z","until":"2026-01-01T00:00:00Z","next":"n","order":"desc"}
+
+// A connector error and a decision to put down that page:
+//
+//  {"ref":"p","chat":"c","op":"read","reason":"permission_denied"}
+//  {"version":1,"round":"r","op":"wait","page":"p"}
+//
+// A refused search and the program's decision to abandon that range:
+//
+//  {"ref":"p","source":"s","op":"anchors","reason":"cursor_expired"}
+//  {"version":1,"round":"r","op":"commit","page":"p","partial":true}

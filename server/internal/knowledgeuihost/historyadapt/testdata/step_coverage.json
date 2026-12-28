@@ -5,12 +5,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true}]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -26,12 +26,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z"}]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "kind": "mention"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -47,12 +47,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 99, "at": "2026-01-01T09:00:00Z", "mine": true}, {"pos": 100, "at": "2026-01-01T09:00:00Z"}], "have": [[97, 101]]}
+          "positions": {"anchors": [{"pos": 99, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}, {"pos": 100, "at": "2026-01-01T09:00:00Z", "kind": "mention"}], "have": [[97, 101]]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -68,12 +68,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z"}]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "kind": "mention"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -89,12 +89,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z"}]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "kind": "mention"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -110,12 +110,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true}]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -131,12 +131,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 40, "at": "2026-01-01T09:00:00Z", "mine": true}]}
+          "positions": {"anchors": [{"pos": 40, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -152,12 +152,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 40, "at": "2026-01-01T09:00:00Z", "mine": true}]}
+          "positions": {"anchors": [{"pos": 40, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -173,12 +173,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 25, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 86, "at": "2026-01-01T09:00:00Z"}, {"pos": 112, "at": "2026-01-01T09:00:00Z", "mine": true}]}
+          "positions": {"anchors": [{"pos": 86, "at": "2026-01-01T09:00:00Z", "kind": "mention"}, {"pos": 112, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
@@ -193,12 +193,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T11:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 3,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true}], "have": [[98, 102]]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}], "have": [[98, 102]]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }]
@@ -212,7 +212,7 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T11:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
@@ -230,12 +230,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T11:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true}]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }]
@@ -250,12 +250,12 @@
     "request": {
       "version": 1, "round": "r", "now": "2026-01-01T10:00:00Z",
       "sources": [{
-        "ref": "s", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
+        "ref": "s", "zone": "Asia/Shanghai", "approved_at": "2026-01-01T10:00:00Z", "limit": 10, "anchors": true, "settings": {},
         "chats": [{
           "ref": "c", "kind": "group", "estimate": 37, "read": 0,
           "plan": {"read": true, "personal": true, "mine": true, "mentions": true, "context": 2, "mention_context": 5},
           "cutoff": "2025-12-01T00:00:00Z", "state": "running",
-          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true}]}
+          "positions": {"anchors": [{"pos": 100, "at": "2026-01-01T09:00:00Z", "mine": true, "kind": "mine"}]}
         }],
         "search": [{"since": "2025-12-01T00:00:00Z", "until": "2026-01-01T10:00:00Z", "done": true}]
       }],
