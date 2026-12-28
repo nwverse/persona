@@ -439,6 +439,8 @@ func TestChannelDeliveryPersistsAnchorPrivacyAndGuidesChannelReply(t *testing.T)
 				ChannelAnchor channelroute.Anchors `json:"channel_anchor"`
 			}
 			deadline := time.Now().Add(10 * time.Second)
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
 			var anchor assistantwire.ChannelAnchor
 			var found bool
 			for time.Now().Before(deadline) {
@@ -448,7 +450,11 @@ func TestChannelDeliveryPersistsAnchorPrivacyAndGuidesChannelReply(t *testing.T)
 						break
 					}
 				}
-				time.Sleep(10 * time.Millisecond)
+				select {
+				case <-t.Context().Done():
+					t.Fatal(t.Context().Err())
+				case <-ticker.C:
+				}
 			}
 			if !found {
 				t.Fatalf("timed out waiting for anchor on %s/%s: %+v", machine, tc.wantSession, saved.ChannelAnchor)
