@@ -139,11 +139,27 @@ func (c *Component) deliverChatWindow(ctx context.Context, e *kb.Engine, consume
 	if chatWindowID(ref) != id {
 		return kbwire.ErrSourceEventGap
 	}
-	material, err := c.retainMaterial(ctx, e, consumer, ref, nil, event.Position)
+	material, err := c.retainChatMaterial(ctx, e, consumer, ref, nil, event.Position)
 	if err != nil || material == nil {
 		return err
 	}
-	return c.dispatchRetain(ctx, e, consumer, event, w.Index, material)
+	err = c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) {
+		return e.Store.ReserveRetainDispatch(*material)
+	})
+	var submitted *kbwire.RetainSubmitted
+	switch {
+	case errors.As(err, &submitted):
+		if err := c.trackSubmission(ctx, consumer, event, w.Index, material.Context, *submitted); err != nil {
+			return err
+		}
+		c.retainStatus(event.Position, "submitted")
+	case errors.Is(err, kbwire.ErrRetainClassificationChanged), errors.Is(err, kbwire.ErrRetainClassifiedConflict):
+		c.retainStatus(event.Position, "classification_changed")
+	case err != nil:
+		c.retainStatus(event.Position, "dispatch_failed")
+		return err
+	}
+	return nil
 }
 
 func (c *Component) scheduleRetainEvent(ctx context.Context, e *kb.Engine, store retainCheckpointStore, consumer kbwire.EventConsumer, event kbwire.DurableEvent) error {

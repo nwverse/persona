@@ -141,8 +141,27 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 			if err := save(); err != nil {
 				return err
 			}
-			if err := c.dispatchRetain(ctx, e, consumer, event, progress.NextRef, material); err != nil {
+			err := c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) {
+				return e.Store.ReserveRetainDispatch(*material)
+			})
+			var submitted *kbwire.RetainSubmitted
+			switch {
+			case errors.As(err, &submitted):
+				if err := c.trackSubmission(ctx, consumer, event, progress.NextRef, material.Context, *submitted); err != nil {
+					return err
+				}
+				c.retainStatus(event.Position, "submitted")
+			case errors.Is(err, kbwire.ErrRetainClassificationChanged):
+				c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
+			case errors.Is(err, kbwire.ErrRetainRememberConflict):
+				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the revised remembered document identity", event.Position)
+			case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
+				c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the classified source identity", event.Position)
+			case err != nil:
+				c.retainStatus(event.Position, "dispatch_failed")
 				return err
+			case ref.Kind == kbwire.SourceSummary:
+				c.retainStatus(event.Position, "complete")
 			}
 		}
 		progress.NextRef++
@@ -150,32 +169,6 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 		if err := save(); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func (c *Component) dispatchRetain(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, event kbwire.DurableEvent, index int, material *kbwire.RetainMaterial) error {
-	err := c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) {
-		return e.Store.ReserveRetainDispatch(*material)
-	})
-	var submitted *kbwire.RetainSubmitted
-	switch {
-	case errors.As(err, &submitted):
-		if err := c.trackSubmission(ctx, consumer, event, index, material.Context, *submitted); err != nil {
-			return err
-		}
-		c.retainStatus(event.Position, "submitted")
-	case errors.Is(err, kbwire.ErrRetainClassificationChanged):
-		c.host.Logf("kb: skipped memory retain at position %d because the source classification or identity changed", event.Position)
-	case errors.Is(err, kbwire.ErrRetainRememberConflict):
-		c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the revised remembered document identity", event.Position)
-	case errors.Is(err, kbwire.ErrRetainClassifiedConflict):
-		c.host.Logf("kb: skipped memory retain at position %d because the engine rejected the classified source identity", event.Position)
-	case err != nil:
-		c.retainStatus(event.Position, "dispatch_failed")
-		return err
-	case material.Ref.Kind == kbwire.SourceSummary:
-		c.retainStatus(event.Position, "complete")
 	}
 	return nil
 }
@@ -191,6 +184,10 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	case kbwire.SourceSummary:
 		return c.retainSummaryMaterial(ctx, e, consumer, ref, pending, position)
 	}
+	return c.retainChatMaterial(ctx, e, consumer, ref, pending, position)
+}
+
+func (c *Component) retainChatMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending, position kbwire.EventPosition) (*kbwire.RetainMaterial, error) {
 	chat, raw, status, err := e.Store.ReadSourceRef(ref)
 	if err != nil {
 		return nil, err

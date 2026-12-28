@@ -190,7 +190,7 @@ func TestChatRetainOwnerSpeakerContext(t *testing.T) {
 		if ref.Day == "" {
 			continue
 		}
-		m, err := c.retainMaterial(ctx, e, "writer", ref, nil, events[0].Position)
+		m, err := c.retainChatMaterial(ctx, e, "writer", ref, nil, events[0].Position)
 		if err != nil || m == nil {
 			t.Fatal(err)
 		}
@@ -200,7 +200,7 @@ func TestChatRetainOwnerSpeakerContext(t *testing.T) {
 		}
 		pending := pendingRetainMaterial(*m)
 		pending.Context = original
-		retry, err := c.retainMaterial(ctx, e, "writer", ref, pending, events[0].Position)
+		retry, err := c.retainChatMaterial(ctx, e, "writer", ref, pending, events[0].Position)
 		if err != nil || retry == nil || retry.Context != original {
 			t.Fatal("changed staged context", err)
 		}
