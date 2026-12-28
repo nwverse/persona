@@ -5,12 +5,13 @@
 // the shared api client, so this probe adds no import edge into the first-screen chunks and does not move their
 // minified export aliases.
 import { BASE } from "./base";
+import { recordReloadReason } from "./chunk-recovery";
 import type { Calm } from "./new-version";
 
-/** How long an automatic reload waits for the new slot's list contracts to answer before reloading anyway. The
- *  bounded wait must never keep an open tab on the old build forever; the manual Reload button bypasses it. */
+/** How long one automatic-reload readiness window waits for the new slot's lists. When it expires the page is NOT
+ *  force-reloaded: it keeps its held rows and retries on the next window; the manual Reload button always bypasses. */
 export const READY_MAX_MS = 60_000;
-/** Short probe timeout: the new slot answers fast once its contracts are registered. */
+/** Short probe timeout: the new slot answers fast once its managers and indexes are back. */
 const PROBE_TIMEOUT_MS = 5_000;
 
 /** Coded refusals that mean the new slot's manager/index is still coming up. */
@@ -19,20 +20,32 @@ const STARTING_CODES = new Set([
   "task_revision_unavailable",
   "revision_expired",
   "cursor_expired",
+  // The session window token/history is stale after the slot switch (409 history_changed): a fresh first page is safe.
+  "history_changed",
   "assistant_offline",
 ]);
 
-/** True for a restart-gap refusal or a transient 5xx/network failure. Any other answer (including an ordinary 4xx)
- *  means the hub is serving and must not hold the build forever. */
+/** Statuses that mean the caller must re-authenticate or the content is gone; a reload is the right recovery and must
+ *  not be held behind the readiness wait. */
+const GONE_OR_AUTH = new Set([401, 403, 404]);
+
+/** True when the answer means the list is still unavailable (retry later). A 2xx, an auth/content refusal or any
+ *  other 4xx is a definite answer: the hub is serving and the reload may proceed. */
 export function probeStillStarting(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return true;
-  const e = error as { status?: number; code?: unknown; isJson?: boolean };
+  const e = error as { status?: number; code?: unknown };
   if (typeof e.code === "string" && STARTING_CODES.has(e.code)) return true;
-  if (typeof e.status === "number" && [502, 503, 504].includes(e.status) && !e.code) return true;
-  return e.status === undefined; // network failure / timeout / abort
+  if (typeof e.status === "number") {
+    if (GONE_OR_AUTH.has(e.status)) return false;
+    // 409 without a known code is a stale epoch/window conflict from the switch; the index has not converged yet.
+    if (e.status === 409) return true;
+    if ([425, 429, 500, 502, 503, 504].includes(e.status)) return true;
+    return false;
+  }
+  return true; // network failure / timeout / abort
 }
 
-async function probe(path: string): Promise<unknown> {
+async function probe(path: string): Promise<{ status: number; code?: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
   try {
@@ -41,67 +54,83 @@ async function probe(path: string): Promise<unknown> {
       cache: "no-store",
       signal: controller.signal,
     });
-    if (r.ok) return r;
+    if (r.ok) return { status: r.status };
     // The hub writes a JSON code on refusals; read only a small prefix to classify without pulling the body graph.
     const text = await r.text().catch(() => "");
-    let code: unknown;
+    let code: string | undefined;
     try {
-      code = (JSON.parse(text) as { code?: unknown }).code;
+      const parsed = JSON.parse(text) as { code?: unknown };
+      if (typeof parsed.code === "string") code = parsed.code;
     } catch {
       code = undefined;
     }
-    const status = r.status;
-    return { status, code };
+    return { status: r.status, code };
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** Probe the two list layers an automatic reload would read first: the Core task revision and a fresh first-page
- *  session query (no stale epoch token). A restart gap on either keeps the old page and its in-memory rows alive. */
-async function listsRecovered(): Promise<boolean> {
+/** Probe the exact first-page reads the held lists will need after reload: a one-row task page and a one-row session
+ *  page. A revision endpoint answering 200 while the list federation is still cold (observed ~3–11 s after the new
+ *  slot serves) must not release the reload (#45542 live test 2026-12-28). */
+export async function listsRecovered(): Promise<boolean> {
   const results = await Promise.allSettled([
-    probe("/tasks/revision"),
+    probe("/tasks?limit=1"),
     probe("/sessions?limit=1"),
   ]);
-  return results.every((r) => r.status === "fulfilled" ? !probeStillStarting(r.value) : !probeStillStarting(r.reason));
+  return results.every((r) =>
+    r.status === "fulfilled" ? !probeStillStarting(r.value) : !probeStillStarting(r.reason));
 }
 
 /**
- * Bounded deadline and in-flight probe lock. The checker calls it on every tick with the current calm state; while
- * busy it restarts the deadline and never probes, so the cap cannot expire during typing or recording.
+ * Bounded readiness windows with an in-flight probe lock. The checker calls it on every tick with the current calm
+ * state; while busy it restarts the window and never probes. At the cap it returns `false` and opens the next window:
+ * the old page and its rows stay mounted until the lists genuinely answer, instead of reloading into a Loading shell.
  */
 export function createReadinessGate(now: () => number, probeFn: () => Promise<boolean> = listsRecovered) {
   let deadline = 0;
   let probing = false;
-  return async (calm: Calm): Promise<boolean> => {
-    if (!calm.hidden && (calm.draft || calm.overlay || calm.held)) {
-      deadline = 0;
-      return false;
-    }
-    if (!deadline) deadline = now() + READY_MAX_MS;
-    if (now() >= deadline) return true;
-    if (probing) return false;
-    probing = true;
-    try {
-      return await probeFn();
-    } catch {
-      return false;
-    } finally {
-      probing = false;
-    }
+  let windows = 0;
+  return {
+    windows: () => windows,
+    async gate(calm: Calm): Promise<boolean> {
+      if (!calm.hidden && (calm.draft || calm.overlay || calm.held)) {
+        deadline = 0;
+        return false;
+      }
+      if (!deadline) {
+        deadline = now() + READY_MAX_MS;
+        windows += 1;
+      }
+      if (now() >= deadline) {
+        // Cap reached: keep the old page, start a fresh window and probe again on the next tick. Never force-reload.
+        deadline = 0;
+        recordReloadReason("readiness-cap-hold", `window=${windows}`);
+        return false;
+      }
+      if (probing) return false;
+      probing = true;
+      try {
+        return await probeFn();
+      } catch {
+        return false;
+      } finally {
+        probing = false;
+      }
+    },
   };
 }
 
-let gate: ((calm: Calm) => Promise<boolean>) | undefined;
+let gate: ReturnType<typeof createReadinessGate> | undefined;
 
 /**
  * Production gate loaded lazily by the version checker. The checker passes its reload action, which re-checks calm at
- * callback time, so a page that became busy during the up-to-5 s probe is never reloaded underneath the user.
+ * callback time, so a page that became busy during the up-to-5 s probe is never reloaded underneath the user. The gate
+ * calls reload only once both list endpoints are ready; the checker's own deadline does not force a navigation.
  */
 export function readinessGate(calm: Calm, reload: () => void): void {
   gate ??= createReadinessGate(() => Date.now());
-  void gate(calm).then((ready) => {
+  void gate.gate(calm).then((ready) => {
     if (ready) reload();
   });
 }

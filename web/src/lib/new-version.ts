@@ -16,7 +16,7 @@
 // and the page is quiet.
 import { BASE } from "./base";
 import { clientCompatRefusal, onClientCompatRefusal, type ClientCompatRefusal } from "./api";
-import { reloadClearingShell } from "./chunk-recovery";
+import { recordReloadReason, reloadClearingShell } from "./chunk-recovery";
 import { reloadHeld } from "./reload-holds";
 import { onHello } from "./store";
 
@@ -167,8 +167,9 @@ export interface NewVersionDeps {
   now: () => number;
   /**
    * Readiness gate called on every tick with the current calm state and the reload action. It owns the async list
-   * probes and bounded deadline: when the lists recover (or the cap elapses) while the page is still calm it calls
-   * reload; a busy page restarts the deadline. The manual Reload button never calls this. Omitted means no gate.
+   * probes: when the lists recover while calm it calls reload; a busy page restarts the deadline. A cap without
+   * readiness, or a lazy-module load failure, keeps the old page and the checker retries on the next tick; the manual
+   * Reload button never calls this. Omitted means no gate.
    */
   gate?: (calm: Calm, reload: () => void) => void;
 }
@@ -279,13 +280,28 @@ export async function prepareShell(): Promise<void> {
   }
 }
 
+/** How long the checker retries the lazy gate module before giving up the old build and reloading anyway. Shorter
+ *  than the probe cap? No: the new slot's list federation is cold for only a few seconds, so 60 s is enough for it to
+ *  answer and keeps the page from staying on a dead build forever (#45541). */
+const GATE_MODULE_MAX_MS = 60_000;
+let gateModuleFailedAt: number | null = null;
+
 /** Lazy readiness gate: its probe closure and deadline state stay out of the first-screen bytes. The module is
- *  prefetched after the first screen; if even that load fails (the old build's assets are gone mid-switch), do not
- *  wait: reload through the calm-checked action exactly as before the gate existed. */
-function readinessGate(calm: Calm, reload: () => void): void {
+ *  prefetched after the first screen. If its load fails mid-switch (old hashed chunk evicted and 404 on the new hub),
+ *  the page must NOT reload immediately: that is exactly the restart window where a reload lands on the new slot before
+ *  its lists answer. The checker keeps ticking and retrying the import; only after GATE_MODULE_MAX_MS does it reload
+ *  through the calm-checked action, and the manual Reload button always bypasses everything (#45541). */
+export function readinessGate(calm: Calm, reload: () => void): void {
   void import("./restart-readiness")
-    .then((m) => m.readinessGate(calm, reload))
-    .catch(() => reload());
+    .then((m) => {
+      gateModuleFailedAt = null;
+      m.readinessGate(calm, reload);
+    })
+    .catch(() => {
+      if (gateModuleFailedAt === null) gateModuleFailedAt = Date.now();
+      recordReloadReason("gate-module-unavailable", `elapsed=${Date.now() - gateModuleFailedAt}`);
+      if (Date.now() - gateModuleFailedAt >= GATE_MODULE_MAX_MS) reload();
+    });
 }
 
 function begin(notify: (reloadNow: () => void, held?: string) => void) {
@@ -304,6 +320,7 @@ function begin(notify: (reloadNow: () => void, held?: string) => void) {
     gate: readinessGate,
     calm: pageCalm,
     reload: () => {
+      recordReloadReason("new-build-ready", `entry=${running}`);
       // Give the browser up to three seconds to check for a newer service worker before navigating.
       const sw = navigator.serviceWorker;
       const update = sw ? sw.getRegistration().then((reg) => reg?.update()).catch(() => {}) : Promise.resolve();
@@ -388,7 +405,7 @@ export function startCompatGuard(handlers: {
 }): () => void {
   if (typeof document === "undefined") return () => {};
   quietMs();
-  const reload = () => reloadClearingShell();
+  const reload = () => reloadClearingShell(undefined, "app-too-old");
   const coordinator = appTooOldCoordinator({
     calm: pageCalm,
     draftSaved: () => hasVerifiedSavedDraft(document),

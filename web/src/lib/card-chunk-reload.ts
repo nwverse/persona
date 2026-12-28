@@ -1,3 +1,5 @@
+import { recordReloadReason } from "./chunk-recovery";
+
 /** A repeated cached import failure gets one full reload per card and tab session. The marker survives that reload;
  *  if the chunk is still unavailable, the card keeps its local Retry instead of entering a reload loop. */
 export function reloadCardChunk(key: string) {
@@ -7,5 +9,6 @@ export function reloadCardChunk(key: string) {
   } catch {
     return;
   }
+  recordReloadReason("card-chunk", key);
   location.reload();
 }

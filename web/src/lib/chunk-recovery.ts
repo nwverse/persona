@@ -8,6 +8,36 @@ export const SHELL_CACHE_NAME = "persona-shell-v2";
 const RELOADED = "persona.chunkReload";
 const RELOAD_WINDOW_MS = 60_000;
 
+/** Ring of automatic reload reasons (entry + running build only, no user content) so the restart live test can tell
+ *  which navigation entry fired (#45541). Never throws: diagnostics must not block the reload itself. */
+const RELOAD_REASONS = "persona.reloadReasons";
+const RELOAD_REASONS_MAX = 8;
+
+export function recordReloadReason(entry: string, detail?: string): void {
+  try {
+    let build: string | null = null;
+    const src = document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.getAttribute("src") ?? "";
+    const m = /\/assets\/([^"?#]+)/.exec(src);
+    if (m) build = m[1];
+    const raw = sessionStorage.getItem(RELOAD_REASONS);
+    const list: Array<{ at: number; entry: string; build: string | null; detail?: string }> = raw
+      ? (JSON.parse(raw) as Array<{ at: number; entry: string; build: string | null; detail?: string }>)
+      : [];
+    list.push({ at: Date.now(), entry, build, ...(detail ? { detail } : {}) });
+    sessionStorage.setItem(RELOAD_REASONS, JSON.stringify(list.slice(-RELOAD_REASONS_MAX)));
+  } catch {
+    // storage unavailable: the reload path still proceeds
+  }
+}
+
+export function readReloadReasons(): unknown[] {
+  try {
+    return JSON.parse(sessionStorage.getItem(RELOAD_REASONS) ?? "[]") as unknown[];
+  } catch {
+    return [];
+  }
+}
+
 /** Whether an error is a chunk that would not load (a dynamic import whose file is gone, a bad MIME type, or a network failure). */
 export function isChunkError(e: unknown): boolean {
   const msg = e instanceof Error ? `${e.name} ${e.message}` : String(e);
@@ -46,7 +76,8 @@ export async function clearShellCache(): Promise<void> {
 }
 
 /** Reloads the page after clearing any stale cached shell when CacheStorage is available. */
-export function reloadClearingShell(reload: () => void = reloadPage): void {
+export function reloadClearingShell(reload: () => void = reloadPage, reason = "manual-or-boundary-reload"): void {
+  recordReloadReason("chunk-recovery", reason);
   if ("caches" in globalThis) void clearShellCache().finally(reload);
   else reload();
 }
@@ -73,6 +104,7 @@ export function reloadForStaleChunk(
       : undefined;
     if (nav?.type === "reload") return false;
   }
-  reloadClearingShell(reload);
+  const detail = error instanceof Error ? `${error.name}:${error.message}`.slice(0, 120) : String(error).slice(0, 120);
+  reloadClearingShell(reload, `stale-chunk:${detail}`);
   return true;
 }
