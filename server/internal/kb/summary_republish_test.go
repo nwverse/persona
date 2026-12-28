@@ -157,11 +157,16 @@ func TestRepublishProjectSummaryRechecksClassificationUnderLock(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := e.RepublishProjectSummary("atlas")
+	// Classification itself may append a withdrawal event (#46771); the republish call must not add a summary receipt.
+	_, before, err := e.Store.SourceEventHead()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = e.RepublishProjectSummary("atlas")
 	if !errors.Is(err, ErrInvalidProjectSource) {
 		t.Fatalf("err=%v, want ErrInvalidProjectSource", err)
 	}
-	if _, head, _ := e.Store.SourceEventHead(); head != 0 {
-		t.Fatalf("classified project published at %d", head)
+	if _, head, _ := e.Store.SourceEventHead(); head != before {
+		t.Fatalf("republish published for classified project: head %d -> %d", before, head)
 	}
 }
