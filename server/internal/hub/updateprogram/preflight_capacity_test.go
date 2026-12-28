@@ -10,9 +10,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/managerconf"
+	"pgregory.net/rapid"
 )
 
-func TestPreflightConnectionBudget(t *testing.T) {
+func sharedBudgetFixture(t *testing.T) string {
+	t.Helper()
 	for _, role := range []string{"FOREGROUND", "BACKGROUND", "CONTROL", "LEASE", "EXTENSION", "SEND"} {
 		t.Setenv("PERSONA_MANAGER_DB_"+role+"_CONNS", "2")
 	}
@@ -20,6 +22,11 @@ func TestPreflightConnectionBudget(t *testing.T) {
 	if err := managerconf.WriteOwnDatabase(dir, managerconf.OwnDatabase{Name: "fixture", Moved: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+func TestPreflightConnectionBudget(t *testing.T) {
+	dir := sharedBudgetFixture(t)
 	shared := &DatabaseConfig{Dir: dir, AssistantStartsBuiltin: true}
 	separate := &DatabaseConfig{Dir: t.TempDir(), AssistantStartsBuiltin: true}
 	if err := managerconf.WriteOwnDatabase(separate.Dir, managerconf.OwnDatabase{Container: "fixture", URL: "private", Moved: time.Now()}); err != nil {
@@ -63,6 +70,35 @@ func TestPreflightConnectionBudget(t *testing.T) {
 	if sharedChildBudget(shared) != 0 {
 		t.Fatal("used a partial Manager budget")
 	}
+}
+
+// At the warning boundary, the larger of the two estimates must fit with
+// one slot left. Neither open Hub sessions nor the child may be counted twice.
+func TestRapidPreflightConnectionBoundary(t *testing.T) {
+	dir := sharedBudgetFixture(t)
+	rapid.Check(t, func(rt *rapid.T) {
+		cfg := &DatabaseConfig{Dir: dir, AssistantStartsBuiltin: rapid.Bool().Draw(rt, "child")}
+		child := 0
+		if cfg.AssistantStartsBuiltin {
+			child = 12
+		}
+		hub := rapid.IntRange(2, 96).Draw(rt, "hub")
+		ours := rapid.IntRange(0, hub-1).Draw(rt, "ours")
+		other := rapid.IntRange(0, 128).Draw(rt, "other")
+		reserved := rapid.IntRange(0, 10).Draw(rt, "reserved")
+		spare := rapid.IntRange(-1, 1).Draw(rt, "spare")
+		c := db.PoolCapacity{
+			MaxConnections: reserved + hub + max(other, child) + spare,
+			Reserved:       reserved, Wanted: hub, Ours: ours, InUse: ours + other,
+		}
+		warnings := 0
+		warnPoolCapacity(t.Context(), cfg, func(context.Context) (db.PoolCapacity, error) {
+			return c, nil
+		}, func(string, ...any) { warnings++ })
+		if (spare > 0 && warnings != 0) || (spare <= 0 && warnings != 1) {
+			rt.Fatalf("child=%d spare=%d capacity=%+v: %d warnings", child, spare, c, warnings)
+		}
+	})
 }
 
 func TestPreflightConnectionReadIsOptional(t *testing.T) {
