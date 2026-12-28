@@ -599,7 +599,14 @@ func (resp *launcherEnvResponse) localClaudeArgv(args, launcherArgs []string) []
 		argv = slices.Insert(argv, own, "--model", resp.Model)
 		own += 2
 	}
-	return claudeEffortArgs(argv, own, resp.Effort)
+	// A local launcher may carry its own model list and defaults (checkLocal does not reject Models): resolve the
+	// level for the model this start actually names, exactly as the managed path does. No tier alias is rewritten.
+	model := modelArg(argv[1:])
+	if model == "" {
+		model = resp.Model
+	}
+	effort := launchEffort(resp.Effort, resp.ModelDefaultEfforts, resp.NoEffort, model)
+	return claudeEffortArgs(argv, own, effort)
 }
 
 // localProgram is the file a local launcher runs: its program's name on this process's PATH, or the path given (a "~/"

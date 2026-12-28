@@ -139,3 +139,98 @@ func TestLauncherEnvEffortFollowsSessionModel(t *testing.T) {
 		t.Fatalf("launcher effort wins: effort=%q, want low (argv %v)", v, got)
 	}
 }
+
+// A local launcher (the computer's own CLI) may still carry its model list and per-model defaults: checkLocal does
+// not reject Models and applyProvider persists them. Its argv follows the same session-model rule as a managed one.
+func TestLocalLauncherEffortFollowsSessionModel(t *testing.T) {
+	t.Parallel()
+	l := proto.ManagedLauncher{
+		Name: "local-cli", Kind: "launcher", Agent: "claude", Local: true, Program: "claude",
+		Model: "model-a",
+		Models: []proto.ProviderModel{
+			{ID: "model-a", Efforts: []string{"high", "max"}, DefaultEffort: "high"},
+			{ID: "model-b", Efforts: []string{"high", "max"}, DefaultEffort: "max"},
+		},
+	}
+	n := managedNode(l)
+
+	raw, err := json.Marshal(n.launcherEnv(l.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp launcherEnvResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Local {
+		t.Fatal("local launcher response lost its local flag")
+	}
+
+	argv := func(args ...string) []string {
+		t.Helper()
+		got, err := resp.claudeArgs(args, t.TempDir(), func(msg string) { t.Fatal(msg) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	effortFlag := func(a []string) string {
+		for i, arg := range a {
+			if arg == "--effort" && i+1 < len(a) {
+				return a[i+1]
+			}
+			if strings.HasPrefix(arg, "--effort=") {
+				return strings.TrimPrefix(arg, "--effort=")
+			}
+		}
+		return ""
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"the registered default model", nil, "high"},
+		{"the caller's model wins", []string{"--model", "model-b"}, "max"},
+		{"the caller's explicit effort wins", []string{"--model", "model-b", "--effort", "low"}, "low"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := argv(tc.args...)
+			if v := effortFlag(got); v != tc.want {
+				t.Fatalf("local launcher effort=%q, want %q (argv %v)", v, tc.want, got)
+			}
+		})
+	}
+}
+
+// The configuration fingerprint must change when a non-default model's reported default effort changes, because a
+// running session on that model starts with the level from launchEffort. Launchers with no model default keep the
+// exact previous fingerprint (the new map is omitted), so the upgrade itself does not restart them.
+func TestManagedClaudeFingerprintFollowsModelDefaultEfforts(t *testing.T) {
+	t.Parallel()
+	base := proto.ManagedLauncher{
+		Name: "p", Kind: "api", BaseURL: "https://gw.example.com", Model: "model-a",
+		Models: []proto.ProviderModel{
+			{ID: "model-a", DefaultEffort: "high"},
+			{ID: "model-b", DefaultEffort: "max"},
+		},
+	}
+	withB := managedClaudeFingerprint(base)
+	changed := base
+	changed.Models = []proto.ProviderModel{
+		{ID: "model-a", DefaultEffort: "high"},
+		{ID: "model-b", DefaultEffort: "high"},
+	}
+	if got := managedClaudeFingerprint(changed); got == withB {
+		t.Fatal("fingerprint did not change when model-b's default effort changed")
+	}
+
+	// A launcher-wide effort still drives the fingerprint, and a model-less launcher keeps the stable path.
+	plain := proto.ManagedLauncher{Name: "p", Kind: "api", BaseURL: "https://gw.example.com", Model: "model-a"}
+	effort := plain
+	effort.Effort = "high"
+	if got := managedClaudeFingerprint(effort); got == managedClaudeFingerprint(plain) {
+		t.Fatal("launcher effort must change the fingerprint")
+	}
+}
