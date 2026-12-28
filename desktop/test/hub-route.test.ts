@@ -1150,7 +1150,7 @@ test("bounded seeded interleavings reset failover cooldown on network switches w
     const { controller, reroutes } = rttController(
       clock,
       () => [0, 1, 2].map(idx => (idx === failingIndex ? "unreachable" : idx === reachableIndex ? 15 : "unreachable")),
-      { network: () => network, failoverCooldownMs: FAILOVER_COOLDOWN_MS },
+      { network: () => network },
     );
 
     for (let step = 0; step < 12; step++) {
