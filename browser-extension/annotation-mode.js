@@ -669,7 +669,7 @@
 
     const cancelBtn = box.querySelector(".cancel");
     cancelBtn.textContent = i18n("annotationCancel2", "Cancel");
-    cancelBtn.addEventListener("click", () => {
+    box.querySelector(".cancel").addEventListener("click", () => {
       if (composerSending) return;
       box.remove();
       stopAnnotation();
