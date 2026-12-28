@@ -5059,6 +5059,11 @@ export class ClientModel {
         await local.put(path, value, epoch);
         if (!valid()) throw new Error('request_updated');
       },
+      compareAndWrite: async (expected: string, value: string): Promise<void> => {
+        const writes = new Map<string, string>(); writes.set(path, value);
+        const prior = new Map<string, string>(); prior.set(path, expected);
+        await local.updateRecords(path, epoch, writes, [], valid, prior);
+      },
       clearIfUnchanged: async (expected: string): Promise<void> => {
         if (valid()) await local.remove(path, epoch, expected);
       } };

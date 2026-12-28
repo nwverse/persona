@@ -225,6 +225,7 @@ export interface ClientViewLease {
   valid: () => boolean;
   read: () => Promise<string>;
   write: (value: string) => Promise<void>;
+  compareAndWrite?: (expected: string, value: string) => Promise<void>;
   clearIfUnchanged: (expected: string) => Promise<void>;
 }
 
