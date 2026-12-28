@@ -584,8 +584,15 @@ func TestWarmPoolHasSingleProductionCaller(t *testing.T) {
 				if !ok {
 					return true
 				}
-				if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "warmMemoryPoolForSnapshot" {
-					t.Errorf("%s: %s calls warmMemoryPoolForSnapshot; only the background worker may do so", name, fn.Name.Name)
+				name := ""
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					name = fun.Name
+				case *ast.SelectorExpr:
+					name = fun.Sel.Name
+				}
+				if name == "warmMemoryPoolForSnapshot" {
+					t.Errorf("%s: %s calls warmMemoryPoolForSnapshot; only the background worker may do so", entry.Name(), fn.Name.Name)
 				}
 				return true
 			})
