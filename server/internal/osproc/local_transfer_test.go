@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package localpath
+package osproc
 
 import (
 	"os"

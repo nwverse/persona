@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 )
@@ -515,7 +514,7 @@ func (s *Slot) ReleasingPID(control string) int {
 // Registered external slots do not have a shared process tree.
 func (s *Slot) CheckedStandby(ctx context.Context, dir string) error {
 	if s.closeFn == nil {
-		defer localpath.OfferLocalTransfer(dir)()
+		defer osproc.OfferLocalTransfer(dir)()
 	}
 	return s.StandbyReady(ctx)
 }
@@ -525,7 +524,7 @@ func (s *Slot) CheckedStandby(ctx context.Context, dir string) error {
 func (s *Slot) ServingContext(ctx context.Context, dir, control string) (context.Context, context.CancelFunc) {
 	releaseLocal := func() {}
 	if s.closeFn == nil {
-		releaseLocal = localpath.OwnLocalSlot(dir)
+		releaseLocal = osproc.OwnLocalSlot(dir)
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
@@ -534,7 +533,7 @@ func (s *Slot) ServingContext(ctx context.Context, dir, control string) (context
 		select {
 		case <-s.Released():
 			if ctx.Err() == nil && s.closeFn == nil {
-				localpath.ConfirmLocalTransfer(dir, s.ReleasingPID(control))
+				osproc.ConfirmLocalTransfer(dir, s.ReleasingPID(control))
 			}
 			cancel()
 		case <-ctx.Done():

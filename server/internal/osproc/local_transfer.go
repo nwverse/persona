@@ -1,13 +1,11 @@
-package localpath
+package osproc
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/procinfo"
 )
 
@@ -19,11 +17,11 @@ type localIdentity struct {
 }
 
 func localProcess(pid int) localIdentity {
-	return localIdentity{pid, osproc.Identify(pid).Start}
+	return localIdentity{pid, Identify(pid).Start}
 }
 
 func (p localIdentity) live() bool {
-	return p.PID > 1 && (osproc.ProcIdentity{Start: p.Start}).StillIs(p.PID)
+	return p.PID > 1 && (ProcIdentity{Start: p.Start}).StillIs(p.PID)
 }
 
 type localOffer struct {
@@ -44,8 +42,17 @@ func localRead(dir, name string, v any) bool {
 }
 
 func localWrite(dir, name string, v any) bool {
-	b, err := json.Marshal(v)
-	return err == nil && WriteAtomic(filepath.Join(dir, "run", name), bytes.NewReader(b)) == nil
+	run := filepath.Join(dir, "run")
+	f, err := os.CreateTemp(run, "."+name+".*.tmp")
+	if err != nil {
+		return false
+	}
+	err = json.NewEncoder(f).Encode(v)
+	if closeErr := f.Close(); err != nil || closeErr != nil || os.Rename(f.Name(), filepath.Join(run, name)) != nil {
+		_ = os.Remove(f.Name())
+		return false
+	}
+	return true
 }
 
 // OfferLocalTransfer runs after the standby's last health check, before it
