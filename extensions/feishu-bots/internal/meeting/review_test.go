@@ -30,6 +30,7 @@ type probe struct {
 	m             *Manager
 	stop          context.CancelFunc
 	count, polls  atomic.Int32
+	leaves        atomic.Int32
 	refuse, ended atomic.Bool
 	secondUnknown atomic.Bool
 	gate, resume  chan struct{}
@@ -94,6 +95,7 @@ func setupCalendarProbe(t *testing.T, twoMeetings bool) *probe {
 			}
 			fmt.Fprint(w, `{"code":0,"data":{}}`)
 		case strings.HasSuffix(path, "/leave"):
+			p.leaves.Add(1)
 			fmt.Fprint(w, `{"code":0,"data":{}}`)
 		default:
 			t.Errorf("unexpected path %s", path)
@@ -209,20 +211,20 @@ func TestReviewCrash(t *testing.T) {
 }
 func TestReviewSaveError(t *testing.T) {
 	p := setupProbe(t)
-	tmp := filepath.Join(p.dir, "state.json.tmp")
-	if err := os.Mkdir(tmp, 0700); err != nil {
-		t.Fatal(err)
-	}
-	// While state.json cannot be written, the write-ahead ledger blocks the
-	// auto-join attempt: no Feishu join request may be issued.
+	statePath := filepath.Join(p.dir, "state.json")
+	// Block the rename destination during each scan. Remove the directory
+	// before reopening the store so the restart sees the original empty state.
 	for i := 0; i < 2; i++ {
+		if err := os.Mkdir(statePath, 0700); err != nil {
+			t.Fatal(err)
+		}
 		p.check(p.scan(), 0)
 		p.check(int(p.count.Load()), 0)
+		if err := os.Remove(statePath); err != nil {
+			t.Fatal(err)
+		}
 		p.boot()
 		p.check(len(p.m.store.ListMeetings("")), 0)
-	}
-	if err := os.Remove(tmp); err != nil {
-		t.Fatal(err)
 	}
 	// Once persistence works, the first scan joins exactly once.
 	p.check(p.scan(), 1)
@@ -450,8 +452,12 @@ func TestReviewPollOnly(t *testing.T) {
 func TestReviewLeaveLoss(t *testing.T) {
 	p := setupProbe(t)
 	p.check(p.scan(), 1)
-	tmp := filepath.Join(p.dir, "state.json.tmp")
-	if err := os.Mkdir(tmp, 0700); err != nil {
+	statePath := filepath.Join(p.dir, "state.json")
+	saved := filepath.Join(p.dir, "saved-state")
+	if err := os.Rename(statePath, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0700); err != nil {
 		t.Fatal(err)
 	}
 	// Persistence broken: Leave reports failure instead of pretending success and
@@ -459,7 +465,11 @@ func TestReviewLeaveLoss(t *testing.T) {
 	if err := p.m.Leave(context.Background(), "a", ""); err == nil {
 		t.Fatal("expected Leave error when leave intent cannot be persisted")
 	}
-	if err := os.Remove(tmp); err != nil {
+	p.check(int(p.leaves.Load()), 0)
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, statePath); err != nil {
 		t.Fatal(err)
 	}
 	// Storage recovered: explicit leave persists the intent and completes.
@@ -470,7 +480,6 @@ func TestReviewLeaveLoss(t *testing.T) {
 	p.reason("manual_leave")
 
 	// Simulate MeetingRecord loss/eviction while the compact ledger survives.
-	statePath := filepath.Join(p.dir, "state.json")
 	raw, err := os.ReadFile(statePath)
 	if err != nil {
 		t.Fatal(err)

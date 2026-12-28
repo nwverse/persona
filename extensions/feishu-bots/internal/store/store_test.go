@@ -312,7 +312,11 @@ func TestAutoJoinRecordFailedWriteRollsBackInMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Make the atomic rename fail for the next write.
-	if err := os.Mkdir(filepath.Join(dir, "state.json.tmp"), 0o700); err != nil {
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	next := rec
