@@ -113,6 +113,12 @@ func TestReplacedPhoneSocketSerializedAndFenced(t *testing.T) {
 		if _, raw := p1.readRaw(); !strings.Contains(string(raw), `"type":"ready"`) {
 			t.Fatalf("p1 ready = %s", raw)
 		}
+		app.phoneMu.Lock()
+		p1Server := app.phones[audioTestID]
+		app.phoneMu.Unlock()
+		if p1Server == nil {
+			t.Fatal("p1 not registered in app.phones")
+		}
 
 		// Block p1's binary frame inside Append, and immediately queue an end frame
 		// behind it on p1 so p1's read loop encounters it as soon as Append returns.
@@ -156,6 +162,27 @@ func TestReplacedPhoneSocketSerializedAndFenced(t *testing.T) {
 			}
 			p2Ready <- readyRes{ready: r}
 		}()
+
+		// Wait deterministically until p2 has entered attachPhone and fenced p1
+		// before verifying that p2 still waits on p1's in-flight Append.
+		waitDeadline := time.NewTimer(5 * time.Second)
+		tick := time.NewTicker(time.Millisecond)
+		for p1Server.stoppedCode() == "" {
+			select {
+			case res := <-p2Ready:
+				waitDeadline.Stop()
+				tick.Stop()
+				close(gate)
+				t.Fatalf("replacement socket sent ready before prior in-flight append finished: %+v (err=%v)", res.ready, res.err)
+			case <-waitDeadline.C:
+				tick.Stop()
+				close(gate)
+				t.Fatal("timed out waiting for replacement socket to enter attachPhone")
+			case <-tick.C:
+			}
+		}
+		waitDeadline.Stop()
+		tick.Stop()
 
 		// Replacement must wait for p1's in-flight Append before completing attach + ready.
 		probe := time.NewTimer(40 * time.Millisecond)

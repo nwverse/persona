@@ -1128,7 +1128,10 @@ func (a *recordingAPI) handleAudioSocket(w http.ResponseWriter, r *http.Request)
 }
 
 func (a *recordingAPI) attachPhone(id string, p *phoneAudioSocket) {
-	unlock := a.app.lockPhoneID(id)
+	// Swap active ownership and fence the replaced socket before waiting on
+	// lockPhoneID(id), so the replaced socket cannot barge back into
+	// lockPhoneID(id) for a queued follow-up frame (e.g. end) while this
+	// replacement waits for its in-flight write to finish.
 	a.app.phoneMu.Lock()
 	if a.app.phones == nil {
 		a.app.phones = map[string]*phoneAudioSocket{}
@@ -1138,13 +1141,20 @@ func (a *recordingAPI) attachPhone(id string, p *phoneAudioSocket) {
 	replaced := old != nil && old != p
 	if replaced {
 		old.markStopped("replaced")
-		if a.app.capture != nil {
+	}
+	a.app.phoneMu.Unlock()
+
+	unlock := a.app.lockPhoneID(id)
+	if replaced && a.app.capture != nil {
+		a.app.phoneMu.Lock()
+		stillOwner := a.app.phones[id] == p
+		a.app.phoneMu.Unlock()
+		if stillOwner {
 			// The new socket takes over the recording's caption state; the old
 			// socket's detach must not clear it.
 			a.app.capture.ClearInterim(id)
 		}
 	}
-	a.app.phoneMu.Unlock()
 	unlock()
 	if replaced {
 		// Closing a coder/websocket connection waits for the peer's close
