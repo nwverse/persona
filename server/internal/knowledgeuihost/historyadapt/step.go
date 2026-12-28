@@ -78,11 +78,17 @@ type stepMessage struct {
 	Reacted  bool      `json:"reacted,omitempty"` // owner reaction under a mine plan, never a window seed
 }
 
+// A positional read carries the exact query that issued this page, including
+// position zero. Before and after use exclusive boundaries. Around names the
+// requested center, even when it is missing. Both fields are absent on opaque
+// reads and source searches. They are never accepted on commit, wait or done.
 type stepPage struct {
 	Ref          string        `json:"ref"`
 	Chat         string        `json:"chat,omitempty"`   // read
 	Source       string        `json:"source,omitempty"` // anchors
 	Op           string        `json:"op"`
+	Direction    string        `json:"direction,omitempty"` // before, after or around
+	Position     *int64        `json:"position,omitempty"`
 	Messages     []stepMessage `json:"messages,omitempty"` // oldest first for read, connector order for anchors
 	More         bool          `json:"more,omitempty"`
 	Next         string        `json:"next,omitempty"` // opaque boundary ref, never a cursor
@@ -162,6 +168,12 @@ type stepResponse struct {
 //
 // On success the next request has no page and c.state is "done".
 
+// A positional read and its page. The missing center stays in the query:
+//
+//  {"version":1,"round":"r","op":"read","chat":"c","direction":"around","position":100}
+//  {"ref":"p","op":"read","chat":"c","direction":"around","position":100,"deferred":true,"reason":"history_around_incomplete","proven_lo":98,"proven_hi":102}
+//  {"version":1,"round":"r","op":"commit","page":"p","cover":[98,102]}
+//
 // A source search, its page, and the commit that saves both chats' hits:
 //
 //  {"version":1,"round":"r","op":"anchors","source":"s","since":"2025-12-01T00:00:00Z","until":"2026-01-01T00:00:00Z","local":false,"limit":20}
