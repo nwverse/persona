@@ -7,24 +7,35 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 )
 
-// ResolveHandoffProject chooses the worker retrieval coordinate: the live
-// todo project, the task field, a unique directory match, then the leader's
-// bound project. facts reads the root-owned todo and leader state; the
-// inherited slug must pass the live, non-sensitive worker gate.
-func ResolveHandoffProject(ctx context.Context, host Host, taskProject string, facts func() (todoProject, leaderSlug string), machine, dir string) string {
-	explicit := strings.TrimSpace(taskProject)
-	var leaderSlug string
-	if facts != nil {
-		saved, bound := facts()
-		if saved = strings.TrimSpace(saved); saved != "" {
-			explicit = saved
-		} else {
-			leaderSlug = bound
-		}
+type handoffLeader func(context.Context) string
+
+// Allows keeps the original explicit-source grant unless a direction was
+// needed. A rejected direction must never degrade into an unscoped read.
+func (live handoffLeader) Allows(ctx context.Context, required bool, explicit, saved, resolved string) bool {
+	if required {
+		return resolved != "" && live(ctx) == resolved
 	}
+	return explicit != "" || saved != ""
+}
+
+// HandoffLeader reads the current direction on each authorization attempt.
+// A plan cannot substitute another source for the one recorded on the todo.
+func HandoffLeader(origin string, agrees bool, leader func(context.Context, string) bool, bound func(context.Context, string) (string, string)) handoffLeader {
+	return func(ctx context.Context) string {
+		if !agrees || !leader(ctx, origin) {
+			return ""
+		}
+		slug, _ := bound(ctx, origin)
+		return slug
+	}
+}
+
+// ResolveHandoffProject reports whether authorization depends on the live
+// direction binding. A directory match never serves as proof of that binding.
+func ResolveHandoffProject(ctx context.Context, host Host, explicit, machine, dir string, leader func(context.Context) string) (project string, directionRequired bool) {
 	e, err := host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil {
-		return ""
+		return "", false
 	}
 	var slugs []string
 	if dir = strings.TrimSpace(dir); machine != "" && dir != "" {
@@ -34,7 +45,13 @@ func ResolveHandoffProject(ctx context.Context, host Host, taskProject string, f
 			}
 		}
 	}
-	return memoryapp.ResolveHandoffProject(explicit, memoryapp.UniqueProjectSlug(slugs), leaderSlug, func(slug string) bool {
+	matched := memoryapp.UniqueProjectSlug(slugs)
+	var leaderSlug string
+	if strings.TrimSpace(explicit) == "" && matched == "" {
+		leaderSlug = leader(ctx)
+	}
+	project = memoryapp.ResolveHandoffProject(explicit, matched, leaderSlug, func(slug string) bool {
 		return WorkerProjectAllowed(e, slug)
 	})
+	return project, leaderSlug != ""
 }

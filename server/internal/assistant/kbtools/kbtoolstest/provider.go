@@ -136,9 +136,42 @@ func CheckPublishedNotes(t *testing.T, archive string, agentKnowledgeToolNames [
 	platformtest.AssertToolText(t, call(t, "work", "worker", assistantwire.KBAgentSearch, map[string]string{"query": query, "scope": "topics"}), `{"paths":["`+topic+`"],"truncated":false}`)
 }
 
+type WorkerAccess struct {
+	Origin, Space, Project        string
+	Visitor, Guest, Closed, Allow bool
+}
+
+func CheckWorkerAccess(t *testing.T, run func(WorkerAccess) (string, string)) {
+	t.Helper()
+	for _, tc := range []WorkerAccess{
+		{}, {Origin: "inbox"}, {Origin: "meeting"}, {Origin: "lark_agent"}, {Origin: "extension"},
+		{Origin: "user", Visitor: true}, {Origin: "user", Guest: true}, {Origin: "user", Space: "other"},
+		{Origin: "user", Project: "example", Allow: true}, {Origin: "user", Allow: true}, {Origin: "user", Closed: true},
+	} {
+		opening, got := run(tc)
+		if tc.Allow && (!strings.Contains(opening, "Shared synthesis") || strings.Contains(opening, "Private synthesis")) {
+			t.Fatal("unexpected opening", opening)
+		}
+		if strings.Contains(got, "memory_status") != tc.Allow || strings.Contains(got, "Shared synthesis") != tc.Allow || strings.Contains(got, "Private synthesis") {
+			t.Fatalf("source %+v: %s", tc, got)
+		}
+	}
+}
+
 type OpeningCase struct {
+	Bound, Change, TaskProject                    string
 	Source, Kind, Space, Project, Inbox, Explicit string
 	Visitor, Outward, Revoke, Allow               bool
+}
+
+func (tc OpeningCase) AfterPreparation() (string, string) {
+	if tc.Revoke {
+		return "main", tc.Project
+	}
+	if tc.Change == "project" {
+		return tc.Source, tc.Bound
+	}
+	return tc.Source, tc.Project
 }
 
 func (r *WorkerReader) CheckBoundOpenings(t *testing.T, archive string, k *knowledge.Component, prepare func(OpeningCase) *memoryapp.Dispatch) {
@@ -157,6 +190,19 @@ func (r *WorkerReader) CheckBoundOpenings(t *testing.T, archive string, k *knowl
 	r.entries = append(r.entries, wire.MemoryEntry{ID: "example", Layer: "fact", Status: "active", SourceRef: "project:example", Text: fact,
 		Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "example"}}}})
 	for _, tc := range []OpeningCase{
+		{Kind: "user", Bound: "example", Allow: true},
+		{Kind: "user", Bound: "example", Revoke: true},
+		{Kind: "user", Bound: "example", Change: "project"},
+		{Kind: "user", Bound: "example", Change: "direction"},
+		{Kind: "user", Bound: "restricted"},
+		{Kind: "user", Bound: "restricted", Explicit: "assistant-session"},
+		{Kind: "user", Bound: "example", Project: "example", TaskProject: "other"},
+		{Kind: "user", Bound: "example", Visitor: true},
+		{Kind: "user", Bound: "example", Outward: true},
+		{Kind: "inbox", Bound: "example"},
+		{Kind: "user", Bound: "example", Inbox: "item"},
+		{Source: "scoped", Kind: "user", Bound: "example", Space: "health"},
+		{Source: "ordinary", Kind: "user", Bound: "example"},
 		{Source: "main", Kind: "user", Allow: true},
 		{Source: "worker-guest", Kind: "user"}, {Kind: "user", Visitor: true}, {Kind: "meeting"}, {Kind: "inbox"}, {Kind: "user", Inbox: "item"},
 		{Kind: "user", Outward: true}, {Source: "scoped", Kind: "user", Space: "health"}, {Kind: "user", Project: "restricted"},
@@ -165,14 +211,17 @@ func (r *WorkerReader) CheckBoundOpenings(t *testing.T, archive string, k *knowl
 		if tc.Source == "" {
 			tc.Source = "assistant-session"
 		}
-		if tc.Project == "" {
+		if tc.Project == "" && tc.Bound == "" {
 			tc.Project = "example"
+		}
+		if tc.TaskProject == "" {
+			tc.TaskProject = tc.Project
 		}
 		r.Read.Store(false)
 		d := prepare(tc)
 		wire := memoryapp.ResolveDispatch(d.Bind(t.Context()), map[string]any{"prompt": d.Slot()}).(map[string]any)
 		text := wire["prompt"].(string)
-		if r.Read.Load() != (tc.Allow || tc.Revoke) || strings.Contains(text, fact) != tc.Allow || strings.Contains(text, "Private synthesis") || (len(d.Delivered()) > 0) != tc.Allow {
+		if r.Read.Load() != (tc.Allow || tc.Revoke || tc.Change != "") || strings.Contains(text, fact) != tc.Allow || strings.Contains(text, "Private synthesis") || (len(d.Delivered()) > 0) != tc.Allow {
 			t.Errorf("opening %+v read=%t delivered=%d project=%t", tc, r.Read.Load(), len(d.Delivered()), strings.Contains(text, fact))
 		}
 	}

@@ -92,9 +92,8 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		if got := resultText(find(t, map[string]string{"query": query, "scope": "memory"})); strings.Contains(got, "synthesis") {
 			t.Fatal(got)
 		}
-		setSettings(t, s, func(v *Settings) { v.MachineID = "mac"; v.AgentMemorySearch = new(true) })
+		setSettings(t, s, func(v *Settings) { v.MachineID = "mac"; v.AgentMemorySearch = new(true); v.Main = "main" })
 		write(t, "projects/example/meta.json", `{"slug":"example"}`)
-		setSettings(t, s, func(v *Settings) { v.Main = "main" })
 		env := todoEventEnv{todoEnv: &todoEnv{t: t, s: s, f: hub}}
 		env.leaders(task.Origin, "scoped", "worker-guest")
 		reader.CheckBoundOpenings(t, archive, s.knowledge, func(tc kbtoolstest.OpeningCase) *memoryapp.Dispatch {
@@ -113,44 +112,48 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			if tc.Outward {
 				c = withOutwardReader(c)
 			}
-			plan := PlanTask{Title: query, Prompt: "Never disclose API keys or passwords.", TodoID: task.ID, Project: tc.Project, Origin: tc.Explicit}
-			d := s.handOffMemory(c, plan, "mac").dispatch
-			if tc.Revoke {
-				s.todos.mu.Lock()
-				td.Origin = "main"
-				s.todos.mu.Unlock()
+			bind := func(slug string) {
+				s.directions.mu.Lock()
+				defer s.directions.mu.Unlock()
+				if !s.directionsLocked(ctx) {
+					t.Fatal("directions unreadable")
+				}
+				s.directions.m[tc.Source] = &direction{Project: slug, By: directionByUser, MachineID: "mac"}
 			}
+			if tc.Bound != "" {
+				bind(tc.Bound)
+			}
+			setSettings(t, s, func(v *Settings) {
+				v.MemoryApplicability, v.MemoryHandoffStanding = new(tc.Bound != ""), new(tc.Bound != "")
+			})
+			plan := PlanTask{Cwd: "/unmatched", Title: query, Prompt: "Never disclose API keys or passwords.", TodoID: task.ID, Project: tc.TaskProject, Origin: tc.Explicit}
+			d := s.handOffMemory(c, plan, "mac").dispatch
+			if tc.Change == "direction" {
+				bind("other")
+			}
+			s.todos.mu.Lock()
+			td.Origin, td.Project = tc.AfterPreparation()
+			s.todos.mu.Unlock()
 			return d
 		})
-		for _, tc := range []struct {
-			origin, space, project        string
-			visitor, guest, closed, allow bool
-		}{
-			{}, {origin: OriginInbox}, {origin: OriginMeeting}, {origin: OriginLarkAgent}, {origin: OriginExtension},
-			{origin: OriginUser, visitor: true}, {origin: OriginUser, guest: true}, {origin: OriginUser, space: "other"}, {origin: OriginUser, project: "example", allow: true}, {origin: OriginUser, allow: true}, {origin: OriginUser, closed: true},
-		} {
+		kbtoolstest.CheckWorkerAccess(t, func(tc kbtoolstest.WorkerAccess) (string, string) {
 			s.origins.mu.Lock()
-			s.origins.m["worker"] = &convOrigin{Visitor: tc.guest, MachineID: "mac", Origin: OriginUser}
-			s.origins.m[task.Origin] = &convOrigin{Origin: tc.origin, MachineID: "mac", Visitor: tc.visitor}
+			s.origins.m["worker"] = &convOrigin{Visitor: tc.Guest, MachineID: "mac", Origin: OriginUser}
+			s.origins.m[task.Origin] = &convOrigin{Origin: tc.Origin, MachineID: "mac", Visitor: tc.Visitor}
 			s.origins.mu.Unlock()
-			devs.setSessions("mac", []proto.Session{{SessionID: "worker", Space: tc.space, Cwd: "/code"}, {SessionID: task.Origin, Assistant: true, Cwd: "/assistant"}})
+			devs.setSessions("mac", []proto.Session{{SessionID: "worker", Space: tc.Space, Cwd: "/code"}, {SessionID: task.Origin, Assistant: true, Cwd: "/assistant"}})
 			s.todos.mu.Lock()
-			s.todos.todos[task.ID].Project = tc.project
-			if tc.closed {
+			s.todos.todos[task.ID].Project = tc.Project
+			if tc.Closed {
 				s.todos.todos[task.ID].DoneAt = new(time.Now())
 			}
 			s.todos.mu.Unlock()
-			if tc.allow {
-				opening := memoryapp.RenderEntries(s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.project}, "mac").Entries, answerLanguage(s.hello(ctx).Locale))
-				if !strings.Contains(opening, "Shared synthesis") || strings.Contains(opening, "Private synthesis") {
-					t.Fatal("unexpected opening", opening)
-				}
+			var opening string
+			if tc.Allow {
+				opening = memoryapp.RenderEntries(s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.Project}, "mac").Entries, answerLanguage(s.hello(ctx).Locale))
 			}
-			got := resultText(call(t, "mac", "worker", assistantwire.KBAgentSearch, map[string]string{"scope": "memory", "query": query}))
-			if strings.Contains(got, "memory_status") != tc.allow || strings.Contains(got, "Shared synthesis") != tc.allow || strings.Contains(got, "Private synthesis") {
-				t.Fatalf("source %+v: %s", tc, got)
-			}
-		}
+			return opening, resultText(find(t, map[string]string{"scope": "memory", "query": query}))
+		})
 	})
 }
 

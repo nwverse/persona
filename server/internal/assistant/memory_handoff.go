@@ -24,26 +24,22 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if err != nil {
 		s.logf("task %s: memory: %v", t.TodoID, err)
 	}
+	initial, found := s.todoNow(t.TodoID)
+	explicit := cmp.Or(t.Origin, t.Supervisor)
+	origin := cmp.Or(explicit, initial.Origin)
+	agrees := found && initial.Origin == origin && (t.Project == "" || initial.Project == "" || t.Project == initial.Project)
+	bound := kbtools.HandoffLeader(origin, agrees, s.isLeader, s.leaderBoundProject)
+	var directionRequired bool
 	rulesOn := memoryapp.HandoffRulesOn(s.memoryApplicabilityOn(ctx), s.memoryHandoffStandingOn(ctx))
 	if rulesOn {
 		dir := t.Cwd
 		if dir == "" && t.WorkspaceResolved != nil {
 			dir = t.WorkspaceResolved.Path
 		}
-		origin := cmp.Or(t.Origin, t.Supervisor)
-		t.Project = kbtools.ResolveHandoffProject(ctx, kbToolsHost{s}, t.Project, func() (string, string) {
-			p, l := "", ""
-			if todo, ok := s.todoNow(t.TodoID); ok {
-				p = todo.Project
-			}
-			if s.isLeader(ctx, origin) {
-				l, _ = s.leaderBoundProject(ctx, origin)
-			}
-			return p, l
-		}, machine, dir)
+		t.Project, directionRequired = kbtools.ResolveHandoffProject(ctx, kbToolsHost{s}, cmp.Or(initial.Project, t.Project), machine, dir, bound)
 	}
 	f := assembleFor{Role: memoryapp.RoleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
-	s.checkMemoryApplicability(ctx, &f, cmp.Or(t.Origin, t.Supervisor), "worker", t.Project)
+	s.checkMemoryApplicability(ctx, &f, origin, "worker", t.Project)
 	if f.MemoryCheck && t.TodoID != "" {
 		f.MemoryPlace = memoryapp.CurrentPlace(f.MemoryPlace[memoryapp.PlaceSystem], f.MemoryPlace[memoryapp.PlaceSpace], f.MemoryPlace[memoryapp.PlaceProject], t.TodoID)
 	}
@@ -63,9 +59,6 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	local := a.Entries
 	var recheck func(context.Context) bool
 	if personal && !f.Scene.InSpace() && s.workerMemoryEnabled(ctx) {
-		initial, found := s.todoNow(t.TodoID)
-		explicit := cmp.Or(t.Origin, t.Supervisor)
-		origin := cmp.Or(explicit, initial.Origin)
 		authorize := func(ctx context.Context) bool {
 			if !trace.Access(origin, t.InboxItem, s.workerMemoryEnabled(ctx), s.agentKnowledgeDestination(ctx, machine), s.visitorTodo(ctx, t.TodoID)) ||
 				!trace.Personal(s.canReadPersonalMemory(ctx, machine, origin)) {
@@ -76,7 +69,8 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}
-				if !found || todo.Origin != origin || todo.Project != initial.Project || explicit == "" && todo.Project == "" {
+				if !agrees || todo.Origin != origin || todo.Project != initial.Project ||
+					!bound.Allows(ctx, directionRequired, explicit, todo.Project, t.Project) {
 					return trace.Deny("binding_changed")
 				}
 			}

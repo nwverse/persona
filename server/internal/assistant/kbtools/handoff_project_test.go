@@ -1,6 +1,7 @@
 package kbtools
 
 import (
+	"cmp"
 	"context"
 	"testing"
 
@@ -30,15 +31,13 @@ func TestResolveHandoffProjectForWorker(t *testing.T) {
 		{"sensitive leader skipped", "", "", "secret-project", "", ""},
 		{"todo project wins", "task-p", "todo-project", "orchard", "", "todo-project"},
 		{"task project wins", "task-p", "", "orchard", "", "task-p"},
-		{"directory match", "", "", "", "/code/orchard", "orchard"},
+		{"directory match", "", "", "orchard", "/code/orchard", "orchard"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ResolveHandoffProject(ctx, h, tc.task, func() (string, string) {
-				return tc.todo, tc.leader
-			}, "server", tc.dir)
-			if got != tc.want {
-				t.Fatalf("got %q, want %q", got, tc.want)
+			got, required := ResolveHandoffProject(ctx, h, cmp.Or(tc.todo, tc.task), "server", tc.dir, func(context.Context) string { return tc.leader })
+			if got != tc.want || required != (tc.leader != "" && tc.task == "" && tc.todo == "" && tc.dir == "") {
+				t.Fatalf("got %q (inherited %t), want %q", got, required, tc.want)
 			}
 		})
 	}
