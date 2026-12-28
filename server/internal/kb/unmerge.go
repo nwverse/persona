@@ -41,6 +41,9 @@ type UserUpdate struct {
 	// Refresh (projects): rewrite the summary at the next round, ahead of the rewrite cooldown (pacing.go). Only the
 	// user's own paths send it; the background writers' news waits for the cooldown.
 	Refresh bool `json:"refresh,omitempty"`
+	// RepublishSummary (projects): publish a receipt for the current summary bytes without rewriting them. Owner
+	// only; the normal retain lane still applies classification, privacy and worker grants.
+	RepublishSummary bool `json:"republish_summary,omitempty"`
 	// NotOwner: the update comes through a path the owner lets others use (an extension's token on the HTTP API, a
 	// conversation that writes to other people) rather than from the owner or the assistant. It may not ask for a
 	// rewrite now (ErrNotOwner), and a merge or unmerge it makes only marks the projects: their rewrite waits for the
@@ -99,10 +102,22 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 	if u.Refresh && u.NotOwner {
 		return "", ErrNotOwner
 	}
+	if u.RepublishSummary && (u.NotOwner || kind != KindProject) {
+		if u.NotOwner {
+			return "", ErrNotOwner
+		}
+		return "", errors.New("republish_summary applies to projects")
+	}
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if u.AckTimelineThrough != nil || u.AckTimelineHash != "" {
 		return e.ackStandaloneLocked(kind, id, u)
+	}
+	if u.RepublishSummary {
+		if !retain {
+			return "", ErrNotOwner
+		}
+		return e.RepublishProjectSummary(id)
 	}
 	var saved string
 	var err error

@@ -59,6 +59,39 @@ func (s *Store) publishSummaryRef(ref kbwire.DurableSourceRef) error {
 	})
 }
 
+// RepublishProjectSummary re-sends the receipt for the summary bytes currently on disk without changing the file.
+// The caller already holds applyMu and is the owner path. Eligibility mirrors the retain lane's project checks so a
+// receipt can never be published for a merged, ignored, reference-only, local-only or classified project. The final
+// privacy and worker-grant gates still run when the event is consumed.
+func (e *Engine) RepublishProjectSummary(id string) (string, error) {
+	if !e.Store.recordEvents() {
+		return "", nil
+	}
+	project, err := e.findReplayProject(id)
+	if err != nil {
+		return "", err
+	}
+	if project == nil {
+		return "", ErrNotFound
+	}
+	slug := project.Slug
+	if !project.Live() || project.Status == "ignored" || project.referenceOnly() || project.LocalOnly || len(project.SensitiveCategories) != 0 {
+		return slug, ErrInvalidProjectSource
+	}
+	s := e.Store
+	material, err := s.readSummaryLocked("project:" + slug)
+	if err != nil {
+		return slug, err
+	}
+	if material.Ref.SourceID == "" {
+		return slug, nil
+	}
+	if err := s.publishSummaryRef(material.Ref); err != nil {
+		return slug, err
+	}
+	return slug, nil
+}
+
 // ReadSummaryRef verifies a receipt against the current file and classification. A newer or deleted summary is
 // settled without replaying any older text, even if a writer had staged the older request before a restart.
 func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMaterial, kbwire.SourceAvailability, error) {
