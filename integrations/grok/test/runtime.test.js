@@ -459,8 +459,15 @@ test('missing setting acknowledgements cannot inherit the requested model and ef
   const f = await fixture(t)
   f.acp.config = () => ({ models: { availableModels: CATALOG } })
   await assert.rejects(f.start(), /did not apply the selected model/)
-  assert.equal(f.runtime.sessions.get(ID).model, '')
-  assert.equal(f.runtime.sessions.get(ID).effort, '')
+  assert.equal(f.runtime.sessions.has(ID), false)
+
+  const f2 = await fixture(t)
+  await f2.start()
+  f2.acp.config = () => ({ models: { availableModels: CATALOG } })
+  await assert.rejects(f2.node.peer.call('session.modes', { session_id: ID, model: 'other-model' }), /did not apply the selected model/)
+  assert.equal(f2.runtime.sessions.get(ID).model, 'fast-model')
+  await assert.rejects(f2.node.peer.call('session.modes', { session_id: ID, effort: 'low' }), /did not apply the selected reasoning effort/)
+  assert.equal(f2.runtime.sessions.get(ID).effort, 'xhigh')
 })
 
 test('manual check runs an isolated acknowledged model with no tools, and removes only its native record', async (t) => {
