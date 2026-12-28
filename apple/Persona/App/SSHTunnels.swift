@@ -56,6 +56,8 @@ final class SSHTunnels {
 
     /// By paired hub id ("pairing": the hub being paired).
     private(set) var states: [String: State] = [:]
+    /// Show which server is carrying traffic or needs attention, including a failed backup.
+    private(set) var endpoint: [String: SSHRoute] = [:]
     /// The paired hubs whose requests go through their tunnel right now.
     private(set) var routed: Set<String> = []
     /// The hubs that went through their tunnel last time, kept while the app was in the background: back in front,
@@ -72,7 +74,7 @@ final class SSHTunnels {
     @ObservationIgnored private var tunnels: [String: Open] = [:]
     private struct Starting {
         var epoch: Int
-        var route: SSHRoute
+        var routes: [SSHRoute]
         var hub: URL
         var carrier: InAppTunnelRoute?
         var relayID: String?
@@ -102,41 +104,65 @@ final class SSHTunnels {
     /// hub's requests through it. `carrier`: the in-app route whose core dials the server, for a route set to go
     /// through the in-app tunnel (`SSHRoute.viaInAppTunnel`).
     @discardableResult
-    func open(_ id: String, route: SSHRoute, hub: URL, carrier: InAppTunnelRoute? = nil, owner: UUID? = nil) async throws -> URL {
+    func open(_ id: String, route: SSHRoute, backups: [SSHRoute] = [], hub: URL,
+              carrier: InAppTunnelRoute? = nil, owner: UUID? = nil) async throws -> URL {
         try Task.checkCancellation()
-        if let t = tunnels[id], t.route == route, t.hub == hub, let url = t.tunnel.localURL, !Self.needsUser(t.tunnel.phase) {
-            if let owner { tunnels[id]?.owner = owner }
-            // The core's tunnel up again when the network ended it; the relay's port stays the one the tunnel dials.
-            if let relayID = t.relayID {
-                _ = try await relay(relayID, route, carrier)
-                guard tunnels[id]?.tunnel === t.tunnel else {
-                    releaseRelay(relayID)
-                    throw CancellationError()
-                }
-                try Task.checkCancellation()
-                guard owner == nil || tunnels[id]?.owner == owner else { throw CancellationError() }
+        let routes = [route] + backups.filter(\.isUsable)
+        var attempts = routes
+        if let t = tunnels[id], routes.contains(t.route), t.hub == hub, let url = t.tunnel.localURL {
+            // A listener can outlive a failed SSH redial. Keep the native backoff for a single server, but
+            // let a failed server yield to the other verified servers on the next route pick.
+            if case .failed(let error) = t.tunnel.phase {
+                if error.needsUser { throw error }
+                if routes.count > 1 && Self.tryNext(error) { attempts.removeAll { $0 == t.route } }
             }
-            HubTransport.route(hub, via: url)
-            routed.insert(id)
-            return url
+            if attempts.contains(t.route) {
+                return try await reuse(t, id: id, url: url, carrier: carrier, owner: owner)
+            }
         }
-        if let pending = starting[id], pending.route == route, pending.hub == hub, pending.carrier == carrier,
+        if let pending = starting[id], pending.routes == routes, pending.hub == hub, pending.carrier == carrier,
            owner == nil || pending.owner == owner {
             return try await StartWait().value(of: pending.task)
         }
-        // An explicit route owner must own the start it receives, so it can retire a losing route. Other callers
-        // may share that start. Close before registering the replacement: close also cancels the start it retires.
+        // The whole ordered dial belongs to one route race. A late loser cannot start another backup.
         close(id, forget: false)
         let epoch = closes[id, default: 0]
-        // Each attempt owns its relay, including after pairing adopts a different hub id. A late attempt can only
-        // release its own lease, never the forward a newer foreground attempt is using.
-        let relayID = route.viaInAppTunnel ? "ssh." + UUID().uuidString : nil
-        let task = Task {
+        let task = Task { [attempts] in
             defer { if self.starting[id]?.epoch == epoch { self.starting[id] = nil } }
-            return try await self.start(id, route: route, hub: hub, carrier: carrier, epoch: epoch, relayID: relayID, owner: owner)
+            for (index, candidate) in attempts.enumerated() {
+                try Task.checkCancellation()
+                guard self.closes[id] == epoch else { throw CancellationError() }
+                let relayID = candidate.viaInAppTunnel ? "ssh." + UUID().uuidString : nil
+                self.starting[id]?.relayID = relayID
+                self.endpoint[id] = candidate
+                do {
+                    return try await self.start(id, route: candidate, hub: hub, carrier: carrier, epoch: epoch,
+                                                relayID: relayID, owner: owner)
+                } catch let error as SSHTunnelError where Self.tryNext(error) && index + 1 < attempts.count {
+                    continue
+                }
+            }
+            throw CancellationError()
         }
-        starting[id] = Starting(epoch: epoch, route: route, hub: hub, carrier: carrier, relayID: relayID, owner: owner, task: task)
+        starting[id] = Starting(epoch: epoch, routes: routes, hub: hub, carrier: carrier, relayID: nil, owner: owner, task: task)
         return try await StartWait().value(of: task)
+    }
+
+    private func reuse(_ t: Open, id: String, url: URL, carrier: InAppTunnelRoute?, owner: UUID?) async throws -> URL {
+        if let owner { tunnels[id]?.owner = owner }
+        // The core's tunnel up again when the network ended it; the relay's port stays the one the tunnel dials.
+        if let relayID = t.relayID {
+            _ = try await relay(relayID, t.route, carrier)
+            guard tunnels[id]?.tunnel === t.tunnel else {
+                releaseRelay(relayID)
+                throw CancellationError()
+            }
+            try Task.checkCancellation()
+            guard owner == nil || tunnels[id]?.owner == owner else { throw CancellationError() }
+        }
+        HubTransport.route(t.hub, via: url)
+        routed.insert(id)
+        return url
     }
 
     private func start(_ id: String, route: SSHRoute, hub: URL, carrier: InAppTunnelRoute?, epoch: Int,
@@ -210,6 +236,7 @@ final class SSHTunnels {
             if let relayID = pending.relayID { releaseRelay(relayID) }
         }
         directWatch.cancel(id)
+        endpoint[id] = nil
         routed.remove(id)
         if forget { recent.remove(id) }
         guard let t = tunnels.removeValue(forKey: id) else { states[id] = nil; return }
@@ -273,6 +300,7 @@ final class SSHTunnels {
         guard from != id, let t = tunnels.removeValue(forKey: from) else { return }
         close(id)
         tunnels[id] = t
+        endpoint[id] = endpoint.removeValue(forKey: from)
         states[id] = states.removeValue(forKey: from)
         if routed.remove(from) != nil { routed.insert(id) }
         if recent.remove(from) != nil { recent.insert(id) }
@@ -320,9 +348,16 @@ final class SSHTunnels {
                           answers: answers, moveBack: moveBack)
     }
 
-    private static func needsUser(_ phase: SSHTunnel.Phase) -> Bool {
-        if case .failed(let e) = phase { return e.needsUser }
-        return false
+    /// Trust, authorization, policy and protocol failures must stay visible. Only retry connectivity failures.
+    private static func tryNext(_ error: SSHTunnelError) -> Bool {
+        switch error {
+        case .unreachable, .timedOut: true
+        default: false
+        }
+    }
+
+    func dropSessions() {
+        for id in routed { tunnels[id]?.tunnel.dropSession() }
     }
 }
 
@@ -336,11 +371,17 @@ extension SSHRoute {
 extension AppModel {
     // MARK: SSH tunnel (docs/operations/network.md「Connecting to hub through SSH」)
 
-    /// Settings › hub › SSH Tunnel saved (nil: removed): the hub's tunnel is made again from it, and the group's socket picks
-    /// its way again.
-    func setSSH(_ route: SSHRoute?, hub id: String) {
-        guard let hub = registry.hubs.first(where: { $0.id == id }), hub.ssh != route else { return }
-        updateHub(id) { $0.ssh = route }
+    /// Save the entire order together so the picker never sees a partially edited list.
+    func setSSH(_ routes: [SSHRoute], always: Bool, hub id: String) {
+        guard let hub = registry.hubs.first(where: { $0.id == id }) else { return }
+        var updated = hub
+        updated.setSSHEndpoints(routes, always: always)
+        guard hub.sshEndpoints != updated.sshEndpoints else { return }
+        updateHub(id) { $0.setSSHEndpoints(routes, always: always) }
+        // Editing an unused backup should not interrupt a working connection. The picker reads the latest
+        // registry at each attempt. An in-flight start, a primary change or removal of the active route must reset.
+        if hub.ssh == updated.ssh, isLive(hub.group), let active = SSHTunnels.shared.endpoint[id],
+           SSHTunnels.shared.routed.contains(id), updated.sshEndpoints.contains(active) { return }
         SSHTunnels.shared.close(id)
         guard let link = link(hub.group), !link.isDemo else { return }
         link.live.route = routePicker(hub.group)

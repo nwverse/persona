@@ -52,8 +52,34 @@ struct RouteBackoffTests {
     }
 
     /// Synchronous on the main actor throughout, so the real monitor's own first update cannot land in between.
+    @Test func onlyANewNetworkOrRecoveryDropsSSH() {
+        let status = ConnectionStatus()
+        var drops = 0
+        status.dropSSHForTests = { drops += 1 }
+        func say(_ signature: PathSignature, _ transport: HubRoute.Transport) {
+            let up = signature.status == "satisfied"
+            status.received(signature, link: SDKLink.Path(up: up, transport: transport, expensive: signature.expensive,
+                                                          constrained: signature.constrained), up: up, transport: transport)
+        }
+        say(path(["wifi"]), .wifi)
+        say(path(["wifi"]), .wifi)
+        say(path(["wifi"], constrained: true), .wifi)
+        #expect(drops == 0)
+        // The available interfaces can stay the same while the active transport changes.
+        say(path(["wifi"], constrained: true), .cellular)
+        say(path(["wifi"], constrained: true), .cellular)
+        #expect(drops == 1)
+        say(path(["wifi"]), .wifi)
+        say(path(["wifi"], gateways: ["gw-b"]), .wifi)
+        say(path([], gateways: [], status: "unsatisfied"), .other)
+        #expect(drops == 3)
+        say(path(["wifi"]), .wifi)
+        #expect(drops == 4)
+    }
+
     @Test func theSamePathSaidAgainIsNotAChangeButAnotherNetworkIs() {
         let status = ConnectionStatus()
+        status.dropSSHForTests = {}
         var changes = 0, pings = 0
         status.onPathChange = { changes += 1 }
         status.pingSocketsForTests = { pings += 1 }

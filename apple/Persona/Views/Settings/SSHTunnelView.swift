@@ -6,15 +6,109 @@ import PersonaWire
 struct HubSSHTunnelPage: View {
     @Environment(AppModel.self) private var model
     let hubID: String
+    private struct Editor: Identifiable {
+        var id = UUID()
+        var route: SSHRoute?
+    }
+    @State private var editor: Editor?
 
     var body: some View {
         if let hub = model.registry.hubs.first(where: { $0.id == hubID }) {
-            SSHTunnelForm(saved: hub.ssh, onSave: { model.setSSH($0, hub: hubID) }, carrier: model.inAppCarrier(for: hub)) {
-                if hub.ssh?.isUsable == true { status(hub) }
+            Group {
+                if hub.sshEndpoints.count > 1 {
+                    servers(hub)
+                } else {
+                    SSHTunnelForm(saved: hub.ssh, onSave: { route in
+                        model.setSSH(route.map { [$0] } ?? [], always: route?.always == true, hub: hubID)
+                    }, carrier: model.inAppCarrier(for: hub)) {
+                        if hub.ssh?.isUsable == true {
+                            status(hub)
+                            Section { addServer }
+                        }
+                    }
+                }
             }
             .detailTitle(String(localized: "SSH Tunnel"))
+            .sheet(item: $editor) { editServer($0, in: hub) }
         } else {
             EmptyStateView(symbol: Theme.Icon.sshTunnel, title: String(localized: "This Hub Is Disconnected"), message: String(localized: "Go back to Settings › Hub to pair again."))
+        }
+    }
+
+    private var addServer: some View {
+        Button { editor = Editor() } label: {
+            SettingsRow(title: String(localized: "Add SSH Server"), symbol: Theme.Icon.add, tint: Theme.accent)
+        }
+        .modifier(SettingsButtonLook())
+        .bareListRow()
+        .accessibilityIdentifier("ssh.addServer")
+    }
+
+    private func servers(_ hub: PairedHub) -> some View {
+        let routes = hub.sshEndpoints
+        let always = hub.ssh?.always == true
+        func move(_ index: Int, by offset: Int) {
+            var next = routes
+            next.swapAt(index, index + offset)
+            model.setSSH(next, always: always, hub: hubID)
+        }
+        return Form {
+            status(hub)
+            Section {
+                ForEach(Array(routes.enumerated()), id: \.element.server) { index, route in
+                    HStack {
+                        Button { editor = Editor(route: route) } label: {
+                            Text(verbatim: route.label).lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("ssh.edit.\(index)")
+                        Menu {
+                            Button("Move Up", systemImage: Theme.Icon.up) { move(index, by: -1) }.disabled(index == 0)
+                            Button("Move Down", systemImage: Theme.Icon.down) { move(index, by: 1) }.disabled(index + 1 == routes.count)
+                        } label: {
+                            Label("Reorder SSH Servers", systemImage: Theme.Icon.moreMenu).labelStyle(.iconOnly)
+                                .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityValue(Text(verbatim: route.label))
+                        .accessibilityIdentifier("ssh.order.\(index)")
+                    }
+                }
+                addServer
+            } header: {
+                SettingsHeading(String(localized: "SSH Servers"))
+            } footer: {
+                Text("Servers are tried in order when a connection times out or cannot be reached. A changed fingerprint or rejected key stops the attempt.")
+            }
+            Section {
+                Toggle(isOn: Binding(get: { always }, set: { model.setSSH(routes, always: $0, hub: hubID) })) {
+                    Text("Always Use SSH").lineLimit(1)
+                }
+                .accessibilityIdentifier("ssh.always")
+            } footer: {
+                Text("When off, the app connects to the hub directly first and only uses the SSH tunnel if that fails. The tunnel is rebuilt when the iPhone app returns to the foreground.")
+            }
+        }
+        .themedPage()
+    }
+
+    private func editServer(_ edit: Editor, in hub: PairedHub) -> some View {
+        let others = hub.sshEndpoints.filter { $0 != edit.route }
+        return NavigationStack {
+            SSHTunnelForm(saved: edit.route, onSave: { route in
+                var next = hub.sshEndpoints
+                if let original = edit.route {
+                    guard let index = next.firstIndex(of: original) else { return }
+                    if let route { next[index] = route } else { next.remove(at: index) }
+                } else if let route {
+                    next.append(route)
+                }
+                model.setSSH(next, always: hub.ssh?.always == true, hub: hubID)
+            }, dismissOnSave: true, carrier: model.inAppCarrier(for: hub), otherServers: others) { EmptyView() }
+            .navigationTitle("SSH Server")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { editor = nil } } }
         }
     }
 
@@ -27,6 +121,9 @@ struct HubSSHTunnelPage: View {
         return Section {
             SettingsRow(title: now, symbol: routed ? Theme.Icon.sshTunnel : Theme.Icon.server, tint: routed ? Theme.positive : Theme.Hue.gray)
                 .accessibilityIdentifier("ssh.status")
+            if hub.sshEndpoints.count > 1, let server = tunnels.endpoint[hub.id] {
+                Text(verbatim: server.label).font(Theme.Font.code).lineLimit(1).truncationMode(.middle)
+            }
             if case .down(let why) = tunnels.states[hub.id] {
                 Text("Last failure: \(why)").font(Theme.Font.caption).foregroundStyle(Theme.danger)
             }
@@ -51,6 +148,8 @@ struct SSHTunnelForm<Status: View>: View {
     var dismissOnSave = false
     /// The in-app route that can dial the SSH server (`SSHRoute.viaInAppTunnel`); nil: the switch is not shown.
     var carrier: InAppTunnelRoute?
+    /// Set only by the per-server editor. The enclosing list owns the hub-wide Always Use SSH switch.
+    var otherServers: [SSHRoute] = []
     @ViewBuilder var status: () -> Status
 
     // Empty port and target fields mean their defaults (shown as the prompt).
@@ -65,12 +164,13 @@ struct SSHTunnelForm<Status: View>: View {
     @State private var pinned: (fingerprint: String, algorithm: String)?
     @State private var loaded = false
     @State private var checking = false
+    @State private var verification: Task<Void, Never>?
     @State private var problem: String?
     @State private var confirm: Confirm?
     @State private var removing = false
     @State private var key: SSHIdentity?
     @State private var keyProblem: String?
-    /// The fields as the form opened: in its Mac sheet Cancel asks first once they differ.
+    /// Don't replace a single-server form with a list while it has unsaved edits.
     @State private var opened: [String]?
     private var fields: [String] { [host, port, user, targetHost, targetPort, always ? "1" : "0", viaInApp ? "1" : "0"] }
 
@@ -87,7 +187,7 @@ struct SSHTunnelForm<Status: View>: View {
 
     var body: some View {
         Form {
-            status()
+            status().disabled(checking || (saved != nil && opened != fields))
             keySection
             Section {
                 field(String(localized: "Host"), $host, prompt: "ssh.example.com", id: "ssh.host")
@@ -134,11 +234,13 @@ struct SSHTunnelForm<Status: View>: View {
                     Text("Verified on first connection. If the server's fingerprint changes later, the connection is refused, never accepted automatically.")
                 }
             }
-            Section {
-                Toggle(isOn: $always) { Text("Always Use SSH").lineLimit(1) }
-                    .accessibilityIdentifier("ssh.always")
-            } footer: {
-                Text("When off, the app connects to the hub directly first and only uses the SSH tunnel if that fails. The tunnel is rebuilt when the iPhone app returns to the foreground.")
+            if otherServers.isEmpty {
+                Section {
+                    Toggle(isOn: $always) { Text("Always Use SSH").lineLimit(1) }
+                        .accessibilityIdentifier("ssh.always")
+                } footer: {
+                    Text("When off, the app connects to the hub directly first and only uses the SSH tunnel if that fails. The tunnel is rebuilt when the iPhone app returns to the foreground.")
+                }
             }
             if let problem {
                 Section {
@@ -151,7 +253,7 @@ struct SSHTunnelForm<Status: View>: View {
                 }
             }
             Section {
-                Button { Task { await testAndSave() } } label: {
+                Button { verification = Task { await testAndSave() } } label: {
                     HStack(spacing: Theme.Space.s) {
                         if checking { ProgressView() }
                         Text(checking ? String(localized: "Testing…") : String(localized: "Test Connection and Save")).lineLimit(1).minimumScaleFactor(0.8)
@@ -169,7 +271,8 @@ struct SSHTunnelForm<Status: View>: View {
             if saved != nil {
                 Section {
                     Button(role: .destructive) { removing = true } label: {
-                        SettingsRow(title: String(localized: "Delete SSH Tunnel"), symbol: Theme.Icon.delete, tint: Theme.danger)
+                        SettingsRow(title: otherServers.isEmpty ? String(localized: "Delete SSH Tunnel") : String(localized: "Delete SSH Server"),
+                                    symbol: Theme.Icon.delete, tint: Theme.danger)
                     }
                     .modifier(SettingsButtonLook())
                     .bareListRow()
@@ -177,16 +280,20 @@ struct SSHTunnelForm<Status: View>: View {
             }
         }
         .themedPage()
+        .disabled(checking)
         .onAppear(perform: load)
+        .onDisappear { verification?.cancel() }
         .onChange(of: host) { _, _ in serverChanged() }
         .onChange(of: port) { _, _ in serverChanged() }
         .onChange(of: always) { _, now in alwaysChanged(now) }
         .alert(confirmTitle, isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }), presenting: confirm) { c in
             switch c {
             case .unknown(let fp, let alg):
-                Button("Trust and Save") { Task { await testAndSave(trusting: (fp, alg)) } }
+                Button("Trust and Save") { verification = Task { await testAndSave(trusting: (fp, alg)) } }
             case .changed(_, let fp):
-                Button("Trust New Fingerprint", role: .destructive) { Task { await testAndSave(trusting: (fp, pinned?.algorithm ?? "")) } }
+                Button("Trust New Fingerprint", role: .destructive) {
+                    verification = Task { await testAndSave(trusting: (fp, pinned?.algorithm ?? "")) }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: { c in
@@ -197,10 +304,14 @@ struct SSHTunnelForm<Status: View>: View {
                 Text("Pinned: \(expected)\\nNow: \(actual)\\n\\nThe server may have been reinstalled or changed its key, or someone may be in the middle. Trust it only after confirming the server changed its key.")
             }
         }
-        .accessibleConfirmationDialog("Delete SSH Tunnel?", isPresented: $removing, titleVisibility: .visible) {
+        .accessibleConfirmationDialog(otherServers.isEmpty ? "Delete SSH Tunnel?" : "Delete SSH Server?", isPresented: $removing, titleVisibility: .visible) {
             Button("Delete", role: .destructive) { onSave(nil); dismiss() }
         } message: {
-            Text("From then on, the app connects to the hub directly only. You'll need to remove the authorized_keys line on the server yourself.")
+            if otherServers.isEmpty {
+                Text("From then on, the app connects to the hub directly only. You'll need to remove the authorized_keys line on the server yourself.")
+            } else {
+                Text("The other SSH servers will remain available. Remove the authorized_keys entry on this server separately.")
+            }
         }
     }
 
@@ -290,7 +401,7 @@ struct SSHTunnelForm<Status: View>: View {
         guard !h.isEmpty, !u.isEmpty, let p = Self.portValue(port, default: 22),
               let tp = Self.portValue(targetPort, default: SSHRoute.defaultTargetPort) else { return nil }
         return SSHRoute(host: h, port: p, user: u, targetHost: targetHostValue, targetPort: tp, hostKey: pinned?.fingerprint,
-                        hostKeyAlgorithm: pinned?.algorithm, always: always, viaInAppTunnel: carrier != nil && viaInApp)
+                        hostKeyAlgorithm: pinned?.algorithm, always: always, viaInAppTunnel: viaInApp)
     }
 
     private func load() {
@@ -323,13 +434,18 @@ struct SSHTunnelForm<Status: View>: View {
         d.always = kept.always
         guard d == kept else { return }
         kept.always = now
+        opened = fields
         onSave(kept)
     }
 
     // MARK: Test and save
 
     private func testAndSave(trusting key: (fingerprint: String, algorithm: String)? = nil) async {
-        guard var route = draft else { return }
+        guard !Task.isCancelled, !checking, var route = draft else { return }
+        guard !otherServers.contains(where: { $0.server.lowercased() == route.server.lowercased() }) else {
+            problem = String(localized: "This SSH host and port are already in the list.")
+            return
+        }
         if let key {
             route.hostKey = key.fingerprint
             route.hostKeyAlgorithm = key.algorithm
@@ -339,20 +455,25 @@ struct SSHTunnelForm<Status: View>: View {
         defer { checking = false }
         do {
             let seen = try await SSHTunnels.shared.verify(route, carrier: carrier)
+            guard !Task.isCancelled else { return }
             route.hostKey = seen.fingerprint
             route.hostKeyAlgorithm = seen.algorithm
             pinned = seen
+            opened = fields
             onSave(route)
             Haptics.success()
             model.toast = Toast(String(localized: "SSH tunnel saved"), style: .success)
             if dismissOnSave { dismiss() }
         } catch SSHTunnelError.hostKeyUnknown(let fp, let alg) {
+            guard !Task.isCancelled else { return }
             Haptics.attention()
             confirm = .unknown(fingerprint: fp, algorithm: alg)
         } catch SSHTunnelError.hostKeyChanged(let expected, let actual) {
+            guard !Task.isCancelled else { return }
             Haptics.error()
             confirm = .changed(expected: expected, actual: actual)
         } catch {
+            guard !Task.isCancelled else { return }
             Haptics.error()
             problem = Self.advice(error, route)
         }

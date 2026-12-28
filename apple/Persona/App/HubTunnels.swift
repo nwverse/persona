@@ -39,8 +39,10 @@ struct HubTunnel: Hashable {
     func open(owner: UUID? = nil) async -> Bool {
         switch kind {
         case .ssh:
-            guard let route = hub.ssh else { return false }
-            return (try? await SSHTunnels.shared.open(hub.id, route: route, hub: hub.config.url, carrier: carrier, owner: owner)) != nil
+            let endpoints = hub.availableSSHEndpoints(hasCarrier: carrier != nil)
+            guard let first = endpoints.first else { return false }
+            return (try? await SSHTunnels.shared.open(hub.id, route: first, backups: Array(endpoints.dropFirst()),
+                                                      hub: hub.config.url, carrier: carrier, owner: owner)) != nil
         case .localProxy:
             guard let route = hub.localProxy else { return false }
             return (try? await LocalProxies.shared.open(hub.id, route: route, hub: hub.config.url)) != nil
@@ -290,10 +292,12 @@ extension AppModel {
     func hubTunnels(_ group: String) -> [HubTunnel] {
         registry.members(group).flatMap { h -> [HubTunnel] in
             var out: [HubTunnel] = []
-            if let ssh = h.ssh, ssh.isUsable {
+            if h.ssh?.isUsable == true {
                 // Through the in-app tunnel: only with a core and a hub's in-app route to carry it.
-                let carrier = ssh.viaInAppTunnel ? inAppCarrier(for: h) : nil
-                if !ssh.viaInAppTunnel || carrier != nil { out.append(HubTunnel(hub: h, kind: .ssh, carrier: carrier)) }
+                let carrier = h.sshEndpoints.contains(where: \.viaInAppTunnel) ? inAppCarrier(for: h) : nil
+                if !h.availableSSHEndpoints(hasCarrier: carrier != nil).isEmpty {
+                    out.append(HubTunnel(hub: h, kind: .ssh, carrier: carrier))
+                }
             }
             if h.localProxy?.isUsable == true { out.append(HubTunnel(hub: h, kind: .localProxy)) }
             if InAppTunnel.available, h.inAppTunnel?.isUsable == true { out.append(HubTunnel(hub: h, kind: .inApp)) }
