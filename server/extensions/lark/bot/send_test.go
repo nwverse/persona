@@ -46,12 +46,12 @@ func TestSendTextToOwnerAndReplaySameRef(t *testing.T) {
 		t.Fatalf("platform calls after replay = %d, want 1", sends)
 	}
 
-	raw := recs.get(receiptCollection, receiptKey("ref-1"))
+	raw := recs.get(receiptCollection, receiptKeyOf("ref-1"))
 	var doc receiptDoc
 	if err := jsonUnmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.State != stateSent || doc.MessageID != "om_sent_1" {
+	if doc.State != segSent || doc.MessageID != "om_sent_1" {
 		t.Fatalf("receipt = %+v", doc)
 	}
 }
@@ -131,12 +131,12 @@ func TestUnknownOutcomeIsNeverRetried(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected failure on 5xx")
 	}
-	raw := recs.get(receiptCollection, receiptKey("ref-unknown"))
+	raw := recs.get(receiptCollection, receiptKeyOf("ref-unknown"))
 	var doc receiptDoc
 	if err := jsonUnmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if doc.State != stateUnknown {
+	if doc.State != segUnknown {
 		t.Fatalf("state = %q, want unknown", doc.State)
 	}
 
@@ -177,9 +177,9 @@ func TestCrashAfterClaimBlocksResend(t *testing.T) {
 	feishu := newFeishuFake(t)
 	recs := newFakeRecords()
 	// Simulate a process that crashed after persisting "sending" but before any response.
-	recs.seed(receiptCollection, receiptKey("ref-crash"), mustJSON(receiptDoc{
+	recs.seed(receiptCollection, receiptKeyOf("ref-crash"), mustJSON(receiptDoc{
 		Ref: "ref-crash", Fingerprint: fingerprintOf(sendParams("ref-crash", "hi", "")),
-		State: stateSending, At: time.Now(),
+		State: segSending, At: time.Now(),
 	}))
 	s := buildService(t, feishu, recs, &fakeHost{})
 	_, err := s.send(context.Background(), sendParams("ref-crash", "hi", ""))
@@ -202,10 +202,10 @@ func TestDefinitiveRejectionCanRetry(t *testing.T) {
 	if err == nil {
 		t.Fatal("400 must fail")
 	}
-	raw := recs.get(receiptCollection, receiptKey("ref-retry"))
+	raw := recs.get(receiptCollection, receiptKeyOf("ref-retry"))
 	var doc receiptDoc
 	_ = jsonUnmarshal(raw, &doc)
-	if doc.State != stateFailed {
+	if doc.State != segFailed {
 		t.Fatalf("state = %q, want failed", doc.State)
 	}
 

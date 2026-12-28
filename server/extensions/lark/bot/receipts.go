@@ -6,36 +6,44 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// receiptCollection is the granted "chat" records collection. It is unused by the sync store, which keeps
-// its state in "state"/"journal"; send receipts live under the "send/" key prefix.
 const receiptCollection = "chat"
 const receiptKeyPrefix = "send/"
 
 const (
-	stateSending = "sending"
-	stateSent    = "sent"
-	stateUnknown = "unknown"
-	stateFailed  = "failed"
+	segPending = "pending" // planned; a live run moves it before dispatch, a restart treats it as unknown
+	segSending = "sending"
+	segSent    = "sent"
+	segUnknown = "unknown"
+	segFailed  = "failed"
 )
 
-// receiptDoc is the durable intent and outcome of one channel.send ref. The fingerprint binds the exact
-// body and destination, so a reused ref with different content is a conflict, never a second send.
+// segmentDoc is one platform message: the main text/card or one image/file. Each segment has its own
+// stable Feishu uuid so a retry never makes the platform deduplicate a later segment against an earlier one.
+type segmentDoc struct {
+	Index     int    `json:"i"`
+	Kind      string `json:"k"` // card | text | image | file
+	UUID      string `json:"u"`
+	State     string `json:"s"`
+	MessageID string `json:"mid,omitempty"`
+	UploadKey string `json:"uk,omitempty"`
+}
+
+// receiptDoc is the durable intent and per-segment outcome of one channel.send ref. The fingerprint binds
+// the exact structured payload, so a reused ref with different content is a conflict, never a second send.
 type receiptDoc struct {
-	Ref         string    `json:"ref"`
-	Fingerprint string    `json:"fp"`
-	State       string    `json:"state"`
-	MessageID   string    `json:"mid,omitempty"`
-	MessageIDs  []string  `json:"mids,omitempty"`
-	Card        bool      `json:"card,omitempty"`
-	At          time.Time `json:"at"`
-	Err         string    `json:"err,omitempty"`
+	Ref         string       `json:"ref"`
+	Fingerprint string       `json:"fp"`
+	State       string       `json:"state"`
+	MessageID   string       `json:"mid,omitempty"`
+	Segments    []segmentDoc `json:"segs"`
+	At          time.Time    `json:"at"`
+	Err         string       `json:"err,omitempty"`
 }
 
 // recordsClient is the storage.records subset the receipt store needs (*ext.Hub).
@@ -48,9 +56,10 @@ type recordsClient interface {
 var (
 	errFingerprintConflict = errors.New("send ref reused with different content or destination")
 	errReceiptConflict     = errors.New("send receipt changed concurrently")
+	// errDefiniteNotSent marks a failure before the message request reached the platform (token, upload,
+	// cancellation, no owner): retrying the segment cannot duplicate a message.
+	errDefiniteNotSent = errors.New("message definitely not sent")
 )
-
-func receiptKey(ref string) string { return receiptKeyOf(ref) }
 
 func receiptKeyOf(ref string) string {
 	sum := sha256.Sum256([]byte("send:" + ref))
@@ -62,22 +71,15 @@ func messageIndexKey(messageID string) string {
 	return "mid/" + hex.EncodeToString(sum[:])
 }
 
+// fingerprintOf hashes the structured params, so field boundaries cannot collide the way concatenation can.
 func fingerprintOf(p wire.ChannelSendParams) string {
-	h := sha256.New()
-	h.Write([]byte(p.Ref))
-	h.Write([]byte{0})
-	h.Write([]byte(p.Text))
-	h.Write([]byte(p.Kind))
-	h.Write([]byte(p.ReplyTo))
-	if p.Ask != nil {
-		ask, _ := json.Marshal(p.Ask)
-		h.Write(ask)
+	raw, err := json.Marshal(p)
+	if err != nil {
+		sum := sha256.Sum256([]byte(p.Ref))
+		return hex.EncodeToString(sum[:16])
 	}
-	for _, img := range p.Images {
-		h.Write([]byte(img.Mime))
-		h.Write([]byte(img.Data))
-	}
-	return hex.EncodeToString(h.Sum(nil))[:32]
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
 }
 
 func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, int64, bool, error) {
@@ -92,22 +94,18 @@ func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, int
 		if lookup.Key != key || !lookup.Found || lookup.Record == nil {
 			continue
 		}
-		raw, err := decodeRecordData(lookup.Record.DataB64)
+		data, err := ext.StorageValue(lookup.Record.DataB64)
 		if err != nil {
 			return nil, 0, false, err
 		}
 		var doc receiptDoc
-		if err := json.Unmarshal(raw, &doc); err != nil {
+		if err := json.Unmarshal(data, &doc); err != nil {
 			return nil, 0, false, err
 		}
 		rev, _ := parseRevision(lookup.Record.Revision)
 		return &doc, rev, true, nil
 	}
 	return nil, 0, false, nil
-}
-
-func decodeRecordData(b64 string) ([]byte, error) {
-	return ext.StorageValue(b64)
 }
 
 func parseRevision(v string) (int64, error) {
@@ -121,8 +119,8 @@ func parseRevision(v string) (int64, error) {
 	return n, nil
 }
 
-// putReceipt commits one record at the expected revision. A commit error is returned: the caller must not
-// call the platform unless the claim is known to have been stored.
+// putReceipt commits one record at the expected revision. A commit error means the claim is not known to be
+// stored; the caller must not dispatch a message.
 func (s *Service) putReceipt(ctx context.Context, key string, expected int64, doc *receiptDoc) error {
 	data, err := json.Marshal(doc)
 	if err != nil {
@@ -143,13 +141,11 @@ func (s *Service) putReceipt(ctx context.Context, key string, expected int64, do
 	return nil
 }
 
-// indexMessage maps a platform message id to its send ref so edit can tell cards from text.
 func (s *Service) indexMessage(ctx context.Context, messageID, key string) error {
 	if messageID == "" {
 		return nil
 	}
-	idxKey := messageIndexKey(messageID)
-	op, err := ext.RecordPut(receiptCollection, idxKey, 0, []byte(idxKey), []byte(key))
+	op, err := ext.RecordPut(receiptCollection, messageIndexKey(messageID), 0, []byte(messageIndexKey(messageID)), []byte(key))
 	if err != nil {
 		return err
 	}
@@ -173,9 +169,9 @@ func (s *Service) receiptForMessage(ctx context.Context, messageID string) (stri
 	}
 	for _, lookup := range res.Results {
 		if lookup.Found && lookup.Record != nil {
-			raw, err := decodeRecordData(lookup.Record.DataB64)
+			raw, err := ext.StorageValue(lookup.Record.DataB64)
 			if err == nil {
-				return strings.TrimSpace(string(raw)), nil
+				return string(raw), nil
 			}
 		}
 	}

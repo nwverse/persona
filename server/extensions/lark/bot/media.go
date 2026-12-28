@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -61,6 +62,27 @@ func (a *feishuAPI) uploadFile(ctx context.Context, name, mime, dataB64 string) 
 
 func decodeBlob(b64 string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(b64)
+}
+
+// uploadBlob uploads one media segment. Uploads create no message, so any failure is definitely
+// not-sent and retryable under the same segment.
+func (a *feishuAPI) uploadBlob(ctx context.Context, pl plannedSegment) (string, error) {
+	if pl.blob == nil {
+		return "", fmt.Errorf("%w: missing media blob", errDefiniteNotSent)
+	}
+	var (
+		key string
+		err error
+	)
+	if pl.kind == "image" {
+		key, err = a.uploadImage(ctx, pl.blob.Name, pl.blob.Mime, pl.blob.Data)
+	} else {
+		key, err = a.uploadFile(ctx, pl.blob.Name, pl.blob.Mime, pl.blob.Data)
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: upload %s: %v", errDefiniteNotSent, pl.kind, err)
+	}
+	return key, nil
 }
 
 func imageExtension(name, mime string) string {

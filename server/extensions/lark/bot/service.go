@@ -64,6 +64,7 @@ type config struct {
 	now            func() time.Time
 	wait           func(ctx context.Context, d time.Duration) error
 	receiveTimeout time.Duration
+	pressTimeout   time.Duration
 	pingInterval   time.Duration
 	logf           func(format string, args ...any)
 
@@ -103,6 +104,11 @@ func WithClock(now func() time.Time) Option {
 // WithLogf replaces diagnostics logging.
 func WithLogf(logf func(format string, args ...any)) Option {
 	return func(c *config) { c.logf = logf }
+}
+
+// WithPressTimeout bounds one channel.press host call so a stuck host cannot block later events.
+func WithPressTimeout(d time.Duration) Option {
+	return func(c *config) { c.pressTimeout = d }
 }
 
 // WithLanguage sets the language of plugin-generated toasts.
@@ -148,6 +154,9 @@ func New(appID, contribution string, platform Platform, host Host, identity Iden
 func newService(cfg config) *Service {
 	if cfg.receiveTimeout <= 0 {
 		cfg.receiveTimeout = 2 * time.Second
+	}
+	if cfg.pressTimeout <= 0 {
+		cfg.pressTimeout = 2 * time.Second
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now

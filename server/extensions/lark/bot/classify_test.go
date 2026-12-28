@@ -29,11 +29,11 @@ func TestSendOutcomeClassificationProperty(t *testing.T) {
 		wantUnknown := transport || status >= 500 || code == codeMessageBeingSent
 		wantFailed := !wantUnknown
 		switch state {
-		case stateUnknown:
+		case segUnknown:
 			if !wantUnknown {
 				t.Fatalf("status=%d code=%d transport=%v classified unknown but should be definite", status, code, transport)
 			}
-		case stateFailed:
+		case segFailed:
 			if !wantFailed {
 				t.Fatalf("status=%d code=%d transport=%v classified failed but outcome may be unknown", status, code, transport)
 			}
@@ -45,7 +45,7 @@ func TestSendOutcomeClassificationProperty(t *testing.T) {
 
 func TestClassificationDoesNotSwallowUnknownErrors(t *testing.T) {
 	state, _ := classifySendError(errors.New("boom"))
-	if state != stateUnknown {
+	if state != segUnknown {
 		t.Fatalf("plain error = %q, want unknown", state)
 	}
 }

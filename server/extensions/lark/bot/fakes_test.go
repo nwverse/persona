@@ -134,11 +134,17 @@ type feishuFake struct {
 	sendCalls   []sendCallRecord
 	replyCalls  []sendCallRecord
 	updateCalls []updateCallRecord
+	uuidSeen    map[string]string
+	dedupCalls  int
 	imageCalls  int
 	fileCalls   int
 
 	// sendMode controls the first /messages answer.
 	sendMode string // "ok" (default), "500", "malformed", "400"
+
+	order         []string
+	failImageSend bool
+	uploadFail    bool
 }
 
 type sendCallRecord struct {
@@ -148,12 +154,14 @@ type sendCallRecord struct {
 
 type updateCallRecord struct {
 	path    string
+	method  string
+	msgType string
 	content string
 }
 
 func newFeishuFake(t *testing.T) *feishuFake {
 	t.Helper()
-	f := &feishuFake{t: t, sendMode: "ok"}
+	f := &feishuFake{t: t, sendMode: "ok", uuidSeen: map[string]string{}}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
@@ -165,7 +173,17 @@ func newFeishuFake(t *testing.T) *feishuFake {
 		body, _ := io.ReadAll(r.Body)
 		var parsed map[string]any
 		_ = json.Unmarshal(body, &parsed)
+		uuid, _ := parsed["uuid"].(string)
 		f.mu.Lock()
+		if uuid != "" {
+			if mid, ok := f.uuidSeen[uuid]; ok {
+				f.dedupCalls++
+				f.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"code":0,"data":{"message_id":"`+mid+`"}}`)
+				return
+			}
+		}
 		rec := sendCallRecord{path: r.URL.Path, body: parsed}
 		if stringsContains(r.URL.Path, "/reply") {
 			f.replyCalls = append(f.replyCalls, rec)
@@ -173,7 +191,16 @@ func newFeishuFake(t *testing.T) *feishuFake {
 			f.sendCalls = append(f.sendCalls, rec)
 		}
 		mode := f.sendMode
+		msgType := toString(parsed["msg_type"])
+		f.order = append(f.order, "send:"+msgType)
+		failImage := f.failImageSend
 		f.mu.Unlock()
+		if failImage && msgType == "image" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"code":230001,"msg":"image rejected"}`)
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		switch mode {
@@ -187,18 +214,24 @@ func newFeishuFake(t *testing.T) *feishuFake {
 			w.WriteHeader(400)
 			_, _ = io.WriteString(w, `{"code":230001,"msg":"bad request"}`)
 		default:
+			if uuid != "" {
+				f.mu.Lock()
+				f.uuidSeen[uuid] = "om_sent_1"
+				f.mu.Unlock()
+			}
 			_, _ = io.WriteString(w, `{"code":0,"data":{"message_id":"om_sent_1"}}`)
 		}
 	}
 	mux.HandleFunc("/open-apis/im/v1/messages", handleSend)
 	mux.HandleFunc("/open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPatch {
+		if r.Method == http.MethodPatch || r.Method == http.MethodPut {
 			body, _ := io.ReadAll(r.Body)
 			var parsed map[string]any
 			_ = json.Unmarshal(body, &parsed)
 			f.mu.Lock()
 			f.updateCalls = append(f.updateCalls, updateCallRecord{
-				path: r.URL.Path, content: toString(parsed["content"]),
+				path: r.URL.Path, method: r.Method, msgType: toString(parsed["msg_type"]),
+				content: toString(parsed["content"]),
 			})
 			f.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
@@ -211,7 +244,14 @@ func newFeishuFake(t *testing.T) *feishuFake {
 		_, _ = io.Copy(io.Discard, r.Body)
 		f.mu.Lock()
 		f.imageCalls++
+		f.order = append(f.order, "upload:image")
+		fail := f.uploadFail
 		f.mu.Unlock()
+		if fail {
+			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"code":230001,"msg":"upload rejected"}`)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"code":0,"data":{"image_key":"img_key_1"}}`)
 	})
@@ -219,7 +259,14 @@ func newFeishuFake(t *testing.T) *feishuFake {
 		_, _ = io.Copy(io.Discard, r.Body)
 		f.mu.Lock()
 		f.fileCalls++
+		f.order = append(f.order, "upload:file")
+		fail := f.uploadFail
 		f.mu.Unlock()
+		if fail {
+			w.WriteHeader(400)
+			_, _ = io.WriteString(w, `{"code":230001,"msg":"upload rejected"}`)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"code":0,"data":{"file_key":"file_key_1"}}`)
 	})
@@ -233,6 +280,32 @@ func (f *feishuFake) counts() (send, reply, update, images, files int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.sendCalls), len(f.replyCalls), len(f.updateCalls), f.imageCalls, f.fileCalls
+}
+
+func (f *feishuFake) eventOrder() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.order...)
+}
+
+func (f *feishuFake) updates() []updateCallRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]updateCallRecord, len(f.updateCalls))
+	copy(out, f.updateCalls)
+	return out
+}
+
+func (f *feishuFake) distinctUUIDs() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.uuidSeen)
+}
+
+func (f *feishuFake) dedupCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dedupCalls
 }
 
 func (f *feishuFake) setMode(mode string) {

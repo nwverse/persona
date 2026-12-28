@@ -104,7 +104,7 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 	key := messageID + "\x00" + token + "\x00" + action
 	confirmed := s.confirmArmed(key)
 
-	res, err := s.cfg.host.ChannelPress(ctx, wire.ChannelPressParams{
+	res, err := s.press(ctx, wire.ChannelPressParams{
 		Contribution: s.cfg.contribution,
 		MessageID:    wire.ChannelMessageID(messageID),
 		Token:        token,
@@ -136,6 +136,30 @@ func (s *Service) handleCardAction(ctx context.Context, payload []byte) ([]byte,
 		return toast("warning", text), nil
 	default:
 		return toast("info", text), nil
+	}
+}
+
+// press bounds the host call like receive, so a stuck host cannot hold the event loop or block later messages.
+func (s *Service) press(ctx context.Context, p wire.ChannelPressParams) (wire.ChannelPressResult, error) {
+	withTimeout, cancel := context.WithTimeout(ctx, s.cfg.pressTimeout)
+	defer cancel()
+	done := make(chan wire.ChannelPressResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, err := s.cfg.host.ChannelPress(withTimeout, p)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- res
+	}()
+	select {
+	case res := <-done:
+		return res, nil
+	case err := <-errCh:
+		return wire.ChannelPressResult{}, err
+	case <-withTimeout.Done():
+		return wire.ChannelPressResult{}, withTimeout.Err()
 	}
 }
 
