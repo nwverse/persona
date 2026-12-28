@@ -23,18 +23,20 @@ func (d *DB) AppendInteractionAttempt(ctx context.Context, key string, a assista
 // InteractionMetadata projects only named scalar columns. Never load full payloads or answers here.
 func (d *DB) InteractionMetadata(ctx context.Context, id string, limit int) (assistantwire.CardMetadataPage, error) {
 	var page assistantwire.CardMetadataPage
-	rows, err := d.pool.Query(ctx, `WITH recent AS (
+	rows, err := d.pool.Query(ctx, `WITH candidates AS (
 		SELECT id, payload->>'created_at' AS occurrence_time, created_at, kind, status, resolved_at,
 		    COALESCE(NULLIF(payload->>'todo_id',''),todo_id,'') AS todo_id
 		FROM interactions WHERE $1 = '' OR id = $1
 		UNION ALL
 		SELECT id, occurrence_time, created_at, kind, status, resolved_at, todo_id
 		FROM interaction_prior_metadata WHERE $1 = '' OR id = $1
-		ORDER BY created_at DESC, id DESC, occurrence_time DESC LIMIT $2
+	), recent AS (
+		SELECT * FROM candidates
+		ORDER BY created_at DESC, id DESC, `+interactionOccurrenceTimeSQL("occurrence_time")+` DESC LIMIT $2
 	)
 	SELECT r.id,r.occurrence_time,r.kind,r.status,r.resolved_at,r.todo_id,COALESCE(t.direction_id,'')
 	FROM recent r LEFT JOIN `+todosTable+` t ON t.id = r.todo_id
-	ORDER BY r.created_at DESC,r.id DESC,r.occurrence_time DESC`, pgx.QueryExecModeExec, id, limit)
+	ORDER BY r.created_at DESC,r.id DESC,`+interactionOccurrenceTimeSQL("r.occurrence_time")+` DESC`, pgx.QueryExecModeExec, id, limit)
 	if err != nil {
 		return page, err
 	}

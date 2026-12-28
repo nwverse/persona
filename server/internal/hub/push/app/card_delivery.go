@@ -18,25 +18,20 @@ type CardStore interface {
 // CardLog contains only an opaque occurrence and its manager. A copy may be
 // passed to each transport without sharing mutable state or retaining payloads.
 type CardLog struct {
-	store        CardStore
+	writer       *CardWriter
 	manager, key string
-	logf         func(string, ...any)
 }
 
-func NewCardLog(store CardStore, manager, key string, logf func(string, ...any)) CardLog {
-	return CardLog{store, manager, key, logf}
+func (w *CardWriter) Log(manager, key string) CardLog {
+	return CardLog{writer: w, manager: manager, key: key}
 }
 
 func (l CardLog) Record(channel, status, code string) {
-	if l.key == "" || l.manager == "" || l.store == nil {
+	if l.key == "" || l.manager == "" || l.writer == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	a := assistantwire.CardAttempt{At: time.Now().UTC(), Channel: channel, Status: status, ErrorCode: code}
-	if err := l.store.AppendCardDelivery(ctx, l.manager, l.key, a); err != nil && l.logf != nil {
-		l.logf("push: could not persist card transport result")
-	}
+	l.writer.enqueue(cardWrite{manager: l.manager, key: l.key, attempt: a})
 }
 
 func (l CardLog) Response(channel string, status int) {

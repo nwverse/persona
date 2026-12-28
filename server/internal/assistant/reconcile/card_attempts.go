@@ -10,6 +10,20 @@ import (
 	"github.com/nwverse/persona/server/internal/pushrefuse"
 )
 
+// ReplayBatch keeps the attempted slice and its receipt together. The hub can
+// acknowledge a prefix while writes are paused, leaving the rest untouched.
+type ReplayBatch = replayBatch
+
+type replayBatch struct {
+	Items       []db.OutboxItem
+	Sent        []assistantwire.OutboxItem
+	Stale       []string
+	Local       []assistantwire.OutboxNotificationResult
+	Result      assistantwire.OutboxResult
+	DeliveryErr error
+	Legacy      bool
+}
+
 // RecordReplay uses the original queued card even when a legacy hub required a
 // content-free reminder. Settling an already persisted receipt makes no new attempt.
 func RecordReplay(ctx context.Context, store cardledger.AttemptWriter, items []db.OutboxItem, sent []assistantwire.OutboxItem, stale []string, local []assistantwire.OutboxNotificationResult, result assistantwire.OutboxResult, deliveryErr error, legacy bool) error {
@@ -20,17 +34,25 @@ func RecordReplay(ctx context.Context, store cardledger.AttemptWriter, items []d
 	for _, id := range stale {
 		outcomes[id] = assistantwire.NotifyResult{Reason: "stale"}
 	}
-	if legacy && deliveryErr != nil && len(result.Done) < len(sent) {
-		sent = sent[:len(result.Done)+1]
-	}
-	for _, it := range sent {
-		if it.Notification != nil {
-			outcomes[it.ID] = assistantwire.NotifyResult{Unknown: true}
+	// Only a transport failure leaves the entire in-flight batch uncertain.
+	// A legacy connection stops at the first failed call.
+	if deliveryErr != nil {
+		if legacy && len(result.Done) < len(sent) {
+			sent = sent[:len(result.Done)+1]
+		}
+		for _, it := range sent {
+			if it.Notification != nil {
+				outcomes[it.ID] = assistantwire.NotifyResult{Unknown: true}
+			}
 		}
 	}
-	if legacy {
-		for _, id := range result.Done {
+	completed := make(map[string]bool, len(result.Done))
+	for _, id := range result.Done {
+		completed[id] = true
+		if legacy {
 			outcomes[id] = assistantwire.NotifyResult{Reason: "refused"}
+		} else {
+			outcomes[id] = assistantwire.NotifyResult{Unknown: true}
 		}
 	}
 	for _, list := range [][]assistantwire.OutboxNotificationResult{local, result.Notifications} {
@@ -38,6 +60,7 @@ func RecordReplay(ctx context.Context, store cardledger.AttemptWriter, items []d
 			outcomes[string(r.ID)] = r.Result
 		}
 	}
+	var firstErr error
 	for _, it := range items {
 		res, ok := outcomes[it.ID]
 		if !ok || it.Kind != "push" || it.Result != "" {
@@ -48,14 +71,14 @@ func RecordReplay(ctx context.Context, store cardledger.AttemptWriter, items []d
 			continue
 		}
 		var err error
-		if res.Unknown && !res.OK {
+		if res.Unknown && !res.OK && !completed[it.ID] {
 			err = deliveryErr
 		}
-		if err := cardledger.Attempt(ctx, store, n.CardOccurrence(), "outbox", res, err); err != nil {
-			return err
+		if err := cardledger.Attempt(ctx, store, n.CardOccurrence(), "outbox", res, err); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // LegacyReplay stops at the first uncertain item. Unsent followers have no attempt.

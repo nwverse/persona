@@ -329,11 +329,9 @@ func (b *BusHub) handOver(ctx context.Context) error {
 			return err
 		}
 		res, err := b.deliverOutbox(ctx, peer, send)
-		writer, _ := o.store.(cardledger.AttemptWriter)
-		if auditErr := reconcile.RecordReplay(ctx, writer, items, send, stale, local, res, err, o.legacy.Load() == peer); auditErr != nil {
-			return auditErr
-		}
-		if err := reconcile.SaveOutboxResults(ctx, o.store, res.Notifications); err != nil {
+		batch := reconcile.ReplayBatch{Items: items, Sent: send, Stale: stale, Local: local,
+			Result: res, DeliveryErr: err, Legacy: o.legacy.Load() == peer}
+		if err := reconcile.SaveOutboxResults(ctx, o.store, batch, b.opts.Logf); err != nil {
 			return err
 		}
 		results := append(res.Notifications, local...)

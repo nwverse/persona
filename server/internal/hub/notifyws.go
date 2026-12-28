@@ -230,8 +230,10 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 }
 
 func (h *Hub) cardLog(owner, key string) pushapp.CardLog {
-	store, _ := h.store.(pushapp.CardStore)
-	return pushapp.NewCardLog(store, owner, key, h.logf)
+	if h.push == nil {
+		return pushapp.CardLog{}
+	}
+	return h.push.cardWrites.Log(owner, key)
 }
 
 func (h *Hub) notifyWSLogged(manager, kind string, build localized, wants func(NotifyPrefs) bool, rule quietRule, log pushapp.CardLog, required ...string) wsReach {

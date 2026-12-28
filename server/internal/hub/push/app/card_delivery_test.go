@@ -40,7 +40,8 @@ func TestCardDeliveryRetryAndMetadata(t *testing.T) {
 	f := &deliveryFixture{}
 	now := time.Unix(0, 1).UTC()
 	key := (assistantwire.CardMetadata{ID: "card", CreatedAt: now}).Occurrence()
-	log := app.NewCardLog(f, "owner", key, t.Logf)
+	writer := app.NewCardWriter(f, app.WriteGate{}, t.Logf)
+	log := writer.Log("owner", key)
 	statuses := []int{503, 0, 200}
 	tries, changed := app.Retry([]time.Duration{1, 2, 3}, time.Second, now, func() time.Time { return now }, func(d time.Duration) { now = now.Add(d) }, func() bool { return true }, func() bool {
 		status := statuses[0]
@@ -48,9 +49,6 @@ func TestCardDeliveryRetryAndMetadata(t *testing.T) {
 		log.Response("apns", status)
 		return status != 200
 	})
-	if tries != 3 || changed || len(f.rows) != 3 || f.rows[0].ErrorCode != "http_503" || f.rows[1].Status != "unknown" || f.rows[2].Status != "accepted" {
-		t.Fatalf("lost retries: %+v", f.rows)
-	}
 	log.Response("relay", 410)
 	log.Response("web_push", 201)
 	ws := log.Sockets()
@@ -58,6 +56,12 @@ func TestCardDeliveryRetryAndMetadata(t *testing.T) {
 	ws.Queued(true)
 	ws.Buffered()
 	ws.Save()
+	if err := writer.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if tries != 3 || changed || len(f.rows) < 3 || f.rows[0].ErrorCode != "http_503" || f.rows[1].Status != "unknown" || f.rows[2].Status != "accepted" {
+		t.Fatalf("lost retries: %+v", f.rows)
+	}
 	if len(f.rows) != 8 || f.rows[3].ErrorCode != "http_410" || f.rows[4].Status != "accepted" || f.rows[6].ErrorCode != "queue_full" {
 		t.Fatalf("transport results: %+v", f.rows)
 	}

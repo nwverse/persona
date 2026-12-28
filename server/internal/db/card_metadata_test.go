@@ -12,7 +12,7 @@ import (
 
 func TestInteractionMetadataHistory(t *testing.T) {
 	d, ctx := open(t), t.Context()
-	now := time.Unix(1000, 1).UTC()
+	now := time.Unix(1000, 0).UTC()
 	ix := proto.Interaction{ID: "card", MachineID: "machine", SessionID: "session", Kind: proto.IxPermission, CreatedAt: now, TodoID: "task",
 		Summary: "private-sentinel", ToolInput: json.RawMessage(`{"input":"private-sentinel"}`), Fields: []proto.Field{{Key: "private-sentinel", Secret: true}}}
 	if _, err := d.pool.Exec(ctx, `INSERT INTO `+todosTable+`(id,title,direction_id) VALUES ('task','private-sentinel','direction')`); err != nil {
@@ -40,9 +40,13 @@ func TestInteractionMetadataHistory(t *testing.T) {
 	if err := d.FinishInteraction(ctx, ix.ID, "resolved", &proto.Resolution{Values: map[string]string{"field": "private-sentinel"}}); err != nil {
 		t.Fatal(err)
 	}
-	ix.CreatedAt = now.Add(time.Nanosecond)
+	ix.CreatedAt = time.Unix(1000, 1).UTC()
 	if err := d.InsertInteraction(ctx, ix); err != nil {
 		t.Fatal(err)
+	}
+	newest, err := d.InteractionMetadata(ctx, ix.ID, 1)
+	if err != nil || len(newest.Interactions) != 1 || !newest.Interactions[0].CreatedAt.Equal(ix.CreatedAt) {
+		t.Fatalf("limit returned the wrong nanosecond: %+v %v", newest, err)
 	}
 	page, err := d.InteractionMetadata(ctx, ix.ID, 10)
 	if err != nil || len(page.Interactions) != 2 {
@@ -52,7 +56,7 @@ func TestInteractionMetadataHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	current, old := page.Interactions[0], page.Interactions[1]
-	if current.Status != "pending" || len(current.Attempts) != 0 || old.Status != "resolved" || old.ResolvedAt == nil || old.DirectionID != "direction" || old.TodoID != "task" || !old.CreatedAt.Equal(now) || len(old.Attempts) != 3 || old.Attempts[0].Status != "queued" || old.Attempts[2].Status != "accepted" {
+	if !current.CreatedAt.Equal(ix.CreatedAt) || current.Status != "pending" || len(current.Attempts) != 0 || old.Status != "resolved" || old.ResolvedAt == nil || old.DirectionID != "direction" || old.TodoID != "task" || !old.CreatedAt.Equal(now) || len(old.Attempts) != 3 || old.Attempts[0].Status != "queued" || old.Attempts[2].Status != "accepted" {
 		t.Fatalf("incorrect occurrence: %+v", page)
 	}
 	raw, err := json.Marshal(page)
