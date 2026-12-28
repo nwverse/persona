@@ -202,6 +202,20 @@ export function withoutImageBodies(this: Record<string, unknown>, name: string, 
   return value;
 }
 
+/** True iff `withoutImageBodies` would alter any value in a JSON-parsed tree (no getter, Symbol, or cycle). */
+export function hasImageBody(value: unknown, name = ""): boolean {
+  if (typeof value === "string") return value.length >= 19 && DATA_IMAGE_TEST.test(value);
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((v) => hasImageBody(v));
+  const rec = value as Record<string, unknown>;
+  if (name === "image" && (Object.hasOwn(rec, "data") || rec.lazy !== true)) return true;
+  for (const k of Object.keys(rec)) {
+    if (k === "data" && (rec.type === "base64" || String(rec.mime ?? rec.media_type ?? "").startsWith("image/"))) return true;
+    if (hasImageBody(rec[k], k)) return true;
+  }
+  return false;
+}
+
 function serializePage(page: FeedCache): string | null {
   let remaining = FEED_CACHE_MAX_BYTES;
   const tooLarge = Symbol();
@@ -242,7 +256,7 @@ export function readFeedCache(scope: string | null = feedCacheScope()): FeedCach
     }
     // A record with embedded image bytes was not written by this version. Never hydrate an unsanitized record.
     // Nor one an older version wrote with a refusal record's whole line in it (#2528): it is never shown again.
-    if (JSON.stringify(parsed, withoutImageBodies) !== JSON.stringify(parsed) || containsCredential(raw) || parsed.items.some(hasPrivateRefusal)) {
+    if (hasImageBody(parsed) || containsCredential(raw) || parsed.items.some(hasPrivateRefusal)) {
       discardFeedCache(scope);
       return null;
     }

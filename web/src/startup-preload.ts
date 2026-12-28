@@ -179,15 +179,36 @@ export function preloadScript(files: PreloadFiles, { earlyAssistant = false } = 
 })();`;
 }
 
-/** Font registration and the Hub read are deferred until after the app commits and the browser has painted it. */
-export function fontStartupScript(module: string): string {
+/** Font registration, the Hub read, and optional post-paint idle chunk prefetch are deferred until after the app
+ *  commits and the browser has painted it. */
+export function fontStartupScript(module: string, prefetch: readonly string[] = []): string {
+  const warmBlock = prefetch.length
+    ? `
+  function warm() {
+    if (navigator.connection && navigator.connection.saveData) return;
+    ${JSON.stringify(prefetch)}.forEach(function (file) {
+      var href = new URL("./" + file, document.baseURI).href;
+      if (document.querySelector('link[rel="modulepreload"][href="' + href + '"]')) return;
+      var link = document.createElement("link");
+      link.rel = "modulepreload";
+      link.crossOrigin = "";
+      link.href = href;
+      document.head.appendChild(link);
+    });
+  }`
+    : "";
+  const warmSchedule = prefetch.length
+    ? `
+        if (typeof requestIdleCallback === "function") requestIdleCallback(warm, { timeout: 1500 });
+        else setTimeout(warm, 150);`
+    : "";
   return `(function () {
   var root = document.getElementById("root");
-  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;
+  if (/^screen\\/[^/]/.test(location.pathname.slice(new URL(document.baseURI).pathname.length))) return;${warmBlock}
   function start() {
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
-        import(new URL(${JSON.stringify(`./${module}`)}, document.baseURI).href).then(function () { dispatchEvent(new Event("persona-font-startup")); }).catch(function () {});
+        import(new URL(${JSON.stringify(`./${module}`)}, document.baseURI).href).then(function () { dispatchEvent(new Event("persona-font-startup")); }).catch(function () {});${warmSchedule}
       });
     });
   }

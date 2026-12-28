@@ -17,7 +17,12 @@
 
 /** The module graph as Rolldown's chunking context shows it. */
 export interface ModuleGraph {
-  getModuleInfo(id: string): { readonly importedIds: readonly string[] } | null;
+  getModuleInfo(id: string): {
+    readonly importedIds: readonly string[];
+    readonly dynamicallyImportedIds?: readonly string[];
+    readonly importers?: readonly string[];
+    readonly dynamicImporters?: readonly string[];
+  } | null;
 }
 
 /** The modules `roots` import statically, roots included, without going into or past `stop`. */
@@ -53,6 +58,9 @@ export interface ChunkPlan {
   mermaid?: string;
   /** Readable chunk names for modules shared by several lazy chunks (module ids: forward slashes on every platform). */
   named?: Readonly<Record<string, readonly string[]>>;
+  /** Coalesced lazy buckets merged from fragmented lazy entries beyond startup/app/idle (e.g. `chat-early`, `chat-rare`).
+   *  Modules already assigned to earlier groups, modules in `excludeRoots` closures, and other lazy entries stay out. */
+  coalesced?: Readonly<Record<string, { readonly roots: readonly string[]; readonly excludeRoots?: readonly string[] }>>;
 }
 
 /** Each module's group under `plan` in one graph: "entry-shared", "entry-first", "app-first", "idle-<n>",
@@ -90,6 +98,33 @@ export function groupOf(plan: ChunkPlan, graph: ModuleGraph): Map<string, string
     // Keep the package entry and Vite's lazy import facade separate. Skip dependencies shared with startup and idle.
     for (const id of closure(graph, [mermaid], before)) {
       if (id !== mermaid && id.startsWith(packageDir) && !out.has(id)) out.set(id, "mermaid-runtime");
+    }
+  }
+
+  // Modules statically reachable from any dynamic import made by an idle-tier chunk stay out of coalesced
+  // buckets so idle chunks never inherit a merged bucket (and all its transitive imports) in their preload maps.
+  const idleDynamicRoots: string[] = [];
+  for (const [id, group] of out) {
+    if (!group.startsWith("idle-")) continue;
+    const dyn = graph.getModuleInfo(id)?.dynamicallyImportedIds;
+    if (dyn?.length) idleDynamicRoots.push(...dyn);
+  }
+  const idleDynamicClosure = idleDynamicRoots.length ? closure(graph, idleDynamicRoots, before) : undefined;
+
+  for (const [group, spec] of Object.entries(plan.coalesced ?? {})) {
+    const rootSet = new Set(spec.roots);
+    const excluded = spec.excludeRoots?.length ? closure(graph, spec.excludeRoots, before) : undefined;
+    const seen = new Set<string>();
+    const stack = spec.roots.filter((id) => Boolean(graph.getModuleInfo(id)));
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (seen.has(id) || before.has(id) || out.has(id) || excluded?.has(id) || idleDynamicClosure?.has(id)) continue;
+      const info = graph.getModuleInfo(id);
+      if (!info) continue;
+      if (!rootSet.has(id) && (info.dynamicImporters?.length ?? 0) > 0) continue;
+      seen.add(id);
+      out.set(id, group);
+      stack.push(...info.importedIds);
     }
   }
   return out;

@@ -248,3 +248,13 @@ describe("FOREIGN_USER_TIMING", () => {
     for (const name of ["persona.inbox.rows", "persona.inbox.complete"]) expect(FOREIGN_USER_TIMING.test(name)).toBe(false);
   });
 });
+
+describe("scrubUrls fast-path parity", () => {
+  it("handles plain text without slashes or dots, IPv4, host names, and URLs identically", () => {
+    expect(scrubUrls("plain message without punctuation", s)).toBe("plain message without punctuation");
+    expect(scrubUrls("plain text with a dot. no ip here", s)).toBe("plain text with a dot. no ip here");
+    expect(scrubUrls("connect failed to 10.20.30.40 and hub.example.com", s)).toBe("connect failed to <host> and <host>");
+    expect(scrubUrls("GET https://hub.example.com/api/v1/sessions/abc123?token=secret", s)).toContain("/api/v1/sessions/");
+    expect(scrubUrls("GET https://hub.example.com/api/v1/sessions/abc123?token=secret", s)).not.toContain("secret");
+  });
+});

@@ -119,4 +119,54 @@ describe("chunk groups", () => {
     expect(() => groupOf({ ...windowsPlan, app: ["C:\\web\\src\\App.tsx"] }, windows)).toThrow(/C:\\web\\src\\App\.tsx is not a module of this build/);
     expect(groupOf(windowsPlan, windows).get("C:/web/src/lib/store.ts")).toBe("app-first");
   });
+
+  it("coalesces fragmented lazy buckets while respecting excludeRoots, other dynamic entries, and idle dynamic closures", () => {
+    const modEdges: Record<string, { importedIds: string[]; dynamicallyImportedIds?: string[]; dynamicImporters?: string[] }> = {
+      "main": { importedIds: ["lib/boot", "modules/standalone"] },
+      "lib/boot": { importedIds: ["lib/shared"] },
+      "lib/shared": { importedIds: [] },
+      "admin": { importedIds: ["lib/shared"] },
+      "sw": { importedIds: [] },
+      "fonts": { importedIds: [] },
+      "theme": { importedIds: [] },
+      "App": { importedIds: ["lib/store"], dynamicallyImportedIds: ["early/A", "early/B", "early/Heavy", "rare/R1"] },
+      "lib/store": { importedIds: [] },
+      "modules/standalone": { importedIds: [] },
+      "views/Palette": { importedIds: ["lib/store"], dynamicallyImportedIds: ["idle-target/Viewer"] },
+      "idle-target/Viewer": { importedIds: ["early/SharedWithIdle"] },
+      "early/SharedWithIdle": { importedIds: [], dynamicImporters: ["App"] },
+      "early/A": { importedIds: ["early/a-helper", "early/SharedWithIdle", "early/OtherDyn"], dynamicImporters: ["App"] },
+      "early/a-helper": { importedIds: [] },
+      "early/B": { importedIds: ["lib/store"], dynamicImporters: ["App"] },
+      "early/Heavy": { importedIds: ["early/heavy-dep"], dynamicImporters: ["App"] },
+      "early/heavy-dep": { importedIds: [] },
+      "early/OtherDyn": { importedIds: [], dynamicImporters: ["early/A"] },
+      "rare/R1": { importedIds: ["rare/r1-helper", "early/a-helper"], dynamicImporters: ["App"] },
+      "rare/r1-helper": { importedIds: [] },
+    };
+    const g: ModuleGraph = { getModuleInfo: (id) => modEdges[id] ?? null };
+    const groups = groupOf({
+      ...plan,
+      coalesced: {
+        "chat-early": { roots: ["early/A", "early/B", "early/SharedWithIdle"], excludeRoots: ["early/Heavy"] },
+        "chat-rare": { roots: ["rare/R1"], excludeRoots: ["early/A", "early/B"] },
+      },
+    }, g);
+
+    expect(groups.get("early/A")).toBe("chat-early");
+    expect(groups.get("early/a-helper")).toBe("chat-early");
+    expect(groups.get("early/B")).toBe("chat-early");
+    // Already in app-first stays in app-first
+    expect(groups.get("lib/store")).toBe("app-first");
+    // Excluded heavy root and its dep stay out
+    expect(groups.has("early/Heavy")).toBe(false);
+    expect(groups.has("early/heavy-dep")).toBe(false);
+    // Other dynamic entry not listed in roots stays out
+    expect(groups.has("early/OtherDyn")).toBe(false);
+    // Module statically reachable from an idle chunk's dynamic import stays out so idle preload maps never bloat
+    expect(groups.has("early/SharedWithIdle")).toBe(false);
+    // Rare bucket coalesces its own roots + private deps without stealing chat-early modules
+    expect(groups.get("rare/R1")).toBe("chat-rare");
+    expect(groups.get("rare/r1-helper")).toBe("chat-rare");
+  });
 });

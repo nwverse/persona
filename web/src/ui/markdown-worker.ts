@@ -43,8 +43,12 @@ type HighlightEntry = {
 };
 type Entry = CompileEntry | WarmupEntry | HighlightEntry;
 
+const MAX_WORKER_RESTARTS = 2;
+
 let worker: Worker | null = null;
 let workerFailed = false;
+let workerEverReady = false;
+let workerRestarts = 0;
 let nextId = 1;
 const pending = new Map<number, Entry>();
 
@@ -56,10 +60,16 @@ export function markdownWorkerSupported(): boolean {
 }
 
 function failWorker(): void {
-  workerFailed = true;
   const failed = worker;
   worker = null;
   failed?.terminate();
+  // Startup failures (never answered a request) disable the worker permanently; transient runtime crashes after
+  // successful replies may restart up to MAX_WORKER_RESTARTS times while pending requests fall back cleanly.
+  if (!workerEverReady || workerRestarts >= MAX_WORKER_RESTARTS) {
+    workerFailed = true;
+  } else {
+    workerRestarts++;
+  }
   void fallBackPending();
 }
 
@@ -141,6 +151,7 @@ async function fallBackPending(): Promise<void> {
 }
 
 function receive(reply: MarkdownWorkerReply): void {
+  workerEverReady = true;
   const entry = pending.get(reply.id);
   if (!entry) return;
   switch (reply.kind) {
@@ -318,6 +329,8 @@ export function resetMarkdownWorkerForTests(): void {
   worker?.terminate();
   worker = null;
   workerFailed = false;
+  workerEverReady = false;
+  workerRestarts = 0;
   for (const entry of pending.values()) entry.cleanup();
   pending.clear();
   nextId = 1;

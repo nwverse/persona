@@ -475,3 +475,18 @@ describe("injected native page sessions (not real Deno E2E)", () => {
   });
 });
 function fieldComponent(): Component { return { ...field }; }
+
+describe("extension-ui-stream cached TextEncoder, RegExp, and version scanning", () => {
+  it("validates repeated stringified snapshots/envelopes consistently and rejects leading-zero versions", () => {
+    for (let i = 0; i < 3; i++) {
+      expect(decodeStreamEnvelope(conversationReceipt)).toEqual(JSON.parse(conversationReceipt));
+      const snapObj = JSON.parse(snapshotTrace);
+      snapObj.version = i + 1;
+      const reduced = reduceUIStream(null, "snapshot", JSON.stringify(snapObj));
+      expect(reduced.recover).toBe(false);
+      expect(reduced.snapshot?.version).toBe(i + 1);
+    }
+    const badRaw = snapshotTrace.replace(/"version"\s*:\s*\d+/, '"version": 01');
+    expect(reduceUIStream(null, "snapshot", badRaw).recover).toBe(true);
+  });
+});

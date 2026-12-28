@@ -829,3 +829,52 @@ describe("first-screen room", () => {
     expect(firstScreenRoom([["en", 1000], ["ja", 2000]], 4999).line).toContain("under FIRST_SCREEN_LOW_ROOM (3,000 B)");
   });
 });
+
+describe("post-paint idle prefetch in fontStartupScript", () => {
+  it("schedules modulepreload links after paint on idle, skips duplicates, and respects saveData", async () => {
+    document.head.innerHTML = `<base href="/" />`;
+    const root = document.createElement("div");
+    root.id = "root";
+    root.appendChild(document.createElement("main"));
+    document.body.appendChild(root);
+    const frameCbs: FrameRequestCallback[] = [];
+    const idleCbs: Array<() => void> = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => { frameCbs.push(cb); return frameCbs.length; });
+    const origRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback;
+    (window as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => { idleCbs.push(cb); return idleCbs.length; };
+    try {
+      new Function(fontStartupScript("assets/fonts.js", ["assets/chat-early.js", "assets/chat-rare.js"]))();
+      expect(frameCbs).toHaveLength(1);
+      frameCbs[0]!(0);
+      expect(frameCbs).toHaveLength(2);
+      frameCbs[1]!(0);
+      expect(idleCbs).toHaveLength(1);
+      // Pre-add one link to verify deduplication
+      const existing = document.createElement("link");
+      existing.rel = "modulepreload";
+      existing.href = new URL("./assets/chat-early.js", document.baseURI).href;
+      document.head.appendChild(existing);
+
+      idleCbs[0]!();
+      const links = [...document.head.querySelectorAll<HTMLLinkElement>('link[rel="modulepreload"]')].map((l) => l.href);
+      expect(links.filter((h) => h.endsWith("/assets/chat-early.js"))).toHaveLength(1);
+      expect(links.filter((h) => h.endsWith("/assets/chat-rare.js"))).toHaveLength(1);
+
+      // saveData suppresses idle prefetch
+      document.head.innerHTML = `<base href="/" />`;
+      Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
+      idleCbs.length = 0;
+      frameCbs.length = 0;
+      new Function(fontStartupScript("assets/fonts.js", ["assets/chat-early.js"]))();
+      frameCbs[0]!(0);
+      frameCbs[1]!(0);
+      idleCbs[0]!();
+      expect(document.head.querySelectorAll('link[rel="modulepreload"]')).toHaveLength(0);
+    } finally {
+      delete (navigator as { connection?: unknown }).connection;
+      if (origRic === undefined) delete (window as { requestIdleCallback?: unknown }).requestIdleCallback;
+      else (window as { requestIdleCallback?: unknown }).requestIdleCallback = origRic;
+      root.remove();
+    }
+  });
+});
