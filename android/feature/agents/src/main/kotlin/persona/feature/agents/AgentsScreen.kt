@@ -248,7 +248,7 @@ internal fun AgentsScreen(
         model, assistant, !agentConsole && directory.shown(DirectoryGrouping), page, connection, listState,
     )
     val ranked = highlights?.takeIf { it.selected }
-    val groupingMenu = groupingActions(groupings, page.preferences.grouping, highlights, model::grouping)
+    val groupingMenu = groupingChoices(groupings, page.preferences.grouping, highlights)
     val firstPageIncomplete = ranked == null && !page.loaded && page.list.groups.isEmpty()
     val newAgentState = rememberSaveable { mutableStateOf(false) }
     var newAgent by newAgentState
@@ -560,11 +560,15 @@ internal fun AgentsScreen(
                 }
                 if (homeChrome) JAgentFilterCapsule(bays, shown.indexOf(page.settings.quick), { model.filter(shown[it]) },
                     groupLabel = "${stringResource(R.string.agents_group_by)}: ${groupingMenu.firstOrNull { it.checked }?.label.orEmpty()}",
-                    groupActions = if (directory.pinned(DirectoryGrouping)) groupingMenu else emptyList(), modifier = Modifier.padding(vertical = Tokens.Space.s))
+                    groupActions = groupingMenu.filter { directory.pinned(DirectoryGrouping) }.map { grouping ->
+                        JAction(grouping.label, checked = grouping.checked, onClick = { model.grouping(grouping) })
+                    }, modifier = Modifier.padding(vertical = Tokens.Space.s))
                 else HomeAgentFilters(bays, shown.indexOf(page.settings.quick), { model.filter(shown[it]) }, Modifier.padding(vertical = Tokens.Space.s))
             }
             if (homeChrome && !directory.pinned(DirectoryFilters) && directory.pinned(DirectoryGrouping)) item("group-by") {
-                AgentPlacementMore(groupingMenu, stringResource(R.string.agents_group_by), PersonaIcons.filter)
+                AgentPlacementMore(groupingMenu.map { grouping ->
+                    JAction(grouping.label, checked = grouping.checked, onClick = { model.grouping(grouping) })
+                }, stringResource(R.string.agents_group_by), PersonaIcons.filter)
             }
             // The computer the list is narrowed to (iOS's "Only <computer>", #1659): with the shared home chrome the computer
             // is chosen in a sheet and its chips don't show, so nothing else on the page says so. A tap shows every computer.
@@ -1489,7 +1493,7 @@ internal fun AgentsListSettingsMenu(
     menuState: MutableState<Boolean>, showArchivesState: MutableState<Boolean>, searchVisibleState: MutableState<Boolean>,
     allRequestsState: MutableState<Boolean>, model: AgentsViewModel, navigator: Navigator,
     onMachineSelected: (String) -> Unit, terminalPanes: Boolean, homeTerminal: Boolean, sidebar: AgentsSidebarLayout?, page: AgentsPageState,
-    archives: AgentArchivesState?, groupings: List<JAction>, ranked: HighlightsView?, homeChrome: Boolean, requestsInMenu: Boolean,
+    archives: AgentArchivesState?, groupings: List<GroupingChoice>, ranked: HighlightsView?, homeChrome: Boolean, requestsInMenu: Boolean,
     onNewAgent: (() -> Unit)? = null,
 ) {
     var menu by menuState
@@ -1527,7 +1531,9 @@ internal fun AgentsListSettingsMenu(
         if (archives?.api?.supported == true) add(null to JAction(stringResource(R.string.agents_archives_title), PhIcons.Archive,
             onClick = { showArchives = true }))
         AgentRange.entries.filter { it != AgentRange.History || history.shown(HistoryFilter) }.forEach { range -> add(null to JAction(stringResource(R.string.agents_menu_range, range.label), checked = page.preferences.range == range, onClick = { model.range(range) })) }
-        if (directory.more(DirectoryGrouping) || !homeChrome && directory.shown(DirectoryGrouping)) groupings.forEach { add(DirectoryGrouping to it) }
+        if (directory.more(DirectoryGrouping) || !homeChrome && directory.shown(DirectoryGrouping)) groupings.forEach { grouping ->
+            add(DirectoryGrouping to JAction(grouping.label, checked = grouping.checked, onClick = { model.grouping(grouping) }))
+        }
         if (ranked == null && directory.more(DirectorySort)) addAll(directorySortActions(model, page).map { DirectorySort to it })
         if (directory.more(DirectoryStyle)) addAll(directoryStyleActions(model, page).map { DirectoryStyle to it })
         // Recently Used is a flat list: Collapse / Expand All have nothing to fold (iOS AgentsMenus).

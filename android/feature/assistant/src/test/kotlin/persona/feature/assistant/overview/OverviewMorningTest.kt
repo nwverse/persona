@@ -89,7 +89,8 @@ class OverviewMorningTest {
         assertEquals("chat", picked)
         rule.onNodeWithTag("agenda:Personal:todo").performScrollTo().performClick()
         assertEquals("todo", picked)
-        rule.onNodeWithTag("agenda:Routine:task").performScrollTo().performClick()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("agenda:Routine:task"))
+        rule.onNodeWithTag("agenda:Routine:task").performClick()
         assertEquals("schedule", picked)
         if (large) {
             val dir = File("build/morning-large")

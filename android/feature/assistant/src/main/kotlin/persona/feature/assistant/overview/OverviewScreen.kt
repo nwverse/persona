@@ -138,7 +138,6 @@ fun OverviewScreen(
     val feedback = LocalAppFeedback.current
     val undoStaleText = stringResource(R.string.assistant_overview_arrange_undo_stale)
 
-    var agendaOpen by rememberSaveable(scopeKey) { mutableStateOf(true) }
     var arranging by rememberSaveable { mutableStateOf(false) }
     var resetBackup by remember { mutableStateOf<Pair<Long, List<OverviewEntry>>?>(null) }
 
@@ -206,7 +205,7 @@ fun OverviewScreen(
         scope.launch { navigationStore?.update(backup.second) }
     }
 
-    val anyVisibleSectionHasContent = runs.any { run ->
+    val anyVisibleSectionHasContent = !morning?.agenda.isNullOrEmpty() || runs.any { run ->
         when (run) {
             is OverviewRun.Section -> !run.hidden && when (run.section) {
                 OverviewSectionId.NeedsYou -> needsCount > 0
@@ -241,7 +240,6 @@ fun OverviewScreen(
                 needsCount = needsCount,
                 unreadCount = unreadCount,
                 activeCount = activeCount,
-                showChat = needsCount > 0 || (morning != null && !anyVisibleSectionHasContent),
                 onOpenMainChat = actions.onOpenMainChat,
             )
         }
@@ -278,7 +276,7 @@ fun OverviewScreen(
             // Keep any pending decisions first. The existing configurable sections keep their relative order.
             val first = runs.firstOrNull()
             val afterNeeds = first is OverviewRun.Section && first.section == OverviewSectionId.NeedsYou && !first.hidden
-            if (morning != null && !afterNeeds) overviewAgenda(morning, now, actions, agendaOpen) { agendaOpen = !agendaOpen }
+            if (morning != null && !afterNeeds) overviewAgenda(morning, now, actions)
             runs.forEachIndexed { index, run ->
                 when (run) {
                     is OverviewRun.Section -> if (!run.hidden) {
@@ -330,11 +328,11 @@ fun OverviewScreen(
                     }
                 }
                 if (index == 0 && morning != null && afterNeeds) {
-                    overviewAgenda(morning, now, actions, agendaOpen) { agendaOpen = !agendaOpen }
+                    overviewAgenda(morning, now, actions)
                 }
             }
 
-            if (!anyVisibleSectionHasContent && morning == null) {
+            if (!anyVisibleSectionHasContent) {
                 item(key = "overview-empty") {
                     JEmptyState(
                         title = stringResource(R.string.assistant_overview_empty_title),
@@ -362,7 +360,6 @@ private fun OverviewGreetingHeader(
     needsCount: Int,
     unreadCount: Int,
     activeCount: Int,
-    showChat: Boolean,
     onOpenMainChat: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -400,11 +397,13 @@ private fun OverviewGreetingHeader(
             Text(stringResource(greetingRes), style = type.title, color = palette.ink)
             Text(headline, style = type.callout, color = palette.ink2)
         }
-        if (showChat) JIconButton(
-            icon = PersonaIcons.conversation,
-            contentDescription = stringResource(R.string.assistant_overview_open_main_chat),
-            onClick = onOpenMainChat,
-        )
+        if (needsCount > 0) {
+            JTextButton(
+                text = stringResource(R.string.assistant_overview_open_main_chat),
+                onClick = onOpenMainChat,
+                icon = PersonaIcons.conversation,
+            )
+        }
     }
 }
 

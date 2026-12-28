@@ -174,23 +174,22 @@ private fun Calendar(morning: OverviewMorning, now: ZonedDateTime) {
 }
 
 internal fun LazyListScope.overviewAgenda(
-    morning: OverviewMorning, now: ZonedDateTime, actions: OverviewActions, open: Boolean, toggle: () -> Unit,
+    morning: OverviewMorning, now: ZonedDateTime, actions: OverviewActions,
 ) {
     val items = morning.agenda
     item("agenda-heading") {
         JSectionHeader(
             stringResource(R.string.overview_agenda), count = items.size.takeIf { it > 0 },
-            open = open, onClick = toggle.takeIf { items.isNotEmpty() },
-            sub = items.isNotEmpty(), modifier = Modifier.padding(top = Tokens.Space.s).heightIn(min = Tokens.MinTouch.android),
+            trailing = stringResource(R.string.assistant_info_schedule), onClick = actions.onOpenSchedule,
+            modifier = Modifier.heightIn(min = Tokens.MinTouch.android),
         ) {
-            JTextButton(stringResource(R.string.assistant_info_schedule), actions.onOpenSchedule, icon = PersonaIcons.schedule)
+            JIcon(PersonaIcons.disclosure, size = Tokens.Size.markXS, tint = PersonaTheme.palette.ink3)
         }
     }
     if (items.isEmpty() && !morning.dayFailed) item("agenda-clear") {
         Text(stringResource(if (morning.checkingDay) R.string.overview_loading else R.string.overview_free), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout,
             modifier = Modifier.padding(horizontal = Tokens.Space.xs))
     }
-    if (!open) return
     itemsIndexed(items, key = { _, event -> event.key }) { index, event ->
         JGroupItem(GroupPosition.of(index, items.size), grouped = true) {
             AgendaRow(event, now, actions)

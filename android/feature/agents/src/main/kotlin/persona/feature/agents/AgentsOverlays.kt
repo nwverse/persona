@@ -97,7 +97,7 @@ internal fun AgentsOverlaysHost(
     everySession: List<Session>, everyMachine: List<Machine>, requests: List<Interaction>,
     delivery: Map<String, RequestDelivery>, requestHistory: List<Interaction>,
     commandInputErrors: Map<String, persona.feature.chat.InteractionReply>, now: Instant, names: Map<String, String>,
-    groupings: List<JAction>, ranked: HighlightsView?, homeChrome: Boolean, requestsInMenu: Boolean, creation: NewAgentState?,
+    groupings: List<GroupingChoice>, ranked: HighlightsView?, homeChrome: Boolean, requestsInMenu: Boolean, creation: NewAgentState?,
     takeoverClient: CodexTakeoverClient?, takeoverCoordinator: persona.feature.chat.CodexTakeoverCoordinator,
     feedback: AppFeedback?, resources: android.content.res.Resources, open: (SessionKey) -> Unit,
     reachable: (Interaction) -> Boolean,

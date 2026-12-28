@@ -38,7 +38,6 @@ import persona.core.contracts.api.HighlightReason
 import persona.core.contracts.api.HighlightRow
 import persona.core.contracts.api.HighlightSection
 import persona.core.contracts.api.HighlightTier
-import persona.core.designsystem.JAction
 import persona.core.designsystem.JEmptyState
 import persona.core.designsystem.JNotice
 import persona.core.designsystem.JSectionHeader
@@ -69,6 +68,8 @@ internal class HighlightsView(
     var request by mutableIntStateOf(0)
     val folds = mutableStateMapOf<HighlightTier, Boolean>()
     var expanded by mutableStateOf(false)
+
+    fun back() = select(false)
 
     fun refresh() {
         refreshing = true
@@ -131,18 +132,34 @@ internal fun rememberHighlights(
     }
 }
 
-@Composable
-internal fun groupingActions(
-    choices: List<AgentGrouping>, current: AgentGrouping, highlights: HighlightsView?, choose: (AgentGrouping) -> Unit,
-): List<JAction> = buildList {
-    if (highlights != null) {
-        add(JAction(stringResource(R.string.agents_highlights), checked = highlights.selected) { highlights.select(true) })
+/** One choice in the existing DirectoryGrouping control. Only ordinary choices have a display-settings value. */
+internal sealed interface GroupingChoice {
+    val label: String
+    val checked: Boolean
+
+    data class Ordinary(val value: AgentGrouping, override val label: String, override val checked: Boolean,
+                        val active: HighlightsView?) : GroupingChoice
+    data class Highlights(val view: HighlightsView, override val label: String) : GroupingChoice {
+        override val checked get() = view.selected
     }
-    choices.forEach { grouping ->
-        add(JAction(grouping.label, checked = highlights?.selected != true && current == grouping) {
-            if (highlights?.selected == true) highlights.select(false)
-            choose(grouping)
-        })
+}
+
+@Composable
+internal fun groupingChoices(
+    choices: List<AgentGrouping>, current: AgentGrouping, highlights: HighlightsView?,
+): List<GroupingChoice> = buildList {
+    if (highlights != null) add(GroupingChoice.Highlights(highlights, stringResource(R.string.agents_highlights)))
+    val active = highlights?.takeIf { it.selected }
+    choices.forEach { add(GroupingChoice.Ordinary(it, it.label, active == null && current == it, active)) }
+}
+
+internal fun AgentsViewModel.grouping(choice: GroupingChoice) {
+    when (choice) {
+        is GroupingChoice.Highlights -> choice.view.select(true)
+        is GroupingChoice.Ordinary -> {
+            choice.active?.select(false)
+            grouping(choice.value)
+        }
     }
 }
 
@@ -252,7 +269,7 @@ internal fun LazyListScope.highlightStatus(ranked: HighlightsView, empty: Boolea
                 )
             }
             if (empty && (ranked.sections != null || ranked.failed)) {
-                JTextButton(stringResource(R.string.agents_highlights_view_all), { ranked.select(false) })
+                JTextButton(stringResource(R.string.agents_highlights_view_all), onClick = ranked::back)
             }
         }
     }
