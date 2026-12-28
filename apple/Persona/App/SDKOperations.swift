@@ -49,8 +49,16 @@ nonisolated enum SDKOperations {
         "metrickit.daily": ["scroll_hitch_ms_per_s", "hangs", "hang_ms", "hangs_over_1s", "launch_ms_p50", "launch_ms_max",
                             "resume_ms_p50", "days"],
         "cache.load": ["cache_source", "duration_ms", "bytes", "lines_bucket", "page"],
-        "recording.write": ["duration_ms", "bytes", "chunks_bucket", "ok"],
-        "markdown.render": ["render_kind", "duration_ms", "cold_load", "len_bucket", "ok", "page"],
+        "storage.write": ["duration_ms", "bytes", "chunks_bucket", "ok"],
+        "render.markdown": ["render_kind", "duration_ms", "cold_load", "len_bucket", "ok", "page"],
+    ]
+
+    /// Slow business operation child spans folded into `app.data`'s minute window (never standalone root transactions).
+    static let slowOps: Set<String> = ["cache.load", "storage.write", "render.markdown"]
+    static let slowOpDescriptions: [String: String] = [
+        "cache.load": "cache.load",
+        "storage.write": "recording.write",
+        "render.markdown": "markdown.render",
     ]
 
     static let frameKeys: Set<String> = ["frames", "frame_p50", "frame_p95", "frame_max", "dropped"]
@@ -254,21 +262,43 @@ nonisolated enum SDKOperations {
         }
     }
 
-    /// What one `app.data` collected, ready to send: its span and its children.
+    /// One threshold-exceeding business operation (`cache.load`, `storage.write`, `render.markdown`) batched into
+    /// `app.data` so it never touches a live `SentrySDK.span` off-thread or starts its own root transaction/profiler.
+    struct SlowOp: Sendable, Equatable {
+        var op: String
+        var start: Date
+        var end: Date
+        var failed = false
+        var words: [String: String] = [:]
+        var numbers: [String: Double] = [:]
+        var flags: [String: Bool] = [:]
+
+        var data: [String: Any] {
+            var raw: [String: Any] = [:]
+            for (k, v) in words { raw[k] = v }
+            for (k, v) in numbers { raw[k] = v }
+            for (k, v) in flags { raw[k] = v }
+            return SDKOperations.sanitized(op, raw)
+        }
+    }
+
+    /// What one `app.data` collected, ready to send: its span, its landings, and its batched slow operations.
     struct Collected: Sendable {
         var start: Date
         var end: Date
         /// The window's counts (`app.data`'s keys), numbers only.
         var counts: [String: Double]
         var children: [Landing]
+        var slowOps: [SlowOp] = []
         var data: [String: Any] { SDKOperations.sanitized("app.data", counts.mapValues { $0 as Any }) }
     }
 
-    /// Collects landings into `app.data` windows. Not thread-safe: used on the main actor.
+    /// Collects landings and slow business ops into `app.data` windows. Not thread-safe: used on the main actor.
     struct Collector {
         private(set) var start: Date?
         private(set) var lastEnd: Date?
         private(set) var children: [Landing] = []
+        private(set) var slowOps: [SlowOp] = []
         private var landings = 0, overCap = 0, mainSum = 0.0, longest = 0.0
         private var byKind: [String: Int] = [:]
 
@@ -285,20 +315,30 @@ nonisolated enum SDKOperations {
             let total = l.mainMS + l.renderMS
             longest = max(longest, total)
             if total >= SDKOperations.landFloor {
-                if children.count < SDKOperations.landCap { children.append(l) } else { overCap += 1 }
+                if children.count + slowOps.count < SDKOperations.landCap { children.append(l) } else { overCap += 1 }
             }
             return ended
         }
 
-        /// The window so far, ended at its last landing's end (never later than `end`), and a fresh one; nil when nothing
-        /// landed.
+        /// Takes a slow business op, sharing the same minute window and `landCap` child-span budget.
+        mutating func take(_ op: SlowOp) -> Collected? {
+            guard SDKOperations.slowOps.contains(op.op), op.end >= op.start else { return nil }
+            var ended: Collected?
+            if let s = start, op.start.timeIntervalSince(s) >= SDKOperations.collectFor { ended = close(at: op.start) }
+            if start == nil { start = op.start }
+            lastEnd = max(lastEnd ?? op.end, op.end)
+            if children.count + slowOps.count < SDKOperations.landCap { slowOps.append(op) } else { overCap += 1 }
+            return ended
+        }
+
+        /// The window so far, ended at its last child's end (never later than `end`), and a fresh one; nil when empty.
         mutating func close(at end: Date) -> Collected? {
-            guard let s = start, landings > 0 else { self = Collector(); return nil }
+            guard let s = start, landings > 0 || !slowOps.isEmpty || overCap > 0 else { self = Collector(); return nil }
             let last = min(lastEnd ?? s, max(end, s))
-            var counts: [String: Double] = ["landings": Double(landings), "recorded": Double(children.count),
+            var counts: [String: Double] = ["landings": Double(landings), "recorded": Double(children.count + slowOps.count),
                                             "over_cap": Double(overCap), "main_ms_sum": mainSum, "longest_ms": longest]
             for (k, n) in byKind { counts["by_kind." + k] = Double(n) }
-            let out = Collected(start: s, end: max(last, s), counts: counts, children: children)
+            let out = Collected(start: s, end: max(last, s), counts: counts, children: children, slowOps: slowOps)
             self = Collector()
             return out
         }

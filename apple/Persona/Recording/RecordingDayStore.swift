@@ -1919,28 +1919,22 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         }
         let writeStart = Date()
         var writtenBytes = 0
-        var writeOK = false
         do {
             let data = try Self.dayEncoder().encode(record)
             writtenBytes = data.count
             try makeFolder(id)
             try data.write(to: dayURL(id), options: Self.writing)
-            writeOK = true
         } catch {
             let writeEnd = Date()
             let durationMS = writeEnd.timeIntervalSince(writeStart) * 1000
-            if durationMS >= SDKTelemetry.slowOperationFloorMS || writtenBytes >= SDKTelemetry.recordingWriteByteFloor {
+            if durationMS >= SDKTelemetry.slowOperationFloorMS {
                 SDKTelemetry.recordSlowOperation(
-                    name: "recording.write",
                     op: "storage.write",
                     start: writeStart,
                     end: writeEnd,
-                    data: [
-                        "duration_ms": durationMS,
-                        "bytes": writtenBytes,
-                        "chunks_bucket": SDKOperations.bucket(record.chunks.count, SDKOperations.rowEdges),
-                        "ok": false,
-                    ],
+                    words: ["chunks_bucket": SDKOperations.bucket(record.chunks.count, SDKOperations.rowEdges)],
+                    numbers: ["duration_ms": durationMS, "bytes": Double(writtenBytes)],
+                    flags: ["ok": false],
                     failed: true
                 )
             }
@@ -1948,18 +1942,14 @@ nonisolated final class RecordingDayStore: @unchecked Sendable {
         }
         let writeEnd = Date()
         let durationMS = writeEnd.timeIntervalSince(writeStart) * 1000
-        if durationMS >= SDKTelemetry.slowOperationFloorMS || writtenBytes >= SDKTelemetry.recordingWriteByteFloor {
+        if durationMS >= SDKTelemetry.slowOperationFloorMS {
             SDKTelemetry.recordSlowOperation(
-                name: "recording.write",
                 op: "storage.write",
                 start: writeStart,
                 end: writeEnd,
-                data: [
-                    "duration_ms": durationMS,
-                    "bytes": writtenBytes,
-                    "chunks_bucket": SDKOperations.bucket(record.chunks.count, SDKOperations.rowEdges),
-                    "ok": writeOK,
-                ]
+                words: ["chunks_bucket": SDKOperations.bucket(record.chunks.count, SDKOperations.rowEdges)],
+                numbers: ["duration_ms": durationMS, "bytes": Double(writtenBytes)],
+                flags: ["ok": true]
             )
         }
         dirty.remove(id)

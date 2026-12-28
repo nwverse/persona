@@ -153,4 +153,56 @@ struct SDKOperationsTests {
         #expect(full["hangs"] as? Int == 0 && full["hang_ms"] as? Double == 0)
         #expect(full["resume_ms_p50"] as? Double == 150.0)
     }
+
+    @Test func slowOpsFoldIntoAppDataWindowSharingCapAndSanitizingData() throws {
+        var c = SDKOperations.Collector()
+        let cacheOp = SDKOperations.SlowOp(
+            op: "cache.load",
+            start: t0,
+            end: t0 + 0.025,
+            words: ["cache_source": "disk", "lines_bucket": "51-200", "page": "chat", "secret_path": "/Users/a/b"],
+            numbers: ["duration_ms": 25.4, "bytes": 4096]
+        )
+        let writeOp = SDKOperations.SlowOp(
+            op: "storage.write",
+            start: t0 + 1,
+            end: t0 + 1.030,
+            failed: true,
+            words: ["chunks_bucket": "11-50"],
+            numbers: ["duration_ms": 30.0, "bytes": 120_000],
+            flags: ["ok": false]
+        )
+        let renderOp = SDKOperations.SlowOp(
+            op: "render.markdown",
+            start: t0 + 2,
+            end: t0 + 2.045,
+            words: ["render_kind": "mermaid", "len_bucket": "51-200", "page": "assistant"],
+            numbers: ["duration_ms": 45.0],
+            flags: ["cold_load": true, "ok": true]
+        )
+        let r1 = c.take(cacheOp)
+        let r2 = c.take(writeOp)
+        let r3 = c.take(renderOp)
+        let rUnknown = c.take(SDKOperations.SlowOp(op: "unknown.op", start: t0 + 3, end: t0 + 3.1))
+        #expect(r1 == nil && r2 == nil && r3 == nil && rUnknown == nil)
+
+        // Window closes with only slow ops (no landings required) and preserves sanitized data.
+        let closedRaw = c.close(at: t0 + 10)
+        let closedOnlySlow = try #require(closedRaw)
+        #expect(closedOnlySlow.children.isEmpty && closedOnlySlow.slowOps.count == 3)
+        #expect(closedOnlySlow.data["landings"] as? Double == 0 && closedOnlySlow.data["recorded"] as? Double == 3)
+        let cacheData = closedOnlySlow.slowOps[0].data
+        #expect(cacheData["cache_source"] as? String == "disk" && cacheData["page"] as? String == "chat")
+        #expect(cacheData["secret_path"] == nil)
+
+        // Slow ops share `landCap` with `push.land` children so a burst cannot exceed 200 spans per minute window.
+        var mixed = SDKOperations.Collector()
+        for i in 0..<199 { _ = mixed.take(landing(Double(i) / 10, main: 20)) }
+        _ = mixed.take(cacheOp) // slot 200
+        _ = mixed.take(writeOp) // over cap
+        let mixedRaw = mixed.close(at: t0 + 50)
+        let w = try #require(mixedRaw)
+        #expect(w.children.count == 199 && w.slowOps.count == 1)
+        #expect(w.data["recorded"] as? Double == 200 && w.data["over_cap"] as? Double == 1)
+    }
 }

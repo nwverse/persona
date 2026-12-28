@@ -84,6 +84,17 @@ nonisolated extension SDKOperations {
         #endif
     }
 
+    /// Queues a threshold-exceeding slow operation (`cache.load`, `storage.write`, `render.markdown`) into `app.data`'s
+    /// minute window on the main actor. Safe to call from any thread; no-op when the SDK is disabled.
+    static func enqueueSlowOp(_ op: SlowOp) {
+        #if os(iOS) && canImport(Sentry)
+        guard SentrySDK.isEnabled, slowOps.contains(op.op), op.end >= op.start else { return }
+        Task { @MainActor in Live.shared?.takeSlowOp(op) }
+        #else
+        _ = op
+        #endif
+    }
+
     /// The conversation `key` is being opened (`kind`: `assistant` or `agent`). The assistant's current conversation also
     /// changes with the hub's refreshes on other tabs: only while its page is in front is that someone opening it.
     @MainActor static func chatSwitchBegan(_ key: SessionKey, kind: String) {
@@ -420,31 +431,44 @@ extension SDKOperations {
             }
         }
 
+        func takeSlowOp(_ op: SlowOp) {
+            if let window = collector.take(op) { send(window) }
+            armWindow()
+        }
+
         private func closeWindow() {
             if let window = collector.close(at: .now) { send(window) }
         }
 
-        /// The window as one `app.data` transaction made after the fact, with its landings as child spans: built off the
-        /// main thread. It holds no transaction open meanwhile, but like every root transaction (the request batches,
-        /// every 20 s while requests go, too) it starts the SDK's continuous profiler (lifecycle `trace`) for the rest of
-        /// its 60 s chunk; the measured cost, with and without the recording, includes that.
+        /// The window as one `app.data` transaction made after the fact, with its landings and slow ops as child spans:
+        /// built off the main thread. It holds no transaction open meanwhile, but like every root transaction (the request
+        /// batches, every 20 s while requests go, too) it starts the SDK's continuous profiler (lifecycle `trace`) for the
+        /// rest of its 60 s chunk; the measured cost, with and without the recording, includes that.
         private func send(_ window: Collected) {
             DispatchQueue.global(qos: .utility).async { Self.transmit(window) }
         }
 
         nonisolated private static func transmit(_ window: Collected) {
-            let tx = SentrySDK.startTransaction(name: "app.data", operation: "app.data")
+            let tx = SentrySDK.startTransaction(name: "app.data", operation: "app.data", bindToScope: false)
             tx.startTimestamp = window.start
             for child in window.children {
                 let s = tx.startChild(operation: "push.land", description: SDKOperations.closed("land", child.land) ?? "other")
                 s.startTimestamp = child.start
                 for (k, v) in child.data { s.setData(value: v, key: k) }
                 s.timestamp = child.start.addingTimeInterval((child.mainMS + child.renderMS) / 1000)
-                s.finish()
+                s.finish(status: .ok)
+            }
+            for op in window.slowOps {
+                let desc = SDKOperations.slowOpDescriptions[op.op] ?? op.op
+                let s = tx.startChild(operation: op.op, description: desc)
+                s.startTimestamp = op.start
+                for (k, v) in op.data { s.setData(value: v, key: k) }
+                s.timestamp = op.end
+                s.finish(status: op.failed ? .internalError : .ok)
             }
             for (k, v) in window.data { tx.setData(value: v, key: k) }
             tx.timestamp = window.end
-            tx.finish()
+            tx.finish(status: .ok)
         }
 
         // MARK: MetricKit's daily metrics

@@ -105,10 +105,24 @@ nonisolated enum SDKTelemetry {
         var openedAt: Date?
         var issued = 0
         var sampled = false
-        var activeParents: [String: String] = [:]
     }
 
+    /// Bounded TTL map retaining `traceID -> parentSpanID` links for requests started while an active UI/operation
+    /// Sentry span was on scope. Stored independently of `BatchTraceState` so rotating the batch window never drops
+    /// parent links for slower in-flight requests that finish in a later flush.
+    private struct ActiveParentState: Sendable {
+        struct Entry: Sendable {
+            var parentSpanID: String
+            var recordedAt: Date
+        }
+        var entries: [String: Entry] = [:]
+    }
+
+    static let activeParentCapacity = 64
+    static let activeParentTTL: TimeInterval = 300
+
     private static let batchTrace = OSAllocatedUnfairLock(initialState: BatchTraceState())
+    private static let activeParents = OSAllocatedUnfairLock(initialState: ActiveParentState())
 
     /// Returns the sampled trace ID for the current request batch (opening a new window if expired or full),
     /// or `nil` if the sampling rate drops this window.
@@ -132,24 +146,39 @@ nonisolated enum SDKTelemetry {
         }
     }
 
-    /// Records the active Sentry span ID for an in-flight trace so `SDKRequests` can link its batch transaction.
-    static func noteActiveParent(traceID: String, parentSpanID: String) {
-        batchTrace.withLock { state in
-            if state.activeParents.count >= 32, state.activeParents[traceID] == nil {
-                state.activeParents.removeAll(keepingCapacity: true)
+    /// Records the active Sentry span ID for an in-flight trace so `SDKRequests` can link its batch transaction
+    /// even if the request finishes after one or more batch flushes.
+    static func noteActiveParent(traceID: String, parentSpanID: String, now: Date = .now) {
+        activeParents.withLock { state in
+            state.entries = state.entries.filter { now.timeIntervalSince($0.value.recordedAt) <= activeParentTTL }
+            if state.entries.count >= activeParentCapacity, state.entries[traceID] == nil,
+               let oldest = state.entries.min(by: { $0.value.recordedAt < $1.value.recordedAt })?.key {
+                state.entries.removeValue(forKey: oldest)
             }
-            state.activeParents[traceID] = parentSpanID
+            state.entries[traceID] = ActiveParentState.Entry(parentSpanID: parentSpanID, recordedAt: now)
         }
     }
 
-    /// Rotates the batch trace window and returns any recorded `traceID -> parentSpanID` links from the prior window.
-    @discardableResult
-    static func rotateBatchTrace() -> [String: String] {
-        batchTrace.withLock { state in
-            let parents = state.activeParents
-            state = BatchTraceState()
-            return parents
+    /// Looks up a previously recorded active parent span for `traceID` if still within `activeParentTTL`.
+    static func activeParent(for traceID: String, now: Date = .now) -> String? {
+        activeParents.withLock { state in
+            guard let entry = state.entries[traceID],
+                  now.timeIntervalSince(entry.recordedAt) <= activeParentTTL else {
+                state.entries.removeValue(forKey: traceID)
+                return nil
+            }
+            return entry.parentSpanID
         }
+    }
+
+    /// Clears all retained active parent links (SDK stop & tests).
+    static func resetActiveParents() {
+        activeParents.withLock { $0 = ActiveParentState() }
+    }
+
+    /// Rotates the batch trace window without clearing in-flight `activeParents`.
+    static func rotateBatchTrace() {
+        batchTrace.withLock { $0 = BatchTraceState() }
     }
 
     // MARK: Launch sub-stage marks
@@ -232,38 +261,28 @@ nonisolated enum SDKTelemetry {
     // MARK: Threshold-gated slow business operations
 
     static let slowOperationFloorMS: Double = 16
-    static let recordingWriteByteFloor = 65_536
 
-    /// Emits a lightweight span (attaching to the active span if one exists, otherwise a detached transaction) for a
-    /// threshold-exceeding business operation. All attributes are sanitized against `SDKOperations.allowed`.
+    /// Enqueues a threshold-exceeding business operation (`cache.load`, `storage.write`, `render.markdown`) into
+    /// `app.data`'s minute window so it never mutates a live `SentrySDK.span` off-thread or starts an extra root
+    /// transaction / continuous profiler chunk.
     static func recordSlowOperation(
-        name: String,
         op: String,
         start: Date,
         end: Date,
-        data: [String: Any],
+        words: [String: String] = [:],
+        numbers: [String: Double] = [:],
+        flags: [String: Bool] = [:],
         failed: Bool = false
     ) {
-        #if os(iOS) && canImport(Sentry)
-        guard SentrySDK.isEnabled, end >= start else { return }
-        let clean = SDKOperations.sanitized(name, data)
-        let status: SentrySpanStatus = failed ? .internalError : .ok
-        if let parent = SentrySDK.span {
-            let span = parent.startChild(operation: op, description: name)
-            span.startTimestamp = start
-            for (k, v) in clean { span.setData(value: v, key: k) }
-            span.timestamp = end
-            span.finish(status: status)
-        } else {
-            let tx = SentrySDK.startTransaction(name: name, operation: op, bindToScope: false)
-            tx.startTimestamp = start
-            for (k, v) in clean { tx.setData(value: v, key: k) }
-            tx.timestamp = end
-            tx.finish(status: status)
-        }
-        #else
-        _ = (name, op, start, end, data, failed)
-        #endif
+        SDKOperations.enqueueSlowOp(SDKOperations.SlowOp(
+            op: op,
+            start: start,
+            end: end,
+            failed: failed,
+            words: words,
+            numbers: numbers,
+            flags: flags
+        ))
     }
 
     /// The release the dSYMs are uploaded under: persona-ios@<version>+<build>.
@@ -380,16 +399,17 @@ nonisolated extension SDKTelemetry {
         RequestClientMetadata.traceparent = { currentTraceparent() }
         ChatCache.onSlowLoad = { source, start, end, bytes, itemCount in
             SDKTelemetry.recordSlowOperation(
-                name: "cache.load",
                 op: "cache.load",
                 start: start,
                 end: end,
-                data: [
+                words: [
                     "cache_source": source,
-                    "duration_ms": end.timeIntervalSince(start) * 1000,
-                    "bytes": bytes,
                     "lines_bucket": SDKOperations.bucket(itemCount, SDKOperations.lineEdges),
                     "page": SDKOperations.currentPage,
+                ],
+                numbers: [
+                    "duration_ms": end.timeIntervalSince(start) * 1000,
+                    "bytes": Double(bytes),
                 ]
             )
         }
@@ -449,6 +469,7 @@ nonisolated extension SDKTelemetry {
         ErrorReports.handOff.take = nil
         RequestClientMetadata.traceparent = nil
         rotateBatchTrace()
+        resetActiveParents()
         SentrySDK.close()
         let kept = URL(fileURLWithPath: Options().cacheDirectoryPath).appending(path: "io.sentry", directoryHint: .isDirectory)
         Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: kept) }
@@ -477,7 +498,10 @@ nonisolated extension SDKTelemetry {
         // operations itself, as the web app does, and the hub data landing on the main thread.
         o.tracesSampleRate = NSNumber(value: tracesSampleRate)
         o.enableUserInteractionTracing = false
-        o.enableNetworkTracking = true
+        // SDKRequests records every hub request with its exact W3C `traceparent` `span_id` and status; turning off the
+        // SDK's automatic `http.client` spans avoids duplicate unlinked spans inside active UI transactions while
+        // keeping `enableNetworkBreadcrumbs` and `enableCaptureFailedRequests` independent and enabled.
+        o.enableNetworkTracking = false
         o.enableNetworkBreadcrumbs = true
         o.enableCaptureFailedRequests = true
         o.enableFileIOTracing = true

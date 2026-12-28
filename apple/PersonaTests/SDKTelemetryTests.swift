@@ -828,23 +828,31 @@ struct SDKTelemetryTests {
             "contexts": ["trace": ["op": "app.start"]],
             "spans": spans.map { ["op": $0.op, "description": $0.description] },
         ]
-        let slowTx: [String: Any] = [
+        // Batched slow-op child spans inside `app.data` are scrubbed identically to `push.land`:
+        // tags, thread.name, distorted frames.*, unknown keys, and free-form descriptions are stripped.
+        let appDataTx: [String: Any] = [
             "type": "transaction",
-            "transaction": "markdown.render",
+            "transaction": "app.data",
             "extra": ["secret": "do-not-send"],
-            "contexts": ["trace": ["op": "render.markdown", "data": [
-                "render_kind": "mermaid",
-                "duration_ms": 42.4,
-                "cold_load": true,
-                "len_bucket": "51-200",
-                "ok": true,
-                "page": "chat",
-                "source_text": "graph TD; Secret-->Leak",
-            ]]],
+            "contexts": ["trace": ["op": "app.data", "data": ["landings": 0, "recorded": 3, "over_cap": 0]]],
+            "spans": [
+                ["op": "cache.load", "description": "/Users/alice/secret.json",
+                 "tags": ["host": "hub.invalid"],
+                 "data": ["cache_source": "disk", "duration_ms": 22.4, "bytes": 8192, "lines_bucket": "51-200",
+                          "page": "chat", "thread.name": "com.apple.root.utility-qos", "frames.total": 5, "path": "/tmp/x"]],
+                ["op": "storage.write", "description": "day-2026-12-28.json",
+                 "tags": ["id": "abc"],
+                 "data": ["duration_ms": 31.2, "bytes": 90_000, "chunks_bucket": "11-50", "ok": true,
+                          "thread.name": "recording.queue", "frames.slow": 2, "file.path": "/var/mobile/secret"]],
+                ["op": "render.markdown", "description": "graph TD; Secret-->Leak",
+                 "tags": ["peer": "hub"],
+                 "data": ["render_kind": "mermaid", "duration_ms": 42.4, "cold_load": true, "len_bucket": "51-200",
+                          "ok": true, "page": "chat", "thread.name": "main", "frames.frozen": 1, "source_text": "Secret"]],
+            ],
         ]
         let raw = envelope(["event_id": "e"], [
             (["type": "transaction"], json(launchTx), true),
-            (["type": "transaction"], json(slowTx), true),
+            (["type": "transaction"], json(appDataTx), true),
         ])
         let scrubbed = try #require(SDKEnvelope.scrubbed(raw, bundleID: bundleID))
         let items = try read(scrubbed).items
@@ -852,12 +860,71 @@ struct SDKTelemetryTests {
         let outLaunchSpans = try #require(outLaunch["spans"] as? [[String: Any]])
         #expect(outLaunchSpans.compactMap { $0["op"] as? String } == spans.map(\.op))
 
-        let outSlow = try #require(items.dropFirst().first?.1)
-        #expect(outSlow["extra"] == nil)
-        let outData = try #require(((outSlow["contexts"] as? [String: Any])?["trace"] as? [String: Any])?["data"] as? [String: Any])
-        #expect(outData["render_kind"] as? String == "mermaid")
-        #expect(outData["page"] as? String == "chat")
-        #expect(outData["source_text"] == nil)
+        let outAppData = try #require(items.dropFirst().first?.1)
+        #expect(outAppData["extra"] == nil)
+        let outSlowSpans = try #require(outAppData["spans"] as? [[String: Any]])
+        #expect(outSlowSpans.count == 3)
+        #expect(outSlowSpans.compactMap { $0["description"] as? String } == ["cache.load", "recording.write", "markdown.render"])
+        for span in outSlowSpans {
+            #expect(span["tags"] == nil)
+            let d = try #require(span["data"] as? [String: Any])
+            #expect(d["thread.name"] == nil && d["frames.total"] == nil && d["frames.slow"] == nil && d["frames.frozen"] == nil)
+        }
+        let renderData = try #require(outSlowSpans[2]["data"] as? [String: Any])
+        #expect(renderData["render_kind"] as? String == "mermaid" && renderData["page"] as? String == "chat" && renderData["source_text"] == nil)
+        let scrubbedText = String(decoding: scrubbed, as: UTF8.self)
+        for gone in ["alice", "day-2026-12-28", "Secret", "hub.invalid", "recording.queue"] {
+            #expect(!scrubbedText.contains(gone), "\(gone)")
+        }
+    }
+
+    @Test func activeParentsSurviveBatchRotationAndExpireAfterTTL() throws {
+        SDKTelemetry.resetActiveParents()
+        SDKTelemetry.rotateBatchTrace()
+        defer {
+            SDKTelemetry.resetActiveParents()
+            SDKTelemetry.rotateBatchTrace()
+        }
+        let now = Date()
+        let trace = "0af7651916cd43dd8448eb211c80319c"
+        let parent = "a1b2c3d4e5f60718"
+        SDKTelemetry.noteActiveParent(traceID: trace, parentSpanID: parent, now: now)
+        // Rotating batch trace must NOT drop in-flight active parent links.
+        SDKTelemetry.rotateBatchTrace()
+        #expect(SDKTelemetry.activeParent(for: trace, now: now + 30) == parent)
+        // SDKRequests.request captures parentSpanID from activeParents even after batch rotation.
+        let req = try #require(SDKRequests.request(
+            method: "GET",
+            url: URL(string: "https://h.example/api/v1/sessions")!,
+            status: 200,
+            error: nil,
+            metrics: SDKRequests.Metrics(start: now, end: now + 0.1),
+            traceparent: "00-\(trace)-b7ad6b7169203331-01"
+        ))
+        #expect(req.traceID == trace && req.spanID == "b7ad6b7169203331" && req.parentSpanID == parent)
+        #expect(SDKTelemetry.activeParent(for: trace, now: now + SDKTelemetry.activeParentTTL + 1) == nil)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // Capacity bound evicts oldest entry.
+        SDKTelemetry.resetActiveParents()
+        for i in 0..<(SDKTelemetry.activeParentCapacity + 5) {
+            let tid = String(format: "%032x", i + 1)
+            let pid = String(format: "%016x", i + 1)
+            SDKTelemetry.noteActiveParent(traceID: tid, parentSpanID: pid, now: t0 + Double(i))
+        }
+        #expect(SDKTelemetry.activeParent(for: String(format: "%032x", 1), now: t0 + 100) == nil)
+        #expect(SDKTelemetry.activeParent(for: String(format: "%032x", SDKTelemetry.activeParentCapacity + 5), now: t0 + 100)
+                == String(format: "%016x", SDKTelemetry.activeParentCapacity + 5))
+    }
+
+    @Test func uniqueSpanIDPreventsBatchAndDuplicateCollisions() {
+        var used: Set<String> = ["aaaaaaaaaaaaaaaa"] // batch transaction's own span_id
+        #expect(SDKRequests.uniqueSpanID("aaaaaaaaaaaaaaaa", used: &used) == nil)
+        #expect(SDKRequests.uniqueSpanID("bbbbbbbbbbbbbbbb", used: &used) == "bbbbbbbbbbbbbbbb")
+        #expect(SDKRequests.uniqueSpanID("bbbbbbbbbbbbbbbb", used: &used) == nil)
+        #expect(SDKRequests.uniqueSpanID("0000000000000000", used: &used) == nil)
+        #expect(SDKRequests.uniqueSpanID("short", used: &used) == nil)
+        #expect(SDKRequests.uniqueSpanID(nil, used: &used) == nil)
     }
 
     /// Every request to the hub reads `RequestClientMetadata.traceparent` while the SDK runs (#36196). As the bare
@@ -907,10 +974,11 @@ struct SDKTelemetryTests {
         #expect(!shown("https://hub.example.com/api/v1/telemetry/envelope") && !shown("https://hub.example.com/api/v1/error-reports"))
         #expect(!shown("https://cdn.example.com/a.png") && !shown("https://evil.example.com/?u=https://hub.example.com/api/v1/x"))
         for on in ["appHangTracking", "crashHandler", "watchdogTerminations", "sessions", "networkBreadcrumbs", "failedRequests",
-                   "networkTracking", "fileIOTracing", "coreDataTracing", "profiling",
+                   "fileIOTracing", "coreDataTracing", "profiling",
                    "allThreads"] {
             #expect(o[on] == "true", "\(on)")
         }
+        #expect(o["networkTracking"] == "false", "SDKRequests records every hub request with its traceparent span_id")
         #expect(o["userInteractionTracing"] == "false", "the app records its own operations (#40918)")
     }
     #endif

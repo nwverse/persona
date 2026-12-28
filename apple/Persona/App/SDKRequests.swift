@@ -113,6 +113,7 @@ enum SDKRequests {
         var outcome: Outcome = .ok
         var traceID: String?
         var spanID: String?
+        var parentSpanID: String?
         var numbers: [String: Double]
         var words: [String: String]
         var flags: [String: Bool]
@@ -148,6 +149,7 @@ enum SDKRequests {
         let parsedTrace = traceparent.flatMap(SDKTelemetry.parseTraceparent)
         let linkedTraceID = parsedTrace?.sampled == true ? parsedTrace?.traceID : nil
         let linkedSpanID = parsedTrace?.sampled == true ? parsedTrace?.spanID : nil
+        let linkedParentSpanID = linkedTraceID.flatMap { SDKTelemetry.activeParent(for: $0) }
         return Request(
             name: "\(method) \(route)",
             start: start,
@@ -156,10 +158,18 @@ enum SDKRequests {
             outcome: outcome,
             traceID: linkedTraceID,
             spanID: linkedSpanID,
+            parentSpanID: linkedParentSpanID,
             numbers: numbers,
             words: words,
             flags: metrics.flags
         )
+    }
+
+    /// Returns `candidate` if it is a valid 16-hex span ID not already used in `used`, marking it used; nil on
+    /// collision or invalid input so the span retains its SDK-generated ID.
+    nonisolated static func uniqueSpanID(_ candidate: String?, used: inout Set<String>) -> String? {
+        guard let candidate, SDKTelemetry.isValidHex(candidate, count: 16), used.insert(candidate).inserted else { return nil }
+        return candidate
     }
 
     /// Groups requests by shared `traceID`, preserving first-seen order so each batch transaction carries a single trace.
@@ -280,7 +290,7 @@ enum SDKRequests {
     static func flush() {
         due?.cancel()
         due = nil
-        let activeParents = SDKTelemetry.rotateBatchTrace()
+        SDKTelemetry.rotateBatchTrace()
         #if os(iOS) && canImport(Sentry)
         let requests = batch
         batch = []
@@ -289,8 +299,12 @@ enum SDKRequests {
             guard let start = group.requests.map(\.start).min(),
                   let end = group.requests.map(\.end).max() else { continue }
             let t: any Span
+            var seenSpanIDs: Set<String> = []
             if let traceID = group.traceID {
-                let parentSpan = activeParents[traceID].map { SpanId(value: $0) }
+                let resolvedParent = group.requests.compactMap(\.parentSpanID).first
+                    ?? SDKTelemetry.activeParent(for: traceID)
+                let parentSpan = resolvedParent.map { SpanId(value: $0) }
+                if let resolvedParent { seenSpanIDs.insert(resolvedParent) }
                 let ctx = TransactionContext(
                     name: "http.requests",
                     operation: "http.batch",
@@ -305,11 +319,14 @@ enum SDKRequests {
             } else {
                 t = SentrySDK.startTransaction(name: "http.requests", operation: "http.batch", bindToScope: false)
             }
+            seenSpanIDs.insert(t.spanId.sentrySpanIdString)
             t.startTimestamp = start
             t.setData(value: group.requests.count, key: "requests")
             for r in group.requests {
                 let span = t.startChild(operation: "http.client", description: r.name)
-                if let spanID = r.spanID { span.spanId = SpanId(value: spanID) }
+                if let spanID = uniqueSpanID(r.spanID, used: &seenSpanIDs) {
+                    span.spanId = SpanId(value: spanID)
+                }
                 span.startTimestamp = r.start
                 for (key, value) in r.numbers { span.setData(value: value, key: key) }
                 for (key, value) in r.words { span.setData(value: value, key: key) }
@@ -325,7 +342,6 @@ enum SDKRequests {
         }
         #else
         batch = []
-        _ = activeParents
         #endif
     }
 }

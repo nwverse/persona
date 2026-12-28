@@ -224,18 +224,16 @@ final class MarkdownRenderer {
             let durationMS = renderEnd.timeIntervalSince(renderStart) * 1000
             if durationMS >= SDKTelemetry.slowOperationFloorMS {
                 SDKTelemetry.recordSlowOperation(
-                    name: "markdown.render",
                     op: "render.markdown",
                     start: renderStart,
                     end: renderEnd,
-                    data: [
+                    words: [
                         "render_kind": kindLabel,
-                        "duration_ms": durationMS,
-                        "cold_load": coldLoad,
                         "len_bucket": SDKOperations.bucket(source.count, SDKOperations.lengthEdges),
-                        "ok": renderSucceeded,
                         "page": SDKOperations.currentPage,
                     ],
+                    numbers: ["duration_ms": durationMS],
+                    flags: ["cold_load": coldLoad, "ok": renderSucceeded],
                     failed: !renderSucceeded
                 )
             }
