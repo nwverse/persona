@@ -6,7 +6,7 @@ CREATE TABLE interaction_attempts (
     channel text NOT NULL,
     status text NOT NULL,
     error_code text NOT NULL,
-    devices integer NOT NULL,
+    selected_count integer NOT NULL,
     kept integer NOT NULL
 );
 CREATE INDEX interaction_attempts_card ON interaction_attempts (occurrence, seq);
