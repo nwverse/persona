@@ -24,6 +24,8 @@ registerHooks({
       return { url: new URL('../core/InboxActions.ts', context.parentURL).href, shortCircuit: true };
     if (specifier === '../core/InboxFolders')
       return { url: new URL('../core/InboxFolders.ts', context.parentURL).href, shortCircuit: true };
+    if (specifier === '../core/InboxMessageHelpers')
+      return { url: new URL('../core/InboxMessageHelpers.ts', context.parentURL).href, shortCircuit: true };
     if (specifier === '../core/OutboundSenders' || specifier === '../core/DriverDescriptor')
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
     if (specifier === '../core/TasksKernel')
