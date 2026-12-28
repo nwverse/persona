@@ -103,7 +103,7 @@ func TestServeConnReschedulesPingWhenPongShortensInterval(t *testing.T) {
 		}()
 
 		// Advance past 2*10s + 5s = 25s read deadline and across 4 full 10s cycles.
-		time.Sleep(45 * time.Second)
+		<-time.After(45 * time.Second)
 		synctest.Wait()
 
 		select {
@@ -163,7 +163,7 @@ func TestServeConnLateShortenPingsImmediatelyAndLengthenDefers(t *testing.T) {
 
 		// 45s into the 120s wait, server lowers PingInterval to 30s. Because 45s >= 30s,
 		// the next ping must fire immediately at t=45s rather than waiting until t=120s.
-		time.Sleep(45 * time.Second)
+		<-time.After(45 * time.Second)
 		synctest.Wait()
 		ws.in <- pongFrame(42, 30)
 		synctest.Wait()
@@ -180,7 +180,7 @@ func TestServeConnLateShortenPingsImmediatelyAndLengthenDefers(t *testing.T) {
 		// Reply with a longer interval (90s): no ping should fire at t=45s+30s=75s,
 		// and the next ping should arrive at t=45s+90s=135s.
 		ws.in <- pongFrame(42, 90)
-		time.Sleep(50 * time.Second)
+		<-time.After(50 * time.Second)
 		synctest.Wait()
 		select {
 		case <-ws.out:
@@ -188,7 +188,7 @@ func TestServeConnLateShortenPingsImmediatelyAndLengthenDefers(t *testing.T) {
 		default:
 		}
 
-		time.Sleep(40 * time.Second)
+		<-time.After(40 * time.Second)
 		synctest.Wait()
 		select {
 		case <-ws.out:
@@ -306,7 +306,7 @@ func TestWaitNextPingRapid(t *testing.T) {
 
 			for _, u := range updates {
 				if u.delaySec > 0 {
-					time.Sleep(time.Duration(u.delaySec) * time.Second)
+					<-time.After(time.Duration(u.delaySec) * time.Second)
 					synctest.Wait()
 				}
 				select {
@@ -348,7 +348,7 @@ func TestWaitNextPingRapid(t *testing.T) {
 			if !hasFired {
 				cur := c.pingInterval()
 				remain := nextPingWait(sentAt, time.Now(), cur)
-				time.Sleep(remain)
+				<-time.After(remain)
 				synctest.Wait()
 				select {
 				case fired = <-firedAt:
