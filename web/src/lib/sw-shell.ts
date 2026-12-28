@@ -83,6 +83,14 @@ export async function broughtByPage(cache: CacheLike, url: string, patience: num
   }
 }
 
+/** How a shell kept on a page load gets each of its files: the page's own copy when it brings one within `patience` ms
+ *  (it is asking for its first files at that very moment, through the worker's cache), else `fetcher`. So the worker
+ *  neither downloads a file twice nor sends the files the page does not need (another language's catalog) beside the
+ *  page's first ones. With no patience (installing, or a page asking to keep the shell), `fetcher` at once. */
+export function pageFirst(cache: CacheLike, patience: number, fetcher: (url: string) => Promise<Response>): (url: string) => Promise<Response> {
+  return async (url) => (patience > 0 && (await broughtByPage(cache, url, patience))) || fetcher(url);
+}
+
 /**
  * Keeps a fresh shell only after every startup asset it references is present in `assetCache`.
  * Prevents committing a half-cached shell whose dynamic startup imports would 404 or fail offline.

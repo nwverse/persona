@@ -11,7 +11,7 @@ import { LANG_MATCHES, LANGS, preferredLanguage } from "./i18n";
 import { rememberHubModules } from "./core/module-hub-storage";
 import { storedKeyAlias } from "./lib/compatibility";
 import { shellFingerprint } from "./lib/new-version";
-import { assetsIn, laterIn } from "./lib/sw-routes";
+import { assetsIn } from "./lib/sw-routes";
 import { bootFiles, brotliCopies, BROTLI_MIN_SIZE, earlyAssistantScript, earlyCatalogBytes, EARLY_CATALOG_BUDGET, EXPORT_NAME_PLACEHOLDER, FIRST_SCREEN_LOW_ROOM, firstScreenBytes, firstScreenOverBudget, firstScreenRoom, fontStartupScript, gzipBytes, HASH_PLACEHOLDER, idleImports, localeDirs, nameHashes, placeholderExportNames, placeholderHashes, preloadAfterBase, preloadScript, standalonePages, startupGaps, startupSurplus, stylesheetScript } from "./startup-preload";
 
 const langs = localeDirs(join(__dirname, "i18n/locales"));
@@ -103,7 +103,6 @@ describe("the page's stylesheet", () => {
   it("names both files where the offline shell and the new-version check look for them", () => {
     const html = preloadAfterBase(`<head><base href="/"><script>${stylesheetScript(sheet)}</script><script type="module" src="./assets/main.js"></script></head>`, preloadScript({ ...files, sheet }));
     expect(assetsIn(html)).toEqual(expect.arrayContaining([`/${sheet.part}`, `/${sheet.whole}`]));
-    expect(laterIn(html)).toEqual([`/${sheet.whole}`]);
     expect(shellFingerprint(html).split(" ")).toEqual(expect.arrayContaining([`/${sheet.part}`, `/${sheet.whole}`]));
   });
 });

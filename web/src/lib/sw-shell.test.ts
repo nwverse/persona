@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ASSET_LIMIT, assetsIn } from "./sw-routes";
-import { broughtByPage, dropShellIfMissingAsset, isShell, keepCompleteShell, mustFollow, onKeepShellMessage, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell, type CacheLike, type ShellDeps } from "./sw-shell";
+import { broughtByPage, dropShellIfMissingAsset, isShell, keepCompleteShell, mustFollow, onKeepShellMessage, pageFirst, shellKeeper, shellResponse, trimAssetCache, verifiedCachedShell, type CacheLike, type ShellDeps } from "./sw-shell";
 
 const html = (body = "<html>new</html>", status = 200) => new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
 // What a navigation fetch (redirect: "manual") returns for a redirect: status 0, type "opaqueredirect"; not constructible.
@@ -439,6 +439,29 @@ describe("a file the page asks for later", () => {
     kept.set("/assets/all.css", file);
     await vi.advanceTimersByTimeAsync(500);
     await expect(got).resolves.toBe(file);
+    vi.useRealTimers();
+  });
+
+  it("waits for the page's own copy of every file of a shell kept on a page load before fetching it", async () => {
+    vi.useFakeTimers();
+    const kept = new Map<string, Response>();
+    const fetched: string[] = [];
+    const get = pageFirst(cacheOf(kept), 15_000, async (u) => (fetched.push(u), new Response(u)));
+    // the page brings its own first files (app-first, 2 MB); another language's catalog it never asks for
+    const own = get("/assets/app-first-1.js");
+    const other = get("/assets/client-early-ja-2.js");
+    await vi.advanceTimersByTimeAsync(1_200);
+    const file = new Response("app");
+    kept.set("/assets/app-first-1.js", file);
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(own).resolves.toBe(file);
+    expect(fetched).toEqual([]); // nothing beside the page's first files
+    await vi.advanceTimersByTimeAsync(15_000);
+    await other;
+    expect(fetched).toEqual(["/assets/client-early-ja-2.js"]);
+    // installing, or a page asking to keep the shell: at once
+    await pageFirst(cacheOf(new Map()), 0, async (u) => (fetched.push(u), new Response(u)))("/assets/main-3.js");
+    expect(fetched).toEqual(["/assets/client-early-ja-2.js", "/assets/main-3.js"]);
     vi.useRealTimers();
   });
 
