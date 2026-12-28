@@ -1,15 +1,20 @@
 package curate
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 func TestS1IngestionProvenanceGuards(t *testing.T) {
@@ -138,5 +143,147 @@ func TestFastStagingStorePreservesSharedQuoteHintsAfterNonUserWrite(t *testing.T
 	}
 	if cls := UnitSessionClass(uHist, staging.S); cls != entry.SessionDispatchedTask {
 		t.Fatalf("M-1 fast lane: UnitSessionClass(historical managed UUID) = %q, want dispatched_task", cls)
+	}
+}
+
+type feishuTopicStubKB struct{}
+
+func (feishuTopicStubKB) Recent(context.Context, time.Time, time.Time) ([]wire.KBEntry, error) {
+	return nil, nil
+}
+func (feishuTopicStubKB) List(context.Context, string) ([]wire.KBEntry, error) { return nil, nil }
+func (feishuTopicStubKB) Get(context.Context, string, string) (wire.KBDetail, error) {
+	return wire.KBDetail{}, kbsrc.ErrNotFound
+}
+func (feishuTopicStubKB) Day(context.Context, string, string) (wire.KBDayResult, error) {
+	return wire.KBDayResult{}, kbsrc.ErrNotFound
+}
+func (feishuTopicStubKB) Update(context.Context, wire.KBUpdateParams) (map[string]json.RawMessage, error) {
+	return nil, nil
+}
+func (feishuTopicStubKB) Owner(context.Context) (wire.KBOwner, error) {
+	return wire.KBOwner{}, nil
+}
+
+type feishuTopicStubReader struct {
+	convs []convsrc.Conversation
+	msgs  map[string][]convsrc.Turn
+}
+
+func (r feishuTopicStubReader) Conversations(context.Context, time.Time, time.Time) ([]convsrc.Conversation, error) {
+	return r.convs, nil
+}
+func (r feishuTopicStubReader) Messages(_ context.Context, id string, since, until time.Time) ([]convsrc.Turn, error) {
+	var out []convsrc.Turn
+	for _, t := range r.msgs[id] {
+		if !t.At.Before(since) && t.At.Before(until) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// End-to-end regression: another human speaking in a Feishu topic (origin=channel_human,
+// sender_kind=human) across multiple days must NEVER count toward the 2-day direct-owner
+// standing threshold, even when combined with 1 genuine owner day. Reverting isDirectOwnerTurn
+// to accept channel_human makes this test fail because the rule enters standing with 3 days.
+func TestFeishuTopicOtherSpeakerChannelHumanNotCountedInOwnerDays(t *testing.T) {
+	memsrc.ClearPagePoolCache()
+	day1 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	day3 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+
+	reader := feishuTopicStubReader{
+		convs: []convsrc.Conversation{
+			{ID: "feishu-topic-1", Title: "Feishu Topic", Origin: "channel", Updated: day3},
+		},
+		msgs: map[string][]convsrc.Turn{
+			"feishu-topic-1": {
+				{At: day1, User: true, Text: "Keep deployment logs concise.", Origin: "channel_human", SenderKind: "human"},
+				{At: day2, User: true, Text: "Keep deployment logs concise.", Origin: "channel_human", SenderKind: "human"},
+				{At: day3, User: true, Text: "Keep deployment logs concise.", Origin: "human_direct", SenderKind: "human"},
+			},
+		},
+	}
+	src := convsrc.With(feishuTopicStubKB{}, reader, time.UTC)
+	ctx := context.Background()
+	if _, err := src.Recent(ctx, day1.Add(-time.Hour), day3.Add(24*time.Hour)); err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+
+	st := &store.State{
+		Entries:      map[string]*entry.Entry{},
+		SeenSessions: map[string]*store.SeenSession{},
+		ActiveDays:   []string{"2026-12-22"},
+	}
+	c := &Curator{St: &store.Store{S: st}}
+
+	var collected []entry.Evidence
+	for _, day := range []string{"2026-12-20", "2026-12-21", "2026-12-22"} {
+		res, err := src.Day(ctx, convsrc.Prefix+"feishu-topic-1", day)
+		if err != nil || len(res.Messages) != 1 {
+			t.Fatalf("Day(%s) = %+v (err=%v)", day, res, err)
+		}
+		line := voice.Relabel(norm.Parse(res.Messages[0].N, res.Messages[0].Text))
+		u := &Unit{
+			Ref:   "chats/" + convsrc.Prefix + "feishu-topic-1",
+			Day:   day,
+			Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:channel"}},
+			Lines: []norm.Line{line},
+		}
+		evs := c.entryEvidenceWith(u, nil, nil, true, []obsEvidence{
+			{Evidence: store.Evidence{N: line.N, Speaker: line.Speaker, Role: voice.RoleUser, Quote: line.Body}, who: entry.WhoSelf},
+		}, nil)
+		collected = append(collected, evs...)
+	}
+
+	if len(collected) != 3 {
+		t.Fatalf("collected %d evidence rows, want 3", len(collected))
+	}
+	// Days 1 & 2 (channel_human) must NOT be user/direct_human/direct_self_correction.
+	for i := 0; i < 2; i++ {
+		if collected[i].Role == voice.RoleUser || collected[i].SessionClass == entry.SessionDirectHuman || collected[i].Authority == entry.AuthDirectSelfCorrection {
+			t.Errorf("Feishu channel_human day %d misattributed as direct owner: %+v", i+1, collected[i])
+		}
+	}
+	// Day 3 (human_direct) IS direct owner.
+	if collected[2].Role != voice.RoleUser || collected[2].SessionClass != entry.SessionDirectHuman || collected[2].Authority != entry.AuthDirectSelfCorrection {
+		t.Errorf("human_direct day 3 lost direct-owner attribution: %+v", collected[2])
+	}
+
+	// Compile standing under nucleus4k: 1 direct-owner day + 2 channel_human days must NOT enter standing.
+	st.Entries["i-feishu-topic"] = &entry.Entry{
+		ID:       "i-feishu-topic",
+		Facet:    entry.Interaction,
+		Status:   entry.Stable,
+		Last:     "2026-12-22",
+		Text:     "Keep deployment logs concise.",
+		Evidence: collected,
+	}
+	items := []entry.ResidentLedgerItem{
+		{
+			ID:             "lr-feishu-channel-human",
+			Kind:           entry.LedgerKindRule,
+			Status:         entry.LedgerStatusHard,
+			Origin:         "extracted",
+			ConfirmedBy:    "evidence_auto",
+			HardReason:     "violation_promoted",
+			Scope:          "global",
+			CoveredIDs:     []string{"i-feishu-topic"},
+			Text:           "Keep deployment logs concise.",
+			EvidenceCount:  6,
+			ViolationCount: 5,
+			LastEvidenceAt: "2026-12-22",
+		},
+	}
+	chosen, _ := memsrc.CompileResidentWithOptions(st, []memsrc.Extra{{LedgerItems: items}}, memsrc.Nucleus4KContentBudgetBytes, memsrc.CompileOptions{
+		AsOfDay:         "2026-12-26",
+		StandingProfile: memsrc.StandingProfileNucleus4K,
+		UnifiedLine:     true,
+	})
+	for _, it := range chosen {
+		if it.ID == "lr-feishu-channel-human" {
+			t.Fatalf("Feishu topic channel_human speaker days leaked into standing: %+v", it)
+		}
 	}
 }

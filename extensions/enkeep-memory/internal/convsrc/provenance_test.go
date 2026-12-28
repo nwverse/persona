@@ -96,7 +96,7 @@ func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
 		t.Fatalf("system alert in user chat = %+v (err=%v), want non-owner", resAlert, err)
 	}
 
-	// M4.6: missing Origin with explicit SenderKind="human" counts as owner; non-human SenderKind does not.
+	// Missing Origin with SenderKind alone (even SenderKind="human") must NOT count as owner.
 	r.msgs["c-user"] = []Turn{
 		{At: at, User: true, Text: "Human sender without origin", Origin: "", SenderKind: "human"},
 		{At: at.Add(time.Minute), User: true, Text: "Bot sender without origin", Origin: "", SenderKind: "bot"},
@@ -105,11 +105,11 @@ func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
 	if err != nil || len(resSender.Messages) != 2 {
 		t.Fatalf("Day(c-user sender_kind) = %+v (err=%v)", resSender, err)
 	}
-	if !strings.Contains(resSender.Messages[0].Text, "我:") {
-		t.Fatalf("M4.6: SenderKind=human with empty Origin misattributed: %+v", resSender.Messages[0])
+	if !strings.Contains(resSender.Messages[0].Text, "其他会话:") {
+		t.Fatalf("SenderKind=human with empty Origin must not count as owner: %+v", resSender.Messages[0])
 	}
 	if !strings.Contains(resSender.Messages[1].Text, "其他会话:") {
-		t.Fatalf("M4.6: SenderKind=bot with empty Origin misattributed: %+v", resSender.Messages[1])
+		t.Fatalf("SenderKind=bot with empty Origin misattributed: %+v", resSender.Messages[1])
 	}
 
 	// R2-N4: Origin="human_direct" with SenderKind="bot" must be rejected (not owner).
@@ -117,6 +117,66 @@ func TestConvsrcMissingPlatformFieldsDirectOwnerPreservation(t *testing.T) {
 	resSpoof, err := src.Day(ctx, "persona-c-user", "2026-12-20")
 	if err != nil || len(resSpoof.Messages) != 1 || !strings.Contains(resSpoof.Messages[0].Text, "其他会话:") {
 		t.Fatalf("R2-N4: Origin=human_direct + SenderKind=bot misattributed to owner: %+v (err=%v)", resSpoof, err)
+	}
+}
+
+// Verify every (Origin, SenderKind) combination and legacy empty-field fallback in isDirectOwnerTurn.
+func TestIsDirectOwnerTurnProvenanceMatrix(t *testing.T) {
+	at := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	r := stubReader{
+		convs: []Conversation{
+			{ID: "c-user", Title: "Main chat", Origin: "user", Updated: at},
+			{ID: "c-channel", Title: "Feishu topic", Origin: "channel", Updated: at},
+			{ID: "c-empty", Title: "Empty origin chat", Origin: "", Updated: at},
+			{ID: "c-spawned", Title: "Spawned chat", Origin: "spawned", Updated: at},
+		},
+		msgs: map[string][]Turn{},
+	}
+	src := With(emptySource{}, r, time.UTC)
+	ctx := context.Background()
+	if _, err := src.Recent(ctx, at.Add(-time.Hour), at.Add(time.Hour)); err != nil {
+		t.Fatalf("Recent: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		chatID     string
+		origin     string
+		senderKind string
+		wantOwner  bool
+	}{
+		{"human_direct + empty sender_kind", "c-channel", "human_direct", "", true},
+		{"human_direct + human", "c-spawned", "human_direct", "human", true},
+		{"human_direct + bot", "c-user", "human_direct", "bot", false},
+		{"human_direct + agent", "c-user", "human_direct", "agent", false},
+		{"human_direct + system", "c-user", "human_direct", "system", false},
+		{"channel_human + empty sender_kind", "c-channel", "channel_human", "", false},
+		{"channel_human + human (group member)", "c-channel", "channel_human", "human", false},
+		{"channel_human + bot", "c-channel", "channel_human", "bot", false},
+		{"other origin conversation + human", "c-user", "conversation", "human", false},
+		{"other origin alert + system", "c-user", "alert", "system", false},
+		{"other origin unknown + human", "c-user", "unknown", "human", false},
+		{"empty origin + human sender_kind only", "c-user", "", "human", false},
+		{"empty origin + bot sender_kind only", "c-user", "", "bot", false},
+		{"legacy both empty on user conversation", "c-user", "", "", true},
+		{"legacy both empty on channel conversation", "c-channel", "", "", true},
+		{"legacy both empty on empty-origin conversation", "c-empty", "", "", false},
+		{"legacy both empty on spawned conversation", "c-spawned", "", "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r.msgs[tc.chatID] = []Turn{{At: at, User: true, Text: "Check provenance", Origin: tc.origin, SenderKind: tc.senderKind}}
+			res, err := src.Day(ctx, Prefix+tc.chatID, "2026-12-20")
+			if err != nil || len(res.Messages) != 1 {
+				t.Fatalf("Day(%s) = %+v (err=%v)", tc.chatID, res, err)
+			}
+			gotOwner := strings.Contains(res.Messages[0].Text, "我:")
+			if gotOwner != tc.wantOwner {
+				t.Fatalf("origin=%q sender_kind=%q chat=%s -> gotOwner=%v (%q), want %v",
+					tc.origin, tc.senderKind, tc.chatID, gotOwner, res.Messages[0].Text, tc.wantOwner)
+			}
+		})
 	}
 }
 
