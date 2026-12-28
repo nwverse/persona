@@ -123,4 +123,31 @@ describe("streaming markdown prefix cache", () => {
 
     cache.reset();
   });
+
+  it("matches uncached prepareChunkMarkdown + splitChunks on all 9 cross-boundary adversarial repros", () => {
+    const repros = [
+      // 1. Fenced * changes whole-string repairStreamingMarkdown single-* parity
+      "```js\nconst a = 2 * 3;\n```\n\nNext paragraph with *unclosed italic",
+      // 2. Fenced *** sets mixed=true in repairStreamingMarkdown
+      "```js\n// *** divider\n```\n\nNext paragraph with **unclosed bold",
+      // 3. Backtick in fence info string (fenceRun vs replyBreaks/splitCode divergence)
+      "```foo`bar\nline\n```\n\nNext paragraph with *unclosed",
+      // 4. Escaped backtick in prefix (repair.ts skips \`, splitCode does not)
+      "Paragraph with \\`foo literal.\n\nNext paragraph with *unclosed italic",
+      // 5. Mismatched backtick runs ``a`b` (even total count, unclosed `` run in splitCode)
+      "Prefix with ``a`b` text.\n\nNext paragraph with `` and $x$ math",
+      // 6. Escaped \$$ in prefix (escapeLoneDollars does not skip \$ before $$)
+      "Cost is \\$$5 today.\n\nFormula $$a + b$$ end",
+      // 7. Half-written "![ " stripped to whitespace by repairStreamingMarkdown
+      "First settled paragraph.\n\n![ ",
+      // 8. Half-written "![-" stripped to continuation marker "-" by repairStreamingMarkdown
+      "First settled paragraph.\n\n![-",
+      // 9. Half-written "[  indented](" stripped to indented line by repairStreamingMarkdown
+      "First settled paragraph.\n\n[  indented](",
+    ];
+    for (const doc of repros) {
+      assertStreamsIdentically(doc, { lineBreaks: false, sharePreview: false }, 1);
+      assertStreamsIdentically(doc, { lineBreaks: true, sharePreview: false }, 1);
+    }
+  });
 });

@@ -295,11 +295,14 @@ function startupPreload(idle: Set<string>): Plugin {
         for (const [tag, source] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
           html = html.replace(tag, `<script>${await compact(source)}</script>`);
         }
-        const postPaintChunks = chunks
+        coalescedFiles = chunks
           .filter((c) => c.name === "chat-early" || c.name === "chat-rare")
           .map((c) => c.fileName)
           .sort();
-        coalescedFiles = postPaintChunks;
+        const postPaintChunks = chunks
+          .filter((c) => c.name === "chat-early")
+          .map((c) => c.fileName)
+          .sort();
         return {
           html: preloadAfterBase(html, await compact(preloadScript(files, { earlyAssistant: true }))),
           tags: [fontTag(await compact(fontStartupScript(fonts.fileName, postPaintChunks)))],

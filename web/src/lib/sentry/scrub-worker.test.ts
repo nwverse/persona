@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pathPattern, scrubText } from "../error-reports";
 import type { Scrubbers } from "./scrub";
 import type { ScrubWorkerReply, ScrubWorkerRequest } from "./scrub.worker";
-import { GZIP_FROM, prepareEnvelope, prepareEnvelopeSync, resetScrubWorkerForTests, stopScrubWorker } from "./scrub-worker";
+import { GZIP_FROM, prepareEnvelope, prepareEnvelopeSync, resetScrubWorkerForTests, setScrubWorkerTimeoutForTests, startScrubWorker, stopScrubWorker } from "./scrub-worker";
 
 const scrubbers: Scrubbers = {
   pathPattern,
@@ -170,5 +170,77 @@ describe("sentry scrub-worker", () => {
     // Direct prepareEnvelopeSync matches expectations
     const syncRes = await prepareEnvelopeSync(recordingEnvelope(), scrubbers);
     expect(syncRes).not.toBeNull();
+  });
+
+  it("drains in-flight envelopes via main thread on stopScrubWorker and prevents zombie worker spawns until startScrubWorker", async () => {
+    (globalThis as { Worker: unknown }).Worker = FakeWorker;
+    // Worker never replies (simulating in-flight flush when stop() runs)
+    FakeWorker.handler = () => {};
+    const inflight = prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances).toHaveLength(1);
+
+    stopScrubWorker();
+    expect(FakeWorker.instances[0].terminated).toBe(true);
+    // In-flight envelope must be rescued by main-thread fallback, never dropped (null)
+    const drained = await inflight;
+    expect(drained).not.toBeNull();
+    expect(drained!.size).toBeGreaterThan(0);
+
+    // Subsequent close(2_000) flush must stay on main thread and NEVER spawn a zombie Worker
+    const afterStop = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances).toHaveLength(1);
+    expect(afterStop).not.toBeNull();
+
+    // Re-starting Sentry re-enables Worker offloading
+    startScrubWorker();
+    FakeWorker.handler = (w, req) => {
+      w.reply({ kind: "done", id: req.id, body: new TextEncoder().encode("restarted").buffer, gzip: false });
+    };
+    const restarted = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances).toHaveLength(2);
+    expect(restarted?.size).toBe(9);
+  });
+
+  it("drains in-flight pending envelopes synchronously on pagehide and visibilitychange=hidden", async () => {
+    (globalThis as { Worker: unknown }).Worker = FakeWorker;
+    FakeWorker.handler = () => {};
+
+    const p1 = prepareEnvelope(recordingEnvelope(), scrubbers);
+    window.dispatchEvent(new Event("pagehide"));
+    const r1 = await p1;
+    expect(r1).not.toBeNull();
+    expect(r1!.size).toBeGreaterThan(0);
+
+    window.dispatchEvent(new Event("pageshow"));
+    const p2 = prepareEnvelope(recordingEnvelope(), scrubbers);
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    document.dispatchEvent(new Event("visibilitychange"));
+    const r2 = await p2;
+    expect(r2).not.toBeNull();
+    expect(r2!.size).toBeGreaterThan(0);
+  });
+
+  it("falls back on worker error replies and per-request timeout, disabling worker after repeated errors", async () => {
+    (globalThis as { Worker: unknown }).Worker = FakeWorker;
+    FakeWorker.handler = (w, req) => {
+      queueMicrotask(() => w.reply({ kind: "error", id: req.id }));
+    };
+    const e1 = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(e1).not.toBeNull();
+    expect(FakeWorker.instances[0].terminated).toBe(false);
+
+    // Second consecutive error trips failWorker() and permanently falls back
+    const e2 = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(e2).not.toBeNull();
+    expect(FakeWorker.instances[0].terminated).toBe(true);
+
+    // Timeout fallback test
+    resetScrubWorkerForTests();
+    (globalThis as { Worker: unknown }).Worker = FakeWorker;
+    setScrubWorkerTimeoutForTests(25);
+    FakeWorker.handler = () => {};
+    const timedOut = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(timedOut).not.toBeNull();
+    expect(timedOut!.size).toBeGreaterThan(0);
   });
 });

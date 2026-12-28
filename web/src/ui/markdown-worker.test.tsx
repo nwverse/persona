@@ -332,4 +332,40 @@ describe("the lazy Markdown worker", () => {
     expect(markdownWorkerSupported()).toBe(false);
     expect(FakeWorker.instances).toHaveLength(3);
   });
+
+  it("ignores stale error/message events from a terminated worker after a restart", async () => {
+    const req = (source: string) => ({
+      source,
+      lineBreaks: false,
+      sharePreview: false,
+      katex: false,
+      highlight: false,
+      images: "" as const,
+      agentEmbeds: false,
+      linkable: [],
+      shorten: [],
+    });
+    compileInProcess();
+    await compileInWorker(req("first ok"));
+    const firstWorker = FakeWorker.instances[0];
+    const savedOnError = firstWorker.onerror;
+
+    // Crash worker #1 once
+    FakeWorker.handler = (worker) => { queueMicrotask(() => worker.fail()); };
+    await compileInWorker(req("trigger crash"));
+    expect(firstWorker.terminated).toBe(true);
+    expect(firstWorker.onerror).toBeNull();
+    expect(firstWorker.onmessage).toBeNull();
+    expect(firstWorker.onmessageerror).toBeNull();
+
+    // Restart worker #2 and verify stale callback from worker #1 cannot kill worker #2
+    compileInProcess();
+    const secondPromise = compileInWorker(req("second ok"));
+    const secondWorker = FakeWorker.instances[1];
+    expect(secondWorker).toBeTruthy();
+    savedOnError?.({ preventDefault() {} } as ErrorEvent);
+    expect(secondWorker.terminated).toBe(false);
+    expect(markdownWorkerSupported()).toBe(true);
+    expect(await secondPromise).toBeTruthy();
+  });
 });

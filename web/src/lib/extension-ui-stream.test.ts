@@ -477,7 +477,7 @@ describe("injected native page sessions (not real Deno E2E)", () => {
 function fieldComponent(): Component { return { ...field }; }
 
 describe("extension-ui-stream cached TextEncoder, RegExp, and version scanning", () => {
-  it("validates repeated stringified snapshots/envelopes consistently and rejects leading-zero versions", () => {
+  it("validates repeated stringified snapshots/envelopes consistently and rejects invalid JSON versions (1.5, 0, unsafe int)", () => {
     for (let i = 0; i < 3; i++) {
       expect(decodeStreamEnvelope(conversationReceipt)).toEqual(JSON.parse(conversationReceipt));
       const snapObj = JSON.parse(snapshotTrace);
@@ -486,7 +486,9 @@ describe("extension-ui-stream cached TextEncoder, RegExp, and version scanning",
       expect(reduced.recover).toBe(false);
       expect(reduced.snapshot?.version).toBe(i + 1);
     }
-    const badRaw = snapshotTrace.replace(/"version"\s*:\s*\d+/, '"version": 01');
-    expect(reduceUIStream(null, "snapshot", badRaw).recover).toBe(true);
+    for (const badVersion of ["1.5", "0", "9007199254740993"]) {
+      const badRaw = snapshotTrace.replace(/"version"\s*:\s*\d+/, `"version": ${badVersion}`);
+      expect(reduceUIStream(null, "snapshot", badRaw).recover, `version ${badVersion}`).toBe(true);
+    }
   });
 });

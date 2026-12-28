@@ -191,13 +191,16 @@ export function feedCacheAfterClear(page: FeedCache, floor?: number): FeedCache 
   return { ...page, items, clearFloorSeq: clear };
 }
 
+const isImageData = (rec: Record<string, unknown>) =>
+  rec.type === "base64" || String(rec.mime ?? rec.media_type ?? "").startsWith("image/");
+
 // Keep lazy image metadata, including dimensions, so the normal image component can load bytes from the hub.
 export function withoutImageBodies(this: Record<string, unknown>, name: string, value: unknown): unknown {
   if (name === "image" && object(value)) {
     const { data: _data, ...metadata } = value;
     return { ...metadata, lazy: true };
   }
-  if (name === "data" && (this.type === "base64" || String(this.mime ?? this.media_type ?? "").startsWith("image/"))) return undefined;
+  if (name === "data" && isImageData(this)) return undefined;
   if (typeof value === "string") return value.length >= 19 && DATA_IMAGE_TEST.test(value) ? value.replace(DATA_IMAGE_URI, "[image omitted]") : value;
   return value;
 }
@@ -205,13 +208,10 @@ export function withoutImageBodies(this: Record<string, unknown>, name: string, 
 /** True iff `withoutImageBodies` would alter any value in a JSON-parsed tree (no getter, Symbol, or cycle). */
 export function hasImageBody(value: unknown, name = ""): boolean {
   if (typeof value === "string") return value.length >= 19 && DATA_IMAGE_TEST.test(value);
-  if (!value || typeof value !== "object") return false;
-  if (Array.isArray(value)) return value.some((v) => hasImageBody(v));
-  const rec = value as Record<string, unknown>;
-  if (name === "image" && (Object.hasOwn(rec, "data") || rec.lazy !== true)) return true;
-  for (const k of Object.keys(rec)) {
-    if (k === "data" && (rec.type === "base64" || String(rec.mime ?? rec.media_type ?? "").startsWith("image/"))) return true;
-    if (hasImageBody(rec[k], k)) return true;
+  if (!object(value)) return Array.isArray(value) && value.some((v) => hasImageBody(v));
+  if (name === "image" && (Object.hasOwn(value, "data") || value.lazy !== true)) return true;
+  for (const k in value) {
+    if ((k === "data" && isImageData(value)) || hasImageBody(value[k], k)) return true;
   }
   return false;
 }

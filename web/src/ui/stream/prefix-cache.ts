@@ -2,8 +2,9 @@
 // While a reply streams token-by-token, settled top-level blocks above the last safe blank-line boundary are kept
 // prepared and split once; only the growing tail is passed through replyBreaks -> repairStreamingMarkdown ->
 // normalizeMath -> linkify -> splitChunks. Whenever any cross-block construct appears (reference definitions, HTML
-// blocks, open fences/math, odd backticks or emphasis markers, adjacent picture paragraphs, or continuation lines),
-// it falls back to the full-document path so output is 100% character- and offset-identical.
+// blocks, open fences/math, backtick info strings, escaped backticks, unbalanced code-span runs, odd emphasis markers
+// or *** anywhere in the segment, ambiguous math delimiters, adjacent picture paragraphs, or continuation/blank
+// prepared tails), it falls back to the full-document path so output is 100% character- and offset-identical.
 
 import { linkify, normalizeMath, splitCode } from "../markdown-syntax";
 import { replyBreaks } from "../reply-breaks";
@@ -53,45 +54,95 @@ function bullet(text: string, i: number): boolean {
   return true;
 }
 
+/** Verifies every backtick run in `outside` closes with an equal-length run (matching `splitCode` in markdown-syntax.ts)
+ *  and rejects escaped backticks (where `repairStreamingMarkdown` and `splitCode` intentionally diverge). */
+function hasBalancedBacktickRuns(outside: string): boolean {
+  if (!outside.includes("`")) return true;
+  let totalTicks = 0;
+  for (let i = 0; i < outside.length; ) {
+    const ch = outside[i];
+    if (ch !== "`") {
+      i++;
+      continue;
+    }
+    if (escaped(outside, i)) return false;
+    let end = i;
+    while (outside[end] === "`") end++;
+    const n = end - i;
+    totalTicks += n;
+    // Find matching closing run of exact length `n` (same rule as markdown-syntax.ts splitCode).
+    let pos = end;
+    let matched = -1;
+    while (pos < outside.length) {
+      const next = outside.indexOf("`", pos);
+      if (next < 0) break;
+      let runEnd = next;
+      while (outside[runEnd] === "`") runEnd++;
+      if (runEnd - next === n) {
+        matched = runEnd;
+        break;
+      }
+      pos = runEnd;
+    }
+    if (matched < 0) return false;
+    // Also reject escaped backticks inside the span or closing run so repair.ts tick parity stays exact.
+    for (let k = end; k < matched; k++) {
+      if (outside[k] === "`") {
+        if (escaped(outside, k)) return false;
+        totalTicks++;
+      }
+    }
+    i = matched;
+  }
+  return totalTicks % 2 === 0;
+}
+
 /** True when `segment` ends cleanly at a top-level blank line with no cross-boundary state that could change how
  *  replyBreaks, repairStreamingMarkdown, normalizeMath, linkify, or splitChunks process a following block. */
 function isSafePrefixSegment(segment: string): boolean {
   if (!segment.endsWith("\n\n") && !segment.endsWith("\r\n\r\n")) return false;
   if (hasWholeDocumentConstruct(segment)) return false;
 
-  // 1. No open code fence at end, and collect text outside top-level fences.
+  // 1. No open code fence at end, no backtick-in-info-string fence (where fenceRun and replyBreaks/splitCode diverge),
+  //    and collect text outside top-level fences.
   let fence: Fence | null = null;
   const outsideLines: string[] = [];
   for (const line of segment.split(/\r?\n/)) {
     const run = fenceRun(line);
-    if (run) fence = !fence ? run : closes(fence, run) ? null : fence;
-    else if (!fence) outsideLines.push(line);
+    if (run) {
+      if (!fence) {
+        if (run.marker === "`" && run.rest.includes("`")) return false;
+        fence = run;
+      } else if (closes(fence, run)) {
+        fence = null;
+      }
+    } else if (!fence) {
+      outsideLines.push(line);
+    }
   }
   if (fence) return false;
   const outside = outsideLines.join("\n");
 
-  // 2. Even count of unescaped backticks outside fences (matches repairStreamingMarkdown + prevents cross-boundary code spans).
-  let ticks = 0;
-  for (let i = 0; i < outside.length; i++) {
-    if (outside[i] === "`" && !escaped(outside, i)) ticks++;
-  }
-  if (ticks % 2 !== 0) return false;
+  // 2. Exact backtick-run balance & no escaped backticks outside fences (sound for both repair.ts and splitCode).
+  if (!hasBalancedBacktickRuns(outside)) return false;
 
-  // 3. No *** run and even counts of ** and non-bullet * outside fences (matches repairStreamingMarkdown balance()).
-  if (outside.includes("*")) {
+  // 3. Scan `*` across the ENTIRE `segment` (including fences!), because repairStreamingMarkdown runs
+  //    `balance(balance(t, "**"), "*")` on the whole string `t`. Any `***` or odd `**`/`*` anywhere in
+  //    `segment` would change whether an unclosed delimiter in the tail gets repaired.
+  if (segment.includes("*")) {
     let doubleCount = 0;
     let singleCount = 0;
-    for (let i = 0; i < outside.length; ) {
-      if (outside[i] !== "*" || escaped(outside, i)) {
+    for (let i = 0; i < segment.length; ) {
+      if (segment[i] !== "*" || escaped(segment, i)) {
         i++;
         continue;
       }
       let end = i;
-      while (outside[end] === "*") end++;
+      while (segment[end] === "*") end++;
       const len = end - i;
       if (len >= 3) return false;
       if (len === 2) doubleCount++;
-      else if (len === 1 && !bullet(outside, i)) singleCount++;
+      else if (len === 1 && !bullet(segment, i)) singleCount++;
       i = end;
     }
     if (doubleCount % 2 !== 0 || singleCount % 2 !== 0) return false;
@@ -100,19 +151,23 @@ function isSafePrefixSegment(segment: string): boolean {
   // 4. Balanced math delimiters ($$, \[...\], \(...\)) outside code blocks/spans.
   const nonCode = splitCode(segment).filter((_, i) => i % 2 === 0).join("\n");
   if (nonCode.includes("$") || nonCode.includes("\\[") || nonCode.includes("\\(")) {
-    let dollars = 0;
-    for (let i = 0; i < nonCode.length - 1; i++) {
-      if (nonCode[i] === "\\") {
-        i++;
-        continue;
+    // escapeLoneDollars splits on /(\$\$[\s\S]*?\$\$)/g without skipping \$; reject \$$ or $$ near held URLs/\(\)/\[\].
+    if (nonCode.includes("\\$$")) return false;
+    if (nonCode.includes("$$")) {
+      if (nonCode.includes("://") && /https?:\/\/\S*\$\$/.test(nonCode)) return false;
+      if (nonCode.includes("\\(") || nonCode.includes("\\[")) return false;
+      let dollars = 0;
+      for (let i = 0; i < nonCode.length - 1; ) {
+        if (nonCode[i] === "$" && nonCode[i + 1] === "$") {
+          dollars++;
+          i += 2;
+        } else {
+          i++;
+        }
       }
-      if (nonCode[i] === "$" && nonCode[i + 1] === "$") {
-        dollars++;
-        i++;
-      }
+      if (dollars % 2 !== 0) return false;
     }
-    if (dollars % 2 !== 0) return false;
-    // Strip matched \[...\] and \(...\); any leftover opener could pair with a closer in the tail.
+    // Strip matched \[...\] and \(...\); any leftover unescaped opener could pair with a closer in the tail.
     const stripped = nonCode
       .replace(/(?<!\\)\\\[[\s\S]+?\\\]/g, "")
       .replace(/(?<!\\)\\\([\s\S]+?\\\)/g, "");
@@ -122,9 +177,10 @@ function isSafePrefixSegment(segment: string): boolean {
   return true;
 }
 
-/** True when `tail` starts cleanly with a new top-level block right after a blank line (so splitChunks cuts before it). */
+/** True when `tail` starts a fresh top-level block that cannot attach to the preceding sealed block in splitChunks
+ *  (not indented, not a list/quote continuation, not a single-line half-written list marker, not blank). */
 function isSafeTailStart(tail: string): boolean {
-  if (!tail || tail.startsWith("\n") || tail.startsWith("\r")) return false;
+  if (!tail) return false;
   const nl = tail.indexOf("\n");
   const firstLine = (nl < 0 ? tail : tail.slice(0, nl)).replace(/\r$/, "");
   if (!firstLine.trim()) return false;
@@ -133,18 +189,16 @@ function isSafeTailStart(tail: string): boolean {
   return true;
 }
 
-/** Finds the latest safe raw cut offset (right after a blank line outside fences and $$ blocks, followed by a safe
- *  non-continuing block start) so we can seal completed blocks in `raw`. Returns 0 if no safe cut exists. */
+/** Finds the byte/code-unit offset of the last top-level blank-line boundary in `raw` that is followed by a
+ *  non-continuing block start. Returns 0 when no safe boundary exists. */
 function findLastSafeRawCut(raw: string): number {
-  if (!raw.includes("\n\n") && !raw.includes("\r\n\r\n")) return 0;
   let fence: Fence | null = null;
   let math = false;
   let pending: number | null = null;
   let lastCut = 0;
   for (let start = 0; start <= raw.length; ) {
     const nl = raw.indexOf("\n", start);
-    const end = nl < 0 ? raw.length : nl;
-    const line = raw.slice(start, end).replace(/\r$/, "");
+    const line = (nl < 0 ? raw.slice(start) : raw.slice(start, nl)).replace(/\r$/, "");
     if (pending !== null && line.trim()) {
       if (!CONTINUES.test(line) && !(nl < 0 && MAY_CONTINUE.test(line))) {
         lastCut = pending;
@@ -152,8 +206,13 @@ function findLastSafeRawCut(raw: string): number {
       pending = null;
     }
     const run = fenceRun(line);
-    if (run) fence = !fence ? run : closes(fence, run) ? null : fence;
-    else if (!fence && /^ {0,3}(?:\$\$|\\\$\\\$)[\t ]*$/.test(line)) math = !math;
+    if (run) {
+      if (!fence) {
+        if (!(run.marker === "`" && run.rest.includes("`"))) fence = run;
+      } else if (closes(fence, run)) {
+        fence = null;
+      }
+    } else if (!fence && /^ {0,3}(?:\$\$|\\\$\\\$)[\t ]*$/.test(line)) math = !math;
     else if (!fence && /^ {0,3}\\\[[\t ]*$/.test(line)) math = true;
     else if (!fence && /^ {0,3}\\\][\t ]*$/.test(line)) math = false;
     if (!fence && !math && !line.trim() && nl >= 0) pending = nl + 1;
@@ -233,10 +292,14 @@ export function createStreamingMarkdownCache(): StreamingMarkdownCache {
           const curTail = text.slice(entry.rawPrefix.length);
           if (curTail && isSafeTailStart(curTail) && !hasWholeDocumentConstruct(curTail)) {
             const preparedTail = prepareChunkMarkdown(curTail, opts.streaming, opts.lineBreaks, opts.sharePreview);
-            if (preparedTail === "") {
-              return { md: entry.preparedPrefix, chunks: entry.sealedChunks };
-            }
-            if (!hasWholeDocumentConstruct(preparedTail)) {
+            // Re-validate AFTER repairStreamingMarkdown/normalizeMath/linkify: stripping half-written
+            // links/images ("![ ", "![-", "[  indented](") can turn a safe raw tail into whitespace,
+            // an indented line, or a continuation marker that merges into the previous block in splitChunks.
+            if (
+              preparedTail.trim().length > 0 &&
+              isSafeTailStart(preparedTail) &&
+              !hasWholeDocumentConstruct(preparedTail)
+            ) {
               const tailChunks = splitChunks(preparedTail);
               const firstTailHasPic = tailChunks[0].content.includes("![");
               if (!(entry.lastChunkHasPicture && firstTailHasPic)) {

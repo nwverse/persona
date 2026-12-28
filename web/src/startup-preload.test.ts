@@ -830,50 +830,51 @@ describe("first-screen room", () => {
   });
 });
 
-describe("post-paint idle prefetch in fontStartupScript", () => {
-  it("schedules modulepreload links after paint on idle, skips duplicates, and respects saveData", async () => {
+describe("post-paint idle prefetch in fontStartupScript and warmPrefetch", () => {
+  it("exposes prefetch list via fontStartupScript and only prefetches on chat routes while respecting saveData and href dedup", async () => {
+    const { warmPrefetch } = await import("./ui/font-startup");
     document.head.innerHTML = `<base href="/" />`;
     const root = document.createElement("div");
     root.id = "root";
     root.appendChild(document.createElement("main"));
     document.body.appendChild(root);
     const frameCbs: FrameRequestCallback[] = [];
-    const idleCbs: Array<() => void> = [];
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => { frameCbs.push(cb); return frameCbs.length; });
-    const origRic = (window as { requestIdleCallback?: unknown }).requestIdleCallback;
-    (window as { requestIdleCallback?: unknown }).requestIdleCallback = (cb: () => void) => { idleCbs.push(cb); return idleCbs.length; };
     try {
-      new Function(fontStartupScript("assets/fonts.js", ["assets/chat-early.js", "assets/chat-rare.js"]))();
-      expect(frameCbs).toHaveLength(1);
-      frameCbs[0]!(0);
-      expect(frameCbs).toHaveLength(2);
-      frameCbs[1]!(0);
-      expect(idleCbs).toHaveLength(1);
-      // Pre-add one link to verify deduplication
+      new Function(fontStartupScript("assets/fonts.js", ["assets/chat-early.js"]))();
+      expect((window as { __personaWarm?: string[] }).__personaWarm).toEqual(["assets/chat-early.js"]);
+
+      // Non-chat routes (/login, /settings, /inbox) must NOT prefetch
+      for (const nonChat of ["/login", "/settings", "/inbox", "/knowledge"]) {
+        history.pushState(null, "", nonChat);
+        warmPrefetch();
+        expect(document.head.querySelectorAll('link[rel="modulepreload"]')).toHaveLength(0);
+      }
+
+      // Chat routes (/, /persona/abc, /s/m1/s1) prefetch and deduplicate by link.href === href
+      history.pushState(null, "", "/persona/abc");
       const existing = document.createElement("link");
       existing.rel = "modulepreload";
-      existing.href = new URL("./assets/chat-early.js", document.baseURI).href;
+      existing.href = new URL("./assets/already.js", document.baseURI).href;
       document.head.appendChild(existing);
-
-      idleCbs[0]!();
+      warmPrefetch(["assets/already.js", "assets/chat-early.js"]);
       const links = [...document.head.querySelectorAll<HTMLLinkElement>('link[rel="modulepreload"]')].map((l) => l.href);
+      expect(links.filter((h) => h.endsWith("/assets/already.js"))).toHaveLength(1);
       expect(links.filter((h) => h.endsWith("/assets/chat-early.js"))).toHaveLength(1);
-      expect(links.filter((h) => h.endsWith("/assets/chat-rare.js"))).toHaveLength(1);
 
-      // saveData suppresses idle prefetch
+      // Calling again does not duplicate
+      warmPrefetch(["assets/chat-early.js"]);
+      expect(document.head.querySelectorAll('link[rel="modulepreload"]')).toHaveLength(2);
+
+      // saveData suppresses prefetch even on chat routes
       document.head.innerHTML = `<base href="/" />`;
       Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
-      idleCbs.length = 0;
-      frameCbs.length = 0;
-      new Function(fontStartupScript("assets/fonts.js", ["assets/chat-early.js"]))();
-      frameCbs[0]!(0);
-      frameCbs[1]!(0);
-      idleCbs[0]!();
+      warmPrefetch(["assets/chat-early.js"]);
       expect(document.head.querySelectorAll('link[rel="modulepreload"]')).toHaveLength(0);
     } finally {
+      history.pushState(null, "", "/");
+      delete (window as { __personaWarm?: string[] }).__personaWarm;
       delete (navigator as { connection?: unknown }).connection;
-      if (origRic === undefined) delete (window as { requestIdleCallback?: unknown }).requestIdleCallback;
-      else (window as { requestIdleCallback?: unknown }).requestIdleCallback = origRic;
       root.remove();
     }
   });

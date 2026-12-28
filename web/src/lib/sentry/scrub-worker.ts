@@ -1,7 +1,7 @@
 // Off-main-thread envelope scrubbing and gzip compression for Sentry telemetry (lib/sentry/sentry-start.ts).
 // Uses a lazy dedicated Worker (scrub.worker.ts) while the page is visible and online; falls back synchronously to the
-// main thread when Worker is unavailable, when the worker errors, or when the page is hidden/unloading (pagehide /
-// beforeunload) so zero keepalive telemetry events are lost.
+// main thread when Worker is unavailable, when the worker errors/times out, when stopped, or when the page is
+// hidden/unloading (pagehide / beforeunload / visibilitychange) — draining all in-flight envelopes so zero events are lost.
 
 import { scrubEnvelope, type Scrubbers } from "./scrub";
 import type { ScrubWorkerReply, ScrubWorkerRequest } from "./scrub.worker";
@@ -10,6 +10,10 @@ import type { ScrubWorkerReply, ScrubWorkerRequest } from "./scrub.worker";
 export const GZIP_FROM = 16_384;
 /** The items whose payload the transport scrubs itself (scrub.ts scrubEnvelope): replay recordings and profiles. */
 export const SCRUBBED_ITEMS = /"type":"(?:replay_recording|profile_chunk|profile)"/;
+
+const MAX_SENT_PAGES = 256;
+const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+const MAX_CONSECUTIVE_ERRORS = 2;
 
 export interface PreparedEnvelope {
   body: BodyInit;
@@ -24,23 +28,70 @@ type Pending = {
   req: Omit<ScrubWorkerRequest, "id" | "pages">;
   scrubbers: Scrubbers;
   retries: number;
+  timer: ReturnType<typeof setTimeout> | null;
   resolve: (result: PreparedEnvelope | null) => void;
 };
 
 let worker: Worker | null = null;
 let workerFailed = false;
+let workerErrors = 0;
+let stopped = false;
 let unloading = false;
 let unloadListening = false;
+let requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS;
 let nextId = 1;
 const pending = new Map<number, Pending>();
 const sentPages = new Map<string, string>();
 
+function rememberSentPage(url: string, page: string): void {
+  if (!sentPages.has(url) && sentPages.size >= MAX_SENT_PAGES) {
+    const oldest = sentPages.keys().next().value;
+    if (oldest !== undefined) sentPages.delete(oldest);
+  }
+  sentPages.set(url, page);
+}
+
+function clearPendingTimer(item: Pending): void {
+  if (item.timer !== null) {
+    clearTimeout(item.timer);
+    item.timer = null;
+  }
+}
+
+function fallbackItem(item: Pending): void {
+  clearPendingTimer(item);
+  void prepareEnvelopeSync(item.req.body, item.scrubbers, item.req.gzipFrom)
+    .then(item.resolve, () => item.resolve(null));
+}
+
+function drainPendingToMainThread(): void {
+  if (pending.size === 0) return;
+  const queued = [...pending.values()];
+  pending.clear();
+  for (const item of queued) fallbackItem(item);
+}
+
+function terminateWorker(w: Worker | null): void {
+  if (!w) return;
+  w.onmessage = null;
+  w.onerror = null;
+  w.onmessageerror = null;
+  w.terminate();
+}
+
 const onUnload = () => {
   unloading = true;
+  drainPendingToMainThread();
 };
 
 const onPageShow = () => {
   unloading = false;
+};
+
+const onVisibilityChange = () => {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+    drainPendingToMainThread();
+  }
 };
 
 function attachUnloadListeners(): void {
@@ -49,6 +100,9 @@ function attachUnloadListeners(): void {
   window.addEventListener("pagehide", onUnload);
   window.addEventListener("beforeunload", onUnload);
   window.addEventListener("pageshow", onPageShow);
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
 }
 
 function detachUnloadListeners(): void {
@@ -57,6 +111,9 @@ function detachUnloadListeners(): void {
   window.removeEventListener("pagehide", onUnload);
   window.removeEventListener("beforeunload", onUnload);
   window.removeEventListener("pageshow", onPageShow);
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  }
 }
 
 /** Main-thread preparation path: scrubs and optionally gzips an envelope directly. */
@@ -76,33 +133,58 @@ export async function prepareEnvelopeSync(
     bytes = body;
   }
   if (bytes.length > gzipFrom && typeof CompressionStream === "function" && typeof ReadableStream === "function") {
-    const gz = await new Response(new ReadableStream<BufferSource>({ start(c) { c.enqueue(bytes as BufferSource); c.close(); } }).pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
-    return { body: gz, size: gz.byteLength, gzip: true };
+    try {
+      const gz = await new Response(
+        new ReadableStream<BufferSource>({
+          start(c) {
+            c.enqueue(bytes as BufferSource);
+            c.close();
+          },
+        }).pipeThrough(new CompressionStream("gzip")),
+      ).arrayBuffer();
+      return { body: gz, size: gz.byteLength, gzip: true };
+    } catch {
+      // Compression failed: send uncompressed bytes rather than dropping the envelope.
+    }
   }
   return { body: bytes as BodyInit, size: bytes.length, gzip: false };
 }
 
 function shouldUseMainThread(): boolean {
-  if (workerFailed || unloading || typeof Worker === "undefined") return true;
+  if (stopped || workerFailed || unloading || typeof Worker === "undefined") return true;
   if (typeof document !== "undefined" && document.visibilityState === "hidden") return true;
   return false;
 }
 
-function failWorker(): void {
+function failWorker(target?: Worker): void {
+  if (target && worker !== target) return;
   workerFailed = true;
   const dead = worker;
   worker = null;
-  dead?.terminate();
-  const queued = [...pending.values()];
-  pending.clear();
-  for (const item of queued) {
-    void prepareEnvelopeSync(item.req.body, item.scrubbers, item.req.gzipFrom)
-      .then(item.resolve, () => item.resolve(null));
-  }
+  terminateWorker(dead);
+  detachUnloadListeners();
+  drainPendingToMainThread();
+}
+
+function recordWorkerError(): void {
+  workerErrors++;
+  if (workerErrors >= MAX_CONSECUTIVE_ERRORS) failWorker();
+}
+
+function armTimeout(id: number, item: Pending): void {
+  clearPendingTimer(item);
+  item.timer = setTimeout(() => {
+    const current = pending.get(id);
+    if (current !== item) return;
+    pending.delete(id);
+    fallbackItem(item);
+    recordWorkerError();
+  }, requestTimeoutMs);
 }
 
 function sendToWorker(id: number, item: Pending, pages: Record<string, string>): void {
   try {
+    armTimeout(id, item);
     const message: ScrubWorkerRequest = { ...item.req, id, pages };
     worker!.postMessage(message);
   } catch {
@@ -110,26 +192,34 @@ function sendToWorker(id: number, item: Pending, pages: Record<string, string>):
   }
 }
 
-function receive(reply: ScrubWorkerReply): void {
+function receive(source: Worker, reply: ScrubWorkerReply): void {
+  if (worker !== source) return;
   const item = pending.get(reply.id);
   if (!item) return;
   if (reply.kind === "need-pages") {
     if (item.retries >= 2) {
       pending.delete(reply.id);
-      void prepareEnvelopeSync(item.req.body, item.scrubbers, item.req.gzipFrom)
-        .then(item.resolve, () => item.resolve(null));
+      fallbackItem(item);
       return;
     }
     item.retries++;
     const resolved: Record<string, string> = {};
     for (const url of reply.urls) {
       const page = item.scrubbers.page(url);
-      sentPages.set(url, page);
+      rememberSentPage(url, page);
       resolved[url] = page;
     }
     sendToWorker(reply.id, item, resolved);
     return;
   }
+  if (reply.kind === "error") {
+    pending.delete(reply.id);
+    fallbackItem(item);
+    recordWorkerError();
+    return;
+  }
+  workerErrors = 0;
+  clearPendingTimer(item);
   pending.delete(reply.id);
   if (reply.body === null) {
     item.resolve(null);
@@ -143,23 +233,30 @@ function spawnWorker(): Worker | null {
   if (worker) return worker;
   attachUnloadListeners();
   try {
-    worker = new Worker(new URL("./scrub.worker.ts", import.meta.url), { type: "module", name: "persona-sentry-scrub" });
-    worker.onmessage = (event: MessageEvent<ScrubWorkerReply>) => receive(event.data);
-    worker.onerror = (event) => {
+    const created = new Worker(new URL("./scrub.worker.ts", import.meta.url), { type: "module", name: "persona-sentry-scrub" });
+    worker = created;
+    created.onmessage = (event: MessageEvent<ScrubWorkerReply>) => receive(created, event.data);
+    created.onerror = (event) => {
       event.preventDefault?.();
-      failWorker();
+      failWorker(created);
     };
-    worker.onmessageerror = () => failWorker();
-    return worker;
+    created.onmessageerror = () => failWorker(created);
+    return created;
   } catch {
     workerFailed = true;
     worker = null;
+    detachUnloadListeners();
     return null;
   }
 }
 
+/** Enables worker offloading when Sentry starts (re-enables after a previous stopScrubWorker). */
+export function startScrubWorker(): void {
+  stopped = false;
+}
+
 /** Prepares an envelope for transport: scrubs recordings/profiles and gzips large payloads in a Worker when active,
- *  or on the main thread for tiny non-scrubbed payloads, hidden/unloading pages, or unsupported environments. */
+ *  or on the main thread for tiny non-scrubbed payloads, hidden/unloading/stopped pages, or unsupported environments. */
 export async function prepareEnvelope(
   body: string | Uint8Array,
   s: Scrubbers,
@@ -176,7 +273,7 @@ export async function prepareEnvelope(
     const href = location.href;
     if (!sentPages.has(href)) {
       const page = s.page(href);
-      sentPages.set(href, page);
+      rememberSentPage(href, page);
       pages[href] = page;
     }
   }
@@ -186,6 +283,7 @@ export async function prepareEnvelope(
       req: { body, origin: s.origin, base: s.base, gzipFrom, needsScrub },
       scrubbers: s,
       retries: 0,
+      timer: null,
       resolve,
     };
     pending.set(id, item);
@@ -193,21 +291,36 @@ export async function prepareEnvelope(
   });
 }
 
-/** Terminates the scrub worker and clears pending state when Sentry stops. */
+/** Terminates the scrub worker, detaches unload listeners, drains any in-flight envelopes via main-thread fallback
+ *  so zero final flushed envelopes are lost, and prevents spawning a zombie worker during Sentry close(). */
 export function stopScrubWorker(): void {
+  stopped = true;
   const active = worker;
   worker = null;
-  active?.terminate();
+  terminateWorker(active);
   detachUnloadListeners();
   sentPages.clear();
-  for (const item of pending.values()) item.resolve(null);
-  pending.clear();
+  drainPendingToMainThread();
 }
 
-/** Tests: reset worker state, failure flag, and unload flag. */
+/** Tests: override per-request worker timeout (ms). */
+export function setScrubWorkerTimeoutForTests(ms: number): void {
+  requestTimeoutMs = ms;
+}
+
+/** Tests: reset worker state, failure flag, stopped flag, and unload flag. */
 export function resetScrubWorkerForTests(): void {
-  stopScrubWorker();
+  const active = worker;
+  worker = null;
+  terminateWorker(active);
+  detachUnloadListeners();
+  sentPages.clear();
+  for (const item of pending.values()) clearPendingTimer(item);
+  pending.clear();
+  stopped = false;
   workerFailed = false;
+  workerErrors = 0;
   unloading = false;
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS;
   nextId = 1;
 }

@@ -53,7 +53,7 @@ import { entryBuild, pageType, regionOf, testidOp } from "../rum/names";
 import { pageLife } from "../rum/page-life";
 import { awayAttributes, connectionAttributes, loadAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
 import { FOREIGN_USER_TIMING, REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
-import { prepareEnvelope, stopScrubWorker } from "./scrub-worker";
+import { prepareEnvelope, startScrubWorker, stopScrubWorker } from "./scrub-worker";
 
 export const SDK_FEATURE = "telemetry_sdk";
 /** The forwarding route, under the API (api() adds /api/v1). */
@@ -171,6 +171,7 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
     const sizes = new ResourceSizes();
     // when each request started on the page's clock, for its awayAttributes
     const requestStarts = new WeakMap<object, number>();
+    startScrubWorker();
     const stop = () => {
       if (stopped) return;
       stopped = true;
@@ -180,7 +181,7 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       uiProfiler.stopProfiler();
       stopReplay?.();
       stopScrubWorker();
-      void close(2_000).catch(() => {});
+      void close(2_000).catch(() => {}).finally(() => stopScrubWorker());
     };
     init({
       dsn: PLACEHOLDER_DSN,

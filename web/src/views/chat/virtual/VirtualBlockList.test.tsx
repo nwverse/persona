@@ -134,4 +134,43 @@ describe("oversized reply block virtualization", () => {
       (globalThis as { ResizeObserver: unknown }).ResizeObserver = OrigRO;
     }
   });
+
+  it("re-measures mounted blocks synchronously on content updates with unchanged key and observes [data-chat-content]", async () => {
+    const observed = new Set<Element>();
+    const OrigRO = globalThis.ResizeObserver;
+    class TrackRO {
+      observe(el: Element) { observed.add(el); }
+      unobserve() {}
+      disconnect() {}
+    }
+    (globalThis as { ResizeObserver: unknown }).ResizeObserver = TrackRO;
+    const chatContent = document.createElement("div");
+    chatContent.setAttribute("data-chat-content", "");
+    scroller.innerHTML = "";
+    chatContent.append(host);
+    scroller.append(chatContent);
+    try {
+      const list = blocks(6);
+      await draw(list, (index) => <p data-block-text>short {index}</p>);
+      expect(observed.has(chatContent)).toBe(true);
+
+      const b0 = host.querySelector<HTMLElement>('[data-vblock-index="0"]')!;
+      let h = 80;
+      Object.defineProperty(b0, "getBoundingClientRect", {
+        configurable: true,
+        value: () => ({ height: h, top: 0, bottom: h, left: 0, right: 800, width: 800 }),
+      });
+      // Initial commit measures 80
+      await draw(list, (index) => <p data-block-text>v1 {index}</p>);
+      const beforeTotal = parseFloat(host.querySelector<HTMLElement>("[data-virtual-blocks]")?.style.height || "0");
+
+      // Synchronous content growth (same block key) must re-measure in useLayoutEffect before paint
+      h = 260;
+      await draw(list, (index) => <p data-block-text>expanded {index}</p>);
+      const afterTotal = parseFloat(host.querySelector<HTMLElement>("[data-virtual-blocks]")?.style.height || "0");
+      expect(afterTotal).toBeGreaterThan(beforeTotal + 100);
+    } finally {
+      (globalThis as { ResizeObserver: unknown }).ResizeObserver = OrigRO;
+    }
+  });
 });

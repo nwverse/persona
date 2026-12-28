@@ -17,17 +17,34 @@ export interface ScrubWorkerRequest {
 
 export type ScrubWorkerReply =
   | { kind: "done"; id: number; body: ArrayBuffer | null; gzip: boolean }
-  | { kind: "need-pages"; id: number; urls: string[] };
+  | { kind: "need-pages"; id: number; urls: string[] }
+  | { kind: "error"; id: number };
 
 const ENCODER = new TextEncoder();
+const MAX_KNOWN_PAGES = 256;
 const knownPages = new Map<string, string>();
 
+function rememberPage(url: string, page: string): void {
+  if (!knownPages.has(url) && knownPages.size >= MAX_KNOWN_PAGES) {
+    const oldest = knownPages.keys().next().value;
+    if (oldest !== undefined) knownPages.delete(oldest);
+  }
+  knownPages.set(url, page);
+}
+
 async function gzipBytes(bytes: Uint8Array): Promise<ArrayBuffer> {
-  return new Response(new ReadableStream<BufferSource>({ start(c) { c.enqueue(bytes as BufferSource); c.close(); } }).pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  return new Response(
+    new ReadableStream<BufferSource>({
+      start(c) {
+        c.enqueue(bytes as BufferSource);
+        c.close();
+      },
+    }).pipeThrough(new CompressionStream("gzip")),
+  ).arrayBuffer();
 }
 
 async function handle(req: ScrubWorkerRequest): Promise<void> {
-  for (const [url, page] of Object.entries(req.pages)) knownPages.set(url, page);
+  for (const [url, page] of Object.entries(req.pages)) rememberPage(url, page);
 
   let text: string | null = req.body;
   if (req.needsScrub) {
@@ -61,10 +78,14 @@ async function handle(req: ScrubWorkerRequest): Promise<void> {
 
   const encoded = ENCODER.encode(text);
   if (encoded.length > req.gzipFrom && typeof CompressionStream === "function" && typeof ReadableStream === "function") {
-    const gz = await gzipBytes(encoded);
-    const reply: ScrubWorkerReply = { kind: "done", id: req.id, body: gz, gzip: true };
-    self.postMessage(reply, { transfer: [gz] });
-    return;
+    try {
+      const gz = await gzipBytes(encoded);
+      const reply: ScrubWorkerReply = { kind: "done", id: req.id, body: gz, gzip: true };
+      self.postMessage(reply, { transfer: [gz] });
+      return;
+    } catch {
+      // Compression failed: fall back to transferring uncompressed bytes rather than dropping the envelope.
+    }
   }
   const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
   const reply: ScrubWorkerReply = { kind: "done", id: req.id, body: buf, gzip: false };
@@ -74,7 +95,7 @@ async function handle(req: ScrubWorkerRequest): Promise<void> {
 self.onmessage = (event: MessageEvent<ScrubWorkerRequest>) => {
   const req = event.data;
   void handle(req).catch(() => {
-    const reply: ScrubWorkerReply = { kind: "done", id: req.id, body: null, gzip: false };
+    const reply: ScrubWorkerReply = { kind: "error", id: req.id };
     self.postMessage(reply);
   });
 };

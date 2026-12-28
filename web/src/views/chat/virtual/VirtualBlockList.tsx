@@ -182,11 +182,6 @@ export function VirtualBlockList({
     if (Number.isFinite(next)) setScrollMargin((prev) => (Math.abs(prev - next) >= 0.5 ? next : prev));
   }, [env.ready, scroller]);
 
-  // Calibrate scrollMargin before paint on structural changes; pure scroll / pin updates preserve the offset identity.
-  useLayoutEffect(() => {
-    measureScrollMargin();
-  }, [measureScrollMargin, blocks, bucket, foldState, sessionKey, segmentIdentity]);
-
   // Observe layout changes around the list before first paint so header/sibling growth updates scrollMargin synchronously.
   useLayoutEffect(() => {
     if (!env.ready || !scroller) return;
@@ -195,20 +190,23 @@ export function VirtualBlockList({
     const win = container?.ownerDocument?.defaultView;
     if (!content || !win || typeof win.ResizeObserver === "undefined") return;
     const ro = new win.ResizeObserver(measureScrollMargin);
-    ro.observe(content);
-    ro.observe(scroller);
-    const outerContent = scroller.firstElementChild;
-    if (outerContent && outerContent !== content && outerContent !== scroller) ro.observe(outerContent);
+    const targets = new Set<Element>([content, scroller]);
+    const chatContent = container.closest?.<HTMLElement>("[data-chat-content]");
+    if (chatContent) targets.add(chatContent);
+    if (scroller.firstElementChild) targets.add(scroller.firstElementChild);
+    for (const target of targets) ro.observe(target);
     measureScrollMargin();
     return () => ro.disconnect();
   }, [env.ready, scroller, measureScrollMargin]);
 
-  // Synchronously measure newly mounted blocks or blocks whose cache key changed; ResizeObserver tracks live height edits.
+  // Synchronously calibrate scrollMargin and re-measure the few currently mounted viewport blocks on commit so
+  // synchronous content height changes (e.g. Markdown finishing, <details> toggle, sibling banners) update before paint
+  // without 1-frame clipping; measureScrollMargin and applyHeight skip state/virtualizer updates when unchanged.
   useLayoutEffect(() => {
     if (!env.ready || !scroller) return;
+    measureScrollMargin();
     for (const [index, el] of elementsRef.current) {
       if (!el.isConnected) continue;
-      if (lastHeightRef.current.get(el)?.key === keyAt(index)) continue;
       const height = el.getBoundingClientRect().height;
       if (height > 0) applyHeight(index, el, height);
     }

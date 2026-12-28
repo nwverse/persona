@@ -84,6 +84,7 @@ export function groupOf(plan: ChunkPlan, graph: ModuleGraph): Map<string, string
   const app = closure(graph, plan.app, loaded);
   for (const id of app) out.set(id, "app-first");
   const before = new Set([...loaded, ...app]);
+  const clientStartup = new Set([...closure(graph, [main, ...plan.app]), ...plan.standalone]);
   [...plan.idle].sort().forEach((root, i) => {
     for (const id of closure(graph, [root], before)) if (!out.has(id)) out.set(id, `idle-${i}`);
   });
@@ -114,18 +115,36 @@ export function groupOf(plan: ChunkPlan, graph: ModuleGraph): Map<string, string
   for (const [group, spec] of Object.entries(plan.coalesced ?? {})) {
     const rootSet = new Set(spec.roots);
     const excluded = spec.excludeRoots?.length ? closure(graph, spec.excludeRoots, before) : undefined;
-    const seen = new Set<string>();
+    const candidates = new Set<string>();
     const stack = spec.roots.filter((id) => Boolean(graph.getModuleInfo(id)));
     while (stack.length) {
       const id = stack.pop()!;
-      if (seen.has(id) || before.has(id) || out.has(id) || excluded?.has(id) || idleDynamicClosure?.has(id)) continue;
+      if (candidates.has(id) || before.has(id) || out.has(id) || excluded?.has(id) || idleDynamicClosure?.has(id)) continue;
       const info = graph.getModuleInfo(id);
       if (!info) continue;
       if (!rootSet.has(id) && (info.dynamicImporters?.length ?? 0) > 0) continue;
-      seen.add(id);
-      out.set(id, group);
+      candidates.add(id);
       stack.push(...info.importedIds);
     }
+    // Fixed-point self-contained exclusive-ownership pruning:
+    // 1) Every static importer of a kept module must be inside `candidates`, so external chunks (Login,
+    //    admin, Settings, Inbox, Knowledge, Machines, idle-*) never acquire a static edge into this bucket.
+    // 2) Every static dependency of a kept module must already be in `before` (startup/app-first) or
+    //    inside `candidates`, so this bucket never pulls unrelated heavy chunks into preload maps.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const id of candidates) {
+        const info = graph.getModuleInfo(id);
+        const hasExternalImporter = info?.importers?.some((imp) => !candidates.has(imp));
+        const hasExternalDep = info?.importedIds.some((dep) => !clientStartup.has(dep) && !candidates.has(dep));
+        if (hasExternalImporter || hasExternalDep) {
+          candidates.delete(id);
+          changed = true;
+        }
+      }
+    }
+    for (const id of candidates) out.set(id, group);
   }
   return out;
 }
