@@ -22,6 +22,165 @@ struct TasksStorePendingPlansTests {
         await task.value
     }
 
+    private struct SplitMix64 {
+        var state: UInt64
+
+        mutating func pick(_ count: Int) -> Int {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var value = state
+            value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+            return Int((value ^ (value >> 31)) % UInt64(count))
+        }
+    }
+
+    private enum Event: CaseIterable {
+        case empty, legacy, pending, pages, side, sidePages, live, started, dismissed, newer, start, dismiss, switchOwner, history
+    }
+
+    @Test func seededPendingPlansConvergeAfterInterleavedReadsAndActions() async throws {
+        var coverage = [Event: Int]()
+        let choices = Event.allCases.filter { $0 != .history }
+        let empty = Data(#"{"items":[],"pending_plan_ids":[]}"#.utf8)
+        for seed in 0..<20 {
+            var random = SplitMix64(state: UInt64(seed))
+            var events = (0..<32).map { _ in choices[random.pick(choices.count)] }
+            events[random.pick(32)] = .history
+            let store = TasksStore(toast: { _ in })
+            let model = AppModel.shared
+            let group = UUID().uuidString
+            let key = AppModel.managerKey(group, "work")
+            defer {
+                model.managerRosters[group] = nil
+                model.assistantByManager[key] = nil
+                model.assistantByGroup[group] = nil
+            }
+            let cold = FakeHub()
+            var initial = cold.client
+            initial.group = group
+            cold.on("GET", feed, json: #"{"items":[],"clear_floor_at":"\#(floor)","pending_plan_ids":["direction"],"plans":{"direction":\#(direction)}}"#)
+            try await load(store, cold, api: initial)
+            let restored = TaskPlan(id: "direction", conversation: "side", tasks: [], state: .open, space: "travel")
+            var oracle = ["direction": restored]
+            #expect(store.plans == oracle)
+            var settings = APIClient.AssistantState(machineID: "box", launcher: "claude", cwd: "/work", conversations: [])
+            settings.main = "old"
+            model.assistantByManager[key] = settings
+            settings.main = "main"
+            model.assistantByGroup[group] = settings
+            model.managerRosters[group] = roster
+            func push(_ value: TaskPlan) {
+                store.received(value)
+                oracle[value.id] = value
+            }
+            func reconcile(_ owner: String, keeping: String? = nil) {
+                oracle = oracle.filter { id, value in
+                    id == keeping || value.state != .open || value.space == "health" || (value.manager ?? owner) != owner
+                }
+            }
+            push(TaskPlan(id: "health", conversation: "side", tasks: [], state: .open, space: "health", manager: "work"))
+            for (step, event) in (events + [.empty]).enumerated() {
+                let hub = FakeHub()
+                var client = hub.client
+                client.group = group
+                let api = client
+                let stale = plan("stale")
+                push(stale)
+                push(plan("other", manager: "personal"))
+                hub.on("GET", feed) { _ in empty }
+                defer { hub.onAsync("GET", feed) { _ in empty } }
+                switch event {
+                case .legacy, .pending, .pages, .history:
+                    hub.onAsync("GET", feed) { request in
+                        if event == .history { return Data(#"{"items":[],"clear_floor_at":"\#(floor)","pending_plan_ids":[]}"#.utf8) }
+                        if event == .legacy { return Data(#"{"items":[]}"#.utf8) }
+                        if event == .pending { return Data(#"{"items":[],"pending_plan_ids":[],"pending_cursor":"more"}"#.utf8) }
+                        if request.query["cursor"] == nil {
+                            return Data(#"{"items":[],"pending_plan_ids":[],"next_cursor":"more"}"#.utf8)
+                        }
+                        #expect(store.plans == oracle)
+                        return Data(#"{"items":[],"pending_plan_ids":["stale"],"next_cursor":""}"#.utf8)
+                    }
+                    if event == .history {
+                        try await store.loadEarlierFeed("main", api: api)
+                        #expect(hub.sent("GET", feed).first?.query["before_clear"] == "1")
+                    } else { try await load(store, hub, api: api) }
+                    #expect(hub.sent("GET", feed).count == (event == .pages ? 2 : 1))
+                    if event == .pages { reconcile("work", keeping: "stale") }
+                case .start, .dismiss:
+                    let path = "/api/v1/task-plans/stale/\(event == .start ? "start" : "dismiss")"
+                    hub.onAsync("POST", path) { _ in
+                        #expect(store.busyPlans.contains("stale"))
+                        try await load(store, hub, api: api)
+                        reconcile("work", keeping: "stale")
+                        #expect(store.plans == oracle)
+                        throw URLError(.notConnectedToInternet)
+                    }
+                    defer { hub.onAsync("POST", path) { _ in empty } }
+                    if event == .start {
+                        let result = await store.start(stale, api: api)
+                        #expect(result == .failed)
+                    } else {
+                        let previous = (model.registry, model.hubGroup)
+                        defer { (model.registry, model.hubGroup) = previous; model.buildLinks() }
+                        model.registry.hubs.append(PairedHub(id: group, config: api.config, group: group))
+                        model.hubGroup = group
+                        model.buildLinks()
+                        let link = try #require(model.hub)
+                        try #require(link.group == group)
+                        link.transportForTests = api.transport
+                        await store.dismiss(stale)
+                    }
+                    #expect(hub.sent("POST", path).count == 1 && hub.sent("GET", feed).count == 1)
+                    #expect(store.busyPlans.isEmpty)
+                case .side, .sidePages:
+                    let side = "/api/v1/assistant/conversations/side/feed"
+                    hub.on("GET", side) { request in
+                        if event == .sidePages && request.query["cursor"] == nil {
+                            return Data(#"{"items":[],"plans":{"direction":{"id":"direction","conversation":"side","tasks":[],"state":"open"}},"next_cursor":"more"}"#.utf8)
+                        }
+                        return Data(#"{"items":[],"plans":{"direction":\#(direction)},"next_cursor":""}"#.utf8)
+                    }
+                    hub.onAsync("GET", feed) { _ in
+                        let read = try #require(store.load("side", refreshTodos: false, api: api))
+                        await read.value
+                        return empty
+                    }
+                    var directionPlan = restored
+                    directionPlan.manager = "work"
+                    let changed = oracle["direction"] != directionPlan || event == .sidePages
+                    try await load(store, hub, api: api)
+                    #expect(hub.sent("GET", side).count == (event == .sidePages ? 2 : 1))
+                    reconcile("work")
+                    if changed { oracle["direction"] = directionPlan }
+                case .live, .started, .dismissed, .newer:
+                    var value = plan("live")
+                    push(value)
+                    if event == .live { value.space = "travel" }
+                    value.state = event == .started ? .started : event == .dismissed ? .dismissed : .open
+                    if event == .newer { value.updatedAt = Date(timeIntervalSince1970: 1_800_000_000 + Double(step)) }
+                    if event != .live { push(value) }
+                    hub.onAsync("GET", feed) { [value] _ in
+                        if event == .live { push(value); return empty }
+                        return Data(#"{"items":[],"pending_plan_ids":["live"],"plans":{"live":{"id":"live","conversation":"side","tasks":[],"state":"open"}}}"#.utf8)
+                    }
+                    try await load(store, hub, api: api)
+                    reconcile("work", keeping: "live")
+                case .switchOwner, .empty:
+                    let owner = event == .switchOwner ? "personal" : "work"
+                    model.managerRosters[group] = ManagerRoster(managers: roster.managers, defaultID: owner)
+                    try await load(store, hub, api: api)
+                    reconcile(owner)
+                    model.managerRosters[group] = roster
+                }
+                try #require(store.plans == oracle, "seed \(seed), step \(step), event \(event)")
+                if event != .side || oracle["direction"] != nil { coverage[event, default: 0] += 1 }
+            }
+            #expect(store.plans["stale"] == nil)
+        }
+        for event in Event.allCases { #expect(coverage[event, default: 0] > 0, "Missing \(event)") }
+    }
+
     @Test func lateEmptyMainSnapshotCannotPruneAPagedSideRead() async throws {
         let hub = FakeHub()
         let store = TasksStore(toast: { _ in })
