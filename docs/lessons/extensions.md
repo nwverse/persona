@@ -56,11 +56,23 @@
   root. Keep absent checksums distinct from a positive match. A shared
   file identity can survive a path change.
 
+- The manager matches connector rules before invoking an action and
+  records sent text from the top-level arguments on success (#45353).
+  Keep the original action, destination and full text on every proposed
+  creation. An incomplete approval must not signal a successful write.
+  A canceled upload can have an uncertain receipt and a healthy connection.
+
 - A Nextcloud note can fit the 30,000-byte file limit but exceed the
   connector card's 16,000-character display (#45329). Count the destination
   and localized instructions too. Verify that the exact displayed portions
   reconstruct the original text, including final whitespace. Intermediate
   approvals must not upload anything or store draft text in a receipt.
+
+- An arXiv ID without a version can resolve to a newer entry (#45364).
+  Reconcile the Atom ID before reading citation fields. Keep the first
+  submission date separate from the requested version's date and test
+  reordered, missing and repeated entries. Preserve full author names
+  literally when no family-name boundary is available.
 
 - Count recurring documents by the stored date, preserving the written
   calendar day of older offset timestamps (#45084). Rebuild every page
@@ -136,6 +148,12 @@
   extra API prefix supplied by initialization (#45223). Intercept the
   first initialized request. Check that a changed book page cannot export
   a selected row, even when the number of highlights stays the same.
+
+- A saved Study review records the next due instant after grading
+  (#45347). Compare the first grade on a local date with the previous
+  grade's due date, even if that grade predates the reporting window.
+  Count rated practice only through the review log. A first miss, a
+  successful retry and another miss end the day with no recovery.
 
 - Identical questions in Study can have different answers, including
   on a paused card (#45273). Check every answer in the effective topic
@@ -232,6 +250,12 @@
   reverse of XML nesting. Close captures by owning depth and check both
   excerpts against unrelated later text. Keep field marker stacks separate
   across notes, comments and nested text boxes.
+
+- A deleted Word row can still contain ordinary runs (#45357). Read
+  current row and cell properties before their paragraphs, skip prior
+  property snapshots and keep source coordinates separate from the
+  surviving comparison columns. A deletion on a paragraph mark alone
+  does not remove the paragraph's words.
 
 - A Word paragraph may keep its text across a change in run boundaries
   (#45335). Join its runs before matching and number empty paragraphs
