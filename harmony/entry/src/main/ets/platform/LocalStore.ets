@@ -242,7 +242,7 @@ export class LocalStore {
       } catch(error) { await store.rollBack();throw error as Error; }
     });
   }
-  async remove(key: string, expectedEpoch: number = this.keyEpoch(key), expectedValue?: string): Promise<void> {
+  async remove(key: string, expectedEpoch: number = this.keyEpoch(key), expectedValue?: string, current?: () => boolean): Promise<void> {
     if (!this.store) {
       if (key.startsWith('transcript:') && expectedValue === undefined) {
         feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
@@ -252,7 +252,7 @@ export class LocalStore {
     if (key === 'profiles') {
       const expected = new Map<string, string>();
       if (expectedValue !== undefined) expected.set(key, expectedValue);
-      return this.updateRecords(key, expectedEpoch, new Map<string, string>(), [key], (): boolean => true, expected);
+      return this.updateRecords(key, expectedEpoch, new Map<string, string>(), [key], current || ((): boolean => true), expected);
     }
     const store = this.store, epoch = expectedEpoch;
     await this.queue(async () => {
@@ -262,6 +262,7 @@ export class LocalStore {
         }
         return;
       }
+      if (current && !current()) return;
       if (expectedValue === undefined) {
         await store.executeSql('DELETE FROM client_state WHERE key = ?', [key]);
         if (key.startsWith('transcript:')) {
