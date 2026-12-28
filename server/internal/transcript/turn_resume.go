@@ -157,7 +157,8 @@ func reviewReachedUser(review reviewActionInput, result proto.Item) bool {
 	case "needs_user":
 		return true
 	case "parked", "rework":
-		return taskReviewEscalatedToOwner(result)
+		// Another model taking over the rework is internal, although the timeline keeps that receipt visible.
+		return taskReviewEscalatedToOwner(result) && !strings.Contains(result.Text, "started on the next model candidate")
 	case "accepted":
 		// AcceptedReviewReply distinguishes a plain closeout from a result
 		// already delivered in the originating conversation or on a card.

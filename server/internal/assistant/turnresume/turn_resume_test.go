@@ -1409,6 +1409,7 @@ func TestReviewTurnRecovery(t *testing.T) {
 		{"user verification", `{"verdict":"accepted","user_check":true}`, "Awaiting verification", false},
 		{"decision", `{"verdict":"needs_user"}`, "Decision card sent.", false},
 		{"rework", `{"verdict":"rework"}`, "Sent back", true},
+		{"rework by another model", `{"verdict":"rework"}`, "Rework round 2 of 10 is started on the next model candidate. When the agent stops again you get a message to review it again.", true},
 		{"rework escalated", `{"verdict":"rework"}`, "Rework round 2 of 3 is handed to the owner (waits for the user).", false},
 		{"parked", `{"verdict":"parked"}`, "Parked", true},
 		{"postponement decision", `{"verdict":"parked"}`, "The owner was asked whether to postpone it", false},
