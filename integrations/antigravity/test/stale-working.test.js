@@ -1593,3 +1593,26 @@ test('a refusal follow-up that only queues behind a recovered head releases the 
   await until('queued-only follow-up releases the owner marker and row settles',
     () => ownerMark(fx) === '' && fx.row()?.status !== 'working', SLOW)
 })
+
+test('continuation receipt requires an active local prompt at shutdown', async (t) => {
+  const { createSessionStateStore } = await import('../lib/session-state.js')
+  const { createHash } = await import('node:crypto')
+  const id = 'turn-resume:current'
+  for (const status of ['RUNNING', 'CANCELING', 'IDLE']) {
+    const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
+    const store = createSessionStateStore(fx.config, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+    store.write(RAW, { created_at: Date.now(), cwd: fx.home, assistant: false, deferred: false, awaiting_first_message: false })
+    await fx.restart()
+    assert.ok(fx.row().started_by_persona)
+    await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Continue', client_msg_id: id })
+    await until('continuation in flight', () => fx.calls().some(c => c.method === 'session/prompt'), SLOW)
+    fx.setSummary('CASCADE_RUN_STATUS_' + status, 5)
+    assert.equal(store.read(RAW).restart_input_hash, undefined)
+    await fx.runtime.stop()
+    const expected = status === 'RUNNING' ? createHash('sha256').update(id).digest('hex') : undefined
+    assert.equal(store.read(RAW).restart_input_hash, expected, status)
+    fx.setSummary('CASCADE_RUN_STATUS_IDLE', 5)
+    await fx.restart()
+    assert.equal(fx.row().capabilities?.restart_input_hash, expected, status)
+  }
+})

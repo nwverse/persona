@@ -54,6 +54,8 @@ type TurnResumeFence struct {
 	StopGeneration                 int64
 	CheckpointSeq                  int64
 	CheckpointRef                  string
+	// PreviousClaimToken is set only after observing that exact delivery cut by a restart.
+	PreviousClaimToken string
 }
 
 // TurnResumeClaim is a claimed one-shot continuation. Reason is nonempty when
@@ -77,14 +79,27 @@ const (
 	TurnClaimNoCheckpoint = "verified transcript checkpoint missing"
 
 	// TurnResumeRefused marks a turn whose continuation the node refused before starting or
-	// sending anything. It is the only reason that allows another automatic attempt.
+	// sending anything. It permits a single retry without a delivered prompt.
 	TurnResumeRefused = "the continuation was refused before delivery"
-	// TurnResumeLastTry marks the claim of that further attempt, which allows no other.
+	// TurnResumeLastTry records that the first attempt never reached the transcript.
 	TurnResumeLastTry = "last attempt after a refusal before delivery"
 )
 
-// ResumeSpent reports whether the turn may not be continued automatically any more: one
-// continuation, sent again once only after it was refused before delivery.
+// MaxResumeClaims bounds dispatches, including a refusal before delivery.
+const MaxResumeClaims = 3
+
+// ResumeClaims counts reservations, not the initial owner dispatch. Older
+// rows can have the one-shot bit without an attempt recorded by the sender.
+func (t TurnExecution) ResumeClaims() int {
+	n := t.Attempt
+	if t.DispatchedAt != nil {
+		n--
+	}
+	return max(n, t.AutoResumeCount)
+}
+
+// ResumeSpent guards initial recovery. A delivered continuation requires an
+// explicit replacement claim against the previous token, never a reopen.
 func (t TurnExecution) ResumeSpent() bool {
 	return t.AutoResumeCount >= 1 && t.Reason != TurnResumeRefused
 }
@@ -369,7 +384,8 @@ func (d *DB) ReopenRefusedTurn(ctx context.Context, t TurnExecution) (bool, erro
 	tag, err := d.pool.Exec(ctx, `UPDATE conversation_turn_executions
 	 SET state='recoverable',reason=$5,claim_token='',claim_expires_at=NULL,updated_at=now()
 	 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3
-	   AND state='resuming' AND claim_token=$4 AND claim_token<>'' AND reason<>$6`,
+	   AND state='resuming' AND claim_token=$4 AND claim_token<>'' AND reason<>$6
+	   AND attempt <= CASE WHEN dispatched_at IS NULL THEN 1 ELSE 2 END`,
 		t.Machine, t.Session, t.ClientMsgID, t.ClaimToken, TurnResumeRefused, TurnResumeLastTry)
 	if err != nil {
 		return false, err
@@ -431,17 +447,22 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 		if ownerGen != f.OwnerGeneration || row.OwnerGeneration != ownerGen {
 			return decline(TurnClaimNewInput, TurnCancelled)
 		}
-		if row.State == TurnResuming || row.State == TurnRecoverable && row.ResumeSpent() {
-			// The automatic attempt has already been consumed, including when its
-			// sender crashed before a conclusive dispatch receipt. Only
-			// reconciliation may finish the winning claim.
+		// Rotate a delivered claim under the same lock as the original claim.
+		// A stale scanner must never revoke the winner or consume its budget.
+		replacing := f.PreviousClaimToken != ""
+		if replacing {
+			if row.State != TurnResuming || row.ClaimToken != f.PreviousClaimToken ||
+				token == row.ClaimToken || row.ResumeClaims() >= MaxResumeClaims {
+				return decline(TurnClaimBudget, "")
+			}
+		} else if row.State == TurnResuming || row.State == TurnRecoverable && row.ResumeSpent() {
 			return decline(TurnClaimBudget, "")
 		}
 		if row.State == TurnCancelled || row.State == TurnDone || row.State == TurnNeedsManual {
 			result = &TurnResumeClaim{Turn: row, Reason: row.Reason, Permanent: true}
 			return nil
 		}
-		if row.State != TurnRecoverable {
+		if !replacing && row.State != TurnRecoverable {
 			return decline(TurnClaimNotReady, "")
 		}
 		var latest string
@@ -478,8 +499,9 @@ func (d *DB) ClaimTurnResume(ctx context.Context, f TurnResumeFence, token strin
 			return decline(TurnClaimApproval, "")
 		}
 		expires := time.Now().Add(ttl)
-		claimed := "" // the count stays at one: a refused continuation reached nobody
-		if row.AutoResumeCount >= 1 {
+		// Keep the legacy one-shot bit set. Attempt records every reservation.
+		claimed := ""
+		if row.Reason == TurnResumeRefused || row.Reason == TurnResumeLastTry {
 			claimed = TurnResumeLastTry
 		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_turn_executions

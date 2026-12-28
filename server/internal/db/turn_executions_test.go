@@ -348,3 +348,55 @@ func TestReopenRefusedTurnAllowsOneMoreClaim(t *testing.T) {
 		t.Fatalf("a stopped turn was reopened: %v %v", ok, err)
 	}
 }
+
+func TestInterruptedContinuationClaimRace(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := t.Context()
+	_, fence := turnResumeTestRow(t, d, "owner-1")
+	type result struct {
+		token string
+		claim *TurnResumeClaim
+		err   error
+	}
+	var tokens []string
+	for round, candidates := range [][2]string{{"a1", "b1"}, {"a2", "b2"}, {"a3", "b3"}, {"a4", "b4"}} {
+		start := make(chan struct{})
+		results := make(chan result, 2)
+		for _, token := range candidates {
+			go func(f TurnResumeFence, token string) {
+				<-start
+				claim, err := d.ClaimTurnResume(ctx, f, token, time.Minute)
+				results <- result{token, claim, err}
+			}(fence, token)
+		}
+		close(start)
+		winner := ""
+		for range candidates {
+			r := <-results
+			tokens = append(tokens, r.token)
+			if r.err != nil || r.claim == nil {
+				t.Fatalf("round %d: %v, %v", round+1, r.claim, r.err)
+			}
+			if r.claim.Reason == TurnClaimBudget {
+				continue
+			}
+			if r.claim.Reason != TurnClaimOK || winner != "" || r.claim.Turn.ResumeClaims() != round+1 {
+				t.Fatalf("round %d: previous winner %q, claim %+v", round+1, winner, r.claim)
+			}
+			winner = r.token
+		}
+		if (winner != "") != (round < 3) {
+			t.Fatalf("round %d winner=%q", round+1, winner)
+		}
+		if winner != "" {
+			fence.PreviousClaimToken = winner
+		}
+		for _, token := range tokens {
+			ok, err := d.TurnResumeDispatchCurrent(ctx, fence, token)
+			if err != nil || ok != (token == fence.PreviousClaimToken) {
+				t.Fatalf("round %d: token %q dispatch=%t err=%v", round+1, token, ok, err)
+			}
+		}
+		t.Logf("round %d: two contenders, new winner=%q, only %q can dispatch", round+1, winner, fence.PreviousClaimToken)
+	}
+}

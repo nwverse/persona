@@ -42,29 +42,33 @@ const danglingToolSummaryCap = 160
 // unexported: transcript is a frozen application package and the verdict leaves it only through
 // accessors.
 type TurnResumeBoundary struct {
-	ownerSeq          int
-	ownerItemID       string
-	lastSeq           int
-	lastItemID        string
-	toolCalls         int
-	dangling          []TurnResumeDanglingCall
-	ownerFailure      string
-	hasFinalAnswer    bool
-	failedAfterAnswer bool
-	failedBefore      bool
-	continuationEnded bool
-	continuationSeen  bool
-	lastActivity      time.Time
+	ownerSeq                int
+	ownerItemID             string
+	lastSeq                 int
+	lastItemID              string
+	toolCalls               int
+	dangling                []TurnResumeDanglingCall
+	ownerFailure            string
+	hasFinalAnswer          bool
+	failedAfterAnswer       bool
+	failedBefore            bool
+	continuationInterrupted bool
+	continuationEnded       bool
+	continuationSeen        bool
+	lastActivity            time.Time
 }
 
-func (b TurnResumeBoundary) OwnerSeq() int           { return b.ownerSeq }
-func (b TurnResumeBoundary) OwnerItemID() string     { return b.ownerItemID }
-func (b TurnResumeBoundary) LastSeq() int            { return b.lastSeq }
-func (b TurnResumeBoundary) LastItemID() string      { return b.lastItemID }
-func (b TurnResumeBoundary) ToolCalls() int          { return b.toolCalls }
-func (b TurnResumeBoundary) HasFinalAnswer() bool    { return b.hasFinalAnswer }
-func (b TurnResumeBoundary) ContinuationEnded() bool { return b.continuationEnded }
-func (b TurnResumeBoundary) ContinuationSeen() bool  { return b.continuationSeen }
+func (b TurnResumeBoundary) OwnerSeq() int        { return b.ownerSeq }
+func (b TurnResumeBoundary) OwnerItemID() string  { return b.ownerItemID }
+func (b TurnResumeBoundary) LastSeq() int         { return b.lastSeq }
+func (b TurnResumeBoundary) LastItemID() string   { return b.lastItemID }
+func (b TurnResumeBoundary) ToolCalls() int       { return b.toolCalls }
+func (b TurnResumeBoundary) HasFinalAnswer() bool { return b.hasFinalAnswer }
+func (b TurnResumeBoundary) ContinuationEnded() bool {
+	return b.continuationEnded || b.continuationInterrupted
+}
+func (b TurnResumeBoundary) ContinuationInterrupted() bool { return b.continuationInterrupted }
+func (b TurnResumeBoundary) ContinuationSeen() bool        { return b.continuationSeen }
 
 // FailedAfterAnswer reports that the last reply ended its round and only a later round failed, such
 // as the one a finished background task starts.
@@ -172,17 +176,23 @@ func AssessTurnResume(items []proto.Item, hasMore bool, ownerID string, ownerHas
 // AssessTurnResumeWithCause checks a pending turn at claim and again at send.
 // The manager may include a settled missing-reply round for the same owner.
 func AssessTurnResumeWithCause(items []proto.Item, ownerID string, ownerHash []byte, cause proto.StopCause, settled bool) (TurnResumeBoundary, TurnResumeReason) {
-	return assessTurnResume(items, ownerID, ownerHash, cause, settled, 0, "")
+	return assessTurnResume(items, ownerID, ownerHash, cause, settled, 0, "", 0)
 }
 
 // AssessTurnResumeSettled allows the single exact continuation prompt emitted by this feature
 // after the original checkpoint. It is used only to observe the continuation's terminal state,
 // never to dispatch another attempt.
 func AssessTurnResumeSettled(items []proto.Item, ownerID string, checkpointSeq int, ownerHash []byte, continuationID string) (TurnResumeBoundary, TurnResumeReason) {
-	return assessTurnResume(items, ownerID, ownerHash, proto.StopUnknown, true, checkpointSeq, continuationID)
+	return assessTurnResume(items, ownerID, ownerHash, proto.StopUnknown, true, checkpointSeq, continuationID, 0)
 }
 
-// AutoResumeClientIDPrefix marks the ordinary "continue" message the one-shot
+// AssessClaimedContinuation checks the current delivery after the earlier
+// interrupted prompts already accounted for by the locked claim history.
+func AssessClaimedContinuation(items []proto.Item, ownerID string, checkpointSeq int, ownerHash []byte, continuationID string, cause proto.StopCause, previous int) (TurnResumeBoundary, TurnResumeReason) {
+	return assessTurnResume(items, ownerID, ownerHash, cause, true, checkpointSeq, continuationID, previous)
+}
+
+// AutoResumeClientIDPrefix marks the ordinary "continue" message the bounded
 // restart recovery sends into the conversation. It is not an owner delivery:
 // the transcript assessment treats it as the fenced continuation, and channel
 // watchers re-point their run at this id so the answer returns to the original
@@ -245,7 +255,7 @@ const (
 	phaseContinuation
 )
 
-func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause proto.StopCause, settled bool, checkpointSeq int, continuationID string) (TurnResumeBoundary, TurnResumeReason) {
+func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause proto.StopCause, settled bool, checkpointSeq int, continuationID string, previous int) (TurnResumeBoundary, TurnResumeReason) {
 	var out TurnResumeBoundary
 	if len(items) == 0 || ownerID == "" {
 		return out, TurnResumeTruncated
@@ -308,7 +318,6 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 	}
 	uses := make(map[string]proto.Item)
 	results := make(map[string]proto.Item)
-	contUses := make(map[string]proto.Item)
 	phase := phaseOwner
 	inOwnerOpening := true
 	continuationPrompts := 0
@@ -322,6 +331,11 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 		reactionFinish = silentReactionIndex(items[ownerIndex:])
 	}
 	for offset, it := range items[ownerIndex+1:] {
+		// Claude can append a synthetic placeholder on reopening a transcript.
+		// It neither answers the user nor invalidates a previous answer or end.
+		if resumePlaceholder(it) {
+			continue
+		}
 		if phase != phaseInserted && it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
 			if ownerAnswered || continuationAnswered || silentFinish {
 				// A short-circuit cancel/interrupt emitted after a completed silent
@@ -337,6 +351,17 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			// so settlement recognizes it after the process clears its stop cause.
 			atRestart := cause == proto.StopRestart && restartTail(it, items[ownerIndex+offset+2:], uses, results)
 			atClaim := continuationID != "" && checkpointSeq > 0 && it.Seq == checkpointSeq
+			if phase == phaseContinuation && cause == proto.StopUnknown {
+				// A transcript interrupt alone cannot distinguish a restart from a stop.
+				return out, TurnResumeBadBoundary
+			}
+			if phase == phaseContinuation && atRestart {
+				interruptedAt = it.Seq
+				if it.TS.After(out.lastActivity) {
+					out.lastActivity = it.TS
+				}
+				break
+			}
 			if phase != phaseOwner || (!atClaim && !atRestart) {
 				return out, TurnResumeStopped
 			}
@@ -362,6 +387,14 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 					// assessment: the budget must not send a second one.
 					return out, TurnResumeNewInput
 				}
+				if previous > 0 {
+					if it.ClientMsgID == continuationID {
+						return out, TurnResumeBadBoundary
+					}
+					previous--
+					phase = phaseInserted
+					continue
+				}
 				continuationPrompts++
 				// Ordinary missing-reply follow-ups before the restart belong to the owner's
 				// turn, however many there were. Only a claimed continuation is limited to one.
@@ -374,6 +407,11 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 					phase = phaseInserted
 					continue
 				}
+				// Only the latest continuation's tool outcomes can block its replay.
+				if continuationID != "" {
+					uses, results = make(map[string]proto.Item), make(map[string]proto.Item)
+					interruptedAt = 0
+				}
 				out.continuationSeen = true
 				phase = phaseContinuation
 				continue
@@ -383,6 +421,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			// matching in-transcript check.
 			// IDs the manager assigns to its own once-only deliveries are not the owner's.
 			if it.ClientMsgID != "" && it.ClientMsgID != rawID && !strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix) {
+				return out, TurnResumeNewInput
+			}
+			if phase == phaseContinuation && continuationID != "" && !IsServerRestartNotice(it) {
 				return out, TurnResumeNewInput
 			}
 			if phase == phaseOwner && inOwnerOpening && isSameOwnerPromptPart(owner, it) {
@@ -465,11 +506,16 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			}
 			switch it.Kind {
 			case proto.KindToolUse:
-				if it.ToolUseID != "" {
-					contUses[it.ToolUseID] = it
+				if _, duplicate := uses[it.ToolUseID]; it.ToolUseID == "" || duplicate {
+					return out, TurnResumeBadBoundary
 				}
+				uses[it.ToolUseID] = it
 			case proto.KindToolResult:
-				if use, ok := contUses[it.ToolUseID]; systemTurn && ok {
+				if _, duplicate := results[it.ToolUseID]; it.ToolUseID == "" || duplicate {
+					return out, TurnResumeBadBoundary
+				}
+				results[it.ToolUseID] = it
+				if use, ok := uses[it.ToolUseID]; systemTurn && ok {
 					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) || offset+1 == reactionFinish {
 						silentFinish = true
 					}
@@ -484,6 +530,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 		out.hasFinalAnswer = true
 		return out, TurnResumeAlreadyAnswered
 	}
+	out.continuationInterrupted = continuationID != "" && phase == phaseContinuation && cause == proto.StopRestart && !out.continuationEnded
 	// Every call with a durable result is complete: --resume keeps its result in the history
 	// and the continuation never re-executes it. Tool names are not an eligibility gate.
 	var dangling []TurnResumeDanglingCall
@@ -597,6 +644,10 @@ func isTurnActivity(it proto.Item) bool {
 	default:
 		return false
 	}
+}
+
+func resumePlaceholder(it proto.Item) bool {
+	return it.RuntimePlaceholder && it.Role == "assistant" && it.Kind == proto.KindText && !it.IsError && ReplyPlaceholder(it.Text)
 }
 
 func clearsResumeAnswer(it proto.Item) bool {
@@ -734,7 +785,7 @@ func restartTail(notice proto.Item, items []proto.Item, uses, results map[string
 			results[it.ToolUseID] = it
 			delete(open, it.ToolUseID)
 		default:
-			if meta, _ := IsCompactionMetaItem(it); !meta && !IsServerRestartNotice(it) {
+			if meta, _ := IsCompactionMetaItem(it); !meta && !IsServerRestartNotice(it) && !resumePlaceholder(it) {
 				return false
 			}
 		}
