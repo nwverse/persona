@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -1255,9 +1256,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
 			return "", i18n.Err("assistant-execution.err_start_destination")
 		}
-		am, ok := s.machineByName(ctx, a.Machine)
+		inventory, readErr := s.deviceInventoryWithErr(ctx)
+		if readErr != nil {
+			return "", startfailure.BeforeDispatch(readErr)
+		}
+		am, ok := machineNamed(inventory.Devices, a.Machine)
 		if !ok {
-			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
+			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, assistantwire.MachineIDs(inventory.Devices))
 		}
 		if preview != nil {
 			req := models.LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Host: a.Host}, EntryPoint: "agent_start", Lang: s.lang(ctx)}
@@ -2682,7 +2687,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var offline, unresponsive []string
 	inventory, inventoryErr := s.deviceInventoryWithErr(ctx)
 	if inventoryErr != nil {
-		return fmt.Sprintf("Computer status unavailable: %v", inventoryErr)
+		return "Computer status unavailable. Retry the check later."
 	}
 	want, wanted := machineNamed(inventory.Devices, machine)
 	callerIsLead := callerSpace != "" && self != "" && !s.isMain(ctx, self) && s.canGovern(ctx, self, supervisionstore.NewTarget(callerSpace, "", ""))
@@ -2702,14 +2707,16 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 		if s.devs != nil {
 			card, sample, _ = s.devs.MachineResources(m.ID)
 		}
+		list, muted, listErr := s.sessionsMuted(ctx, m.ID)
 		if stale, silent := s.silentNode(m, sample, now); stale {
 			unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
-		} else if !m.Reachable && (m.StatusTimedOut || card != nil && proto.MachineStatusTimedOut(card.Error)) {
+		} else if !m.Reachable && (m.StatusTimedOut || card != nil && (card.ErrorCode == "timeout" || proto.MachineStatusTimedOut(card.Error))) {
 			unresponsive = append(unresponsive, m.Name+" (status timed out)")
 		} else if !m.Online && !m.Reachable {
 			offline = append(offline, m.Name)
+		} else if apierr.NodeCode(listErr) == "timeout" {
+			unresponsive = append(unresponsive, m.Name+" (session list timed out)")
 		}
-		list, muted, _ := s.sessionsMuted(ctx, m.ID)
 		for _, c := range list {
 			if ctx.Err() != nil {
 				return ""

@@ -85,17 +85,9 @@ func (s *Service) collectMachineSnapshots(ctx context.Context, excludeSpaceSessi
 			} else if list, err := s.sessions(ctx, d.ID); err != nil {
 				row.SetWorkingAgents(unknown("sessions_unavailable"))
 			} else {
-				count := 0
-				for _, c := range list {
-					if !c.HiddenByDirectory() && !c.Assistant && !c.Archived && c.State == proto.StateWorking {
-						if excludeSpaceSessions && (runSpace(c) != "" || identity.InSpace(c.Cwd)) {
-							continue
-						}
-						count++
-					}
-				}
-				row.SetWorkingAgents(known(count))
-				sum.WorkingAgents = &count
+				placementrank.RecordWorkingAgents(&row, &sum, list, func(c proto.Session) bool {
+					return excludeSpaceSessions && (runSpace(c) != "" || identity.InSpace(c.Cwd))
+				})
 			}
 		}
 		if failed, names, notLoggedIn, loaded := s.models().MachineHealthSummary(ctx, d.ID); loaded {

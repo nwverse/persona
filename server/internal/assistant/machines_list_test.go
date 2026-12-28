@@ -134,10 +134,7 @@ func TestMachinesListBatteryAndTemp(t *testing.T) {
 	}
 	s := newTestService(t, f)
 	s.devs = d
-	text, err := s.runTool(context.Background(), "", "", "machines_list", json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	text, _ := readMachineListResult(t, s)
 	var out struct {
 		Machines []map[string]any `json:"machines"`
 	}
@@ -151,14 +148,10 @@ func TestMachinesListBatteryAndTemp(t *testing.T) {
 	if laptop["battery_percent"] == nil || laptop["battery_charging"] == nil || laptop["temp_c"] == nil {
 		t.Fatalf("laptop missing battery/temp: %v", laptop)
 	}
-	if _, ok := desktop["battery_percent"]; ok {
-		t.Fatalf("desktop must omit battery_percent: %v", desktop)
-	}
-	if _, ok := desktop["battery_charging"]; ok {
-		t.Fatalf("desktop must omit battery_charging: %v", desktop)
-	}
-	if _, ok := desktop["temp_c"]; ok {
-		t.Fatalf("desktop must omit temp_c: %v", desktop)
+	for _, key := range []string{"battery_percent", "battery_charging", "temp_c"} {
+		if _, ok := desktop[key]; ok {
+			t.Fatalf("desktop must omit %s: %v", key, desktop)
+		}
 	}
 }
 

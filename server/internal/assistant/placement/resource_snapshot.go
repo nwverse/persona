@@ -151,6 +151,18 @@ func RecordPlatform(row *MachineFacts, sum *assistantwire.MachineResourceSummary
 	}
 }
 
+// RecordWorkingAgents projects the same count into the tool and the public summary.
+func RecordWorkingAgents(row *MachineFacts, sum *assistantwire.MachineResourceSummary, list []proto.Session, excluded func(proto.Session) bool) {
+	count := 0
+	for _, c := range list {
+		if !c.HiddenByDirectory() && !c.Assistant && !c.Archived && c.State == proto.StateWorking && !excluded(c) {
+			count++
+		}
+	}
+	row.SetWorkingAgents(KnownFact(count))
+	sum.WorkingAgents = &count
+}
+
 // RecordResourceSample copies one node sample into the detailed and summarized resource views. Unknown, stale and
 // ambiguous readings stay unknown rather than becoming zero measurements.
 func RecordResourceSample(row *MachineFacts, sum *assistantwire.MachineResourceSummary, d assistantwire.Device, sample *proto.MetricSample, connectedAt time.Time, now time.Time) {
