@@ -613,6 +613,79 @@ func TestCheckMixedExplicitAndInferredSeatsSharingLauncherName(t *testing.T) {
 	}
 }
 
+func TestCheckTargetLauncherWithoutHealthDoesNotBorrowSiblingLauncherHealth(t *testing.T) {
+	now := fixedNow()
+	tokenFile := writeTempToken(t, "tok-sibling-launcher-isolation")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case usageWindowsPath:
+			_ = json.NewEncoder(w).Encode(hubResponse{
+				CheckedAt: ptrTime(now),
+				Accounts: []usageAccountWire{
+					{
+						ID:       "agy-seat-a",
+						Provider: "antigravity",
+						Name:     "Antigravity Pro",
+						MachineLaunchers: map[string][]string{
+							"box-a": {"agy", "agy-acct-a"},
+						},
+						Windows: []proto.UsageWindow{
+							{Label: "5h", WindowMinutes: 300, UsedPercent: 15, Model: "Gemini Models", ResetsAt: ptrTime(now.Add(2 * time.Hour))},
+						},
+					},
+				},
+			})
+		case launchersHealthPath:
+			_ = json.NewEncoder(w).Encode(healthResponse{
+				Records: []launcherHealthWire{
+					{
+						Machine:  "box-a",
+						Launcher: "agy-acct-a",
+						Agent:    "antigravity",
+						State:    "blocked",
+						Kind:     "usage_limit",
+						ResetsAt: ptrTime(now.Add(30 * time.Minute)),
+					},
+					{
+						Machine:  "box-b",
+						Launcher: "agy",
+						Agent:    "antigravity",
+						State:    "blocked",
+						Kind:     "usage_limit",
+						ResetsAt: ptrTime(now.Add(30 * time.Minute)),
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	deps := testDeps(t.TempDir(), now, nil)
+
+	// Checking `agy` (no health record on box-a) must stay OK with unknown health,
+	// borrowing neither sibling `agy-acct-a` on box-a nor `agy` on box-b.
+	payload, err := runCheckJSON(t, []string{
+		"check", "agy", "--hub", srv.URL, "--token-file", tokenFile, "--json",
+	}, deps)
+	if err != nil || len(payload.Results) != 1 {
+		t.Fatalf("check agy: err=%v payload=%+v", err, payload)
+	}
+	if got := payload.Results[0]; got.Verdict != verdictOK || !got.Usable || !got.HealthOK || got.HealthSummary != "unknown" {
+		t.Fatalf("check agy borrowed sibling or foreign-machine health: %+v", got)
+	}
+
+	// Checking `agy-acct-a` directly still reports its own blocked health.
+	payload, err = runCheckJSON(t, []string{
+		"check", "agy-acct-a", "--hub", srv.URL, "--token-file", tokenFile, "--json",
+	}, deps)
+	if err == nil || len(payload.Results) != 1 || payload.Results[0].Verdict != verdictUnhealthy || payload.Results[0].HealthOK {
+		t.Fatalf("check agy-acct-a should remain UNHEALTHY: err=%v payload=%+v", err, payload)
+	}
+}
+
 func TestResolveTargetProviderAliasSeatIsolationRapid(t *testing.T) {
 	now := fixedNow()
 	rapid.Check(t, func(rt *rapid.T) {

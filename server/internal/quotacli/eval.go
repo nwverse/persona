@@ -914,6 +914,9 @@ type resolvedTarget struct {
 	health []evaluatedHealth
 }
 
+// accountHealthForLauncher selects only the health records within acct's already-scoped
+// Health slice that belong to lowLauncher. When that specific launcher has no health
+// record, it returns nil (unknown) rather than attributing sibling launchers' health to it.
 func accountHealthForLauncher(acct enrichedAccount, lowLauncher string) []evaluatedHealth {
 	var matched []evaluatedHealth
 	for _, rec := range acct.Health {
@@ -921,10 +924,7 @@ func accountHealthForLauncher(acct enrichedAccount, lowLauncher string) []evalua
 			matched = append(matched, rec)
 		}
 	}
-	if len(matched) > 0 {
-		return matched
-	}
-	return acct.Health
+	return matched
 }
 
 func resolveTarget(
