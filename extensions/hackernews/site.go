@@ -161,18 +161,26 @@ func scrubTransportText(text string) string {
 			authStart := i + idx + 3
 			out.WriteString(text[i:authStart])
 			rest := text[authStart:]
-			end := strings.IndexAny(rest, "/?# \t\r\n\"'<>()[]")
+			// Stop only at RFC 3986 authority delimiters (/, ?, #), whitespace,
+			// backslashes, double quotes, and angle brackets so valid userinfo
+			// punctuation such as ', (, ), [, ] before '@' is still redacted.
+			end := strings.IndexAny(rest, "/?#\\ \t\r\n\v\f\"<>")
 			if end < 0 {
 				end = len(rest)
+			}
+			// Preserve an immediately following "scheme://" when two URLs are
+			// separated only by punctuation (e.g. a comma) without whitespace.
+			if end > 0 && end < len(rest) && rest[end-1] == ':' && strings.HasPrefix(rest[end:], "//") {
+				end--
 			}
 			authority := rest[:end]
 			if at := strings.LastIndexByte(authority, '@'); at >= 0 {
 				out.WriteString("[redacted]@")
 				out.WriteString(authority[at+1:])
+				i = authStart + end
 			} else {
-				out.WriteString(authority)
+				i = authStart
 			}
-			i = authStart + end
 		}
 		text = out.String()
 	}
