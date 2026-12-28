@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -89,7 +90,7 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 		}
 		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		file := name
-		asset, hidden := strings.HasPrefix(name, "assets/"), strings.HasPrefix(path.Base(name), ".")
+		asset, hidden := strings.HasPrefix(name, "assets/"), hasHiddenPathSegment(name)
 		extensionZip := name == "browser-extension.zip"
 		kept := asset || name == webasset.Licenses // a file the build may keep gzipped (webasset.Precompressible)
 		// In the built-in copy an asset's .gz is how another asset is stored, never a file of its own (Vite makes none);
@@ -449,4 +450,8 @@ func withBase(index []byte, prefix string) []byte {
 		return index
 	}
 	return bytes.Replace(index, baseTag, []byte(`<base href="`+prefix+`/" />`), 1)
+}
+
+func hasHiddenPathSegment(name string) bool {
+	return slices.ContainsFunc(strings.Split(name, "/"), func(seg string) bool { return strings.HasPrefix(seg, ".") })
 }
