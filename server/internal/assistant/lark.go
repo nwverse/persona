@@ -47,7 +47,7 @@ type larkLayer struct {
 func (s *Service) larkModule() larkhost.Layer {
 	s.lark.once.Do(func() {
 		s.lark.layer = larkhost.None{}
-		if l, ok := larkhost.New(s.moduleSwitch, larkHost{channelData: channelData{s: s}, s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() })}, s.larkStart()); ok { // nothing when built out or switched off
+		if l, ok := larkhost.New(s.moduleSwitch, larkHost{channelData: channelData{s: s}, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() })}, s.larkStart()); ok { // nothing when built out or switched off
 			s.lark.layer = l
 		}
 	})
@@ -150,7 +150,6 @@ func (f feishuSink) progressIdle() time.Duration { return f.s.larkModule().TurnP
 // larkHost is the core as the lark module reaches it (larkhost.Host).
 type larkHost struct {
 	channelData
-	s *Service
 	overviewdigest.CardPort
 }
 
@@ -381,7 +380,7 @@ func (h larkHost) InboxDone(ctx context.Context, id string, dismissed bool) erro
 }
 
 func (h larkHost) InboxMute(ctx context.Context, source, tag, value, name string) error {
-	_, _, err := h.s.addMute(ctx, InboxMute{Source: source, Tag: tag, Value: value, Name: name})
+	_, _, err := h.s.addInboxMute(ctx, InboxMute{Source: source, Tag: tag, Value: value, Name: name})
 	return err
 }
 

@@ -23,6 +23,7 @@ import {
   overallRecommendationDismissKey,
   placementEditorWritable,
   placementMovePatch,
+  visibilityOnlySelectedChoice,
   planOverrideCount,
   planTotalChangeCount,
   presetApplicableKeys,
@@ -66,9 +67,11 @@ import { ComposerModelLabel } from './ComposerModelLabel';
 import { SidebarLayoutSettings } from './SidebarLayoutSettings';
 import { LayoutMoveButtons } from './LayoutMoveButtons';
 
-const secondaryGroups: SecondaryPlacementGroup[] = ['inbox', 'tasks', 'agents', 'terminal', 'files'];
+const secondaryGroups: SecondaryPlacementGroup[] = ['inbox', 'tasks', 'agents', 'terminal', 'files', 'headerMenu'];
 function groupLabel(group: SecondaryPlacementGroup): string {
-  return group === 'tasks' ? 'conversation_layout_tasks' : group;
+  if (group === 'tasks') return 'conversation_layout_tasks';
+  if (group === 'headerMenu') return 'conversation_layout_header';
+  return group;
 }
 
 interface PendingTimelineEdit {
@@ -87,6 +90,7 @@ export struct ConversationLayoutSettings {
   @Local private expandedGroup: SecondaryPlacementGroup | undefined = undefined;
   @Local private styleOpen: boolean = false;
   @Local private pendingStyle: ComposerModelVariant | undefined = undefined;
+  @Local private backgroundFoldOwner: string = '';
   @Local private styleInset: number = 0;
   @Local private overallInset: number = 0;
   @Local private overallOpen: boolean = false;
@@ -162,7 +166,18 @@ export struct ConversationLayoutSettings {
       this.serverPresetPlan = plan;
     });
   }
+  private selectedChoice(row: UIPlacementRow): UIPlacementChoice {
+    return row.visibilityOnly ? visibilityOnlySelectedChoice(row.visibility) : row.visibility;
+  }
+
+  private selectedChoiceIndex(row: UIPlacementRow): number {
+    return this.choices(row).indexOf(this.selectedChoice(row));
+  }
+
   private choices(row: UIPlacementRow): UIPlacementChoice[] {
+    if (row.visibilityOnly) {
+      return row.canRestore ? ['pinned', 'hidden', 'restore'] : ['pinned', 'hidden'];
+    }
     if (row.id === 'core/navigation.conversation-row-direction-badge') {
       return row.canRestore ? ['pinned', 'hidden', 'restore'] : ['pinned', 'hidden'];
     }
@@ -170,9 +185,10 @@ export struct ConversationLayoutSettings {
     return row.canRestore ? ['pinned', 'more', 'hidden', 'restore'] : ['pinned', 'more', 'hidden'];
   }
 
-  private positionLabel(choice: UIPlacementChoice, section: LayoutSection): string {
+  private positionLabel(choice: UIPlacementChoice, section: LayoutSection, visibilityOnly: boolean = false): string {
     switch (choice) {
       case 'pinned':
+        if (visibilityOnly) return tr('conversation_layout_shown');
         if (section === 'prompts') return tr('conversation_layout_above_draft');
         if (section === 'messages') return tr('conversation_layout_below_message');
         if (section === 'header') return tr('conversation_layout_in_title');
@@ -487,14 +503,28 @@ export struct ConversationLayoutSettings {
     }
   }
 
+  private canEditBackgroundFold(): boolean {
+    const status = this.model.publicPlacementEditorStatus;
+    return this.active && this.model.connected && this.model.viewerRole === 'full' &&
+      this.backgroundFoldOwner !== this.editorKey() &&
+      (this.model.demo || status === 'legacy' || placementEditorWritable(status));
+  }
+
   private async editBackgroundFold(folded: boolean): Promise<void> {
-    if (!this.active || !this.model.connected || this.model.viewerRole !== 'full') return;
-    await this.model.setBackgroundFolded(folded, this.formFactor);
+    if (!this.canEditBackgroundFold()) return;
+    const owner = this.editorKey();
+    this.backgroundFoldOwner = owner;
+    try { await this.model.setBackgroundFolded(folded, this.formFactor); }
+    finally { if (this.backgroundFoldOwner === owner) this.backgroundFoldOwner = ''; }
   }
 
   private edit(row: UIPlacementRow, index: number, key: string, section: LayoutSection): void {
-    const choice = this.choices(row)[index];
-    if (!this.active || key !== this.editorKey() || !choice || choice === row.visibility) return;
+    let choice = this.choices(row)[index];
+    if (!this.active || key !== this.editorKey() || !choice) return;
+    if (row.visibilityOnly && choice === 'pinned') {
+      choice = row.nativeVisibility ?? 'pinned';
+    }
+    if (choice === row.visibility) return;
     const current = this.rows(section).find((entry: UIPlacementRow) => entry.id === row.id);
     if (current?.canEdit && current.visibility === row.visibility && (choice !== 'restore' || current.canRestore)) {
       if (section === 'device') void this.look.setChatToolVisible(row.id, choice === 'more');
@@ -511,7 +541,9 @@ export struct ConversationLayoutSettings {
     const current = this.rows(section).find((entry: UIPlacementRow) => entry.id === row.id);
     if (!read || !current || current.visibility !== row.visibility ||
       current.moveUp !== row.moveUp || current.moveDown !== row.moveDown) return;
-    const patch = placementMovePatch(read, this.formFactor, current, delta);
+    const neighborId = delta < 0 ? current.moveUp : current.moveDown;
+    const neighborRow = this.rows(section).find((entry: UIPlacementRow) => entry.id === neighborId);
+    const patch = placementMovePatch(read, this.formFactor, current, delta, neighborRow);
     if (patch) void this.model.movePlacement(patch);
   }
 
@@ -632,12 +664,12 @@ export struct ConversationLayoutSettings {
   @Builder positionRow(row: UIPlacementRow, label: string, key: string, section: LayoutSection) {
     Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
       this.rowTitle(label)
-      Select(this.choices(row).map((choice: UIPlacementChoice): SelectOption => ({ value: this.positionLabel(choice, section) })))
+      Select(this.choices(row).map((choice: UIPlacementChoice): SelectOption => ({ value: this.positionLabel(choice, section, !!row.visibilityOnly) })))
         .attributeModifier(SelectStyles.inline)
-        .selected(this.choices(row).indexOf(row.visibility))
-        .value(this.positionLabel(row.visibility, section))
+        .selected(this.selectedChoiceIndex(row))
+        .value(this.positionLabel(this.selectedChoice(row), section, !!row.visibilityOnly))
         .enabled(this.active && row.canEdit)
-        .accessibilityText(label + ' · ' + this.positionLabel(row.visibility, section))
+        .accessibilityText(label + ' · ' + this.positionLabel(this.selectedChoice(row), section, !!row.visibilityOnly))
         .accessibilityDescription(tr('conversation_layout_position_hint'))
         .onSelect((index: number) => this.edit(row, index, key, section))
         .id('settings.conversation-layout.' + row.id)
@@ -708,7 +740,7 @@ export struct ConversationLayoutSettings {
         .attributeModifier(SelectStyles.inline)
         .selected(this.model.backgroundFoldEnabled() ? 0 : 1)
         .value(this.backgroundFoldLabel(this.model.backgroundFoldEnabled()))
-        .enabled(this.active && this.model.connected && this.model.viewerRole === 'full')
+        .enabled(this.canEditBackgroundFold())
         .accessibilityText(tr('background_activity') + ' · ' +
           this.backgroundFoldLabel(this.model.backgroundFoldEnabled()))
         .accessibilityDescription(tr('conversation_layout_background_activity_hint'))
