@@ -245,6 +245,22 @@ class OutboundTest(Files):
         with self.assertRaises(outbound.MediaError):
             outbound.load("image", link, private=(data_dir,), relay_roots=roots)
 
+    def test_card_shows_host_source_path_not_staging_path(self):
+        from larkx_persona import connector as connector_mod
+
+        data_dir = os.path.join(self.root, "data")
+        staging = self.write("data/%s/call-1/shot.png" % outbound.RELAY_DIR, png())
+        host_source = "/hub-machine/pictures/shot.png"
+        args = {
+            "image": staging,
+            "__persona_media_relay": {
+                "image": {"source": host_source, "sha256": "x", "size": len(png()), "kind": "image"},
+            },
+        }
+        items = connector_mod._loaded([("image", staging)], (data_dir,), args)
+        self.assertEqual(items[0]["path"], host_source)
+        self.assertIn(host_source, outbound.card_lines(items[0])[1])
+
     def test_size_limits_are_checked_before_reading(self):
         big = self.write("big.bin", b"x" * 11)
         with mock.patch.object(outbound, "FILE_MOST", 10):
