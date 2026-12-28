@@ -233,8 +233,9 @@ function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: Sessio
     if (convRef) {
       const match = resolveConversationMatch(convRef, link.manager, s);
       if (match.target.kind === "conversation") {
-        const title = match.row && conversationTitle(match.row);
-        const name = title && title !== t("assistant-conversations.untitled") && title !== match.row?.session_id ? title : t("ui-markdown.link_conversation");
+        const row = match.row ?? cachedConversation(s, match.target, match.target.manager ?? link.manager);
+        const title = row && conversationTitle(row);
+        const name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
         return { kind: match.target.kind, name };
       }
       const { mid } = match.target;

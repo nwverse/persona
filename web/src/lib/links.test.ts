@@ -615,7 +615,9 @@ describe("conversation:// and persona://conversation/ links", () => {
       assistant: getState().assistant,
       sessions: getState().sessions,
       sessionSummaries: getState().sessionSummaries,
+      loaded: getState().loaded,
     };
+    getState().loaded = true;
     const bareUuid = "aaaa1111-2222-3333-4444-555555555555";
     const agySid = `agy-${bareUuid}`;
     const agentUuid = "bbbb1111-2222-3333-4444-555555555555";
@@ -967,6 +969,21 @@ describe("conversation:// and persona://conversation/ links", () => {
       const trunc = await lookupConversationScheme({ sid: "many-machines-sid" });
       expect(trunc).toBe("truncated");
       expect(linkHref("conversation://many-machines-sid")).toBeUndefined();
+      // Clicking a truncated (>8 machines) lookup must NOT fall back to /persona/<sid>; it surfaces failure feedback instead.
+      vi.mocked(navigate).mockClear();
+      toastMock.mockClear();
+      const truncEv = {
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        preventDefault() { truncEv.defaultPrevented = true; },
+      };
+      clickLink(truncEv as unknown as React.MouseEvent, "conversation://many-machines-sid");
+      await vi.waitFor(() => expect(toastMock).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(navigate)).not.toHaveBeenCalled();
 
       // 4. Deleting a rowHints-only session via markConversationDeleted immediately invalidates cachedIndex
       const hintSid = "agy-del-hint-1";
@@ -1023,9 +1040,13 @@ describe("conversation:// and persona://conversation/ links", () => {
 
       // Already-matched restored Persona conversation resolves immediately
       expect(linkHref("conversation://restored-chat")).toBe("/persona/agy-restored-chat");
-      // Unmatched target stays pending during conn === "connecting" AND during conn === "online", loaded === false
+      // Unmatched target stays pending during conn === "connecting" AND during conn === "online", loaded === false,
+      // even after runtimeSessions.load() publishes unrelated sessionSummaries before /machines settles.
       expect(linkHref(`conversation://${coldUuid}`)).toBeUndefined();
       getState().conn = "online";
+      getState().sessionSummaries = [
+        { machine_id: "other-box", session_id: "unrelated-sess", title: "Other", cwd: "", status: "idle" },
+      ];
       expect(linkHref(`conversation://${coldUuid}`)).toBeUndefined();
 
       const ev = {

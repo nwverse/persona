@@ -307,7 +307,7 @@ export async function resolveAndOpenConversationLink(
         return;
       }
       next = resolveConversationMatch(ref, manager);
-      if (next.matched || outcome === "miss" || outcome === "truncated" || outcome === "unsupported") {
+      if (next.matched || outcome === "miss" || outcome === "unsupported") {
         openResolvedTarget(`${BASE}${conversationTargetPath(next.target)}`, title, manager, openInTab, tab);
         return;
       }

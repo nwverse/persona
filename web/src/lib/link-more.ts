@@ -377,26 +377,15 @@ export function recordConversationLookupMiss(
   notifyLookupListeners();
 }
 
-/** True once any non-empty session collection (excluding restored `initialAssistant` snapshots) has arrived. */
-export function hasLoadedSessionRows(state: ConversationIndexState): boolean {
-  if (state.sessionSummaries.length || state.agentSummaries?.length) return true;
-  if (state.taskRows && Object.keys(state.taskRows).length) return true;
-  for (const list of Object.values(state.sessions)) {
-    if (list.length) return true;
-  }
-  return state === getState() && rowHints.size > 0;
-}
-
-/** True during initial startup hydration before the hub's first refresh completes or any session rows arrive. */
+/** True during initial startup hydration before the hub's first refresh (including `/machines`) settles. */
 export function isConversationHydrating(state: ConversationLookupState): boolean {
-  if (state.conn === "offline") return false;
-  if (state.loaded) return false;
-  return !hasLoadedSessionRows(state);
+  return state.conn !== "offline" && !state.loaded;
 }
 
-/** Exact `/sessions?machine_id=...&session_id=...` lookup is gated strictly on `SESSIONS_LOOKUP_FEATURE`. */
+/** Exact `/sessions?machine_id=...&session_id=...` lookup is gated strictly on `SESSIONS_LOOKUP_FEATURE`
+ *  and waits until initial startup refresh (`state.loaded`) settles the machine roster. */
 export function canExactLookup(ref: ConversationSchemeRef, state: ConversationLookupState): boolean {
-  if (state.conn === "offline") return false;
+  if (state.conn === "offline" || !state.loaded) return false;
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE)) return false;
   return Boolean(ref.mid || state.assistant?.machine_id || state.machines.length);
 }

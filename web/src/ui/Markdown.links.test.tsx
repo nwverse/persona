@@ -482,6 +482,14 @@ describe("inline Markdown links", () => {
       const [crossMgr] = await draw(`[${bareUuid}](conversation://${bareUuid})`);
       expect(crossMgr.getAttribute("href")).toBe(`/persona/${agySid}?manager=assistant`);
       expect(crossMgr.textContent).toBe("Default manager chat");
+
+      // Abbreviated >=8-char conversation:// prefix preserves cached conversation title via cachedConversation().
+      getState().assistant = {
+        machine_id: "computer",
+        conversations: [session(conversationId, "Prefix Release Plan", { assistant: true })],
+      };
+      const [prefixed] = await draw(`[${shortConversationId}](conversation://${shortConversationId})`);
+      expect(prefixed.textContent).toBe("Prefix Release Plan");
     });
 
     it("strips conversation:// links in public share previews and keeps malformed links inert", async () => {
