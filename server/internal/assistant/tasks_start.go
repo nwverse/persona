@@ -1855,7 +1855,7 @@ var (
 func (s *Service) taskDevice(ctx context.Context, id string) (Device, error) {
 	d, ok, err := s.deviceWithErr(ctx, id)
 	if err != nil {
-		return Device{}, err
+		return Device{}, startfailure.BeforeDispatch(err)
 	}
 	if !ok {
 		return Device{}, i18n.Err("http-status.unavailable")
@@ -1868,7 +1868,7 @@ func (s *Service) taskDevice(ctx context.Context, id string) (Device, error) {
 
 func machineUnavailable(d Device) error {
 	if d.StatusTimedOut {
-		return context.DeadlineExceeded
+		return startfailure.BeforeDispatch(context.DeadlineExceeded)
 	}
 	if d.Online {
 		return apierr.ErrReconnecting

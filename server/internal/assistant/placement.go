@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -656,9 +656,10 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.St
 		}
 	}
 	s.healthyPlace(ctx, t)
-	m, ok := s.machineByName(ctx, t.Machine)
-	if !ok {
-		return Device{}, fmt.Errorf("unknown machine %q", t.Machine)
+	inventory, err := s.deviceInventoryWithErr(ctx)
+	m, err := startfailure.PlacementTarget(inventory.Devices, t.Machine, err)
+	if err != nil {
+		return Device{}, err
 	}
 	// The last look, on the machine it will really start on (a retry, a remedy, a recovered start and a flexible task moved
 	// by the health check all pass here): a task leader never starts on a work-trust computer.
@@ -702,9 +703,10 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.St
 		t.admissionClaimMachine = t.Machine
 	}
 	if m.ID != t.Machine { // a flexible reroute inside the gate: every later step must use the machine it landed on
-		m, ok = s.machineByName(ctx, t.Machine)
-		if !ok {
-			return Device{}, fmt.Errorf("unknown machine %q", t.Machine)
+		inventory, err = s.deviceInventoryWithErr(ctx)
+		m, err = startfailure.PlacementTarget(inventory.Devices, t.Machine, err)
+		if err != nil {
+			return Device{}, err
 		}
 		if !m.Reachable {
 			return Device{}, machineUnavailable(m)

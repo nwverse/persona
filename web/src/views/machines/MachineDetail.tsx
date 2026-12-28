@@ -292,8 +292,8 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const selfHub = useStore((s) => s.mesh.find((x) => x.self)?.hub_id);
   const ownHub = !m?.hub_id || !selfHub || m.hub_id === selfHub; // one of this hub's own computers
   const pending = Boolean(m && isPending(m));
-  const coded = m && !expectedDisconnect && !goneWith && !pending ? machineErrorText(m.error_code, m) : "";
-  const connFailure = m && !expectedDisconnect && !goneWith && !coded ? classifyConnection(m) : null;
+  const coded = m && !expectedDisconnect && !goneWith && !pending && !timedOut ? machineErrorText(m.error_code) : "";
+  const connFailure = m && !expectedDisconnect && !goneWith && !pending && !coded ? classifyConnection(m) : null;
   const panesOn = useStore(s => s.features.includes("terminal_panes"));
   const homeShells = useHomeShells();
   // whether this computer keeps My terminals: its terminal listing, read once here where the hub opens them

@@ -4,6 +4,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import type { Machine } from "../../lib/types";
 
 vi.hoisted(() => {
@@ -54,6 +55,16 @@ describe("MachineDetail offline box", () => {
     expect(lines[0]!.textContent).not.toContain("ssh:");
     expect(lines.at(-1)!.hasAttribute("data-raw-error")).toBe(true);
     expect(lines.at(-1)!.textContent).toBe(raw);
+  });
+
+  it.each(["timeout", "link_offline"])("keeps the recovery step for a timeout reported as %s", async (error_code) => {
+    const error = "context deadline exceeded";
+    fake.machines = [{ id: "box", name: "Example", kind: "link", online: false, error_code, error } as Machine];
+    act(() => root.render(<MachineDetail mid="box" onToggleSidebar={() => {}} />));
+    await flush();
+    expect(box()?.querySelector('[data-failure="timeout"]')?.textContent).toContain(t("node-health.timeout_next"));
+    expect(box()?.querySelector("[data-error-code]")).toBeNull();
+    expect(box()?.querySelector("[data-raw-error]")?.textContent).toBe(error);
   });
 
   it("keeps the raw text first when it does not say why", async () => {

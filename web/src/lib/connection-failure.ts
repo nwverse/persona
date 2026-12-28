@@ -30,7 +30,7 @@ export function connectionTimedOut(m: Machine): boolean {
  * leaves those out. Matching order matters: "connection timed out" is a timeout, not "connection …". */
 export function classifyConnection(m: Machine): ConnectionFailure | null {
   if (m.online) return null;
-  if (m.error_code === "timeout") return { kind: "timeout", title: t("node-health.timeout_title"), next: t("node-health.timeout_next") };
+  if (connectionTimedOut(m)) return { kind: "timeout", title: t("node-health.timeout_title"), next: t("node-health.timeout_next") };
   const text = m.error ?? "";
   if (!text) return null;
   const link = m.kind === "link" || m.kind === "service";

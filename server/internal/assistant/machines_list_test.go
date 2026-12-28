@@ -19,6 +19,19 @@ type machineListResult struct {
 	Excluded int            `json:"excluded_count"`
 }
 
+func readMachineListResult(t *testing.T, s *Service) (string, machineListResult) {
+	t.Helper()
+	text, err := s.runTool(context.Background(), "", "", "machines_list", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out machineListResult
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatal(err)
+	}
+	return text, out
+}
+
 func TestMachinesListFacts(t *testing.T) {
 	// The root wrapper shares the assistantwire rules: empty queries and ambiguous names match nothing.
 	for _, q := range []string{"", "shared"} {
@@ -49,14 +62,7 @@ func TestMachinesListFacts(t *testing.T) {
 	s.models().HealthState().Recs = map[string]*models.LauncherHealth{"active/broken": {Machine: "active", Launcher: "broken", State: models.HealthFailing, CheckedAt: time.Now()},
 		"active/old": {Machine: "active", Launcher: "old", State: models.HealthFailing, CheckedAt: time.Now().Add(-24 * time.Hour)},
 	}
-	text, err := s.runTool(context.Background(), "", "", "machines_list", json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out machineListResult
-	if err := json.Unmarshal([]byte(text), &out); err != nil {
-		t.Fatal(err)
-	}
+	text, out := readMachineListResult(t, s)
 	if !out.Complete || out.Excluded != 1 || len(out.Machines) != 4 {
 		t.Fatalf("list: %s", text)
 	}
@@ -91,14 +97,7 @@ func TestMachinesListReconnectAndOSFallback(t *testing.T) {
 	node.connected = time.Now().Add(-2 * time.Second)
 	s := newTestService(t, f)
 	s.devs = d
-	text, err := s.runTool(context.Background(), "", "", "machines_list", json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out machineListResult
-	if err := json.Unmarshal([]byte(text), &out); err != nil {
-		t.Fatal(err)
-	}
+	text, out := readMachineListResult(t, s)
 	m := out.Machines[0]
 	if m.OS().Value() != "linux" || m.MemoryAvailableBytes().Value() != nil || m.MemoryAvailableBytes().Reason() != "sample_before_current_connection" || m.SampleAgeSeconds().Value() == nil {
 		t.Fatalf("reconnected machine: %s", text)
@@ -113,14 +112,7 @@ func TestMachinesListAmbiguousAndMissing(t *testing.T) {
 	d := &resourceDevs{fleetDevs: newFleetDevs(), machines: map[string]*proto.Machine{"box": {}}, samples: map[string]*proto.MetricSample{"box": {T: time.Now().Unix(), MemTotal: 100, DiskTotal: 100}}}
 	s := newTestService(t, f)
 	s.devs = d
-	text, err := s.runTool(context.Background(), "", "", "machines_list", json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out machineListResult
-	if err := json.Unmarshal([]byte(text), &out); err != nil {
-		t.Fatal(err)
-	}
+	text, out := readMachineListResult(t, s)
 	m := out.Machines[0]
 	if m.State() != "online" || m.CPUBusyPercent().Reason() != "metric_not_reported" || m.MemoryAvailableBytes().Reason() != "memory_measurement_missing_or_ambiguous" || m.Swap().Reason() != "swap_measurement_missing_or_ambiguous" || m.DiskFreeBytes().Reason() != "disk_measurement_missing_or_ambiguous" || m.WorkingAgents().Reason() != "sessions_unavailable" || m.NodeOutdated().Reason() != "target_version_not_confirmed" {
 		t.Fatalf("unexpected facts: %s", text)
@@ -189,14 +181,7 @@ func TestMachinesListSilentNodeIsNotOnline(t *testing.T) {
 	s := newTestService(t, f)
 	s.devs = d
 	s.models().HealthState().Loaded = true
-	text, err := s.runTool(context.Background(), "", "", "machines_list", json.RawMessage(`{}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out machineListResult
-	if err := json.Unmarshal([]byte(text), &out); err != nil {
-		t.Fatal(err)
-	}
+	text, out := readMachineListResult(t, s)
 	mini, fresh, rec := out.Machines[0], out.Machines[1], out.Machines[2]
 	reason, ok := mini.StateReason().Value().(map[string]any)
 	if mini.State() != "unresponsive" || !ok || reason["category"] != "no_recent_report" || reason["last_report_age_seconds"].(float64) < 1500 {

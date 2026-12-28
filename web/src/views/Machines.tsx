@@ -476,7 +476,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
   const { expectedDisconnect } = deployment;
   const pending = isPending(m);
   // why it is offline: the hub's error_code in our words, else from the error text, and what to do
-  const coded = pending ? "" : machineErrorText(m.error_code, m);
+  const coded = pending || connectionTimedOut(m) ? "" : machineErrorText(m.error_code);
   const connFailure = expectedDisconnect || pending || coded || managerOffline ? null : classifyConnection(m);
   // what is wrong, as chips (#8037); the deployment strip below says the version's and a failed update's itself
   const alerts = machineAlerts({ machine: m, metrics: mm, launchers: launcherIssues, managerOffline: !!managerOffline }).filter((a) => a.kind !== "mismatch" && a.kind !== "deploy_failed");

@@ -173,6 +173,28 @@ func AttemptUnconfirmed(err error, resultUnknown bool, delivered string) bool {
 	}
 }
 
+// BeforeDispatch preserves evidence that a failed status read prevented a node call.
+// Never use this after the operation has been submitted.
+func BeforeDispatch(err error) error {
+	if apierr.NodeCode(err) == "timeout" {
+		return rpc.NotSent(&rpc.Error{Code: devicewire.CodeDeadline, Message: context.DeadlineExceeded.Error(),
+			Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
+	}
+	return rpc.NotSent(err)
+}
+
+// PlacementTarget preserves inventory failures instead of reporting an unknown machine.
+func PlacementTarget(list []assistantwire.Device, query string, err error) (assistantwire.Device, error) {
+	if err != nil {
+		return assistantwire.Device{}, BeforeDispatch(err)
+	}
+	d, ok := assistantwire.FindMachine(list, query)
+	if !ok {
+		return assistantwire.Device{}, fmt.Errorf("unknown machine %q", query)
+	}
+	return d, nil
+}
+
 // ReconnectStartMatch classifies a start error for reconnect queueing without calling service dependencies.
 func ReconnectStartMatch(err error, hasAttempt, offline, startWaitEnded bool) (immediate, needQueueCap, needMachineDown bool) {
 	if offline || errors.Is(err, apierr.ErrOffline) || errors.Is(err, apierr.ErrReconnecting) {
@@ -192,6 +214,10 @@ func ReconnectStartMatch(err error, hasAttempt, offline, startWaitEnded bool) (i
 		case devicewire.CodeNodeClosed:
 			return hasAttempt, false, false
 		case devicewire.CodeDeadline, "":
+			if re.Code == devicewire.CodeDeadline && errors.Is(err, rpc.ErrNotSent) &&
+				!apierr.HasInDoubtEvidence(err) && apierr.ClassifyDeliveryError(re) == apierr.DeliveryNotReachedTransient {
+				return false, true, false
+			}
 			if re.Message == rpc.ErrClosed.Error() {
 				return hasAttempt, false, false
 			}
