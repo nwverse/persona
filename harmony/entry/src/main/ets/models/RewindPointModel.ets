@@ -1,4 +1,5 @@
 import type { UIContext } from '@kit.ArkUI';
+import { restoreAcknowledgedSessionDraft, sessionRevisionDraftStillCaptured } from '../core/ConversationRevisionLease';
 import type { TranscriptItem } from '../core/Domain';
 import {
   buildRewindPointMark,
@@ -36,9 +37,23 @@ export interface RewindPointPreviewResult {
   readonly failureKey?: RewindPointFailureKey | '';
 }
 
+export interface RewindPointDraftRestore {
+  readonly inputCleared: boolean;
+  readonly prompt: string;
+  readonly capturedDraft: string;
+  readonly capturedDraftRevision: string;
+  readonly draftUnchanged: boolean;
+  readonly canFillDraft: boolean;
+}
+
 export interface RewindPointExecuteResult {
   readonly done: boolean;
   readonly prompt?: string;
+  readonly inputCleared?: boolean;
+  readonly capturedDraft?: string;
+  readonly capturedDraftRevision?: string;
+  readonly draftUnchanged?: boolean;
+  readonly canFillDraft?: boolean;
   readonly errorKey?: string;
   readonly failureKey?: RewindPointFailureKey | '';
 }
@@ -51,7 +66,7 @@ export interface RewindPointHub {
   readonly item: (itemId: string) => Promise<TranscriptItem | undefined>;
   readonly preview: (targetItemId: string) => Promise<RewindPointPreviewResult>;
   readonly rewind: (targetItemId: string, opts: RewindAnyPointOptions) => Promise<RewindPointExecuteResult>;
-  readonly compose: (words: string) => void;
+  readonly compose: (words: string, draft?: RewindPointDraftRestore) => void;
 }
 
 export interface RewindPointCut {
@@ -104,6 +119,9 @@ export class RewindPointModel {
   private readonly hub: RewindPointHub;
   private chosenMark: string = '';
   private checkedKey: string = '';
+  private checkedPoint: string | null = null;
+  private checkedAttempt: number = -1;
+  private retryStopKey: string = '';
   private history: string = '';
   private heldMark: string = '';
   private items: TranscriptItem[] = [];
@@ -118,15 +136,57 @@ export class RewindPointModel {
     this.chosenMark = this.currentMark();
   }
 
+  private clearCheckedPreview(): void {
+    this.preview = undefined;
+    this.cut = undefined;
+    this.checkedKey = '';
+    this.checkedPoint = null;
+    this.checkedAttempt = -1;
+    this.retryStopKey = '';
+    this.history = '';
+  }
+
+  private resetPagination(): void {
+    this.items = [];
+    this.rows = [];
+    this.beforeSeq = undefined;
+    this.listHistory = '';
+    this.more = true;
+    this.loading = false;
+  }
+
+  private listHistoryMatches(chatHistory: string): boolean {
+    if (this.items.length === 0) return false;
+    if (chatHistory.length === 0) return true;
+    return this.listHistory.length > 0 && this.listHistory === chatHistory;
+  }
+
+  private checkedMatchesCurrent(key: string): boolean {
+    return (
+      this.preview !== undefined &&
+      this.point !== null &&
+      this.checkedPoint === this.point &&
+      this.checkedAttempt === this.attempt &&
+      (this.preview.targetItemId === this.point || this.preview.moved === true) &&
+      key.length > 0 &&
+      this.checkedKey === key
+    );
+  }
+
   currentMark(): string {
+    const version: number = this.markVersion;
     if (this.running || this.done) return this.heldMark;
     const chat = this.hub.chat();
-    return buildRewindPointMark(chat.history, chat.running, chat.queuedCount, chat.items);
+    return version >= 0 ? buildRewindPointMark(chat.history, chat.running, chat.queuedCount, chat.items) : '';
   }
 
   /** Called when the host chat snapshot changes so stale previews automatically re-check. */
   noteChatChanged(): void {
     this.markVersion++;
+    const liveHistory = this.hub.chat().history;
+    if (this.listHistory.length > 0 && liveHistory.length > 0 && liveHistory !== this.listHistory) {
+      this.resetPagination();
+    }
   }
 
   get checkKey(): string {
@@ -136,7 +196,13 @@ export class RewindPointModel {
 
   get ready(): boolean {
     const key = this.checkKey;
-    return this.preview !== undefined && key.length > 0 && this.checkedKey === key;
+    return (
+      this.checkedMatchesCurrent(key) &&
+      this.failure.length === 0 &&
+      this.checkError.length === 0 &&
+      !this.running &&
+      !this.done
+    );
   }
 
   get changed(): boolean {
@@ -154,9 +220,11 @@ export class RewindPointModel {
   }
 
   get canRetryStop(): boolean {
+    const key = this.checkKey;
     return (
       this.failureKey === 'not_stopped' &&
-      this.preview !== undefined &&
+      this.checkedMatchesCurrent(key) &&
+      this.retryStopKey === key &&
       !this.changed &&
       !this.running &&
       !this.done
@@ -168,60 +236,70 @@ export class RewindPointModel {
   }
 
   choose(id: string | null): void {
+    if (this.running || this.done) return;
     this.failure = '';
     this.failureKey = '';
     this.checkError = '';
+    this.clearCheckedPreview();
     this.attempt++;
     this.point = id;
     this.chosenMark = this.currentMark();
   }
 
   checkAgain(): void {
+    if (this.running || this.done) return;
     this.failure = '';
     this.failureKey = '';
     this.checkError = '';
+    this.clearCheckedPreview();
     this.attempt++;
   }
 
   async runCheck(): Promise<void> {
     const target = this.point;
+    const attempt = this.attempt;
     const key = this.checkKey;
     if (target === null || key.length === 0 || this.running || this.done || this.checkedKey === key) return;
     const seq = ++this.checkSeq;
     const chat = this.hub.chat();
     const res = await this.hub.preview(target);
-    if (seq !== this.checkSeq || this.running || this.done || key !== this.checkKey) return;
-    if (!res.preview) {
-      this.preview = undefined;
-      this.cut = undefined;
+    if (seq !== this.checkSeq || this.running || this.done || this.point !== target || this.attempt !== attempt || key !== this.checkKey) return;
+    if (!res.preview || (res.preview.targetItemId !== target && res.preview.moved !== true)) {
+      this.clearCheckedPreview();
       this.failureKey = res.failureKey ?? 'failed';
       this.checkError = res.errorKey ?? 'session_revision_failed';
       this.checkedKey = key;
       return;
     }
     const nextCut = await this.resolveCut(res.preview, chat);
-    if (seq !== this.checkSeq || this.running || this.done || key !== this.checkKey) return;
+    if (seq !== this.checkSeq || this.running || this.done || this.point !== target || this.attempt !== attempt || key !== this.checkKey) return;
     this.preview = res.preview;
     this.cut = nextCut;
     this.checkError = '';
+    this.failure = '';
     this.failureKey = '';
+    this.retryStopKey = '';
     this.history = chat.history;
+    this.checkedPoint = target;
+    this.checkedAttempt = attempt;
     this.checkedKey = key;
   }
 
   private async resolveCut(answer: RewindPointPreview, chat: RewindPointChatSnapshot): Promise<RewindPointCut | undefined> {
     const id = answer.targetItemId;
+    const cacheUsable = this.listHistoryMatches(chat.history);
     let found: TranscriptItem | undefined = undefined;
-    for (let i = 0; i < this.items.length; i++) {
-      if (this.items[i].id === id) {
-        found = this.items[i];
+    // Always prefer live transcript items over cached turn-picker pages.
+    for (let i = 0; i < chat.items.length; i++) {
+      if (chat.items[i].id === id) {
+        found = chat.items[i];
         break;
       }
     }
-    if (!found) {
-      for (let i = 0; i < chat.items.length; i++) {
-        if (chat.items[i].id === id) {
-          found = chat.items[i];
+    if (!found && cacheUsable) {
+      for (let i = 0; i < this.items.length; i++) {
+        if (this.items[i].id === id) {
+          found = this.items[i];
           break;
         }
       }
@@ -230,7 +308,23 @@ export class RewindPointModel {
       found = await this.hub.item(id);
     }
     if (!found) return undefined;
-    const turnSource = this.items.length > 0 ? this.items : chat.items;
+    let turnSource: readonly TranscriptItem[] = chat.items;
+    if (cacheUsable) {
+      const liveById = new Map<string, TranscriptItem>();
+      for (let i = 0; i < chat.items.length; i++) liveById.set(chat.items[i].id, chat.items[i]);
+      const merged: TranscriptItem[] = [];
+      const seen = new Set<string>();
+      for (let i = 0; i < this.items.length; i++) {
+        const entry = this.items[i];
+        const live = liveById.get(entry.id);
+        merged.push(live ?? entry);
+        seen.add(entry.id);
+      }
+      for (let i = 0; i < chat.items.length; i++) {
+        if (!seen.has(chat.items[i].id)) merged.push(chat.items[i]);
+      }
+      turnSource = merged;
+    }
     const turn =
       containingRewindTurn(id, found.seq, listRewindTurns(turnSource)) ??
       containingRewindTurn(id, undefined, listRewindTurns([found]));
@@ -255,14 +349,21 @@ export class RewindPointModel {
   }
 
   async confirm(): Promise<boolean> {
-    if ((!this.ready && !this.canRetryStop) || this.running || this.done) return false;
+    const key = this.checkKey;
+    if ((!this.ready && !this.canRetryStop) || !this.checkedMatchesCurrent(key) || this.running || this.done) return false;
     const preview = this.preview;
     const requestedPoint = this.point;
     if (!preview || requestedPoint === null) return false;
 
     const chat = this.hub.chat();
     const requestedLine = rewindTurnLine(requestedPoint);
-    const combined: TranscriptItem[] = this.items.concat(chat.items.slice());
+    const liveIds = new Set<string>(chat.items.map((entry: TranscriptItem): string => entry.id));
+    const combined: TranscriptItem[] = chat.items.slice();
+    if (this.listHistoryMatches(chat.history)) {
+      for (let i = 0; i < this.items.length; i++) {
+        if (!liveIds.has(this.items[i].id)) combined.push(this.items[i]);
+      }
+    }
     let restores = false;
     if (preview.moved !== true) {
       for (let i = 0; i < combined.length; i++) {
@@ -275,27 +376,50 @@ export class RewindPointModel {
       }
     }
 
-    const shouldStop = this.stops || this.failureKey === 'not_stopped';
+    const shouldStop = this.stops || this.canRetryStop;
+    const expectedHistory = this.history.length > 0 ? this.history : undefined;
+    const expectedBoundary = preview.boundary;
     this.heldMark = this.currentMark();
     this.running = true;
     this.failure = '';
     this.failureKey = '';
+    this.retryStopKey = '';
     try {
       const opts: RewindAnyPointOptions = {
         stop: shouldStop ? true : undefined,
-        expectedHistory: this.history.length > 0 ? this.history : undefined,
-        expectedBoundary: preview.boundary,
+        expectedHistory,
+        expectedBoundary,
       };
       const result = await this.hub.rewind(preview.targetItemId, opts);
       if (!result.done) {
-        this.failureKey = result.failureKey ?? 'failed';
+        const fk: RewindPointFailureKey = result.failureKey || 'failed';
+        if (fk === 'not_stopped') {
+          this.retryStopKey = key;
+        } else {
+          // Non-retryable execution failures (including rewind_mismatch) invalidate the checked preview.
+          this.clearCheckedPreview();
+        }
+        this.failureKey = fk;
         this.failure = result.errorKey ?? 'session_revision_failed';
         Haptics.error();
         return false;
       }
       const words = readPromptDisplayWords(result.prompt ?? '');
-      if (restores && words.length > 0) {
-        this.hub.compose(words);
+      const inputCleared = result.inputCleared !== false;
+      const draftUnchanged = result.draftUnchanged !== false;
+      if (restores && words.length > 0 && inputCleared && draftUnchanged) {
+        const draftRestore: RewindPointDraftRestore | undefined =
+          result.capturedDraft !== undefined && result.capturedDraftRevision !== undefined
+            ? {
+                inputCleared,
+                prompt: words,
+                capturedDraft: result.capturedDraft,
+                capturedDraftRevision: result.capturedDraftRevision,
+                draftUnchanged,
+                canFillDraft: result.canFillDraft === true,
+              }
+            : undefined;
+        this.hub.compose(words, draftRestore);
       }
       this.done = true;
       return true;
@@ -314,19 +438,39 @@ export class RewindPointModel {
   }
 
   private async read(older: boolean): Promise<void> {
+    const expectedHistory = this.listHistory;
+    const liveBefore = this.hub.chat().history;
     this.reads++;
     const mine = this.reads;
     this.loading = true;
     this.listError = '';
     const page = await this.hub.page(older ? this.beforeSeq : undefined);
     if (mine !== this.reads) return;
+    const liveNow = this.hub.chat().history;
     if (!page) {
       this.loading = false;
       this.listError = this.hub.pageError() || 'session_revision_failed';
       return;
     }
+    // Discard any page whose transcript history disagrees with the live conversation.
+    if (liveNow.length > 0 && page.history.length > 0 && page.history !== liveNow) {
+      if (this.listHistory.length > 0 && this.listHistory !== liveNow) {
+        this.resetPagination();
+      } else {
+        this.loading = false;
+      }
+      return;
+    }
     const firstSeq = page.items.length > 0 ? page.items[0].seq : undefined;
     if (older) {
+      const historyChanged =
+        (expectedHistory.length > 0 && page.history !== expectedHistory) ||
+        (this.listHistory.length > 0 && page.history !== this.listHistory) ||
+        (liveBefore.length > 0 && liveNow.length > 0 && liveBefore !== liveNow);
+      if (historyChanged) {
+        this.resetPagination();
+        return;
+      }
       const known = new Set<string>(this.items.map((entry: TranscriptItem): string => entry.id));
       const limit = this.beforeSeq !== undefined ? this.beforeSeq : Number.MAX_SAFE_INTEGER;
       const moved = firstSeq !== undefined && firstSeq < limit;
@@ -339,7 +483,11 @@ export class RewindPointModel {
       this.more = page.hasMore && moved;
     } else {
       const lastSeq = this.items.length > 0 ? this.items[this.items.length - 1].seq : -1;
-      const meets = firstSeq !== undefined && page.history === this.listHistory && lastSeq >= firstSeq;
+      const meets =
+        firstSeq !== undefined &&
+        this.listHistory.length > 0 &&
+        page.history === this.listHistory &&
+        lastSeq >= firstSeq;
       if (meets && firstSeq !== undefined) {
         const prefix = this.items.filter((entry: TranscriptItem): boolean => entry.seq < firstSeq);
         this.items = prefix.concat(page.items.slice());
@@ -405,6 +553,7 @@ export interface ConversationRewindPointHost {
   readonly model: ClientModel;
   readonly revisions: SessionRevision;
   readonly snapshot: () => RewindPointChatSnapshot;
+  readonly visibilityRevision?: () => number;
   readonly onCacheError: () => void;
   readonly onReloadOriginal: (isOriginalOwner: () => boolean) => void;
 }
@@ -413,24 +562,43 @@ export interface ConversationRewindPointHost {
 export function createConversationRewindPointHub(host: ConversationRewindPointHost): RewindPointHub {
   const owner = host.model;
   const row = owner.selected;
+  const rowKey = row.key();
   const machine = row.machine;
   const session = row.session || row.id;
   const generation = owner.connectionGeneration();
   const scope = owner.scope();
   const target = owner.target();
-  const stillOriginal = (): boolean =>
-    owner.owns(generation, scope) && owner.target() === target && owner.connected;
+  const revisionsEpoch = host.revisions.currentEpoch();
+  const initialVisibility = host.visibilityRevision ? host.visibilityRevision() : -1;
+  let ownerLost = false;
+  const stillOriginal = (): boolean => {
+    if (ownerLost) return false;
+    const ok =
+      owner.owns(generation, scope) &&
+      owner.connectionGeneration() === generation &&
+      owner.target() === target &&
+      owner.selected.key() === rowKey &&
+      owner.connected &&
+      host.revisions.isCurrent() &&
+      host.revisions.currentEpoch() === revisionsEpoch &&
+      (host.visibilityRevision === undefined || host.visibilityRevision() === initialVisibility);
+    if (!ok) ownerLost = true;
+    return ok;
+  };
   const emptyChat = (): RewindPointChatSnapshot => ({ history: '', running: false, queuedCount: 0, items: [] });
 
   return {
     chat: (): RewindPointChatSnapshot => (stillOriginal() ? host.snapshot() : emptyChat()),
     evaluate: (itemId: string, item?: TranscriptItem): RewindPointEligibility =>
-      host.revisions.rewindPointEligibility(itemId, item),
+      stillOriginal()
+        ? host.revisions.rewindPointEligibility(itemId, item)
+        : { canRewind: false, needsStop: false, blockReason: 'unsupported', alternative: null, restoresText: false },
     page: async (beforeSeq: number | undefined): Promise<RewindPointPageResult | undefined> => {
       if (!stillOriginal()) return undefined;
-      return await host.revisions.loadTurnPickerPage(beforeSeq);
+      const result = await host.revisions.loadTurnPickerPage(beforeSeq);
+      return stillOriginal() ? result : undefined;
     },
-    pageError: (): string => host.revisions.rewindPointError || 'session_revision_failed',
+    pageError: (): string => (stillOriginal() ? host.revisions.rewindPointError || 'session_revision_failed' : 'request_updated'),
     item: async (itemId: string): Promise<TranscriptItem | undefined> => {
       if (!stillOriginal() || !machine || !session || !itemId) return undefined;
       try {
@@ -446,6 +614,7 @@ export function createConversationRewindPointHub(host: ConversationRewindPointHo
     preview: async (targetItemId: string): Promise<RewindPointPreviewResult> => {
       if (!stillOriginal()) return { errorKey: 'request_updated', failureKey: 'failed' };
       const preview = await host.revisions.previewRewindPoint(targetItemId);
+      if (!stillOriginal()) return { errorKey: 'request_updated', failureKey: 'failed' };
       if (!preview) {
         return {
           errorKey: host.revisions.rewindPointError || 'session_revision_failed',
@@ -457,6 +626,7 @@ export function createConversationRewindPointHub(host: ConversationRewindPointHo
     rewind: async (targetItemId: string, opts: RewindAnyPointOptions): Promise<RewindPointExecuteResult> => {
       if (!stillOriginal()) return { done: false, errorKey: 'request_updated', failureKey: 'failed' };
       const outcome = await host.revisions.rewindToPoint(targetItemId, opts);
+      if (!stillOriginal()) return { done: false, errorKey: 'request_updated', failureKey: 'failed' };
       if (outcome.state !== 'done') {
         return {
           done: false,
@@ -465,10 +635,37 @@ export function createConversationRewindPointHub(host: ConversationRewindPointHo
         };
       }
       host.onReloadOriginal(stillOriginal);
-      return { done: true, prompt: outcome.prompt };
+      return {
+        done: true,
+        prompt: outcome.prompt,
+        inputCleared: outcome.inputCleared,
+        capturedDraft: outcome.capturedDraft,
+        capturedDraftRevision: outcome.capturedDraftRevision,
+        draftUnchanged: outcome.draftUnchanged,
+        canFillDraft: outcome.canFillDraft,
+      };
     },
-    compose: (words: string): void => {
+    compose: (words: string, draft?: RewindPointDraftRestore): void => {
       if (!stillOriginal() || !words.trim()) return;
+      if (draft) {
+        if (!draft.inputCleared || !draft.draftUnchanged || !sessionRevisionDraftStillCaptured(draft, owner)) return;
+        if (draft.canFillDraft) {
+          void restoreAcknowledgedSessionDraft(owner, draft, stillOriginal, host.onCacheError);
+          return;
+        }
+        host.uiContext.showAlertDialog({
+          title: tr('restore_draft'),
+          message: tr('replace_draft'),
+          primaryButton: { value: tr('cancel'), action: (): void => {} },
+          secondaryButton: {
+            value: tr('confirm'),
+            action: (): void => {
+              void restoreAcknowledgedSessionDraft(owner, draft, stillOriginal, host.onCacheError);
+            }
+          }
+        });
+        return;
+      }
       if (owner.draft.trim().length === 0 || owner.draft === words) {
         owner.updateDraft(words);
         owner.persistDraft().catch((): void => {

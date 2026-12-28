@@ -383,6 +383,10 @@ export class SessionRevision {
     return this.currentOwner(this.epoch);
   }
 
+  currentEpoch(): number {
+    return this.epoch;
+  }
+
   history(): string {
     return this.currentHistory;
   }
@@ -514,8 +518,6 @@ export class SessionRevision {
   async previewRewindPoint(targetItemId: string): Promise<RewindPointPreview | undefined> {
     const epoch = this.epoch;
     if (!this.currentOwner(epoch)) {
-      this.rewindPointError = 'request_updated';
-      this.rewindPointFailureKey = 'failed';
       return undefined;
     }
     const model = this.model, row = model?.selected, repo = this.repository;
@@ -569,6 +571,21 @@ export class SessionRevision {
   ): Promise<RewindPointOutcome> {
     const outcome = new RewindPointOutcome();
     const epoch = this.epoch;
+    if (!this.currentOwner(epoch)) {
+      outcome.state = 'failed';
+      outcome.error = 'request_updated';
+      outcome.failureKey = '';
+      return outcome;
+    }
+    const model = this.model, row = this.row, repo = this.repository;
+    if (this.rewindInFlight || this.rewindState === 'pending' || this.rewindState === 'unknown' ||
+      (model && model.operationBlocked(this.path(REWIND_PATH)))) {
+      // Preserve any unresolved pending/unknown/rewinding latch without overwriting rewindState with failed.
+      outcome.state = this.rewindState === 'unknown' ? 'unknown' : 'pending';
+      outcome.error = 'pending_action';
+      outcome.failureKey = '';
+      return outcome;
+    }
     if (!targetItemId) {
       outcome.error = 'session_revision_target_invalid';
       outcome.failureKey = 'failed';
@@ -577,6 +594,12 @@ export class SessionRevision {
     }
     const existingItem = this.items.find((candidate: TranscriptItem) => candidate.id === targetItemId);
     const gate = this.rewindAnyPointSessionGate(true, existingItem);
+    if (gate === 'pending_action') {
+      outcome.state = this.rewindState === 'unknown' ? 'unknown' : 'pending';
+      outcome.error = 'pending_action';
+      outcome.failureKey = '';
+      return outcome;
+    }
     if (gate !== '') {
       outcome.error = gate;
       if (gate === 'session_revision_before_compact') outcome.failureKey = 'before_compact';
@@ -585,7 +608,6 @@ export class SessionRevision {
       this.setRewindPointState(epoch, 'failed', gate, outcome.failureKey);
       return outcome;
     }
-    const model = this.model, row = this.row, repo = this.repository;
     if (!model || !row || !repo) {
       outcome.error = 'offline';
       this.setRewindPointState(epoch, 'failed', outcome.error, '');
@@ -621,6 +643,16 @@ export class SessionRevision {
         undefined,
         REWIND_EXECUTE_TIMEOUT_MS,
       );
+      if (!this.currentOwner(epoch) || this.model !== model || this.row?.key() !== row.key() || this.repository !== repo) {
+        outcome.state = 'failed';
+        outcome.error = 'request_updated';
+        outcome.failureKey = '';
+        outcome.prompt = '';
+        outcome.inputCleared = false;
+        outcome.draftUnchanged = false;
+        outcome.canFillDraft = false;
+        return outcome;
+      }
       outcome.prompt = Wire.text(result, 'prompt');
       outcome.restore = Wire.text(result, 'restore', 'conversation');
       outcome.inputCleared = Wire.bool(result, 'input_cleared');
@@ -630,7 +662,6 @@ export class SessionRevision {
       outcome.history = Wire.text(result, 'history');
       outcome.state = 'done';
       outcome.draftUnchanged =
-        this.currentOwner(epoch) &&
         model.draft === outcome.capturedDraft &&
         model.draftRevision === outcome.capturedDraftRevision;
       outcome.canFillDraft = outcome.inputCleared && outcome.capturedDraft.trim().length === 0 && outcome.draftUnchanged;
@@ -675,7 +706,6 @@ export class SessionRevision {
   async loadTurnPickerPage(beforeSeq?: number): Promise<TurnPickerPage | undefined> {
     const epoch = this.epoch;
     if (!this.currentOwner(epoch)) {
-      this.rewindPointError = 'request_updated';
       return undefined;
     }
     const model = this.model, row = model?.selected, repo = this.repository;
@@ -1494,7 +1524,8 @@ export class SessionRevision {
   }
 
   private setRewindPointState(epoch: number, state: string, error: string, failureKey: RewindPointFailureKey | ''): void {
-    if (this.epoch !== epoch) return;
+    if (!this.currentOwner(epoch)) return;
+    if ((this.rewindState === 'pending' || this.rewindState === 'unknown') && state === 'failed') return;
     this.rewindState = state;
     this.rewindError = error;
     this.rewindPointError = error;

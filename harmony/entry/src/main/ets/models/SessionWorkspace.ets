@@ -1373,6 +1373,14 @@ export class SessionWorkspace {
     }
   }
 
+  private matchesSelectedFile(path: string, trimmedPath: string, resolvedPath: string): boolean {
+    return !!trimmedPath && !!this.selectedFile && (
+      path === this.selectedFile ||
+      trimmedPath === this.selectedFile ||
+      resolvedPath === this.selectedFile
+    );
+  }
+
   async saveMachineFileContent(
     path: string,
     text: string,
@@ -1388,9 +1396,8 @@ export class SessionWorkspace {
     const resolved: ResolvedMachineFilePath = trimmedPath
       ? (root ? { path: trimmedPath, root: root.trim() } : resolveMachineFilePath(path, this.cwd))
       : { path: '', root: '' };
-    const isSelected = !!trimmedPath && (path === this.selectedFile || trimmedPath === this.selectedFile ||
-      (!!this.selectedFile && resolved.path === this.selectedFile));
-    if (!this.canWriteTextFiles() || !trimmedPath || (isSelected && !this.fileEditEligibility().editable)) {
+    const selectedBefore = this.matchesSelectedFile(path, trimmedPath, resolved.path);
+    if (!this.canWriteTextFiles() || !trimmedPath || (selectedBefore && !this.fileEditEligibility().editable)) {
       return {
         ok: false, status: 0, sensitiveConfirmationRequired: false, sensitiveReason: '',
         revision: '', mtime: '', sha256: '', error: 'write_unavailable'
@@ -1402,7 +1409,7 @@ export class SessionWorkspace {
         revision: '', mtime: '', sha256: '', error: 'invalid_request'
       };
     }
-    const rev = this.revision, target = this.ownerTarget, generation = this.ownerGeneration;
+    const rev = this.revision, readEpoch = this.fileReadEpoch, target = this.ownerTarget, generation = this.ownerGeneration;
     const url = this.requestPath('/files/content');
     const wireText = restoreEditText(text, { body: text, crlf: lineEnding === 'crlf', bom: hasBom });
     const body = Wire.payload(
@@ -1427,7 +1434,7 @@ export class SessionWorkspace {
       const nextSize = Wire.number(res, 'size', wireText.length);
       this.fileWriteState = 'acknowledged';
       this.fileWriteError = '';
-      if (isSelected) {
+      if (this.revision === rev && this.fileReadEpoch === readEpoch && this.matchesSelectedFile(path, trimmedPath, resolved.path)) {
         this.selectedFileText = wireText;
         this.selectedFileIsText = true;
         this.selectedFileSize = nextSize;
