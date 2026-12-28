@@ -29,7 +29,7 @@ import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
@@ -57,7 +57,6 @@ import {
   strictClosedManagerIds,
   TASK_CARDS_WAITING,
   taskDetailEnrichmentNeeded,
-  taskDetailToTodoRow,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
   withLinkedAgents,
@@ -69,12 +68,8 @@ import {
   PERSONAL_TODOS_MODULE_FEATURE,
   TASK_WORKSPACE_MODULE_FEATURE,
 } from "./todo-domain-wire";
-import { apiTaskTwin, isPreHandlerRouteAbsent, taskOwnerHeaders } from "./task-twin";
-import type { TaskDetailsResponse } from "../features/tasks/types";
+import { isPreHandlerRouteAbsent } from "./task-twin";
 import {
-  domainDetailGeneration,
-  domainDetailGenerationCurrent,
-  domainDetailOwnerCache,
   invalidateDomainDetailCache,
   resetDomainDetailCache,
 } from "./domain-detail-cache";
@@ -573,12 +568,18 @@ function followConversations(upsert: Session[]) {
   });
 }
 
-/** The runtime identities of the open tasks' agents. */
-function openTaskAgents(): Set<string> {
-  const out = new Set<string>();
+/** The runtime identities of the open tasks' active agents, mapped to their latest `linked_at`. */
+function openTaskAgents(): Map<string, string> {
+  const out = new Map<string, string>();
   for (const todo of state.todos) {
     if (todo.done_at) continue;
-    for (const a of todo.agents ?? []) if (!a.released_at) out.add(runtimeIdentity({ machine_id: a.machine_id, session_id: a.session_id } as Session));
+    for (const a of todo.agents ?? []) {
+      if (a.released_at || a.dismissed_at || a.start_error || !a.machine_id || !a.session_id) continue;
+      const id = runtimeIdentity({ machine_id: a.machine_id, session_id: a.session_id } as Session);
+      const linkedAt = a.linked_at ?? "";
+      const prev = out.get(id);
+      if (prev === undefined || linkedAt > prev) out.set(id, linkedAt);
+    }
   }
   return out;
 }
@@ -587,13 +588,17 @@ function openTaskAgents(): Set<string> {
 function keepTaskRows(upsert: Session[], remove: string[] = []) {
   const agents = openTaskAgents();
   let rows = state.taskRows;
+  let missesChanged = false;
   const change = () => { if (rows === state.taskRows) rows = { ...rows }; };
   for (const row of upsert) {
     const id = runtimeIdentity(row);
+    if (taskRowMisses.delete(id)) missesChanged = true;
     if (agents.has(id) && rows[id] !== row) { change(); rows[id] = row; }
   }
   for (const id of remove) if (id in rows) { change(); delete rows[id]; }
   for (const id of Object.keys(rows)) if (!agents.has(id)) { change(); delete rows[id]; }
+  for (const id of taskRowMisses.keys()) if (!agents.has(id)) { taskRowMisses.delete(id); missesChanged = true; }
+  if (missesChanged) scheduleTaskLookupRetry();
   if (rows !== state.taskRows) set({ taskRows: rows });
 }
 
@@ -642,36 +647,98 @@ export function taskSessionLookup(s: Pick<State, "sessions" | "sessionSummaries"
   };
 }
 
-const taskRowsAsked = new Set<string>();
+type TaskRowMiss = [tries: number, nextAt: number, linkedAt: string];
+const taskRowsInFlight = new Set<string>();
+const taskRowMisses = new Map<string, TaskRowMiss>();
 const TASK_LOOKUPS_AT_ONCE = 4;
+const TASK_LOOKUP_BACKOFF_MS = [2_000, 5_000, 15_000, 60_000] as const;
+let taskLookupGeneration = 0;
+let taskLookupTimer: ReturnType<typeof setTimeout> | undefined;
+
+function resetTaskLookupState() {
+  taskLookupGeneration++;
+  taskRowsInFlight.clear();
+  taskRowMisses.clear();
+  scheduleTaskLookupRetry();
+}
+
+function scheduleTaskLookupRetry() {
+  clearTimeout(taskLookupTimer);
+  taskLookupTimer = undefined;
+  let earliest = Infinity;
+  for (const [tries, nextAt] of taskRowMisses.values()) if (tries < 4 && nextAt < earliest) earliest = nextAt;
+  if (!Number.isFinite(earliest)) return;
+  const gen = taskLookupGeneration;
+  taskLookupTimer = setTimeout(() => {
+    taskLookupTimer = undefined;
+    if (gen === taskLookupGeneration) void lookUpTaskAgents();
+  }, Math.max(0, earliest - Date.now()));
+}
+
 /** An open task's agent that no list row or chat detail has (outside the Agents window and quiet since it loaded):
- *  exact lookups (`sessions_lookup`), bounded in concurrency and applied as a single batch, then list deltas keep them (#3274). */
+ *  exact lookups (`sessions_lookup`), bounded in concurrency and applied as a single batch, then list deltas keep them (#3274).
+ *  Empty/failed lookups back off exponentially (max 4 tries) and wake on WS upsert, machine online, non-resumed hello, or re-link. */
 async function lookUpTaskAgents() {
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE)) return;
+  const agents = openTaskAgents();
   const listed = new Set([...state.sessionSummaries, ...state.agentSummaries].map(runtimeIdentity));
-  const missing = [...openTaskAgents()].filter((id) => !taskRowsAsked.has(id) && !listed.has(id) && !(id in state.taskRows)
-    && !(state.sessions[JSON.parse(id)[0]] ?? []).some((s) => runtimeIdentity(s) === id)).slice(0, 20);
-  if (!missing.length) return;
-  for (const id of missing) taskRowsAsked.add(id);
+  for (const id of taskRowMisses.keys()) if (!agents.has(id)) taskRowMisses.delete(id);
+  const now = Date.now();
+  const missing: Array<[string, string]> = [];
+  for (const [id, linkedAt] of agents) {
+    const [mid] = JSON.parse(id) as [string, string];
+    if (listed.has(id) || id in state.taskRows || (state.sessions[mid] ?? []).some((s) => runtimeIdentity(s) === id)) {
+      taskRowMisses.delete(id);
+      continue;
+    }
+    if (taskRowsInFlight.has(id)) continue;
+    const miss = taskRowMisses.get(id);
+    if (miss && miss[2] === linkedAt) {
+      if (miss[0] >= 4 || now < miss[1]) continue;
+    } else if (miss) {
+      taskRowMisses.delete(id);
+    }
+    missing.push([id, linkedAt]);
+    if (missing.length >= 20) break;
+  }
+  if (!missing.length) {
+    scheduleTaskLookupRetry();
+    return;
+  }
+  const gen = taskLookupGeneration;
+  for (const [id] of missing) taskRowsInFlight.add(id);
   const found: Session[] = [];
   let cursor = 0;
+  const recordMiss = (id: string, linkedAt: string) => {
+    if (gen !== taskLookupGeneration || id in state.taskRows) return;
+    const prev = taskRowMisses.get(id);
+    const tries = (prev && prev[2] === linkedAt ? prev[0] : 0) + 1;
+    taskRowMisses.set(id, [tries, Date.now() + TASK_LOOKUP_BACKOFF_MS[Math.min(tries - 1, 3)], linkedAt]);
+  };
   const worker = async () => {
     while (cursor < missing.length) {
-      const id = missing[cursor++];
+      const [id, linkedAt] = missing[cursor++];
       const [mid, sid] = JSON.parse(id) as [string, string];
       const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
       try {
         const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
         const row = page?.sessions?.[0];
-        if (row && runtimeIdentity(row) === id) found.push(row);
-        else taskRowsAsked.delete(id); // newly started or temporarily unlisted: retry on next todos or reconnect
+        if (row && runtimeIdentity(row) === id) {
+          if (gen === taskLookupGeneration) { taskRowMisses.delete(id); found.push(row); }
+        } else {
+          recordMiss(id, linkedAt);
+        }
       } catch {
-        taskRowsAsked.delete(id); // asked again with the next todos or connection
+        recordMiss(id, linkedAt);
+      } finally {
+        if (gen === taskLookupGeneration) taskRowsInFlight.delete(id);
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(TASK_LOOKUPS_AT_ONCE, missing.length) }, worker));
+  if (gen !== taskLookupGeneration) return;
   if (found.length) keepTaskRows(found);
+  scheduleTaskLookupRetry();
 }
 
 /** The exact lookups of pending cards' sessions (#8584): the row the hub returned (none: it has no such session) and
@@ -1695,9 +1762,11 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       setRuntimePageCounts(state.features.includes(SESSIONS_PAGE_COUNTS_FEATURE));
       setPersonalPageCounts(state.features.includes(AGENTS_PAGE_COUNTS_FEATURE));
       setAgentListMode(state.features.includes(SESSIONS_LIST_FEATURE));
-      taskRowsAsked.clear();
+      if (!isResumed(msg)) {
+        resetTaskLookupState();
+        void lookUpTaskAgents();
+      }
       forgetCardRows(true); // asked again on this connection; the answers stand until then
-      void lookUpTaskAgents();
       // subscriptions are per connection: chats resubscribe from what they have either way
       sessionListeners.forEach((ls) => ls.forEach((l) => l.reconnected?.()));
       // a seen sent over the socket that went may be lost with it
@@ -1761,10 +1830,19 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       break;
     case "pong": // an app_ping answer: arriving at all is the point (lastMessage)
       break;
-    case "machines":
+    case "machines": {
       machinesRev++;
-      set({ machines: receivedMachines((msg.machines as Machine[] | null) ?? null) });
+      const prevOnline = new Set(state.machines.filter((m) => m.online).map((m) => m.id));
+      const next = receivedMachines((msg.machines as Machine[] | null) ?? null);
+      set({ machines: next });
+      if (taskRowMisses.size) {
+        const online = new Set(next.filter((m) => m.online && !prevOnline.has(m.id)).map((m) => m.id));
+        let woke = false;
+        if (online.size) for (const id of taskRowMisses.keys()) if (online.has((JSON.parse(id) as [string])[0])) { taskRowMisses.delete(id); woke = true; }
+        if (woke) void lookUpTaskAgents();
+      }
       break;
+    }
     case "counts": {
       if (typeof msg.manager !== "string" || !msg.manager) break;
       const hub = currentCountsHub();
@@ -2582,21 +2660,9 @@ interface DomainPersonalPage {
  * remaining rows keep the conservative fallback projection instead of fanning out an unbounded N+1.
  */
 const DOMAIN_DETAIL_ENRICH_MAX = 30;
-/** Detail reads out at once, matching the cold lookup batch's concurrency. */
-const DOMAIN_DETAIL_ENRICH_CONCURRENCY = 4;
-/** A detail is reused across backbone refreshes while the summary row is unchanged and this long is fresh. */
-const DOMAIN_DETAIL_REMEMBER_MS = 60_000;
-/** Total budget for the bounded enrichment batch; rows still pending keep the classification floor this read. */
-const DOMAIN_DETAIL_BUDGET_MS = 8_000;
 
-/**
- * The rich rows of the waiting tasks a narrow summary cannot classify or render: from the cards the list brought, and
- * where a hub sent none (#39368), from a `GET /tasks/{id}` detail for each of the first few. Each
- * read uses the strict canonical-first twin with the same pre-handler N-1 fallback as the cold lookup and the owning
- * manager header. Auth/login fences are captured per read so an answer from a previous credential is discarded.
- * Failures are swallowed per id and never thrown: the caller applies the conservative classification floor, and the
- * next list/push read retries. Returns only the details that arrived; rows absent from the map get the floor.
- */
+/** The rich rows of waiting tasks a narrow summary cannot classify or render: from inline `cards`, or on older hubs
+ *  without `cards` (#39368), via the lazy board-reads chunk's bounded detail enrichment. */
 async function enrichDomainWaitingRows(
   summaries: NonNullable<DomainTasksPage["tasks"]>,
   cards: readonly WaitingCard[],
@@ -2605,65 +2671,8 @@ async function enrichDomainWaitingRows(
   const details = waitingCardRows(summaries, cards);
   const candidates = summaries.filter((s) => taskDetailEnrichmentNeeded(s) && !details.has(s.id)).slice(0, DOMAIN_DETAIL_ENRICH_MAX);
   if (!candidates.length) return details;
-  const cache = domainDetailOwnerCache(owner);
-  const now = Date.now();
-  const pending: NonNullable<DomainTasksPage["tasks"]> = [];
-  for (const summary of candidates) {
-    const kept = cache.get(summary.id);
-    // A clock boundary can change the decision group without a task edit.
-    if (kept && kept.updatedAt === summary.updated_at && kept.todo.freshness === summary.freshness &&
-        kept.todo.freshness_reason === summary.freshness_reason && kept.todo.freshness_checked_at === summary.freshness_checked_at &&
-        now - kept.at < DOMAIN_DETAIL_REMEMBER_MS) {
-      details.set(summary.id, kept.todo);
-    } else {
-      cache.delete(summary.id);
-      pending.push(summary);
-    }
-  }
-  const startedAt = Date.now();
-  const budgetLeft = () => Date.now() - startedAt < DOMAIN_DETAIL_BUDGET_MS;
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < pending.length && budgetLeft()) {
-      const summary = pending[cursor++];
-      const id = summary.id;
-      const current = () => owner === credentialOwner();
-      // Capture the invalidation generation before the request: a decision write landing while this read is in
-      // flight must not let the stale answer repopulate the cache (#38691 P2).
-      const generation = domainDetailGeneration(id);
-      const encodedId = enc(id);
-      const ownerHeaders = taskOwnerHeaders(encodedId, summary.manager);
-      try {
-        const body = await apiTaskTwin<{ todo?: Todo } | TaskDetailsResponse>(
-          `/tasks/${encodedId}`,
-          `/todos/${encodedId}`,
-          // A slow detail must not hold the whole backbone paint: the classification floor keeps the row visible, and
-          // the next read retries. Shorter than the default 45s list timeout.
-          { timeout: 8_000, isAuthContextCurrent: current, ...(ownerHeaders ? { headers: ownerHeaders } : {}) },
-        );
-        if (!current()) return;
-        const todo = "task" in body ? taskDetailToTodoRow(body.task) : body.todo;
-        if (todo && todo.id === id) {
-          details.set(id, todo);
-          // Only cache when no write/change invalidated this id during the read. The returned map may still paint
-          // this read; the next read refetches the post-write detail.
-          if (domainDetailGenerationCurrent(id, generation)) {
-            cache.set(id, { updatedAt: summary.updated_at, at: Date.now(), todo });
-          }
-        }
-      } catch {
-        // A failed/missing detail is not fatal: enrichDomainTaskRows applies the conservative classification floor.
-      }
-    }
-  };
-  const pool = Promise.all(Array.from({ length: Math.min(DOMAIN_DETAIL_ENRICH_CONCURRENCY, pending.length) }, worker));
-  // A total budget keeps a slow/overloaded hub from delaying the whole list paint. The pool keeps settling in the
-  // background and fills the cache for the next read; rows it has not returned use the classification floor now.
-  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
-  const budget = new Promise<void>((resolve) => { budgetTimer = setTimeout(resolve, DOMAIN_DETAIL_BUDGET_MS); });
-  await Promise.race([pool.finally(() => clearTimeout(budgetTimer)), budget]);
-  clearTimeout(budgetTimer);
-  return details;
+  const mod = todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined);
+  return mod ? mod.enrichMissingDomainDetails(candidates, details, owner) : details;
 }
 
 interface ClosedWindow {
@@ -2672,6 +2681,14 @@ interface ClosedWindow {
   cursor: TodoClosedCursor;
   counts: DomainTasksPage["counts"];
 }
+
+type KeptDomainActive = [etag: string, revision: string, tasks: NonNullable<DomainTasksPage["tasks"]>, cards: WaitingCard[], counts: DomainTasksPage["counts"], closeGuard: boolean];
+type KeptClosedEntry = [etag: string, window: ClosedWindow];
+type KeptDomainReads = [owner: string, active: KeptDomainActive | undefined, closed: Map<string, KeptClosedEntry>, board: [etag: string, value: TodoBoardProjection] | undefined];
+let keptDomainReads: KeptDomainReads | null = null;
+let domainCacheEpoch = 0;
+const clearKeptDomainReads = () => { domainCacheEpoch++; keptDomainReads = null; };
+const condHeaders = (etag?: string, base?: Record<string, string>) => etag ? { ...base, "If-None-Match": etag } : base;
 
 // The managers whose closed windows fitted the open list in the last read, and the roster at the time. While that roster
 // stands, the next read asks for them together with the open list instead of after it. null: they did not, or there was
@@ -2686,31 +2703,45 @@ const rosterManagers = () => currentRoster() ? strictClosedManagerIds(currentRos
  * carries). A manager whose read failed is left out: it must not lose the open backbone or the other managers'
  * history, and a cursor already held in state survives the answer merge.
  */
-async function readClosedWindows(managers: readonly string[], dedupe: boolean): Promise<Map<string, ClosedWindow>> {
+async function readClosedWindows(
+  managers: readonly string[],
+  dedupe: boolean,
+  keptClosed?: ReadonlyMap<string, KeptClosedEntry>,
+): Promise<[Map<string, ClosedWindow>, Map<string, KeptClosedEntry>]> {
   const windows = new Map<string, ClosedWindow>();
+  const nextKept = new Map<string, KeptClosedEntry>();
   await Promise.all(managers.map(async (manager) => {
     try {
-      let closeGuard = false;
+      const prior = keptClosed?.get(manager);
+      let closeGuard = false, notMod = false, etag = "";
       const page = await api<DomainTasksPage>("/tasks", {
         // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
         // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
         query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
         dedupe,
-        headers: stampedHeaders(manager),
-        onResponse: (headers) => {
-          closeGuard = headers?.get(TASK_CLOSE_GUARD_HEADER) === "1";
+        headers: condHeaders(prior?.[0], stampedHeaders(manager)),
+        onResponse: (h, status) => {
+          notMod = status === 304;
+          etag = h?.get("ETag") || (notMod ? prior?.[0] ?? "" : "");
+          if (!notMod) closeGuard = h?.get(TASK_CLOSE_GUARD_HEADER) === "1";
         },
       });
-      const tasks = (Array.isArray(page.tasks) ? page.tasks : []).map((summary) => {
-        const row = taskSummaryToTodo(summary);
-        return closeGuard ? { ...row, close_guard_known: true } : row;
-      });
-      windows.set(manager, { manager, tasks, cursor: { next_cursor: page.next_cursor ?? "", has_more: !!page.next_cursor }, counts: page.counts });
+      const win: ClosedWindow = notMod && prior ? prior[1] : {
+        manager,
+        tasks: (Array.isArray(page.tasks) ? page.tasks : []).map((summary) => {
+          const row = taskSummaryToTodo(summary);
+          return closeGuard ? { ...row, close_guard_known: true } : row;
+        }),
+        cursor: { next_cursor: page.next_cursor ?? "", has_more: !!page.next_cursor },
+        counts: page.counts,
+      };
+      windows.set(manager, win);
+      if (etag) nextKept.set(manager, [etag, win]);
     } catch {
       // Left out, as above.
     }
   }));
-  return windows;
+  return [windows, nextKept];
 }
 
 /**
@@ -2723,12 +2754,10 @@ async function readClosedWindows(managers: readonly string[], dedupe: boolean): 
  * (board + metadata included). Any handler-level refusal or transport error is rethrown without a replay.
  */
 async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | null, owner: string): Promise<TodosRead> {
-  let tasksRevision = "";
-  let tasksEtag = "";
-  // The Core `/tasks` validator lives in its own `tr-task-v1` ETag namespace; a legacy `t1-` tag from the merged
-  // `/todos` route must never be sent to it. Push-driven revision checks carry the current tasks revision instead.
-  const tasksHeaders: Record<string, string> = {};
-
+  const cacheEpoch = domainCacheEpoch;
+  const keptDomain = keptDomainReads?.[0] === owner ? keptDomainReads : null;
+  const keptActive = keptDomain?.[1];
+  let tasksRevision = "", tasksEtag = "";
   const activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
   const cards: WaitingCard[] = [];
   let counts: DomainTasksPage["counts"];
@@ -2739,14 +2768,14 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   const roster = currentRoster();
   const solo = !last && dedupe && roster?.managers.length === 1 && roster.managers[0];
   const early = last?.owner === owner && last.roster && last.roster === rosterManagers()
-    ? readClosedWindows(last.managers, dedupe)
+    ? readClosedWindows(last.managers, dedupe, keptDomain?.[2])
     : solo && solo.online && solo.tasks_contracts_v1 && !solo.installing && taskDomainBackboneEnabled(state.features)
-      ? readClosedWindows([solo.id], true) : undefined;
+      ? readClosedWindows([solo.id], true, keptDomain?.[2]) : undefined;
   let cursor: string | undefined;
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
   // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
   // The include opt-in repeats on every cursor page: the cursor binds to the owner_rows projection.
-  let activeCloseGuardHonored = true;
+  let activeCloseGuardHonored = true, activeNotMod = false, activePages = 0;
   for (let page = 0; page < 10; page += 1) {
     let pageBody: DomainTasksPage;
     let pageHonored = false;
@@ -2754,14 +2783,16 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
       pageBody = await api<DomainTasksPage>("/tasks", {
         query: { filter: "active", limit: "200", include: TASK_INCLUDE_OWNER_ROWS, cards: TASK_CARDS_WAITING, ...(cursor ? { cursor } : {}) },
         dedupe: page === 0 ? dedupe : false,
-        headers: tasksHeaders,
-        onResponse: (headers) => {
+        headers: page === 0 ? condHeaders(keptActive?.[0]) : undefined,
+        onResponse: (headers, status) => {
+          if (page === 0) {
+            activeNotMod = status === 304 && !!keptActive;
+            tasksEtag = headers?.get("ETag") || (activeNotMod ? keptActive![0] : "");
+            tasksRevision = headers?.get("X-Persona-Tasks-Revision") || (activeNotMod ? keptActive![1] : "");
+            if (activeNotMod) return;
+          }
           pageHonored = headers?.get(TASK_OWNER_ROWS_HEADER) === "1";
           if (headers?.get(TASK_CLOSE_GUARD_HEADER) !== "1") activeCloseGuardHonored = false;
-          if (page === 0) {
-            tasksEtag = headers?.get("ETag") ?? "";
-            tasksRevision = headers?.get("X-Persona-Tasks-Revision") ?? "";
-          }
         },
       });
     } catch (error) {
@@ -2770,9 +2801,18 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
       if (page === 0) throw error;
       break;
     }
+    if (page === 0 && activeNotMod && keptActive) {
+      activePages = 1;
+      activeTasks.push(...keptActive[2]);
+      cards.push(...keptActive[3]);
+      counts = keptActive[4];
+      activeCloseGuardHonored = keptActive[5];
+      break;
+    }
     // A marker-less 200 is an N-1 peer that ignored include=owner_rows: the strict projection omits standalone
     // concerns and expired asks, so the complete legacy /todos ledger is the authoritative whole list.
     if (!pageHonored) return readTodosLegacy(dedupe, null, owner);
+    activePages += 1;
     if (Array.isArray(pageBody.tasks)) activeTasks.push(...pageBody.tasks);
     if (Array.isArray(pageBody.cards)) cards.push(...pageBody.cards);
     counts = pageBody.counts; // of the whole list, as of the page read last
@@ -2796,11 +2836,14 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
     // along with it and do not are read again, after it: a task that closed in between could be in neither answer.
     const fit = (read: Map<string, ClosedWindow>) => (["open", "closed"] as const).every((of) =>
       managers.reduce((sum, id) => sum + (read.get(id)?.counts?.[of] ?? NaN), 0) === counts?.[of]);
-    let windows = await early;
-    if (!windows || !fit(windows)) windows = await readClosedWindows(managers, dedupe);
+    let closedRead = await early;
+    if (!closedRead || !fit(closedRead[0])) {
+      closedRead = await readClosedWindows(managers, dedupe, closedRead ? undefined : keptDomain?.[2]);
+    }
+    const [windows, nextKept] = closedRead;
     lastClosedWindows = fit(windows) ? { owner, roster: rosterManagers(), managers } : null;
     const read = managers.flatMap((id) => windows.get(id) ?? []);
-    return { closedTasks: read.flatMap((w) => w.tasks), closedCursors: Object.fromEntries(read.map((w) => [w.manager, w.cursor])) };
+    return [read.flatMap((w) => w.tasks), Object.fromEntries(read.map((w) => [w.manager, w.cursor])), nextKept] as const;
   })();
 
   // Personal domain: only when the module is advertised. An absent module degrades to no personal rows.
@@ -2817,16 +2860,25 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
     : Promise.resolve([]);
 
   // Workspace board projection is the exact TodoBoardProjection shape the legacy list carried.
+  const keptBoard = keptDomain?.[3];
+  let boardEtag = "", boardNotMod = false;
   const boardPromise: Promise<TodoBoardProjection | undefined> = moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)
-    ? api<TodoBoardProjection>("/modules/task-workspace/board", { dedupe })
+    ? api<TodoBoardProjection>("/modules/task-workspace/board", {
+        dedupe,
+        headers: condHeaders(keptBoard?.[0]),
+        onResponse: (h, status) => {
+          boardNotMod = status === 304;
+          boardEtag = h?.get("ETag") || (boardNotMod ? keptBoard?.[0] ?? "" : "");
+        },
+      })
+        .then((next) => (boardNotMod && keptBoard ? keptBoard[1] : next))
         .catch((error) => {
           if (isPreHandlerRouteAbsent(error)) return undefined;
           throw error;
         })
     : Promise.resolve(undefined);
 
-  const [details, closedWindow, personalRows, board] = await Promise.all([detailsPromise, closedWindowPromise, personalPromise, boardPromise]);
-  const { closedTasks, closedCursors } = closedWindow;
+  const [details, [closedTasks, closedCursors, nextKeptClosed], personalRows, board] = await Promise.all([detailsPromise, closedWindowPromise, personalPromise, boardPromise]);
   const activeRows = enrichDomainTaskRows(activeTasks, details);
   const coreRows = [
     ...(activeCloseGuardHonored ? activeRows.map((row) => ({ ...row, close_guard_known: true })) : activeRows),
@@ -2842,6 +2894,14 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   // The lazy board-read chunk still powers scoped per-manager board refresh.
   const boardReady = !board
     || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
+  if (cacheEpoch === domainCacheEpoch) {
+    keptDomainReads = [
+      owner,
+      activePages === 1 && !cursor && tasksEtag ? [tasksEtag, tasksRevision, activeTasks, cards, counts, activeCloseGuardHonored] : undefined,
+      nextKeptClosed,
+      boardReady && board && boardEtag ? [boardEtag, board] : undefined,
+    ];
+  }
   return {
     answer,
     owner,
@@ -3331,6 +3391,8 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
+    clearKeptDomainReads();
+    resetTaskLookupState();
   }
   // Push-triggered or explicit invalidating reads may follow writes to projections that do not move `updated_at`
   // (decision_later/decision_review); drop the enriched detail cache so the read refetches them (#38691 P2).
@@ -3352,6 +3414,7 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     if (!asked.fresh()) return false;
     if (reason instanceof ApiError && reason.status === 404) {
       keptTodos = null;
+      clearKeptDomainReads();
       publishTodoCache(emptyTodoRead(false, true));
     } else {
       set({ todosLoaded: true, todosError: errorText(reason) });
@@ -3760,7 +3823,10 @@ onManagerChoice(() => {
 
 // The default's page read before the roster said which manager that is: it is that one's.
 onDefaultManager((was) => {
-  if (was.settled && was.id !== defaultManager()) keptAssistants.delete("");
+  if (was.settled && was.id !== defaultManager()) {
+    keptAssistants.delete("");
+    clearKeptDomainReads();
+  }
   if (!was.settled && drawnPage.page === "") drawnPage = { page: "", manager: defaultManager() };
   const kept = assistantByManager.get("");
   const current = pageOf() === "" ? restoredAssistant?.manager || state.assistant?.manager || kept?.manager : undefined;
@@ -3971,6 +4037,7 @@ export function reset() {
   // a /todos or /assistant answer still on its way belongs to the old login
   todosAsked.forget();
   keptTodos = lastClosedWindows = null; // and its list's validators
+  clearKeptDomainReads();
   resetDomainDetailCache(); // and the waiting-row detail cache of the old login
   clearTodoEnsureTimers();
   todoReadsChanged("reset");
@@ -3998,7 +4065,7 @@ export function reset() {
   resetAgents();
   rowHints.clear();
   mountedAgentRows.clear();
-  taskRowsAsked.clear();
+  resetTaskLookupState();
   listedFull.clear();
   runtimeSessions.reset();
   runtimeAgents.reset();
