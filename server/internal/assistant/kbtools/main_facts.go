@@ -26,6 +26,11 @@ import (
 
 const narrowLocalKBEnv = "PERSONA_MEMORY_NARROW_LOCAL_KB"
 
+// NarrowLocalKBEnabled also opts in to local fallback without a primary reader.
+func NarrowLocalKBEnabled() bool {
+	return memorycontrols.RecallSwitchOn(os.Getenv(narrowLocalKBEnv))
+}
+
 const (
 	semanticUnavailable    = "unavailable"
 	semanticConfirmedEmpty = "confirmed_empty"
@@ -142,7 +147,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 func (c *Component) mainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, search func(context.Context, *kb.Engine, string) []memoryapp.Entry, recent ...func(context.Context) []string) []memoryapp.Entry {
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
-	narrow := memorycontrols.RecallSwitchOn(os.Getenv(narrowLocalKBEnv))
+	narrow := NarrowLocalKBEnabled()
 	personal, _ := ctx.Value(memoryPersonalKey{}).(bool)
 	if !ok || !reader.PrimaryMemoryConfigured() {
 		if !narrow || !personal {

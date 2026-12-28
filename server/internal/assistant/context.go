@@ -781,7 +781,7 @@ func (s *Service) taskConversationContext(ctx context.Context, p ContextParams) 
 func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot string, dedup *memrecall.TurnDedup, direct, foreground bool, injectedOut ...*[]proto.TurnMemoryInjection) string {
 	machine, session := p.MachineID, p.SessionID
 	personal := s.canReadPersonalMemory(ctx, machine, session)
-	dynamic := personal && foreground && p.Query != "" && memoryapp.SceneConfigured(s.memoryExtension) && (s.isMain(ctx, session) || s.supervisionRoleOf(ctx, session).IsLeader())
+	dynamic := personal && foreground && p.Query != "" && (memoryapp.SceneConfigured(s.memoryExtension) || kbtools.NarrowLocalKBEnabled()) && (s.isMain(ctx, session) || s.supervisionRoleOf(ctx, session).IsLeader())
 	readCtx := ctx
 	if dynamic {
 		var cancel context.CancelFunc
@@ -820,8 +820,7 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 	}
 	f := s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
 	leader := f.MemoryRole == "leader" && f.Scene.CallerScene() == wire.MemoryCallerSceneOwnerLeader && len(f.Topic) == 0
-	pending := !f.TopicKnown
-	if (!f.MemoryMain && !leader) || f.Scene.InSpace() || pending && !(leader && s.infoTagWaiting.Has(p.SessionID) && infoTagOf(s).ConfirmedClear(ctx, p.SessionID)) {
+	if (!f.MemoryMain && !leader) || f.Scene.InSpace() || !f.TopicKnown && (!leader || !infoTagOf(s).PendingClear(ctx, p.SessionID)) {
 		return "", nil
 	}
 	personal := kbtools.WithMemoryPersonal(ctx, true)
@@ -838,13 +837,12 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 		})
 	}
 	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(personal, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag), kbtools.RecentMainTurns(s.recentTurns, p.MachineID, p.SessionID))
-	if len(facts) == 0 {
+	if len(facts) == 0 || !f.TopicKnown && (!infoTagOf(s).ConfirmedClear(ctx, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID)) {
 		return "", nil
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, p.SessionID, memoryExtensionBatch{Entries: facts, Tagged: true}, f)
 	if leader {
-		if current, _ := s.leaderBoundProject(ctx, p.SessionID); current != project || !s.supervisionRoleOf(ctx, p.SessionID).IsLeader() ||
-			pending && (!infoTagOf(s).ConfirmedClear(ctx, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID)) {
+		if current, _ := s.leaderBoundProject(ctx, p.SessionID); current != project || !s.supervisionRoleOf(ctx, p.SessionID).IsLeader() {
 			return "", nil
 		}
 		visible = memoryapp.WithoutSnapshotFacts(snapshot, visible, normalizeMemoryLine)

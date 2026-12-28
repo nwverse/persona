@@ -73,6 +73,11 @@ func (c *Component) CategoryState(ctx context.Context, sid string) (cats []strin
 	return c.CategoryStateIn(ctx, sid, space, known)
 }
 
+// PendingClear limits reuse to turns still awaiting classification.
+func (c *Component) PendingClear(ctx context.Context, sid string) bool {
+	return c.host.Waiting().Has(sid) && c.ConfirmedClear(ctx, sid)
+}
+
 // ConfirmedClear requires an explicit completed classification in the main
 // space. An empty normalized list alone can also mean no history, a removed
 // category or an unknown category. Recheck after recall in case tagging settled.
