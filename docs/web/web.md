@@ -3030,7 +3030,8 @@ The selected assistant shares **Keep the sidebar in place**, **New To verify dra
 **Clearer task reviews**, **Code projects**, **Focus on active directions**, **Tabs in task details**,
 **RPG pixel role icons**, the main chat context menu preference, **Topics inside topics**, **Right-hand workspace**,
 **Refined chat status line & session insights** and **Menu for selected words** across Web and desktop.
-Older hubs omit the fields and Web keeps
+It shares **Show the question outline** (`direction_outline`, #45454) with the iPhone app too, outside the seen-tracking
+catalog like before; the iPhone sends no outline request while it is off. Older hubs omit the fields and Web keeps
 the browser's existing choices. An upgraded hub sends null until a choice is saved. Web honors an existing browser
 opt-in until the hub stores an explicit value, which then takes precedence. The Code projects lens selection stays local.
 

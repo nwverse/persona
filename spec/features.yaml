@@ -336,6 +336,15 @@ features:
     stored: {field: session_insights}
     beta_since: 2026-12-17
     refs: [30165, 32345]
+  # Stays at dev so a manager on the beta channel does not turn the outline on: people opt in from Labs (#45454).
+  - id: direction_outline
+    summary: A question outline on Overview, direction pages and above chats.
+    stage: dev
+    audience: assistant
+    scope: manager
+    clients: [web, ios]
+    stored: {field: direction_outline}
+    refs: [38708, 39418, 41228, 45454]
   # Browser-only Labs.
   - id: staged_new_agent
     summary: Full-page staged New Agent composer at /agents/new.
