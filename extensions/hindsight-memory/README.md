@@ -38,6 +38,10 @@ Version `0.1.18` separates project membership from topic labels. The trusted hos
 
 The digest is the lowercase SHA-256 hex of the JSON-encoded slug. Native strict tag groups filter before ranking. The adapter then verifies each fact and every observation parent against the current bank ledger, including document tags, metadata and project membership. Mixed-project observations are excluded.
 
+New writes set an explicit observation scope with the managed tag, visibility, scope and any project tag. Document and topic tags stay on the source facts. Each parent must independently pass the requested topic and authorization checks. A valid provider `mentioned_at` supplies the entry update time.
+
+For chat replacements the host sends an optional `epoch` and a full list of opaque day segments in `epoch_segments`. The ledger waits for a verified document in that epoch for every listed segment before superseding older epochs of the same source. Missing or skipped days keep the old documents available. Untagged legacy epochs require a separate migration. Recall excludes superseded document tags before ranking. Observations without document tags still require a post-recall check of every parent.
+
 Old ledgers stay in place. Reads verify original tags and interpret `assistant_only` and `owner_only` as private and `shared_with_workers` as shared. Legacy project scopes, project source IDs and overloaded topic slugs supply missing project coordinates. Authorized document tags select older records and global shares without a native project tag.
 
 Lifecycle calls require `contribution: "hindsight-memory"` and `contract_version: 2`. Retain accepts an optional `context` of up to 4,096 bytes. Legacy object scopes, string audiences, `space_id` and the main-space assistant flag remain supported. An explicit worker, guest or space audience cannot request private reads. Older topic-as-project worker requests retain the topic-less global share exception.

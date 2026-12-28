@@ -170,3 +170,73 @@ func verifySourceRef(s *Store, ref kbwire.DurableSourceRef) (kbwire.SourceAvaila
 	_, _, status, err := s.ReadSourceRef(ref)
 	return status, err
 }
+
+func TestChatEpochAfterLegacyArchiveRewrite(t *testing.T) {
+	s, err := NewStoreWithEvents(t.TempDir(), func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: s}
+	src, sc := named("example"), SourceChat{ID: "thread", Kind: "group"}
+	id := ChatID(src.Name(), sc.ID)
+	ingest := func(mid string, days int) {
+		t.Helper()
+		if n, err := e.Ingest(t.Context(), src, sc, []SourceMessage{{ID: mid, Text: mid, At: time.Now().AddDate(0, 0, -days)}}); err != nil || n != 1 {
+			t.Fatalf("ingest %d %v", n, err)
+		}
+	}
+	ingest("one", 3)
+	first := mustChat(t, e, id)
+	// Before archive events, saveArchived and compression used PutChat.
+	// Reproduce the old typed projection and whole-file replacement.
+	rewrite := func() {
+		fields := entityMap(mustChat(t, e, id))
+		delete(fields, "source_epoch")
+		delete(fields, "source_revision")
+		if err := writeJSON(s.entityPath(KindChat, id), fields); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rewrite()
+	ingest("two", 2)
+	if got := mustChat(t, e, id); got.SourceEpoch != first.SourceEpoch || got.SourceRevision == first.SourceRevision {
+		t.Fatal("legacy snapshot rotated a live chat")
+	}
+	rewrite()
+	// A changed day (for example after rezoning) no longer proves continuity.
+	day := readSourceEvents(t, s)[1].SourceRefs[0].Day
+	if err := archiveWrite(s.path(KindChat, id, "messages", day+".md"), []byte("changed\n")); err != nil {
+		t.Fatal(err)
+	}
+	ingest("three", 1)
+	refs := readSourceEvents(t, s)[2].SourceRefs
+	if len(refs) != 3 || refs[0].SourceEpoch == first.SourceEpoch {
+		t.Fatalf("replacement refs: %+v", refs)
+	}
+	for _, ref := range refs {
+		if status, err := verifySourceRef(s, ref); status != kbwire.SourceAvailable || err != nil {
+			t.Fatal(status, err)
+		}
+	}
+}
+
+func TestChatFirstEnrollmentDoesNotBackfillHistory(t *testing.T) {
+	enabled := false
+	s, err := NewStoreWithEvents(t.TempDir(), func() bool { return enabled })
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: s}
+	src, sc := named("example"), SourceChat{ID: "thread", Kind: "group"}
+	now := time.Now()
+	for i, mid := range []string{"old", "new"} {
+		enabled = i == 1
+		if n, err := e.Ingest(t.Context(), src, sc, []SourceMessage{{ID: mid, Text: mid, At: now.AddDate(0, 0, i-2)}}); n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+	}
+	events := readSourceEvents(t, s)
+	if len(events) != 1 || len(events[0].SourceRefs) != 1 || events[0].SourceRefs[0].EpochStart {
+		t.Fatalf("unexpected historical replay: %+v", events)
+	}
+}

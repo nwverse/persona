@@ -180,7 +180,20 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 	if material.SharedWithWorkers && ref.Kind == kbwire.SourceSummary {
 		coordinate.Segment = retainIdentity(coordinate.Segment, project, visibility)
 	}
+	var epoch string
+	var segments []string
+	if ref.Kind == "" {
+		epoch = string(ref.SourceEpoch)
+		if ref.EpochStart {
+			for _, part := range event.SourceRefs {
+				if part.Day != "" {
+					segments = append(segments, retainIdentity(string(event.StreamID), epoch, part.Day))
+				}
+			}
+		}
+	}
 	return RetainParams{
+		Epoch: epoch, EpochSegments: segments,
 		Space: "main", Project: project, Topic: topic, Async: true, Contribution: b.Contribution, ContractVersion: ContractVersion, OwnerID: string(b.OwnerID), SpaceID: "main", DatasetID: b.Dataset,
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
 		SourceRef:   coordinate,

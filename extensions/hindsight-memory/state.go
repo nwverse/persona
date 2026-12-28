@@ -101,6 +101,7 @@ func (s sourceRef) valid() bool {
 func (s sourceRef) documentID() string { return "doc-" + digest([]string{s.ID, s.Segment}) }
 
 type documentRecord struct {
+	Epoch       string    `json:"epoch,omitempty"`
 	Project     string    `json:"project,omitempty"`
 	Topic       string    `json:"topic,omitempty"`
 	Source      sourceRef `json:"source"`
@@ -117,11 +118,16 @@ type documentRecord struct {
 
 func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged && !d.Superseded }
 
-func (d documentRecord) tags() []string {
-	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility), documentTag(d.Source.documentID())}
+func (d documentRecord) observationTags() []string {
+	tags := []string{managedTag, d.Scope.tag(), visibilityTag(d.Visibility)}
 	if d.Project != "" {
 		tags = append(tags, projectTag(d.Project))
 	}
+	return tags
+}
+
+func (d documentRecord) tags() []string {
+	tags := append(d.observationTags(), documentTag(d.Source.documentID()))
 	if d.Topic != "" {
 		tags = append(tags, topicTag(d.Topic))
 	}
@@ -185,6 +191,7 @@ type intent struct {
 }
 
 type bankState struct {
+	Epochs     map[string]epochProgress  `json:"epochs,omitempty"`
 	Created    bool                      `json:"created"`
 	Creating   bool                      `json:"creating,omitempty"`
 	Generation uint64                    `json:"generation"`
@@ -329,6 +336,7 @@ func (b *bank) update(ctx context.Context, fn func() error) error {
 
 func (b *bank) save() error {
 	b.state.retirePrivateSummaries()
+	b.state.retireEpochs()
 	raw, err := json.Marshal(b.state)
 	if err != nil {
 		return stateError()

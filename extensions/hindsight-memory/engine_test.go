@@ -77,6 +77,7 @@ type fakeHindsight struct {
 	createHTTPError, retainHTTPError          int
 	operationHTTPError                        int
 	retainContext                             string
+	observations                              [][]string
 	submissions                               int
 	retainStarted                             chan struct{}
 }
@@ -138,6 +139,7 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Async       bool   `json:"async"`
 			Items       []struct {
 				DocumentID string            `json:"document_id"`
+				Scopes     [][]string        `json:"observation_scopes"`
 				Context    string            `json:"context"`
 				Content    string            `json:"content"`
 				Tags       []string          `json:"tags"`
@@ -159,6 +161,7 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			item := p.Items[0]
 			f.retainContext = item.Context
+			f.observations = item.Scopes
 			for id, unit := range b.units {
 				if unit.DocumentID == item.DocumentID {
 					delete(b.units, id)
