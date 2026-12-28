@@ -17,8 +17,8 @@ const subscribeAuthOwner = (listener: () => void) =>
     : onCredentialChange(listener);
 
 const KEY = "draft:new-agent";
-/** Non-secret fingerprint of the credential that persisted `KEY`, isolating drafts across account switches. */
-const OWNER_KEY = "draft:new-agent.owner";
+/** Non-secret fingerprint of the credential that persisted `KEY`, kept outside `draft:` so draft eviction and unsent-work scans ignore it. */
+const OWNER_KEY = "persona.newAgentDraftOwner";
 
 function persistedDraftOwner(): string {
   const token = getToken();
@@ -28,12 +28,20 @@ function persistedDraftOwner(): string {
   return fingerprint(JSON.stringify([hub, token, deviceId, epoch]));
 }
 
+function clearOwnerKey(): void {
+  try {
+    localStorage.removeItem(OWNER_KEY);
+  } catch {
+    // Storage may be unavailable; in-memory draft state still resets cleanly.
+  }
+}
+
 function clearStaleStoredDraft(): void {
   try {
     const savedOwner = localStorage.getItem(OWNER_KEY);
     if (savedOwner === persistedDraftOwner()) return;
     safeDraftRemove(KEY);
-    safeDraftRemove(OWNER_KEY);
+    clearOwnerKey();
   } catch {
     // Storage may be unavailable; in-memory draft state still resets cleanly.
   }
@@ -42,7 +50,9 @@ function clearStaleStoredDraft(): void {
 const kept = (): string => {
   try {
     const savedOwner = localStorage.getItem(OWNER_KEY);
-    if (savedOwner !== null && savedOwner !== persistedDraftOwner()) return "";
+    // Fail closed when ownership is missing or belongs to another credential so an unowned or prior-account
+    // draft cannot be disclosed or re-stamped under the active owner.
+    if (savedOwner !== persistedDraftOwner()) return "";
     return localStorage.getItem(KEY) ?? "";
   } catch {
     return "";
@@ -53,14 +63,33 @@ const keep = (text: string) => {
   if (text) {
     const currentOwner = persistedDraftOwner();
     safeDraftWrite(KEY, () => {
-      localStorage.setItem(OWNER_KEY, currentOwner);
+      // Clear any foreign owner marker before writing the payload so a quota failure cannot pair a prior
+      // owner's marker with the new payload or stamp an older payload with the new owner.
+      if (localStorage.getItem(OWNER_KEY) !== currentOwner) {
+        localStorage.removeItem(OWNER_KEY);
+      }
       localStorage.setItem(KEY, text);
+      try {
+        localStorage.setItem(OWNER_KEY, currentOwner);
+      } catch (err) {
+        try {
+          localStorage.removeItem(KEY);
+        } catch {
+          // Storage blocked during rollback.
+        }
+        throw err;
+      }
     });
   } else {
     safeDraftRemove(KEY);
-    safeDraftRemove(OWNER_KEY);
+    clearOwnerKey();
   }
 };
+
+/** Persists `draft:new-agent` stamped with the active credential owner, or clears both when empty. */
+export function storeFirstMessageDraft(text: string): void {
+  keep(text);
+}
 
 /** `draft` without `words` at its end: the same hand-off opened before and left there. They are in the box again. */
 const without = (draft: string, words: string) => {

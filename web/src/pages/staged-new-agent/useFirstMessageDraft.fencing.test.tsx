@@ -2,16 +2,19 @@
 // Credential-fencing regression tests for useFirstMessageDraft.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { credentialOwner, setPairedToken, setToken } from "../../lib/api";
+import { MAX_STORED_DRAFTS, storeDraft } from "../../lib/drafts";
 import type { ContextRef } from "../../lib/links";
 import type { NewAgentPreset } from "../../lib/new-agent";
+import { dismissSignInRequired, preserveForSignInReload } from "../../lib/sign-in-preservation";
 import { runMbtAsync, type AsyncMbtModel } from "../../test/mbt-engine";
 import { useFirstMessageDraft } from "./useFirstMessageDraft";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const DRAFT_KEY = "draft:new-agent";
+const OWNER_KEY = "persona.newAgentDraftOwner";
 const FORWARD_PRESET: NewAgentPreset = { forwards: [{ kind: "forward" } as ContextRef] };
 
 function setTokenCrossTab(token: string) {
@@ -42,6 +45,8 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  dismissSignInRequired();
+  vi.restoreAllMocks();
   localStorage.clear();
 });
 
@@ -129,6 +134,77 @@ describe("useFirstMessageDraft credential fencing", () => {
     });
     expect(latest.prompt).toBe("");
     expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("fails closed when draft:new-agent has no owner marker across unmounted account switches and forwards", () => {
+    // Pre-upgrade or marker-stripped draft written under Account A while the New Agent page stays unmounted.
+    localStorage.setItem(DRAFT_KEY, "Account A legacy secret");
+    expect(localStorage.getItem(OWNER_KEY)).toBeNull();
+
+    // Account A signs out and Account B signs in before New Agent mounts.
+    setToken("");
+    setToken("owner-b");
+    frames = [];
+    act(() => root.render(<Harness preset={null} />));
+
+    // Must fail closed on every frame, never display or re-stamp Account A's draft under Account B, and purge it.
+    expect(frames).not.toContain("Account A legacy secret");
+    expect(latest.prompt).toBe("");
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(OWNER_KEY)).toBeNull();
+
+    // Same fail-closed behavior when mounting directly into a forward preset over an unowned draft.
+    act(() => root.unmount());
+    localStorage.setItem(DRAFT_KEY, "Unowned forward leak");
+    root = createRoot(host);
+    frames = [];
+    act(() => root.render(<Harness preset={FORWARD_PRESET} />));
+    expect(frames).not.toContain("Unowned forward leak");
+    expect(latest.prompt).toBe("");
+    act(() => latest.open(null));
+    expect(latest.prompt).toBe("");
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+  });
+
+  it("keeps owner metadata outside draft: storage so eviction and sign-in preservation ignore it, and rolls back partial quota writes", () => {
+    act(() => root.render(<Harness preset={null} />));
+
+    // Whitespace-only prompt must NOT make sign-in preservation report unsent work via the owner marker.
+    act(() => latest.type("   "));
+    expect(localStorage.getItem(DRAFT_KEY)).toBe("   ");
+    expect(localStorage.getItem(OWNER_KEY)).toBeTruthy();
+    expect(localStorage.getItem("draft:new-agent.owner")).toBeNull();
+    expect(preserveForSignInReload()).toBe(true);
+
+    // Non-whitespace prompt reports unsent work as expected, and filling up to MAX_STORED_DRAFTS total
+    // conversations must NOT count the owner marker as a separate draft or evict it independently.
+    act(() => latest.type("Keep me across eviction"));
+    expect(preserveForSignInReload()).toBe(false);
+    dismissSignInRequired();
+
+    for (let i = 0; i < MAX_STORED_DRAFTS - 1; i++) {
+      storeDraft(`m/conv-${i}`, `other draft ${i}`);
+    }
+    expect(localStorage.getItem(DRAFT_KEY)).toBe("Keep me across eviction");
+    expect(localStorage.getItem(OWNER_KEY)).toBeTruthy();
+
+    // Remounting under the same owner restores the draft intact.
+    act(() => root.unmount());
+    root = createRoot(host);
+    act(() => root.render(<Harness preset={null} />));
+    expect(latest.prompt).toBe("Keep me across eviction");
+
+    // If stamping OWNER_KEY throws QuotaExceededError after writing KEY, rollback removes KEY so no unowned draft remains.
+    act(() => latest.type(""));
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    const realSetItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
+      if (k === OWNER_KEY) throw new DOMException("quota", "QuotaExceededError");
+      return realSetItem.call(this, k, v);
+    });
+    act(() => latest.type("Quota-interrupted draft"));
+    expect(localStorage.getItem(DRAFT_KEY)).toBeNull();
+    expect(localStorage.getItem(OWNER_KEY)).toBeNull();
   });
 
   it("isolates drafts, aside storage, and in-flight clearSent revisions across 30 seeded interleavings", async () => {
