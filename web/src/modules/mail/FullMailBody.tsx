@@ -254,8 +254,8 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
 
   const openReply = (mode: "reply" | "reply-all", initial: ComposeDraft) => {
     const draftKey = selectedUid !== null
-      ? `${mode}:${replyItem}:${m.account_id}:${mailbox}:${uid}`
-      : `${mode}:${replyItem}`;
+      ? `${owner}\u0000${mode}:${replyItem}:${m.account_id}:${mailbox}:${uid}`
+      : `${owner}\u0000${mode}:${replyItem}`;
     setReplying({ scope: replyScope, draftKey, initial });
   };
 
