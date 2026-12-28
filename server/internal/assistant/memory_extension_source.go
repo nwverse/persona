@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
-	"github.com/nwverse/persona/server/internal/assistant/memoryobs"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -69,14 +68,14 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 				b, outcome, dropped := memoryExtensionMergeReported(reads)
 				failed := kbtools.FailedSourceReads(reads)
 				if generation != c.r.MemorySourcesGeneration() {
-					memoryobs.Refresh(c.logf, reason, generation, len(b.Entries), len(reads), failed, true)
+					kbtools.ObserveRefresh(c.logf, reason, generation, len(b.Entries), len(reads), failed, true)
 					return memoryExtensionBatch{}, memrecall.ReadOutcome{}.WithSource(true)
 				}
 				b.SourceGeneration = &generation
 				if len(dropped) > 0 && c.logf != nil {
 					c.logf("memory: ignored invalid applicability dimensions (entries kept): %s", memoryapp.FormatDrops(dropped))
 				}
-				memoryobs.Refresh(c.logf, reason, generation, len(b.Entries), len(reads), failed, false)
+				kbtools.ObserveRefresh(c.logf, reason, generation, len(b.Entries), len(reads), failed, false)
 				return b, outcome
 			},
 			c.r.MemorySourcesGeneration,
@@ -251,7 +250,7 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	f.renderStanding = true
 	a := s.assembleExtension(ctx, f, b)
 	section, entries := memoryapp.StandingAll(a.Entries, f.MemoryLang)
-	memoryobs.Standing(s.logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, section)
+	kbtools.ObserveStanding(s.logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, section)
 	version.Remember(b.Entries, entries)
 	s.journalMemory(ctx, session, "", "standing", entries)
 	for _, e := range entries {

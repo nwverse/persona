@@ -1,4 +1,4 @@
-package memoryobs
+package kbtools
 
 import (
 	"os"
@@ -42,7 +42,7 @@ func ReasonLabel(reason string) string {
 
 // Standing reports the real rendered section bytes and logs only when the role-based warning line is crossed. The
 // caller has already sent every entry, so an over-limit event never changes delivery.
-func Standing(logf func(string, ...any), role, scene string, entries []proto.AssistantEntry, section string) {
+func ObserveStanding(logf func(string, ...any), role, scene string, entries []proto.AssistantEntry, section string) {
 	receiver := memoryapp.StandingReceiver(role)
 	scene = SceneLabel(scene)
 	textBytes := memoryapp.StandingTextBytes(entries)
@@ -60,7 +60,7 @@ func Standing(logf func(string, ...any), role, scene string, entries []proto.Ass
 
 // Refresh reports one merged source read and its cache-refresh outcome. sources and failed count provider
 // contributions; discarded means the generation changed while reading and the result was not committed.
-func Refresh(logf func(string, ...any), reason string, sourceGeneration uint64, entries, sources, failed int, discarded bool) {
+func ObserveRefresh(logf func(string, ...any), reason string, sourceGeneration uint64, entries, sources, failed int, discarded bool) {
 	reason = ReasonLabel(reason)
 	outcome := "ok"
 	switch {

@@ -1,4 +1,4 @@
-package memoryobs
+package kbtools
 
 import (
 	"fmt"
@@ -37,7 +37,7 @@ func TestStandingOverThresholdLogHasOnlyBoundedFields(t *testing.T) {
 	var line string
 	logf := func(format string, args ...any) { line = fmt.Sprintf(format, args...) }
 	entries := []proto.AssistantEntry{{ID: memoryapp.ExtensionEntryIDPrefix + "secret-entry-id", Text: "qa: a standing rule"}}
-	Standing(logf, "leader", "work_space", entries, "heading and a rendered row with the secret-entry-id")
+	ObserveStanding(logf, "leader", "work_space", entries, "heading and a rendered row with the secret-entry-id")
 	for _, want := range []string{"role=leader", "scene=work_space", "entries=1", "sent=all", "warn_bytes=10"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("log %q missing %q", line, want)
