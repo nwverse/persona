@@ -69,7 +69,8 @@ func ScanRelayTranscript(
 	}
 	cutoff := triedAt.Add(-clockSlack)
 	var beforeSeq, newest int
-	for page := range maxPages {
+	final := false
+	for page := 0; page < maxPages || final; page++ {
 		if page > 0 {
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -131,7 +132,19 @@ func ScanRelayTranscript(
 				return true, nil
 			}
 		}
-		if !hasMore || sawOlder {
+		// A late echo can arrive while older pages are in flight. Check the
+		// tail once more and never conclude absence across an unseen gap.
+		if final {
+			if len(items) == 0 || items[len(items)-1].Seq < newest || (hasMore && items[0].Seq > newest+1) {
+				return false, errors.New("transcript tail changed during verification")
+			}
+			return false, nil
+		}
+		if !hasMore || sawOlder || len(items) > 0 && items[0].Seq == 1 {
+			if page > 0 {
+				final, beforeSeq = true, 0
+				continue
+			}
 			return false, nil
 		}
 		if len(items) == 0 {
@@ -140,9 +153,6 @@ func ScanRelayTranscript(
 		oldestSeq := items[0].Seq
 		if oldestSeq <= 0 {
 			return false, fmt.Errorf("transcript verification invalid cursor before %s (seq=%d)", triedAt.Format(time.RFC3339), oldestSeq)
-		}
-		if oldestSeq == 1 {
-			return false, nil
 		}
 		if beforeSeq > 0 && oldestSeq >= beforeSeq {
 			return false, fmt.Errorf("transcript verification cursor stalled before %s (seq=%d)", triedAt.Format(time.RFC3339), oldestSeq)

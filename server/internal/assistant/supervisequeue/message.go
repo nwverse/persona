@@ -39,7 +39,6 @@ func PendingRelayOrder[R, C any](count int, at func(int) *db.RelayMessage[R, C],
 // DeferRelayScan keeps incomplete checks out of the retry budget, including
 // for a restored head already at the look limit.
 func DeferRelayScan[R, C any](m *db.RelayMessage[R, C], now time.Time, gap time.Duration, limit int, pending bool) time.Duration {
-	m.Looks = min(m.Looks, limit-1)
 	if pending {
 		m.ReadFailures = 0
 	} else {
@@ -67,7 +66,7 @@ func RecordRelayMiss[R, C any](m *db.RelayMessage[R, C], now time.Time, gap, max
 // ClearRelayAttempt resets the scan together with the attempt it belongs to.
 func ClearRelayAttempt[R, C any](m *db.RelayMessage[R, C]) {
 	m.TriedAt, m.DoubtedAt, m.LookAfter = time.Time{}, time.Time{}, time.Time{}
-	m.Looks, m.ConfirmFails, m.DeliveryQueued = 0, 0, false
+	m.Looks, m.ConfirmFails, m.DeliveryQueued, m.ConfirmPending = 0, 0, false, false
 	m.ScanFrom, m.ScanThrough, m.ReadFailures = 0, 0, 0
 }
 
@@ -80,4 +79,25 @@ func AttemptWaitKey[R, C any](msg *db.RelayMessage[R, C]) string {
 		return "assistant-conversations.relay_wait_confirming"
 	}
 	return ""
+}
+
+// FinishRetry counts a completed supervision retry even if its first check
+// spanned several drains. Receiver queue time and read errors are not misses.
+func FinishRetry[R, C any](m *db.RelayMessage[R, C], limit int) bool {
+	if !m.ConfirmPending || m.ScanFrom != 0 || m.ReadFailures != 0 || m.DeliveryQueued {
+		return false
+	}
+	m.ConfirmPending = false
+	m.ConfirmFails++
+	return m.ConfirmFails >= limit
+}
+
+// ChangedDigestExhausted gives the original payload one follow-up check
+// after reaching the look limit, then counts each complete miss.
+func ChangedDigestExhausted[R, C any](m *db.RelayMessage[R, C], previous, looks, limit int) bool {
+	if previous < looks {
+		return false
+	}
+	m.ConfirmFails++
+	return m.ConfirmFails >= limit
 }

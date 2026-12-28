@@ -705,6 +705,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			var err error
 			var retry time.Duration
 			landed := false
+			confirmExhausted := false
 			previousLooks := msg.Looks
 			wasDeliveryQueued := msg.DeliveryQueued
 			if !stale && !keep && (!msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero()) {
@@ -713,7 +714,9 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				}
 				var lookWait time.Duration
 				landed, lookWait = s.lookForRelay(machine, id, &msg)
-				if !landed && (msg.DeliveryQueued || msg.Looks < relayLookLimit) {
+				if !landed && supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit) {
+					confirmExhausted, stale = true, true
+				} else if !landed && (msg.DeliveryQueued || msg.Looks < relayLookLimit || msg.ScanFrom > 0 || msg.ReadFailures > 0) {
 					keep, retry = true, lookWait
 				}
 			}
@@ -731,8 +734,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					original, msg = checked, updated
 				}
 			}
-			suppressed := false       // it was not sent because automatic supervision messages are off (supervise_switch.go)
-			confirmExhausted := false // an unconfirmed supervision head hit supervisionConfirmRetryLimit and is retired
+			suppressed := false // it was not sent because automatic supervision messages are off (supervise_switch.go)
 			validationDeferred := false
 			if !stale && !keep && !landed && msg.Tool == superviseTool {
 				var checked relayMsg
@@ -742,17 +744,10 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				if !stale && !keep {
 					original, msg = checked, checked
 				} else if triedMismatch {
-					if previousLooks < relayLookLimit {
-						// First pass reaching relayLookLimit: keep the exact uncertain payload and schedule a follow-up look.
-						retry = relayLookGap
+					if supervisequeue.ChangedDigestExhausted((*relayMessage)(&msg), previousLooks, relayLookLimit, supervisionConfirmRetryLimit) {
+						confirmExhausted, stale, keep = true, true, false
 					} else {
-						msg.ConfirmFails++
-						if msg.ConfirmFails >= supervisionConfirmRetryLimit {
-							confirmExhausted = true
-							stale, keep, retry = true, false, 0
-						} else {
-							retry = relayLookGap
-						}
+						retry = relayLookGap
 					}
 				}
 			}
@@ -1004,6 +999,11 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				_, wait := b.pickLocked(id, leads[id], now, cfg.UrgentRelay)
 				s.drainAfterLocked(machine, id, wait)
 			} else if retry > 0 {
+				if len(b.st.Queue[id]) > 1 && (msg.ReadFailures > 0 || msg.ScanFrom > 0) {
+					if next, _ := b.pickLocked(id, leads[id], b.clock(), cfg.UrgentRelay); next > 0 {
+						retry = 0
+					}
+				}
 				s.drainAfterLocked(machine, id, retry)
 			} else if err != nil && !keep && !leaves && !refused && failure != relayFailedInDoubt && relayRetryGap > 0 {
 				s.drainAfterLocked(machine, id, relayRetryGap)

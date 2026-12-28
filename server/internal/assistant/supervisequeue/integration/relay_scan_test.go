@@ -135,3 +135,29 @@ func TestRelayScanOrderingExpires(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewUnreadableTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now().UTC()
+		a := now.Add(-6 * time.Minute)
+		first := scanMessage("source", "first", a)
+		first["tried_at"], first["looks"] = a, 2
+		st := scanStore(first, scanMessage("source", "second", now.Add(-time.Minute)))
+		h := scanDrain(t, st, nil)
+		<-time.After(12 * time.Minute)
+		synctest.Wait()
+		var q struct{ Queue map[string][]map[string]any }
+		if err := json.Unmarshal(st.rawSetting(relaySettingKey), &q); err != nil {
+			t.Fatal(err)
+		}
+		got := h.snapshotSends()
+		messages := q.Queue[scanTarget]
+		if len(messages) == 0 {
+			t.Fatal("unreadable head dropped")
+		}
+		t.Logf("sends=%d remaining=%d first=%v failures=%v looks=%v", len(got), len(messages), messages[0]["once_id"], messages[0]["read_failures"], messages[0]["looks"])
+		if len(got) != 1 || got[0].OnceID != "relay-second" || len(messages) != 1 || messages[0]["once_id"] != "relay-first" || messages[0]["looks"] != float64(2) {
+			t.Fatal("unreadable head must stay and let sibling through")
+		}
+	})
+}

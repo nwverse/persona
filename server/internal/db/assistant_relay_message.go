@@ -75,6 +75,8 @@ type RelayMessage[Request, Reply any] struct {
 	Looks        int       `json:"looks,omitempty"`
 	LookAfter    time.Time `json:"look_after,omitzero"`
 	ConfirmFails int       `json:"confirm_fails,omitempty"`
+	// ConfirmPending charges a supervision retry only once its transcript pass finishes.
+	ConfirmPending bool `json:"confirm_pending,omitempty"`
 	// DeliveryQueued records that the logical input queue or runtime accepted this exact send for later execution.
 	DeliveryQueued bool `json:"delivery_queued,omitempty"`
 	// Inclusive sequence range checked during the current transcript pass.

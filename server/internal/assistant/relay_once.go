@@ -102,6 +102,9 @@ func scanRelay(s *Service, machine, to string, msg *relayMsg) (bool, error) {
 		func(ctx context.Context, _, beforeSeq int) ([]proto.Item, bool, error) {
 			var page historyPage
 			err := s.call(ctx, machine, DeviceSessionItems, agentdelivery.RelayTranscriptPageParams(to, beforeSeq), &page)
+			if err == nil && (page.Partial || page.Fallback) {
+				err = errors.New("incomplete live transcript")
+			}
 			return page.Items, page.HasMore != nil && *page.HasMore, err
 		})
 }
@@ -262,7 +265,7 @@ func (s *Service) recordQueuedDoubt(to string, msg *relayMsg) {
 				q[i].DoubtedAt = triedAt
 			}
 			q[i].Looks, q[i].LookAfter, q[i].ConfirmFails = msg.Looks, msg.LookAfter, msg.ConfirmFails
-			q[i].DeliveryQueued = msg.DeliveryQueued
+			q[i].DeliveryQueued, q[i].ConfirmPending = msg.DeliveryQueued, msg.ConfirmPending
 			q[i].ScanFrom, q[i].ScanThrough, q[i].ReadFailures = msg.ScanFrom, msg.ScanThrough, msg.ReadFailures
 			b.st.Queue[to] = q
 			s.saveRelayBestEffortLocked()
@@ -419,10 +422,8 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if confirmed {
 		return msg, 0, nil
 	}
-	if msg.ScanFrom == 0 && msg.ReadFailures == 0 && !msg.DeliveryQueued && (!previous.TriedAt.IsZero() || !previous.DoubtedAt.IsZero()) {
-		msg.ConfirmFails++
-	}
-	if msg.ScanFrom == 0 && msg.ReadFailures == 0 && !msg.DeliveryQueued && msg.ConfirmFails >= supervisionConfirmRetryLimit {
+	msg.ConfirmPending = !msg.DeliveryQueued && (!previous.TriedAt.IsZero() || !previous.DoubtedAt.IsZero())
+	if supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit) {
 		_ = s.rollbackSupervisionHold(context.Background(), to, res.holdLease)
 		s.dropPendingSupervisionHold(context.Background(), to, relayMsgID(to, msg))
 		return msg, 0, errSupervisionConfirmExhausted
