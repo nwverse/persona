@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -341,6 +342,11 @@ func (m *memDecisionStore) InsertTodoDecision(_ context.Context, r db.TodoDecisi
 	if _, ok := m.todos[r.TodoID]; !ok {
 		return false, db.ErrTodoNotFound
 	}
+	for _, existing := range m.decisions[r.TodoID] {
+		if existing.ID == r.ID || (r.SourceMessage != "" && existing.SourceMessage == r.SourceMessage && existing.Question == r.Question) {
+			return false, nil
+		}
+	}
 	m.decisions[r.TodoID] = append(m.decisions[r.TodoID], r)
 	return true, nil
 }
@@ -369,6 +375,94 @@ type capturedBridgeReq struct {
 	Token   string
 	Payload decisionBridgePayload
 	RawBody string
+}
+
+// The shared insert hook covers direct writers and post-transaction receipt writers, with no event on a skipped write.
+func TestDecisionBridgeInsertedDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		enabled, syncDecisions *bool
+		want                   int
+	}{
+		{name: "default off"},
+		{name: "bridge disabled", enabled: boolPtr(false), syncDecisions: boolPtr(true)},
+		{name: "decision sync disabled", enabled: boolPtr(true), syncDecisions: boolPtr(false)},
+		{name: "enabled", enabled: boolPtr(true), syncDecisions: boolPtr(true), want: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var got []decisionBridgePayload
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload decisionBridgePayload
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				got = append(got, payload)
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			now := decisionNow()
+			st := newMemDecisionStore(db.TodoRow{ID: "td_direct", Title: "Direct decisions", CreatedAt: now, UpdatedAt: now})
+			e := newTodoEnv(t, st)
+			e.s.dbridge.setClient(srv.Client())
+			e.f.hello.Todos = &assistantwire.TodosConfig{DecisionBridge: &assistantwire.DecisionBridgeConfig{
+				Enabled: tc.enabled, SyncTodoDecisions: tc.syncDecisions,
+				Endpoint: srv.URL, TokenFile: writeTokenFile(t, "fixture-bridge-auth", 0o600), TimeoutMS: 2000,
+			}}
+			defer e.s.dbridge.wait()
+			ctx := context.Background()
+			if err := e.s.ensureTodosLoaded(ctx); err != nil {
+				t.Fatal(err)
+			}
+			wantRows := map[string]db.TodoDecisionRow{}
+			for _, source := range []string{db.DecisionManual, db.DecisionAgent, db.DecisionCard, db.DecisionOutcome} {
+				row := db.TodoDecisionRow{ID: "dec_insert_" + source, TodoID: "td_direct", Question: "Proceed?",
+					Choice: "Proceed", Source: source, CreatedAt: now}
+				if inserted, err := e.s.insertDecision(ctx, st, row); err != nil || !inserted {
+					t.Fatalf("insert %s: inserted=%v err=%v", source, inserted, err)
+				}
+				wantRows[row.ID] = row
+				if inserted, err := e.s.insertDecision(ctx, st, row); err != nil || inserted {
+					t.Fatalf("repeat %s: inserted=%v err=%v", source, inserted, err)
+				}
+				// Receipt writers persist transactionally, then call the hook only for a first write.
+				row.ID = "dec_receipt_" + source
+				if inserted, err := st.InsertTodoDecision(ctx, row); err != nil || !inserted {
+					t.Fatalf("receipt %s: inserted=%v err=%v", source, inserted, err)
+				}
+				e.s.decisionInserted(ctx, row)
+				wantRows[row.ID] = row
+			}
+			if inserted, err := e.s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_failed", TodoID: "missing"}); inserted || !errors.Is(err, db.ErrTodoNotFound) {
+				t.Fatalf("failed insert: inserted=%v err=%v", inserted, err)
+			}
+			e.s.dbridge.wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if len(got) != tc.want {
+				t.Fatalf("callbacks=%d, want %d", len(got), tc.want)
+			}
+			seen := map[string]bool{}
+			for _, payload := range got {
+				if payload.Event != bridgeEventTodoDecisionCreated || payload.Decision == nil {
+					t.Fatalf("unexpected decision event: %+v", payload)
+				}
+				row, ok := wantRows[payload.Decision.ID]
+				if !ok || seen[row.ID] {
+					t.Fatalf("unexpected or repeated decision %q", payload.Decision.ID)
+				}
+				seen[row.ID] = true
+				if payload.TodoID != row.TodoID || payload.TodoTitle != "Direct decisions" ||
+					payload.Decision.Source != row.Source || payload.Decision.Choice != row.Choice {
+					t.Fatalf("incorrect persisted decision: %+v", payload)
+				}
+			}
+		})
+	}
 }
 
 func TestDecisionBridgeInteractionResolvedAndTodoDecisions(t *testing.T) {

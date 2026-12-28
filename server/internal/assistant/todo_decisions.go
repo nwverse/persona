@@ -156,6 +156,7 @@ func (s *Service) todoDecisionRoutes() {
 			return
 		}
 		s.decisionsChanged(r.Context(), id, at)
+		// PATCH updates an existing row via SetTodoDecisionSupersedes, so decisionInserted does not run.
 		if row != nil {
 			s.bridgeTodoDecision(r.Context(), bridgeEventTodoDecisionUpdated, *row)
 		}
@@ -167,7 +168,6 @@ func (s *Service) saveTodoDecision(ctx context.Context, st todoStore, row db.Tod
 	inserted, err := s.insertDecision(ctx, st, row)
 	if err == nil && inserted {
 		s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
-		s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
 	}
 	return inserted, err
 }
@@ -286,9 +286,7 @@ func (s *Service) bindInteractionTodo(ctx context.Context, ix proto.Interaction)
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		return wireids.TodoID(s.todos.activeBySession[[2]string{ix.MachineID, ix.SessionID}]), nil
+		return wireids.TodoID(s.activeTodoOf(ix.MachineID, ix.SessionID)), nil
 	}, s.logf)
 }
 
@@ -353,7 +351,6 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 		}
 		if ok {
 			last = at
-			s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
 		}
 	}
 	if !last.IsZero() {
@@ -443,7 +440,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "", fmt.Errorf("too many decisions: at most %d in %d minutes; note only the calls that change the work",
 			reportLimit, int(reportWindow.Minutes()))
 	}
-	inserted, err := s.insertDecision(ctx, st, row)
+	_, err := s.insertDecision(ctx, st, row)
 	if err != nil {
 		if errors.Is(err, db.ErrDecisionSupersede) {
 			return "", errors.New("supersedes_id must be an earlier decision of this todo (see todo_decisions)")
@@ -451,9 +448,6 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 		return "", err
 	}
 	s.decisionsChanged(ctx, t.ID, row.CreatedAt)
-	if inserted {
-		s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
-	}
 	s.logf("todo %s: %s noted decision %s", t.ID, short(session), row.ID)
 	return fmt.Sprintf("Noted on todo %s as decision %s (yours, not the user's: it shows as noted by an agent).", t.ID, row.ID), nil
 }

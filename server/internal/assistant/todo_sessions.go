@@ -38,7 +38,7 @@ func (s *Service) todosSessionsChanged(ctx context.Context, d DeviceSessions) {
 		return
 	}
 	s.moveSwitchedLinks(ctx, d.MachineID, d.Sessions)
-	if s.autoLinkTodosCtx(ctx, d.MachineID, d.Sessions) {
+	if s.autoLinkTodos(d.MachineID, d.Sessions, ctx) {
 		s.linksChanged(ctx)
 		s.todosChanged(ctx)
 	}
@@ -266,11 +266,11 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 // are memory first, so the report says them at once, then go to the store and are undone when it fails; the delayed
 // done-creation path above uses the direct durable write shared with the immediate start confirmations. True when any
 // was linked, so the caller publishes every change.
-func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
-	return s.autoLinkTodosCtx(context.Background(), machine, sessions)
-}
-
-func (s *Service) autoLinkTodosCtx(ctx context.Context, machine string, sessions []proto.Session) bool {
+func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contexts ...context.Context) bool {
+	ctx := context.Background()
+	if len(contexts) > 0 {
+		ctx = contexts[0]
+	}
 	softBinding := s.todosConfig(ctx).SoftBindingOn()
 	startErrors := s.startErrorsOf(machine, sessions)
 	doneCreations := map[[2]string]bool{}

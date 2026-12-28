@@ -210,13 +210,17 @@ func (s *Service) activeTodoForSession(machineID, sessionID string) (string, str
 	if machineID == "" || sessionID == "" {
 		return "", ""
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	todoID := s.todos.activeBySession[[2]string{machineID, sessionID}]
+	return s.todos.activeTodoForSession(machineID, sessionID)
+}
+
+func (b *todoBook) activeTodoForSession(machineID, sessionID string) (string, string) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	todoID := b.activeBySession[[2]string{machineID, sessionID}]
 	if todoID == "" {
 		return "", ""
 	}
-	if t := s.todos.todos[todoID]; t != nil {
+	if t := b.todos[todoID]; t != nil {
 		return todoID, t.Title
 	}
 	return todoID, ""
