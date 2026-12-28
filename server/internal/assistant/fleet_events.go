@@ -203,9 +203,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		ix := live.ix
 		prepared := live.prepared != nil
 		released := prepared && ix.Detachable && live.prepared.Waiting
-		if !prepared && (p.CreatedAt.IsZero() || p.CreatedAt.Equal(ix.CreatedAt)) {
-			live.inTerminal = resolution != nil && resolution.AnsweredBy == proto.AnsweredByTerminal
-		}
+		live.inTerminal = live.inTerminal || !prepared && resolution != nil && resolution.AnsweredBy == proto.AnsweredByTerminal && (p.CreatedAt.IsZero() || p.CreatedAt.Equal(ix.CreatedAt))
 		s.fleet.mu.Unlock()
 		if released {
 			return // never wait for a clarification send on the node's event reader
