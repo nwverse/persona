@@ -248,49 +248,6 @@ func TestMemoryRetainSettlesOnlyClassifiedProviderConflict(t *testing.T) {
 	}
 }
 
-func TestPrivateSummarySupersedeGrant(t *testing.T) {
-	h, _, binding := retainTestManager(t)
-	h.extensions.memory.ReplaceEngines(retainConfig(binding))
-	ev, m := retainEvent(7, "withdraw-7", "never send")
-	ref := m.Ref
-	ref.Kind, ref.SourceID, ref.Day = kbwire.SourceSummary, "topic:atlas", ""
-	ev.SourceRefs = []kbwire.DurableSourceRef{ref}
-	var calls int
-	h.extensions.memory.BindCaller(func(id string) memoryhost.Caller {
-		return memoryEngineCaller(func(_ context.Context, method string, params, out any) error {
-			calls++
-			p := params.(memoryhost.RetainParams)
-			if method != "memory.experimental_supersede" || p.Content != "" || p.Context != "" || p.Async || p.Project != "" || p.Topic != "atlas" || p.Visibility != "private" || p.SourceRef.ID != "topic:atlas" || p.SourceRef.Revision != 7 || p.SourceRef.Segment == "" || p.Scope.Kind != "global" {
-				t.Fatal(method, p)
-			}
-			*out.(*json.RawMessage) = json.RawMessage(fmt.Sprintf(`{"operation_id":%q,"status":"complete","document_id":"doc","revision":%d}`, p.OperationID, p.SourceRef.Revision))
-			return nil
-		})
-	})
-	if err := h.SupersedeMemorySummary(t.Context(), h.MemoryRetainConsumer(), ev, ref); err != nil || calls != 0 {
-		t.Fatal("legacy writer called", err, calls)
-	}
-	const writer = "qa-withdraw"
-	installForTest(t, h, memoryEnginePackage(t, writer, "supersede"))
-	binding = memoryTestBinding(t, h, writer)
-	binding.Write, binding.OwnerID = true, "example-owner"
-	binding.WriteVisibility = []string{kbwire.RetainArchiveVisibility, kbwire.RetainWorkerVisibility}
-	h.extensions.memory.ReplaceEngines(retainConfig(binding))
-	consumer := h.MemoryRetainConsumer()
-	if err := h.SupersedeMemorySummary(t.Context(), consumer, ev, ref); err != nil || calls != 1 {
-		t.Fatal(err, calls)
-	}
-	ref.SourceID = "doc:other"
-	if err := h.SupersedeMemorySummary(t.Context(), consumer, ev, ref); err == nil || calls != 1 {
-		t.Fatal("unverified source accepted", err)
-	}
-	binding.Write = false
-	h.extensions.memory.ReplaceEngines(retainConfig(binding))
-	if err := h.SupersedeMemorySummary(t.Context(), consumer, ev, ev.SourceRefs[0]); err == nil || calls != 1 {
-		t.Fatal("revoked grant accepted", err)
-	}
-}
-
 func TestWorkerRetainRequiresExplicitVisibilityGrant(t *testing.T) {
 	h, _, b := retainTestManager(t)
 	h.extensions.memory.ReplaceEngines(retainConfig(b))

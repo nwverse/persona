@@ -1,7 +1,9 @@
 package memoryhost
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -117,5 +119,69 @@ func TestPrivateSummaryCoordinatesKeepTopicIsolated(t *testing.T) {
 		if p.Topic != want || p.Project != "" || p.Visibility != "private" || p.Scope.Kind != "global" || p.Scope.ID != "main" || p.SourceRef.Segment == "" {
 			t.Fatal(p)
 		}
+	}
+}
+
+type supersedeGrantStore struct{}
+
+func (supersedeGrantStore) Setting(context.Context, string, any) (bool, error) {
+	return false, nil
+}
+
+func (supersedeGrantStore) UpdateSetting(context.Context, string, func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	return nil, fmt.Errorf("unexpected settings write during supersede")
+}
+
+func TestPrivateSummarySupersedeGrant(t *testing.T) {
+	const legacy, writer = "qa-legacy", "qa-withdraw"
+	f := newMemoryMethodFixture(t, map[string]string{
+		legacy: memorySourceManifest(legacy, `"retain"`),
+		writer: memorySourceManifest(writer, `"retain","experimental_supersede"`),
+	})
+	h := f.manager
+	h.started = func() bool { return true }
+	h.member = func() bool { return false }
+	h.store = supersedeGrantStore{}
+	bind := func(id string, write bool) {
+		t.Helper()
+		f.replaceRuntime(id)
+		p := h.sources.registry.SnapshotExact(id)
+		b := &Binding{Extension: id, Contribution: "contribution-a", Dataset: "sample", OwnerID: "example-owner",
+			MemoryInstallation: Installation{InstalledAt: p.Record.InstalledAt, PermissionDigest: p.Record.GrantedDigest},
+			Spaces:             []string{"main"}, Write: write, WriteVisibility: []string{kbwire.RetainArchiveVisibility, kbwire.RetainWorkerVisibility}, TimeoutMS: 1000, MaxBytes: 128}
+		h.sources.tracker.ReplaceEngines(&Config{Primary: b, MaxBytes: b.MaxBytes})
+	}
+	bind(legacy, true)
+	ev, m := retainEvent(7, "withdraw-7", "never send")
+	ref := m.Ref
+	ref.Kind, ref.SourceID, ref.Day = kbwire.SourceSummary, "topic:atlas", ""
+	ev.SourceRefs = []kbwire.DurableSourceRef{ref}
+	var calls int
+	h.sources.tracker.BindCaller(func(id string) Caller {
+		return memoryEngineCaller(func(_ context.Context, method string, params, out any) error {
+			calls++
+			p := params.(RetainParams)
+			if method != "memory.experimental_supersede" || p.Content != "" || p.Context != "" || p.Async || p.Project != "" || p.Topic != "atlas" || p.Visibility != "private" || p.SourceRef.ID != "topic:atlas" || p.SourceRef.Revision != 7 || p.SourceRef.Segment == "" || p.Scope.Kind != "global" {
+				t.Fatal(method, p)
+			}
+			*out.(*json.RawMessage) = json.RawMessage(fmt.Sprintf(`{"operation_id":%q,"status":"complete","document_id":"doc","revision":%d}`, p.OperationID, p.SourceRef.Revision))
+			return nil
+		})
+	})
+	if err := h.SupersedeMemorySummary(t.Context(), h.MemoryRetainConsumer(), ev, ref); err != nil || calls != 0 {
+		t.Fatal("legacy writer called", err, calls)
+	}
+	bind(writer, true)
+	consumer := h.MemoryRetainConsumer()
+	if err := h.SupersedeMemorySummary(t.Context(), consumer, ev, ref); err != nil || calls != 1 {
+		t.Fatal(err, calls)
+	}
+	ref.SourceID = "doc:other"
+	if err := h.SupersedeMemorySummary(t.Context(), consumer, ev, ref); err == nil || calls != 1 {
+		t.Fatal("unverified source accepted", err)
+	}
+	bind(writer, false)
+	if err := h.SupersedeMemorySummary(t.Context(), consumer, ev, ev.SourceRefs[0]); err == nil || calls != 1 {
+		t.Fatal("revoked grant accepted", err)
 	}
 }
