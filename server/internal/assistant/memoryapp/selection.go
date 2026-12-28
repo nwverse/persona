@@ -129,6 +129,18 @@ func EntryScene(info sceneuse.InfoUse, f Assembly) sceneuse.Scene {
 
 // entryCarried: entry e, of info, goes where f says, by usage's rule for its scene.
 func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) bool {
+	if f.role == RoleStanding {
+		// Outward, visitor, guest, inbox and extension scenes never receive a standing section.
+		if f.scene.outward {
+			return false
+		}
+		// The structured domain is authoritative even when OriginSpace and Categories are empty.
+		// Only a verified health/life private space may consider its own private entries; every
+		// ordinary work space, the main conversation and channel topics fail closed here.
+		if privateStandingDomain(e) != "" && !privateStandingSpace(f) {
+			return false
+		}
+	}
 	if !f.scene.Applicable(e, f.role == RoleStanding, f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryTodoClosed) {
 		return false
 	}
@@ -146,6 +158,62 @@ func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rul
 		return (f.role == RoleHandOff || f.role == RoleHandOffRules) && OnTopic(info.Categories, info.Known, f.topicKnown, f.topic)
 	}
 	return false
+}
+
+// privateStandingDomain reports the private domain carried by an entry. It checks the
+// structured domain first and also accepts the legacy origin, category and subject tags,
+// including entries with no origin space and no categories.
+func privateStandingDomain(e proto.AssistantEntry) string {
+	health, life := false, false
+	check := func(value string) {
+		value = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(value, "scope:")))
+		switch value {
+		case "health", "track:health":
+			health = true
+		case "life", "personal", "track:life", "track:portrait":
+			life = true
+		}
+	}
+	check(e.MemoryDomain)
+	check(e.OriginSpace)
+	for _, category := range e.Category {
+		check(category)
+	}
+	for _, tag := range e.Tag {
+		check(tag)
+	}
+	if health {
+		return "health"
+	}
+	if life {
+		return "life"
+	}
+	return ""
+}
+
+// privateStandingSpace reports whether f is a verified health/life private space.
+// A named space whose configured domain contradicts its slug is not private for
+// this gate, and neither is an unverified or unnamed conversation.
+func privateStandingSpace(f Assembly) bool {
+	if !f.spaceKnown || f.scene.params.Space == "" {
+		return false
+	}
+	space := strings.ToLower(strings.TrimSpace(f.scene.params.Space))
+	domain := strings.ToLower(strings.TrimSpace(f.scene.params.Domain))
+	if space == "health" && domain != "" && domain != "health" {
+		return false
+	}
+	if (space == "life" || space == "personal") && domain == "health" {
+		return false
+	}
+	switch domain {
+	case "health", "life", "personal":
+		return true
+	case "":
+		return space == "health" || space == "life" || space == "personal"
+	default:
+		return false
+	}
 }
 
 // SelectEntities keeps known non-sensitive extension memory within the same verified scene.

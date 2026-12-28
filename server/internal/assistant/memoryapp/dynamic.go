@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -124,6 +125,84 @@ func (s Scene) Dynamic(entries []Entry, lang string, limit int, dedup *memrecall
 		}
 	}
 	return prompts.RenderEntityMemory(d), delivered
+}
+
+// TurnEntityQuery returns the owner-authored text used for entity, topic and style
+// matching. Leading Feishu/channel bot context and supervision system envelopes are
+// removed so tool names and supervision instructions cannot trigger entity rules.
+// Automated or non-owner turns return an empty query and take no entity memory.
+func TurnEntityQuery(query string) string {
+	query = strings.TrimSpace(query)
+	if query == "" || prompts.DeliveredSource(query) != nil {
+		return ""
+	}
+	userAuthored := prompts.UserAuthoredContext(query)
+	if !userAuthored && nonOwnerTurnText(query) {
+		return ""
+	}
+	if blocks, end := compat.FindLeadingContextBlocks(query); len(blocks) > 0 {
+		query = strings.TrimSpace(query[end:])
+		if query == "" {
+			return ""
+		}
+		if !userAuthored && nonOwnerTurnText(query) {
+			return ""
+		}
+	}
+	if !userAuthored && hasUnclosedLeadingContext(query) {
+		return ""
+	}
+	return strings.TrimSpace(query)
+}
+
+func nonOwnerTurnText(query string) bool {
+	if prompts.ParseInjected(query) != nil {
+		return true
+	}
+	if isSupervisionSystemText(query) {
+		return true
+	}
+	return prompts.AutomatedDeliverySource(query) != nil || prompts.IsSideConversation(query)
+}
+
+func isSupervisionSystemText(query string) bool {
+	head := strings.TrimSpace(query)
+	if head == "" {
+		return false
+	}
+	if prompts.IsWorkerSupervise(head) {
+		return true
+	}
+	switch {
+	case strings.HasPrefix(head, "<!-- persona-supervision-policy:"):
+		return true
+	case strings.HasPrefix(head, "<persona-supervision"):
+		return true
+	case strings.HasPrefix(head, "This is Persona's progress run, not the owner's message."):
+		return true
+	case strings.HasPrefix(head, "（这是 Persona 发的，不是用户发的。）"): // i18n-ignore: exact hub-rendered supervision notice
+		return true
+	case (strings.HasPrefix(head, "Card (") || strings.HasPrefix(head, "Non-owner card (")) &&
+		strings.Contains(head, ") routed to you for a decision."):
+		return true
+	default:
+		return false
+	}
+}
+
+func hasUnclosedLeadingContext(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	for _, name := range compat.ContextNames() {
+		prefix := "<" + name
+		if !strings.HasPrefix(trimmed, prefix) || len(trimmed) == len(prefix) {
+			continue
+		}
+		next := trimmed[len(prefix)]
+		if next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r' {
+			return true
+		}
+	}
+	return false
 }
 
 // BatchOf validates and orders one source. A missing classification is

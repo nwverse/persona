@@ -5,10 +5,12 @@
 package sessionauth
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,6 +29,9 @@ type Starts struct {
 	machines  map[string]int
 	spaces    map[string]map[string]int
 	bySession map[[2]string]map[string]int
+	// starts carries the origin and outward facts of each in-flight start. The
+	// counters above remain the source for Count, Space and Active.
+	starts map[string]map[*pendingStart]struct{}
 	// aside counts the manager's in-flight side-chat starts by source conversation, per machine. The side's runtime
 	// id is not known until its start answers, so the node's first tool discovery under it arrives before the origin
 	// book has that id (aside_policy.go).
@@ -35,14 +40,69 @@ type Starts struct {
 	pageRoutines PageRoutineStartBook
 }
 
+// StartCatalog holds the manager's facts about a start for memory visibility.
+type StartCatalog struct {
+	space, origin  string
+	owner, outward bool
+}
+
+// NewStartCatalog records the visibility facts known before a conversation starts.
+func NewStartCatalog(space, origin string, owner, outward bool) StartCatalog {
+	return StartCatalog{space: space, origin: origin, owner: owner, outward: outward}
+}
+
+func (c StartCatalog) Space() string  { return c.space }
+func (c StartCatalog) Origin() string { return c.origin }
+func (c StartCatalog) Owner() bool    { return c.owner }
+func (c StartCatalog) Outward() bool  { return c.outward }
+
+// trustedNonOutward reports whether this start explicitly identifies an owner or trusted internal
+// origin that may read personal memory before originSet persists its convOrigin record.
+// Unknown or empty origins (including legacy room starts) fail closed.
+func (c StartCatalog) trustedNonOutward() bool {
+	if c.outward {
+		return false
+	}
+	switch c.origin {
+	case "user", "channel", "task", "spawned", "aside", "weekly_review":
+		return true
+	default:
+		return false
+	}
+}
+
+type pendingStart struct {
+	session string
+	catalog StartCatalog
+}
+
 // Begin records an in-flight assistant start on canonical machine (optional space and pre-assigned sessionID)
-// and returns an idempotent release function.
+// and returns an idempotent release function. Its origin is unknown, so personal memory fails closed until
+// the origin is recorded; callers that know the origin use BeginCatalog.
 func (b *Starts) Begin(machine, space, sessionID string) func() {
+	return b.begin(machine, space, sessionID, StartCatalog{space: space})
+}
+
+// BeginCatalog records an in-flight start with its verified origin and outward classification.
+// Space, Count and Active keep the same counter behavior as Begin.
+func (b *Starts) BeginCatalog(machine, sessionID string, catalog StartCatalog) func() {
+	return b.begin(machine, catalog.space, sessionID, catalog)
+}
+
+func (b *Starts) begin(machine, space, sessionID string, catalog StartCatalog) func() {
+	start := &pendingStart{session: sessionID, catalog: catalog}
 	b.mu.Lock()
 	if b.machines == nil {
 		b.machines = map[string]int{}
 	}
 	b.machines[machine]++
+	if b.starts == nil {
+		b.starts = map[string]map[*pendingStart]struct{}{}
+	}
+	if b.starts[machine] == nil {
+		b.starts[machine] = map[*pendingStart]struct{}{}
+	}
+	b.starts[machine][start] = struct{}{}
 	if b.spaces == nil {
 		b.spaces = map[string]map[string]int{}
 	}
@@ -69,6 +129,12 @@ func (b *Starts) Begin(machine, space, sessionID string) func() {
 			b.machines[machine]--
 			if b.machines[machine] == 0 {
 				delete(b.machines, machine)
+			}
+			if starts := b.starts[machine]; starts != nil {
+				delete(starts, start)
+				if len(starts) == 0 {
+					delete(b.starts, machine)
+				}
 			}
 			if m := b.spaces[machine]; m != nil {
 				m[space]--
@@ -98,6 +164,52 @@ func (b *Starts) Begin(machine, space, sessionID string) func() {
 // Active reports whether canonical machine currently has an in-flight manager-initiated assistant start.
 func (b *Starts) Active(machine string) bool {
 	return b.Count(machine) > 0
+}
+
+// OutwardPending reports whether an unrecorded session on canonical machine must fail closed as
+// outward while starts are in flight. Exact session matches take precedence; an unmatched session
+// fails closed whenever any in-flight start on machine is outward or lacks a trusted origin.
+func (b *Starts) OutwardPending(machine, sessionID string) bool {
+	if b == nil || machine == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	starts := b.starts[machine]
+	if len(starts) == 0 {
+		return false
+	}
+	if sessionID != "" {
+		matched := false
+		for start := range starts {
+			if start.session == sessionID {
+				matched = true
+				if !start.catalog.trustedNonOutward() {
+					return true
+				}
+			}
+		}
+		if matched {
+			return false
+		}
+	}
+	for start := range starts {
+		if !start.catalog.trustedNonOutward() {
+			return true
+		}
+	}
+	return false
+}
+
+// OutwardPendingForContext reports whether an unrecorded session on canonical machine must fail
+// closed as outward while starts are in flight. Tool calls (without requestrole.WithTrustedStartContext)
+// fail closed on any active start; personal-memory context assembly allows verified non-outward
+// starts while still failing closed on any outward, visitor, guest, or unknown-origin start.
+func (b *Starts) OutwardPendingForContext(ctx context.Context, machine, sessionID string) bool {
+	if !requestrole.TrustedStartContext(ctx) {
+		return b.Active(machine)
+	}
+	return b.OutwardPending(machine, sessionID)
 }
 
 // Count returns how many manager-initiated assistant starts are in flight on canonical machine.

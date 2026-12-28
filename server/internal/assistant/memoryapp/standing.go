@@ -1,6 +1,8 @@
 package memoryapp
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"slices"
 	"strings"
 	"sync"
@@ -10,6 +12,35 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// StandingScopeKey returns the canonical visibility scope of a standing section.
+// Role, space, domain, assembly, projects, task context, language and applicability
+// check all take part in the key, so a main conversation and a channel topic never
+// share a cached section. Unverified, outward, background and worker callers return
+// an empty key and stay isolated per session.
+func (s Scene) StandingScopeKey(role, lang string, spaceKnown, memoryCheck bool) string {
+	if !spaceKnown || s.outward || s.background || role == "worker" {
+		return ""
+	}
+	projects := slices.Clone(s.params.Projects)
+	slices.Sort(projects)
+	check := "0"
+	if memoryCheck {
+		check = "1"
+	}
+	task := "0"
+	if s.taskContext {
+		task = "1"
+	}
+	return "role=" + role +
+		"|space=" + s.params.Space +
+		"|domain=" + s.params.Domain +
+		"|asm=" + s.assembly +
+		"|projects=" + strings.Join(projects, ",") +
+		"|task=" + task +
+		"|lang=" + lang +
+		"|check=" + check
+}
 
 // StandingOnly never edits the shared pool, which also serves dynamic recall.
 func StandingOnly(entries []Entry) []Entry {
@@ -69,11 +100,18 @@ func (p *Pins) Reset(machine, session string) {
 	}
 }
 
-// Version is an immutable checkpoint identity. Concurrent opening turns
-// publish one selection. A late result can only publish to its original version.
+type pinnedState struct {
+	fingerprint       [sha256.Size]byte
+	pinnedFingerprint [sha256.Size]byte
+	rows              []pinned
+}
+
+// Version is a checkpointed standing pin. It stays locked while the active
+// standing set's content fingerprint is unchanged, and refreshes on the next
+// turn whenever standing entries are added, removed, revoked, or edited.
 type Version struct {
 	checkpoint string
-	rows       atomic.Pointer[[]pinned]
+	state      atomic.Pointer[pinnedState]
 }
 
 // Open reuses the current version on ordinary turns and recovery retries.
@@ -107,32 +145,33 @@ func (p *Pins) Open(machine, session, checkpoint string) *Version {
 	return v
 }
 
-// Select applies a previously pinned version to current records. Scope,
-// attribution and expiry are deliberately taken from the current record.
+// Select applies a previously pinned version when the active standing entries'
+// content fingerprint is unchanged. Any standing add, removal, revocation, or
+// content edit switches the open conversation to the new entries immediately.
 func (v *Version) Select(entries []Entry) []Entry {
-	rows := v.rows.Load()
-	if rows == nil {
+	st := v.state.Load()
+	if st == nil || standingFingerprint(entries) != st.fingerprint {
 		return entries
 	}
-	version := *rows
+	version := st.rows
 	wanted := make(map[string]int, len(version))
-	for i, v := range version {
-		wanted[v.id] = i
+	for i, p := range version {
+		wanted[p.id] = i
 	}
 	current := make([]Entry, len(version))
 	for _, e := range entries {
-		if i, ok := wanted[e.record.ID]; ok {
+		if i, ok := wanted[e.ID()]; ok && e.IsStanding() {
 			current[i] = e
 		}
 	}
 	var out []Entry
-	for i, v := range version {
-		if e := current[i]; e.record.ID != "" && e.source == v.source && e.domain() == v.domain {
-			if v.unverified {
+	for i, p := range version {
+		if e := current[i]; e.record.ID != "" && e.source == p.source && e.domain() == p.domain {
+			if p.unverified {
 				no := false
 				e.record.SpeakerVerified = &no
 			}
-			e.record.Text, e.record.Standing = v.text, true
+			e.record.Text, e.record.Standing = p.text, true
 			out = append(out, e)
 		}
 	}
@@ -140,18 +179,96 @@ func (v *Version) Select(entries []Entry) []Entry {
 }
 
 func (version *Version) Remember(entries []Entry, selected []proto.AssistantEntry) {
-	if len(entries) == 0 || version.rows.Load() != nil {
+	cur := version.state.Load()
+	if len(entries) == 0 && cur == nil {
+		return
+	}
+	fp := standingFingerprint(entries)
+	if cur != nil && (cur.fingerprint == fp || cur.pinnedFingerprint == fp) {
 		return
 	}
 	chosen := map[string]bool{}
 	for _, e := range selected {
 		chosen[strings.TrimPrefix(string(e.ID), ExtensionEntryIDPrefix)] = true
 	}
-	var v []pinned
+	var rows []pinned
+	var keptEntries []Entry
 	for _, e := range entries {
-		if chosen[e.record.ID] {
-			v = append(v, pinned{id: e.record.ID, source: e.source, text: e.record.Text, domain: e.domain(), unverified: e.record.SpeakerVerified != nil && !*e.record.SpeakerVerified})
+		if chosen[e.ID()] && e.IsStanding() {
+			rows = append(rows, pinned{id: e.ID(), source: e.source, text: e.record.Text, domain: e.domain(), unverified: e.record.SpeakerVerified != nil && !*e.record.SpeakerVerified})
+			keptEntries = append(keptEntries, e)
 		}
 	}
-	version.rows.CompareAndSwap(nil, &v)
+	next := &pinnedState{
+		fingerprint:       fp,
+		pinnedFingerprint: standingFingerprint(keptEntries),
+		rows:              rows,
+	}
+	version.state.CompareAndSwap(cur, next)
+}
+
+func standingFingerprint(entries []Entry) [sha256.Size]byte {
+	var standing []Entry
+	for _, e := range entries {
+		if e.IsStanding() {
+			standing = append(standing, e)
+		}
+	}
+	slices.SortFunc(standing, func(a, b Entry) int {
+		if c := strings.Compare(a.ID(), b.ID()); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.source, b.source); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.domain(), b.domain()); c != 0 {
+			return c
+		}
+		return strings.Compare(a.record.Text, b.record.Text)
+	})
+	h := sha256.New()
+	var lenBuf [8]byte
+	writeStr := func(s string) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeCount := func(n int) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(n))
+		_, _ = h.Write(lenBuf[:])
+	}
+	writeCount(len(standing))
+	for _, e := range standing {
+		writeStr(e.ID())
+		writeStr(e.source)
+		writeStr(e.domain())
+		writeStr(e.record.Text)
+		writeStr(e.record.OriginSpace)
+		if e.record.SpeakerVerified != nil && !*e.record.SpeakerVerified {
+			_, _ = h.Write([]byte{1})
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+		writeCount(len(e.record.Categories))
+		for _, c := range e.record.Categories {
+			writeStr(c)
+		}
+		writeCount(len(e.record.Subjects))
+		for _, s := range e.record.Subjects {
+			writeStr(s)
+		}
+		if e.where != nil {
+			writeStr(string(e.where.Mode))
+			writeCount(len(e.where.Places))
+			for _, p := range e.where.Places {
+				writeStr(string(p.Kind))
+				writeStr(string(p.ID))
+			}
+		} else {
+			writeStr("")
+		}
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
 }

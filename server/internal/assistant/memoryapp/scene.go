@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -126,6 +127,7 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 		ID: proto.AssistantEntryID(ExtensionEntryIDPrefix + e.record.ID), Text: e.Guarded(lang),
 		OriginSpace: e.record.OriginSpace, Category: slices.Clone(e.record.Categories), Tag: slices.Clone(e.record.Subjects),
 		Scope: proto.AssistantEntryScope{Executor: "any", Personal: personal}, Status: "active", MemoryExtension: e.source,
+		MemoryDomain: d,
 	}
 	if e.where != nil {
 		w := *e.where
@@ -153,6 +155,8 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 // Scene is computed by the hub. A tool or provider may narrow it, never widen it.
 type Scene struct {
 	taskContext    bool
+	outward        bool
+	background     bool
 	params         wire.MemoryEntriesParams
 	assembly       string
 	receiverDomain string
@@ -173,6 +177,13 @@ func (s Scene) WithQuery(query string) Scene {
 // ForTask marks a conversation whose entire working history belongs to one persisted task.
 func (s Scene) ForTask() Scene {
 	s.taskContext = true
+	return s
+}
+
+// WithMemoryVisibility records whether the caller is outward or background. Those
+// scenes never share a standing-memory slot with an owner conversation.
+func (s Scene) WithMemoryVisibility(outward, background bool) Scene {
+	s.outward, s.background = outward, background
 	return s
 }
 func (s Scene) InSpace() bool   { return s.params.Space != "" }
@@ -299,10 +310,32 @@ type turnKey struct{}
 
 // WithTurn retains the resolved space on a first turn before the conversation
 // index knows the new session. An empty index result must never widen the scope.
-func WithTurn(ctx context.Context, space, query string) context.Context {
-	return context.WithValue(ctx, turnKey{}, [2]string{space, query})
+type turnFacts struct {
+	space string
+	query string
+	known bool
 }
+
+func WithTurn(ctx context.Context, space, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != ""})
+}
+
+func WithTurnKnown(ctx context.Context, space string, spaceKnown bool, query string) context.Context {
+	return context.WithValue(ctx, turnKey{}, turnFacts{space: space, query: query, known: space != "" || spaceKnown})
+}
+
 func Turn(ctx context.Context) (string, string) {
-	facts, _ := ctx.Value(turnKey{}).([2]string)
-	return facts[0], facts[1]
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.query
+}
+
+func TurnKnown(ctx context.Context) (string, bool, string) {
+	facts, _ := ctx.Value(turnKey{}).(turnFacts)
+	return facts.space, facts.known, facts.query
+}
+
+// WithTrustedStartContext marks ctx as a personal-memory assembly read so trusted
+// non-outward starts are allowed while Start() is still in flight.
+func WithTrustedStartContext(ctx context.Context) context.Context {
+	return requestrole.WithTrustedStartContext(ctx)
 }

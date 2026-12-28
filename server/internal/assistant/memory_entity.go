@@ -69,14 +69,15 @@ func (s *Service) entityMemorySection(ctx context.Context, machine, session, que
 }
 
 func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session, query string, dedup *memrecall.TurnDedup) string {
-	if strings.TrimSpace(query) == "" {
+	entityQuery := memoryapp.TurnEntityQuery(query)
+	if entityQuery == "" {
 		return ""
 	}
 	if !s.canReadPersonalMemory(ctx, machine, session) {
 		return ""
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
-	f.Scene = f.Scene.WithQuery(query)
+	f.Scene = f.Scene.WithQuery(entityQuery)
 	limit := memoryMainEntityMax
 	if f.Scene.InSpace() {
 		limit = 2560
@@ -97,7 +98,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		}
 		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 	}, func() []string {
-		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
+		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(entityQuery), f.MemoryLang)
 	})
 	s.journalMemory(ctx, session, "", "entity", delivered)
 	return section
@@ -109,7 +110,7 @@ func (s *Service) mainKBEntityStyleLines(ctx context.Context, machine, session, 
 	if s == nil || ctx.Err() != nil {
 		return nil
 	}
-	if s.justMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(ctx, machine, session) {
+	if s.justMeNow(machine, session) || s.sessionSpacePolicyBlocked(ctx, machine, session) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), machine, session) {
 		return nil
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, memoryMainKBStyleTimeLimit)

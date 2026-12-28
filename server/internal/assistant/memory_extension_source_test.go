@@ -141,8 +141,8 @@ func TestMemoryExtensionCache(t *testing.T) {
 	r.out = []extmgr.MemorySourceRead{{Extension: "qa-memory", Err: errors.New("not_ready: loading")}}
 	r.gen++
 	r.mu.Unlock()
-	if b, _ := c.MemoryExtensionEntries(ctx, true); len(b.Entries) != 0 {
-		t.Fatalf("a failed source gives nothing: %+v", b)
+	if b, _ := c.MemoryExtensionEntries(ctx, true); len(b.Entries) != 1 {
+		t.Fatalf("a failed source after generation change keeps last good batch: %+v", b)
 	}
 	if n := r.readsNow(t, c); n != 4 {
 		t.Fatalf("a failed read: read %d times, want 4", n)

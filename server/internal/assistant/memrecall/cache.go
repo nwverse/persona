@@ -20,6 +20,10 @@ type BatchCache[T any] struct {
 	mu             sync.Mutex
 	at             time.Time
 	goodAt         time.Time
+	// staleSince is the first failed read after the last good batch. It is deliberately
+	// separate from goodAt: a batch may have stayed healthy for longer than CacheStaleMax
+	// before its first generation-switch or refresh failure.
+	staleSince     time.Time
 	lastGen        uint64
 	inv            uint64
 	lastInv        uint64
@@ -76,14 +80,21 @@ func (c *BatchCache[T]) Get(ctx context.Context, wait time.Duration, errSlow err
 	}
 }
 
-// Cached returns the current configuration generation's cached batch without waiting,
-// starting a background refresh when needed. During a live data invalidation refresh
-// (Invalidate/NotifyChange) on the same configuration generation, Cached continues to
-// return the last non-expired batch (stale-while-revalidate) so hot-path prompt assembly
-// never drops standing or leader project memory while the refresh is in flight.
+// Cached returns the cached batch without waiting, starting a background refresh
+// when needed. During a live invalidation or configuration generation refresh
+// (such as extension settings change or upgrade), Cached continues returning the
+// last non-expired non-empty batch (stale-while-revalidate) until a new successful
+// read arrives so prompt assembly never drops standing memory mid-reload.
 func (c *BatchCache[T]) Cached(ctx context.Context) T {
 	b, _, _ := c.current(ctx, false)
 	return b
+}
+
+// Healthy reports whether the cache has committed a non-failing read for the current generation.
+func (c *BatchCache[T]) Healthy() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.at.IsZero() && !c.failed && c.lastGen == c.gen()
 }
 
 // Invalidate marks the current cached batch stale immediately without waiting for the
@@ -151,9 +162,12 @@ func (c *BatchCache[T]) current(ctx context.Context, requireFreshInv bool) (T, b
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now, gen := c.now(), c.gen()
-	if CacheStaleExpired(c.failed, c.goodAt, now) {
+	if CacheStaleExpired(c.failed, c.staleSince, now) {
 		var zero T
-		c.batch, c.goodAt = zero, time.Time{}
+		c.batch, c.goodAt, c.staleSince = zero, time.Time{}, time.Time{}
+	}
+	if !requireFreshInv {
+		recordCacheHealth(ctx, !c.at.IsZero() && !c.failed && c.lastGen == gen)
 	}
 	fresh := CacheRefreshWindow(c.failed, c.failures)
 	sameGen := !c.at.IsZero() && c.lastGen == gen
@@ -165,6 +179,9 @@ func (c *BatchCache[T]) current(ctx context.Context, requireFreshInv bool) (T, b
 		c.reading = make(chan struct{})
 		// Request-triggered reads are shared and outlive their caller (each source call has its own timeout).
 		go c.runRead(context.WithoutCancel(ctx), gen, c.inv, c.reading)
+	}
+	if !requireFreshInv && !c.goodAt.IsZero() && (c.nonEmpty == nil || c.nonEmpty(c.batch)) {
+		return c.batch, true, c.reading
 	}
 	if sameGen && (!requireFreshInv || invFresh) {
 		return c.batch, true, c.reading
@@ -190,21 +207,23 @@ func (c *BatchCache[T]) runRead(ctx context.Context, gen, inv uint64, done chan 
 	sameGen := !c.at.IsZero() && c.lastGen == gen
 	switch {
 	case !failed:
-		c.batch, c.failed, c.failures, c.goodAt = b, false, 0, now
-	case CacheShouldKeepStale(sameGen, c.nonEmpty != nil && c.nonEmpty(c.batch), c.goodAt, now):
-		c.failed = true
-		c.failures++
+		// A healthy read, including a confirmed empty batch, replaces the old batch immediately.
+		c.batch, c.failed, c.failures, c.goodAt, c.staleSince = b, false, 0, now, time.Time{}
 	default:
+		if c.staleSince.IsZero() && !c.goodAt.IsZero() {
+			c.staleSince = now
+		}
 		if sameGen {
 			c.failures++
-			if !c.goodAt.IsZero() && now.Sub(c.goodAt) > CacheStaleMax {
-				var zero T
-				b = zero
-			}
 		} else {
 			c.failures = 1
 		}
-		c.batch, c.failed, c.goodAt = b, true, time.Time{}
+		if CacheShouldKeepStale(sameGen, c.nonEmpty != nil && c.nonEmpty(c.batch), c.staleSince, now) {
+			c.failed = true
+			break
+		}
+		var zero T
+		c.batch, c.failed, c.goodAt, c.staleSince = zero, true, time.Time{}, time.Time{}
 	}
 	c.at, c.lastGen, c.lastInv = now, gen, inv
 	var nextDone chan struct{}

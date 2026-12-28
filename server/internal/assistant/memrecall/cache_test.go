@@ -172,11 +172,12 @@ func TestBatchCacheStaleWhileRevalidateAndBackoff(t *testing.T) {
 		t.Fatalf("post-recovery retained batch = %v, want rule-2", got)
 	}
 
-	// 5. Generation change must NOT keep stale data from the previous generation.
+	// 5. Generation change whose read fails within stale window retains the last non-empty batch
+	// rather than wiping standing memory to empty on timeout.
 	src.mu.Lock()
 	src.gen++
 	src.mu.Unlock()
-	if got, err = c.Get(ctx, time.Second, errSlow); err != nil || len(got) != 0 || src.readCount(t, c) != 9 {
+	if got, err = c.Get(ctx, time.Second, errSlow); err != nil || !slices.Equal(got, []string{"proj-alpha:rule-2"}) || src.readCount(t, c) != 9 {
 		t.Fatalf("gen change with failure: got=%v err=%v reads=%d", got, err, src.readCount(t, c))
 	}
 	if c.Failures() != 1 {
@@ -319,7 +320,8 @@ func TestBatchCacheInvalidateAndNotifyChange(t *testing.T) {
 		t.Fatalf("coalesced burst read count = %d, want 5 (1 in-flight + 1 coalesced follow-up)", n)
 	}
 
-	// 5b. Unlike data invalidation, a configuration generation change must NOT serve old-generation entries via Cached().
+	// 5b. A configuration generation change serves the previous non-empty batch via Cached() while
+	// the new generation's background read is in flight, then switches once the read succeeds.
 	genStarted := make(chan struct{})
 	genRelease := make(chan struct{})
 	src.mu.Lock()
@@ -332,13 +334,16 @@ func TestBatchCacheInvalidateAndNotifyChange(t *testing.T) {
 		}
 	}
 	src.mu.Unlock()
-	if got := c.Cached(ctx); len(got) != 0 {
-		t.Fatalf("Cached after config gen bump = %v, want empty", got)
+	if got := c.Cached(ctx); !slices.Equal(got, []string{"entry-v5-coalesced"}) {
+		t.Fatalf("Cached during config gen bump = %v, want retained v5", got)
 	}
 	<-genStarted
 	close(genRelease)
 	if src.readCount(t, c) != 6 {
 		t.Fatalf("config gen read count = %d, want 6", src.readCount(t, c))
+	}
+	if got := c.Cached(ctx); !slices.Equal(got, []string{"entry-new-gen"}) {
+		t.Fatalf("Cached after config gen refresh = %v, want entry-new-gen", got)
 	}
 
 	// 6. Failure on NotifyChange keeps prior good batch and enters normal 10s backoff;

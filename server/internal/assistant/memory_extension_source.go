@@ -214,7 +214,7 @@ func (s *Service) ownersPersonal(ctx context.Context, machine, session string) b
 }
 
 func (s *Service) canReadPersonalMemory(ctx context.Context, machine, session string) bool {
-	return !isOutwardReader(ctx) && s.ownersPersonal(ctx, machine, session) && !s.outwardReader(ctx, machine, session)
+	return !isOutwardReader(ctx) && s.ownersPersonal(ctx, machine, session) && !s.outwardReader(memoryapp.WithTrustedStartContext(ctx), machine, session)
 }
 
 // standingMemorySection renders session's standing extension entries, or "" when none/owner-personal is not allowed.
@@ -225,15 +225,15 @@ func (s *Service) standingMemorySection(ctx context.Context, machine, session st
 func (s *Service) standingMemorySectionWith(ctx context.Context, machine, session string, dedup *memrecall.TurnDedup) string {
 	// The cheap checks first: a guest's conversation or a work computer never takes the batch.
 	if !s.canReadPersonalMemory(ctx, machine, session) {
-		return ""
+		return memrecall.ReportStanding(ctx, "", true)
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
 	version := s.live.standing.Open(machine, session, "")
 	b.Entries = version.Select(b.Entries)
-	if len(b.Entries) == 0 {
-		return ""
-	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleStanding)
+	if len(b.Entries) == 0 {
+		return memrecall.ReportStandingFromCache(ctx, "", f.Scene.StandingScopeKey(f.MemoryRole, f.MemoryLang, f.SpaceKnown, f.MemoryCheck), s.memoryExtension == nil)
+	}
 	f.renderStanding = true
 	a := s.assembleExtension(ctx, f, b)
 	section, entries := memoryapp.Standing(a.Entries, f.MemoryLang, b.standingBudget(s.memoryExtensionStandingBytes(ctx)))
@@ -242,7 +242,7 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	for _, e := range entries {
 		dedup.Add(string(e.ID), normalizeMemoryLine(e.Text))
 	}
-	return section
+	return memrecall.ReportStandingFromCache(ctx, section, f.Scene.StandingScopeKey(f.MemoryRole, f.MemoryLang, f.SpaceKnown, f.MemoryCheck), s.memoryExtension == nil)
 }
 
 // withStandingMemory is snapshot with the standing memory section after it (standingMemorySection).

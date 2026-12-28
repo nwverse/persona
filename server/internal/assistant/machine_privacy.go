@@ -23,6 +23,13 @@ func (s *Service) beginAssistantStartSpace(machine, space, sessionID string) fun
 	return s.startingAssistants.Begin(machine, space, sessionID)
 }
 
+func (s *Service) beginAssistantStartCatalog(machine, sessionID string, catalog sessionauth.StartCatalog) func() {
+	if s.devs != nil {
+		machine = s.devs.Canonical(machine)
+	}
+	return s.startingAssistants.BeginCatalog(machine, sessionID, catalog)
+}
+
 func (s *Service) startingSpace(machine, sessionID string) (space string, known, ambiguous bool) {
 	if machine == "" {
 		return "", false, false
