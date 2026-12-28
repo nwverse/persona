@@ -24,7 +24,7 @@ func (f *c5eRoomBackendFake) EarlierRoomTool(context.Context, meetingbook.RoomTo
 // callRoomEarlier asks for the earlier meetings as extension ext, whose run is bound to bound while the Manager's
 // current recording run is current; how often the backend was asked.
 func callRoomEarlier(ext, body string, bound, current uint64) (w *httptest.ResponseRecorder, calls int) {
-	bridge, backend := &sessionBridge{grants: map[string]*bridgeGrant{}, seqByExt: map[string]uint64{}}, &c5eRoomBackendFake{}
+	bridge, backend := &sessionBridge{grants: map[string]*bridgeGrant{}, seqByExt: map[string]uint64{}, servedID: moduleID}, &c5eRoomBackendFake{}
 	bridge.setC5c2Backend(backend)
 	bridge.setC5c2ProcessGeneration(func() uint64 { return current })
 	_, token := bridge.issue(ext)

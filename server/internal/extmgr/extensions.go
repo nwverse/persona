@@ -425,7 +425,9 @@ func newExtensionsWith(dir string, cfgs []ExtensionConfig, logf func(string, ...
 		}
 		// Known before it runs: its socket (the model settings ask a voice plugin for its models through it).
 		hp := &hubExtension{id: c.ID, kind: kind, socket: socket, status: host.StateStarting, pending: true, stats: ps.stats.of(c.ID)}
-		hp.seams = ps.h.opts.Runtime
+		if ps.h != nil {
+			hp.seams = ps.h.opts.Runtime
+		}
 		if c.Disabled {
 			hp.status = extensionDisabled
 		}
@@ -1365,7 +1367,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	candidateSelected := ps.h != nil && ps.h.recordingCandidateSelected()
 	p.Record.Enabled = recordingRuntimeEnabledFor(id, p.Record.Enabled, candidateSelected)
 	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, started: p, settingsEpoch: &epoch}
-	hp.seams = ps.h.opts.Runtime
+	if ps.h != nil {
+		hp.seams = ps.h.opts.Runtime
+	}
 	hp.webBundleActions.most = 8
 	hp.webBundleActions.window = webBundleActionWindow
 	hp.webBundleQueries.most = 32

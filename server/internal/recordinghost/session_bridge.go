@@ -113,12 +113,19 @@ func startSessionBridge(path string, port sessionBridgeBackend, logf func(string
 		return nil, err
 	}
 	_ = os.Chmod(path, 0o600)
+	consumers := newBridgeConsumers(allowedConsumers...)
+	servedID := ""
+	for id := range consumers {
+		servedID = id
+		break
+	}
 	b := &sessionBridge{
 		path:      path,
 		ln:        ln,
 		port:      port,
 		logf:      logf,
-		consumers: newBridgeConsumers(allowedConsumers...),
+		consumers: consumers,
+		servedID:  servedID,
 		grants:    map[string]*bridgeGrant{},
 		seqByExt:  map[string]uint64{},
 		marks:     map[string]sessionMark{},
