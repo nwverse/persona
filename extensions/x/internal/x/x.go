@@ -161,7 +161,7 @@ type Connector struct {
 	loadErr    error // last non-canceled secrets.Load failure while !loaded
 	loadErrGen int   // gen when loadErr was recorded
 	keys       Keys
-	me      Account // id, username, name of the signed-in user
+	me         Account // id, username, name of the signed-in user
 	// status is the last sync's outcome (Status adds the account); rateUntil: when a 429's window ends.
 	status    connector.Status
 	rateUntil time.Time
