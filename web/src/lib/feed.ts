@@ -3050,7 +3050,11 @@ function causalDisplayLines(
   const priorSettled = settledFallbacks.get(scope);
   const resolved = new Set<string>();
   const settled = new Set<string>();
-  const settleMissingAnchor = Boolean(options?.error || (options?.settled && !options?.hasMore));
+  // Older history pages can still load while the current turn fails or is interrupted: a card whose anchor is not
+  // loaded yet must keep waiting for that page instead of settling against the newest user turn, which stacks every
+  // old interrupted turn's notice in one place. The deterministic fallback applies only once history is complete.
+  const historyPending = Boolean(options?.hasMore);
+  const settleMissingAnchor = !historyPending && (Boolean(options?.settled) || Boolean(options?.error));
   for (const card of activeAnchored) {
     const anchorId = feedCardAnchorId(card)!;
     const persisted = Boolean(priorSettled?.has(card.id) && !replacementIds.has(card.id));
@@ -3058,6 +3062,7 @@ function causalDisplayLines(
       resolved.add(card.id);
       continue;
     }
+    if (!allAnchorIndex.has(anchorId) && historyPending) continue;
     if (persisted) settled.add(card.id);
     else if (!allAnchorIndex.has(anchorId) && settleMissingAnchor) settled.add(card.id);
   }

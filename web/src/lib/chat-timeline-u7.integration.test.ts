@@ -197,7 +197,7 @@ describe("U7 displayLines convergence integration", () => {
     expect(prepended[1]!.kind === "feed" ? prepended[1]!.item.id : undefined).toBe("f1");
   });
 
-  it("settles a missing-anchor card after the highest visible user when settled or errored, while unanchored cards keep chronological placement", () => {
+  it("settles a missing-anchor card after the highest visible user when history is complete, while unanchored cards keep chronological placement", () => {
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
     const missingAnchor = causalCard("f-missing", "u0", 1, "2026-12-20T10:00:01Z");
     const unanchored = { ...causalCard("f-free", "", 0, "2026-12-20T10:00:02Z"), after_item_id: undefined };
@@ -224,10 +224,48 @@ describe("U7 displayLines convergence integration", () => {
     }));
     expect(settled.map((row) => row.kind)).toEqual(["feed", "chat", "feed"]);
     expect(feedRows(settled)).toEqual(["feed-f-free", "feed-f-missing"]);
-    const errored = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, {
+    // A failed current turn with older pages still unloaded keeps waiting for the missing anchor; the failure must not
+    // settle old cards against the newest turn.
+    const erroredPending = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, {
       items: [u2], error: true, hasMore: true,
     }));
-    expect(errored.map((row) => row.kind)).toEqual(["chat", "feed"]);
+    expect(erroredPending.map((row) => row.kind)).toEqual(["chat"]);
+    expect(feedRows(erroredPending)).toEqual([]);
+    // Once history is complete, an error still releases the card at the newest user turn as the fallback.
+    const erroredComplete = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, {
+      items: [u2], error: true, hasMore: false,
+    }));
+    expect(erroredComplete.map((row) => row.kind)).toEqual(["chat", "feed"]);
+  });
+
+  it("keeps older restart notices held while their anchor turns are unloaded, even when the current turn errored", () => {
+    // The newest page holds only the latest user turn u6; the five older user turns that own the restart notices
+    // are still unloaded. The current turn failed (turnFailureActive passes error:true), but older history still
+    // has more pages, so the old notices must wait for their own anchors instead of stacking after u6.
+    const u6 = causalItem({ id: "u6", seq: 6, text: "Sixth question", ts: "2026-12-28T10:00:05Z", causal_seq: 6 });
+    const oldNotices = [1, 2, 3, 4, 5].map((n) => causalCard(`f-restart-${n}`, `u${n}`, n, `2026-12-2${n === 1 ? 6 : 7}T10:0${n}:00Z`));
+    const currentNotice = causalCard("f-restart-6", "u6", 6, "2026-12-28T10:00:06Z");
+    const rows = nonDay(displayLines(chatLines([u6]), [...oldNotices, currentNotice], Date.parse(u6.ts!), {
+      items: [u6], conversation: "restart-anchor-fallback", settled: false, error: true, hasMore: true,
+    }));
+    // The five older notices wait for their anchors; the current turn's own notice stays visible.
+    expect(rows.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["chat", "f-restart-6"]);
+    expect(feedRows(rows)).toEqual(["feed-f-restart-6"]);
+    // The current turn's own notice is anchored to the loaded u6 and stays visible with the retry entry.
+    const anchored = nonDay(displayLines(chatLines([u6]), [currentNotice], Date.parse(u6.ts!), {
+      items: [u6], conversation: "restart-anchor-fallback-current", settled: false, error: true, hasMore: true,
+    }));
+    expect(anchored.map((row) => (row.kind === "feed" ? row.item.id : row.kind))).toEqual(["chat", "f-restart-6"]);
+    // After the older pages load, every notice resolves at its own turn, none lost or duplicated.
+    const allItems = [1, 2, 3, 4, 5, 6].map((n) => causalItem({
+      id: `u${n}`, seq: n, text: `Question ${n}`, ts: `2026-12-2${n === 6 ? 8 : 6 + Math.floor((n - 1) / 2)}T10:0${n}:00Z`, causal_seq: n,
+    }));
+    const loaded = nonDay(displayLines(chatLines(allItems), [...oldNotices, currentNotice], undefined, {
+      items: allItems, conversation: "restart-anchor-fallback", settled: true, hasMore: false,
+    }));
+    const feedIds = feedRows(loaded);
+    expect(feedIds).toEqual([...oldNotices.map((c) => `feed-${c.id}`), "feed-f-restart-6"]);
+    expect(new Set(feedIds).size).toBe(feedIds.length);
   });
 
   it("clips transcript lines and cards by effective causal sequence at the inclusive clear floor", () => {
