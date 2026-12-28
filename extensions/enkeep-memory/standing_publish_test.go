@@ -509,6 +509,122 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	}
 }
 
+func TestServedPublishForegroundReplacesStalePointer(t *testing.T) {
+	a, _, _ := newServedPublishApp(t, 5)
+	readServedPage(t, a, memsrc.Params{})
+	stale := &servedInputs{epoch: a.served.Load().epoch + 100}
+	a.served.Store(stale)
+	readServedPage(t, a, memsrc.Params{})
+	fresh := a.served.Load()
+	if fresh == nil || fresh == stale || fresh.epoch != memsrc.PagePoolGeneration() {
+		t.Fatalf("foreground build did not replace the stale pointer: %+v", fresh)
+	}
+	readServedPage(t, a, memsrc.Params{})
+	if a.served.Load() != fresh {
+		t.Fatal("second read did not reuse the freshly published pointer")
+	}
+}
+
+func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 5)
+	c.Cfg.StandingProfile = memsrc.StandingProfileNucleus4K
+	readServedPage(t, a, memsrc.Params{})
+	old := a.served.Load()
+	var mu sync.Mutex
+	var notified []string
+	a.memoryNotify.setSender(func(p memoryChangedParams) error {
+		s := a.served.Load()
+		if s == nil {
+			mu.Lock()
+			notified = append(notified, "nil-served")
+			mu.Unlock()
+			return nil
+		}
+		cat := s.params.RecallCatalog
+		if cat == nil {
+			mu.Lock()
+			notified = append(notified, "nil-catalog")
+			mu.Unlock()
+			return nil
+		}
+		fp := memsrc.RecallCatalogFingerprint(cat)
+		mu.Lock()
+		notified = append(notified, fp)
+		mu.Unlock()
+		return nil
+	})
+	a.memoryNotify.debounce = 5 * time.Millisecond
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	restore := memsrc.SetStandingBuildHooksForTest(func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}, nil)
+	defer restore()
+
+	fingerprints := make(map[string]bool)
+	for i := 1; i <= 3; i++ {
+		idx := BuildRecallIndexFromState(servedPublishState(i+2, "catalog"), nil, memsrc.DefaultRecallIndexOptions())
+		cat := idx.Catalog()
+		fp := memsrc.RecallCatalogFingerprint(&cat)
+		fingerprints[fp] = true
+		a.storeRecallIndex(idx, &recallLiveInvertedIndex{}, uint64(i), 0, uint64(i))
+	}
+	if a.served.Load() != old {
+		t.Fatal("catalog change dropped the published set before the background swap")
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("catalog refresh did not start a background build")
+	}
+	before := a.served.Load()
+	for i := 0; i < 3; i++ {
+		if res := readServedPage(t, a, memsrc.Params{}); len(res.Entries) == 0 {
+			t.Fatal("read was empty during catalog rebuild")
+		}
+	}
+	if a.served.Load() != before {
+		t.Fatal("served pointer changed before the new catalog was warmed")
+	}
+	close(release)
+	a.warmWG.Wait()
+	latest := a.served.Load()
+	if latest == nil || latest.params.RecallCatalog == nil {
+		t.Fatal("latest catalog was not installed")
+	}
+	if fp := memsrc.RecallCatalogFingerprint(latest.params.RecallCatalog); !fingerprints[fp] {
+		t.Fatalf("installed catalog fingerprint %q is not one of the published versions", fp)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !a.memoryNotify.waitIdle(ctx) {
+		t.Fatal("Hub notification did not finish")
+	}
+	mu.Lock()
+	events := append([]string(nil), notified...)
+	mu.Unlock()
+	if len(events) == 0 {
+		t.Fatal("catalog swap did not notify Hub")
+	}
+	for _, event := range events {
+		if !fingerprints[event] {
+			t.Fatalf("Hub notified before a catalog was installed: %q", event)
+		}
+	}
+
+	var warmDone atomic.Int32
+	a.onWarmMemoryPoolDone = func() { warmDone.Add(1) }
+	idx := BuildRecallIndexFromState(servedPublishState(5, "catalog"), nil, memsrc.DefaultRecallIndexOptions())
+	a.storeRecallIndex(idx, &recallLiveInvertedIndex{}, 4, 0, 4)
+	a.warmWG.Wait()
+	if warmDone.Load() != 0 {
+		t.Fatal("unchanged catalog triggered another background rebuild")
+	}
+}
+
 func TestServedPublishNewInvalidationEntryDefaultsToImmediate(t *testing.T) {
 	a, _, _ := newServedPublishApp(t, 4)
 	a.served.Store(&servedInputs{})

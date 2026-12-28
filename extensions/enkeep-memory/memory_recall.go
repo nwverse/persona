@@ -443,10 +443,7 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInver
 		// stored catalog fingerprint changes (including initial nil -> ready,
 		// where prevFP is "" and nextFP is non-empty).
 		if prevFP != nextFP {
-			// Drop only the published input set; advancing memCache generation
-			// here would make an unchanged recall index look new to its builder.
-			a.served.Store(nil)
-			a.notifyMemoryChanged("recall_index_ready")
+			a.requestServedRefresh("recall_index_ready")
 		}
 	}
 	return shouldStore

@@ -1703,8 +1703,9 @@ func (a *app) buildServedInputs(memGen, epoch uint64, snap *curate.Snapshot, asO
 }
 
 func (a *app) loadServedForRead(memGen, epoch uint64, requestedDay string) (*servedInputs, error) {
-	if s := a.served.Load(); s != nil && s.epoch == epoch && (requestedDay == "" || s.params.AsOfDay == requestedDay) {
-		return s, nil
+	previous := a.served.Load()
+	if previous != nil && previous.epoch == epoch && (requestedDay == "" || previous.params.AsOfDay == requestedDay) {
+		return previous, nil
 	}
 	if a.c == nil || a.c.Live == nil {
 		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
@@ -1724,9 +1725,8 @@ func (a *app) loadServedForRead(memGen, epoch uint64, requestedDay string) (*ser
 	if s == nil {
 		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	}
-	// Publish a foreground build only for the default day and a live generation.
 	if requestedDay == "" && memsrc.PagePoolGeneration() == epoch && a.c.Live.Snapshot() == snap {
-		a.served.CompareAndSwap(nil, s)
+		a.served.CompareAndSwap(previous, s)
 	}
 	return s, nil
 }
@@ -2798,7 +2798,7 @@ func (a *app) memCacheGeneration() uint64 {
 	return a.memCache.gen
 }
 
-// markServedRefresh records a background change without dropping the published set.
+// markServedRefresh advances the projection generation; requestServedRefresh only schedules a rebuild.
 func (a *app) markServedRefresh(reason string) {
 	if a == nil {
 		return
@@ -2808,19 +2808,20 @@ func (a *app) markServedRefresh(reason string) {
 	a.memCache.gen++
 	a.memCache.lastReason = normalizeInvalidationReason(reason)
 	a.memCacheMu.Unlock()
+	a.setWarmReason(reason)
+}
+
+func (a *app) setWarmReason(reason string) {
 	a.pubMu.Lock()
-	if reason != "" {
-		a.warmReason = reason
-	}
+	a.warmReason = reason
 	a.pubMu.Unlock()
 }
 
-// requestServedRefresh builds the replacement in the single background worker.
 func (a *app) requestServedRefresh(reason string) {
 	if a == nil {
 		return
 	}
-	a.markServedRefresh(reason)
+	a.setWarmReason(reason)
 	a.warmMemoryPoolAsync()
 }
 

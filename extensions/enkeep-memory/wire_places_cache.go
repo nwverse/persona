@@ -571,6 +571,7 @@ func (a *app) noteKBProjectsFetched(projects []entry.KBProject) {
 
 	idx := memsrc.BuildWirePlaceIndex(projects, nil, sc.Sessions, sc.Conversations)
 	if a.publishWirePlaceIndex(gen, idx) {
+		a.markServedRefresh("wire_places")
 		a.requestServedRefresh("wire_places")
 	}
 }
@@ -1019,6 +1020,7 @@ func (a *app) executeWirePlacesRefresh(
 
 	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sessions, convs)
 	if a.publishWirePlaceIndexForPass(gen, passCancelGen, idx) {
+		a.markServedRefresh("wire_places")
 		a.requestServedRefresh("wire_places")
 	}
 }
