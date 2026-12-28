@@ -1,6 +1,7 @@
 package memoryapp
 
 import (
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -277,18 +278,34 @@ func BatchOf(pages []wire.MemoryEntriesResult) ([]Entry, bool, int, map[string]i
 func validatedBatch(pages []wire.MemoryEntriesResult) (entries []Entry, tagged bool, standingBytes int, drops map[string]int) {
 	tagged = len(pages) > 0
 	seen := map[string]bool{}
+	var batchDegraded, batchDropped int
 	for _, p := range pages {
 		tagged = tagged && p.Tagged
 		standingBytes = max(standingBytes, p.StandingBytes)
 		for _, w := range p.Entries {
-			e, ok, entryDrops := FromWire(w)
+			e, ok, entryDrops, degraded, dropped := fromWire(w, false)
 			drops = MergeDrops(drops, entryDrops)
+			if degraded {
+				batchDegraded++
+			}
+			if dropped {
+				batchDropped++
+			}
 			if !ok || seen[e.record.ID] {
 				continue
 			}
 			seen[e.record.ID] = true
 			entries = append(entries, e)
 		}
+	}
+	if batchDegraded > 0 || batchDropped > 0 {
+		slog.Warn("memoryapp: wire batch had degraded updated_at or dropped entries",
+			"updated_at_degraded", batchDegraded,
+			"entries_dropped", batchDropped,
+			"drops", FormatDrops(drops),
+			"updated_at_degraded_total", updatedAtDegradedTotal.Load(),
+			"entries_dropped_total", entryDroppedTotal.Load(),
+		)
 	}
 	return entries, tagged, standingBytes, drops
 }

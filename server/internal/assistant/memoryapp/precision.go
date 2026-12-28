@@ -3,7 +3,6 @@ package memoryapp
 import (
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -42,8 +41,8 @@ func compareFactScore(scores map[string]int, a, b Entry) int {
 	if diff := scores[b.ID()] - scores[a.ID()]; diff != 0 {
 		return diff
 	}
-	left, _ := time.Parse(time.RFC3339Nano, a.record.UpdatedAt)
-	right, _ := time.Parse(time.RFC3339Nano, b.record.UpdatedAt)
+	left, _ := ParseUpdatedAt(a.record.UpdatedAt)
+	right, _ := ParseUpdatedAt(b.record.UpdatedAt)
 	return right.Compare(left)
 }
 

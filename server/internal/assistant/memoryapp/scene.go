@@ -2,9 +2,12 @@ package memoryapp
 
 import (
 	"context"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
@@ -77,6 +80,7 @@ func (e Entry) AtObservation(stamp time.Time) Entry {
 }
 
 func (e Entry) SourceRef() string { return e.record.SourceRef }
+func (e Entry) UpdatedAt() string { return e.record.UpdatedAt }
 func (e Entry) Inferred() bool    { return e.record.Observation }
 func (e Entry) IsStanding() bool  { return e.record.Standing }
 
@@ -117,16 +121,135 @@ func ValidLayer(s string) bool {
 	return false
 }
 
+// Shared wire updated_at timestamp layouts accepted at the memory entry boundary.
+// Memory providers may emit either an RFC 3339 timestamp (with or without
+// fractional seconds) or a UTC calendar date in YYYY-MM-DD (time.DateOnly)
+// format. Unparseable non-empty values are cleared in place and counted rather
+// than dropping the entry.
+const (
+	UpdatedAtLayoutRFC3339     = time.RFC3339
+	UpdatedAtLayoutRFC3339Nano = time.RFC3339Nano
+	UpdatedAtLayoutDateOnly    = time.DateOnly // "2006-01-02"
+)
+
+// Drop counter dimensions and reasons recorded at the wire entry boundary.
+const (
+	DropDimUpdatedAt      = "updated_at"
+	DropReasonInvalidTime = "invalid_format"
+	DropDimEntry          = "entry"
+)
+
+var (
+	updatedAtDegradedTotal atomic.Int64
+	entryDroppedTotal      atomic.Int64
+)
+
+// UpdatedAtDegradedCount returns the cumulative count of wire entries whose
+// updated_at value failed to parse and was cleared without dropping the entry.
+func UpdatedAtDegradedCount() int64 { return updatedAtDegradedTotal.Load() }
+
+// EntryDroppedCount returns the cumulative count of malformed wire entries
+// rejected at the FromWire boundary (excluding expected non-active statuses
+// such as candidate, dormant, or retired).
+func EntryDroppedCount() int64 { return entryDroppedTotal.Load() }
+
+// ParseUpdatedAt parses a wire entry's updated_at string against the shared
+// memory provider contract: RFC 3339 (including fractional seconds via
+// RFC3339Nano) or YYYY-MM-DD (UTC midnight). Empty or unparseable strings
+// return the zero time and false.
+func ParseUpdatedAt(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(UpdatedAtLayoutRFC3339Nano, s); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(UpdatedAtLayoutRFC3339, s); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(UpdatedAtLayoutDateOnly, s); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func entryDropReason(w wire.MemoryEntry) (reason string, expectedSkip bool) {
+	switch w.Status {
+	case "candidate", "dormant", "retired":
+		return "", true
+	case "active":
+	default:
+		return "status", false
+	}
+	switch {
+	case !entryIDPattern.MatchString(w.ID):
+		return "id", false
+	case strings.TrimSpace(w.Text) == "":
+		return "text_empty", false
+	case utf8.RuneCountInString(w.Text) > EntryTextMost:
+		return "text_too_long", false
+	case w.OriginSpace != "" && !entrySpacePattern.MatchString(w.OriginSpace):
+		return "origin_space", false
+	case len(w.Categories) > EntryCategoriesMost:
+		return "too_many_categories", false
+	case w.Rank < 0 || w.Rank > EntryRankMost:
+		return "rank", false
+	case !ValidDomain(w.Domain):
+		return "domain", false
+	case w.Layer != "" && !ValidLayer(w.Layer):
+		return "layer", false
+	}
+	return "", false
+}
+
 // FromWire preserves attribution and normalizes a missing topic to the first subject.
+// Valid RFC 3339 (including RFC 3339 Nano) and YYYY-MM-DD updated_at values are
+// preserved; an unparseable non-empty updated_at is cleared in place and recorded
+// as a degradation rather than silently dropping the entire memory entry.
 func FromWire(w wire.MemoryEntry) (Entry, bool, map[string]int) {
+	e, ok, drops, _, _ := fromWire(w, true)
+	return e, ok, drops
+}
+
+func fromWire(w wire.MemoryEntry, logIssue bool) (Entry, bool, map[string]int, bool, bool) {
 	where, who, when, ok, drops := ValidateReported(w)
 	if !ok || !ValidDomain(w.Domain) || w.Layer != "" && !ValidLayer(w.Layer) {
-		return Entry{}, false, drops
-	}
-	if w.UpdatedAt != "" {
-		if _, err := time.Parse(time.RFC3339, w.UpdatedAt); err != nil {
-			return Entry{}, false, drops
+		reason, expectedSkip := entryDropReason(w)
+		if expectedSkip {
+			return Entry{}, false, drops, false, false
 		}
+		if reason == "" {
+			reason = "invalid"
+		}
+		drops = AddDrop(drops, DropDimEntry, reason)
+		total := entryDroppedTotal.Add(1)
+		if logIssue {
+			slog.Warn("memoryapp: dropped invalid wire entry",
+				"reason", reason,
+				"entries_dropped_total", total,
+			)
+		}
+		return Entry{}, false, drops, false, true
+	}
+	degradedUpdatedAt := false
+	if raw := strings.TrimSpace(w.UpdatedAt); raw != "" {
+		if _, valid := ParseUpdatedAt(raw); valid {
+			w.UpdatedAt = raw
+		} else {
+			w.UpdatedAt = ""
+			degradedUpdatedAt = true
+			drops = AddDrop(drops, DropDimUpdatedAt, DropReasonInvalidTime)
+			total := updatedAtDegradedTotal.Add(1)
+			if logIssue {
+				slog.Warn("memoryapp: cleared invalid updated_at on wire entry",
+					"reason", DropReasonInvalidTime,
+					"updated_at_degraded_total", total,
+				)
+			}
+		}
+	} else {
+		w.UpdatedAt = ""
 	}
 	w.Text = strings.TrimSpace(w.Text)
 	w.Categories = slices.Clone(w.Categories)
@@ -141,7 +264,7 @@ func FromWire(w wire.MemoryEntry) (Entry, bool, map[string]int) {
 	}
 	// Only the validated applicability blocks survive the wire boundary.
 	w.Where, w.Who, w.When = nil, nil, nil
-	return Entry{record: w, where: where, who: who, when: when}, true, drops
+	return Entry{record: w, where: where, who: who, when: when}, true, drops, degradedUpdatedAt, false
 }
 
 // Domain declarations take precedence over legacy subjects. Absence of both

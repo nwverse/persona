@@ -94,8 +94,9 @@ func TestMemorySceneSpeakerAndLegacy(t *testing.T) {
 		t.Fatal(e.Guarded(""))
 	}
 	w.UpdatedAt = "bad"
-	if _, ok, _ := FromWire(w); ok {
-		t.Fatal("invalid date")
+	e, ok, drops := FromWire(w)
+	if !ok || e.UpdatedAt() != "" || drops[DropDimUpdatedAt+"/"+DropReasonInvalidTime] != 1 {
+		t.Fatalf("invalid date should clear updated_at and keep entry: ok=%v updatedAt=%q drops=%v", ok, e.UpdatedAt(), drops)
 	}
 }
 
