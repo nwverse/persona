@@ -244,6 +244,69 @@ func TestRedactAndTailLines(t *testing.T) {
 		}
 	}
 
+	// Unterminated quoted secrets (e.g. truncated log lines) must still be redacted without
+	// swallowing subsequent safe lines.
+	unterminatedCases := []struct {
+		name     string
+		in       string
+		leaks    []string
+		preserve []string
+	}{
+		{
+			name:  "unterminated_double_quote_single_token",
+			in:    `token:"abc123secret`,
+			leaks: []string{"abc123secret"},
+		},
+		{
+			name:  "unterminated_double_quote_with_spaces",
+			in:    `password:"correct horse battery`,
+			leaks: []string{"correct", "horse", "battery"},
+		},
+		{
+			name:  "unterminated_single_quote_with_spaces",
+			in:    `api_key='two word secret`,
+			leaks: []string{"two", "word", "secret"},
+		},
+		{
+			name:  "unterminated_trailing_backslash",
+			in:    `RESTIC_PASSWORD="trailing\`,
+			leaks: []string{"trailing"},
+		},
+		{
+			name:     "multiline_unterminated_preserves_next_line",
+			in:       "password:\"line1 secret\nbackup completed cleanly ok=true",
+			leaks:    []string{"line1", "secret"},
+			preserve: []string{"backup completed cleanly ok=true"},
+		},
+		{
+			name:     "crlf_unterminated_preserves_next_line",
+			in:       "token=\"crlf secret\r\nnext_line_safe=1",
+			leaks:    []string{"crlf", "secret"},
+			preserve: []string{"next_line_safe=1"},
+		},
+		{
+			name:     "closed_json_preserves_neighbor_fields",
+			in:       `{"password": "escaped \"inner\" secret", "status": "ok"}`,
+			leaks:    []string{"escaped", "inner", "secret"},
+			preserve: []string{`"status": "ok"`},
+		},
+	}
+	for _, tc := range unterminatedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactSensitive(tc.in)
+			for _, leak := range tc.leaks {
+				if strings.Contains(got, leak) {
+					t.Errorf("RedactSensitive(%q) leaked %q in %q", tc.in, leak, got)
+				}
+			}
+			for _, want := range tc.preserve {
+				if !strings.Contains(got, want) {
+					t.Errorf("RedactSensitive(%q) dropped %q in %q", tc.in, want, got)
+				}
+			}
+		})
+	}
+
 	// Write a log larger than maxLogReadBytes and verify tail reads cleanly without partial first line.
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "backup.log")
