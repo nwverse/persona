@@ -45,7 +45,9 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 	// Resolve inherited directions with the full hierarchy before applying filters.
 	s.populateTodoEffectiveDirections(rows, directions)
 	for i, task := range p.tasks {
-		applyWorkspaceTerminalSection(&rows[i], task.summary.Phase)
+		if p.facts[i].Canonical == nil {
+			applyWorkspaceTerminalSection(&rows[i], task.summary.Phase)
+		}
 	}
 	return workspaceRead{rows, p, directions, now, cfg.todosV2FoldChildrenOn()}, nil
 }
