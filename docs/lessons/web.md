@@ -2744,3 +2744,7 @@ history from IndexedDB, or a reader without the hub has nothing to scroll throug
   screen, although every DOM assertion passes. Mount it through the portal host in `InterfaceLayoutPage.tsx` and look at it.
 - Tests of a feature that starts hidden place it themselves with `web/src/test/placed-entries.ts`, so a later change of the
   defaults does not break them.
+
+## A hub restart is a read gap, not an empty list (2026-12-28)
+
+During a slot switch the new hub answers `GET /sessions?since=…` with 409 `revision_expired` and `/tasks` with 409 `tasks_contracts_unavailable` for roughly ten seconds. `SessionList` used to call `clearBaseline()` on `revision_expired`, blanking `rows`/`loaded`, and the Tasks page treated the contract refusal as a permanent kernel-off page. Keep the last baseline on screen, drop only the bound checkpoint/cursor, and retry the fresh baseline with bounded jittered backoff; publish `recovering` while the held rows stay. First-load failures still show the error/Retry state, and a successful empty page is the only empty state. `ListBackoff`'s generic transient classification is deliberately separate from the coded restart-gap set so ordinary 503 keeps its existing push-loop path.

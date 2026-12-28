@@ -1,7 +1,8 @@
-import { api, ApiError, errorText } from "./api";
+import { api, ApiError, errorText, jitteredDelay } from "./api";
 import { t } from "../i18n";
 import { sameValue } from "./stable-lines";
 import { mergeStableRows, type StableRowOrder } from "./side-sessions";
+import { isRestartGapError } from "./read-backoff";
 
 export const SESSIONS_LIST_FEATURE = "sessions_list";
 /** Asked for in the WebSocket URL: a `sessions_list` hint after a change also says the revision before it (`since`)
@@ -20,6 +21,11 @@ export function compareListIds(a: string, b: string): number {
   return a.length - b.length;
 }
 const JOURNAL_LIMIT = 16_384;
+/** Hub restart (new index epoch) and manager re-registration read failures are gaps, not answers: keep the last rows
+ *  and retry a bounded number of times with jittered backoff instead of blanking the list. */
+const RECOVERY_MAX_ATTEMPTS = 5;
+const RECOVERY_BASE_MS = 1_000;
+const RECOVERY_MAX_MS = 10_000;
 /** How long the hints a page gets wait for their read while nobody looks at it: it is hidden, or its window lost the
  *  focus (#36064). A shown, focused page reads at each reader's own pace, and looking at it again reads what waited. */
 export const AWAY_HINT_MS = 10_000;
@@ -121,6 +127,9 @@ export interface ListSnapshot<T> {
    *  a Load more stays where it is while the list refreshes, and a click then queues its page (#9215). */
   loadingMore: boolean;
   error: string | null;
+  /** The last baseline is still shown while a refresh after a hub restart is failing; the rows are the previous known
+   *  state, not an empty answer. The list auto-retries with backoff while this is set (#restart-keep-lists). */
+  recovering: boolean;
   total: number;
   counts: ListCounts | null;
   hasMore: boolean;
@@ -200,6 +209,8 @@ export class SessionList<T> {
   private hiddenWait: number;
   private offVis?: () => void;
   private lastFailure: "load" | "more" = "load";
+  private recoveryTimer?: ReturnType<typeof setTimeout>;
+  private recoveryAttempts = 0;
   private summary: boolean;
   private roots: boolean;
   private crossMachineHierarchy: boolean;
@@ -316,6 +327,8 @@ export class SessionList<T> {
   }
 
   retry(): Promise<void> {
+    this.clearRecoveryTimer();
+    this.recoveryAttempts = 0;
     // A delta failure must not be mistaken for a next-page failure just because a frozen cursor still exists.
     return this.lastFailure === "more" && (this.snapshot.counts || !this.counted) ? this.more() : this.load();
   }
@@ -369,6 +382,8 @@ export class SessionList<T> {
   reset(): void {
     this.abort?.abort();
     this.abort = undefined;
+    this.clearRecoveryTimer();
+    this.recoveryAttempts = 0;
     this.lastFailure = "load";
     this.generation++;
     this.work = { generation: this.generation, load: false, more: false, kind: null };
@@ -386,7 +401,7 @@ export class SessionList<T> {
   }
 
   private empty(): ListSnapshot<T> {
-    return { rows: [], loaded: false, loading: false, loadingMore: false, error: null, total: 0, counts: null, hasMore: false, supported: null };
+    return { rows: [], loaded: false, loading: false, loadingMore: false, error: null, recovering: false, total: 0, counts: null, hasMore: false, supported: null };
   }
 
   private clearBaseline(): void {
@@ -431,17 +446,32 @@ export class SessionList<T> {
           this.publish({ loadingMore: next === "more" });
           if (next === "more") await this.readMore(work.generation);
           else {
-            await this.refresh(work.generation);
+            // While the bounded recovery backoff is running, do not add the immediate rebaseline retry on top of it:
+            // a restart gap must not double every attempt (the hub answered 409 for ~9 s with dozens of requests).
+            await this.refresh(work.generation, !this.snapshot.recovering);
             // the next window counts from when this read came back, not when it went out: a slow read still leaves
             // the list idle between a busy fleet's reads
             if (this.invalidatedAt && this.current(work.generation)) this.invalidatedAt = Date.now();
           }
         }
+        this.clearRecoveryTimer();
+        this.recoveryAttempts = 0;
+        this.publish({ recovering: false });
       } catch (error) {
         if (!this.current(work.generation)) return;
         this.lastFailure = work.kind ?? "load";
         work.load = work.more = false;
-        this.publish({ error: errorText(error) });
+        // A refresh after a hub restart keeps the last baseline and retries with backoff; only the first-ever read or
+        // a non-restart failure replaces the list with the error (never an empty list) (#restart-keep-lists).
+        const hadRows = this.snapshot.loaded && this.snapshot.rows.length > 0;
+        const gap = hadRows && work.kind !== "more" && this.restartGap(error);
+        if (gap) {
+          this.dropCheckpointKeepRows();
+          const retrying = this.scheduleRecovery(work.generation);
+          this.publish({ error: null, recovering: true });
+          if (retrying) return;
+        }
+        this.publish({ error: errorText(error), recovering: false });
         throw error;
       } finally {
         work.kind = null;
@@ -474,6 +504,42 @@ export class SessionList<T> {
 
   private expired(error: unknown): boolean {
     return error instanceof ApiError && error.status === 409 && ["cursor_expired", "revision_expired"].includes(error.code ?? "");
+  }
+
+  /** A hub restart makes the index epoch and manager capability temporarily unavailable: the old rows are the last
+   *  known state, not an empty answer, so a failure then must not clear the list (#restart-keep-lists). */
+  private restartGap(error: unknown): boolean {
+    return this.expired(error) || isRestartGapError(error);
+  }
+
+  /** Drop the delta checkpoint/cursor so the next read is a fresh first page; the held rows and their frozen map stay
+   *  until that page replaces them, so no intermediate publish can render an empty list. */
+  private dropCheckpointKeepRows(): void {
+    this.cursor = undefined;
+    this.frozenRevision = undefined;
+    this.checkpoint = undefined;
+  }
+
+  private clearRecoveryTimer(): void {
+    if (this.recoveryTimer !== undefined) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+    }
+  }
+
+  /** Schedule one bounded, jittered retry while the last baseline stays on screen. Returns false once the cap is hit:
+   *  the caller publishes the real error and leaves manual Retry. */
+  private scheduleRecovery(generation: number): boolean {
+    if (this.recoveryAttempts >= RECOVERY_MAX_ATTEMPTS) return false;
+    this.clearRecoveryTimer();
+    const delay = jitteredDelay(Math.min(RECOVERY_MAX_MS, RECOVERY_BASE_MS * 2 ** this.recoveryAttempts));
+    this.recoveryAttempts += 1;
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = undefined;
+      if (!this.current(generation)) return;
+      this.load().catch(() => {});
+    }, delay);
+    return true;
   }
 
   private async page(generation: number, extra: Record<string, string> = {}, ride = false): Promise<ListPage<T> | null> {
@@ -543,9 +609,11 @@ export class SessionList<T> {
     const genuine = errors.findIndex((error) => !(error instanceof Rebaseline) && !this.expired(error));
     if (genuine !== -1) throw errors[genuine];
     if (retry && errors.length) {
-      this.clearBaseline();
+      // An expired revision after a hub restart rebaselines without blanking the rows already on screen: drop only
+      // the bound checkpoint/cursors, then read a fresh first page (#restart-keep-lists).
+      this.dropCheckpointKeepRows();
       if (!this.current(generation)) return;
-      this.publish({ loading: true });
+      this.publish({ loading: true, recovering: this.snapshot.loaded && this.snapshot.rows.length > 0 });
       await this.runRefresh(generation, false);
       return;
     }

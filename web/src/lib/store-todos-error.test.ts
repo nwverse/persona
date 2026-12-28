@@ -143,3 +143,54 @@ it("shows the to-do failure without waiting for the initial sessions request", a
     await pending;
   }
 });
+
+describe("restart gap keeps the last to-do list and recovers with backoff", () => {
+  const gap = () => Response.json({ code: "tasks_contracts_unavailable", error: "unavailable" }, { status: 409 });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    reset();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the previous rows, shows recovering, and replaces them after the delayed retry succeeds", async () => {
+    answerTodos(() => Response.json({ todos: [todo] }));
+    await refreshTodos();
+    const previous = getState().todos;
+
+    answerTodos(() => gap());
+    await refreshTodos();
+    expect(getState()).toMatchObject({ todos: previous, todosRecovering: true, todosError: null });
+
+    answerTodos(() => Response.json({ todos: [{ ...todo, title: "updated after restart" }] }));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(getState()).toMatchObject({ todosRecovering: false, todosError: null });
+    expect(getState().todos[0]?.title).toBe("updated after restart");
+  });
+
+  it("stops auto-retrying after the cap and shows the error while keeping the rows", async () => {
+    answerTodos(() => Response.json({ todos: [todo] }));
+    await refreshTodos();
+    const previous = getState().todos;
+
+    answerTodos(() => gap());
+    await refreshTodos();
+    expect(getState().todosRecovering).toBe(true);
+
+    for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(30_000);
+    expect(getState().todos).toBe(previous);
+    expect(getState().todosRecovering).toBe(false);
+    expect(getState().todosError).toBeTruthy();
+  });
+
+  it("does not auto-retry a first load that has no rows: the error state stays visible", async () => {
+    answerTodos(() => gap());
+    await refreshTodos();
+    expect(getState()).toMatchObject({ todos: [], todosRecovering: false });
+    expect(getState().todosError).toBeTruthy();
+  });
+});

@@ -707,6 +707,55 @@ describe("TasksBasicPage", () => {
     expect(host.textContent).toContain(t("tasks-core.kernel_off_title"));
   });
 
+  it("keeps the loaded tasks and shows recovery while a restart 409 retries, then updates after recovery", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const roster = {
+        default: "assistant",
+        managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true }],
+      };
+      let calls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === "/api/v1/managers") return json(roster);
+          if (!url.startsWith("/api/v1/tasks")) return json({});
+          calls += 1;
+          if (calls === 1) {
+            return json({
+              tasks: [{ id: "todo_keep", manager: "assistant", title: "Before restart", phase: "working", updated_at: "2026-12-01T10:00:00Z" }],
+              counts: { open: 1, closed: 0, needs_you: 0 },
+            });
+          }
+          if (calls <= 4) return json({ code: "tasks_contracts_unavailable", error: "off" }, 409);
+          return json({
+            tasks: [{ id: "todo_keep", manager: "assistant", title: "After restart", phase: "working", updated_at: "2026-12-01T11:00:00Z" }],
+            counts: { open: 1, closed: 0, needs_you: 0 },
+          });
+        }),
+      );
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+      expect(host.textContent).toContain("Before restart");
+
+      // A manual refresh right after the hub restart meets the temporary capability refusal.
+      const refreshBtn = [...host.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === t("tasks-core.refresh"))!;
+      act(() => refreshBtn.click());
+      await flush();
+      expect(host.querySelector('[data-testid="tasks-list-recovering"]')).not.toBeNull();
+      expect(host.textContent).toContain("Before restart");
+      expect(host.querySelector('[data-testid="tasks-kernel-off"]')).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(host.querySelector('[data-testid="tasks-list-recovering"]')).toBeNull();
+      expect(host.textContent).toContain("After restart");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("recovers from auto-load pagination failure via inline Retry without looping", async () => {
     let page2Attempts = 0;
     vi.stubGlobal(

@@ -151,6 +151,7 @@
   "loading": "Loading…",
   "personal_failed": "Couldn't load personal agents: {reason}",
   "agents_read_failed": "Couldn't read the Agents list.",
+  "agents_recovering": "Reconnecting — showing the list from before the restart.",
   "todos_read_failed": "Couldn't load to-dos. Listing Agents by status.",
   "agents_offline": "Can't reach the Persona server. Agents list unavailable.",
   "snapshot_loading": "List from {time}, updating…",

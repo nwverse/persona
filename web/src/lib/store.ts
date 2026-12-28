@@ -29,8 +29,8 @@ import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
-import { ListBackoff } from "./read-backoff";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, jitteredDelay, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { isRestartGapError, ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
@@ -144,6 +144,8 @@ export interface State {
   sessions: Record<string, Session[]>;
   /** Compact list rows never overwrite a chat's complete details in sessions. */
   sessionSummaries: Session[];
+  /** The paged sessions list is holding its last rows while a restart-gap refresh recovers. */
+  sessionsRecovering: boolean;
   /** Scoped Agents-only list rows (`runtimeAgents`), included in task agent linking and lookup. */
   agentSummaries: Session[];
   sessionCounts: ListCounts | null;
@@ -194,6 +196,8 @@ export interface State {
   todoRead?: TodoReadMetadata & Pick<TodoBoardRead, "settings_revisions_by_manager" | "count_revision" | "count_revisions_by_manager">;
   todosSupported: boolean;
   todosLoaded: boolean;
+  /** The last to-do list is still shown while a restart-gap read fails; auto-retry is scheduled with backoff. */
+  todosRecovering: boolean;
   /** Highest to-do write sequence of the list held; 0 from an older hub. */
   todoWriteSeq: number;
   /** A complete list read is under way, so a missing row is not proof of deletion yet. */
@@ -239,6 +243,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoRead: undefined,
     todosSupported: supported,
     todosLoaded: loaded,
+    todosRecovering: false,
     todoWriteSeq: 0,
     todoRefreshing: false,
     todoFirstSeen: {},
@@ -268,6 +273,7 @@ let state: State = {
   machines: [],
   sessions: {},
   sessionSummaries: [],
+  sessionsRecovering: false,
   agentSummaries: [],
   sessionCounts: null,
   countsViews: readCountsViews(),
@@ -421,7 +427,7 @@ let listedFull = new Map<string, Session>();
 const rowHints = new Map<string, Session>();
 const ROW_HINT_LIMIT = 100;
 runtimeSessions.subscribe(() => {
-  const { rows, counts } = runtimeSessions.getSnapshot();
+  const { rows, counts, recovering } = runtimeSessions.getSnapshot();
   const rowsChanged = rows !== state.sessionSummaries;
   if (rowsChanged && !runtimeSessions.isSummary()) {
     const next = new Map(rows.map((row) => [runtimeIdentity(row), row]));
@@ -429,7 +435,9 @@ runtimeSessions.subscribe(() => {
     listedFull = next;
   }
   const sessions = rowsChanged ? evictUnlistedSessions(rows) : undefined;
-  if (rowsChanged || counts !== state.sessionCounts || sessions) set({ sessionSummaries: rows, sessionCounts: counts, ...(sessions && { sessions }) });
+  if (rowsChanged || counts !== state.sessionCounts || sessions || recovering !== state.sessionsRecovering) {
+    set({ sessionSummaries: rows, sessionCounts: counts, sessionsRecovering: recovering, ...(sessions && { sessions }) });
+  }
 });
 function evictUnlistedSessions(rows: Session[]): Record<string, Session[]> | undefined {
   if (!runtimeSessions.isSummary() || !rows.length) return undefined;
@@ -2894,6 +2902,33 @@ const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 export const assistantReadRevision = () => assistantAsked.revision;
 const readBackoff = new ListBackoff();
+/** Bounded automatic recovery after a restart gap while the last list stays on screen; after the cap the error is
+ *  shown and the push/hello loop or a manual retry starts the read again. */
+const TODOS_RECOVERY_MAX_ATTEMPTS = 5;
+let todosRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+let todosRecoveryAttempts = 0;
+function clearTodosRecoveryTimer() {
+  if (todosRecoveryTimer !== undefined) {
+    clearTimeout(todosRecoveryTimer);
+    todosRecoveryTimer = undefined;
+  }
+}
+function scheduleTodosRecovery(reason: unknown) {
+  if (todosRecoveryTimer !== undefined) return;
+  if (todosRecoveryAttempts >= TODOS_RECOVERY_MAX_ATTEMPTS) {
+    todosRecoveryAttempts = 0;
+    set({ todosRecovering: false, todosError: errorText(reason) });
+    todoReadsChanged();
+    return;
+  }
+  // The coded restart gap is not recorded by the generic transient backoff, so use a small own exponential jitter.
+  const delay = jitteredDelay(Math.min(10_000, 1_000 * 2 ** todosRecoveryAttempts));
+  todosRecoveryAttempts += 1;
+  todosRecoveryTimer = setTimeout(() => {
+    todosRecoveryTimer = undefined;
+    if (state.todos.length > 0) void refreshTodos({ coalesce: true });
+  }, delay);
+}
 
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
@@ -3041,7 +3076,9 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
 function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields }: TodosRead) {
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
-    set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
+    clearTodosRecoveryTimer();
+    todosRecoveryAttempts = 0;
+    set({ todosLoaded: true, todosSupported: true, todosRecovering: false, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
   // Only the answer that may update the rows can replace their validators.
@@ -3070,9 +3107,12 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   }
   // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
   const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
+  clearTodosRecoveryTimer();
+  todosRecoveryAttempts = 0;
   publishTodoCache({
     todos: [...list, ...older],
     olderClosedTodos: older,
+    todosRecovering: false,
     sharedBlockers: answer.shared_blockers ?? [],
     todoBoard: board,
     boardsByManager,
@@ -3295,6 +3335,8 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
+    clearTodosRecoveryTimer();
+    todosRecoveryAttempts = 0;
   }
   // Push-triggered or explicit invalidating reads may follow writes to projections that do not move `updated_at`
   // (decision_later/decision_review); drop the enriched detail cache so the read refetches them (#38691 P2).
@@ -3317,8 +3359,13 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     if (reason instanceof ApiError && reason.status === 404) {
       keptTodos = null;
       publishTodoCache(emptyTodoRead(false, true));
+    } else if (isRestartGapError(reason) && state.todos.length > 0) {
+      // A restart gap keeps the last list on screen and retries with the same bounded backoff the push loop uses;
+      // the error is not published, so the dock and panels never replace known work with "couldn't load".
+      set({ todosLoaded: true, todosRecovering: true, todosError: null });
+      scheduleTodosRecovery(reason);
     } else {
-      set({ todosLoaded: true, todosError: errorText(reason) });
+      set({ todosLoaded: true, todosRecovering: false, todosError: errorText(reason) });
     }
     todoReadsChanged();
   } finally {
@@ -3899,6 +3946,8 @@ function resendSeen() {
 export function reset() {
   invalidateInFlightGets();
   clearMissingReadTimer();
+  clearTodosRecoveryTimer();
+  todosRecoveryAttempts = 0;
   readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();
@@ -3957,6 +4006,7 @@ export function reset() {
     machines: [],
     sessions: {},
   sessionSummaries: [],
+  sessionsRecovering: false,
   agentSummaries: [],
   sessionCounts: null,
     countsViews: {},

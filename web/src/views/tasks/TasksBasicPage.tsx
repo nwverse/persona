@@ -10,7 +10,7 @@ import { currentCountsHub, todosNeedsYouCount } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import { defaultManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
-import { ListReadRetry } from "../../lib/read-backoff";
+import { isRestartGapError, ListReadRetry } from "../../lib/read-backoff";
 import { navigate } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
@@ -175,14 +175,25 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const [loading, setLoading] = useState(!cachedList);
   const [loadingMore, setLoadingMore] = useState(false);
   const [scopedListError, setScopedListError] = useState<{ scope: string; error: unknown } | null>(null);
+  /** A restart-gap read is being retried automatically: first load keeps the loading line, a held list shows the
+   *  recovering strip. Cleared on success or when the bounded retry gives up. */
+  const [gapRetrying, setGapRetrying] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<unknown>(null);
   const [emptyAutoPages, setEmptyAutoPages] = useState(0);
   const [continueEmptyPaging, setContinueEmptyPaging] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const listError = scopedListError?.scope === requestScope ? scopedListError.error : null;
-  const kernelUnavailable = isTasksContractsUnavailableError(listError);
+  // A restart-gap refusal with a held list is not evidence the kernel is disabled: keep the view mode and rows.
+  const kernelUnavailable = isTasksContractsUnavailableError(listError) && !(isRestartGapError(listError) && Boolean(cachedList));
   const managerOffline = isTaskManagerOfflineError(listError);
+  // A hub restart can refuse the read for a few seconds (manager capability not registered yet): keep the last list
+  // and say it is recovering, instead of replacing it with the kernel-off page (#restart-keep-lists).
+  const restartGap = Boolean(listError && isRestartGapError(listError));
+  const recoveringWithRows = restartGap && Boolean(cachedList) && (gapRetrying || loading);
   const isInitialLoading = !cachedList && !listError && (loading || settledScope !== requestScope);
+  // A first-ever read has no held rows: the existing kernel-off/error screen with manual Retry is the honest state
+  // (never an empty list). Automatic recovery applies only once a list was loaded and then fails through a restart gap.
+  const showInitialLoading = isInitialLoading;
 
   const [quickTitle, setQuickTitle] = useState("");
   const [quickCreating, setQuickCreating] = useState(false);
@@ -254,6 +265,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
 
     const ac = new AbortController();
     setScopedListError(null);
+    setGapRetrying(false);
 
     // An active page slot also shows the owner list's Requests total.
     const followChanges = showBasic || includeOwnerRows;
@@ -325,6 +337,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           );
         }
         retry.reset();
+        setGapRetrying(false);
         setScopedListError(null);
         setSettledScope(requestScope);
       } catch (err) {
@@ -335,9 +348,12 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           return;
         }
         setScopedListError({ scope: requestScope, error: err });
+        // A restart gap gets bounded backoff: a held list stays, and a first load stays on the loading line; after
+        // the cap the error state with a manual Retry replaces them (never an empty list).
+        const scheduled = followChanges ? retry.failed(err, changed) : false;
+        setGapRetrying(isRestartGapError(err) && scheduled);
         // A failed read did not cover this hint. Revalidate once on return, even for a non-retryable response.
         if (coveringHint && document.visibilityState === "hidden") dirty = true;
-        else if (followChanges) retry.failed(err, changed);
         setSettledScope(requestScope);
       } finally {
         if (!ac.signal.aborted) {
@@ -854,12 +870,18 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
               </div>
             )}
 
+            {recoveringWithRows && (
+              <div role="status" data-testid="tasks-list-recovering" className="flex items-center gap-2 px-4 py-2 text-meta text-ink-2">
+                <Spinner size={12} />
+                <span>{t("tasks-core.recovering")}</span>
+              </div>
+            )}
             <div ref={scrollRef} className="tasks-core-scroll">
-              {isInitialLoading ? (
+              {showInitialLoading ? (
                 <div className="flex h-48 items-center justify-center">
                   <Loading />
                 </div>
-              ) : kernelUnavailable ? (
+              ) : kernelUnavailable && !(restartGap && cachedList) ? (
                 <div className="flex flex-col items-center gap-3 px-6 py-12 text-center" data-testid="tasks-kernel-off">
                   <Icon name="target" size={24} className="text-ink-3" />
                   <h2 className="text-card-title font-semibold text-ink">{t("tasks-core.kernel_off_title")}</h2>
