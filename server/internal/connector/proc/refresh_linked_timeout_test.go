@@ -215,6 +215,9 @@ func TestLinkedRefreshRespectsParentCancelWithoutStrike(t *testing.T) {
 		cancel()
 		t.Fatal("linked status call did not start")
 	}
+	c.mu.Lock()
+	roundDone := c.refreshing.done
+	c.mu.Unlock()
 	cancel()
 
 	select {
@@ -223,8 +226,11 @@ func TestLinkedRefreshRespectsParentCancelWithoutStrike(t *testing.T) {
 		t.Fatal("refresh did not return promptly after parent cancel")
 	}
 
-	// Wait briefly for the canceled server call to unwind and record any observation.
-	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-roundDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh round did not finish after parent cancel")
+	}
 	for _, rec := range obs.snapshot() {
 		if rec.code == extension.CodeTimeout {
 			t.Fatalf("parent cancel must not record a host timeout strike: %+v", obs.snapshot())
