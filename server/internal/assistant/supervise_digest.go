@@ -560,7 +560,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	s.clearSentTodoReady(moot)
 	s.clearSentPRMerged(moot)
 	s.clearSentParentCloseout(moot)
-	s.turnsTold(ctx, moot) // what no longer holds is not told after a restart either (task_turns.go)
+	s.turnsOutdated(ctx, moot) // what no longer holds is not told after a restart either (task_turns.go)
 	s.discardFailedStartBatches(ctx, moot, now)
 	if len(entries) == 0 {
 		s.ackSupervisePending(moot)
@@ -621,7 +621,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	if len(entries) == 0 {
 		s.automaticParksTold(ctx, holds)
 		s.ackSupervisePending(ackable) // already covered by the deduplication history
-		s.retireDeliveredAgentSendReplyWakes(holds)
+		s.applyReplyWakes(s.tasks.replyWaits.Delivered(replyNotices(holds), time.Now()))
 		s.agentDecisionRepliesTold(ctx, holds)
 		s.handoffResultsTold(ctx, holds)
 		s.topicFollowupsTold(ctx, holds)
@@ -670,7 +670,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			s.rememberLegacyBackground(to, legacy)
 		}
 		s.ackSupervisePending(ackable)
-		s.retireDeliveredAgentSendReplyWakes(holds)
+		s.applyReplyWakes(s.tasks.replyWaits.Delivered(replyNotices(holds), time.Now()))
 		s.ackSupervisionDedupLocked(ctx, delivered, ackKeys)
 		s.parkedDueTold(ctx, kept) // told for good: not again after a restart (parked.go)
 		s.automaticParksTold(ctx, kept)

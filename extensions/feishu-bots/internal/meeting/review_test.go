@@ -31,10 +31,15 @@ type probe struct {
 	stop          context.CancelFunc
 	count, polls  atomic.Int32
 	refuse, ended atomic.Bool
+	secondUnknown atomic.Bool
 	gate, resume  chan struct{}
 }
 
 func setupProbe(t *testing.T) *probe {
+	return setupCalendarProbe(t, false)
+}
+
+func setupCalendarProbe(t *testing.T, twoMeetings bool) *probe {
 	p := &probe{t: t, dir: t.TempDir(), at: time.Date(2026, 12, 1, 23, 50, 0, 0, time.UTC), event: "e1", bot: store.BotConfig{ID: "a", Enabled: true, Meeting: store.MeetingConfig{AutoJoin: true, CalendarUserToken: "fixture"}}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
@@ -44,7 +49,14 @@ func setupProbe(t *testing.T) *probe {
 		case strings.HasSuffix(path, "/primary"):
 			fmt.Fprint(w, `{"code":0,"data":{"calendars":[{"calendar":{"calendar_id":"cal"}}]}}`)
 		case strings.HasSuffix(path, "/instance_view"):
-			fmt.Fprintf(w, `{"code":0,"data":{"items":[{"event_id":%q,"summary":"fixture","start_time":{"timestamp":"%d"},"end_time":{"timestamp":"%d"},"vchat":{"meeting_url":"123456789"}}]}}`, p.event, p.at.Unix(), p.at.Unix()+600)
+			item := func(event, number string) string {
+				return fmt.Sprintf(`{"event_id":%q,"summary":"fixture","start_time":{"timestamp":"%d"},"end_time":{"timestamp":"%d"},"vchat":{"meeting_url":%q}}`, event, p.at.Unix(), p.at.Unix()+600, number)
+			}
+			items := item(p.event, no)
+			if twoMeetings {
+				items += "," + item("e2", "222333444")
+			}
+			fmt.Fprintf(w, `{"code":0,"data":{"items":[%s]}}`, items)
 		case strings.HasSuffix(path, "/join"):
 			n := p.count.Add(1)
 			if p.gate != nil && n == 1 {
@@ -54,6 +66,24 @@ func setupProbe(t *testing.T) *probe {
 			if p.refuse.Load() {
 				fmt.Fprint(w, `{"code":121014,"msg":"not started"}`)
 				return
+			}
+			if twoMeetings {
+				var body struct {
+					Identify struct {
+						Number string `json:"meeting_no"`
+					} `json:"join_identify"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if body.Identify.Number == "222333444" {
+					if p.secondUnknown.Load() {
+						http.Error(w, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					fmt.Fprint(w, `{"code":0,"data":{"meeting_id":"9999999999"}}`)
+					return
+				}
 			}
 			fmt.Fprint(w, `{"code":0,"data":{"meeting_id":"9876543210"}}`)
 		case strings.HasSuffix(path, "/events"):
@@ -539,6 +569,11 @@ func TestReviewSameBotNewMeeting(t *testing.T) {
 	}
 	p.check(got, 0)
 	p.check(n, 1)
+	// Once recovery finishes, a different meeting on the same bot is eligible.
+	p.check(p.scan(), 1)
+	p.check(len(p.m.ActiveMeetings(p.bot.ID)), 2)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
 }
 func TestReviewFar(t *testing.T) {
 	p := setupProbe(t)
@@ -700,4 +735,69 @@ func TestAutoJoinLocalConflictRefunds(t *testing.T) {
 	p.check(int(p.count.Load()), 0)
 	delete(p.m.joiningByMeeting, no)
 	p.check(p.scan(), 1)
+}
+
+func TestCalendarConcurrentRecoveryAndLeaveIsolation(t *testing.T) {
+	p := setupCalendarProbe(t, true)
+	p.check(p.scan(), 2)
+	p.boot()
+	second, resume, done := make(chan struct{}), make(chan struct{}), make(chan int, 1)
+	go func() {
+		calls := 0
+		done <- p.m.RecoverActiveMeetings(p.m.currentShutdownContext(), []store.BotConfig{p.bot}, func(store.BotConfig) *feishu.Client {
+			calls++
+			if calls == 2 {
+				close(second)
+				<-resume
+			}
+			return p.c
+		})
+	}()
+	select {
+	case <-second:
+	case <-time.After(3 * time.Second):
+		close(resume)
+		t.Fatal("second recovery not reached")
+	}
+	p.check(p.scan(), 0)
+	st, ok := p.m.LastScanStatus(p.bot.ID)
+	close(resume)
+	p.check(<-done, 2)
+	if !ok || st.Status != "recovery_in_progress" {
+		t.Fatalf("unexpected scan status: %v", st)
+	}
+	if err := p.m.Leave(context.Background(), p.bot.ID, ""); err == nil {
+		t.Fatal("ambiguous leave succeeded")
+	}
+	if err := p.m.Leave(context.Background(), p.bot.ID, no); err != nil {
+		t.Fatal(err)
+	}
+	waitMeetingSessionGone(t, p.m, "9876543210")
+	p.check(p.scan(), 0)
+	p.boot()
+	p.check(p.recover(), 1)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 2)
+	a, _ := p.m.store.GetAutoJoinRecord(autoJoinKey(p.bot.ID, p.event, "", p.at))
+	b, _ := p.m.store.GetAutoJoinRecord(autoJoinKey(p.bot.ID, "e2", "", p.at))
+	if !a.Left || !a.DefinitiveEnd || a.Attempts != 1 || b.Left || b.DefinitiveEnd || b.LastStatus != "active" || b.Attempts != 1 {
+		t.Fatalf("independent ledgers expected: A=%+v B=%+v", a, b)
+	}
+}
+
+func TestCalendarConcurrentUnknownBudgetIsolation(t *testing.T) {
+	p := setupCalendarProbe(t, true)
+	p.secondUnknown.Store(true)
+	p.check(p.scan(), 1)
+	p.boot()
+	p.check(p.recover(), 1)
+	for i := 0; i < 5; i++ {
+		p.check(p.scan(), 0)
+	}
+	p.check(int(p.count.Load()), 3)
+	a, _ := p.m.store.GetAutoJoinRecord(autoJoinKey(p.bot.ID, p.event, "", p.at))
+	b, _ := p.m.store.GetAutoJoinRecord(autoJoinKey(p.bot.ID, "e2", "", p.at))
+	if a.Attempts != 1 || a.LastStatus != "active" || b.Attempts != 2 || b.LastStatus != "unknown" {
+		t.Fatalf("unexpected per-meeting attempts: A=%+v B=%+v", a, b)
+	}
 }

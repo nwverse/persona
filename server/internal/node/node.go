@@ -840,6 +840,7 @@ func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Rea
 	n.prepareAgentFiles()
 	rh := NewRuntimeHost(n.Version, config.DataDir, config.RuntimePath)
 	rh.autoCompanions = n.autoCompanions
+	rh.slotRelease = osproc.LocalSlotRelease(config.DataDir)
 	services, stopLocal := owner.startLocal(ctx, config, rh, nil, n.logf)
 	defer stopLocal()
 	// A hub that pings and then falls silent is gone (a half-open link, #30255): the connection ends so that this
@@ -1166,7 +1167,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	forgetOfflineScan()
 	n.flushSegmentInputs()
 	n.switches().receive(n)
-	n.clearKeptStopTaskInventories()
+	n.clearStoppedTasks()
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.panes()
 	n.mu.Lock()
@@ -2058,10 +2059,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{}, nil
 	case "node.info":
 		var q nodeproto.NodeInfoQuery
-		if len(params) == 0 || json.Unmarshal(params, &q) == nil {
+		parsed := json.Unmarshal(params, &q) == nil
+		if parsed && q.ClaudeVersionOnly {
+			// This is a follow-up read. Do not replay the handshake or
+			// change any manager features while the shell is running.
+			return proto.NodeInfo{ClaudeVersion: n.claudeV.get(ctx)}, nil
+		}
+		if len(params) == 0 || parsed {
 			n.stopLoss.ObserveManagerSync(slices.Contains(q.ManagerFeatures, nodeproto.StopLossSync))
 		}
-		if json.Unmarshal(params, &q) == nil {
+		if parsed {
 			// Source evidence is opt-in on the very first handshake. An empty
 			// feature list cannot be upgraded by a subsequent info probe.
 			n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
@@ -2073,7 +2080,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			n.writeUnread(ctx, q.Replay) // before the answer: the last manager's unread events come first
 		}
-		return n.info(ctx), nil
+		return n.connectionInfo(ctx, parsed && slices.Contains(q.ManagerFeatures, nodeproto.DeferredClaudeVersion)), nil
 	case "herdr.server.start": // the "Start" button beside "herdr is not running" (herdrstart.go)
 		return n.startHerdrServer(ctx)
 	case "herdr.server.status": // whether it answers now: the hub asks when an app reads the row (herdrstart.go)
@@ -2562,8 +2569,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// The node no longer refuses an update while conversations are busy — every session is held by a
 		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
 		// update_busy from older nodes; the current session_host_v1 flow does not read it.
-		// An explicitly empty list is a successful read. Missing or null
-		// inventories cannot authorize a planned restart.
+		// An empty list goes as [], not null: hubs from v0.25.0 can read
+		// null here as a list not given, and hold a planned restart.
 		if visible == nil {
 			visible = []proto.Session{}
 		}
@@ -4175,19 +4182,30 @@ func managedUser(method, launcher, name string) string {
 }
 
 func (n *Node) info(ctx context.Context) proto.NodeInfo {
+	return n.connectionInfo(ctx, false)
+}
+
+func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.NodeInfo {
 	choice := n.engineChoice()
 	host, _ := os.Hostname()
 	hv := n.herdrVersion(ctx)
 	canUpdate, updateReason := n.updater.Capability()
 	running, runningKnown := n.herdrRunning(ctx)
 	before, reattached := n.runnerCounts()
+	capabilities := n.capabilities()
+	var version string
+	if deferVersion {
+		capabilities = append(capabilities, nodeproto.DeferredClaudeVersion)
+	} else {
+		version = n.claudeV.set(claudeVersionOf(ctx))
+	}
 	return proto.NodeInfo{
 		Protocol:           nodeproto.Version,
 		Program:            n.Program,
 		Edition:            nodeproto.Edition(n.Edition.Marker()), // left out by a full build
 		Executable:         cmp.Or(n.exe, n.bin),                  // the update target: the file, never a link to it
 		ProtocolMin:        nodeproto.MinManagerVersion,
-		Capabilities:       n.capabilities(), // secret_env only from a resident node (secretenv.go)
+		Capabilities:       capabilities, // secret_env only from a resident node (secretenv.go)
 		NodeUpdate:         canUpdate,
 		NodeUpdateReason:   updateReason,
 		UpdateManagedBy:    n.updateManagedBy(),
@@ -4202,7 +4220,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		HerdrVersion:       hv,
 		HerdrRunning:       running,
 		HerdrRunningKnown:  runningKnown,
-		ClaudeVersion:      n.claudeV.set(claudeVersionOf(ctx)),
+		ClaudeVersion:      version,
 		Version:            n.Version,
 		System:             n.system(ctx),
 		Engine:             n.engine(),
@@ -4257,7 +4275,7 @@ func (n *Node) hasSessionBoundaryConstraints(id string) bool {
 func (n *Node) applySessionBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
 	if n != nil && n.state != nil && bc.Active() {
 		if sid := n.canonicalAssistantSession(id); sid != "" {
-			n.state.setBoundaryConstraints(sid, bc)
+			panes.WriteCurrent(sid, n.resolveAlias, func(id string) { n.state.setBoundaryConstraints(id, bc) })
 		}
 	}
 }
@@ -4279,8 +4297,10 @@ func (n *Node) applySessionContentTaint(id string, ct *proto.ContentTaint, clear
 	if sid == "" {
 		return
 	}
-	n.state.setContentTaint(sid, ct, clear && !ct.Active())
-	if clear && !ct.Active() {
+	if ct.Active() {
+		panes.WriteCurrent(sid, n.resolveAlias, func(id string) { n.state.setContentTaint(id, ct, false) })
+	} else if clear { // ends only what is under the id it names
+		n.state.setContentTaint(sid, ct, true)
 		if ev, ok := n.policy.TaintPivot().ClearSession(sid); ok && n.peer != nil {
 			_ = n.peer.Notify(proto.EventTaintPivot, ev)
 		}
