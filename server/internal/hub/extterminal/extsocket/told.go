@@ -22,6 +22,7 @@ import (
 // first list, names none. The zero ToldBook is ready to use.
 type ToldBook struct {
 	mu     sync.Mutex
+	seq    uint64
 	said   map[string]toldBy        // by computer
 	titles map[[2]string]cardTitles // by manager and card
 }
@@ -31,6 +32,7 @@ type toldBy struct {
 	sessioncache.Told
 	manager string
 	conn    *byte
+	seq     uint64
 }
 
 // cardTitles are a card's titles and whose they are, as its manager said of the occurrence of the card created at.
@@ -73,41 +75,101 @@ func (b *ToldBook) Of(h ToldHost, machine string) sessioncache.Told {
 	return said.Told
 }
 
+func (b *ToldBook) ownedBy(h ToldHost, machine, manager string) bool {
+	owner, listed := h.Owner(machine)
+	return listed && owner == manager
+}
+
+func (b *ToldBook) valid(h ToldHost, machine, manager string, conn *byte) bool {
+	return h.Current(manager, conn) && b.ownedBy(h, machine, manager)
+}
+
 // Take keeps what manager said of machine on connection conn, with a list that is about to be taken: a reader between the two is
 // told less, not more. What it returns is called once the list is out. It sends the extensions the list and the cards again that
 // they read otherwise now, where no changed row did.
 func (b *ToldBook) Take(h ToldHost, machine, manager string, conn *byte, ids []wireids.TodoID) (taken func()) {
-	now := toldBy{Told: sessioncache.ToldOf(ids), manager: manager, conn: conn}
-	b.mu.Lock()
-	was := b.said[machine]
-	if b.said == nil {
-		b.said = map[string]toldBy{}
-	}
-	b.said[machine] = now
-	b.mu.Unlock()
-	if !h.Current(manager, conn) { // replaced or ended while its list was on the way: what it said was forgotten before it was kept
+	if !b.valid(h, machine, manager, conn) {
+		var dropped toldBy
+		var had bool
 		b.mu.Lock()
-		if b.said[machine].conn == conn {
+		if cur, ok := b.said[machine]; ok && cur.manager == manager && cur.conn == conn {
+			dropped, had = cur, true
 			delete(b.said, machine)
 		}
 		b.mu.Unlock()
-		b.gone(h, machine, was.Told) // which it may have taken back
+		if had && b.ownedBy(h, machine, dropped.manager) {
+			b.gone(h, machine, dropped.Told)
+		}
 		return func() {}
 	}
-	if was.Same(now.Told) {
+	now := toldBy{Told: sessioncache.ToldOf(ids), manager: manager, conn: conn}
+	b.mu.Lock()
+	was, hadWas := b.said[machine]
+	if b.said == nil {
+		b.said = map[string]toldBy{}
+	}
+	b.seq++
+	now.seq = b.seq
+	b.said[machine] = now
+	b.mu.Unlock()
+	if !b.valid(h, machine, manager, conn) { // replaced, ended, or handed over while its list was on the way
+		if hadWas && (was.manager != manager || was.conn != conn) {
+			wasValid := b.valid(h, machine, was.manager, was.conn)
+			restored, cleared := false, false
+			b.mu.Lock()
+			if cur, ok := b.said[machine]; ok && cur.seq == now.seq {
+				if wasValid {
+					b.said[machine] = was
+					restored = true
+				} else {
+					delete(b.said, machine)
+					cleared = true
+				}
+			}
+			b.mu.Unlock()
+			if restored && !b.valid(h, machine, was.manager, was.conn) {
+				b.mu.Lock()
+				if cur, ok := b.said[machine]; ok && cur.seq == was.seq {
+					delete(b.said, machine)
+					cleared = true
+				}
+				b.mu.Unlock()
+			}
+			if cleared && b.ownedBy(h, machine, was.manager) {
+				b.gone(h, machine, was.Told)
+			}
+			return func() {}
+		}
+		cleared := false
+		b.mu.Lock()
+		if cur, ok := b.said[machine]; ok && cur.seq == now.seq {
+			delete(b.said, machine)
+			cleared = true
+		}
+		b.mu.Unlock()
+		if cleared && hadWas && b.ownedBy(h, machine, was.manager) {
+			b.gone(h, machine, was.Told) // which it may have taken back
+		}
+		return func() {}
+	}
+	prev := was.Told
+	if !hadWas || was.manager != manager {
+		prev = sessioncache.Told{}
+	}
+	if prev.Same(now.Told) {
 		return func() {}
 	}
 	sent := h.Sent(machine)
 	return func() {
 		after := h.Sent(machine)
 		since := len(after) != len(sent) || len(after) > 0 && &after[0] != &sent[0] // a list went out
-		if !since && !was.Alike(now.Told, h.Rows(machine)) {
+		if !since && !prev.Alike(now.Told, h.Rows(machine)) {
 			h.SendSessions(machine)
 		}
-		if !now.Has(was.Told) { // once the index is without it: a page still to come of the one before may name it, an archived row's too
+		if !now.Has(prev) { // once the index is without it: a page still to come of the one before may name it, an archived row's too
 			h.EndCursors()
 		}
-		b.sendCards(h, machine, was.Told, now.Told)
+		b.sendCards(h, machine, prev, now.Told)
 	}
 }
 
@@ -147,7 +209,9 @@ func (b *ToldBook) forget(h ToldHost, which func(machine string, said toldBy) bo
 	}
 	b.mu.Unlock()
 	for machine, was := range gone {
-		b.gone(h, machine, was.Told)
+		if b.ownedBy(h, machine, was.manager) {
+			b.gone(h, machine, was.Told)
+		}
 	}
 }
 
