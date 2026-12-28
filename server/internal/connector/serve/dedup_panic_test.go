@@ -35,7 +35,7 @@ func waitOrTimeout(t testing.TB, done <-chan struct{}, label string) {
 }
 
 func TestSingleFlightDedupPanicDoesNotDeadlock(t *testing.T) {
-	t.Run("writes.do releases concurrent waiter and clears entry on panic", func(t *testing.T) {
+	t.Run("writes.do releases concurrent waiter and replays panic failure", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var w writes
 			entered := make(chan struct{})
@@ -72,19 +72,21 @@ func TestSingleFlightDedupPanicDoesNotDeadlock(t *testing.T) {
 				t.Fatal("expected non-nil error for concurrent waiter when primary call panicked")
 			}
 
-			// Subsequent retry for the same id must execute instead of deadlocking.
+			// A later duplicate must replay the failure instead of running the write again.
 			retryDone := make(chan struct{})
 			var retryRes CallResult
 			var retryErr error
+			retryRan := false
 			go func() {
 				defer close(retryDone)
 				retryRes, retryErr = w.do("req-1", func() (CallResult, error) {
+					retryRan = true
 					return CallResult{Text: "ok"}, nil
 				})
 			}()
 			waitOrTimeout(t, retryDone, "post-panic writes.do retry")
-			if retryErr != nil || retryRes.Text != "ok" {
-				t.Fatalf("post-panic retry = (%+v, %v), want (Text:ok, nil)", retryRes, retryErr)
+			if retryErr == nil || retryRan {
+				t.Fatalf("post-panic duplicate = (%+v, %v), ran=%v; want cached error without another run", retryRes, retryErr, retryRan)
 			}
 		})
 	})

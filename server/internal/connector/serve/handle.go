@@ -524,7 +524,11 @@ func (w *writes) do(id string, run func() (CallResult, error)) (CallResult, erro
 		}
 		cur.err = errors.New("action panicked")
 		w.mu.Lock()
-		delete(w.runs, id)
+		w.order = append(w.order, id)
+		if len(w.order) > doneMost {
+			delete(w.runs, w.order[0])
+			w.order = w.order[1:]
+		}
 		w.mu.Unlock()
 		close(cur.done)
 	}()
