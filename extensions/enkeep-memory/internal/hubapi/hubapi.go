@@ -132,7 +132,7 @@ type Item struct {
 	// They are not inferred from the session; an absent pair leaves a user-role item unresolved.
 	Origin     string `json:"origin,omitempty"`
 	SenderKind string `json:"sender_kind,omitempty"`
-	Cut    bool   `json:"cut,omitempty"` // the text was cut by the hub (full_size): the rest is not read
+	Cut        bool   `json:"cut,omitempty"` // the text was cut by the hub (full_size): the rest is not read
 	// Call pairs a tool call with its result (the tool_use id on both).
 	Call string `json:"call,omitempty"`
 }
