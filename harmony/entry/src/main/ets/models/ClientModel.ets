@@ -920,7 +920,7 @@ export class ClientModel {
   private projectedMessages?: WeakMap<TranscriptDisplayRow, ChatMessage>;
   private publishedRunning: boolean = false;
   private publishedCollaborationRoles: boolean = false;
-  private revisionItemsVersion: number = 0;
+  @Trace revisionItemsVersion: number = 0;
   get transcriptVersion(): number { return this.revisionItemsVersion; }
   private expandedAttachments: BoundedLruMap<string, ExpandedAttachmentList> = new BoundedLruMap<string, ExpandedAttachmentList>(EXPANDED_ATTACHMENTS_CACHE_LIMIT);
   private planReplay: ConversationPlanReplay | undefined;
@@ -3874,7 +3874,7 @@ export class ClientModel {
       const forwards=this.forwardContexts().length;
       text=tr(forwards>1 ? 'chat_forward_several_note' : forwards===1 ? 'chat_forward_single_note' : 'chat_context_only_note');
     }
-    return hasContext ? withSourceContext(text,this.sourceContext,this.features) : text;
+    return hasContext ? withSourceContext(text,this.sourceContext) : text;
   }
   /** Target lists use only the directory captured for the originating Hub. */
   forwardDirectory():ClientModel {
