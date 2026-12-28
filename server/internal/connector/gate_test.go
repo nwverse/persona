@@ -287,6 +287,22 @@ func TestConfirmAlwaysStillAsks(t *testing.T) {
 	}
 }
 
+// An action listed only in confirm_owner is a confirm_always action too: a rule that allows everything does not run it,
+// and a deny still refuses it.
+func TestConfirmOwnerAloneClampsAllow(t *testing.T) {
+	m := Manifest{ConfirmOwner: []string{"example_secure_*"}}
+	args := json.RawMessage(`{"service":"unlock"}`)
+	for _, tc := range []struct{ decision, action, want string }{
+		{Allow, "example_secure_call", Confirm},
+		{Allow, "example_call", Allow},
+		{Deny, "example_secure_call", Deny},
+	} {
+		if got := Decide([]Rule{{Connector: "*", Action: "*", Decision: tc.decision}}, m, "example", tc.action, args); got != tc.want {
+			t.Errorf("%s under a * %s rule = %q, want %q", tc.action, tc.decision, got, tc.want)
+		}
+	}
+}
+
 func TestExplicitOwnerAllowOverridesConfirmAlways(t *testing.T) {
 	ctx := context.Background()
 	asked := 0

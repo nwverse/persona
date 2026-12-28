@@ -396,6 +396,25 @@ func confirmsEach(ctx context.Context) bool {
 // ConfirmsEach reports whether ctx marks a call whose writes must be confirmed every time, whatever a rule allows.
 func ConfirmsEach(ctx context.Context) bool { return confirmsEach(ctx) }
 
+type notOwnerAnswerKey struct{}
+
+// WithoutOwnerAnswer marks ctx for a prepared write that runs on an answer other than the owner's own fresh one: the
+// hub's autonomous or maintenance answer, or a remembered allow. The registry then refuses an action that the
+// connector running it keeps for the owner (Manifest.ConfirmOwner).
+func WithoutOwnerAnswer(ctx context.Context) context.Context {
+	return context.WithValue(ctx, notOwnerAnswerKey{}, true)
+}
+
+// ownerAnswerMissing is why an approved write must not run: the manifest m of the connector about to run it keeps the
+// action for the owner and ctx is marked WithoutOwnerAnswer. It reads the manifest of the very instance that runs the
+// write, so an upgrade that lands after the caller's own check cannot slip past it (#39136).
+func ownerAnswerMissing(ctx context.Context, m Manifest, action string) error {
+	if missing, _ := ctx.Value(notOwnerAnswerKey{}).(bool); missing && m.OwnerConfirms(action) {
+		return fmt.Errorf("%w: only the owner's own answer runs %s", ErrPrecheckFailed, action)
+	}
+	return nil
+}
+
 // cardMost is the most of Describe's words the card shows (a program's could be any length): more than a Telegram
 // message or a long comment, and the card says when it was cut.
 const cardMost = 16000

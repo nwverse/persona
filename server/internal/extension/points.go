@@ -58,6 +58,10 @@ type ConnectorItem struct {
 	// connector_gate rule allow: the user confirms them on the phone whatever the rules say (a deny rule still denies).
 	// The user's own sends in the app are not gated, so not affected.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// ConfirmOwner are the write actions (patterns, path.Match: "example_secure_call") whose card only the owner
+	// answers, in every orchestration tier (connector.Manifest.ConfirmOwner): the autonomous tier never runs them
+	// without the owner. Each is treated as a ConfirmAlways action too.
+	ConfirmOwner []string `json:"confirm_owner,omitempty"`
 	// WritePolicies are the connector's promises about some of its write actions (connector.Manifest.WritePolicies,
 	// docs/extensions/connectors.md "Write policies"): reversible, the resource argument and a hub-guarded ledger.
 	WritePolicies []connectorwire.WritePolicy `json:"write_policies,omitempty"`
@@ -637,6 +641,11 @@ var Points = map[string]Point{
 		for _, p := range c.ConfirmAlways {
 			if _, err := path.Match(p, ""); err != nil || p == "" {
 				return c.ID, fmt.Errorf("connector %s: confirm_always pattern %q is not a valid action pattern (path.Match)", c.ID, p)
+			}
+		}
+		for _, p := range c.ConfirmOwner {
+			if _, err := path.Match(p, ""); err != nil || p == "" {
+				return c.ID, fmt.Errorf("connector %s: confirm_owner pattern %q is not a valid action pattern (path.Match)", c.ID, p)
 			}
 		}
 		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {

@@ -1318,7 +1318,7 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/internal/extmgr/extension_cli_target_test.go": {
+    "server/cmd/personad/extension_target_test.go": {
       "reason": "Exact legacy home-variable fixtures prove target selection cannot inherit an unintended hub.",
       "tokens": [
         "JARVIS_HOME"

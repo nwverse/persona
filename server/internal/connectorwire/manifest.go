@@ -71,6 +71,12 @@ type Manifest struct {
 	// connector_gate says, the user confirms them on the phone (Decide). A deny rule still denies. It is a floor the
 	// connector sets for its writes, not a permission: the user's own sends (Registry.Run) are not gated at all.
 	ConfirmAlways []string
+	// ConfirmOwner are the actions (patterns, path.Match: "example_secure_call") whose card only the owner answers, in
+	// every orchestration tier: the autonomous tier never runs them on the hub's own decision, whatever the action is
+	// called and whatever its arguments are (what it opens or switches off may be named only there). Each is a
+	// ConfirmAlways action too (AlwaysConfirms). A connector lists the writes it never wants taken off the phone: opening
+	// a lock, turning an alarm off.
+	ConfirmOwner []string
 	// WritePolicies are what the connector promises about some of its write actions, one entry per exact action
 	// (WritePolicy). They only ever let the gate ask less under the hub's own checks (connector.gate): a
 	// connector_gate rule, ConfirmAlways, a conversation that confirms each write and the outbound privacy review still
@@ -126,9 +132,16 @@ func (m Manifest) ForAgents(name string) bool {
 // Listed says whether the tool name goes in the models' tool lists (Unlisted).
 func (m Manifest) Listed(name string) bool { return !slices.ContainsFunc(m.Unlisted, matching(name)) }
 
-// AlwaysConfirms says whether the action name is one the gate always has the user confirm (ConfirmAlways).
+// AlwaysConfirms says whether the action name is one the gate always has the user confirm (ConfirmAlways, or
+// ConfirmOwner, which asks for more).
 func (m Manifest) AlwaysConfirms(name string) bool {
-	return slices.ContainsFunc(m.ConfirmAlways, matching(name))
+	return slices.ContainsFunc(m.ConfirmAlways, matching(name)) || m.OwnerConfirms(name)
+}
+
+// OwnerConfirms says whether the action name is one only the owner's own answer runs, in every orchestration tier
+// (ConfirmOwner).
+func (m Manifest) OwnerConfirms(name string) bool {
+	return slices.ContainsFunc(m.ConfirmOwner, matching(name))
 }
 
 // WritePolicyFor is the write policy declared for the exact action name, if there is one.

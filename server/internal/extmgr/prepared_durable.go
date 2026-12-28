@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/settingspatch"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,10 +21,13 @@ import (
 )
 
 type extConnectorDurableMeta struct {
-	ConnectorID         string `json:"connector_id"`
-	ConfirmEach         bool   `json:"confirm_each,omitempty"`
-	PrivacyReview       bool   `json:"privacy_review,omitempty"`
-	CanFollow           bool   `json:"can_follow,omitempty"`
+	ConnectorID   string `json:"connector_id"`
+	ConfirmEach   bool   `json:"confirm_each,omitempty"`
+	PrivacyReview bool   `json:"privacy_review,omitempty"`
+	CanFollow     bool   `json:"can_follow,omitempty"`
+	// OwnerConfirm: the connector's manifest kept the action for the owner in every tier when the card was made
+	// (connector.Manifest.ConfirmOwner); a replay takes the owner's own answer only.
+	OwnerConfirm        bool   `json:"owner_confirm,omitempty"`
 	ThroughSummary      string `json:"through_summary,omitempty"`
 	ExpectedMoveSummary string `json:"expected_move_summary,omitempty"`
 	CardSummary         string `json:"card_summary,omitempty"`
@@ -35,25 +39,13 @@ type extConnectorDurableMeta struct {
 	connectorCallOriginMeta
 }
 
-type extSettingDurableArgs struct {
-	Action string          `json:"action"`
-	Key    string          `json:"key"`
-	Value  json.RawMessage `json:"value,omitempty"`
-	ID     string          `json:"id,omitempty"`
-}
-
-type extSettingDurableMeta struct {
-	Proposal       string `json:"proposal"`
-	ExpectedDigest string `json:"expected_digest"`
-}
-
 func buildConnectorDurable(
 	by asker,
 	name string,
 	prep *connector.PreparedAction,
 	origin connectorCallOrigin,
 	class proto.DecisionClass,
-	confirmEach, privacyReview, canFollow bool,
+	confirmEach, privacyReview, canFollow, ownerConfirm bool,
 	cardSummary, moveSummary string,
 	ix proto.Interaction,
 	denied, unanswered string,
@@ -70,6 +62,7 @@ func buildConnectorDurable(
 		ConfirmEach:             confirmEach,
 		PrivacyReview:           privacyReview,
 		CanFollow:               canFollow,
+		OwnerConfirm:            ownerConfirm,
 		ThroughSummary:          prep.ThroughSummary(),
 		ExpectedMoveSummary:     moveSummary,
 		CardSummary:             cardSummary,
@@ -85,43 +78,6 @@ func buildConnectorDurable(
 		WithPolicy(class, privacyReview, false).
 		WithOccurrence(ix.ID, ix.CreatedAt, ix.ExpiresAt).
 		WithOutcomeText("", denied, unanswered)
-	return &d
-}
-
-func buildSettingDurable(
-	machineID, sessionID string,
-	action, key, id string,
-	value json.RawMessage,
-	proposal, expectedDigest string,
-	sensitive bool,
-	ix proto.Interaction,
-	replacement, denied, unanswered string,
-) *approval.Durable {
-	// Never persist secret setting values. mail.accounts add collects its password
-	// interactively on confirmation (r.Values), never in value, and still passes
-	// the credential scanner below as defense in depth.
-	if sensitive && key != "mail.accounts" {
-		return nil
-	}
-	rawArgs, err := json.Marshal(extSettingDurableArgs{Action: action, Key: key, Value: value, ID: id})
-	if err != nil {
-		return nil
-	}
-	d, err := approval.NewDurable(approval.FamilyExtSetting, "persona_settings", rawArgs)
-	if err != nil {
-		return nil
-	}
-	d, err = d.WithMeta(extSettingDurableMeta{
-		Proposal:       proposal,
-		ExpectedDigest: expectedDigest,
-	})
-	if err != nil {
-		return nil
-	}
-	d = d.WithOrigin(machineID, sessionID).
-		WithPolicy(ix.DecisionClass, ix.Private, sensitive).
-		WithOccurrence(ix.ID, ix.CreatedAt, ix.ExpiresAt).
-		WithOutcomeText(replacement, denied, unanswered)
 	return &d
 }
 
@@ -174,6 +130,12 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.PrivacyReview && !meta.ConfirmEach && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
+	// An action its connector keeps for the owner in every tier takes the owner's own fresh answer only: neither the
+	// hub's own answers nor a remembered one. The manifest as it is now counts too, so an upgrade that starts keeping
+	// the action covers a card made before it.
+	if (meta.OwnerConfirm || h.connectorOwnerConfirms(meta.ConnectorID, d.ToolName())) && (!r.UserAllowed() || r.Remembered) {
+		return "", fmt.Errorf("%w: only the owner's own answer runs %s", approval.ErrNotApplied, d.ToolName())
+	}
 	if (meta.PrivacyReview || d.Private()) && r.Remembered {
 		return "", fmt.Errorf("%w: outbound privacy review requires a fresh owner decision", approval.ErrNotApplied)
 	}
@@ -184,6 +146,9 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	// Run as the original call (its CallContext and owner mark), not as the replaying request. A descriptor from
 	// before these fields decodes to no CallContext and no owner mark: nothing is invented.
 	applyCtx = meta.origin().restore(applyCtx)
+	if !r.UserAllowed() || r.Remembered {
+		applyCtx = connector.WithoutOwnerAnswer(applyCtx) // checked again on the connector that runs the write
+	}
 	if meta.ConfirmEach || inSpace(h.askerCwd(by)) {
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}
@@ -286,17 +251,13 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 	if (!r.UserAllowed() && !(!d.Private() && proto.AutonomousAllowed(ix, r, time.Now()))) || (d.Private() && r.Remembered) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
-	var a extSettingDurableArgs
-	if err := json.Unmarshal(d.CanonicalArgs(), &a); err != nil {
-		return "", fmt.Errorf("%w: invalid durable setting arguments: %v", approval.ErrNotApplied, err)
-	}
-	var meta extSettingDurableMeta
-	if err := json.Unmarshal(d.Meta(), &meta); err != nil || meta.Proposal == "" {
-		return "", fmt.Errorf("%w: invalid durable setting metadata", approval.ErrNotApplied)
+	a, err := settingspatch.ReadDurable(d)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 	}
 	var current *selfSetting
 	for _, candidate := range h.selfSettings(ctx) {
-		if candidate.key == a.Key {
+		if candidate.key == a.Key() {
 			candidate := candidate
 			current = &candidate
 			break
@@ -306,25 +267,23 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 		return "", approval.ErrStale
 	}
 	var fresh *selfChange
-	var err error
 	switch {
-	case a.Action == "set" && current.set != nil:
-		fresh, err = current.set(ctx, a.Value)
-	case a.Action == "add" && current.add != nil:
-		fresh, err = current.add(ctx, a.Value)
-	case a.Action == "remove" && current.remove != nil:
-		fresh, err = current.remove(ctx, a.ID)
+	case a.Action() == "set" && current.set != nil:
+		fresh, err = current.set(ctx, a.Value())
+	case a.Action() == "add" && current.add != nil:
+		fresh, err = current.add(ctx, a.Value())
+	case a.Action() == "remove" && current.remove != nil:
+		fresh, err = current.remove(ctx, a.ID())
 	default:
 		return "", approval.ErrStale
 	}
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 	}
-	if fresh == nil || fresh.apply == nil || fresh.summary != meta.Proposal ||
-		fresh.effectiveDigest(a.Key, a.Action, fresh.summary) != meta.ExpectedDigest {
-		return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", a.Key, approval.ErrStale)
+	if fresh == nil || fresh.apply == nil || !a.Proposes(fresh.summary, fresh.effectiveDigest(a.Key(), a.Action(), fresh.summary)) {
+		return "", fmt.Errorf("%s changed since the card was shown; nothing saved: get it again (%w)", a.Key(), approval.ErrStale)
 	}
-	if !r.UserAllowed() && (fresh.ownerOnly || len(fresh.fields) > 0 || (fresh.preview != nil && fresh.preview.redacted) || proto.SecretKey(a.Key) || a.Key == "mail.accounts" || proto.IsExtensionSkipWriteApprovalKey(a.Key)) {
+	if !r.UserAllowed() && (fresh.ownerOnly || len(fresh.fields) > 0 || (fresh.preview != nil && fresh.preview.redacted) || proto.SecretKey(a.Key()) || a.Key() == "mail.accounts" || proto.IsExtensionSkipWriteApprovalKey(a.Key())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
 	for _, f := range fresh.fields {
@@ -333,7 +292,7 @@ func (h *Manager) executeDurableSetting(ctx context.Context, d approval.Durable,
 		}
 	}
 	out, err := fresh.apply(ctx, r.Values)
-	if err == nil && a.Key == "extension."+iphoneExtensionID && h.iphoneNeedsSetup() {
+	if err == nil && a.Key() == "extension."+iphoneExtensionID && h.iphoneNeedsSetup() {
 		out += "\n" + iphoneSetupHint
 	}
 	return out, err

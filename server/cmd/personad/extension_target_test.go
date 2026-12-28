@@ -1,4 +1,4 @@
-package extmgr
+package main
 
 import (
 	"bytes"
@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/extmgr"
 )
 
 const extensionTargetToken = "extension-target-test-token"
@@ -64,7 +66,7 @@ func writeTargetHub(t *testing.T, home, listen string) {
 func runTargetCommand(t *testing.T, stdin string, args ...string) (string, error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	err := ExtensionCommand(context.Background(), args, strings.NewReader(stdin), &out, &errOut)
+	err := extmgr.ExtensionCommand(context.Background(), args, strings.NewReader(stdin), &out, &errOut)
 	return out.String(), err
 }
 

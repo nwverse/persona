@@ -545,7 +545,7 @@ func TestProgramDeclaringOtherwiseIsLogged(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cfg := program(t, &memSecrets{})
-	cfg.Manifest = connector.Manifest{Capabilities: []connector.Capability{connector.CapStatus, connector.CapLogin}, ConfirmAlways: []string{"example_send"}}
+	cfg.Manifest = connector.Manifest{Capabilities: []connector.Capability{connector.CapStatus, connector.CapLogin}, ConfirmAlways: []string{"example_send"}, ConfirmOwner: []string{"example_open"}}
 	var mu sync.Mutex
 	var logged []string
 	cfg.Logf = func(f string, a ...any) { mu.Lock(); logged = append(logged, fmt.Sprintf(f, a...)); mu.Unlock() }
@@ -563,6 +563,13 @@ func TestProgramDeclaringOtherwiseIsLogged(t *testing.T) {
 	// The program says no confirm_always, but the hub's one is what the gate gets: a program cannot relax the clamp.
 	if got := c.Manifest().ConfirmAlways; !slices.Equal(got, []string{"example_send"}) {
 		t.Fatalf("confirm_always %v", got)
+	}
+	// Nor can it take an action the hub's declaration keeps for the owner (confirm_owner) off the phone.
+	if m := c.Manifest(); !m.OwnerConfirms("example_open") || !m.AlwaysConfirms("example_open") {
+		t.Fatalf("confirm_owner %v", m.ConfirmOwner)
+	}
+	if sameManifest(connector.Manifest{ConfirmOwner: []string{"example_open"}}, connector.Manifest{}) {
+		t.Fatal("a missing confirm_owner is not the same declaration")
 	}
 	// The same declaration in another order is the same.
 	if !sameManifest(connector.Manifest{Capabilities: []connector.Capability{connector.CapLogin, connector.CapStatus}},

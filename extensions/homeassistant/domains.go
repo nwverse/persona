@@ -20,8 +20,32 @@ var defaultWritable = []string{"light", "switch", "fan", "cover", "climate", "me
 	"scene", "script", "automation", "remote", "siren", "valve", "lawn_mower", "lock", "alarm_control_panel"}
 
 // secureDomains open doors or disarm alarms: the assistant reaches them only through homeassistant_secure_call,
-// which the phone always confirms (confirm_always), and the page asks before each tap.
+// which the owner always confirms on the phone, the autonomous tier included (confirm_always and confirm_owner in the
+// manifest), and the page asks before each tap.
 var secureDomains = []string{"lock", "alarm_control_panel"}
+
+// ownerDomains are the other domains whose services the assistant calls only through homeassistant_secure_call: water
+// and gas valves, and the scripts, scenes and automations that may open a door themselves (homeassistant_run, the
+// owner's in every tier too, runs those as well). The page treats them as before: a tap there is the owner's own.
+var ownerDomains = []string{"valve", "script", "scene", "automation"}
+
+// entrance: a cover that lets people in (a garage door, a gate, a door), by its device class. Curtains, blinds and
+// covers with no device class are not.
+func entrance(s State) bool {
+	if s.Domain() != "cover" {
+		return false
+	}
+	switch s.attr("device_class") {
+	case "garage", "gate", "door":
+		return true
+	}
+	return false
+}
+
+// ownerOnly says whether the assistant's calls on s take the owner's own answer (homeassistant_secure_call).
+func ownerOnly(s State) bool {
+	return slices.Contains(secureDomains, s.Domain()) || slices.Contains(ownerDomains, s.Domain()) || entrance(s)
+}
 
 // deviceDomains are what the page lists as devices (the rest, sensors and the like, through search and areas).
 var deviceDomains = []string{"light", "switch", "fan", "cover", "climate", "media_player", "vacuum", "humidifier",

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/settingspatch"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
@@ -661,7 +662,7 @@ func (h *Manager) personaSettings(ctx context.Context, machineID, sessionID stri
 	replacement := machineID + "\x00" + sessionID + "\x00setting\x00" + s.key
 	deniedText := "The user declined the change: nothing changed."
 	unansweredText := prompts.RenderSettingUnanswered()
-	durable := buildSettingDurable(machineID, sessionID, a.Action, s.key, a.ID, a.Value, proposal, expectedDigest, sensitive, ix, replacement, deniedText, unansweredText)
+	durable := settingspatch.BuildDurable(machineID, sessionID, a.Action, s.key, a.ID, a.Value, proposal, expectedDigest, sensitive, ix, replacement, deniedText, unansweredText)
 	op := approval.Operation{
 		Replacement: replacement,
 		Denied:      deniedText,
