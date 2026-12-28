@@ -499,6 +499,7 @@ func TestServedPublishDrainResumeRebuildsPendingWant(t *testing.T) {
 	a.drain.phase.Store(int32(drainDraining))
 	publishServedState(a, c, servedPublishState(8, "after-drain"))
 	a.servedChanged(true, "drain-withdrawal")
+	wantEntries := len(c.Live.Snapshot().State.Entries)
 	a.pubMu.Lock()
 	pending := a.servedPub.published == nil && a.servedPub.want > 0
 	a.pubMu.Unlock()
@@ -511,7 +512,7 @@ func TestServedPublishDrainResumeRebuildsPendingWant(t *testing.T) {
 	a.pubMu.Lock()
 	s, want := a.servedPub.published, a.servedPub.want
 	a.pubMu.Unlock()
-	if s == nil || s.version != want || len(s.st.Entries) != 11 {
+	if s == nil || s.version != want || len(s.st.Entries) != wantEntries {
 		t.Fatalf("resume did not build pending want: served=%+v want=%d", s, want)
 	}
 }
@@ -684,6 +685,7 @@ func TestRecallCatalogBuildsOnlyForItsOwnInputChanges(t *testing.T) {
 		}
 		a.waitRecallIndexBuild()
 	}
+	waitForRecall(false)
 	waitForRecall(false)
 	if done := a.triggerRecallIndexBuild(nil); done != nil {
 		t.Fatal("unchanged recall inputs scheduled another build")

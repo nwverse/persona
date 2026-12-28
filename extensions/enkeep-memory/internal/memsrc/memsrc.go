@@ -3890,12 +3890,14 @@ func (g *poolSFGroup[K, V]) DoCtxRetained(ctx context.Context, key K, retain fun
 }
 
 type poolBaseBuildKey struct {
-	st  *store.State
-	key poolBaseKey
+	st    *store.State
+	views *ViewSet
+	key   poolBaseKey
 }
 
 type poolViewBuildKey struct {
 	st              *store.State
+	views           *ViewSet
 	key             poolBaseKey
 	room            int
 	profile         string
@@ -4145,7 +4147,7 @@ func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *pr
 	// phases share one bounded read/member cache and still release cleanly on early ctx cancel.
 	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
 	waitStart := time.Now()
-	pair, err := poolViewSF.DoCtxRetained(ctx, poolViewBuildKey{st: st, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, placeVer: wireFoldPlaceVersion(wireOpts), activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta, catalogKey: catalogKey, quarantineKey: qKey}, retainReadCaches, func() poolPair {
+	pair, err := poolViewSF.DoCtxRetained(ctx, poolViewBuildKey{st: st, views: viewSet, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, placeVer: wireFoldPlaceVersion(wireOpts), activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta, catalogKey: catalogKey, quarantineKey: qKey}, retainReadCaches, func() poolPair {
 		// Re-check cache in case another singleflight build just installed it.
 		pagePoolCache.mu.RLock()
 		curGen := pagePoolCache.gen
@@ -4181,7 +4183,7 @@ func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *pr
 		var baseDiag [3]int64
 		if base == nil {
 			bStart, bEv0, bMS0 := time.Now(), st.EvidenceDiskReads(), st.MemberSummaryDiskReads()
-			base = poolBaseSF.Do(poolBaseBuildKey{st: st, key: bkey}, func() *poolBase {
+			base = poolBaseSF.Do(poolBaseBuildKey{st: st, views: viewSet, key: bkey}, func() *poolBase {
 				pagePoolCache.mu.RLock()
 				if pagePoolCache.st == st {
 					for i := range pagePoolCache.bases {
