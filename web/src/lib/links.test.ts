@@ -3,20 +3,22 @@ import { registerModule, resetModulesForTest } from "../core/module-host";
 import { currentLanguage, initI18n } from "../i18n";
 import { externalReview } from "../test/external-review-fixture";
 import { optInModules } from "../test/opt-in-modules";
-import { getState } from "./store";
+import { applyCompleteSessions, getState, markConversationDeleted, rememberSessionRow, rowHints } from "./store";
+import { clearConversationDeletions } from "./conversation-deleted";
 
 // router.ts listens to popstate at load (no window in node); links.ts only needs navigate from it.
 vi.mock("./router", async (importOriginal) => {
   const router = await importOriginal<typeof import("./router")>();
   return { parse: router.parse, routePath: router.routePath, navigate: vi.fn(), routeAt: () => null };
 });
-vi.mock("./api", () => ({ api: vi.fn(), enc: encodeURIComponent, onCredentialChange: () => () => {}, onClientCompatRefusal: () => () => {}, credentialOwner: () => "test-owner", getToken: () => "tok", isTemporaryViewSession: () => false, ApiError: class extends Error {} }));
+vi.mock("./api", () => ({ api: vi.fn(), enc: encodeURIComponent, onCredentialChange: () => () => {}, onClientCompatRefusal: () => () => {}, credentialOwner: () => "test-owner", getToken: () => "tok", isTemporaryViewSession: () => false, isWriteBlockedByCompat: () => false, ApiError: class extends Error { status: number; body: Record<string, unknown>; code?: string; constructor(status: number, m: string, body: Record<string, unknown> = {}) { super(m); this.status = status; this.body = body; this.code = typeof body.code === "string" ? body.code : undefined; } } }));
 
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { parseUserText } from "./turns";
 import { closePanel, getPanel } from "./panel";
 import { setAgentOpenMode } from "./agent-open";
 import { navigate } from "./router";
+import { lookupConversationScheme, resetConversationLookupRuntime } from "./conversation-lookup";
 import { NARROW } from "./viewport";
 import {
   activeComposer,
@@ -27,6 +29,8 @@ import {
   linkHref,
   parseConversationScheme,
   prefetchLink,
+  resetConversationLookupCache,
+  resolveConversationMatch,
   resolveConversationTarget,
   usableComposer,
   whenComposer,
@@ -698,5 +702,406 @@ describe("conversation:// and persona://conversation/ links", () => {
       Object.assign(getState(), prev);
       vi.unstubAllGlobals();
     }
+  });
+
+  it("resolves agentSummaries, taskRows, and rowHints without falling back to Persona", () => {
+    const prev = {
+      assistant: getState().assistant,
+      sessions: getState().sessions,
+      sessionSummaries: getState().sessionSummaries,
+      agentSummaries: getState().agentSummaries,
+      taskRows: getState().taskRows,
+      cardRowVersion: getState().cardRowVersion,
+      conn: getState().conn,
+      features: getState().features,
+      machines: getState().machines,
+    };
+    resetConversationLookupCache();
+    rowHints.clear();
+    try {
+      const agUuid = "12121212-2222-3333-4444-555555555555";
+      const taskUuid = "23232323-2222-3333-4444-555555555555";
+      const hintUuid = "34343434-2222-3333-4444-555555555555";
+      getState().conn = "online";
+      getState().features = ["sessions_list", "sessions_lookup"];
+      getState().machines = [{ id: "worker-box", name: "Worker", online: true }];
+      getState().agentSummaries = [
+        { machine_id: "worker-box", session_id: `agy-${agUuid}`, title: "Paged agent", cwd: "", status: "idle", rev: 1 },
+      ];
+      getState().taskRows = {
+        "worker-box\0task-1": { machine_id: "worker-box", session_id: `agy-${taskUuid}`, title: "Task agent", cwd: "", status: "working", rev: 2 },
+      };
+      rememberSessionRow({ machine_id: "worker-box", session_id: `agy-${hintUuid}`, title: "Hint agent", cwd: "", status: "idle", rev: 3 });
+
+      expect(linkHref(`conversation://${agUuid}`)).toBe(`/s/worker-box/agy-${agUuid}`);
+      expect(linkHref(`conversation://${taskUuid}`)).toBe(`/s/worker-box/agy-${taskUuid}`);
+      expect(linkHref(`conversation://${hintUuid}`)).toBe(`/s/worker-box/agy-${hintUuid}`);
+    } finally {
+      rowHints.clear();
+      Object.assign(getState(), prev);
+      resetConversationLookupCache();
+    }
+  });
+
+  it("holds unmatched links pending and resolves off-page Agents via bounded deduplicated exact lookup before fallback", async () => {
+    const prev = {
+      assistant: getState().assistant,
+      sessions: getState().sessions,
+      sessionSummaries: getState().sessionSummaries,
+      agentSummaries: getState().agentSummaries,
+      taskRows: getState().taskRows,
+      cardRowVersion: getState().cardRowVersion,
+      conn: getState().conn,
+      loaded: getState().loaded,
+      rev: getState().rev,
+      features: getState().features,
+      machines: getState().machines,
+    };
+    const exactPage = (sessions: unknown[]) => ({ sessions, remove: [], has_more: false, revision: "r1", total: sessions.length });
+    resetConversationLookupCache();
+    resetConversationLookupRuntime();
+    clearConversationDeletions();
+    rowHints.clear();
+    vi.mocked(api).mockReset();
+    vi.mocked(navigate).mockReset();
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q === NARROW, addEventListener() {}, removeEventListener() {} }));
+    try {
+      const offpageUuid = "45454545-2222-3333-4444-555555555555";
+      const offpageSid = `agy-${offpageUuid}`;
+      const missingUuid = "56565656-2222-3333-4444-555555555555";
+      const errUuid = "67676767-2222-3333-4444-555555555555";
+      const staleUuid = "78787878-2222-3333-4444-555555555555";
+      const freshUuid = "89898989-2222-3333-4444-555555555555";
+      const legacyUuid = "91919191-2222-3333-4444-555555555555";
+      getState().conn = "online";
+      getState().loaded = true;
+      getState().features = ["sessions_list", "sessions_lookup"];
+      getState().assistant = { machine_id: "computer", conversations: [] };
+      getState().machines = [
+        { id: "computer", name: "Main", online: true },
+        { id: "worker-box", name: "Worker", online: true },
+      ];
+
+      // Unmatched link on a paging hub stays pending instead of emitting /persona/<id>
+      expect(linkHref(`conversation://${offpageUuid}`)).toBeUndefined();
+
+      let resolveWorker!: (v: ReturnType<typeof exactPage>) => void;
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes(`session_id=${offpageSid}`) && path.includes("machine_id=worker-box")) {
+          return new Promise((res) => { resolveWorker = res; });
+        }
+        if (path.includes(`session_id=${errUuid}`)) {
+          return Promise.reject(new Error("network down"));
+        }
+        if (path.includes(`session_id=${legacyUuid}`)) {
+          // Old hub ignoring session_id returns invalid exact-lookup shape (has_more: true)
+          return Promise.resolve({ sessions: [], remove: [], has_more: true, revision: "r1", total: 10 });
+        }
+        if (path.includes(`session_id=agy-${staleUuid}`) && path.includes("machine_id=worker-box")) {
+          return new Promise((res) => setTimeout(() => res(exactPage([
+            { machine_id: "worker-box", session_id: `agy-${staleUuid}`, title: "Stale", cwd: "", status: "idle" },
+          ])), 30));
+        }
+        if (path.includes(`session_id=agy-${freshUuid}`) && path.includes("machine_id=worker-box")) {
+          return Promise.resolve(exactPage([
+            { machine_id: "worker-box", session_id: `agy-${freshUuid}`, title: "Fresh", cwd: "", status: "idle" },
+          ]));
+        }
+        return Promise.resolve(exactPage([]));
+      });
+
+      const makeEv = () => {
+        const ev = {
+          defaultPrevented: false,
+          button: 0,
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          preventDefault() { ev.defaultPrevented = true; },
+        };
+        return ev as unknown as React.MouseEvent;
+      };
+
+      // Concurrent hover + click deduplicates into one exact lookup
+      prefetchLink(`conversation://${offpageUuid}`);
+      const clickEv = makeEv();
+      clickLink(clickEv, `conversation://${offpageUuid}`);
+      expect(clickEv.defaultPrevented).toBe(true);
+      expect(navigate).not.toHaveBeenCalled();
+
+      // Wait for exact sid probe to finish and agy-<id> probe to hit worker-box
+      await vi.waitFor(() => expect(typeof resolveWorker).toBe("function"));
+      resolveWorker(exactPage([
+        { machine_id: "worker-box", session_id: offpageSid, title: "Paged Agent", cwd: "", status: "working" },
+      ]));
+      await vi.waitFor(() => {
+        expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "session", mid: "worker-box", sid: offpageSid }, false, null]);
+      });
+      expect(linkHref(`conversation://${offpageUuid}`)).toBe(`/s/worker-box/${offpageSid}`);
+      // Must have probed each (machine, sid) only once despite hover + click
+      const offpageCalls = vi.mocked(api).mock.calls.filter(([p]) => String(p).includes(offpageUuid));
+      expect(offpageCalls).toHaveLength(4); // 2 machines x (exact + agy-)
+
+      // Confirmed miss releases pending state and caches negative lookup until machines/rev change
+      vi.mocked(api).mockClear();
+      vi.mocked(navigate).mockClear();
+      expect(await lookupConversationScheme({ sid: missingUuid })).toBe("miss");
+      expect(linkHref(`conversation://${missingUuid}`)).toBe(`/persona/${missingUuid}`);
+      const missCalls = vi.mocked(api).mock.calls.length;
+      expect(await lookupConversationScheme({ sid: missingUuid })).toBe("miss");
+      expect(vi.mocked(api).mock.calls.length).toBe(missCalls);
+      clickLink(makeEv(), `conversation://${missingUuid}`);
+      expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "persona", sid: missingUuid }]);
+
+      // Adding a new machine invalidates the previous negative lookup cleanly (pure scope key)
+      getState().machines = [...getState().machines, { id: "worker-box-2", name: "Worker 2", online: true }];
+      expect(linkHref(`conversation://${missingUuid}`)).toBeUndefined();
+      getState().machines = getState().machines.slice(0, 2);
+
+      // Old hub returning invalid lookup shape treats lookup as unsupported and falls back cleanly on click
+      vi.mocked(navigate).mockClear();
+      clickLink(makeEv(), `conversation://${legacyUuid}`);
+      await vi.waitFor(() => {
+        expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "persona", sid: legacyUuid }]);
+      });
+
+      // Transient network error must NOT fall back to /persona/<id> or record confirmed miss
+      vi.mocked(navigate).mockClear();
+      clickLink(makeEv(), `conversation://${errUuid}`);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(navigate).not.toHaveBeenCalled();
+      expect(linkHref(`conversation://${errUuid}`)).toBeUndefined();
+
+      // Stale click is canceled when a newer click (including a side-panel link) happens first
+      vi.mocked(navigate).mockClear();
+      clickLink(makeEv(), `conversation://${staleUuid}`);
+      clickLink(makeEv(), `conversation://${freshUuid}`);
+      await vi.waitFor(() => {
+        expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "session", mid: "worker-box", sid: `agy-${freshUuid}` }, false, null]);
+      });
+      await new Promise((r) => setTimeout(r, 45));
+      expect(vi.mocked(navigate).mock.calls).toHaveLength(1);
+
+      // Clicking a non-conversation in-app link (side panel) also cancels an in-flight conversation:// click
+      vi.mocked(navigate).mockClear();
+      const panelUuid = "92929292-2222-3333-4444-555555555555";
+      vi.mocked(api).mockImplementationOnce(() => new Promise((res) => setTimeout(() => res(exactPage([
+        { machine_id: "worker-box", session_id: panelUuid, title: "Delayed", cwd: "", status: "idle" },
+      ])), 25)));
+      clickLink(makeEv(), `conversation://${panelUuid}`);
+      clickLink(makeEv(), "/todos/todo_1");
+      await new Promise((r) => setTimeout(r, 45));
+      expect(vi.mocked(navigate).mock.calls.some(([r]) => typeof r === "object" && r && "sid" in r && r.sid === panelUuid)).toBe(false);
+    } finally {
+      rowHints.clear();
+      clearConversationDeletions();
+      Object.assign(getState(), prev);
+      resetConversationLookupCache();
+      resetConversationLookupRuntime();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("scopes exact lookups strictly to the active manager, ignores archives-only hubs, handles >8 machines, and respects deletions", async () => {
+    const prev = {
+      assistant: getState().assistant,
+      sessions: getState().sessions,
+      sessionSummaries: getState().sessionSummaries,
+      agentSummaries: getState().agentSummaries,
+      taskRows: getState().taskRows,
+      cardRowVersion: getState().cardRowVersion,
+      conn: getState().conn,
+      loaded: getState().loaded,
+      rev: getState().rev,
+      features: getState().features,
+      machines: getState().machines,
+    };
+    const exactPage = (sessions: unknown[]) => ({ sessions, remove: [], has_more: false, revision: "r1", total: sessions.length });
+    resetConversationLookupCache();
+    resetConversationLookupRuntime();
+    clearConversationDeletions();
+    rowHints.clear();
+    vi.mocked(api).mockReset();
+    try {
+      // 1. agent_session_archives alone (without sessions_lookup) must NOT trigger exact lookup
+      getState().conn = "online";
+      getState().loaded = true;
+      getState().features = ["agent_session_archives"];
+      getState().machines = [{ id: "computer", name: "Main", online: true }];
+      expect(linkHref("conversation://archives-only-id")).toBe("/persona/archives-only-id");
+      expect(api).not.toHaveBeenCalled();
+
+      // 2. Multi-manager scoping: probing in manager "work" must ONLY query "work" machines (never default/other managers)
+      getState().features = ["sessions_list", "sessions_lookup"];
+      getState().assistant = { machine_id: "default-box", manager: "assistant", conversations: [] };
+      getState().machines = [
+        { id: "default-box", name: "Default", online: true },
+        { id: "work-box", name: "Work", online: true, manager: "work" },
+        { id: "other-box", name: "Other", online: true, manager: "other" },
+      ];
+      vi.mocked(api).mockImplementation((path: string) => {
+        if (path.includes("machine_id=default-box") || path.includes("machine_id=other-box")) {
+          return Promise.reject(new ApiError(403, "forbidden", { code: "other_manager" }));
+        }
+        return Promise.resolve(exactPage([]));
+      });
+      const workMiss = await lookupConversationScheme({ sid: "work-only-miss" }, "work");
+      expect(workMiss).toBe("miss");
+      const probedPaths = vi.mocked(api).mock.calls.map(([p]) => String(p));
+      expect(probedPaths.every((p) => p.includes("machine_id=work-box"))).toBe(true);
+      expect(probedPaths.some((p) => p.includes("default-box") || p.includes("other-box"))).toBe(false);
+      // 403 on an explicit foreign machine is treated as not-visible rather than deadlocking clicks
+      const explicitForeign = await lookupConversationScheme({ mid: "other-box", sid: "foreign-sid" }, "work");
+      expect(explicitForeign).toBe("miss");
+
+      // 3. >8 machines truncation must NOT cache a false confirmed miss
+      vi.mocked(api).mockReset();
+      vi.mocked(api).mockResolvedValue(exactPage([]));
+      getState().machines = Array.from({ length: 10 }, (_, i) => ({ id: `box-${i}`, name: `Box ${i}`, online: true }));
+      const trunc = await lookupConversationScheme({ sid: "many-machines-sid" });
+      expect(trunc).toBe("truncated");
+      expect(linkHref("conversation://many-machines-sid")).toBeUndefined();
+
+      // 4. Deleting a rowHints-only session via markConversationDeleted immediately invalidates cachedIndex
+      const hintSid = "agy-del-hint-1";
+      getState().machines = [{ id: "worker-box", name: "Worker", online: true }];
+      getState().features = [];
+      rememberSessionRow({ machine_id: "worker-box", session_id: hintSid, title: "Temp", cwd: "", status: "idle", rev: 1 });
+      expect(resolveConversationMatch({ sid: "del-hint-1" }).matched).toBe(true);
+      markConversationDeleted("worker-box", hintSid);
+      expect(resolveConversationMatch({ sid: "del-hint-1" }).matched).toBe(false);
+    } finally {
+      rowHints.clear();
+      clearConversationDeletions();
+      Object.assign(getState(), prev);
+      resetConversationLookupCache();
+      resetConversationLookupRuntime();
+    }
+  });
+
+  it("waits for cold-startup hydration even with restored initialAssistant and during hello->refresh window", async () => {
+    const prev = {
+      assistant: getState().assistant,
+      sessions: getState().sessions,
+      sessionSummaries: getState().sessionSummaries,
+      agentSummaries: getState().agentSummaries,
+      taskRows: getState().taskRows,
+      cardRowVersion: getState().cardRowVersion,
+      conn: getState().conn,
+      loaded: getState().loaded,
+      rev: getState().rev,
+      features: getState().features,
+      machines: getState().machines,
+    };
+    resetConversationLookupCache();
+    resetConversationLookupRuntime();
+    rowHints.clear();
+    vi.mocked(navigate).mockReset();
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q === NARROW, addEventListener() {}, removeEventListener() {} }));
+    try {
+      const coldUuid = "90909090-2222-3333-4444-555555555555";
+      const coldSid = `agy-${coldUuid}`;
+      // Returning user has initialAssistant restored from localStorage while loaded === false and zero Agent rows exist
+      getState().conn = "connecting";
+      getState().loaded = false;
+      getState().features = [];
+      getState().machines = [];
+      getState().assistant = {
+        machine_id: "computer",
+        conversations: [{ machine_id: "computer", session_id: "agy-restored-chat", title: "Restored", cwd: "", status: "idle", assistant: true }],
+      };
+      getState().sessions = { "worker-box": [] };
+      getState().sessionSummaries = [];
+      getState().agentSummaries = [];
+      getState().taskRows = {};
+
+      // Already-matched restored Persona conversation resolves immediately
+      expect(linkHref("conversation://restored-chat")).toBe("/persona/agy-restored-chat");
+      // Unmatched target stays pending during conn === "connecting" AND during conn === "online", loaded === false
+      expect(linkHref(`conversation://${coldUuid}`)).toBeUndefined();
+      getState().conn = "online";
+      expect(linkHref(`conversation://${coldUuid}`)).toBeUndefined();
+
+      const ev = {
+        defaultPrevented: false,
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        preventDefault() { ev.defaultPrevented = true; },
+      };
+      clickLink(ev as unknown as React.MouseEvent, `conversation://${coldUuid}`);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(navigate).not.toHaveBeenCalled();
+
+      applyCompleteSessions([
+        { machine_id: "worker-box", session_id: coldSid, title: "Cold Agent", cwd: "", status: "idle", rev: 1 },
+      ]);
+      await vi.waitFor(() => {
+        expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual([{ name: "session", mid: "worker-box", sid: coldSid }, false, null]);
+      });
+    } finally {
+      rowHints.clear();
+      Object.assign(getState(), prev);
+      resetConversationLookupCache();
+      resetConversationLookupRuntime();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reuses a state-keyed session index across repeated conversation-link resolutions (R4)", () => {
+    resetConversationLookupCache();
+    let scans = 0;
+    const rawSummaries = Array.from({ length: 120 }, (_, i) => ({
+      machine_id: "worker-box",
+      session_id: `agy-sess-${i}`,
+      title: `Session ${i}`,
+      cwd: "",
+      status: "idle" as const,
+      rev: 1,
+    }));
+    const trackedSummaries = new Proxy(rawSummaries, {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          scans += 1;
+          return target[Symbol.iterator].bind(target);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const baseState = {
+      assistant: null,
+      sessions: {},
+      sessionSummaries: trackedSummaries,
+      agentSummaries: [],
+      taskRows: {},
+      cardRowVersion: 1,
+    };
+
+    for (let i = 0; i < 120; i += 1) {
+      const match = resolveConversationMatch({ sid: `sess-${i}` }, undefined, baseState);
+      expect(match.matched).toBe(true);
+      expect(match.target).toEqual({ kind: "agent", mid: "worker-box", sid: `agy-sess-${i}` });
+      expect(match.row?.title).toBe(`Session ${i}`);
+    }
+    // Unrelated state snapshot copy sharing identical session references must reuse the index
+    resolveConversationMatch({ sid: "sess-42" }, undefined, { ...baseState });
+    expect(scans).toBe(1);
+
+    // Replacing sessionSummaries invalidates and rebuilds once
+    const nextSummaries = new Proxy([...rawSummaries], {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          scans += 1;
+          return target[Symbol.iterator].bind(target);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    resolveConversationMatch({ sid: "sess-1" }, undefined, { ...baseState, sessionSummaries: nextSummaries });
+    expect(scans).toBe(2);
+    resetConversationLookupCache();
   });
 });
