@@ -2754,3 +2754,8 @@ the rows and retry with bounded backoff. Keep first reads pending until success 
 An early successful probe can precede the real page by many seconds. Check the same shell and all three reads
 over a stable interval before reloading. Load recovery with the reader so an expired asset cannot disable it.
 Measure visible conversation content and list rows separately from the sidebar.
+
+- Readiness probes go through `api()`. The hub takes the bearer token, not a cookie, so a bare `fetch` was answered 401
+  on every tick and the reload never came. Every mocked test passed, because no mock looked at the header.
+- 503 `assistant_offline` is not the 409 of a restart. It means the manager is not connected, so show the error and close
+  creation at once. Keep the held rows and the bounded retry, since a restart can pass through it for a moment.

@@ -34,6 +34,7 @@ import (
 	recordingext "github.com/nwverse/persona/server/extensions/recording"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -268,13 +269,16 @@ func (m *marketRecording) restart() {
 	config := &extmgr.Config{Listen: ":18660", Token: "test"}
 	config.ExtensionMarket.CAFile = m.ca
 	switches := settings.NewModuleChanges(nil)
-	manager := extmgr.New(extmgr.Options{
+	opts := extmgr.Options{
 		Dir: filepath.Join(m.dir, "m"), Config: config, Modules: moduleswitch.Off(off...), Store: m.store,
 		Lang: func() i18n.Lang { return i18n.En }, Logf: logf,
 		EnableModule:    func(ctx context.Context, id string) error { return switches.Enable(ctx, m.store, id) },
 		RecordingBridge: svc.RecordingBridge, RecordingRuntime: svc.RecordingRuntime(),
 		RecordingCapture: func() any { return svc.RecordingCapture() },
-	})
+	}
+	var manager *extmgr.Manager
+	opts.Runtime = managerhost.NewRecordingRuntime(opts, func() *extmgr.Manager { return manager })
+	manager = extmgr.New(opts)
 	svc.SetExtensions(manager)
 	m.svc = svc
 	// The knowledge base opens on its own, here before the extensions are loaded.
@@ -339,6 +343,36 @@ func (m *marketRecording) install() {
 		fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, preview["preview_id"], preview["permissions_digest"]))
 	if code != http.StatusOK {
 		m.t.Fatalf("the install of the official recording package: %d %v", code, out)
+	}
+}
+
+// upgrade confirms the official package in the built-in's place.
+func (m *marketRecording) upgrade() {
+	m.t.Helper()
+	code, preview := m.preview()
+	if code != http.StatusOK || preview["upgrade"] != true {
+		m.t.Fatalf("the preview over the built-in: %d %v", code, preview)
+	}
+	code, out := m.call("POST", "/api/v1/extensions/recording/-/upgrade",
+		fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, preview["preview_id"], preview["permissions_digest"]))
+	if code != http.StatusOK {
+		m.t.Fatalf("the upgrade to the official package: %d %v", code, out)
+	}
+}
+
+// writer checks that one extension holds recording, so one may write, and where it comes from.
+func (m *marketRecording) writer(when, source string) {
+	m.t.Helper()
+	code, out := m.call("GET", "/api/v1/extensions", "")
+	var sources []any
+	list, _ := out["extensions"].([]any)
+	for _, item := range list {
+		if e, _ := item.(map[string]any); e["id"] == "recording" {
+			sources = append(sources, e["source"])
+		}
+	}
+	if code != http.StatusOK || !slices.Equal(sources, []any{source}) {
+		m.t.Fatalf("%s: recording comes from %v (%d), want only %s", when, sources, code, source)
 	}
 }
 
@@ -546,6 +580,36 @@ func TestRecordingFollowsThePackagesSwitches(t *testing.T) {
 			m.answers("switched on after the restart")
 		})
 	}
+}
+
+// A package installed on a build without the built-in took nothing over. On a build with it (docs/operations/
+// core-install.md, "Changing the edition") it keeps its slot and works. Without it the built-in is back with
+// the next start.
+func TestRecordingInstalledWithoutTheBuiltInWorksOnTheFullBuild(t *testing.T) {
+	if !meetingbook.RecordingCompiled() {
+		t.Skip("this build has no built-in recording program")
+	}
+	m := newMarketRecording(t, nil)
+	m.save(db.ModuleSwitch{Enabled: []string{"recording"}})
+	m.restart()
+	m.answers("the built-in")
+	m.upgrade()
+	m.stop()
+	row := m.store.rows["recording"]
+	row.BuiltinPredecessor, row.LegacyDataOwner, row.PreviousOrigin, row.PreviousVersion = false, false, "", "" // as a fresh install's
+	m.store.rows["recording"] = row
+	m.restart()
+	m.writer("after the edition change", "installed")
+	m.answers("the package installed without the built-in")
+	if row := m.row(); row.BuiltinPredecessor || row.LegacyDataOwner || row.PreviousOrigin != "" {
+		t.Fatalf("the package became the built-in's successor: %+v", row)
+	}
+	if code, out := m.call("DELETE", "/api/v1/extensions/recording/-/", ""); code != http.StatusOK {
+		t.Fatalf("uninstall: %d %v", code, out)
+	}
+	m.restart() // the registry keeps no built-in waiting behind a package that did not take it over
+	m.writer("uninstalled", "builtin")
+	m.answers("the built-in after the uninstall")
 }
 
 // The module can be on with nothing that supplies it: the routes are unknown, not unavailable.

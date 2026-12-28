@@ -767,6 +767,45 @@ describe("TasksBasicPage", () => {
     }
   });
 
+  it("closes creation at once when the manager goes offline over a held list, keeps the rows, and reopens by itself", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const roster = {
+        default: "assistant",
+        managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+      };
+      setRoster(roster);
+      let offline = false;
+      vi.stubGlobal("fetch", vi.fn((url: string) => {
+        if (url === "/api/v1/managers") return json(roster);
+        if (!url.startsWith("/api/v1/tasks")) return json({});
+        if (offline) return json({ code: "assistant_offline", error: "offline" }, 503);
+        return json({
+          tasks: [{ id: "todo_held", manager: "assistant", title: "Held row", phase: "working", updated_at: "2026-12-01T10:00:00Z" }],
+          counts: { open: 1, closed: 0, needs_you: 0 },
+        });
+      }));
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+      expect(host.querySelector('[data-testid="tasks-new-btn"]')).not.toBeNull();
+
+      offline = true;
+      const refreshBtn = [...host.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === t("tasks-core.refresh"))!;
+      act(() => refreshBtn.click());
+      await flush();
+      expect(host.textContent).toContain("Held row");
+      expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+
+      offline = false;
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(host.textContent).toContain("Held row");
+      expect(host.querySelector('[data-testid="tasks-list-recovering"]')).toBeNull();
+      expect(host.querySelector('[data-testid="tasks-new-btn"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("recovers from auto-load pagination failure via inline Retry without looping", async () => {
     let page2Attempts = 0;
     vi.stubGlobal(

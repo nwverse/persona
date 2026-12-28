@@ -66,7 +66,7 @@ func (h *Manager) CapabilityExtensions(ctx context.Context) ([]assistantwire.Int
 			Dormant:      true, ReadOnly: true,
 			Provider: h.installedModuleProvider(ctx, &extension.Extension{Record: row}),
 		}
-		if manifest, err := extension.Parse(row.Manifest); err == nil {
+		if manifest, err := extension.ParseStored(row.Manifest); err == nil {
 			item.Name, item.Description = manifest.Name, manifest.Description
 			item.Categories, item.Contributions = manifest.CatalogCategories(), manifest.Contributions()
 		}
@@ -436,7 +436,7 @@ func (h *Manager) integrationBotAvailability(ctx context.Context) (assistantwire
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}, fromConfig
 	case !b.set.Enabled:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}, fromConfig
-	case b.conn == nil || !b.conn.State().Connected:
+	case !h.bots.link.Status().Connected():
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateUnavailable, Reason: assistantwire.IntegrationReasonNotConnected}, fromConfig
 	default:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateAvailable}, fromConfig

@@ -188,6 +188,20 @@ describe("restart gap keeps the last to-do list and recovers with backoff", () =
     expect(getState().todosError).toBeTruthy();
   });
 
+  it("shows a manager that is offline at once, keeps the rows, and still recovers by itself", async () => {
+    answerTodos(() => Response.json({ todos: [todo] }));
+    await refreshTodos();
+    const previous = getState().todos;
+    answerTodos(() => Response.json({ code: "assistant_offline", error: "offline" }, { status: 503 }));
+    await refreshTodos();
+    expect(getState().todos).toBe(previous);
+    expect(getState().todosError).toBeTruthy();
+    answerTodos(() => Response.json({ todos: [{ ...todo, title: "back" }] }));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getState()).toMatchObject({ todosError: null, todosRecovering: false });
+    expect(getState().todos[0]?.title).toBe("back");
+  });
+
   it("cancels a pending retry on logout", async () => {
     answerTodos(() => gap());
     await refreshTodos();

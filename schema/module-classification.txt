@@ -322,9 +322,11 @@ go server/internal/assistant/healthtell core
 go server/internal/assistant/histguard core
 go server/internal/assistant/histguard/integration core
 go server/internal/assistant/hometerm core
+go server/internal/assistant/inbox/bulkretry core
 go server/internal/assistant/inbox/ledger core
 go server/internal/assistant/inbox/ledger/internal/door core
 go server/internal/assistant/inbox/ledger/ledgertest core
+go server/internal/assistant/inbox/placement core
 go server/internal/assistant/inbox/record core
 go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxfollow core
@@ -957,6 +959,7 @@ go server/internal/node/agentexec/agy/usagedir core
 go server/internal/node/agentexec/cindy core
 go server/internal/node/agentexec/claude core
 go server/internal/node/agentexec/claude/desktop core
+go server/internal/node/agentexec/claude/inputbox core
 go server/internal/node/agentexec/claude/peer core
 go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
@@ -1035,6 +1038,8 @@ go server/internal/node/hooks/readonlyguard core
 go server/internal/node/hooks/reportindex core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
+go server/internal/node/integration/policyrefresh core
+go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgate core
@@ -1068,7 +1073,6 @@ go server/internal/node/resident core
 go server/internal/node/resumesignintest core
 go server/internal/node/rewindtest core
 go server/internal/node/runtimeextras core
-go server/internal/node/runtimerelay core
 go server/internal/node/screenport core
 go server/internal/node/secgate core
 go server/internal/node/secgate/cmdrules core
@@ -1138,6 +1142,7 @@ go server/internal/quotacli core
 go server/internal/readonlycmd core
 go server/internal/readonlycmd/readonlywire core
 go server/internal/recordingcli core
+go server/internal/recordinghost recording
 go server/internal/recordingwire core
 go server/internal/recordingspeakers core
 go server/internal/recordingspeakers/recordingspeakersadapt core

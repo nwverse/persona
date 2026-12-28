@@ -177,8 +177,8 @@ func (s *Service) evaluateMachineHeadroom(id string, facts loadadmit.ResourceFac
 	return placementrank.BuildHeadroomAndScore(id, facts.Available(), facts.MemTotal(), facts.DiskFree(), facts.DiskTotal(), facts.DiskMount(), workingPtr, claims, facts.Cores(), facts.Load1())
 }
 
-func (s *Service) machinePlacementReviewer(ctx context.Context, workload ...string) placementrank.ResourceReviewFunc {
-	cfg, now := s.admissionSettings(ctx), s.placementNow()
+func (s *Service) machinePlacementReviewer(ctx context.Context, cfg AdmissionSettings, workload ...string) placementrank.ResourceReviewFunc {
+	now := s.placementNow()
 	return func(id string, working *int, excludeSpaces bool) placementrank.ResourceReview {
 		facts, managed, why := s.machineFacts(id)
 		if !managed {
@@ -193,15 +193,13 @@ func (s *Service) machinePlacementReviewer(ctx context.Context, workload ...stri
 			exclusions = append(exclusions, placementrank.NewHit("machine_blocked_by_scheduler", nil))
 		}
 		lim := s.limitsForAt(ctx, now, id, "", "", cfg)
-		if len(workload) > 0 {
-			lim.Workload = workload[0]
-		}
+		lim.Workload = placementrank.ResolveWorkloadArg(workload...)
 		if !lim.MinMemoryExplicit {
 			lim.RaiseMinMemory(recommendMinMemoryBytes)
 		}
 		pl := newPlacement("auto", "report")
 		s.machineViolationWith(pl, id, lim, h.InFlightClaims)
-		score = placementrank.ApplyFreeSlots(h, score, s.dynamicSlots(id, facts, lim, h.InFlightClaims).Total())
+		score = placementrank.ApplyDynamicResult(h, score, s.dynamicSlots(id, facts, lim, h.InFlightClaims), facts.MemTotal(), facts.OS())
 		for _, hit := range pl.candidate(id).Hits {
 			exclusions = append(exclusions, placementrank.NewHit(hit.Key, hit.Args))
 		}
@@ -213,7 +211,7 @@ func (s *Service) machinePlacementReviewer(ctx context.Context, workload ...stri
 }
 
 func (s *Service) machinePlacementRecommendations(ctx context.Context, snaps []machineResourceSnapshot, excludeSpaces bool) []assistantwire.MachinePlacementRecommendation {
-	inputs := placementrank.ApplyGeneralDedicatedIsolation(snaps, placementrank.BuildRecommendationInputs(snaps, excludeSpaces, s.machinePlacementReviewer(ctx)))
+	inputs := placementrank.ApplyGeneralDedicatedIsolation(snaps, placementrank.BuildRecommendationInputs(snaps, excludeSpaces, s.machinePlacementReviewer(ctx, s.admissionSettings(ctx))))
 	return placementrank.BuildScopedRecommendations(inputs, s.lang(ctx), excludeSpaces)
 }
 
@@ -222,7 +220,7 @@ func (s *Service) dispatchPlacementRecommendations(ctx context.Context, snaps []
 	if req.WorkspaceMode != "" {
 		task.Workspace = &TaskWorkspace{Mode: req.WorkspaceMode}
 	}
-	probe := &placement{ID: "placement-recommend"}
+	cfg, probe := s.admissionSettings(ctx), &placement{ID: "placement-recommend"}
 	hooks := placementrank.NewDispatchHooks(s.canonical,
 		func(ctx context.Context, machine string) (string, error) {
 			return s.fallbackTaskLauncher(ctx, task, machine)
@@ -235,7 +233,7 @@ func (s *Service) dispatchPlacementRecommendations(ctx context.Context, snaps []
 		assistantWorkspace,
 		func(ctx context.Context, machine, dir string) string {
 			return s.taskDirectoryStatus(context.WithValue(ctx, placementKey{}, probe), machine, dir)
-		}).WithManifestObserve(func(machineID string, hits []placementrank.Hit) {
+		}).WithAdaptivePlacement(admissionline.ResolveAdaptivePlacement(cfg)).WithManifestObserve(func(machineID string, hits []placementrank.Hit) {
 		s.logf("placement manifest_would_exclude machine=%s reasons=%s", machineID, placementrank.FormatHits(hits))
 	})
 	if req.CheckCwd {
@@ -243,7 +241,7 @@ func (s *Service) dispatchPlacementRecommendations(ctx context.Context, snaps []
 		ctx, cancel = context.WithTimeout(ctx, placementrank.DispatchCwdProbeTimeout)
 		defer cancel()
 	}
-	return placementrank.BuildDispatchRecommendations(ctx, snaps, req, s.lang(ctx), excludeSpaces, s.machinePlacementReviewer(ctx, req.Workload), hooks)
+	return placementrank.BuildDispatchRecommendations(ctx, snaps, req, s.lang(ctx), excludeSpaces, s.machinePlacementReviewer(ctx, cfg, req.Workload), hooks)
 }
 
 // MachineResources is machineresources.Host's single read port for ordinary, dispatch and task-only projections.

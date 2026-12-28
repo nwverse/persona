@@ -660,6 +660,7 @@ extension package without its clients noticing. Only the host decides which: `mo
   row that changed meanwhile is refused. Anything else over an orphan (a local upload, a private market, a missing
   contribution, a module switched off) is refused with the identity error and writes nothing. Once adopted it is an
   ordinary installed package: it can be upgraded, rolled back to the built-in on a build that has it, or uninstalled.
+- **A server that skips the hand-off release** (#45504): orphan adoption only helps once a row exists. A server that jumps from a release before the hand-off work straight to a build without the built-in never saved a row, so nothing is set aside and nothing is offered. Before `Load` reads the plugins table, the registry restores one row per data entry the composition root provides (`server/internal/modules/all/retired_builtins.go`): the frozen last manifest of a default-on built-in this build no longer compiles. An entry is inert while that built-in is still registered, so a full build is unchanged. The row is written only when the database holds the `migrations.default_on_builtin.<id>` receipt the old default-on bootstrap claimed when it ran (the receipt exists in v0.26.0 and v0.27.0 for the default-on module-switch built-ins); a new server, or an upgrade from a release older than that receipt, has none and gets nothing. The step also writes nothing when the modules switch disables the id, the module is held off, the slot already has a row, public id or alias, retained settings of an uninstalled generation, or a `migrations.builtin_stop_shell.<id>` removal receipt. The receipt read, every guard and the insert run in one transaction: an unreadable receipt aborts the write and retries at the next start, and a later start finds the row and writes nothing again. The restored row is on and carries exactly the frozen manifest's permissions; `Load` then sets it aside as the orphan above and the existing automatic adoption applies its own permission rule. The list is data next to the composition root and Core names no id. A default-off built-in needs no entry because enabling it already saved a row. A default-on built-in that never wrote the receipt (the mail and GitHub connectors, for example) is not covered by this evidence and needs its own when its compiled copy retires.
 - **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
   package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
   package provides every contribution the built-in's own manifest names, under the same ids; a point the package adds
@@ -726,7 +727,10 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   code asks when it needs the answer and never keeps it. The package counts while it is on with its `api/recording`
   contribution (`moduleProviderOn`) and passes `approvedModuleProvider` and the recording contract
   (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer
-  selection, the directory check and readiness are the same for both, and there is still one writer.
+  selection, the directory check and readiness are the same for both, and there is still one writer. The official
+  signature is what lets the package run, not whether it took a built-in over: one installed on a build without the
+  built-in keeps its slot and works after a change to the full edition, and once it is uninstalled there the built-in is
+  back with the next restart.
 - **Installing it on a build without the built-in** (`moduleslot.InstallRefusal`): recording is off by default, so
   confirming the official package also turns the module on, through the same write as the switch in Settings. The module
   choice is read at startup: the package is installed at once and its program starts after the restart that Settings asks
@@ -858,7 +862,7 @@ and explicitly claimed by the owner (X5-A).
   and Health capabilities are not announced, Health tools are absent, and no Health reminders run
   (`server/internal/assistant/health_module_test.go`). The phone's own health and workout tools are not part of the
   extension: they follow the owner's Health switch alone, which the manager reports to the hub as the `phone_health`
-  capability, claimed or not (`server/internal/hub/taskcaps/phone_health.go`). Existing data stays untouched in PostgreSQL and remains
+  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`). Existing data stays untouched in PostgreSQL and remains
   permanently readable and exportable through the host-owned history routes below; owners can install
   `extensions/health/` and run the X5-A explicit claim migration at any time.
 - **Claiming turns Health on**: a committed claim switches the `health` module on and reports `module.health` and the
@@ -894,9 +898,10 @@ extension and its host binding share the ID `knowledge-history` (#31852).
   after backup. The process receives no file paths, names, messages, credentials or KB permissions.
   A verified official package can replace the program in its slot. Work is cancelled when its process ends,
   including on replacement, disable and uninstall. Restoring a built-in after uninstall requires enabling it.
-- **Archive.** One driver from the same Go module runs inside the manager against
-  `server/internal/knowledgeuihost/historyadapt`. It shares one call lock across the four existing
-  `kb_history_*` tools, selection requests and import rounds. The adapter backs up the open archive.
+- **Archive.** The four owner tools and the selection page use independent controls supplied by
+  `server/internal/knowledgeuihost/historyadapt`. Only scheduled work needs the in-process driver.
+  Listings and imports share a call lock. A fresh selection is required for consent and provider
+  reads even when daily ingestion can continue from cache. The adapter backs up the open archive.
   The host checks selection, retention, revocation and widening through `server/internal/kb/historyconsent`
   and revalidates each write in `server/internal/kb/history_assets.go`. Day files, attachments, plans,
   STOP, cursors, anchor snapshots and journal, pacing and staged media stay in place. No extension

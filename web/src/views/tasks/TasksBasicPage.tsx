@@ -192,6 +192,16 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   const recoveringWithRows = gapRetrying && Boolean(cachedList);
   const gapFailedWithRows = gapFailed && Boolean(cachedList);
   const isInitialLoading = !cachedList && !listError && (loading || gapRetrying || settledScope !== requestScope);
+  const markedReady = useRef(false);
+  useEffect(() => {
+    try { performance.mark("persona.tasks.mounted"); } catch {}
+  }, []);
+  useEffect(() => {
+    if (!isInitialLoading && !markedReady.current) {
+      markedReady.current = true;
+      try { performance.mark("persona.tasks.ready"); } catch {}
+    }
+  }, [isInitialLoading]);
 
   const [quickTitle, setQuickTitle] = useState("");
   const [quickCreating, setQuickCreating] = useState(false);
@@ -351,12 +361,15 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         const heldBeforeFailure = getCachedTaskList(listManager, filter, search, includeOwnerRows);
         const restartGap = isRestartGapError(err);
         if (restartGap) {
-          // Keep the original list and its rendering unchanged: never publish this temporary refusal as an error while
-          // rows are held; a standalone status line above the list reports recovery or the capped failure.
+          // Keep the original list and its rendering unchanged: never publish a temporary 409 as an error while rows
+          // are held; a standalone status line above the list reports recovery or the capped failure.
           const scheduled = gapRetry.failed(err, changed);
           setGapRetrying(scheduled);
           setGapFailed(!scheduled);
-          if (!scheduled && !heldBeforeFailure) setScopedListError({ scope: requestScope, error: err });
+          // An offline manager is published at once even while the retry runs: a brief reconnect answers the same code,
+          // but only the error says why nothing loads and closes creation. Held rows stay on screen either way.
+          const publish = isTaskManagerOfflineError(err) || (!scheduled && !heldBeforeFailure);
+          setScopedListError(publish ? { scope: requestScope, error: err } : null);
         } else {
           setScopedListError({ scope: requestScope, error: err });
           setGapRetrying(false);
@@ -763,7 +776,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
               // keeps the sidebar reachable on narrow Tasks screens
               <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
             )}
-            <h1 className="truncate text-card-title font-semibold tracking-[-0.01em] text-ink">
+            <h1 elementtiming="persona-tasks-heading" className="truncate text-card-title font-semibold tracking-[-0.01em] text-ink">
               {t("tasks-core.title")}
             </h1>
           </div>

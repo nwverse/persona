@@ -534,12 +534,38 @@ describe("retry, expiry and legacy capability handling", () => {
     vi.useFakeTimers();
     try {
       const list = make();
-      pages.mockRejectedValueOnce(failure(503, "assistant_offline"))
+      pages.mockRejectedValueOnce(failure(409, "tasks_contracts_unavailable"))
         .mockResolvedValueOnce(page([], { revision: "empty", total: 0 }));
       await list.load();
       expect(list.getSnapshot()).toMatchObject({ loaded: false, recovering: true, error: null });
       await vi.advanceTimersByTimeAsync(5_000);
       expect(list.getSnapshot()).toMatchObject({ loaded: true, rows: [], recovering: false, error: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says at once that the manager is offline, keeps held rows, and still recovers by itself", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = make();
+      pages.mockRejectedValueOnce(failure(503, "assistant_offline"));
+      await first.load();
+      expect(first.getSnapshot()).toMatchObject({ loaded: false, rows: [], recovering: true });
+      expect(first.getSnapshot().error).toBeTruthy();
+      first.reset();
+
+      const list = make();
+      await list.load();
+      const held = ids(list);
+      pages.mockRejectedValueOnce(failure(503, "assistant_offline"))
+        .mockResolvedValueOnce(page([row("fresh", 1)], { revision: "back", total: 1 }));
+      await list.load();
+      expect(ids(list)).toEqual(held);
+      expect(list.getSnapshot().error).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(ids(list)).toEqual(["fresh"]);
+      expect(list.getSnapshot()).toMatchObject({ recovering: false, error: null });
     } finally {
       vi.useRealTimers();
     }

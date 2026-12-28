@@ -92,10 +92,10 @@ func (lim admissionLimits) withLauncher(cfg AdmissionSettings, launcher string) 
 // against its machine, direction and launcher group from the moment it passes until its agent is linked into the todo
 // (or the start fails), so neither concurrent admits nor the 10-second metrics gap can let two starts take the last slot.
 type admissionBook struct {
-	mu              sync.Mutex
-	cached          *AdmissionSettings
-	at              time.Time
-	gen             uint64
+	mu                 sync.Mutex
+	cached             *AdmissionSettings
+	at                 time.Time
+	gen                uint64
 	machineClaims      map[string]int
 	directionClaims    map[string]int
 	groupClaims        map[string]int    // by launcher group name
@@ -273,14 +273,14 @@ func (s *Service) machineFacts(machineID string) (facts loadadmit.ResourceFacts,
 
 // dynamicSlots evaluates headroom from the current facts plus recent-start and claim reservations.
 func (s *Service) dynamicSlots(machineID string, facts loadadmit.ResourceFacts, lim admissionLimits, claims int, resolved ...loadadmit.ExternalReading) loadadmit.Result {
-	budget := loadadmit.SessionBudget(lim.Workload, lim.SessionMemoryBytes())
+	budget := loadadmit.EffectiveSessionBudget(lim.Workload, lim.SessionMemoryBytes(), lim.AdaptivePlacement(), facts.MemTotal())
 	reserved := loadadmit.ReservedMemory(s.admission.reservations.Memory(machineID, time.Now()), claims, budget)
 	var samples []float64
 	if facts.Load1() != nil {
 		samples = s.admission.loads.Observe(machineID, facts.SampleT(), *facts.Load1())
 	}
 	in := loadadmit.SlotInput(facts, lim.Workload, lim.MinMemory(), reserved, lim.MaxSwap(), samples).
-		WithSessionMemory(lim.SessionMemoryBytes()).WithExternalReading(loadadmit.ExternalReadingFromFacts(facts, lim.ExternalSignals(), time.Now(), resolved...))
+		WithSessionMemory(lim.SessionMemoryBytes()).WithAdaptivePlacement(lim.AdaptivePlacement()).WithExternalReading(loadadmit.ExternalReadingFromFacts(facts, lim.ExternalSignals(), time.Now(), resolved...))
 	return loadadmit.Evaluate(in)
 }
 
@@ -339,7 +339,7 @@ func (s *Service) machineViolationWith(p *placement, machineID string, lim admis
 	// line counts working sessions from the fleet snapshot when one exists, not idle runtime processes.
 	working, hasWorking := s.workingSessions(machineID)
 	memory := loadadmit.NewMemoryPolicy(lim.MinMemory(), lim.Workload, lim.SessionMemoryBytes(),
-		s.admission.reservations.Memory(machineID, time.Now()), claims, loadadmit.ExternalFromFacts(facts, lim.ExternalSignals(), time.Now()))
+		s.admission.reservations.Memory(machineID, time.Now()), claims, loadadmit.ExternalFromFacts(facts, lim.ExternalSignals(), time.Now())).WithAdaptivePlacement(lim.AdaptivePlacement())
 	for _, v := range loadadmit.CoreViolations(facts, lim.MinMemory(), lim.MaxProcs(), lim.LoadPerCore(), lim.MaxSwap(),
 		claims, working, hasWorking, memory) {
 		hit(admissionline.Message(v.Key(), v.Args()))
@@ -420,9 +420,7 @@ func (s *Service) rankedAdmissionCandidates(ctx context.Context, except string, 
 			continue
 		}
 		lim := s.limitsForAt(ctx, s.placementNow(), d.ID, "", "", cfg)
-		if len(workload) > 0 {
-			lim.Workload = workload[0]
-		}
+		lim.Workload = placementrank.ResolveWorkloadArg(workload...)
 		if !lim.MinMemoryExplicit {
 			lim.RaiseMinMemory(recommendMinMemoryBytes)
 		}
@@ -442,7 +440,7 @@ func (s *Service) rankedAdmissionCandidates(ctx context.Context, except string, 
 		if !ok {
 			continue
 		}
-		score = score.WithFreeSlots(s.dynamicSlots(d.ID, facts, lim, claims).Total())
+		score = score.WithDynamicResult(s.dynamicSlots(d.ID, facts, lim, claims), facts.MemTotal(), facts.OS())
 		score = placementrank.ApplyContextManifestBonus(ctx, s.devs, d.ID, score)
 		if p != nil {
 			c := p.candidate(d.ID)
@@ -451,9 +449,7 @@ func (s *Service) rankedAdmissionCandidates(ctx context.Context, except string, 
 		}
 		candidates = append(candidates, rankedAdmissionCandidate{d: d, score: score})
 	}
-	slices.SortFunc(candidates, func(a, b rankedAdmissionCandidate) int {
-		return placementrank.CompareScoresForMode(admissionline.DynamicSlotsMode(cfg), a.score, b.score)
-	})
+	placementrank.SortRankedCandidates(candidates, admissionline.DynamicSlotsMode(cfg), placementrank.ResolveWorkloadArg(workload...), admissionline.ResolveAdaptivePlacement(cfg), func(c *rankedAdmissionCandidate) *placementrank.CandidateScore { return &c.score })
 	return candidates
 }
 
@@ -534,7 +530,9 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 	// Another computer frees no slot in a shared limit (launcher group or direction cap), so name none.
 	if reason == nil || !admissionline.SharedLimit(reason) && (task == nil || !task.noRecommendation) {
 		var suitable func(Device) bool
+		workload := placementrank.ResolveWorkload("")
 		if task != nil {
+			workload = placementrank.TaskWorkload(task.PlacementConstraints)
 			ctx = placementrank.WithManifestConstraints(ctx, task.PlacementConstraints)
 			from, _ := s.machineByName(ctx, machineID)
 			suitable = func(alt Device) bool {
@@ -549,7 +547,7 @@ func (s *Service) admissionRefused(ctx context.Context, task *PlanTask, directio
 				return len(admissionline.DedicatedCapabilitiesFor(admCfg, alt.ID, s.canonical)) == 0
 			}
 		}
-		if alt, ok := s.recommendMachine(ctx, machineID, suitable); ok {
+		if alt, ok := s.recommendMachine(ctx, machineID, suitable, workload); ok {
 			recommended = alt.ID
 			if p := placementOf(ctx); p != nil {
 				p.Recommendation = alt.ID
@@ -600,8 +598,9 @@ func (s *Service) claimIfAllowed(ctx context.Context, machineID, direction strin
 		s.admission.resourceLockClaims = map[[2]string]int{}
 	}
 	s.admission.machineClaims[machineID]++
-	if lim.Dynamic == admissionline.DynamicSlotsOn || lim.SessionMemoryBytes() != nil {
-		s.admission.reservations.NoteBytes(machineID, loadadmit.SessionBudget(lim.Workload, lim.SessionMemoryBytes()), time.Now())
+	if lim.TracksReservations(lim.Dynamic) {
+		facts, _, _ := s.machineFacts(machineID)
+		s.admission.reservations.NoteBytes(machineID, loadadmit.EffectiveSessionBudget(lim.Workload, lim.SessionMemoryBytes(), lim.AdaptivePlacement(), facts.MemTotal()), time.Now())
 	}
 	if direction != "" {
 		s.admission.directionClaims[direction]++
@@ -661,16 +660,19 @@ func (s *Service) resourceLockCountLocked(machineID, lock string) int {
 	if lock == "" {
 		return 0
 	}
-	canon := s.canonical(machineID)
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
+	return s.todos.resourceLockCount(s.canonical(machineID), lock, s.canonical)
+}
+
+func (b *todoBook) resourceLockCount(machineID, lock string, canonical func(string) string) int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	count := 0
-	for _, t := range s.todos.todos {
+	for _, t := range b.todos {
 		if t == nil || t.DoneAt != nil || t.Cancelled() || !strings.EqualFold(t.ResourceLock, lock) {
 			continue
 		}
 		if slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-			return a.active() && s.canonical(a.MachineID) == canon
+			return a.active() && canonical(a.MachineID) == machineID
 		}) {
 			count++
 		}
@@ -905,8 +907,8 @@ func (s *Service) getAdmission(ctx context.Context) (string, error) {
 // valid: every pointer field nil means "keep the code default", direction_cap zero means unlimited, and other explicit
 // non-positive lines are refused.
 func (s *Service) setAdmission(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	var in AdmissionSettings
-	if err := json.Unmarshal(v, &in); err != nil {
+	in, err := admissionline.DecodeAdmissionSettings(v)
+	if err != nil {
 		return nil, fmt.Errorf("value must be an AdmissionSettings JSON object: %v", err)
 	}
 	if err := admissionline.ValidateSettings(in); err != nil {
@@ -999,8 +1001,8 @@ func (h admissionAPIHost) AdmissionView(ctx context.Context) (assistantwire.Admi
 }
 
 func (h admissionAPIHost) SaveAdmission(ctx context.Context, expected int64, raw json.RawMessage) (assistantwire.AdmissionView, error) {
-	var in AdmissionSettings
-	if err := json.Unmarshal(raw, &in); err != nil {
+	in, err := admissionline.DecodeAdmissionSettings(raw)
+	if err != nil {
 		return assistantwire.AdmissionView{}, fmt.Errorf("%w: %v", admissionapi.ErrValidation, err)
 	}
 	if err := admissionline.ValidateSettings(in); err != nil {

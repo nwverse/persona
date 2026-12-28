@@ -1,29 +1,14 @@
 // Loaded with the post-render version checker so a missing old asset cannot disable the gate.
-import { isCompatCode, noteClientCompatRefusal } from "./api";
-import { BASE } from "./base";
+import { api } from "./api";
 import type { Calm } from "./new-version";
 
 /** Short probe timeout: the new slot answers fast once its managers and indexes are back. */
 const PROBE_TIMEOUT_MS = 5_000;
 
-/** A failed check must break the continuous window even when the hub is answering. */
-export function probeStillStarting(response: unknown): boolean {
-  const status = (response as { status?: number } | null)?.status;
-  return !(typeof status === "number" && status >= 200 && status < 300);
-}
-
-async function probe(path: string): Promise<Response> {
-  const response = await fetch(`${BASE}/api/v1${path}`, {
-    credentials: "same-origin",
-    cache: "no-store",
-    redirect: "error",
-    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-  });
-  if (response.status === 409) {
-    const data = await response.json();
-    if (isCompatCode(data?.code)) noteClientCompatRefusal(data.code, typeof data.error === "string" ? data.error : "");
-  }
-  return response;
+/** The page's own reader: the hub takes the bearer token, not a cookie, so a bare fetch is answered 401 for ever and
+ *  the reload never comes (#45542 live test 2026-12-29). It also reports a mandatory-upgrade refusal by itself. */
+function probe(path: string): Promise<unknown> {
+  return api(path, { timeout: PROBE_TIMEOUT_MS, dedupe: false, cache: "no-store" });
 }
 
 /**
@@ -43,7 +28,7 @@ const READINESS_PATHS = [
 
 export async function listsRecovered(): Promise<boolean> {
   const results = await Promise.allSettled(READINESS_PATHS.map((path) => probe(path)));
-  return results.every((r) => r.status === "fulfilled" && !probeStillStarting(r.value));
+  return results.every((r) => r.status === "fulfilled");
 }
 
 // The old shell and its rows stay mounted. Hidden Chromium tabs can coalesce timers to one tick per minute.

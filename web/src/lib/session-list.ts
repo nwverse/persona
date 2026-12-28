@@ -1,5 +1,5 @@
 import { RestartReadRetry } from "./restart-read-retry";
-import { api, ApiError, errorText, isRestartGapError } from "./api";
+import { api, ApiError, errorText, isManagerOfflineError, isRestartGapError } from "./api";
 import { t } from "../i18n";
 import { sameValue } from "./stable-lines";
 import { mergeStableRows, type StableRowOrder } from "./side-sessions";
@@ -459,7 +459,7 @@ export class SessionList<T> {
         if (gap) {
           this.dropCheckpointKeepRows();
           const recovering = this.recovery.failed(error, () => void this.load().catch(() => {}));
-          this.publish({ recovering, error: recovering ? null : errorText(error) });
+          this.publish({ recovering, error: recovering && !isManagerOfflineError(error) ? null : errorText(error) });
           return;
         }
         this.publish({ recovering: false, error: errorText(error) });

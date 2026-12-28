@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { createReadinessGate, listsRecovered, probeStillStarting, reserveReload } from "./restart-readiness";
-import { clientCompatRefusal, resetClientCompatRefusal } from "./api";
+import { createReadinessGate, listsRecovered, reserveReload } from "./restart-readiness";
+import { clientCompatRefusal, resetClientCompatRefusal, setToken } from "./api";
 import type { Calm } from "./new-version";
 
 const calm: Calm = { hidden: false, draft: false, overlay: false, quietMs: 60_000 };
@@ -56,11 +56,27 @@ describe("createReadinessGate", () => {
     try {
       expect(await listsRecovered()).toBe(false);
       expect(clientCompatRefusal()?.code).toBe("app_too_old");
-      for (const status of [400, 401, 403, 404, 409, 429, 500, 501]) {
-        expect(probeStillStarting({ status })).toBe(true);
+      resetClientCompatRefusal();
+      for (const status of [400, 403, 404, 409, 429, 500, 501]) {
+        vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: "refused" }, { status })));
+        expect(await listsRecovered()).toBe(false);
       }
     } finally {
       resetClientCompatRefusal();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("signs its probes like every other read, since the hub answers a bare fetch 401", async () => {
+    setToken("probe-token");
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) =>
+      new Headers(init?.headers).get("Authorization") === "Bearer probe-token"
+        ? Response.json({})
+        : Response.json({ error: "unauthorized" }, { status: 401 })));
+    try {
+      expect(await listsRecovered()).toBe(true);
+    } finally {
+      setToken("");
       vi.unstubAllGlobals();
     }
   });
@@ -142,15 +158,5 @@ describe("createReadinessGate", () => {
   it("swallows a rejecting probe and keeps waiting", async () => {
     const gate = createReadinessGate(() => 1_000, async () => { throw new Error("boom"); });
     await expect(gate.gate(calm)).resolves.toBe(false);
-  });
-
-  it("classifies restart-gap refusals as still starting and a success as ready", () => {
-    expect(probeStillStarting({ status: 409, code: "revision_expired" })).toBe(true);
-    expect(probeStillStarting({ status: 409, code: "cursor_expired" })).toBe(true);
-    expect(probeStillStarting({ status: 409, code: "tasks_contracts_unavailable" })).toBe(true);
-    expect(probeStillStarting({ status: 409, code: "task_revision_unavailable" })).toBe(true);
-    expect(probeStillStarting({ status: 503 })).toBe(true);
-    expect(probeStillStarting(new Error("network"))).toBe(true);
-    expect(probeStillStarting({ status: 200 })).toBe(false);
   });
 });
