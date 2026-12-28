@@ -166,13 +166,13 @@ func TestCalendarDedupActiveRecordSurvivesRestart(t *testing.T) {
 	}
 	// First process joined at the meeting start and the session is still active on disk.
 	if err := st.SaveMeeting(store.MeetingRecord{
-		ID: "mt_active", BotID: "bot1", MeetingID: "mt_live_1", MeetingNo: "732709274",
+		ID: "mt_active", BotID: "bot1", MeetingID: "mt_live_1", MeetingNo: "123456789",
 		CalendarEventID: "ev_weekly_1", Status: "active", JoinedAt: now.Add(-25 * time.Minute),
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "732709274")
+	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "123456789")
 	if got := scanOnce(t, dir, now, srv); got != 0 {
 		t.Fatalf("active meeting re-joined after restart: joined=%d", got)
 	}
@@ -192,10 +192,10 @@ func TestCalendarDedupDefinitiveEndedRecordSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	injectMeetingsRaw(t, dir, []map[string]any{
-		meetingRecordMap("mt_ended", "732709274", "ev_weekly_1", "ended", "manual_leave", startAt),
+		meetingRecordMap("mt_ended", "123456789", "ev_weekly_1", "ended", "manual_leave", startAt),
 	})
 
-	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "732709274")
+	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "123456789")
 	if got := scanOnce(t, dir, now, srv); got != 0 {
 		t.Fatalf("definitively ended meeting re-joined after restart: joined=%d", got)
 	}
@@ -217,10 +217,10 @@ func TestCalendarDedupAmbiguousEndAllowsOneRecoveryThenStops(t *testing.T) {
 	}
 	// Old 0.1.10 record: ended, 5 lines, no end_reason and no event_id.
 	injectMeetingsRaw(t, dir, []map[string]any{
-		meetingRecordMap("mt_old", "732709274", "", "ended", "", startAt),
+		meetingRecordMap("mt_old", "123456789", "", "ended", "", startAt),
 	})
 
-	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "732709274")
+	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "123456789")
 	if got := scanOnce(t, dir, now, srv); got != 1 {
 		t.Fatalf("expected one bounded recovery join, got joined=%d", got)
 	}
@@ -233,7 +233,7 @@ func TestCalendarDedupAmbiguousEndAllowsOneRecoveryThenStops(t *testing.T) {
 	// reopening the store and scanning again.
 	st2 := openDedupStore(t, dir)
 	if err := st2.SaveMeeting(store.MeetingRecord{
-		ID: "mt_recovery", BotID: "bot1", MeetingID: "mt_live_1", MeetingNo: "732709274",
+		ID: "mt_recovery", BotID: "bot1", MeetingID: "mt_live_1", MeetingNo: "123456789",
 		CalendarEventID: "ev_weekly_1", Status: "ended", EndReason: "poll:api_error:122001",
 		JoinedAt: now, EndedAt: now.Add(6 * time.Second),
 	}); err != nil {
@@ -262,7 +262,7 @@ func TestCalendarDedupFailedJoinStillRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	injectMeetingsRaw(t, dir, []map[string]any{
-		meetingRecordMap("mt_failed", "732709274", "ev_weekly_1", "failed", "", now),
+		meetingRecordMap("mt_failed", "123456789", "ev_weekly_1", "failed", "", now),
 	})
 
 	var joins atomic.Int32
@@ -279,7 +279,7 @@ func TestCalendarDedupFailedJoinStillRetries(t *testing.T) {
 				"event_id": "ev_weekly_1", "summary": "架构周会", "status": "confirmed",
 				"start_time": map[string]string{"timestamp": fmt.Sprintf("%d", now.Unix())},
 				"end_time":   map[string]string{"timestamp": fmt.Sprintf("%d", now.Add(time.Hour).Unix())},
-				"vchat":      map[string]string{"vc_type": "vc", "meeting_url": "https://vc.feishu.cn/j/732709274"},
+				"vchat":      map[string]string{"vc_type": "vc", "meeting_url": "https://vc.feishu.cn/j/123456789"},
 			}}}})
 		case r.URL.Path == "/open-apis/vc/v1/bots/join":
 			joins.Add(1)
@@ -316,11 +316,11 @@ func TestCalendarDedupRecurringNextInstanceJoins(t *testing.T) {
 		t.Fatal(err)
 	}
 	injectMeetingsRaw(t, dir, []map[string]any{
-		meetingRecordMap("mt_prev_week", "732709274", "ev_weekly_1_20261221", "ended", "manual_leave", thisWeek),
+		meetingRecordMap("mt_prev_week", "123456789", "ev_weekly_1_20261221", "ended", "manual_leave", thisWeek),
 	})
 
 	// Feishu gives each recurring instance a distinct event_id suffix.
-	srv, joins := dedupFixture(t, nextWeek, nextWeek, "ev_weekly_1_20261228", "732709274")
+	srv, joins := dedupFixture(t, nextWeek, nextWeek, "ev_weekly_1_20261228", "123456789")
 	if got := scanOnce(t, dir, nextWeek, srv); got != 1 {
 		t.Fatalf("next recurring instance must be joinable, got joined=%d", got)
 	}
@@ -342,10 +342,10 @@ func TestCalendarDedupLegacyRecordWithoutEventIDAllowsOneRecovery(t *testing.T) 
 		t.Fatal(err)
 	}
 	injectMeetingsRaw(t, dir, []map[string]any{
-		meetingRecordMap("mt_legacy", "732709274", "", "ended", "", startAt),
+		meetingRecordMap("mt_legacy", "123456789", "", "ended", "", startAt),
 	})
 
-	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "732709274")
+	srv, joins := dedupFixture(t, now, startAt, "ev_weekly_1", "123456789")
 	if got := scanOnce(t, dir, now, srv); got != 1 {
 		t.Fatalf("legacy ambiguous record allows one recovery join, got joined=%d", got)
 	}
@@ -363,7 +363,7 @@ func TestCalendarDedupManualJoinStillAllowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := st.SaveMeeting(store.MeetingRecord{
-		ID: "mt_ended", BotID: "bot1", MeetingID: "mt_live_1", MeetingNo: "732709274",
+		ID: "mt_ended", BotID: "bot1", MeetingID: "mt_live_1", MeetingNo: "123456789",
 		CalendarEventID: "ev_weekly_1", Status: "ended", EndReason: "manual_leave",
 		JoinedAt: now.Add(-30 * time.Minute), EndedAt: now.Add(-29 * time.Minute),
 	}); err != nil {
@@ -396,7 +396,7 @@ func TestCalendarDedupManualJoinStillAllowed(t *testing.T) {
 	mgr := NewManager(st, nil, nil)
 	client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(srv.URL)
 	bot := dedupTestBot()
-	if _, err := mgr.JoinByNumber(context.Background(), bot, client, "732709274", "", "Manual"); err != nil {
+	if _, err := mgr.JoinByNumber(context.Background(), bot, client, "123456789", "", "Manual"); err != nil {
 		t.Fatalf("manual re-join must be allowed: %v", err)
 	}
 	if joins.Load() != 1 {
