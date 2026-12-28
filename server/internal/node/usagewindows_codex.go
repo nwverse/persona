@@ -8,6 +8,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,8 +50,8 @@ func collectCodexAppUsage(ctx context.Context, lookup func() (string, error), ho
 		if ctx.Err() != nil {
 			break
 		}
-		if info, err := os.Stat(home); err != nil || !info.IsDir() {
-			continue // starting Codex here would create an unused home
+		if info, err := os.Stat(home); err != nil || !info.IsDir() || !codexhome.MayHoldLogin(home) {
+			continue // starting Codex here would create an unused home, or it has no login to read account usage with
 		}
 		reads.Go(func() error {
 			readCtx, cancel := context.WithTimeout(ctx, codexUsagePollTimeout)

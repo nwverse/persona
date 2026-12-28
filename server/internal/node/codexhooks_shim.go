@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,16 +57,12 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		return
 	}
 	install := func(home string) []string {
-		path := filepath.Join(home, "hooks.json")
-		if real, err := filepath.EvalSymlinks(path); err == nil {
-			path = real
-		}
-		err := os.MkdirAll(filepath.Dir(path), 0o700)
-		if err == nil {
+		path, err := codexhome.HooksPath(home, home == realPath(n.codexHome()))
+		if err == nil && path != "" {
 			_, err = installCodexHooks(path, command)
 		}
 		if err != nil {
-			n.logf("codex hooks (%s): %v", path, err)
+			n.logf("codex hooks (%s): %v", home, err)
 		}
 		return nil
 	}

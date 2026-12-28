@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -42,17 +43,15 @@ func (n *Node) codexHooksCheckIn(ctx context.Context, lang i18n.Lang) (DoctorChe
 	for _, home := range homes {
 		present, hasHooks := true, false
 		issues, ok := codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string {
-			if localOnly {
-				if st, err := os.Stat(home); os.IsNotExist(err) || err == nil && !st.IsDir() {
-					present = false
-					return nil
-				}
+			if codexhome.Gone(home) { // a home that was removed needs no hooks, like a missing default home
+				present = false
+				return nil
 			}
 			return doctor.CodexHooksFileIssues(home, lang, &hasHooks)
 		})
 		if !ok {
 			issues = []string{i18n.T(lang, "node-doctor.codex_hooks_missing", i18n.Args{"path": filepath.Join(home, "hooks.json")})}
-		} else if !present {
+		} else if !present && localOnly {
 			return c, false
 		} else {
 			installed[home] = hasHooks
@@ -144,11 +143,8 @@ func fixCodexHooksInHomes(homes []string, home, dir, bin string) (bool, error) {
 	fixedAny := false
 	for _, home := range homes {
 		res, ok := codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string {
-			path := filepath.Join(home, "hooks.json")
-			if real, err := filepath.EvalSymlinks(path); err == nil {
-				path = real
-			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			path, err := codexhome.HooksPath(home, false)
+			if err != nil || path == "" {
 				return nil
 			}
 			changed, err := installCodexHooks(path, command)
