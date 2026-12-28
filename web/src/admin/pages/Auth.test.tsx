@@ -52,10 +52,11 @@ const submitSync = (form: HTMLFormElement) => {
 
 const baseState = (over: Partial<AdminState> = {}): AdminState => ({
   password_set: false,
-  signed_in: false,
+  logged_in: false,
   can_setup: true,
   setup_code_required: false,
   hub_name: "Test Hub",
+  version: "1.0.0",
   webauthn_supported: true,
   webauthn_count: 1,
   ...over,
@@ -109,7 +110,7 @@ describe("Admin Auth Setup and Login fencing", () => {
 
     // Unmounting before settlement must suppress onDone.
     act(() => root.unmount());
-    await act(async () => gate.resolve(new Response(JSON.stringify({ ...baseState(), password_set: true, signed_in: true, csrf: "csrf-1" }), { status: 200 })));
+    await act(async () => gate.resolve(new Response(JSON.stringify({ ...baseState(), password_set: true, logged_in: true, csrf: "csrf-1" }), { status: 200 })));
     await flush();
     expect(onDone).not.toHaveBeenCalled();
   });
@@ -160,7 +161,7 @@ describe("Admin Auth Setup and Login fencing", () => {
 
     // Unmount while security key sign-in is pending: late resolution must NOT call onDone.
     act(() => root.unmount());
-    await act(async () => keyGate.resolve({ ...baseState(), password_set: true, signed_in: true, csrf: "csrf-key" }));
+    await act(async () => keyGate.resolve({ ...baseState(), password_set: true, logged_in: true, csrf: "csrf-key" }));
     await flush();
     expect(onDone).not.toHaveBeenCalled();
   });
@@ -236,7 +237,7 @@ describe("Admin Auth Setup and Login fencing", () => {
         await act(async () => {
           if (item.kind === "webauthn") {
             if (fail) item.reject(new DOMException("cancelled", "NotAllowedError"));
-            else item.resolve({ ...baseState(), password_set: true, signed_in: true, csrf: `csrf-${seed}` });
+            else item.resolve({ ...baseState(), password_set: true, logged_in: true, csrf: `csrf-${seed}` });
           } else if (fail) {
             if (item.kind === "setup" && rng.bool(0.35)) {
               item.resolve(new Response(JSON.stringify({ code: "already_set", error: "already set" }), { status: 409 }));
@@ -244,7 +245,7 @@ describe("Admin Auth Setup and Login fencing", () => {
               item.resolve(new Response(JSON.stringify({ error: "auth failed" }), { status: 401 }));
             }
           } else {
-            item.resolve(new Response(JSON.stringify({ ...baseState(), password_set: true, signed_in: true, csrf: `csrf-${seed}` }), { status: 200 }));
+            item.resolve(new Response(JSON.stringify({ ...baseState(), password_set: true, logged_in: true, csrf: `csrf-${seed}` }), { status: 200 }));
           }
         });
         await flush();
