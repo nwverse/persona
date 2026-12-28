@@ -225,6 +225,7 @@ func CheckRG(
 	hasPatternFlag := false
 	filesMode := false
 	typeListMode := false
+	stdinConsumed := false
 	var flagFiles []string
 	var pos []searchPosArg
 	afterEnd := false
@@ -293,7 +294,9 @@ func CheckRG(
 				if key == "--file" {
 					hasPatternFlag = true
 				}
-				if val != "-" {
+				if val == "-" {
+					stdinConsumed = true
+				} else {
 					flagFiles = append(flagFiles, val)
 				}
 			case "--after-context", "--before-context", "--context", "--max-count",
@@ -341,7 +344,9 @@ func CheckRG(
 						val = args[i]
 					}
 					hasPatternFlag = true
-					if val != "-" {
+					if val == "-" {
+						stdinConsumed = true
+					} else {
 						flagFiles = append(flagFiles, val)
 					}
 					j = len(arg)
@@ -381,7 +386,7 @@ func CheckRG(
 		}
 	}
 	if len(paths) == 0 {
-		if typeListMode || (pipedIn && !filesMode) {
+		if typeListMode || (pipedIn && !filesMode && !stdinConsumed) {
 			return true
 		}
 		return allowSearchPath(baseCwd, baseCwd, true)
