@@ -120,7 +120,7 @@ export function isSupervisedClosedFailedStart(todo: Todo): boolean {
  *  failed start. An unsupervised failed start stays the owner's actionable request unless it was cancelled or closed. */
 export function isSuppressedOwnerRequest(todo: Todo): boolean {
   if (isSupersededFailedStart(todo) || isCancelled(todo) || isClosedForHistory(todo) ||
-    todo.phase === "done" || todo.phase === "cancelled" ||
+    (todo.phase === "done" && todo.view?.reason !== "failed_start") || todo.phase === "cancelled" ||
     todo.view?.section === "done" || todo.view?.phase === "done" || todo.view?.reason === "canceled") return true;
   if (failedToStart(todo) && !todo.supervision?.supervisor && !todo.quiet) return false;
   if (isClosedTodo(todo)) return true;
