@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func MergeProviderReads(reads []extmgr.MemorySourceRead) memoryapp.Merged {
@@ -69,12 +70,14 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 }
 
 // Automatic reads require complete results. Only a screened personal main turn may include owner-only entries.
-func recallPrimaryFacts(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, includeAssistantOnly bool) (memoryapp.Merged, bool) {
+// timeoutScope attributes a caller budget to its independent timeout backoff; empty leaves the read exempt.
+func recallPrimaryFacts(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, includeAssistantOnly bool, timeoutScope extwire.MemoryTimeoutScope) (memoryapp.Merged, bool) {
 	if ctx.Err() != nil || !memoryQueryAllowed(p.Query) {
 		return memoryapp.Merged{}, false
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
+	bounds.TimeoutScope = timeoutScope
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, includeAssistantOnly)
 	classifyPrimaryReads(ctx, reads)
 	return mergePrimaryRecall(ctx, reads, true)

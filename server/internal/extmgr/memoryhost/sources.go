@@ -37,6 +37,15 @@ import (
 
 type MemoryReadBounds = extwire.MemoryReadBounds
 
+// MemoryTimeoutScope re-exports the caller-budget attribution carried by bounds.
+type MemoryTimeoutScope = extwire.MemoryTimeoutScope
+
+const (
+	MemoryTimeoutScopeUnspecified = extwire.MemoryTimeoutScopeUnspecified
+	MemoryTimeoutScopeMain        = extwire.MemoryTimeoutScopeMain
+	MemoryTimeoutScopeSearch      = extwire.MemoryTimeoutScopeSearch
+)
+
 // MemorySourceRead adds the host revocation check to the cross-manager result.
 type MemorySourceRead extwire.MemorySourceRead
 
@@ -71,6 +80,14 @@ type memorySourceKey struct {
 	contribution string
 }
 
+type memoryScopeBackoff struct {
+	failures   int
+	retryAt    time.Time
+	probing    bool
+	probeOrder uint64
+	settled    uint64
+}
+
 type memorySourceState struct {
 	runtime                       Runtime
 	procGen                       uint64
@@ -86,8 +103,11 @@ type memorySourceState struct {
 	failures                      int
 	retryAt                       time.Time
 	probing                       bool
-	dirtyReason                   string
-	lastFailed                    bool
+	probeOrder                    uint64
+	// timeouts holds independent caller-budget backoff per MemoryTimeoutScope.
+	timeouts    map[MemoryTimeoutScope]*memoryScopeBackoff
+	dirtyReason string
+	lastFailed  bool
 }
 
 type Tracker struct {
@@ -265,15 +285,19 @@ func (t *Tracker) sourceState(key memorySourceKey, hp Runtime, procGen, epoch ui
 }
 
 type memoryReadLease struct {
-	state  *memorySourceState
-	ctx    context.Context
-	order  uint64
-	reason string
-	cached MemorySourceRead
-	reuse  bool
+	state       *memorySourceState
+	ctx         context.Context
+	order       uint64
+	reason      string
+	cached      MemorySourceRead
+	reuse       bool
+	scope       MemoryTimeoutScope
+	scopeState  *memoryScopeBackoff
+	sharedProbe bool
+	scopeProbe  bool
 }
 
-func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, cfg *Config, targeted, scene bool, current func() bool) (memoryReadLease, error) {
+func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, cfg *Config, targeted, scene bool, scope MemoryTimeoutScope, current func() bool) (memoryReadLease, error) {
 	now := t.clock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -293,24 +317,80 @@ func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, 
 	if !scene {
 		delete(t.reconfigured, key)
 	}
-	lease := memoryReadLease{state: st, ctx: st.lifetime}
+	lease := memoryReadLease{state: st, ctx: st.lifetime, scope: scope}
 	if memoryrpc.CanReuseSourceCache(targeted, st.dirty, st.cachedOK, st.cachedAt, now, fresh) {
 		lease.cached, lease.reuse = cloneMemorySourceRead(st.cached), true
 	} else {
 		lease.reason = memoryrpc.ResolvePullReason(restarted, st.dirty, st.lastFailed, reconfigured, st.cachedOK, st.dirtyReason, st.cachedAt, now, fresh)
 	}
-	if !st.retryAt.IsZero() {
-		if now.Before(st.retryAt) || st.probing {
-			return lease, ErrSourceBackoff
-		}
+	// Evaluate the shared breaker and the caller-budget scope without mutating
+	// probe state. Only after both admit a read are probe slots claimed, so a
+	// rejected scope read never leaves the shared probing flag set.
+	sharedBlocked := !st.retryAt.IsZero() && (now.Before(st.retryAt) || st.probing)
+	sharedDue := !st.retryAt.IsZero() && !now.Before(st.retryAt) && !st.probing
+	var scopeState *memoryScopeBackoff
+	scopeBlocked, scopeDue := false, false
+	if scope != MemoryTimeoutScopeUnspecified {
+		scopeState = st.timeoutState(scope)
+		lease.scopeState = scopeState
+		scopeBlocked = !scopeState.retryAt.IsZero() && (now.Before(scopeState.retryAt) || scopeState.probing)
+		scopeDue = !scopeState.retryAt.IsZero() && !now.Before(scopeState.retryAt) && !scopeState.probing
+	}
+	if sharedBlocked || scopeBlocked {
+		// A healthy cached answer still serves pool reads while a breaker is
+		// open; scene reads and cache misses report the skip.
 		if !scene && lease.reuse {
 			return lease, nil
 		}
+		return lease, ErrSourceBackoff
+	}
+	if sharedDue && !scene && lease.reuse {
+		// A due pool read keeps serving the cached answer without a probe.
+		return lease, nil
+	}
+	if sharedDue {
 		st.probing = true
+		lease.sharedProbe = true
+	}
+	if scopeDue {
+		scopeState.probing = true
+		lease.scopeProbe = true
 	}
 	st.nextRead++
 	lease.order = st.nextRead
+	if lease.sharedProbe {
+		st.probeOrder = lease.order
+	}
+	if lease.scopeProbe && lease.scopeState != nil {
+		lease.scopeState.probeOrder = lease.order
+	}
 	return lease, nil
+}
+
+func (st *memorySourceState) timeoutState(scope MemoryTimeoutScope) *memoryScopeBackoff {
+	if st.timeouts == nil {
+		st.timeouts = map[MemoryTimeoutScope]*memoryScopeBackoff{}
+	}
+	s := st.timeouts[scope]
+	if s == nil {
+		s = &memoryScopeBackoff{}
+		st.timeouts[scope] = s
+	}
+	return s
+}
+
+// timeoutBackoffDelay mirrors the shared breaker's exponential schedule.
+func timeoutBackoffDelay(failures int) time.Duration {
+	delay := time.Second << min(failures-memoryFailuresBeforeBackoff, 6)
+	return min(delay, time.Minute)
+}
+
+// scopeLabel renders an in-process timeout scope for logs.
+func scopeLabel(scope MemoryTimeoutScope) string {
+	if scope == "" {
+		return "unspecified"
+	}
+	return string(scope)
 }
 
 func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene, tried bool, parentErr error) {
@@ -318,27 +398,74 @@ func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	st := lease.state
-	if lease.ctx.Err() != nil || lease.order == 0 {
+	if lease.order == 0 {
 		return
 	}
-	if lease.order > st.settled {
-		st.probing = false
-		// A deadline owned by the caller (for example the handoff budget) is a
-		// local scheduling timeout, not a source failure: counting it would let
-		// one short-budget scene trip the shared breaker for every caller.
-		if tried && !errors.Is(parentErr, context.Canceled) && !errors.Is(parentErr, context.DeadlineExceeded) {
-			st.settled = lease.order
-			if read.Err == nil {
-				st.failures, st.retryAt = 0, time.Time{}
-			} else {
-				st.failures++
-				if st.failures >= memoryFailuresBeforeBackoff {
-					delay := time.Second << min(st.failures-memoryFailuresBeforeBackoff, 6)
-					st.retryAt = now.Add(min(delay, time.Minute))
-				}
-			}
+	releaseSharedProbe := func() {
+		if lease.sharedProbe && st.probeOrder == lease.order {
+			st.probing = false
 		}
 	}
+	releaseScopeProbe := func() {
+		if lease.scopeProbe && lease.scopeState != nil && lease.scopeState.probeOrder == lease.order {
+			lease.scopeState.probing = false
+		}
+	}
+	// A source-lifetime fence invalidates the read. Release only the probes this
+	// lease owns and never account for its outcome.
+	if lease.ctx.Err() != nil {
+		releaseSharedProbe()
+		releaseScopeProbe()
+		return
+	}
+	if lease.order <= st.settled {
+		// A late older read must not overwrite the shared result; it can
+		// still release its own probe slot if it still owns it.
+		releaseSharedProbe()
+		releaseScopeProbe()
+		return
+	}
+	st.settled = lease.order
+	deadline := errors.Is(parentErr, context.DeadlineExceeded)
+	canceled := errors.Is(parentErr, context.Canceled)
+	switch {
+	case !tried || canceled:
+		// Cancellation is not a source failure; probes are released below.
+	case deadline && lease.scope == MemoryTimeoutScopeUnspecified:
+		// A caller budget without an attributed scope (the handoff opening
+		// read, pool refresh) is a local scheduling timeout, never a failure.
+	case deadline && lease.scopeState != nil:
+		// Main/search budgets time out independently of the shared breaker:
+		// a stuck source backs off that scope only, so other scenes keep
+		// reading and the shared state is untouched. A deadline means the
+		// budget expired regardless of the error shape the reader reported.
+		ss := lease.scopeState
+		if lease.order > ss.settled {
+			ss.settled = lease.order
+			ss.failures++
+			if ss.failures >= memoryFailuresBeforeBackoff {
+				ss.retryAt = now.Add(timeoutBackoffDelay(ss.failures))
+			}
+		}
+	case read.Err == nil:
+		st.failures, st.retryAt = 0, time.Time{}
+		if lease.scopeState != nil && lease.order > lease.scopeState.settled {
+			lease.scopeState.settled = lease.order
+			lease.scopeState.failures, lease.scopeState.retryAt = 0, time.Time{}
+		}
+	default:
+		// A real connection/protocol error trips the shared breaker for
+		// every scene. The scope probe ends without its own timeout count.
+		st.failures++
+		if st.failures >= memoryFailuresBeforeBackoff {
+			st.retryAt = now.Add(timeoutBackoffDelay(st.failures))
+		}
+		if lease.scopeState != nil && lease.order > lease.scopeState.settled {
+			lease.scopeState.settled = lease.order
+		}
+	}
+	releaseSharedProbe()
+	releaseScopeProbe()
 	if !scene && tried && lease.order > st.cachedRead {
 		st.cachedRead = lease.order
 		st.cachedOK = read.Err == nil
@@ -562,9 +689,9 @@ func (h *Service) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 			switch {
 			case errors.Is(r.Err, ErrSourceBackoff):
 				// A skipped source is otherwise invisible: record the reason with
-				// extension/contribution only, never entry text or query content.
-				ps.logf("plugin %s contribution %s: memory.entries skipped: source backing off, no cached answer",
-					r.Extension, r.Contribution)
+				// extension/contribution/scope only, never entry text or query content.
+				ps.logf("plugin %s contribution %s scope %s: memory.entries skipped: source backing off, no cached answer",
+					r.Extension, r.Contribution, scopeLabel(b.TimeoutScope))
 			case errors.Is(r.Err, ErrReadNotGranted):
 			case cfg == nil:
 				ps.logf("plugin %s: memory.entries: none of its entries used this time: %v", r.Extension, r.Err)
@@ -669,7 +796,7 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 	}
 	out.generation = gen
 	key := memorySourceKey{extension: src.Extension, contribution: src.Contribution}
-	out.lease, r.Err = ps.tracker.beginRead(key, out.hp, gen, epoch, cfg, targeted, scene != nil, func() bool {
+	out.lease, r.Err = ps.tracker.beginRead(key, out.hp, gen, epoch, cfg, targeted, scene != nil, b.TimeoutScope, func() bool {
 		return ps.memorySourceCurrent(key.extension, out.hp, epoch, gen)
 	})
 	lease := out.lease

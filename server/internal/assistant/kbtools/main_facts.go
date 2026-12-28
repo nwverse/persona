@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -239,7 +240,7 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 			params.Projects = []string{project}
 		}
 	}
-	merged, ok := recallPrimaryFacts(ctx, reader, params, personal)
+	merged, ok := recallPrimaryFacts(ctx, reader, params, personal, extwire.MemoryTimeoutScopeMain)
 	if !ok {
 		classifyPrimaryRead(ctx)
 		return nil

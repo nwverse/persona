@@ -58,7 +58,7 @@ func TestAssemblyGateReasonOrder(t *testing.T) {
 func TestClassifyPrimaryReadsDistinguishesEmptyAndBackoff(t *testing.T) {
 	ctx := withInjectTrace(context.Background())
 
-	classifyPrimaryReads(ctx, []extmgr.MemorySourceRead{{Extension: "hindsight-memory", Err: extmgr.ErrSourceBackoff}})
+	classifyPrimaryReads(ctx, []extmgr.MemorySourceRead{{Extension: "hindsight-memory", Err: memoryhost.ErrSourceBackoff}})
 	if got := injectTraceFrom(ctx).reasonOr(""); got != injectSourceBackoff {
 		t.Fatalf("backoff reason = %q", got)
 	}
