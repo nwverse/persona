@@ -1,0 +1,23 @@
+<resources>
+    <string name="overview_computers">Computers</string>
+    <string name="overview_tokens">Tokens today</string>
+    <string name="overview_knowledge">Knowledge base</string>
+    <string name="overview_calendar">Calendar</string>
+    <string name="overview_online">online</string>
+    <string name="overview_ratio">%1$d/%2$d</string>
+    <string name="overview_resources">CPU %1$s · Mem %2$s</string>
+    <string name="overview_offline">%1$s offline</string>
+    <string name="overview_no_computers">No computers yet</string>
+    <string name="overview_missing">—</string>
+    <string name="overview_requests">Requests today · %1$d</string>
+    <string name="overview_entries">total</string>
+    <string name="overview_knowledge_details">Docs %1$d · Projects %2$d</string>
+    <string name="overview_counting">Counting entries…</string>
+    <string name="overview_now">Now</string>
+    <string name="overview_nothing_upcoming">No upcoming events</string>
+    <string name="overview_all_day">All day</string>
+    <string name="overview_agenda">Today</string>
+    <string name="overview_free">Nothing scheduled today.</string>
+    <string name="overview_failed">Some information couldn’t be updated.</string>
+    <string name="overview_loading">Checking today’s schedule…</string>
+</resources>

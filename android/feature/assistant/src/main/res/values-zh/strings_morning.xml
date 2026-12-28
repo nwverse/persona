@@ -1,0 +1,23 @@
+<resources>
+    <string name="overview_computers">电脑</string>
+    <string name="overview_tokens">今日 Token</string>
+    <string name="overview_knowledge">知识库</string>
+    <string name="overview_calendar">日历</string>
+    <string name="overview_online">在线</string>
+    <string name="overview_ratio">%1$d/%2$d</string>
+    <string name="overview_resources">CPU %1$s · 内存 %2$s</string>
+    <string name="overview_offline">%1$s 离线</string>
+    <string name="overview_no_computers">尚未连接电脑</string>
+    <string name="overview_missing">—</string>
+    <string name="overview_requests">今日请求 %1$d 次</string>
+    <string name="overview_entries">条内容</string>
+    <string name="overview_knowledge_details">文档 %1$d · 项目 %2$d</string>
+    <string name="overview_counting">正在统计…</string>
+    <string name="overview_now">进行中</string>
+    <string name="overview_nothing_upcoming">今天暂无后续安排</string>
+    <string name="overview_all_day">全天</string>
+    <string name="overview_agenda">今日安排</string>
+    <string name="overview_free">今天没有安排。</string>
+    <string name="overview_failed">部分内容未能刷新。</string>
+    <string name="overview_loading">正在查看今日安排…</string>
+</resources>

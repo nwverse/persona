@@ -28,7 +28,6 @@ import androidx.compose.ui.res.stringResource
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
-import java.util.Locale
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
@@ -53,6 +52,7 @@ import persona.core.designsystem.JGroupItem
 import persona.core.designsystem.JIcon
 import persona.core.designsystem.JIconButton
 import persona.core.designsystem.JListPage
+import persona.core.designsystem.JNotice
 import persona.core.designsystem.JRow
 import persona.core.designsystem.JSectionHeader
 import persona.core.designsystem.JStatusDot
@@ -62,8 +62,8 @@ import persona.core.designsystem.LocalWindowLayout
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
+import persona.core.designsystem.currentLocale
 import persona.core.designsystem.icons.PersonaIcons
-import persona.core.navigation.ExtensionUiRoute
 import persona.core.domain.navigation.ArrangedOverviewItem
 import persona.core.domain.navigation.OverviewRun
 import persona.core.domain.navigation.OverviewSectionId
@@ -80,12 +80,20 @@ import persona.core.domain.tasks.OverviewSnapshot
 import persona.core.domain.tasks.OverviewUnreadItem
 import persona.core.domain.tasks.TodoImagesSource
 import persona.core.domain.tasks.overviewGreetingBucket
+import persona.core.navigation.ExtensionUiRoute
 import persona.feature.assistant.NeedsYouLine
 import persona.feature.assistant.R
 
 /** Navigation callbacks invoked when tapping items inside [OverviewScreen]. */
 data class OverviewActions(
     val onOpenMainChat: () -> Unit = {},
+    val onOpenComputers: () -> Unit = {},
+    val onOpenTokens: () -> Unit = {},
+    val onOpenKnowledge: () -> Unit = {},
+    val onOpenCalendar: () -> Unit = {},
+    val onOpenPersonalTodo: (String) -> Unit = {},
+    val onOpenSchedule: () -> Unit = {},
+    val onOpenAssistantChat: (SessionKey) -> Unit = {},
     val onOpenTodo: (String) -> Unit = {},
     val onViewFinished: (OverviewUnreadItem.TodoFinished) -> Unit = {},
     val onOpenTodos: () -> Unit = {},
@@ -120,6 +128,7 @@ fun OverviewScreen(
     scopeKey: String = "default",
     onBack: (() -> Unit)? = null,
     now: ZonedDateTime = ZonedDateTime.now(),
+    morning: OverviewMorning? = null,
 ) {
     val context = LocalContext.current
     val resolvedFoldStore = foldStore ?: remember(context, scopeKey) { SharedPrefsOverviewFoldStore(context, scopeKey) }
@@ -129,6 +138,7 @@ fun OverviewScreen(
     val feedback = LocalAppFeedback.current
     val undoStaleText = stringResource(R.string.assistant_overview_arrange_undo_stale)
 
+    var agendaOpen by rememberSaveable(scopeKey) { mutableStateOf(true) }
     var arranging by rememberSaveable { mutableStateOf(false) }
     var resetBackup by remember { mutableStateOf<Pair<Long, List<OverviewEntry>>?>(null) }
 
@@ -213,6 +223,8 @@ fun OverviewScreen(
         onBack = onBack,
         ambience = ambience,
         largeTitle = false,
+        refreshing = morning?.refreshing == true,
+        onRefresh = morning?.refresh,
         actions = {
             JIconButton(
                 icon = PersonaIcons.options,
@@ -229,10 +241,22 @@ fun OverviewScreen(
                 needsCount = needsCount,
                 unreadCount = unreadCount,
                 activeCount = activeCount,
+                showChat = needsCount > 0 || (morning != null && !anyVisibleSectionHasContent),
                 onOpenMainChat = actions.onOpenMainChat,
             )
         }
 
+        if (!arranging && morning != null) {
+            item("overview-morning") { OverviewTiles(morning, now, actions) }
+            if (morning.failed) item("overview-refresh-error") {
+                JNotice(
+                    stringResource(R.string.overview_failed),
+                    modifier = Modifier.padding(top = Tokens.Space.s),
+                    actionLabel = stringResource(persona.core.designsystem.R.string.designsystem_retry),
+                    onAction = morning.refresh, inlineAction = true,
+                )
+            }
+        }
         if (arranging) {
             item(key = "overview-arrange-head") {
                 OverviewArrangeHeader(
@@ -251,7 +275,11 @@ fun OverviewScreen(
                 onSpanChange = { key, span -> commitEdit { changeOverviewEntry(it, key, span = span) } },
             )
         } else {
-            runs.forEach { run ->
+            // Keep any pending decisions first. The existing configurable sections keep their relative order.
+            val first = runs.firstOrNull()
+            val afterNeeds = first is OverviewRun.Section && first.section == OverviewSectionId.NeedsYou && !first.hidden
+            if (morning != null && !afterNeeds) overviewAgenda(morning, now, actions, agendaOpen) { agendaOpen = !agendaOpen }
+            runs.forEachIndexed { index, run ->
                 when (run) {
                     is OverviewRun.Section -> if (!run.hidden) {
                         val isOpen = sectionFolded[run.section] != true
@@ -301,9 +329,12 @@ fun OverviewScreen(
                         }
                     }
                 }
+                if (index == 0 && morning != null && afterNeeds) {
+                    overviewAgenda(morning, now, actions, agendaOpen) { agendaOpen = !agendaOpen }
+                }
             }
 
-            if (!anyVisibleSectionHasContent) {
+            if (!anyVisibleSectionHasContent && morning == null) {
                 item(key = "overview-empty") {
                     JEmptyState(
                         title = stringResource(R.string.assistant_overview_empty_title),
@@ -331,6 +362,7 @@ private fun OverviewGreetingHeader(
     needsCount: Int,
     unreadCount: Int,
     activeCount: Int,
+    showChat: Boolean,
     onOpenMainChat: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -342,8 +374,9 @@ private fun OverviewGreetingHeader(
         OverviewGreetingBucket.Afternoon -> R.string.assistant_overview_greeting_afternoon
         OverviewGreetingBucket.Evening -> R.string.assistant_overview_greeting_evening
     }
-    val dateText = remember(now.toLocalDate()) {
-        DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(Locale.getDefault()).format(now)
+    val locale = currentLocale
+    val dateText = remember(now.toLocalDate(), locale) {
+        DateTimeFormatter.ofLocalizedDate(FormatStyle.FULL).withLocale(locale).format(now)
     }
     val parts = buildList {
         if (needsCount > 0) add(pluralStringResource(R.plurals.assistant_overview_summary_needs_you, needsCount, needsCount))
@@ -357,30 +390,21 @@ private fun OverviewGreetingHeader(
         parts.joinToString(separator)
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = Tokens.Space.s)
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = Tokens.Space.xs, bottom = Tokens.Space.m)
             .testTag("overview-greeting-header"),
-        verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = "${stringResource(greetingRes)} · $dateText",
-            style = type.caption,
-            color = palette.ink3,
-        )
-        Text(
-            text = headline,
-            style = type.title,
-            color = palette.ink,
-        )
-        if (needsCount > 0) {
-            JTextButton(
-                text = stringResource(R.string.assistant_overview_open_main_chat),
-                onClick = onOpenMainChat,
-                icon = PersonaIcons.conversation,
-            )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+            Text(dateText, style = type.caption, color = palette.ink2)
+            Text(stringResource(greetingRes), style = type.title, color = palette.ink)
+            Text(headline, style = type.callout, color = palette.ink2)
         }
+        if (showChat) JIconButton(
+            icon = PersonaIcons.conversation,
+            contentDescription = stringResource(R.string.assistant_overview_open_main_chat),
+            onClick = onOpenMainChat,
+        )
     }
 }
 

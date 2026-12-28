@@ -1,0 +1,23 @@
+<resources>
+    <string name="overview_computers">コンピュータ</string>
+    <string name="overview_tokens">今日のトークン</string>
+    <string name="overview_knowledge">ナレッジベース</string>
+    <string name="overview_calendar">カレンダー</string>
+    <string name="overview_online">オンライン</string>
+    <string name="overview_ratio">%1$d/%2$d</string>
+    <string name="overview_resources">CPU %1$s · メモリ %2$s</string>
+    <string name="overview_offline">%1$s はオフライン</string>
+    <string name="overview_no_computers">コンピュータはありません</string>
+    <string name="overview_missing">—</string>
+    <string name="overview_requests">今日のリクエスト %1$d 件</string>
+    <string name="overview_entries">件</string>
+    <string name="overview_knowledge_details">文書 %1$d · プロジェクト %2$d</string>
+    <string name="overview_counting">集計中…</string>
+    <string name="overview_now">進行中</string>
+    <string name="overview_nothing_upcoming">今日の残りの予定はありません</string>
+    <string name="overview_all_day">終日</string>
+    <string name="overview_agenda">今日の予定</string>
+    <string name="overview_free">今日の予定はありません。</string>
+    <string name="overview_failed">一部の情報を更新できませんでした。</string>
+    <string name="overview_loading">今日の予定を確認中…</string>
+</resources>
