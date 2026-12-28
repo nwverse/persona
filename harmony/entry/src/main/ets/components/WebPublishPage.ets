@@ -240,8 +240,7 @@ export struct WebPublishPage {
     this.approvalRequired = false;
     this.clearUpload();
     this.activeDraft = undefined;
-    this.versionArtifact = undefined;
-    this.versions = [];
+    this.closeVersions();
     this.artifacts = [];
     this.drafts = [];
     this.config = undefined;
@@ -254,8 +253,7 @@ export struct WebPublishPage {
     if (artifact && (!canUpdateWebPage(artifact) || !this.artifacts.some((a: WebPublishArtifact) =>
       a.id === artifact.id && a.revision === artifact.revision && canUpdateWebPage(a)))) return;
     this.clearUpload();
-    this.versionArtifact = undefined;
-    this.versions = [];
+    this.closeVersions();
     this.uploadTarget = artifact;
     this.uploadTitle = artifact?.title || '';
     this.uploadSummary = artifact?.summary || '';
@@ -337,8 +335,7 @@ export struct WebPublishPage {
     this.reviewSeq++;
     this.clearUpload();
     this.activeDraft = undefined;
-    this.versionArtifact = undefined;
-    this.versions = [];
+    this.closeVersions();
     this.artifacts = [];
     this.drafts = [];
     toastCenter.error(tr('web_publish_not_active'));
@@ -1181,7 +1178,15 @@ export struct WebPublishPage {
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
                     .backgroundColor(Colors.control)
                     .fontColor(Colors.ink)
-                    .onClick(() => { this.closeVersions(); })
+                    .onClick(() => {
+                      if (this.versionsActionSeq !== 0 && this.versionsActionSeq === this.actionSeq) {
+                        this.actionSeq++;
+                        this.versionsActionSeq = 0;
+                        this.busy = false;
+                      }
+                      this.versionArtifact = undefined;
+                      this.versions = [];
+                    })
                 }.width('100%')
                 if (this.busy && !this.versions.length) {
                   LoadingProgress().width(28).height(28)

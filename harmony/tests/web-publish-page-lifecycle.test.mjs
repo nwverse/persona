@@ -239,7 +239,21 @@ test('resetOwner clears globallyPaused/approvalRequired, copyPublishedLink fence
   assert.equal(page.globallyPaused, true);
 
   // Closing version drawer while GET /versions is hanging must unlock busy immediately
+  const closeBtnIdx = source.indexOf("Button(tr('close')", source.indexOf('if (this.versionArtifact)'));
+  assert.ok(closeBtnIdx > 0, 'versions close button must exist in build()');
+  const onClickStart = source.indexOf('.onClick(() => {', closeBtnIdx);
+  const onClickEnd = source.indexOf('})', onClickStart);
+  assert.ok(onClickStart > closeBtnIdx && onClickEnd > onClickStart);
+  const closeOnClick = new Function(source.slice(onClickStart + '.onClick(() => {'.length, onClickEnd));
+
   const verP = page.openVersions(page.artifacts[0]);
+  assert.equal(page.busy, true);
+  closeOnClick.call(page);
+  assert.equal(page.versionArtifact, undefined);
+  assert.equal(page.busy, false, 'closing in-flight versions load via button onClick must release busy');
+
+  // Helper method closeVersions() preserves the same release semantics
+  const verP2 = page.openVersions(page.artifacts[0]);
   assert.equal(page.busy, true);
   page.closeVersions();
   assert.equal(page.versionArtifact, undefined);
@@ -259,7 +273,7 @@ test('resetOwner clears globallyPaused/approvalRequired, copyPublishedLink fence
 
   pasteGate.resolve();
   versionsGate.resolve({ versions: [{ version: 1 }] });
-  await Promise.all([copyP, verP]);
+  await Promise.all([copyP, verP, verP2]);
   assert.equal(successes.length, 0, 'post-switch pasteboard completion must not toast');
   assert.equal(haptics.length, 0);
 });
