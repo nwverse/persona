@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -147,7 +148,7 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			}
 			s.todos.mu.Unlock()
 			if tc.allow {
-				opening := s.renderMemoryEntries(ctx, s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.project}, "mac"))
+				opening := memoryapp.RenderEntries(s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.project}, "mac").Entries, answerLanguage(s.hello(ctx).Locale))
 				if !strings.Contains(opening, "Shared synthesis") || strings.Contains(opening, "Private synthesis") {
 					t.Fatal("unexpected opening", opening)
 				}
