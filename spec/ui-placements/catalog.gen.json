@@ -3582,7 +3582,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           },
           "recommended": {
@@ -3596,7 +3597,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           }
         },
@@ -3612,7 +3614,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           },
           "recommended": {
@@ -3626,7 +3629,8 @@
               "core/conversation.task-tray-review",
               "core/conversation.task-tray-finished",
               "core/conversation.task-tray-wrapup",
-              "core/conversation.task-tray-summary"
+              "core/conversation.task-tray-summary",
+              "core/conversation.decision-reply-images"
             ]
           }
         }
@@ -3802,6 +3806,27 @@
         },
         {
           "id": "core/conversation.task-tray-summary",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/conversation.decision-reply-images",
           "scopes": {
             "web:compact": {
               "released": {

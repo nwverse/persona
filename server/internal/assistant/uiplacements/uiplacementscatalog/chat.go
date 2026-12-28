@@ -270,6 +270,7 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.task-tray-finished", pinned).webBoth(hidden),
 				webEntry("core/conversation.task-tray-wrapup", pinned).webBoth(hidden),
 				webEntry("core/conversation.task-tray-summary", pinned).webBoth(hidden),
+				webEntry("core/conversation.decision-reply-images", hidden),
 			},
 		},
 		{

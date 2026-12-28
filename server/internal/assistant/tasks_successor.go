@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -109,6 +110,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	}
 	prompt = s.withRoleInstruction(sctx, agent, prompt, pick)
 	params := map[string]any{"cwd": last.Cwd, "tab_name": t.Title, "prompt": prompt}
+	taskapp.ApplyReplyImagesToParams(ctx, params, text, decisionTextMax)
 	agentnaming.SetExplicitStartTitle(params, t.Title)
 	if bc := proto.MergeBoundaryConstraints(s.sessionBoundaryConstraints(sctx, last.MachineID, last.SessionID), s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
 		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
@@ -205,6 +207,12 @@ func (s *Service) claimRouteTaskStart(id string) (cur *taskStart, claimed bool) 
 }
 
 // endTaskStart ends task id's start st; agent is the new agent it started, if any. Ending it again does nothing.
+func dropRetryingLocked(retrying map[string]*taskStart, id string, st *taskStart) {
+	if retrying[id] == st {
+		delete(retrying, id)
+	}
+}
+
 func (s *Service) endTaskStart(id string, st *taskStart, agent proto.Session) {
 	s.tasks.mu.Lock()
 	defer s.tasks.mu.Unlock()
@@ -213,9 +221,7 @@ func (s *Service) endTaskStart(id string, st *taskStart, agent proto.Session) {
 		return
 	default:
 	}
-	if s.tasks.retrying[id] == st {
-		delete(s.tasks.retrying, id)
-	}
+	dropRetryingLocked(s.tasks.retrying, id, st)
 	st.agent = agent
 	close(st.done)
 }

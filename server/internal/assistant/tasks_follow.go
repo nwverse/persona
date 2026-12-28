@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/softfail"
 )
 
@@ -1359,7 +1360,9 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return FeedItem{}, err
 	}
-	s.reviewDismissals.actions.acquire(id)
+	if !s.reviewDismissals.actions.take(id, false) {
+		return FeedItem{}, i18n.Err("http-status.unavailable")
+	}
 	defer s.reviewDismissals.actions.release(id)
 	t, ok := s.todoNow(id)
 	if !ok || t.Origin != conversation || t.Supervision == nil {
@@ -1373,6 +1376,13 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 	if a == nil || asked == "" || parseErr != nil || !a.AskedAt.Equal(at) || a.Outcome != "" || a.Conclusion || !a.AcceptedAt.IsZero() {
 		return FeedItem{}, i18n.Err("assistant-feishu_cards.already_handled")
 	}
+	// After admission the node may take the words even if the caller leaves.
+	// Keep the same round locked through delivery, feed and task writes.
+	if err := ctx.Err(); err != nil {
+		return FeedItem{}, rpc.NotSent(err)
+	}
+	ctx, cancel := context.WithTimeout(withOwnerDecisionAnswer(context.WithoutCancel(ctx)), taskStartWait()+agentStartTimeout)
+	defer cancel()
 	if pending := pendingUserCheckFeedback(a); pending != nil {
 		item, err := s.resumeUserCheckFeedbackRound(ctx, t, conversation, *pending)
 		if err == nil {
@@ -1546,7 +1556,8 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		if err != nil {
 			return FeedItem{}, agentdelivery.SuccessorStarted(ctx, err)
 		}
-		it, err := s.appendFeed(ctx, conversation, feedRouted, todoID, taskapp.RoutedSuccessorBody(text, started))
+		_, replyImgs, _ := taskapp.DecisionReplyImagesFromContext(ctx)
+		it, err := s.appendFeed(ctx, conversation, feedRouted, todoID, taskapp.RoutedSuccessorBody(cmp.Or(text, taskapp.DecisionReplyChoice(text, len(replyImgs), decisionTextMax)), started))
 		if err != nil { // the new agent has the text as its first message
 			return FeedItem{}, wordsSent{err}
 		}
@@ -1648,12 +1659,13 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		}
 	}
 	params := map[string]any{"session_id": target.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
+	feedText, replyDigest := taskapp.ApplyReplyImagesToParams(ctx, params, text, decisionTextMax)
 	if agentdelivery.DecisionResumeCompaction(ctx) {
 		params["compact_if_full"] = true
 	}
 	var clientMsgID string
 	if askedAt, ok := taskDecisionSend(ctx); ok {
-		clientMsgID = decisionSendClientMsgID(todoID, askedAt, target.SessionID, text)
+		clientMsgID = taskapp.DecisionSendClientMsgIDWithImages(todoID, askedAt, target.SessionID, text, replyDigest)
 		if err := agentdelivery.PrepareDecisionRecipient(ctx, target, clientMsgID); err != nil {
 			return FeedItem{}, err
 		}
@@ -1706,7 +1718,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		return FeedItem{}, screencard.Refusal(ctx, s, c, err) // a dialog_open refusal names the agent and the dialog (#7343)
 	}
 	s.tasks.softFail.Load().Reset(s.canonical(c.MachineID), c.SessionID)
-	it, err := s.appendFeed(postCtx, conversation, feedRouted, todoID, agentdelivery.RoutedAnswerBody(ctx, c, text, relay, answer))
+	it, err := s.appendFeed(postCtx, conversation, feedRouted, todoID, agentdelivery.RoutedAnswerBody(ctx, c, feedText, relay, answer))
 	if err != nil { // its agent has the text
 		return FeedItem{}, wordsSent{err}
 	}

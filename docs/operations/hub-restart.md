@@ -60,7 +60,7 @@ on the Mac, ssh machines go offline for 2–8 s, and their sessions disappear fr
   the Lark bot is `botSend` in `modules/lark/message.go`; channel extensions are `channelForward` in `assistant/channels_plugin.go`) all goes through `assistant.send` (bots and channel extensions now use it only to open new chats; continuing uses `session.send_once` via `sendOnce`), and **the node on the assistant's machine** starts a headless claude:
   `zsh -ic "<launcher> \"$@\"" … -p --input-format stream-json --output-format stream-json --include-partial-messages` (`spawnClaude` in `node/assistant_start.go`),
   in its own process group (`Setpgid`), with pipes for stdin / stdout.
-- Streaming output: `readAssistant` accumulates `text_delta` in memory in `p.partial` and sends a `session.delta` every 80 ms (`readAssistant`, `emitDelta` in `node/assistant.go`); the hub forwards it to subscribers
+- Streaming output: `readAssistant` accumulates `text_delta` in memory in `p.partial` and sends a `session.delta` every 80 ms (`readAssistant`, `emitLive` in `node/assistant.go`); the hub forwards it to subscribers
   (`onEvent` in `hub/machine.go`, the `session.delta` branch). Text being generated exists only in memory; finished messages are in Claude Code's own transcript.
 - When the hub restarts: the node's connection drops → `Node.Serve` returns → `reapAssistants` stops all assistant processes (`reapAssistants` in `node/assistant_reap.go`); the local node is killed with the hub by the cgroup anyway.
   **A resident node (`node --attach`) is no different**: one `Node` per hub connection, and a new connection stops the old one (`Attach` in `node/attach.go`), taking its assistant processes with it.
@@ -230,6 +230,26 @@ Machines without a resident node (where the hub starts `node --stdio` directly o
   On the hub machine the manager ends that node by closing its stdin, not with a kill, and kills it only after 10 s (`localNodeStopGrace` in `server/internal/devices/machine.go`).
   Before #4259 a blue-green switch SIGKILLed it: its Claude processes, each leading its own process group, went on beside the ones the next node resumed for the same conversations,
   and that node refused them the assistant's tools. `scripts/deploy/hub-systemd.sh` says so after a switch on a machine with no resident node (no `node-attach.sock`).
+
+### Local companion transfer during a slot switch
+
+On the hub computer a standalone node can keep the built-in Antigravity companion running across a blue-green switch.
+The checked standby offers its process identity before announcing readiness. The outgoing slot confirms only on an
+explicit release while the edge still holds traffic for that slot. The control listener closes before service shutdown.
+The node verifies both slot processes and the offer again at shutdown. Offers expire after one minute.
+
+The next standalone node owns the local sockets before it attaches at the recorded output cursor. It recovers the
+original package hash and executable identity, and waits for the companion's session list before checking for upgrades.
+Failed adoption requires reclaim before replacement. A detached local companion runner starts shutdown after one
+minute even while busy, allowing three default edge release intervals for activation or rollback. An older slot
+without a compatible offer gets the previous stop behavior. Remote nodes, external adapters and other headless
+conversations retain their existing lifecycles.
+
+If the standby fails after release, a rollback build without transfer support can skip a detached companion
+while its original launcher PID is still visible. It may start a second companion until the detached runner
+expires (60 seconds, up to one second to check, then up to five seconds before kill). A compatible owner
+checks receipts and occupied endpoints even without runner metadata. It keeps ambiguous process records,
+retries after one, two and four seconds, then checks for exit every ten seconds before resuming startup.
 
 ### Clients tolerate short disconnects
 
