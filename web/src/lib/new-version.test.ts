@@ -86,13 +86,14 @@ describe("the checker", () => {
     served?: string | Error;
     calm?: Partial<Calm>;
     prepare?: () => Promise<unknown>;
+    ready?: () => Promise<boolean>;
   } = {}) {
     const log: string[] = [];
     let now = 1_000_000;
     let served: string | Error = o.served ?? shell("index-A.js");
     let calm: Calm = { hidden: false, draft: false, overlay: false, quietMs: QUIET_MS, ...o.calm };
     let readyAnswer = true;
-    const ready = vi.fn(async () => readyAnswer);
+    const ready = o.ready ?? vi.fn(async () => readyAnswer);
     const c = newVersionChecker({
       running: () => "/assets/index-A.js",
       fetchShell: async () => {
@@ -176,6 +177,45 @@ describe("the checker", () => {
       expect(t.log).toEqual(["fetch", "notify"]);
       t.click();
       expect(t.log).toEqual(["fetch", "notify", "reload"]);
+    });
+
+    it("does not reload if the page becomes busy while the probe is in flight", async () => {
+      let resolveReady!: (ok: boolean) => void;
+      const ready = vi.fn(() => new Promise<boolean>((resolve) => { resolveReady = resolve; }));
+      const t = setup({ served: shell("index-B.js"), ready });
+      await t.c.check(true); // its own final tick starts the one pending probe
+      expect(t.ready).toHaveBeenCalledTimes(1);
+      t.setCalm({ draft: true });
+      resolveReady(true);
+      await flush();
+      expect(t.log).toEqual(["fetch"]);
+      // once quiet again, the next tick probes anew (the previous answer is stale) and reloads on success
+      ready.mockImplementation(async () => true);
+      t.setCalm({ draft: false, quietMs: QUIET_MS });
+      t.c.tick();
+      await flush();
+      expect(t.log).toEqual(["fetch", "reload"]);
+    });
+
+    it("restarts the readiness deadline after a long busy spell instead of expiring it while busy", async () => {
+      const t = setup({ served: shell("index-B.js") });
+      t.setReady(false);
+      await t.c.check(true); // first probe
+      await flush();
+      t.c.tick(); // second probe
+      await flush();
+      expect(t.log).toEqual(["fetch"]);
+      t.setCalm({ draft: true });
+      t.wait(READY_MAX_MS + 1);
+      t.c.tick(); // busy: resets the deadline and notifies, no probe
+      await flush();
+      expect(t.ready).toHaveBeenCalledTimes(2);
+      expect(t.log).toEqual(["fetch", "notify"]);
+      t.setCalm({ draft: false, quietMs: QUIET_MS });
+      t.c.tick(); // quiet again: a fresh window starts, so the third probe runs instead of a cap reload
+      await flush();
+      expect(t.ready).toHaveBeenCalledTimes(3);
+      expect(t.log).toEqual(["fetch", "notify"]);
     });
   });
 

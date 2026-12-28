@@ -210,11 +210,15 @@ export function newVersionChecker(deps: NewVersionDeps) {
     if (mayReload(calm)) {
       if (!prepared) return;
       void listsReady().then((ok) => {
-        // A check may have finished after the user clicked reload (gone); never reload twice.
-        if (!gone && ok) reloadNow();
+        // The probe takes up to its timeout: the page may have become busy meanwhile, so re-check calm before
+        // reloading, and never reload twice after the notice button or a previous tick did (gone).
+        if (!gone && ok && mayReload(deps.calm())) reloadNow();
       });
       return;
     }
+    // A busy spell restarts the readiness deadline when the page is quiet again: the cap must not have expired
+    // while the user was typing or recording, and an old restart gap must not be mistaken for a new one.
+    readyAt = 0;
     if (!told) {
       told = true;
       deps.notify(reloadNow, calm.held);
