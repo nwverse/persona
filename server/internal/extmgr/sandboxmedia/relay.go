@@ -13,14 +13,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"golang.org/x/sys/unix"
 )
 
@@ -60,7 +62,7 @@ var secretSuffixes = []string{
 	".keychain-db", ".gpg", ".asc", ".ppk", ".ovpn",
 }
 
-var controlChar = regexp.MustCompile(`[\x00-\x1f\x7f]`)
+var controlChar = lazyre.New(`[\x00-\x1f\x7f]`)
 
 // ErrRefused is a host path that must never be relayed. Code is a stable
 // machine key the extmgr layer maps to localized copy; it never carries user
@@ -296,6 +298,28 @@ func Verify(args json.RawMessage) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// Text maps a stable refusal code to localized, model-facing copy. Unknown
+// codes fall back to a generic localized message.
+func Text(lang i18n.Lang, code string) string {
+	key := "connector-gate.media_" + code
+	if text := i18n.T(lang, key); text != key {
+		return text
+	}
+	return i18n.T(lang, "connector-gate.media_generic")
+}
+
+// VerifyLocalized runs Verify and renders a refusal with the caller's language.
+func VerifyLocalized(lang i18n.Lang, args json.RawMessage) error {
+	if err := Verify(args); err != nil {
+		var refused *ErrRefused
+		if errors.As(err, &refused) {
+			return errors.New(Text(lang, refused.Code()))
+		}
+		return err
 	}
 	return nil
 }

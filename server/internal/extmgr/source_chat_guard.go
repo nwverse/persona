@@ -77,7 +77,7 @@ func (h *Manager) mediaRelayArgs(ctx context.Context, name string, args json.Raw
 	if err != nil {
 		var refused *sandboxmedia.ErrRefused
 		if errors.As(err, &refused) {
-			return args, &mediaRelayError{text: mediaRelayText(h.userLang(), refused.Code())}
+			return args, &mediaRelayError{text: sandboxmedia.Text(h.userLang(), refused.Code())}
 		}
 		// Infrastructure failure: leave the original args to the extension,
 		// which reports its own file error rather than blocking the tool.
@@ -92,16 +92,6 @@ func (h *Manager) mediaRelayArgs(ctx context.Context, name string, args json.Raw
 type mediaRelayError struct{ text string }
 
 func (e *mediaRelayError) Error() string { return e.text }
-
-// mediaRelayText maps a stable relay refusal code to localized, model-facing
-// copy. Unknown codes fall back to a generic localized message.
-func mediaRelayText(lang i18n.Lang, code string) string {
-	key := "connector-gate.media_" + code
-	if text := i18n.T(lang, key); text != key {
-		return text
-	}
-	return i18n.T(lang, "connector-gate.media_generic")
-}
 
 func (h *Manager) extensionProvidingConnector(connectorID string) *extension.Extension {
 	if h.extensions == nil || h.extensions.reg == nil {
@@ -123,14 +113,7 @@ func (h *Manager) extensionProvidingConnector(connectorID string) *extension.Ext
 // verifyMediaRelay re-checks host files and staged copies immediately before
 // actions.do. Args without relay commitments pass through.
 func verifyMediaRelay(lang i18n.Lang, args json.RawMessage) error {
-	if err := sandboxmedia.Verify(args); err != nil {
-		var refused *sandboxmedia.ErrRefused
-		if errors.As(err, &refused) {
-			return errors.New(mediaRelayText(lang, refused.Code()))
-		}
-		return err
-	}
-	return nil
+	return sandboxmedia.VerifyLocalized(lang, args)
 }
 
 func cleanupMediaRelay(args json.RawMessage) {
