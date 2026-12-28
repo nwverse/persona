@@ -97,6 +97,52 @@ func TestKBUpdateRepublishSummaryBlocksPrivacyText(t *testing.T) {
 	}
 }
 
+func TestKBUpdateRepublishSummaryReportsEmptyAndDisabled(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		h := republishToolHost(t)
+		dir := filepath.Join(h.e.Store.Dir, kb.KindProject, "atlas")
+		if err := os.WriteFile(filepath.Join(dir, "summary.md"), []byte("  \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
+		out, err := New(h).Tool(ctx, "kb_update",
+			[]byte(`{"kind":"projects","id":"atlas","republish_summary":true}`))
+		if err != nil || !strings.Contains(out, "No summary text") {
+			t.Fatalf("out=%q err=%v", out, err)
+		}
+		_, head, _ := h.e.Store.SourceEventHead()
+		if head != 0 {
+			t.Fatalf("empty published head=%d", head)
+		}
+	})
+	t.Run("disabled", func(t *testing.T) {
+		h := republishToolHost(t)
+		h.e.Store.RecordSourceEvents = func() bool { return false }
+		ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
+		out, err := New(h).Tool(ctx, "kb_update",
+			[]byte(`{"kind":"projects","id":"atlas","republish_summary":true}`))
+		if err != nil || !strings.Contains(out, "nothing was published") {
+			t.Fatalf("out=%q err=%v", out, err)
+		}
+		_, head, _ := h.e.Store.SourceEventHead()
+		if head != 0 {
+			t.Fatalf("disabled published head=%d", head)
+		}
+	})
+	t.Run("existing receipt", func(t *testing.T) {
+		h := republishToolHost(t)
+		ctx := kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true})
+		args := []byte(`{"kind":"projects","id":"atlas","republish_summary":true}`)
+		if _, err := New(h).Tool(ctx, "kb_update", args); err != nil {
+			t.Fatal(err)
+		}
+		out, err := New(h).Tool(ctx, "kb_update", args)
+		if err != nil || !strings.Contains(out, "already published") {
+			t.Fatalf("out=%q err=%v", out, err)
+		}
+	})
+}
+
 func TestKBUpdateRepublishSummaryRejectsNonOwner(t *testing.T) {
 	h := republishToolHost(t)
 	h.outward = true

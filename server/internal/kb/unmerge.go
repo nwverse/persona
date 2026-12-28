@@ -117,7 +117,11 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 		if !retain {
 			return "", ErrNotOwner
 		}
-		return e.RepublishProjectSummary(id)
+		result, err := e.RepublishProjectSummary(id)
+		if err != nil {
+			return result.Slug, err
+		}
+		return result.Slug + ":" + string(result.Status), nil
 	}
 	var saved string
 	var err error

@@ -387,7 +387,18 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			if err != nil {
 				return "", err
 			}
-			return "Published the current summary receipt for " + id + ".", nil
+			switch {
+			case strings.HasSuffix(id, ":"+string(kb.SummaryRepublished)):
+				return "Published the current summary receipt for " + slug + ".", nil
+			case strings.HasSuffix(id, ":"+string(kb.SummaryRepublishExisting)):
+				return "The current summary receipt for " + slug + " was already published.", nil
+			case strings.HasSuffix(id, ":"+string(kb.SummaryRepublishEmpty)):
+				return "No summary text to publish for " + slug + ".", nil
+			case strings.HasSuffix(id, ":"+string(kb.SummaryRepublishDisabled)):
+				return "Source event recording is disabled; nothing was published for " + slug + ".", nil
+			default:
+				return "Summary receipt request for " + slug + " returned no publish status: " + id, nil
+			}
 		}
 		ignored := kb.UserUnsupported(a.Kind, a.UserUpdate)
 		var undo *kb.UserUpdate

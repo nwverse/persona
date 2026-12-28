@@ -7,17 +7,17 @@ import (
 	"testing"
 )
 
-func republishEngine(t *testing.T) *Engine {
+func republishEngine(t *testing.T, enabled bool) *Engine {
 	t.Helper()
 	st, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.RecordSourceEvents = func() bool { return true }
+	st.RecordSourceEvents = func() bool { return enabled }
 	return &Engine{Store: st}
 }
 
-func putRepublishProject(t *testing.T, e *Engine, slug string, mutate func(*Project)) {
+func putRepublishProject(t *testing.T, e *Engine, slug, body string, mutate func(*Project)) {
 	t.Helper()
 	p := &Project{Slug: slug, Name: slug, Status: "active"}
 	if mutate != nil {
@@ -26,24 +26,22 @@ func putRepublishProject(t *testing.T, e *Engine, slug string, mutate func(*Proj
 	if err := e.Store.PutProject(p); err != nil {
 		t.Fatal(err)
 	}
-	// Reference-only projects reject the summary writer, so seed the file directly.
 	dir := filepath.Join(e.Store.Dir, KindProject, slug)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "summary.md"),
-		[]byte("Engineering summary stays byte-identical.\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "summary.md"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestRepublishProjectSummaryReusesCurrentBytesAndIsIdempotent(t *testing.T) {
-	e := republishEngine(t)
-	putRepublishProject(t, e, "atlas", nil)
+	e := republishEngine(t, true)
+	putRepublishProject(t, e, "atlas", "Engineering summary stays byte-identical.\n", nil)
 
-	slug, err := e.ApplyUserWithRetain(KindProject, "atlas", UserUpdate{RepublishSummary: true})
-	if err != nil || slug != "atlas" {
-		t.Fatalf("first republish: slug=%q err=%v", slug, err)
+	result, err := e.RepublishProjectSummary("atlas")
+	if err != nil || result.Status != SummaryRepublished || result.Slug != "atlas" {
+		t.Fatalf("first republish: %+v err=%v", result, err)
 	}
 	events, err := e.Store.SourceEventReceipts(0, 10)
 	if err != nil || len(events) != 1 {
@@ -53,16 +51,15 @@ func TestRepublishProjectSummaryReusesCurrentBytesAndIsIdempotent(t *testing.T) 
 		t.Fatalf("source id = %q", got)
 	}
 
-	// The same file revision has the same EventID: a retry must not append a second receipt.
-	if _, err := e.ApplyUserWithRetain(KindProject, "atlas", UserUpdate{RepublishSummary: true}); err != nil {
-		t.Fatal(err)
+	again, err := e.RepublishProjectSummary("atlas")
+	if err != nil || again.Status != SummaryRepublishExisting {
+		t.Fatalf("repeat: %+v err=%v", again, err)
 	}
 	events, _ = e.Store.SourceEventReceipts(0, 10)
 	if len(events) != 1 {
 		t.Fatalf("idempotent republish appended %d receipts", len(events))
 	}
 
-	// No summary lock and no content change.
 	p, ok, err := e.Store.ProjectStrict("atlas")
 	if err != nil || !ok {
 		t.Fatal(err)
@@ -78,10 +75,9 @@ func TestRepublishProjectSummaryReusesCurrentBytesAndIsIdempotent(t *testing.T) 
 }
 
 func TestRepublishProjectSummaryRequiresOwnerPath(t *testing.T) {
-	e := republishEngine(t)
-	putRepublishProject(t, e, "atlas", nil)
+	e := republishEngine(t, true)
+	putRepublishProject(t, e, "atlas", "Notes.\n", nil)
 
-	// The HTTP/extension entry is ApplyUser (retain=false); it must not publish a receipt.
 	if _, err := e.ApplyUser(KindProject, "atlas", UserUpdate{RepublishSummary: true}); !errors.Is(err, ErrNotOwner) {
 		t.Fatalf("ApplyUser err = %v, want ErrNotOwner", err)
 	}
@@ -105,8 +101,8 @@ func TestRepublishProjectSummarySkipsIneligibleProjects(t *testing.T) {
 	}
 	for slug, mutate := range cases {
 		t.Run(slug, func(t *testing.T) {
-			e := republishEngine(t)
-			putRepublishProject(t, e, slug, mutate)
+			e := republishEngine(t, true)
+			putRepublishProject(t, e, slug, "Notes.\n", mutate)
 			_, err := e.ApplyUserWithRetain(KindProject, slug, UserUpdate{RepublishSummary: true})
 			if !errors.Is(err, ErrInvalidProjectSource) {
 				t.Fatalf("err = %v, want ErrInvalidProjectSource", err)
@@ -119,9 +115,53 @@ func TestRepublishProjectSummarySkipsIneligibleProjects(t *testing.T) {
 }
 
 func TestRepublishProjectSummaryRejectsNonProjectKind(t *testing.T) {
-	e := republishEngine(t)
+	e := republishEngine(t, true)
 	_, err := e.ApplyUserWithRetain(KindChat, "thread", UserUpdate{RepublishSummary: true})
 	if err == nil || err.Error() != "republish_summary applies to projects" {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRepublishProjectSummaryEmptyAndDisabledAreNotPublished(t *testing.T) {
+	t.Run("empty summary", func(t *testing.T) {
+		e := republishEngine(t, true)
+		putRepublishProject(t, e, "empty", "   \n", nil)
+		result, err := e.RepublishProjectSummary("empty")
+		if err != nil || result.Status != SummaryRepublishEmpty {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if _, head, _ := e.Store.SourceEventHead(); head != 0 {
+			t.Fatalf("empty summary published at %d", head)
+		}
+	})
+	t.Run("events disabled", func(t *testing.T) {
+		e := republishEngine(t, false)
+		putRepublishProject(t, e, "off", "Notes.\n", nil)
+		result, err := e.RepublishProjectSummary("off")
+		if err != nil || result.Status != SummaryRepublishDisabled {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if _, head, _ := e.Store.SourceEventHead(); head != 0 {
+			t.Fatalf("disabled events published at %d", head)
+		}
+	})
+}
+
+func TestRepublishProjectSummaryRechecksClassificationUnderLock(t *testing.T) {
+	e := republishEngine(t, true)
+	putRepublishProject(t, e, "atlas", "Notes.\n", nil)
+	// A concurrent classification between name resolution and the locked re-read must reject publication.
+	if err := e.Store.PutProject(&Project{
+		Slug: "atlas", Name: "atlas", Status: "active",
+		Tagging: Tagging{SensitiveCategories: []string{"finance"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.RepublishProjectSummary("atlas")
+	if !errors.Is(err, ErrInvalidProjectSource) {
+		t.Fatalf("err=%v, want ErrInvalidProjectSource", err)
+	}
+	if _, head, _ := e.Store.SourceEventHead(); head != 0 {
+		t.Fatalf("classified project published at %d", head)
 	}
 }
