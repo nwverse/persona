@@ -571,7 +571,6 @@ qrWebAuthBtn.addEventListener("click", () => {
 qrBackBtn.addEventListener("click", async () => {
   const seq = ++flowSeq;
   stopPolling();
-  setQrRefreshBusy(false);
   activeChallenge = null;
   await clearPendingPairing();
   if (seq !== flowSeq) return;
