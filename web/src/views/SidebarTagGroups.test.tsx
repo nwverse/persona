@@ -1011,6 +1011,8 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
     it("keeps New group open when the row anchor remounts during a sidebar reorder", async () => {
       await openMenu("c-plain");
       await choose(t("conversation-groups.new_group"));
+      const originalRow = host.querySelector<HTMLElement>('[data-row-key="j:c-plain"]');
+      expect(originalRow).toBeTruthy();
       const field = editor("new")!.querySelector("input")!;
       act(() => setInput(field, "reading"));
 
@@ -1018,12 +1020,69 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       await push("c-plain", { tags: ["trip"] });
       await flush();
 
+      const remountedRow = host.querySelector<HTMLElement>('[data-row-key="j:c-plain"]');
+      expect(remountedRow).toBeTruthy();
+      expect(originalRow!.isConnected).toBe(false);
+      expect(remountedRow!.isConnected).toBe(true);
+      remountedRow!.getBoundingClientRect = () => new DOMRect(120, 240, 180, 32);
+
       expect(editor("new")).toBeTruthy();
       expect(editor("new")?.querySelector("input")?.value).toBe("reading");
-      // Trigger a resize measurement against the remounted anchor.
+      // Trigger a resize measurement against the remounted anchor and verify the editor tracks its new rect.
       act(() => { window.dispatchEvent(new Event("resize")); });
       await flush();
       expect(editor("new")).toBeTruthy();
+      expect(Number.parseFloat(editor("new")!.style.left)).toBeGreaterThan(0);
+    });
+
+    it("validates render-time availability from current render state without reading a lagging ref", async () => {
+      const ScopedGroupEditor = (await import("./ConversationGroupEditor")).default;
+      const { captureGroupWrite } = await import("../lib/conversation-groups-scope");
+      const currentProfile = getState().assistant!;
+      const targetChat = currentProfile.conversations.find((c) => c.session_id === "c-plain")!;
+      const initialAction = captureGroupWrite(currentProfile, twoGroups())!;
+      const anchorEl = document.createElement("button");
+      document.body.append(anchorEl);
+      const onClose = vi.fn();
+      const staleRead = vi.fn(() => ({
+        profile: currentProfile,
+        groups: twoGroups(),
+        // Simulate a lagging parent ref whose chats list no longer matches the freshly rendered profile.
+        chats: [] as Session[],
+      }));
+      const freshContainer = document.createElement("div");
+      document.body.append(freshContainer);
+      const freshRoot = createRoot(freshContainer);
+      try {
+        // Refresh with a new conversation arriving and settings_revision advancing.
+        const incoming = conv("c-brand-new", "Brand new chat");
+        assistantBody = { ...assistantBody, settings_revision: "rev-sync", conversations: [incoming, ...assistantBody.conversations] };
+        await act(async () => { await refreshAssistant(); });
+        const nextProfile = getState().assistant!;
+        const nextChat = nextProfile.conversations.find((c) => c.session_id === "c-plain")!;
+        await act(async () => {
+          freshRoot.render(
+            <ScopedGroupEditor
+              source={{
+                action: initialAction,
+                anchor: anchorEl,
+                chat: targetChat,
+                state: { profile: nextProfile, groups: twoGroups(), chats: [nextChat] },
+                read: staleRead,
+              }}
+              conversations={nextProfile.conversations}
+              onClose={onClose}
+            />,
+          );
+        });
+        expect(staleRead).not.toHaveBeenCalled();
+        expect(onClose).not.toHaveBeenCalled();
+        expect(document.querySelector('[data-conversation-group-editor="new"]')).toBeTruthy();
+      } finally {
+        act(() => freshRoot.unmount());
+        freshContainer.remove();
+        anchorEl.remove();
+      }
     });
   });
 

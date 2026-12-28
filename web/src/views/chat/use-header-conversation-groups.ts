@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isConversationPinned } from "../../lib/assistant-conversation-pins";
 import { isBackgroundSupervisor } from "../../lib/background-supervisor";
 import { availableConversation } from "../../lib/conversation-deleted";
@@ -34,29 +34,30 @@ export function useHeaderConversationGroups(profile: AssistantInfo | null, sessi
   const [editor, setEditor] = useState<GroupEditorSource>();
   const [source, setSource] = useState<GroupEditorSource & { chat: Session }>();
   const lastAnchor = useRef<HTMLElement | null>(null);
-  const editorState = useRef<GroupMenuState>({
-    profile,
-    groups: conversationGroups(profile),
-    chats: chat ? [chat] : [],
-  });
+  const currentGroups = useMemo(() => conversationGroups(profile), [profile]);
+  const liveEditorState = useMemo<GroupMenuState>(
+    () => ({ profile, groups: currentGroups, chats: chat ? [chat] : [] }),
+    [profile, currentGroups, chat],
+  );
+  const editorState = useRef<GroupMenuState>(liveEditorState);
   useLayoutEffect(() => {
-    editorState.current = {
-      profile,
-      groups: conversationGroups(profile),
-      chats: chat ? [chat] : [],
-    };
-  });
+    editorState.current = liveEditorState;
+  }, [liveEditorState]);
   const readEditor = useCallback(() => editorState.current, []);
   const openEditor = useCallback((next: GroupEditorSource) => {
     setEditor(next.read ? next : { ...next, read: readEditor });
   }, [readEditor]);
   const closeEditor = useCallback(() => setEditor(undefined), []);
+  const liveEditor = useMemo<GroupEditorSource | undefined>(
+    () => (editor ? { ...editor, state: liveEditorState } : undefined),
+    [editor, liveEditorState],
+  );
 
   // Bind once per opening, before loading the picker. A profile refresh must never rebind a visible menu.
   useLayoutEffect(() => {
     if (anchor === lastAnchor.current) return;
     lastAnchor.current = anchor;
-    const action = anchor && available && captureGroupWrite(profile, conversationGroups(profile));
+    const action = anchor && available && captureGroupWrite(profile, currentGroups);
     setSource(action ? { action, anchor, chat } : undefined);
   });
   const current = (s?: GroupEditorSource) => available && s?.chat?.session_id === chat.session_id
@@ -72,7 +73,7 @@ export function useHeaderConversationGroups(profile: AssistantInfo | null, sessi
   });
   return {
     group, available, buttonRef, children, pinned,
-    editor, closeEditor,
+    editor: liveEditor, closeEditor,
     conversations: editor && profile ? profile.conversations.filter(c => groupable(profile, c)) : [],
   };
 }

@@ -227,7 +227,7 @@ export function ConversationGroupEditor(p: ConversationGroupEditorProps) {
 export default function ScopedGroupEditor({ source, conversations, onClose }: {
   source: GroupEditorSource; conversations: readonly Session[]; onClose: () => void;
 }) {
-  const { chat, tag, anchor, read } = source;
+  const { chat, tag, anchor, state: renderState, read, sidebarRoot } = source;
   const [action, setAction] = useState(source.action);
   const [pending, setPending] = useState(false);
 
@@ -241,8 +241,10 @@ export default function ScopedGroupEditor({ source, conversations, onClose }: {
     if (pending) return true;
     if (!groupProfileCurrent(liveProfile)) return false;
     if (chat) {
-      if (!read) return true;
-      const resolved = resolveMenuGroupAction(action, chat, read);
+      // Validate during render against the parent's current render state (never a ref updated in a parent layout effect).
+      const renderRead = renderState ? () => renderState : read;
+      if (!renderRead) return true;
+      const resolved = resolveMenuGroupAction(action, chat, renderRead);
       if ("context" in resolved) return true;
       // Keep the editor open while an unrelated save is in flight; submit-time resolution still checks holds.
       return resolved.hold === "saving";
@@ -253,21 +255,25 @@ export default function ScopedGroupEditor({ source, conversations, onClose }: {
   useLayoutEffect(() => { if (!available) onClose(); }, [available, onClose]);
   const resolveAnchor = useCallback(() => {
     if (anchor.isConnected) return anchor;
+    // Only re-locate sidebar rows/capsules for editors that opened inside a sidebar root;
+    // header-opened editors must never snap to a sidebar row.
+    if (!sidebarRoot?.isConnected) return null;
     if (chat) {
-      for (const el of document.querySelectorAll<HTMLElement>("[data-row-key]")) {
-        if (el.getAttribute("data-row-key") === `j:${chat.session_id}`) return el;
+      const key = `j:${chat.session_id}`;
+      for (const el of sidebarRoot.querySelectorAll<HTMLElement>("[data-row-key]")) {
+        if (el.getAttribute("data-row-key") === key) return el;
       }
       return null;
     }
     if (tag) {
-      for (const el of document.querySelectorAll<HTMLElement>("[data-tag-group]")) {
+      for (const el of sidebarRoot.querySelectorAll<HTMLElement>("[data-tag-group]")) {
         if (el.getAttribute("data-tag-group") === tag) {
           return el.querySelector<HTMLElement>("[data-arrange-group-head]") ?? el;
         }
       }
     }
     return null;
-  }, [anchor, chat, tag]);
+  }, [anchor, sidebarRoot, chat, tag]);
 
   if (!available) return null;
 
