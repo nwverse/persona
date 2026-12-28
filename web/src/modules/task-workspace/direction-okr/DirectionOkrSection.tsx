@@ -1,10 +1,8 @@
-// Direction OKR & Effect Attribution section embedded in Task Workspace › Direction › Overview (#39544).
-// Placed strictly below urgent write conflicts and pending decisions, and above active tasks.
-// - Silently degrades (renders null) if OKR record storage is unavailable (503/404).
-// - Renders a single calm inline bar when no cycle and no active proposal exist.
-// - Supports all four scenarios (A: refactoring/slimming, B: P95 & noise band, C: ratio scope &
-//   definition migration + collaboration, D: independent business/freshness/collection status),
-//   three-state attribution, proactive supervisor guidance proposals, and four-way independent controls.
+// Direction OKR section embedded in Task Workspace › Direction › Overview (#39544).
+// Placed below urgent write conflicts and pending decisions and above active tasks.
+// It leads with lead-authored key-result judgments and shows metrics as current value,
+// baseline, trend, measurement time and freshness, with optional collection controls.
+// Silently degrades to null if OKR record storage is unavailable.
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatDate, t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
