@@ -21,6 +21,8 @@ export interface Outside {
   since: number;
   /** Hangs up, as the bar's End. */
   end: () => void;
+  /** Credential owner that started this call, when known; mismatched calls are ignored instead of republished. */
+  authOwner?: string;
 }
 
 const ACTIONS = ["hangup", "togglemicrophone", "enterpictureinpicture"] as const;
@@ -38,14 +40,21 @@ let pipUnmount: (() => void) | null = null;
 let pipAvatarMode: string | null = null;
 let pipOpening = false;
 let pipGen = 0;
+const callOwners = new WeakMap<VoiceConversation, string>();
 let authBound = false;
 let storageBound = false;
+let authChangeCount = 0;
+
+function hasOutsideState(): boolean {
+  return shown !== null || pipOpening || pipWindow !== null || tick !== null || pipUnmount !== null;
+}
 
 function ensureAuthSubscription(): void {
   if (!authBound) {
     authBound = true;
     onCredentialChange(() => {
-      if (shown !== null || pipOpening || pipWindow !== null || tick !== null || pipUnmount !== null) {
+      authChangeCount++;
+      if (hasOutsideState()) {
         clearOutside();
       }
     });
@@ -72,12 +81,15 @@ function clearOutside(): void {
 }
 
 function activeShown(): Outside | null {
-  if (!shown) return null;
-  if (shownOwner !== credentialOwner()) {
-    clearOutside();
+  const current = shown;
+  const currentOwner = shownOwner;
+  if (!current || !currentOwner) return null;
+  const owner = credentialOwner();
+  if (shown !== current || shownOwner !== owner || currentOwner !== owner) {
+    if (shown === current) clearOutside();
     return null;
   }
-  return shown;
+  return current;
 }
 
 ensureAuthSubscription();
@@ -113,7 +125,21 @@ export function showOutside(o: Outside | null): void {
     clearOutside();
     return;
   }
+  const hadShown = shown !== null;
+  const authBefore = authChangeCount;
   const owner = credentialOwner();
+  const priorCallOwner = callOwners.get(o.call);
+  // Drop stale calls instead of republishing them under the new owner when credentialOwner() just
+  // invalidated an active call synchronously or when this call belongs to a different owner.
+  if (
+    (o.authOwner !== undefined && o.authOwner !== owner) ||
+    (priorCallOwner !== undefined && priorCallOwner !== owner) ||
+    (hadShown && authChangeCount !== authBefore)
+  ) {
+    if (shownOwner !== owner && hasOutsideState()) clearOutside();
+    return;
+  }
+  callOwners.set(o.call, owner);
   const changed = o.call !== shown?.call || shownOwner !== owner;
   shown = o;
   shownOwner = owner;

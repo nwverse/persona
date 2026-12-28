@@ -321,6 +321,84 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
     expect(ms.metadata).toBeNull();
   });
 
+  it("does not republish a stale call when showOutside() runs after a silent cross-tab credential switch before storage arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      const ownerA = credentialOwner();
+      const callA = makeFakeCall(ownerA, "Secret A Call");
+      showOutside({ call: callA.call as never, label: callA.label, since: Date.now(), end: callA.end });
+      openCallPip();
+      const winA = pendingWindows.shift()!;
+      winA.resolve(winA.win);
+      await flushMicrotasks();
+      expect(pip.liveMounts).toBe(1);
+      expect(lead.text).toMatch(/^● /);
+      expect(ms.metadata?.init?.title).toBe("Secret A Call");
+      expect(desktopLive?.call?.name).toBe("Secret A Call");
+
+      // Another tab switches credentials in localStorage BEFORE the storage event arrives in this tab.
+      localStorage.setItem("persona.token", "owner-b");
+
+      // A voice snapshot reaches showOutside() before the queued storage event: credentialOwner() synchronously
+      // emits the credential change, and showOutside() must keep all surfaces torn down instead of republishing callA.
+      callA.muted = true;
+      showOutside({ call: callA.call as never, label: callA.label, since: Date.now(), end: callA.end });
+
+      expect(winA.win.close).toHaveBeenCalledTimes(1);
+      expect(pip.liveMounts).toBe(0);
+      expect(pip.doubleUnmounts).toBe(0);
+      expect(lead.text).toBe("");
+      expect(ms.metadata).toBeNull();
+      expect(desktopLive?.call).toBeUndefined();
+
+      // Delivering the queued storage event and advancing the clock must keep all surfaces cleared.
+      window.dispatchEvent(new StorageEvent("storage", { key: "persona.token", newValue: "owner-b", storageArea: localStorage }));
+      vi.advanceTimersByTime(5000);
+      expect(lead.text).toBe("");
+      expect(ms.metadata).toBeNull();
+      expect(desktopLive?.call).toBeUndefined();
+
+      // Re-invoking showOutside() later for the retired call (with or without explicit authOwner) stays dropped.
+      showOutside({ call: callA.call as never, label: callA.label, since: Date.now(), end: callA.end });
+      showOutside({ call: callA.call as never, authOwner: ownerA, label: callA.label, since: Date.now(), end: callA.end });
+      expect(lead.text).toBe("");
+      expect(ms.metadata).toBeNull();
+      expect(desktopLive?.call).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores stale showOutside() calls without clobbering a newer credential owner's active call and PiP", async () => {
+    const ownerA = credentialOwner();
+    const callA = makeFakeCall(ownerA, "Owner A Call");
+    showOutside({ call: callA.call as never, authOwner: ownerA, label: callA.label, since: Date.now(), end: callA.end });
+
+    setToken("owner-b");
+    const ownerB = credentialOwner();
+    const callB = makeFakeCall(ownerB, "Owner B Call");
+    showOutside({ call: callB.call as never, authOwner: ownerB, label: callB.label, since: Date.now(), end: callB.end });
+    openCallPip();
+    const winB = pendingWindows.shift()!;
+    winB.resolve(winB.win);
+    await flushMicrotasks();
+    expect(pip.liveMounts).toBe(1);
+
+    // Stale calls from Owner A (both previously seen and newly constructed with stale authOwner) must be ignored
+    // without disrupting Owner B's live outside surfaces or PiP window.
+    const unseenStaleA = makeFakeCall(ownerA, "Late Unseen A Call");
+    showOutside({ call: callA.call as never, label: callA.label, since: Date.now(), end: callA.end });
+    showOutside({ call: callA.call as never, authOwner: ownerA, label: callA.label, since: Date.now(), end: callA.end });
+    showOutside({ call: unseenStaleA.call as never, authOwner: ownerA, label: unseenStaleA.label, since: Date.now(), end: unseenStaleA.end });
+
+    expect(ms.metadata?.init?.title).toBe("Owner B Call");
+    expect(desktopLive?.call?.name).toBe("Owner B Call");
+    expect(lead.text).toMatch(/^● /);
+    expect(winB.win.close).not.toHaveBeenCalled();
+    expect(pip.liveMounts).toBe(1);
+    expect(pip.doubleUnmounts).toBe(0);
+  });
+
   it("maintains PiP mount accounting and credential isolation across 30 seeded interleavings", async () => {
     const tokens = ["mbt-a", "mbt-b", "mbt-c"] as const;
     const coverage = {
@@ -334,6 +412,8 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
       switchCrossTab: 0,
       staleExternalAction: 0,
       validExternalAction: 0,
+      silentSwitchRepublish: 0,
+      lateStaleShow: 0,
     };
 
     type Action =
@@ -345,7 +425,9 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
       | { type: "switch-in-tab"; token: string }
       | { type: "switch-cross-tab"; token: string }
       | { type: "valid-action" }
-      | { type: "stale-action"; nextToken: string };
+      | { type: "stale-action"; nextToken: string }
+      | { type: "silent-switch-republish"; nextToken: string; withOwner: boolean }
+      | { type: "late-stale-show"; callIndex: number; withOwner: boolean };
 
     interface ModelState {
       token: string;
@@ -362,7 +444,9 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
       doubleUnmounts: number;
       leadEmpty: boolean;
       mediaCleared: boolean;
+      mediaTitle: string | null;
       desktopCleared: boolean;
+      desktopName: string | null;
       staleCallMutation: boolean;
       mountedStalePip: boolean;
     }
@@ -402,9 +486,14 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
           list.push({ type: "clear-call" });
           list.push({ type: "valid-action" });
           list.push({ type: "stale-action", nextToken: rng.pick(others) });
+          list.push({ type: "silent-switch-republish", nextToken: rng.pick(others), withOwner: rng.bool() });
           if (!s.openWin && !s.pipOpening) {
             list.push({ type: "open-pip" }, { type: "open-pip" }, { type: "open-pip" });
           }
+        }
+        const staleIndices = s.allCalls.map((c, i) => (c.owner !== s.owner ? i : -1)).filter((i) => i >= 0);
+        if (staleIndices.length > 0) {
+          list.push({ type: "late-stale-show", callIndex: rng.pick(staleIndices), withOwner: rng.bool() });
         }
         if (pendingWindows.length > 0) {
           list.push(
@@ -508,6 +597,39 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
           next.activeCall = null;
           next.openWin = null;
           next.pipOpening = false;
+        } else if (action.type === "silent-switch-republish") {
+          coverage.silentSwitchRepublish++;
+          const staleCall = next.activeCall!;
+          localStorage.setItem("persona.token", action.nextToken);
+          showOutside({
+            call: staleCall.call as never,
+            ...(action.withOwner ? { authOwner: staleCall.owner } : {}),
+            label: staleCall.label,
+            since: Date.now(),
+            end: staleCall.end,
+          });
+          window.dispatchEvent(
+            new StorageEvent("storage", {
+              key: "persona.token",
+              newValue: action.nextToken,
+              storageArea: localStorage,
+            }),
+          );
+          next.token = action.nextToken;
+          next.owner = credentialOwner();
+          next.activeCall = null;
+          next.openWin = null;
+          next.pipOpening = false;
+        } else if (action.type === "late-stale-show") {
+          coverage.lateStaleShow++;
+          const staleCall = next.allCalls[action.callIndex]!;
+          showOutside({
+            call: staleCall.call as never,
+            ...(action.withOwner ? { authOwner: staleCall.owner } : {}),
+            label: staleCall.label,
+            since: Date.now(),
+            end: staleCall.end,
+          });
         }
 
         const staleCallMutation = next.allCalls.some(
@@ -520,7 +642,9 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
           doubleUnmounts: pip.doubleUnmounts,
           leadEmpty: lead.text === "",
           mediaCleared: ms.metadata === null,
+          mediaTitle: ms.metadata?.init?.title ?? null,
           desktopCleared: desktopLive?.call === undefined,
+          desktopName: desktopLive?.call?.name ?? null,
           staleCallMutation,
           mountedStalePip,
         };
@@ -545,6 +669,13 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
           if (!observed.leadEmpty) errors.push("tab title lead not cleared");
           if (!observed.mediaCleared) errors.push("MediaSession metadata not cleared");
           if (!observed.desktopCleared) errors.push("desktop live call not cleared");
+        } else {
+          if (observed.mediaTitle !== stateAfter.activeCall.label) {
+            errors.push(`mediaTitle=${String(observed.mediaTitle)} expected=${stateAfter.activeCall.label}`);
+          }
+          if (observed.desktopName !== stateAfter.activeCall.label) {
+            errors.push(`desktopName=${String(observed.desktopName)} expected=${stateAfter.activeCall.label}`);
+          }
         }
         return errors;
       },
@@ -576,5 +707,7 @@ describe("voice/outside PiP lifecycle and credential fencing", () => {
     expect(coverage.switchCrossTab).toBeGreaterThan(0);
     expect(coverage.staleExternalAction).toBeGreaterThan(0);
     expect(coverage.validExternalAction).toBeGreaterThan(0);
+    expect(coverage.silentSwitchRepublish).toBeGreaterThan(0);
+    expect(coverage.lateStaleShow).toBeGreaterThan(0);
   });
 });
