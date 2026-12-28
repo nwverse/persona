@@ -213,8 +213,20 @@ export class MutationStore {
   private notifyChanged(): void {
     if (this.scopeRetired) return;
     Array.from(this.journal.changeObservers).forEach((receive: () => void): void => {
-      try { receive(); } catch (err) { console.warn('mutation:change_observer_failed', (err as Error)?.message || ''); }
+      try { receive(); }
+      catch (err) { console.warn('mutation:change_observer_failed', err instanceof Error ? err.message : 'error'); }
     });
+  }
+  // A manager-scoped operation with no other query parameters. Go ClientOpTarget
+  // stores the path and the encoded query separately, including the original manager.
+  ownsReceipt(id: string, path: string, receipt: Record<string, Object>): boolean {
+    const target = Wire.object(receipt, 'target');
+    const encodedManager = encodeURIComponent(this.scopeManager)
+      .replace(/%20/g, '+')
+      .replace(/[!'()*]/g, (ch: string): string => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+    const query = this.scopeManager ? 'manager=' + encodedManager : '';
+    return !this.scopeRetired && !!id && Wire.text(receipt, 'id') === id.toLowerCase() && Wire.text(target, 'path') === path &&
+      Wire.text(target, 'query') === query;
   }
   // A listener owns one admitted attempt, even when two windows share its journal.
   // Reusing an ID after a definite failure must never move the subscription to the retry.
@@ -239,7 +251,8 @@ export class MutationStore {
     if (!listeners) return;
     this.journal.terminalObservers.delete(record);
     Array.from(listeners).forEach((receive: (row: MutationRecord) => void): void => {
-      try { receive(record); } catch (err) { console.warn('mutation:terminal_observer_failed', (err as Error)?.message || ''); }
+      try { receive(record); }
+      catch (err) { console.warn('mutation:observer_failed', err instanceof Error ? err.message : 'error'); }
     });
   }
   async begin(path: string, method: string, payload: string, id: string = '', manager: string = ''): Promise<MutationRecord> {
@@ -318,7 +331,7 @@ export class MutationStore {
   /** Record the local review without erasing its request, its saved form, or any terminal history. */
   async acknowledgeRemovedRename(record:MutationRecord, viewScope:string, oldFormKey:string, snapshot:string, currentFormKey:string,
     admit:()=>boolean):Promise<boolean> {
-    const updated = await this.transaction(async ():Promise<boolean>=>{
+    const acknowledged = await this.transaction(async ():Promise<boolean>=>{
       const prefix='view:'+viewScope+':worktree-request:';
       const allowed=():boolean=>this.record(record.id)===record && record.state==='unknown' && record.method==='POST' &&
         record.path.endsWith('/worktree/rename') && record.confirmedPending===false && record.requiresReceipt===false &&
@@ -348,11 +361,11 @@ export class MutationStore {
       await writeLocal.updateRecords(key,writeLocal.revision(key),values,[],allowed,expected,unique);
       record.state='checked';this.records=ordered;return true;
     });
-    if (updated) {
+    if (acknowledged) {
       this.notifyChanged();
       this.notifyTerminal(record);
     }
-    return updated;
+    return acknowledged;
   }
   async acknowledge(id: string, admit?: () => boolean): Promise<void> {
     const record = this.record(id);

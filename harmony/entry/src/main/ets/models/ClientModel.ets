@@ -2985,6 +2985,7 @@ export class ClientModel {
   }
   updateDraft(text: string): void { this.messaging.updateDraft(text); }
   async persistDraft(): Promise<void> { return this.messaging.persistDraft(); }
+  queueDraftStore(): ChatDraftStore { return new ChatDraftStore(this.local); }
   async restoreLocalDelivery(): Promise<void> { return this.messaging.restoreLocalDelivery(); }
   private restoreOutbox(generation: number, scope: string): Promise<void> {
     return this.messaging.restoreOutbox(generation, scope);
@@ -5324,7 +5325,7 @@ export class ClientModel {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (!row.id) continue;
-      const data = row.data();
+      const data = row.readData();
       const body = Wire.text(data, 'content') || Wire.text(data, 'summary') || Wire.text(data, 'body') || row.detail || '';
       items.push({
         itemId: row.id,
@@ -5339,12 +5340,13 @@ export class ClientModel {
   }
 
   async searchLocalArchive(query: string, scopeKind: 'chats' | 'agents' | 'all' = 'all'): Promise<ArchiveSearchHit[]> {
+    const generation = this.connectionGeneration(), modelScope = this.scope();
+    if (!this.archiveStore.isOpen() && typeof this.archiveStore.ensureOpen === 'function' && (!(await this.archiveStore.ensureOpen()) || !this.owns(generation, modelScope))) return [];
     const scope = this.archiveScope();
     if (!scope || !this.archiveStore.isOpen() || !this.archiveStore.isScopeCurrent(scope)) return [];
-    const kinds: ArchiveSearchKind[] = scopeKind === 'agents'
-      ? ['conversation', 'message']
-      : ['conversation', 'message', 'knowledge'];
+    const kinds: ArchiveSearchKind[] = scopeKind === 'agents' ? ['conversation', 'message'] : ['conversation', 'message', 'knowledge'];
     const hits = await this.archiveStore.search(scope, query, { kinds, limit: 30 });
+    if (!this.owns(generation, modelScope)) return [];
     if (scopeKind === 'all') return hits;
     return hits.filter((hit: ArchiveSearchHit): boolean => {
       if (hit.kind === 'knowledge') return scopeKind === 'chats';
