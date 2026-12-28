@@ -106,8 +106,6 @@ struct PhoneTabFace: View {
                         }
                     } else if card.needs && card.count > 0 {
                         TabBarCount(count: card.count).tabBarBadgeSpot()
-                    } else if card.id == "more" && bar.waiting {
-                        ThemedIcon(Theme.Icon.needsYou).font(Theme.Font.label).foregroundStyle(Theme.accent).tabBarBadgeSpot()
                     }
                 }
             Text(card.title).font(selected ? Theme.Font.labelStrong : Theme.Font.label)
