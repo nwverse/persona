@@ -53,6 +53,16 @@ export class LocalStore {
     if (!/^[a-zA-Z0-9_-]+\.db$/.test(name) || name.length > 96) throw new Error('invalid_store_name');
     this.name = name;
   }
+  // All handles on this database share the same in-memory epoch table.
+  storageOwner(): Object {
+    let epochs = LocalStore.epochs.get(this.name);
+    if (!epochs) { epochs = new Map<string, number>(); LocalStore.epochs.set(this.name, epochs); }
+    return epochs;
+  }
+  // Unlike the purge epochs, this identity expires when the last handle closes.
+  storageSession(requireOpenHandle: boolean = false): Object | undefined {
+    return requireOpenHandle && !this.store ? undefined : LocalStore.openStores.get(this.name);
+  }
   private pendingWrites(): Promise<void> { return LocalStore.writes.get(this.name) || Promise.resolve(); }
   private queue(action: () => Promise<void>): Promise<void> {
     const write = this.pendingWrites().then(action); LocalStore.writes.set(this.name, write.catch(() => {})); return write;
