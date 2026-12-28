@@ -297,11 +297,12 @@ public nonisolated extension U7 {
             pruneFencedCards()
         }
 
-        private func finalizeProvisionalFeedClearFence(_ cards: [U7.FeedCard]) {
+        private func finalizeProvisionalFeedClearFence(_ cards: [U7.FeedCard], liveCardIDs: Set<String>) {
             guard clearFenceProvisional, let fence = feedClearFence, fence.clearEpoch > 0 else { return }
             var minEpoch: Int64?
             var maxEpoch: Int64?
             for card in cards where U7.cardSurvivesClearFence(card, fence) {
+                guard !liveCardIDs.contains(card.id), !liveObservedCardIDs.contains(card.id) else { continue }
                 let epoch = U7.positive(card.causalEpoch) ?? 0
                 if epoch < fence.clearEpoch { continue }
                 if let current = minEpoch {
@@ -365,11 +366,11 @@ public nonisolated extension U7 {
             _ cards: [FeedCard], liveCardIDs: Set<String> = [], confirmedLoadedIDs: Set<String> = []
         ) -> Bool {
             let causalCards = cards.filter(\.hasCausalFields)
-            finalizeProvisionalFeedClearFence(causalCards)
-            let survivingCards = causalCards.filter { U7.cardSurvivesClearFence($0, feedClearFence) }
             if !confirmedLoadedIDs.isEmpty {
                 liveObservedCardIDs.subtract(confirmedLoadedIDs)
             }
+            finalizeProvisionalFeedClearFence(causalCards, liveCardIDs: liveCardIDs)
+            let survivingCards = causalCards.filter { U7.cardSurvivesClearFence($0, feedClearFence) }
             for card in survivingCards {
                 noteObservedEpoch(card)
                 recordFeedCausalHighWater(card)
