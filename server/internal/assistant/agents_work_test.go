@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -25,28 +26,25 @@ import (
 // the hub's tests' (hub/agents_link_test.go).
 
 func TestTriageRules(t *testing.T) {
-	ask := proto.Session{Status: proto.StatusDone, PendingInteractions: 1}
-	if _, _, skip := triageRules(ask, time.UTC, ""); !skip {
-		t.Fatal("a session asking on its own card is not triaged")
-	}
-	w, by, _ := triageRules(proto.Session{Status: proto.StatusDone, TurnError: "API Error: 503 upstream"}, time.UTC, "")
-	if w == nil || w.On != proto.WaitTransient || by != "rule" {
-		t.Fatalf("transient: %+v %s", w, by)
-	}
-	w, _, _ = triageRules(proto.Session{Status: proto.StatusDone, TurnError: "OAuth token has expired"}, time.UTC, "")
-	if w == nil || w.On != proto.WaitUser || len(w.Questions) != 1 {
-		t.Fatalf("sign-in: %+v", w)
-	}
-	w, _, _ = triageRules(proto.Session{Status: proto.StatusDone, Background: []proto.BackgroundTask{{}}}, time.UTC, "")
-	if w == nil || w.On != proto.WaitExternal || w.Wait != "" {
-		t.Fatalf("background: %+v", w)
-	}
-	w, _, _ = triageRules(proto.Session{Status: proto.StatusDone, Loop: &proto.LoopInfo{Kind: "wakeup"}}, time.UTC, "")
-	if w == nil || w.On != proto.WaitExternal {
-		t.Fatalf("loop: %+v", w)
-	}
-	if w, _, skip := triageRules(proto.Session{Status: proto.StatusDone, LastText: "改好了"}, time.UTC, ""); w != nil || skip {
-		t.Fatalf("plain answer goes to the model: %+v", w)
+	for _, tc := range []struct {
+		name string
+		row  proto.Session
+		on   string
+		skip bool
+	}{
+		{"own card", proto.Session{PendingInteractions: 1}, "", true},
+		{"transient", proto.Session{TurnError: "API Error: 503 upstream"}, proto.WaitTransient, false},
+		{"sign-in", proto.Session{TurnError: "OAuth token has expired"}, proto.WaitUser, false},
+		{"background", proto.Session{Background: []proto.BackgroundTask{{}}}, proto.WaitExternal, false},
+		{"loop", proto.Session{Loop: &proto.LoopInfo{Kind: "wakeup"}}, proto.WaitExternal, false},
+		{"plain answer goes to the model", proto.Session{LastText: "改好了"}, "", false},
+	} {
+		tc.row.Status = proto.StatusDone
+		w, by, skip := triageRules(tc.row, time.UTC, "")
+		if skip != tc.skip || (w == nil) != (tc.on == "") || w != nil && (w.On != tc.on || by != "rule" ||
+			tc.name == "sign-in" && len(w.Questions) != 1 || tc.name == "background" && w.Wait != "") {
+			t.Errorf("%s: work=%+v by=%q skip=%v", tc.name, w, by, skip)
+		}
 	}
 }
 
@@ -79,30 +77,22 @@ func TestTriageRulesCodexTurnError(t *testing.T) {
 	}
 }
 
-// A Codex turn the model service cut off gets "Continue" like Claude Code's, though its answer is no error (#2185).
-func TestCodexTurnErrorIsContinued(t *testing.T) {
-	s, f := workService(t)
-	f.setSessions("box", codexFailedTurn("s1", "unexpected status 503 Service Unavailable", proto.TurnErrorTransient))
-	triage(t, s, "s1")
-	e := entryOf(t, s, "s1")
-	if e.WakeAt == nil || e.Work.On != proto.WaitTransient || e.Work.By != "rule" {
-		t.Fatalf("entry %+v", e)
-	}
-	s.workTick(context.Background(), time.Now().Add(31*time.Second))
-	if got := f.sentToAgents(); len(got) != 1 || got[0] != "s1: "+autoContinueTextForTest(continueText) {
-		t.Fatalf("sent %v", got)
-	}
-}
-
-// A 503 gets "Continue" after the backoff, once; three runs of it and the user is asked.
-// Claude Code's own words for a network blip (no "connection" / "timeout" in them) are retried, not a card (#4644).
-func TestUnreachableAPIIsContinued(t *testing.T) {
-	s, f := workService(t)
-	f.setSessions("box", apiErrorTurn("s1", "API Error: Can't reach the API server — check your internet or DNS (EAI_AGAIN)"))
-	triage(t, s, "s1")
-	e := entryOf(t, s, "s1")
-	if e.WakeAt == nil || e.Work.On != proto.WaitTransient || len(e.Work.Questions) != 0 || len(f.sentToAgents()) != 0 {
-		t.Fatalf("entry %+v, sent %v", e, f.sentToAgents())
+// Retry both a structured error with a plain-text reply and a DNS error without the words "connection" or "timeout".
+func TestTransientErrorsScheduleContinue(t *testing.T) {
+	for _, c := range []proto.Session{
+		codexFailedTurn("s1", "unexpected status 503 Service Unavailable", proto.TurnErrorTransient),
+		apiErrorTurn("s1", "API Error: Can't reach the API server — check your internet or DNS (EAI_AGAIN)"),
+	} {
+		s, f := workService(t)
+		f.setSessions("box", c)
+		triage(t, s, c.SessionID)
+		if e := entryOf(t, s, c.SessionID); e.WakeAt == nil || e.Work.On != proto.WaitTransient || e.Work.By != "rule" || len(e.Work.Questions) != 0 || len(f.sentToAgents()) != 0 {
+			t.Fatalf("entry %+v, sent %v", e, f.sentToAgents())
+		}
+		s.workTick(t.Context(), *entryOf(t, s, c.SessionID).WakeAt)
+		if got := f.sentToAgents(); len(got) != 1 || got[0] != "s1: "+autoContinueTextForTest(continueText) {
+			t.Fatalf("sent %v", got)
+		}
 	}
 }
 
@@ -232,39 +222,6 @@ func TestRiskyNextStepIsNotCarded(t *testing.T) {
 	}
 }
 
-// The agent asks for the push itself and the user says "do it once it's ready": that approval is recorded, and the
-// next turn still waiting on the same step is woken without another card.
-func TestApprovedRiskyWaitIsWokenWithoutCard(t *testing.T) {
-	s, f := workService(t)
-	f.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	card := ruleWorkCard(t, s, "s1", proto.WorkState{Line: "等 CI", Wait: "CI 通过", Then: "push 到 beta", Every: 5,
-		Questions: []proto.Question{choice("CI 过了要推到 beta 吗？", "等好了就去做", "先别做")}})
-	answerCard(t, s, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
-	s.work.mu.Lock()
-	_, approved := s.work.approved[[2]string{"box", "s1"}]
-	s.work.mu.Unlock()
-	if !approved {
-		t.Fatal("the answer did not record the approval")
-	}
-	s.workStarted(context.Background(), "box", "s1", time.Now())
-
-	f.triage = `{"phase":"blocked","on":"external","line":"CI 还在跑","wait":{"what":"CI 通过","then":"push 到 beta","check_minutes":5,"risky":true,"approved":true}}`
-	next := stopped("s1", "CI 还在跑，过了我就推到 beta")
-	next.UpdatedAt = turnEnd.Add(10 * time.Minute)
-	f.setSessions("box", next)
-	triage(t, s, "s1")
-	e := entryOf(t, s, "s1")
-	if len(s.workCards()) != 0 || e.InteractionID != "" || e.WakeAt == nil || e.Work.On != proto.WaitExternal {
-		t.Fatalf("an approved risky wait was carded: %+v, cards %d", e, len(s.workCards()))
-	}
-	before := len(f.sentToAgents())
-	s.workTick(context.Background(), time.Now().Add(6*time.Minute))
-	got := f.sentToAgents()
-	if len(got) != before+1 || !strings.Contains(got[len(got)-1], "用户已经同意") {
-		t.Fatalf("wake %v", got[before:])
-	}
-}
-
 // The decision a turn ends on becomes a card; the answer goes back to the agent. Going on without it withdraws it; a
 // muted session gets none.
 func TestDecisionCard(t *testing.T) {
@@ -358,35 +315,27 @@ func TestAgentWaitWakesWhenTheOtherStops(t *testing.T) {
 func TestTriageWorkSanitizes(t *testing.T) {
 	others := map[string]proto.WorkAgent{"abcd1234": {MachineID: "box", SessionID: "abcd1234-x"}}
 	now := time.Now()
-	if w := triageWork(triageOut{Phase: "maybe"}, others, now, ""); w.Phase != "" {
-		t.Fatalf("made-up phase: %+v", w)
-	}
-	if w := triageWork(triageOut{Phase: "blocked", On: "whoever", Line: "x"}, others, now, ""); w.On != proto.WaitUser {
-		t.Fatalf("unknown on: %+v", w)
-	}
-	var out triageOut
-	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"agent","wait":{"what":"它","agent":"abcd1234"}}`), &out)
-	if w := triageWork(out, others, now, ""); w.On != proto.WaitAgent || w.Agent == nil {
-		t.Fatalf("known agent: %+v", w)
-	}
-	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"agent","wait":{"what":"它","agent":"zzz"}}`), &out)
-	if w := triageWork(out, others, now, ""); w.On != proto.WaitExternal || w.Agent != nil {
-		t.Fatalf("unknown agent: %+v", w)
-	}
-	out = triageOut{}
-	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"user","line":"点链接","link":{"url":"javascript:alert(1)"}}`), &out)
-	if w := triageWork(out, others, now, ""); w.Link != nil {
-		t.Fatalf("bad link kept: %+v", w.Link)
-	}
-	out = triageOut{}
-	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"user","line":"点链接","link":{"url":"https://example.com/device","minutes":10}}`), &out)
-	if w := triageWork(out, others, now, ""); w.Link == nil || w.Link.ExpiresAt.IsZero() || w.Link.ExpiresAt.Sub(now) < 9*time.Minute {
-		t.Fatalf("link: %+v", w.Link)
-	}
-	out = triageOut{}
-	_ = json.Unmarshal([]byte(`{"phase":"blocked","on":"user","line":"选一个","questions":[{"question":"用 A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`), &out)
-	if w := triageWork(out, others, now, ""); len(w.Questions) != 0 {
-		t.Fatalf("the model's questions were kept: %+v", w.Questions) // a reply's prose is never a card (workByModel)
+	for _, tc := range []struct {
+		name, input string
+		ok          func(*proto.WorkState) bool
+	}{
+		{"made-up phase", `{"phase":"maybe"}`, func(w *proto.WorkState) bool { return w.Phase == "" }},
+		{"unknown on", `{"phase":"blocked","on":"whoever","line":"x"}`, func(w *proto.WorkState) bool { return w.On == proto.WaitUser }},
+		{"known agent", `{"phase":"blocked","on":"agent","wait":{"what":"它","agent":"abcd1234"}}`, func(w *proto.WorkState) bool { return w.On == proto.WaitAgent && w.Agent != nil }},
+		{"unknown agent", `{"phase":"blocked","on":"agent","wait":{"what":"它","agent":"zzz"}}`, func(w *proto.WorkState) bool { return w.On == proto.WaitExternal && w.Agent == nil }},
+		{"bad link", `{"phase":"blocked","on":"user","line":"点链接","link":{"url":"javascript:alert(1)"}}`, func(w *proto.WorkState) bool { return w.Link == nil }},
+		{"expiring link", `{"phase":"blocked","on":"user","line":"点链接","link":{"url":"https://example.com/device","minutes":10}}`, func(w *proto.WorkState) bool {
+			return w.Link != nil && !w.Link.ExpiresAt.IsZero() && w.Link.ExpiresAt.Sub(now) >= 9*time.Minute
+		}},
+		{"no model questions", `{"phase":"blocked","on":"user","line":"选一个","questions":[{"question":"用 A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`, func(w *proto.WorkState) bool { return len(w.Questions) == 0 }},
+	} {
+		var out triageOut
+		if err := json.Unmarshal([]byte(tc.input), &out); err != nil {
+			t.Fatal(err)
+		}
+		if w := triageWork(out, others, now, ""); !tc.ok(w) {
+			t.Errorf("%s: %+v", tc.name, w)
+		}
 	}
 }
 
@@ -446,10 +395,10 @@ func TestTriageOff(t *testing.T) {
 
 func waitForTriage(t *testing.T, s *Service, sid string) {
 	t.Helper()
-	key := [2]string{"box", sid}
 	waitFor(t, "triage of "+sid, func() bool {
 		s.work.mu.Lock()
 		defer s.work.mu.Unlock()
+		key := [2]string{"box", sid}
 		return !s.work.triaging[key] && s.work.entries[key] != nil
 	})
 }
@@ -457,36 +406,68 @@ func waitForTriage(t *testing.T, s *Service, sid string) {
 // Turns that ended while the manager could not hear of them are triaged when it looks.
 func TestBackfillTriagesUnread(t *testing.T) {
 	s, f := workService(t)
-	c := apiErrorTurn("s1", "API Error: 503 upstream")
-	c.UpdatedAt = time.Now().Add(-time.Hour)
-	old := apiErrorTurn("s2", "API Error: 503 upstream")
-	old.UpdatedAt = time.Now().Add(-3 * 24 * time.Hour)
-	seen := apiErrorTurn("s3", "API Error: 503 upstream")
-	seen.UpdatedAt, seen.State = time.Now().Add(-time.Hour), proto.StateIdle
+	ctx, now, c := t.Context(), time.Now(), apiErrorTurn("s1", "API Error: 503 upstream")
+	c.UpdatedAt = now.Add(-time.Hour)
+	old, seen, later := c, c, c
+	old.SessionID, old.UpdatedAt = "s2", now.Add(-72*time.Hour)
+	seen.SessionID, seen.State = "s3", proto.StateIdle
+	later.SessionID, later.UpdatedAt = "s6", now.Add(-time.Minute)
 	f.setSessions("box", c, old, seen)
-	s.workTick(context.Background(), time.Now())
-	waitForTriage(t, s, "s1")
-	for _, sid := range []string{"s2", "s3"} {
-		if _, ok := s.workEntry([2]string{"box", sid}); ok {
-			t.Fatalf("%s was triaged", sid)
-		}
-	}
-	if len(f.sentToAgents()) != 0 {
-		t.Fatal("sent at once")
+	s.workTick(ctx, now)
+	waitForTriage(t, s, c.SessionID)
+	_, oldTriaged := s.workEntry([2]string{"box", old.SessionID})
+	_, seenTriaged := s.workEntry([2]string{"box", seen.SessionID})
+	if oldTriaged || seenTriaged || len(f.sentToAgents()) != 0 {
+		t.Fatalf("old triaged=%v, seen triaged=%v, sent=%v", oldTriaged, seenTriaged, f.sentToAgents())
 	}
 
 	// It connects again: the next tick looks again at once, not a minute later.
-	later := apiErrorTurn("s6", "API Error: 503 upstream")
-	later.UpdatedAt = time.Now().Add(-time.Minute)
 	f.setSessions("box", c, old, seen, later)
-	s.workTick(context.Background(), time.Now().Add(time.Second))
+	s.workTick(ctx, now.Add(time.Second))
 	time.Sleep(200 * time.Millisecond)
-	if _, ok := s.workEntry([2]string{"box", "s6"}); ok {
+	if _, ok := s.workEntry([2]string{"box", later.SessionID}); ok {
 		t.Fatal("looked again before a minute without a reconnect")
 	}
 	s.workReconnected()
-	s.workTick(context.Background(), time.Now().Add(2*time.Second))
-	waitForTriage(t, s, "s6")
+	s.workTick(ctx, now.Add(2*time.Second))
+	waitForTriage(t, s, later.SessionID)
+}
+
+func TestBackfillDoesNotRetryIneligibleIdleTurns(t *testing.T) {
+	for _, name := range []string{"rule_skip", "never_attempted", "cooldown"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeHub()
+				s := New(Options{Hub: f, Logf: testLogf(t)})
+				s.work.switches = &TriageSwitches{Enabled: true}
+				c := stopped("s1", "Fixed the bug")
+				c.UpdatedAt = time.Now().Add(-time.Hour)
+				key, tick := [2]string{"box", c.SessionID}, time.Now().Add(10*time.Minute)
+				if name == "rule_skip" {
+					c.PendingInteractions = 1
+				}
+				if name != "never_attempted" {
+					f.setSessions("box", c)
+					triage(t, s, c.SessionID) // rule skip or failed evaluation with no model configured
+				}
+				before, tried := s.work.tried[key]
+				if tried != (name != "never_attempted") || before.modelFailed != (name == "cooldown") {
+					t.Fatalf("unexpected initial attempt: present=%v, failed=%v", tried, before.modelFailed)
+				}
+				if name == "cooldown" {
+					tick = tick.Add(-time.Nanosecond)
+				}
+				c.Status, c.State, c.PendingInteractions = proto.StatusIdle, proto.StateIdle, 0
+				f.setSessions("box", c)
+				<-time.After(time.Second) // advance only the bubble clock so a new attempt changes its timestamp
+				s.backfillWork(t.Context(), s.newWorkView(t.Context()), tick)
+				synctest.Wait()
+				if got := s.work.tried[key]; got != before {
+					t.Fatal("ineligible idle turn was retried")
+				}
+			})
+		})
+	}
 }
 
 // Off until the user turns it on; turning a part off stops what it had going.
@@ -988,86 +969,81 @@ func TestWakeLooksRightBefore(t *testing.T) {
 // turn still waiting on the same step is woken without another card (#3824). A riskier step, another target, "hold
 // off", and the user's own message all end it.
 func TestApprovedWaitIsNotAskedAgain(t *testing.T) {
-	asked := func(s *Service) proto.Interaction {
-		return ruleWorkCard(t, s, "s1", proto.WorkState{Line: "等 CI", Wait: "CI 通过", Then: "push 到 beta", Every: 5,
-			Questions: []proto.Question{choice("CI 过了要推到 beta 吗？", "推", "先不推")}})
+	ctx := t.Context()
+	setup := func(answer, yes, no string) (*Service, *fakeHub) {
+		s, f := workService(t)
+		f.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
+		card := ruleWorkCard(t, s, "s1", proto.WorkState{Line: "等 CI", Wait: "CI 通过", Then: "push 到 beta", Every: 5,
+			Questions: []proto.Question{choice("CI 过了要推到 beta 吗？", yes, no)}})
+		answerCard(t, s, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answer}})
+		return s, f
 	}
-	s, f := workService(t)
-	f.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	card := asked(s)
-	answerCard(t, s, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
-	s.workStarted(context.Background(), "box", "s1", time.Now()) // the answer set it going
-
-	// It checked, CI still runs; the model makes the push the user's, in its own words.
-	f.triage = `{"phase":"blocked","on":"user","line":"CI 还在跑，过了再推","wait":{"what":"CI 跑完","then":"把分支 push 到 beta","check_minutes":5,"risky":true,"approved":true}}`
+	recorded := func(s *Service) bool {
+		s.work.mu.Lock()
+		defer s.work.mu.Unlock()
+		_, ok := s.work.approved[[2]string{"box", "s1"}]
+		return ok
+	}
 	next := stopped("s1", "CI 还在跑，过了我就推到 beta")
 	next.UpdatedAt = turnEnd.Add(10 * time.Minute)
-	f.setSessions("box", next)
-	triage(t, s, "s1")
-	e := entryOf(t, s, "s1")
-	if len(s.workCards()) != 0 || e.InteractionID != "" || e.WakeAt == nil || e.Work.On != proto.WaitExternal {
-		t.Fatalf("asked again: %+v, cards %d", e, len(s.workCards()))
-	}
-	if !strings.Contains(f.triageAsked[len(f.triageAsked)-1].User, "用户已经同意") {
-		t.Fatal("the triage was not told of the approval")
-	}
-	before := len(f.sentToAgents())
-	s.workTick(context.Background(), time.Now().Add(6*time.Minute))
-	got := f.sentToAgents()
-	if len(got) != before+1 || !strings.Contains(got[len(got)-1], "用户已经同意") {
-		t.Fatalf("wake %v", got[before:])
-	}
-
-	// A riskier step than the one approved is not woken, even when the model calls it the same.
-	s.workStarted(context.Background(), "box", "s1", time.Now())
-	f.triage = `{"phase":"blocked","on":"external","line":"等 CI","wait":{"what":"CI 跑完","then":"push 并部署到线上","check_minutes":5,"approved":true}}`
-	next.UpdatedAt = turnEnd.Add(20 * time.Minute)
-	f.setSessions("box", next)
-	triage(t, s, "s1")
-	if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.InteractionID != "" || len(s.workCards()) != 0 {
-		t.Fatalf("a riskier step rode on the approval: %+v", e)
-	}
-
-	// Same words, another target: the model says it is not the approved step, so nothing is woken.
-	s3, f3 := workService(t)
-	f3.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	card = asked(s3)
-	answerCard(t, s3, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
-	s3.workStarted(context.Background(), "box", "s1", time.Now())
-	f3.triage = `{"phase":"blocked","on":"external","line":"CI 过了 push 到 master","wait":{"what":"CI 通过","then":"push 到 master","check_minutes":5,"risky":true}}`
-	next = stopped("s1", "CI 过了我就 push 到 master")
-	next.UpdatedAt = turnEnd.Add(10 * time.Minute)
-	f3.setSessions("box", next)
-	triage(t, s3, "s1")
-	if e := entryOf(t, s3, "s1"); e.WakeAt != nil || e.InteractionID != "" || len(s3.workCards()) != 0 {
-		t.Fatalf("another target rode on the approval: %+v", e)
+	for _, tc := range []struct{ yes, no, model string }{
+		{"等好了就去做", "先别做", `{"phase":"blocked","on":"external","line":"CI 还在跑","wait":{"what":"CI 通过","then":"push 到 beta","check_minutes":5,"risky":true,"approved":true}}`},
+		{"推", "先不推", `{"phase":"blocked","on":"user","line":"CI 还在跑，过了再推","wait":{"what":"CI 跑完","then":"把分支 push 到 beta","check_minutes":5,"risky":true,"approved":true}}`},
+	} {
+		s, f := setup(answerGo, tc.yes, tc.no)
+		if !recorded(s) {
+			t.Fatal("the answer did not record the approval")
+		}
+		s.workStarted(ctx, "box", "s1", time.Now())
+		setTriageAnswer(f, tc.model)
+		f.setSessions("box", next)
+		triage(t, s, "s1")
+		if e := entryOf(t, s, "s1"); len(s.workCards()) != 0 || e.InteractionID != "" || e.WakeAt == nil || e.Work.On != proto.WaitExternal {
+			t.Fatalf("asked again: %+v, cards %d", e, len(s.workCards()))
+		}
+		if calls := triageCalls(f); len(calls) == 0 || !strings.Contains(calls[len(calls)-1].User, "用户已经同意") {
+			t.Fatal("the triage was not told of the approval")
+		}
+		before := len(f.sentToAgents())
+		s.workTick(ctx, time.Now().Add(6*time.Minute))
+		if got := f.sentToAgents(); len(got) != before+1 || !strings.Contains(got[before], "用户已经同意") {
+			t.Fatalf("wake %v", got)
+		}
+		if tc.yes == "推" {
+			// A riskier step is not woken even when the model calls it the same.
+			s.workStarted(ctx, "box", "s1", time.Now())
+			setTriageAnswer(f, `{"phase":"blocked","on":"external","line":"等 CI","wait":{"what":"CI 跑完","then":"push 并部署到线上","check_minutes":5,"approved":true}}`)
+			later := next
+			later.UpdatedAt = turnEnd.Add(20 * time.Minute)
+			f.setSessions("box", later)
+			triage(t, s, "s1")
+			if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.InteractionID != "" || len(s.workCards()) != 0 {
+				t.Fatalf("a riskier step rode on the approval: %+v", e)
+			}
+		}
 	}
 
-	// "Don't do it yet" instead of "do it once it's ready" records no approval.
-	s4, f4 := workService(t)
-	f4.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	card = asked(s4)
-	answerCard(t, s4, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerHold}})
-	s4.work.mu.Lock()
-	_, approved := s4.work.approved[[2]string{"box", "s1"}]
-	s4.work.mu.Unlock()
-	if approved {
-		t.Fatal("先别做 recorded an approval")
+	for _, tc := range []struct {
+		name, reply, model string
+		delay              time.Duration
+	}{
+		{"other target", "CI 过了我就 push 到 master", `{"phase":"blocked","on":"external","line":"CI 过了 push 到 master","wait":{"what":"CI 通过","then":"push 到 master","check_minutes":5,"risky":true}}`, 0},
+		{"owner message", "CI 还在跑，过了我就推到 beta", `{"phase":"blocked","on":"external","line":"等 CI","wait":{"what":"CI 跑完","then":"push 到 beta","check_minutes":5,"risky":true}}`, 3 * time.Minute},
+	} {
+		s, f := setup(answerGo, "推", "先不推")
+		s.workStarted(ctx, "box", "s1", time.Now().Add(tc.delay))
+		setTriageAnswer(f, tc.model)
+		next := stopped("s1", tc.reply)
+		next.UpdatedAt = turnEnd.Add(10 * time.Minute)
+		f.setSessions("box", next)
+		triage(t, s, "s1")
+		if e := entryOf(t, s, "s1"); e.WakeAt != nil || e.InteractionID != "" || len(s.workCards()) != 0 {
+			t.Fatalf("%s rode on the approval: %+v", tc.name, e)
+		}
 	}
-
-	// The user writes to it themselves: their earlier yes is gone, so the same step is not woken.
-	s2, f2 := workService(t)
-	f2.setSessions("box", stopped("s1", "CI 过了要推到 beta 吗？"))
-	card = asked(s2)
-	answerCard(t, s2, card.ID, proto.Resolution{Answers: map[string]string{card.Questions[0].Question: answerGo}})
-	s2.workStarted(context.Background(), "box", "s1", time.Now().Add(3*time.Minute)) // not the manager's send
-	next = stopped("s1", "CI 还在跑，过了我就推到 beta")
-	next.UpdatedAt = turnEnd.Add(10 * time.Minute)
-	f2.setSessions("box", next)
-	f2.triage = `{"phase":"blocked","on":"external","line":"等 CI","wait":{"what":"CI 跑完","then":"push 到 beta","check_minutes":5,"risky":true}}`
-	triage(t, s2, "s1")
-	if e := entryOf(t, s2, "s1"); e.WakeAt != nil || e.InteractionID != "" {
-		t.Fatalf("approval outlived the user's own message: %+v", e)
+	s, _ := setup(answerHold, "推", "先不推")
+	if recorded(s) {
+		t.Fatal("holding off recorded an approval")
 	}
 }
 

@@ -28,17 +28,19 @@ func setTriageAnswer(f *fakeHub, answer string) {
 	f.triage = answer
 }
 
-// Backfill retries a failed model call even after the user reads the turn. Only a failed read is repeated.
+// Backfill retries failed triage after the turn is read, even across a to-do outage, without rereading its cached transcript.
 func TestTriageRetryReadsTheTurnOnce(t *testing.T) {
-	s, f := workService(t)
-	f.items = []proto.Item{
-		{Seq: 1, ID: "1#0", Kind: proto.KindText, Role: "user", Text: "把登录修好"},
-		{Seq: 2, ID: "2#0", Kind: proto.KindText, Role: "assistant", Text: "修好了，测试都过了"},
-	}
-	f.itemsFail = 1 // the node does not answer the first read
-	c := stopped("s1", "修好了")
+	f, st := newFakeHub(), &restoredTodoCIStore{}
+	c := stopped("s1", "Fixed the bug")
 	c.UpdatedAt = time.Now().Add(-time.Hour)
 	f.setSessions("box", c)
+	f.items = []proto.Item{
+		{Seq: 1, ID: "1#0", Kind: proto.KindText, Role: "user", Text: "Fix the bug"},
+		{Seq: 2, ID: "2#0", Kind: proto.KindText, Role: "assistant", Text: "Fixed the bug and ran the tests"},
+	}
+	f.itemsFail = 1 // the node does not answer the first read
+	s := newServiceOn(t, f, st)
+	s.work.switches = &TriageSwitches{Enabled: true}
 	triage(t, s, "s1") // no model answer: it fails
 	if _, ok := s.workEntry([2]string{"box", "s1"}); ok {
 		t.Fatal("a turn whose model call failed was triaged")
@@ -50,26 +52,47 @@ func TestTriageRetryReadsTheTurnOnce(t *testing.T) {
 	if n := itemReads(f); n != 2 {
 		t.Fatalf("a read that failed is read again: %d reads, want 2", n)
 	}
-	setTriageAnswer(f, `{"phase":"done","line":"登录修好了"}`)
-	c.State = proto.StateIdle
+	setTriageAnswer(f, `{"phase":"done","line":"Fixed the bug"}`)
+	c.Status, c.State = proto.StatusIdle, proto.StateIdle
 	f.setSessions("box", c)
-	s.backfillWork(t.Context(), s.newWorkView(t.Context()), time.Now().Add(workRetryTriage))
+	key := [2]string{"box", c.SessionID}
+	s.todos.mu.Lock()
+	s.todos.loaded = false // force the retry to read the inventory again
+	s.todos.mu.Unlock()
+	st.failTodo.Store(true)
+	s.work.mu.Lock()
+	before := s.work.tried[key]
+	s.work.mu.Unlock()
+	ctx := t.Context()
+	s.backfillWork(ctx, s.newWorkView(ctx), before.at.Add(workRetryTriage))
+	var tried triedTurn
+	waitFor(t, "the retry that could not load to-dos", func() bool {
+		s.work.mu.Lock()
+		defer s.work.mu.Unlock()
+		tried = s.work.tried[key]
+		return tried.at != before.at && !s.work.triaging[key]
+	})
+	if n := len(triageCalls(f)); !tried.modelFailed || n != 2 {
+		t.Fatalf("todo read failure: retry eligible=%v, model calls=%d; want true, 2", tried.modelFailed, n)
+	}
+	st.failTodo.Store(false)
+	s.backfillWork(ctx, s.newWorkView(ctx), tried.at.Add(workRetryTriage))
 	waitForTriage(t, s, c.SessionID)
 	if n := itemReads(f); n != 2 {
 		t.Fatalf("the retry read the turn again: %d reads, want 2", n)
 	}
 	asked := triageCalls(f)
-	if len(asked) != 3 || !strings.Contains(asked[2].User, "修好了，测试都过了") || !strings.Contains(asked[2].User, "把登录修好") {
+	if len(asked) != 3 || !strings.Contains(asked[2].User, "Fixed the bug and ran the tests") || !strings.Contains(asked[2].User, "Fix the bug") {
 		t.Fatalf("the retry did not judge the turn read before: %+v", asked)
 	}
 	if e := entryOf(t, s, "s1"); e.Work.Phase != proto.WorkDone {
 		t.Fatalf("work %+v", e.Work)
 	}
 	s.work.mu.Lock()
-	kept := s.work.tried[[2]string{"box", "s1"}].read
+	finished := s.work.tried[key]
 	s.work.mu.Unlock()
-	if kept != nil {
-		t.Fatal("a triaged turn is not tried again: its read is not kept")
+	if finished.read != nil || finished.modelFailed {
+		t.Fatal("a triaged turn must clear the cached transcript and retry marker")
 	}
 
 	next := stopped("s1", "又改了一处")

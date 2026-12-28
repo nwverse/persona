@@ -201,6 +201,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	if s.meetingHooks().TurnNow(machine, c.SessionID) {
 		return // a meeting's batch started it: a side exchange, no work state (meeting_turns.go)
 	}
+	var revisitSettle, wasModelFailed, modelFailed bool
 	k := [2]string{machine, c.SessionID}
 	s.work.mu.Lock()
 	s.work.init()
@@ -210,7 +211,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		s.work.entries, s.work.triaging, s.work.generation, retiredRetry, func() {
 			tried := triedTurn{turn: c.UpdatedAt, at: time.Now()}
 			if was, ok := s.work.tried[k]; ok && sameTurn(c, was.turn) {
-				tried.read = was.read
+				tried.read, wasModelFailed = was.read, was.modelFailed
 			}
 			s.work.tried[k] = tried
 		})
@@ -221,7 +222,6 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 		}
 		return
 	}
-	var revisitSettle, modelFailed bool
 	defer func() {
 		s.work.mu.Lock()
 		delete(s.work.triaging, k)
@@ -295,6 +295,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	}
 	personWait := false // its closeout says it stopped on a person, background work or not
 	if err := s.ensureTodosLoaded(ctx); err != nil {
+		modelFailed = wasModelFailed
 		return
 	}
 	task, _ := s.openTodoOfAgent(machine, c.SessionID)
@@ -341,12 +342,10 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	if err != nil {
 		s.logf("triage %s/%s: cannot read todos: %v", machine, short(c.SessionID), err)
 		s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": "todo state unavailable"})
-		return // leave the turn retryable when its task state is unknown
+		modelFailed = wasModelFailed
+		return
 	}
-	var tryBackup bool
-	if !closed && !runtimeWork {
-		tryBackup = s.actOn(ctx, v, machine, c, &e)
-	}
+	tryBackup := !closed && !runtimeWork && s.actOn(ctx, v, machine, c, &e)
 	if runtimeWork {
 		s.workWould(k, "")
 	}
@@ -376,7 +375,8 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			if err != nil {
 				s.logf("triage %s/%s: cannot read todos: %v", machine, short(c.SessionID), err)
 				s.workEvent(machine, c.SessionID, "failed", map[string]any{"error": "todo state unavailable"})
-				return // do not mark this turn triaged; backfill retries after backoff
+				modelFailed = wasModelFailed
+				return
 			}
 			if closed {
 				agentdelivery.CancelCIWatch(&e)
