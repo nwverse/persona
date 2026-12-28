@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startops"

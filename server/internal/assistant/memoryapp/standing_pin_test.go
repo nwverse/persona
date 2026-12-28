@@ -30,7 +30,7 @@ func runStandingTurn(version *Version, batch []Entry, limit int) (string, []prot
 	for _, e := range standingOnly {
 		assistantEntries = append(assistantEntries, e.Assistant("English"))
 	}
-	section, kept := StandingWithActiveRecall(assistantEntries, "English", limit, false)
+	section, kept := Standing(assistantEntries, "English", limit)
 	version.Remember(selectedBatch, kept)
 	return section, kept
 }
@@ -89,8 +89,8 @@ func TestStandingPinsStayLockedUnderBudgetTrimWhenUnchanged(t *testing.T) {
 	small := standingEntry(t, "rule-small", "Short standing rule", true)
 
 	// Tight budget fits only the short standing rule (not large + small).
-	secSmallOnly, _ := StandingWithActiveRecall([]proto.AssistantEntry{small.Assistant("English")}, "English", 4096, false)
-	secBoth, _ := StandingWithActiveRecall([]proto.AssistantEntry{large.Assistant("English"), small.Assistant("English")}, "English", 4096, false)
+	secSmallOnly, _ := Standing([]proto.AssistantEntry{small.Assistant("English")}, "English", 4096)
+	secBoth, _ := Standing([]proto.AssistantEntry{large.Assistant("English"), small.Assistant("English")}, "English", 4096)
 	tightBudget := len(secSmallOnly) + 20
 	if tightBudget >= len(secBoth) {
 		t.Fatalf("expected tightBudget (%d) < len(secBoth) (%d)", tightBudget, len(secBoth))
@@ -114,12 +114,13 @@ func TestStandingPinsStayLockedUnderBudgetTrimWhenUnchanged(t *testing.T) {
 }
 
 func TestStandingScopeKeyIsolatesVisibilityScopes(t *testing.T) {
-	mainScene := NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneOwnerMain)
-	leaderWorkA := NewScene("work", "work", []string{"alpha", "beta"}, "").WithCallerScene(wire.MemoryCallerSceneOwnerLeader)
-	leaderWorkB := NewScene("work", "work", []string{"beta", "alpha"}, "").WithCallerScene(wire.MemoryCallerSceneOwnerLeader)
-	ordinarySpace := NewScene("work", "work", nil, "").WithCallerScene(wire.MemoryCallerSceneWorkSpace)
-	feishuTopic := NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneWorkSpace)
-	outward := NewScene("", "", nil, "").WithCallerScene(wire.MemoryCallerSceneOutward)
+	mainScene := NewScene("", "", nil, "")
+	leaderWorkA := NewScene("work", "work", []string{"alpha", "beta"}, "")
+	leaderWorkB := NewScene("work", "work", []string{"beta", "alpha"}, "")
+	ordinarySpace := NewScene("work", "work", nil, "")
+	feishuTopic := NewScene("", "", nil, "")
+	outward := NewScene("", "", nil, "").WithMemoryVisibility(true, false)
+	background := NewScene("", "", nil, "").WithMemoryVisibility(false, true)
 
 	kMain := mainScene.StandingScopeKey("main", "English", true, true)
 	kLeaderA := leaderWorkA.StandingScopeKey("leader", "English", true, true)
@@ -147,5 +148,11 @@ func TestStandingScopeKeyIsolatesVisibilityScopes(t *testing.T) {
 	}
 	if got := mainScene.StandingScopeKey("main", "English", false, true); got != "" {
 		t.Fatalf("unknown space must stay isolated (empty scope key), got %q", got)
+	}
+	if got := background.StandingScopeKey("background", "English", true, true); got != "" {
+		t.Fatalf("background scene must stay isolated (empty scope key), got %q", got)
+	}
+	if got := mainScene.StandingScopeKey("worker", "English", true, true); got != "" {
+		t.Fatalf("worker scene must stay isolated (empty scope key), got %q", got)
 	}
 }

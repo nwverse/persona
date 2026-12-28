@@ -53,7 +53,7 @@ func (d firstTurnDevices) CallNode(ctx context.Context, machine, method string, 
 }
 
 func (firstTurnDevices) NodeAnnounced(_, capability string) bool {
-	return capability == nodeproto.TrackSpaces || capability == nodeproto.StartSessionID || capability == nodeproto.VisitorIsolation
+	return capability == nodeproto.TrackSpaces || capability == nodeproto.StartSessionID
 }
 
 type fakeMemoryExt struct {

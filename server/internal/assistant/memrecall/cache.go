@@ -17,9 +17,9 @@ type BatchCache[T any] struct {
 	now          func() time.Time
 	guardCommits bool
 
-	mu             sync.Mutex
-	at             time.Time
-	goodAt         time.Time
+	mu     sync.Mutex
+	at     time.Time
+	goodAt time.Time
 	// staleSince is the first failed read after the last good batch. It is deliberately
 	// separate from goodAt: a batch may have stayed healthy for longer than CacheStaleMax
 	// before its first generation-switch or refresh failure.

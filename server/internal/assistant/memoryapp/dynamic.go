@@ -162,7 +162,23 @@ func nonOwnerTurnText(query string) bool {
 	if isSupervisionSystemText(query) {
 		return true
 	}
-	return prompts.AutomatedDeliverySource(query) != nil || prompts.IsSideConversation(query)
+	return isAutomatedDeliveryText(query) || prompts.IsSideConversation(query)
+}
+
+// isAutomatedDeliveryText covers the hub's older notice envelopes that predate
+// structured message provenance. It reads only fixed system prefixes, never the
+// owner's words.
+func isAutomatedDeliveryText(query string) bool {
+	head := strings.TrimSpace(query)
+	switch {
+	case strings.HasPrefix(head, "<persona-untrusted-inbox-event>"),
+		strings.HasPrefix(head, "[Persona wait_until — automated hub notification"),
+		strings.HasPrefix(head, "[Persona PR Event — automated hub notification"),
+		strings.HasPrefix(head, "[Node recovery]"):
+		return true
+	default:
+		return false
+	}
 }
 
 func isSupervisionSystemText(query string) bool {

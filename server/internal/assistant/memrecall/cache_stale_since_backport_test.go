@@ -90,7 +90,8 @@ func TestBatchCacheStaleSinceSurvivesHealthyAgeAndClearsAfterOutage(t *testing.T
 	}
 
 	// A healthy read with one revoked rule replaces the old list immediately.
-	now = now.Add(CacheRetryBase + time.Second)
+	// Advance past the largest failure backoff so the recovery read is due.
+	now = now.Add(CacheFresh + time.Second)
 	batch = []string{"standing:rule-keep"}
 	failed = false
 	before = reads.Load()

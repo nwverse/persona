@@ -294,7 +294,7 @@ func TestStartsOutwardPendingAndContextIsolation(t *testing.T) {
 	for _, tc := range trustedCases {
 		t.Run("trusted/"+tc.name, func(t *testing.T) {
 			var starts sessionauth.Starts
-			end := starts.Begin("mac", "sess-1", tc.catalog)
+			end := starts.BeginCatalog("mac", "sess-1", tc.catalog)
 			defer end()
 			if starts.OutwardPending("mac", "sess-1") {
 				t.Fatalf("trusted exact start %s must not be outward", tc.name)
@@ -326,7 +326,7 @@ func TestStartsOutwardPendingAndContextIsolation(t *testing.T) {
 	for _, tc := range untrustedCases {
 		t.Run("untrusted/"+tc.name, func(t *testing.T) {
 			var starts sessionauth.Starts
-			end := starts.Begin("mac", "sess-u", tc.catalog)
+			end := starts.BeginCatalog("mac", "sess-u", tc.catalog)
 			defer end()
 			if !starts.OutwardPending("mac", "sess-u") {
 				t.Fatalf("untrusted start %s must fail closed", tc.name)
@@ -339,9 +339,9 @@ func TestStartsOutwardPendingAndContextIsolation(t *testing.T) {
 
 	t.Run("concurrent owner and visitor", func(t *testing.T) {
 		var starts sessionauth.Starts
-		endOwner := starts.Begin("mac", "owner-sess", sessionauth.NewStartCatalog("work", "user", true, false))
+		endOwner := starts.BeginCatalog("mac", "owner-sess", sessionauth.NewStartCatalog("work", "user", true, false))
 		defer endOwner()
-		endVisitor := starts.Begin("mac", "visitor-sess", sessionauth.NewStartCatalog("", "user", false, true))
+		endVisitor := starts.BeginCatalog("mac", "visitor-sess", sessionauth.NewStartCatalog("", "user", false, true))
 		defer endVisitor()
 
 		if starts.OutwardPendingForContext(trustedCtx, "mac", "owner-sess") {
