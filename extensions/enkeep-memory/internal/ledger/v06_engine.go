@@ -1847,10 +1847,6 @@ func (s *State) meetsSchemeA(r *LedgerRule, st *store.State, asOfDay string, pre
 }
 
 func (s *State) meetsSchemeAWith(r *LedgerRule, st *store.State, asOfDay string, preserveCoreProfile bool, batch *exportBatchCtx) (bool, *PromotionBasis, string) {
-	if UsesV07Provenance(r) {
-		// v0.7: rules handed over by the overview or re-bound from an abstract entry count same-source leaf evidence.
-		return s.meetsSchemeAV07With(r, st, asOfDay, preserveCoreProfile, batch)
-	}
 	if blocked, reason := s.isRuleBlockedBySafetyGatesWith(r, st, preserveCoreProfile, batch); blocked {
 		return false, nil, reason
 	}
@@ -1859,33 +1855,41 @@ func (s *State) meetsSchemeAWith(r *LedgerRule, st *store.State, asOfDay string,
 	minWeeks := SchemeAMinISOWeeks + cb.ISOWeeksBoost
 	minScenes := SchemeAMinSceneTypes + cb.SceneTypesBoost
 
-	prov := collectRuleProvenanceWith(r, st, batch)
-	if prov.NonS6UserQuotes < SchemeAMinNonS6Quotes {
+	if st == nil {
+		b := r.PromotionBasis
+		if b == nil || len(b.QuoteIDs) < SchemeAMinNonS6Quotes {
+			return false, nil, "no_non_s6_user_quote"
+		}
+		if b.ISOWeeks < minWeeks {
+			return false, nil, fmt.Sprintf("iso_weeks_%d_below_%d", b.ISOWeeks, minWeeks)
+		}
+		if len(b.SceneTypes) < minScenes {
+			return false, nil, fmt.Sprintf("scene_types_%d_below_%d", len(b.SceneTypes), minScenes)
+		}
+		cp := *b
+		cp.SceneTypes = slices.Clone(b.SceneTypes)
+		cp.QuoteIDs = slices.Clone(b.QuoteIDs)
+		return true, &cp, ""
+	}
+	prov := directRuleProvenanceWith(r, st, batch)
+	if prov.quotes < SchemeAMinNonS6Quotes {
 		return false, nil, "no_non_s6_user_quote"
 	}
-	if len(prov.UserWeeks) < minWeeks {
-		return false, nil, fmt.Sprintf("iso_weeks_%d_below_%d", len(prov.UserWeeks), minWeeks)
+	if len(prov.weeks) < minWeeks {
+		return false, nil, fmt.Sprintf("iso_weeks_%d_below_%d", len(prov.weeks), minWeeks)
 	}
-	if len(prov.SceneTypes) < minScenes {
-		return false, nil, fmt.Sprintf("scene_types_%d_below_%d", len(prov.SceneTypes), minScenes)
+	if len(prov.scenes) < minScenes {
+		return false, nil, fmt.Sprintf("scene_types_%d_below_%d", len(prov.scenes), minScenes)
 	}
-
-	// Enforce 60-day quiet decay for workflow_policy under legacy allocation;
-	// applicability profile removes category-based quiet decay in favor of valid-time readings.
-	if !preserveCoreProfile && mc == entry.ClassWorkflowPolicy && asOfDay != "" && prov.LatestActivityDay != "" {
-		if age, ok := entry.AgeDays(prov.LatestActivityDay, asOfDay); ok && age >= WorkflowPolicyReviewDays {
+	if !preserveCoreProfile && mc == entry.ClassWorkflowPolicy && asOfDay != "" && prov.latestDay != "" {
+		if age, ok := entry.AgeDays(prov.latestDay, asOfDay); ok && age >= WorkflowPolicyReviewDays {
 			return false, nil, "workflow_policy_expired"
 		}
 	}
-
-	quoteIDs := slices.Clone(prov.QuoteIDs)
-	if len(quoteIDs) > MaxPromotionQuoteIDs {
-		quoteIDs = quoteIDs[:MaxPromotionQuoteIDs]
-	}
 	basis := &PromotionBasis{
-		ISOWeeks:   len(prov.UserWeeks),
-		SceneTypes: slices.Clone(prov.SceneTypes),
-		QuoteIDs:   quoteIDs,
+		ISOWeeks:   len(prov.weeks),
+		SceneTypes: slices.Clone(prov.scenes),
+		QuoteIDs:   slices.Clone(prov.quoteIDs),
 		Method:     PromotionMethod1107Strict,
 	}
 	return true, basis, ""
