@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
@@ -288,6 +289,15 @@ func TestWorkspaceBoardColdHeadersMatchFullRead(t *testing.T) {
 			mustSeedSetting(t, err)
 		}
 	}
+	// A title edit increments the revision without materializing either axis.
+	title := "Updated legacy title"
+	edited, err := st.UpdateTodo(ctx, "todo_cold_criteria", &title, nil, nil, old.Add(time.Minute))
+	mustSeedSetting(t, err)
+	legacy, err := st.ReadTodoState(ctx, edited.ID)
+	mustSeedSetting(t, err)
+	if edited.StateRevision == 0 || legacy.State.Lifecycle != "" || legacy.State.ExecutionState != "" {
+		t.Fatal("expected a revised legacy completion without canonical axes")
+	}
 	var details atomic.Int32
 	store := &boardReadSpy{detailReads: detailReads{st.Store, func(ids []string) { details.Add(int32(len(ids))) }}}
 	svc := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store },
@@ -296,7 +306,19 @@ func TestWorkspaceBoardColdHeadersMatchFullRead(t *testing.T) {
 	board := request[modapi.WorkspaceBoard](t, svc, http.MethodGet, modapi.TaskWorkspacePath+"/board", "full", nil, 200)
 	elapsed, reads, briefs := time.Since(start), details.Swap(0), store.briefs.Swap(0)
 	coldStates, liveStates := store.coldStates.Load(), store.liveStates.Load()
-	full := request[w.TodoBoardRead](t, svc, http.MethodGet, "/api/v1/todos", "full", nil, 200)
+	list := func(query string) (w.TodoBoardRead, string) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/todos"+query, nil)
+		req.Header.Set(assistant.RoleHeader, "full")
+		reply := httptest.NewRecorder()
+		svc.ServeHTTP(reply, req)
+		var read w.TodoBoardRead
+		if reply.Code != http.StatusOK || json.Unmarshal(reply.Body.Bytes(), &read) != nil || read.Board == nil {
+			t.Fatalf("invalid list response for %q: %d %.200s", query, reply.Code, reply.Body)
+		}
+		return read, reply.Header().Get(w.TodoRevisionHeader)
+	}
+	full, revision := list("")
 	t.Logf("board took %v, details=%d, briefs=%d, cold states=%d, live states=%d, full details=%d", elapsed, reads, briefs, coldStates, liveStates, details.Load())
 	if reads != 0 || briefs != 0 || coldStates != 0 || liveStates != 4 || details.Load() < cold || elapsed >= 3*time.Second {
 		t.Fatalf("unexpected board read cost for %d cold tasks", cold)
@@ -310,9 +332,57 @@ func TestWorkspaceBoardColdHeadersMatchFullRead(t *testing.T) {
 	if !reflect.DeepEqual(board.StatusGroups, full.Board.StatusGroups) {
 		t.Fatal("header projection changed status groups or their ordering")
 	}
+	if !reflect.DeepEqual(board.DirectionGroups, full.Board.DirectionGroups) {
+		t.Fatal("header projection changed direction groups or their ordering")
+	}
+	if revision == "" {
+		t.Fatal("missing full revision")
+	}
+	for _, query := range []string{"?closed_limit=1", "?closed_window=30d", "?conversation_id=sample"} {
+		store.coldStates.Store(0)
+		bounded, tag := list(query)
+		if store.coldStates.Load() < cold || !reflect.DeepEqual(bounded.Board, full.Board) {
+			t.Errorf("%s lost states or changed the full board (cold reads %d)", query, store.coldStates.Load())
+		}
+		if (query == "?conversation_id=sample" && tag != "") || (query != "?conversation_id=sample" && tag != revision) {
+			t.Errorf("%s unexpected revision %q, full %q", query, tag, revision)
+		}
+	}
 	for id, want := range map[wireids.TodoID]w.TodoBoardItemType{"todo_open_criteria": w.TodoBoardItemTypeTask, "todo_personal": w.TodoBoardItemTypePersonal} {
 		if !slices.ContainsFunc(board.SidebarTree, func(node w.TodoBoardSidebarNode) bool { return node.TodoID == id && node.ItemType == want }) {
 			t.Fatalf("missing %s with type %s", id, want)
+		}
+	}
+}
+
+func TestWorkspaceBoardResidentStateOverridesOldCompletion(t *testing.T) {
+	st := newWindowStore(t)
+	ctx := t.Context()
+	mustSeedSetting(t, st.PutSetting(ctx, db.ModulesSettingKey, assistant.ModuleSwitch{Enabled: []string{"task-workspace"}}))
+	old := time.Now().UTC().Add(-40 * 24 * time.Hour).Truncate(time.Microsecond)
+	for _, seed := range []struct{ id, doneBy, lifecycle, reason string }{
+		{"todo_resident_cancel", "", "cancelled", ""},
+		{"todo_resident_done", db.DoneByCancelled, "closed", "user_done"},
+		{"todo_resident_open", "", "open", ""},
+	} {
+		mustSeedSetting(t, st.CreateTodo(ctx, db.TodoRow{ID: seed.id, Title: seed.id, ItemType: db.ItemTypeTask,
+			CreatedAt: old, UpdatedAt: old, DoneAt: &old, DoneBy: seed.doneBy}))
+		prior, err := st.ReadTodoState(ctx, seed.id)
+		mustSeedSetting(t, err)
+		state := db.TodoStateRecord{Lifecycle: seed.lifecycle, CloseReason: seed.reason, ExecutionState: "idle"}
+		mustSeedSetting(t, st.WriteTodoState(ctx, prior, state, db.TodoStateProjection{Todo: prior.Legacy}))
+	}
+	store := &boardReadSpy{detailReads: detailReads{st.Store, func([]string) { t.Error("unexpected detail read") }}}
+	svc := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store },
+		ModulesOff: assistant.ReadModuleSwitch(ctx, st, t.Logf), Logf: t.Logf})
+	board := request[modapi.WorkspaceBoard](t, svc, http.MethodGet, modapi.TaskWorkspacePath+"/board", "full", nil, 200)
+	if store.liveStates.Load() != 3 || board.Counts.Cancelled != 1 || board.Counts.Done != 1 || board.Counts.OpenTotal != 1 {
+		t.Fatalf("resident state reads %d, counts %+v", store.liveStates.Load(), board.Counts)
+	}
+	for status, id := range map[string]modapi.WorkspaceTaskID{"done": "todo_resident_done", "cancelled": "todo_resident_cancel"} {
+		page := request[modapi.WorkspaceHistoryPage](t, svc, http.MethodGet, modapi.TaskWorkspacePath+"/history?status="+status, "full", nil, 200)
+		if len(page.Items) != 1 || page.Items[0].ID != id || string(page.Items[0].Phase) != status {
+			t.Errorf("unexpected %s history: %+v", status, page)
 		}
 	}
 }

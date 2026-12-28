@@ -233,22 +233,17 @@ func (s *Service) populateTodoStartWaits(ctx context.Context, rows []listedTodo,
 
 func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now time.Time) (map[string]assistantwire.TodoDisplayState, error) {
 	st, ok := s.store().(records.TodoStateReader)
-	ids := make([]string, 0, len(list))
-	header, cutoff := records.HeaderOnly(ctx), now.Add(-records.ResidentAge)
-	for i := range list {
-		if row := &list[i]; !header || !row.closedForGood() || !row.DoneAt.Before(cutoff) {
-			ids = append(ids, row.ID)
-		}
-	}
-	if !ok || len(ids) == 0 {
+	if !ok || len(list) == 0 {
 		return nil, nil
 	}
-	states, err := records.States(ctx, &s.todos.mu, &s.todos.history, st, ids)
-	if err != nil {
-		return nil, err
-	}
 	inputs, _ := todolist.InputsFromContext(ctx)
-	return statestore.DisplayStates(states, now, func(row db.TodoStateRow) {
+	cutoff := now.Add(-records.ResidentAge)
+	return statestore.ListDisplays(len(list), now, func(i int) (string, *db.TodoTerminalHeader, bool) {
+		row := &list[i]
+		return row.ID, row.terminal, row.historical != nil && row.closedForGood() && row.DoneAt.Before(cutoff)
+	}, func(ids []string) (map[string]db.TodoStateRow, error) {
+		return records.States(ctx, &s.todos.mu, &s.todos.history, st, ids)
+	}, func(row db.TodoStateRow) {
 		if inputs != nil && row.Legacy.SomedayUntil != nil {
 			inputs.Deadline(*row.Legacy.SomedayUntil)
 		}

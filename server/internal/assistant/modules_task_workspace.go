@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -28,7 +29,7 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 	s := port.s
 	cfg := s.todoListSettings(ctx)
 	cfg.TasksKernel = labsPreference{state: labsOn}
-	ctx = records.WithHeaderOnly(ctx)
+	ctx = db.WithTerminalHeaders(records.WithHeaderOnly(ctx))
 	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return workspaceRead{}, err
@@ -52,7 +53,7 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTaskPhase) {
 	terminal := assistantwire.TodoBoardSectionKey(phase)
 	// Keep the v2 sort order for rows already in the correct terminal bucket.
-	if section, _ := classifyBoardSection(*row); workspace.ClosedSection(terminal) && (section != terminal || row.StateRevision > 0) {
+	if section, _ := classifyBoardSection(*row); workspace.ClosedSection(terminal) && section != terminal {
 		row.stateSection = string(terminal)
 	}
 }
