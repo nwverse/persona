@@ -163,6 +163,29 @@ Back closes the drawer or overlay first, pops drill-downs, returns from a Person
 and returns from a directly opened Agent to the Agents list. Deep links, shortcuts, widgets and notifications use the
 existing route and session identities and their return paths. Assistant and Agents remain the two logical home destinations.
 
+### Morning Overview and Agents Highlights (#47544)
+
+Overview serves people checking their day. Computers uses the live machine roster for online status and fresh samples
+for CPU (weighted by cores) and memory (used bytes over capacity). Tokens uses the last of the server's seven daily
+buckets for today's total, including cache reads and writes. Knowledge uses the selected assistant's completed entry
+counts, with a separate counting state. It appears only when the knowledge page is available. Its document and project
+figures are subsets of the total. The calendar prioritizes a meeting in progress, then the next meeting or scheduled item.
+
+Today lists the selected main chat's cached Today meetings, dated open tasks, the optional personal calendar and enabled
+routines. A personal item present in both sources has one row. The schedule uses the server's occurrence times, omits
+the pending skip and labels the latest run with its reported phase. Personal To-dos opens in Day from the calendar tile.
+Without that module the tile opens Tasks, or Scheduled tasks when Tasks is unavailable. The sidebar keeps its usual
+list default. Pull to refresh retries independent reads. Failed reads retain the last good values within the same day
+and assistant. Switching assistants clears them. The existing arrangement and folds still govern Needs you, Unread,
+In progress and extensions.
+
+People using Agents can enable Highlights in Settings › Labs and select it from the grouping menu. That selection is
+local to this phone, pairing and assistant. It never overwrites the shared grouping. The visible page reads
+`GET /api/v1/agents/highlights` only while selected. It keeps the manager's group and row order, preferring live sessions
+to the previews for unloaded pages. A row already answering a request stays in Needs you once. Search opens matching
+groups, and the focused group initially previews ten sessions. Turning the feature off or a missing endpoint restores
+the ordinary grouping. A temporary read failure offers Retry.
+
 ### Assistant token calendar (#9507)
 
 The blank Assistant / New chat page replaces its computer chips with a token calendar only after `GET /api/v1/usage/days?days=371` returns real days. An older hub, an empty answer, or a failed first read leaves the original devices section in place; a failed refresh keeps the last good calendar.
@@ -1283,6 +1306,11 @@ cached whole histories) are skipped before reading or decoding; such files are p
 paint. The latest page and older-history cursors remain available online. Rolling back this change restores the previous
 cache-restore policy without a cache migration or data deletion.
 
+In memory, `LarkInboxRepository` keeps the windows on screen and the last four closed ones. `RealInboxRepository` has a copy of
+the messages of the last eight chats opened (`acceptLarkWindow`, `trimWindows`), for Hand to AI and for the manager a chat was
+opened as; a chat with a reply still to send keeps its copy until the reply is out, and one with a refused reply for as long
+as the outbox holds it.
+
 Inbox/assistant JSON requests stream into the decoder on `Dispatchers.IO`, without first retaining a complete byte array and string. A process-wide permit covers request through decoding, so simultaneous repositories and pairing scopes cannot accumulate buffered responses while waiting to parse. Waiting callers are cancellable; decoding checks both coroutine cancellation and the current pairing before reading chunks and before returning a result.
 
 The decoder rejects responses exceeding 4 MiB of decompressed JSON, 100,000 structural delimiters outside strings, or 128 nesting levels with `response_too_large`. The structural budget also bounds compact JSON that expands into many small objects. These are safety limits, not truncation or pagination: over-limit results are not partially applied, and existing repository data remains. Large endpoints still need server pagination to return additional data. Existing media and APK streaming behavior, authentication, TLS and pairing data are unchanged. A device crash stack identifies an allocation failure, not necessarily the largest retained object; large-response/concurrency regression tests do not replace device validation of the reported crash.
@@ -2074,7 +2102,7 @@ Regression coverage: `AppUpdateStateTest`, `AppUpdateNoticeShotsTest` (including
 - Storage (Settings › This device › Storage, `StorageScreen.kt`, aligned with iOS `StorageView`): measures `cacheDir` and the App's directories as **Pictures in conversations / Lark pictures and files / Web pages / Other caches / App data**, with per-category or clear-all actions. The active `items.db`, unsent attachments (`chat-uploads`, `chat-captures`) and files open elsewhere (update APK being installed, `persona-update-*.apk`; open PDFs, `files-pdf`; shared files, `shared` / `files-share`) count as App data and are not deleted. Files are removed through data-layer `CacheClearing`, holding the cache lock, skipping active readers (`readPinned`) and in-progress `.part` / `.tmp` downloads, so deletion does not race `BudgetFileCache` writes. Web cache is cleared only through `WebView.clearCache`, not direct file deletion.
 - Signed-in Macs and muting the phone (aligned with iOS `DesktopPresenceRow` / `DesktopPresenceSheet`): the hub's `desktops` event (`DesktopsEvent`) is stored separately per hub group (`GroupDesktops`; the event itself carries no group); Settings shows only the current group's, clears it when that group disconnects, and sends sign-out to the current group's hub (`GroupDesktopsTest`). When a desktop is online, the Settings home's **This device** group gains **Persona is signed in on a Mac** (iOS places it above the Agents list; Android's Agents page is unchanged here). Notifications gains **When a computer is online › Mute phone** (`NotifyPrefs.mute_while_desktop`, hidden if an old hub lacks the field). **Signed-in Macs** lists login time and sign-out per Mac (revoking that device's credentials).
 - Quiet hours (#1863, aligned with iOS `NotificationSettingsView`): Settings › Notifications has **Quiet hours** after **When an agent finishes** (a switch, then **From** / **Until** on a 24-hour time picker), only when the prefs answer has `quiet`. Each change sends `quiet` alone with this phone's time zone (`DeviceSettings.saveQuietHours`, optimistic, put back if the hub says no); hours set in another zone: the footer names that zone until they are changed here. Inside the window the hub sends no "agent finished" and marks cards and reply reminders `quiet: true`; the phone posts those without a sound (`NotifyEvent.quiet`, `setSilent`).
-- Push grading (#8157, aligned with iOS `NotificationSettingsView`): the last row of Settings › Notifications, after this phone's own rows, is the hub's push grading switch (`DeviceSettings.lowDistraction` / `saveLowDistraction`, `GET` / `PUT /api/v1/push/ln-mode`, the legacy wire route), with a caption that it holds for every device and says what still notifies and what waits for the briefing. It is read after the prefs; a hub without the route shows no row. A change shows at once and goes back with a message when the hub refuses it (`DeviceSettingsState.saveLowDistraction`). `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
+- Push grading (#8157, aligned with iOS `NotificationSettingsView`): the last row of Settings › Notifications, after this phone's own rows, is the hub's push grading switch (`DeviceSettings.lowDistraction` / `saveLowDistraction`, `GET` / `PUT /api/v1/push/grading`; `/api/v1/push/ln-mode` remains a legacy alias), with a caption that it holds for every device and says what still notifies and what waits for the briefing. It is read after the prefs; a hub without the route shows no row. A change shows at once and goes back with a message when the hub refuses it (`DeviceSettingsState.saveLowDistraction`). `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
 - Notification page details (aligned with iOS `NotificationSettingsView`): if the system disables notifications, the page starts with **Notifications are off** and **System notification settings**; **When you are needed** has a subtitle and explains that notifications allow direct allow / deny; the footer says "Change sound, lock-screen display and Do Not Disturb in system settings".
 - Claude Code settings › Blocked config directories (`ClaudeDirs.kt`, aligned with iOS `ClaudeDirsSection`): `GET /api/v1/machines/{id}/claude-dirs` lists the current computer's configuration directories, block / unblock (unblocking removes the rule that blocks it); rules matching no directory are listed separately and can be deleted; manual paths or wildcards use iOS's validation; `PUT …/claude-dirs/blocked` sends the complete rules.
 - Assistant settings › Task notifications › Notify only in the main chat (`main_tasks_quiet`, hidden if the old hub lacks it).

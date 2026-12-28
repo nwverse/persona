@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
-	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskfiles"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -232,7 +231,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	if st := turn.Start(); st != nil {
 		pick, _ := st.Pick().(*models.TierCandidate)
 		return &preparedChannelTurn{Run: run, TransientTarget: turn.TransientTarget(), Start: &channelFirstTurn{
-			Text: st.Text(), Images: st.Images(), Main: st.Main(), Public: st.Public(),
+			Text: st.Text(), Images: st.Images(), Main: st.Main(), Public: st.Public(), Owner: m.Owner == nil || *m.Owner,
 			DefaultTags: st.DefaultTags(), Pick: pick, Purpose: st.Purpose(), ModelOverride: st.ModelOverride(),
 		}}, nil
 	}
@@ -599,9 +598,8 @@ func (p channelPorts) EndedAsks(id string) []*channel.Ask {
 }
 func (p channelPorts) ForgetEnded(id string, a *channel.Ask) { p.s.chans.mem.ForgetEnded(id, a) }
 func (p channelPorts) Now() time.Time                        { return p.s.chans.clock() }
-func (p channelPorts) PutAwayIDs() (ids map[string]bool) {
-	p.s.fleet.withLock(func() { ids = screencard.PutAwayIDs(p.s.fleet.screenDetached) })
-	return ids
+func (p channelPorts) PutAwayIDs() map[string]bool {
+	return p.s.fleet.screen.PutAwayIDs()
 }
 func (p channelPorts) PendingIDs(ctx context.Context) map[string]time.Time {
 	return p.s.pendingIDs(ctx)

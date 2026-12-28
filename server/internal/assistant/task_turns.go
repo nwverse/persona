@@ -1729,7 +1729,7 @@ func (s *Service) recordTurnRetryLocked(key turnRecoveryKey, look turnLook, conn
 func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []proto.Session, gone map[[2]string]bool, forAccept, putBack bool) {
 	cur, ok := s.todoNow(t.ID)
 	if !ok || cur.DoneAt != nil || cur.Cancelled() || cur.Supervision == nil || s.tasks.turns.judging.Stopped() ||
-		cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning || s.taskStartOnWay(cur.ID) {
+		cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning || s.tasks.starts.TaskStartOnWay(cur.ID) {
 		return
 	}
 	// No review-state gate: a watch wake can enter pending_review while retaining resumed_at; downstream checks stay fail-closed.
@@ -1936,15 +1936,7 @@ func confirmUnconfirmedIdle(ctx context.Context, s *Service, tp *Todo, suppresse
 		}, func() { unconfirmedStart(ctx, s, t.ID, "", true, false) })
 }
 func resumedSendAndTimerState(s *Service, t Todo) (extra []time.Time, timer bool) {
-	roundbind.RunLocked(&s.tasks.agentSendWaits.mu, func() {
-		for k, wb := range s.tasks.agentSendWaits.batches {
-			for _, tgt := range wb.targets {
-				if k.TodoID == t.ID && !tgt.settled {
-					extra = append(extra, tgt.sentAt)
-				}
-			}
-		}
-	})
+	extra = s.tasks.replyWaits.PendingTimes(t.ID)
 	roundbind.RunLocked(&s.tasks.mu, func() {
 		for _, a := range activeUnsupersededAgents(t, nil) {
 			canon := s.canonical(a.MachineID)
@@ -2028,7 +2020,7 @@ func reconcileStoppedResumedForAccept(ctx context.Context, s *Service, t Todo, r
 		var gone map[[2]string]bool
 		checkWork := maxTime(maxTime(taskWorkingSince(s, t.ID), resumedAt), checkAt)
 		roundbind.ReconcileStoppedResumed(resumedAt, progKind, progAt, known, e.State == turnDone, e.State == turnInterrupted, e.At, heard, settling, timer,
-			slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() && s.queuedFor(a.SessionID) > 0 }), s.taskStartOnWay(t.ID), checkCovers, checkAt, t.Supervision.FollowedUpAt, lastRev, extra,
+			slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() && s.queuedFor(a.SessionID) > 0 }), s.tasks.starts.TaskStartOnWay(t.ID), checkCovers, checkAt, t.Supervision.FollowedUpAt, lastRev, extra,
 			func() (bool, bool, bool) {
 				raw, ok := s.taskAgentsReached(ctx, t)
 				gone = supersededAgents(t, raw)

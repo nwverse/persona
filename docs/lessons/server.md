@@ -652,6 +652,10 @@ of the conversation above that leader for scheduler-triggered worker decisions, 
 
 ## Journal recovery before changing live update files (#6921)
 
+Tests that call `Confirm` directly must stage the completed marker that `SwitchTxn.replace` or `Boot.countStart`
+writes (#42316). Without `InstallComplete`, the rename succeeds but the reader cannot recognize or retire the
+ordinary update. Check the record before package publication and its removal after history is saved.
+
 A fence saying an update started cannot restore a Web directory renamed before `pending.json`
 was saved. Save all program preimages first, then sync a complete recovery journal before
 replacing programs, and save the Web rename intent before moving it. Recovery must tolerate
@@ -1660,7 +1664,7 @@ Pitfalls, odd behavior, and the trade-offs made at the time (formerly "Lessons" 
 
 A project bucket can hold several leaders or workers. Partition it at the same point as the deduplicated request,
 including later increments of that request. Keep the original bucket authoritative and check all five counters
-before accepting a partition. Directory re-splits cannot recover ownership and must leave attributed rows intact.
+before accepting a partition. Directory partitioning cannot recover ownership and must leave attributed rows intact.
 Deleting the whole file window before replay also loses credited counts. Compare keys in the write transaction
 and discard only missing rows. Test that a filing change leaves each owner's counts intact, even when the sum agrees.
 

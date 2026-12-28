@@ -198,8 +198,8 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 	n.setAgents([]host.Agent{a})
 	want := cursor.IDPrefix + cursorPaneConv
-	if n.agents[want].PaneID == "" || n.agents[fallback].PaneID != "" {
-		t.Fatalf("linked pane listed as %v, want %q alone and not %q", n.agents, want, fallback)
+	if n.panes.Agent(want).PaneID == "" || n.panes.Agent(fallback).PaneID != "" {
+		t.Fatalf("linked pane listed as %v, want %q alone and not %q", n.panes.AgentsSnapshot(), want, fallback)
 	}
 	if got := n.resolveAlias(fallback); got != want {
 		t.Fatalf("resolveAlias(%q) = %q, want %q", fallback, got, want)
@@ -228,8 +228,8 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneOther, nil)
 	n.setAgents([]host.Agent{a})
 	nextID := cursor.IDPrefix + cursorPaneOther
-	if n.agents[nextID].PaneID == "" || n.agents[want].PaneID != "" {
-		t.Fatalf("after /new listed as %v, want %q alone and not %q", n.agents, nextID, want)
+	if n.panes.Agent(nextID).PaneID == "" || n.panes.Agent(want).PaneID != "" {
+		t.Fatalf("after /new listed as %v, want %q alone and not %q", n.panes.AgentsSnapshot(), nextID, want)
 	}
 	if st, ok := n.state.get(nextID); !ok || st.Pane != cursorPane || st.TaskID != "" || st.Model != "" || st.Launcher != "" {
 		t.Fatalf("new conversation %q after /new should only carry Pane, got %+v %v", nextID, st, ok)
@@ -313,7 +313,7 @@ func TestCursorScanYieldsToALaterBind(t *testing.T) {
 	n.state.put(bound, sessionState{Cwd: home, StartedAt: time.Now().Add(-time.Hour)})
 	n.bindPane(cursorPane, bound)
 	for _, tc := range [][2]string{{cursorPane, bound}, {cursorPane, sidC}, {"w9:p9", bound}} { // bound again, another's, or gone
-		n.panes.Relabel(cursorPane, found) // the scan's
+		relabelPaneLocked(n, cursorPane, found) // the scan's
 		n.bindPane(tc[0], tc[1])
 		n.savePaneMove(cursorPane, found, time.Now, nil, bound)
 		if _, wrote := n.state.get(found); n.state.Sessions[bound].Pane != tc[0] || wrote != (tc[0] != cursorPane) {
@@ -353,7 +353,7 @@ func TestCursorScanHandsTheStartRecordOver(t *testing.T) {
 			start := sessionState{Launcher: cursorAgent, Cwd: home, Pane: cursorPane, StartedAt: now.Add(-time.Hour), DispatchReadonly: true, BoundaryConstraints: &proto.BoundaryConstraints{NoOutwardSend: true}}
 			n.state.Sessions = map[string]sessionState{tc.old: start, sidB: {Pane: other, StartedAt: now.Add(-2 * time.Hour), RanAt: now.Add(-time.Minute).Unix()}}
 			n.panes.RestoreMissing(map[string]string{cursorPane: tc.old})
-			n.agents = map[string]host.Agent{tc.old: {Agent: cursorAgent, PaneID: cursorPane}}
+			seedLiveAgentsLocked(n, map[string]host.Agent{tc.old: {Agent: cursorAgent, PaneID: cursorPane}})
 			cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 			n.state.persistMu.Lock() // the scan's write waits for it
 			scanned := make(chan struct{})
@@ -374,6 +374,91 @@ func TestCursorScanHandsTheStartRecordOver(t *testing.T) {
 				t.Errorf("after the next scan: read-only %v, limits %+v", st.DispatchReadonly, st.BoundaryConstraints)
 			}
 		})
+	}
+}
+
+// A scan can name the real conversation while its start still writes under the pane's placeholder: before the start's record,
+// or between that and the visitor mark, the taint and the limits, which come after the first message. All of it is the
+// conversation's. omp has the same placeholder, and its extension names the session.
+func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
+	withPiFamilyGrace(t, 200*time.Millisecond)
+	limits := &proto.BoundaryConstraints{NoOutwardSend: true}
+	for _, kind := range []string{cursorAgent, ompAgent} {
+		for _, when := range []string{"before the record", "after the record"} {
+			t.Run(kind+" "+when, func(t *testing.T) {
+				n, f, home, rh := piHerdrNode(t)
+				t.Setenv("PERSONA_CURSOR_HOME", "")
+				cwd, a := mkdir(t, filepath.Join(home, "proj")), host.Agent{Agent: kind, PaneID: "w1:p2"}
+				fallback, real := otherSession(a), cursor.IDPrefix+cursorPaneConv
+				name := func() { cursorHook(t, n, a.PaneID, "sessionStart", cursorPaneConv, nil) }
+				if kind == ompAgent {
+					real = ompSID
+					rt := ompExtensionIdle(t, rh, "omp-late")
+					name = func() {
+						_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": real, "status": "idle", "pane_id": a.PaneID, "cwd": cwd}}})
+						waitFor(t, "the extension's list", func() bool { return rh.reg.ownerOf(real) != nil })
+					}
+				}
+				f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+				made := map[string]any{"workspace": map[string]any{"workspace_id": "w1"}, "tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": a.PaneID}}
+				f.reply("workspace.create", made)
+				f.reply("tab.create", made)
+				listed := func(id string) bool { _, ok := n.agent(id); return ok }
+				var once sync.Once
+				f.after(func(c herdrCall) {
+					if c.Method != "pane.send_input" || !strings.Contains(c.String(), kind) {
+						return
+					}
+					f.handle("session.snapshot", func(map[string]any) any {
+						if _, recorded := n.state.get(fallback); recorded && when == "after the record" {
+							once.Do(name) // the start's own look at the pane, for its answer, is the scan
+						}
+						return snapshot(nil, nil, []any{agentOf(kind, "", proto.StatusIdle, a.PaneID, "w1:t2", "w1", cwd, kind)}, nil)
+					})
+				})
+				ctx := lookedUp{t.Context(), func(key any) { // the start asks for this one with the id read and its record not written
+					if key == (sessionClearKey{}) && when == "before the record" && listed(fallback) {
+						once.Do(func() { name(); mustNoErr(t, n.refreshHosts(context.Background())) })
+					}
+				}}
+				params, _ := json.Marshal(map[string]any{"cwd": cwd, "launcher": kind, "agent_type": kind, "visitor": true, "boundary_constraints": limits,
+					"content_taint": &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}})
+				_, err := n.handle(ctx, "session.start", params)
+				mustNoErr(t, err)
+				once.Do(func() { t.Error("no scan came between the start's writes") })
+				mustNoErr(t, n.refreshHosts(context.Background()))
+				st, _ := n.state.get(real)
+				if old, _ := n.state.get(fallback); old.Pane != "" {
+					t.Errorf("%s still names %s", fallback, old.Pane)
+				}
+				if st.Launcher != kind || st.Pane != a.PaneID || !n.isVisitorSession(real) || !n.sessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) {
+					t.Errorf("%s: launcher %q in %q, visitor %v, limits %+v, taint %+v", real, st.Launcher, st.Pane, st.Visitor, st.BoundaryConstraints, st.ContentTaint)
+				}
+			})
+		}
+	}
+}
+
+// lookedUp is a context that tells of each key it is asked for.
+type lookedUp struct {
+	context.Context
+	asked func(key any)
+}
+
+func (c lookedUp) Value(key any) any { c.asked(key); return c.Context.Value(key) }
+
+// A visitor's start whose pane turns out to run a conversation known before it is refused, and that one is not marked. Nor
+// does a start's request to clear the taint reach it.
+func TestStartLeavesAKnownSessionAlone(t *testing.T) {
+	n, _ := testNode(t)
+	n.state.put(sidA, sessionState{Launcher: ompAgent, ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}})
+	n.mu.Lock()
+	seedAliasLocked(n, "omp-w1-p2", sidA, "w1:p2")
+	n.mu.Unlock()
+	err := n.noteUnisolatedVisitorStart(map[string]bool{sidA: true}, true, &proto.Session{SessionID: "omp-w1-p2"}, nil, ompAgent)
+	n.applySessionContentTaint("omp-w1-p2", nil, true)
+	if err == nil || n.isVisitorSession(sidA) || !n.hasSessionContentTaint(sidA) {
+		t.Errorf("err %v, marked %v, tainted %v", err, n.isVisitorSession(sidA), n.hasSessionContentTaint(sidA))
 	}
 }
 
