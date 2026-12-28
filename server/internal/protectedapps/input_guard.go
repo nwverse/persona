@@ -427,7 +427,7 @@ func (p *InputGuard) checkCall(where, sessionID, tool string, args json.RawMessa
 			if act.app != "" && !isTerminalApp("", act.app) {
 				buffer = &safetySessionState{}
 			}
-			cands, ok := buffer.advanceGuarded((*shellBuffer).pressKey, key, act.app == "" && isLineEditingKey(key))
+			cands, ok := buffer.advanceGuarded((*shellBuffer).pressKey, key, act.app == "")
 			if ruleID, _ := matchShellBlock(cands); ruleID != "" {
 				return Verdict{
 					Why:  fmt.Sprintf("Refused on %s (input_guard/%s): cross-step input assembled a blocked high-risk command.", where, ruleID),
@@ -642,7 +642,7 @@ func checkTypedTextLocked(where string, st *safetySessionState, app, text string
 	if app != "" && !isTerminalApp("", app) {
 		st = &safetySessionState{}
 	}
-	cands, ok := st.advanceGuarded((*shellBuffer).typeText, uni.Skeleton, app == "" && strings.ContainsAny(uni.Skeleton, "\r\n"))
+	cands, ok := st.advanceGuarded((*shellBuffer).typeText, uni.Skeleton, app == "")
 	if !slices.Contains(cands, uni.Cleaned) {
 		cands = append([]string{uni.Cleaned}, cands...)
 	}

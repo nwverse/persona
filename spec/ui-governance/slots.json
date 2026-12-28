@@ -770,7 +770,9 @@
         "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsDirectoryBar.kt": {"builders": ["agentsDirectoryBarItem"], "bindings": ["AgentsDirectoryBar"]},
         "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt": {"builders": ["agentsBotsItems"], "bindings": ["BotRow"]},
         "android/feature/agents/src/main/kotlin/persona/feature/agents/OrcaWorktreeUi.kt": {"builders": ["menuActions"], "bindings": ["WorktreeMenuSheet", "OrcaWorktreeDialogs"]},
-        "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsScreen.kt": {"builders": ["AgentsListSettingsMenu"]}
+        "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsScreen.kt": {"builders": ["AgentsListSettingsMenu"]},
+        "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentHighlights.kt": {"builders": ["groupingChoices"], "bindings": ["HighlightHeading"]},
+        "android/feature/assistant/src/main/kotlin/persona/feature/assistant/overview/OverviewTiles.kt": {"bindings": ["OverviewTiles", "AgendaRow"]}
       }
     },
     {
@@ -1011,7 +1013,7 @@
         },
         "harmony/entry/src/main/ets/components/PhoneSessionHeading.ets": {"containers": ["build"], "bindings": ["compactTitle"]},
         "harmony/entry/src/main/ets/components/RemovalActions.ets": {"builders": ["buildWave40ChatActions"]},
-        "harmony/entry/src/main/ets/components/SessionReviewMenu.ets": {"bindings": ["TitleSessionActionsMenu"]},
+        "harmony/entry/src/main/ets/components/SessionReviewMenu.ets": {"bindings": ["TitleSessionActionsMenu", "SessionActionsMenu", "SessionActionsChooserList"]},
         "harmony/entry/src/main/ets/core/ConversationPlacements.ts": {"bindings": ["headerPlacements"]}
       }
     },
@@ -1242,6 +1244,16 @@
         "apple/Persona/Views/NewChat/AgyAccountPicker.swift": {"containers": ["AgyAccountPicker"]},
         "apple/Persona/Views/NewChat/NewChatView.swift": {"containers": ["LauncherPicker"]},
         "apple/Persona/Views/Settings/AgySchedulingSection.swift": {"containers": ["AgySchedulingSection"]}
+      }
+    },
+    {
+      "client": "harmony",
+      "surface": "model-picker",
+      "adapter": "arkui",
+      "binding": {
+        "harmony/entry/src/main/ets/components/AssistantModelSheet.ets": {
+          "containers": ["build"]
+        }
       }
     }
   ],
