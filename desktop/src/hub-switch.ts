@@ -58,30 +58,64 @@ export function applyKnownHubEntries(params: {
     if (!raw?.trim()) return undefined;
     try { return parseHubAddress(raw).url.href.replace(/\/+$/, ""); } catch { return undefined; }
   };
+  const canonicalAddress = (raw: string | undefined): string | undefined => {
+    if (!raw?.trim()) return undefined;
+    try { return parseHubAddress(raw).url.href; } catch { return undefined; }
+  };
+  const primaryCache = new Map<string, string | undefined>();
+  const primaryKeyOf = (raw: string | undefined): string | undefined => {
+    const key = normalize(raw);
+    if (!key) return undefined;
+    if (primaryCache.has(key)) return primaryCache.get(key);
+    const address = canonicalAddress(raw);
+    const resolved = address ? normalize(params.resolvePrimary(address)) : undefined;
+    primaryCache.set(key, resolved);
+    return resolved;
+  };
+  // Resolve alt -> primary mappings before onRemoved() forgets retained views.
+  for (const key of params.recentHubs) primaryKeyOf(key);
+  for (const key of params.hubLabels.keys()) primaryKeyOf(key);
+  primaryKeyOf(params.activeKey);
+  for (const entry of params.entries) {
+    primaryKeyOf("removed" in entry ? entry.removed : entry.url);
+  }
+
   let recent = [...params.recentHubs];
   const removed = new Set<string>();
+  const removedAddresses: string[] = [];
   for (const entry of params.entries) {
     if (!("removed" in entry)) continue;
     const address = parseHubAddress(entry.removed).url.href;
-    const primary = params.resolvePrimary(address);
     const removedKey = normalize(entry.removed);
-    const primaryKey = normalize(primary);
+    const primaryKey = primaryKeyOf(entry.removed);
+    removed.add(entry.removed);
     if (removedKey) removed.add(removedKey);
     if (primaryKey) removed.add(primaryKey);
-    recent = recent.filter(key => key !== entry.removed && key !== removedKey && key !== primaryKey);
-    params.hubLabels.delete(entry.removed);
-    if (removedKey) params.hubLabels.delete(removedKey);
-    if (primaryKey) params.hubLabels.delete(primaryKey);
-    params.onRemoved(address);
+    removedAddresses.push(address);
+  }
+  const isRemoved = (raw: string | undefined): boolean => {
+    if (!raw) return false;
+    if (removed.has(raw)) return true;
+    const key = normalize(raw);
+    if (key && removed.has(key)) return true;
+    const primary = primaryKeyOf(raw);
+    return Boolean(primary && removed.has(primary));
+  };
+  if (removed.size > 0) {
+    recent = recent.filter(key => !isRemoved(key));
+    for (const key of [...params.hubLabels.keys()]) {
+      if (isRemoved(key)) params.hubLabels.delete(key);
+    }
+    for (const address of removedAddresses) params.onRemoved(address);
   }
   const activeKey = normalize(params.activeKey);
-  if (activeKey && !removed.has(activeKey)) {
+  if (activeKey && !isRemoved(params.activeKey)) {
     recent = [activeKey, ...recent.filter(key => key !== activeKey)].slice(0, params.limit);
   }
   for (const entry of params.entries) {
     if ("removed" in entry) continue;
     const normalized = normalize(entry.url);
-    if (normalized && removed.has(normalized)) continue;
+    if (isRemoved(entry.url)) continue;
     const label = (entry.label?.trim() || entry.name?.trim())?.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 256);
     if (label) params.hubLabels.set(entry.url, label);
     if (!params.replacedInSetup && normalized && recent.length < params.limit && !recent.includes(normalized)) {
