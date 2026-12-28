@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -516,6 +517,12 @@ func Turn(ctx context.Context) (string, string) {
 func TurnKnown(ctx context.Context) (string, bool, string) {
 	facts, _ := ctx.Value(turnKey{}).(turnFacts)
 	return facts.space, facts.known, facts.query
+}
+
+// WithTrustedStartContext marks ctx as a personal-memory assembly read so trusted
+// non-outward starts are allowed while Start() is still in flight.
+func WithTrustedStartContext(ctx context.Context) context.Context {
+	return requestrole.WithTrustedStartContext(ctx)
 }
 
 // Searchable requires live, tagged query results. A provider fallback pool

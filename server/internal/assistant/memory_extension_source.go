@@ -189,7 +189,7 @@ func (s *Service) recallOwnership(ctx context.Context, machine, session string, 
 		WithVisitor(s.visitor(ctx, machine, session) != "").
 		WithBackground(s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session)).
 		WithScheduled(s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)).
-		WithOutward(isOutwardReader(ctx) || s.outwardReader(withTrustedStartContext(ctx), machine, session))
+		WithOutward(isOutwardReader(ctx) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), machine, session))
 }
 
 func (s *Service) unifiedRecallForTurn(ctx context.Context, machine, session, query string, f assembleFor, dedup *memrecall.TurnDedup) memrecall.UnifiedRecallOutcome {
@@ -224,7 +224,7 @@ func (s *Service) ownersPersonal(ctx context.Context, machine, session string) b
 }
 
 func (s *Service) canReadPersonalMemory(ctx context.Context, machine, session string) bool {
-	return !isOutwardReader(ctx) && s.ownersPersonal(ctx, machine, session) && !s.outwardReader(withTrustedStartContext(ctx), machine, session)
+	return !isOutwardReader(ctx) && s.ownersPersonal(ctx, machine, session) && !s.outwardReader(memoryapp.WithTrustedStartContext(ctx), machine, session)
 }
 
 // standingMemorySection renders session's standing extension entries, or "" when none/owner-personal is not allowed.

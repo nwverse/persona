@@ -257,7 +257,7 @@ func (s *Service) notOwnerSession(ctx context.Context, machine, session string) 
 }
 
 // withOutwardReader marks the context of a tool call from such a conversation (Tool); isOutwardReader reads the mark.
-var withOutwardReader, isOutwardReader, withTrustedStartContext = requestrole.WithOutward, requestrole.Outward, requestrole.WithTrustedStartContext
+var withOutwardReader, isOutwardReader = requestrole.WithOutward, requestrole.Outward
 
 // outwardText is text as a tool gives it to the conversation: without the private parts of profiles when outward.
 func outwardText(outward bool, text string) string {
