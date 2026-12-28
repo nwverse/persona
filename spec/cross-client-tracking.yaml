@@ -1,5 +1,39 @@
 schema_version: 1
 items:
+  - id: question-outline
+    title: Show the question outline behind one shared Labs switch
+    priority: P2
+    kind: feature
+    client_changes:
+      - Read and write the shared `direction_outline` UI Lab with `expected_ui_labs`; an older manager keeps the local choice.
+      - While it is on, show the outline above the main and direction chats, in a message's menu and on Overview.
+      - While it is off, draw nothing of the outline and send no outline request.
+    impact: People can follow the questions of their main chat and directions from the web and the iPhone with one choice.
+    rollout: The switch starts unset (off) and stays at the dev stage. Add to Question Outline stays a hidden placement until placed.
+    clients:
+      server:
+        status: shipped
+        note: The manager serves the outline and stores the shared switch with its compare-and-swap.
+      web:
+        status: experiment
+        note: Overview, direction pages, the chat bar and the message menu read the shared switch, falling back to the browser.
+      ios:
+        status: experiment
+        note: The chat bar, the outline sheet, Add to Question Outline and the Overview summary follow the same switch.
+      android:
+        status: gap
+        note: No question outline yet.
+      harmony:
+        status: gap
+        note: No question outline yet.
+    exit_bar: Every client follows the shared switch and offers the outline, its row actions and message adding.
+    evidence:
+      issues: [38708, 41228, 45454]
+      paths:
+        - server/internal/assistantwire/overview_outline.go
+        - server/internal/assistantwire/ui_labs.go
+        - web/src/lib/labs-direction-outline.ts
+        - apple/Persona/Features/QuestionOutline/QuestionOutlineViews.swift
   - id: mobile-chats-first
     title: Mobile Chats first layout trial (follow iOS)
     priority: P2
