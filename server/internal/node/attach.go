@@ -184,7 +184,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 		bg:         &bgCarry{},
 		finished:   &finishedCarry{},
 		ownerLines: newOwnerLineReport(filepath.Join(config.DataDir, ownerLinesFile), logf),
-		readonly:   readonlyreport.NewShared(),
+		readonly:   readonlyreport.OpenShared(filepath.Join(config.DataDir, "run", "readonly-report-grants.json"), logf),
 	}
 	defer carry.readonly.RevokeAll() // process exit ends every carried reporting grant
 	var filesOnce sync.Once          // generated local configuration belongs to the process
@@ -332,7 +332,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 			// book outlive this Connection generation. Every Node of the process
 			// binds the same tables before serving plugin/hook requests.
 			n.ccPlugins.bindPermLedger(kernel.Approvals())
-			n.activeAsksShared = kernel.ActiveAsks()
+			n.activeAsksShared, n.codices.kept = kernel.ActiveAsks(), kernel.KeptAnswers()
 			n.keeperState = keeper                  // conversations go on from one connection to the next (assistant_keep.go)
 			n.assistantState.recovery = recoveryReg // the same cross-generation table the keeper uses
 			n.spool = sp                            // what standby took goes to this connection first (spool.go)

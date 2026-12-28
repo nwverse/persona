@@ -36,6 +36,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
@@ -122,6 +123,8 @@ const (
 	lazyEvAllS3S4
 	lazyEvHasSrcAgentSelf
 	lazyEvHasQuote
+	lazyEvHasDirectOwnerQuoteCand
+	lazyEvDirectOwnerQuoteBadDay
 )
 
 // lazyEvidenceMeta records an externalized entry's full evidence row count and precomputed
@@ -133,6 +136,7 @@ type lazyEvidenceMeta struct {
 	days           int
 	seen           string
 	minDay         string // smallest valid YYYY-MM-DD (len==10) ev.Day across all rows (interned string)
+	maxOwnerDay    string // largest valid YYYY-MM-DD ev.Day over direct owner-quote candidate rows
 	singleYear     string
 	singleCnt      int
 	yearCounts     map[string]int
@@ -142,7 +146,7 @@ type lazyEvidenceMeta struct {
 	allReported    bool   // true when len(ev) > 0 and every row is Reported or AuthReportedByOther
 }
 
-func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence) lazyEvidenceMeta {
+func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence, lookup entry.SessionHintLookup) lazyEvidenceMeta {
 	meta := lazyEvidenceMeta{
 		ptr:            e,
 		count:          len(ev),
@@ -175,7 +179,7 @@ func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence) lazyEvidenceMeta 
 		if entry.IsDirectSelfAuthorityEvidence(row) {
 			meta.flags |= lazyEvHasDirectSelfAuth
 		}
-		if !entry.IsUntrustedAgentEvidence(row) {
+		if !entry.IsUntrustedAgentEvidenceWithHint(row, entry.LookupSessionHint(lookup, row.Ref)) {
 			allUntrusted = false
 		}
 		if entry.IsDirectSelfCorrectionEvidence(row) {
@@ -192,6 +196,18 @@ func makeLazyEvidenceMeta(e *entry.Entry, ev []entry.Evidence) lazyEvidenceMeta 
 		}
 		if row.HasQuote() {
 			meta.flags |= lazyEvHasQuote
+		}
+		if !strings.EqualFold(strings.TrimSpace(row.Era), entry.EraHistory) &&
+			(strings.TrimSpace(row.Quote) != "" || strings.TrimSpace(row.QuoteRef) != "") &&
+			row.Who == entry.WhoSelf && !strings.EqualFold(strings.TrimSpace(row.Role), "other") {
+			meta.flags |= lazyEvHasDirectOwnerQuoteCand
+			if len(row.Day) < 10 {
+				meta.flags |= lazyEvDirectOwnerQuoteBadDay
+			} else if _, err := time.Parse("2006-01-02", row.Day[:10]); err != nil {
+				meta.flags |= lazyEvDirectOwnerQuoteBadDay
+			} else if row.Day[:10] > meta.maxOwnerDay {
+				meta.maxOwnerDay = strings.Clone(row.Day[:10])
+			}
 		}
 		y := evidenceYearPrefix(row.Day)
 		if y == "" {
@@ -1700,7 +1716,9 @@ func (s *State) EntryScore(e *entry.Entry) int {
 	return entry.Score(e)
 }
 
-// EntryIsUntrustedAgentOnly reports entry.IsUntrustedAgentOnly(e) in O(1) without touching disk.
+// EntryIsUntrustedAgentOnly reports entry.IsUntrustedAgentOnly(e) in O(1) without reading disk.
+// For lazy entries, lazyEvAllUntrustedAgent is precomputed with QuoteHintLookup when evLazy is built
+// or dehydrated; mid-run session class changes take effect on the next evLazy build/dehydration.
 func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 	if e == nil {
 		return false
@@ -1709,6 +1727,7 @@ func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 		if meta, lazy := entryIsLazy(e, s.evLazy); lazy {
 			return entry.IsUntrustedAgentOnlyWithFlag(e, meta.count > 0, meta.flags&lazyEvAllUntrustedAgent != 0)
 		}
+		return entry.IsUntrustedAgentOnlyWithLookup(e, s.QuoteHintLookup())
 	}
 	return entry.IsUntrustedAgentOnly(e)
 }
@@ -2036,6 +2055,18 @@ func (s *State) EntryEvidenceLazySeen(e *entry.Entry) (string, bool) {
 		return "", false
 	}
 	return meta.seen, true
+}
+
+func (s *State) EntryMaxDirectOwnerQuoteDay(e *entry.Entry) (bool, string, bool) {
+	if s != nil {
+		if m, lazy := entryIsLazy(e, s.evLazy); lazy {
+			if m.flags&lazyEvDirectOwnerQuoteBadDay != 0 {
+				return true, "", true
+			}
+			return m.flags&lazyEvHasDirectOwnerQuoteCand != 0, m.maxOwnerDay, true
+		}
+	}
+	return false, "", false
 }
 
 // EvidenceDiskReads returns how many lazy evidence lookups went to disk for s (0 when evidence is in memory).

@@ -10,12 +10,27 @@ state placements = ["status": "loading", "visibility": "pinned", "hasOverride": 
 state secondaryLayout = []
 state openLayoutRegion = ""
 state savedPromptLayout = ["status": "loading", "assistant": "", "generation": 0, "prompts": []]
-state recommendation = ["available": false, "summary": "", "reviewing": false, "regions": [], "selected": 0,
+state recommendation = ["available": false, "planFailed": false, "summary": "", "reviewing": false, "regions": [], "selected": 0,
                         "overLimit": false, "limitMessage": "",
                         "reassurance": "", "customSettings": "", "applyTitle": "", "title": "", "status": "",
                         "busy": false, "undoAvailable": false, "undoTitle": "", "undoHint": "", "undoButton": "",
                         "undoBusy": false, "undoDisabled": true]
+state timelineLayout = ["available": false, "adopted": false, "scope": "macos:regular", "revision": "", "digest": "",
+                        "status": "loading", "feedback": "",
+                        "canEdit": false, "canRetry": false, "hasAnyOverride": false, "hasInactiveChoices": false,
+                        "inactiveCount": 0, "unknownInactiveCount": 0, "unknownInactiveLabel": "", "inactiveChoices": [],
+                        "disclosure": "collapsed", "grouping": "single",
+                        "entryIDs": [], "entries": []]
+state pendingTimelineKind = ""
+state pendingTimelineID = ""
+state pendingTimelineValue = ""
+state pendingTimelineScope = ""
+state pendingTimelineRevision = ""
+state pendingTimelineDigest = ""
+state pendingTimelineNotice = ""
+state keepInactiveTimeline = false
 let placementChoices = ["pinned", "more", "hidden"]
+let timelinePositionChoices = ["inside", "outside"]
 let dictationKeys = ["rightOption", "rightCommand", "function"]
 let dictationLanguages = ["auto", "en-US", "zh-CN", "ja-JP"]
 state error = ""
@@ -70,8 +85,80 @@ exclusive on close() { app.closeRecommendationReview() }
 exclusive on approve(id) { app.approveRecommendationChange(id) }
 exclusive on cancel(id) { app.cancelRecommendationChange(id) }
 exclusive on dismiss() { app.ignoreRecommendation() }
+exclusive on retryRecommendation() { app.retryRecommendationPlan() }
 exclusive on confirm() { let applied = await app.applyRecommendationSelection() }
 exclusive on restore() { let result = await app.undoProtectedChange() }
+
+exclusive on setTimelineKeepInactive(keep) {
+    keepInactiveTimeline = keep
+}
+exclusive on setTimelinePosition(id, position) {
+    if timelineLayout.available == true && timelineLayout.canEdit == true && indexOf(timelineLayout.entryIDs, id) >= 0 {
+        if timelineLayout.adopted == true {
+            let result = await app.editTimeline("position", id, position, true)
+        } else {
+            pendingTimelineKind = "position"
+            pendingTimelineID = id
+            pendingTimelineValue = position
+            pendingTimelineScope = timelineLayout.scope ?? ""
+            pendingTimelineRevision = timelineLayout.revision ?? ""
+            pendingTimelineDigest = timelineLayout.digest ?? ""
+            pendingTimelineNotice = ""
+            keepInactiveTimeline = false
+        }
+    }
+}
+// One line per kind of edit app.editTimeline takes, worded as on iPhone and iPad.
+func plannedTimelineChange() = pendingTimelineKind == "position"
+    ? "\(l10n("Layout.Timeline.Class.\(pendingTimelineID)")) → \(pendingTimelineValue == "inside" ? l10n("Layout.Timeline.FoldInGroup") : l10n("Layout.Timeline.ShowInTimeline"))"
+    : pendingTimelineKind == "disclosure"
+    ? "\(l10n("Layout.Timeline.InitialState")) → \(l10n("Layout.Timeline.Disclosure.\(pendingTimelineValue)"))"
+    : "\(l10n("Layout.Timeline.Grouping")) → \(l10n("Layout.Timeline.Grouping.\(pendingTimelineValue)"))"
+
+exclusive on cancelTimelineTakeover() {
+    pendingTimelineKind = ""
+    pendingTimelineID = ""
+    pendingTimelineValue = ""
+    pendingTimelineScope = ""
+    pendingTimelineRevision = ""
+    pendingTimelineDigest = ""
+    pendingTimelineNotice = ""
+}
+exclusive on confirmTimelineTakeover() {
+    if pendingTimelineKind != "" {
+        if timelineLayout.adopted == true
+            || (timelineLayout.scope ?? "") != pendingTimelineScope
+            || (timelineLayout.revision ?? "") != pendingTimelineRevision
+            || (timelineLayout.digest ?? "") != pendingTimelineDigest {
+            pendingTimelineKind = ""
+            pendingTimelineID = ""
+            pendingTimelineValue = ""
+            pendingTimelineScope = ""
+            pendingTimelineRevision = ""
+            pendingTimelineDigest = ""
+            pendingTimelineNotice = ""
+        } else {
+            let result = await app.editTimeline(pendingTimelineKind, pendingTimelineID, pendingTimelineValue, keepInactiveTimeline)
+            if result == nil || result.close == true
+                || timelineLayout.adopted == true
+                || (timelineLayout.scope ?? "") != pendingTimelineScope
+                || (timelineLayout.revision ?? "") != pendingTimelineRevision
+                || (timelineLayout.digest ?? "") != pendingTimelineDigest {
+                pendingTimelineKind = ""
+                pendingTimelineID = ""
+                pendingTimelineValue = ""
+                pendingTimelineScope = ""
+                pendingTimelineRevision = ""
+                pendingTimelineDigest = ""
+                pendingTimelineNotice = ""
+            } else {
+                pendingTimelineNotice = result.notice ?? ""
+            }
+        }
+    }
+}
+exclusive on retryTimelineLayout() { let result = await app.editTimeline("retry", "", "", true) }
+exclusive on restoreTimelineDefaults() { let result = await app.editTimeline("restore", "", "", true) }
 
 exclusive on signOut() {
     try {
@@ -182,7 +269,7 @@ ZStack {
                     }.padding(h: 14, bottom: 10)
                 }
                 SectionTitle(text: l10n("Layout.Title"))
-                if recommendation.available == true || recommendation.undoAvailable == true || (recommendation.status ?? "") != "" {
+                if recommendation.available == true || recommendation.planFailed == true || recommendation.undoAvailable == true || (recommendation.status ?? "") != "" {
                     Card {
                         if recommendation.available == true {
                             HStack(spacing: 10) {
@@ -202,6 +289,12 @@ ZStack {
                                 }.grow()
                                 Button(recommendation.undoButton ?? "") { emit("restore") }
                                     .disabled(recommendation.undoBusy == true || recommendation.undoDisabled == true).id("protected-undo")
+                            }.padding(h: 14, v: 10)
+                        }
+                        if recommendation.planFailed == true {
+                            HStack(spacing: 10) {
+                                Text(l10n("Layout.Recommendation.LoadFailed")).color(.secondary).grow().id("recommendation-plan-failed")
+                                Button(l10n("Layout.Retry")) { emit("retryRecommendation") }.id("recommendation-plan-retry")
                             }.padding(h: 14, v: 10)
                         }
                         if (recommendation.status ?? "") != "" {
@@ -239,7 +332,81 @@ ZStack {
                     Row(title: l10n("Layout.MessageBlocks"))
                     Row(title: l10n("Layout.AssistantReply"), subtitle: l10n("Layout.AlwaysShown")).id("message-block-answer")
                 }
-                for region in slice(secondaryLayout, 0, 3) key region.id {
+                if timelineLayout.available == true {
+                    Card {
+                        Row(title: l10n("Layout.Timeline.Title"))
+                        if pendingTimelineKind != ""
+                            && timelineLayout.adopted != true
+                            && (timelineLayout.scope ?? "") == pendingTimelineScope
+                            && (timelineLayout.revision ?? "") == pendingTimelineRevision
+                            && (timelineLayout.digest ?? "") == pendingTimelineDigest {
+                            VStack(spacing: 6, alignment: .leading) {
+                                if pendingTimelineNotice != "" {
+                                    Row(title: l10n("Layout.\(pendingTimelineNotice)")).id("timeline-takeover-notice")
+                                }
+                                Text(l10n("Layout.Timeline.AppliesToAll")).font(.body).bold()
+                                Text(l10n("Layout.Timeline.TakeoverConfirmNote")).font(.caption).color(.secondary)
+                                Text(l10n("Layout.Timeline.PlannedChange")).font(.caption).bold().color(.secondary).padding(top: 4)
+                                Text(plannedTimelineChange()).id("timeline-takeover-change")
+                                if timelineLayout.hasInactiveChoices == true {
+                                    HStack(spacing: 8) {
+                                        Text(keepInactiveTimeline ? "✓" : "○").font(.body).bold().color(keepInactiveTimeline ? .accent : .secondary)
+                                        Text(l10n("Layout.Timeline.KeepInactive")).grow()
+                                    }.padding(h: 8, v: 6).background(.surface).cornerRadius(8).fillWidth()
+                                        .onTap { emit("setTimelineKeepInactive", !keepInactiveTimeline) }
+                                        .id("timeline-keep-inactive")
+                                    for choice in slice(timelineLayout.inactiveChoices, 0, 20) key choice.id {
+                                        HStack(spacing: 8) {
+                                            Text(choice.title).font(.caption).grow()
+                                            Text(choice.scopeTitle).font(.caption).color(.secondary)
+                                            Text(choice.value).font(.caption).color(.secondary)
+                                        }.padding(h: 8, v: 2)
+                                    }
+                                    if (timelineLayout.unknownInactiveCount ?? 0) > 0 {
+                                        Text(timelineLayout.unknownInactiveLabel ?? "").font(.caption).color(.secondary).padding(h: 8, v: 2)
+                                            .id("timeline-takeover-unknown-inactive")
+                                    }
+                                }
+                                HStack(spacing: 8) {
+                                    Spacer()
+                                    Button(l10n("Layout.Timeline.Cancel")) { emit("cancelTimelineTakeover") }
+                                        .background(.surface).color(.text).id("timeline-takeover-cancel")
+                                    Button(l10n("Layout.Timeline.ApplyAll")) { emit("confirmTimelineTakeover") }
+                                        .disabled(timelineLayout.canEdit != true).id("timeline-takeover-confirm")
+                                }
+                            }.padding(h: 14, v: 10).id("timeline-takeover-confirm-box")
+                        } else if timelineLayout.adopted != true {
+                            Text(l10n("Layout.Timeline.AppliesToAll")).font(.body).bold().padding(h: 14, top: 6).id("timeline-takeover-intro")
+                            Text(l10n("Layout.Timeline.TakeoverNote")).font(.caption).color(.secondary).padding(h: 14, bottom: 8)
+                        }
+                        for entry in slice(timelineLayout.entries, 0, 20) key entry.id {
+                            HStack(spacing: 8) {
+                                Text(entry.position == "inside" ? "✓" : "○").font(.body).bold().color(entry.position == "inside" ? .accent : .secondary)
+                                Text(l10n("Layout.Timeline.Class.\(entry.id)")).grow()
+                                Text(entry.position == "inside" ? l10n("Layout.Timeline.Fold") : l10n("Layout.Timeline.Show")).font(.caption).color(.secondary)
+                            }.padding(h: 14, v: 6).fillWidth()
+                                .onTap { emit("setTimelinePosition", entry.id, entry.position == "inside" ? "outside" : "inside") }
+                                .accessibilityLabel(l10n("Layout.Timeline.Class.\(entry.id)"))
+                                .accessibilityValue(entry.position == "inside" ? l10n("Layout.Timeline.Fold") : l10n("Layout.Timeline.Show"))
+                                .id("timeline-class-\(entry.id)")
+                        }
+                        Text(l10n("Layout.Timeline.ProtectedNote")).font(.caption).color(.secondary).padding(h: 14, v: 6)
+                        if (timelineLayout.status == "ready" ? timelineLayout.feedback : timelineLayout.status) != "" {
+                            Row(title: l10n("Layout.\(timelineLayout.status == "ready" ? timelineLayout.feedback : timelineLayout.status)")).id("timeline-layout-status")
+                        }
+                        HStack(spacing: 10) {
+                            Text(l10n("Layout.Scope")).font(.caption).color(.secondary).grow()
+                            if timelineLayout.canRetry == true {
+                                Button(l10n("Layout.Retry")) { emit("retryTimelineLayout") }.id("timeline-layout-retry")
+                            }
+                            if timelineLayout.adopted == true {
+                                Button(l10n("Layout.RestoreAll")) { emit("restoreTimelineDefaults") }
+                                    .disabled(timelineLayout.canEdit != true || timelineLayout.hasAnyOverride != true).id("timeline-layout-restore")
+                            }
+                        }.padding(h: 14, v: 8)
+                    }
+                }
+                for region in slice(secondaryLayout, 0, 4) key region.id {
                     Card {
                         HStack(spacing: 10) {
                             Text(l10n(region.title)).grow()
@@ -248,7 +415,7 @@ ZStack {
                             }.id("layout-region-\(region.id)")
                         }.padding(h: 14, v: 10)
                         if openLayoutRegion == region.id {
-                            for action in slice(region.actions, 0, 2) key action.id {
+                            for action in slice(region.actions, 0, 12) key action.id {
                                 let actionUnavailable = action.available == false
                                 HStack(spacing: 10) {
                                     Text(l10n("Layout.Secondary.\(action.id)")).grow()

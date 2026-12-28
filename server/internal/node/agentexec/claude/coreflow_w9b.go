@@ -388,10 +388,8 @@ func ManagedSettingsFiles(managedSettings []string, programFiles string) []strin
 // bounded local integration can establish. The node supplies its managed
 // settings path lists and the Windows ProgramFiles value so the home/platform
 // inputs stay explicit.
-func PolicyPaths(profile string, managedSettings, managedSettingsDirs []string, programFiles string) []string {
-	policies := append([]string{filepath.Join(profile, "remote-settings.json"),
-		"/etc/claude-code/managed-settings.json", "/etc/claude-code/managed-settings.d"}, managedSettings...)
-	policies = append(policies, managedSettingsDirs...)
+func PolicyPaths(profile string, linuxFiles, linuxDirs, macFiles, macDirs []string, programFiles string) []string {
+	policies := slices.Concat([]string{filepath.Join(profile, "remote-settings.json")}, linuxFiles, linuxDirs, macFiles, macDirs)
 	if programFiles != "" {
 		policies = append(policies, filepath.Join(programFiles, "ClaudeCode", "managed-settings.json"),
 			filepath.Join(programFiles, "ClaudeCode", "managed-settings.d"))
@@ -586,10 +584,23 @@ func AgentIntroducedByEnv(env map[string]string, agent, ownID string, markers []
 }
 
 // AttachImages appends the saved pictures' paths to text in the tag the apps
-// show as thumbnails.
+// show as thumbnails, merging into a trailing <attached_images> metadata block
+// when one is already present so bare paths stay in the first block.
 func AttachImages(text string, paths []string) string {
 	if len(paths) == 0 {
 		return text
 	}
-	return strings.TrimSpace(text) + "\n\n<attached_images>\n" + strings.Join(paths, "\n") + "\n</attached_images>"
+	const open = "<attached_images>"
+	const closeTag = "</attached_images>"
+	if rest, ok := strings.CutSuffix(strings.TrimRight(text, " \t\r\n"), closeTag); ok {
+		if i := strings.LastIndex(rest, open); i >= 0 {
+			existing := strings.TrimSpace(rest[i+len(open):])
+			lines := append([]string(nil), paths...)
+			if existing != "" {
+				lines = append(lines, existing)
+			}
+			return rest[:i+len(open)] + "\n" + strings.Join(lines, "\n") + "\n" + closeTag
+		}
+	}
+	return strings.TrimSpace(text) + "\n\n" + open + "\n" + strings.Join(paths, "\n") + "\n" + closeTag
 }

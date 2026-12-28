@@ -55,6 +55,8 @@ var setDirs = []struct {
 }{{HubSet, "hub"}, {ManagerSet, "manager"}}
 
 type DB struct {
+	renewals      backgroundRenewals
+	hubSettings   hubSettingCache
 	pool          *guardedPool // the pools and their guards (guardedpool.go)
 	sets          Sets
 	compatibility CompatibilityPolicy
@@ -71,6 +73,7 @@ type DB struct {
 	pids *pidSet
 	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
 	writerLease      atomic.Pointer[ManagerWriterLease]
+	writerRenewed    atomic.Pointer[chan struct{}]
 	healthAuthority  healthAuthorityRuntime
 	healthSettings   healthSettingsGuard
 	writerFence      writerFenceState
@@ -503,8 +506,7 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		} else if track == ManagerMigrationTrack() && healthAuthorityClaimed(candidate) {
 			// Health CLAIMED is the sole supported generation-3 Manager receipt here. Keep the published policy at
 			// 1..1 for unrelated cutovers; N-1 still rejects this database on rollback.
-			policy.Read.Max = HealthAuthorityDataGeneration
-			policy.Write.Max = HealthAuthorityDataGeneration
+			policy = HealthAuthorityCompatibility(policy)
 		}
 		result, err := candidate.ClassifyAt(policy, candidate.Generation(track))
 		if err != nil {
@@ -516,20 +518,20 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		if !result.Writable && !initializeTrack {
 			return incompatibleMigration(policy, result)
 		}
-		if fresh && policy.Write.Min > BaselineGeneration {
-			steps := d.stepCatalog(track)
-			n := policy.Write.Min - BaselineGeneration
-			if n > int64(len(steps)) {
-				return fmt.Errorf("%w: bootstrap %s to generation %d: missing step from generation %d",
-					ErrMigrationPrerequisite, track, policy.Write.Min, BaselineGeneration+len(steps))
+		if track == ManagerMigrationTrack() {
+			if err := candidate.RequireKnownManagerLayout(d.stepCatalog(track)); err != nil {
+				return err
 			}
-			if err := validateMigrationSteps(track, steps[:n]); err != nil {
-				return fmt.Errorf("%w: bootstrap %s: %v", ErrMigrationPrerequisite, track, err)
+		}
+		if fresh && policy.Write.Min > BaselineGeneration {
+			steps, err := stepsToGeneration(track, d.stepCatalog(track), policy.Write.Min)
+			if err != nil {
+				return fmt.Errorf("%w: bootstrap %s to generation %d: %v", ErrMigrationPrerequisite, track, policy.Write.Min, err)
 			}
 			if bootstrapSteps == nil {
 				bootstrapSteps = make(map[string][]ControlledMigration)
 			}
-			bootstrapSteps[part] = steps[:n]
+			bootstrapSteps[part] = steps
 		}
 	}
 	// Publish a high-generation layout and its receipts atomically. If startup is interrupted,
@@ -568,6 +570,26 @@ func (d *DB) migrateFrom(ctx context.Context, fsys fs.FS) error {
 		return bootstrapTx.Commit(ctx)
 	}
 	return nil
+}
+
+// stepsToGeneration is the catalog prefix that takes an empty database to target. A joining step counts once.
+func stepsToGeneration(track MigrationTrack, catalog []ControlledMigration, target int64) ([]ControlledMigration, error) {
+	reached := int64(BaselineGeneration)
+	n := 0
+	for ; n < len(catalog) && reached < target; n++ {
+		reached = catalog[n].TargetGeneration()
+	}
+	steps := catalog[:n]
+	if err := validateMigrationSteps(track, steps); err != nil {
+		return nil, err
+	}
+	if reached < target {
+		return nil, fmt.Errorf("missing step from generation %d", reached)
+	}
+	if reached > target {
+		return nil, fmt.Errorf("%s ends at generation %d", steps[n-1].ID, reached)
+	}
+	return steps, nil
 }
 
 type migrationConn interface {
@@ -789,6 +811,7 @@ func renumberMigration(ctx context.Context, conn migrationConn, relation, from, 
 
 // TruncateForTest clears business tables in a test database and preserves its migration ledger.
 func (d *DB) TruncateForTest(ctx context.Context) error {
+	defer d.hubSettings.invalidate()
 	tables, err := d.tablesToTruncateForTest(ctx, false)
 	if err != nil {
 		return fmt.Errorf("discover test tables: %w", err)

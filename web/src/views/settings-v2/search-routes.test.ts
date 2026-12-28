@@ -13,7 +13,7 @@ import { searchV2Settings, V2_EXTRA_SEARCH } from "./registry";
 const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly string[]][] = [
   ["general", { category: "general" }, [
     "general-basics", "language", "account-language", "reply-motion", "starred-messages", "needs-you-auto-open",
-    "main-chat-return-position", "start-page", "open-on", "settings-translation", "translate-auto", "translate-model",
+    "main-chat-return-position", "start-page", "open-on", "settings-translation", "translate-allow", "translate-auto", "translate-model",
     "translate-reply-display", "templates", "about-persona",
   ]],
   ["general", { category: "appearance" }, ["recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage", "sidebar-pages"]],
@@ -43,7 +43,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ]],
   ["persona", { category: "models" }, ["main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release"]],
   ["persona", { category: "safety" }, [
-    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "readonly-mode", "approval-mirror-main", "owner-reply-approval", "standing-authorizations",
+    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "readonly-mode", "approval-mirror-main", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
   ]],
   ["persona", { category: "memory" }, ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"]],
   ["persona", { category: "repositories" }, ["repositories", "repository-mirror-defaults"]],
@@ -51,12 +51,13 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
   ["avatar", { category: "assistant" }, ["avatar"]],
   ["hub", { category: "hub" }, [
-    "agent-group", "hub-recovery", "hub-version", "hub-channel", "hub-check-interval", "hub-update", "hub-auto-update", "hub-hide-update-notice", "hub-dev-backup", "hub-sharing-site", "workflow-board",
+    "hub-recovery", "hub-version", "hub-channel", "hub-check-interval", "hub-update", "hub-auto-update", "hub-computer-auto-update", "hub-hide-update-notice", "hub-dev-backup", "hub-sharing-site",
   ]],
   ["models", { category: "models" }, [
     "settings-providers", "settings-model-config", "settings-voice-model", "settings-runtimes", "settings-execution-channels", "settings-model-groups", "model-profiles",
   ]],
   ["agents", { category: "agents" }, [
+    "workflow-board",
     "settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "turn-changes-card",
     "botmux-display", "botmux-transcript-format", "agents-sort-by-activity", "herdr-tab-session-name",
     "agents-keep-seen-unread", "quiet-agent-introduced-unread", "quiet-background-unread", "quiet-routine-task-unread",
@@ -68,7 +69,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["messaging", { category: "notifications" }, ["messages-entry", "messages-sources", "messages-collab", "messages-agents"]],
   ["notifications", { category: "notifications" }, [
     "system", "notify-system", "notify-system-always", "notify-sound", "notify-urgent-computers", "notify-input",
-    "done", "notify-quiet", "low-distraction", "attention-decay", "extension-alerts",
+    "done", "notify-quiet", "low-distraction", "attention-decay", "extension-alerts", "read-group",
   ]],
   ["shortcuts", { category: "shortcuts" }, [
     "shortcuts-all", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
@@ -92,7 +93,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["integrations", { category: "integrations" }, [
     "", "mirrors", "mail", "lark-display", "sent", "inbox-sources", "inbox-todo-forward", "integrations",
     "meetings", "meeting-companion", "meeting-reminders", "recordings", "voice-dictation",
-    "configuration-channel-routing-feishu-thread_mode", "configuration-channel-routing-feishu-thread_idle_hours",
+    "configuration-channel-routing-feishu-thread_mode", "configuration-channel-routing-feishu-private_policy", "configuration-channel-routing-feishu-group_policy", "configuration-channel-routing-feishu-thread_idle_hours",
   ]],
 ];
 

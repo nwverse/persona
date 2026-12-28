@@ -174,9 +174,6 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		entity.CommunicationStyle = SanitizeCommunicationStyle(entity.CommunicationStyle)
 	}
 	incoming := protectedEntity(v, t, current, manual)
-	if overlay != nil {
-		overlay(incoming, current)
-	}
 	if item, ok := v.(*Item); ok && item.contentOmitted {
 		// A list copy has no Content by design. Preserve the body and every field that identifies its revision from the
 		// current file, not just Content: a body update may have landed after the list read, and pairing the new body
@@ -233,6 +230,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			}
 		}
 	}
+	if overlay != nil {
+		overlay(incoming, current)
+	}
 	if replayEdit.opID != "" {
 		summaryChanged, err = s.prepareReplayMetadata(kind, id, replayEdit, incoming)
 		if err != nil {
@@ -262,6 +262,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			// Count the write while metaMu is held: a reader taking the lock next must not see the new file under the
 			// old MutationVersion (notify bumps it again after the unlock).
 			s.bumpMutationVersion()
+			if !exists || entityUpdateAffectsCounts(kind, current, incoming) {
+				s.bumpCountsVersion()
+			}
 		}
 	}
 	if err == nil {
@@ -379,6 +382,16 @@ func (s *Store) editChatAs(id string, manual bool, edit func(c *Chat), replay ..
 // protectedEntity merges fields held by a person or extension into a pipeline write.
 func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manual bool) map[string]json.RawMessage {
 	incoming := entityMap(v)
+	if _, ok := v.(*Chat); ok {
+		// Only the archive intent may issue a source revision or epoch.
+		for _, key := range []string{"source_revision", "source_epoch"} {
+			if raw, ok := current[key]; ok {
+				incoming[key] = raw
+			} else {
+				delete(incoming, key)
+			}
+		}
+	}
 	if applied := current[replayMetadataKey]; applied != nil {
 		incoming[replayMetadataKey] = applied
 	}

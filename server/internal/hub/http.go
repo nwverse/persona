@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/files/servemime"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/lookupload"
@@ -48,6 +49,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
@@ -81,8 +83,8 @@ func (h *Hub) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/ready", h.ready)
 	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
 	mux.HandleFunc("GET /healthz", h.healthz)
-	passwordAPI := h.passwordLoginHandler()
-	browserAPI := h.browserLoginHandler()
+	passwordAPI, browserAPI := h.passwordLoginHandler(), h.browserLoginHandler()
+	mux.Handle("POST /api/v1/web-boot-errors", httpauth.NewWebBootErrorHandler(authSourceKey, maskedSource, h.logf))
 	h.registerPasswordLoginRoutes(mux, passwordAPI)
 	h.registerBrowserLoginRoutes(mux, browserAPI)
 	h.extensionLoopbackAuthRoutes(mux)
@@ -112,7 +114,7 @@ func (h *Hub) routes() http.Handler {
 
 func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	if h.upd != nil {
-		updateprogram.RegisterRoutes(api, h.upd.routesDeps())
+		updateprogram.RegisterRoutes(api, h.upd.RoutesDeps())
 	}
 	api.HandleFunc("GET /api/v1/hub/errors/summary", h.hubErrorSummary)
 	api.HandleFunc("GET /api/v1/hub/traces", h.hubTraces)
@@ -222,7 +224,7 @@ func (h *Hub) authFailed(r *http.Request, extension bool) int {
 func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension, presented bool) (failures int, refused bool) {
 	if _, forwarded := forwardedOf(r); forwarded {
 		if presented {
-			notePeerAuthRefused(r.Context())
+			federation.NotePeerAuthRefused(r.Context())
 		}
 		return 0, false
 	}
@@ -406,7 +408,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if p.registeredDevice && !signedAuth {
 			h.touchDeviceToken(p.ID)
 		}
-		notePeerAuth(r.Context(), p)
+		federation.NotePeerAuth(r.Context(), peerIdentityOf(p))
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
 			defer cancel()
@@ -794,14 +796,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 			params[k] = atoi(v)
 		}
 	}
-	if q.Has("after_seq") { // what came after the app's newest item (background sync); has_more is meaningless here
-		params["after_seq"] = atoi(q.Get("after_seq"))
-	}
-	for _, key := range [...]string{"lazy_images", "fold_work", "fold_background", "timeline_meta"} {
-		if q.Get(key) == "1" {
-			params[key] = true
-		}
-	}
+	sessioncache.ApplyItemsRPCParams(params, q)
 	if classes := q.Get("fold_classes"); classes != "" {
 		params["fold_classes"] = classes
 	}
@@ -1434,7 +1429,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		opID = replay.opID
 	}
 	canHold := replay == nil && !handoff && p.ResumeSessionID == "" && opID != "" &&
-		clientOpUUID.MatchString(opID) && personSent(r.Context()) && h.requestWants(r, proto.FeatureAgentStartHold)
+		clientop.IsUUID(opID) && personSent(r.Context()) && h.requestWants(r, proto.FeatureAgentStartHold)
 	if canHold && !m.isConnected() && h.tryHoldStart(r.Context(), w, r, m, orig, opID, true) {
 		return
 	}
@@ -1866,9 +1861,10 @@ type client struct {
 	fold            bool // asked for backlogs with the agent's work folded (subscribe with fold_work)
 	name            string
 	since           time.Time
-	meta            clientMeta // what it said about itself in client_hello (clientmeta.go)
-	acceptLang      i18n.Lang  // its upgrade request's Accept-Language (locale.go)
-	deviceSessionID int64      // immutable after registration in Hub.clients
+	meta            clientMeta            // what it said about itself in client_hello (clientmeta.go)
+	told            taskcaps.ToldFeatures // of the features: its hello, then pushFeatures
+	acceptLang      i18n.Lang             // its upgrade request's Accept-Language (locale.go)
+	deviceSessionID int64                 // immutable after registration in Hub.clients
 }
 
 // sendJSON queues a frame without blocking on slow clients.
@@ -2639,7 +2635,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	if json.Unmarshal(data, &msg) != nil {
 		return
 	}
-	if c.role == roleScoped && !scopedSocketCommand(msg.Type) || c.role == roleExtension && !extsocket.Command(msg.Type) {
+	if c.role == roleScoped && !httpauth.ScopedSocketCommand(msg.Type) || c.role == roleExtension && !extsocket.Command(msg.Type) {
 		return
 	}
 	if c.role == roleReadOnly && (h.rejectDisabledReadOnly(c) || !httpauth.ReadOnlySocketCommand(msg.Type)) {

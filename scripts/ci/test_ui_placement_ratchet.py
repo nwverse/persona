@@ -204,8 +204,12 @@ class GuardTests(unittest.TestCase):
             (lambda data: data["web"]["entry_choices"][1].update(id="core/conversation.share"), "Web entry choices"),
             (lambda data: data["web"]["entry_choices"][0].update(slots=["bottom-bar"]), "unexpected Web entry fields"),
             (lambda data: data["web"]["entry_choices"][0].update(scope="ios:regular"), "unexpected Web entry fields"),
-            (lambda data: data["web"]["entry_choices"][-1]["variants"].reverse(), "wrong Web variants or default"),
-            (lambda data: data["web"]["entry_choices"][-2]["visibilities"].insert(1, "more"), "unsupported Web visibility"),
+            (lambda data: next(c for c in data["web"]["entry_choices"]
+                               if c["id"] == "core/navigation.sidebar-usage")["variants"].reverse(),
+             "wrong Web variants or default"),
+            (lambda data: next(c for c in data["web"]["entry_choices"]
+                               if c["id"] == "core/navigation.sidebar-usage")["visibilities"].insert(1, "more"),
+             "unsupported Web visibility"),
             (lambda data: data["web"]["slots"].append("in-composer-left"), "missing Web composer docks"),
             (lambda data: data["web"]["composer_slots"].update(capability="other"), "composer_slots capability"),
             (lambda data: data["web"]["composer_slots"].update(query="view=1"), "composer_slots capability"),
@@ -1041,10 +1045,10 @@ class InventoryTests(unittest.TestCase):
 
     def test_policy_tracks_host_protection_and_removal_in_each_scope(self):
         sources = {path: (ROOT / path).read_text(encoding="utf-8") for path in ratchet.parity_paths(ROOT)}
-        before = parity.snapshot(sources).defaults
+        both_omittable = parity.snapshot(sources)
+        self.assertEqual(both_omittable.problems, [])
+        before = both_omittable.defaults
         for path, old, new, entry, count in (
-            (parity.WEB_SIDEBAR, '["settings"]', '[]', 'settings', 2),
-            (parity.NAV_PREFS, 'key != "settings" && ', '', 'settings', 2),
             (parity.WEB, 'protectedSurface("core/composer.input-and-delivery")', 'surface("core/composer.input-and-delivery")',
              'core/composer.input-and-delivery', 2),
         ):
@@ -1054,6 +1058,22 @@ class InventoryTests(unittest.TestCase):
                 failures = policy.failures(before, after)
                 self.assertEqual(len(failures), count, failures)
                 self.assertTrue(all(entry in problem and "protected" in problem for problem in failures))
+
+        # Settings is now omittable (#44362). Restore the old protection on each side separately, then on both.
+        protected_sources = sources.copy()
+        for path, old, new in (
+            (parity.WEB_SIDEBAR, 'new Set([])', 'new Set(["settings"])'),
+            (parity.NAV_PREFS, 'return key != "" && ValidStartPage(key)',
+             'return key != "settings" && key != "" && ValidStartPage(key)'),
+        ):
+            with self.subTest(mismatch_path=path):
+                self.assertIn(old, sources[path])
+                protected_sources[path] = sources[path].replace(old, new, 1)
+                snap = parity.snapshot({**sources, path: protected_sources[path]})
+                self.assertTrue(any("Sidebar settings protection must match" in p for p in snap.problems), snap.problems)
+        both_protected = parity.snapshot(protected_sources)
+        self.assertEqual(both_protected.problems, [])
+        self.assertEqual(policy.failures(both_protected.defaults, both_omittable.defaults), [])
 
         for path, old, new, entry, count in (
             ("web/src/views/chat/message-process-blocks-placements.ts", "nonHideable: true", "nonHideable: false", "answer-body", 2),
@@ -1639,10 +1659,10 @@ class DualFormatCatalogGuardTests(unittest.TestCase):
             unsupported=parity.UNSUPPORTED,
             scopes=parity.SCOPES,
         )
-        # Compact Web header keeps its three shipped pinned entries separate from recommended "more".
-        for name in ("locate-in-sidebar", "session-overview", "new-chat"):
+        # Only Session overview still ships pinned despite the compact Web recommendation of "more".
+        for name, released in (("locate-in-sidebar", "more"), ("session-overview", "pinned"), ("new-chat", "more")):
             key = parity.Key("core/conversation.header", f"core/conversation.{name}", "web", "compact")
-            self.assertEqual(parsed.released[key].default_visibility, "pinned")
+            self.assertEqual(parsed.released[key].default_visibility, released)
             self.assertEqual(parsed.recommended[key].default_visibility, "more")
 
         for label, payload, pattern in (
@@ -1795,18 +1815,20 @@ class DualFormatCatalogGuardTests(unittest.TestCase):
 
         # 2. Non-literal compactVisibility fails closed on web:compact (never falls back to defaultVisibility).
         inbox_path = "web/src/views/inbox/inbox-detail-toolbar-placements.ts"
-        compact_target = 'compactVisibility: "more" as UIPlacementVisibility'
+        compact_target = ('[INBOX_CREATE_TODO]: { defaultVisibility: "pinned" as UIPlacementVisibility, '
+                          'compactVisibility: "more" as UIPlacementVisibility')
         self.assertIn(compact_target, sources[inbox_path])
         compact_problems = parity.snapshot({
             **sources,
-            inbox_path: sources[inbox_path].replace(compact_target, "compactVisibility: computeCompact()", 1),
+            inbox_path: sources[inbox_path].replace(
+                compact_target, compact_target.replace('"more" as UIPlacementVisibility', 'computeCompact()'), 1),
         }).problems
         self.assertIn(
-            "web:compact core/inbox.detail-toolbar: core/inbox.link-task "
+            "web:compact core/inbox.detail-toolbar: core/inbox.create-todo "
             "releases more but the client default cannot be verified",
             compact_problems,
         )
-        self.assertFalse(any("web:regular core/inbox.detail-toolbar: core/inbox.link-task" in p for p in compact_problems))
+        self.assertFalse(any("web:regular core/inbox.detail-toolbar: core/inbox.create-todo" in p for p in compact_problems))
 
         # 3. Non-literal entry in *_COMPACT_DEFAULTS fails closed on web:compact (never falls back to base defaults).
         dir_path = "web/src/views/agents/agents-directory-placements.ts"

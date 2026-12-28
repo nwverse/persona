@@ -60,7 +60,13 @@ func (c *Cache) Get(key string) ([]string, bool) {
 func (c *Cache) Put(key string, value []string, max int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.m == nil || len(c.m) >= max {
+	if max <= 0 {
+		c.m = nil
+		return
+	}
+	if c.m == nil {
+		c.m = map[string][]string{}
+	} else if _, exists := c.m[key]; (!exists && len(c.m) >= max) || (exists && len(c.m) > max) {
 		c.m = map[string][]string{}
 	}
 	c.m[key] = slices.Clone(value)
@@ -68,6 +74,9 @@ func (c *Cache) Put(key string, value []string, max int) {
 
 // TurnText returns what the user said and the reply, clipped to maxRunes.
 func TurnText(ask, answer string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
 	text := strings.TrimSpace(strings.TrimSpace(ask) + "\n\n" + strings.TrimSpace(answer))
 	if utf8.RuneCountInString(text) > maxRunes {
 		text = string([]rune(text)[:maxRunes])
@@ -113,4 +122,14 @@ func TagInfoWith(ctx context.Context, m JSONModel, text string, focus, known []s
 	}
 	cats, _ := Normalize(out.Categories, known)
 	return cats, nil
+}
+
+// ExplicitlyUncategorized requires an explicit empty array. Normalizing
+// unknown tags or a missing field to an empty list cannot authorize a read.
+func ExplicitlyUncategorized(ctx context.Context, m JSONModel, text string) bool {
+	var out struct {
+		Categories []string `json:"categories"`
+	}
+	err := m.JSON(ctx, prompts.RenderInfoTag(prompts.InfoTag{}), text, &out)
+	return err == nil && ctx.Err() == nil && out.Categories != nil && len(out.Categories) == 0
 }

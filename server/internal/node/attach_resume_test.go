@@ -416,9 +416,10 @@ func sessionsOf(events []map[string]any) []string {
 // once the connection is resumed. One whose connection is never resumed is kept, and the next connection gets it
 // (#10829's review). So does a notification (#42030).
 func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
-	was, retry := resumeWindow, hooks.ReplayRetryAfter
-	resumeWindow, hooks.ReplayRetryAfter = 3*time.Second, []time.Duration{5 * time.Second}
-	t.Cleanup(func() { resumeWindow, hooks.ReplayRetryAfter = was, retry })
+	was := resumeWindow
+	resumeWindow = 3 * time.Second
+	t.Cleanup(func() { resumeWindow = was })
+	t.Cleanup(hooks.OverrideReplayRetryAfterForTest(5 * time.Second))
 	notes := make(chan string, 8) // "<title> <whether a first try> <spool id>" of what a manager was given
 	take := func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method == "notify" {
@@ -581,6 +582,9 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	scan := []host.Agent{claudeIn("w1:p8", sidC, proto.StatusIdle)} // no Codex is left
+	left := bindReadonlyReport(t, old, "w1:p9", sidB)
+	waitFor(t, "a scan of the connection served to end a grant", func() bool { old.setAgents(scan); return !old.readonlyReports.Has(left) })
 	tok := bindReadonlyReport(t, old, "w1:p2", sidA)
 	old.agents = map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}}
 	m, c := net.Pipe()
@@ -610,6 +614,9 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	next.mu.Unlock()
 	if next.readonlyReports != old.readonlyReports || status != "live" {
 		t.Fatalf("replacement lost the carried reporting grant: status=%s", status)
+	}
+	if old.setAgents(scan); !next.readonlyReports.Has(tok) {
+		t.Fatal("a late scan of the replaced connection ended its successor's grant")
 	}
 	if err := next.execution().Deliveries().Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
 		t.Fatal(err)

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,13 +48,17 @@ func readTranscriptEnded(path string, size int64) (ended, ok bool) {
 		return false, false
 	}
 	defer f.Close()
+	if size <= 0 {
+		return false, true
+	}
 	const tail = 8 << 10
 	off := max(size-tail, 0)
 	buf := make([]byte, size-off)
-	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
+	n, err := f.ReadAt(buf, off)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return false, false
 	}
-	buf = bytes.TrimRight(buf, "\n")
+	buf = bytes.TrimRight(buf[:n], " \t\r\n")
 	if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
 		buf = buf[i+1:]
 	}
@@ -64,12 +69,13 @@ func readTranscriptEnded(path string, size int64) (ended, ok bool) {
 }
 
 // SanitizeHookTranscriptPath accepts tp only when it is an absolute path inside the Cursor home
-// (resolving the deepest existing ancestor symlink of both) and ends with "<conv>.jsonl".
+// (resolving the deepest existing ancestor symlink of both) and its basename matches "<conv>.jsonl".
 func SanitizeHookTranscriptPath(home, conv, tp string) string {
-	if tp == "" {
+	conv = strings.TrimSpace(conv)
+	if conv == "" || tp == "" || strings.ContainsAny(conv, `/\`) {
 		return ""
 	}
-	if !filepath.IsAbs(tp) || !pathUnderRoot(cursorRoot(home), tp) || !strings.HasSuffix(strings.ToLower(tp), conv+".jsonl") {
+	if !filepath.IsAbs(tp) || !pathUnderRoot(cursorRoot(home), tp) || !strings.EqualFold(filepath.Base(tp), conv+".jsonl") {
 		return ""
 	}
 	return tp
@@ -438,61 +444,19 @@ func NormalizeAssistantMode(mode string, isNew bool, defaultMode func() string) 
 	return ""
 }
 
-// AssistantSendParams is the typed session.send RPC payload for a Cursor ACP assistant turn.
-type AssistantSendParams struct {
-	sessionID          string
-	text               string
-	assistantSessionID string
-	liveContext        string
-	images             []proto.Image
-	permissionMode     string
-	model              string
-	effort             string
-	lang               i18n.Lang
-}
-
-// MarshalJSON encodes the Cursor ACP assistant session.send RPC payload.
-func (p AssistantSendParams) MarshalJSON() ([]byte, error) {
-	type wire struct {
-		SessionID          string        `json:"session_id"`
-		Text               string        `json:"text"`
-		AssistantSessionID string        `json:"assistant_session_id"`
-		Context            string        `json:"context,omitempty"`
-		Images             []proto.Image `json:"images,omitempty"`
-		PermissionMode     string        `json:"permission_mode,omitempty"`
-		Model              string        `json:"model,omitempty"`
-		Effort             string        `json:"effort,omitempty"`
-		Lang               i18n.Lang     `json:"lang,omitempty"`
+// AssistantSend is one message to a Cursor ACP assistant conversation. The bridge is not told the message's id.
+func AssistantSend(ctx context.Context, id, text, liveContext string, images []proto.Image, callerModeExplicit bool, mode, resolvedModel, effort string) agentexec.SendRequest {
+	req := agentexec.SendRequest{
+		Delivery:         agentexec.Delivery{Text: text, Images: images},
+		AssistantSession: id,
+		Context:          liveContext,
+		Model:            resolvedModel,
+		Effort:           effort,
+		Lang:             string(noticeLang(ctx)),
+		Reading:          agentexec.ReadAcknowledged,
 	}
-	return json.Marshal(wire{
-		SessionID:          p.sessionID,
-		Text:               p.text,
-		AssistantSessionID: p.assistantSessionID,
-		Context:            p.liveContext,
-		Images:             p.images,
-		PermissionMode:     p.permissionMode,
-		Model:              p.model,
-		Effort:             p.effort,
-		Lang:               p.lang,
-	})
-}
-
-// BuildAssistantSendParams builds the typed session.send RPC payload for a Cursor ACP assistant turn.
-func BuildAssistantSendParams(ctx context.Context, id, text, liveContext string, images []proto.Image, callerModeExplicit bool, mode, resolvedModel, effort string) AssistantSendParams {
-	p := AssistantSendParams{
-		sessionID:          id,
-		text:               text,
-		assistantSessionID: id,
-		liveContext:        liveContext,
-		model:              resolvedModel,
-		effort:             effort,
-		lang:               noticeLang(ctx),
+	if callerModeExplicit {
+		req.PermissionMode = mode
 	}
-	if len(images) > 0 {
-		p.images = images
-	}
-	if callerModeExplicit && mode != "" {
-		p.permissionMode = mode
-	}
-	return p
+	return req
 }

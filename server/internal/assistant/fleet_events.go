@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -42,7 +43,7 @@ func (s *Service) InputQueued(raw json.RawMessage) { s.nodeEvent(assistantwire.Q
 func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool {
 	if event == "launchers.changed" {
 		s.models().LaunchersChanged(machine)
-		s.resumeSetupRelays(context.Background(), machine, "", false)
+		s.resumeSetupRelays(context.Background(), machine, "")
 		return false
 	}
 	if event == proto.EventTaintPivot {
@@ -79,7 +80,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessionsFromNode(machine, list)
+				s.setSessionsFromNode(machine, list, logicalhistory.Projection{})
 				return false
 			}
 		}
@@ -572,7 +573,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 					if !effectiveAssistant && !guest && session != "" {
 						mid := s.canonical(machine)
 						task, _ := s.taskOf(ctx, mid, session)
-						if policy := s.todoPolicy(ctx, task); !policy.HideFromExtensions && !policy.DenyMainRead {
+						if policy := s.todoPolicy(ctx, task); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
 							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
 						}
 					}

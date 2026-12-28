@@ -1,6 +1,5 @@
 #if os(iOS)
 import SwiftUI
-import PersonaNavigationSchedules
 
 /// A projection of the existing navigation list, not a write to it. In particular, temporarily unavailable
 /// extension pages and a fifth pin from a wider device never disappear when editing the four visible places.
@@ -51,55 +50,19 @@ nonisolated struct PhoneBarOrder: Equatable {
         return true
     }
 
+    /// The HStack's padding and cap also define the drop coordinates, including on six-place strips.
+    static func cellWidth(in strip: CGRect, count: Int) -> CGFloat {
+        let share = (strip.width - 2 * Theme.Space.s) / CGFloat(count)
+        return min(Theme.PhoneChats.tabWidth(for: count), max(Theme.Size.tapTarget, share))
+    }
+
     static func slot(at point: CGPoint, strip: CGRect, others: Int, rtl: Bool) -> Int? {
         guard strip.width > 0, point.y >= strip.minY - Theme.PhoneChats.snapDistance,
               point.y <= strip.maxY + Theme.PhoneChats.snapDistance else { return nil }
-        let count = others + 3 // two fixed ends and the carried item
-        let width = min(Theme.PhoneChats.tabWidth, strip.width / CGFloat(count))
+        let width = cellWidth(in: strip, count: others + 3) // two fixed ends and the carried item
         let distance = (point.x - strip.midX) * (rtl ? -1 : 1)
         let center = CGFloat(others) / 2
         return min(others, max(0, Int((distance / width + center).rounded())))
-    }
-}
-
-/// The same cards supply More and the bar. A change to a badge is not a change of edit scope.
-struct PhoneBarCatalog: Equatable {
-    typealias Card = MorePage.Card
-    let scope: PhoneChatResume.Scope?
-    let main: [Card]
-    let away: [Card]
-    let initial: PhoneBarOrder
-    let assistant: Card
-    let more: Card
-
-    init(model: AppModel, showsMessages: Bool) {
-        let nav = SidebarNavigationController.shared
-        let source = MorePage.cards(model: model)
-        let cards = MorePage.visibleCards(main: source.main, away: source.away, omitting: nav.snapshot.sidebarOmitted)
-        var pages = [Card(id: "agents", title: String(localized: "Agent"), symbol: Theme.Icon.terminal,
-                          color: Theme.Hue.indigo, count: model.agentsWaiting ?? 0, needs: true, target: .shell(.agents))]
-        pages += cards.main
-        if SpaceStore.shared.showsSidebar {
-            for track in SpaceStore.shared.sidebar {
-                pages.append(Card(id: "space:" + track.slug, title: track.name, symbol: SpaceIcon.symbol(of: track),
-                                  color: Theme.Hue.purple, target: .space(track.slug)))
-            }
-            pages.append(Card(id: "new-space", title: String(localized: "New space"), symbol: Theme.Icon.add,
-                              color: Theme.Hue.purple, target: .space(nil)))
-        }
-        if showsMessages || ShellTabBar.messagesPlacement(on: model) == .more { pages.append(MorePage.messagesCard) }
-        main = pages
-        away = cards.away
-        scope = model.phoneChats.scope
-        let saved = model.phoneChats.bar ?? nav.tabs.pages.map(\.rawValue)
-        var available = Set((pages + cards.away).map(\.id))
-        available.remove("new-space")
-        if !showsMessages { available.remove("messages") }
-        initial = PhoneBarOrder(saved, available: available, messages: showsMessages)
-        assistant = Card(id: "assistant", title: String(localized: "Chats"), symbol: Theme.Icon.conversation,
-                         color: .primary, count: model.badges.assistant ?? 0, needs: true, target: .shell(.assistant))
-        more = Card(id: "more", title: ShellTabBar.title(.more), symbol: Theme.Icon.topicGeneral,
-                    color: .primary, target: .shell(.more))
     }
 }
 
@@ -110,18 +73,34 @@ extension EnvironmentValues {
 @MainActor @Observable final class PhoneBarEditor {
     typealias Card = MorePage.Card
     struct Lift {
-        var card: Card
-        var fromBar: Bool
-        var size: CGSize
+        let card: Card
+        let fromBar: Bool
+        let size: CGSize
+        let frame: CGRect
+        let contact: CGPoint
+        let others: Int
+
+        var center: CGPoint { CGPoint(x: frame.midX, y: frame.midY) }
     }
     nonisolated static let space = "phone-chat-places"
-    @ObservationIgnored private var catalog: PhoneBarCatalog?
+    @ObservationIgnored private(set) var catalog: PhoneBarCatalog?
     @ObservationIgnored private var byID: [String: Card] = [:]
-    @ObservationIgnored private var draft: PhoneBarOrder?
+    @ObservationIgnored private(set) var draft: PhoneBarOrder?
     @ObservationIgnored private lazy var anchors = NSMapTable<NSString, UIView>.strongToWeakObjects()
     @ObservationIgnored private weak var grid: UIView?
+    @ObservationIgnored private weak var header: UIView?
+    @ObservationIgnored private weak var footer: UIView?
+    @ObservationIgnored var searchFocused = false
+    @ObservationIgnored weak var host: UIView?
+    /// Horizontal preview in logical slots. Only the lens reads it; the destination does not change until release.
+    var preview: CGFloat?
     @ObservationIgnored var strip = CGRect.zero
     @ObservationIgnored var rtl = false
+    @ObservationIgnored private var carried = false
+    @ObservationIgnored private var liftedWhileEditing = false
+    @ObservationIgnored private var sequence = 0
+    var generation: Int { sequence }
+    @ObservationIgnored private var motionDisabled = false
     private(set) var main: [Card] = []
     private(set) var away: [Card] = []
     private(set) var tabs: [Card] = []
@@ -133,24 +112,24 @@ extension EnvironmentValues {
     private(set) var lift: Lift?
     private(set) var slot: Int?
     private(set) var point = CGPoint.zero
+    private(set) var landing: CGPoint?
+    var showingMenu: Bool { lift != nil && !editing && landing == nil }
     var query = "" { didSet { if query != oldValue { project() } } }
     var adjusting: Card?
 
     @ObservationIgnored private var watch = 0
 
-    /// Reproject on changes to the catalog or an existing placement, not on every frame of the drag.
-    func follow(_ model: AppModel) {
+    /// Observe only the supplied snapshot; a late callback cannot revive a stopped editor.
+    func observeCatalog(_ read: @escaping @MainActor () -> PhoneBarCatalog?) {
         watch &+= 1
         let current = watch
-        let next = withObservationTracking {
-            PhoneBarCatalog(model: model, showsMessages: ShellTabBar.showsMessages(on: model))
-        } onChange: { [weak self, weak model] in
+        let next = withObservationTracking { read() } onChange: { [weak self] in
             Task { @MainActor in
-                guard let self, let model, self.watch == current else { return }
-                self.follow(model)
+                guard let self, self.watch == current else { return }
+                self.observeCatalog(read)
             }
         }
-        if next != catalog { update(next) }
+        if let next, next != catalog { update(next) }
     }
 
     func stop() {
@@ -169,29 +148,14 @@ extension EnvironmentValues {
 
     private func project() {
         guard let catalog else { return }
-        let order = draft ?? catalog.initial
-        var visible = order.visible
-        full = visible.count == PhoneBarOrder.capacity
-        if let lift {
-            visible.removeAll { $0 == lift.card.id }
-            if let slot { visible.insert(lift.card.id, at: min(slot, visible.count)) }
-        }
-        let middle = visible.compactMap { byID[$0] }
-        var places = middle
-        places.insert(catalog.assistant, at: 0)
-        places.append(catalog.more)
-        if tabs != places { tabs = places }
-        hasAgents = visible.contains("agents")
-        // Keep real stacks intact throughout a drag, even when a tab leaves its visual slot.
-        let committed = catalog.initial.visible.compactMap { byID[$0] }.filter { $0.pinStack }
-        if pins != committed { pins = committed }
-        func remainder(_ cards: [Card]) -> [Card] {
-            cards.filter { !visible.contains($0.id) && $0.id != lift?.card.id }
-        }
-        let first = remainder(catalog.main), last = remainder(catalog.away)
-        waiting = (first + last).contains { $0.needs && $0.count > 0 }
-        main = MorePage.matching(first, query)
-        away = MorePage.matching(last, query)
+        let display = catalog.project(draft: draft, lift: lift, slot: slot, byID: byID, query: query)
+        if full != display.full { full = display.full }
+        if tabs != display.tabs { tabs = display.tabs }
+        if hasAgents != display.hasAgents { hasAgents = display.hasAgents }
+        if pins != display.pins { pins = display.pins }
+        if waiting != display.waiting { waiting = display.waiting }
+        if main != display.main { main = display.main }
+        if away != display.away { away = display.away }
     }
 
     func edit() {
@@ -206,19 +170,23 @@ extension EnvironmentValues {
         editing = false
         draft = nil
         adjusting = nil
+        source = nil
+        clearLift()
+    }
+
+    private func clearLift() {
+        sequence &+= 1
+        carried = false
         lift = nil
         slot = nil
+        landing = nil
     }
 
     func cancel() { reset(); project() }
 
-    func confirm(in model: AppModel) {
-        guard let catalog, let draft, let scope = catalog.scope, scope == model.phoneChatScope,
-              lift == nil, catalog.initial == PhoneBarCatalog(model: model, showsMessages: ShellTabBar.showsMessages(on: model)).initial
-        else { cancel(); return }
-        if draft != catalog.initial { model.phoneChats.saveBar(draft.all, for: scope) }
+    func finishCommit(_ next: PhoneBarCatalog) {
         reset()
-        update(PhoneBarCatalog(model: model, showsMessages: ShellTabBar.showsMessages(on: model)))
+        update(next)
     }
 
     func canMove(_ card: Card) -> Bool { catalog?.initial.canMove(card.id) == true }
@@ -226,8 +194,12 @@ extension EnvironmentValues {
     /// A tab can still be under the finger on release after a reorder. Ignore that press's trailing
     /// Button action, but never consume a subsequent touch or an accessibility activation.
     @ObservationIgnored private var suppressActivation: String?
+    func blocksActivation(of card: Card) -> Bool {
+        lift != nil || suppressActivation == card.id
+    }
+
     func choose(_ card: Card) {
-        guard let draft, canMove(card), lift == nil, suppressActivation != card.id else { return }
+        guard let draft, canMove(card), !blocksActivation(of: card) else { return }
         if draft.visible.contains(card.id) { adjusting = card }
         else { place(card, at: draft.visible.count) }
     }
@@ -250,80 +222,156 @@ extension EnvironmentValues {
 
     @ObservationIgnored private var source: Lift?
 
-    func register(_ view: UIView, id: String, inBar: Bool) {
-        if id.isEmpty { grid = view }
-        else { anchors.setObject(view, forKey: ((inBar ? "bar:" : "grid:") + id) as NSString) }
+    func register(_ view: UIView, as role: PhoneBarAnchor.Role) {
+        switch role {
+        case .grid: grid = view
+        case .header: header = view
+        case .footer: footer = view
+        case .card(let id, let inBar): anchors.setObject(view, forKey: ((inBar ? "bar:" : "grid:") + id) as NSString)
+        }
     }
 
-    func prepare(at point: CGPoint, in host: UIView) -> Bool {
+    private func frame(of card: Card, inBar: Bool) -> CGRect? {
+        let name = (inBar ? "bar:" : "grid:") + card.id
+        guard let host, let view = anchors.object(forKey: name as NSString), view.window === host.window else { return nil }
+        return view.convert(view.bounds, to: host)
+    }
+
+    func prepare(at point: CGPoint, in host: UIView, tab: String? = nil) -> Bool {
+        guard lift == nil else { return false }
+        self.host = host
         suppressActivation = nil
         source = nil
         let fromBar = strip.contains(point)
-        guard lift == nil, fromBar ? editing : !full else { return false }
+        guard !searchFocused, query.isEmpty, adjusting == nil,
+              fromBar ? (editing || tab != nil) : (tab == nil && (!editing || !full)) else { return false }
         if !fromBar {
-            guard let grid, grid.window === host.window, grid.convert(grid.bounds, to: host).contains(point) else { return false }
+            guard let grid, let header, let footer, grid.window === host.window,
+                  header.window === host.window, footer.window === host.window,
+                  grid.convert(grid.bounds, to: host).contains(point),
+                  point.y > header.convert(header.bounds, to: host).maxY,
+                  point.y < footer.convert(footer.bounds, to: host).minY else { return false }
         }
         for card in fromBar ? tabs : main + away where canMove(card) {
-            let name = (fromBar ? "bar:" : "grid:") + card.id
-            guard let view = anchors.object(forKey: name as NSString), view.window === host.window,
-                  view.convert(view.bounds, to: host).contains(point) else { continue }
-            let size = fromBar ? CGSize(width: (strip.width - Theme.Space.l) / 2 - Theme.PhoneChats.inset,
-                                        height: Theme.PhoneChats.cardHeight) : view.bounds.size
-            source = Lift(card: card, fromBar: fromBar, size: size)
+            if let tab, card.id != tab { continue }
+            guard let rect = frame(of: card, inBar: fromBar), rect.contains(point) else { continue }
+            let sample = (main.first ?? away.first).flatMap { frame(of: $0, inBar: false) }
+            let width = (strip.width - Theme.PhoneChats.cardGap) / 2 - Theme.PhoneChats.inset
+            let fallback = CGSize(width: max(Theme.Size.tapTarget, width), height: Theme.PhoneChats.cardHeight)
+            source = Lift(card: card, fromBar: fromBar, size: fromBar ? sample?.size ?? fallback : rect.size,
+                          frame: rect, contact: point, others: max(0, tabs.count - (fromBar ? 3 : 2)))
             return true
         }
         return false
     }
 
-    func begin(at point: CGPoint) {
+    func begin(at point: CGPoint, reduceMotion: Bool = false) {
         guard let source, canMove(source.card) else { return }
         self.source = nil
-        edit()
+        motionDisabled = reduceMotion
+        liftedWhileEditing = editing
+        carried = false
+        preview = nil
         lift = source
-        self.point = point
-        slot = draft?.visible.firstIndex(of: source.card.id)
-        project()
+        self.point = source.center
+        slot = (draft ?? catalog?.initial)?.visible.firstIndex(of: source.card.id)
         Haptics.tap()
     }
 
-    func move(to point: CGPoint) {
-        guard let lift, let draft else { return }
-        self.point = point
-        let next = PhoneBarOrder.slot(at: point, strip: strip, others: draft.visible.count - (lift.fromBar ? 1 : 0), rtl: rtl)
+    func move(to finger: CGPoint) {
+        guard let lift, landing == nil else { return }
+        let dx = finger.x - lift.contact.x, dy = finger.y - lift.contact.y
+        if !carried {
+            guard hypot(dx, dy) > Theme.Space.s else { return }
+            carried = true
+            edit()
+        }
+        // Updating this coordinate invalidates only the floating face. Keep the grab point stable even
+        // when a finger starts on the name rather than in the centre of a card.
+        if lift.fromBar {
+            point = CGPoint(x: finger.x, y: finger.y - Theme.PhoneChats.liftHeight)
+        } else {
+            point = CGPoint(x: lift.frame.midX + dx, y: lift.frame.midY + dy)
+        }
+        guard lift.fromBar || !full else { return }
+        let next = PhoneBarOrder.slot(at: finger, strip: strip, others: lift.others, rtl: rtl)
         guard slot != next else { return }
+        if let slot {
+            let center = dockCenter(slot, others: lift.others)
+            let half = PhoneBarOrder.cellWidth(in: strip, count: lift.others + 3) / 2
+            if next == nil {
+                guard finger.y < strip.minY - Theme.PhoneChats.snapDistance - Theme.PhoneChats.snapSlop || finger.y > strip.maxY else { return }
+            } else if abs(finger.x - center.x) < half + Theme.PhoneChats.snapSlop { return }
+        }
         slot = next
         Haptics.selection()
         project()
     }
 
+    func dockCenter(_ slot: Int, others: Int) -> CGPoint {
+        let width = PhoneBarOrder.cellWidth(in: strip, count: others + 3)
+        let dx = (CGFloat(slot) - CGFloat(others) / 2) * width
+        return CGPoint(x: strip.midX + (rtl ? -dx : dx), y: strip.midY - Theme.Space.xxs)
+    }
+
     func end(cancelled: Bool) {
-        guard let lift else { return }
-        if !cancelled, let index = slot { draft?.place(lift.card.id, at: index) }
-        else if !cancelled && lift.fromBar && point.y < strip.minY - Theme.PhoneChats.snapDistance {
-            draft?.place(lift.card.id, at: nil)
-        }
+        guard let lift, landing == nil else { return }
         suppressActivation = lift.card.id
         DispatchQueue.main.async { [weak self] in self?.suppressActivation = nil }
-        self.lift = nil
-        slot = nil
-        project()
+        // A stationary long press leaves the menu in place. The same touch can instead go straight into a drag.
+        if !cancelled && showingMenu { return }
+        if !cancelled, carried {
+            if let slot { draft?.place(lift.card.id, at: slot) }
+            else if lift.fromBar && point.y + Theme.PhoneChats.liftHeight < strip.minY - Theme.PhoneChats.snapDistance {
+                draft?.place(lift.card.id, at: nil)
+            }
+        }
+        if !liftedWhileEditing && (cancelled || draft == catalog?.initial) {
+            // A pickup that returned to its own slot (or its original grid) is not a new edit.
+            editing = false
+            draft = nil
+        }
+        let index = (draft ?? catalog?.initial)?.visible.firstIndex(of: lift.card.id)
+        settle(lift, index: index)
+    }
+
+    func dismissMenu() {
+        guard showingMenu, let lift else { return }
+        settle(lift, index: slot)
+    }
+
+    func editFromMenu(pin: Bool) {
+        guard showingMenu, let lift, !pin || !full else { return }
+        edit()
+        if pin {
+            place(lift.card, at: lift.others)
+            settle(lift, index: draft?.visible.firstIndex(of: lift.card.id))
+        } else { settle(lift, index: nil) }
+    }
+
+    /// Keep exactly one face visible through the handoff. The draft is already final; the completion
+    /// only uncovers the matching button, and cannot affect a later edit or a different owner.
+    private func settle(_ item: Lift, index: Int?) {
+        let current = sequence
+        let target: CGPoint
+        if let index { target = dockCenter(index, others: item.others) }
+        else if let rect = frame(of: item.card, inBar: false) { target = CGPoint(x: rect.midX, y: rect.midY) }
+        else { target = item.fromBar ? point : item.center }
+        if motionDisabled {
+            clearLift()
+            project()
+            return
+        }
+        withAnimation(Theme.Motion.state, completionCriteria: .removed) {
+            slot = index
+            landing = target
+            project()
+        } completion: { [weak self] in
+            guard let self, sequence == current else { return }
+            clearLift()
+            project()
+        }
     }
 }
 
-extension MorePage.Card {
-    var pinStack: Bool {
-        switch target {
-        case .shell, .messages, .space: false
-        case .todos, .route: true
-        }
-    }
-
-    var choice: ShellTabChoice {
-        switch target {
-        case .shell(let place): place.choice
-        case .messages: .page(2)
-        default: .pin(id)
-        }
-    }
-}
 #endif

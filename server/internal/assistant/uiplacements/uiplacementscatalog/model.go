@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -173,17 +174,31 @@ func (s ScopeRegion) Recommended() (RegionScopeState, bool) {
 
 // RegionDef is one governed region in the unified placement catalog.
 type RegionDef struct {
-	regionID  assistantwire.UIPlacementRegionID
-	domain    string
-	countRule CountRule
-	scopes    map[assistantwire.UIPlacementScope]ScopeRegion
-	entries   []EntryDef
+	regionID    assistantwire.UIPlacementRegionID
+	domain      string
+	countRule   CountRule
+	scopes      map[assistantwire.UIPlacementScope]ScopeRegion
+	entries     []EntryDef
+	orderGroups [][]assistantwire.UIPlacementID
 }
 
 func (r RegionDef) RegionID() assistantwire.UIPlacementRegionID { return r.regionID }
 func (r RegionDef) Domain() string                              { return r.domain }
 func (r RegionDef) CountRule() CountRule                        { return r.countRule }
 func (r RegionDef) Entries() []EntryDef                         { return slices.Clone(r.entries) }
+
+// OrderGroups returns the declared disjoint co-orderable entry groups for this region, or nil when all
+// entries in the region belong to a single region-wide co-orderable group.
+func (r RegionDef) OrderGroups() [][]assistantwire.UIPlacementID {
+	if len(r.orderGroups) == 0 {
+		return nil
+	}
+	out := make([][]assistantwire.UIPlacementID, len(r.orderGroups))
+	for i, group := range r.orderGroups {
+		out[i] = slices.Clone(group)
+	}
+	return out
+}
 func (r RegionDef) Scope(scope assistantwire.UIPlacementScope) (ScopeRegion, bool) {
 	sr, ok := r.scopes[scope]
 	return sr, ok
@@ -246,7 +261,11 @@ type regionDecl struct {
 	releasedLimits map[assistantwire.UIPlacementScope]*int
 	scopedVariants map[assistantwire.UIPlacementScope]assistantwire.UIPlacementVariantID
 	releasedOrders map[assistantwire.UIPlacementScope][]assistantwire.UIPlacementID
-	entries        []entryDecl
+	// webOrder is the order Web shows and is recommended at both widths. The composer's also places the status entry
+	// that sits in the input row, which another region declares.
+	webOrder    []assistantwire.UIPlacementID
+	orderGroups [][]assistantwire.UIPlacementID
+	entries     []entryDecl
 }
 
 func mountState(vis assistantwire.UIPlacementVisibility) MountState {
@@ -297,6 +316,16 @@ func (e entryDecl) releasedAt(scope assistantwire.UIPlacementScope, vis assistan
 	}
 	e.releasedVis[scope] = vis
 	return e
+}
+
+// web sets what Web shows by default at one width, and recommends the same.
+func (e entryDecl) web(scope assistantwire.UIPlacementScope, vis assistantwire.UIPlacementVisibility) entryDecl {
+	return e.recAt(scope, vis).releasedAt(scope, vis)
+}
+
+// webBoth is web at both widths.
+func (e entryDecl) webBoth(vis assistantwire.UIPlacementVisibility) entryDecl {
+	return e.web("web:compact", vis).web("web:regular", vis)
 }
 
 func (e entryDecl) webSlot(slot assistantwire.UIPlacementSlotID) entryDecl {
@@ -491,13 +520,21 @@ func (r regionDecl) resolveRegion() RegionDef {
 		if explicit, ok := r.releasedOrders[scope]; ok {
 			relOrder = slices.Clone(explicit)
 		}
+		recOrder := slices.Clone(ids)
+		if len(r.webOrder) != 0 && strings.HasPrefix(scope.String(), "web:") {
+			relOrder = slices.DeleteFunc(slices.Clone(r.webOrder), func(id assistantwire.UIPlacementID) bool { return !slices.Contains(ids, id) })
+			if len(relOrder) != len(ids) {
+				panic(fmt.Sprintf("uiplacementscatalog: region %q lists %d of its %d Web entries in webOrder", r.id, len(relOrder), len(ids)))
+			}
+			recOrder = slices.Clone(relOrder)
+		}
 		relReg := &RegionScopeState{
 			countRule: r.countRule,
 			order:     relOrder,
 		}
 		recReg := &RegionScopeState{
 			countRule: r.countRule,
-			order:     slices.Clone(ids),
+			order:     recOrder,
 		}
 		if lim := r.releasedLimits[scope]; lim != nil {
 			v := *lim
@@ -514,6 +551,29 @@ func (r regionDecl) resolveRegion() RegionDef {
 		def.scopes[scope] = ScopeRegion{
 			released:    relReg,
 			recommended: recReg,
+		}
+	}
+	if len(r.orderGroups) > 0 {
+		known := make(map[assistantwire.UIPlacementID]bool, len(r.entries))
+		for _, e := range r.entries {
+			known[e.id] = true
+		}
+		seen := make(map[assistantwire.UIPlacementID]bool)
+		def.orderGroups = make([][]assistantwire.UIPlacementID, 0, len(r.orderGroups))
+		for _, group := range r.orderGroups {
+			if len(group) == 0 {
+				panic(fmt.Sprintf("uiplacementscatalog: region %q declares an empty order group", r.id))
+			}
+			for _, id := range group {
+				if !known[id] {
+					panic(fmt.Sprintf("uiplacementscatalog: region %q order group references unknown entry %q", r.id, id))
+				}
+				if seen[id] {
+					panic(fmt.Sprintf("uiplacementscatalog: region %q order group lists duplicate entry %q", r.id, id))
+				}
+				seen[id] = true
+			}
+			def.orderGroups = append(def.orderGroups, slices.Clone(group))
 		}
 	}
 	return def
@@ -668,7 +728,11 @@ func PublicRecommendation() assistantwire.UIPlacementRecommendation {
 			slices.Reverse(entries)
 		}
 		variant := decl.scopedVariants[ref.scope]
-		if len(entries) == 0 && variant == "" {
+		var order []assistantwire.UIPlacementID
+		if strings.HasPrefix(ref.scope.String(), "web:") && ref.region != composerActions {
+			order = slices.Clone(decl.webOrder)
+		}
+		if len(entries) == 0 && variant == "" && len(order) == 0 {
 			return
 		}
 		baseline = append(baseline, assistantwire.UIPlacementBucket{
@@ -676,6 +740,7 @@ func PublicRecommendation() assistantwire.UIPlacementRecommendation {
 			RegionID: ref.region,
 			Variant:  variant,
 			Entries:  entries,
+			Order:    order,
 		})
 	}
 	for _, ref := range scopedOrder {
@@ -695,6 +760,13 @@ func PublicRecommendation() assistantwire.UIPlacementRecommendation {
 			ref := scopeRef{scope: s, region: decl.id}
 			if !seenScoped[ref] && !slices.Contains(extraScopes, s) {
 				extraScopes = append(extraScopes, s)
+			}
+		}
+		if len(decl.webOrder) != 0 {
+			for _, s := range []assistantwire.UIPlacementScope{"web:compact", "web:regular"} {
+				if !slices.Contains(extraScopes, s) {
+					extraScopes = append(extraScopes, s)
+				}
 			}
 		}
 		slices.Sort(extraScopes)

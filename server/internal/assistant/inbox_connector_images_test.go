@@ -12,8 +12,8 @@ import (
 func TestConnectorSameMoveGainsPreviewImageWithoutRecount(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	move := thing("image", now)
 	h.Service.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now)
 	item := openItems(h)[0]
@@ -31,12 +31,12 @@ func TestConnectorSameMoveGainsPreviewImageWithoutRecount(t *testing.T) {
 func TestCompletedConnectorMoveGainsPreviewWithoutReopening(t *testing.T) {
 	h := newInboxHub(t)
 	now := time.Now()
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
 	move := thing("om_example", now.Add(-time.Hour))
 	h.Service.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now)
 	item := openItems(h)[0]
-	item.done(now, "user")
+	item.Done(now, "user")
 	beforeCount, beforeRead, beforeDone, beforeLast := item.Count, item.Read, *item.DoneAt, item.Last
 	move.PreviewMedia = []connectorwire.ThreadMedia{{Kind: "image", Ref: "om_example/img_example"}}
 	changed := h.Service.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now)
@@ -57,13 +57,13 @@ func TestConnectorImageDoneDelivery(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/completed=%t", incomingDone, alreadyDone), func(t *testing.T) {
 				h := newInboxHub(t)
 				now := time.Now()
-				h.Service.inbox.mu.Lock()
-				defer h.Service.inbox.mu.Unlock()
+				h.Service.inbox.Hold()
+				defer h.Service.inbox.Release()
 				move := thing("om_example", now.Add(-time.Hour))
 				h.Service.inbox.applyConnector("example", "Example", []connectorwire.InboxThing{move}, now)
 				item := openItems(h)[0]
 				if alreadyDone {
-					item.done(now.Add(-time.Minute), "user")
+					item.Done(now.Add(-time.Minute), "user")
 				}
 				count, read, last := item.Count, item.Read, item.Last
 				var doneAt time.Time

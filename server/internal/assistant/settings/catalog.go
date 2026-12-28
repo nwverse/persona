@@ -39,6 +39,7 @@ const (
 	PinnedSkillSummaryBytesKey     = "assistant.pinned_skill_summary_bytes"
 	PinnedSkillSummaryItemBytesKey = "assistant.pinned_skill_summary_item_bytes"
 	AgentBackgroundSearchKey       = "assistant.agent_background_search"
+	AgentMemorySearchKey           = "assistant.agent_memory_search"
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
 	CrossSpaceBorrowKey = "assistant.cross_space_borrow_enabled"
@@ -77,6 +78,9 @@ const (
 	UrgentCallOncallTrustedSendersKey = "assistant.urgent_call.oncall.trusted_senders"
 	UrgentCallOncallTrustedChatsKey   = "assistant.urgent_call.oncall.trusted_chats"
 	UrgentCallAutoTighteningsKey      = "assistant.urgent_call.auto_tightenings"
+	// MemoryTurnDisplayKey controls whether per-turn automatically injected reference memories are shown above
+	// assistant replies in chat UIs (default true). Turning it off hides the capsule immediately without affecting recall.
+	MemoryTurnDisplayKey = "assistant.memory_turn_display"
 )
 
 // promptSlimTierNote ends the catalog entry of each off-by-default prompt-slimming switch (autonomy.PromptSlimSetting).
@@ -180,6 +184,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		PinnedSkillSummaryBytesKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: PinnedSkillSummaryBytesKey}, i18n.En),
 		PinnedSkillSummaryItemBytesKey:    LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: PinnedSkillSummaryItemBytesKey}, i18n.En),
 		AgentBackgroundSearchKey:          LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentBackgroundSearchKey}, i18n.En),
+		AgentMemorySearchKey:              LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemorySearchKey}, i18n.En),
 		UrgentCallOncallEnabledKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallEnabledKey}, i18n.En),
 		UrgentCallOncallP0BreakQuietKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallP0BreakQuietKey}, i18n.En),
 		UrgentCallOncallPushWindowKey:     LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallPushWindowKey}, i18n.En),
@@ -648,7 +653,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.fold_routine_relay_replies": {
 			Title: "Fold routine relay replies",
-			About: "off by default. When background rounds are folded in the main chat, keep routine replies from other conversations in their expandable round and skip their ordinary finished notification. Explicit owner notifications and errors retain their normal behavior.",
+			About: "off by default. Skip ordinary finished notifications for routine replies from other conversations in the main chat, independently of background folding; the replies themselves stay on the timeline. Explicit owner notifications and errors retain their normal behavior.",
 			Value: "true or false",
 		},
 		"assistant.main_background_holds_turn": {
@@ -923,6 +928,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"tick, each with its own daily watermark). The distilled rules still go into the assistant's single dreaming.md note; leader chats " +
 				"are only a source and are never written. Applies from the next idle check.",
 			Value: "true or false",
+		},
+		MemoryTurnDisplayKey: {
+			Title: "Show injected memories in chat",
+			About: "on (the default): when a turn in the main or a direction conversation automatically injects reference memories, " +
+				"show a compact, collapsed capsule above the reply so you can expand and inspect the sanitized summaries and their sources. " +
+				"off: hide the memory capsule in chat immediately without changing memory recall. Takes effect immediately",
+			Value: "true or false (default true)",
 		},
 		"assistant.done_close_minutes": {
 			Title: "Stop completed Agents after",
@@ -1251,7 +1263,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
-			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id (assistant, agent.new, kb, inbox.triage, agent.delegate, translate): {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null}}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; omitted launcher fields stay unchanged, null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
+			Value: `{"profile": id from model_profiles_list, "purposes": {purpose id (assistant, agent.new, kb, inbox.triage, agent.delegate, translate): {provider, model, effort, permission_mode} | null}, "launchers": {launcher name: {model field: string | null} | null}}; a purpose object replaces that whole binding, null or {} inherits on the next switch; a null launcher entry removes its saved override even for a deleted launcher; omitted fields stay unchanged, a field set to null or "" clears to the launcher default on the next switch (model cannot be cleared)`,
 		},
 		"model_profiles.tiers": {
 			Title: "Collaboration roles",
@@ -1404,6 +1416,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "Days a closed session waits before automatic archiving (0 turns auto-archive off, default 3).",
 			Value: "integer 0 to 3650",
 		},
+		KeepOpenPRSessionsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_keep_open_pr_sessions"),
+			About: "Keep closed Agent sessions whose associated pull request is still open out of automatic archiving (default true).",
+			Value: "true or false",
+		},
+		ArchiveMergedPRHoursKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_archive_merged_pr_hours"),
+			About: "Hours a closed Agent session waits before automatic archiving once its associated delivery pull requests have merged (0 turns fast post-merge archiving off, default 2).",
+			Value: "integer 0 to 8760",
+		},
 		StaleTodoUnstartedAfterMinutesKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_stale_todo_unstarted_after_minutes"),
 			About: "Minutes an unstarted to-do without a due date waits before the early stalled reminder (default 360).",
@@ -1437,6 +1459,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		SchedulesPausedKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedules_paused"),
 			About: "Pause automatic due scheduled-task dispatches while keeping saved schedules intact (default false).",
+			Value: "true or false",
+		},
+		RuleSuggestionsEnabledKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_rule_suggestions_enabled"),
+			About: "Let cards suggest a standing rule after the owner gave the same answer several times (default true). Off removes the suggestions only; authorizations and remembered kinds already made keep working.",
 			Value: "true or false",
 		},
 		SupervisionDigestEnabledKey: {
@@ -1511,6 +1538,7 @@ var CardTitleKeys = map[string]string{
 	PinnedSkillSummaryBytesKey:                      "title_pinned_skill_summary_bytes",
 	PinnedSkillSummaryItemBytesKey:                  "title_pinned_skill_summary_item_bytes",
 	AgentBackgroundSearchKey:                        "title_agent_background_search",
+	AgentMemorySearchKey:                            "title_agent_memory_search",
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
 	"assistant.notes":                               "title_notes",
@@ -1588,6 +1616,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.handoff_requires_structure":          "title_handoff_requires_structure",
 	"assistant.memory_dreaming":                     "title_memory_dreaming",
 	"assistant.memory_dreaming_leaders":             "title_memory_dreaming_leaders",
+	MemoryTurnDisplayKey:                            "title_memory_turn_display",
 	OutboundUserConfirmKey:                          "title_outbound_user_confirm",
 	HideDispatchedAgentsKey:                         "title_hide_dispatched_agents",
 	"assistant.outbound_voice_gate":                 "title_outbound_voice_gate",
@@ -1686,9 +1715,10 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 		entry.About = i18n.T(lang, prefix+"about_"+suffix)
 		entry.Value = i18n.T(lang, prefix+"value_"+suffix)
 		return entry
-	case AgentBackgroundSearchKey:
-		entry.Title = i18n.T(lang, prefix+"title_agent_background_search")
-		entry.About = i18n.T(lang, prefix+"about_agent_background_search")
+	case AgentBackgroundSearchKey, AgentMemorySearchKey:
+		suffix := strings.TrimPrefix(entry.Key, "assistant.")
+		entry.Title = i18n.T(lang, prefix+"title_"+suffix)
+		entry.About = i18n.T(lang, prefix+"about_"+suffix)
 	case UrgentCallOncallEnabledKey, UrgentCallOncallP0BreakQuietKey, UrgentCallOncallPushWindowKey,
 		UrgentCallOncallMinSeverityKey, UrgentCallOncallTrustedSendersKey, UrgentCallOncallTrustedChatsKey,
 		UrgentCallAutoTighteningsKey:

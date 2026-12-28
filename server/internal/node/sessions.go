@@ -153,7 +153,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			if conversation := n.agyConversation(id, agent.PaneID); conversation != "" {
 				agyConversations[id] = conversation
 				if !agyStopped(agent.AgentStatus) {
-					agyRuntimeIDs[id] = agyAgent + "-" + conversation
+					agyRuntimeIDs[id] = cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation
 				}
 			}
 		}
@@ -214,8 +214,8 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			n.placeIn(&s, a)
 			codexWaitRow(&s, a)
 			if w := n.codexWaitByID(id); w != nil {
-				s.UpdatedAt = w.began.UTC()
-				if w.manual && s.HerdrTabName() != "" {
+				s.UpdatedAt = w.Began().UTC()
+				if w.Manual() && s.HerdrTabName() != "" {
 					s.Title = s.HerdrTabName()
 				}
 			}
@@ -637,7 +637,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	} else {
 		out = n.runtimes.appendSessions(out)
 	}
-	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agyassistants_bound.go)
+	out = out[:from+len(n.boundQuietAgyAssistantsIn(out[from:], now, pass))] // filtered in place (agy_desktop_pids.go)
 	if pass != nil {
 		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
 	}
@@ -681,7 +681,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.AutoDegraded = false
 		}
 		// A conversation in a Claude transcript here (runtimetranscript.go): what it says, and its own row goes. Under
-		// an id of its own, the ids it went by go too, named on the row for the manager's archive (runtimealiases.go).
+		// an id of its own, the ids it went by go too, named on the row for the manager's archive (runtimeunlisted.go).
 		if t := n.mergeRuntimeTranscript(s); t != "" {
 			seen[t] = true
 			if t != s.SessionID {
@@ -711,11 +711,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			n.resolveAgyContextWindowIn(s, pass)
 			if !st.RemoteAgent && (s.SourceInstanceID == agyRuntimeID || localAgy) {
 				agy.NewBackgroundTasks(s.Background, s.BackgroundEnded()).Apply(s)
-				rtID := s.SourceInstanceID
-				if rtID == "" && h != nil {
-					rtID = h.id()
+				conversation, ok := "", false
+				if localAgy {
+					conversation, _, ok = n.agyRuntimeConversation(h, s.SessionID)
+				} else {
+					conversation, ok = agy.CompactionConversationID(s.SessionID, validID)
 				}
-				if conversation, ok := agy.CompactionConversationIDForRuntime(s.SessionID, rtID, validID); ok {
+				if ok {
 					n.agyRuntimeTaskLogs(s, conversation, pass)
 					if u, readable := n.agyTranscriptMetaForList(conversation, pass); readable {
 						if u.Turn().Activity() != "" && !n.live.agyOff.Load() {

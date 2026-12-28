@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -234,10 +235,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	head, text := doneAlertIn(l, sess, false)
 	// Marked before a redaction rewrites the words: a question, a cut-off (⚠️) or a blocked (⏳) turn is the owner's.
 	needsOwner := sess.AwaitsReply || sess.State == proto.StateNeedsYou || strings.HasPrefix(head, "⚠️") || strings.HasPrefix(head, "⏳")
-	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redact {
+	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redacts() {
 		return // the scheduled-run watcher sends the one fixed-facts fallback, not this model error
 	}
-	redact := s.exitPolicy(bg, head+"\n"+text, id, space).Redact
+	redact := s.exitPolicy(bg, head+"\n"+text, id, space).Redacts()
 	if redact {
 		if floor, _ := s.trackFloor(bg, space); slices.Contains(floor, categoryHealth) {
 			head, text = doneAlertIn(l, sess, true) // as the health space always said
@@ -314,7 +315,7 @@ func (s *Service) quietBackgroundReply(machine string, sess proto.Session) bool 
 	cfg := s.settings(ctx)
 	isMain := sess.SessionID != "" && sess.SessionID == cfg.Main
 	strictMain := isMain && cfg.mainBackgroundToNotifications()
-	foldRelay := isMain && ((cfg.foldRoutineRelayReplies() && quietOn(cfg.MainBackgroundFolded)) || strictMain)
+	foldRelay := isMain && (settings.RoutineRelayPushQuietEffective(cfg.RoutineRelayPushQuiet, cfg.FoldRoutineRelayReplies, cfg.MainBackgroundFolded) || strictMain)
 	// Only the native agents reliably distinguish an empty turn from a service failure. A different runtime
 	// can skip an alert only for an opted-in relay with an actual successful answer in its transcript.
 	knownFinish := assistantwire.SupervisedFinish(sess, true)

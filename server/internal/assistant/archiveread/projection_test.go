@@ -216,3 +216,32 @@ func sessionIDs(rows []proto.Session) []string {
 	}
 	return out
 }
+
+// The ledger says when it archived a session, and nothing about a session it restored, one it has no record of, the
+// same id on another computer, or before it was read.
+func TestArchivedAtReportsWhenTheSessionWasArchived(t *testing.T) {
+	archivedAt := time.Date(2026, 12, 19, 1, 0, 0, 0, time.UTC)
+	var ledger Publication
+	if _, ok := ledger.ArchivedAt("mac", "s1"); ok {
+		t.Fatal("a ledger that was not read reported an archive")
+	}
+	records := map[string]Record{
+		RuntimeListID("mac", "s1"): archiveRec("mac", "s1", true, archivedAt),
+		RuntimeListID("mac", "s2"): archiveRec("mac", "s2", false, archivedAt),
+	}
+	ledger.Store(&records)
+	for _, tc := range []struct {
+		name, machine, session string
+		want                   bool
+	}{
+		{"archived", "mac", "s1", true},
+		{"restored", "mac", "s2", false},
+		{"no record", "mac", "s3", false},
+		{"the same id on another computer", "box", "s1", false},
+	} {
+		at, got := ledger.ArchivedAt(tc.machine, tc.session)
+		if got != tc.want || got && !at.Equal(archivedAt) || !got && !at.IsZero() {
+			t.Errorf("%s: ArchivedAt = %v, %t, want archived=%t at %v", tc.name, at, got, tc.want, archivedAt)
+		}
+	}
+}

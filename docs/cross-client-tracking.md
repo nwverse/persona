@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
@@ -55,6 +56,7 @@
 | [extension-compose-handoff](#extension-compose-handoff) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [new-agent-pin-default-model](#new-agent-pin-default-model) | `P2` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [reply-language-translate-button](#reply-language-translate-button) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [translation-switched-off](#translation-switched-off) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [voice-playout-reports](#voice-playout-reports) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [main-accept-all-verifications](#main-accept-all-verifications) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [assistant-watches](#assistant-watches) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -95,6 +97,27 @@
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
+
+### workspace-project-groups
+
+**Title:** Preserve native project groups when choosing an Agent workspace · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read the optional project group ID, display path and both host ranks from the workspace catalog.
+   - Use the group to find a project and to distinguish similar worktree targets. Keep pins and workspace identities intact.
+   - Offer project group management as a hidden worktree action. Read a fresh catalog and confirm the impact before deletion.
+2. **Impact**: People who group projects on their computer can find the same projects in Agents.
+3. **Rollout**: Older clients ignore the placement. Group management requires a successful list from a supporting host and explicit opt-in.
+4. **Client status**:
+   - **Server** (`shipped`): The node joins membership to the catalog and verifies group mutations against fresh host state.
+   - **Web** (`shipped`): By repo, workspace search and New Agent show groups. Worktree actions can open the group manager.
+   - **iOS** (`gap`): The workspace list shows individual projects without native group headings.
+   - **Android** (`shipped`): The Agents list and picker support group search. The worktree menu can open the group manager.
+   - **Harmony** (`gap`): The project directory still groups by project alone.
+5. **Exit bar**: All clients preserve native groups and target the selected workspace by identity.
+6. **Evidence**:
+   - Issues: [#43704](https://github.com/nwverse/persona/issues/43704), [#43899](https://github.com/nwverse/persona/issues/43899), [#44000](https://github.com/nwverse/persona/issues/44000)
+   - Paths: `server/internal/proto/workspaces.go`, `schema/wire/project-groups.schema.json`, `server/internal/proto/project_groups_gen.go`, `server/internal/node/agentexec/termhost/orcahost/project_groups.go`, `web/src/lib/workspace-projects.ts`, `android/core/domain/src/main/kotlin/persona/core/domain/sort/WorkspaceProject.kt`
 
 ### orca-bot-rows
 
@@ -828,6 +851,27 @@
    - Issues: [#21695](https://github.com/nwverse/persona/issues/21695), [#21713](https://github.com/nwverse/persona/issues/21713)
    - Paths: `server/internal/textlang/textlang.go`, `server/internal/node/text_lang.go`, `web/src/lib/reply-translation.ts`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `android/core/domain/src/main/kotlin/persona/core/domain/translate/ReplyLanguage.kt`, `android/core/domain/src/test/kotlin/persona/core/domain/translate/ReplyLanguageFixtureTest.kt`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyTranslationManager.kt`, `harmony/entry/src/main/ets/core/ReplyTranslation.ts`, `harmony/entry/src/main/ets/components/Conversation.ets`, `harmony/tests/reply-translation-protocol.test.mjs`, `spec/fixtures/reply-language/cases.json`
 
+### translation-switched-off
+
+**Title:** No Translate while the owner keeps translation switched off · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read `disabled` from `GET /api/v1/model-config/purposes/translate` (absent means on, also from an older hub) as a chat opens or on connect.
+   - While it is true, offer no Translate under a reply or in its menu; keep the button of a translation already running or shown, so it can be put away.
+   - Show the sentence of a 409 `model_switched_off` where someone pressed Translate, and the original without an error where a mail was to be translated by itself.
+2. **Impact**: Without it, a client keeps a Translate button whose press only answers that translation is switched off.
+3. **Rollout**: A client from before shows the 409 as an error. An older hub has no switch and never sends it.
+4. **Client status**:
+   - **Server** (`shipped`): `translate` is one of the purposes `PurposeCanDisable` names; the routes answer 409 `model_switched_off` and what was translated before is still read (#42561).
+   - **Web** (`shipped`): Allow translation in Settings › General and Settings › Background AI; `lib/translation-switch.ts` hides Translate under replies, in their menus and on selected words (#42561).
+   - **iOS** (`gap`): `TranslationSwitch` hides Translate under replies and in the long press (#42561); written without an Xcode build, so compile, tests and screenshots remain. The switch itself is on the web.
+   - **Android** (`gap`): `ReplyTranslationManager.readSwitch` hides Translate in the footer and the menu (#42561); written without a Gradle build, so compile, tests and screenshots remain. The switch itself is on the web, and SpacePro still offers Translate.
+   - **Harmony** (`gap`): `ReplyTranslationStore.readSwitch` and `ConversationMessages.offersTranslation` hide Translate in the footer and the menu (#42561), host-tested; an ArkTS build remains. The mail page keeps its Translate button and says it is switched off. The switch itself is on the web.
+5. **Exit bar**: Every client hides Translate while it is switched off and shows the hub's sentence when a press is refused.
+6. **Evidence**:
+   - Issues: [#42561](https://github.com/nwverse/persona/issues/42561)
+   - Paths: `server/internal/assistant/inboxtranslate/switch_off_test.go`, `web/src/lib/translation-switch.ts`, `web/src/views/chat/MessageActions.translation.test.tsx`, `apple/Persona/App/ReplyTranslation.swift`, `android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyTranslationManager.kt`, `harmony/entry/src/main/ets/models/ReplyTranslationStore.ets`, `harmony/tests/reply-translation-prefs-race.test.mjs`
+
 ### voice-playout-reports
 
 **Title:** Voice calls report what the speaker actually played · **Priority:** `P2` · **Kind:** `feature`
@@ -1397,23 +1441,24 @@
 
 ### assistant-conversation-pins
 
-**Title:** Pin Assistant chats independently of direction supervision · **Priority:** `P2` · **Kind:** `feature`
+**Title:** Unified conversation pinning and resident direction membership · **Priority:** `P2` · **Kind:** `feature`
 
 1. **Client changes** (`feature`):
-   - Resolve pins in manager order before Recent limits. Show each chat once, retaining the direction role on pinned and unpinned leads.
-   - Apply Pin and Unpin immediately. Confirm direction changes separately. Older clients can still convert a direction with `end-and-pin`.
-2. **Impact**: People can keep a chat handy across devices without changing who supervises their tasks.
-3. **Rollout**: Require `conversation_pins_supported: true` for writes. Require `conversation_pins_orthogonal: true` for lead pins and the combined list. Keep separate sections on older profiles. Client updates are tracked in #32533.
+   - Resolve pins in manager order before Recent limits and show each chat once in a unified **Pinned** section (keeping separate sections only on pre-orthogonal hubs).
+   - Expose instant **Pin** / **Unpin** (`POST`/`PUT`/`DELETE /api/v1/assistant/conversations/{id}/pin`) with no confirmation dialog: pinning atomically syncs `pinned_conversations` and `assistant.leaders` (shared cap 100), and unpinning drops both without handing open tasks back to Main (live side supervision continues).
+   - Retire 3-state `Direction…` sheets/dialogs, `Move to direction…` menus on conversations and Agents, inline direction badges, and the All Chats `Directions` filter chip; show sidebar task-tree disclosure chevrons only when open work exists and omit taskless pinned chats from task-board groupings by default.
+2. **Impact**: Every Assistant conversation works equally; pinning is the single explicit resident switch without extra direction modals, badges, or destructive unpin handbacks.
+3. **Rollout**: Require `conversation_pins_supported: true` for writes and `conversation_pins_orthogonal: true` for the unified section. Keep legacy direction endpoints (`/directions/{id}/make`, `/end`, `/end-and-pin`) and read-only `direction_sessions` paths on the server for rolling-upgrade compatibility. Completed across all platforms under #44826.
 4. **Client status**:
-   - **Server** (`shipped`): Supports independent direction pins, migrates existing leads once and keeps legacy conversion atomic (#31313, #32533).
-   - **Web** (`shipped`): Sidebar, All Chats and Forward use manager pins instead of browser-local pins (#31358).
-   - **iOS** (`shipped`): iOS and iPadOS separate the sidebar and Forward sections and keep pinned chats ordinary in the Home widget (#31365).
-   - **Android** (`shipped`): The drawer and Forward use Assistant pins independently of Agent session pins and refresh on `assistant_settings` (#31372).
-   - **Harmony** (`shipped`): HarmonyOS separates directions and pins in the drawer and Spaces, and restores cached pins without write access (#31350).
-   - **Desktop**: Standalone macOS shipped separate Directions and Pinned sections in the Loom sidebar (#31365). Electron follows Web (#31358).
-5. **Exit bar**: Pins sync within one manager without changing supervision. Existing leaders stay directions on upgrade, and a failed conversion never falls back to ending a direction.
+   - **Server** (`shipped`): Atomically syncs `pinned_conversations` and `assistant.leaders` on `POST`/`PUT`/`DELETE /api/v1/assistant/conversations/{id}/pin` under a unified cap of 100, preserves live side supervision on unpin (`convpins.TaskKeepsConversation`), and retains legacy endpoints for rolling upgrades (#31313, #32533, #44914).
+   - **Web** (`shipped`): Unified instant Pin / Unpin across Sidebar, ChatView header, AllChatsPopover, and History; retired `MoveToDirectionDialog`, `DirectionAssignmentDialog` UI, direction-filing/leader menus, inline direction badges, All Chats `Directions` filter, and taskless Kanban columns (#31358, #44914).
+   - **iOS** (`shipped`): Unified instant Pin / Unpin on iPhone and iPad; deleted `DirectionMembershipSheet` / `DirectionRowIndicator` / `MoveToMenu`, removed All Chats `Directions Only` filter and role-confirmation dialogs, and gated disclosure chevrons and task-board columns on open tasks (#31365, #44883).
+   - **Android** (`shipped`): Unified instant Pin / Unpin; deleted `DirectionMembershipSheet`, `DirectionActionConfirmDialog`, and `MoveToDirectionSheet`, removed inline badges and All Chats `Directions` filter, gated disclosure on tasks, and preserved Core UI Governance visibility bindings (#31372, #44895, #44921).
+   - **Harmony** (`shipped`): Unified instant Pin / Unpin in a single `Pinned` section; deleted `DirectionMembershipSheet`, retired direction-filing menus/badges/filter chip, and filtered taskless pinned chats from task-board groupings (#31350, #44850).
+   - **Desktop**: Standalone macOS retired inline direction badges and aligned Loom sidebar disclosure and Pin / Unpin (#31365, #44883). Electron follows Web (#31358, #44914).
+5. **Exit bar**: All clients expose unified instant Pin / Unpin without manual direction-filing UI, unpinning preserves live side supervision, and legacy hubs/clients continue to interoperate during rolling upgrades.
 6. **Evidence**:
-   - Issues: [#31269](https://github.com/nwverse/persona/issues/31269), [#31313](https://github.com/nwverse/persona/issues/31313), [#31358](https://github.com/nwverse/persona/issues/31358), [#31365](https://github.com/nwverse/persona/issues/31365), [#31372](https://github.com/nwverse/persona/issues/31372), [#31350](https://github.com/nwverse/persona/issues/31350), [#32533](https://github.com/nwverse/persona/issues/32533)
+   - Issues & PRs: [#31269](https://github.com/nwverse/persona/issues/31269), [#32533](https://github.com/nwverse/persona/issues/32533), [#44826](https://github.com/nwverse/persona/issues/44826), [#44914](https://github.com/nwverse/persona/pull/44914), [#44883](https://github.com/nwverse/persona/pull/44883), [#44895](https://github.com/nwverse/persona/pull/44895), [#44921](https://github.com/nwverse/persona/pull/44921), [#44850](https://github.com/nwverse/persona/pull/44850)
    - Paths: `server/internal/assistant/convpins/integration/service_test.go`, `server/internal/assistant/convpins/integration/postgres_test.go`, `web/src/views/SidebarConversationPins.test.tsx`, `apple/PersonaTests/ConversationPinsTests.swift`, `apple/Mac/Tests/PersonaMacLoomTests/ConversationSidebarTests.swift`, `android/core/data/src/test/kotlin/persona/core/data/AssistantConversationPinsTest.kt`, `harmony/tests/conversation-pins.test.mjs`
 
 ### new-conversation-call

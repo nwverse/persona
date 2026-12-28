@@ -56,9 +56,10 @@ struct PhoneToolsTests {
         }
     }
 
-    /// Alarms and timers need AlarmKit (iOS 26): before it they are not offered at all (#6730).
+    /// Alarms and timers need AlarmKit (iOS 26), and medications HealthKit's iOS 26 API: before it they are not offered at all (#6730).
     private static func offered(_ name: String) -> Bool {
-        AlarmsAccess.isSupported || !(name.hasPrefix("phone_alarm") || name.hasPrefix("phone_timer"))
+        name == "phone_medications" ? MedicationAccess.isSupported
+            : AlarmsAccess.isSupported || !(name.hasPrefix("phone_alarm") || name.hasPrefix("phone_timer"))
     }
 
     @Test func coversEveryDataSource() {
@@ -91,8 +92,18 @@ struct PhoneToolsTests {
             "phone_health_sources",
             "phone_health_request_access",
             "phone_health_watch",
+            "phone_medications",
             "phone_photos_recent",
+            "phone_photos_albums",
             "phone_photo_get",
+            "phone_photos_contact_sheet",
+            "phone_photos_favorite",
+            "phone_photos_album_create",
+            "phone_photos_album_add",
+            "phone_photos_album_remove",
+            "phone_photos_delete",
+            "phone_photos_review_create",
+            "phone_photos_review_status",
             "phone_device_info",
             "phone_clipboard_get",
             "phone_clipboard_set",
@@ -496,6 +507,11 @@ struct PhoneToolsTests {
             "phone_music_create_playlist",
             "phone_home_control",
             "phone_home_run_scene",
+            "phone_photos_favorite",
+            "phone_photos_album_create",
+            "phone_photos_album_add",
+            "phone_photos_album_remove",
+            "phone_photos_delete",
         ])
         for tool in PhoneToolRegistry.all where tool.confirmation != nil {
             #expect(writes.contains(tool.spec.name), "unexpected confirmation on \(tool.spec.name)")
@@ -516,6 +532,26 @@ struct PhoneToolsTests {
             } else {
                 #expect(!options.contains(.cumulativeSum), "\(metric) is discrete: summing it raises in HealthKit")
             }
+        }
+    }
+
+    /// Putting a medication type in a batch authorization request raises an Objective-C exception inside HealthKit, which
+    /// Swift cannot catch: the app exits. They are asked for one by one (`MedicationAccess.chooseShared`, Settings' button).
+    @Test func medicationTypesNeverGoInTheBatchAuthorization() {
+        // Every other set the app asks for in one request is held to the rule too: the catalog's types
+        // (`phone_health_request_access`), workouts and rolling recording's signals.
+        let batch = HealthTool.readTypes.union(HealthTool.writeTypes as Set<HKObjectType>)
+            .union(HealthCatalog.readable().flatMap(HealthCatalog.authorizationTypes))
+            .union(WorkoutReader.readTypes).union(RecordingHealthSignals.readTypes)
+        if #available(iOS 26.0, *) {
+            let medicationTypes: [HKObjectType] = [HKObjectType.userAnnotatedMedicationType(), HKObjectType.medicationDoseEventType()]
+            for type in medicationTypes {
+                #expect(!batch.contains(type), "\(type) must not be in a requestAuthorization(toShare:read:) set")
+            }
+        }
+        // The rule behind it, for any type added later: what needs per-object authorization is never in the batch.
+        for type in batch {
+            #expect(!type.requiresPerObjectAuthorization(), "\(type) is asked for per object, not in the batch")
         }
     }
 

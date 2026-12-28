@@ -36,7 +36,7 @@ struct ShellView: View {
         let _ = PerfTrace.body("ShellView")
         #endif
         @Bindable var model = model
-        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot,
+        AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen,
                               backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
                               history: phoneChats, sidebar: { sidebar }, page: content)
             .environment(\.shell, shell)
@@ -53,8 +53,13 @@ struct ShellView: View {
                 shell.setPageCount(enabled ? 3 : 2)
             }
             .onChange(of: tabBar, initial: true) { _, on in shell.tabBar = on }
+            .onChange(of: phoneChats && shell.phoneEditorOpen ? model.assistantCurrent : nil) { old, new in
+                // Targeted opens can replace the chat in place without the old footer disappearing.
+                if old != nil, old != new, shell.phoneEditorOpen { shell.phoneEditorOpen = false }
+            }
             .onChange(of: phoneChats, initial: true) { _, on in
                 shell.phoneChats = on
+                if !on { shell.phoneEditorOpen = false }
                 shell.editingBar = false
                 if shell.drawer.isOut { shell.drawer.close() }
             }

@@ -1,202 +1,228 @@
 #if os(iOS)
 import SwiftUI
+import UIKit
 
-/// ShellState still owns the selected page and targeted routes. This bar is also the drop target: the system
-/// tab bar cannot animate a placeholder under a lifted item, or display six places without a second More page.
-struct PhoneChatTabs<Pages: View>: View {
-    let shell: ShellState
-    @ViewBuilder var pages: Pages
-    @Environment(AppModel.self) private var model
-    @Environment(\.scenePhase) private var phase
+struct PhoneBarLift<Options: View>: View {
+    let bar: PhoneBarEditor
+    @Binding var menuPresented: Bool
+    @ViewBuilder let menu: (PhoneBarEditor.Lift) -> Options
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var solid
     @Environment(\.layoutDirection) private var direction
-    @State private var bar = PhoneBarEditor()
-
-    private var showsBar: Bool {
-        if shell.moreShown { return true }
-        if shell.pinShown != nil { return shell.pinDepth == 0 }
-        return shell.atRoot
-    }
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var raised = false
 
     var body: some View {
-        VStack(spacing: Theme.Space.flush) {
-            pages
-                .overlay {
-                    if let id = shell.pinShown, let card = bar.pins.first(where: { $0.id == id }) {
-                        PinnedPlace(card: card).id(card.id)
+        GeometryReader { proxy in
+            if let lift = bar.lift {
+                let shown = raised && menuPresented
+                if menuPresented {
+                    Button(role: .cancel) { menuPresented = false } label: {
+                        Theme.PhoneChats.menuShade.opacity(shown ? 1 : 0).ignoresSafeArea()
+                            .contentShape(.rect)
                     }
+                    .buttonStyle(.plain).accessibilityLabel(String(localized: "Cancel"))
+                    .accessibilityIdentifier("phone-bar-menu-dismiss")
+                    .transition(.opacity)
                 }
-            if showsBar && !KeyboardState.shared.isUp {
-                PhoneBarStrip(bar: bar, shell: shell)
-            }
-        }
-        .overlay { PhoneBarLift(bar: bar) }
-        .coordinateSpace(name: PhoneBarEditor.space)
-        .background {
-            PhoneBarPress(bar: bar, active: shell.moreShown && shell.moreDepth == 0 && !shell.drawer.isOut && !model.shellSettings && phase == .active)
-        }
-        .environment(\.phoneBar, bar)
-        .onChange(of: direction, initial: true) { bar.rtl = direction == .rightToLeft }
-        .onAppear { bar.follow(model) }
-        .onChange(of: bar.pins.map(\.id), initial: true) { _, keys in shell.setPins(keys) }
-        .onChange(of: bar.editing, initial: true) { _, editing in shell.editingBar = editing }
-        .onChange(of: shell.moreShown && shell.moreDepth == 0 && !model.shellSettings) { _, atCards in
-            if !atCards { bar.cancel(); bar.query = "" }
-        }
-        .onChange(of: phase) { _, next in if next != .active { bar.cancel() } }
-        .onDisappear { bar.stop(); shell.editingBar = false }
-    }
-}
-
-private struct PhoneBarStrip: View {
-    let bar: PhoneBarEditor
-    let shell: ShellState
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        HStack(spacing: Theme.Space.flush) {
-            ForEach(bar.tabs) { card in
-                let chosen = card.choice == ShellTabChoice(shell) || (card.id == "more" && shell.page == 1 && !bar.hasAgents && !shell.isCoveringTab)
-                MoreCard(card: card, action: {
-                    if bar.editing { bar.choose(card) }
-                    else if case .space(let slug) = card.target {
-                        shell.select(0, animated: false)
-                        shell.show(slug.map(ShellPage.space) ?? .newSpace)
-                    } else { shell.pick(card.choice) }
-                }, style: .tab(selected: chosen))
-                .frame(minWidth: Theme.Size.tapTarget, maxWidth: Theme.PhoneChats.tabWidth)
-                .disabled(bar.editing && (!bar.canMove(card) || bar.lift?.card.id == card.id))
-                .opacity(bar.lift?.card.id == card.id ? 0 : 1)
-            }
-        }
-        .animation(reduceMotion ? nil : Theme.Motion.state, value: bar.tabs.map(\.id))
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, Theme.Space.s)
-        .padding(.bottom, Theme.Space.xs)
-        .background(Theme.pageBackground.ignoresSafeArea(edges: .bottom))
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(PhoneBarEditor.space)).integral }) { rect in
-            if bar.strip != rect { bar.strip = rect }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("phone-bar")
-    }
-}
-
-private struct PhoneBarLift: View {
-    let bar: PhoneBarEditor
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        if let lift = bar.lift {
-            let docked = bar.slot != nil
-            Group {
-                if let slot = bar.slot {
-                    let width = min(Theme.PhoneChats.tabWidth, bar.strip.width / CGFloat(bar.tabs.count))
-                    let dx = CGFloat(slot + 1) - CGFloat(bar.tabs.count - 1) / 2
-                    ThemedIcon(lift.card.symbol).font(Theme.Font.title)
-                        .frame(width: min(Theme.Size.box72, width), height: Theme.Size.avatarXL)
-                        .background(Theme.pageBackground, in: .capsule)
-                        .position(x: bar.strip.midX + (bar.rtl ? -dx : dx) * width, y: bar.strip.midY - Theme.Space.xxs)
-                } else {
-                    PhoneTileFace(card: lift.card, adding: false)
-                        .frame(width: lift.size.width, height: lift.size.height)
-                        .position(x: bar.point.x, y: bar.point.y - Theme.PhoneChats.liftHeight)
+                liftedCard(lift, shown: shown)
+                    .onAppear { withAnimation(reduceMotion ? nil : Theme.Motion.state) { raised = true } }
+                    .onDisappear { raised = false }
+                if menuPresented {
+                    menu(lift)
+                        .frame(width: menuWidth(in: proxy.size))
+                        .environment(\.layoutDirection, direction)
+                        .position(menuPosition(lift, in: proxy.size))
+                        .opacity(shown ? 1 : 0)
+                        .scaleEffect(shown || reduceMotion ? 1 : Theme.PhoneChats.dragOpacity,
+                                     anchor: UnitPoint(x: lift.center.x / max(proxy.size.width, 1),
+                                                       y: lift.center.y / max(proxy.size.height, 1)))
+                        .transition(.opacity)
                 }
             }
-            .shadow(color: Theme.PhoneChats.liftShade, radius: Theme.Space.l, y: Theme.Space.s)
-            .animation(reduceMotion ? nil : Theme.Motion.state, value: docked)
+        }
+        // UIKit supplies physical positions. Mirror the contents, never the coordinates a second time.
+        .environment(\.layoutDirection, .leftToRight)
+        .allowsHitTesting(menuPresented)
+        .accessibilityHidden(!menuPresented)
+        .accessibilityAction(.escape) { menuPresented = false }
+    }
+
+    private func liftedCard(_ item: PhoneBarEditor.Lift, shown: Bool) -> some View {
+        let dock = bar.slot.map { bar.dockCenter($0, others: item.others) }
+        let location = bar.landing ?? dock ?? bar.point
+        let cell = PhoneBarOrder.cellWidth(in: bar.strip, count: item.others + 3)
+        let tabMenu = item.fromBar && shown
+        let width = min(tabMenu ? Theme.PhoneChats.raisedWidth : Theme.PhoneChats.pillWidth, cell - Theme.Space.xs)
+        let dragged = !bar.showingMenu && bar.landing == nil && dock == nil
+        return PhoneTileFace(card: item.card, shuffling: false, badge: MoreCard.badge(for: item.card), sourceSize: item.size,
+                             dockWidth: dock == nil ? nil : width, raised: tabMenu)
+            .environment(\.layoutDirection, direction)
+            .scaleEffect(shown && !item.fromBar && !reduceMotion ? Theme.PhoneChats.liftScale : 1)
+            .opacity(dragged && !solid ? Theme.PhoneChats.dragOpacity : 1)
+            .position(location)
             .animation(reduceMotion ? nil : Theme.Motion.state, value: bar.slot)
+            .animation(reduceMotion ? nil : Theme.Motion.state, value: bar.showingMenu)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+
+    private func menuWidth(in size: CGSize) -> CGFloat {
+        min(max(0, size.width - Theme.PhoneChats.inset * 2), Theme.PhoneChats.menuWidth * max(1, Theme.sizeScale(typeSize)))
+    }
+
+    private func menuPosition(_ item: PhoneBarEditor.Lift, in size: CGSize) -> CGPoint {
+        let inset = Theme.Space.s + menuWidth(in: size) / 2
+        let x = min(size.width - inset, max(inset, item.center.x))
+        let offset = item.frame.height * Theme.PhoneChats.liftScale / 2 + Theme.Space.s
+        let rows: CGFloat = item.fromBar ? 1 : 2
+        let half = rows * Theme.Size.tapTarget * max(1, Theme.sizeScale(typeSize)) / 2 + Theme.Space.s
+        let below = item.center.y + offset + half
+        let y = !item.fromBar && below + half < size.height ? below : item.center.y - offset - half
+        return CGPoint(x: x, y: max(half, min(size.height - half, y)))
+    }
+}
+
+/// Capture the actual unfiltered scroll view. Equal available heights alone do not mean the same
+/// layout: the keyboard, bottom strip, header and content can each finish on a different frame.
+@MainActor private struct PhoneGridFrame {
+    let size: CGSize
+    let content: CGSize
+    let insets: UIEdgeInsets
+    let offset: CGFloat
+
+    init?(_ scroll: UIScrollView) {
+        size = scroll.bounds.size
+        content = scroll.contentSize
+        insets = scroll.adjustedContentInset
+        guard size.width > 0, size.height > insets.top + insets.bottom, content.height > 0 else { return nil }
+        offset = max(0, scroll.contentOffset.y + insets.top)
+    }
+
+    var extent: CGFloat { max(0, content.height + insets.top + insets.bottom - size.height) }
+    var atEnd: Bool { extent > Theme.Size.line && extent - offset < Theme.Size.line }
+
+    func fits(_ other: Self) -> Bool {
+        let tolerance = Theme.Size.line
+        return abs(size.width - other.size.width) < tolerance && abs(size.height - other.size.height) < tolerance
+            && abs(content.width - other.content.width) < tolerance && abs(content.height - other.content.height) < tolerance
+            && abs(insets.top - other.insets.top) < tolerance && abs(insets.bottom - other.insets.bottom) < tolerance
+    }
+}
+
+@MainActor final class PhoneGridBookmark {
+    private var reading: PhoneGridFrame?
+    private var held = false
+    private var userScrolling = false
+    private var browsing = false
+    private var order: [String]?
+    weak var scroll: UIScrollView?
+
+    var initial: ScrollPosition {
+        // The bottom of a keyboard-sized grid is not the bottom the reader left. Seed the
+        // original content coordinate; resolve an end anchor only in the restored viewport.
+        ScrollPosition(y: reading.map { min($0.offset, $0.extent) } ?? 0)
+    }
+
+    func show(_ tabs: [String]?) {
+        browsing = tabs != nil
+        guard let tabs else {
+            userScrolling = false
+            held = reading != nil
+            return
+        }
+        // A committed change can legitimately shorten the grid. Compare with the last browsing
+        // order, never with a drag placeholder or the draft that was just cancelled.
+        if order != tabs { held = false; reading = nil }
+        order = tabs
+        geometryChanged()
+    }
+
+    func geometryChanged(phase: ScrollPhase? = nil) {
+        guard browsing else { return }
+        if phase == .interacting { userScrolling = true; held = false }
+        defer { if phase == .idle { userScrolling = false } }
+        guard let scroll, scroll.window != nil, let frame = PhoneGridFrame(scroll) else { return }
+        // A final geometry sample can follow the drag's idle callback. Take it only in the same
+        // layout. Do not hold an old offset against a subsequent accessibility scroll.
+        if userScrolling || reading == nil || (!held && reading?.fits(frame) == true) {
+            reading = frame
+            return
+        }
+        guard held, let reading, reading.fits(frame), !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
+        held = false
+        let target = reading.atEnd ? frame.extent : min(reading.offset, frame.extent)
+        guard abs(target - frame.offset) >= Theme.Size.line else { return }
+        // ScrollPosition can still contain the original target even after UIKit clamped the view.
+        // Align the live offset, preserving x. An already aligned view never gets a write.
+        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: target - frame.insets.top), animated: false)
+    }
+}
+
+/// A passive marker inside the browsing content only. Never borrow a scroll view from a different
+/// page or replace SwiftUI's delegate; filtered results have no reference to the browsing viewport.
+private struct PhoneGridMarker: UIViewRepresentable {
+    let bookmark: PhoneGridBookmark
+
+    func makeUIView(context: Context) -> Marker {
+        let marker = Marker()
+        marker.isUserInteractionEnabled = false
+        marker.isAccessibilityElement = false
+        marker.bookmark = bookmark
+        return marker
+    }
+
+    func updateUIView(_ marker: Marker, context: Context) {}
+
+    final class Marker: UIView {
+        weak var bookmark: PhoneGridBookmark?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    bookmark?.scroll = scroll
+                    return
+                }
+                ancestor = view.superview
+            }
         }
     }
 }
 
-/// More owns the search and the transaction. Editing dismisses the keyboard and restores the whole grid, so
-/// even an empty result set can receive an item dragged up from the bar.
-struct PhoneMorePage<History: View, Search: View>: View {
-    @Bindable var bar: PhoneBarEditor
-    var open: (MorePage.Card.Target) -> Void
-    let history: History
-    let search: Search
-    @Environment(AppModel.self) private var model
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+/// Keep one grid, one set of transition sources and one set of press anchors. Only entering or
+/// leaving nonempty results changes this child's identity, never the search field's focus host.
+struct PhoneMoreScroll<Content: View>: View {
+    @State private var position: ScrollPosition
+    private let bookmark: PhoneGridBookmark
+    private let filtered: Bool
+    private let browsing: Bool
+    private let content: Content
+
+    init(bookmark: PhoneGridBookmark, filtered: Bool, browsing: Bool, @ViewBuilder content: () -> Content) {
+        self.bookmark = bookmark
+        self.filtered = filtered
+        self.browsing = browsing
+        _position = State(initialValue: filtered ? ScrollPosition(edge: .top) : bookmark.initial)
+        self.content = content()
+    }
 
     var body: some View {
-        VStack(spacing: Theme.Space.s) {
-            header
-            ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.l) {
-                    grid(bar.main)
-                    if !bar.away.isEmpty {
-                        Text("shell.more.putAway").font(Theme.Font.sectionHeader).foregroundStyle(.secondary)
-                        grid(bar.away)
-                    }
-                    if bar.main.isEmpty && bar.away.isEmpty && !bar.query.isEmpty {
-                        Text("No Results for “\(bar.query)”").font(Theme.Font.body).foregroundStyle(.secondary)
-                            .padding(.top, Theme.Space.xl)
-                    }
-                }
-                .padding(.horizontal, Theme.PhoneChats.inset)
-                .padding(.vertical, Theme.Space.s)
-                .animation(reduceMotion ? nil : Theme.Motion.state, value: bar.editing ? bar.tabs.map(\.id) : [])
-            }
-            .background { PhoneBarAnchor(bar: bar, id: "", inBar: false) }
-            .scrollDismissesKeyboard(.interactively)
-            .accessibilityIdentifier("more-page")
-            if bar.editing {
-                if bar.lift == nil {
-                    Text(bar.full ? String(localized: "The bar is full. Tap a shortcut to move or remove it. [Phone Chats]") : String(localized: "Tap a card to add it. Tap a shortcut to move or remove it. [Phone Chats]"))
-                        .font(Theme.Font.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        .padding(.horizontal, Theme.PhoneChats.inset).padding(.bottom, Theme.Space.s)
-                }
-            } else { search }
-        }
-        .background(Theme.pageBackground)
-        .accessibilityAction(.escape) { if bar.editing { bar.cancel() } else { Keyboard.dismiss(); bar.query = "" } }
-        .accessibleConfirmationDialog(Text(bar.adjusting?.title ?? ""),
-            isPresented: Binding(get: { bar.adjusting != nil }, set: { if !$0 { bar.adjusting = nil } }),
-            titleVisibility: .visible, hasCancel: true, presenting: bar.adjusting) { card in
-            if let index = bar.tabs.firstIndex(where: { $0.id == card.id }), bar.canMove(card) {
-                PageArrangementActions(index: index - 1, count: bar.tabs.count - 2,
-                                       canEdit: true, canOmit: true, horizontal: true,
-                                       onMove: { bar.step(card, $0 < index - 1 ? -1 : 1) },
-                                       onOmit: { bar.place(card, at: nil) })
-            }
-            Button("Cancel", role: .cancel) { bar.adjusting = nil }
-        }
-    }
-
-    private var header: some View {
-        ZStack {
-            Text(bar.editing ? String(localized: "Edit Tab Bar [Phone Chats]") : String(localized: "More"))
-                .font(Theme.Font.heading).lineLimit(1).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
-                .padding(.horizontal, Theme.Size.box80)
-            if bar.editing {
-                PhoneBarEditActions(disabled: bar.lift != nil, onCancel: bar.cancel, onConfirm: { bar.confirm(in: model) })
-            } else {
-                HStack(spacing: Theme.Space.s) {
-                    history
-                    Spacer(minLength: Theme.Space.s)
-                    MoreReorder(inline: true, reorder: bar.edit).buttonStyle(.plain)
-                }
+        ScrollView {
+            content.background {
+                if !filtered { PhoneGridMarker(bookmark: bookmark) }
             }
         }
-        .lineLimit(1)
-        .padding(.horizontal, Theme.Space.l)
-        .padding(.top, Theme.Space.s)
-        .dynamicTypeSize(...Theme.Shell.topBarLargestTypeSize)
-    }
-
-    private func grid(_ cards: [MorePage.Card]) -> some View {
-        ExtensionColumnsLayout(most: 2, spacing: Theme.Space.l) {
-            ForEach(cards) { card in
-                MoreCard(card: card, action: {
-                    if bar.editing { bar.choose(card) }
-                    else { Keyboard.dismiss(); open(card.target) }
-                }, style: .tile)
-                .disabled(bar.editing && (bar.full || !bar.canMove(card)))
-            }
+        .scrollPosition($position)
+        .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, _ in
+            if browsing { bookmark.geometryChanged() }
+        }
+        .onScrollPhaseChange { _, phase in
+            if browsing { bookmark.geometryChanged(phase: phase) }
         }
     }
 }
+
 #endif

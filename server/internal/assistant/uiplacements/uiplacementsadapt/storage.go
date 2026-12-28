@@ -13,12 +13,22 @@ type storedLayout struct {
 	Revision  assistantwire.UIPlacementRevision                          `json:"revision"`
 	Baseline  []settingshape.Preserving[storedBucket]                    `json:"baseline"`
 	Overrides []settingshape.Preserving[storedBucket]                    `json:"overrides"`
+	// WebTemplate is the built-in arrangement Web shows in place of its own choices. Baseline and Overrides then hold
+	// the custom arrangement, untouched. Absent means those choices are in effect.
+	WebTemplate assistantwire.UIPlacementTemplate `json:"web_template,omitempty"`
+	// PreviousWebCustom holds just the last arrangement displaced by editing a template.
+	PreviousWebCustom *storedWebCustom `json:"previous_web_custom,omitempty"`
 	// Timeline is an optional scene section in the same row and revision. Legacy writes carry the pointer forward
 	// unchanged; timeline writes replace it through the preserving merge in timeline.go.
 	Timeline *settingshape.Preserving[storedTimelineSection] `json:"timeline,omitempty"`
 	// ProtectedUndo is the single latest grouped-adoption restore record. It is written in the same row update as
 	// the layout, so the pre-image and the committed revision can never diverge.
 	ProtectedUndo *storedProtectedUndo `json:"protected_undo,omitempty"`
+}
+
+type storedWebCustom struct {
+	Baseline  []settingshape.Preserving[storedBucket] `json:"baseline"`
+	Overrides []settingshape.Preserving[storedBucket] `json:"overrides"`
 }
 
 // storedProtectedUndo binds the pre-grouped-adoption row image to the revision the adoption committed. The image is
@@ -30,6 +40,9 @@ type storedProtectedUndo struct {
 	Previous          json.RawMessage                   `json:"previous"`
 	// TimelineOnly marks an adoption that touched no legacy background leaf, so its undo bypasses the profile bridge.
 	TimelineOnly bool `json:"timeline_only,omitempty"`
+	// PreviousFold records the public owner's legacy fold boolean before first timeline takeover so undoing
+	// takeover restores both the unadopted layout image and the original fold value together.
+	PreviousFold *bool `json:"previous_fold,omitempty"`
 }
 
 type storedBucket struct {
@@ -148,10 +161,14 @@ func mergeEntries(before []settingshape.Preserving[storedEntry], after []assista
 		for _, previous := range before {
 			id := previous.Value().ID
 			if _, cleared := old[id]; cleared {
-				if len(previous.UnknownNames()) == 0 {
+				kept := storedEntry{ID: id}
+				if binding := previous.Value().Binding; binding != nil && len(binding.UnknownNames()) != 0 && len(binding.Value().Hosts) == 0 {
+					kept.Binding = binding // it accepts nothing, so only its undeclared members are left of it
+				}
+				if kept.Binding == nil && len(previous.UnknownNames()) == 0 {
 					continue
 				}
-				next = slices.Insert(next, position, previous.With(storedEntry{ID: id}))
+				next = slices.Insert(next, position, previous.With(kept))
 			}
 			position++
 		}

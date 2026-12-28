@@ -385,7 +385,7 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
-	out = fleetinventory.ReadBy(ext && !readerGrant(ctx).Owner, out, func(ids []string) map[string]bool { return svc.todosHidden(ctx, ids, nil) })
+	out = fleetinventory.ReadBy(ext && !readerGrant(ctx).scope.CoversEverything(), out, func(ids []string) map[string]bool { return svc.todosHidden(ctx, ids, nil) })
 	idleclose.SortArchivedSessions(out, runtimeListID)
 	apierr.WriteJSON(w, map[string]any{"sessions": out})
 }
@@ -569,7 +569,11 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 	b.unlock()
 	if archived {
 		svc.withdrawScreenCards(s, func(proto.Interaction) bool { return svc.agentArchives.snapshot.Archived(s.MachineID, s) })
+		svc.endDepartedCodexQuestions(s.MachineID)
 		markArchivedSessionRead(svc, ctx, s)
+		if !s.Assistant && s.Cwd != "" && s.Status == proto.StatusOffline {
+			svc.managedWorkspace().ReclaimOnArchiveAsync(ctx, s.MachineID, snapshot.SessionID, s.Cwd)
+		}
 	}
 	return changedAt, nil
 }

@@ -373,6 +373,7 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 		return &sharedFalseBool
 	}
 	agy := agent == agyAgentID && s.Agent == agyAgentID && !daemon
+	localAgy := agy && !remoteAgent && rt != AgyDesktopRuntimeID && rt != "desktop-agy" && rt != "agy-remote"
 	rowCaps := proto.SessionCapabilities{
 		Read:              true,
 		Send:              canSend,
@@ -392,7 +393,7 @@ func ApplyRuntimeRowCapabilities(s *proto.Session, rt, agent, cursorAgent, paseo
 		QueueSendNow:      capBool(queueSendNow && !sub && keeps(own.QueueSendNow)),
 		Model:             capBool(model),
 		ModelQueue:        model && own.ModelQueue,
-		IdleCompactIfFull: own.IdleCompactIfFull && agy && rt == agyAgentID && !remoteAgent && canSend &&
+		IdleCompactIfFull: own.IdleCompactIfFull && localAgy && canSend &&
 			!sub && s.PaneID == "" && !s.Archived && !s.Starting &&
 			(s.Status == proto.StatusIdle || s.Status == proto.StatusDone),
 		PermissionModes: permissionModes,
@@ -654,7 +655,7 @@ func ResolveAskCardIdentity(ix *proto.Interaction, helloAgent, helloName, runtim
 func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessionCwd, execCwd string) proto.Interaction {
 	ix.MachineID, ix.Screen, ix.Dialog, ix.Secret, ix.OutwardWrite, ix.DecisionClass, ix.EditableText, ix.SenderOptions, ix.DefaultSender = "", "", nil, false, false, "", "", nil, ""
 	ix.LintReport, ix.DraftSHA256 = nil, ""
-	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview = nil, false, false, nil
+	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview, ix.RequiresReview = nil, false, false, nil, false
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
 	ix.PlanSelfEntered = false
 	ix.ContextView = nil

@@ -17,7 +17,16 @@ import XCTest
         app.launchPinned(navigation: false)
     }
 
-    private func item(_ id: String) -> XCUIElement { app.descendants(matching: .any)[id].firstMatch }
+    private func item(_ id: String) -> XCUIElement {
+        let label: String
+        switch id {
+        case "assistant-new": label = "新对话"
+        case "assistant-session-copy-id": label = "拷贝会话 ID"
+        default: return app.descendants(matching: .any)[id].firstMatch
+        }
+        let row = NSPredicate(format: "identifier == %@ OR (identifier == '' AND label == %@)", id, label)
+        return app.buttons.matching(row).element
+    }
 
     private func tap(_ id: String) {
         let target = item(id)
@@ -113,6 +122,7 @@ import XCTest
         tap("more-card-agents")
         XCTAssertTrue(item("agents-new").waitForExistence(timeout: 10))
         tap("phone-tab-assistant")
+        tap("assistant-chat-more")
         XCTAssertTrue(item("assistant-new").waitForExistence(timeout: 8))
         tap("assistant-new")
         XCTAssertTrue(welcome.waitForExistence(timeout: 8))
@@ -187,5 +197,90 @@ import XCTest
         try launch(["-openAssistant", longChat, "-simulateTap", agent, "-probes", "YES"])
         let exact = app.staticTexts.matching(identifier: "chat.scrollState").matching(NSPredicate(format: "label CONTAINS %@", agent)).firstMatch
         XCTAssertTrue(exact.waitForExistence(timeout: 20), "The exact Agent must open even without a pinned tab")
+    }
+
+    func testTitleAndMoreMenuInOrdinaryAndMainChats() throws {
+        let ordinary = "server/b2e4d6f8-0000-4000-8000-000000000002"
+        try launch(["-openAssistant", ordinary])
+        checkNewChatFromMenu(ordinary, title: "早报 · 周三")
+        tap("assistant-sidebar-button")
+        tap("sidebar-main")
+        checkNewChatFromMenu(main, title: "助手")
+        checkStaticTitleAndDismissMenu("助手", hasChat: false)
+        XCTAssertTrue(item("assistant-welcome").exists)
+    }
+
+    private func checkNewChatFromMenu(_ key: String, title: String) {
+        let selected = app.staticTexts.matching(identifier: "chat.scrollState")
+            .matching(NSPredicate(format: "label CONTAINS %@", "key=" + key)).firstMatch
+        XCTAssertTrue(selected.waitForExistence(timeout: 15))
+        let welcome = item("assistant-welcome")
+        XCTAssertFalse(welcome.exists)
+        let field = item("shell-composer-field")
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        let original = field.value as? String ?? ""
+        let insertDraft = key != main && original.isEmpty
+        let draft = insertDraft ? "2468" : original
+        if insertDraft {
+            tap("shell-composer-field")
+            field.typeText(draft)
+            XCTAssertEqual(field.value as? String, draft)
+            app.tapChatMargin(above: field)
+        }
+
+        checkStaticTitleAndDismissMenu(title, hasChat: true)
+        XCTAssertTrue(selected.exists)
+        XCTAssertFalse(welcome.exists)
+        XCTAssertTrue(field.exists)
+        XCTAssertEqual(field.value as? String ?? "", draft)
+        if insertDraft {
+            tap("shell-composer-field")
+            app.typeKey("a", modifierFlags: .command)
+            app.typeText(XCUIKeyboardKey.delete.rawValue)
+            XCTAssertEqual(field.value as? String ?? "", original)
+        }
+        tap("assistant-chat-more")
+        tap("assistant-new")
+        XCTAssertTrue(welcome.waitForExistence(timeout: 8))
+    }
+
+    private func checkStaticTitleAndDismissMenu(_ name: String, hasChat: Bool) {
+        let titles = app.descendants(matching: .any).matching(identifier: "persona-avatar")
+        XCTAssertTrue(titles.matching(NSPredicate(format: "label == %@", name)).firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(titles.count, 1)
+        XCTAssertNotEqual(titles.firstMatch.elementType, .button)
+        let newChat = item("assistant-new")
+        XCTAssertFalse(newChat.exists)
+        tap("persona-avatar")
+        XCTAssertFalse(newChat.exists)
+        let more = item("assistant-chat-more")
+        XCTAssertTrue(more.isHittable)
+        XCTAssertGreaterThan(more.frame.midX, titles.firstMatch.frame.maxX)
+        tap("assistant-chat-more")
+        XCTAssertTrue(newChat.waitForExistence(timeout: 5))
+        let row = newChat.frame, screen = app.frame
+        guard let root = try? app.snapshot() else { return XCTFail("Missing menu snapshot") }
+        var menu = CGRect.null
+        func collectRows(_ node: XCUIElementSnapshot) {
+            let frame = node.frame
+            if node.elementType == .button, !frame.isEmpty, frame.intersects(screen),
+               abs(frame.minX - row.minX) < 1, abs(frame.maxX - row.maxX) < 1 {
+                menu = menu.union(frame)
+            }
+            for child in node.children { collectRows(child) }
+        }
+        collectRows(root)
+        XCTAssertEqual(menu.minY, row.minY, "New Chat must be the topmost button in the menu column")
+        XCTAssertGreaterThan(menu.maxY, row.maxY, "Expected another menu row below New Chat")
+        XCTAssertEqual(newChat.isEnabled, hasChat)
+        XCTAssertEqual(item("assistant-session-copy-id").exists, hasChat)
+        let gutter = menu.minX - screen.minX
+        XCTAssertGreaterThan(gutter, 0)
+        let outside = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(.init(dx: gutter / 2, dy: menu.midY - screen.minY))
+        XCTAssertFalse(menu.contains(outside.screenPoint))
+        outside.tap()
+        XCTAssertTrue(newChat.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(titles.firstMatch.label, name)
     }
 }

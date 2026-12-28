@@ -269,6 +269,13 @@ func antigravityFoldTargets(accounts []proto.UsageAccount, now time.Time) map[an
 	return targets
 }
 
+// DisplayUsageAccounts reconciles forwarded subscriptions and per-scope Antigravity allowances for display.
+// The usage panel and assistant's live snapshot both list these. Scheduling reads the original accounts.
+// The result may share memory with accounts and must not be written into.
+func DisplayUsageAccounts(accounts []proto.UsageAccount, now time.Time) []proto.UsageAccount {
+	return reconcileForwardedUsage(reconcileAntigravityUsage(accounts, now), now)
+}
+
 // Reconcile the display response on copies so that the scheduler still sees the gateway inventory.
 func reconcileAntigravityUsage(accounts []proto.UsageAccount, now time.Time) []proto.UsageAccount {
 	targets := antigravityFoldTargets(accounts, now)

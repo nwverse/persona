@@ -85,10 +85,14 @@ func attentionOf(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 // retried handoff (including after a restart) addresses the same supervision signal.
 func SupervisorHandoffSignal(todoID, key, note string, p *assistantwire.RolePipeline, title, lang string) (string, string) {
 	stage := p.Stages[p.Current]
+	why, notStarted := "", handedOverByManager(p)
+	if notStarted {
+		why = notStartedWhy(p)
+	}
 	detail := prompts.RenderRoleSupervisorHandoff(prompts.RoleSupervisorHandoffPrompt{
 		Language: answerlang.Of(lang), TaskID: todoID, Title: cmpOr(prompts.CleanPromptTitle(title), prompts.CleanPromptTitle(p.Title)),
 		Index: p.Current, Number: p.Current + 1, Total: len(p.Stages), StageID: string(stage.ID), Role: string(stage.Role), Note: note,
-		Round: p.ReworkRounds + 1, Verdict: stage.Contract.Verdict, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Head: reviewHead(p, stage),
+		Round: p.ReworkRounds + 1, NotStarted: notStarted, Why: why, Verdict: stage.Contract.Verdict, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Head: reviewHead(p, stage),
 	})
 	return fmt.Sprintf("%s%s:%s", supervisorHandoffPrefix, todoID, key), detail
 }
@@ -337,7 +341,7 @@ func currentNudge(p *assistantwire.RolePipeline) *assistantwire.RolePipelineRece
 // NeedsReceiptWatch reports whether p is an active single stage with a bound session whose normal stop without a
 // receipt must be watched by the periodic self-heal sweep.
 func NeedsReceiptWatch(p *assistantwire.RolePipeline) bool {
-	if p == nil || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || pendingManualNudge(p) {
+	if p == nil || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || pendingManualNudge(p) || needsStageHandoff(p) {
 		return false
 	}
 	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {

@@ -37,6 +37,7 @@ import SwiftUI
     /// The Tab Bar layout (#24480, `NavigationLayout.tabs`): the places lie along the foot, a tap switches them and the
     /// strip pages between them in the bar's order (`slot(for:)`). Off, the shell is the Separate layout's strip as it was.
     var phoneChats = false
+    var phoneEditorOpen = false
     var editingBar = false
     var tabBar = false {
         didSet {

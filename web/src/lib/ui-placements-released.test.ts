@@ -20,19 +20,17 @@ import {
   releasedSidebarFooterSpec,
   releasedSidebarHeaderSpec,
   type MessageMoreMount,
-} from "./ui-placements-released";
+} from "../views/ui-placements-released";
 import { WEB_UI_PLACEMENTS_RELEASED, type UIPlacementReleasedRegion } from "./ui-placements-released.gen";
 import {
   resolveRegionPlacements,
-  type PlacementsWithResolved,
   type ReleasedRegionSpec,
-  type ResolvedUIPlacementEntry,
-  type ResolvedUIPlacementRegion,
 } from "./ui-placements-resolve";
 import {
   uIPlacementEntryVariantID,
   uIPlacementID,
   uIPlacementManagerID,
+  uIPlacementMountID,
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
@@ -41,6 +39,8 @@ import {
   type UIPlacementBucket,
   type UIPlacementCountRule,
   type UIPlacementEntry,
+  type UIPlacementResolvedBucket,
+  type UIPlacementResolvedEntry,
   type UIPlacementVisibility,
 } from "./ui-placements-wire";
 import { projectAgentRowMenu } from "../views/agents/agent-row-menu-placements";
@@ -68,6 +68,9 @@ import { projectCompactWindow } from "../views/chat/compact-window-placements";
 import { COMPOSER_ACTIONS_REGION } from "../views/chat/composer-actions-placements";
 import { COMPOSER_STATUS_BAR_REGION } from "../views/chat/composer-status-bar-placements";
 import { resolveComposerLayout, type ComposerScene } from "../views/chat/composer-layout/resolve";
+import {
+  releasedComposerQuotaRingSpec,
+} from "../views/chat/composer-quota-ring-placements";
 import { projectConversationChrome } from "../views/chat/conversation-chrome-placements";
 import {
   CONVERSATION_HEADER_REGION,
@@ -227,7 +230,14 @@ describe("Web hand-written released specs vs ui-placements-released.gen.ts (21 s
     { name: "core/composer.attachments-menu", build: () => fixedBindingToReleasedSpec(attachmentsMenuPlacementBinding) },
     { name: "core/composer.status-bar", build: releasedComposerStatusBarSpec },
     { name: "core/composer.draft-tools", build: releasedComposerDraftToolsSpec },
-    { name: "core/composer.trailing-actions", build: releasedComposerTrailingSpec },
+    {
+      name: "core/composer.trailing-actions",
+      build: () => {
+        const voice = releasedComposerTrailingSpec();
+        const ring = releasedComposerQuotaRingSpec();
+        return { ...voice, entries: [...voice.entries, ...ring.entries] };
+      },
+    },
     { name: "core/message.footer", build: releasedMessageFooterSpec },
     { name: "core/message.selection-toolbar", build: releasedSelectionToolbarSpec },
     { name: "core/navigation.mobile-tab-bar", build: releasedMobileTabBarSpec },
@@ -456,7 +466,10 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     const lim = projectConversationTaskTray(limitProbe, formFactor);
     // Catalog retains count_rule="truncate" (guarded), while Web intentionally ignores limit on this no-More region (#42371).
     expect(gen.count_rule).toBe("truncate");
-    expect(lim.capsuleOrder).toEqual(res.capsuleOrder);
+    // The probe pins every capsule.
+    expect(lim.capsuleOrder.map((k) => `core/conversation.task-tray-${k}`)).toEqual(
+      gen.entries.map((e) => e.id).filter((id) => id !== "core/conversation.task-tray-bar"),
+    );
   });
 
   // 7. core/files.preview-toolbar
@@ -507,6 +520,15 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
       "core/usage.task-outcomes.nature-filter": res.natureVisible,
       "core/usage.task-outcomes.type-filter": res.typeFilterVisible,
       "core/usage.task-outcomes.open-detail": res.openDetailVisible,
+      "core/usage.task-outcomes.project": res.projectVisible,
+      "core/usage.task-outcomes.model": res.modelVisible,
+      "core/usage.task-outcomes.sort": res.sortVisible,
+      "core/usage.task-outcomes.focus": res.focusVisible,
+      "core/usage.task-outcomes.search": res.searchVisible,
+      "core/usage.task-outcomes.rework": res.reworkVisible,
+      "core/usage.task-outcomes.order": res.orderVisible,
+      "core/usage.task-outcomes.reset": res.resetVisible,
+      "core/usage.task-outcomes.original": res.originalVisible,
     });
     const lim = projectTaskOutcomes(limitProbe, formFactor);
     assertObservedCountRule(gen.count_rule, lim.filterAllVisible && lim.openDetailVisible ? "none" : "truncate");
@@ -545,6 +567,8 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
   checkSecondary("core/agents.directory-actions", ({ formFactor, gen, limitProbe }) => {
     const res = projectAgentsDirectory(undefined, formFactor);
     assertTriStateVisibility(gen, res.visibility);
+    expect(AGENTS_DIRECTORY_ENTRY_IDS).toEqual(gen.entries.map((e) => e.id));
+    expect(res.order).toEqual(gen.entries.map((e) => e.id));
     const toolbarSet = new Set([
       "core/agents.directory-terminal-history",
       "core/agents.directory-new-agent",
@@ -801,8 +825,8 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
   });
 });
 
-function buildAllReleasedRegions(scope: WebScope): ResolvedUIPlacementRegion[] {
-  const resolved: ResolvedUIPlacementRegion[] = [];
+function buildAllReleasedRegions(scope: WebScope): UIPlacementResolvedBucket[] {
+  const resolved: UIPlacementResolvedBucket[] = [];
   for (const [regionId, byScope] of Object.entries(WEB_UI_PLACEMENTS_RELEASED)) {
     const gen = byScope[scope];
     if (!gen) continue;
@@ -816,33 +840,33 @@ function buildAllReleasedRegions(scope: WebScope): ResolvedUIPlacementRegion[] {
       }
       for (const mount of mountNames) {
         resolved.push({
-          scope: gen.scope,
-          region_id: regionId,
-          mount,
+          scope: uIPlacementScope(gen.scope),
+          region_id: uIPlacementRegionID(regionId),
+          mount: uIPlacementMountID(mount),
           count_rule: gen.count_rule,
           ...(gen.limit !== undefined ? { limit: gen.limit } : {}),
-          ...(gen.variant !== undefined ? { variant: gen.variant } : {}),
+          ...(gen.variant !== undefined ? { variant: uIPlacementVariantID(gen.variant) } : {}),
           entries: gen.entries.map((e) => ({
-            id: e.id,
+            id: uIPlacementID(e.id),
             visibility: e.mounts?.[mount]?.visibility ?? e.visibility,
-            ...(e.slot !== undefined ? { slot: e.slot } : {}),
-            ...(e.variant !== undefined ? { variant: e.variant } : {}),
+            ...(e.slot !== undefined ? { slot: uIPlacementSlotID(e.slot) } : {}),
+            ...(e.variant !== undefined ? { variant: uIPlacementEntryVariantID(e.variant) } : {}),
             source: "released" as const,
           })),
         });
       }
     } else {
       resolved.push({
-        scope: gen.scope,
-        region_id: regionId,
+        scope: uIPlacementScope(gen.scope),
+        region_id: uIPlacementRegionID(regionId),
         count_rule: gen.count_rule,
         ...(gen.limit !== undefined ? { limit: gen.limit } : {}),
-        ...(gen.variant !== undefined ? { variant: gen.variant } : {}),
+        ...(gen.variant !== undefined ? { variant: uIPlacementVariantID(gen.variant) } : {}),
         entries: gen.entries.map((e) => ({
-          id: e.id,
+          id: uIPlacementID(e.id),
           visibility: e.visibility,
-          ...(e.slot !== undefined ? { slot: e.slot } : {}),
-          ...(e.variant !== undefined ? { variant: e.variant } : {}),
+          ...(e.slot !== undefined ? { slot: uIPlacementSlotID(e.slot) } : {}),
+          ...(e.variant !== undefined ? { variant: uIPlacementEntryVariantID(e.variant) } : {}),
           source: "released" as const,
         })),
       });
@@ -892,7 +916,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
 describe("All-released server resolved vs placements = undefined across all 54 regions × regular/compact", () => {
   const RESOLVED_COVERED_REGIONS = new Set<string>();
 
-  function makeAllReleasedResolvedSnapshot(scope: WebScope): PlacementsWithResolved {
+  function makeAllReleasedResolvedSnapshot(scope: WebScope): PublicPlacements {
     return {
       layout: {
         owner: { kind: "hub_public", hub_scope: "default", manager_id: uIPlacementManagerID("assistant") },
@@ -914,7 +938,7 @@ describe("All-released server resolved vs placements = undefined across all 54 r
     verify: (params: {
       scope: WebScope;
       formFactor: UIPlacementFormFactor;
-      snapshot: PlacementsWithResolved;
+      snapshot: PublicPlacements;
     }) => void,
   ): void {
     const ids = typeof regionIds === "string" ? [regionIds] : regionIds;
@@ -1062,25 +1086,9 @@ describe("All-released server resolved vs placements = undefined across all 54 r
   });
 
   checkAllReleased("core/navigation.sidebar-conversation-menu", ({ formFactor, snapshot }) => {
-    const fromResolved = resolveSidebarConversationMenuPlacements(snapshot, formFactor);
-    const fromUndef = resolveSidebarConversationMenuPlacements(undefined, formFactor);
-    expect({
-      showNewSegment: fromResolved.showNewSegment,
-      showProject: fromResolved.showProject,
-      isDefault: fromResolved.isDefault,
-      visibility: fromResolved.visibility,
-      order: fromResolved.order,
-      pinned: fromResolved.pinned,
-      more: fromResolved.more,
-    }).toEqual({
-      showNewSegment: fromUndef.showNewSegment,
-      showProject: fromUndef.showProject,
-      isDefault: fromUndef.isDefault,
-      visibility: fromUndef.visibility,
-      order: fromUndef.order,
-      pinned: fromUndef.pinned,
-      more: fromUndef.more,
-    });
+    expect(resolveSidebarConversationMenuPlacements(snapshot, formFactor)).toEqual(
+      resolveSidebarConversationMenuPlacements(undefined, formFactor),
+    );
   });
 
   checkAllReleased("core/navigation.sidebar-hover-card", ({ formFactor, snapshot }) => {
@@ -1112,7 +1120,7 @@ describe("Fresh-install real default response (UpgradeBaseline) with resolved vs
    * entry across all 54 regions has `source: "released"`.
    */
   function makeFreshInstallPair(scope: WebScope, includeEffective: boolean): {
-    withResolved: PlacementsWithResolved;
+    withResolved: PublicPlacements;
     withoutResolved: PublicPlacements;
   } {
     const headerBucketGlobal: UIPlacementBucket = {
@@ -1193,7 +1201,7 @@ describe("Fresh-install real default response (UpgradeBaseline) with resolved vs
     verify: (params: {
       scope: WebScope;
       formFactor: UIPlacementFormFactor;
-      withResolved: PlacementsWithResolved;
+      withResolved: PublicPlacements;
       withoutResolved: PublicPlacements;
     }) => void,
   ): void {
@@ -1387,25 +1395,9 @@ describe("Fresh-install real default response (UpgradeBaseline) with resolved vs
   });
 
   checkFreshInstall("core/navigation.sidebar-conversation-menu", ({ formFactor, withResolved, withoutResolved }) => {
-    const a = resolveSidebarConversationMenuPlacements(withResolved, formFactor);
-    const b = resolveSidebarConversationMenuPlacements(withoutResolved, formFactor);
-    expect({
-      showNewSegment: a.showNewSegment,
-      showProject: a.showProject,
-      isDefault: a.isDefault,
-      visibility: a.visibility,
-      order: a.order,
-      pinned: a.pinned,
-      more: a.more,
-    }).toEqual({
-      showNewSegment: b.showNewSegment,
-      showProject: b.showProject,
-      isDefault: b.isDefault,
-      visibility: b.visibility,
-      order: b.order,
-      pinned: b.pinned,
-      more: b.more,
-    });
+    expect(resolveSidebarConversationMenuPlacements(withResolved, formFactor)).toEqual(
+      resolveSidebarConversationMenuPlacements(withoutResolved, formFactor),
+    );
   });
 
   checkFreshInstall("core/navigation.sidebar-hover-card", ({ formFactor, withResolved, withoutResolved }) => {
@@ -1487,7 +1479,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
     orderGroups?: readonly (readonly string[])[];
     /** Optional extra released catalog entries (e.g. unified composer status entries merged into composer.actions). */
     extraReleasedRegionId?: string;
-  }): { effectiveBucket?: UIPlacementBucket; resolvedRegion: ResolvedUIPlacementRegion } {
+  }): { effectiveBucket?: UIPlacementBucket; resolvedRegion: UIPlacementResolvedBucket } {
     const layers = scopeLayers(uIPlacementScope(opts.scope));
     const matchLayers = (buckets: readonly UIPlacementBucket[]) => {
       const out: UIPlacementBucket[] = [];
@@ -1585,7 +1577,12 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
 
     const gen = generatedRegion(opts.regionId, opts.scope);
     const extraGen = opts.extraReleasedRegionId ? generatedRegion(opts.extraReleasedRegionId, opts.scope) : undefined;
-    const releasedEntries = extraGen ? [...extraGen.entries, ...gen.entries] : [...gen.entries];
+    // As the hub joins them: a status entry released at the left of the input row follows the controls there.
+    const docked = (extraGen?.entries ?? []).filter((e) => e.slot === "in-composer-left");
+    const leading = gen.entries.findIndex((e) => e.slot !== "in-composer-left");
+    const releasedEntries = extraGen
+      ? [...extraGen.entries.filter((e) => !docked.includes(e)), ...gen.entries.slice(0, leading), ...docked, ...gen.entries.slice(leading)]
+      : [...gen.entries];
     const releasedIds = releasedEntries.map((e) => e.id);
     const relById = new Map(releasedEntries.map((e) => [e.id, e]));
     const effById = new Map(effectiveEntries.map((e) => [e.id, e]));
@@ -1609,33 +1606,37 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
       resolvedOrder = orderPlacementGroup(releasedIds, effById);
     }
 
-    const resolvedEntries: ResolvedUIPlacementEntry[] = resolvedOrder.map((id) => {
+    const resolvedEntries: UIPlacementResolvedEntry[] = resolvedOrder.map((id) => {
       const eff = effById.get(id);
       const rel = relById.get(id)!;
       if (eff) {
         return {
-          id,
+          id: uIPlacementID(id),
           visibility: eff.visibility!,
-          ...(eff.slot !== undefined ? { slot: eff.slot } : {}),
-          ...(eff.variant !== undefined ? { variant: eff.variant } : {}),
+          ...(eff.slot !== undefined ? { slot: uIPlacementSlotID(eff.slot) } : {}),
+          ...(eff.variant !== undefined ? { variant: uIPlacementEntryVariantID(eff.variant) } : {}),
           source: overriddenIds.has(id) ? ("override" as const) : ("adopted" as const),
         };
       }
       return {
-        id,
+        id: uIPlacementID(id),
         visibility: rel.visibility,
-        ...(rel.slot !== undefined ? { slot: rel.slot } : {}),
-        ...(rel.variant !== undefined ? { variant: rel.variant } : {}),
+        ...(rel.slot !== undefined ? { slot: uIPlacementSlotID(rel.slot) } : {}),
+        ...(rel.variant !== undefined ? { variant: uIPlacementEntryVariantID(rel.variant) } : {}),
         source: "released" as const,
       };
     });
 
-    const resolvedRegion: ResolvedUIPlacementRegion = {
-      scope: opts.scope,
-      region_id: opts.regionId,
+    const resolvedRegion: UIPlacementResolvedBucket = {
+      scope: uIPlacementScope(opts.scope),
+      region_id: uIPlacementRegionID(opts.regionId),
       count_rule: gen.count_rule,
       ...(effLimit !== undefined ? { limit: effLimit } : gen.limit !== undefined ? { limit: gen.limit } : {}),
-      ...(effVariant !== undefined ? { variant: effVariant } : gen.variant !== undefined ? { variant: gen.variant } : {}),
+      ...(effVariant !== undefined
+        ? { variant: effVariant }
+        : gen.variant !== undefined
+          ? { variant: uIPlacementVariantID(gen.variant) }
+          : {}),
       ...(effIndent !== undefined ? { indent: effIndent } : {}),
       entries: resolvedEntries,
     };
@@ -1670,7 +1671,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
     limit?: number;
     regionVariant?: string;
     includeEffective?: boolean;
-  }): { localSnap: PublicPlacements; serverSnap: PlacementsWithResolved } {
+  }): { localSnap: PublicPlacements; serverSnap: PublicPlacements } {
     const gen = generatedRegion(opts.regionId, opts.scope);
     const sourceOrder = opts.orderSource === "recommended" && opts.recommendedOrder
       ? opts.recommendedOrder
@@ -1757,7 +1758,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
       recommendation,
       ...(opts.includeEffective ? { effective: effectiveBucket ? [effectiveBucket] : [] } : {}),
     };
-    const serverSnap: PlacementsWithResolved = {
+    const serverSnap: PublicPlacements = {
       ...localSnap,
       resolved: [resolvedRegion],
     };
@@ -1791,32 +1792,32 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
       const statusGen = generatedRegion(COMPOSER_STATUS_BAR_REGION, scope);
 
       // (a) Real Hub all-released response (`effective: []` + all-released `resolved`) matches `placements = undefined`.
-      const allReleasedRealResponse: PlacementsWithResolved = {
+      const allReleasedRealResponse: PublicPlacements = {
         layout: { owner: OWNER, revision: uIPlacementRevision("rev-1"), baseline: [], overrides: [] },
         recommendation: { digest: "rec-1", baseline: [] },
         effective: [],
         resolved: [
           {
-            scope,
-            region_id: COMPOSER_ACTIONS_REGION,
+            scope: uIPlacementScope(scope),
+            region_id: uIPlacementRegionID(COMPOSER_ACTIONS_REGION),
             count_rule: actionsGen.count_rule,
             entries: actionsGen.entries.map((e) => ({
-              id: e.id,
+              id: uIPlacementID(e.id),
               visibility: e.visibility,
-              ...(e.slot !== undefined ? { slot: e.slot } : {}),
-              ...(e.variant !== undefined ? { variant: e.variant } : {}),
+              ...(e.slot !== undefined ? { slot: uIPlacementSlotID(e.slot) } : {}),
+              ...(e.variant !== undefined ? { variant: uIPlacementEntryVariantID(e.variant) } : {}),
               source: "released" as const,
             })),
           },
           {
-            scope,
-            region_id: COMPOSER_STATUS_BAR_REGION,
+            scope: uIPlacementScope(scope),
+            region_id: uIPlacementRegionID(COMPOSER_STATUS_BAR_REGION),
             count_rule: statusGen.count_rule,
             entries: statusGen.entries.map((e) => ({
-              id: e.id,
+              id: uIPlacementID(e.id),
               visibility: e.visibility,
-              ...(e.slot !== undefined ? { slot: e.slot } : {}),
-              ...(e.variant !== undefined ? { variant: e.variant } : {}),
+              ...(e.slot !== undefined ? { slot: uIPlacementSlotID(e.slot) } : {}),
+              ...(e.variant !== undefined ? { variant: uIPlacementEntryVariantID(e.variant) } : {}),
               source: "released" as const,
             })),
           },
@@ -1829,7 +1830,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
       }
 
       // (b) Editing status-bar in resolvedStatusRegion (while resolvedActionsRegion is all released) must be honored.
-      const statusHideSnap: PlacementsWithResolved = {
+      const statusHideSnap: PublicPlacements = {
         ...allReleasedRealResponse,
         resolved: [
           allReleasedRealResponse.resolved![0]!,
@@ -1856,7 +1857,6 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
 
       for (let i = 0; i < ITERATIONS; i++) {
         const mode = i % 5; // 0: action vis, 1: status vis, 2: order, 3: limit-only / limit+edits, 4: combined
-        const unifiedRecommended = i % 2 === 1;
         const editActions = mode !== 1;
         const editStatus = mode === 1 || mode === 4 || (mode === 2 && rng() < 0.5);
 
@@ -1887,11 +1887,10 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
         }));
 
         const actionOrder = mode === 2 || mode === 4 ? shuffle(rng, pickedActions) : undefined;
-        const statusOrder = (mode === 2 || mode === 4) && pickedStatus.length > 1 ? shuffle(rng, pickedStatus) : undefined;
         const limit = mode === 3 || (mode === 4 && rng() < 0.5) ? pick(rng, [0, 1, 2, 4]) : undefined;
 
-        if (unifiedRecommended && pickedStatus.length > 0) {
-          // Recommended unified `joinComposer` shape: status + action entries merged in `core/composer.actions`.
+        if (pickedStatus.length > 0) {
+          // The hub sends one list as soon as a status entry is accepted. Unified `joinComposer` shape: status + action entries merged in `core/composer.actions`.
           const recEntries = [...statusGen.entries, ...actionsGen.entries].map((e) => ({
             id: uIPlacementID(e.id),
             binding: { hosts: ["web"] },
@@ -1943,7 +1942,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
             recommendation,
             effective: effectiveBucket ? [effectiveBucket] : [],
           };
-          const serverSnap: PlacementsWithResolved = {
+          const serverSnap: PublicPlacements = {
             ...localSnap,
             resolved: [resolvedRegion],
           };
@@ -1968,8 +1967,6 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
             regionId: COMPOSER_STATUS_BAR_REGION,
             scope,
             orderSource: "released",
-            ...(useBaseline ? { baselineEntries: editedStatus } : { overrideEntries: editedStatus }),
-            customOrder: statusOrder,
             includeEffective: true,
           });
           const localSnap: PublicPlacements = {
@@ -1985,7 +1982,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
             },
             effective: [...(actionsPair.localSnap.effective ?? []), ...(statusPair.localSnap.effective ?? [])],
           };
-          const serverSnap: PlacementsWithResolved = {
+          const serverSnap: PublicPlacements = {
             ...localSnap,
             resolved: [...(actionsPair.serverSnap.resolved ?? []), ...(statusPair.serverSnap.resolved ?? [])],
           };
@@ -2237,7 +2234,13 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
     "agents.directory-actions: full/partial recommended baseline, limits 0..11, pre-change user-visible stability, and seeded differential parity ($scope)",
     ({ scope, formFactor }) => {
       const defaults = formFactor === "compact" ? AGENTS_DIRECTORY_COMPACT_DEFAULTS : AGENTS_DIRECTORY_DEFAULTS;
-      const recommendedOrder = [...AGENTS_DIRECTORY_ENTRY_IDS];
+      // Catalog recommended order puts new-agent/new-terminal/shell ahead of terminal-history (unlike released order).
+      const nonHistory = AGENTS_DIRECTORY_ENTRY_IDS.filter((id) => id !== AGENTS_DIR_TERMINAL_HISTORY);
+      const recommendedOrder: readonly (typeof AGENTS_DIRECTORY_ENTRY_IDS)[number][] = [
+        ...nonHistory.slice(0, 8),
+        AGENTS_DIR_TERMINAL_HISTORY,
+        ...nonHistory.slice(8),
+      ];
       const expectedDefaultToolbar = formFactor === "compact"
         ? [AGENTS_DIR_TERMINAL_HISTORY]
         : [AGENTS_DIR_TERMINAL_HISTORY, AGENTS_DIR_NEW_AGENT];
@@ -2292,7 +2295,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
       }
 
       // (c) Limits 0..11 across limit-only, full recommended adoption, and partial recommended adoption:
-      // Terminal History never spills and never spends a cap slot, matching pre-change user-visible behavior (including limit=5 on regular keeping New Agent in toolbar).
+      // Terminal History never spills and never spends a cap slot, matching pre-change user-visible behavior (including limit=4 on regular keeping New Agent in toolbar).
       for (let limit = 0; limit <= 11; limit++) {
         const variants = [
           {
@@ -2340,9 +2343,9 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
           expect(fromServer.showTerminalHistoryInline, `${name} limit=${limit}`).toBe(true);
           expect(fromServer.visibility[AGENTS_DIR_TERMINAL_HISTORY], `${name} limit=${limit}`).toBe("pinned");
           expect(fromServer.addMenuOrder, `${name} limit=${limit}`).toEqual(expectedDefaultAddMenu);
-          // Pre-change user-visible toolbar check: on web:regular, search/filters/grouping/sort are 1..4 and new-agent is 5th,
-          // so limit >= 5 keeps New Agent inline alongside Terminal History; on web:compact, new-agent defaults to more.
-          const wantNewAgentInline = formFactor === "regular" && limit >= 5;
+          // On web:regular, search/filters/grouping are 1..3 and new-agent is 4th (sort waits in the menu, #44011),
+          // so limit >= 4 keeps New Agent inline alongside Terminal History; on web:compact, new-agent defaults to more.
+          const wantNewAgentInline = formFactor === "regular" && limit >= 4;
           expect(fromServer.showNewAgentInline, `${name} limit=${limit}`).toBe(wantNewAgentInline);
           expect(fromServer.toolbarOrder, `${name} limit=${limit}`).toEqual(
             wantNewAgentInline ? [AGENTS_DIR_TERMINAL_HISTORY, AGENTS_DIR_NEW_AGENT] : [AGENTS_DIR_TERMINAL_HISTORY],
@@ -2352,7 +2355,7 @@ describe("Differential parity (fixed-seed random edits, released + recommended o
           expect(fromServer.showNewInGroup, `${name} limit=${limit}`).toBe(true);
           expect(fromServer.showGroupActions, `${name} limit=${limit}`).toBe(true);
           expect(fromServer.groupingVisibility, `${name} limit=${limit}`).toBe(limit >= 3 ? "pinned" : "more");
-          expect(fromServer.sortVisibility, `${name} limit=${limit}`).toBe(limit >= 4 ? "pinned" : "more");
+          expect(fromServer.sortVisibility, `${name} limit=${limit}`).toBe("more");
           expect(fromServer.styleVisibility, `${name} limit=${limit}`).toBe("more");
         }
       }

@@ -128,6 +128,18 @@ switched: they are there to differ. With no such Agent the stage does not start:
 "no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
 (`server/internal/assistant/models/readonly_elsewhere.go`).
 
+**A stage that did not start goes to the task's supervisor**, within half a minute and also after a restart
+(`server/internal/assistant/rolepipeline/auto_hand_over.go`). It is the owner's own hand-over, made by the manager: the
+message says that no Agent could take the stage, why, and that this is not a failed review. The supervisor answers with
+`task_review(verdict="stage")`. A supervisor is told once of a stage in a round, however often the message has to be
+tried. The hand-over holds for the supervisor the task has: another one is told in turn, and with none, or one that may
+not be told (supervision off, a runtime without it), the stage waits for the owner again, with the reason it had. It also
+stays with the owner once they took it back, when their own retry is refused too. The manager does not hand over a stage
+that an Agent has or may have (`agent_not_taken`), an Agent's own blocked report, or a writing stage from before the
+reason was kept. While the task is closed, cannot be read, waits, or has an open decision or hold, no message goes out. A
+supervisor that cannot be reached is tried again after one to five minutes, and until then the pipeline shows as waiting
+for the owner.
+
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
 running Agent, the dialog explains that Stage 1 goes to that same Agent by default unless an Ensemble Agent is
@@ -261,9 +273,10 @@ helper matching the current binary reaches the stale-grant response while an old
 image is refused at the peer boundary). Prepared first-message failure also revokes. Explicit `--remote`
 app-servers keep no local channel, and an active `PERSONA_LAUNCH_EXEC_HOOK` disables local reporting and refuses
 token-bearing launches. A task start with explicit
-effort uses `codex_effort_fallback: notify`: if the shared daemon cannot prepare the effort, the node returns
-`codex_effort_terminal` instead of silently switching to the terminal; after the hub records the fallback notice it
-retries with `announced` and terminal fallback proceeds (`bypassPermissions` announces up front without a notice).
+effort that can ask for approval uses `codex_effort_fallback: notify`: if the shared daemon cannot prepare the effort,
+the node returns `codex_effort_terminal` instead of silently switching to the terminal; the hub retries with
+`announced`, the terminal fallback proceeds, and the task's card says so once. `plan` seats fall back in the same
+call without a note (`bypassPermissions` announces up front, also without one).
 Each
 seat receives the English single-source seat prompt naming its own `@role` and the exact commit SHA. Each seat is
 persisted and linked to the to-do as soon as its own start returns, so an early report is supervised while sibling
@@ -331,8 +344,29 @@ the node confirmed the send. Side sessions keep working as before.
 A finished turn's working tree is already captured in a hidden commit under
 `refs/persona/checkpoints/<session>/<turn>` (`server/internal/node/checkpoint.go`). With this switch on, the message
 Rewind menu loads the session's checkpoints (`GET /api/v1/sessions/{mid}/{sid}/checkpoints`) and offers **Code and
-conversation (checkpoint)** beside **Conversation only**. Choosing it sends `checkpoint_turn` with
-`restore: "code_and_conversation"`.
+conversation (checkpoint)** beside **Conversation only**. Choosing it opens a lazy confirmation dialog
+(`web/src/pages/rewind/CheckpointRewindDialog.tsx`) that requests a bounded read-only file diff preview
+(`GET /api/v1/sessions/{mid}/{sid}/checkpoints/preview?turn=<turn>`, backed by the node's `checkpoint.preview` RPC)
+showing the counts and up to 50 sorted path samples per category for files to restore and new files to remove, plus a
+`truncated` flag and an explicit notice that a pre-restore safety snapshot is written automatically before disk changes.
+`PreviewTurn` (`server/internal/node/checkpointrewind`) shares the private-index diff calculation with `applyTree`, runs
+with a 10-second timeout, and never modifies HEAD, branches, the real index, or any file on disk. Older nodes that do
+not implement `checkpoint.preview` answer 501 `checkpoint_preview_unsupported`, and the dialog falls back cleanly to the
+existing `turn N · M files changed` summary. Confirming sends `checkpoint_turn` with `restore: "code_and_conversation"`.
+
+### Graduation prerequisites (`workspace_checkpoint_rewind`)
+
+`workspace_checkpoint_rewind` entered `beta` on `2026-12-17` (`spec/features.yaml`) and carries Tier-2 explicit owner
+confirmation boundaries (`server/internal/assistant/settings/integration/labs_integration_test.go`). Per
+`docs/architecture/feature-channels.md`, promoting it to `stable` requires:
+
+1. At least 30 days in `beta` (earliest `2027-01-16`) with a stable release tag shipped in between.
+2. Declaring an explicit `kind` (`replaces` or `additive`) and `stable_since: {date, release}` in `spec/features.yaml`,
+   then regenerating `server/internal/assistant/featurechannel/registry_gen.go` (`scripts/gen/feature_registry_go.py`).
+3. Deciding whether to keep worktree forking (`POST /checkpoints/fork` and the `workspace_fork` tool, which creates
+   isolated worktrees and candidate sessions) behind its own gate or graduate it together with atomic checkpoint rewind;
+   splitting them only requires gating `checkpointfork` fork/tool paths on a separate feature switch while graduating
+   checkpoint list/preview/restore.
 
 Opening a chat does not read them (#36533). The web asks once a message menu that can rewind opens, or when the optional
 **Fork from checkpoint** shortcut shows on the message bar, and the open menu updates when they arrive. It reads once per

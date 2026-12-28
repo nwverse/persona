@@ -37,11 +37,6 @@ export interface ResolvedUIPlacementRegion<ID extends string = string> {
   readonly entries: readonly ResolvedUIPlacementEntry<ID>[];
 }
 
-/** Forward-compatible view of PublicPlacements carrying optional server `resolved` regions. */
-export type PlacementsWithResolved = PublicPlacements & {
-  readonly resolved?: readonly ResolvedUIPlacementRegion[];
-};
-
 export interface ReleasedEntrySpec<ID extends string = string> {
   readonly id: ID;
   readonly visibility: UIPlacementVisibility;
@@ -144,8 +139,7 @@ function normalizeSource(raw: unknown): UIPlacementEntrySource {
 }
 
 export function resolvedRegionsOf(placements: PublicPlacements | undefined): readonly ResolvedUIPlacementRegion[] | undefined {
-  const resolved = (placements as PlacementsWithResolved | undefined)?.resolved;
-  return Array.isArray(resolved) ? resolved : undefined;
+  return Array.isArray(placements?.resolved) ? placements.resolved : undefined;
 }
 
 export function findResolvedRegion(
@@ -158,6 +152,30 @@ export function findResolvedRegion(
   return resolved.find(
     (item) => item.scope === scope && item.region_id === regionId && (item.mount ?? undefined) === mount,
   );
+}
+
+/** `spec` with the defaults and order `hub` releases, for a hub whose release differs from this build's. */
+export function asReleasedBy<ID extends string>(
+  spec: ReleasedRegionSpec<ID>,
+  hub: ResolvedUIPlacementRegion | undefined,
+): ReleasedRegionSpec<ID> {
+  if (!hub) return spec;
+  const theirs = new Map(hub.entries.map((entry) => [entry.id as string, entry]));
+  const ours = new Map(spec.entries.map((entry) => [entry.id, entry]));
+  return {
+    ...spec,
+    entries: orderPlacementGroup([...ours.keys()], theirs).map((id) => {
+      const own = ours.get(id)!;
+      const entry = theirs.get(id);
+      // The place and look stand in where nobody chose one, so they are the hub's even for an accepted entry.
+      return entry ? {
+        ...own,
+        visibility: entry.source === "released" ? entry.visibility : own.visibility,
+        slot: entry.slot ?? own.slot,
+        variant: entry.variant ?? own.variant,
+      } : own;
+    }),
+  };
 }
 
 function overriddenEntryIds(

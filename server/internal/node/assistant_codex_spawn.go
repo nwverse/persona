@@ -174,7 +174,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if processExecution.IsRouter() || n.isRouterSession(id) {
 		processExecution.SessionProfile = assistantwire.SessionProfileRouter
 	}
-	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}),
+	p := &assistantProc{runner: runner, id: id, agent: agent, launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}),
 		codexRoutine: processExecution.codexRoutineScope(firstNonEmpty(mode, n.codexPermissionMode(id))),
 		stderrDone:   make(chan struct{}),
 		born:         time.Now(), lastActive: time.Now(), model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: n.processKey(launcher, processExecution),
@@ -230,7 +230,8 @@ func (n *Node) watchCodexExit(p *assistantProc, c *codexConn, key string, wait f
 	waitErr := wait()
 	// Out of the tables before anything slower: the pid is free for the system to reuse from here on.
 	// A replaced process's late exit is not confused with the current one (detachReaped checks the table).
-	owner, wasSpare, recovery := n.detachReaped(p, p.id, key, nil)
+	id, _ := nodeassistant.ExitSnapshot(p)
+	owner, wasSpare, recovery := n.detachReaped(p, id, key, nil)
 	if p.runner == nil && p.stopped.Load() {
 		osproc.SweepGroup(p.cmd.Process.Pid, assistantGroupSweep)
 	}
@@ -242,19 +243,18 @@ func (n *Node) watchCodexExit(p *assistantProc, c *codexConn, key string, wait f
 	}
 	c.mu.Unlock()
 	forgetCodexLedger(c)
-	liveAssistants.Delete(p)
-	close(p.exited)
+	nodeassistant.ReportExit(p.exited, p.cleaned, p.runner.cleanupDone(), func() { liveAssistants.Delete(p) })
 	n.retireAuthority(true, p, false) // kept by a handover while its group was being swept
-	if wasSpare || p.id == "" {
+	if wasSpare || id == "" {
 		return
 	}
 	if recovery != nil {
-		owner.finishAssistantRecoveryOnExit(p, recovery)
+		owner.finishAssistantRecoveryOnExit(p, recovery, waitErr)
 		return
 	}
 	o := p.ownerOr(owner)
-	o.recordAssistantExitError(p.id, p, waitErr)
-	o.emitDelta(p.id, "")
+	o.recordAssistantExitError(id, p, waitErr)
+	o.emitDelta(id, "")
 	o.notifySessions()
 }
 
@@ -298,7 +298,7 @@ func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life
 type w123bCodexCommandDeps struct{ n *Node }
 
 func (d w123bCodexCommandDeps) BaseEnv() []string {
-	return withoutEnv(os.Environ(), []string{categoriesEnv})
+	return withoutEnv(os.Environ(), []string{categoriesEnv, categoriesFileEnv})
 }
 func (d w123bCodexCommandDeps) ClearEnv(env, clear []string) []string { return withoutEnv(env, clear) }
 func (d w123bCodexCommandDeps) NodeDir() string                       { return d.n.dir }

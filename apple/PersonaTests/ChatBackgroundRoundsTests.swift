@@ -1,4 +1,5 @@
 import Foundation
+import PersonaKit
 import Testing
 @testable import Persona
 import PersonaWire
@@ -546,29 +547,33 @@ import PersonaWire
 
     // MARK: The setting
 
-    @Test func routineReplyPreferenceDoesNotWriteWhileBackgroundFoldingIsOff() async throws {
+    @Test func routineReplyPreferenceWritesWhileBackgroundFoldingIsOff() async throws {
         let hub = FakeHub()
         let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { SyncSocket() })
         model.connectOnly(.demo)
         let path = "/api/v1/assistant"
-        let expanded = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"main_background_folded":false,"fold_routine_relay_replies":true}"#
-        let folded = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"main_background_folded":true,"fold_routine_relay_replies":true}"#
-        let relayOff = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"main_background_folded":true,"fold_routine_relay_replies":false}"#
-        model.assistantSettingsSaved(try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(expanded.utf8)))
+        let expandedOn = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"main_background_folded":false,"fold_routine_relay_replies":true}"#
+        let expandedOff = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"main_background_folded":false,"fold_routine_relay_replies":false}"#
+        let foldedOff = #"{"machine_id":"m","launcher":"","cwd":"/tmp","conversations":[],"main_background_folded":true,"fold_routine_relay_replies":false}"#
+        model.assistantSettingsSaved(try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(expandedOn.utf8)))
 
+        hub.on("PUT", path, json: expandedOff)
         await model.setRoutineRelayReplies(false)
-        #expect(hub.sent("PUT", path).isEmpty)
-        #expect(model.assistantConfig?.foldRoutineRelayReplies == true)
-
-        hub.on("PUT", path, json: folded)
-        await model.setMainBackgroundFolded(true)
-        #expect(model.assistantConfig?.foldRoutineRelayReplies == true)
-
-        hub.on("PUT", path, json: relayOff)
-        await model.setRoutineRelayReplies(false)
-        #expect(hub.sent("PUT", path).count == 2)
+        #expect(hub.sent("PUT", path).count == 1)
         #expect(model.assistantConfig?.foldRoutineRelayReplies == false)
+        #expect(!model.mainBackgroundFolded)
+
+        hub.on("PUT", path, json: expandedOn)
+        await model.setRoutineRelayReplies(true)
+        #expect(hub.sent("PUT", path).count == 2)
+        #expect(model.assistantConfig?.foldRoutineRelayReplies == true)
+        #expect(!model.mainBackgroundFolded)
+
+        hub.on("PUT", path, json: foldedOff)
+        await model.setMainBackgroundFolded(true)
+        #expect(hub.sent("PUT", path).count == 3)
+        #expect(model.mainBackgroundFolded)
     }
 
     @Test func settingDecodesOnWhenMissing() throws {
@@ -844,13 +849,16 @@ extension ChatBackgroundRoundsTests {
 
     /// Use the real block, silent-round, feed and timeline pipeline, not an array of pre-positioned lines.
     private func phoneRows(_ builder: ChatLines, _ items: [Item], _ feed: [FeedItem],
-                           entries: [TimelineEntryMeta] = []) -> [ChatLine] {
+                           entries: [TimelineEntryMeta] = [], u7: ChatLines.U7Context? = nil,
+                           earliest: Date? = nil) -> [ChatLine] {
         let blocks = ChatStore.rebuild(items, settled: nil).blocks
         let live = builder.active ? blocks.last.flatMap { if case .turn(let turn) = $0 { turn.id } else { nil } } : nil
+        let evidence = builder.feedEvidence(entries)
         let page = builder.projection(blocks, live: live, presentation: .timeline)
-        let visible = page.feed(ChatLines.drawnFeed(feed), for: .timeline)
+        let visible = page.feed(ChatLines.drawnFeed(feed), for: .timeline, evidence: evidence)
         let marked = ModelChanges.markReplyModels(ModelChanges.mark(page.timeline))
-        let rows = builder.assistantTimeline(marked, feed: visible, compactBackgroundSources: builder.main, feedEntries: entries)
+        let rows = builder.assistantTimeline(marked, feed: visible, earliest: earliest,
+                                             compactBackgroundSources: builder.main, evidence: evidence, u7: u7)
         return ChatLines.sourceRuns(rows, compactBackgroundSources: builder.main)
     }
 
@@ -898,6 +906,98 @@ extension ChatBackgroundRoundsTests {
         #expect(ChatLines.processOwner(of: "feed-" + feed[3].id, in: closed) == workID)
         builder.openWork.removeAll()
         #expect(withoutDays(phoneRows(builder, items, feed)) == expected)
+    }
+
+    @Test func phoneMixedFeedUsesCausalOrderAndOnlyWeavesLegacyReceiptsByTime() throws {
+        let user = timed(item(1, role: "user"), 1)
+        let reply = timed(item(2), 20)
+        let next = timed(item(3, role: "user"), 40)
+        let items = [user, reply, next]
+        let legacy = event("early", 5, .answered, ["answer": .string("Yes")])
+        var anchored = event("anchored", 3, .answered, ["answer": .string("No")])
+        anchored.afterItemID = user.id
+        anchored.causalSeq = 30
+        var held = anchored
+        held.id = "held"
+        held.afterItemID = "not-loaded"
+        let feed = [anchored, legacy, held]
+        let context = ChatLines.U7Context(items: items, timeline: U7.LiveTimeline(conversation: "sample"), hasMore: true)
+        var builder = ChatLines(openWork: [], foldSupervision: true, phoneProcess: true)
+        let rows = phoneRows(builder, items, feed, u7: context)
+        let groups = rows.filter { !$0.processRecords.isEmpty }
+        #expect(groups.flatMap(\.processRecords).map(\.id) == ["feed-early", "feed-anchored"])
+        #expect(withoutDays(rows) == [user.id, "process-feed-early", reply.id, "process-feed-anchored", next.id])
+        builder.openWork = Set(groups.map(\.id))
+        let opened = phoneRows(builder, items, feed, u7: context)
+        #expect(opened.filter { $0.id.hasPrefix("feed-") }.map(\.id) == ["feed-early", "feed-anchored"])
+        #expect(Set(opened.map(\.id)).count == opened.count)
+        let clipped = phoneRows(builder, items, feed, u7: context, earliest: reply.ts)
+        #expect(clipped.flatMap(\.processRecords).map(\.id) == ["feed-anchored"])
+        builder.phoneProcess = false
+        let standard = phoneRows(builder, items, feed, u7: context)
+        #expect(withoutDays(standard) == [user.id, reply.id, "feed-anchored", "feed-early", next.id])
+        #expect(standard.allSatisfy { $0.processRecords.isEmpty })
+        #expect(ChatLines.causalFeedKey([anchored]) != ChatLines.causalFeedKey([legacy]))
+    }
+
+    @Test func phoneCausalWorkChildrenStayWithTheirHeaderAcrossTheClearFloor() throws {
+        let user = timed(item(10, role: "user"), 1)
+        let call = timed(toolUse(11, "Read", id: "sample-read"), 3)
+        let result = timed(toolResult(12, of: call, text: "Done"), 5)
+        let reply = timed(item(13), 20)
+        let items = [user, call, result, reply]
+        let legacy = event("old-format", 7, .answered, ["answer": .string("Yes")])
+        var causal = event("confirmed", 9, .routed, ["from": .string("assistant"), "text": .string("Update")])
+        causal.afterItemID = result.id
+        causal.causalSeq = 21
+        causal.causalEpoch = 2 // The first clear starts the second feed generation.
+        let timeline = U7.LiveTimeline(conversation: "sample")
+        let context = ChatLines.U7Context(items: items, timeline: timeline, clearFloor: 10)
+        let work = "w-" + user.id
+        let builder = ChatLines(openWork: [work], foldSupervision: true, phoneProcess: true)
+        let rows = phoneRows(builder, items, [legacy, causal], u7: context)
+        #expect(withoutDays(rows) == [user.id, work, work + "/" + call.id, "feed-old-format", work + "-end",
+                                      reply.id, "process-feed-confirmed"])
+        #expect(rows.filter { $0.processParentID == work }.map(\.id) == [work + "/" + call.id, "feed-old-format", work + "-end"])
+        #expect(timeline.feedClearFence == U7.FeedClearFence(clearEpoch: 2, clearBeforeSeq: 0))
+
+        // A valid result anchor and a recent timestamp cannot rescue a missing or stale generation.
+        var missingEpoch = causal
+        missingEpoch.id = "missing-epoch"
+        missingEpoch.causalEpoch = nil
+        var staleEpoch = causal
+        staleEpoch.id = "stale-epoch"
+        staleEpoch.causalEpoch = 1
+        let replay = phoneRows(builder, items, [legacy, missingEpoch, staleEpoch, causal], u7: context)
+        #expect(withoutDays(replay) == withoutDays(rows))
+        #expect(replay.flatMap(\.processRecords).map(\.id) == ["feed-old-format", "feed-confirmed"])
+        #expect(!timeline.cardSurvivesFeedClearFence(missingEpoch.u7Card))
+        #expect(!timeline.cardSurvivesFeedClearFence(staleEpoch.u7Card))
+
+        let removed = ChatLines.U7Context(items: items, timeline: timeline, clearFloor: 11)
+        #expect(phoneRows(builder, items, [causal], u7: removed).isEmpty)
+    }
+
+    @Test func phoneBeforeClearHoldsMissingReportAnchorUntilTheEarlierPageArrives() {
+        let input = timed(relayed(), 1)
+        let progress = timed(narration(2), 2)
+        let next = timed(item(42, role: "user"), 40)
+        let timeline = U7.LiveTimeline(conversation: "sample")
+        timeline.recordClearFloorSeq(41)
+        var card = event("older", 4, .answered, ["answer": .string("Ok")])
+        card.afterItemID = input.id
+        card.causalSeq = 2
+        let more = ChatView.u7PendingHistory(storeHasMore: false, beforeClear: true, earlierBefore: 11)
+        let pending = ChatLines.U7Context(items: [next], timeline: timeline, settled: true, hasMore: more,
+                                          clearFloor: 0, beforeClear: true, transcriptAuthoritative: false)
+        let builder = ChatLines(openWork: [], foldSupervision: true, phoneProcess: true)
+        #expect(withoutDays(phoneRows(builder, [next], [card], u7: pending)) == [next.id])
+        let items = [input, progress, next]
+        let loaded = ChatLines.U7Context(items: items, timeline: timeline, clearFloor: 0, beforeClear: true)
+        let rows = phoneRows(builder, items, [card], u7: loaded)
+        #expect(rows.flatMap(\.processRecords).map(\.id) == ["sv-" + input.id, "feed-older"])
+        #expect(withoutDays(rows) == ["process-sv-" + input.id, next.id])
+        #expect(timeline.inclusiveClearFloor == 42)
     }
 
     @Test func phoneReceiptsStayOnTheirSideOfTheReplyAndDay() throws {
@@ -1064,6 +1164,201 @@ extension ChatBackgroundRoundsTests {
         let original = phoneRows(builder, [], feed)
         #expect(withoutDays(original) == feed.map { "feed-" + $0.id })
         #expect(original.allSatisfy { $0.processRecords.isEmpty })
+    }
+
+    @Test func phoneSilentRoundPartitionsTheSameCardsOnBothPages() throws {
+        let finish = timed(toolUse(2, "mcp__persona__supervision_finish", id: "finish"), 2)
+        var next = timed(item(4, role: "user", text: "Next request"), 10)
+        next.clientMsgID = "next-request"
+        let items = [timed(relayed(), 1), finish,
+                     timed(toolResult(3, of: finish, text: #"{"visibility":"silent"}"#), 3), next]
+        let blocks = ChatStore.rebuild(items, settled: nil).blocks
+        let sent = event("sent", 1, .routed, ["from": .string("assistant"), "text": .string("Check the sample")])
+        let answer = event("answer", 5, .answered, ["question": .string("Ready?"), "answer": .string("Yes")])
+        let task = event("task", 9, .task, [:])
+        let boundary = event("boundary", 10, .task, [:])
+        let feed = [sent, answer, task, boundary]
+        let movable = feed.map { card in
+            TimelineEntryMeta(id: TimelineEntryID("feed:" + card.id),
+                              classId: card.kind == .answered ? .answeredReceipt : .settledDispatch,
+                              eligibility: .movable, anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID(card.id)))
+        }
+        var main = ChatLines(openWork: [], foldSupervision: true, foldBackground: true, main: true,
+                             phoneProcess: true, phoneActivity: true)
+        var background = main
+        background.phoneProcess = false // A sheet does not use the reading layout or its work groups.
+        func check(_ entries: [TimelineEntryMeta], activity: [FeedItem], cards: [FeedItem]) throws {
+            let front = main.projection(blocks, live: nil, presentation: .timeline)
+            let back = background.projection(blocks, live: nil, presentation: .backgroundActivity)
+            #expect(front.intervals == back.intervals)
+            let onMain = front.feed(cards, for: .timeline, evidence: main.feedEvidence(entries))
+            let onPage = back.feed(cards, for: .backgroundActivity, evidence: background.feedEvidence(entries))
+            #expect(onPage == activity)
+            #expect(onMain == cards.filter { !activity.contains($0) })
+            #expect(onPage.count + onMain.count == cards.count)
+            #expect(Set(onPage.map(\.id)).isDisjoint(with: onMain.map(\.id)))
+            let rows = phoneRows(main, items, cards, entries: entries)
+            for card in onMain {
+                let row = try #require(rows.first { $0.id == "feed-" + card.id })
+                #expect(row.processParentID == nil)
+            }
+            #expect(rows.flatMap(\.processRecords).isEmpty)
+            let page = ChatLines.mergeActivityFeed(back.activity, onPage)
+            #expect(page.compactMap { if case .feed(let card) = $0.content { card } else { nil } } == activity)
+        }
+        for reason: TimelineLockReason in [.pending, .failureOrAlert] {
+            var held = movable
+            held[0].classId = .activeTaskCard
+            held[0].eligibility = .lockedOutside
+            held[0].lockReason = reason
+            try check(held, activity: [answer, task], cards: feed)
+            try check(held + [movable[0]], activity: [answer, task], cards: feed)
+            try check([movable[0]] + held, activity: [answer, task], cards: feed)
+            for i in 1...2 {
+                held[i].eligibility = .lockedOutside
+                held[i].lockReason = reason
+            }
+            try check(held, activity: [], cards: feed)
+        }
+        try check(Array(movable.dropFirst()), activity: [answer, task], cards: feed)
+        try check(movable, activity: [sent, answer, task], cards: feed)
+        try check([], activity: [sent, answer, task], cards: feed)
+        var failed = sent
+        failed.body = .object(["from": .string("assistant"), "text": .string("Check the sample"), "state": .string("failed")])
+        try check([], activity: [], cards: [failed, boundary])
+        #expect(ChatLines.feedKey([failed], phoneActivity: true) != ChatLines.feedKey([sent], phoneActivity: true))
+        #expect(ChatLines.feedKey(feed, phoneActivity: true) != ChatLines.feedKey(feed))
+        let locked = TimelineEntryMeta(id: TimelineEntryID("tx:1"), classId: .conversationRelay,
+                                       eligibility: .lockedOutside, lockReason: .pending,
+                                       anchor: TimelineAnchor(sourceKind: .transcript, seq: 1, throughSeq: 3))
+        main.timelineEntries = [locked]
+        background.timelineEntries = [locked]
+        #expect(main.projection(blocks, live: nil, presentation: .timeline).intervals.isEmpty)
+        #expect(background.projection(blocks, live: nil, presentation: .backgroundActivity).activity.isEmpty)
+        main.phoneProcess = false
+        main.phoneActivity = false
+        background.phoneActivity = false
+        try check([locked], activity: [sent, answer, task], cards: feed)
+    }
+
+    @Test func phoneKeepsServerLockedFeedOutsideWithoutALayout() {
+        // The routed body carries no task state. Only the server knows the linked task failed or is pending.
+        let sent = event("sent", 5, .routed, ["from": .string("assistant"), "text": .string("Check the sample")])
+        let answer = event("answer", 8, .answered, ["question": .string("Ready?"), "answer": .string("Yes")])
+        let dispatch = TimelineEntryMeta(id: TimelineEntryID("feed:sent"), classId: .settledDispatch, eligibility: .movable,
+                                         anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID(sent.id)))
+        let receipt = TimelineEntryMeta(id: TimelineEntryID("feed:answer"), classId: .answeredReceipt, eligibility: .movable,
+                                        anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID(answer.id)))
+        let builder = ChatLines(openWork: [], foldSupervision: true, phoneProcess: true)
+        let input = timed(item(1, role: "user"), 1)
+        let reply = timed(item(2, text: "The answer is ready."), 10)
+        let items = [input, reply]
+        for reason: TimelineLockReason in [.pending, .failureOrAlert, .unconfirmed, .ownerContent, .unknownValue, .unknown("future")] {
+            var blocked = dispatch
+            blocked.classId = .activeTaskCard
+            blocked.eligibility = .lockedOutside
+            blocked.lockReason = reason
+            var held = receipt
+            held.eligibility = .lockedOutside
+            held.lockReason = reason
+            let rows = phoneRows(builder, items, [sent, answer], entries: [blocked, held])
+            #expect(withoutDays(rows) == [input.id, reply.id, "feed-sent", "feed-answer"])
+            #expect(rows.allSatisfy { $0.processRecords.isEmpty && $0.processParentID == nil })
+            let refreshed = phoneRows(builder, items, [sent, answer], entries: [dispatch, held])
+            #expect(refreshed.flatMap(\.processRecords).map(\.id) == ["feed-sent"])
+            #expect(refreshed.contains { $0.id == "feed-answer" && $0.processParentID == nil })
+        }
+        // The same IDs become eligible on a later read; a legacy hub sends no metadata at all.
+        for entries in [[dispatch, receipt], []] {
+            let rows = phoneRows(builder, items, [sent, answer], entries: entries)
+            #expect(withoutDays(rows) == [input.id, "process-feed-sent", reply.id])
+            #expect(rows.flatMap(\.processRecords).map(\.id) == ["feed-sent", "feed-answer"])
+        }
+    }
+
+    @Test func phoneRejectsIncompleteAndConflictingFeedMetadataInEitherOrder() {
+        let sent = event("plain", 3, .routed, ["from": .string("assistant"), "text": .string("Ready")])
+        let entry = TimelineEntryMeta(id: TimelineEntryID("feed:plain"), classId: .settledDispatch, eligibility: .movable,
+                                      anchor: TimelineAnchor(sourceKind: .feed, itemId: TimelineItemID(sent.id)))
+        let builder = ChatLines(openWork: [], foldSupervision: true, phoneProcess: true)
+        var invalid: [TimelineEntryMeta] = []
+        var change = entry
+        change.id = TimelineEntryID("")
+        invalid.append(change)
+        change = entry
+        change.eligibility = .unknown("later")
+        invalid.append(change)
+        change = entry
+        change.lockReason = .failureOrAlert
+        invalid.append(change)
+        change = entry
+        change.anchor.sourceKind = .unknown("future")
+        invalid.append(change)
+        for kind: TimelineEntryClass in [.protected, .unknownValue, .unknown("future")] {
+            change = entry
+            change.classId = kind
+            invalid.append(change)
+        }
+        for bad in invalid {
+            for entries in [[bad], [bad, entry], [entry, bad]] {
+                let rows = phoneRows(builder, [], [sent], entries: entries)
+                #expect(withoutDays(rows) == ["feed-plain"])
+                #expect(rows.flatMap(\.processRecords).isEmpty)
+            }
+        }
+        var other = entry
+        other.id = TimelineEntryID("feed:second")
+        other.classId = .answeredReceipt
+        #expect(withoutDays(phoneRows(builder, [], [sent], entries: [entry, other])) == ["feed-plain"])
+        var incomplete = entry
+        incomplete.anchor.itemId = nil
+        #expect(withoutDays(phoneRows(builder, [], [sent], entries: [incomplete])) == ["feed-plain"])
+        #expect(withoutDays(phoneRows(builder, [], [sent], entries: [entry, entry])) == ["process-feed-plain"])
+    }
+
+    @Test func phoneTranscriptLocksProtectMainLeaderAndStoredHistoryWithoutALayout() {
+        let input = relayed(), progress = narration(2)
+        let relay = TimelineEntryMeta(id: TimelineEntryID("round:1"), classId: .conversationRelay, eligibility: .movable,
+                                      anchor: TimelineAnchor(sourceKind: .transcript, seq: 1, throughSeq: 2))
+        var locked = relay
+        locked.eligibility = .lockedOutside
+        locked.lockReason = .failureOrAlert
+        for main in [false, true] {
+            var builder = ChatLines(openWork: [], foldSupervision: true, foldBackground: true, main: main,
+                                    timelineEntries: [relay, locked], phoneProcess: true)
+            let outside = phoneRows(builder, [input, progress], [])
+            #expect(outside.contains { $0.id == input.id })
+            #expect(outside.allSatisfy { $0.processRecords.isEmpty })
+            builder.timelineEntries = [relay]
+            #expect(phoneRows(builder, [input, progress], []).flatMap(\.processRecords).count == 1)
+            var failure = item(3, text: "The remote endpoint timed out.")
+            failure.isError = true
+            #expect(phoneRows(builder, [input, progress, failure], []).contains { $0.holds(failure.id) })
+        }
+        // A recovered tool error is not a failed reply (the shared recovered_tool_error fixture).
+        let read = toolUse(2, "Read", id: "first")
+        let retry = toolUse(4, "Read", id: "second")
+        let recovered = [scheduled(state: "daily"), read, toolResult(3, of: read, text: "Failed", error: true),
+                         retry, toolResult(5, of: retry, text: "Ready")]
+        let patrol = TimelineEntryMeta(id: TimelineEntryID("round:patrol"), classId: .patrolFollowup, eligibility: .movable,
+                                       anchor: TimelineAnchor(sourceKind: .transcript, seq: 1, throughSeq: 5))
+        var leader = ChatLines(openWork: [], foldSupervision: true, foldBackground: true,
+                               timelineEntries: [patrol], phoneProcess: true)
+        #expect(phoneRows(leader, recovered, []).flatMap(\.processRecords).count == 1)
+        leader.timelineEntries = [patrol, locked]
+        #expect(phoneRows(leader, recovered, []).contains { $0.id == recovered[0].id && $0.hidesPrompt })
+
+        // A lock wholly inside a server fold still applies; adjacent ranges do not.
+        let fold = Fold(items: 4, tools: 1, thoughts: 0, throughSeq: 5, throughID: "synthetic-5#0", scope: "background", rounds: 2)
+        let history = Item(id: "bg:2#0", seq: 2, role: "assistant", kind: .fold, fold: fold)
+        locked.anchor = TimelineAnchor(sourceKind: .transcript, seq: 4, throughSeq: 4)
+        var builder = ChatLines(openWork: [], foldSupervision: true, foldBackground: true, timelineEntries: [locked], phoneProcess: true)
+        #expect(withoutDays(phoneRows(builder, [history], [])) == [history.id])
+        builder.openSupervision.insert(history.id)
+        #expect(phoneRows(builder, [history], []).contains { $0.id == history.id + "-loading" })
+        locked.anchor = TimelineAnchor(sourceKind: .transcript, seq: 6, throughSeq: 8)
+        builder.timelineEntries = [locked]
+        #expect(phoneRows(builder, [history], []).flatMap(\.processRecords).map(\.id) == [history.id])
     }
 
     @Test func phoneHonorsAdoptedTimelineLocksAndMissingEvidence() throws {

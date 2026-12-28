@@ -5,6 +5,7 @@
 //    pages used now and then.
 // 2. The paged session tally row ("N sessions") shares the px-2 horizontal rail with group headers and session rows.
 // 3. Group header counts use a 16px right-aligned tabular slot (min-w-4 text-right tabular-nums), matching SourceTag.
+import { setSidebarRowDisplayOption } from "../lib/sidebar-display";
 import { act } from "react";
 import { loadPages } from "../lib/lazy-page";
 import { writeSidebarDerivedNav } from "../lib/labs";
@@ -20,6 +21,7 @@ vi.hoisted(() => {
 import { t } from "../i18n";
 import { buildMachineTree } from "../lib/herdr-tree";
 import { setSidebarCollapsed } from "../lib/layout";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
 import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { connect, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
@@ -82,16 +84,17 @@ afterEach(() => {
   host.remove();
   reset();
   resetSidebarPrefs();
+  resetLocalEnabledNavPages();
   vi.unstubAllGlobals();
 });
 
 describe("sidebar alignment (#14892)", () => {
   it("keeps the drawer's page grid's More free of a visible count while its aria-label says how many it holds, and the list's More too", async () => {
-    // put away four pages: two of the daily ones and two of those used now and then
-    setPageShown("inbox", false);
-    setPageShown("todos", false);
-    setPageShown("kb", false);
-    setPageShown("routines", false);
+    restoreLocalEnabledNavPages(["home", "inbox", "todos", "routines", "kb", "machines", "settings"]);
+    setPageShown("home", true);
+    // put away all six More pages explicitly: two everyday ones and the four used now and then
+    // (#45073 otherwise lists routines/kb/machines/settings by default)
+    for (const k of ["inbox", "todos", "routines", "kb", "machines", "settings"]) setPageShown(k, false);
     // a phone's drawer: the pages are a grid of icons
     screen.narrow = true;
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
@@ -207,6 +210,7 @@ describe("sidebar alignment (#14892)", () => {
   });
 
   it("places origin marks directly beside the conversation title and keeps timestamps free of fixed flex-basis gaps", () => {
+    setSidebarRowDisplayOption("originMark", true);
     const noop = () => {};
     const now = new Date().toISOString();
     const forkChat = session("c-fork", { assistant: true, title: "sec Agent", origin: "fork", updated_at: now });

@@ -4,16 +4,24 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
+	"fmt"
+	"maps"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"pgregory.net/rapid"
 )
 
 // An older record whose persistence is blocked must not reach the durable store after a newer launcher switch. Every
@@ -208,6 +216,9 @@ func TestStatePersistenceSendsPendingRestrictions(t *testing.T) {
 		write func(*stateFile)
 		want  *proto.BoundaryConstraints
 	}{
+		"put":               {func(s *stateFile) { s.put(id, row) }, pending},
+		"put back":          {func(s *stateFile) { s.putBack(id, row, true) }, pending},
+		"restore":           {func(s *stateFile) { s.Sessions[id] = row; s.restoreLaunch(id, row, true, "") }, pending},
 		"create":            {func(s *stateFile) { s.updateOrCreate(id, row, func(*sessionState) bool { return true }) }, pending},
 		"load":              {func(s *stateFile) { s.merge(map[string]sessionState{id: row}) }, pending},
 		"load over record":  {func(s *stateFile) { s.Sessions[id] = row; s.merge(map[string]sessionState{id: row}) }, pending},
@@ -241,5 +252,303 @@ func TestStatePersistenceSendsPendingRestrictions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A load writes back the records that something was pending for and no other, and a pending clear takes the hub's taint off.
+func TestStateLoadWritesBackOnlyWhatWasPending(t *testing.T) {
+	taint := &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}
+	row := sessionState{Launcher: "claude", Cwd: "/tmp", ContentTaint: taint}
+	for _, had := range []bool{false, true} {
+		s, sent := newState(), map[string]sessionState{}
+		s.persist = func(id string, v sessionState) { sent[id] = v }
+		s.setContentTaint("cleared", nil, true)
+		s.setBoundaryConstraints("bounded", &proto.BoundaryConstraints{NoFileWrites: true})
+		if had {
+			s.Sessions["cleared"], s.Sessions["bounded"], s.Sessions["plain"] = row, row, row
+		}
+		s.merge(map[string]sessionState{"cleared": row, "bounded": row, "plain": row})
+		cleared, bounded := sent["cleared"], sent["bounded"]
+		if len(sent) != 2 || cleared.ContentTaint != nil || !bounded.ContentTaint.Active() || !bounded.BoundaryConstraints.Equal(&proto.BoundaryConstraints{NoFileWrites: true}) {
+			t.Errorf("with a record %v: sent %+v", had, sent)
+		}
+		if s.contentTaint("cleared") != nil || !s.contentTaint("plain").Active() {
+			t.Errorf("with a record %v: the clear reached the wrong record", had)
+		}
+	}
+}
+
+// No write, by whatever path, loosens what a record already restricts (storeLocked); only revoking or deleting the
+// session ends that. A put, a load, a switch and its rollback also keep the rules they combine two records by.
+func TestStatePersistenceNeverLoosensRestrictions(t *testing.T) {
+	boundaries := []*proto.BoundaryConstraints{nil, {NoGitPushMerge: true}, {NoOutwardSend: true, DeniedTools: []string{"bash"}}, {NoFileWrites: true},
+		{WritableRoots: []string{"/w"}}, {WritableRoots: []string{"/w/a"}, DeniedTools: []string{"edit"}}, {WritableRoots: []string{"/x"}}}
+	rows := rapid.Custom(func(t *rapid.T) sessionState {
+		v := sessionState{Launcher: "claude", Cwd: "/w", DispatchReadonly: rapid.Bool().Draw(t, "readonly"), RemoteAgent: rapid.Bool().Draw(t, "remote"),
+			Visitor: rapid.Bool().Draw(t, "visitor"), BoundaryConstraints: rapid.SampledFrom(boundaries).Draw(t, "boundary"),
+			EnforceReadonlyRuntime: rapid.SampledFrom([]string{"", "r1", "r2"}).Draw(t, "runtime"),
+			Guest:                  rapid.SampledFrom([][]string{nil, {}, {"a"}, {"a", "b"}}).Draw(t, "guest"),
+			GuestKind:              rapid.SampledFrom([]string{"", "revoked", "guest", guestMeeting}).Draw(t, "kind")}
+		v.EnforceReadonlyOSSandbox = v.EnforceReadonlyRuntime != "" && rapid.Bool().Draw(t, "sandbox")
+		return v
+	})
+	writes := map[string]func(s *stateFile, id, other string, v sessionState){
+		"load":     func(s *stateFile, id, _ string, v sessionState) { s.merge(map[string]sessionState{id: v}) },
+		"put":      func(s *stateFile, id, _ string, v sessionState) { s.put(id, v) },
+		"put back": func(s *stateFile, id, _ string, v sessionState) { s.putBack(id, v, v.Visitor) },
+		"update": func(s *stateFile, id, _ string, v sessionState) {
+			s.update(id, func(r *sessionState) bool { *r = v; return true })
+		},
+		"create": func(s *stateFile, id, _ string, v sessionState) {
+			s.updateOrCreate(id, v, func(r *sessionState) bool { *r = v; return true })
+		},
+		"claim":           func(s *stateFile, id, _ string, _ sessionState) { s.claimVisitorThread(id, "/w", "codex") },
+		"boundary":        func(s *stateFile, id, _ string, v sessionState) { s.setBoundaryConstraints(id, v.BoundaryConstraints) },
+		"ultracode":       func(s *stateFile, id, _ string, _ sessionState) { s.setUltracode(id, ultracodeRecord{}) },
+		"adopt":           func(s *stateFile, id, _ string, v sessionState) { s.adoptSwitch(id, v) },
+		"restore":         func(s *stateFile, id, _ string, v sessionState) { s.restoreLaunch(id, v, true, "") },
+		"restore no past": func(s *stateFile, id, _ string, v sessionState) { s.restoreLaunch(id, v, false, "claude") },
+		"promote": func(s *stateFile, id, other string, _ sessionState) {
+			for _, persist := range s.stageCodexWaitPromotion(other, id, "w1:p1", false) {
+				persist()
+			}
+		},
+		"scan": func(s *stateFile, id, other string, v sessionState) {
+			s.movePane(id, "w1:p1", &v, []string{other}, new(sync.Mutex), func() (string, string, time.Time) { return other, "", time.Time{} })
+		},
+		"revoke": func(s *stateFile, id, _ string, v sessionState) { s.revokeGuest(id, v.GuestKind) },
+		"delete": func(s *stateFile, id, _ string, _ sessionState) { s.delete(id) },
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		s, sent := newState(), map[string]sessionState{}
+		s.persist = func(id string, v sessionState) { sent[id] = v }
+		for range rapid.IntRange(1, 25).Draw(t, "steps") {
+			ids := rapid.Permutation([]string{"a", "b"}).Draw(t, "ids")
+			op, v := rapid.SampledFrom(slices.Sorted(maps.Keys(writes))).Draw(t, "op"), rows.Draw(t, "row")
+			before := map[string]sessionState{}
+			for _, id := range ids {
+				old, _ := s.get(id)
+				old.BoundaryConstraints = s.boundaryConstraints(id) // also what is pending for no record yet
+				before[id] = old
+			}
+			_, had := s.get(ids[0])
+			_, revoked := s.revokedGuestKind(ids[0])
+			clear(sent)
+			writes[op](s, ids[0], ids[1], v)
+			for _, id := range ids {
+				now, ok := s.get(id)
+				if !ok {
+					if before[id].Launcher != "" && op != "revoke" && op != "delete" {
+						t.Fatalf("%s dropped the record of %s", op, id)
+					}
+					continue
+				}
+				if loose := loosened(before[id], now); len(loose) > 0 {
+					t.Fatalf("%s of %+v loosened %v of %s: %+v, was %+v", op, v, loose, id, now, before[id])
+				}
+				if out, wrote := sent[id]; wrote && !reflect.DeepEqual(restrictionsOf(out), restrictionsOf(now)) {
+					t.Fatalf("%s sent %v, stored %v", op, restrictionsOf(out), restrictionsOf(now))
+				}
+			}
+			if now, _ := s.get(ids[0]); had && !revoked && slices.Contains([]string{"put", "load", "adopt", "restore"}, op) {
+				if want := combinedRestrictions(op, before[ids[0]], v); !reflect.DeepEqual(restrictionsOf(now), restrictionsOf(want)) {
+					t.Fatalf("%s of %+v over %+v: %v, want %v", op, v, before[ids[0]], restrictionsOf(now), restrictionsOf(want))
+				}
+			}
+		}
+	})
+}
+
+func restrictionsOf(v sessionState) []any {
+	return []any{v.DispatchReadonly, v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox, v.BoundaryConstraints, v.RemoteAgent, v.Visitor, v.Guest, v.GuestKind}
+}
+
+// loosened names the restrictions of old that v no longer holds.
+func loosened(old, v sessionState) (fields []string) {
+	for field, loose := range map[string]bool{
+		"DispatchReadonly":         old.DispatchReadonly && !v.DispatchReadonly,
+		"EnforceReadonlyRuntime":   old.EnforceReadonlyRuntime != "" && v.EnforceReadonlyRuntime != old.EnforceReadonlyRuntime,
+		"EnforceReadonlyOSSandbox": old.EnforceReadonlyRuntime != "" && !old.EnforceReadonlyOSSandbox && v.EnforceReadonlyOSSandbox,
+		"BoundaryConstraints":      !proto.MergeBoundaryConstraints(old.BoundaryConstraints, v.BoundaryConstraints).Equal(v.BoundaryConstraints),
+		"RemoteAgent":              old.RemoteAgent && !v.RemoteAgent,
+		"Visitor":                  old.Visitor && !v.Visitor,
+		"Guest":                    old.Guest != nil && (v.Guest == nil || len(old.Guest) == 0 && len(v.Guest) > 0),
+		"GuestKind":                old.GuestKind != "" && v.GuestKind == "" || specificGuestKind(old.GuestKind) != "" && specificGuestKind(v.GuestKind) == "",
+	} {
+		if loose {
+			fields = append(fields, field)
+		}
+	}
+	return fields
+}
+
+// combinedRestrictions is what op makes of the record cur and the other one, v.
+func combinedRestrictions(op string, cur, v sessionState) sessionState {
+	cur.DispatchReadonly = cur.DispatchReadonly || v.DispatchReadonly
+	cur.BoundaryConstraints = proto.MergeBoundaryConstraints(cur.BoundaryConstraints, v.BoundaryConstraints)
+	if cur.EnforceReadonlyRuntime == "" {
+		cur.EnforceReadonlyRuntime, cur.EnforceReadonlyOSSandbox = v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox
+	} else if v.EnforceReadonlyRuntime == cur.EnforceReadonlyRuntime {
+		cur.EnforceReadonlyOSSandbox = cur.EnforceReadonlyOSSandbox && v.EnforceReadonlyOSSandbox
+	}
+	cur.RemoteAgent, cur.Visitor = cur.RemoteAgent || op != "restore" && v.RemoteAgent, cur.Visitor || op != "restore" && v.Visitor
+	if op == "adopt" || op == "restore" {
+		return cur // the switch's own guest marks are not taken
+	}
+	cur.GuestKind = cmp.Or(specificGuestKind(cur.GuestKind, v.GuestKind), cur.GuestKind, v.GuestKind)
+	if op == "load" && v.Guest != nil && len(v.Guest) == 0 {
+		cur.Guest, cur.GuestKind = v.Guest, cmp.Or(specificGuestKind(cur.GuestKind), "revoked")
+	} else if cur.Guest == nil {
+		cur.Guest = v.Guest
+	}
+	return cur
+}
+
+// What a session's record says of the pane it left stays when another one takes it over: the list, a resume and a block
+// go by it. The list's interrupted, the resume's host and its mode are in their own tests.
+func TestARecordKeepsThePaneItsSessionLeft(t *testing.T) {
+	n, _, home := herdrNode(t)
+	pane := herdr.QualifyID("work", "w1:p1")
+	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: home, RuntimeAssistant: true})
+	n.state.put(sidB, sessionState{Launcher: "claude", Cwd: home})
+	n.bindPane(pane, sidA) // the user took the assistant's conversation into a terminal
+	n.state.update(sidA, func(v *sessionState) bool { v.PersonaTab = true; return true })
+	n.bindPane(pane, sidB)
+	n.updatePersonaTabOnSessionMove(t.Context(), n.hosts.Get(host.Herdr).(*herdrHost), pane, sidA, sidB)
+	if st, _ := n.state.get(sidB); !st.PersonaTab {
+		t.Error("the tab's mark did not go on to the session that has it now")
+	}
+	n.herdrSessionsBlocked = []string{"work"}
+	if !n.herdrSessionIDBlocked(sidA) || n.isAssistantSession(sidA) {
+		t.Errorf("blocked %v, an assistant's %v", n.herdrSessionIDBlocked(sidA), n.isAssistantSession(sidA))
+	}
+}
+
+// However binds cross, a bound session's record names its pane, the hub was sent that record last and a restart from what
+// it was sent restores the same bindings. A bind that changes nothing writes nothing.
+// A scan writes later, by then out of date maybe; a start record it hands over keeps all that it restricts.
+func TestRestartRestoresTheBindings(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		n, now, sent := &Node{state: newState()}, time.Unix(1e9, 0), map[string]sessionState{}
+		clock := func() time.Time { now = now.Add(time.Second); return now } // read while the binding is made or looked at
+		type write struct {
+			pane, id string
+			do       func()
+		}
+		var late []write
+		handed, sessions := map[string]sessionState{}, []string{sidA, sidB, sidC, "cursor-cli-" + sidA} // the last has no record
+		for i, id := range []string{sidA, sidB, sidC} {
+			n.state.Sessions[id] = sessionState{Launcher: "claude", StartedAt: now.Add(-time.Duration(i) * time.Minute)}
+		}
+		for step := range rapid.IntRange(1, 15).Draw(t, "steps") {
+			n.state.persist = func(id string, v sessionState) { sent[id] = v }
+			var both sync.WaitGroup
+			for range 2 {
+				pane, id := rapid.SampledFrom([]string{"w1:p1", "w1:p2"}).Draw(t, "pane"), rapid.SampledFrom(sessions).Draw(t, "session")
+				switch op := rapid.SampledFrom([]string{"bind", "scan", "scan a start", "write"}).Draw(t, "op"); {
+				case op == "bind":
+					both.Go(func() { n.bindPaneSeen(pane, id, clock) })
+				case op == "write" && len(late) > 0:
+					i := rapid.IntRange(0, len(late)-1).Draw(t, "which")
+					both.Go(late[i].do)
+					late = slices.Delete(late, i, i+1)
+				case op != "write":
+					both.Wait() // what it finds is of now
+					n.panes.ReleaseIf(n.paneGrantsLocked(), n.panes.PaneOf(id, ""), id)
+					var start *sessionState
+					if op == "scan a start" {
+						old, st := fmt.Sprintf("pi-%d", step), sessionState{Launcher: "pi", Pane: pane, StartedAt: clock(), DispatchReadonly: rapid.Bool().Draw(t, "readonly"),
+							BoundaryConstraints: rapid.SampledFrom([]*proto.BoundaryConstraints{nil, {NoOutwardSend: true}, {NoGitPushMerge: true}}).Draw(t, "boundary")}
+						n.state.put(old, st)
+						n.panes.Relabel(pane, old)
+						start = new(st)
+						st.keepRestrictions(handed[id])
+						handed[id] = st
+					}
+					left := n.panes.Relabel(pane, id)
+					late = append(late, write{pane, id, func() { n.savePaneMove(pane, id, clock, start, left) }})
+				}
+			}
+			both.Wait()
+			hub := newState()
+			hub.merge(sent)
+			n.state.persist = func(id string, _ sessionState) { t.Fatalf("wrote %s for a binding that did not change", id) }
+			waits := func(pane, id string) bool {
+				return slices.ContainsFunc(late, func(w write) bool { return w.pane == pane || w.id == id })
+			}
+			for id, st := range handed {
+				if lost := loosened(st, sent[id]); len(lost) > 0 && !waits("", id) {
+					t.Fatalf("%s lost %v of the starts it took over", id, lost)
+				}
+			}
+			for pane, id := range maps.Collect(n.panes.All()) {
+				if v, recorded := n.state.get(id); !recorded || waits(pane, id) {
+					continue // nothing to restore it from, or a scan has not written yet
+				} else if v.Pane != pane || !reflect.DeepEqual(sent[id], v) || hub.panes()[pane] != id {
+					t.Fatalf("%s runs %s: recorded in %q, sent %q, restored %s", pane, id, v.Pane, sent[id].Pane, hub.panes()[pane])
+				}
+				n.bindPane(pane, id)
+			}
+		}
+	})
+}
+
+// checkedLock is a lock of the bindings that runs its check as it is let go of.
+type checkedLock func()
+
+func (checkedLock) Lock()     {}
+func (c checkedLock) Unlock() { c() }
+
+// Nothing can come between a binding, or a scan's look at it, and the record: that changes before the bindings' lock goes.
+func TestRecordsChangeUnderTheBindingsLock(t *testing.T) {
+	s := newState()
+	lock := checkedLock(func() {
+		if s.Sessions["a"].Pane != "p" || s.persistMu.TryLock() {
+			t.Errorf("let go of the bindings with the record in %q", s.Sessions["a"].Pane)
+		}
+		s.Sessions["a"] = sessionState{}
+	})
+	s.Sessions["a"] = sessionState{}
+	s.bindPane("a", "p", lock, func() time.Time { return time.Time{} })
+	s.movePane("a", "p", nil, nil, lock, func() (string, string, time.Time) { return "a", "p", time.Time{} })
+}
+
+// Two records can name one pane. After a restart it is the session's that was bound there last, whichever started later. A
+// session not up yet, or one of the node's own processes, was not seen to run in the pane.
+func TestRestartRestoresTheLastBinding(t *testing.T) {
+	n, now := &Node{state: newState()}, time.Now()
+	n.state.Sessions[sidA] = sessionState{Pane: "w1:p1", StartedAt: now.Add(-2 * time.Hour), RanAt: now.Add(-time.Minute).Unix()}
+	n.state.Sessions[sidB] = sessionState{Pane: "w1:p1", StartedAt: now.Add(-3 * time.Hour), RanAt: now.Add(-time.Hour).Unix()}
+	n.state.Sessions[sidC] = sessionState{}
+	n.bindPaneSeen("w1:p1", sidC, func() time.Time { return time.Time{} })
+	n.processes.Register(sidC, "", &assistantProc{id: sidC})
+	n.savePaneMove("w1:p1", sidC, time.Now, nil)
+	if n.bindPane("w1:p2", sidC); n.state.Sessions[sidC].RanAt != 0 {
+		t.Fatalf("recorded as run at %d", n.state.Sessions[sidC].RanAt)
+	}
+	for _, id := range []string{sidB, sidA} {
+		n.bindPane("w1:p1", id)
+		for range 20 { // a map's order
+			if got := n.state.panes()["w1:p1"]; got != id {
+				t.Fatalf("restored %s, want %s, bound last", got, id)
+			}
+		}
+	}
+}
+
+// The second pane is bound while the first bind is not through yet: the record names the second, as the node does.
+func TestBindsOfOneSessionAreRecordedInTheirOrder(t *testing.T) {
+	f := newOrcaCloseFixture(t)
+	n := f.n
+	n.state.put(sidB, sessionState{Launcher: "claude", Cwd: f.cwd})
+	f.h.mu.Lock() // the bind stops here, at the old session's Orca mark
+	first := make(chan struct{})
+	go func() { n.bindPane(f.owner.Pane, sidB); close(first) }()
+	waitFor(t, "the first binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.Session(f.owner.Pane) == sidB })
+	n.bindPane("w1:p9", sidB)
+	f.h.mu.Unlock()
+	<-first
+	if st, _ := n.state.get(sidB); st.Pane != "w1:p9" || n.panes.Session("w1:p9") != sidB {
+		t.Fatalf("recorded in %q, bound in w1:p9", st.Pane)
 	}
 }

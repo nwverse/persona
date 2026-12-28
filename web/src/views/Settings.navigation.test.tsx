@@ -60,7 +60,7 @@ vi.mock("./settings/Labs", () => ({
     </div>
   ),
 }));
-vi.mock("./settings/SidebarPages", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
+vi.mock("./settings-v2/AppearancePagesCard", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
 vi.mock("./settings/StartPage", () => ({ StartPageGroup: () => <div data-page="start-page" /> }));
 vi.mock("../lib/pwa", async (original) => ({ ...(await original<typeof import("../lib/pwa")>()), useInstall: () => "installed" }));
 vi.mock("../lib/api", async (original) => ({
@@ -244,6 +244,26 @@ describe("Settings category navigation", () => {
     expect(location.pathname + location.search + location.hash).toBe(url);
     expect(host.querySelector('[data-settings-v2-tab="general"]')?.getAttribute("aria-current")).toBe("page");
     expect(host.querySelectorAll('[data-settings-group="about-persona"]')).toHaveLength(1);
+    expect(host.querySelector('[data-settings-v2-page="hub"]')).toBeNull();
+  });
+
+  it.each([
+    "/settings?tab=hub#read-group",
+    "/settings/hub#read-group",
+  ])("opens Manual mark as read on Notifications from the old Hub link %s", async (url) => {
+    await mount(url);
+    await act(async () => vi.dynamicImportSettled());
+    expect(location.pathname + location.search + location.hash).toBe(url);
+    expect(host.querySelector('[data-settings-v2-tab="notifications"]')?.getAttribute("aria-current")).toBe("page");
+    expect(host.querySelector('[data-settings-group="read-group"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-v2-page="hub"]')).toBeNull();
+  });
+
+  it("opens Workflow board on Agents from the old Hub anchor", async () => {
+    await mount("/settings?tab=hub#workflow-board");
+    await act(async () => vi.dynamicImportSettled());
+    expect(host.querySelector('[data-settings-v2-tab="agents"]')?.getAttribute("aria-current")).toBe("page");
+    expect(host.querySelector('[data-settings-row="workflow-board"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-v2-page="hub"]')).toBeNull();
   });
 

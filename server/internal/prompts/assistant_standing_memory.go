@@ -4,8 +4,9 @@ package prompts
 // (assistant/snapshot_memory, #13586, docs/assistant/health.md "Memory by scene"): the memory extension's standing
 // entries the assembler let through for it. Each text is on one line, without the closing tags ("</persona-context>").
 type StandingMemory struct {
-	Language string // the answer language's own name; "" is Chinese
-	Entries  []MemoryEntry
+	Language     string // the answer language's own name; "" is Chinese
+	Entries      []MemoryEntry
+	ActiveRecall bool // true when active memory recall is enabled
 }
 
 // RenderStandingMemory is the section; empty when there are no entries.
@@ -22,6 +23,11 @@ func RenderEntityMemory(d StandingMemory) string {
 		return ""
 	}
 	return render("assistant/snapshot_entity_memory", d)
+}
+
+// RenderReferenceFacts keeps recalled facts distinct from standing instructions.
+func RenderReferenceFacts(d StandingMemory) string {
+	return render("assistant/reference_facts", d)
 }
 
 // LeaderProjectMemory is the snapshot section of extension project memory for a leader's bound project.

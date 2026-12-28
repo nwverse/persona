@@ -581,7 +581,15 @@ func (f *copyFlow) evalSwitch(pre func(), body *ast.BlockStmt) {
 		end := f.snapshot()
 		ends = append(ends, end)
 		if caseFallthroughs(cc) {
-			next = end
+			// The next case is reachable both directly from common and via
+			// fallthrough. Start from common and join only its effects that
+			// survive fallthrough: common symbols (not this case's local
+			// bindings) and unbounded Body state. Common state is preserved,
+			// so the direct-entry path cannot be hidden by a bounded wrap.
+			commonIDs := common.symIDs()
+			f.restore(common.clone())
+			f.mergeState(end, commonIDs)
+			next = f.snapshot()
 		} else {
 			next = common
 		}
@@ -595,11 +603,20 @@ func (f *copyFlow) evalSwitch(pre func(), body *ast.BlockStmt) {
 }
 
 func caseFallthroughs(cc *ast.CaseClause) bool {
-	if len(cc.Body) == 0 {
-		return false
+	for i := len(cc.Body) - 1; i >= 0; i-- {
+		switch stmt := cc.Body[i].(type) {
+		case *ast.EmptyStmt:
+			continue
+		case *ast.LabeledStmt:
+			branch, ok := stmt.Stmt.(*ast.BranchStmt)
+			return ok && branch.Tok == token.FALLTHROUGH
+		case *ast.BranchStmt:
+			return stmt.Tok == token.FALLTHROUGH
+		default:
+			return false
+		}
 	}
-	branch, ok := cc.Body[len(cc.Body)-1].(*ast.BranchStmt)
-	return ok && branch.Tok == token.FALLTHROUGH
+	return false
 }
 
 // evalSelect evaluates each communication clause from the same pre-select

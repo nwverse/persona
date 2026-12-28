@@ -201,6 +201,7 @@ struct ComposerPastePlaceholder: View {
     var pasteImage: ((UIImage) -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.chatLayout) private var chatLayout
+    @Environment(\.phoneChatComposer) private var phoneComposer
 
     private var activeOffer: PasteboardImages.Offer? {
         Self.activeOffer(focused: focused, offer: PasteboardImages.shared.offer, supportsImage: pasteImage != nil)
@@ -210,7 +211,7 @@ struct ComposerPastePlaceholder: View {
         HStack(alignment: .center, spacing: Theme.Space.s) {
             Text(placeholder)
                 .font(Theme.Font.body)
-                .foregroundStyle(chatLayout.reading ? HierarchicalShapeStyle.secondary : .tertiary)
+                .foregroundStyle(chatLayout.reading || phoneComposer ? HierarchicalShapeStyle.secondary : .tertiary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
                 .allowsHitTesting(false)
@@ -221,7 +222,7 @@ struct ComposerPastePlaceholder: View {
                     .transition(.opacity)
             }
         }
-        .frame(maxWidth: .infinity, alignment: chatLayout.reading && !focused ? .center : .leading)
+        .frame(maxWidth: .infinity, alignment: (chatLayout.reading || phoneComposer) && !focused ? .center : .leading)
         .animation(reduceMotion ? nil : Theme.Motion.state, value: activeOffer)
     }
 

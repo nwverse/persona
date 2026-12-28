@@ -235,8 +235,8 @@ data class CoreTaskWorking(
  * What a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks (todo-view.schema.json
  * OwnerAskKind). The task's own asks: decision, verify (check the result), retry (a start that failed), signin,
  * steps_proposed, duplicate. Its Agent's asks: question, plan (approve its plan), tool (approve a tool), secret,
- * form. A kind the manager does not know leaves needs out. A value this app does not know decodes to Unknown with the
- * raw value, and encodes back as it came.
+ * form, terminal (it waits in its terminal). A kind the manager does not know leaves needs out. A value this app does
+ * not know decodes to Unknown with the raw value, and encodes back as it came.
  */
 @Serializable(with = CoreTaskNeedsKindSerializer::class)
 sealed interface CoreTaskNeedsKind {
@@ -253,12 +253,13 @@ sealed interface CoreTaskNeedsKind {
     data object Tool : CoreTaskNeedsKind { override val raw: String = "tool" }
     data object Secret : CoreTaskNeedsKind { override val raw: String = "secret" }
     data object Form : CoreTaskNeedsKind { override val raw: String = "form" }
+    data object Terminal : CoreTaskNeedsKind { override val raw: String = "terminal" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : CoreTaskNeedsKind
 
     companion object {
-        val ALL: List<CoreTaskNeedsKind> = listOf(CoreTaskNeedsKind.Decision, CoreTaskNeedsKind.Verify, CoreTaskNeedsKind.Retry, CoreTaskNeedsKind.Signin, CoreTaskNeedsKind.StepsProposed, CoreTaskNeedsKind.Duplicate, CoreTaskNeedsKind.Question, CoreTaskNeedsKind.Plan, CoreTaskNeedsKind.Tool, CoreTaskNeedsKind.Secret, CoreTaskNeedsKind.Form)
+        val ALL: List<CoreTaskNeedsKind> = listOf(CoreTaskNeedsKind.Decision, CoreTaskNeedsKind.Verify, CoreTaskNeedsKind.Retry, CoreTaskNeedsKind.Signin, CoreTaskNeedsKind.StepsProposed, CoreTaskNeedsKind.Duplicate, CoreTaskNeedsKind.Question, CoreTaskNeedsKind.Plan, CoreTaskNeedsKind.Tool, CoreTaskNeedsKind.Secret, CoreTaskNeedsKind.Form, CoreTaskNeedsKind.Terminal)
 
         fun of(raw: String): CoreTaskNeedsKind = when (raw) {
             "decision" -> CoreTaskNeedsKind.Decision
@@ -272,6 +273,7 @@ sealed interface CoreTaskNeedsKind {
             "tool" -> CoreTaskNeedsKind.Tool
             "secret" -> CoreTaskNeedsKind.Secret
             "form" -> CoreTaskNeedsKind.Form
+            "terminal" -> CoreTaskNeedsKind.Terminal
             else -> CoreTaskNeedsKind.Unknown(raw)
         }
     }
@@ -350,6 +352,56 @@ object CoreTaskPrioritySerializer : KSerializer<CoreTaskPriority> {
     }
 }
 
+/**
+ * Whether an independent check supports this criterion or it was only reported met. A value this app does not know
+ * decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = TaskProgressVerificationSerializer::class)
+sealed interface TaskProgressVerification {
+    val raw: String
+
+    data object Verified : TaskProgressVerification { override val raw: String = "verified" }
+    data object Reported : TaskProgressVerification { override val raw: String = "reported" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TaskProgressVerification
+
+    companion object {
+        val ALL: List<TaskProgressVerification> = listOf(TaskProgressVerification.Verified, TaskProgressVerification.Reported)
+
+        fun of(raw: String): TaskProgressVerification = when (raw) {
+            "verified" -> TaskProgressVerification.Verified
+            "reported" -> TaskProgressVerification.Reported
+            else -> TaskProgressVerification.Unknown(raw)
+        }
+    }
+}
+
+object TaskProgressVerificationSerializer : KSerializer<TaskProgressVerification> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TaskProgressVerification", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TaskProgressVerification {
+        val raw = decoder.decodeString()
+        val value = TaskProgressVerification.of(raw)
+        if (value is TaskProgressVerification.Unknown) TaskCoreWireDefects.unknownEnum?.invoke("TaskProgressVerification", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TaskProgressVerification) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * The latest dated, in-scope criterion met in this round. No raw evidence or author identity is included.
+ */
+@Serializable
+data class TaskStoryProgress(
+    val at: String,
+    val criterion: String,
+    val verification: TaskProgressVerification,
+)
+
 @Serializable
 data class TaskSummary(
     val id: TaskID,
@@ -378,14 +430,23 @@ data class TaskSummary(
     val needs: CoreTaskNeeds? = null,
     /**
      * Server-owned decision freshness group for an open owner decision: current or recheck
-     * (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
-     * back to their local rule.
+     * (assistantwire.DecisionCheck.DecisionFreshness). Absent on closed or non-decision rows and from older managers;
+     * clients fall back to their local rule.
      */
     val freshness: String? = null,
     /**
-     * Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged).
+     * Stable freshness reason, including source_valid, source_unknown and source_check_due.
      */
     @SerialName("freshness_reason") val freshnessReason: String? = null,
+    /**
+     * When the asking conversation checked the source. Never the sweep or the decision identity.
+     */
+    @SerialName("freshness_checked_at") val freshnessCheckedAt: String? = null,
+    /**
+     * Owner-only progress for an open task, omitted when there is no dated claim or the manager predates Story
+     * progress.
+     */
+    @SerialName("story_progress") val storyProgress: TaskStoryProgress? = null,
     /**
      * The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
      */
@@ -394,6 +455,10 @@ data class TaskSummary(
      * When the task was created. Absent when the stored row does not carry a creation time.
      */
     @SerialName("created_at") val createdAt: String? = null,
+    @SerialName("done_by") val doneBy: String? = null,
+    @SerialName("done_reason") val doneReason: String? = null,
+    @SerialName("cancelled_reason") val cancelledReason: String? = null,
+    @SerialName("reopened_at") val reopenedAt: String? = null,
     /**
      * When the task was completed; absent while it is open or its completion time is not stored.
      */

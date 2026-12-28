@@ -115,10 +115,10 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 	for i := range steps {
 		step := &steps[i]
 		out.lastSeq = step.seq
-		switch step.typ {
+		switch stepType(step.typ) {
 		case "USER_INPUT":
 			text := userText(step.content)
-			explicit := step.source == "" || step.source == "USER_EXPLICIT"
+			explicit := ExplicitInput(*step)
 			if explicit && step.steered && !agytext.IsCompactCommand(text) {
 				inCompactTurn, final = false, nil
 				silentFinish.noteSteeredInput()
@@ -149,7 +149,7 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			}
 		case "PLANNER_RESPONSE":
 			final, turnErrStep, turnErrAfterWork, cancelledSeq = nil, nil, false, 0
-			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
+			if failure := promptnotice.PlannerStepFailure(step.status, step.error, step.content, len(step.toolCalls) > 0); failure.Kind() != "" {
 				clearActivity()
 				suppress := silentFinish.suppressFailure(failure.Kind(), failure.Text())
 				silentFinish.clearPending()
@@ -210,7 +210,7 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			}
 			turnErrStep = step
 			turnErrAfterWork = afterWork
-		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+		case "SYSTEM_MESSAGE":
 			final = nil
 		case "CHECKPOINT":
 			if final != nil {

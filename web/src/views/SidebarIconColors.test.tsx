@@ -22,6 +22,7 @@ vi.mock("../lib/extension-slots", async (original) => ({
 }));
 import { MODULES } from "../modules";
 import { setSidebarCollapsed } from "../lib/layout";
+import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
 import { setPageShown } from "../lib/sidebar-pages";
 import { BUILTIN_PAGE_COLORS, setSidebarIconMode } from "../lib/sidebar-icons";
 import { reset } from "../lib/store";
@@ -56,6 +57,7 @@ function DrawerPages({ active = "home" }: { active?: string }) {
 beforeEach(() => {
   optInModules("health");
   localStorage.clear();
+  restoreLocalEnabledNavPages(["home", "inbox", "health", "todos", "routines", "kb", "machines", "settings"]);
   // More open, so the pages waiting under it (Health, the extensions' pages) are drawn, in the list and on the rail
   localStorage.setItem("fold:pages:more", "0");
   setSidebarCollapsed(false);
@@ -70,11 +72,14 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   reset();
+  resetLocalEnabledNavPages();
   vi.unstubAllGlobals();
 });
 
 describe("Monochrome (the default)", () => {
   it("draws the sidebar's page list as before: the quiet ink, the open one's ink, no style", async () => {
+    // the pages used now and then are under More explicitly (#45073 lists them by default), so the More icon checks
+    for (const key of Object.values(MENU_PAGES)) setPageShown(key, false);
     act(() => root.render(<Sidebar route={{ name: "inbox" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     // the built-in pages' rows and the extensions' alike

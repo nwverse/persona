@@ -628,6 +628,8 @@ struct TabBarCount: View {
     let count: Int
     /// What VoiceOver says for it ("3 need you"); by default the exact number.
     var label: String? = nil
+    /// Surface color used for the outer cutout ring around the badge.
+    var ring: Color = Theme.pageBackground
 
     var body: some View {
         if let text = CountBadge.text(count) {
@@ -640,7 +642,7 @@ struct TabBarCount: View {
                 .frame(minWidth: Theme.Size.badge, minHeight: Theme.Size.badge)
                 .background(Theme.tabBarBadge, in: .capsule)
                 .padding(Theme.Shell.tabBarBadgeRing)
-                .background(Theme.pageBackground, in: .capsule)
+                .background(ring, in: .capsule)
                 .fixedSize()
                 .accessibilityLabel(label ?? String(count))
                 .accessibilityShowsLargeContentViewer()
@@ -750,6 +752,7 @@ struct ShellCircleButton: View {
     var label: String
     var id: String
     var history = false
+    var phoneMore = false
     var action: () -> Void
     @Environment(\.buiTheme) private var theme
 
@@ -758,7 +761,19 @@ struct ShellCircleButton: View {
             Haptics.tap()
             action()
         } label: {
-            if history {
+            if phoneMore {
+                Group {
+                    if history {
+                        HistoryMark(roomy: true)
+                    } else {
+                        ThemedIcon(symbol, fitted: true)
+                            .frame(width: Theme.Size.icon, height: Theme.Size.icon)
+                    }
+                }
+                .foregroundStyle(Theme.primaryText)
+                .frame(width: Theme.PhoneChats.doneHeight, height: Theme.PhoneChats.doneHeight)
+                .contentShape(.circle)
+            } else if history {
                 HistoryMark().tapTargetFrame().contentShape(.circle)
             } else {
                 ThemedIcon(symbol)

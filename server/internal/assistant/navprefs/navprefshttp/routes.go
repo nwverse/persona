@@ -22,6 +22,11 @@ const Key = "navigation"
 
 const sidebarOmittedKey = "navigation.sidebar_omitted"
 
+// sidebarEnabledKey holds the whole list of built-in pages shown. sidebarOptInKey was written while every built-in page
+// was hidden by default, so it only names additions to the default list; it is read, never written.
+const sidebarEnabledKey = "navigation.sidebar_pages_enabled"
+const sidebarOptInKey = "navigation.sidebar_enabled"
+
 type Store interface {
 	Setting(context.Context, string, any) (bool, error)
 	PutSetting(context.Context, string, any) error
@@ -35,7 +40,7 @@ type sidebarStore interface {
 
 func WithSidebarVisibility(caps []string, store Store) []string {
 	if _, ok := store.(sidebarStore); ok {
-		return append(caps, assistantwire.CapabilityNavigationSidebarVisibilityV1)
+		return append(caps, assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2)
 	}
 	return caps
 }
@@ -78,22 +83,49 @@ func load(ctx context.Context, store Store) (navprefs.Record, error) {
 		return navprefs.Record{}, err
 	}
 	record.SidebarOmitted = navprefs.ProjectSidebarOmitted(omitted)
+	enabled, err := loadSidebarEnabled(ctx, store)
+	if err != nil {
+		return navprefs.Record{}, err
+	}
+	record.SidebarEnabled = enabled
 	return record, nil
+}
+
+func loadSidebarEnabled(ctx context.Context, store Store) ([]string, error) {
+	var enabled []string
+	if found, err := store.Setting(ctx, sidebarEnabledKey, &enabled); err != nil || found {
+		return navprefs.ProjectSidebarEnabled(enabled), err
+	}
+	var optedIn []string
+	if _, err := store.Setting(ctx, sidebarOptInKey, &optedIn); err != nil {
+		return nil, err
+	}
+	return navprefs.ProjectSidebarEnabled(append(navprefs.DefaultSidebarEnabled(), optedIn...)), nil
 }
 
 func save(ctx context.Context, store Store, record, changed navprefs.Record) error {
 	record.SidebarOmitted = nil
-	if changed.SidebarOmitted == nil {
-		return store.PutSetting(ctx, Key, record)
+	record.SidebarEnabled = nil
+	writes := make(map[string]any, 3)
+	if changed.HasLegacyFields() {
+		writes[Key] = record
 	}
-	if !changed.HasLegacyFields() {
-		return store.PutSetting(ctx, sidebarOmittedKey, changed.SidebarOmitted)
+	if changed.SidebarOmitted != nil {
+		writes[sidebarOmittedKey] = changed.SidebarOmitted
+	}
+	if changed.SidebarEnabled != nil {
+		writes[sidebarEnabledKey] = changed.SidebarEnabled
+	}
+	if len(writes) == 1 {
+		for k, v := range writes {
+			return store.PutSetting(ctx, k, v)
+		}
 	}
 	batch, ok := store.(sidebarStore)
 	if !ok {
 		return errors.New("navigation requires atomic settings writes")
 	}
-	return batch.PutSettings(ctx, map[string]any{Key: record, sidebarOmittedKey: changed.SidebarOmitted})
+	return batch.PutSettings(ctx, writes)
 }
 
 func (h handler) write(w http.ResponseWriter, r *http.Request) {
@@ -159,12 +191,37 @@ func (h handler) patch(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.Unlock()
 	var changed navprefs.Record
 	var invalid error
-	_, err := store.UpdateSetting(r.Context(), sidebarOmittedKey, func(raw json.RawMessage) (json.RawMessage, error) {
-		var keys []string
+	var settingKey string
+	switch edit.Op {
+	case "omit_page", "restore_page":
+		settingKey = sidebarOmittedKey
+	case "enable_page", "disable_page":
+		settingKey = sidebarEnabledKey
+	default:
+		apierr.Write(w, http.StatusBadRequest, errors.New("unknown sidebar operation"))
+		return
+	}
+	var keys []string
+	if settingKey == sidebarEnabledKey {
+		var err error
+		if keys, err = loadSidebarEnabled(r.Context(), store); err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
+	}
+	_, err := store.UpdateSetting(r.Context(), settingKey, func(raw json.RawMessage) (json.RawMessage, error) {
 		if len(raw) != 0 {
+			keys = nil
 			if err := json.Unmarshal(raw, &keys); err != nil {
 				return nil, err
 			}
+		}
+		if settingKey == sidebarEnabledKey {
+			changed.SidebarEnabled, invalid = navprefs.EditSidebarEnabled(keys, edit.Op, edit.Page)
+			if invalid != nil {
+				return nil, invalid
+			}
+			return json.Marshal(changed.SidebarEnabled)
 		}
 		changed.SidebarOmitted, invalid = navprefs.EditSidebarOmitted(keys, edit.Op, edit.Page)
 		if invalid != nil {

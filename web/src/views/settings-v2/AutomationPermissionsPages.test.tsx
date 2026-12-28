@@ -30,6 +30,7 @@ import { loadPages } from "../../lib/lazy-page";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
 import { getState, reset as resetStore, subscribe } from "../../lib/store";
+import * as AutomationPageModule from "./AutomationPage";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -173,6 +174,7 @@ const fullAssistantProfile = {
   readonly_mode: "sandbox",
   approval_mirror_main: true,
   approval_inline_preview: true,
+  rule_suggestions_enabled: true,
   approval_inline_preview_max_chars: 8000,
   approval_plain_explain: true,
   owner_reply_approval: false,
@@ -209,9 +211,14 @@ const modelConfigPayload = {
 
 function installApiMock(
   onPut?: (url: string, body: Record<string, unknown>) => unknown,
-  { inboxTwinEnabled = true, profile = fullAssistantProfile }: {
+  {
+    inboxTwinEnabled = true,
+    profile = fullAssistantProfile,
+    onGet,
+  }: {
     inboxTwinEnabled?: boolean;
     profile?: Partial<typeof fullAssistantProfile> & { agent_cards_to_owner?: boolean };
+    onGet?: () => unknown;
   } = {},
 ) {
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -223,7 +230,7 @@ function installApiMock(
       const override = onPut?.(path, parsed);
       return json(override ?? { ...profile, ...parsed });
     }
-    if (path.endsWith("/assistant")) return json(profile);
+    if (path.endsWith("/assistant")) return onGet ? onGet() : json(profile);
     if (path.endsWith("/assistant/tasks")) {
       return json({
         tasks: [
@@ -1287,6 +1294,27 @@ describe("Settings v2 PermissionsPage", () => {
     expect(host.querySelector('[data-settings-row="approval-inline-preview-max-chars"]')).toBeNull();
   });
 
+  it("switches suggested rules off from the Permissions page, and hides the row for an older manager", async () => {
+    const puts: Record<string, unknown>[] = [];
+    installApiMock((_url, body) => { puts.push(body); return undefined; });
+    history.replaceState(null, "", "/settings?tab=safety");
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+    await flush();
+    const row = () => host.querySelector<HTMLButtonElement>('[data-settings-row="rule-suggestions"] [role="switch"]');
+    expect(row()!.getAttribute("aria-checked")).toBe("true");
+    await act(async () => row()!.click());
+    await flush();
+    expect(puts).toEqual([{ rule_suggestions_enabled: false }]);
+    expect(row()!.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => root.render(<div />));
+    installApiMock(undefined, { profile: { ...fullAssistantProfile, rule_suggestions_enabled: undefined } });
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+    await flush();
+    expect(host.querySelector('[data-settings-row="approval-mirror-main"]')).not.toBeNull();
+    expect(row()).toBeNull();
+  });
+
   it("renders github_auth_status next to delivery_gate across missing, error, ready, and absent states on AutomationPage", async () => {
     // 1. Absent github_auth_status degrades silently.
     installApiMock(undefined, { profile: { ...fullAssistantProfile, delivery_gate: "merged" } });
@@ -1599,5 +1627,105 @@ describe("Settings v2 Automation expert folds", () => {
     await type("1");
     expectAutomationGroupOpen("auto-compaction", true);
     expect(hint.closest("[inert]")).toBeNull();
+  });
+});
+
+describe("Settings v2 AutomationPage error recovery", () => {
+  const findAlert = (needle: string) =>
+    [...host.querySelectorAll<HTMLElement>('[role="alert"]')].find((node) =>
+      node.textContent?.includes(needle),
+    ) ?? null;
+
+  const retryButtonOf = (alert: HTMLElement) =>
+    alert.parentElement?.querySelector<HTMLButtonElement>("button") ?? null;
+
+  it("strips the half-width HTTP status tail from the initial load error", async () => {
+    installApiMock(undefined, {
+      onGet: () => json({ user_message: "The assistant could not be read" }, 500),
+    });
+    await renderAutomation();
+
+    const alert = findAlert("The assistant could not be read");
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("The assistant could not be read");
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("strips the full-width HTTP status tail from the initial load error in zh-Hans", async () => {
+    await initI18n("zh-Hans");
+    installApiMock(undefined, { onGet: () => json({}, 500) });
+    await renderAutomation();
+
+    const alert = findAlert("服务出现异常");
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).not.toMatch(/HTTP\s*\d{3}/);
+  });
+
+  it("keeps the error banner mounted and Retry busy while a slow retry is in flight", async () => {
+    let retryStarted = false;
+    let resolveRetry!: (response: Response) => void;
+    const retryResponse = new Promise<Response>((resolve) => {
+      resolveRetry = resolve;
+    });
+    installApiMock(undefined, {
+      onGet: () =>
+        retryStarted
+          ? retryResponse
+          : json({ user_message: "The assistant could not be read" }, 500),
+    });
+    await renderAutomation();
+
+    const alert = findAlert("The assistant could not be read");
+    expect(alert).not.toBeNull();
+    const retryButton = retryButtonOf(alert!)!;
+    expect(retryButton).not.toBeNull();
+    expect(retryButton.disabled).toBe(false);
+
+    retryStarted = true;
+    await act(async () => retryButton.click());
+    await flush(3);
+
+    // The previous error stays mounted; the Retry button reports busy and rejects a second click.
+    const pendingAlert = findAlert("The assistant could not be read");
+    expect(pendingAlert).not.toBeNull();
+    const busyButton = retryButtonOf(pendingAlert!)!;
+    expect(busyButton.disabled).toBe(true);
+    expect(busyButton.getAttribute("aria-busy")).toBe("true");
+
+    await act(async () => {
+      resolveRetry(json(fullAssistantProfile));
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(findAlert("The assistant could not be read")).toBeNull();
+    expect(host.querySelector('[data-settings-row="quiet-tasks"]')).not.toBeNull();
+  });
+});
+
+describe("Settings v2 Automation profile read mutation fence", () => {
+  const automationProfileReadAllowed = (
+    AutomationPageModule as unknown as {
+      automationProfileReadAllowed?: (
+        readSeq: number,
+        mutationSeq: number,
+        state: { aborted: boolean; mounted: boolean },
+      ) => boolean;
+    }
+  ).automationProfileReadAllowed;
+
+  it("accepts a live read whose mutation sequence is unchanged", () => {
+    expect(automationProfileReadAllowed).toBeTypeOf("function");
+    expect(automationProfileReadAllowed!(0, 0, { aborted: false, mounted: true })).toBe(true);
+  });
+
+  it("rejects a read that overlapped a newer automation mutation", () => {
+    expect(automationProfileReadAllowed!(0, 1, { aborted: false, mounted: true })).toBe(false);
+    expect(automationProfileReadAllowed!(3, 4, { aborted: false, mounted: true })).toBe(false);
+  });
+
+  it("rejects an aborted read or a page that unmounted before it settled", () => {
+    expect(automationProfileReadAllowed!(1, 1, { aborted: true, mounted: true })).toBe(false);
+    expect(automationProfileReadAllowed!(1, 1, { aborted: false, mounted: false })).toBe(false);
   });
 });

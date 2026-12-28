@@ -8,6 +8,7 @@ import {
 } from "./feed-cache";
 import { prepareFeedCachePage } from "./feed-cache-idb";
 import {
+  FEED_BRANCH_REWIND_ANCHOR_LIMIT,
   applyFeedBranchRewind,
   clearFeedBranchRewind,
   clearFeedSettledFallback,
@@ -25,6 +26,7 @@ import {
   loadEarlierFeed,
   loadFeed,
   receiveFeedItems,
+  reconcileFeedBranchRewind,
   setFeedClearBoundary,
   setFeedClearFloor,
   setFeedClearFloorSeq,
@@ -194,18 +196,36 @@ describe("U7 displayLines convergence integration", () => {
     expect(prepended[1]!.kind === "feed" ? prepended[1]!.item.id : undefined).toBe("f1");
   });
 
-  it("settles a missing-anchor or unanchored card after the highest visible user when the transcript settled or errored", () => {
+  it("settles a missing-anchor card after the highest visible user when settled or errored, while unanchored cards keep chronological placement", () => {
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
     const missingAnchor = causalCard("f-missing", "u0", 1, "2026-12-20T10:00:01Z");
     const unanchored = { ...causalCard("f-free", "", 0, "2026-12-20T10:00:02Z"), after_item_id: undefined };
-    const liveHeld = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: false, hasMore: true }));
-    expect(feedRows(liveHeld)).toEqual([]);
-    const partialHistory = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: true }));
+    // While older pages remain unloaded, `from` clips unanchored cards older than the loaded page while the missing-anchor
+    // card is held until its anchor loads.
+    const liveWithFrom = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], Date.parse(u2.ts!), {
+      items: [u2], settled: false, hasMore: true,
+    }));
+    expect(feedRows(liveWithFrom)).toEqual([]);
+    // Without `from`, an unanchored card is never held during an active turn and stays before u2 by its timestamp;
+    // the explicit missing-anchor card stays held while live or while older pages remain.
+    const liveHeld = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, {
+      items: [u2], settled: false, hasMore: true,
+    }));
+    expect(liveHeld.map((row) => row.kind)).toEqual(["feed", "chat"]);
+    expect(feedRows(liveHeld)).toEqual(["feed-f-free"]);
+    const partialHistory = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, {
+      items: [u2], settled: true, hasMore: true,
+    }));
+    expect(partialHistory.map((row) => row.kind)).toEqual(["feed", "chat"]);
     expect(feedRows(partialHistory)).toEqual(["feed-f-free"]);
-    const settled = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, { items: [u2], settled: true, hasMore: false }));
-    expect(settled.map((row) => row.kind)).toEqual(["chat", "feed", "feed"]);
-    expect(settled.slice(1).map((row) => (row.kind === "feed" ? row.item.id : ""))).toEqual(["f-missing", "f-free"]);
-    const errored = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, { items: [u2], error: true, hasMore: true }));
+    const settled = nonDay(displayLines(chatLines([u2]), [missingAnchor, unanchored], undefined, {
+      items: [u2], settled: true, hasMore: false,
+    }));
+    expect(settled.map((row) => row.kind)).toEqual(["feed", "chat", "feed"]);
+    expect(feedRows(settled)).toEqual(["feed-f-free", "feed-f-missing"]);
+    const errored = nonDay(displayLines(chatLines([u2]), [missingAnchor], undefined, {
+      items: [u2], error: true, hasMore: true,
+    }));
     expect(errored.map((row) => row.kind)).toEqual(["chat", "feed"]);
   });
 
@@ -479,7 +499,7 @@ describe("U7 ARK review remediations", () => {
     expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f-late-kept", "f-replacement", "f-retired-at-rewind"]);
   });
 
-  it("persists settled fallback state across turns and clears it on rewrite, clear and conversation scope", () => {
+  it("persists settled fallback state for missing-anchor cards across turns without enrolling unanchored cards", () => {
     const conversation = "u7-ark-p12-settled";
     const u1 = causalItem({ id: "u1", seq: 1, text: "First question", ts: "2026-12-20T10:00:01Z", causal_seq: 1 });
     const u2 = causalItem({ id: "u2", seq: 2, text: "Second question", ts: "2026-12-20T10:00:05Z", causal_seq: 2 });
@@ -491,14 +511,17 @@ describe("U7 ARK review remediations", () => {
       items: [u1], conversation, settled: true, hasMore: false,
     }));
     expect(feedRows(idle)).toEqual(["feed-f-free", "feed-f-missing"]);
-    expect([...feedSettledFallbackIds(conversation)].sort()).toEqual(["f-free", "f-missing"]);
-    // Next turn starts: settledTranscript is false, but previously settled cards stay settled instead of regressing to held.
+    // Only explicit missing-anchor cards enter settledFallbacks; unanchored cards keep chronological placement.
+    expect([...feedSettledFallbackIds(conversation)].sort()).toEqual(["f-missing"]);
+    // Next turn starts: settledTranscript is false, but previously settled missing-anchor cards stay settled while
+    // unanchored cards stay in turn 1 (between u1 and u2) rather than moving below u2.
     const working = nonDay(displayLines(chatLines([u1, u2]), [free, missing], undefined, {
       items: [u1, u2], conversation, settled: false, hasMore: false,
     }));
-    expect(feedRows(working)).toEqual(["feed-f-free", "feed-f-missing"]);
+    expect(working.map((row) => (row.kind === "feed" ? row.id : row.kind === "chat" && row.line.kind === "segment" ? row.line.seg.user?.id : row.id)))
+      .toEqual(["u1", "feed-f-free", "u2", "feed-f-missing"]);
     // Another conversation has an isolated settled scope.
-    const other = nonDay(displayLines(chatLines([u1, u2]), [{ ...free, conversation: "u7-ark-p12-other", id: "f-other" }], undefined, {
+    const other = nonDay(displayLines(chatLines([u1, u2]), [{ ...missing, conversation: "u7-ark-p12-other", id: "f-other" }], undefined, {
       items: [u1, u2], conversation: "u7-ark-p12-other", settled: false, hasMore: false,
     }));
     expect(feedRows(other)).toEqual([]);
@@ -508,31 +531,37 @@ describe("U7 ARK review remediations", () => {
     const afterRewrite = nonDay(displayLines(chatLines([u1, u2]), [free, missing], undefined, {
       items: [u1, u2], conversation, settled: false, hasMore: false,
     }));
-    expect(feedRows(afterRewrite)).toEqual([]);
+    expect(feedRows(afterRewrite)).toEqual(["feed-f-free"]);
     // Settle again, then a clear boundary clears it too.
-    const idleAgain = nonDay(displayLines(chatLines([u1, u2]), [free], undefined, {
+    const idleAgain = nonDay(displayLines(chatLines([u1, u2]), [missing], undefined, {
       items: [u1, u2], conversation, settled: true, hasMore: false,
     }));
-    expect(feedRows(idleAgain)).toEqual(["feed-f-free"]);
+    expect(feedRows(idleAgain)).toEqual(["feed-f-missing"]);
+    expect([...feedSettledFallbackIds(conversation)]).toEqual(["f-missing"]);
     setFeedClearFloorSeq(conversation, 1);
-    const afterClear = nonDay(displayLines(chatLines([u1, u2]), [free], undefined, {
+    expect(feedSettledFallbackIds(conversation).size).toBe(0);
+    const afterClear = nonDay(displayLines(chatLines([u1, u2]), [missing], undefined, {
       items: [u1, u2], conversation, settled: false, hasMore: false,
     }));
     expect(feedRows(afterClear)).toEqual([]);
 
     // A persistent display-side rewind filter (the active rewrite retained by the chat) does not discard later settled state.
     const filteredScope = "u7-ark-p12-rewind-filter";
-    const filteredCard = noticeItem("f-filtered", filteredScope, "2026-12-20T10:00:02Z", "Filtered card", { causal_seq: 1, causal_epoch: 1 });
+    const filteredCard = noticeItem("f-filtered", filteredScope, "2026-12-20T10:00:02Z", "Filtered card", {
+      after_item_id: "u-missing", causal_seq: 1, causal_epoch: 2,
+    });
     const displayRewind: FeedBranchRewind = {
       toTurn: 2,
       anchorCausalSeqs: new Map([["u1", 1], ["u2", 2]]),
       removedItemIds: new Set(["u-removed"]),
       visibleItemIds: new Set(["u1", "u2"]),
+      rewriteEpoch: 1,
     };
     const filteredIdle = nonDay(displayLines(chatLines([u1]), [filteredCard], undefined, {
       items: [u1], conversation: filteredScope, settled: true, hasMore: false, branchRewind: displayRewind,
     }));
     expect(feedRows(filteredIdle)).toEqual(["feed-f-filtered"]);
+    expect([...feedSettledFallbackIds(filteredScope)]).toEqual(["f-filtered"]);
     const filteredWorking = nonDay(displayLines(chatLines([u1, u2]), [filteredCard], undefined, {
       items: [u1, u2], conversation: filteredScope, settled: false, hasMore: false, branchRewind: displayRewind,
     }));
@@ -1306,5 +1335,850 @@ describe("U7 branch rewind across unloaded earlier history", () => {
       visibleItemIds: new Set(["u-clear"]), earlierHistoryPending: false, rewriteEpoch: 3,
     });
     expect(getFeedState().feeds[clearConversation]?.some((item) => item.id === "f-clear-deferred")).toBe(false);
+  });
+});
+
+describe("U7 branch rewind bounded anchors and zero-copy reconciliation", () => {
+  const noticeItem = (
+    id: string,
+    conversation: string,
+    at: string,
+    text: string,
+    causal: Partial<Pick<FeedItem, "after_item_id" | "turn_id" | "causal_seq" | "causal_epoch">> = {},
+  ): FeedItem => ({
+    id,
+    conversation,
+    at,
+    kind: "notice",
+    body: { text },
+    ...causal,
+  });
+  const ts = (seq: number) => new Date(Date.UTC(2026, 11, 20, 10, 0, 0) + seq * 1000).toISOString();
+
+  it("returns the exact stored rewind record and anchor collections when nothing changes", () => {
+    const conversation = "u7-rewind-zero-copy";
+    const u4 = causalItem({ id: "u4", seq: 4, text: "Kept u4", ts: ts(4), causal_seq: 4 });
+    const f4 = noticeItem("f4", conversation, ts(4.5), "Kept card", { after_item_id: "u4", causal_seq: 71, causal_epoch: 1 });
+    receiveFeedItems([f4]);
+    const initial = applyFeedBranchRewind(conversation, {
+      toTurn: 4,
+      anchorCausalSeqs: new Map([["u4", 4]]),
+      removedItemIds: new Set(["u5"]),
+      removedTurnIds: new Set(["u5"]),
+      visibleItemIds: new Set(["u4"]),
+      earlierHistoryPending: true,
+      rewriteEpoch: 1,
+    });
+    const snapshot = [u4];
+    const first = extendFeedBranchRewindTranscript(conversation, snapshot, false);
+    expect(first).toBeDefined();
+    expect(first).not.toBe(initial);
+    const second = extendFeedBranchRewindTranscript(conversation, snapshot, false);
+    expect(second).toBe(first);
+    expect(second!.visibleItemIds).toBe(first!.visibleItemIds);
+    expect(second!.anchorCausalSeqs).toBe(first!.anchorCausalSeqs);
+    const third = extendFeedBranchRewindTranscript(conversation, [u4], false);
+    expect(third).toBe(second);
+
+    const u6 = causalItem({ id: "u6", seq: 6, text: "New tail", ts: ts(6), causal_seq: 6 });
+    const grown = extendFeedBranchRewindTranscript(conversation, [u4, u6], false);
+    expect(grown).not.toBe(second);
+    expect(grown!.visibleItemIds).not.toBe(second!.visibleItemIds);
+    expect([...(grown!.visibleItemIds ?? new Set<string>())]).toEqual(["u4", "u6"]);
+
+    const revised = causalItem({ id: "u4", seq: 9, text: "Kept u4", ts: ts(4), causal_seq: 9 });
+    const anchorUpdated = extendFeedBranchRewindTranscript(conversation, [revised, u6], false);
+    expect(anchorUpdated).not.toBe(grown);
+    expect(anchorUpdated!.visibleItemIds).toBe(grown!.visibleItemIds);
+    expect(anchorUpdated!.anchorCausalSeqs?.get("u4")).toBe(9);
+    const stableAgain = extendFeedBranchRewindTranscript(conversation, [revised, u6], false);
+    expect(stableAgain).toBe(anchorUpdated);
+  });
+
+  it("bounds every rewind anchor collection by the explicit constant", () => {
+    const conversation = "u7-rewind-bound-companion";
+    const ids = Array.from({ length: FEED_BRANCH_REWIND_ANCHOR_LIMIT + 50 }, (_, index) => `anchor-${index}`);
+    const context = applyFeedBranchRewind(conversation, {
+      toTurn: 10,
+      anchorCausalSeqs: new Map(ids.map((id, index) => [id, index + 1])),
+      visibleItemIds: new Set(ids),
+      removedItemIds: new Set(ids),
+      removedTurnIds: new Set(ids),
+      retiredCardIds: new Set(ids),
+      earlierHistoryPending: false,
+    });
+    expect(context.visibleItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context.anchorCausalSeqs?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context.removedItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context.removedTurnIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context.retiredCardIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+  });
+
+  it("keeps the anchor window bounded across 5,000+ historical items and promotes protected deferred anchors", () => {
+    const conversation = "u7-rewind-bounded-history";
+    const kept = causalItem({ id: "h6000", seq: 6000, text: "Kept window item", ts: ts(6000), causal_seq: 6000 });
+    const keptCard = noticeItem("f-kept", conversation, ts(6000.5), "Kept window card", {
+      after_item_id: "h6000", causal_seq: 9000, causal_epoch: 1,
+    });
+    receiveFeedItems([keptCard]);
+    const initial = applyFeedBranchRewind(conversation, {
+      toTurn: 6000,
+      anchorCausalSeqs: new Map([["h6000", 6000]]),
+      removedItemIds: new Set(["h7000"]),
+      removedTurnIds: new Set(["h7000"]),
+      visibleItemIds: new Set(["h6000"]),
+      earlierHistoryPending: true,
+      rewriteEpoch: 1,
+    });
+    expect(initial.visibleItemIds?.size).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    const olderCard = noticeItem("c-old", conversation, ts(1.5), "Older history card", {
+      after_item_id: "h1", causal_seq: 4400, causal_epoch: 1,
+    });
+    receiveFeedItems([olderCard]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["f-kept"]);
+
+    const olderItems: Item[] = [];
+    for (let seq = 1; seq <= 5999; seq++) {
+      olderItems.push(causalItem({ id: `h${seq}`, seq, text: `History ${seq}`, ts: ts(seq), causal_seq: seq }));
+    }
+    let snapshot: Item[] = [kept];
+    let context: FeedBranchRewind | undefined = initial;
+    for (let end = 5999; end >= 1; end -= 200) {
+      const start = Math.max(1, end - 199);
+      const chunk = olderItems.slice(start - 1, end);
+      snapshot = [...chunk, ...snapshot];
+      context = extendFeedBranchRewindTranscript(conversation, snapshot, start > 1);
+      expect(context).toBeDefined();
+      expect(context!.visibleItemIds?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+      expect(context!.anchorCausalSeqs?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+      if (end > 200) expect(getFeedState().feeds[conversation]?.some((item) => item.id === "c-old")).toBe(false);
+    }
+    expect(context!.visibleItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context!.visibleItemIds?.has("h1")).toBe(true);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["c-old", "f-kept"]);
+
+    // After h1 promoted, the next reconciliation drops the no-longer-protected historical anchor and returns to the
+    // newest bounded live window; repeating it then reuses the exact stored record.
+    const settled = extendFeedBranchRewindTranscript(conversation, snapshot, false);
+    expect(settled).not.toBe(context);
+    expect(settled!.visibleItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(settled!.visibleItemIds?.has("h1")).toBe(false);
+    const stable = extendFeedBranchRewindTranscript(conversation, snapshot, false);
+    expect(stable).toBe(settled);
+    expect(stable!.visibleItemIds).toBe(settled!.visibleItemIds);
+    const trimmed = snapshot.slice(-5);
+    const afterTrim = extendFeedBranchRewindTranscript(conversation, trimmed, false);
+    expect(afterTrim).toBe(settled);
+    expect(afterTrim!.visibleItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(getFeedState().feeds[conversation]?.some((item) => item.id === "c-old")).toBe(true);
+  });
+});
+
+describe("U7 bounded deterministic seeded rewind exploration", () => {
+  const mulberry32 = (seed: number) => {
+    let value = seed >>> 0;
+    return () => {
+      value = (value + 0x6D2B79F5) >>> 0;
+      let next = value;
+      next = Math.imul(next ^ (next >>> 15), next | 1);
+      next ^= next + Math.imul(next ^ (next >>> 7), next | 61);
+      return ((next ^ (next >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const ts = (seq: number) => new Date(Date.UTC(2026, 11, 20, 10, 0, 0) + seq * 1000).toISOString();
+  const makeItem = (id: string, seq: number): Item => ({
+    id,
+    seq,
+    role: "user",
+    kind: "text",
+    text: `Item ${id}`,
+    ts: ts(seq),
+    causal_seq: seq,
+  });
+  const makeCard = (id: string, conversation: string, after: string | null, causalSeq: number): FeedItem => ({
+    id,
+    conversation,
+    at: ts(causalSeq),
+    kind: "notice",
+    body: { text: `Card ${id}` },
+    ...(after !== null ? { after_item_id: after } : {}),
+    causal_seq: causalSeq,
+    causal_epoch: 1,
+  });
+
+  it("interleaves rewinds, pagination, trims, remounts, before-clear transitions, streaming ticks and stale pages", () => {
+    const seeds = [0x4275, 0x40625, 0x5eed, 0x0ff1ce];
+    for (const [seedIndex, seed] of seeds.entries()) {
+      const random = mulberry32(seed);
+      const conversation = `u7-rewind-seed-${seedIndex}`;
+      const initialTail = makeItem("t-keep", 9000);
+      let snapshot: Item[] = [initialTail];
+      let generation = 1;
+      let historyPending = true;
+      let beforeClear = false;
+      const deliveredCards = new Map<string, FeedItem>();
+      const staleCard = makeCard("c-stale-tail", conversation, "t-remove", 1);
+      const keptCard = makeCard("c-kept", conversation, "t-keep", 9000);
+      receiveFeedItems([keptCard]);
+      deliveredCards.set(keptCard.id, keptCard);
+      let retiredIds = new Set<string>(["c-stale-tail"]);
+      let context: FeedBranchRewind | undefined = applyFeedBranchRewind(conversation, {
+        toTurn: 9000,
+        anchorCausalSeqs: new Map([["t-keep", 9000], ["t-remove", 10000]]),
+        removedItemIds: new Set(["t-remove"]),
+        removedTurnIds: new Set(["t-remove"]),
+        visibleItemIds: new Set(["t-keep"]),
+        earlierHistoryPending: historyPending,
+        rewriteEpoch: generation,
+      });
+      for (const id of context.retiredCardIds ?? []) retiredIds.add(id);
+      let oldestSeq = 8999;
+      let newestSeq = 10001;
+      let cardCounter = 0;
+      const assertConverged = () => {
+        if (context) {
+          expect(context.visibleItemIds?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+          expect(context.anchorCausalSeqs?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+          expect(context.removedItemIds?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+          expect(context.retiredCardIds?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+        }
+        const active = getFeedState().feeds[conversation] ?? [];
+        const activeIds = active.map((card) => card.id);
+        expect(new Set(activeIds).size).toBe(activeIds.length);
+        for (const id of retiredIds) expect(activeIds).not.toContain(id);
+        if (context && !beforeClear) {
+          const liveIds = new Set(snapshot.map((item) => item.id));
+          for (const card of deliveredCards.values()) {
+            if (retiredIds.has(card.id)) continue;
+            const anchor = card.after_item_id ?? null;
+            if (anchor === null || liveIds.has(anchor)) {
+              expect(activeIds, `seed ${seedIndex} card ${card.id} should have converged`).toContain(card.id);
+            }
+          }
+        }
+      };
+
+      for (let step = 0; step < 48; step++) {
+        const roll = random();
+        if (roll < 0.2) {
+          const count = 1 + Math.floor(random() * 6);
+          const chunk: Item[] = [];
+          for (let index = 0; index < count; index++) {
+            chunk.unshift(makeItem(`h${oldestSeq}`, oldestSeq));
+            oldestSeq--;
+          }
+          snapshot = [...chunk, ...snapshot];
+          historyPending = random() < 0.5;
+          context = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          expect(context).toBeDefined();
+        } else if (roll < 0.34) {
+          const seq = newestSeq++;
+          const item = makeItem(`f${seq}`, seq);
+          const lateCard = makeCard(`c-late-${cardCounter++}`, conversation, item.id, seq + 1000);
+          receiveFeedItems([lateCard]);
+          deliveredCards.set(lateCard.id, lateCard);
+          snapshot = [...snapshot, item];
+          expect(getFeedState().feeds[conversation]?.some((card) => card.id === lateCard.id)).toBe(false);
+          historyPending = false;
+          context = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          expect(context).toBeDefined();
+          expect(getFeedState().feeds[conversation]?.some((card) => card.id === lateCard.id)).toBe(true);
+        } else if (roll < 0.46) {
+          if (snapshot.length > 8) {
+            const removeCount = 1 + Math.floor(random() * 3);
+            snapshot = snapshot.slice(removeCount);
+          }
+          if (random() < 0.5) snapshot = [...snapshot, makeItem(`f${newestSeq}`, newestSeq++)];
+          historyPending = random() < 0.5;
+          context = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          expect(context).toBeDefined();
+        } else if (roll < 0.58) {
+          // Remount with the already-loaded snapshot reconciles deferred cards and reuses the unchanged record.
+          context = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          expect(context).toBeDefined();
+          const repeat = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          if (context && repeat && !beforeClear) expect(repeat).toBe(context as FeedBranchRewind);
+        } else if (roll < 0.7) {
+          // Before-clear view loads a snapshot without promoting, then leaving reconciles against it.
+          const seq = newestSeq++;
+          const item = makeItem(`b${seq}`, seq);
+          const deferred = makeCard(`c-before-${cardCounter++}`, conversation, item.id, seq + 1500);
+          receiveFeedItems([deferred]);
+          deliveredCards.set(deferred.id, deferred);
+          beforeClear = true;
+          snapshot = [...snapshot, item];
+          expect(getFeedState().feeds[conversation]?.some((card) => card.id === deferred.id)).toBe(false);
+          assertConverged();
+          beforeClear = false;
+          historyPending = false;
+          context = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          expect(context).toBeDefined();
+          expect(getFeedState().feeds[conversation]?.some((card) => card.id === deferred.id)).toBe(true);
+        } else if (roll < 0.82) {
+          // Stale feed page delivery cannot resurrect a retracted tail card or duplicate an active id.
+          receiveFeedItems([staleCard]);
+          expect(getFeedState().feeds[conversation]?.some((card) => card.id === staleCard.id)).toBe(false);
+          const staleReplay = makeCard("c-stale-anchor", conversation, "t-remove", 5);
+          receiveFeedItems([staleReplay]);
+          expect(getFeedState().feeds[conversation]?.some((card) => card.id === staleReplay.id)).toBe(false);
+          retiredIds.add("c-stale-anchor");
+        } else if (roll < 0.92) {
+          // Interleaved branch rewind trims the tail and keeps earlier deferred cards deferrable.
+          if (snapshot.length > 4) {
+            const cutIndex = snapshot.length - (1 + Math.floor(random() * 2));
+            const cutItem = snapshot[cutIndex]!;
+            const post = snapshot.slice(0, cutIndex);
+            const toTurn = post.length ? (post.at(-1)!.causal_seq ?? post.at(-1)!.seq ?? 0) : 0;
+            const removed = snapshot.slice(cutIndex).map((item) => item.id);
+            const anchorSeqs = new Map(snapshot.map((item) => [item.id, item.causal_seq ?? item.seq ?? 0]));
+            generation++;
+            const next = applyFeedBranchRewind(conversation, {
+              toTurn,
+              anchorCausalSeqs: anchorSeqs,
+              removedItemIds: new Set(removed),
+              removedTurnIds: new Set([...removed, cutItem.id]),
+              visibleItemIds: new Set(post.map((item) => item.id)),
+              earlierHistoryPending: true,
+              rewriteEpoch: generation,
+            });
+            snapshot = post;
+            historyPending = true;
+            retiredIds = new Set(next.retiredCardIds ?? []);
+            for (const id of removed) retiredIds.add(id);
+            context = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+            expect(context).toBeDefined();
+          }
+        } else {
+          // Unchanged streaming tick preserves reference identity and bounded collections.
+          const stable = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          if (context && stable) expect(stable).toBe(context);
+          context = stable;
+          const repeated = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+          if (context && repeated) expect(repeated).toBe(context);
+        }
+        assertConverged();
+      }
+      // Final convergence and zero-copy pass over the final live snapshot.
+      context = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+      expect(context).toBeDefined();
+      const finalRepeat = extendFeedBranchRewindTranscript(conversation, snapshot, historyPending);
+      expect(finalRepeat).toBe(context);
+      assertConverged();
+      // Unique active ids, none from retired sets, and bounded records remain stable after repeated reconciliation.
+      clearFeedBranchRewind(conversation);
+      expect(getFeedState().feeds[conversation]?.some((card) => card.id === staleCard.id)).toBe(false);
+    }
+  });
+});
+
+describe("U7 branch rewind retraction overflow and incremental fast path", () => {
+  const ts = (ms: number) => new Date(Date.UTC(2026, 11, 20, 10, 0, 0) + ms * 1000).toISOString();
+  const noticeItem = (
+    id: string,
+    conversation: string,
+    at: string,
+    text: string,
+    causal: Partial<Pick<FeedItem, "after_item_id" | "turn_id" | "causal_seq" | "causal_epoch">> = {},
+  ): FeedItem => ({
+    id,
+    conversation,
+    at,
+    kind: "notice",
+    body: { text },
+    ...causal,
+  });
+
+  it("retires >512 turn-only cards immediately and never resurrects evicted turns on stale replay", () => {
+    const conversation = "u7-rewind-overflow-turns";
+    const removedTurnIds = new Set<string>();
+    const cards: FeedItem[] = [];
+    for (let index = 0; index < 600; index++) {
+      const turnId = `audit-turn-${index}`;
+      removedTurnIds.add(turnId);
+      cards.push(noticeItem(`audit-c-${index}`, conversation, ts(index), `Turn card ${index}`, {
+        turn_id: turnId, causal_seq: index + 1, causal_epoch: 1,
+      }));
+    }
+    const unknownCard = noticeItem("audit-unknown", conversation, ts(699), "Unproven turn card", {
+      turn_id: "audit-unknown", causal_seq: 700, causal_epoch: 1,
+    });
+    const keptAnchored = noticeItem("keep-anchor", conversation, ts(700), "Kept anchored", {
+      after_item_id: "u-keep", turn_id: "turn-keep", causal_seq: 701, causal_epoch: 1,
+    });
+    const retiredAnchored = noticeItem("retire-anchor", conversation, ts(701), "Retired anchored", {
+      after_item_id: "u-removed", turn_id: "turn-removed", causal_seq: 702, causal_epoch: 1,
+    });
+    receiveFeedItems([...cards, unknownCard, keptAnchored, retiredAnchored]);
+    const context = applyFeedBranchRewind(conversation, {
+      toTurn: 100,
+      anchorCausalSeqs: new Map([["u-keep", 1]]),
+      visibleItemIds: new Set(["u-keep"]),
+      removedItemIds: new Set(["u-removed"]),
+      removedTurnIds,
+      earlierHistoryPending: false,
+      rewriteEpoch: 1,
+    });
+    expect(context.removedTurnIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context.retiredCardIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context.removedTurnIdsTruncated).toBe(true);
+    expect(context.retiredCardIdsTruncated).toBe(true);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["keep-anchor"]);
+
+    receiveFeedItems([...cards, unknownCard, retiredAnchored]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["keep-anchor"]);
+  });
+
+  it("fails closed to defer for truncated removed turns while history is pending and converges on surviving pages", () => {
+    const conversation = "u7-rewind-overflow-pending";
+    const removedTurnIds = new Set<string>();
+    for (let index = 0; index < 600; index++) removedTurnIds.add(`turn-rm-${index}`);
+    const removedCard = noticeItem("c-removed", conversation, ts(1), "Removed turn card", {
+      turn_id: "turn-rm-0", causal_seq: 1, causal_epoch: 1,
+    });
+    const unknownCard = noticeItem("c-unknown", conversation, ts(2), "Unknown turn card", {
+      turn_id: "turn-unknown", causal_seq: 2, causal_epoch: 1,
+    });
+    const aliveCard = noticeItem("c-alive", conversation, ts(3), "Alive turn card", {
+      turn_id: "turn-alive", causal_seq: 3, causal_epoch: 1,
+    });
+    receiveFeedItems([removedCard, unknownCard, aliveCard]);
+    const context = applyFeedBranchRewind(conversation, {
+      toTurn: 50,
+      visibleItemIds: new Set(["u-new"]),
+      survivingTurnIds: new Set(["u-new"]),
+      removedTurnIds,
+      earlierHistoryPending: true,
+      rewriteEpoch: 1,
+    });
+    expect(context.removedTurnIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(context.removedTurnIdsTruncated).toBe(true);
+    expect(context.retiredCardIds?.has("c-removed")).toBe(true);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id) ?? []).toEqual([]);
+    receiveFeedItems([unknownCard]);
+    expect(getFeedState().feeds[conversation]?.some((item) => item.id === "c-unknown")).toBe(false);
+
+    const aliveItem = causalItem({
+      id: "turn-alive", seq: 10, text: "Alive older page", ts: ts(10), causal_seq: 10, turn_id: "turn-alive",
+    });
+    const extended = extendFeedBranchRewindTranscript(conversation, [aliveItem], false);
+    expect(extended).toBeDefined();
+    expect(extended?.earlierHistoryPending).toBe(false);
+    expect(extended?.removedTurnIdsTruncated).toBe(true);
+    expect(extended?.removedTurnIds?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    const active = getFeedState().feeds[conversation]?.map((item) => item.id) ?? [];
+    expect(active).toContain("c-alive");
+    expect(active).not.toContain("c-unknown");
+    expect(active).not.toContain("c-removed");
+    receiveFeedItems([removedCard, unknownCard, aliveCard]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["c-alive"]);
+
+    const chained = applyFeedBranchRewind(conversation, {
+      toTurn: 60,
+      visibleItemIds: new Set(["turn-alive"]),
+      survivingTurnIds: new Set(["turn-alive"]),
+      earlierHistoryPending: false,
+      rewriteEpoch: 2,
+    });
+    expect(chained.removedTurnIdsTruncated).toBe(true);
+    expect(chained.removedTurnIds?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["c-alive"]);
+    receiveFeedItems([removedCard, unknownCard]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["c-alive"]);
+  });
+
+  it("keeps unchanged and streaming tail snapshots O(delta) over 5,000+ loaded items", () => {
+    const conversation = "u7-rewind-incremental-window";
+    const reads = { count: 0 };
+    const snapshot: Item[] = [];
+    for (let index = 0; index < 5000; index++) {
+      const seq = index + 1;
+      const item = causalItem({ id: `h${seq}`, seq, text: `History ${seq}`, ts: ts(seq), causal_seq: seq });
+      Object.defineProperty(item, "id", { configurable: true, enumerable: true, get() { reads.count++; return `h${seq}`; } });
+      Object.defineProperty(item, "seq", { configurable: true, enumerable: true, get() { reads.count++; return seq; } });
+      Object.defineProperty(item, "causal_seq", { configurable: true, enumerable: true, get() { reads.count++; return seq; } });
+      snapshot.push(item);
+    }
+    applyFeedBranchRewind(conversation, {
+      toTurn: 5000,
+      anchorCausalSeqs: new Map([["h5000", 5000]]),
+      visibleItemIds: new Set(["h5000"]),
+      earlierHistoryPending: false,
+      rewriteEpoch: 1,
+    });
+    const first = extendFeedBranchRewindTranscript(conversation, snapshot, false);
+    expect(first).toBeDefined();
+    expect(first!.visibleItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    reads.count = 0;
+    const unchanged = extendFeedBranchRewindTranscript(conversation, snapshot, false);
+    expect(unchanged).toBe(first);
+    expect(unchanged!.visibleItemIds).toBe(first!.visibleItemIds);
+    expect(reads.count).toBe(0);
+
+    const appended = [...snapshot, causalItem({ id: "h5001", seq: 5001, text: "Streaming tail", ts: ts(5001), causal_seq: 5001 })];
+    reads.count = 0;
+    const streamed = extendFeedBranchRewindTranscript(conversation, appended, false);
+    expect(streamed).not.toBe(first);
+    expect(streamed!.visibleItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(streamed!.visibleItemIds?.has("h5001")).toBe(true);
+    expect(reads.count).toBe(0);
+    reads.count = 0;
+    expect(extendFeedBranchRewindTranscript(conversation, appended, false)).toBe(streamed);
+    expect(reads.count).toBe(0);
+
+    // The incremental tail and prefix-prepend paths match a fresh full-scan replay of the same snapshots.
+    const reference = "u7-rewind-incremental-reference";
+    applyFeedBranchRewind(reference, {
+      toTurn: 5000,
+      anchorCausalSeqs: new Map([["h5000", 5000]]),
+      visibleItemIds: new Set(["h5000"]),
+      earlierHistoryPending: false,
+      rewriteEpoch: 1,
+    });
+    const windowView = (context: FeedBranchRewind | undefined) => ({
+      visible: [...(context?.visibleItemIds ?? [])].sort(),
+      anchors: [...(context?.anchorCausalSeqs?.entries() ?? [])].sort(([a], [b]) => a.localeCompare(b)),
+      pending: context?.earlierHistoryPending,
+      remaining: context?.removedTurnIds?.size,
+    });
+    expect(windowView(streamed)).toEqual(windowView(extendFeedBranchRewindTranscript(reference, appended, false)));
+    const prepended = [causalItem({ id: "h0", seq: 0, text: "Older page", ts: ts(0), causal_seq: 0 }), ...appended];
+    const incrementalPrefix = extendFeedBranchRewindTranscript(conversation, prepended, true);
+    const fullPrefix = extendFeedBranchRewindTranscript(reference, prepended, true);
+    expect(windowView(incrementalPrefix)).toEqual(windowView(fullPrefix));
+    expect(incrementalPrefix?.visibleItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+  });
+});
+
+describe("U7 chained rewind invalidates stale surviving-turn proof", () => {
+  const ts = (ms: number) => new Date(Date.UTC(2026, 11, 20, 10, 0, 0) + ms * 1000).toISOString();
+  const noticeItem = (
+    id: string,
+    conversation: string,
+    at: string,
+    text: string,
+    causal: Partial<Pick<FeedItem, "after_item_id" | "turn_id" | "causal_seq" | "causal_epoch">> = {},
+  ): FeedItem => ({
+    id,
+    conversation,
+    at,
+    kind: "notice",
+    body: { text },
+    ...causal,
+  });
+
+  afterEach(() => {
+    disconnect();
+    reset();
+  });
+
+  it("rebuilds surviving proof across a chained rewrite and re-proves older surviving turns through reconciliation", () => {
+    const conversation = "u7-rewind-chained-stale-proof";
+    const staleTurn = "turn-t";
+    const staleItem = "u-t";
+    const first = applyFeedBranchRewind(conversation, {
+      toTurn: 10,
+      anchorCausalSeqs: new Map([["u-t", 10]]),
+      visibleItemIds: new Set(["u-t"]),
+      survivingTurnIds: new Set(["u-t", staleTurn]),
+      removedItemIds: new Set(["u-tail"]),
+      removedTurnIds: new Set(["u-tail", "turn-tail"]),
+      earlierHistoryPending: true,
+      rewriteEpoch: 1,
+    });
+    expect(first.survivingTurnIds?.has(staleTurn)).toBe(true);
+    expect(first.survivingTurnIds?.has(staleItem)).toBe(true);
+
+    // Chained rewrite 2 retracts the previously proven turn plus >512 accumulated removals, evicting it from both
+    // bounded retraction sets. The new rewrite must neither carry the previous proof nor keep retracted identities
+    // that the caller also supplied in its post-rewrite proof.
+    const removedItemIds = new Set<string>([staleItem]);
+    const removedTurnIds = new Set<string>([staleTurn]);
+    for (let index = 0; index < FEED_BRANCH_REWIND_ANCHOR_LIMIT + 40; index++) {
+      const id = `rm-${String(index).padStart(3, "0")}`;
+      removedItemIds.add(id);
+      removedTurnIds.add(`turn-${id}`);
+    }
+    const second = applyFeedBranchRewind(conversation, {
+      toTurn: 2,
+      anchorCausalSeqs: new Map([["u-surv", 2]]),
+      visibleItemIds: new Set(["u-surv"]),
+      survivingTurnIds: new Set(["u-surv", "turn-surv", staleItem, staleTurn]),
+      removedItemIds,
+      removedTurnIds,
+      earlierHistoryPending: true,
+      rewriteEpoch: 2,
+    });
+    expect(second.removedItemIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(second.removedTurnIds?.size).toBe(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(second.removedItemIdsTruncated).toBe(true);
+    expect(second.removedTurnIdsTruncated).toBe(true);
+    expect(second.removedItemIds?.has(staleItem)).toBe(false);
+    expect(second.removedTurnIds?.has(staleTurn)).toBe(false);
+    expect(second.survivingTurnIds?.has(staleTurn)).toBe(false);
+    expect(second.survivingTurnIds?.has(staleItem)).toBe(false);
+    expect(second.survivingTurnIds?.has("turn-surv")).toBe(true);
+    expect(second.survivingTurnIds?.has("u-surv")).toBe(true);
+
+    const staleCard = noticeItem("c-stale", conversation, ts(1), "Delayed pre-rewrite turn card", {
+      turn_id: staleTurn, causal_seq: 1, causal_epoch: 1,
+    });
+    const survivorCard = noticeItem("c-survivor", conversation, ts(2), "Surviving post-rewrite turn card", {
+      turn_id: "turn-surv", causal_seq: 2, causal_epoch: 1,
+    });
+    const olderCard = noticeItem("c-older", conversation, ts(3), "Older surviving turn card", {
+      turn_id: "turn-older", causal_seq: 3, causal_epoch: 1,
+    });
+    expect(feedCardBranchRewindVerdict(staleCard, second)).toBe("defer");
+    expect(feedCardBranchRewindVerdict(survivorCard, second)).toBe("keep");
+    expect(feedCardBranchRewindVerdict(olderCard, second)).toBe("defer");
+
+    receiveFeedItems([staleCard, survivorCard, olderCard]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["c-survivor"]);
+
+    const keptRemovedItemId = [...(second.removedItemIds ?? [])].sort().at(-1)!;
+    const keptRemovedTurnId = [...(second.removedTurnIds ?? [])].sort().at(-1)!;
+    const olderPage = [
+      causalItem({ id: "u-old", seq: 1, text: "Older page question", ts: ts(1), causal_seq: 1, turn_id: "turn-older" }),
+      causalItem({ id: "u-surv", seq: 2, text: "Surviving question", ts: ts(2), causal_seq: 2, turn_id: "turn-surv" }),
+      causalItem({
+        id: keptRemovedItemId, seq: 3, text: "Retracted id replay", ts: ts(3), causal_seq: 3, turn_id: keptRemovedTurnId,
+      }),
+    ];
+    const reconciled = reconcileFeedBranchRewind(conversation, olderPage, false);
+    expect(reconciled).toBeDefined();
+    expect(reconciled!.earlierHistoryPending).toBe(false);
+    expect(reconciled!.survivingTurnIds?.has("turn-older")).toBe(true);
+    expect(reconciled!.survivingTurnIds?.has("u-old")).toBe(true);
+    expect(reconciled!.survivingTurnIds?.has(staleTurn)).toBe(false);
+    expect(reconciled!.survivingTurnIds?.has(keptRemovedItemId)).toBe(false);
+    expect(reconciled!.survivingTurnIds?.has(keptRemovedTurnId)).toBe(false);
+    expect(reconciled!.survivingTurnIds?.size ?? 0).toBeLessThanOrEqual(FEED_BRANCH_REWIND_ANCHOR_LIMIT);
+    expect(feedCardBranchRewindVerdict(staleCard, reconciled!)).toBe("retire");
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["c-survivor", "c-older"]);
+    receiveFeedItems([staleCard]);
+    expect(getFeedState().feeds[conversation]?.map((item) => item.id)).toEqual(["c-survivor", "c-older"]);
+    expect(reconcileFeedBranchRewind(conversation, olderPage, false)).toBe(reconciled);
+    clearFeedBranchRewind(conversation);
+
+    // A chained rewrite whose incoming removal evidence is already evicted beyond the bound still must not carry a
+    // previously proven turn forward when the post-rewrite proof omits it.
+    const evictedConversation = "u7-rewind-chained-evicted-proof";
+    const evictedTurn = "turn-e";
+    const evictedItem = "u-e";
+    const evictedFirst = applyFeedBranchRewind(evictedConversation, {
+      toTurn: 10,
+      anchorCausalSeqs: new Map([["u-e", 10]]),
+      visibleItemIds: new Set(["u-e"]),
+      survivingTurnIds: new Set(["u-e", evictedTurn]),
+      earlierHistoryPending: true,
+      rewriteEpoch: 1,
+    });
+    expect(evictedFirst.survivingTurnIds?.has(evictedTurn)).toBe(true);
+    const evictedRemovedItems = new Set<string>();
+    const evictedRemovedTurns = new Set<string>();
+    for (let index = 0; index < FEED_BRANCH_REWIND_ANCHOR_LIMIT + 40; index++) {
+      const id = `evicted-rm-${String(index).padStart(3, "0")}`;
+      evictedRemovedItems.add(id);
+      evictedRemovedTurns.add(`turn-${id}`);
+    }
+    const evictedSecond = applyFeedBranchRewind(evictedConversation, {
+      toTurn: 2,
+      anchorCausalSeqs: new Map([["u-e-surv", 2]]),
+      visibleItemIds: new Set(["u-e-surv"]),
+      survivingTurnIds: new Set(["u-e-surv", "turn-e-surv"]),
+      removedItemIds: evictedRemovedItems,
+      removedTurnIds: evictedRemovedTurns,
+      earlierHistoryPending: true,
+      rewriteEpoch: 2,
+    });
+    expect(evictedSecond.removedItemIdsTruncated).toBe(true);
+    expect(evictedSecond.removedTurnIdsTruncated).toBe(true);
+    expect(evictedSecond.survivingTurnIds?.has(evictedTurn)).toBe(false);
+    expect(evictedSecond.survivingTurnIds?.has(evictedItem)).toBe(false);
+    const evictedCard = noticeItem("c-evicted-stale", evictedConversation, ts(1), "Stale turn card", {
+      turn_id: evictedTurn, causal_seq: 1, causal_epoch: 1,
+    });
+    expect(feedCardBranchRewindVerdict(evictedCard, evictedSecond)).toBe("defer");
+    receiveFeedItems([evictedCard]);
+    expect(getFeedState().feeds[evictedConversation]?.some((item) => item.id === "c-evicted-stale") ?? false).toBe(false);
+    clearFeedBranchRewind(evictedConversation);
+  });
+});
+
+describe("Unanchored hub-stamped feed cards stay in their turn (#44369, #42523)", () => {
+  const rowKeys = (rows: ReturnType<typeof displayLines>) =>
+    rows
+      .filter((row) => row.kind !== "day")
+      .map((row) => {
+        if (row.kind === "feed") return row.id;
+        if (row.kind === "chat" && row.line.kind === "segment" && row.line.seg.user) return row.line.seg.user.id;
+        return row.id;
+      });
+
+  afterEach(() => {
+    disconnect();
+    reset();
+  });
+
+  it("keeps view, task, plan, routed and notice cards with causal_seq/causal_epoch in turn 1 across working, idle-to-working and finished states", () => {
+    const conversation = "u7-44369-repro";
+    const u1 = causalItem({ id: "u1", seq: 1, text: "Question 1", ts: "2026-12-20T10:00:01Z", causal_seq: 1 });
+    const a1 = assistantItem({ id: "a1", seq: 2, text: "Answer 1", ts: "2026-12-20T10:00:02Z", causal_seq: 1 });
+    const u2 = causalItem({ id: "u2", seq: 3, text: "Question 2", ts: "2026-12-20T10:00:20Z", causal_seq: 2 });
+    const a2 = assistantItem({ id: "a2", seq: 4, text: "Answer 2", ts: "2026-12-20T10:00:25Z", causal_seq: 2 });
+    const u3 = causalItem({ id: "u3", seq: 5, text: "Question 3", ts: "2026-12-20T10:00:40Z", causal_seq: 3 });
+
+    const cards: FeedItem[] = [
+      {
+        id: "c-view", conversation, at: "2026-12-20T10:00:03Z", kind: "view", ref: "view-1",
+        causal_seq: 1, causal_epoch: 1, body: { title: "Picture" },
+      },
+      {
+        id: "c-task", conversation, at: "2026-12-20T10:00:04Z", kind: "task", ref: "todo-1",
+        causal_seq: 2, causal_epoch: 1, body: { title: "Dispatched task" },
+      },
+      {
+        id: "c-plan", conversation, at: "2026-12-20T10:00:05Z", kind: "plan", ref: "plan-1",
+        causal_seq: 3, causal_epoch: 1,
+        body: { plan: { id: "plan-1", conversation, state: "started", tasks: [] } },
+      },
+      {
+        id: "c-routed", conversation, at: "2026-12-20T10:00:06Z", kind: "routed",
+        causal_seq: 4, causal_epoch: 1, body: { from: "assistant", text: "Routed update" },
+      },
+      {
+        id: "c-notice", conversation, at: "2026-12-20T10:00:07Z", kind: "notice",
+        causal_seq: 5, causal_epoch: 1, body: { text: "Background task notice" },
+      },
+    ];
+    const legacyCards: FeedItem[] = cards.map(({ causal_seq: _seq, causal_epoch: _epoch, ...rest }) => rest);
+    const expectedTurn1BeforeU2 = ["u1", "feed-c-view", "feed-c-task", "feed-c-plan", "feed-c-routed", "feed-c-notice", "u2"];
+
+    // 1. Opened while working (settled: false): cards stay visible between u1 and u2, never hidden or below u2.
+    const openedWorking = displayLines(chatLines([u1, a1, u2]), cards, undefined, {
+      items: [u1, a1, u2], conversation, settled: false, hasMore: false,
+    });
+    expect(rowKeys(openedWorking)).toEqual(expectedTurn1BeforeU2);
+    expect(feedSettledFallbackIds(conversation).size).toBe(0);
+
+    // 2. Was idle on turn 1, then question 2 arrives (working): cards never enter settledFallbacks and never move below u2.
+    const wasIdle = displayLines(chatLines([u1, a1]), cards, undefined, {
+      items: [u1, a1], conversation, settled: true, hasMore: false,
+    });
+    expect(rowKeys(wasIdle)).toEqual(["u1", "feed-c-view", "feed-c-task", "feed-c-plan", "feed-c-routed", "feed-c-notice"]);
+    expect(feedSettledFallbackIds(conversation).size).toBe(0);
+
+    const nowWorking = displayLines(chatLines([u1, a1, u2]), cards, undefined, {
+      items: [u1, a1, u2], conversation, settled: false, hasMore: false,
+    });
+    expect(rowKeys(nowWorking)).toEqual(expectedTurn1BeforeU2);
+
+    // 3. Reply finished, and another turn arrives: cards stay in turn 1, matching an older hub without causal_seq.
+    const replyFinished = displayLines(chatLines([u1, a1, u2, a2]), cards, undefined, {
+      items: [u1, a1, u2, a2], conversation, settled: true, hasMore: false,
+    });
+    const legacyFinished = displayLines(chatLines([u1, a1, u2, a2]), legacyCards, undefined, {
+      items: [u1, a1, u2, a2], conversation, settled: true, hasMore: false,
+    });
+    expect(rowKeys(replyFinished)).toEqual(expectedTurn1BeforeU2);
+    expect(rowKeys(replyFinished)).toEqual(rowKeys(legacyFinished));
+
+    const nextTurn = displayLines(chatLines([u1, a1, u2, a2, u3]), cards, undefined, {
+      items: [u1, a1, u2, a2, u3], conversation, settled: false, hasMore: false,
+    });
+    expect(rowKeys(nextTurn)).toEqual([...expectedTurn1BeforeU2, "u3"]);
+  });
+
+  it("clips unanchored causal cards older than the loaded history lower bound `from` while keeping anchored cards resolved", () => {
+    const conversation = "u7-44369-from-window";
+    const u2 = causalItem({ id: "u2", seq: 10, text: "Loaded turn 2", ts: "2026-12-20T12:00:00Z", causal_seq: 10 });
+    const a2 = assistantItem({ id: "a2", seq: 11, text: "Reply 2", ts: "2026-12-20T12:00:05Z", causal_seq: 10 });
+    const u3 = causalItem({ id: "u3", seq: 12, text: "Loaded turn 3", ts: "2026-12-20T12:01:00Z", causal_seq: 12 });
+    const oldHoursAgo: FeedItem = {
+      id: "old-task", conversation, at: "2026-12-20T09:00:00Z", kind: "task", ref: "todo-old",
+      causal_seq: 1, causal_epoch: 1, body: { title: "Hours-old task" },
+    };
+    const inWindowTask: FeedItem = {
+      id: "in-window-task", conversation, at: "2026-12-20T12:00:10Z", kind: "task", ref: "todo-new",
+      causal_seq: 2, causal_epoch: 1, body: { title: "Current turn task" },
+    };
+    const anchoredSkewed: FeedItem = {
+      id: "anchored-skewed", conversation, at: "2026-12-20T11:59:50Z", kind: "notice",
+      after_item_id: "u2", causal_seq: 3, causal_epoch: 1, body: { text: "Skewed anchored notice" },
+    };
+    const from = Date.parse(u2.ts!);
+
+    // While earlier pages are unloaded (`hasMore: true`, `from` = oldest loaded item time), the hours-old unanchored
+    // card is clipped, the in-window unanchored card stays in turn 2, and the anchored card still resolves after u2
+    // despite hub-behind-node clock skew before `from`.
+    const partial = displayLines(chatLines([u2, a2, u3]), [oldHoursAgo, inWindowTask, anchoredSkewed], from, {
+      items: [u2, a2, u3], conversation, settled: false, hasMore: true,
+    });
+    expect(rowKeys(partial)).toEqual(["u2", "feed-anchored-skewed", "feed-in-window-task", "u3"]);
+
+    // Once history finishes loading (`from` = undefined), the older card appears above u2.
+    const complete = displayLines(chatLines([u2, a2, u3]), [oldHoursAgo, inWindowTask, anchoredSkewed], undefined, {
+      items: [u2, a2, u3], conversation, settled: true, hasMore: false,
+    });
+    expect(rowKeys(complete)).toEqual(["feed-old-task", "u2", "feed-anchored-skewed", "feed-in-window-task", "u3"]);
+  });
+
+  it("shows new post-clear unanchored cards in a cleared direction chat without comparing feed causal_seq to transcript clear_floor_seq", () => {
+    const conversation = "u7-42523-cleared-direction";
+    const preClearTask: FeedItem = {
+      id: "pre-task", conversation, at: "2026-12-20T10:00:02Z", kind: "task", ref: "todo-pre",
+      causal_seq: 11, causal_epoch: 1, body: { title: "Pre-clear task" },
+    };
+    receiveFeedItems([preClearTask]);
+    setFeedClearBoundary(conversation, { at: "2026-12-20T10:05:00Z", seq: 100 });
+    expect(feedClearFence(conversation)).toEqual({ clearEpoch: 2, clearBeforeSeq: 11 });
+
+    // Post-clear unanchored card has feed causal_seq 12 (far below transcript clear floor 101) and a skewed timestamp
+    // before clear_floor_at; it must survive the feed clear fence and show even before any post-clear user message exists.
+    const postClearTask: FeedItem = {
+      id: "post-task", conversation, at: "2026-12-20T10:04:55Z", kind: "task", ref: "todo-post",
+      causal_seq: 12, causal_epoch: 2, body: { title: "Post-clear task" },
+    };
+    const clearFloor = u7ClearFloorInclusive(100);
+    const emptyClearedWorking = displayLines([], [preClearTask, postClearTask], undefined, {
+      items: [], conversation, settled: false, hasMore: false, clearFloor,
+    });
+    expect(rowKeys(emptyClearedWorking)).toEqual(["feed-post-task"]);
+    const emptyClearedIdle = displayLines([], [preClearTask, postClearTask], undefined, {
+      items: [], conversation, settled: true, hasMore: false, clearFloor,
+    });
+    expect(rowKeys(emptyClearedIdle)).toEqual(["feed-post-task"]);
+
+    // Once post-clear messages arrive, the post-clear card stays in its chronological turn instead of moving below u104.
+    const u102 = causalItem({ id: "u102", seq: 102, text: "First after clear", ts: "2026-12-20T10:05:10Z", causal_seq: 102 });
+    const u104 = causalItem({ id: "u104", seq: 104, text: "Second after clear", ts: "2026-12-20T10:06:00Z", causal_seq: 104 });
+    const postTurn1Task: FeedItem = {
+      id: "post-turn1-task", conversation, at: "2026-12-20T10:05:20Z", kind: "task", ref: "todo-post-1",
+      causal_seq: 13, causal_epoch: 2, body: { title: "Post-clear turn 1 task" },
+    };
+    const afterMessages = displayLines(chatLines([u102, u104]), [preClearTask, postTurn1Task], undefined, {
+      items: [u102, u104], conversation, settled: false, hasMore: false, clearFloor,
+    });
+    expect(rowKeys(afterMessages)).toEqual(["u102", "feed-post-turn1-task", "u104"]);
+  });
+
+  it("does not let a clock-skewed anchored card pull a later-turn unanchored card ahead of the next user message", () => {
+    const conversation = "u7-44369-skew-bound";
+    const u1 = causalItem({ id: "u1", seq: 1, text: "Question 1", ts: "2026-12-20T10:00:05Z", causal_seq: 1 });
+    const u2 = causalItem({ id: "u2", seq: 2, text: "Question 2", ts: "2026-12-20T10:00:06Z", causal_seq: 2 });
+    // Node-behind-hub clock skew: anchored card for u1 has a hub timestamp later than u2, while the unanchored card
+    // belongs after u2.
+    const anchoredSkewed: FeedItem = {
+      id: "f-anchored", conversation, at: "2026-12-20T10:00:08Z", kind: "notice",
+      after_item_id: "u1", causal_seq: 1, causal_epoch: 1, body: { text: "Anchored to turn 1" },
+    };
+    const turn2Unanchored: FeedItem = {
+      id: "f-turn2", conversation, at: "2026-12-20T10:00:07Z", kind: "task", ref: "todo-2",
+      causal_seq: 2, causal_epoch: 1, body: { title: "Turn 2 task" },
+    };
+    const rows = displayLines(chatLines([u1, u2]), [anchoredSkewed, turn2Unanchored], undefined, {
+      items: [u1, u2], conversation, settled: false, hasMore: false,
+    });
+    expect(rowKeys(rows)).toEqual(["u1", "feed-f-anchored", "u2", "feed-f-turn2"]);
   });
 });

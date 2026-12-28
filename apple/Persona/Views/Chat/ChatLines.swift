@@ -141,6 +141,18 @@ struct ChatLines {
         var activity: [ChatLine]
         var intervals: [ActivityInterval]
 
+        /// Both pages must apply the same protection before splitting on time. A layout's choice
+        /// of group is a later decision; a movable silent receipt still goes with its own round.
+        func feed(_ cards: [FeedItem], for presentation: Presentation, evidence: FeedEvidence) -> [FeedItem] {
+            guard !intervals.isEmpty, evidence.enabled else { return feed(cards, for: presentation) }
+            let eligible = cards.filter { Self.movesToActivity($0) && evidence.allows($0) }
+            let activity = feed(eligible, for: .backgroundActivity)
+            guard presentation == .timeline else { return activity }
+            guard !activity.isEmpty else { return cards }
+            let moved = Set(activity.map(\.id))
+            return cards.filter { !moved.contains($0.id) }
+        }
+
         /// Task hand-offs, routed messages and answered cards produced by a silent round move with it. Plans,
         /// messages, notices and briefs remain ordinary user-facing content and never leave the default timeline.
         func feed(_ feed: [FeedItem], for presentation: Presentation) -> [FeedItem] {
@@ -173,8 +185,10 @@ struct ChatLines {
 
     /// Split only after folded children have been inserted into their rounds, and before either side is unfolded.
     func projection(_ blocks: [ChatBlock], live: String?, streaming: Bool = false,
-                    presentation: Presentation? = nil) -> Projection {
-        let built = lines(blocks, live: live, streaming: streaming)
+                    presentation: Presentation? = nil, activityPolicy: UIPlacementTimelinePolicy? = nil) -> Projection {
+        var classifier = self
+        if phoneActivity, presentation == .backgroundActivity { classifier.timelinePolicy = activityPolicy }
+        let built = classifier.lines(blocks, live: live, streaming: streaming)
         let placed = childPlaces.isEmpty ? built : ChildSessionLines.insert(built, places: childPlaces, sessions: childSessions, complete: historyComplete)
         let showTimeline = presentation != .backgroundActivity
         let showActivity = presentation != .timeline
@@ -265,6 +279,8 @@ struct ChatLines {
     /// Authoritative server `timeline_entries` display metadata for the loaded conversation window.
     var timelineEntries: [TimelineEntryMeta] = []
     var phoneProcess = false
+    /// The opt-in Main Chat and its read-only activity sheet share the split, not the reading layout.
+    var phoneActivity = false
 
     /// The reading layout is installed only by the phone trial. An Assistant session visited in Agents is not that page.
     static func usesPhoneProcess(style: ChatStyle, reading: Bool, shellChat: Bool, backgroundActivity: Bool,
@@ -346,6 +362,8 @@ struct ChatLines {
         // Ordinary chats have no background-fold setting. The phone trial admits only conversation
         // relays on this path; they still need the same completed-round evidence as a leader's relay.
         let phoneRelays = phoneProcess && !main && !foldBackground && timelinePolicy == nil
+        let protect = phoneProcess || phoneActivity
+        let locks = protect ? PhoneTranscriptLocks(timelineEntries, relaysOnly: phoneRelays) : nil
         let all = blocks.flatMap(Self.transcriptItems)
         let lastAnswerID = latestReplyNeedsAttention ? all.last(where: Supervision.isAnswerText)?.id : nil
         let attentionReply = latestReplyNeedsAttention && foldRoutineRelayReplies ? lastAnswerID : nil
@@ -379,14 +397,18 @@ struct ChatLines {
             let supervisionVisible = Supervision.visible(evidence, results: results, live: running, showReply: showsReply,
                                                          needsAttention: needsAttention, replyFallback: !(main && source == nil),
                                                          keepsFormalReply: keepsFormalReply)
-            let policy = (foldBackground || phoneProcess || timelinePolicy != nil)
+            let policy = (foldBackground || protect || timelinePolicy != nil)
                 ? BackgroundFoldPolicy.evaluate(evidence, results: results, source: source, pending: activePending)
                 : BackgroundFoldPolicy.Evaluation(failVisible: false, forceFold: false, category: nil)
             let attentionHere = lastAnswerID != nil && evidence.contains { $0.id == lastAnswerID }
             let visible: Bool
             var resolvedCategory: BackgroundFoldCategory? = source?.kind == "reaction" ? .notice : policy.category
             var resolvedTimelineClass: TimelineEntryClass?
-            if source?.kind == "reaction" {
+            if locks?.overlaps(evidence) == true {
+                // A previously loaded protection survives turning off layout overrides. Keep the
+                // round on the timeline before Main can move a silent report to Background activity.
+                visible = true
+            } else if source?.kind == "reaction" {
                 visible = running || attentionHere || !SilentReaction.completed(evidence, results: results, pending: activePending)
             } else if let timelinePolicy {
                 if running || policy.failVisible || attentionHere
@@ -412,10 +434,6 @@ struct ChatLines {
                 if running || policy.failVisible || attentionHere {
                     // Running live tail, active cards, owner signals and terminal errors stay expanded (fail-visible).
                     visible = true
-                } else if phoneRelays, let meta = Self.matchingTimelineMeta(for: evidence, in: timelineEntries),
-                          meta.eligibility != .movable || meta.lockReason != nil || meta.classId != .conversationRelay {
-                    // A previously loaded protection still applies even without a custom timeline policy.
-                    visible = true
                 } else {
                     // A formal reply is for the owner whoever started the round, so its end never takes it away
                     // (#38608). Rounds without one fold (#36137); unknown provenance (nil) stays visible.
@@ -423,7 +441,7 @@ struct ChatLines {
                         || keepsFormalReply && Supervision.hasVisibleFormalReply(evidence, results: results)
                 }
             } else {
-                visible = supervisionVisible || (phoneProcess && !running && (policy.failVisible || attentionHere))
+                visible = supervisionVisible || (protect && !running && (policy.failVisible || attentionHere))
             }
             if visible {
                 out += trace
@@ -1173,6 +1191,50 @@ struct ChatLines {
         openAllSupervision || (!phoneProcess && timelinePolicy?.initialDisclosure == .expanded)
     }
 
+    /// A layout can choose where a movable record goes; it cannot grant permission to move it.
+    /// Read only the current projection's evidence so an update of the same ID can clear a lock.
+    private static func movable(_ entry: TimelineEntryMeta) -> Bool {
+        !entry.id.rawValue.isEmpty && entry.eligibility == .movable && entry.lockReason == nil
+            && UIPlacementTimelinePolicy.isConfigurable(entry.classId)
+    }
+
+    /// Display locks can outlive the layout that requested them. Keep one sorted prefix maximum
+    /// per locked span, not one value per sequence number. A round or server fold may straddle a lock.
+    private struct PhoneTranscriptLocks {
+        private var spans: [(start: Int64, through: Int64)] = []
+
+        init(_ entries: [TimelineEntryMeta], relaysOnly: Bool = false) {
+            for entry in entries where entry.anchor.sourceKind == .transcript {
+                let anchor = entry.anchor
+                guard let start = anchor.seq ?? anchor.throughSeq else { continue }
+                let end = anchor.throughSeq ?? start
+                if !ChatLines.movable(entry) || anchor.seq == nil || start <= 0 || start > end
+                    || (relaysOnly && entry.classId != .conversationRelay) {
+                    spans.append((min(start, end), max(start, end)))
+                }
+            }
+            spans.sort { $0.start < $1.start }
+            for i in spans.indices.dropFirst() {
+                spans[i].through = max(spans[i - 1].through, spans[i].through)
+            }
+        }
+
+        func overlaps(_ items: [Item]) -> Bool {
+            guard !spans.isEmpty, let first = items.first else { return false }
+            var low = first.seq, high = first.seq
+            for item in items {
+                low = min(low, item.seq)
+                high = max(high, item.seq, item.fold?.throughSeq ?? item.seq)
+            }
+            var left = 0, right = spans.count
+            while left < right {
+                let mid = (left + right) / 2
+                if spans[mid].start <= Int64(high) { left = mid + 1 } else { right = mid }
+            }
+            return left > 0 && spans[left - 1].through >= Int64(low)
+        }
+    }
+
     /// Finds the authoritative transcript `TimelineEntryMeta` overlapping a candidate round's sequence span.
     private static func matchingTimelineMeta(for evidence: [Item],
                                              in entries: [TimelineEntryMeta]) -> TimelineEntryMeta? {
@@ -1217,7 +1279,8 @@ struct ChatLines {
     static func groupBackgroundActivity(_ lines: [ChatLine], enabled: Bool, open: Set<String> = [],
                                         openAll: Bool = false,
                                         timelinePolicy: UIPlacementTimelinePolicy? = nil,
-                                        timelineEntries: [TimelineEntryMeta] = []) -> [ChatLine] {
+                                        timelineEntries: [TimelineEntryMeta] = [],
+                                        feedEvidence: FeedEvidence? = nil) -> [ChatLine] {
         let defaultOpen = openAll || timelinePolicy?.initialDisclosure == .expanded
         func isAutomatedFeed(_ item: FeedItem) -> Bool {
             item.sentByPersona && !item.relayedAnswer
@@ -1290,6 +1353,7 @@ struct ChatLines {
             case .supervision: return enabled && line.backgroundCategory != nil
             case .feed(let item):
                 guard enabled && isAutomatedFeed(item) else { return false }
+                if let feedEvidence { return feedEvidence.allows(item, policy: timelinePolicy) }
                 if let timelinePolicy {
                     guard let meta = matchingFeedTimelineMeta(for: item, in: timelineEntries),
                           case .inside = timelinePolicy.assess(meta) else { return false }
@@ -1719,11 +1783,34 @@ extension ChatLines {
     /// timestamp and contents of a receipt. A push can replace those in place without changing the id.
     enum FeedKey: Equatable {
         case cards([String])
-        case phone([FeedItem])
+        case phone([FeedItem], process: Bool, activity: Bool)
     }
 
-    static func feedKey(_ feed: [FeedItem], phoneProcess: Bool = false) -> FeedKey {
-        phoneProcess ? .phone(feed) : .cards(feed.map(\.id))
+    static func feedKey(_ feed: [FeedItem], phoneProcess: Bool = false, phoneActivity: Bool = false) -> FeedKey {
+        phoneProcess || phoneActivity ? .phone(feed, process: phoneProcess, activity: phoneActivity) : .cards(feed.map(\.id))
+    }
+
+    /// U7 causal fields of the drawn feed for the cached lines key: an anchor, turn, sequence, epoch or timestamp change
+    /// rebuilds the lines even when the feed ids stay the same.
+    static func causalFeedKey(_ feed: [FeedItem]) -> [String] {
+        feed.map { item in
+            let seq = item.causalSeq.map(String.init) ?? ""
+            let epoch = item.causalEpoch.map(String.init) ?? ""
+            return "\(item.id)|\(item.afterItemID ?? "")|\(item.turnID ?? "")|\(seq)|\(epoch)|\(item.at.timeIntervalSince1970)"
+        }
+    }
+
+    /// Live U7 ordering inputs for `mergeFeed`: the loaded transcript items, the conversation's live timeline state and
+    /// the current settled, error, has-more, inclusive clear-floor and before-clear flags.
+    struct U7Context {
+        var items: [Item] = []
+        var timeline: U7.LiveTimeline? = nil
+        var settled = false
+        var error = false
+        var hasMore = false
+        var clearFloor: Int64? = nil
+        var beforeClear = false
+        var transcriptAuthoritative = true
     }
 
     /// The feed items an assistant conversation draws (#8237, docs/assistant/unified-entry.md "Receipts"): a task's card
@@ -1802,18 +1889,22 @@ extension ChatLines {
     /// Finish the same transcript projection for live updates and reloaded history. A phone disclosure is
     /// assembled only after the silent-activity split and before opening any of its reports.
     func assistantTimeline(_ lines: [ChatLine], feed: [FeedItem], earliest: Date? = nil,
-                           compactBackgroundSources: Bool = false, feedEntries: [TimelineEntryMeta] = [],
-                           streaming: Bool = false) -> [ChatLine] {
+                           compactBackgroundSources: Bool = false, evidence: FeedEvidence,
+                           streaming: Bool = false, u7: U7Context? = nil) -> [ChatLine] {
         guard phoneProcess else {
-            let merged = Self.mergeFeed(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources)
+            let merged = Self.mergeFeed(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources, u7: u7)
             let dated = Self.daySections(Self.quickResults(merged))
             guard foldBackground || timelinePolicy != nil else { return dated }
             return Self.groupBackgroundActivity(dated, enabled: true, open: openSupervision, openAll: openAllSupervision,
-                                                timelinePolicy: timelinePolicy, timelineEntries: timelineEntries + feedEntries)
+                                                timelinePolicy: timelinePolicy, timelineEntries: timelineEntries + evidence.entries,
+                                                feedEvidence: phoneActivity ? evidence : nil)
         }
-        let records = Set(feed.filter { isProcessRecord($0, entries: feedEntries) }.map(\.id))
+        let records = Set(feed.lazy.filter { item in
+            (item.kind == .answered || item.relayedAnswer || item.sentByPersona)
+                && evidence.allows(item, policy: timelinePolicy)
+        }.map(\.id))
         let merged = Self.mergeFeed(lines, feed, earliest: earliest, compactBackgroundSources: compactBackgroundSources,
-                                    processRecords: records)
+                                    u7: u7, processRecords: records)
         let quick = Self.quickResults(merged)
         if records.isEmpty, !quick.contains(where: { line in
             switch line.content {
@@ -1824,25 +1915,65 @@ extension ChatLines {
         return phoneWork(quick, records: records, streaming: streaming)
     }
 
-    private func isProcessRecord(_ item: FeedItem, entries: [TimelineEntryMeta]) -> Bool {
-        guard item.kind == .answered || item.relayedAnswer || item.sentByPersona,
-              !item.failed, !item.turnInterrupted, !item.interrupted, item.receiptError?.isEmpty != false,
-              item.pendingCard == nil else { return false }
-        if let policy = timelinePolicy {
-            guard case .inside = policy.assess(Self.matchingFeedTimelineMeta(for: item, in: entries)) else { return false }
+    /// Feed reads request metadata by capability, even when no layout has been adopted. An absent
+    /// record on a legacy feed is not the same as an invalid or conflicting record for this item.
+    func feedEvidence(_ entries: [TimelineEntryMeta]) -> FeedEvidence {
+        FeedEvidence(entries, enabled: phoneProcess || phoneActivity, pending: activePending)
+    }
+
+    struct FeedEvidence {
+        let entries: [TimelineEntryMeta]
+        fileprivate let enabled: Bool
+        private let pending: BackgroundFoldPending?
+        private var byItem: [String: TimelineEntryMeta] = [:]
+        private var conflicts: Set<String> = []
+
+        fileprivate init(_ entries: [TimelineEntryMeta], enabled: Bool, pending: BackgroundFoldPending?) {
+            self.entries = entries
+            self.enabled = enabled
+            self.pending = pending
+            guard enabled else { return }
+            var anchors: [TimelineEntryID: String] = [:]
+            for entry in entries {
+                let id = entry.anchor.itemId?.rawValue ?? ""
+                if let previous = anchors.updateValue(id, forKey: entry.id), previous != id {
+                    conflicts.insert(previous)
+                    conflicts.insert(id)
+                }
+                if let previous = byItem.updateValue(entry, forKey: id), previous != entry {
+                    conflicts.insert(id)
+                }
+            }
         }
-        if let status = item.inboxForwardStatus, !["forwarded", "queued", "resumed"].contains(status) { return false }
-        if item.kind == .answered, item.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
-           !item.answeredItems.contains(where: { !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) { return false }
-        let body = item.body
-        if let id = body?["interaction_id"]?.string, activePending?.interactionIDs.contains(id) == true { return false }
-        if let id = body?["tool_use_id"]?.string, activePending?.toolUseIDs.contains(id) == true { return false }
-        if let id = body?["plan_id"]?.string, activePending?.planIDs.contains(id) == true { return false }
-        if let state = body?["state"]?.string, ["pending", "blocked", "needs_user", "running"].contains(state) { return false }
-        if item.sentByPersona && body?["relay"]?.string == "answer" { return false }
-        if body?["owner_reference"] != nil { return false }
-        return !["still_running", "needs_user", "owner_action", "owner_quoted", "owner_subscribed", "owner_referenced"]
-            .contains { body?[$0]?.bool == true }
+
+        func allows(_ item: FeedItem, policy: UIPlacementTimelinePolicy? = nil) -> Bool {
+            guard enabled else { return true }
+            guard !item.id.isEmpty, !conflicts.contains(item.id), !item.failed, !item.turnInterrupted,
+                  !item.interrupted, item.receiptError?.isEmpty != false, item.pendingCard == nil else { return false }
+            if let entry = byItem[item.id] {
+                guard entry.anchor.sourceKind == .feed, ChatLines.movable(entry) else { return false }
+                switch (item.kind, entry.classId) {
+                case (.routed, .settledDispatch), (.routed, .inboxAutoForward), (.task, .settledDispatch),
+                     (.answered, .answeredReceipt): break
+                default: return false
+                }
+                if let policy, !policy.assess(entry).isInside { return false }
+            } else if !entries.isEmpty || policy != nil {
+                return false
+            }
+            if let status = item.inboxForwardStatus, !["forwarded", "queued", "resumed"].contains(status) { return false }
+            if item.kind == .answered, item.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+               !item.answeredItems.contains(where: { !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) { return false }
+            let body = item.body
+            if let id = body?["interaction_id"]?.string, pending?.interactionIDs.contains(id) == true { return false }
+            if let id = body?["tool_use_id"]?.string, pending?.toolUseIDs.contains(id) == true { return false }
+            if let id = body?["plan_id"]?.string, pending?.planIDs.contains(id) == true { return false }
+            if let state = body?["state"], !["done", "completed", "accepted", "answered", "auto_done", "cancelled"].contains(state.string ?? "") { return false }
+            if item.sentByPersona && body?["relay"]?.string == "answer" { return false }
+            if body?["owner_reference"] != nil { return false }
+            return !["still_running", "needs_user", "owner_action", "owner_quoted", "owner_subscribed", "owner_referenced"]
+                .contains { body?[$0]?.bool == true }
+        }
     }
 
     /// A real work header and its lazy rows are a unit, regardless of disclosure state. Only an uninterrupted
@@ -1854,6 +1985,7 @@ extension ChatLines {
         var afterAnswer = false
         var day: Date?
         let calendar = Calendar.current
+        lazy var historyLocks = PhoneTranscriptLocks(timelineEntries)
         func flush() {
             defer { work = []; reports = []; afterAnswer = false }
             guard let first = reports.first else { out += work; return }
@@ -1915,7 +2047,7 @@ extension ChatLines {
                 let protected = item.isError == true || item.supervisionUser == true || item.fold?.supervisionUser == true
                 let outside = timelinePolicy.map { policy in
                     policy.assess(Self.matchingTimelineMeta(for: [item], in: timelineEntries)).classId == nil
-                } ?? false
+                } ?? historyLocks.overlaps([item])
                 if afterAnswer || protected || outside { flush() }
                 if protected || outside {
                     out += unfold([line], streaming: streaming)
@@ -1993,9 +2125,141 @@ extension ChatLines {
     /// (`loadedFrom`); older historical feed cards wait for the page that covers them instead of piling up above the
     /// newest window.
     static func mergeFeed(_ lines: [ChatLine], _ feed: [FeedItem], earliest: Date? = nil,
-                          compactBackgroundSources: Bool = false, processRecords: Set<String> = []) -> [ChatLine] {
-        let window = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
-        let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(window, in: lines) : window
+                          compactBackgroundSources: Bool = false, u7: U7Context? = nil,
+                          processRecords: Set<String>? = nil) -> [ChatLine] {
+        // nil is the standard timeline. The phone may have an open work disclosure even with no receipts.
+        func legacy() -> [ChatLine] {
+            let window = earliest.map { cutoff in feed.filter { $0.at >= cutoff } } ?? feed
+            let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(window, in: lines) : window
+            return weaveLegacyFeedCards(lines, shown, processRecords: processRecords ?? [])
+        }
+        guard let u7, let timeline = u7.timeline else { return legacy() }
+        let shown = compactBackgroundSources ? withoutDuplicateInboxForwards(feed, in: lines) : feed
+        var causalCards: [U7.FeedCard] = []
+        var feedByID: [String: FeedItem] = [:]
+        var legacyCards: [FeedItem] = []
+        for item in shown {
+            if item.u7HasCausalFields {
+                causalCards.append(item.u7Card)
+                feedByID[item.id] = item
+            } else {
+                legacyCards.append(item)
+            }
+        }
+        // Disclosure children have no sequence of their own. Keep them with the header that owns their anchors;
+        // otherwise sorting or clipping an open trace can move its steps into a different exchange.
+        var details: [String: [ChatLine]] = [:]
+        let phone = processRecords != nil
+        let roots = phone ? phoneCausalRoots(lines, details: &details) : lines
+        let lineEntries = causalLineEntries(roots, rawItems: u7.items, phone: phone)
+        let projection = timeline.project(U7.LiveProjectInput(
+            entries: lineEntries.map(\.entry),
+            cards: causalCards,
+            transcriptItems: u7.items.u7Items(),
+            settled: u7.settled,
+            error: u7.error,
+            hasMore: u7.hasMore,
+            clearFloorOverride: u7.clearFloor,
+            beforeClear: u7.beforeClear,
+            earlierHistoryPending: u7.hasMore,
+            transcriptAuthoritative: u7.transcriptAuthoritative
+        ))
+        guard projection.causalActive else { return legacy() }
+        let lineByID = Dictionary(lineEntries.map { ($0.entry.id, $0.line) }, uniquingKeysWith: { first, _ in first })
+        var out: [ChatLine] = []
+        out.reserveCapacity(projection.order.count + legacyCards.count)
+        for id in projection.order {
+            if let line = lineByID[id] {
+                out.append(line)
+                if let children = details[id] { out += children }
+            } else if let item = feedByID[id] {
+                out.append(.feed(item))
+            }
+        }
+        // Only cards without causal fields use wall time. Never reinsert a held, retired or clipped card.
+        let legacyWindow = earliest.map { cutoff in legacyCards.filter { $0.at >= cutoff } } ?? legacyCards
+        let ordered = legacyWindow.sorted { ($0.at, $0.id) < ($1.at, $1.id) }
+        return weaveLegacyFeedCards(out, ordered, processRecords: processRecords ?? [])
+    }
+
+    private static func phoneCausalRoots(_ lines: [ChatLine], details: inout [String: [ChatLine]]) -> [ChatLine] {
+        var roots: [ChatLine] = []
+        for line in lines {
+            if let head = roots.last, case .work(let group, _, _, _, _) = head.content {
+                switch line.content {
+                case .workStep(let id, _, _) where id == group,
+                     .workEnd(let id, _, _) where id == group,
+                     .agents(let id, _, _, false) where id == group,
+                     .toolRun(let id, _, _, _) where id.hasPrefix(group + "/run-"):
+                    details[group, default: []].append(line)
+                    continue
+                default: break
+                }
+            }
+            roots.append(line)
+        }
+        return roots
+    }
+
+    /// Maps each rendered chat line to its U7 effective causal sequence and covered transcript item anchors: a line
+    /// containing a user input opens the next 1-based turn; each transcript item uses its positive effective causal
+    /// sequence (`causal_seq` else `seq`), falling back to the turn when it has none; the line takes the minimum.
+    private static func causalLineEntries(
+        _ lines: [ChatLine], rawItems: [Item], phone: Bool
+    ) -> [(line: ChatLine, entry: U7.ProjectedEntry)] {
+        let rawByID = Dictionary(rawItems.map { ($0.id, $0) }, uniquingKeysWith: { _, newer in newer })
+        let coordinates = rawItems.u7CausalSequences()
+        var out: [(line: ChatLine, entry: U7.ProjectedEntry)] = []
+        out.reserveCapacity(lines.count)
+        var turn: Int64 = 0
+        for line in lines {
+            let items: [Item]
+            if phone, case .supervision(_, let trace, _, _) = line.content {
+                // The phone defers the report's children. Its inputs must still resolve feed anchors.
+                items = trace.flatMap(Self.lineItems)
+            } else {
+                items = lineItems(line)
+            }
+            let hasUser = items.contains { $0.role == "user" && $0.isUserInput }
+            if hasUser { turn += 1 }
+            var anchors: [U7.Anchor] = []
+            anchors.reserveCapacity(items.count)
+            var effective: Int64 = Int64.max
+            for item in items {
+                let raw = rawByID[item.id] ?? item
+                let mapped = coordinates[item.id].map(Int64.init) ?? Int64(raw.effectiveCausalSeq)
+                let seq = mapped > 0 ? mapped : (turn > 0 ? turn : 1)
+                anchors.append(U7.Anchor(id: item.id, causalSeq: seq))
+                if seq < effective { effective = seq }
+            }
+            let causalSeq = effective != Int64.max ? effective : (turn > 0 ? turn : 1)
+            let stamp = U7.Timestamp(date: lineTimestamp(line, items: items))
+            out.append((line, U7.ProjectedEntry(
+                id: line.id, role: hasUser ? .user : .assistant,
+                turn: turn > 0 ? turn : 1, causalSeq: causalSeq,
+                atNs: stamp.atNs, atMs: stamp.atMs, anchors: anchors
+            )))
+        }
+        return out
+    }
+
+    private static func lineTimestamp(_ line: ChatLine, items: [Item]) -> Date? {
+        switch line.content {
+        case .feed(let item):
+            return item.at.isMeaningful ? item.at : nil
+        case .day(let date):
+            return date.isMeaningful ? date : nil
+        default:
+            if let input = items.first(where: { $0.role == "user" && $0.isUserInput })?.ts, input.isMeaningful {
+                return input
+            }
+            return items.lazy.compactMap(\.ts).first(where: \.isMeaningful)
+        }
+    }
+
+    /// Weave only the legacy window, in its existing order, without reordering the projected transcript.
+    private static func weaveLegacyFeedCards(_ lines: [ChatLine], _ shown: [FeedItem],
+                                              processRecords: Set<String>) -> [ChatLine] {
         guard !shown.isEmpty else { return lines }
         var out: [ChatLine] = []
         out.reserveCapacity(lines.count + shown.count)

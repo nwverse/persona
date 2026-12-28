@@ -117,7 +117,8 @@ func TestCatalogInvariants(t *testing.T) {
 		}
 	}
 
-	// Verify web:compact header released vs recommended separation (no legacy parity hack needed).
+	// The session overview still releases what Web showed before its recommendation. The other two follow theirs since
+	// the Standard template (#44011).
 	header, ok := cat.Region(uiplacementscatalog.ConversationHeader)
 	if !ok {
 		t.Fatal("missing conversation header region")
@@ -126,8 +127,12 @@ func TestCatalogInvariants(t *testing.T) {
 		switch entry.ID() {
 		case uiplacementscatalog.ConversationLocate, uiplacementscatalog.ConversationOverview, uiplacementscatalog.ConversationNewChat:
 			se, ok := entry.Scope("web:compact")
-			if !ok || se.Released().Visibility() != assistantwire.UIPlacementVisibilityPinned || se.Recommended().Visibility() != assistantwire.UIPlacementVisibilityMore {
-				t.Errorf("%s web:compact = %+v, want released=pinned recommended=more", entry.ID(), se)
+			want := assistantwire.UIPlacementVisibilityMore
+			if entry.ID() == uiplacementscatalog.ConversationOverview {
+				want = assistantwire.UIPlacementVisibilityPinned
+			}
+			if !ok || se.Released().Visibility() != want || se.Recommended().Visibility() != assistantwire.UIPlacementVisibilityMore {
+				t.Errorf("%s web:compact = %+v, want released=%s recommended=more", entry.ID(), se, want)
 			}
 		}
 	}
@@ -268,7 +273,7 @@ func TestReleasedForHostMatchesFreshUnadoptedReality(t *testing.T) {
 
 	web := source.ReleasedForHost(assistantwire.UIPlacementHostWeb)
 
-	// 1. Desktop conversation header: 5 pinned buttons in BUNDLED_HEADER_ORDER, no released limit.
+	// 1. Desktop conversation header: 4 pinned buttons in BUNDLED_HEADER_ORDER, no released limit.
 	headerReg := findBucket(web, "web:regular", uiplacementscatalog.ConversationHeader, "")
 	if headerReg.Limit != nil {
 		t.Errorf("web:regular conversation.header limit = %d, want nil", *headerReg.Limit)
@@ -283,7 +288,6 @@ func TestReleasedForHostMatchesFreshUnadoptedReality(t *testing.T) {
 		uiplacementscatalog.ConversationLocate,
 		uiplacementscatalog.ConversationOverview,
 		uiplacementscatalog.ConversationFiles,
-		uiplacementscatalog.ConversationNewChat,
 		uiplacementscatalog.ConversationTasks,
 	}
 	if !slices.Equal(pinnedHeader, wantPinnedHeader) {
@@ -483,5 +487,62 @@ func TestPublicCatalogCachedAndReleasedBucketsIsolated(t *testing.T) {
 		if !reflect.DeepEqual(before, after) {
 			t.Fatalf("host %s mutating returned ReleasedForHost buckets affected subsequent call", host)
 		}
+	}
+}
+
+func TestOrderGroupsCatalogDeclarations(t *testing.T) {
+	source := uiplacementscatalog.DefaultReleasedSource()
+	groups := source.OrderGroups()
+	want := map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID{
+		"core/navigation.sidebar-conversations": {
+			{
+				"core/navigation.conversation-display",
+				"core/navigation.conversation-create",
+			},
+			{
+				"core/navigation.conversation-pinned-section",
+				"core/navigation.conversation-tag-groups",
+				"core/navigation.conversation-waiting-section",
+				"core/navigation.conversation-recent-section",
+			},
+		},
+		"core/navigation.sidebar-hover-card": {
+			{
+				"core/navigation.hover-activity",
+				"core/navigation.hover-machine",
+				"core/navigation.hover-workspace",
+				"core/navigation.hover-branch",
+				"core/navigation.hover-source",
+				"core/navigation.hover-todo",
+			},
+		},
+		uiplacementscatalog.MessageProcessBlocks: {
+			{
+				"core/message.thinking-block",
+				"core/message.work-steps",
+				"core/message.answer-body",
+				"core/message.turn-sources",
+				"core/message.turn-changes",
+			},
+		},
+	}
+	if !reflect.DeepEqual(groups, want) {
+		t.Fatalf("OrderGroups() = %+v, want %+v", groups, want)
+	}
+	if !reflect.DeepEqual(uiplacementscatalog.OrderGroups(), want) {
+		t.Fatal("package OrderGroups() diverged from ReleasedSource.OrderGroups()")
+	}
+
+	// Ungrouped regions return nil OrderGroups().
+	cat := uiplacementscatalog.PublicCatalog()
+	if reg, ok := cat.Region(uiplacementscatalog.ConversationHeader); !ok || reg.OrderGroups() != nil {
+		t.Fatalf("ConversationHeader OrderGroups() = %+v (ok=%v), want nil", reg.OrderGroups(), ok)
+	}
+
+	// Mutating returned map or slices must not leak into subsequent calls.
+	groups["core/navigation.sidebar-conversations"][0][0] = "core/mutated.entry"
+	delete(groups, uiplacementscatalog.MessageProcessBlocks)
+	if after := source.OrderGroups(); !reflect.DeepEqual(after, want) {
+		t.Fatalf("mutating OrderGroups() leaked into subsequent call: %+v", after)
 	}
 }

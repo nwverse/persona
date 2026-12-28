@@ -598,7 +598,7 @@ func TestOrcaKeysAndText(t *testing.T) {
 }
 
 // A colored screen read gets the plain rows (CRLF-ended like colored ones); "recent" asks for Orca's output tail
-// first (hostorca_scrollback.go), and reads the screen when Orca answers with the screen (nothing above it).
+// first (hostorca_launch.go), and reads the screen when Orca answers with the screen (nothing above it).
 func TestOrcaScreenIsPlain(t *testing.T) {
 	n, o, _ := orcaSession(t)
 	o.SetScreen("term_1", "line one\nline two\n")
@@ -1087,23 +1087,28 @@ func TestOrcaPollingCost(t *testing.T) {
 
 // A hook reporting an Orca pane is bound only on a machine whose engine is Orca; a herdr machine stays as it was.
 func TestOrcaHookPaneBinding(t *testing.T) {
+	const pane = "orca:tab1:leaf1"
 	n, _, _ := herdrNode(t)
 	_, _ = hubPipe(t, n), 0
-	in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(sidA), HookEventName: "Notification"})
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: "orca:tab1:leaf1"})
-	n.mu.Lock()
-	_, bound := n.panes["orca:tab1:leaf1"]
-	n.mu.Unlock()
-	if bound {
+	hook := func(id string) {
+		in, _ := json.Marshal(hookInput{SessionID: wireids.SessionID(id), HookEventName: "Notification"})
+		_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: pane})
+	}
+	if hook(sidA); boundTo(n, pane) != "" {
 		t.Error("an Orca pane bound on a herdr machine")
 	}
 	n.eng.name = proto.EngineOrca
-	_, _ = n.handleHook(context.Background(), sockRequest{Kind: "hook", Input: in, Pane: "orca:tab1:leaf1"})
-	n.mu.Lock()
-	_, bound = n.panes["orca:tab1:leaf1"]
-	n.mu.Unlock()
-	if !bound {
+	if hook(sidA); boundTo(n, pane) != sidA {
 		t.Error("an Orca pane not bound on an Orca machine")
+	}
+	receipt := func() bool { st, _ := n.state.get(sidA); return st.OrcaTerminal != nil }
+	n.state.put(sidA, sessionState{Pane: pane, OrcaTerminal: &orcaTerminalOwner{}})
+	token := bindReadonlyReport(t, n, pane, sidA)
+	if hook(sidA); !receipt() || !n.readonlyRegistry().Has(token) {
+		t.Error("a repeated hook ended the pane's grant or its terminal receipt")
+	}
+	if hook(sidB); receipt() || n.readonlyRegistry().Has(token) {
+		t.Error("another session's hook left the pane's old grant or terminal receipt")
 	}
 }
 

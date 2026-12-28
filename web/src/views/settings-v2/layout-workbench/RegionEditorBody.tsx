@@ -1,5 +1,5 @@
 // Shared linear 40px Region Body editor used by both the Full-Site Feed and the Fullscreen Inspector.
-import { useState } from "react";
+import { memo, useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_ACTIONS_REGION } from "../../chat/composer-actions-placements";
@@ -8,6 +8,7 @@ import { DerivedClickPopoverOption } from "../../settings/DerivedClickPopoverOpt
 import {
   groupComposerWorkbenchItems,
   supportsWorkbenchReorder,
+  targetRegionIdForEntry,
   type ComposerDestination,
   type ComposerInspectorSlotId,
   type ResolvedWorkbenchItem,
@@ -115,7 +116,7 @@ export function RegionLimitStepper({ resolved, controller, popover = false }: {
     </button>
   );
   return (
-    <div className="uil-stepper" role="group" aria-label={t(labelKey)}>
+    <div className="uil-stepper" role="group" aria-label={t(labelKey)} aria-busy={controller.status.isSaving(region.id) || undefined}>
       {step("dec", lower)}
       <span className="uil-step-val whitespace-nowrap" data-limit-value={popover ? undefined : value} data-limit-region={region.id} data-rpop-limit-value={popover ? value : undefined}>
         {label}
@@ -133,10 +134,10 @@ export function RegionEditorBody({
   externalRetainedItemIds,
   onFilterInteraction,
 }: RegionEditorBodyProps) {
-  const { navigation, layout, sidebar, status, adoption, overallAdoption, edits } = controller;
+  const { navigation, layout, sidebar, status, edits } = controller;
   const { deckFilter, setDeckFilter, focusedItemId, syncCanvasToRegion, selectControl, jumpToManagement } = navigation;
   const { assistantName } = layout;
-  const { canWritePlacements, canResetEntry } = status;
+  const { canWritePlacements, canResetEntry, isSaving } = status;
   const {
     handleVisibilityChange: commitVisibilityChange,
     handleEntryDestinationChange: commitEntryDestinationChange,
@@ -156,16 +157,12 @@ export function RegionEditorBody({
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: "before" | "after" } | null>(null);
   const [dropGroupId, setDropGroupId] = useState<ComposerInspectorSlotId | null>(null);
 
-  const { region, items, variant, offeredVariants } = resolved;
+  const { region, variant, offeredVariants } = resolved;
+  // Once unified timeline v2 is taken over, hide the legacy global background-activity fold toggle row.
+  const items = layout.timelineTakenOver
+    ? resolved.items.filter((entry) => entry.item.id !== "core/message.background-activity")
+    : resolved.items;
   const variants = visibleRegionVariants(resolved);
-  const adoptionPlan = !onlyHidden ? adoption.plansByRegion.get(region.id) : undefined;
-  const canShowAdoptionBanner = Boolean(
-    adoptionPlan &&
-    adoptionPlan.safeCount > 0 &&
-    layout.publicWritable &&
-    !overallAdoption?.dismissed,
-  );
-
   const hiddenCount = items.filter((e) => e.visibility === "hidden").length;
   const showOnlyHidden = onlyHidden || (compact && deckFilter === "hidden");
 
@@ -367,6 +364,7 @@ export function RegionEditorBody({
         className="uil-linear-row uil-linear-row-compact"
         data-deck-row={item.id}
         data-entry-source={source}
+        aria-busy={isSaving(targetRegionIdForEntry(region.id, item), item.id) || undefined}
         data-entry-rich={isRichRow ? "true" : undefined}
         data-slot-group={groupId}
         data-focused={isFocused ? "true" : undefined}
@@ -603,6 +601,7 @@ export function RegionEditorBody({
           className="uil-linear-row uil-linear-row-rich"
           data-deck-row={item.id}
           data-entry-source={source}
+          aria-busy={isSaving(targetRegionIdForEntry(region.id, item), item.id) || undefined}
           data-entry-rich="true"
           data-focused={isFocused ? "true" : undefined}
           data-dragging={isDragging ? "true" : undefined}
@@ -772,6 +771,7 @@ export function RegionEditorBody({
         className="uil-linear-row"
         data-deck-row={item.id}
         data-entry-source={source}
+        aria-busy={isSaving(targetRegionIdForEntry(region.id, item), item.id) || undefined}
         data-focused={isFocused ? "true" : undefined}
         data-dragging={isDragging ? "true" : undefined}
         data-drop-pos={dropPos}
@@ -913,59 +913,6 @@ export function RegionEditorBody({
 
   return (
     <>
-      {/* Restrained single-region grouped recommendation update banner (shown only when safe updates exist and version is not dismissed) */}
-      {canShowAdoptionBanner && adoptionPlan && (
-        <div
-          className="uil-adopt-banner"
-          data-testid="uil-region-adopt-banner"
-          data-adopt-region={region.id}
-        >
-          <div className="uil-adopt-banner-copy">
-            <Icon name="spark" size={13} stroke={1.9} className="shrink-0 text-accent-ink" />
-            <div className="uil-adopt-banner-text">
-              <span className="uil-adopt-banner-title">
-                {t("settings-ui-layout.adopt_banner_title", { count: adoptionPlan.changes.length })}
-              </span>
-              <span className="uil-adopt-banner-meta">
-                {adoptionPlan.safeCount > 0 && (
-                  <span>{t("settings-ui-layout.adopt_banner_safe", { count: adoptionPlan.safeCount })}</span>
-                )}
-                {adoptionPlan.safeCount > 0 && adoptionPlan.overrideCount > 0 && (
-                  <span aria-hidden="true">·</span>
-                )}
-                {adoptionPlan.overrideCount > 0 && (
-                  <span>{t("settings-ui-layout.adopt_banner_custom_kept", { count: adoptionPlan.overrideCount })}</span>
-                )}
-              </span>
-            </div>
-          </div>
-          <div className="uil-adopt-banner-actions">
-            <button
-              type="button"
-              className="uil-adopt-review-btn"
-              data-testid="uil-region-adopt-trigger"
-              data-adopt-trigger={region.id}
-              disabled={!canWritePlacements || status.busy}
-              onClick={() => adoption.expand(region.id)}
-            >
-              {t("settings-ui-layout.adopt_review_btn")}
-            </button>
-            {overallAdoption?.dismiss && (
-              <button
-                type="button"
-                className="uil-subtle-btn uil-adopt-dismiss-btn"
-                data-testid="uil-region-adopt-dismiss"
-                data-adopt-dismiss={region.id}
-                disabled={status.busy}
-                onClick={overallAdoption.dismiss}
-              >
-                {t("settings-ui-layout.overall_adopt_dismiss_btn")}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Compact 1-row visual style thumbnails */}
       {!onlyHidden && variants.length > 0 && (
         <div
@@ -973,7 +920,7 @@ export function RegionEditorBody({
           data-testid={compact ? "uil-variants-section" : `uil-variants-${region.id}`}
         >
           <div className="uil-block-label">{t("settings-ui-layout.style_section")}</div>
-          <div className="uil-style-strip">
+          <div className="uil-style-strip" aria-busy={isSaving(region.id) || undefined}>
             {variants.map(({ id, titleKey, descKey, thumb }) => {
               const selected = variant === id;
               return (
@@ -1148,3 +1095,53 @@ export function RegionEditorBody({
     </>
   );
 }
+
+/** Whether two values hold the same plain data. Anything else that is not the very same object counts as different. */
+function sameData(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+  if ((a instanceof Map && b instanceof Map) || (a instanceof Set && b instanceof Set)) return sameData([...a], [...b]);
+  const proto = Object.getPrototypeOf(a);
+  if (proto !== Object.getPrototypeOf(b) || (proto !== Object.prototype && proto !== Array.prototype)) return false;
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => key in right && sameData(left[key], right[key]));
+}
+
+/** Whether a feed card would be drawn the same. It lists all RegionEditorBody reads while drawing in the feed (never
+ *  `compact`): a new value read there has to be compared here too. Handlers are left out, the feed passes ones that never go stale. */
+function drawnTheSame(prev: RegionEditorBodyProps, next: RegionEditorBodyProps): boolean {
+  const { region, items } = next.resolved;
+  if (
+    prev.compact !== next.compact ||
+    prev.onlyHidden !== next.onlyHidden ||
+    prev.externalRetainedItemIds !== next.externalRetainedItemIds ||
+    prev.onFilterInteraction !== next.onFilterInteraction ||
+    !sameData(prev.resolved, next.resolved)
+  ) return false;
+  const { navigation: wasAt, layout: was, status: before, sidebar: pagesBefore } = prev.controller;
+  const { navigation: isAt, layout: is, status: now, sidebar: pages } = next.controller;
+  if (region.containerKind === "grouped_nav" && (
+    wasAt.focusedItemId !== isAt.focusedItemId ||
+    (Object.keys(pages) as (keyof typeof pages)[]).some((key) => pagesBefore[key] !== pages[key])
+  )) return false;
+  if (
+    was.assistantName !== is.assistantName ||
+    was.shownManagerId !== is.shownManagerId ||
+    // Besides `resolved`, the scope only resets which rows the Hidden filter keeps.
+    (next.onlyHidden && was.effectiveScope !== is.effectiveScope) ||
+    was.timelineTakenOver !== is.timelineTakenOver ||
+    before.canWritePlacements !== now.canWritePlacements ||
+    before.isSaving(region.id) !== now.isSaving(region.id)
+  ) return false;
+  return items.every((entry) => {
+    const { item } = entry;
+    const target = targetRegionIdForEntry(region.id, item);
+    return (wasAt.focusedItemId === item.id) === (isAt.focusedItemId === item.id) &&
+      before.isSaving(target, item.id) === now.isSaving(target, item.id) &&
+      before.canResetEntry(region, entry) === now.canResetEntry(region, entry);
+  });
+}
+
+/** RegionEditorBody in the feed, which shows some fifty of them: one is drawn again only when something in it changed. */
+export const FeedRegionBody = memo(RegionEditorBody, drawnTheSame);

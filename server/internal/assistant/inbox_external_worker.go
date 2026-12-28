@@ -24,7 +24,6 @@ type externalVerdict = w.ExternalVerdict
 type externalInboxTriager func(context.Context, externalTriageInput) ([]externalVerdict, error)
 
 func (s *Service) externalInboxLoop(ctx context.Context) {
-	s.inbox.init()
 	taskapp.RunExternalInbox(ctx, s.inbox.externalWake, s.sweepExternalInbox, s.pruneSystemEventPayloads, s.logf)
 }
 
@@ -121,10 +120,10 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 	b := &s.inbox
 	id := string(work.InboxID)
 	syncExtRuleVis(inboxcontext.WithBulkVisibility(ctx, cfg, s.inboxVisibilityProviders(cfg)), s) // cfg is fresh: no second read
-	b.mu.Lock()
-	it := b.items[id]
+	b.Hold()
+	it := b.Held().Items()[id]
 	if it == nil {
-		b.mu.Unlock()
+		b.Release()
 		raw, err := store.LoadExternalInboxItem(ctx, work.InboxID)
 		if err != nil || len(raw) == 0 {
 			return TierNoise, err
@@ -133,15 +132,15 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 		if err := json.Unmarshal(raw, &row); err != nil {
 			return TierNoise, err
 		}
-		b.mu.Lock()
-		it = b.items[id]
+		b.Hold()
+		it = b.Held().Items()[id]
 		if it == nil {
-			b.stored(&row)
-			b.publishItem(id, &row)
+			b.Stored(&row)
+			b.Publish(id, &row)
 			it = &row
 		}
 	}
-	defer b.mu.Unlock()
+	defer b.Release()
 	if it.VisibilityExcluded ||
 		!s.inboxVisibilityProviderAllowed(cfg, it.Source) || inboxVisibilityWithMembersExcludedLocked(b, it, cfg) {
 		return TierNoise, nil
@@ -152,7 +151,7 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 	if !slices.Equal(it.ExternalPath, work.Path) || b.mutedBy(it) != nil {
 		return TierNoise, nil
 	}
-	if !it.open() {
+	if !it.Open() {
 		if work.EntityState.IsTerminal() {
 			return taskapp.TerminalWatchOnly, nil
 		}
@@ -167,7 +166,7 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 	if it.Last == work.Cursor && it.Urgent {
 		return taskapp.ImmediateAction, nil
 	}
-	if it.Last == work.Cursor && it.ownerOK() {
+	if it.Last == work.Cursor && it.OwnerOK() {
 		return TierAction, nil
 	}
 	// A configured noise/FYI policy holds even before the worker's model pass.
