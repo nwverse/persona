@@ -222,13 +222,13 @@ func (h *DeferredHolds) ApplyOrDefer(
 	}
 
 	h.replayMu.Lock()
-	defer h.replayMu.Unlock()
 	for {
 		if !h.drainLocked(gate, held, apply) {
 			// Writes paused mid-drain. Enqueue incoming atomically under quiesce.mu
 			// if still paused; if writes already resumed, loop to drain and apply.
 			release, ok := gate.AcquireOrDefer(ctx, enqueue)
 			if !ok {
+				h.replayMu.Unlock()
 				return
 			}
 			release()
@@ -236,12 +236,20 @@ func (h *DeferredHolds) ApplyOrDefer(
 		}
 		release, ok := gate.AcquireOrDefer(ctx, enqueue)
 		if !ok {
+			h.replayMu.Unlock()
 			return
 		}
-		defer release()
 		if !h.epochMatches(device, epoch) {
+			h.replayMu.Unlock()
+			release()
 			return
 		}
+		// Release replayMu before the caller's apply. apply may re-enter
+		// DeferredHolds (an update that lifts a hold reaches ApplyOrDefer), and
+		// replayMu is not reentrant. The drain and write-gate admission above
+		// keep queued holds ahead of this write.
+		h.replayMu.Unlock()
+		defer release()
 		apply(ctx, device, asOf, hold)
 		return
 	}
@@ -263,7 +271,6 @@ func (h *DeferredHolds) RunClaim(
 		return true
 	}
 	h.replayMu.Lock()
-	defer h.replayMu.Unlock()
 	for !h.drainLocked(gate, false, apply) {
 		release, ok := gate.AcquireOrDefer(context.Background(), func() {
 			h.mu.Lock()
@@ -271,6 +278,7 @@ func (h *DeferredHolds) RunClaim(
 			h.mu.Unlock()
 		})
 		if !ok {
+			h.replayMu.Unlock()
 			return false
 		}
 		release()
@@ -281,8 +289,12 @@ func (h *DeferredHolds) RunClaim(
 		h.mu.Unlock()
 	})
 	if !ok {
+		h.replayMu.Unlock()
 		return false
 	}
+	// Release replayMu before claim: the claim can re-enter DeferredHolds, and
+	// replayMu is not reentrant. The queue was already drained above.
+	h.replayMu.Unlock()
 	defer release()
 	if claim != nil {
 		claim()
