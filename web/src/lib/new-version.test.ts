@@ -4,8 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appTooOldCoordinator, CHECK_GAP_MS, hasDraft, hasOverlay, hasVerifiedSavedDraft, holdReload, isNewBuild,
-  KEEP_SHELL_MESSAGE, mayReload, newVersionChecker, PREPARE_MAX_MS, prepareShell, QUIET_MS, reloadHeld,
-  runningEntry, shellEntry, shellFingerprint, type Calm,
+  KEEP_SHELL_MESSAGE, mayReload, newVersionChecker, PREPARE_MAX_MS, prepareShell, QUIET_MS, READY_MAX_MS,
+  reloadHeld, runningEntry, shellEntry, shellFingerprint, type Calm,
 } from "./new-version";
 import { KEEP_SHELL_MESSAGE as WORKER_KEEP_SHELL_MESSAGE } from "./sw-shell";
 
@@ -82,11 +82,17 @@ describe("the page's drafts and dialogs", () => {
 });
 
 describe("the checker", () => {
-  function setup(o: { served?: string | Error; calm?: Partial<Calm>; prepare?: () => Promise<unknown> } = {}) {
+  function setup(o: {
+    served?: string | Error;
+    calm?: Partial<Calm>;
+    prepare?: () => Promise<unknown>;
+  } = {}) {
     const log: string[] = [];
     let now = 1_000_000;
     let served: string | Error = o.served ?? shell("index-A.js");
     let calm: Calm = { hidden: false, draft: false, overlay: false, quietMs: QUIET_MS, ...o.calm };
+    let readyAnswer = true;
+    const ready = vi.fn(async () => readyAnswer);
     const c = newVersionChecker({
       running: () => "/assets/index-A.js",
       fetchShell: async () => {
@@ -95,6 +101,7 @@ describe("the checker", () => {
         return served;
       },
       prepare: o.prepare,
+      ready,
       calm: () => calm,
       reload: () => log.push("reload"),
       notify: (reloadNow, held) => {
@@ -106,6 +113,8 @@ describe("the checker", () => {
     let reloadLater: (() => void) | undefined;
     return {
       c,
+      ready,
+      setReady: (v: boolean) => (readyAnswer = v),
       log,
       serve: (s: string | Error) => (served = s),
       setCalm: (x: Partial<Calm>) => (calm = { ...calm, ...x }),
@@ -114,6 +123,62 @@ describe("the checker", () => {
     };
   }
 
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  describe("waiting for the hub's lists to recover before an automatic reload", () => {
+    it("does not reload while the list endpoints still answer the restart gap", async () => {
+      const t = setup({ served: shell("index-B.js") });
+      t.setReady(false);
+      await t.c.check(true);
+      await flush();
+      t.c.tick();
+      await flush();
+      expect(t.ready).toHaveBeenCalled();
+      expect(t.log).toEqual(["fetch"]);
+    });
+
+    it("reloads once after the lists recover", async () => {
+      const t = setup({ served: shell("index-B.js") });
+      t.setReady(false);
+      await t.c.check(true);
+      await flush();
+      expect(t.log).toEqual(["fetch"]);
+      t.setReady(true);
+      t.c.tick();
+      await flush();
+      expect(t.log).toEqual(["fetch", "reload"]);
+      t.c.tick();
+      await flush();
+      expect(t.log).toEqual(["fetch", "reload"]);
+    });
+
+    it("reloads at the readiness deadline even if the lists never recover", async () => {
+      const t = setup({ served: shell("index-B.js") });
+      t.setReady(false);
+      await t.c.check(true);
+      await flush();
+      expect(t.log).toEqual(["fetch"]);
+      t.wait(READY_MAX_MS - 1);
+      t.c.tick();
+      await flush();
+      expect(t.log).toEqual(["fetch"]);
+      t.wait(1);
+      t.c.tick();
+      await flush();
+      expect(t.log).toEqual(["fetch", "reload"]);
+    });
+
+    it("the notice's reload button reloads immediately without waiting for readiness", async () => {
+      const t = setup({ served: shell("index-B.js"), calm: { overlay: true } });
+      t.setReady(false);
+      await t.c.check(true);
+      await flush();
+      expect(t.log).toEqual(["fetch", "notify"]);
+      t.click();
+      expect(t.log).toEqual(["fetch", "notify", "reload"]);
+    });
+  });
+
   it("while something live holds it, says so in the holder's words and reloads once it is let go (#22594)", async () => {
     const t = setup({ served: shell("index-B.js"), calm: { held: "录音结束后再加载", hidden: true } });
     await t.c.check(true);
@@ -121,6 +186,7 @@ describe("the checker", () => {
     expect(t.log).toEqual(["fetch", "notify: 录音结束后再加载"]);
     t.setCalm({ held: undefined });
     t.c.tick();
+    await flush();
     expect(t.log).toEqual(["fetch", "notify: 录音结束后再加载", "reload"]);
   });
 
@@ -134,6 +200,7 @@ describe("the checker", () => {
   it("reloads at once when a new build is served and the page is idle", async () => {
     const t = setup({ served: shell("index-B.js") });
     await t.c.check(true);
+    await flush();
     expect(t.log).toEqual(["fetch", "reload"]);
   });
 
@@ -149,6 +216,7 @@ describe("the checker", () => {
     t.setCalm({ quietMs: QUIET_MS });
     t.c.tick();
     t.c.tick();
+    await flush();
     expect(t.log).toEqual(["fetch", "notify", "reload"]);
   });
 
@@ -158,6 +226,7 @@ describe("the checker", () => {
     expect(t.c.waiting()).toBe(false);
     t.serve(shell("index-A.js", "styles-NEW.css"));
     await t.c.check(true);
+    await flush();
     expect(t.log).toEqual(["fetch", "fetch", "reload"]);
     expect(shellFingerprint(shell("index-A.js"))).toBe("/assets/index-A.js /assets/react-AAAA.js /assets/styles-CCCC.css");
     expect(shellFingerprint("<html>sign in</html>")).toBe("");

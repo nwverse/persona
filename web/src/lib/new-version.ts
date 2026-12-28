@@ -15,8 +15,9 @@
 // the page never reloads by itself; the toast says why (the holder's words) and the reload comes once the last hold goes
 // and the page is quiet.
 import { BASE } from "./base";
-import { clientCompatRefusal, onClientCompatRefusal, type ClientCompatRefusal } from "./api";
+import { ApiError, api, clientCompatRefusal, HubTimeoutError, isTransient, onClientCompatRefusal, type ClientCompatRefusal } from "./api";
 import { reloadClearingShell } from "./chunk-recovery";
+import { isRestartGapError } from "./read-backoff";
 import { reloadHeld } from "./reload-holds";
 import { onHello } from "./store";
 
@@ -32,6 +33,11 @@ export const CHECK_GAP_MS = 20_000;
 export const WAIT_TICK_MS = 15_000;
 /** How long automatic reload waits for the worker to prepare the new shell. */
 export const PREPARE_MAX_MS = 20_000;
+/** How long an automatic reload waits for the new slot's list contracts to answer before reloading anyway. The
+ *  bounded wait must never keep an open tab on the old build forever; the manual Reload button skips it. */
+export const READY_MAX_MS = 60_000;
+/** Short probe timeout: the new slot answers fast once its contracts are registered. */
+const READY_PROBE_TIMEOUT_MS = 5_000;
 /** A copy of sw-shell.ts KEEP_SHELL_MESSAGE. A shared import would create a chunk the classic worker can't load. */
 export const KEEP_SHELL_MESSAGE = "persona.keep-shell";
 
@@ -165,6 +171,8 @@ export interface NewVersionDeps {
   /** Says a new build waits, with the reload at hand; `held`: what holds it (holdReload), in the holder's words. */
   notify: (reloadNow: () => void, held?: string) => void;
   now: () => number;
+  /** Whether the hub's list endpoints answer again after a restart. When omitted the reload is not gated. */
+  ready?: () => Promise<boolean>;
 }
 
 /** One page's checker: `check` asks for the shell, `tick` reloads once preparation is done and the page is calm. */
@@ -176,16 +184,35 @@ export function newVersionChecker(deps: NewVersionDeps) {
   let prepared = !deps.prepare;
   let told = false;
   let gone = false;
+  // Automatic reload waits until the new slot's lists answer or READY_MAX_MS passes; the notice button bypasses it.
+  let readyAt = 0;
+  let readyProbing = false;
   const reloadNow = () => {
     if (gone) return;
     gone = true;
     deps.reload();
   };
+  const listsReady = async (): Promise<boolean> => {
+    if (!deps.ready) return true;
+    if (!readyAt) readyAt = deps.now() + READY_MAX_MS;
+    if (deps.now() >= readyAt) return true;
+    if (readyProbing) return false;
+    readyProbing = true;
+    try {
+      return await deps.ready();
+    } finally {
+      readyProbing = false;
+    }
+  };
   const tick = () => {
     if (!waiting || gone) return;
     const calm = deps.calm();
     if (mayReload(calm)) {
-      if (prepared) reloadNow();
+      if (!prepared) return;
+      void listsReady().then((ok) => {
+        // A check may have finished after the user clicked reload (gone); never reload twice.
+        if (!gone && ok) reloadNow();
+      });
       return;
     }
     if (!told) {
@@ -265,6 +292,31 @@ export async function prepareShell(): Promise<void> {
   }
 }
 
+/** List-refusal codes that mean the new slot's manager/index is still coming up, beyond the read-gap set the list
+ *  readers already keep rows for: the revision route answers `task_revision_unavailable` while no manager task
+ *  contract is registered. */
+const RESTART_READY_CODES = new Set(["task_revision_unavailable"]);
+
+/** Whether one lightweight list probe got an answer that means the hub's list layer is still in its restart gap.
+ *  A coded business refusal other than the gap, an auth/query error, or a fulfilled answer means the hub is
+ *  answering: do not hold the build on those, or a permanently wrong query would never reload. */
+function probeStillStarting(error: unknown): boolean {
+  if (isRestartGapError(error)) return true;
+  if (error instanceof ApiError && RESTART_READY_CODES.has(error.code ?? "")) return true;
+  return error instanceof HubTimeoutError || isTransient(error);
+}
+
+/** Probe the two list layers an automatic reload would leave the page to read first: the Core task revision and a
+ *  first-page session query (no stale epoch token, so it asks the new index for a fresh baseline). A restart gap on
+ *  either keeps the old page and its in-memory lists alive; anything else is the hub answering. */
+async function listsRecovered(): Promise<boolean> {
+  const probes = await Promise.allSettled([
+    api<{ revision?: string }>("/tasks/revision", { timeout: READY_PROBE_TIMEOUT_MS, dedupe: false }),
+    api("/sessions", { query: { limit: "1" }, timeout: READY_PROBE_TIMEOUT_MS, dedupe: false }),
+  ]);
+  return probes.every((p) => p.status === "fulfilled" || !probeStillStarting(p.reason));
+}
+
 function begin(notify: (reloadNow: () => void, held?: string) => void) {
   if (!import.meta.env.PROD || typeof document === "undefined") return;
   const running = runningEntry(document);
@@ -278,6 +330,7 @@ function begin(notify: (reloadNow: () => void, held?: string) => void) {
       return r.text();
     },
     prepare: prepareShell,
+    ready: listsRecovered,
     calm: pageCalm,
     reload: () => {
       // Give the browser up to three seconds to check for a newer service worker before navigating.
