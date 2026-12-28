@@ -150,7 +150,7 @@ func SelfContainedCode(words []string) bool {
 			return false
 		}
 		for _, code := range scripts {
-			if LarkCodeRuns.MatchString(code) || interpreterCodeRuns(base, code) {
+			if interpreterCodeRuns(base, code) {
 				return false
 			}
 		}
@@ -419,40 +419,8 @@ func SelfContainedSegment(words, rawWords []string, rawText string) bool {
 var LarkCodeRuns = lazyre.New("(?i)(?:^|[^.\\w])(?:eval|exec|compile|__import__|import)\\s*\\(" +
 	"|\\brequire\\s*\\(" +
 	"|\\b(?:system|exec[a-z]+|popen[0-9]*|spawn[a-z]*|fork|getoutput|check_output)\\s*\\(" +
-	"|subprocess|importlib|runpy|child_process|ctypes|getattr|__builtins__|builtins|__dict__|globals\\s*\\(|\\bpty\\.|`|\\bqx\\W|%x\\W|open\\s*\\(\\s*[\"']\\s*\\|" +
-	"|\\b(?:posix_spawn\\w*|environ|putenv|unsetenv|getBuiltinModule|createRequire|spawn_sync)\\b")
-
-var (
-	// Ruby allows parentheseless calls (system "id", exec "id", IO.popen ["id"], open "|id"),
-	// reflection via Kernel/send, and %x with any non-word delimiter.
-	rubyCodeRunsRe = lazyre.New(`\b(?:system|exec|spawn|fork|eval|instance_eval|class_eval|module_eval|require|require_relative|load|open|popen|syscall|send|public_send|__send__)\s*(?:\(|["'\x60\[%|/:@\$])|\b(?:Open3|PTY|Kernel|Process)\b|\bIO\s*\.\s*popen\b`)
-	// Perl allows parentheseless calls (system "id", open my $fh, "|-", ..., do "/file", use Mod)
-	// and regex/subscript code evaluation.
-	perlCodeRunsRe = lazyre.New(`\b(?:system|exec|eval|open|sysopen|require|use|do|fork|syscall|readpipe)\s*(?:\(|["'\x60\$@%&\\\/]|my\b|q[qw]?\W|our\b|[A-Za-z_])|\(\?p?\{|\(\?\?\{`)
-	// Node/JS dynamic code evaluation and builtin/native module loaders.
-	nodeCodeRunsRe = lazyre.New(`\b(?:new\s+)?Function\s*\(|\b(?:getBuiltinModule|createRequire|dlopen|spawn_sync)\b|\bprocess\s*\.\s*(?:binding|mainModule|dlopen|getBuiltinModule)\b|\b(?:globalThis|global)\s*\[|\bnew\s+Worker\b|\bvm\s*\.`)
-	// Lua allows string/table calls without parens (os.execute "id", load "code"()) and file loaders.
-	luaCodeRunsRe = lazyre.New(`\b(?:os\s*\.\s*execute|io\s*\.\s*popen|dofile|loadfile|loadstring|package\s*\.\s*loadlib|debug)\b|\bload\s*(?:\(|["'\[]|\{)`)
-	// PHP execution and dynamic include primitives.
-	phpCodeRunsRe = lazyre.New(`(?i)\b(?:shell_exec|passthru|proc_open|popen|pcntl_exec|assert|create_function|call_user_func|include|include_once|require|require_once)\b`)
-)
-
-func interpreterCodeRuns(base, code string) bool {
-	switch {
-	case strings.HasPrefix(base, "ruby"):
-		return rubyCodeRunsRe.MatchString(code)
-	case strings.HasPrefix(base, "perl"):
-		return perlCodeRunsRe.MatchString(code) || perlSubHasInterpolatedSubscript(code)
-	case strings.HasPrefix(base, "node"):
-		return nodeCodeRunsRe.MatchString(code)
-	case strings.HasPrefix(base, "lua"):
-		return luaCodeRunsRe.MatchString(code)
-	case strings.HasPrefix(base, "php"):
-		return phpCodeRunsRe.MatchString(code)
-	default:
-		return false
-	}
-}
+	"|subprocess|importlib|runpy|child_process|ctypes|getattr|__builtins__|builtins|__dict__|globals\\s*\\(|\\bpty\\.|`|\\bqx\\W|open\\s*\\(\\s*[\"']\\s*\\|" +
+	"|\\b(?:posix_spawn\\w*|environ|putenv|unsetenv)\\b")
 
 // AwkScriptReadsOnly reports whether an inline awk/gawk script contains no output or pipe redirections
 // (print/printf > / >> / | / |&), no system() or getline calls, no gawk @ directives (@include, @load,
@@ -1212,11 +1180,11 @@ func perlSubHasInterpolatedSubscript(code string) bool {
 			if j < len(code) && ((code[j] >= 'A' && code[j] <= 'Z') || (code[j] >= 'a' && code[j] <= 'z')) {
 				j++
 			}
-		case code[j] == '+' || code[j] == '-':
+		case code[j] == '+' || code[j] == '-' || code[j] == '!':
 			j++
 		case (code[j] >= 'A' && code[j] <= 'Z') || (code[j] >= 'a' && code[j] <= 'z') || code[j] == '_' || code[j] == ':':
 			for j < len(code) && ((code[j] >= 'A' && code[j] <= 'Z') || (code[j] >= 'a' && code[j] <= 'z') ||
-				(code[j] >= '0' && code[j] <= '9') || code[j] == '_' || code[j] == ':') {
+				(code[j] >= '0' && code[j] <= '9') || code[j] == '_' || code[j] == ':' || code[j] == '\'') {
 				j++
 			}
 		default:
