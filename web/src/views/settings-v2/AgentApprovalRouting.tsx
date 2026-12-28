@@ -33,6 +33,7 @@ export function AgentApprovalRouting({ info, manager, scopedApi, onSaved }: {
 }) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const scopeKey = JSON.stringify([manager, owner]);
+  const followsGlobalPick = new URLSearchParams(location.search).get("manager") !== manager;
   const [renderedScope, setRenderedScope] = useState(scopeKey);
   const [busy, setBusy] = useState(false);
   const hintId = useId();
@@ -78,11 +79,12 @@ export function AgentApprovalRouting({ info, manager, scopedApi, onSaved }: {
     if (busyRef.current || disabled || next === scope || !choices.includes(next) || saveOwner !== owner) return;
     const saveEpoch = scopeEpochRef.current;
     const saveManager = manager;
+    const saveFollowsGlobalPick = followsGlobalPick;
     busyRef.current = true;
     const sameScope = () =>
       scopeEpochRef.current === saveEpoch
       && credentialOwner() === saveOwner
-      && (!chosenManager() || chosenManager() === saveManager);
+      && (!saveFollowsGlobalPick || !chosenManager() || chosenManager() === saveManager);
     const stillMountedInScope = () => mountedRef.current && sameScope();
     setBusy(true);
     try {
