@@ -454,9 +454,13 @@ func wordText(word *syntax.Word) string {
 	return out.String()
 }
 
-// unescapePOSIXLit drops unquoted POSIX backslash escapes while preserving Windows drive/UNC paths.
+// unescapePOSIXLit drops unquoted POSIX backslash escapes while preserving Windows paths to Persona binaries.
 func unescapePOSIXLit(raw string) string {
 	if !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	windowsBase := filepath.Base(strings.ReplaceAll(strings.ToLower(raw), `\`, "/"))
+	if personadNames[windowsBase] {
 		return raw
 	}
 	if len(raw) >= 3 && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) && raw[1] == ':' && raw[2] == '\\' {
