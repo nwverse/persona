@@ -106,7 +106,7 @@ func (b *Occupancy) Drain(ctx context.Context, queue Queue, machine, cwd string)
 		}
 		if !w.task.SaveClaim(ctx) {
 			b.Release(w.id)
-			return
+			continue
 		}
 		b.mu.Lock()
 		b.dispatching[w.id] = true
