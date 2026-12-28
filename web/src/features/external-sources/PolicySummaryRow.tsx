@@ -94,6 +94,13 @@ export function PolicySummaryRow({
   const scopeKey = `${owner}\u0000${manager}:${targetKey}`;
   const [openScope, setOpenScope] = useState<string | null>(null);
   const open = openScope === scopeKey;
+  const setOpen = (next: boolean) => {
+    if (!next) {
+      setOpenScope(null);
+    } else if (credentialOwner() === owner) {
+      setOpenScope(scopeKey);
+    }
+  };
   const [optimistic, setOptimistic] = useState<{ scope: string; base?: ExternalPolicy; policy: ExternalPolicy } | null>(null);
 
   useEffect(() => {
@@ -170,9 +177,7 @@ export function PolicySummaryRow({
         label={rowLabel}
         hint={hint}
         wrapHint
-        onClick={() => {
-          if (credentialOwner() === owner) setOpenScope(scopeKey);
-        }}
+        onClick={() => setOpen(true)}
       />
       {open && (
         <ChannelDefaultsDialog
@@ -180,7 +185,7 @@ export function PolicySummaryRow({
           provider={fixedProvider}
           channel={fixedChannel}
           channels={dialogChannels}
-          onClose={() => setOpenScope(null)}
+          onClose={() => setOpen(false)}
           onSaved={handleSaved}
         />
       )}
@@ -300,10 +305,11 @@ export function PolicySummaryGroup({
     <Group anchor={anchor} title={title} footer={footer}>
       {leadingRows}
       {visibleItems.map((item) => {
-        const key = refKey(item.externalRef);
+        const itemKey = refKey(item.externalRef);
+        const key = `${owner}\u0000${itemKey}`;
         return (
           <PolicySummaryRow
-            key={`${owner}\u0000${key}`}
+            key={key}
             manager={manager}
             externalRef={item.externalRef}
             label={item.label}
@@ -317,7 +323,7 @@ export function PolicySummaryGroup({
             onSaved={handleItemSaved}
             onSupportedChange={useBatch ? undefined : handleSupportedChange}
             prefetched={useBatch ? {
-              policy: batchState.data ? (policyByKey.get(key) ?? {}) : undefined,
+              policy: batchState.data ? (policyByKey.get(itemKey) ?? {}) : undefined,
               loading: batchState.loading,
               error: batchState.error,
             } : undefined}
