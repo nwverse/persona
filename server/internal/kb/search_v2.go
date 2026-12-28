@@ -505,7 +505,8 @@ func (x *v2Snapshot) appendMatches(hits []tieredHit, scores v2ScoreSet, relaxed 
 				}
 			}
 			for _, m := range top {
-				hits = append(hits, tieredHit{Hit: Hit{Path: f.rel, Line: x.rowText(m.id)},
+				line := int(x.rows[m.id].lineIdx) + 1
+				hits = append(hits, tieredHit{Hit: Hit{Path: f.rel, Line: x.rowText(m.id)}, startLine: line, endLine: line,
 					kind: k, entity: entity, Layer: layer, Recency: f.at, Score: m.score, WordHits: m.overlap})
 			}
 		}
@@ -532,7 +533,8 @@ func (x *v2Snapshot) appendMatches(hits []tieredHit, scores v2ScoreSet, relaxed 
 			}
 			off = end
 			for _, m := range top {
-				hits = append(hits, tieredHit{Hit: Hit{Path: f.rel, Line: x.rowText(m.id)},
+				line := int(x.rows[m.id].lineIdx) + 1
+				hits = append(hits, tieredHit{Hit: Hit{Path: f.rel, Line: x.rowText(m.id)}, startLine: line, endLine: line,
 					kind: k, entity: entity, Layer: layer, Recency: f.at, Score: m.score, WordHits: m.overlap})
 			}
 		}
@@ -566,7 +568,8 @@ func (x *v2Snapshot) appendMatches(hits []tieredHit, scores v2ScoreSet, relaxed 
 		}
 		ids = ids[n:]
 		for _, m := range top {
-			hits = append(hits, tieredHit{Hit: Hit{Path: f.rel, Line: x.rowText(m.id)},
+			line := int(x.rows[m.id].lineIdx) + 1
+			hits = append(hits, tieredHit{Hit: Hit{Path: f.rel, Line: x.rowText(m.id)}, startLine: line, endLine: line,
 				kind: k, entity: entity, Layer: layer, Recency: f.at, Score: m.score, WordHits: m.overlap})
 		}
 	}
