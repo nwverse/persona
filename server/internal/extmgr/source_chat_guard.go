@@ -3,8 +3,11 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"runtime"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcechat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,4 +39,86 @@ func (h *Manager) sourceChatSendRefusal(ctx context.Context, by asker, name stri
 		return proto.TextResult(decision.Text(), true), true, decision.Name(), decision.Args()
 	}
 	return proto.ToolResult{}, false, decision.Name(), decision.Args()
+}
+
+// mediaRelayArgs prepares host-file relays for a connector action before the
+// gate. It only acts when the connector declares local file args and its
+// extension runs in the active Linux sandbox; every other call passes through
+// unchanged. A refusal for a declared file is returned as the tool result text
+// so the model can correct the path instead of opening a confirmation card.
+func (h *Manager) mediaRelayArgs(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+	if h.connectors == nil || runtime.GOOS != "linux" || h.extensions == nil || h.extensions.reg == nil {
+		return args, nil
+	}
+	c := h.connectors.Owner(name)
+	if c == nil {
+		return args, nil
+	}
+	declared := c.Manifest().LocalFileArgs
+	if len(declared) == 0 || !fromExtension(c.ID()) {
+		return args, nil
+	}
+	p := h.extensionProvidingConnector(c.ID())
+	if p == nil {
+		return args, nil
+	}
+	st := h.extensions.sandboxOf(ctx, p)
+	if !st.applies || !st.Enabled || !st.Active {
+		return args, nil
+	}
+	dataDir := h.extensions.reg.DataDir(p.Record.ID)
+	relay, err := sandboxmedia.Prepare(ctx, dataDir, args, setOf(declared))
+	if err != nil {
+		if refused, ok := err.(*sandboxmedia.ErrRefused); ok {
+			return args, &mediaRelayError{reason: refused.Reason()}
+		}
+		// Infrastructure failure: leave the original args to the extension,
+		// which reports its own file error rather than blocking the tool.
+		return args, nil
+	}
+	if relay == nil {
+		return args, nil
+	}
+	return relay.Args(), nil
+}
+
+type mediaRelayError struct{ reason string }
+
+func (e *mediaRelayError) Error() string {
+	return "cannot attach that file: " + e.reason
+}
+
+func (h *Manager) extensionProvidingConnector(connectorID string) *extension.Extension {
+	if h.extensions == nil || h.extensions.reg == nil {
+		return nil
+	}
+	for _, p := range h.extensions.reg.List() {
+		if p.Manifest == nil {
+			continue
+		}
+		for _, item := range p.Manifest.Connectors() {
+			if item.ID == connectorID {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+// verifyMediaRelay re-checks host files and staged copies immediately before
+// actions.do. Args without relay commitments pass through.
+func verifyMediaRelay(args json.RawMessage) error {
+	return sandboxmedia.Verify(args)
+}
+
+func cleanupMediaRelay(args json.RawMessage) {
+	sandboxmedia.Cleanup(args)
+}
+
+func setOf(values []string) map[string]bool {
+	out := make(map[string]bool, len(values))
+	for _, v := range values {
+		out[v] = true
+	}
+	return out
 }
