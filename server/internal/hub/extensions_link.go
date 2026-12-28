@@ -271,8 +271,8 @@ func (h *Hub) features() []string {
 		out = append(out, assistantwire.UIPlacementCapabilities(capabilities)...)
 	}
 	out = h.appendDefaultManagerFeatures(out)
-	defaultCaps, defaultConnected := h.defaultManagerCapabilities()
-	out = append(out, assistantwire.ManagerFeatures(defaultConnected, defaultCaps)...)
+	defaultManager, defaultOnline, _ := h.defaultManagerFeaturesState(h.defaultOwner(context.Background()))
+	out = append(out, assistantwire.ManagerFeatures(defaultOnline, defaultManager.Capabilities)...)
 	for _, capability := range []string{
 		assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityQuickActions,
@@ -367,23 +367,6 @@ func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 		return h.reportedModules(id, out)
 	}
 	return out
-}
-
-// defaultManagerCapabilities reads the default manager's hello once for feature derivation: its capabilities and
-// whether its bus connection is live, matching archiveManagerHas's connected test.
-func (h *Hub) defaultManagerCapabilities() ([]string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	id := h.defaultOwner(ctx)
-	if h.busConnOf(id) == nil {
-		return nil, false
-	}
-	for _, manager := range h.busRoster() {
-		if manager.ID == id {
-			return manager.Capabilities, true
-		}
-	}
-	return nil, false
 }
 
 // managerModuleFeatures is the module list of one manager from the live bus roster.

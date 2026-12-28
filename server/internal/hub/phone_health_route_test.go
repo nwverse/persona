@@ -145,7 +145,7 @@ func TestHealthToolOnlyIPadConnectedReturnsNoIOSDeviceHint(t *testing.T) {
 				ipad := connectPhoneWithOS(t, h, "ipad", "Test iPad", "ios", "iPadOS", "phone_device_info", tool)
 				start := time.Now()
 				got := h.callPhone(t.Context(), tool, nil)
-				want := prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: "Test iPad", Tool: tool})
+				want := prompts.RenderPhoneToolNoIOSDevice("tools/phone_health_no_ios_device", "Test iPad", tool)
 				if time.Since(start) != 0 || !got.IsError || textOf(got) != want {
 					t.Fatalf("result = %+v, want immediate %q", got, want)
 				}
