@@ -132,9 +132,6 @@ func (a *app) runServedPublisher(done chan struct{}) {
 		a.pubMu.Unlock()
 		b := a.ensureServedBuild(today)
 		<-b.done
-		if b.err != nil && !errors.Is(b.err, errServedStale) {
-			return
-		}
 	}
 }
 

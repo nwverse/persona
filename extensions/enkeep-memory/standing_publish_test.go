@@ -682,7 +682,7 @@ func TestServedInputsStayOnTheirOwnWireAndViewSet(t *testing.T) {
 
 func TestServedPublishEightColdReadsCoalesceIntoOneBuild(t *testing.T) {
 	a, _, _ := newServedPublishApp(t, 5)
-	a.waitWarmPool()
+	a.DrainPublish()
 	a.pubMu.Lock()
 	a.pubClosed = true
 	a.servedPub.published = nil
