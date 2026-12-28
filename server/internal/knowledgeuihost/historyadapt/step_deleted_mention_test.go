@@ -70,9 +70,14 @@ func (f *stepFixture) positionRead(t *testing.T, dir string, center int64, page 
 
 func (f *stepFixture) cover(t *testing.T, op stepResponse, lo, hi int64, finish bool) {
 	t.Helper()
-	op.Cover, op.Finish = &[2]int64{lo, hi}, finish
+	op.Cover = &[2]int64{lo, hi}
 	if err := f.send(t.Context(), op); err != nil {
 		t.Fatalf("cover [%d,%d]: %v", lo, hi, err)
+	}
+	if finish {
+		if err := f.finish(t); err != nil {
+			t.Fatal("finish", err)
+		}
 	}
 }
 
@@ -203,6 +208,7 @@ func TestStepDeletedMentionProofProperty(t *testing.T) {
 			}
 		}
 		c := &boundChat{view: stepChat{Cutoff: at, Plan: history.ReadPlan{Mine: true, Context: 20, Mentions: true, MentionContext: 5}, Positions: ps}}
+		c.rules.Excluded = func(history.SourceMessage) bool { return false }
 		p := issuedPage{chat: c, view: stepPage{Direction: "around", Position: new(int64(20))}}
 		cover := int64(20)
 		if certified {
@@ -213,6 +219,7 @@ func TestStepDeletedMentionProofProperty(t *testing.T) {
 		}
 		for _, pos := range live {
 			p.view.Messages = append(p.view.Messages, stepMessage{Position: &pos, At: at})
+			p.body = append(p.body, history.SourceMessage{Position: strconv.FormatInt(pos, 10), At: at})
 		}
 		got, ok := p.covered([2]int64{cover, cover})
 		if !ok {

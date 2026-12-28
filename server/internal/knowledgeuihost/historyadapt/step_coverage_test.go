@@ -66,11 +66,10 @@ func TestStepCoverageBoundaries(t *testing.T) {
 			t.Fatal("accepted invalid interval", span)
 		}
 	}
-	op.Cover, op.Finish = &[2]int64{103, 105}, true
-	if f.send(t.Context(), op) == nil {
+	f.cover(t, op, 103, 105, false)
+	if f.finish(t) == nil {
 		t.Fatal("finished with an incomplete window")
 	}
-	f.cover(t, op, 103, 105, false)
 	for _, tc := range []struct {
 		dir, owner string
 		cursor     int64
@@ -113,10 +112,10 @@ func TestStepSparsePositionCompletion(t *testing.T) {
 		center := rapid.Int64Range(30, 500).Draw(rt, "owner")
 		lo, hi := center-int64(width), center+int64(width)
 		ps := &history.PositionState{}
-		c := &boundChat{view: stepChat{Cutoff: at, Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: width, Mentions: true, MentionContext: 1}, Positions: ps}, source: &boundSource{start: at.Add(time.Hour)}}
-		c.source.view.Search = []stepSearch{{Since: at, Until: c.source.start, Done: true}}
+		c := &boundChat{view: stepChat{Cutoff: at, Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: width, Mentions: true, MentionContext: 1}, Positions: ps}}
+
 		p := issuedPage{chat: c, view: stepPage{Ref: "p", Direction: "around", Position: &center}}
-		op := stepResponse{Page: "p", Cover: &[2]int64{lo, hi}, Finish: true}
+		op := stepResponse{Page: "p", Cover: &[2]int64{lo, hi}}
 		for pos := lo; pos <= hi; pos++ {
 			mine := pos == center
 			interior := lo < pos && pos < hi && !mine
@@ -137,7 +136,7 @@ func TestStepSparsePositionCompletion(t *testing.T) {
 			}
 		}
 		result, err := p.prove(op)
-		if err != nil || !result.Next.Finished() || len(result.Messages) != len(p.body) || !slices.Equal(result.Next.Positions.Have, [][2]int64{{lo, hi}}) {
+		if err != nil || result.Next.Finished() || !allCovered(c.view, result.Next.Positions) || len(result.Messages) != len(p.body) || !slices.Equal(result.Next.Positions.Have, [][2]int64{{lo, hi}}) {
 			rt.Fatal("sparse window did not finish", err)
 		}
 		for _, a := range result.Next.Positions.Anchors {
@@ -157,8 +156,8 @@ func TestStepSparsePositionCompletion(t *testing.T) {
 	})
 }
 
-// Each case starts with the program's read. Its next request, including
-// page, can be sent directly to the program. Rebind only the random refs.
+// Replay the issuing read when present. Completion requires no such read.
+// Rebind only the random references before comparing the actual request.
 func TestStepCoverageExamples(t *testing.T) {
 	raw, err := os.ReadFile("testdata/step_coverage.json")
 	if err != nil {
@@ -195,22 +194,32 @@ func TestStepCoverageExamples(t *testing.T) {
 			f.r.id, f.r.chats = req.Round, map[string]*boundChat{chat.Ref: f.c}
 			f.c.view, f.c.previous = chat, st
 			src.Chats = nil
-			f.c.source.view, f.c.source.start = src, req.Now
-			f.h.answer = history.HistoryPage{Deferred: page.Deferred, DeferredReason: page.Reason, ProvenLo: page.ProvenLo, ProvenHi: page.ProvenHi, More: page.More}
-			for _, m := range page.Messages {
-				f.h.answer.Messages = append(f.h.answer.Messages, history.SourceMessage{ID: m.Ref, Text: m.Ref, Position: strconv.FormatInt(*m.Position, 10), At: m.At, Mine: m.Mine, Mentioned: m.Mention})
-			}
-			if _, err := f.r.accept(t.Context(), tc.Read, req.Now); err != nil {
-				t.Fatal(err)
-			}
-			got := &f.r.pending.view
-			got.Ref = page.Ref
-			for i := range got.Messages {
-				got.Messages[i].Ref = page.Messages[i].Ref
+			f.c.source.view = src
+			if page != nil {
+				f.h.answer = history.HistoryPage{Deferred: page.Deferred, DeferredReason: page.Reason, ProvenLo: page.ProvenLo, ProvenHi: page.ProvenHi, More: page.More}
+				if page.Edge != nil {
+					edge := strconv.FormatInt(*page.Edge, 10)
+					if page.Direction == "before" {
+						f.h.answer.Older = edge
+					} else {
+						f.h.answer.Newer = edge
+					}
+				}
+				for _, m := range page.Messages {
+					f.h.answer.Messages = append(f.h.answer.Messages, history.SourceMessage{ID: m.Ref, Text: m.Ref, Position: strconv.FormatInt(*m.Position, 10), At: m.At, Mine: m.Mine, Mentioned: m.Mention})
+				}
+				if _, err := f.r.accept(t.Context(), tc.Read, req.Now); err != nil {
+					t.Fatal(err)
+				}
+				got := &f.r.pending.view
+				got.Ref = page.Ref
+				for i := range got.Messages {
+					got.Messages[i].Ref = page.Messages[i].Ref
+				}
 			}
 			issued, err := f.r.request(t.Context(), req.Now)
 			if err != nil || !reflect.DeepEqual(issued, req) {
-				t.Fatalf("fixture differs from issued request: page=%+v, error=%v", got, err)
+				t.Fatalf("fixture differs from issued request: page=%+v, error=%v", issued.Page, err)
 			}
 			wake, err := f.r.accept(t.Context(), tc.Response, req.Now)
 			if (err == nil) != tc.Accept || !wake.Equal(tc.After.RetryAt) {
@@ -221,14 +230,15 @@ func TestStepCoverageExamples(t *testing.T) {
 				t.Fatal("missing state", err)
 			}
 			var checked []int64
-			for _, a := range state.Positions.Anchors {
+			ps := copyPositions(state.Positions)
+			for _, a := range ps.Anchors {
 				if a.MentionChecked {
 					checked = append(checked, a.Pos)
 				}
 			}
 			want := tc.After
-			if state.State != want.State || state.Read != want.Read || !state.RetryAt.Equal(want.RetryAt) || !slices.Equal(state.Positions.Have, want.Have) || !slices.Equal(checked, want.Checked) {
-				t.Fatalf("got %+v, checked %v, have %v", state, checked, state.Positions.Have)
+			if state.State != want.State || state.Read != want.Read || !state.RetryAt.Equal(want.RetryAt) || !slices.Equal(ps.Have, want.Have) || !slices.Equal(checked, want.Checked) {
+				t.Fatalf("got %+v, checked %v, have %v", state, checked, ps.Have)
 			}
 		})
 	}
@@ -282,11 +292,12 @@ func TestStepPendingPageRestart(t *testing.T) {
 			f := mentionStep(t, "40")
 			op := f.positionRead(t, tc.dir, tc.pos, tc.page, tc.live...)
 			op.Cover = &tc.cover
+			evidence := f.r.pending.view
 			prev := f.r
 			f.h.beforeReturn = func() { t.Fatal("the host issued another source read") }
 			f.restartProgram(t)
 			req, err := f.r.request(t.Context(), f.now)
-			if err != nil || req.Page == nil || req.Page.Direction != tc.dir || req.Page.Position == nil || *req.Page.Position != tc.pos {
+			if err != nil || req.Page == nil || req.Page.Direction != tc.dir || req.Page.Position == nil || *req.Page.Position != tc.pos || req.Page.End != evidence.End || !reflect.DeepEqual(req.Page.Edge, evidence.Edge) {
 				t.Fatalf("lost issuing query: %+v, %v", req.Page, err)
 			}
 			if req.Round == prev.id || req.Page.Ref == op.Page || req.Page.Chat != f.c.view.Ref || f.send(t.Context(), op) == nil {
@@ -359,7 +370,7 @@ func TestStepRestartCheckpoint(t *testing.T) {
 				t.Fatalf("bad initial checkpoint %+v", checkpoint)
 			}
 			old := f.positionRead(t, "after", 40, history.HistoryPage{}, 41, 42)
-			old.Cover, old.Finish = &[2]int64{41, hi}, true
+			old.Cover = &[2]int64{41, hi}
 			if restart == "host" {
 				if err := f.store.CloseArchive(); err != nil {
 					t.Fatal(err)
@@ -400,7 +411,7 @@ func TestStepRestartCheckpoint(t *testing.T) {
 				}
 			}
 			f.cover(t, next, 41, hi, true)
-			if f.send(t.Context(), stepResponse{Op: "commit", Page: next.Page, Cover: old.Cover, Finish: true, Context: next.Context}) == nil {
+			if f.send(t.Context(), stepResponse{Op: "commit", Page: next.Page, Cover: old.Cover, Context: next.Context}) == nil {
 				t.Fatal("replayed the same page")
 			}
 			got, ok, err := f.store.HistoryState(f.c.id)
@@ -439,7 +450,7 @@ func TestStepRestartDeniedDiscardsPage(t *testing.T) {
 	f := mentionStep(t)
 	f.positionRead(t, "around", 100, deletedPage(98, 102))
 	f.h.config.Enabled = false
-	_, err := openSteps(t.Context(), f.h, extmgr.Installation{}, f.now, f.r)
+	_, err := openSteps(t.Context(), f.h, extmgr.Installation{}, f.r)
 	if err == nil || f.r.pending != nil || !f.r.closed {
 		t.Fatal("failed reauthorization retained the page")
 	}

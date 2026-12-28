@@ -143,13 +143,21 @@ func (s *issuedSearch) observe(a history.HistoryAnchor) (stepMessage, error) {
 	if pos == nil || !s.period.Since.IsZero() && (a.At.Before(s.period.Since) || a.At.After(s.period.Until)) {
 		return stepMessage{}, errStep
 	}
-	m := stepMessage{Chat: c.view.Ref, Position: pos, At: a.At.UTC(), Mine: a.Mine && c.view.Plan.Mine, Mention: a.Mention && c.view.Plan.Mentions}
+	m := stepMessage{Chat: c.view.Ref, Position: pos, At: a.At.UTC(), Mention: a.Mention && c.view.Plan.Mentions && !(c.read.Chat.Bot && c.view.Plan.IgnoreBotSenders)}
 	if body := a.Message; body != nil {
 		if body.Position != "" && body.Position != a.Position || !body.At.IsZero() && !body.At.Equal(a.At) {
 			return stepMessage{}, errStep
 		}
 		m.Mention = m.Mention && !c.rules.Excluded(*body)
 		m.Reacted = c.reacted(*body)
+	}
+	// An unclassified search hit uses the owner window. It never
+	// attributes a page message to the owner.
+	m.Mine = c.view.Plan.Mine && (a.Mine || !a.Mention && !m.Reacted)
+	if !m.Mine && c.view.Positions != nil {
+		if _, dropped := slices.BinarySearch(c.view.Positions.Dropped, *pos); dropped {
+			return stepMessage{}, nil
+		}
 	}
 	if !m.Mine && !m.Mention && !m.Reacted {
 		return stepMessage{}, nil
@@ -159,14 +167,7 @@ func (s *issuedSearch) observe(a history.HistoryAnchor) (stepMessage, error) {
 		ps = copyPositions(c.view.Positions)
 		s.positions[c] = ps
 	}
-	anchor := history.PositionAnchor{Pos: *pos, At: m.At, Mine: m.Mine, MentionChecked: m.Mention && a.Message != nil}
-	i, ok := slices.BinarySearchFunc(ps.Anchors, *pos, func(b history.PositionAnchor, v int64) int { return cmp.Compare(b.Pos, v) })
-	if !ok {
-		ps.Anchors = slices.Insert(ps.Anchors, i, anchor)
-	} else {
-		ps.Anchors[i].Mine = ps.Anchors[i].Mine || anchor.Mine
-		ps.Anchors[i].MentionChecked = ps.Anchors[i].MentionChecked || anchor.MentionChecked
-	}
+	mergeAnchor(ps, history.PositionAnchor{Pos: *pos, At: m.At, Mine: m.Mine, MentionChecked: !m.Mine && m.Mention && a.Message != nil})
 	return m, nil
 }
 

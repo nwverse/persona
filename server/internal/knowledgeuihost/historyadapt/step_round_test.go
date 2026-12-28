@@ -91,7 +91,7 @@ func newStepWithSelection(t *testing.T, selection func() *kb.Selection, kind str
 		t.Fatal("initial handoff", err)
 	}
 	r := &stepRound{host: h, assets: a, id: "round", revision: a.HistoryRevision(), chats: map[string]*boundChat{}}
-	if err := r.offer(ctx, history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind(), f.now); err != nil {
+	if err := r.offer(ctx, history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind()); err != nil {
 		t.Fatal(err)
 	}
 	f.r, f.c = r, r.sources[0].chats[0]

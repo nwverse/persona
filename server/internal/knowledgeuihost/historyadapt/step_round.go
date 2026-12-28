@@ -36,7 +36,6 @@ type stepRound struct {
 type boundSource struct {
 	view     stepSource
 	config   history.KBHistorySource
-	start    time.Time
 	owner    string
 	media    bool
 	fence    func(func() error) error
@@ -46,7 +45,7 @@ type boundSource struct {
 	progress searchProgress
 }
 
-func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, now time.Time, previous *stepRound) (*stepRound, error) {
+func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installation, previous *stepRound) (*stepRound, error) {
 	pending, revision := previous.retire()
 	a, err := h.HistoryAssets(ctx)
 	if err != nil {
@@ -75,7 +74,7 @@ func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installa
 		}
 		owner, fence, err := slot.BindMessaging(ctx, s.Name)
 		if err == nil {
-			err = r.offer(ctx, archive, s, p, owner, fence, now)
+			err = r.offer(ctx, archive, s, p, owner, fence)
 		}
 		if err != nil {
 			return nil, stepNotice(ctx, h, err)
@@ -146,7 +145,7 @@ func stepNotice(ctx context.Context, h knowledgeuihost.Host, err error) error {
 	return err
 }
 
-func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cfg history.KBHistorySource, p assistantwire.KBHistoryPlan, owner string, fence func(func() error) error, now time.Time) error {
+func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cfg history.KBHistorySource, p assistantwire.KBHistoryPlan, owner string, fence func(func() error) error) error {
 	if cfg.SearchIndexNeeded() && !r.assets.Indexed() {
 		return history.ErrHistoryNotApproved
 	}
@@ -161,8 +160,8 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 			limit = min(limit, v)
 		}
 	}
-	s := &boundSource{personal: make(map[string]*boundChat), config: cfg, owner: owner, start: now, media: archive.Media && cfg.Media.Allows(), fence: fence,
-		view: stepSource{Ref: rand.Text(), Limit: limit, Anchors: archive.HistoryAnchors, Local: archive.HistoryLocalAnchors, Settings: cfg}}
+	s := &boundSource{personal: make(map[string]*boundChat), config: cfg, owner: owner, media: archive.Media && cfg.Media.Allows(), fence: fence,
+		view: stepSource{Ref: rand.Text(), ApprovedAt: p.ApprovedAt().UTC(), Limit: limit, Anchors: archive.HistoryAnchors, Local: archive.HistoryLocalAnchors, Settings: cfg}}
 	if err := r.current(ctx, s); err != nil {
 		return err
 	}
@@ -389,13 +388,25 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 			}
 		}
 		return wake, errStep
-	case "read":
+	case "read", "finish":
 		c := r.chats[op.Chat]
-		if c == nil || r.pending != nil {
+		if c == nil || r.pending != nil || c.previous.Finished() || slices.Contains(c.source.view.Settings.DeferChats, c.view.Ref) {
 			return wake, errStep
 		}
 		if err := r.authorized(ctx, c); err != nil {
 			return wake, err
+		}
+		if op.Op == "finish" {
+			if !c.source.view.Anchors || !c.view.Plan.Personal || c.view.Plan.Whole || len(c.view.Ring) > 0 ||
+				!c.complete() || !allCovered(c.view, c.view.Positions) {
+				return wake, errStep
+			}
+			page := c.checkpoint()
+			page.Next.Positions = copyPositions(c.view.Positions)
+			page.Next.Positions.WindowsDone = true
+			page.Next.State = history.HistoryDone
+			clearStepRetry(&page.Next)
+			return wake, r.publish(ctx, c, page, c.view.Before, now)
 		}
 		r.pending, err = r.read(ctx, c, op)
 		return wake, err
@@ -448,6 +459,14 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 	} else if page, err = p.prove(op); err != nil {
 		return time.Time{}, err
 	}
+	before := c.view.Before
+	if p.view.Position == nil && op.Op == "commit" {
+		before = p.view.Next
+	}
+	return wake, r.publish(ctx, c, page, before, now)
+}
+
+func (r *stepRound) publish(ctx context.Context, c *boundChat, page assistantwire.KBHistoryCommit, before string, now time.Time) error {
 	page.Revision, page.Owner, page.Media, page.Fence = r.revision, c.source.owner, c.source.media, c.source.fence
 	page.Next.UpdatedAt = now.UTC()
 	if page.Media && len(page.Messages) > 0 {
@@ -462,13 +481,9 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 			return m, err
 		}
 	}
-	if err = r.assets.CommitPage(ctx, page); err != nil {
-		return time.Time{}, err
+	if err := r.assets.CommitPage(ctx, page); err != nil {
+		return err
 	}
 	r.pending = nil
-	before := c.view.Before
-	if p.view.Position == nil && op.Op == "commit" {
-		before = p.view.Next
-	}
-	return wake, r.load(c, before)
+	return r.load(c, before)
 }

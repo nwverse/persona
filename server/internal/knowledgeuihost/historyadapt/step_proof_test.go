@@ -11,13 +11,13 @@ import (
 )
 
 func TestStepDecodingRejectsInventedFields(t *testing.T) {
-	for _, tail := range []string{`"cursor":"x"`, `"written":999`, `"direction":"before"`, `"position":0`, `"cover":[0,1,2]`, `"cover":[null,1]`, `"limit":0`, `"op":"commit"`, `"finish":null`, `"page":"b"`} {
+	for _, tail := range []string{`"cursor":"x"`, `"written":999`, `"direction":"before"`, `"position":0`, `"end":true`, `"edge":12`, `"approved_at":"2026-01-01T00:00:00Z"`, `"cover":[0,1],"finish":false`, `"cover":[0,1,2]`, `"cover":[null,1]`, `"limit":0`, `"op":"commit"`, `"finish":null`, `"page":"b"`} {
 		raw := fmt.Sprintf(`{"version":1,"round":"r","op":"commit","page":"p",%s}`, tail)
 		if _, err := decodeStep([]byte(raw), "r"); err == nil {
 			t.Errorf("accepted %s", tail)
 		}
 	}
-	for _, raw := range []string{`{"version":1,"round":"other","op":"done"}`, `{"version":2,"round":"r","op":"done"}`, `{"version":1,"round":"r","op":"done"}{}`} {
+	for _, raw := range []string{`{"version":1,"round":"r","op":"finish","chat":"c","page":"p"}`, `{"version":1,"round":"other","op":"done"}`, `{"version":2,"round":"r","op":"done"}`, `{"version":1,"round":"r","op":"done"}{}`} {
 		if _, err := decodeStep([]byte(raw), "r"); err == nil {
 			t.Errorf("accepted %s", raw)
 		}
@@ -99,7 +99,7 @@ func TestStepPositionProof(t *testing.T) {
 		}
 		op.Finish = true
 		if _, err := p.prove(op); err == nil {
-			rt.Fatal("unsearched history marked done")
+			rt.Fatal("positional page used the backward finish flag")
 		}
 		op.Finish = false
 		for _, extra := range [][2]int64{{lo - 1, hi}, {lo, hi + 1}} {
@@ -167,11 +167,11 @@ func TestStepContextProof(t *testing.T) {
 
 func TestStepCertifiedDeletion(t *testing.T) {
 	at := time.Unix(777, 0)
-	c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: 1}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: 5, Mine: true, At: at}}}}, source: &boundSource{start: at.Add(time.Hour)}}
-	c.source.view.Search = []stepSearch{{Since: at, Until: c.source.start, Done: true}}
+	c := &boundChat{view: stepChat{Plan: history.ReadPlan{Read: true, Personal: true, Mine: true, Context: 1}, Cutoff: at, Positions: &history.PositionState{Anchors: []history.PositionAnchor{{Pos: 5, Mine: true, At: at}}}}}
+
 	lo, hi := int64(4), int64(6)
 	p := issuedPage{chat: c, view: stepPage{Direction: "around", Position: new(int64(5)), Op: "read", Ref: "p", Deferred: true, Reason: "history_around_incomplete", ProvenLo: &lo, ProvenHi: &hi}}
-	op := stepResponse{Page: "p", Cover: &[2]int64{4, 6}, Finish: true}
+	op := stepResponse{Page: "p", Cover: &[2]int64{4, 6}}
 	if _, err := p.prove(op); err != nil {
 		t.Fatal(err)
 	}

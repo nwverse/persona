@@ -64,7 +64,7 @@ func (p *issuedPage) pace(pace *history.Pace) {
 }
 
 func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*issuedPage, error) {
-	if r.pending != nil || op.Limit < 0 || op.Limit > c.source.view.Limit || c.previous.Finished() || slices.Contains(c.source.view.Settings.DeferChats, c.view.Ref) {
+	if op.Limit < 0 || op.Limit > c.source.view.Limit {
 		return nil, errStep
 	}
 	p := &issuedPage{chat: c, view: stepPage{Ref: rand.Text(), Op: op.Op, Chat: op.Chat}}
@@ -85,17 +85,28 @@ func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*i
 	if err != nil {
 		return nil, err
 	}
-	p.body, p.older, p.newer, p.fill = out.Messages, out.Older, out.Newer, out.Fill
+	p.body, p.fill = out.Messages, out.Fill
 	v.More, v.Unreadable, v.LocalOnly = out.More, out.Unreadable, out.LocalOnly
 	v.Deferred, v.Retry, v.Remaining = out.Deferred, out.Retry, out.Remaining
 	switch out.DeferredReason {
 	case "history_around_incomplete", "history_cursor_unknown", "local_gap", "excluded", "unavailable":
 		v.Reason = out.DeferredReason
 	}
-	if q.Around != "" {
+	switch v.Direction {
+	case "before":
+		v.End = len(out.Messages) == 0 && out.Older == "" || len(out.Messages) > 0 && !out.More
+		if edge := number(out.Older); !v.End && edge != nil && *edge < *v.Position {
+			v.Edge = edge
+		}
+	case "after":
+		v.End = out.Newer == ""
+		if edge := number(out.Newer); edge != nil && *edge > *v.Position {
+			v.Edge = edge
+		}
+	case "around":
 		v.ProvenLo, v.ProvenHi = out.ProvenLo, out.ProvenHi
-	}
-	if v.Position == nil {
+	default:
+		p.older = out.Older
 		v.More = !out.AtStart()
 		v.Stuck = v.More && (p.older == "" || p.older == q.Before)
 		if v.More && !v.Stuck {
@@ -107,7 +118,19 @@ func (r *stepRound) read(ctx context.Context, c *boundChat, op stepResponse) (*i
 		if m.At.IsZero() || i > 0 && m.At.Before(out.Messages[i-1].At) {
 			return nil, errStep
 		}
-		v.Messages = append(v.Messages, c.message(m))
+		row := c.message(m)
+		if v.Position != nil && row.Position != nil && c.view.Plan.Mentions {
+			// A full message can omit the search hit's mention flags.
+			// Explicit exclusions still win. The page alone says who sent it.
+			if c.read.Chat.Bot && c.view.Plan.IgnoreBotSenders {
+				row.Mention = false
+			} else if !row.Mine && !row.Mention && !row.Reacted && !c.rules.Excluded(m) {
+				ps := c.view.Positions
+				j, hit := anchorIndex(ps, *row.Position)
+				row.Mention = hit && !ps.Anchors[j].Mine
+			}
+		}
+		v.Messages = append(v.Messages, row)
 	}
 	if err := r.authorized(ctx, c); err != nil {
 		return nil, err

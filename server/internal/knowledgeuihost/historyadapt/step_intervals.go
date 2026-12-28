@@ -15,21 +15,39 @@ func copyPositions(ps *history.PositionState) *history.PositionState {
 	}
 	out := *ps
 	out.Anchors = slices.Clone(ps.Anchors)
+	out.Dropped = slices.Clone(ps.Dropped)
 	out.Have = slices.Clone(ps.Have)
 	return &out
 }
 
-func windowAt(chat stepChat, pos int64) (mine, mention bool) {
-	if pos < 0 || chat.Positions == nil {
-		return
+func anchorIndex(ps *history.PositionState, pos int64) (int, bool) {
+	return slices.BinarySearchFunc(ps.Anchors, pos, func(a history.PositionAnchor, p int64) int { return cmp.Compare(a.Pos, p) })
+}
+
+// A full page can extend the windows just like search. Owner hits have
+// priority at a shared position, even after an excluded mention.
+func mergeAnchor(ps *history.PositionState, hit history.PositionAnchor) {
+	i, found := anchorIndex(ps, hit.Pos)
+	if !found {
+		ps.Anchors = slices.Insert(ps.Anchors, i, hit)
+	} else {
+		a := &ps.Anchors[i]
+		if a.At.IsZero() {
+			a.At = hit.At
+		}
+		a.Mine = a.Mine || hit.Mine
+		a.MentionChecked = !a.Mine && (a.MentionChecked || hit.MentionChecked)
 	}
+}
+
+func windowAt(chat stepChat, pos int64) (mine, mention bool) {
 	for _, a := range chat.Positions.Anchors {
-		if a.Pos < 0 || a.At.Before(chat.Cutoff) {
+		lo, hi, ok := anchorBounds(chat, a)
+		if !ok || pos < lo || pos > hi {
 			continue
 		}
-		d := max(pos-a.Pos, a.Pos-pos)
-		mine = mine || chat.Plan.Mine && a.Mine && d <= int64(chat.Plan.Context)
-		mention = mention || chat.Plan.Mentions && a.MentionChecked && d <= int64(chat.Plan.MentionContext)
+		mine = mine || a.Mine && chat.Plan.Mine
+		mention = mention || !a.Mine && a.MentionChecked && chat.Plan.Mentions
 	}
 	return
 }
@@ -38,21 +56,13 @@ func allowsPosition(chat stepChat, dir string, pos int64) bool {
 	if pos < 0 || pos == math.MaxInt64 || chat.Positions == nil {
 		return false
 	}
-	mine, mention := windowAt(chat, pos)
-	if mine || mention {
-		return true
+	for _, a := range chat.Positions.Anchors {
+		lo, hi, ok := anchorBounds(chat, a)
+		if ok && (lo <= pos && pos <= hi || dir == "before" && pos == hi+1 || dir == "after" && pos == lo-1) {
+			return true
+		}
 	}
-	if dir == "before" {
-		mine, mention = windowAt(chat, pos-1)
-	}
-	if dir == "after" {
-		mine, mention = windowAt(chat, pos+1)
-	}
-	if mine || mention {
-		return true
-	}
-	// A sender-less search hit can authorize verification of the hit itself.
-	return dir == "around" && chat.Plan.Mentions && slices.ContainsFunc(chat.Positions.Anchors, func(a history.PositionAnchor) bool { return !a.Mine && a.Pos == pos && !a.At.Before(chat.Cutoff) })
+	return false
 }
 
 // A positional page is continuous between surviving rows. A directional
@@ -66,29 +76,9 @@ func (p *issuedPage) provesRange(first, last, lo, hi int64) bool {
 	}
 	switch v.Direction {
 	case "before":
-		if last >= center || hi >= center {
-			return false
-		}
-		if !empty {
-			return !v.More || first <= lo
-		}
-		if p.older == "" {
-			return true
-		}
-		edge := number(p.older)
-		return v.More && edge != nil && *edge <= lo
+		return last < center && hi < center && (v.End || first <= lo || empty && v.Edge != nil && *v.Edge <= lo)
 	case "after":
-		if first <= center || lo <= center {
-			return false
-		}
-		if p.newer == "" {
-			return true
-		}
-		if !empty {
-			return hi <= last
-		}
-		edge := number(p.newer)
-		return edge != nil && hi <= *edge
+		return center < first && center < lo && (v.End || hi <= last || empty && v.Edge != nil && hi <= *v.Edge)
 	case "around":
 		// An empty certified deletion is the only committable deferred page.
 		if empty && !v.Deferred {
@@ -115,9 +105,9 @@ func (p *issuedPage) covered(interval [2]int64) (*history.PositionState, bool) {
 	if v.Position == nil || lo < 0 || hi < lo || hi == math.MaxInt64 || chat.Positions == nil {
 		return nil, false
 	}
-	live := make(map[int64]stepMessage, len(v.Messages))
+	live := make(map[int64]int, len(v.Messages))
 	first, last := int64(math.MaxInt64), int64(-1)
-	for _, m := range v.Messages {
+	for i, m := range v.Messages {
 		if m.Position == nil || *m.Position < 0 {
 			return nil, false
 		}
@@ -126,35 +116,57 @@ func (p *issuedPage) covered(interval [2]int64) (*history.PositionState, bool) {
 			return nil, false
 		}
 		first, last = min(first, pos), max(last, pos)
-		live[pos] = m
+		live[pos] = i
 	}
 	if !p.provesRange(first, last, lo, hi) {
 		return nil, false
 	}
 
 	ps := copyPositions(chat.Positions)
-	checked := false
-	for i, a := range ps.Anchors {
-		if a.Mine || a.MentionChecked || !chat.Plan.Mentions || a.At.Before(chat.Cutoff) {
+	for _, m := range v.Messages {
+		mine := chat.Plan.Mine && m.Mine
+		mention := chat.Plan.Mentions && m.Mention
+		if (!mine && !mention) || m.At.Before(chat.Cutoff) {
 			continue
 		}
-		if m, found := live[a.Pos]; found {
-			// A surviving row always has to pass the original mention rules.
-			if !m.Mention || !m.At.Equal(a.At) {
+		mergeAnchor(ps, history.PositionAnchor{Pos: *m.Position, At: m.At, Mine: mine, MentionChecked: !mine && mention})
+	}
+
+	// Verify the entire page before testing its coverage or classifying
+	// any neighbor. A dropped center retires the hit without opening a window.
+	checked, droppedCenter := false, false
+	kept := ps.Anchors[:0]
+	for _, a := range ps.Anchors {
+		if a.Mine || !chat.Plan.Mentions || a.At.Before(chat.Cutoff) {
+			kept = append(kept, a)
+			continue
+		}
+		if i, found := live[a.Pos]; found {
+			// A reaction can keep a row that has no eligible mention.
+			// Neither it nor an excluded sender can open mention context.
+			if !v.Messages[i].Mention && (p.chat.reacted(p.body[i]) || p.chat.rules.Excluded(p.body[i])) {
+				ps.Dropped = append(ps.Dropped, a.Pos)
+				droppedCenter = droppedCenter || lo == hi && lo == a.Pos
 				continue
 			}
-		} else {
+		} else if !a.MentionChecked {
 			certified := v.Direction == "around" && v.ProvenLo != nil && *v.ProvenLo <= a.Pos && a.Pos <= *v.ProvenHi
-			if !certified && !(first < a.Pos && a.Pos < last) {
-				continue
+			if certified || first < a.Pos && a.Pos < last {
+				a.MentionChecked = true
+				checked = true
 			}
 		}
-		ps.Anchors[i].MentionChecked = true
-		checked = true
+		kept = append(kept, a)
+	}
+	ps.Anchors = kept
+	if len(ps.Dropped) > len(chat.Positions.Dropped) {
+		slices.Sort(ps.Dropped)
+		ps.Dropped = slices.Compact(ps.Dropped)
 	}
 	chat.Positions = ps
 	if !withinWindows(chat, interval) {
-		return nil, false
+		// Checking the excluded center is progress. It credits no range.
+		return ps, droppedCenter
 	}
 	if v.Deferred && !checked && containsRange(ps.Have, lo, hi) {
 		return nil, false
@@ -184,18 +196,18 @@ func mergeRanges(ranges [][2]int64) [][2]int64 {
 // Only observed, in-scope windows can be credited. Check intervals without
 // walking potentially large ranges claimed by a connector.
 func anchorBounds(chat stepChat, a history.PositionAnchor) (int64, int64, bool) {
-	width := -1
+	width := 0
 	if a.Mine && chat.Plan.Mine {
-		width = chat.Plan.Context
+		width = max(0, chat.Plan.Context)
+	} else if !a.Mine && chat.Plan.Mentions && a.MentionChecked {
+		width = max(0, chat.Plan.MentionContext)
 	}
-	if a.MentionChecked && chat.Plan.Mentions {
-		width = max(width, chat.Plan.MentionContext)
-	}
-	if width < 0 || a.At.Before(chat.Cutoff) || a.Pos < 0 || a.Pos >= math.MaxInt64-int64(width) {
+	if a.At.Before(chat.Cutoff) || a.Pos < 0 || a.Pos >= math.MaxInt64-int64(width) {
 		return 0, 0, false
 	}
 	return max(0, a.Pos-int64(width)), a.Pos + int64(width), true
 }
+
 func withinWindows(chat stepChat, interval [2]int64) bool {
 	lo := interval[0]
 	for _, a := range chat.Positions.Anchors {
@@ -206,11 +218,21 @@ func withinWindows(chat stepChat, interval [2]int64) bool {
 	}
 	return lo > interval[1]
 }
+
 func allCovered(chat stepChat, ps *history.PositionState) bool {
-	if len(ps.Fallback) != 0 {
+	if ps == nil {
+		return true
+	}
+	if len(ps.Fallback) != 0 || ps.Year != 0 {
 		return false
 	}
 	for _, a := range ps.Anchors {
+		if a.At.Before(chat.Cutoff) {
+			continue
+		}
+		if !a.Mine && chat.Plan.Mentions && chat.Plan.MentionContext > 0 && !a.MentionChecked {
+			return false
+		}
 		lo, hi, ok := anchorBounds(chat, a)
 		if !ok || !containsRange(ps.Have, lo, hi) {
 			return false
@@ -220,9 +242,7 @@ func allCovered(chat stepChat, ps *history.PositionState) bool {
 }
 
 func (c *boundChat) complete() bool {
-	if c.source == nil {
-		return false
-	}
+	target := c.source.view.ApprovedAt
 	end := c.view.Cutoff
 	// Search intervals are inclusive. The old calendar periods meet at
 	// adjacent whole seconds. Only a completed remote range proves coverage.
@@ -235,6 +255,9 @@ func (c *boundChat) complete() bool {
 			return false
 		}
 		end = w.Until
+		if !end.Before(target) {
+			return true
+		}
 	}
-	return !end.Before(c.source.start)
+	return false
 }

@@ -17,7 +17,6 @@ type issuedPage struct {
 	view   stepPage
 	body   []history.SourceMessage
 	older  string
-	newer  string
 	search *issuedSearch
 }
 
@@ -44,6 +43,11 @@ func (c *boundChat) checkpoint() assistantwire.KBHistoryCommit {
 	return assistantwire.KBHistoryCommit{Read: c.read, Previous: c.previous, Next: next}
 }
 
+func clearStepRetry(next *history.HistoryState) {
+	next.Retries, next.RetryLast, next.Stalls, next.ZeroYieldRetries = 0, 0, 0, 0
+	next.RetryAt, next.LastError = time.Time{}, ""
+}
+
 func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, error) {
 	c := p.chat
 	page := c.checkpoint()
@@ -51,8 +55,7 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	if op.Partial || op.Page == "" || op.Page != v.Ref || v.Stop || v.RetryAfterMS > 0 || v.Stuck || v.Unreadable || v.Retry {
 		return page, errStep
 	}
-	page.Next.Retries, page.Next.RetryLast, page.Next.Stalls, page.Next.ZeroYieldRetries = 0, 0, 0, 0
-	page.Next.RetryAt = time.Time{}
+	clearStepRetry(&page.Next)
 	groups := [][]string{op.Keep, op.Context, op.Buffer, op.Drop}
 	class := make(map[string]int)
 	for group, refs := range groups {
@@ -69,17 +72,14 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 	terminal := !v.More || len(v.Messages) > 0 && v.Messages[0].At.Before(c.view.Cutoff)
 	positional := v.Position != nil
 	if positional {
-		if len(c.view.Ring) > 0 || op.Cover == nil || len(op.Buffer) != 0 {
+		if op.Finish || len(c.view.Ring) > 0 || op.Cover == nil || len(op.Buffer) != 0 {
 			return page, errStep
 		}
 		ps, ok := p.covered(*op.Cover)
-		if !ok || op.Finish && (!c.complete() || !allCovered(c.view, ps)) {
+		if !ok {
 			return page, errStep
 		}
 		page.Next.Positions = ps
-		if op.Finish {
-			ps.WindowsDone = true
-		}
 	} else {
 		if v.Deferred || op.Cover != nil || op.Finish != terminal || !terminal && (p.older == "" || p.older == c.previous.Cursor) {
 			return page, errStep

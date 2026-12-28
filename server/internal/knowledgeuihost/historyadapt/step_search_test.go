@@ -23,7 +23,7 @@ func (f *stepFixture) reopen(t *testing.T) {
 		t.Fatal("listing", err)
 	}
 	r := &stepRound{host: f.h, assets: f.h.assets, id: "new-round", revision: f.h.assets.HistoryRevision(), chats: map[string]*boundChat{}}
-	if err := r.offer(t.Context(), history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind(), f.now); err != nil {
+	if err := r.offer(t.Context(), history.ArchiveSource{ID: cfg.Name, History: true, HistoryAnchors: true, HistoryLocalAnchors: true, HistoryPageLimit: 10}, cfg, p, f.owner, f.bind()); err != nil {
 		t.Fatal(err)
 	}
 	f.r, f.c = r, r.sources[0].chats[0]
@@ -417,7 +417,7 @@ func TestStepReactionOutsidePosition(t *testing.T) {
 func TestStepSearchCoverage(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		end := time.Unix(2000, 0)
-		c := boundChat{view: stepChat{Cutoff: time.Unix(100, 0)}, source: &boundSource{start: end}}
+		c := boundChat{view: stepChat{Cutoff: time.Unix(100, 0)}, source: &boundSource{view: stepSource{ApprovedAt: end}}}
 		mid := time.Unix(rapid.Int64Range(150, 1850).Draw(rt, "split"), 0)
 		gap := rapid.IntRange(0, 3).Draw(rt, "gap in seconds")
 		partial := rapid.Bool().Draw(rt, "partial")
