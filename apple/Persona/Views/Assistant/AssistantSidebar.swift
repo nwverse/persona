@@ -1020,7 +1020,8 @@ struct AssistantSidebar: View {
                         historyRows(all).stackSegment()
                         viewAllChatsRow
                     } else {
-                        results(searchRows(all).filter { $0.session.key != main && $0.session.sessionID != model.assistantConfig?.backgroundSupervisor })
+                        results(searchRows(all).filter { $0.session.key != main && $0.session.sessionID != model.assistantConfig?.backgroundSupervisor },
+                                inHistory: true)
                             .stackSegment()
                     }
                 }
@@ -1073,12 +1074,12 @@ struct AssistantSidebar: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    /// Only unfiltered, full-screen history rows have a section. Search and the regular sidebar keep
-    /// their own actions. A row never changes the meaning of an already exposed swipe.
+    /// A phone history result keeps the same pin semantics as its row, even when found by search.
+    /// A row never changes the meaning of an already exposed swipe.
     private enum HistorySection { case pinned, chats }
 
     private func commandTarget(_ row: Session, in section: HistorySection?) -> (@MainActor () -> Session?)? {
-        guard let section else { return { row } } // Search and the regular sidebar.
+        guard let section else { return { row } } // Regular sidebar only.
         #if os(iOS)
         return historyTarget(row, section: section)
         #else
@@ -1086,25 +1087,40 @@ struct AssistantSidebar: View {
         #endif
     }
 
+    /// A stale menu must not recreate a removed destination or move a newly regrouped conversation.
+    private func historyGroupRequest(_ row: Session, current: @escaping @MainActor () -> Session?) -> ConversationGroupRequest {
+        let groups = model.sidebarConversationGroups
+        let membership = model.sidebarGroupTag(for: row).map(ExactText.init)
+        return ConversationGroupRequest { [weak model, taskChats] in
+            guard let model, let latest = current(), !model.isConversationGroupWritePending,
+                  model.canEditConversationGroup(latest, tasks: taskChats.known(on: model.api)),
+                  model.sidebarConversationGroups == groups,
+                  model.sidebarGroupTag(for: latest).map(ExactText.init) == membership else { return nil }
+            return latest
+        }
+    }
+
     #if os(iOS)
     private func historyTarget(_ row: Session, section: HistorySection) -> (@MainActor () -> Session?)? {
-        guard let scope = model.phoneChats.scope, let hub = model.hub,
-              canManageHistory(row, section: section, on: hub, in: scope) else { return nil }
+        guard let scope = model.phoneChats.scope, let hub = model.hub, let shell,
+              Self.canManageHistory(row, section: section, on: hub, in: scope, model: model, shell: shell) else { return nil }
         let key = row.key
         let generation = hub.live.generation
-        let current: @MainActor () -> Session? = {
-            guard model.hub === hub, hub.live.generation == generation,
+        let query = ui.query
+        let current: @MainActor () -> Session? = { [weak model, weak shell, weak ui, weak hub] in
+            guard let model, let shell, let hub, model.hub === hub, hub.live.generation == generation, ui?.query == query,
                   let latest = model.latest(key), latest.key == key, latest.sourceInstanceID == row.sourceInstanceID,
                   latest.startedAt == row.startedAt, latest.sourceThreadID == row.sourceThreadID,
-                  canManageHistory(latest, section: section, on: hub, in: scope) else { return nil }
+                  Self.canManageHistory(latest, section: section, on: hub, in: scope, model: model, shell: shell) else { return nil }
             return latest
         }
         return current() == nil ? nil : current
     }
 
-    private func canManageHistory(_ row: Session, section: HistorySection, on hub: HubLink, in scope: PhoneChatResume.Scope) -> Bool {
+    private static func canManageHistory(_ row: Session, section: HistorySection, on hub: HubLink, in scope: PhoneChatResume.Scope,
+                                         model: AppModel, shell: ShellState) -> Bool {
         let id = row.sessionID
-        guard shell?.phoneChats == true, model.usesPhoneChats, ui.query.isEmpty, model.phoneChats.scope == scope,
+        guard shell.phoneChats, model.usesPhoneChats, model.phoneChats.scope == scope,
               model.phoneChatScope == scope, hub.group == scope.group, row.key.group == scope.group,
               !model.rostersKept.contains(scope.group), model.assistantConfig != nil,
               model.connection.networkUp, model.connection.shown == .online, hub.live.state == .connected, !hub.live.stalled,
@@ -1112,7 +1128,7 @@ struct AssistantSidebar: View {
               row.assistant, row.canSend, !row.unlisted, !row.inSpace, !row.isAsideChat,
               row.archived != true, row.deleted != true, !model.isDeletedConversation(row.key),
               !id.isEmpty, row.key != model.assistantMain, id != model.assistantConfig?.main, !model.isBackgroundSupervisor(id),
-              !model.isConversationPinPending(id) else { return false }
+              !model.isConversationPinPending(id), !model.isConversationGroupWritePending else { return false }
         switch section {
         case .pinned:
             guard model.conversationPinsSupported, model.isConversationPinned(id) else { return false }
@@ -1712,8 +1728,6 @@ enum AssistantSidebarPart {
     var pickedSettings = false
     /// Whether the inline folded More pages section is expanded in the sidebar.
     var morePagesOpen = false
-    /// Conversation tag groups collapsed by the user in the sidebar.
-    var foldedTagGroups: Set<ExactText> = []
     /// Where the Sidebar layout's list rows start in its column (the list's own margin and the rows' inset), measured on
     /// the Pages heading: its head and the main conversation start there too, so the marks of the head, the main row and
     /// the places stand on one line (#4206). nil until the list is laid out. Written only through `placeRows(at:)`.
@@ -1739,6 +1753,9 @@ enum AssistantSidebarPart {
     #endif
     var ending: Session?
     var renaming: Session?
+    var creatingGroupFor: ConversationGroupRequest?
+    /// Conversation tag groups collapsed by the user in the sidebar (shared across iOS and visionOS).
+    var foldedTagGroups: Set<ExactText> = []
     var showArchived = false
     /// The conversation picked in Archived, Auto conversations or Search: opened when its sheet has gone.
     var picked: SessionKey?
@@ -1839,7 +1856,8 @@ struct ConversationRoleMenuItems: View {
     private var target: Session? {
         guard let request else { return session }
         guard let latest = request.current(), latest.key == session.key,
-              model.conversationPinsSupported, !model.isConversationPinPending(latest.sessionID),
+              model.conversationPinsSupported, !model.isConversationGroupWritePending,
+              !model.isConversationPinPending(latest.sessionID),
               model.isConversationPinned(latest.sessionID) == request.wasPinned,
               request.wasPinned || model.conversationPinsOrthogonal || !model.assistantLeaders.contains(latest.sessionID)
         else { return nil }
@@ -1939,6 +1957,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         .confirmClose(Bindable(ui).ending)
         .confirmPermanentDelete(ui.deleting)
         .renameSessionAlert(Bindable(ui).renaming)
+        .newConversationGroupAlert(Bindable(ui).creatingGroupFor)
         // Tasks over the drawer: a conversation picked in one opens once its sheet is gone, so the sheet's dismissal and
         // the drawer's closing never run together (docs/design/sidebar-navigation.md).
         .sheet(item: Bindable(ui).autoList, onDismiss: openPicked) { route in
@@ -2852,7 +2871,7 @@ extension AssistantSidebar {
         let filed = shownFilings
         let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen,
                                                  filedChats: filed.chats, keeps: filed.moving.union(current.map { [$0] } ?? []),
-                                                 includeGroups: isDuoRegularSidebar)
+                                                 includeGroups: true)
         let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
@@ -2916,9 +2935,9 @@ extension AssistantSidebar {
         }
         // Pinned conversations sit directly after Main (orthogonal mode) or after Directions (legacy mode), hidden when empty (#31269, #32533).
         pinnedSection(chats.pinned, outside: chats.pinnedOutside, tree: tree).stackSegment()
-        // Colored conversation tag groups (aligned with Web `SidebarTagGroups.tsx`), expanded regular width only.
-        if isDuoRegularSidebar, !chats.groups.isEmpty {
-            tagGroupsSection(chats.groups).stackSegment()
+        // Colored conversation tag groups (`ConversationGroups`, aligned with Web `SidebarTagGroups.tsx`, #45539).
+        if !chats.groups.isEmpty {
+            tagGroupsSection(chats.groups, tree: tree).stackSegment()
         }
         let sections = chats.sections
         // A segment of its own (#28975): unoptimized, every slot of the list's chain above holds a copy of what is here,
@@ -2943,7 +2962,7 @@ extension AssistantSidebar {
     }
 
     /// Renders colored collapsible conversation tag groups (`ConversationGroups`, aligned with Web `SidebarTagGroups.tsx`).
-    @ViewBuilder private func tagGroupsSection(_ groups: [ConversationGroups.Section]) -> some View {
+    @ViewBuilder private func tagGroupsSection(_ groups: [ConversationGroups.Section], tree: DirectionTree?) -> some View {
         ForEach(groups) { section in
             let folded = ui.foldedTagGroups.contains(section.id)
             let tint = Self.tagGroupColor(section.group.color)
@@ -2979,7 +2998,7 @@ extension AssistantSidebar {
             .accessibilityIdentifier("sidebar-tag-group-\(section.group.tag)")
             if !folded {
                 ForEach(section.sessions) { session in
-                    row(session, named: nil, drawsShade: true)
+                    conversationRow(session, tree: tree)
                 }
             }
         }
@@ -3102,7 +3121,7 @@ extension AssistantSidebar {
         return AssistantSearchMerge.rows(local: local, answer: answer, known: all + model.archivedConversations)
     }
 
-    @ViewBuilder private func results(_ hits: [AssistantSearchMerge.Row]) -> some View {
+    @ViewBuilder private func results(_ hits: [AssistantSearchMerge.Row], inHistory: Bool = false) -> some View {
         if hits.isEmpty {
             VStack(spacing: Theme.Space.sm) {
                 ThemedIcon(Theme.Icon.search).font(Theme.Font.title).foregroundStyle(.tertiary)
@@ -3118,7 +3137,11 @@ extension AssistantSidebar {
                     .padding(.horizontal, Theme.Space.m)
                     .accessibilityIdentifier("sidebar-search-partial")
             }
-            ForEach(hits) { r in row(r.session, named: model.directionNames[r.session.sessionID], said: r.hit) }
+            ForEach(hits) { r in
+                let id = r.session.sessionID
+                let section: HistorySection? = inHistory ? (model.isConversationPinned(id) ? .pinned : .chats) : nil
+                row(r.session, named: model.directionNames[id], said: r.hit, historySection: section)
+            }
         }
     }
 
@@ -3449,6 +3472,12 @@ extension AssistantSidebar {
                     }
                 } else {
                     ConversationRoleMenuItems(session: s)
+                }
+                if let target {
+                    let request: ConversationGroupRequest? = historySection == nil ? nil : historyGroupRequest(s, current: target)
+                    ConversationGroupMenuItems(session: s, tasks: taskChats.known(on: model.api), historyRequest: request) {
+                        ui.creatingGroupFor = $0
+                    }
                 }
             }
             if !isMain, let target {
@@ -4176,7 +4205,7 @@ nonisolated enum AssistantSidebarGroups {
                       assistantMachine: model.assistantConfig?.machineID, open: open)
         f.recentLimit = recentLimit(placement: model.hub?.sidebarShellPlacements.sidebar?.limit)
         if includeGroups {
-            f.groups = model.assistantConfig?.sidebarGroups ?? []
+            f.groups = model.sidebarConversationGroups
         }
         f.running = Set(homes.lazy.filter(\.running).map(\.id))
         if f.orthogonal, let treeLeaders = model.directionTree?.leaders {
