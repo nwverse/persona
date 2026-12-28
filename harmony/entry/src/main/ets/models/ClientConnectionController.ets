@@ -31,7 +31,7 @@ import { ChatAttachments } from './ChatAttachments';
 import { nativeNotifications } from '../platform/NativeNotifications';
 import { nativeLiveView } from '../platform/NativeLiveView';
 import type { LiveViewPrefsStorage } from '../platform/NativeLiveView';
-import { resolveManagerScope } from '../core/ScopePolicy';
+import { requireManagerList, resolveManagerScope } from '../core/ScopePolicy';
 import { SessionWorkspace } from './SessionWorkspace';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
@@ -608,6 +608,7 @@ export class ClientConnectionController {
       await this.host.local().open(context);
       if (this.host.retired()) { await this.host.local().close(); return; }
       const roster = Wire.parse(await probe.request('/api/v1/managers'));
+      requireManagerList(roster['managers']);
       profile.manager = resolveManagerScope('', Wire.text(roster, 'default'),
         Wire.rows(roster, 'managers').map((row: Record<string, Object>): string => Wire.text(row, 'id')));
     } finally { this.cancelPendingRoute = undefined; probe.close(); }
@@ -795,7 +796,7 @@ export class ClientConnectionController {
       }
       if (error.status === 401 || error.status === 403) this.host.stopReconnect();
       if (error.status === 401) { this.pairingRequired = true; this.reconnectPaused = true; }
-      this.model.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.code === 'response_too_large' ? 'hub_sync_too_large' : error.status === 401 ? 'welcome' :
+      this.model.error = error.resultPending ? 'pending' : error.userMessage ? error.userMessage : error.resultUnknown ? 'result_unknown' : error.code === 'response_too_large' ? 'hub_sync_too_large' : error.code === 'assistant_offline' ? 'assistant_offline' : error.status === 401 ? 'welcome' :
         error.status === 403 ? 'permission_denied' : error.status === 409 || error.status === 410 ? 'request_updated' : 'failed';
     } else {
       const localErr = outboundSenderErrorKey(0, '', '', error.message);
@@ -1161,7 +1162,8 @@ export class ClientConnectionController {
     try {
       const roster = Wire.parse(await probe.request('/api/v1/managers'));
       if (!current()) return;
-      defaultOwner = Wire.text(roster, 'default'); this.model.rosterDefaultId = defaultOwner;
+      requireManagerList(roster['managers']);
+      defaultOwner = Wire.text(roster, 'default').trim(); this.model.rosterDefaultId = defaultOwner;
       const managerId = resolveManagerScope(profile.manager, defaultOwner, Wire.rows(roster, 'managers').map((item: Record<string, Object>): string => Wire.text(item, 'id')));
       if (managerId !== profile.manager) {
         const canonical = profile.clone(managerId);
@@ -1531,7 +1533,7 @@ export class ClientConnectionController {
     ]);
     let cleanupFailed = cleanup.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected');
     if (this.context) { try { await ChatAttachments.forgetHub(this.context, profile.hubId || id); } catch (_) { cleanupFailed = true; } }
-    if (this.context) { try { clearImagePreviews(this.context, profile.hubId || id); } catch (_) { cleanupFailed = true; } }
+    if (this.context) { try { await clearImagePreviews(this.context, profile.hubId || id); } catch (_) { cleanupFailed = true; } }
     try { await nativeNotifications.clear(id); } catch (_) { cleanupFailed = true; }
     if (!this.model.isDetached()) { nativeLiveView.stopNow(id).catch((): void => {}); }
     if (this.context) {

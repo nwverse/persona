@@ -246,6 +246,7 @@ see [Extensions](#extensions).
 - [`docs/extensions/github.md`](extensions/github.md) Pull requests outside the Inbox
 - [`docs/extensions/magpie-usage.md`](extensions/magpie-usage.md) Sidebar allowances
 - [`docs/extensions/direction-workspace.md`](extensions/direction-workspace.md) Direction briefs, decisions, handoffs and reviewed suggestions
+- [`docs/extensions/project-hub.md`](extensions/project-hub.md) Project coordination, causal evolution topology and controlled KB write-back
 - [`docs/extensions/model-vitals.md`](extensions/model-vitals.md) Local model speed, reasoning and tool telemetry
 - [`docs/extensions/sentry.md`](extensions/sentry.md) Log collection
 
@@ -292,6 +293,7 @@ see [Extensions](#extensions).
 - [`docs/extensions/lark-migration.md`](extensions/lark-migration.md) Feature migration history
 - [`docs/extensions/lark-migration-inventory.md`](extensions/lark-migration-inventory.md) Source ownership and migration checklist
 - [`docs/extensions/deepseek-speech.md`](extensions/deepseek-speech.md) DeepSeek speech
+- [`docs/extensions/doubao-asr.md`](extensions/doubao-asr.md) Doubao ASR (unofficial private endpoint)
 - [`docs/extensions/openai-speech.md`](extensions/openai-speech.md) OpenAI-compatible speech
 - [`docs/extensions/volcengine-speech.md`](extensions/volcengine-speech.md) Volcengine speech
 
