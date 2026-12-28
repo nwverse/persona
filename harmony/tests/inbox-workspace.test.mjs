@@ -3858,11 +3858,13 @@ test('P1 foreign-manager Same Matter, Draft Reply, Policy, and Folder actions ne
   const foreign = item('same-id', { manager: 'other', version: 'v1', title: 'Foreign colliding item' });
   const local = item('same-id', { manager: 'work', version: 'v1', title: 'Local colliding item' });
   const parentItem = item('parent-1', { manager: 'work', version: 'v1', title: 'Local parent' });
+  const parentUpdatedLocal = { ...local, title: 'Local updated via parent' };
+  const folderUpdatedLocal = { ...local, title: 'Local updated via folder', folder: 'Work' };
   const f = await inboxListFixture([foreign, local, parentItem], async call => {
     const path = pathOnly(call.path);
     if (path.startsWith('/api/v1/inbox/tree/')) return { node: { kind: 'inbox', id: 'same-id', title: 'Local colliding item' }, ancestors: [], children: [] };
-    if (path.endsWith('/parent')) return { item: local };
-    if (path.endsWith('/folder')) return { item: local };
+    if (path.endsWith('/parent')) return { item: parentUpdatedLocal };
+    if (path.endsWith('/folder')) return { item: folderUpdatedLocal };
     if (path.endsWith('/folders')) return { enabled: true, rules: '', folders: [] };
   });
   const [foreignRow, localRow] = f.page.visibleInboxRows();
@@ -3898,14 +3900,24 @@ test('P1 foreign-manager Same Matter, Draft Reply, Policy, and Folder actions ne
   assert.equal(f.calls.length, callsBefore, 'foreign-manager row actions must never dispatch network requests to local manager');
 
   // Local row with the same ID still succeeds cleanly AND targets manager=work (NEVER ?manager=other),
-  // even while the foreign row remains selected!
+  // even while the foreign row remains selected — and local receipts MUST NOT overwrite foreign selected/detail/item!
   f.workspace.error = '';
   const localCallsStart = f.calls.length;
   const tree = await f.workspace.loadTree('inbox', 'same-id', localRow);
   assert.equal(tree?.node.id, 'same-id');
   const linked = await f.workspace.setParent('same-id', { kind: 'inbox', id: 'parent-1' }, localRow);
   assert.equal(linked.ok, true);
+  assert.equal(f.workspace.selected.manager, 'other');
+  assert.equal(f.workspace.selected.title, 'Foreign colliding item', 'local setParent receipt must not overwrite foreign selected row');
+  assert.equal(f.workspace.detail.title, 'Detail without manager', 'local setParent receipt must not overwrite foreign detail');
   assert.equal(await f.workspace.moveItemToFolder('same-id', 'move', 'Work', localRow), true);
+  assert.equal(f.workspace.selected.manager, 'other');
+  assert.equal(f.workspace.selected.title, 'Foreign colliding item', 'local folder receipt must not overwrite foreign selected row');
+  assert.equal(f.workspace.detail.title, 'Detail without manager', 'local folder receipt must not overwrite foreign detail');
+  const updatedForeignItem = f.workspace.items.find(r => r.id === 'same-id' && r.manager === 'other');
+  const updatedLocalItem = f.workspace.items.find(r => r.id === 'same-id' && r.manager === 'work');
+  assert.equal(updatedForeignItem?.title, 'Foreign colliding item', 'foreign item in list must stay untouched');
+  assert.equal(updatedLocalItem?.title, 'Local updated via folder', 'local item in list must receive local receipt update');
   const localCalls = f.calls.slice(localCallsStart);
   assert.ok(localCalls.some(c => c.path.includes('/api/v1/inbox/tree/inbox/same-id') && c.path.includes('manager=work')));
   assert.ok(localCalls.some(c => c.method === 'PUT' && c.path.includes('/api/v1/inbox/same-id/parent') && c.path.includes('manager=work')));

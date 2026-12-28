@@ -1435,6 +1435,8 @@ export class InboxWorkspace {
   private detailRow(data: Record<string, Object>, row: ResourceRow): ResourceRow {
     const next = ResourceRow.from(data, 'inbox');
     if (next.id && next.id !== row.id) throw new Error('identity_changed');
+    if (next.manager && row.manager && next.manager !== row.manager) throw new Error('identity_changed');
+    if (next.group && row.group && next.group !== row.group) throw new Error('identity_changed');
     next.id = row.id; next.group = row.group; next.manager = row.manager;
     next.machine = row.machine; next.session = row.session; return next;
   }
@@ -4103,14 +4105,18 @@ export class InboxWorkspace {
   private applyUpdatedInboxRecords(changed: Record<string, Object>[]): void {
     if (!changed.length) return;
     const updates = new Map<string, ResourceRow>();
+    const profileManager = this.client?.profile?.manager || '';
     for (const raw of changed) {
       const id = Wire.text(raw, 'id');
       if (!id) continue;
       const row = ResourceRow.from(raw, 'inbox');
       row.id = id;
-      if (!row.manager && this.client) row.manager = this.client.profile.manager;
+      if (!row.manager && profileManager) row.manager = profileManager;
+      if (!this.isLocalInboxRow(row)) continue;
       updates.set(row.key(), row);
-      if (this.selected.kind === 'inbox' && this.selected.id === id) {
+      if (this.selected.kind === 'inbox' && this.selected.id === id && this.isLocalInboxRow(this.selected) &&
+        (!row.manager || (this.selected.manager || profileManager) === row.manager) &&
+        (!row.group || !this.selected.group || this.selected.group === row.group)) {
         const detail = this.detailRow(raw, this.selected);
         this.selected = detail;
         this.selectedKey = detail.key();
