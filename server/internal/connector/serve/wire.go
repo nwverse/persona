@@ -147,6 +147,8 @@ type Manifest struct {
 	Unlisted     []string `json:"unlisted,omitempty"`
 	// ConfirmAlways: see connector.Manifest.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// LocalFileArgs: see connector.Manifest.
+	LocalFileArgs []string `json:"local_file_args,omitempty"`
 	// WritePolicies: see connector.Manifest.
 	WritePolicies []connector.WritePolicy `json:"write_policies,omitempty"`
 	// VisibleWrites, HandlePrefixes, Autolinks: see connector.Manifest.
@@ -353,6 +355,7 @@ func ManifestOf(c connector.Connector) Manifest {
 // Of is the connector.Manifest a program sent (a proxy's: it answers for the program).
 func (m Manifest) Of() connector.Manifest {
 	out := connector.Manifest{Hosts: m.Hosts, AgentTools: m.AgentTools, Unlisted: m.Unlisted, ConfirmAlways: m.ConfirmAlways,
+		LocalFileArgs: m.LocalFileArgs,
 		WritePolicies: m.WritePolicies, VisibleWrites: m.VisibleWrites, HandlePrefixes: m.HandlePrefixes, Autolinks: m.Autolinks,
 		Poll: time.Duration(m.PollSeconds) * time.Second, Kinds: m.Kinds, ArchiveSources: m.ArchiveSources,
 		HistoryFill: m.HistoryFill, HistoryPageLimit: min(max(m.HistoryPageLimit, 0), connectorwire.HistoryMost), MetaDescription: m.MetaDescription, CLI: m.CLI, Proxy: true}

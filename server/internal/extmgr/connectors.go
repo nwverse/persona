@@ -133,6 +133,13 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	// The pending write must own its inputs across detachment. Neither the
 	// caller's buffer nor the displayed card can change the approved targets.
 	args = slices.Clone(args)
+	// A sandboxed extension cannot see host paths (/tmp is its own tmpfs, home is
+	// not mounted): validate and relay each declared file into its data dir,
+	// which the sandbox binds at the same path, before describe and the card.
+	args, relayErr := h.mediaRelayArgs(ctx, name, args)
+	if relayErr != nil {
+		return proto.TextResult(relayErr.Error(), true)
+	}
 	// A standing send rule never releases files. Ask about this send first,
 	// then confirm the exact files and recipients in the mail connector.
 	files := mailHasAttachments(name, args)
@@ -166,11 +173,18 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			})
 		}
 	}
+	// A standing allow can execute the write inside PrepareCall, so verify the
+	// host files before that; a changed file never reaches the extension.
+	if err := verifyMediaRelay(args); err != nil {
+		cleanupMediaRelay(args)
+		return proto.TextResult("cannot attach that file: "+err.Error(), true)
+	}
 	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
 	if moveCall != nil {
 		moveCall.seal() // the gate has decided: a move from here on runs only as the approval path prepared it
 	}
 	if immediate != nil {
+		cleanupMediaRelay(args)
 		return *immediate
 	}
 	summary := prep.Summary()
@@ -227,11 +241,17 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Durable:    durable,
 		Discard: func(_ context.Context, _ string) {
 			prep.Discard()
+			cleanupMediaRelay(args)
 		},
 		Apply: func(applyCtx context.Context, r proto.Resolution) (string, error) {
 			if err := applyCtx.Err(); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
+			// The card may wait up to 15 minutes: re-check host files and the
+			// staged copies before the write, and remove the relay dir once the
+			// call has ended (including an unknown outcome, which must not leave
+			// a second copy around).
+			defer cleanupMediaRelay(args)
 			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
@@ -248,6 +268,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				applyCtx = connector.ConfirmEach(applyCtx)
 			}
 			applyInput := prep.Input()
+			if err := verifyMediaRelay(applyInput); err != nil {
+				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
+			}
 			sentPayloadHash := connector.PayloadHash(prep.ConnectorID(), name, applyInput)
 			if err := visiblewrite.VerifyPayloadHash(approvedPayloadHash, sentPayloadHash); err != nil {
 				prep.Discard()

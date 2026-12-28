@@ -73,6 +73,10 @@
         "confirm_always": [
           "larkx_*"
         ],
+        "local_file_args": [
+          "image",
+          "file"
+        ],
         "poll_seconds": 60,
         "kinds": [
           "dm",

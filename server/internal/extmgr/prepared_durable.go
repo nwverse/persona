@@ -188,6 +188,10 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}
 	canonicalArgs := d.CanonicalArgs()
+	defer cleanupMediaRelay(canonicalArgs)
+	if err := verifyMediaRelay(canonicalArgs); err != nil {
+		return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
+	}
 	sentPayloadHash := connector.PayloadHash(meta.ConnectorID, d.ToolName(), canonicalArgs)
 	legacyNoHash := meta.PayloadHashVersion == 0 && meta.ApprovedPayloadHash == ""
 	if legacyNoHash {

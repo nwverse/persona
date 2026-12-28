@@ -220,6 +220,31 @@ class OutboundTest(Files):
         self.assertIn("插件自己的数据", str(e.exception))
         self.assertEqual(outbound.load("file", self.write("data-other/notes.txt", b"ok"), private=(data_dir,))["size"], 2)
 
+    def test_hub_relay_directory_is_readable_but_other_data_paths_are_not(self):
+        data_dir = os.path.join(self.root, "data")
+        relay_dir = os.path.join(data_dir, outbound.RELAY_DIR, "call-1")
+        # The hub copies the approved file here for the sandboxed extension.
+        relayed = self.write(os.path.relpath(os.path.join(relay_dir, "shot.png"), self.root), png())
+        roots = outbound.relay_roots((data_dir,))
+        item = outbound.load("image", relayed, private=(data_dir,), relay_roots=roots)
+        self.assertEqual(item["size"], len(png()))
+        # A path just outside the exact hub-managed directory stays private.
+        other = self.write("data/.persona-media-relay-evil/x.png", png())
+        with self.assertRaises(outbound.MediaError):
+            outbound.load("image", other, private=(data_dir,), relay_roots=roots)
+        # Credential file names inside the relay are still refused.
+        key = self.write("data/%s/call-1/id_rsa" % outbound.RELAY_DIR, b"key")
+        with self.assertRaises(outbound.MediaError):
+            outbound.load("file", key, private=(data_dir,), relay_roots=roots)
+        # The relay root must not exempt a symlink that leaves it.
+        link = os.path.join(relay_dir, "link.png")
+        try:
+            os.symlink(self.write("outside.png", png()), link)
+        except OSError:
+            self.skipTest("symlinks unsupported")
+        with self.assertRaises(outbound.MediaError):
+            outbound.load("image", link, private=(data_dir,), relay_roots=roots)
+
     def test_size_limits_are_checked_before_reading(self):
         big = self.write("big.bin", b"x" * 11)
         with mock.patch.object(outbound, "FILE_MOST", 10):
