@@ -1269,6 +1269,8 @@ Antigravity does not correct a status when the process that worked on the conver
   still runs, or processes that cannot be read, leave the row as it is, with one exception: an `agy` in a terminal locks
   `presence/<id>.lock` for the conversation it has open and leaves the file behind, so on Linux one that holds such a lock
   does not count for a conversation when neither it nor a parent of it has that file (`hadTerminal`, `oldest_unplaced`).
+  Its parents are those that its row, its `raw_summary` or a parent's transcript name. When its root is not known, or no
+  parent is known though it is not its own root, a terminal may have had one, and every `agy` counts.
   Otherwise one terminal left open for days would keep every conversation that died since at work. An open database is
   no evidence: `agy` closes it while a command runs. An empty `-wal` is no write: SQLite makes one for whoever only
   reads, and Persona reads all the time. A subagent runs in its parent's `agy`, so with a parent that was cut it is

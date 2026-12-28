@@ -1277,15 +1277,37 @@ for (const status of ['RUNNING', 'IDLE']) {
   }
 }
 
+// raw_summary with the parent (5) and the root (6) in its trajectory metadata (17).
+const lineageBlob = (parentId, rootId) => {
+  const field = (n, bytes) => [...(n < 16 ? [n * 8 + 2] : [(n * 8 + 2) % 128 | 128, n >> 4]), bytes.length, ...bytes]
+  return Uint8Array.from(field(17, [...(parentId ? field(5, Buffer.from(parentId)) : []), ...(rootId ? field(6, Buffer.from(rootId)) : [])]))
+}
 // An agy left open in a terminal says which conversation it has by the lock it holds, and leaves the lock's file behind.
-for (const [name, opened, dead] of [['neither it nor its parent', [], true], ['it', [RAW], false], ['its parent', [FORK_ID], false]]) {
-  test(`beside an older agy in a terminal, a conversation without an owner ${dead ? 'stops working' : 'stays at work'} when a terminal had opened ${name}`, async (t) => {
+for (const [name, { column = '', raw = ['', RAW], opened = [], task }, dead] of [
+  ['nobody is above it and no terminal had it', {}, true],
+  ['a terminal had it', { opened: [RAW] }, false],
+  ['no terminal had it or its parent', { column: FORK_ID, raw: [FORK_ID, FORK_ID] }, true],
+  ['a terminal had the parent in its row', { column: FORK_ID, raw: ['', FORK_ID], opened: [FORK_ID] }, false],
+  ['a terminal had the parent that only raw_summary names', { raw: [FORK_ID, FORK_ID], opened: [FORK_ID] }, false],
+  ['a terminal had the parent, which only its own transcript tells', { opened: [FORK_ID], task: true }, false],
+  ['only its root is known', { raw: ['', FORK_ID] }, false],
+  ['its lineage is not known', { raw: ['', ''] }, false],
+]) {
+  test(`beside an older agy in a terminal, a conversation without an owner ${dead ? 'stops working' : 'stays at work'}: ${name}`, async (t) => {
     const fx = await setupSession(t, { triggerStale: 'none', summaryStatus: 'CASCADE_RUN_STATUS_IDLE' })
-    fx.db.exec("ALTER TABLE conversation_summaries ADD COLUMN parent_conversation_id TEXT NOT NULL DEFAULT ''")
-    fx.db.prepare("INSERT INTO conversation_summaries (conversation_id, status, not_fully_idle, killed, step_count, title, workspace_uris, last_modified_time) VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 1, '', '[]', ?)").run(FORK_ID, at)
-    fx.db.prepare('UPDATE conversation_summaries SET parent_conversation_id = ? WHERE conversation_id = ?').run(FORK_ID, RAW)
+    fx.db.exec("ALTER TABLE conversation_summaries ADD COLUMN parent_conversation_id TEXT NOT NULL DEFAULT ''; ALTER TABLE conversation_summaries ADD COLUMN raw_summary BLOB")
+    fx.db.prepare("INSERT INTO conversation_summaries (conversation_id, status, not_fully_idle, killed, step_count, title, workspace_uris, last_modified_time, raw_summary) VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 1, '', '[]', ?, ?)").run(FORK_ID, at, lineageBlob('', FORK_ID))
+    fx.db.prepare('UPDATE conversation_summaries SET parent_conversation_id = ?, raw_summary = ? WHERE conversation_id = ?').run(column, lineageBlob(...raw), RAW)
     mkdirSync(join(fx.config, 'presence'))
     for (const id of opened) writeFileSync(join(fx.config, 'presence', `${id}.lock`), '')
+    if (task) {
+      const logs = join(fx.config, 'brain', FORK_ID, '.system_generated/logs')
+      mkdirSync(logs, { recursive: true })
+      writeFileSync(join(logs, 'transcript_full.jsonl'), [
+        { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, tool_calls: [{ name: 'invoke_subagent' }] },
+        { step_index: 1, type: 'GENERIC', status: 'DONE', created_at: at, content: `Created At: ${at}\nCompleted At: ${at}\nCreated the following subagent:\n${JSON.stringify({ conversationId: RAW })}` },
+      ].map((step) => JSON.stringify(step)).join('\n') + '\n')
+    }
     nativeState(fx, 'IDLE', 6, { ago: 3600_000 })
     let looks = 0
     await fx.restart({ deadLook, staleNativeWorkingMs: 24 * 3600_000,

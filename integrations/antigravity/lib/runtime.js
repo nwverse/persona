@@ -1020,17 +1020,17 @@ function ownerlessAtWork(rawId, native = readConversationStates().get(rawId)) {
   if (writtenAt > 0) return { id: rawId, steps: native.step_count ?? -1, waits: native.status === "CASCADE_RUN_STATUS_IDLE", writtenAt, terminal: hadTerminal(rawId) };
 }
 // Whether a terminal opened a conversation once, or one that it is a subagent of: its agy leaves presence/<id>.lock behind.
-// true where that cannot be told.
+// true where that cannot be told: only a conversation that is its own root is known to have nobody above it.
 function hadTerminal(rawId) {
-  const states = readConversationStates();
-  for (let id = rawId, depth = 0; depth < 32; depth++) {
-    const native = states.get(id);
-    if (typeof native?.parent_conversation_id !== "string") return true;
+  const states = readConversationStates(), line = new Set([rawId]);
+  for (const id of line) {
+    const native = states.get(id), raw = native && summaryDb(id).lineage(id, native.last_modified_time);
+    const parents = [nativeRowParentId(id, native), raw?.parentId, knownSubagentParents.get(id)].filter(Boolean);
+    if (!raw?.rootId || raw.rootId !== id && !parents.length || line.size > 32) return true;
     if ([agyDir, conversationDir(id)].some(dir => existsSync(join(dir, "presence", `${id}.lock`)))) return true;
-    id = nativeRowParentId(id, native);
-    if (!id) return false;
+    for (const above of [...parents, raw.rootId]) line.add(above);
   }
-  return true;
+  return false;
 }
 function settleDead({ id, waits, steps, writtenAt }) {
   log(`persona: agy ${id} died at work: step ${steps}, written ${new Date(writtenAt).toISOString()}`);
