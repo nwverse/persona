@@ -94,6 +94,11 @@ func workerProject(e *kb.Engine, slug string) bool {
 	return err == nil && ok && p.Slug == slug && !p.LocalOnly && p.Mode != "reference-only" && p.Live() && p.Status != "ignored" && len(p.SensitiveCategories) == 0
 }
 
+// WorkerProjectAllowed reports whether slug is a live, non-sensitive project
+// that worker memory may use. It is the same gate the handoff and worker
+// search paths apply.
+func WorkerProjectAllowed(e *kb.Engine, slug string) bool { return workerProject(e, slug) }
+
 // Require an explicit grant for the current document. Older shared coordinates may predate revision digests.
 func workerSource(e *kb.Engine, ref, project string) bool {
 	if kind, id, ok := kb.SummarySourceEntity(ref); ok {

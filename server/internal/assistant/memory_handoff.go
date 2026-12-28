@@ -23,14 +23,38 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		s.logf("task %s: memory: %v", t.TodoID, err)
 	}
 	rulesOn := memoryapp.HandoffRulesOn(s.memoryApplicabilityOn(ctx), s.memoryHandoffStandingOn(ctx))
-	if rulesOn && strings.TrimSpace(t.Project) == "" {
-		dir := t.Cwd
-		if dir == "" && t.WorkspaceResolved != nil {
-			dir = t.WorkspaceResolved.Path // the prepared workspace is the directory the task actually runs in
+	if rulesOn {
+		// Precedence: the project already saved on the live todo is the
+		// authoritative coordinate (the plan may omit it), then the task
+		// field, a unique directory match and finally the leader's project.
+		explicit := strings.TrimSpace(t.Project)
+		if t.TodoID != "" {
+			if todo, ok := s.todoNow(t.TodoID); ok {
+				if saved := strings.TrimSpace(todo.Project); saved != "" {
+					explicit = saved
+				}
+			}
 		}
-		t.Project = ""
-		if machine != "" && strings.TrimSpace(dir) != "" && s.knowledge != nil {
-			t.Project = memoryapp.UniqueProjectSlug(s.knowledge.ProjectSlugsForDir(ctx, machine, dir))
+		if explicit == "" {
+			dir := t.Cwd
+			if dir == "" && t.WorkspaceResolved != nil {
+				dir = t.WorkspaceResolved.Path // the prepared workspace is the directory the task actually runs in
+			}
+			dirSlug := ""
+			if machine != "" && strings.TrimSpace(dir) != "" && s.knowledge != nil {
+				dirSlug = memoryapp.UniqueProjectSlug(s.knowledge.ProjectSlugsForDir(ctx, machine, dir))
+			}
+			leaderSlug := ""
+			origin := cmp.Or(t.Origin, t.Supervisor)
+			if s.knowledge != nil && origin != "" && s.isLeader(ctx, origin) {
+				leaderSlug, _ = s.leaderBoundProject(ctx, origin)
+			}
+			t.Project = memoryapp.ResolveHandoffProject(explicit, dirSlug, leaderSlug, func(slug string) bool {
+				e, err := s.knowledge.Get(ctx)
+				return err == nil && e != nil && kbtools.WorkerProjectAllowed(e, slug)
+			})
+		} else {
+			t.Project = explicit
 		}
 	}
 	f := assembleFor{Role: memoryapp.RoleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
@@ -63,7 +87,10 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 			}
 			if t.TodoID != "" {
 				todo, ok := s.todoNow(t.TodoID)
-				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || todo.Project != "" && todo.Project != t.Project {
+				// An empty todo project is the common legacy case; the handoff
+				// may inherit a leader/directory coordinate for retrieval. A
+				// todo that already names a project must still match it.
+				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}
 			}

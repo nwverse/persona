@@ -157,6 +157,8 @@ type TurnReader struct {
 	SceneReader
 	Block   bool
 	Primary int
+	// PrimaryParams records every primary read's params.
+	PrimaryParams []wire.MemoryEntriesParams
 	// Local reports a loopback-only primary engine via LocalPrimaryMemory.
 	Local bool
 	// Entries are returned by the primary read as one tagged page.
@@ -165,8 +167,9 @@ type TurnReader struct {
 
 func (r *TurnReader) PrimaryMemoryConfigured() bool { return r.Configured }
 func (r *TurnReader) LocalPrimaryMemory() bool      { return r.Local }
-func (r *TurnReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+func (r *TurnReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
 	r.Primary++
+	r.PrimaryParams = append(r.PrimaryParams, p)
 	if r.Block {
 		<-ctx.Done()
 	}
