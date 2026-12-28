@@ -43,95 +43,59 @@ type PageRoutines interface {
 	Times(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool)
 }
 
-// Host is what the views take from the rest of the assistant: the platform's base, and what they ask of the other
-// parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
-// package"). The assembly package's viewsHost implements it from typed root function ports.
+// Host supplies the assistant services used by conversation cards and pages.
+// The implementation lives in kernel/assembly/views.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
 	platform.SessionLookup
 
-	// AgentCallerSpace is Service.agentCallerSpace.
 	AgentCallerSpace(ctx context.Context, machine string, self string) string
 	// AssistantID is Service.id.
 	AssistantID() string
-	// BroadcastFeedItem is Service.broadcastFeedItem.
 	BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem)
 	// CanonicalMachine returns the machine ID used by the manager.
 	CanonicalMachine(machine string) string
-	// ConfirmOutboundOrErr is Service.confirmOutboundOrErr.
 	ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
-	// ConversationAvailable is Service.conversationAvailable.
 	ConversationAvailable(ctx context.Context, machine string, id string) error
-	// ConversationEvent is Service.conversationEvent.
 	ConversationEvent(ctx context.Context, conversation string, ev any)
-	// ConversationSpace is Service.conversationSpace.
 	ConversationSpace(ctx context.Context, id string) (string, bool)
-	// DashboardsSetting is Service.dashboardsSetting.
 	DashboardsSetting(ctx context.Context) bool
-	// DenyMainRead is Service.denyMainRead.
 	DenyMainRead(ctx context.Context, space string) bool
-	// DetachPendingApprovalsOnOwnerMessage is Service.detachPendingApprovalsOnOwnerMessage.
 	DetachPendingApprovalsOnOwnerMessage(machine string, session string)
-	// ExitRedacts is Service.exitRedacts.
 	ExitRedacts(ctx context.Context, text string, sid string, space string) bool
-	// GuestOf is Service.guestOf.
 	GuestOf(ctx context.Context, machine string, session string) ([]string, bool, error)
 	// HealthCardAction is healthtell.Component.CardAction.
 	HealthCardAction(w http.ResponseWriter, r *http.Request, st ViewActionStore, conversation string, key string, in wire.ViewActionInput)
-	// IsBackground is Service.isBackground.
 	IsBackground(ctx context.Context, id string) bool
-	// IsTimelineImportanceEligible is Service.isTimelineImportanceEligible.
 	IsTimelineImportanceEligible(ctx context.Context, machine string, sid string) bool
-	// LastTurnAPIError is Service.lastTurnAPIError.
 	LastTurnAPIError(ctx context.Context, machine string, sid string) string
-	// LoadHighlightItemMeta is Service.loadHighlightItemMeta.
 	LoadHighlightItemMeta(ctx context.Context, machine string, session string, history string, inputs []proto.UserInputPosition, stars []saved.Star) map[string]db.ConversationItemSummary
-	// MainChat is Service.mainChat.
 	MainChat(ctx context.Context) (string, string)
-	// OpenTaskPlansForSession is Service.openTaskPlansForSession.
 	OpenTaskPlansForSession(ctx context.Context, session string) []time.Time
-	// OutwardReader is Service.outwardReader.
 	OutwardReader(ctx context.Context, machine string, session string) bool
-	// OwnerInterjects is Service.ownerInterjects.
 	OwnerInterjects(id string, params map[string]any)
-	// OwnerWordsProgress is Service.ownerWordsProgress.
 	OwnerWordsProgress() modapi.OwnerWordsProgressPort
 	// PageRoutines returns the explicit page-routine collaborator (pageroutine.Component with request-scoped capture).
 	PageRoutines() PageRoutines
-	// PendingInteractionsForSession is Service.pendingInteractionsForSession.
 	PendingInteractionsForSession(machine string, session string) []proto.Interaction
-	// PushPageAlert is Service.pushPageAlert.
 	PushPageAlert(ctx context.Context, n assistantwire.Notification)
-	// ReadTimelineImportanceItems is Service.readTimelineImportanceItems.
 	ReadTimelineImportanceItems(ctx context.Context, machine string, sid string, wantHistory string, wantTurns int, allowLiveFallback bool) (string, []proto.Item, bool)
-	// RedactedNotice is Service.redactedNotice.
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// RunTaskNow is Service.runTaskNow.
 	RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error)
-	// SameMachine is Service.sameMachine.
 	SameMachine(a string, b string) bool
-	// SendModel is Service.sendModel.
 	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
-	// SendOnce is Service.sendOnce.
 	SendOnce(ctx context.Context, machine string, params map[string]any) error
-	// ShowInSidebar is Service.showInSidebar.
 	ShowInSidebar(ctx context.Context, keys []string) error
 	// StartingPageScope reports whether a starting conversation is outward or a scheduled routine while tools are listed.
 	StartingPageScope(ctx context.Context, machine string, session string) (outward, routine, starting bool)
-	// SupervisionHoldKey is Service.supervisionHoldKey.
 	SupervisionHoldKey(ctx context.Context, self string) string
-	// TimelineHighlightsEnabled is Service.timelineHighlightsEnabled.
 	TimelineHighlightsEnabled(ctx context.Context) bool
-	// TimelineImportanceFingerprint is Service.timelineImportanceFingerprint.
 	TimelineImportanceFingerprint(ctx context.Context) (string, error)
-	// TimelineImportancePurposeModel is Service.timelineImportancePurposeModel.
 	TimelineImportancePurposeModel() *ai.Client
-	// UserSpoke is Service.UserSpoke.
 	UserSpoke(ctx context.Context, r assistantwire.SessionRef)
-	// WaitTurnEndTracked is Service.waitTurnEndTracked.
 	WaitTurnEndTracked(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool)
-	// ZoneName is Service.zoneName.
 	ZoneName(ctx context.Context) string
 
 	// The root's request, model-error and card-action rules the views apply as the rest of the assistant does.

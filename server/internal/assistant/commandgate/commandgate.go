@@ -172,15 +172,14 @@ func (c *Component) Run(ctx context.Context) {
 	}
 }
 
-// policyCache caches the policy read from the config file using os.Stat (mtime, size, and inode identity). On read or
-// parse failure it fails closed by preserving the last valid policy (or the all-false zero policy before any valid
-// read).
 type cachedPolicy[T any] interface {
 	Clone() T
 	Equal(T) bool
 	Validate() error
 }
 
+// policyCache tracks file identity, modification time and size. Failed reads or validation preserve the
+// last valid policy, initially all false. A missing file resets the policy unless keepMissing is set.
 type policyCache[T cachedPolicy[T]] struct {
 	keepMissing    bool
 	mu             sync.Mutex

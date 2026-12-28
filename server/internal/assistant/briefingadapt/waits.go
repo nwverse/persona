@@ -196,7 +196,6 @@ func KeepBriefDirection(d modapi.BriefDirection, pinnedOrBase bool) bool {
 	return d.Open > 0 || len(d.Waits) > 0 || d.More > 0
 }
 
-// WaitLine combines the board's elapsed time with the owner's local deadline.
 // WaitDuration is how long something has waited, in l: "2 min", "1 h 20 min", "3 d".
 func WaitDuration(l i18n.Lang, d time.Duration) string {
 	switch {
@@ -214,6 +213,7 @@ func WaitDuration(l i18n.Lang, d time.Duration) string {
 	return i18n.T(l, "assistant-feishu_cards.board_wait_days", i18n.Args{"count": int(d / (24 * time.Hour))})
 }
 
+// WaitLine adds the owner's local deadline when present and omits the reason for private waits.
 func WaitLine(l i18n.Lang, w modapi.BriefWait, elapsed string, loc *time.Location) string {
 	line := i18n.T(l, "assistant-briefing.wait_line", i18n.Args{"title": w.Title,
 		"kind": i18n.T(l, "assistant-briefing.wait_kind_"+w.Kind), "wait": elapsed})

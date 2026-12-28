@@ -117,7 +117,6 @@ func checkStandingGrant(grant StandingAuthorization) error {
 	return cardpolicy.CheckStandingGrantFields(grant.Messages != nil, grant.MachineID, grant.Directory, grant.Actions, grant.Conditions, grant.Quote, grant.Source)
 }
 
-// prepareStandingChange never changes an existing grant in place. A changed scope gets a new identity and approval.
 func normalizeDelegationTargets(list *StandingAuthorizations) {
 	for i := range list.Authorizations {
 		m := list.Authorizations[i].Messages
@@ -134,6 +133,7 @@ func grantEqualModuloIdentity(a, b StandingAuthorization) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+// prepareStandingChange rejects scope changes under an existing grant ID. A changed scope needs a new grant and approval.
 func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizations, now time.Time) (StandingAuthorizations, error) {
 	out, _, err := prepareStandingChangeWith(before, in, now, false, nil, nil)
 	return out, err

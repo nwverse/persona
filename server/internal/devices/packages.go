@@ -241,10 +241,10 @@ func (d *Devices) lastFound(k packageKey) (nodePackage, bool) {
 	return pkg, true
 }
 
-// nodePackageFor looks the build up (manifests over the network when the hub has none of its own), and remembers it.
-// edition is the edition this manager was built as (Options.Edition; the full build when nothing says).
+// edition returns the configured edition, defaulting to the full build.
 func (d *Devices) edition() nodeproto.Edition { return d.opts.Edition.OrFull() }
 
+// nodePackageFor shares a build lookup with callers requesting the same package key.
 func (d *Devices) nodePackageFor(ctx context.Context, goos, arch, program string) (nodePackage, error) {
 	return d.lookupShared(ctx, d.packageKey(goos, arch, program))
 }

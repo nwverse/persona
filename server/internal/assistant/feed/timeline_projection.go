@@ -265,8 +265,6 @@ const (
 	timelineStateFailure
 )
 
-// timelineApplyTaskState maps the card/todo states the hub actually projects. Unknown and future states fail closed;
-// in particular "not_started" is not proof that a dispatch settled.
 func timelineClassifyTaskState(state string) int {
 	switch strings.TrimSpace(state) {
 	case "done", "accepted", "cancelled", "auto_done":
@@ -284,6 +282,8 @@ func timelineClassifyTaskState(state string) int {
 	}
 }
 
+// timelineApplyTaskState treats only known settled states as proof of completion.
+// Unknown states fail closed and "not_started" is still pending.
 func timelineApplyTaskState(facts *timelinewire.SafetyFacts, state string) bool {
 	switch timelineClassifyTaskState(state) {
 	case timelineStateSettled:

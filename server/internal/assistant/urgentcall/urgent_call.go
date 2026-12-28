@@ -527,7 +527,7 @@ func urgentErr(w http.ResponseWriter, status int, code string) {
 	apierr.WriteCode(w, status, "urgent_call_"+code, i18n.Err("assistant-urgent_call."+code))
 }
 
-// urgentSettingsView is the settings as the app's Settings › Urgent calls shows them: how many matters rang today.
+// writeUrgentSettings includes today's count toward the daily cap. A retry counts only once.
 func (c *Component) writeUrgentSettings(w http.ResponseWriter, r *http.Request, set CallSettings) {
 	today := 0
 	if st := c.CallStore(); st != nil {

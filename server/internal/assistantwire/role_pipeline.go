@@ -353,7 +353,7 @@ type RolePipelineHotSwap struct {
 	At                 time.Time `json:"at"`
 }
 
-// RolePipeline is one to-do's pipeline document (the durable row's body).
+// RolePipelineTodoID identifies the to-do that owns a pipeline.
 type RolePipelineTodoID string
 
 // RoleWorkspaceProtocol records the node capability chosen before checkout creation.
@@ -474,6 +474,7 @@ type RolePipelineRecoveryReceipt struct {
 	Stale  bool                       `json:"stale,omitempty"`
 }
 
+// RolePipeline is the durable pipeline document for one to-do.
 type RolePipeline struct {
 	// BlockedAt identifies the current blocked occurrence independently of later writes.
 	BlockedAt time.Time          `json:"blocked_at,omitzero"`
@@ -529,12 +530,12 @@ type RolePipeline struct {
 	RetiredSeats []RolePipelineVerifySeat `json:"retired_seats,omitempty"`
 }
 
-// RolePipelineStageSession records the Agent a stage actually ran or started on. It lets a newly launched Stage 0
-// skip a duplicate prompt and tells a later stage whether the live session is compatible.
+// RolePipelineMachineID identifies the computer hosting a stage's Agent session.
 type RolePipelineMachineID string
 
 type RolePipelineSessionID string
 
+// RolePipelineStageSession helps Stage 0 avoid duplicate prompts and later stages check session compatibility.
 type RolePipelineStageSession struct {
 	StageIndex int                   `json:"stage_index"`
 	MachineID  RolePipelineMachineID `json:"machine_id"`

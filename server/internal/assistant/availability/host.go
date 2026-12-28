@@ -17,47 +17,42 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// Host is what the metrics take from the rest of the assistant: the platform's base, and what they ask of the other
-// parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
-// package"). kernel/assembly implements it with narrow root callbacks.
+// Host supplies the assistant services used by availability metrics.
+// The implementation lives in kernel/assembly/reporting.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
 	platform.SessionLookup
 
-	// AssistantConversation is Service.assistantCwdConversation: machine's node lists session in the assistant's
-	// directory (1 uses).
+	// AssistantConversation checks listed sessions by assistant directory or recorded start origin
+	// (Service.assistantCwdConversation).
 	AssistantConversation(machine string, session string) bool
-	// CloseRound is Service.availRoundEnds: the round of machine's conversation session ends, and stays the
-	// conversation's latest; who started it and when (1 uses).
+	// CloseRound ends the round and retains it as the latest, including who started it and when
+	// (Service.availRoundEnds).
 	CloseRound(machine string, session string) (source string, started time.Time, ok bool)
-	// ConversationMachine is Service.directionMachineNow (1 uses).
+	// ConversationMachine is Service.directionMachineNow.
 	ConversationMachine(ctx context.Context, id string) string
-	// IsBackground is Service.isBackground (1 uses).
 	IsBackground(ctx context.Context, id string) bool
-	// IsLeader is Service.isLeader (1 uses).
 	IsLeader(ctx context.Context, id string) bool
-	// IsMain is Service.isMain (5 uses).
 	IsMain(ctx context.Context, id string) bool
-	// Models is Service.models (3 uses).
 	Models() *models.Component
-	// OpenRound is Service.availRoundOpen: the round under way in machine's conversation session, who started it and
-	// when (2 uses).
+	// OpenRound returns who started the active round and when (Service.availRoundOpen).
 	OpenRound(machine string, session string) (source string, started time.Time, open bool)
-	// OpenTasks is Service.availOpenTasks: the open to-dos, -1 when they are not loaded (1 uses).
+	// OpenTasks returns -1 until the to-dos load (Service.availOpenTasks).
 	OpenTasks() int
-	// QueuedConversations is Service.availabilityQueued: the conversations with system messages waiting now (1 uses).
+	// QueuedConversations lists conversations with pending system messages (Service.availabilityQueued).
 	QueuedConversations(ctx context.Context, now time.Time) []QueuedNow
-	// RenameRound is Service.availRoundRenamed: the round of machine's new conversation session (the open one, else the
-	// latest that ended) is to's when it is from's (1 uses).
+	// RenameRound updates the source only if it matches from. Service.availRoundRenamed checks
+	// the active round, falling back to the last completed round when none is active.
 	RenameRound(machine string, session string, from string, to string) bool
-	// StartRound is Service.availRoundStarts (1 uses).
+	// StartRound is Service.availRoundStarts.
 	StartRound(machine string, session string, source string, at time.Time)
-	// TaskAsks is Service.availAsks: the acceptance book's answered task cards since a time (1 uses).
+	// TaskAsks returns resolved cards asked at or after since, including superseded cards
+	// (Service.availAsks).
 	TaskAsks(ctx context.Context, since time.Time) []TaskAsk
-	// WorkEvent is Service.workEvent (6 uses).
 	WorkEvent(machine string, session string, kind string, detail map[string]any)
-	// WorkEvents is Service.availWorkEvents: the work events since a time; false when there is no database (1 uses).
+	// WorkEvents returns events since the given time and false if there is no database (Service.availWorkEvents).
 	WorkEvents(ctx context.Context, since time.Time) ([]db.WorkEvent, bool, error)
 }
 

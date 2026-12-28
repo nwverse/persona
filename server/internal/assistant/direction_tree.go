@@ -223,13 +223,13 @@ func (s *Service) directionTreeScheduleLocked() {
 		func(t *time.Timer) { b.timer = t }, func() { b.mu.Lock(); b.timer = nil; b.mu.Unlock() }, s.directionTreeSync)
 }
 
-// directionTreeSessions schedules a rebuild when machine d can affect an open task or direction session.
 // directionTreeStop stops the tree's pending timers and waits for a comparison already running.
 func (s *Service) directionTreeStop() {
 	b := &s.dtree
 	fleetinventory.StopDirectionTreeTimers(&b.mu, &s.fleet.mu, &b.mu, &b.timer, &b.armed, &b.runs, &b.wakeTimer, &b.wake)
 }
 
+// directionTreeSessions schedules a rebuild only for machines that may affect an open task or direction session.
 func (s *Service) directionTreeSessions(d DeviceSessions) {
 	machine := s.canonical(d.MachineID)
 	if s.dtree.sessionFilter.Changed(machine, d.Sessions) &&

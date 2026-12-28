@@ -47,9 +47,9 @@ type RotationPolicy interface {
 	Committed(ConversationSwitchBatch)
 }
 
-// Host is what the switch book takes from the rest of the assistant: the platform's base and routes, and what it asks
-// of the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root
-// package"). kernel/assembly implements it with narrow root callbacks.
+// Host supplies the assistant services used by conversation switches.
+// The implementation lives in kernel/assembly/convswitch.go
+// (docs/server/architecture.md "The assistant root package").
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -59,35 +59,32 @@ type Host interface {
 	AccessibleConversationOnMachine(ctx context.Context, machine string, self string, id string) (proto.Session, error)
 	// ConversationSwitch is unavailable when the store does not support logical conversations.
 	ConversationSwitch() ConversationSwitch
-	// ConfirmOutbound is Service.confirmOutbound: the owner's confirmation of the tool's batch on the phone (1 uses).
+	// ConfirmOutbound can allow a handoff without a phone prompt. Only OutcomeDeclined means the owner refused.
 	ConfirmOutbound(ctx context.Context, machine string, self string, tool string, text string, summary string, input json.RawMessage) (bool, string, error)
 	// ConversationSwitchBlocked reports whether work other than the active turn
 	// prevents a switch. needsYou separately identifies a pending question, approval or interaction so a fresh
 	// segment asks the person to answer it first instead of reporting generic background blockage.
 	ConversationSwitchBlocked(machine string, id string, row proto.Session, fresh bool) (blocked, needsYou bool)
-	// DirectionMachine is Service.directionMachineNow: the computer hosting conversation id, by the settings as they
-	// are (1 uses).
+	// DirectionMachine looks up the current conversation host using Service.directionMachineNow.
 	DirectionMachine(ctx context.Context, id string) string
 	// LimitFallbackStatus holds busy quota switches before a live or resume pick can commit.
 	LimitFallbackStatus(context.Context, ConversationSwitchItem, proto.Session, ConversationSwitchFallback) (valid, held bool)
-	// HistoryWake is Service.historyWake: the history loop looks again (3 uses).
+	// HistoryWake prompts the history loop to check again.
 	HistoryWake()
-	// KnownSpace is Service.knownSpace: the conversation space of the tool's caller (1 uses).
+	// KnownSpace returns the tool caller's conversation space.
 	KnownSpace(ctx context.Context, self string) (string, error)
-	// LimitRestoreNodeOffline is Service.limitRestoreNodeOffline: the machine is a registered node that cannot be
-	// reached now, so an automatic return waits for it (1 uses).
+	// LimitRestoreNodeOffline reports an unreachable registered node so automatic return can wait.
 	LimitRestoreNodeOffline(ctx context.Context, machine string) bool
-	// LinkDown says whether err is the hub saying the machine is offline or its node link closed: an automatic
-	// return that could not start then is tried again on a later pass (1 uses).
+	// LinkDown indicates an offline node or closed link. Retry automatic return on a later pass.
 	LinkDown(err error) bool
-	// LogicalChanged is Service.logicalChanged: the logical conversations' index is read again (3 uses).
+	// LogicalChanged invalidates the conversation index and clears cached search refusals.
 	LogicalChanged()
 	// MachineID is the assistant's own machine (its settings' MachineID), where a switch looks for a conversation no
-	// machine was named for (2 uses).
+	// machine was named for.
 	MachineID(ctx context.Context) string
 	Models() SwitchModels
 	// Refusal is logicalRefusal: the logical switch's refusal with code, which the apps and tools read as the
-	// switch's own (2 uses).
+	// switch's own.
 	Refusal(ctx context.Context, code string) error
 }
 

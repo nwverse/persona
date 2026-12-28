@@ -124,7 +124,7 @@ func (in savedPromptInput) prompt() (Prompt, error) {
 // sameSavedPromptName: two names are the same prompt's, case aside (the "/" list matches without it).
 func sameSavedPromptName(a, b string) bool { return strings.EqualFold(a, b) }
 
-// savedPrompts are the saved prompts, in the "/" list's order.
+// prompts returns the saved prompts in the order shown in the "/" list.
 func (b *promptBook) prompts(ctx context.Context) ([]Prompt, error) {
 	st, ok := b.h.Store().(promptStore)
 	if !ok {
@@ -137,8 +137,7 @@ func (b *promptBook) prompts(ctx context.Context) ([]Prompt, error) {
 	return prompts, nil
 }
 
-// changeSavedPrompts runs change on the saved prompts and keeps what it returns, one change at a time; the apps are told
-// (event assistant_saved_prompts), so another open page reads the list again.
+// change serializes edits and emits assistant_saved_prompts after saving so other pages reload.
 func (b *promptBook) change(ctx context.Context, change func([]Prompt) ([]Prompt, error)) ([]Prompt, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -161,7 +160,7 @@ func (b *promptBook) change(ctx context.Context, change func([]Prompt) ([]Prompt
 	return next, nil
 }
 
-// addSavedPrompt adds p at the end of the list; a prompt of the same name is an error.
+// add appends a prompt and rejects duplicate names.
 func (b *promptBook) add(ctx context.Context, p Prompt) (Prompt, error) {
 	_, err := b.change(ctx, func(prompts []Prompt) ([]Prompt, error) {
 		if slices.ContainsFunc(prompts, func(x Prompt) bool { return sameSavedPromptName(x.Name, p.Name) }) {
@@ -188,8 +187,7 @@ func newSavedPromptID(prompts []Prompt, now time.Time) string {
 	}
 }
 
-// updateSavedPrompt changes prompt id's name and text, keeping its place in the list; a name another prompt has is an
-// error.
+// update preserves the prompt's position and rejects a name taken by another prompt.
 func (b *promptBook) update(ctx context.Context, id string, p Prompt) (Prompt, error) {
 	_, err := b.change(ctx, func(prompts []Prompt) ([]Prompt, error) {
 		i := slices.IndexFunc(prompts, func(x Prompt) bool { return x.ID == id })
@@ -206,7 +204,7 @@ func (b *promptBook) update(ctx context.Context, id string, p Prompt) (Prompt, e
 	return p, err
 }
 
-// deleteSavedPrompt removes prompt id; one that is not there is not an error (deleting twice is fine).
+// delete succeeds even if the prompt is already gone.
 func (b *promptBook) delete(ctx context.Context, id string) error {
 	_, err := b.change(ctx, func(prompts []Prompt) ([]Prompt, error) {
 		return slices.DeleteFunc(prompts, func(x Prompt) bool { return x.ID == id }), nil
@@ -214,8 +212,7 @@ func (b *promptBook) delete(ctx context.Context, id string) error {
 	return err
 }
 
-// orderSavedPrompts puts the prompts in the order of ids, which must name each saved prompt once: a list that changed
-// since the page read it (one added, deleted, or named twice) is refused, and the page reads it again.
+// order requires each current ID exactly once. On a conflict the page must reload the list.
 func (b *promptBook) order(ctx context.Context, ids []string) ([]Prompt, error) {
 	return b.change(ctx, func(prompts []Prompt) ([]Prompt, error) {
 		if len(ids) != len(prompts) {

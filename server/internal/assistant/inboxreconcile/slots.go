@@ -75,8 +75,7 @@ func (c *Closures[T]) Finish(item T, committed bool, queue *inboxautoagent.HardB
 	return p.held
 }
 
-// OrderWakes joins source notifications and follow-ups on the same row, preserving
-// the earlier eligibility time. An item ID breaks ties independently of map order.
+// Wake combines the source and follow-up flags for one item.
 type Wake[T comparable] struct {
 	item          T
 	at            time.Time
@@ -85,6 +84,7 @@ type Wake[T comparable] struct {
 
 func (w Wake[T]) Parts() (T, bool, bool) { return w.item, w.source, w.check }
 
+// OrderWakes combines wakes per item and sorts by earliest eligibility, breaking ties by item ID.
 func OrderWakes[T comparable](items map[string]T, due []T, sourceAt, checkAt func(T) *time.Time, id func(T) string) []Wake[T] {
 	byItem := map[T]Wake[T]{}
 	for _, it := range items {

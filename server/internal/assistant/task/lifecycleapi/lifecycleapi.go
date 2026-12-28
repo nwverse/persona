@@ -28,10 +28,10 @@ import (
 
 const maxCancelBodyBytes = 16 << 10
 
-// WithOwnerOutsideWithdraw marks ctx so an owner HTTP close atomically coordinates pending outside-decision withdrawal
-// inside the guarded edit boundary rather than withdrawing before CAS/close-guard validation.
 type ownerOutsideWithdrawKey struct{}
 
+// WithOwnerOutsideWithdraw marks an owner HTTP close to withdraw a pending outside decision.
+// The handler checks the revision first and tries to undo the withdrawal if the task edit fails.
 func WithOwnerOutsideWithdraw(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ownerOutsideWithdrawKey{}, true)
 }

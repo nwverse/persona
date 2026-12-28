@@ -398,7 +398,7 @@ func versionComponent(s string, bounded bool) (n, k int, ok bool) {
 	return n, k, true
 }
 
-// sameVersion is equal component for component. A shorter version is not the same row as one with a trailing 0.
+// sameGenerationVersion requires equal lengths and components. Only compareVersion pads with zeros.
 func sameGenerationVersion(a, b []int) bool {
 	if len(a) != len(b) {
 		return false
