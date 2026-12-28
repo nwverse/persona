@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 )
 
 func TestAutoInjectTraceRecordsFirstReasonAndElapsed(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 )
 
 func MergeProviderReads(reads []extmgr.MemorySourceRead) memoryapp.Merged {
@@ -90,7 +91,7 @@ func classifyPrimaryReads(ctx context.Context, reads []extmgr.MemorySourceRead) 
 	case ctx.Err() == context.DeadlineExceeded:
 		noteInjectReason(ctx, injectTimeout)
 	case slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool {
-		return errors.Is(r.Err, extmgr.ErrSourceBackoff)
+		return errors.Is(r.Err, memoryhost.ErrSourceBackoff)
 	}):
 		noteInjectReason(ctx, injectSourceBackoff)
 	case slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool {

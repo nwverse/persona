@@ -187,7 +187,6 @@ func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventCon
 }
 
 var (
-	ErrSourceBackoff           = memoryhost.ErrSourceBackoff
 	ErrMemoryProviderAmbiguous = memoryhost.ErrMemoryProviderAmbiguous
 	ErrMemoryProviderMissing   = memoryhost.ErrMemoryProviderMissing
 	ErrMemoryMethodUndeclared  = memoryhost.ErrMemoryMethodUndeclared
