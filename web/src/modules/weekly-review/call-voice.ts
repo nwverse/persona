@@ -180,9 +180,10 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
       const aborted = new Promise<typeof ABORTED>((resolve) => {
         ac.signal.addEventListener("abort", () => resolve(ABORTED), { once: true });
       });
+      const stopWait = () => stopPollWait?.();
       const cancelAsk = () => {
         ac.abort();
-        stopPollWait?.();
+        stopWait();
       };
       asking = cancelAsk;
       const wait = (ms: number) =>
@@ -239,7 +240,7 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
         if (closed || cut !== cutCount) return null;
         return last || null;
       } finally {
-        stopPollWait?.();
+        stopWait();
         if (asking === cancelAsk) asking = null;
       }
     },
