@@ -504,3 +504,75 @@ func TestModelCandidatesTheBoundModelOnAListedProvider(t *testing.T) {
 		t.Fatalf("asked %v: an unlisted model went to a provider with a list", got)
 	}
 }
+
+func TestRunCandidatesRunsDegradedPrimaryWhenBackupUnavailable(t *testing.T) {
+	openPrimaryCircuit := func(s *Component) {
+		primaryKey := PurposeHealthKey{
+			Purpose:  "extension.kb-curator",
+			Provider: "launcher.gw-m-primary",
+			Model:    "m-primary",
+		}
+		for range PurposeCircuitMinSamples {
+			s.purposeHealth.Record(primaryKey, errors.New("upstream failure"), false, 0, false, nil)
+		}
+	}
+
+	t.Run("backup_in_terminal_cooldown", func(t *testing.T) {
+		s, _, _ := extensionModelService(t, "unused")
+		asked := candidateGateways(t, s, map[string]string{"m-primary": "primary ok", "m-backup": "backup ok"})
+		openPrimaryCircuit(s)
+		s.terminalCooldown.Trip(terminalCooldownKey{Provider: "launcher.gw-m-backup", Model: "m-backup"})
+
+		res, err := completeAs(s, "kb-curator", `{"messages":[{"role":"user","content":"hi"}],"models":["m-primary","m-backup"]}`)
+		if err != nil {
+			t.Fatalf("expected degraded primary to serve when backup is in terminal cooldown, got err: %v", err)
+		}
+		if res.Candidate != "m-primary" || res.Text != "primary ok" {
+			t.Fatalf("result = %+v, want degraded m-primary", res)
+		}
+		if got := asked(); !slices.Equal(got, []string{"m-primary"}) {
+			t.Fatalf("asked = %v, want [m-primary]", got)
+		}
+	})
+
+	t.Run("backup_via_machine_offline", func(t *testing.T) {
+		s, _, _ := extensionModelService(t, "unused")
+		asked := candidateGateways(t, s, map[string]string{"m-primary": "primary ok", "m-backup": "backup ok"})
+		stored := s.StoredLaunchers(t.Context())
+		for i := range stored {
+			if stored[i].Name == "gw-m-backup" {
+				stored[i].ViaMachine = "offline-machine"
+			}
+		}
+		putLaunchers(t, s, stored...)
+		openPrimaryCircuit(s)
+
+		res, err := completeAs(s, "kb-curator", `{"messages":[{"role":"user","content":"hi"}],"models":["m-primary","m-backup"]}`)
+		if err != nil {
+			t.Fatalf("expected degraded primary to serve when backup ViaMachine is offline, got err: %v", err)
+		}
+		if res.Candidate != "m-primary" || res.Text != "primary ok" {
+			t.Fatalf("result = %+v, want degraded m-primary", res)
+		}
+		if got := asked(); !slices.Equal(got, []string{"m-primary"}) {
+			t.Fatalf("asked = %v, want [m-primary]", got)
+		}
+	})
+
+	t.Run("healthy_backup_still_takes_failover", func(t *testing.T) {
+		s, _, _ := extensionModelService(t, "unused")
+		asked := candidateGateways(t, s, map[string]string{"m-primary": "primary ok", "m-backup": "backup ok"})
+		openPrimaryCircuit(s)
+
+		res, err := completeAs(s, "kb-curator", `{"messages":[{"role":"user","content":"hi"}],"models":["m-primary","m-backup"]}`)
+		if err != nil {
+			t.Fatalf("expected failover to healthy backup, got err: %v", err)
+		}
+		if res.Candidate != "m-backup" || res.Text != "backup ok" {
+			t.Fatalf("result = %+v, want failover m-backup", res)
+		}
+		if got := asked(); !slices.Equal(got, []string{"m-backup"}) {
+			t.Fatalf("asked = %v, want [m-backup]", got)
+		}
+	})
+}
