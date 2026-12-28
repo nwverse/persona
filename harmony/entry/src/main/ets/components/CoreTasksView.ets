@@ -1739,6 +1739,7 @@ export struct CoreTasksView {
             void this.loadList(true);
           })
           .id('core_tasks.refresh')
+            .visibility(this.boardPlacement.visibility.get('core/tasks.board-refresh') !== 'hidden' ? Visibility.Visible : Visibility.None)
 
           if (this.canWriteTasks()) {
             Button({ type: ButtonType.Circle }) {
@@ -1751,6 +1752,7 @@ export struct CoreTasksView {
               this.composerOpen = true;
             })
             .id('core_tasks.add')
+            .visibility(this.boardPlacement.visibility.get('core/tasks.create') !== 'hidden' ? Visibility.Visible : Visibility.None)
           }
         }
       }
@@ -2381,6 +2383,7 @@ export struct CoreTasksView {
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .onClick(() => { this.openTaskLink(d.task.external_run?.url || '', d.task.manager); })
                 .id('core_tasks.detail.external_url')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.external-run') !== 'hidden' ? Visibility.Visible : Visibility.None)
             }
           }
           .width('100%')
@@ -2512,6 +2515,7 @@ export struct CoreTasksView {
                 .enabled(!this.actionBusy)
                 .onClick(() => { this.openAddBlockerSheet(d); })
                 .id('core_tasks.detail.add_blocker')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.add-gate') !== 'hidden' ? Visibility.Visible : Visibility.None)
             }
 
             Button(tr('core_tasks_mark_seen'), { type: ButtonType.Capsule })
@@ -2525,6 +2529,7 @@ export struct CoreTasksView {
               .enabled(!this.actionBusy)
               .onClick(() => { void this.markSeen(d); })
               .id('core_tasks.detail.seen')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.mark-seen') !== 'hidden' ? Visibility.Visible : Visibility.None)
 
             if (d.task.start_error) {
               Button(tr('retry'), { type: ButtonType.Capsule })
@@ -2797,6 +2802,7 @@ export struct CoreTasksView {
             .enabled(!this.actionBusy)
             .onClick(() => { this.openAddBlockerSheet(d); })
             .id('core_tasks.detail.blockers.add')
+            .visibility(this.taskPlacement.visibility.get('core/tasks.add-gate') !== 'hidden' ? Visibility.Visible : Visibility.None)
         }
       }
       .width('100%')
