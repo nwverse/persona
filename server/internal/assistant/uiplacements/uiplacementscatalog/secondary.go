@@ -69,6 +69,8 @@ func secondaryPageRegionDecls() []regionDecl {
 	}
 	iosTaskDetailOrder := []assistantwire.UIPlacementID{
 		"core/tasks.quiet", "core/tasks.handoff", "core/tasks.delete",
+		"core/tasks.edit", "core/tasks.mark-seen", "core/tasks.add-blocker",
+		"core/tasks.rename", "core/tasks.link-agent",
 	}
 	return []regionDecl{
 		{
@@ -123,6 +125,15 @@ func secondaryPageRegionDecls() []regionDecl {
 			},
 		},
 		{
+			id: "core/tasks.list-toolbar", domain: "secondary", countRule: CountRuleOverflow,
+			entries: []entryDecl{
+				iosAdopted(hostedEntry("core/tasks.new-task", hidden, "ios"), pinned),
+				iosAdopted(hostedEntry("core/tasks.list-complete", hidden, "ios"), more),
+				iosAdopted(hostedEntry("core/tasks.list-delete", hidden, "ios"), more),
+				iosAdopted(hostedEntry("core/tasks.list-open", hidden, "ios"), more),
+			},
+		},
+		{
 			id: "core/tasks.direction-okr", domain: "secondary", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("module/task-workspace/direction-okr", pinned),
@@ -166,6 +177,11 @@ func secondaryPageRegionDecls() []regionDecl {
 					recAtBoth("harmony", pinned),
 				hostedEntry("core/tasks.open-deliverables", pinned, "web", "harmony"),
 				hostedEntry("core/tasks.handoff", pinned, "web", "harmony", "ios"),
+				iosAdopted(hostedEntry("core/tasks.edit", hidden, "ios"), more),
+				iosAdopted(hostedEntry("core/tasks.mark-seen", hidden, "ios"), more),
+				iosAdopted(hostedEntry("core/tasks.add-blocker", hidden, "ios"), more),
+				iosAdopted(hostedEntry("core/tasks.rename", hidden, "ios"), more),
+				iosAdopted(hostedEntry("core/tasks.link-agent", hidden, "ios"), more),
 				webEntry("core/tasks.watch-info", pinned),
 				webEntry("core/tasks.role-pipeline", hidden),
 				webEntry("core/tasks.story-diagram", hidden),
