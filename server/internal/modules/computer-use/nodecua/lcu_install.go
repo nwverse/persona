@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -32,7 +33,12 @@ var lcuReleaseAPI = "https://api.github.com/repos/amontlabs/lcu/releases/latest"
 var lcuInstallRun = runLCUInstaller
 
 // lcuArchiveMost is a ceiling for one release archive (the published ones are about 6 MB).
-const lcuArchiveMost = 80 << 20
+const (
+	lcuArchiveMost       = 80 << 20
+	lcuExtractedMost     = 256 << 20
+	lcuArchiveMaxEntries = 4096
+	lcuMaxRedirects      = 10
+)
 
 func installLCU(ctx context.Context, step func(string)) error {
 	if installOS != "darwin" && installOS != "linux" {
@@ -139,7 +145,35 @@ func lcuReleaseAsset(ctx context.Context) (lcuAsset, error) {
 	if archiveURL == "" || sumURL == "" {
 		return lcuAsset{}, fmt.Errorf("这个版本没有 %s 的安装包", suffix)
 	}
+	if err := lcuCheckAssetURL(lcuReleaseAPI, archiveURL); err != nil {
+		return lcuAsset{}, err
+	}
+	if err := lcuCheckAssetURL(lcuReleaseAPI, sumURL); err != nil {
+		return lcuAsset{}, err
+	}
 	return lcuAsset{URL: archiveURL, SumURL: sumURL}, nil
+}
+
+func lcuCheckAssetURL(apiURL, raw string) error {
+	base, err := url.Parse(apiURL)
+	if err != nil {
+		return errors.New("invalid LCU release API URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errors.New("LCU release asset URL is invalid")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if strings.EqualFold(base.Scheme, "https") {
+			return errors.New("LCU release asset URL must use HTTPS")
+		}
+		return nil
+	default:
+		return errors.New("LCU release asset URL has an unsupported scheme")
+	}
 }
 
 // lcuAssetSuffix is the platform part of a release file name, without the version.
@@ -156,10 +190,18 @@ func lcuAssetSuffix(goos, goarch string) (string, error) {
 	}
 }
 
-func fetchLimited(ctx context.Context, url string, most int64, accept string) ([]byte, error) {
+func fetchLimited(ctx context.Context, rawURL string, most int64, accept string) ([]byte, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" {
+		return nil, errors.New("invalid download URL")
+	}
+	initialScheme := strings.ToLower(parsed.Scheme)
+	if initialScheme != "https" && initialScheme != "http" {
+		return nil, errors.New("unsupported download URL scheme")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +209,32 @@ func fetchLimited(ctx context.Context, url string, most int64, accept string) ([
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	res, err := http.DefaultClient.Do(req)
+	client := &http.Client{
+		Transport: http.DefaultTransport,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= lcuMaxRedirects {
+				return errors.New("too many redirects")
+			}
+			scheme := strings.ToLower(next.URL.Scheme)
+			if scheme != "https" && scheme != "http" {
+				return errors.New("redirect to unsupported URL scheme")
+			}
+			if initialScheme == "https" && scheme != "https" {
+				return errors.New("refusing HTTPS downgrade redirect")
+			}
+			for _, prev := range via {
+				if strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+					return errors.New("refusing HTTPS downgrade redirect")
+				}
+			}
+			if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Host, next.URL.Host) {
+				next.Header.Del("Authorization")
+				next.Header.Del("Cookie")
+			}
+			return nil
+		},
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +327,8 @@ func extractLCU(dir string, archive []byte) (string, error) {
 	var root string
 	var links []lcuArchiveLink
 	seen := make(map[string]bool)
+	entries := 0
+	var totalBytes int64
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -267,6 +336,10 @@ func extractLCU(dir string, archive []byte) (string, error) {
 		}
 		if err != nil {
 			return "", err
+		}
+		entries++
+		if entries > lcuArchiveMaxEntries {
+			return "", errors.New("LCU archive exceeds the entry limit")
 		}
 		name := pathClean(h.Name)
 		if name == "" || strings.HasPrefix(name, "..") || filepath.IsAbs(h.Name) || strings.Contains(h.Name, `\`) {
@@ -292,6 +365,9 @@ func extractLCU(dir string, archive []byte) (string, error) {
 			if h.Size < 0 || h.Size > lcuArchiveMost {
 				return "", errors.New("An LCU archive file exceeds the size limit")
 			}
+			if h.Size > lcuExtractedMost-totalBytes {
+				return "", errors.New("LCU archive exceeds the extracted size limit")
+			}
 			if err := stage.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 				return "", err
 			}
@@ -299,7 +375,10 @@ func extractLCU(dir string, archive []byte) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			_, copyErr := io.Copy(f, tr)
+			n, copyErr := io.Copy(f, io.LimitReader(tr, h.Size+1))
+			if copyErr == nil && n != h.Size {
+				copyErr = errors.New("LCU archive file size mismatch")
+			}
 			if copyErr == nil {
 				// Chmod the open file so the archive mode is exact even with a restrictive umask.
 				copyErr = f.Chmod(os.FileMode(h.Mode))
@@ -310,6 +389,7 @@ func extractLCU(dir string, archive []byte) (string, error) {
 			if copyErr != nil {
 				return "", copyErr
 			}
+			totalBytes += n
 			if strings.HasSuffix(name, "/scripts/install.sh") || name == "scripts/install.sh" {
 				root = filepath.Join(dir, filepath.Dir(filepath.Dir(dest)))
 			}
