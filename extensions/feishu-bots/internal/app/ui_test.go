@@ -838,16 +838,33 @@ func TestUIConcurrentActiveMeetingsRenderAndPreciseLeave(t *testing.T) {
 	}
 	assertValidSplitView(t, actRes.View)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(svc.meeting.ActiveMeetings(bot.ID)) == 1 {
-			break
+	// Leave returns before the watcher finishes saving the ended record.
+	// Wait for deregistration before checking isolation or removing the store.
+	waitActive := func(want int) []store.MeetingRecord {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			active := svc.meeting.ActiveMeetings(bot.ID)
+			if len(active) == want {
+				return active
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected %d active meetings, got %d", want, len(active))
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	remaining := svc.meeting.ActiveMeetings(bot.ID)
-	if len(remaining) != 1 || remaining[0].MeetingID != rec2.MeetingID {
+	remaining := waitActive(1)
+	if remaining[0].MeetingID != rec2.MeetingID {
 		t.Fatalf("expected only Meeting Two to remain active after UI leave on Meeting One, got %+v", remaining)
 	}
-	_ = svc.meeting.Leave(ctx, bot.ID, rec2.MeetingID)
+	if err := svc.meeting.Leave(ctx, bot.ID, rec2.MeetingID); err != nil {
+		t.Fatal(err)
+	}
+	waitActive(0)
+	for _, id := range []string{rec1.ID, rec2.ID} {
+		if rec, ok := svc.store.FindMeeting(bot.ID, id); !ok || rec.Status != "ended" {
+			t.Fatalf("meeting %s was not finalized: found=%t status=%q", id, ok, rec.Status)
+		}
+	}
 }
