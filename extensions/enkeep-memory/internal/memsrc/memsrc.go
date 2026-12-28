@@ -4055,11 +4055,11 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 }
 
 func pagePoolViewCtxWithQuarantine(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData, q *entry.ExitQuarantine, invReason string, preDiag [3]int64, viewSets ...*ViewSet) (*poolBase, *poolRoomView, bool, error) {
-	views := &defaultViewSet
+	viewSet := &defaultViewSet
 	if len(viewSets) > 0 && viewSets[0] != nil {
-		views = viewSets[0]
+		viewSet = viewSets[0]
 	}
-	pagePoolCache := &views.page
+	pagePoolCache := &viewSet.page
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, false, err
@@ -4544,7 +4544,7 @@ func buildStandingItems(
 	profile = NormalizeStandingProfile(profile)
 	views := collectV05Views(extras)
 	tombstones := collectRejectedLineages(extras)
-	stand, preAudit, err := standingSet(ctx, st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources, q, views)
+	stand, preAudit, err := standingSet(ctx, st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources, q, viewSet)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}

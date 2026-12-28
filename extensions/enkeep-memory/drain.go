@@ -703,7 +703,6 @@ func (a *app) pausePublishForDrain() {
 		a.pubTimer.Stop()
 		a.pubTimer = nil
 	}
-	a.servedPub.wakeLocked()
 	a.pubMu.Unlock()
 }
 

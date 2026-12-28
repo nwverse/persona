@@ -24,8 +24,6 @@ type servedPublisher struct {
 	published           *servedInputs
 	retryAt             time.Time
 	retryDelay          time.Duration
-	firstFailure        time.Time
-	wake                chan struct{}
 	running             bool
 	done                chan struct{}
 	build               *servedBuild
@@ -34,30 +32,8 @@ type servedPublisher struct {
 
 var errServedStale = errors.New("served build superseded by invalidation")
 
-func compareServed(version uint64, day string, oldVersion uint64, oldDay string) int {
-	if version != oldVersion {
-		if version > oldVersion {
-			return 1
-		}
-		return -1
-	}
-	if day > oldDay {
-		return 1
-	}
-	if day < oldDay {
-		return -1
-	}
-	return 0
-}
-
-func (p *servedPublisher) wakeLocked() {
-	if p.wake == nil {
-		p.wake = make(chan struct{}, 1)
-	}
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
+func servedNewer(version uint64, day string, oldVersion uint64, oldDay string) bool {
+	return version > oldVersion || version == oldVersion && day > oldDay
 }
 
 func (a *app) noteServedChange(invalidate bool, reason string) uint64 {
@@ -71,9 +47,7 @@ func (a *app) noteServedChange(invalidate bool, reason string) uint64 {
 		p.published = nil
 		p.retryAt = time.Time{}
 		p.retryDelay = 0
-		p.firstFailure = time.Time{}
 	}
-	p.wakeLocked()
 	a.pubMu.Unlock()
 	return version
 }
@@ -81,17 +55,10 @@ func (a *app) noteServedChange(invalidate bool, reason string) uint64 {
 func (a *app) noteServedNotification(version uint64, day string) {
 	a.pubMu.Lock()
 	p := &a.servedPub
-	if compareServed(version, day, p.notifiedVersion, p.notifiedDay) > 0 {
+	if servedNewer(version, day, p.notifiedVersion, p.notifiedDay) {
 		p.notifiedVersion, p.notifiedDay = version, day
 	}
 	a.pubMu.Unlock()
-}
-
-func (a *app) servedFloor() uint64 {
-	a.pubMu.Lock()
-	floor := a.servedPub.floor
-	a.pubMu.Unlock()
-	return floor
 }
 
 func (a *app) publishedServed(requestedDay string) *servedInputs {
@@ -119,7 +86,6 @@ func (a *app) resumeServedWorker() {
 	}
 	a.pubMu.Lock()
 	p := &a.servedPub
-	p.wakeLocked()
 	launch := !p.running && !a.pubClosed && !a.isDraining()
 	var done chan struct{}
 	if launch {
@@ -198,8 +164,6 @@ func (a *app) runServedBuild(b *servedBuild) {
 	if hook := a.onWarmMemoryPoolDone; hook != nil {
 		defer hook()
 	}
-	memGen := a.memCacheGeneration()
-	epoch := memsrc.PagePoolGeneration()
 	if hook := a.onServedCheckpoint; hook != nil {
 		hook("snapshot")
 	}
@@ -209,7 +173,7 @@ func (a *app) runServedBuild(b *servedBuild) {
 	if snap == nil || snap.State == nil {
 		err = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	} else {
-		s = a.buildServedInputs(memGen, epoch, snap, b.day)
+		s = a.buildServedInputs(snap, b.day)
 		if s == nil {
 			err = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 		}
@@ -225,32 +189,25 @@ func (a *app) runServedBuild(b *servedBuild) {
 			log.Printf("enkeep-memory: background memory build failed; keeping the published set: %v", err)
 		}
 	}
-	if err == nil && (a.isClosed() || memsrc.PagePoolGeneration() != epoch) {
+	if err == nil && a.isClosed() {
 		err = errServedStale
 	}
 	notify, reason := false, ""
-	warn := false
 	a.pubMu.Lock()
 	p := &a.servedPub
 	if err == nil {
 		s.version = b.version
-		s.views = s.params.Views
-		oldVersion, oldDay := p.publishedVersionDay()
-		if b.version >= p.floor && compareServed(s.version, s.day, oldVersion, oldDay) > 0 {
+		if b.version >= p.floor && (p.published == nil || servedNewer(s.version, s.day, p.published.version, p.published.day)) {
 			p.published = s
 			if s.version == p.want && s.day == a.serviceAsOfDay() &&
-				compareServed(s.version, s.day, p.notifiedVersion, p.notifiedDay) > 0 {
+				servedNewer(s.version, s.day, p.notifiedVersion, p.notifiedDay) {
 				p.notifiedVersion, p.notifiedDay = s.version, s.day
 				notify, reason = true, p.reason
 			}
 		}
-		p.retryAt, p.retryDelay, p.firstFailure = time.Time{}, 0, time.Time{}
+		p.retryAt, p.retryDelay = time.Time{}, 0
 	} else if !errors.Is(err, errServedStale) && b.version >= p.floor && !a.isClosed() {
 		now := time.Now()
-		if p.firstFailure.IsZero() {
-			p.firstFailure = now
-		}
-		warn = now.Sub(p.firstFailure) > 10*time.Minute
 		if p.retryDelay <= 0 {
 			p.retryDelay = 30 * time.Second
 		}
@@ -273,16 +230,6 @@ func (a *app) runServedBuild(b *servedBuild) {
 		!(a.selfcardAtlasEnabled() && a.c.St != nil && a.c.St.Dir != "") {
 		a.recordWireApplicabilityAudit(a.wireAuditEpoch.Load(), snap.Seq, auditKey, counts.WireAudit)
 	}
-	if warn {
-		log.Printf("enkeep-memory: background memory build has not swapped for over 10 minutes")
-	}
-}
-
-func (p *servedPublisher) publishedVersionDay() (uint64, string) {
-	if p.published == nil {
-		return 0, ""
-	}
-	return p.published.version, p.published.day
 }
 
 func (a *app) waitWarmPool() {

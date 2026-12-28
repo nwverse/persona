@@ -234,10 +234,7 @@ func (a *app) kickPublishWorker() {
 	go a.runPublishWorker()
 }
 
-// kickStartupPublishWorker flushes the startup publish debounce immediately on
-// the standard publish-worker path so warmMemoryPoolForSnapshot completes
-// before the recall index build starts. If nothing is pending to publish, it
-// triggers one recall index build directly.
+// kickStartupPublishWorker flushes startup work and schedules recall when publish is idle.
 func (a *app) kickStartupPublishWorker() {
 	if a == nil {
 		return
@@ -345,11 +342,8 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if startupInitial && a.startupCfgChanged(startCfgGen) {
 		startupInitial = false
 	}
-	// On the initial startup publish right after init() loaded fresh, config-consistent
-	// persisted files, skip redundant overview/portrait refreshes when none of the sidecar
-	// files changed on disk and no refresh-relevant UpdateConfig arrived. This preserves
-	// immutable snapshot pointers so the first memory.entries RPC and warmMemoryPoolForSnapshot
-	// coalesce in extrasSF and poolViewSF instead of racing a double build.
+	// Skip redundant startup sidecar refreshes when their persisted files and
+	// refresh-relevant configuration are unchanged.
 	if !startupInitial || ledChanged || ovDiskChanged || ptDiskChanged {
 		a.overviewRefreshCore(st, false, true)
 		if a.isClosed() {

@@ -513,10 +513,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
-	// Immediately kick the startup publish worker on the same path as regular
-	// publishes so warmMemoryPoolForSnapshot finishes before the background
-	// recall index build starts. If nothing is pending to publish, startup
-	// directly triggers one recall index build.
+	// Start the normal publish path before the first background recall build.
 	a.kickStartupPublishWorker()
 	if !a.readOnly {
 		bootCtx, bootCancel := context.WithCancel(ctx)
@@ -716,7 +713,6 @@ func (a *app) Close() {
 		}
 		a.pubLatest = nil
 		a.pubDirty = false
-		a.servedPub.wakeLocked()
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
 

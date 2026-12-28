@@ -147,7 +147,7 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 	defer restore()
 
 	publishServedState(a, c, servedPublishState(9, "new"))
-	a.requestServedRefresh("wire_places")
+	a.changed(false, "wire_places")
 	select {
 	case <-entered:
 	case <-time.After(15 * time.Second):
@@ -194,7 +194,7 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 		<-release
 	}, nil)
 	defer restore()
-	a.requestServedRefresh("curate")
+	a.changed(false, "curate")
 	<-entered
 	publishServedState(a, c, servedPublishState(7, "newer-without-worker"))
 	close(release)
@@ -202,7 +202,7 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 	if got := a.publishedServed(""); got == nil || len(got.st.Entries) != 8 {
 		t.Fatalf("built background snapshot was not installed: %+v", got)
 	}
-	a.requestServedRefresh("test")
+	a.changed(false, "test")
 	a.waitWarmPool()
 	if got := a.publishedServed(""); got == nil || len(got.st.Entries) != 9 {
 		t.Fatalf("newer snapshot did not replace the installed one: %+v", got)
@@ -257,7 +257,7 @@ func TestServedPublishInvalidationBetweenVersionAndSnapshotAndBeforeSwap(t *test
 						a.invalidateMemoryCaches("mark_wrong")
 					}
 				})
-				a.requestServedRefresh("test")
+				a.changed(false, "test")
 				a.waitWarmPool()
 				restore()
 			}
@@ -287,7 +287,7 @@ func TestServedPublishInvalidationDuringBackgroundBuildNotInstalled(t *testing.T
 		<-release
 	}, nil)
 	defer restore()
-	a.requestServedRefresh("curate")
+	a.changed(false, "curate")
 	<-entered
 	a.invalidateMemoryCaches("mark_wrong")
 	close(release)
@@ -335,10 +335,10 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 			close(firstDone)
 		}
 	}
-	a.requestServedRefresh("curate")
+	a.changed(false, "curate")
 	<-entered
 	publishServedState(a, c, servedPublishState(6, "latest"))
-	a.requestServedRefresh("curate")
+	a.changed(false, "curate")
 	close(release)
 	select {
 	case <-firstDone:
@@ -429,7 +429,7 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 		return fmt.Errorf("synthetic build failure")
 	}
 	publishServedState(a, c, servedPublishState(5, "retry"))
-	a.requestServedRefresh("test")
+	a.changed(false, "test")
 	select {
 	case <-first:
 	case <-time.After(5 * time.Second):
@@ -463,7 +463,6 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	a.onWarmBuildError = nil
 	a.pubMu.Lock()
 	a.servedPub.retryDelay = 0
-	a.servedPub.firstFailure = time.Time{}
 	a.pubMu.Unlock()
 }
 
@@ -514,6 +513,55 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	}
 	if a.publishedServed("") != old {
 		t.Fatal("cold deletion unexpectedly replaced the published set")
+	}
+}
+
+func TestRecallCatalogBuildsOnlyForItsOwnInputChanges(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 5)
+	a.DrainPublish()
+	a.waitRecallIndexBuild()
+	a.pubMu.Lock()
+	a.pubClosed = true
+	a.pubMu.Unlock()
+	var builds atomic.Int32
+	a.onRecallIndexBuildStart = func() { builds.Add(1) }
+	waitForRecall := func(require bool) {
+		t.Helper()
+		done := a.triggerRecallIndexBuild(nil)
+		if done == nil {
+			if require {
+				t.Fatal("recall build was not scheduled after an input change")
+			}
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("recall build did not finish")
+		}
+		a.waitRecallIndexBuild()
+	}
+	waitForRecall(false)
+	if done := a.triggerRecallIndexBuild(nil); done != nil {
+		t.Fatal("unchanged recall inputs scheduled another build")
+	}
+	builds.Store(0)
+	for i := 0; i < 3; i++ {
+		publishServedState(a, c, servedPublishState(6+i, fmt.Sprintf("recall-input-%d", i)))
+		waitForRecall(true)
+	}
+	if got := builds.Load(); got != 3 {
+		t.Fatalf("recall builds after three input changes = %d, want 3", got)
+	}
+	a.changed(false, "wire_places")
+	a.scheduleRecallIndexBuild()
+	for i := 0; i < 5; i++ {
+		a.scheduleRecallIndexBuild()
+	}
+	a.waitRecallIndexBuild()
+	time.Sleep(50 * time.Millisecond)
+	if got := builds.Load(); got != 3 {
+		t.Fatalf("unrelated refresh or repeated scheduling rebuilt the catalog: %d", got)
 	}
 }
 
@@ -734,7 +782,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	}
 	storeVersion(0, 1)
 	storeVersion(1, 2)
-	a.requestServedRefresh("test")
+	a.changed(false, "test")
 	if a.publishedServed("") != old {
 		t.Fatal("catalog change dropped the published set before the background swap")
 	}
@@ -755,7 +803,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	thirdFP := versionFPs[2]
 	publishServedState(a, c, servedPublishState(7, "latest-state"))
 	storeVersion(2, 3)
-	a.requestServedRefresh("test")
+	a.changed(false, "test")
 	close(release)
 	a.waitWarmPool()
 	latest := a.publishedServed("")

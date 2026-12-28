@@ -390,14 +390,9 @@ func (a *app) storeRecallDerived(d *recallSnapshotDerived, memGen uint64) {
 	a.memCacheMu.Unlock()
 }
 
-// storeRecallIndex installs (idx, liveIdx) as a single immutable bundle unless
-// an already-stored bundle was built from a strictly newer snapshot version
-// (snapSeq, deltaGen, buildGen). Ordering by snapshot version rather than
-// requiring exact memCache.gen equality prevents unrelated concurrent cache
-// invalidations (e.g. async wirePlaces refresh or post-Publish invalidations)
-// from dropping the fresh index while still blocking any older in-flight
-// rebuild from overwriting a newer index. Immediate withdrawal is enforced
-// independently by per-request live validation in validateHotRecallItem.
+// storeRecallIndex installs an immutable bundle only when its snapshot, delta
+// and recall-input revisions are not older than the stored bundle. Withdrawal
+// safety is independently enforced by per-request live validation.
 func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, buildGen uint64) bool {
 	if a == nil || idx == nil || liveIdx == nil {
 		return false
