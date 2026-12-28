@@ -113,6 +113,48 @@ func TestNonUserOriginRereadDoesNotChangeOldEvidence(t *testing.T) {
 	}
 }
 
+func TestHumanDirectTurnIgnoresSameUUIDAgentManagedMark(t *testing.T) {
+	const uid = "33333333-4444-5555-6666-777777777777"
+	ref := "chats/persona-" + uid
+	st := &store.State{SeenSessions: map[string]*store.SeenSession{
+		"host-a/" + uid: {SessionClass: entry.SessionDispatchedTask, ByPersona: true, SessionClassReason: "by_persona"},
+	}}
+	c := &Curator{St: &store.Store{S: st}}
+	u := &Unit{
+		Ref: ref, Day: "2026-12-20",
+		Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:spawned"}},
+		Lines: []norm.Line{{N: 1, Speaker: norm.Me, Body: "Synthetic direct turn in a dispatched conversation"}},
+	}
+	evs := c.entryEvidenceWith(u, nil, nil, true, []obsEvidence{
+		{Evidence: store.Evidence{N: 1, Speaker: norm.Me, Role: voice.RoleUser, Quote: "Synthetic direct turn in a dispatched conversation"}, who: entry.WhoSelf},
+	}, nil)
+	if len(evs) != 1 || evs[0].Role != voice.RoleUser || evs[0].Authority != entry.AuthDirectSelfCorrection {
+		t.Fatalf("human_direct turn with same-UUID agent mark = %+v, want owner evidence", evs)
+	}
+	if got := entry.ClassifyOwnerQuote(evs[0], st.QuoteHint(ref), entry.ProfileStrict); got != entry.OwnerQuoteDirect {
+		t.Fatalf("human_direct turn class = %v, want direct; hint=%+v", got, st.QuoteHint(ref))
+	}
+}
+
+func TestSameUUIDAgentMarkDoesNotChangeExistingChatEvidence(t *testing.T) {
+	const uid = "44444444-5555-6666-7777-888888888888"
+	ref := "chats/persona-" + uid
+	oldEv := entry.Evidence{
+		Source: entry.SrcAssistant, Ref: ref, Day: "2026-12-19",
+		Who: entry.WhoSelf, Role: voice.RoleUser,
+		Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionDirectHuman,
+	}
+	st := &store.State{SeenSessions: map[string]*store.SeenSession{}}
+	before := entry.ClassifyOwnerQuote(oldEv, st.QuoteHint(ref), entry.ProfileStrict)
+	st.SeenSessions["host-a/"+uid] = &store.SeenSession{
+		SessionClass: entry.SessionDispatchedTask, ByPersona: true, SessionClassReason: "by_persona",
+	}
+	after := entry.ClassifyOwnerQuote(oldEv, st.QuoteHint(ref), entry.ProfileStrict)
+	if before != entry.OwnerQuoteDirect || after != before {
+		t.Fatalf("old chat evidence changed after adding same-UUID agent mark: before=%v after=%v hint=%+v", before, after, st.QuoteHint(ref))
+	}
+}
+
 func TestOriginlessSpawnedTurnIsNotOwnerAndKeepsOldEvidence(t *testing.T) {
 	st := &store.State{SeenSessions: map[string]*store.SeenSession{}}
 	c := &Curator{St: &store.Store{S: st}}
@@ -176,30 +218,27 @@ func TestFastStagingStorePreservesSharedQuoteHintsAfterNonUserWrite(t *testing.T
 
 	staging := buildFastStagingStore(serveStore.S, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
 
-	// A new persona-* session record appears during the staging pass.
+	// A new agent session record appears during the staging pass.
 	if staging.S.SeenSessions == nil {
 		staging.S.SeenSessions = map[string]*store.SeenSession{}
 	}
-	staging.S.SeenSessions["persona-fast-spawn-1"] = &store.SeenSession{
+	staging.S.SeenSessions["host-a/fast-spawn-1"] = &store.SeenSession{
 		SessionClass:       entry.SessionDispatchedTask,
 		SessionClassReason: "synthetic_origin",
 	}
 
-	// Unit 2: historical managed session in shared quoteHints MUST still resolve as managed.
+	// Historical managed session in shared quoteHints MUST still resolve for the same agent key.
 	if h := staging.S.QuoteHint("agents/host-a/" + histUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {
-		t.Fatalf("M-1 fast lane: QuoteHint(agents/hist) lost after non-user write: %+v", h)
-	}
-	if h := staging.S.QuoteHint("chats/persona-" + histUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {
-		t.Fatalf("M-1 fast lane: QuoteHint(chats/persona-hist) lost after non-user write: %+v", h)
+		t.Fatalf("M-1 fast lane: QuoteHint(agents/hist) lost after new write: %+v", h)
 	}
 	uHist := &Unit{
-		Ref:   "chats/persona-" + histUID,
+		Ref:   "agents/host-a/" + histUID,
 		Day:   "2026-12-20",
-		Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:user"}},
+		Meta:  kbsrc.Meta{Kind: "agent", Source: "agents"},
 		Lines: []norm.Line{{N: 1, Speaker: norm.Me, Body: "Always verify output"}},
 	}
 	if cls := UnitSessionClass(uHist, staging.S); cls != entry.SessionDispatchedTask {
-		t.Fatalf("M-1 fast lane: UnitSessionClass(historical managed UUID) = %q, want dispatched_task", cls)
+		t.Fatalf("M-1 fast lane: UnitSessionClass(historical agent session) = %q, want dispatched_task", cls)
 	}
 }
 

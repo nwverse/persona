@@ -26,8 +26,6 @@ func mkS1DirectCorrectionEntry(id, ref, day string, sc entry.SessionClass, auth 
 
 // Required negative/boundary tests #1, #2, #4, #5 for hasVerifiedDirectOwnerEvidenceDays.
 func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T) {
-	const managedUUID = "00000000-1111-2222-3333-444444444444"
-	const revokedUUID = "11111111-2222-3333-4444-555555555555"
 	const userUUID = "22222222-3333-4444-5555-666666666666"
 
 	st := &store.State{
@@ -37,7 +35,7 @@ func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T)
 			"e-d1b": mkS1DirectCorrectionEntry("e-d1b", "chats/persona-ok2", "2026-12-12", entry.SessionDirectHuman, entry.AuthDirectSelfCorrection, "user"),
 			"e-d2":  mkS1DirectCorrectionEntry("e-d2", "chats/persona-ok1", "2026-12-13", entry.SessionDirectHuman, entry.AuthDirectSelfCorrection, "user"),
 
-			// #2: Anomalous source refs (agents/*, empty ref, non-S1/S2/S11 S3, managed UUID in SeenSessions)
+			// #2: anomalous source refs (agents/*, empty ref, non-S1/S2/S11 S3)
 			"e-agent-ref": {
 				ID:     "e-agent-ref",
 				Status: "active",
@@ -54,17 +52,14 @@ func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T)
 					Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection, SessionClass: entry.SessionDirectHuman,
 				}},
 			},
-			"e-managed-uuid": mkS1DirectCorrectionEntry("e-managed-uuid", "chats/persona-"+managedUUID, "2026-12-16", entry.SessionDirectHuman, entry.AuthDirectSelfCorrection, "user"),
 
 			// #4: user-origin session where a single row is marked non-owner
 			"e-user-nonowner-sc":   mkS1DirectCorrectionEntry("e-user-nonowner-sc", "chats/persona-"+userUUID, "2026-12-17", entry.SessionDispatchedTask, entry.AuthDirectSelfCorrection, "user"),
 			"e-user-nonowner-auth": mkS1DirectCorrectionEntry("e-user-nonowner-auth", "chats/persona-"+userUUID, "2026-12-18", entry.SessionDirectHuman, entry.AuthAutomatedDispatch, "user"),
 			"e-user-nonowner-role": mkS1DirectCorrectionEntry("e-user-nonowner-role", "chats/persona-"+userUUID, "2026-12-19", entry.SessionDirectHuman, entry.AuthDirectSelfCorrection, "other"),
 
-			// #5: unresolved S1 evidence has no positive owner authority; a revoked legacy session
-			// is explicitly unverified. The admission criterion itself stays as it is online.
+			// #5: unresolved S1 evidence has no positive owner authority.
 			"e-empty-sc": mkS1DirectCorrectionEntry("e-empty-sc", "chats/persona-empty-origin", "2026-12-20", "", "", ""),
-			"e-revoked":  mkS1DirectCorrectionEntry("e-revoked", "chats/persona-"+revokedUUID, "2026-12-21", entry.SessionDirectHuman, entry.AuthDirectSelfCorrection, "user"),
 
 			// S2 (SrcAsk) without SessionClass must remain eligible as before.
 			"e-s2": {
@@ -75,12 +70,6 @@ func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T)
 					Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection,
 				}},
 			},
-		},
-		SeenSessions: map[string]*store.SeenSession{
-			"host-a/" + managedUUID:  {SessionClass: entry.SessionDispatchedTask, ByPersona: true, SessionClassReason: "by_persona"},
-			"persona-" + revokedUUID: {SessionClass: "", SessionClassReason: entry.ReasonRevokedUnverifiedLegacy},
-			// Even if a legacy SeenSessions row had direct_human for userUUID, single-row non-owner marks must not count!
-			"persona-" + userUUID: {SessionClass: entry.SessionDirectHuman},
 		},
 	}
 
@@ -95,10 +84,10 @@ func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T)
 		t.Fatal("2 distinct days of verified direct_human S1 must pass")
 	}
 
-	// #2 Anomalous source refs + managed same-UUID in SeenSessions must not count as day 2
-	for _, bad := range []string{"e-agent-ref", "e-s3", "e-managed-uuid"} {
+	// #2 Anomalous source refs must not count as day 2
+	for _, bad := range []string{"e-agent-ref", "e-s3"} {
 		if hasVerifiedDirectOwnerEvidenceDays(st, []string{"e-d1a", bad}, nil, 2) {
-			t.Fatalf("anomalous/managed evidence %s must NOT count toward 2 days", bad)
+			t.Fatalf("anomalous evidence %s must NOT count toward 2 days", bad)
 		}
 	}
 
@@ -109,10 +98,10 @@ func TestHasVerifiedDirectOwnerEvidenceDaysBoundariesAndProvenance(t *testing.T)
 		}
 	}
 
-	// #5 empty SessionClass (empty origin / unknown session) or revoked unverified session must NOT count
-	for _, bad := range []string{"e-empty-sc", "e-revoked"} {
+	// #5 empty SessionClass without positive owner authority must NOT count
+	for _, bad := range []string{"e-empty-sc"} {
 		if hasVerifiedDirectOwnerEvidenceDays(st, []string{"e-d1a", bad}, nil, 2) {
-			t.Fatalf("empty/unverified S1 evidence %s must NOT count toward 2 days", bad)
+			t.Fatalf("unresolved S1 evidence %s must NOT count toward 2 days", bad)
 		}
 	}
 

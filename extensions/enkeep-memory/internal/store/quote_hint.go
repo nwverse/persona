@@ -17,33 +17,22 @@ type S3SessionReadIssue struct {
 	EmptyReason string
 }
 
-// SeenSessionKeyFromRef extracts the State.SeenSessions map key from an agent
-// ref ("agents/<machine>/<session>") or assistant chat ref ("chats/persona-<id>").
+// SeenSessionKeyFromRef extracts the State.SeenSessions map key ("<machine>/<session>")
+// from an agent evidence ref ("agents/<machine>/<session>"), returning "" for
+// non-agent refs.
 func SeenSessionKeyFromRef(ref string) string {
 	ref = strings.TrimSpace(ref)
-	var id string
-	switch {
-	case strings.HasPrefix(ref, "agents/"):
-		id = strings.TrimPrefix(ref, "agents/")
-	case strings.HasPrefix(ref, "chats/persona-"):
-		id = strings.TrimPrefix(ref, "chats/")
-	default:
+	if ref == "" {
+		return ""
+	}
+	id, ok := strings.CutPrefix(ref, "agents/")
+	if !ok {
 		return ""
 	}
 	if i := strings.IndexAny(id, "@#"); i >= 0 {
 		id = id[:i]
 	}
 	return strings.TrimSpace(id)
-}
-
-func seenSessionUUID(key string) string {
-	if id, ok := strings.CutPrefix(key, "persona-"); ok {
-		return strings.TrimSpace(id)
-	}
-	if i := strings.LastIndexByte(key, '/'); i >= 0 {
-		return strings.TrimSpace(key[i+1:])
-	}
-	return strings.TrimSpace(key)
 }
 
 func mergeStrongerQuoteHint(prev, next entry.SessionQuoteHint) entry.SessionQuoteHint {
@@ -66,23 +55,9 @@ func mergeStrongerQuoteHint(prev, next entry.SessionQuoteHint) entry.SessionQuot
 	return out
 }
 
-// crossPrefixQuoteHint strips session-level SessionDirectHuman when merging across
-// distinct ref prefixes (e.g., agents/*/<uid> -> chats/persona-<uid>), so cross-prefix
-// lookups propagate managed/non-owner/relay signals without elevating another prefix
-// to direct_human.
-func crossPrefixQuoteHint(h entry.SessionQuoteHint) entry.SessionQuoteHint {
-	if h.SessionClass == entry.SessionDirectHuman {
-		h.SessionClass = ""
-		h.StickyBy = ""
-	}
-	return h
-}
-
 // QuoteHint resolves session provenance for ref by merging BOTH SeenSessions and
-// quoteHints (taking the stronger mark across both maps), so writing a new
-// SeenSessions record under LazyLedgers never shadows historical quoteHints.
-// For chats/persona-<id>, same-UUID records under other prefixes merge only
-// non-human / managed signals (never SessionDirectHuman).
+// quoteHints for the same key (taking the stronger mark across both maps), so writing
+// a new SeenSessions record under LazyLedgers never shadows historical quoteHints.
 func (s *State) QuoteHint(ref string) entry.SessionQuoteHint {
 	if s == nil {
 		return entry.SessionQuoteHint{}
@@ -91,30 +66,12 @@ func (s *State) QuoteHint(ref string) entry.SessionQuoteHint {
 	if key == "" {
 		return entry.SessionQuoteHint{}
 	}
-	uid := ""
-	if strings.HasPrefix(key, "persona-") {
-		uid = seenSessionUUID(key)
-	}
 	var out entry.SessionQuoteHint
 	if len(s.quoteHints) > 0 {
 		out = mergeStrongerQuoteHint(out, s.quoteHints[key])
-		if uid != "" {
-			for k, h := range s.quoteHints {
-				if k != key && seenSessionUUID(k) == uid {
-					out = mergeStrongerQuoteHint(out, crossPrefixQuoteHint(h))
-				}
-			}
-		}
 	}
 	if len(s.SeenSessions) > 0 {
 		out = mergeStrongerQuoteHint(out, sessionQuoteHintOf(s.SeenSessions[key]))
-		if uid != "" {
-			for k, ss := range s.SeenSessions {
-				if k != key && ss != nil && seenSessionUUID(k) == uid {
-					out = mergeStrongerQuoteHint(out, crossPrefixQuoteHint(sessionQuoteHintOf(ss)))
-				}
-			}
-		}
 	}
 	return out
 }

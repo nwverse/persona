@@ -6,47 +6,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
 
-func TestSeenSessionKeyAndQuoteHintAssistantUUIDParity(t *testing.T) {
-	const uid = "00000000-1111-2222-3333-444444444444"
-	if got := SeenSessionKeyFromRef("chats/persona-" + uid + "@n1"); got != "persona-"+uid {
-		t.Fatalf("SeenSessionKeyFromRef(chats/persona-...) = %q, want persona-%s", got, uid)
-	}
-	if got := SeenSessionKeyFromRef("agents/host-a/" + uid + "#frag"); got != "host-a/"+uid {
-		t.Fatalf("SeenSessionKeyFromRef(agents/...) = %q, want host-a/%s", got, uid)
-	}
-	if got := SeenSessionKeyFromRef("chats/regular-chat"); got != "" {
-		t.Fatalf("SeenSessionKeyFromRef(non-persona chat) = %q, want empty", got)
-	}
-
-	st := &State{
-		SeenSessions: map[string]*SeenSession{
-			"host-a/" + uid: {
-				SessionClass:       entry.SessionDispatchedTask,
-				ByPersona:          true,
-				SessionClassReason: "by_persona",
-			},
-			// Even if a weaker direct_human entry existed under persona-<uid>, stronger mark wins.
-			"persona-" + uid: {
-				SessionClass: entry.SessionDirectHuman,
-			},
-		},
-	}
-
-	hLoaded := st.QuoteHint("chats/persona-" + uid)
-	if !hLoaded.ByPersona || hLoaded.SessionClass != entry.SessionDispatchedTask {
-		t.Fatalf("loaded QuoteHint(chats/persona-uuid) = %+v, want ByPersona=true dispatched_task", hLoaded)
-	}
-
-	// Verify 100% parity after unloading SeenSessions into hot quoteHints summary.
-	st.captureSeenSessionHotSummaries()
-	st.SeenSessions = nil
-	hUnloaded := st.QuoteHint("chats/persona-" + uid)
-	if !hUnloaded.ByPersona || hUnloaded.SessionClass != entry.SessionDispatchedTask {
-		t.Fatalf("unloaded QuoteHint(chats/persona-uuid) = %+v, want ByPersona=true dispatched_task", hUnloaded)
-	}
-}
-
-// M-1 (serve / LazyLedgers): writing a new non-user persona-* session while SeenSessions
+// M-1 (serve / LazyLedgers): writing a new agent session while SeenSessions
 // is unloaded must NEVER shadow the historical quoteHints map.
 func TestQuoteHintLazyLedgersPreservesHistoricalHintsAfterWrite(t *testing.T) {
 	dir := t.TempDir()
@@ -90,29 +50,25 @@ func TestQuoteHintLazyLedgersPreservesHistoricalHintsAfterWrite(t *testing.T) {
 		t.Fatalf("pre-write QuoteHint(agents/managed) = %+v, want ByPersona+dispatched_task", h)
 	}
 
-	// Write a brand-new persona-* session into SeenSessions (len 0 -> 1).
+	// Write a brand-new agent session into SeenSessions (len 0 -> 1).
 	if serveStore.S.SeenSessions == nil {
 		serveStore.S.SeenSessions = map[string]*SeenSession{}
 	}
-	serveStore.S.SeenSessions["persona-other-spawn-1"] = &SeenSession{
+	serveStore.S.SeenSessions["host-a/other-spawn-1"] = &SeenSession{
 		SessionClass:       entry.SessionDispatchedTask,
 		SessionClassReason: "synthetic_origin",
 	}
 
-	// Historical managed sessions in quoteHints MUST still be visible under both prefixes.
+	// Historical managed sessions in quoteHints MUST still be visible for the same agent key.
 	if h := serveStore.S.QuoteHint("agents/host-a/" + managedUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {
 		t.Fatalf("M-1: post-write QuoteHint(agents/managed) lost historical hint: %+v", h)
 	}
-	if h := serveStore.S.QuoteHint("chats/persona-" + managedUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {
-		t.Fatalf("M-1: post-write QuoteHint(chats/persona-managed) lost historical hint: %+v", h)
+	// Chat refs do not borrow a same-UUID agent session mark.
+	if h := serveStore.S.QuoteHint("chats/persona-" + managedUID); h.SessionClass != "" || h.ByPersona {
+		t.Fatalf("chat QuoteHint borrowed same-UUID agent mark: %+v", h)
 	}
-	// Newly written session must also be visible.
-	if h := serveStore.S.QuoteHint("chats/persona-other-spawn-1"); h.SessionClass != entry.SessionDispatchedTask {
-		t.Fatalf("newly written persona-* session missing from QuoteHint: %+v", h)
-	}
-	// M-2 cross-prefix: agents/host-a/<humanUID> direct_human must NEVER leak to chats/persona-<humanUID>.
-	if h := serveStore.S.QuoteHint("chats/persona-" + humanUID); h.SessionClass == entry.SessionDirectHuman {
-		t.Fatalf("M-2: cross-prefix QuoteHint leaked direct_human from agents/* to chats/persona-*: %+v", h)
+	if h := serveStore.S.QuoteHint("agents/host-a/other-spawn-1"); h.SessionClass != entry.SessionDispatchedTask {
+		t.Fatalf("newly written agent session missing from QuoteHint: %+v", h)
 	}
 	// Same-prefix lookup on agents/host-a/<humanUID> still sees its own direct_human.
 	if h := serveStore.S.QuoteHint("agents/host-a/" + humanUID); h.SessionClass != entry.SessionDirectHuman {
