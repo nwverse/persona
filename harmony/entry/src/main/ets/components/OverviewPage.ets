@@ -114,6 +114,14 @@ export struct OverviewPage {
     return this.isCompact ? Tokens.spaceM : Tokens.spaceL;
   }
 
+  private isOverviewUnavailable(): boolean {
+    return !this.model.demo && (!this.model.connected || !!this.overview.error);
+  }
+
+  private overviewStatusErrorText(): string {
+    return tr(this.overview.error || 'offline');
+  }
+
   private greetingText(): string {
     if (this.overview.greetingPeriod === 'morning') return tr('overview_greeting_morning');
     if (this.overview.greetingPeriod === 'afternoon') return tr('overview_greeting_afternoon');
@@ -275,7 +283,8 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
@@ -386,7 +395,8 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
@@ -428,7 +438,8 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
@@ -447,7 +458,7 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(this.paceColor())
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else if (this.overview.tokens.today.projected > 0) {
           Text(tr('overview_tiles_projected').replace('{count}', TokenFormat.count(this.overview.tokens.today.projected)))
@@ -455,7 +466,7 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Blank().height(16)
@@ -469,7 +480,7 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(this.overview.tokens.tightestQuota?.tone === 'danger' ? Colors.danger : Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Text(tr('resources_tab_usage'))
@@ -477,7 +488,8 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
@@ -516,7 +528,8 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
@@ -556,21 +569,23 @@ export struct OverviewPage {
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(this.overview.knowledge?.indexReady ? Colors.positive : Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         } else {
           Text('—')
             .fontSize(Tokens.typeSize('metricCompact', this.isCompact))
             .minFontScale(Tokens.typeMinScale('metricCompact'))
             .maxFontScale(Tokens.typeMaxScale('metricCompact'))
             .fontWeight(FontWeight.Bold)
-            .fontColor(Colors.tertiary)
+            .fontColor(Colors.ink)
           Blank().height(5)
           Text(this.overview.knowledgeLoaded ? tr('overview_kb_unavailable') : tr('resources_tile_loading'))
             .fontSize(Tokens.typeSize('label', this.isCompact))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontColor(Colors.secondary)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
@@ -611,7 +626,8 @@ export struct OverviewPage {
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
 
@@ -647,13 +663,14 @@ export struct OverviewPage {
             Blank().height(14)
           }
         } else {
-          Text(tr('overview_calendar_clear'))
+          Text(this.isOverviewUnavailable() ? tr('overview_kb_unavailable') : tr('overview_calendar_clear'))
             .fontSize(Tokens.typeSize('secondary', this.isCompact))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.secondary)
             .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
       .width('100%')
@@ -668,7 +685,9 @@ export struct OverviewPage {
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
     .accessibilityText(
-      tr('overview_tile_calendar') + ': ' + (this.overview.calendar.nextEvent ? this.overview.calendar.nextEvent.title : tr('overview_calendar_clear'))
+      tr('overview_tile_calendar') + ': ' + (this.overview.calendar.nextEvent
+        ? this.overview.calendar.nextEvent.title
+        : (this.isOverviewUnavailable() ? tr('overview_kb_unavailable') : tr('overview_calendar_clear')))
     )
     .onClick(() => {
       Haptics.selection();
@@ -898,7 +917,7 @@ export struct OverviewPage {
     Column({ space: Tokens.spaceS }) {
       PersonaSectionLabel({ text: tr('overview_needs_you_section') })
       if (this.overview.needsYou.length === 0) {
-        Text(tr('overview_needs_you_empty'))
+        Text(this.isOverviewUnavailable() ? this.overviewStatusErrorText() : tr('overview_needs_you_empty'))
           .fontSize(Tokens.typeSize('secondary', this.isCompact))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -994,7 +1013,7 @@ export struct OverviewPage {
     Column({ space: Tokens.spaceS }) {
       PersonaSectionLabel({ text: tr('overview_today_section') })
       if (this.overview.calendar.timelineItems.length === 0) {
-        Text(tr('overview_today_empty'))
+        Text(this.isOverviewUnavailable() ? this.overviewStatusErrorText() : tr('overview_today_empty'))
           .fontSize(Tokens.typeSize('secondary', this.isCompact))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -1121,7 +1140,7 @@ export struct OverviewPage {
                 LoadingProgress().width(16).height(16)
               } else {
                 SymbolGlyph(IconActions.symbol('refresh'))
-                  .fontSize('17vp')
+                  .fontSize('18vp')
                   .fontColor([Colors.ink])
               }
             }
@@ -1175,7 +1194,29 @@ export struct OverviewPage {
         .width('100%')
         .alignItems(HorizontalAlign.Start)
 
-        if (this.env.fontScale >= 2.0 || (this.paneWidth > 0 && this.paneWidth < 360)) {
+        if (this.isOverviewUnavailable()) {
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+              .fontSize('15vp')
+              .fontColor([Colors.secondary])
+              .accessibilityLevel('no')
+            Text(this.overviewStatusErrorText())
+              .fontSize(Tokens.typeSize('secondary', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor(Colors.secondary)
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+          .padding(Tokens.spaceM)
+          .backgroundColor(Colors.surface)
+          .borderRadius(PhoneStyle.cardRadius)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+          .id('overview.offline.banner')
+        }
+
+        if (this.env.fontScale >= 1.4 || (this.paneWidth > 0 && this.paneWidth < 360)) {
           Column({ space: Tokens.spaceM }) {
             Row() { this.computersTile() }.width('100%')
             Row() { this.tokensTile() }.width('100%')
@@ -1213,7 +1254,7 @@ export struct OverviewPage {
           .fontSize(Tokens.typeSize('label', this.isCompact))
           .minFontScale(Tokens.typeMinScale('label'))
           .maxFontScale(Tokens.typeMaxScale('label'))
-          .fontColor(Colors.tertiary)
+          .fontColor(Colors.secondary)
       }
       .width('100%')
       .padding({ left: this.sidePadding(), right: this.sidePadding(), top: Tokens.spaceM, bottom: Tokens.spaceXl })

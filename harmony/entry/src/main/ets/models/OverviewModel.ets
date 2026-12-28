@@ -100,6 +100,7 @@ export class OverviewModel {
   @Trace needsYou: OverviewNeedsYouItem[] = [];
   @Trace digest: OverviewDigestData | null = null;
   @Trace attention: OverviewAttentionMetricsData | null = null;
+  @Trace error: string = '';
   @Trace lastLoadedMs: number = 0;
 
   private loadRevision: number = 0;
@@ -124,6 +125,7 @@ export class OverviewModel {
     this.needsYou = [];
     this.digest = null;
     this.attention = null;
+    this.error = '';
     this.lastLoadedMs = 0;
   }
 
@@ -220,6 +222,14 @@ export class OverviewModel {
     return typeof rec['status'] === 'number' ? (rec['status'] as number) : 0;
   }
 
+  private isAssistantOfflineError(err: Object): boolean {
+    if (err instanceof HttpFailure) {
+      return err.status === 503 && err.code === 'assistant_offline';
+    }
+    const rec = err as Record<string, Object>;
+    return rec['status'] === 503 && rec['code'] === 'assistant_offline';
+  }
+
   /**
    * Read-only Morning Overview refresh. Strictly issues `GET` calls only.
    */
@@ -248,6 +258,7 @@ export class OverviewModel {
       this.digest = demo.digest;
       this.attention = demo.attention;
       this.recentNotificationsCount = 2;
+      this.error = '';
       this.loading = false;
       this.lastLoadedMs = Date.now();
       return;
@@ -272,6 +283,7 @@ export class OverviewModel {
     if (!client.connected) {
       this.loadRevision++;
       this.loadingGeneration = -1;
+      this.error = 'offline';
       this.loading = false;
       return;
     }
@@ -317,6 +329,15 @@ export class OverviewModel {
     let nextAttention: OverviewAttentionMetricsData | null = null;
     let attentionSettledOk = false;
     let nextNotifCount = this.recentNotificationsCount;
+    let assistantOfflineError = false;
+    let anyCoreRequestFailed = false;
+    const recordCoreFailure = (err: Object): void => {
+      if (isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err))) return;
+      anyCoreRequestFailed = true;
+      if (this.isAssistantOfflineError(err)) {
+        assistantOfflineError = true;
+      }
+    };
 
     const fleetTask = (async (): Promise<void> => {
       const seen = new Set<string>();
@@ -336,7 +357,9 @@ export class OverviewModel {
               ownedMachineRefs.push({ machine: m, owner, scope: oScope, gen: oGen });
             }
           }
-        } catch (_) {}
+        } catch (err) {
+          recordCoreFailure(err as Object);
+        }
       }));
       if (!stillCurrent()) return;
       const onlineRefs = ownedMachineRefs.filter((ref: OwnedMachineRef) => ref.machine.online).slice(0, 6);
@@ -373,6 +396,8 @@ export class OverviewModel {
       } catch (err) {
         if (isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err as Object))) {
           hoursOk = true;
+        } else {
+          recordCoreFailure(err as Object);
         }
       }
     })();
@@ -391,6 +416,8 @@ export class OverviewModel {
       } catch (err) {
         if (isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err as Object))) {
           windowsOk = true;
+        } else {
+          recordCoreFailure(err as Object);
         }
       }
     }));
@@ -410,6 +437,8 @@ export class OverviewModel {
           const status = this.extractHttpStatus(err as Object);
           if (isOverviewEndpointUnsupportedStatus(status)) {
             tryFallback = true;
+          } else {
+            recordCoreFailure(err as Object);
           }
         }
       }
@@ -478,7 +507,9 @@ export class OverviewModel {
           liveTodos = mergedRaw;
           todosOk = true;
         }
-      } catch (_) {}
+      } catch (err) {
+        recordCoreFailure(err as Object);
+      }
     })();
 
     const interactionsTask = (async (): Promise<void> => {
@@ -488,7 +519,9 @@ export class OverviewModel {
           liveInteractions = parseOverviewInteractionsList(raw);
           interactionsOk = true;
         }
-      } catch (_) {}
+      } catch (err) {
+        recordCoreFailure(err as Object);
+      }
     })();
 
     const routinesTask = (async (): Promise<void> => {
@@ -498,7 +531,9 @@ export class OverviewModel {
           liveRoutines = parseOverviewRoutinesList(raw);
           routinesOk = true;
         }
-      } catch (_) {}
+      } catch (err) {
+        recordCoreFailure(err as Object);
+      }
     })();
 
     const calendarAndRecordingsTask = (async (): Promise<void> => {
@@ -650,6 +685,15 @@ export class OverviewModel {
     }
     if (attentionSettledOk) {
       this.attention = nextAttention;
+    }
+    const anyLiveSuccess = metricsAnyOk || hoursOk || windowsOk ||
+      (!nextKnowledgeError && nextKnowledge !== null) || todosOk || interactionsOk || routinesOk;
+    if (assistantOfflineError && (!anyLiveSuccess || (!todosOk && !interactionsOk && !routinesOk))) {
+      this.error = 'assistant_offline';
+    } else if (anyCoreRequestFailed && !anyLiveSuccess) {
+      this.error = 'failed';
+    } else {
+      this.error = '';
     }
     this.lastLoadedMs = Date.now();
     } finally {

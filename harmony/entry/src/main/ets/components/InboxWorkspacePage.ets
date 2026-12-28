@@ -1580,7 +1580,7 @@ export struct InboxWorkspacePage {
           Rect().width(PhoneStyle.sidebarMetric(size,this.environment.fontScale)).height(1.6).radius(0.8).fill(Colors.ink)
         },(size:number) => String(size))
       }
-    }.width(PhoneStyle.sidebarMetric(44,this.environment.fontScale)).height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
+    }.width(44).height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
       .padding(0).backgroundColor(Color.Transparent).enabled(!this.grouping.saving)
       .accessibilityText(tr('phone_inbox_grouping_mode').replace('{name}',tr(this.grouping.byTime ? 'phone_inbox_by_time' : 'phone_inbox_by_source')))
       .bindMenu(this.groupingOptions).id('inbox.grouping')
@@ -1601,7 +1601,10 @@ export struct InboxWorkspacePage {
   private choiceScroller: Scroller = new Scroller();
 
   private choiceEdgeMetrics(): HorizontalEdgeFadeMetrics {
-    return computeHorizontalEdgeFade(this.choiceScrollX, this.choiceContentW, this.choiceViewportW, 32);
+    if (this.choices.length <= 2 || this.choiceContentW <= this.choiceViewportW + 4) {
+      return computeHorizontalEdgeFade(0, 0, this.choiceViewportW, 0);
+    }
+    return computeHorizontalEdgeFade(this.choiceScrollX, this.choiceContentW, this.choiceViewportW, 14);
   }
   private syncChoiceScroll(): void {
     try {
@@ -1646,12 +1649,12 @@ export struct InboxWorkspacePage {
               .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
               .animation(Motion.state(this.environment.reduceMotion))
           }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
-            .constraintSize({minWidth:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
+            .constraintSize({minWidth:44}).padding(0).backgroundColor(Color.Transparent)
             .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
             .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
         },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count) + '/' +
           String(this.workspace.statusFilter === choice.key) + '/' + tr(inboxTierLabel(choice.key)))
-      }.padding({left:4,right:16})
+      }.padding({left:4,right:4})
         .onAreaChange((_old: Area, area: Area) => {
           const w = Number(area.width);
           if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
@@ -1710,7 +1713,7 @@ export struct InboxWorkspacePage {
     return account ? this.workspace.accountFilter===value : this.workspace.sourceFilter===value && this.workspace.accountFilter==='all' && (value!=='all' || !this.workspace.kindFilter);
   }
   @Builder sourceBar() {
-    EdgeFadeScroller({ fadeColor: Colors.grouped, identity: 'inbox.sources' }) {
+    EdgeFadeScroller({ fadeColor: Colors.grouped, fadeEdgeVp: 20, identity: 'inbox.sources' }) {
       Row({space:6}) {
         ForEach(this.cachedChannelOptions,(value:string) => {
           this.sourceChip(value,false)
@@ -1731,7 +1734,7 @@ export struct InboxWorkspacePage {
             .fontColor(this.workspace.kindFilter===kind ? Colors.selectedFilterInk : Colors.ink).accessibilitySelected(this.workspace.kindFilter===kind)
             .onClick(() => { Haptics.selection(); Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => { this.workspace.kindFilter=this.workspace.kindFilter===kind ? '' : kind; }); }).id('inbox.kind.'+kind)
         },(kind:string) => kind)
-      }.padding({left:this.inboxSidePadding(),right:this.inboxSidePadding()})
+      }.padding({left:this.inboxSidePadding(),right:this.inboxSidePadding() + 16})
     }
   }
 
@@ -1979,7 +1982,7 @@ export struct InboxWorkspacePage {
           onSetupModel: () => { this.onOpenTriageSettings(); }
         })
       }
-      if (this.workspace.error) Text(tr(this.workspace.error))
+      if (this.workspace.error && (this.itemRowBindings.length > 0 || this.workspace.loading)) Text(tr(this.workspace.error))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
       if (this.workspace.loading && !this.refreshing && !this.itemRowBindings.length) {
@@ -2115,15 +2118,25 @@ export struct InboxWorkspacePage {
         if (!this.itemRowBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
             PersonaEmptyState({
-              symbol: this.workspace.search.trim() ? Symbols.search : Symbols.inbox,
-              title: this.workspace.search.trim() ? tr('craft_empty_search_title') : tr('craft_empty_inbox_title'),
-              message: this.workspace.search.trim()
-                ? tr('craft_empty_search_hint')
-                : tr(this.workspace.statusFilter === 'noise' ? 'flow_inbox_collapsed_empty' : 'craft_empty_inbox_hint'),
-              actionLabel: this.workspace.search.trim() ? tr('craft_empty_clear_search') : tr('refresh'),
-              identity: 'inbox.empty',
+              symbol: this.workspace.error
+                ? $r('sys.symbol.exclamationmark_circle')
+                : (this.workspace.search.trim() ? Symbols.search : Symbols.inbox),
+              title: this.workspace.error
+                ? tr(this.workspace.error)
+                : (this.workspace.search.trim() ? tr('craft_empty_search_title') : tr('craft_empty_inbox_title')),
+              message: this.workspace.error
+                ? ''
+                : (this.workspace.search.trim()
+                  ? tr('craft_empty_search_hint')
+                  : tr(this.workspace.statusFilter === 'noise' ? 'flow_inbox_collapsed_empty' : 'craft_empty_inbox_hint')),
+              actionLabel: this.workspace.error
+                ? tr('retry')
+                : (this.workspace.search.trim() ? tr('craft_empty_clear_search') : tr('refresh')),
+              identity: this.workspace.error ? 'inbox.error_state' : 'inbox.empty',
               onAction: () => {
-                if (this.workspace.search.trim()) {
+                if (this.workspace.error) {
+                  void this.refreshList();
+                } else if (this.workspace.search.trim()) {
                   this.workspace.setSearch('');
                 } else {
                   void this.refreshList();

@@ -1650,6 +1650,7 @@ export class TodoWorkspace {
       if (error.status === 401 || error.status === 403) return 'permission_denied';
       if (error.status === 404) return 'todo_gone';
       if (error.status === 409 || error.status === 410) return 'request_updated';
+      if (error.status === 503 && error.code === 'assistant_offline') return 'assistant_offline';
     }
     return error.message === 'offline' ? 'offline' : 'failed';
   }

@@ -3440,7 +3440,7 @@ export struct TodoWorkspacePage {
           .width(this.phoneMeasure(18,25)).fontColor([Colors.secondary]).accessibilityLevel('no')
         TextInput({text:this.workspace.search,placeholder:tr('todo_search')})
           .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .fontColor(Colors.ink).placeholderColor(Colors.tertiary).placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
+          .fontColor(Colors.ink).placeholderColor(Colors.secondary).placeholderFont({size:Tokens.cappedFontVp('bodyUi', nativeEnvironment.fontScale, this.listCompact())})
           .backgroundColor(Color.Transparent).padding(0).constraintSize({minHeight:this.phoneMeasure(22,28)}).layoutWeight(1).enterKeyType(EnterKeyType.Search)
           .onFocus(() => this.setTodoSearchFocused(true))
           .onBlur(() => this.setTodoSearchFocused(false))
@@ -3555,7 +3555,7 @@ export struct TodoWorkspacePage {
       }
       }.width('100%')
       if (this.hubMode() && !this.workspace.hubCalm() && !this.workspace.search.trim()) this.hubChoiceBar()
-      if (this.workspace.error) Text(tr(this.workspace.error))
+      if (this.workspace.error && (this.sectionBindings.length > 0 || this.workspace.loading)) Text(tr(this.workspace.error))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       Refresh({ refreshing: $$this.refreshing }) {
@@ -3600,15 +3600,25 @@ export struct TodoWorkspacePage {
         if (!this.sectionBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
             PersonaEmptyState({
-              symbol: this.workspace.search ? Symbols.search : $r('sys.symbol.list_checkmark'),
-              title: this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_todos_title'),
-              message: this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_todos_hint'),
-              actionLabel: this.workspace.search
-                ? tr('craft_empty_clear_search')
-                : (this.workspace.scopeFilter !== 'all' && this.workspace.items.length > 0 ? tr('todo_scope_show_all') : tr('refresh')),
-              identity: 'todos.empty',
+              symbol: this.workspace.error
+                ? $r('sys.symbol.exclamationmark_circle')
+                : (this.workspace.search ? Symbols.search : $r('sys.symbol.list_checkmark')),
+              title: this.workspace.error
+                ? tr(this.workspace.error)
+                : (this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_todos_title')),
+              message: this.workspace.error
+                ? ''
+                : (this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_todos_hint')),
+              actionLabel: this.workspace.error
+                ? tr('retry')
+                : (this.workspace.search
+                  ? tr('craft_empty_clear_search')
+                  : (this.workspace.scopeFilter !== 'all' && this.workspace.items.length > 0 ? tr('todo_scope_show_all') : tr('refresh'))),
+              identity: this.workspace.error ? 'todos.error_state' : 'todos.empty',
               onAction: () => {
-                if (this.workspace.search) {
+                if (this.workspace.error) {
+                  void this.workspace.refresh();
+                } else if (this.workspace.search) {
                   this.workspace.setSearch('');
                 } else if (this.workspace.scopeFilter !== 'all' && this.workspace.items.length > 0) {
                   this.workspace.setScopeFilter('all');

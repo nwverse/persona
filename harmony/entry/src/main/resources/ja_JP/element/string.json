@@ -6770,7 +6770,7 @@
     },
     {
       "name": "phone_inbox_search",
-      "value": "タイトル、差出人、内容を検索"
+      "value": "受信トレイを検索"
     },
     {
       "name": "phone_inbox_waiting_agents",
@@ -14971,6 +14971,10 @@
     {
       "name": "timeline_scope_web_regular",
       "value": "Web デスクトップ"
+    },
+    {
+      "name": "assistant_offline",
+      "value": "アシスタントがオフラインです。しばらくしてからお試しください。"
     }
   ]
 }

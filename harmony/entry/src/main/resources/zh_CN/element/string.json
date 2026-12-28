@@ -6770,7 +6770,7 @@
     },
     {
       "name": "phone_inbox_search",
-      "value": "搜索标题、发件人、内容"
+      "value": "搜索收件箱"
     },
     {
       "name": "phone_inbox_waiting_agents",
@@ -14971,6 +14971,10 @@
     {
       "name": "timeline_scope_web_regular",
       "value": "Web 桌面端"
+    },
+    {
+      "name": "assistant_offline",
+      "value": "助手不在线，请稍后再试。"
     }
   ]
 }

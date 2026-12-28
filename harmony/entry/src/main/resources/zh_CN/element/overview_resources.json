@@ -37,7 +37,7 @@
     { "name": "overview_today_now", "value": "现在" },
     { "name": "overview_today_all_day", "value": "全天" },
     { "name": "overview_today_empty", "value": "今日暂无安排。" },
-    { "name": "overview_readonly_note", "value": "来自 Hub 的只读晨间摘要" },
+    { "name": "overview_readonly_note", "value": "来自 Hub 的只读摘要" },
     { "name": "resources_tab_usage", "value": "用量" },
     { "name": "resources_tab_computers", "value": "电脑" },
     { "name": "resources_tab_quotas", "value": "订阅额度" },

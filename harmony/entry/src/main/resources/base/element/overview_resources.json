@@ -37,7 +37,7 @@
     { "name": "overview_today_now", "value": "Now" },
     { "name": "overview_today_all_day", "value": "All day" },
     { "name": "overview_today_empty", "value": "Quiet day ahead." },
-    { "name": "overview_readonly_note", "value": "Read-only morning briefing from your Hub" },
+    { "name": "overview_readonly_note", "value": "Read-only briefing from your Hub" },
     { "name": "resources_tab_usage", "value": "Usage" },
     { "name": "resources_tab_computers", "value": "Computers" },
     { "name": "resources_tab_quotas", "value": "Quotas" },

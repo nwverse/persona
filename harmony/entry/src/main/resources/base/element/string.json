@@ -6770,7 +6770,7 @@
     },
     {
       "name": "phone_inbox_search",
-      "value": "Search Titles, Senders, and Content"
+      "value": "Search inbox"
     },
     {
       "name": "phone_inbox_waiting_agents",
@@ -14971,6 +14971,10 @@
     {
       "name": "timeline_scope_web_regular",
       "value": "Web Desktop"
+    },
+    {
+      "name": "assistant_offline",
+      "value": "The assistant is offline. Try again shortly."
     }
   ]
 }
