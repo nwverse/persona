@@ -19,12 +19,20 @@ public nonisolated extension U7 {
         public var earlierHistoryPending: Bool?
         /// False while a frozen or leading-slice-only rendering shows less than the authoritative live transcript.
         public var transcriptAuthoritative: Bool
+        /// Causal cards first observed through a live WebSocket push; a full-list projection keeps their live-only
+        /// provenance so a rebuilt timeline does not mistake them for loaded pre-clear rows.
+        public var liveCardIDs: Set<String>
+        /// Complete cached feed state cards (including cards hidden from the drawn feed, such as receipts or
+        /// silent-round activity). When present, the causal sync state is rebuilt from these cards while the
+        /// projection output still renders only `cards`; nil falls back to `cards`.
+        public var stateCards: [FeedCard]?
 
         public init(
             entries: [ProjectedEntry] = [], cards: [FeedCard] = [], transcriptItems: [Item] = [],
             settled: Bool = false, error: Bool = false,
             hasMore: Bool = false, clearFloorOverride: Int64? = nil, beforeClear: Bool = false,
-            earlierHistoryPending: Bool? = nil, transcriptAuthoritative: Bool = true
+            earlierHistoryPending: Bool? = nil, transcriptAuthoritative: Bool = true,
+            liveCardIDs: Set<String> = [], stateCards: [FeedCard]? = nil
         ) {
             self.entries = entries
             self.cards = cards
@@ -36,6 +44,8 @@ public nonisolated extension U7 {
             self.beforeClear = beforeClear
             self.earlierHistoryPending = earlierHistoryPending
             self.transcriptAuthoritative = transcriptAuthoritative
+            self.liveCardIDs = liveCardIDs
+            self.stateCards = stateCards
         }
     }
 
@@ -102,6 +112,8 @@ public nonisolated extension U7 {
         public var rewindContext: U7.RewindContext? { state.rewind }
         public var deferredCardIDs: [String] { state.deferredIDs() }
         public var retiredCardIDs: Set<String> { state.rewind?.retiredCardIDs ?? [] }
+        /// Causal card ids first observed through a live WebSocket push and not yet confirmed by an authoritative load.
+        public var liveOnlyCardIDs: Set<String> { liveObservedCardIDs }
         public var transcriptItems: [Item] { state.transcript.values }
 
         private func bumpVersion() {
@@ -478,12 +490,14 @@ public nonisolated extension U7 {
             )
             for card in replacement.cards { noteObservedEpoch(card) }
             let replacementIDs = Set(replacement.cards.map(\.id))
+            let liveIDs = Set(state.received.keys).union(state.deferred.keys)
             if let rewind = state.rewind {
                 settledFallbackIDs.subtract(replacementIDs)
                 settledFallbackIDs.subtract(rewind.retiredCardIDs)
-                let liveIDs = Set(state.received.keys).union(state.deferred.keys)
                 settledFallbackIDs.formIntersection(liveIDs)
             }
+            // Retired cards leave the surviving live window, so their live-only provenance must not linger.
+            liveObservedCardIDs.formIntersection(liveIDs)
             causalGeneration = max(previousGeneration + 1, causalHighWaterEpoch, observedCausalEpoch)
             if feedClearFence != nil { clearFenceProvisional = false }
             for card in replacement.cards { recordFeedCausalHighWater(card) }
@@ -597,7 +611,9 @@ public nonisolated extension U7 {
             if input.beforeClear {
                 causalActive = explicitCausalHint ?? (state.hubCausal || !causalCards.isEmpty || state.rewind != nil)
             } else {
-                causalActive = syncFeed(input.cards)
+                causalActive = syncFeed(
+                    input.stateCards ?? input.cards, liveCardIDs: input.liveCardIDs
+                )
             }
             if !causalActive {
                 let projection = U7.projectEntries(U7.ProjectInput(
@@ -665,11 +681,13 @@ public nonisolated extension U7 {
                 resolved: resolvedResult.resolved, settled: resolvedResult.settled
             ))
             var held = Set(projection.held)
-            held.formUnion(deferredIDs.filter { id in causalCards.contains { $0.id == id } })
+            let drawnCardIDs = Set(causalCards.map(\.id))
+            held.formUnion(deferredIDs.filter(drawnCardIDs.contains))
             let heldSorted = held.sorted()
             recordProjection(resolved: resolvedResult.resolved, settled: resolvedResult.settled, held: heldSorted)
             return U7.LiveProjection(
-                causalActive: true, order: projection.order, held: heldSorted, deferred: deferredIDs.sorted(),
+                causalActive: true, order: projection.order, held: heldSorted,
+                deferred: deferredIDs.filter(drawnCardIDs.contains).sorted(),
                 resolved: resolvedResult.resolved, settled: resolvedResult.settled,
                 clipped: projection.clipped, effectiveCausalSeq: projection.effectiveCausalSeq
             )
