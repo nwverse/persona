@@ -139,12 +139,20 @@ func TestServedPublish25KMeasurements(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	afterRSS := servedStatusMiB("VmRSS")
 	peakRSS := servedStatusMiB("VmHWM")
+	withdrawn := servedPublishState(25000, "withdraw-first-read")
+	delete(withdrawn.Entries, "synth-garden-01")
+	firstAfterStart := time.Now()
+	firstAfter := readServedPage(t, a, memsrc.Params{Limit: 200})
+	postInvalidationMS := time.Since(firstAfterStart).Milliseconds()
+	if len(firstAfter.Entries) == 0 || resultIDs(firstAfter)["synth-garden-01"] {
+		t.Fatal("first read after invalidation returned an empty or stale page")
+	}
 
 	beforeMiB := float64(before.HeapAlloc) / (1024 * 1024)
 	peakMiB := float64(peak.Load()) / (1024 * 1024)
 	afterMiB := float64(after.HeapAlloc) / (1024 * 1024)
-	t.Logf("METRIC served_25k cold_ms=%d read_avg_ms=%.3f input_avg_us=%.3f heap_before_mib=%.1f heap_peak_mib=%.1f heap_after_mib=%.1f rss_before_mib=%.1f rss_after_mib=%.1f vmhwm_mib=%.1f mem_limit_mib=%d mem_limit_source=memguard_default views=%d rebuild_ms=%d",
-		coldMS, float64(readTotal.Microseconds())/reads/1000, float64(inputTotal.Microseconds())/50,
+	t.Logf("METRIC served_25k cold_ms=%d post_invalidation_first_ms=%d read_avg_ms=%.3f input_avg_us=%.3f heap_before_mib=%.1f heap_peak_mib=%.1f heap_after_mib=%.1f rss_before_mib=%.1f rss_after_mib=%.1f vmhwm_mib=%.1f mem_limit_mib=%d mem_limit_source=memguard_default views=%d rebuild_ms=%d",
+		coldMS, postInvalidationMS, float64(readTotal.Microseconds())/reads/1000, float64(inputTotal.Microseconds())/50,
 		beforeMiB, peakMiB, afterMiB, beforeRSS, afterRSS, peakRSS, memoryLimitMiB, len(scenes), rebuildMS)
 	if after.HeapAlloc > before.HeapAlloc+20<<20 {
 		t.Fatalf("steady heap grew by more than 20 MiB: before=%.1f after=%.1f", beforeMiB, afterMiB)

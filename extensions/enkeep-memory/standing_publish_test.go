@@ -350,6 +350,7 @@ func TestServedPublishFiveInvalidationsDuringOneReadKeepAtMostTwoBuilds(t *testi
 	}
 	a.onWarmMemoryPoolDone = func() { active.Add(-1) }
 	publishServedState(a, c, next)
+	a.servedChanged(true, "withdraw-start")
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
@@ -497,6 +498,7 @@ func TestServedPublishDrainResumeRebuildsPendingWant(t *testing.T) {
 	readServedPage(t, a, memsrc.Params{})
 	a.drain.phase.Store(int32(drainDraining))
 	publishServedState(a, c, servedPublishState(8, "after-drain"))
+	a.servedChanged(true, "drain-withdrawal")
 	a.pubMu.Lock()
 	pending := a.servedPub.published == nil && a.servedPub.want > 0
 	a.pubMu.Unlock()
