@@ -129,6 +129,9 @@ type Source struct {
 	private    map[string]bool // recordings marked private
 	srcOf      map[string]string
 	days       map[string]wire.KBDayResult
+
+	agentAliases map[string]bool // physical refs superseded by a logical root
+	itemOrigins  map[string]hubapi.ItemsOrigin
 }
 
 type sessionDiag struct {
@@ -477,6 +480,8 @@ func (s *Source) reset() {
 	s.first = map[string]string{}
 	s.diag = map[string]sessionDiag{}
 	s.fromHist = map[string]bool{}
+	s.agentAliases = map[string]bool{}
+	s.itemOrigins = map[string]hubapi.ItemsOrigin{}
 	s.hist = nil
 	s.folds = map[string]*ItemsView{}
 	s.cards = map[string][]hubapi.Interaction{}
@@ -1180,6 +1185,9 @@ func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, e
 			s.recordSent(chat, day, r)
 		}
 		return r, err
+	}
+	if kind == KindAgents && s.agentAlias(ctx, id) {
+		return wire.KBDayResult{}, kbsrc.ErrNotFound
 	}
 	s.mu.Lock()
 	r, ok := s.days[chat+"@"+day]
