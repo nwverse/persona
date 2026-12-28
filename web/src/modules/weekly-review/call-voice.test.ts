@@ -11,7 +11,7 @@ const dictation = vi.hoisted(() => ({
   }>,
 }));
 const apiMock = vi.hoisted(() => ({
-  api: vi.fn(async (_path: string, _init?: { dedupe?: boolean; signal?: AbortSignal }) => ({ to_seq: 10, items: [] as unknown[] })),
+  api: vi.fn(async (_path: string, _init?: { dedupe?: boolean; signal?: AbortSignal }): Promise<unknown> => ({ to_seq: 10, items: [] as unknown[] })),
   queueToSession: vi.fn(() => ({ sent: Promise.resolve(true) })),
 }));
 
