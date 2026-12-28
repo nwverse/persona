@@ -466,12 +466,6 @@ export function toolDurationMs(s: ToolStep): number | null {
   return start !== null && end !== null && end >= start ? end - start : null;
 }
 
-/** Only reliable spans of at least 30 seconds warrant an action-row duration; unfinished calls do not guess. */
-export function toolDurationLabel(s: ToolStep): string | null {
-  const ms = toolDurationMs(s);
-  return ms !== null && ms >= 30_000 ? workDuration(ms) : null;
-}
-
 /** A finished group's title: "Worked for 1m 5s" ("Work details" without its times), and what it read when that is all
  *  it did directly (an outer timeline's tools are in its inner groups, so it says only how long). */
 export function groupTitle(g: WorkGroupNode): string {

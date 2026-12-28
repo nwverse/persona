@@ -45,15 +45,6 @@ export function completedInternalCardReview(line: ChatLine): InternalCardReview 
   return parseInternalCardReview(seg.user);
 }
 
-/** Distinct card sources in first-seen order, for the aggregate bar's source summary. */
-export function distinctReviewSources(reviews: readonly InternalCardReview[]): string[] {
-  const sources: string[] = [];
-  for (const review of reviews) {
-    if (review.source && !sources.includes(review.source)) sources.push(review.source);
-  }
-  return sources;
-}
-
 function isErrorLine(line: ChatLine): boolean {
   if (line.kind === "apiError") return true;
   // A notice-form API error that foldAPIErrors did not convert yet.

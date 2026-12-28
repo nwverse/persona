@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { collectBlockedReviewIds, completedInternalCardReview, distinctReviewSources, isInternalCardReviewLine, parseInternalCardReview } from "./internal-card-review";
+import { collectBlockedReviewIds, completedInternalCardReview, isInternalCardReviewLine, parseInternalCardReview } from "./internal-card-review";
+import { distinctReviewSources } from "../views/chat/BackgroundFoldGroup";
 import type { ChatLine } from "./turns";
 
 describe("parseInternalCardReview", () => {
