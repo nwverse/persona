@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -188,7 +189,7 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}
 	canonicalArgs := d.CanonicalArgs()
-	if err := verifyMediaRelay(h.userLang(), canonicalArgs); err != nil {
+	if err := sandboxmedia.VerifyLocalized(h.userLang(), canonicalArgs); err != nil {
 		return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 	}
 	sentPayloadHash := connector.PayloadHash(meta.ConnectorID, d.ToolName(), canonicalArgs)
@@ -262,7 +263,7 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		return "", applyErr
 	}
 	if !res.IsError {
-		cleanupMediaRelay(canonicalArgs)
+		sandboxmedia.Cleanup(canonicalArgs)
 	}
 	if picked {
 		h.grantAutoAllow(applyCtx, meta.ConnectorID, d.ToolName(), d.CanonicalArgs(), d.InteractionID(), cmp.Or(meta.CardSummary, meta.ThroughSummary), pick)

@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -140,9 +141,12 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	// A sandboxed extension cannot see host paths (/tmp is its own tmpfs, home is
 	// not mounted): validate and relay each declared file into its data dir,
 	// which the sandbox binds at the same path, before describe and the card.
-	args, relayErr := h.mediaRelayArgs(ctx, name, args)
-	if relayErr != nil {
-		return proto.TextResult(relayErr.Error(), true)
+	if h.extensions != nil && h.extensions.reg != nil {
+		var relayErr error
+		args, relayErr = sandboxmedia.PrepareCall(ctx, h.userLang(), name, args, h.connectors, fromExtension, h.extensions.reg, h.extensions.sandboxActive)
+		if relayErr != nil {
+			return proto.TextResult(relayErr.Error(), true)
+		}
 	}
 	// A standing send rule never releases files. Ask about this send first,
 	// then confirm the exact files and recipients in the mail connector.
@@ -179,8 +183,8 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	}
 	// A standing allow can execute the write inside PrepareCall, so verify the
 	// host files before that; a changed file never reaches the extension.
-	if err := verifyMediaRelay(h.userLang(), args); err != nil {
-		cleanupMediaRelay(args)
+	if err := sandboxmedia.VerifyLocalized(h.userLang(), args); err != nil {
+		sandboxmedia.Cleanup(args)
 		return proto.TextResult(err.Error(), true)
 	}
 	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
@@ -189,7 +193,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	}
 	if immediate != nil {
 		if !immediate.IsError {
-			cleanupMediaRelay(args)
+			sandboxmedia.Cleanup(args)
 		}
 		return *immediate
 	}
@@ -247,7 +251,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Durable:    durable,
 		Discard: func(_ context.Context, _ string) {
 			prep.Discard()
-			cleanupMediaRelay(args)
+			sandboxmedia.Cleanup(args)
 		},
 		Apply: func(applyCtx context.Context, r proto.Resolution) (string, error) {
 			if err := applyCtx.Err(); err != nil {
@@ -274,7 +278,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				applyCtx = connector.ConfirmEach(applyCtx)
 			}
 			applyInput := prep.Input()
-			if err := verifyMediaRelay(h.userLang(), applyInput); err != nil {
+			if err := sandboxmedia.VerifyLocalized(h.userLang(), applyInput); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
 			sentPayloadHash := connector.PayloadHash(prep.ConnectorID(), name, applyInput)
@@ -329,7 +333,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			appliedOK = true
 			applyMu.Unlock()
 			if !res.IsError {
-				cleanupMediaRelay(applyInput)
+				sandboxmedia.Cleanup(applyInput)
 			}
 			text, _ := toolText(res)
 			return text, nil
