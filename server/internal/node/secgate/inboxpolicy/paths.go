@@ -327,7 +327,8 @@ func isParentDirPiece(piece string) bool {
 // segmentCanMatchParentDir reports whether a single "/"-separated glob segment (possibly
 // containing nested brace expansions) can expand to a 2-character parent-directory match
 // ("..", ".?", "?.", or "??"). It tracks reachable lengths {0, 1, 2} of pure [.?] strings
-// in a 3-bit mask so nested braces evaluate in linear time without combinatorial blowup.
+// in a 3-bit mask; '*' can consume zero or more dots. Nested braces evaluate in linear
+// time without combinatorial blowup.
 func segmentCanMatchParentDir(seg string) bool {
 	if seg == "" || !strings.ContainsAny(seg, ".?") {
 		return false
@@ -379,7 +380,9 @@ func evalBraceDotMask(s string, pos *int, mask uint8, depth int, inBrace bool) (
 			continue
 		}
 		*pos++
-		if ch == '.' || ch == '?' {
+		if ch == '*' {
+			cur = (cur | cur<<1 | cur<<2) & 0b111
+		} else if ch == '.' || ch == '?' {
 			cur = (cur << 1) & 0b111
 		} else {
 			cur = 0
