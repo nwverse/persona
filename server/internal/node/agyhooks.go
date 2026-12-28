@@ -110,7 +110,7 @@ func agyAgentMCPWanted(bin, dir, home string) (json.RawMessage, error) {
 }
 
 // hooksOrchDeps binds Node state and root helpers the hook orchestration reads.
-// The ownership readers are called while n.mu is held, through Lock/Unlock.
+// The marks of the tabs are read while n.mu is held, through Lock/Unlock.
 func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 	d := agy.HooksOrchDeps{
 		AgyAgent:   agyAgent,
@@ -151,9 +151,8 @@ func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 	d.Unlock = n.mu.Unlock
 	d.AgentTerms = func(pane string) string { return n.agentTerms[pane] }
 	d.TabMarkID = func(pane string) string { return n.herdrTabMarks[pane].id }
-	d.HostAgents = n.hostBook.AllAgents
+	d.Panes = n.panes.View
 	d.PersonaTabLocked = n.personaTabLocked
-	d.LayoutPanes = n.hostBook.AllLayoutPanes
 	d.PaneLive = func(ctx context.Context, pane string) (*host.Agent, bool) {
 		if n.hosts == nil {
 			return nil, false
@@ -177,11 +176,7 @@ func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 		return runtimeextras.ProbeOwnedAgyPane(ctx, 0, liveCheck)
 	}
 
-	d.Cleared = func(pane string) map[string]bool {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		return n.panes.AgyClearedSet(pane)
-	}
+	d.Cleared = func(pane string) map[string]bool { return n.panes.View().AgyClearedSet(pane) }
 	d.SubagentOfCleared = func(conversation string, unchecked map[string]bool) bool {
 		return n.agyBindEnv(n.agyRootKnownFor).IsSubagentOfCleared(conversation, unchecked)
 	}
@@ -247,9 +242,8 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 	if agy.HooksOrchCleared(deps, req.Pane, identity.Conversation, "", checked) {
 		return map[string]any{"ok": true}
 	}
-	n.mu.Lock()
-	prevAtProbe, boundAtProbe := n.panes.AgyReport(req.Pane).Conversation(), n.panes.AgyBound(req.Pane).Conversation()
-	n.mu.Unlock()
+	v := n.panes.View()
+	prevAtProbe, boundAtProbe := v.AgyReport(req.Pane).Conversation(), v.AgyBound(req.Pane).Conversation()
 	probe := n.agyBindEnv(n.agyRootKnownFor).InspectHookSubagent(identity.Conversation, boundAtProbe, prevAtProbe)
 	report := panes.NewAgyReport(identity.Conversation, identity.TranscriptPath, identity.Event, time.Now()).
 		WithTurn(rep.PromptDigest, rep.InvocationSteps, rep.Settled).
@@ -258,8 +252,7 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 		if agy.HooksOrchCleared(deps, req.Pane, identity.Conversation, probe.Parent(), checked) {
 			break
 		}
-		n.mu.Lock()
-		seen := n.panes.AgyReport(req.Pane).Conversation()
+		seen := n.panes.View().AgyReport(req.Pane).Conversation()
 		judged := panes.NewAgyJudged(seen, checked)
 		switch act, parent := panebind.DecideSubagentHook(probe, identity.Conversation, seen, prevAtProbe); act {
 		case panebind.HookDrop:
@@ -270,7 +263,6 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 		default:
 			poke, done = n.panes.NoteAgyReport(req.Pane, judged, report)
 		}
-		n.mu.Unlock()
 		if poke {
 			if sig, ok := n.watcherSignal(host.ParsePane(req.Pane).Kind); ok {
 				sig.Poke(false)

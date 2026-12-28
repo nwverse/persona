@@ -46,14 +46,12 @@ func (n *Node) agyIsSubagentOfCleared(candidate string, cleared map[string]bool)
 }
 
 // agyReported is the conversation the pane's agy row has been reported in, by herdr's integration or by Persona's own hook
-// (agyhooks.go), "" when the two differ. The caller does not hold n.mu.
+// (agyhooks.go), "" when the two differ.
 func (n *Node) agyReported(a host.Agent) string {
 	if a.Agent != agyAgent {
 		return ""
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.panes.AgyReported(a).Agreed()
+	return n.panes.View().AgyReported(panebind.PaneRow(a)).Agreed()
 }
 
 func agySubagentSteps(steps []agyStep) []agysubagent.Step {
@@ -101,14 +99,12 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 			if id != otherSession(host.Agent{Agent: agyAgent, PaneID: pane}) {
 				id = "" // another row than the pane's own does not speak for it
 			}
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			return n.panes.LookAgy(&n.hostBook, id, pane)
+			return n.panes.LookAgy(id, pane)
 		},
 		Settle: func(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled {
-			n.mu.Lock()
+			n.mu.Lock() // a clear ends the binding and the alias under it too: neither comes back alone
 			defer n.mu.Unlock()
-			settled := n.panes.SettleAgy(&n.hostBook, id, pane, look, next)
+			settled := n.panes.SettleAgy(id, pane, look, next)
 			if settled == panes.AgyTaken && next.Conversation() != "" {
 				if n.agyShown == nil {
 					n.agyShown = make(map[string]agyShown)

@@ -133,7 +133,7 @@ func agyPresenceSession(pid int) *host.AgentSession {
 	ctx, cancel := context.WithTimeout(context.Background(), panebind.ProbeTimeout)
 	defer cancel()
 	if id := agyPresenceOf(ctx, pid); id != "" {
-		return &host.AgentSession{Source: panes.AgyPresenceSource, Agent: agyAgent, Kind: "id", Value: id}
+		return &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: id}
 	}
 	return nil
 }
@@ -159,7 +159,7 @@ func agyPresenceForPane(ctx context.Context, h host.Host, pane string) *host.Age
 	if found == "" {
 		return nil
 	}
-	return &host.AgentSession{Source: panes.AgyPresenceSource, Agent: agyAgent, Kind: "id", Value: found}
+	return &host.AgentSession{Source: panebind.PresenceSource, Agent: agyAgent, Kind: "id", Value: found}
 }
 
 // agyPresenceHostSupported reports the engines whose agy panes enrichAgyPresence names from the presence lock: their
@@ -184,22 +184,18 @@ func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host
 		if a.Agent != agyAgent || a.PaneID == "" {
 			continue
 		}
-		if raw := panes.AgyConversation(a); raw != "" {
+		if raw := panebind.ReportedConversation(a); raw != "" {
 			if rawByPane == nil {
 				rawByPane = map[string]string{}
 			}
 			rawByPane[a.PaneID] = raw
 		}
-		n.mu.Lock()
-		hasReport := n.panes.AgyReported(a) != (panes.AgyPair{})
-		n.mu.Unlock()
+		hasReport := n.panes.View().AgyReported(panebind.PaneRow(a)) != (panes.AgyPair{})
 		if hasReport {
 			continue
 		}
 		if sess := agyPresenceForPane(ctx, h, a.PaneID); sess != nil {
-			n.mu.Lock()
-			cleared := n.panes.AgyCleared(a.PaneID, sess.Value)
-			n.mu.Unlock()
+			cleared := n.panes.View().AgyCleared(a.PaneID, sess.Value)
 			if !cleared {
 				agents[i].AgentSession = sess
 			}
@@ -413,13 +409,11 @@ type agyLivePane struct {
 // agyLivePanes are the live panes running agy, by the conversation each has open.
 func (n *Node) agyLivePanes() map[string]agyLivePane {
 	live := map[string]host.Agent{}
-	n.mu.Lock()
-	for candidate, ag := range n.panes.Agents() {
+	for candidate, ag := range n.panes.View().Agents() {
 		if ag.Agent == agyAgent && ag.AgentStatus != proto.StatusOffline && ag.AgentStatus != proto.StatusInterrupted {
 			live[candidate] = ag
 		}
 	}
-	n.mu.Unlock()
 	out := map[string]agyLivePane{}
 	for candidate, ag := range live { // agyConversation takes n.mu itself and may read the transcript
 		if conversation := n.agyConversation(candidate, ag.PaneID); conversation != "" {

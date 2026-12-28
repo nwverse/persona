@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"iter"
 	"maps"
 	"os"
 	"os/exec"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 )
 
 // Persona's report-only hooks and scoped Agent MCP server orchestration for
@@ -44,9 +44,8 @@ type hooksOrchDeps struct {
 	Unlock           func()
 	AgentTerms       func(pane string) string
 	TabMarkID        func(pane string) string
-	HostAgents       func() iter.Seq2[string, []host.Agent]
-	PersonaTabLocked func(p host.Agent) string
-	LayoutPanes      func() iter.Seq[host.Agent]
+	Panes            func() panes.View
+	PersonaTabLocked func(v panes.View, p host.Agent) string
 	PaneLive         func(ctx context.Context, pane string) (*host.Agent, bool)
 	LiveProbe        func(ctx context.Context, liveCheck func(context.Context) bool) bool
 	Probe            func(ctx context.Context, pane string) bool
@@ -161,26 +160,12 @@ func HooksOrchOwnedPane(d HooksOrchDeps, ctx context.Context, pane string) bool 
 		}
 	}
 	d.Lock()
+	v := d.Panes() // under the lock: a switch of the hosts before it leaves no mark to go by
 	if d.AgentTerms(pane) != "" || d.TabMarkID(pane) != "" {
 		d.Unlock()
 		return true
 	}
-	for _, list := range d.HostAgents() {
-		for _, p := range list {
-			if p.PaneID != pane {
-				continue
-			}
-			if p.Agent != "" && p.Agent != d.AgyAgent {
-				d.Unlock()
-				return false
-			}
-			if !p.RestoreFailed && d.PersonaTabLocked(p) != "" {
-				d.Unlock()
-				return true
-			}
-		}
-	}
-	for p := range d.LayoutPanes() {
+	for p := range v.HostAgents() {
 		if p.PaneID != pane {
 			continue
 		}
@@ -188,7 +173,20 @@ func HooksOrchOwnedPane(d HooksOrchDeps, ctx context.Context, pane string) bool 
 			d.Unlock()
 			return false
 		}
-		if !p.RestoreFailed && d.PersonaTabLocked(p) != "" {
+		if !p.RestoreFailed && d.PersonaTabLocked(v, p) != "" {
+			d.Unlock()
+			return true
+		}
+	}
+	for p := range v.AllLayoutPanes() {
+		if p.PaneID != pane {
+			continue
+		}
+		if p.Agent != "" && p.Agent != d.AgyAgent {
+			d.Unlock()
+			return false
+		}
+		if !p.RestoreFailed && d.PersonaTabLocked(v, p) != "" {
 			d.Unlock()
 			return true
 		}

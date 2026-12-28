@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -471,28 +471,25 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 // conversation without cross-pane alias suppression, so twin terminal panes running one conversation still veto
 // confirmed_missing.
 func (n *Node) agyHasRawPaneAttribution(conversation string) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, a := range n.panes.Agents() {
+	v := n.panes.View()
+	for _, a := range v.Agents() {
 		if a.PaneID == "" {
 			continue
 		}
-		if n.panes.AgyReported(a).Names(conversation) {
+		if v.AgyReported(panebind.PaneRow(a)).Names(conversation) {
 			return true
 		}
-		if b := n.panes.AgyBound(a.PaneID); b.Verified() && b.Conversation() == conversation && !n.panes.AgyCleared(a.PaneID, conversation) {
+		if b := v.AgyBound(a.PaneID); b.Verified() && b.Conversation() == conversation && !v.AgyCleared(a.PaneID, conversation) {
 			return true
 		}
 	}
-	for _, agents := range n.hostBook.AllAgents() {
-		for _, a := range agents {
-			if a.PaneID != "" && n.panes.AgyReported(a).Herdr() == conversation {
-				return true
-			}
+	for a := range v.HostAgents() {
+		if a.PaneID != "" && v.AgyReported(panebind.PaneRow(a)).Herdr() == conversation {
+			return true
 		}
 	}
-	for pane, rep := range n.panes.AgyReports() {
-		if n.panes.AgyReported(host.Agent{PaneID: pane}).Hook() == conversation && time.Since(rep.At()) <= panes.AgyReportGrace {
+	for pane, rep := range v.AgyReports() {
+		if v.AgyReported(panes.NewAgyRow(pane, "")).Hook() == conversation && time.Since(rep.At()) <= panes.AgyReportGrace {
 			return true
 		}
 	}

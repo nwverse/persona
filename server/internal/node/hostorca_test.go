@@ -448,7 +448,7 @@ func TestOrcaSendsToForegroundAgy(t *testing.T) {
 		t.Fatalf("hook report refused: %v", r)
 	}
 	n.mu.Lock() // older than panes.AgyReportGrace: only a pane listed as running agy keeps it
-	seedAgyReportLocked(n, paneID, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now().Add(-time.Minute)))
+	seedAgyReport(n, paneID, panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now().Add(-time.Minute)))
 	n.mu.Unlock()
 
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})
@@ -1098,10 +1098,10 @@ func TestOrcaHookPaneBinding(t *testing.T) {
 	receipt := func() bool { st, _ := n.state.get(sidA); return st.OrcaTerminal != nil }
 	n.state.put(sidA, sessionState{Pane: pane, OrcaTerminal: &orcaTerminalOwner{}})
 	token := bindReadonlyReport(t, n, pane, sidA)
-	if hook(sidA); !receipt() || !n.readonlyRegistry().Has(token) {
+	if hook(sidA); !receipt() || !n.readonlyReports.Make().Has(token) {
 		t.Error("a repeated hook ended the pane's grant or its terminal receipt")
 	}
-	if hook(sidB); receipt() || n.readonlyRegistry().Has(token) {
+	if hook(sidB); receipt() || n.readonlyReports.Make().Has(token) {
 		t.Error("another session's hook left the pane's old grant or terminal receipt")
 	}
 }

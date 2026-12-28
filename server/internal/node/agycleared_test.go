@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,15 +21,15 @@ import (
 // contention, raw attribution, presence enrichment, and subagent resolution must all
 // honor the cleared set of pane so the old conversation cannot kill or block the fresh pane.
 
-// bindAgyReportedLocked has pane, listed by herdr with nothing of its own to say, bound to the conversation its hook reported.
-func bindAgyReportedLocked(t *testing.T, n *Node, pane string) {
+// bindAgyReported has pane, listed by herdr with nothing of its own to say, bound to the conversation its hook reported.
+func bindAgyReported(t *testing.T, n *Node, pane string) {
 	t.Helper()
 	row := host.Agent{Agent: agyAgent, PaneID: pane}
 	id := otherSession(row)
-	seedLiveAgentLocked(n, id, row)
-	n.hostBook.AcceptAnswer(host.Herdr, 0, []host.Agent{row}, nil)
-	look, _, ok := n.panes.LookAgy(&n.hostBook, id, pane)
-	if !ok || n.panes.SettleAgy(&n.hostBook, id, pane, look, panes.NewAgyBinding(look.Pair().Hook(), true, look.Pair())) != panes.AgyTaken {
+	seedLiveAgent(n, id, row)
+	seedHostAnswer(n, host.Herdr, 0, []host.Agent{row}, nil)
+	look, _, ok := n.panes.LookAgy(id, pane)
+	if !ok || n.panes.SettleAgy(id, pane, look, panes.NewAgyBinding(look.Pair().Hook(), true, look.Pair())) != panes.AgyTaken {
 		t.Fatalf("pane %s did not take its reported conversation", pane)
 	}
 }
@@ -40,10 +42,8 @@ func TestAgyClearedDoesNotAttributeCompanionStop(t *testing.T) {
 	listSessions(t, n)
 	f.reset()
 
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
 	if code, _ := refusalOf(t, err); code != codeNotFound {
@@ -57,10 +57,8 @@ func TestAgyClearedDoesNotAttributeCompanionStop(t *testing.T) {
 func TestAgyClearedFreshHookDoesNotVetoCompanionStopNotFound(t *testing.T) {
 	withAgyPresenceHooks(t, func(string) agyLockState { return agyLockMissing }, nil)
 	n, _, _ := herdrNode(t)
-	n.mu.Lock()
-	seedAgyClearedLocked(n, "w1:p9", agyTestID)
-	seedAgyReportLocked(n, "w1:p9", panes.NewAgyReport(agyTestID, "", "", time.Now()))
-	n.mu.Unlock()
+	seedAgyCleared(n, "w1:p9", agyTestID)
+	seedAgyReport(n, "w1:p9", panes.NewAgyReport(agyTestID, "", "", time.Now()))
 
 	_, err := request(t, n, "session.stop", map[string]any{"session_id": agyCompanionStopID})
 	if code, _ := refusalOf(t, err); code != codeNotFound {
@@ -78,10 +76,8 @@ func TestAgyClearedDoesNotContestOtherPane(t *testing.T) {
 	listSessions(t, n)
 
 	// Pane 1 was cleared away from agyTestID; pane 2 legitimately opened agyTestID.
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
 
 	secondRow := otherSession(host.Agent{Agent: agyAgent, PaneID: secondPane})
 	if got := n.agyConversation(secondRow, secondPane); got != agyTestID {
@@ -97,10 +93,8 @@ func TestAgyClearedDoesNotVetoRawPaneAttribution(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyTestAgent(agyTestPane, home, agyTestID)}, nil))
 	listSessions(t, n)
 
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
 
 	if n.agyHasRawPaneAttribution(agyTestID) {
 		t.Fatal("agyHasRawPaneAttribution returned true for cleared conversation on pane")
@@ -118,10 +112,8 @@ func TestAgyClearedSubagentHookDoesNotRebindOrStop(t *testing.T) {
 	listSessions(t, n)
 	f.reset()
 
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(subID, "", "", time.Now()))
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedAgyReport(n, agyTestPane, panes.NewAgyReport(subID, "", "", time.Now()))
 
 	if got := n.agyConversation(agyTestRow, agyTestPane); got != "" {
 		t.Fatalf("late subagent of cleared parent rebound pane to %q, want empty", got)
@@ -154,10 +146,8 @@ func TestAgyClearedAllowsPresenceEnrichmentForFreshSession(t *testing.T) {
 	}
 
 	n, _, home := herdrNode(t)
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
 
 	agents := []host.Agent{{
 		Agent:       agyAgent,
@@ -172,7 +162,7 @@ func TestAgyClearedAllowsPresenceEnrichmentForFreshSession(t *testing.T) {
 		},
 	}}
 	n.enrichAgyPresence(context.Background(), stubAgyPresenceHost{pids: []int{4242}}, agents)
-	if got := panes.AgyConversation(agents[0]); got != freshID {
+	if got := panebind.ReportedConversation(agents[0]); got != freshID {
 		t.Fatalf("enrichAgyPresence kept stale cleared conversation %q, want fresh %q", got, freshID)
 	}
 }
@@ -183,9 +173,7 @@ func TestAgyClearedLifecycleCleanup(t *testing.T) {
 	agyTestFile(t, n.agyDataRoot(), freshID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"fresh"}`+"\n")
 
 	// Start with a cleared mark, then move the pane to a verified new conversation.
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
 
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyTestAgent(agyTestPane, home, freshID)}, nil))
 	listSessions(t, n)
@@ -195,24 +183,18 @@ func TestAgyClearedLifecycleCleanup(t *testing.T) {
 	}
 	// Refresh once more after binding; cleared mark for the old conversation should be evicted.
 	listSessions(t, n)
-	n.mu.Lock()
-	stillCleared := len(n.panes.AgyClearedSet(agyTestPane)) > 0
-	n.mu.Unlock()
+	stillCleared := len(n.panes.View().AgyClearedSet(agyTestPane)) > 0
 	if stillCleared {
 		t.Fatal("the cleared conversation was not evicted after pane bound a verified new conversation")
 	}
 
 	// Switching to a non-agy agent in the same pane also evicts the cleared conversation.
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		agentOf("claude", sidA, proto.StatusIdle, agyTestPane, "w1:t1", "w1", home, ""),
 	}, nil))
 	listSessions(t, n)
-	n.mu.Lock()
-	stillCleared = len(n.panes.AgyClearedSet(agyTestPane)) > 0
-	n.mu.Unlock()
+	stillCleared = len(n.panes.View().AgyClearedSet(agyTestPane)) > 0
 	if stillCleared {
 		t.Fatal("the cleared conversation was not evicted when pane switched to another agent")
 	}
@@ -231,18 +213,14 @@ func TestAgyClearedPreEnrichmentStaleHerdrSurvivesMultipleRefreshes(t *testing.T
 	// Classic herdr keeps reporting the stale pre-clear conversation across refreshes.
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyTestAgent(agyTestPane, home, agyTestID)}, nil))
 
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
 
 	for round := range 3 {
 		listSessions(t, n)
 		if got := n.agyConversation(agyTestRow, agyTestPane); got != freshID {
 			t.Fatalf("round %d: agyConversation = %q, want %q", round, got, freshID)
 		}
-		n.mu.Lock()
-		stillCleared := n.panes.AgyCleared(agyTestPane, agyTestID)
-		n.mu.Unlock()
+		stillCleared := n.panes.View().AgyCleared(agyTestPane, agyTestID)
 		if !stillCleared {
 			t.Fatalf("round %d: the cleared conversation evicted while classic herdr still reported stale %q", round, agyTestID)
 		}
@@ -262,9 +240,7 @@ func TestAgyClearedPreEnrichmentStaleHerdrSurvivesMultipleRefreshes(t *testing.T
 		t.Fatalf("after herdr caught up: agyConversation = %q, want %q", got, freshID)
 	}
 	listSessions(t, n)
-	n.mu.Lock()
-	stillCleared := len(n.panes.AgyClearedSet(agyTestPane)) > 0
-	n.mu.Unlock()
+	stillCleared := len(n.panes.View().AgyClearedSet(agyTestPane)) > 0
 	if stillCleared {
 		t.Fatal("the cleared conversation remained after herdr stopped reporting stale cleared conversation")
 	}
@@ -272,15 +248,11 @@ func TestAgyClearedPreEnrichmentStaleHerdrSurvivesMultipleRefreshes(t *testing.T
 
 func TestAgyClearedSurvivesRestartingAndPartialRefreshThenEvictsOnShellQuit(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
 
 	// Partial refresh for a different host must not evict herdr's cleared entry.
 	n.setAgentsAt(nil, 0, map[string]bool{host.Orca: true})
-	n.mu.Lock()
-	stillCleared := n.panes.AgyCleared(agyTestPane, agyTestID)
-	n.mu.Unlock()
+	stillCleared := n.panes.View().AgyCleared(agyTestPane, agyTestID)
 	if !stillCleared {
 		t.Fatal("partial refresh for orca evicted herdr pane's the cleared conversation")
 	}
@@ -291,9 +263,7 @@ func TestAgyClearedSurvivesRestartingAndPartialRefreshThenEvictsOnShellQuit(t *t
 	}
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	listSessions(t, n)
-	n.mu.Lock()
-	stillCleared = n.panes.AgyCleared(agyTestPane, agyTestID)
-	n.mu.Unlock()
+	stillCleared = n.panes.View().AgyCleared(agyTestPane, agyTestID)
 	if !stillCleared {
 		t.Fatal("empty snapshot during restarting session.clear prematurely evicted the cleared conversation")
 	}
@@ -303,9 +273,7 @@ func TestAgyClearedSurvivesRestartingAndPartialRefreshThenEvictsOnShellQuit(t *t
 	// the cleared conversation is evicted so a manual `agy --conversation <old>` in the same pane works again.
 	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{map[string]any{"id": agyTestPane, "cwd": home}}))
 	listSessions(t, n)
-	n.mu.Lock()
-	stillCleared = len(n.panes.AgyClearedSet(agyTestPane)) > 0
-	n.mu.Unlock()
+	stillCleared = len(n.panes.View().AgyClearedSet(agyTestPane)) > 0
 	if stillCleared {
 		t.Fatal("the cleared conversation was not evicted after agy quit back to shell")
 	}
@@ -318,10 +286,8 @@ func TestAgyClearedLateHookAndSubagentHookDropped(t *testing.T) {
 	agyTestFile(t, n.agyDataRoot(), agyTestID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"old"}`+"\n")
 	agyTestFile(t, n.agyDataRoot(), subID, `{"step_index":0,"type":"SYSTEM_MESSAGE","content":"sender=`+agyTestID+`"}`+"\n")
 
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(freshID, "", "", time.Now()))
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedAgyReport(n, agyTestPane, panes.NewAgyReport(freshID, "", "", time.Now()))
 
 	// Late hook for the cleared conversation must be dropped without clobbering freshID.
 	res := n.agyHookKind(sockRequest{
@@ -341,9 +307,7 @@ func TestAgyClearedLateHookAndSubagentHookDropped(t *testing.T) {
 	if res["ok"] != true {
 		t.Fatalf("late subagent hook res = %v, want ok=true", res)
 	}
-	n.mu.Lock()
-	got := n.panes.AgyReport(agyTestPane).Conversation()
-	n.mu.Unlock()
+	got := n.panes.View().AgyReport(agyTestPane).Conversation()
 	if got != freshID {
 		t.Fatalf("the report of %s = %q after late cleared/subagent hooks, want %q", agyTestPane, got, freshID)
 	}
@@ -355,11 +319,9 @@ func TestAgyClearedUnverifiedFreshEvictionDropHostKindsAndBackToBack(t *testing.
 	const freshUnverified = "99999999-aaaa-4bbb-8ccc-dddddddddddd"
 
 	// Back-to-back clears suppress both previous conversations simultaneously.
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	seedAgyClearedLocked(n, agyTestPane, conv2)
-	both := n.panes.AgyCleared(agyTestPane, agyTestID) && n.panes.AgyCleared(agyTestPane, conv2)
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedAgyCleared(n, agyTestPane, conv2)
+	both := n.panes.View().AgyCleared(agyTestPane, agyTestID) && n.panes.View().AgyCleared(agyTestPane, conv2)
 	if !both {
 		t.Fatal("back-to-back clears did not retain both cleared conversations")
 	}
@@ -371,23 +333,17 @@ func TestAgyClearedUnverifiedFreshEvictionDropHostKindsAndBackToBack(t *testing.
 		t.Fatalf("unverified fresh agyConversation = %q, want %q", got, freshUnverified)
 	}
 	listSessions(t, n)
-	n.mu.Lock()
-	stillCleared := len(n.panes.AgyClearedSet(agyTestPane)) > 0
-	n.mu.Unlock()
+	stillCleared := len(n.panes.View().AgyClearedSet(agyTestPane)) > 0
 	if stillCleared {
 		t.Fatal("the cleared conversation remained after binding unverified fresh conversation")
 	}
 
 	// Removing the host cleans up its cleared entries and pre-enrichment raw snapshots.
-	n.mu.Lock()
-	seedAgyClearedLocked(n, agyTestPane, agyTestID)
-	n.hostBook.AcceptAnswer(host.Herdr, 1, nil, map[string]string{agyTestPane: agyTestID})
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, agyTestID)
+	seedHostAnswer(n, host.Herdr, 1, nil, map[string]string{agyTestPane: agyTestID})
 	n.detachHostViews([]string{host.Herdr})
-	n.mu.Lock()
-	stillCleared = len(n.panes.AgyClearedSet(agyTestPane)) > 0
-	stillRaw := len(slices.Collect(n.hostBook.AgyRawForPane(agyTestPane))) > 0
-	n.mu.Unlock()
+	stillCleared = len(n.panes.View().AgyClearedSet(agyTestPane)) > 0
+	stillRaw := len(slices.Collect(n.panes.View().AgyRawForPane(agyTestPane))) > 0
 	if stillCleared || stillRaw {
 		t.Fatalf("removed host kept agyCleared=%v hostAgyRaw=%v", stillCleared, stillRaw)
 	}
@@ -397,16 +353,14 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 	t.Run("stale setAgentsAtGen row carrying oldConv does not evict agyCleared", func(t *testing.T) {
 		n, _, home := herdrNode(t)
 		const freshID = "aaaa1111-2222-4333-8444-555555555555"
-		n.mu.Lock()
-		seedAgyClearedLocked(n, agyTestPane, agyTestID)
-		seedAgyReportLocked(n, agyTestPane, panes.NewAgyReport(freshID, "", "", time.Now()))
-		bindAgyReportedLocked(t, n, agyTestPane)
+		seedAgyCleared(n, agyTestPane, agyTestID)
+		seedAgyReport(n, agyTestPane, panes.NewAgyReport(freshID, "", "", time.Now()))
+		bindAgyReported(t, n, agyTestPane)
 		// Newer refresh already updated hostAgents/hostAgyRaw to freshID, while an older merge carries oldConv.
-		n.hostBook.AcceptAnswer(host.Herdr, 1, []host.Agent{{
+		seedHostAnswer(n, host.Herdr, 1, []host.Agent{{
 			Agent: agyAgent, PaneID: agyTestPane, Cwd: home, AgentStatus: proto.StatusIdle,
 			AgentSession: &host.AgentSession{Source: "herdr:antigravity_cli", Agent: agyAgent, Kind: "id", Value: freshID},
 		}}, map[string]string{agyTestPane: freshID})
-		n.mu.Unlock()
 
 		staleAgents := []host.Agent{{
 			Agent: agyAgent, PaneID: agyTestPane, Cwd: home, AgentStatus: proto.StatusIdle,
@@ -414,9 +368,7 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 		}}
 		n.setAgentsAt(staleAgents, 0, map[string]bool{host.Herdr: true})
 
-		n.mu.Lock()
-		stillCleared := n.panes.AgyCleared(agyTestPane, agyTestID)
-		n.mu.Unlock()
+		stillCleared := n.panes.View().AgyCleared(agyTestPane, agyTestID)
 		if !stillCleared {
 			t.Fatal("stale setAgentsAtGen publishing oldConv prematurely evicted the cleared conversation")
 		}
@@ -428,9 +380,7 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 		// Do NOT write agyTestID's own transcript; only write the subagent's SYSTEM_MESSAGE referencing sender=agyTestID.
 		agyTestFile(t, n.agyDataRoot(), subMissingParent, `{"step_index":0,"type":"SYSTEM_MESSAGE","content":"sender=`+agyTestID+`"}`+"\n")
 
-		n.mu.Lock()
-		seedAgyClearedLocked(n, agyTestPane, agyTestID)
-		n.mu.Unlock()
+		seedAgyCleared(n, agyTestPane, agyTestID)
 
 		res := n.agyHookKind(sockRequest{
 			Kind:  "agy.hook",
@@ -440,9 +390,7 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 		if res["ok"] != true {
 			t.Fatalf("hook res = %v, want ok=true", res)
 		}
-		n.mu.Lock()
-		hookConv := n.panes.AgyReport(agyTestPane).Conversation()
-		n.mu.Unlock()
+		hookConv := n.panes.View().AgyReport(agyTestPane).Conversation()
 		if hookConv != "" {
 			t.Fatalf("hook recorded subagent %q of cleared parent with missing transcript", hookConv)
 		}
@@ -458,9 +406,7 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 
 	t.Run("rememberAgyPanes does not resurrect agyShown for cleared conversation", func(t *testing.T) {
 		n, _, _ := herdrNode(t)
-		n.mu.Lock()
-		seedAgyClearedLocked(n, agyTestPane, agyTestID)
-		n.mu.Unlock()
+		seedAgyCleared(n, agyTestPane, agyTestID)
 
 		n.rememberAgyPanes(map[string]string{agyTestRow: agyTestID}, time.Now())
 		n.mu.Lock()
@@ -484,12 +430,10 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 
 		// Simulate post-Clear-#1 state: conv1 is suppressed in the cleared set of clearPaneID,
 		// conv2 is active via Persona hook, while classic herdr still reports stale conv1.
-		n.mu.Lock()
-		seedAgyClearedLocked(n, clearPaneID, conv1)
-		seedAgyReportLocked(n, clearPaneID, panes.NewAgyReport(conv2, "", "", time.Now()))
-		bindAgyReportedLocked(t, n, clearPaneID)
-		n.hostBook.AcceptAnswer(host.Herdr, 1, nil, map[string]string{clearPaneID: conv1})
-		n.mu.Unlock()
+		seedAgyCleared(n, clearPaneID, conv1)
+		seedAgyReport(n, clearPaneID, panes.NewAgyReport(conv2, "", "", time.Now()))
+		bindAgyReported(t, n, clearPaneID)
+		seedHostAnswer(n, host.Herdr, 1, nil, map[string]string{clearPaneID: conv1})
 
 		f.reply("session.snapshot", snapshot(nil, nil, []any{agyAgentRow(proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, conv1)}, nil))
 		listSessions(t, n)
@@ -516,10 +460,8 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 		})
 		checkClearRollback(t, n, f, id)
 
-		n.mu.Lock()
-		conv1Cleared := n.panes.AgyCleared(clearPaneID, conv1)
-		conv2Cleared := n.panes.AgyCleared(clearPaneID, conv2)
-		n.mu.Unlock()
+		conv1Cleared := n.panes.View().AgyCleared(clearPaneID, conv1)
+		conv2Cleared := n.panes.View().AgyCleared(clearPaneID, conv2)
 		if !conv1Cleared || conv2Cleared {
 			t.Fatalf("after clear #2 rollback: conv1Cleared=%v conv2Cleared=%v, want true/false", conv1Cleared, conv2Cleared)
 		}
@@ -527,4 +469,39 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 			t.Fatalf("after clear #2 rollback agyConversation = %q, want %q", got, conv2)
 		}
 	})
+}
+
+// A clear that comes as a look at the pane is settled ends the conversation with the alias of its row: requests that name
+// the row do not reach the conversation left behind once the row is gone.
+func TestAgyClearEndsTheAliasOfALookUnderWay(t *testing.T) {
+	n := &Node{state: newState()}
+	a := host.Agent{Agent: agyAgent, PaneID: agyTestPane, AgentSession: &host.AgentSession{Source: "herdr:antigravity_cli", Agent: agyAgent, Kind: "id", Value: agyTestID}}
+	seedLiveAgent(n, agyTestRow, a)
+	seedHostAnswer(n, host.Herdr, 1, []host.Agent{a}, nil)
+	deps := n.paneFSMDeps()
+	look, _, ok := deps.Look(agyTestRow, agyTestPane)
+	if !ok {
+		t.Fatal("nothing to look at")
+	}
+	n.mu.Lock() // as restartClearedSession has it
+	done := crossing(func() { deps.Settle(agyTestRow, agyTestPane, look, panes.NewAgyBinding(agyTestID, true, look.Pair())) })
+	n.panes.ClearAgyPane(n.paneGrants(), agyTestPane, agyTestRow, agyTestID)
+	delete(n.agyShown, agyTestRow)
+	n.mu.Unlock()
+	<-done
+	deleteLiveAgent(n, agyTestRow)
+	if to := n.resolveSessionAlias("session.items", agyTestRow); to != agyTestRow || n.panes.View().AgyBound(agyTestPane) != (panes.AgyBinding{}) {
+		t.Fatalf("the cleared row reaches %s, bound to %q", to, n.panes.View().AgyBound(agyTestPane).Conversation())
+	}
+}
+
+// What a stop goes by is who runs where as it looks, not as its helpers were put together.
+func TestAgyCompanionStopLooksAtThePanesNow(t *testing.T) {
+	n := &Node{state: newState()}
+	deps := n.agyCompanionStopDeps()
+	seedLiveAgent(n, agyTestRow, host.Agent{Agent: agyAgent, PaneID: agyTestPane})
+	seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))
+	if attributed, _ := agy.CompanionAttributedPanes(deps, agyTestID); len(attributed) != 1 {
+		t.Fatalf("the conversation is in %v", attributed)
+	}
 }

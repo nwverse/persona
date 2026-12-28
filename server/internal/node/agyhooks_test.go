@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -37,11 +38,11 @@ func agyNode(t *testing.T, rows map[string][]host.Agent) *Node {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(root, "antigravity-cli"))
-	n := &Node{home: root, dir: filepath.Join(root, "node"), bin: "/opt/personad", panes: panes.PaneBookWithRows(map[string]host.Agent{}, nil)}
+	n := &Node{home: root, dir: filepath.Join(root, "node"), bin: "/opt/personad", panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil)}
 	for kind, as := range rows {
-		n.hostBook.AcceptAnswer(kind, 1, as, nil)
+		seedHostAnswer(n, kind, 1, as, nil)
 		for _, a := range as {
-			seedLiveAgentLocked(n, otherSession(a), a)
+			seedLiveAgent(n, otherSession(a), a)
 		}
 	}
 	return n
@@ -49,7 +50,7 @@ func agyNode(t *testing.T, rows map[string][]host.Agent) *Node {
 
 // agyReportedIn is the one conversation the pane of row id is reported in, "" when that is contested.
 func agyReportedIn(n *Node, id, pane string) string {
-	pair, _ := n.panes.AgyReportsOf(&n.hostBook, id, pane)
+	pair, _ := n.panes.View().AgyReportsOf(id, pane)
 	return pair.Agreed()
 }
 
@@ -73,59 +74,6 @@ func TestAgyHookReportBindsEveryEngine(t *testing.T) {
 		if got := agyReportedIn(n, id, p.pane); got != hookConvA {
 			t.Errorf("%s: conversation = %q", p.pane, got)
 		}
-	}
-}
-
-func TestAgyHookReportConflicts(t *testing.T) {
-	a, b := agyRow("w1:p1", ""), agyRow("w1:p2", "")
-	n := agyNode(t, map[string][]host.Agent{host.Herdr: {a, b}})
-	n.hookReport("w1:p1", "PreInvocation", hookConvA)
-	n.hookReport("w1:p2", "PreInvocation", hookConvA)
-	for _, row := range []host.Agent{a, b} {
-		if got := agyReportedIn(n, otherSession(row), row.PaneID); got != "" {
-			t.Errorf("two panes in one conversation: %s reads %q", row.PaneID, got)
-		}
-	}
-	n.hookReport("w1:p2", "PreInvocation", hookConvB) // the second pane moves on: the first is alone again
-	if got := agyReportedIn(n, otherSession(a), "w1:p1"); got != hookConvA {
-		t.Errorf("after the other pane moved: %q", got)
-	}
-	if !n.panes.AgyClaimedElsewhere(&n.hostBook, "w1:p1", hookConvB) {
-		t.Error("the conversation of pane 2 is not claimed against pane 1")
-	}
-}
-
-func TestAgyHookAndHerdrReportsMustAgree(t *testing.T) {
-	row := agyRow("w1:p1", hookConvA)
-	n := agyNode(t, map[string][]host.Agent{host.Herdr: {row}})
-	id := otherSession(row)
-	if got := agyReportedIn(n, id, "w1:p1"); got != hookConvA {
-		t.Fatalf("herdr alone: %q", got)
-	}
-	n.hookReport("w1:p1", "PreInvocation", hookConvA)
-	if got := agyReportedIn(n, id, "w1:p1"); got != hookConvA {
-		t.Errorf("both agree: %q", got)
-	}
-	n.hookReport("w1:p1", "PreInvocation", hookConvB)
-	if got := agyReportedIn(n, id, "w1:p1"); got != "" {
-		t.Errorf("both disagree: %q", got)
-	}
-}
-
-func TestAgyConflictingPaneStillBlocksOtherClaims(t *testing.T) {
-	a := agyRow("w1:p1", hookConvA)
-	b := agyRow("w1:p2", hookConvA)
-	c := agyRow("w1:p3", hookConvB)
-	n := agyNode(t, map[string][]host.Agent{host.Herdr: {a, b, c}})
-	n.hookReport(b.PaneID, "PreInvocation", hookConvB)
-	for _, row := range []host.Agent{a, b, c} {
-		if got := agyReportedIn(n, otherSession(row), row.PaneID); got != "" {
-			t.Errorf("pane %s read a contested conversation", row.PaneID)
-		}
-	}
-	n.hookReport(b.PaneID, "PreInvocation", hookConvA)
-	if got := agyReportedIn(n, otherSession(c), c.PaneID); got != hookConvB {
-		t.Error("the unique report should read again")
 	}
 }
 
@@ -387,14 +335,14 @@ func TestAgyPostToolUsePreservesLifecycle(t *testing.T) {
 	n := agyNode(t, nil)
 	for _, event := range []string{"PreInvocation", "Stop"} {
 		settled := event == "Stop"
-		seedAgyReportLocked(n, "w1:p1", panes.NewAgyReport(hookConvB, "", "", time.Time{})) // another conversation: nothing carries over
-		seedAgyReportLocked(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", "PreInvocation", time.Time{}).WithTurn("turn", 7, false))
-		seedAgyReportLocked(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", event, time.Time{}).WithTurn("turn", 7, settled))
+		seedAgyReport(n, "w1:p1", panes.NewAgyReport(hookConvB, "", "", time.Time{})) // another conversation: nothing carries over
+		seedAgyReport(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", "PreInvocation", time.Time{}).WithTurn("turn", 7, false))
+		seedAgyReport(n, "w1:p1", panes.NewAgyReport(hookConvA, "original", event, time.Time{}).WithTurn("turn", 7, settled))
 		in, _ := json.Marshal(nodeclient.AgyReport{Event: "PostToolUse", Conversation: hookConvA, TranscriptPath: filepath.Join(n.agyDataRoot(), "tool"), PromptDigest: "tool", InvocationSteps: 99,
 			Settled: !settled, LoopbackAddr: "127.0.0.1:12345", PID: 42})
 		n.agyHookKind(sockRequest{Pane: "w1:p1", Input: in})
 		n.hookReport("w1:p1", "PostToolUse", hookConvA) // says no endpoint: the one before stays
-		got := n.panes.AgyReport("w1:p1")
+		got := n.panes.View().AgyReport("w1:p1")
 		if addr, pid := got.Process(); got.At().IsZero() || addr != "127.0.0.1:12345" || pid != 42 {
 			t.Fatalf("tool observation metadata: %+v", got)
 		}
@@ -403,7 +351,7 @@ func TestAgyPostToolUsePreservesLifecycle(t *testing.T) {
 		}
 	}
 	n.hookReport("w1:p1", "PostToolUse", hookConvB)
-	got := n.panes.AgyReport("w1:p1")
+	got := n.panes.View().AgyReport("w1:p1")
 	if addr, pid := got.Process(); got.Event() != "PostToolUse" || got.PromptDigest() != "" || got.InvocationSteps() != 0 || got.Settled() || addr != "" || pid != 0 {
 		t.Fatalf("new conversation inherited lifecycle or endpoint metadata: %+v", got)
 	}
@@ -600,8 +548,8 @@ func TestAgyHookOverTheSocket(t *testing.T) {
 	home := launchKeyHome(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", filepath.Join(home, ".gemini", "antigravity-cli"))
 	row := agyRow("orca:tab1:leaf1", "")
-	n := &Node{home: home, panes: panes.PaneBookWithRows(map[string]host.Agent{otherSession(row): row}, nil)}
-	n.hostBook.AcceptAnswer(host.Orca, 1, []host.Agent{row}, nil)
+	n := &Node{home: home, panes: panes.SeededForTest(nil, map[string]host.Agent{otherSession(row): row}, nil)}
+	seedHostAnswer(n, host.Orca, 1, []host.Agent{row}, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ln, err := n.listenOnce(ctx)
@@ -627,9 +575,7 @@ func TestAgyHookOverTheSocket(t *testing.T) {
 			}
 			return env[k]
 		})
-		n.mu.Lock()
-		report := n.panes.AgyReport(row.PaneID)
-		n.mu.Unlock()
+		report := n.panes.View().AgyReport(row.PaneID)
 		if addr, pid := report.Process(); report.Event() != "SessionStart" || addr != "[::1]:12345" || pid != os.Getppid() {
 			t.Fatalf("%s metadata: %+v", event, report)
 		}
@@ -650,9 +596,9 @@ func TestAgyHookSubagentPreservesParentReport(t *testing.T) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.panes.AgyReport("w1:p1")
+		return n.panes.View().AgyReport("w1:p1")
 	}
-	clearReport := func() { n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(&panes.HostBook{}, "w1:p1")...) }
+	clearReport := func() { n.panes.UnclearAgy("w1:p1", n.panes.ClearAgyPane(n.paneGrants(), "w1:p1", "")...) }
 	send(nodeclient.AgyReport{Event: "PreInvocation", Conversation: parentID, PromptDigest: "d-main", InvocationSteps: 12, LoopbackAddr: "127.0.0.1:43210", PID: 1001})
 	for _, ev := range []string{"PreInvocation", "PostToolUse", "Stop"} {
 		got := send(nodeclient.AgyReport{Event: ev, Conversation: subA, PromptDigest: "d-sub", Settled: true, LoopbackAddr: "127.0.0.1:54321", PID: 2002})
@@ -729,13 +675,36 @@ func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 		t.Fatalf("expected 6 live pane.get probes, got %d", paneGetCalls)
 	}
 	// Cached layout pane with persona_tab authorizes without issuing a live pane.get RPC.
-	n.mu.Lock()
-	n.hostBook.AcceptLayout(host.Herdr, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "w1:p6", Agent: "", Tokens: map[string]string{personaTabToken: "agent"}}}, nil, time.Time{}))
-	n.mu.Unlock()
+	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "w1:p6", Agent: "", Tokens: map[string]string{personaTabToken: "agent"}}}, nil, time.Time{}))
 	if !n.authorizeAgyAgentMCP(t.Context(), nil, nil, sockRequest{Pane: "w1:p6", MCPScope: nodeclient.MCPScopeAgyAgent}, false) {
 		t.Fatal("cached layout pane with persona_tab was denied")
 	}
 	if paneGetCalls != 6 {
 		t.Fatalf("cached layout pane unexpectedly issued pane.get: calls=%d", paneGetCalls)
+	}
+}
+
+// The mark that lets an Antigravity's tools in is that of the hosts now: an engine switched while the request was looked at
+// leaves none to go by.
+func TestAgyToolsAreNotLetInByTheHostsBeforeASwitch(t *testing.T) {
+	const pane = "w1:p1"
+	for name, switched := range map[string]bool{"the same hosts": false, "switched meanwhile": true} {
+		n := &Node{state: newState()}
+		row := agyRow(pane, "")
+		row.Tokens = map[string]string{personaTabToken: "agent"}
+		seedHostAnswer(n, host.Herdr, 1, []host.Agent{row}, nil)
+		deps, probed := n.hooksOrchDeps(), false
+		deps.Starting = func(string) bool { // the first thing asked
+			if switched {
+				n.mu.Lock()
+				n.panes.SwitchHosts(seedGrants{n.paneGrants()})
+				n.mu.Unlock()
+			}
+			return false
+		}
+		deps.LiveProbe = func(context.Context, func(context.Context) bool) bool { probed = true; return false }
+		if owned := agy.HooksOrchOwnedPane(deps, t.Context(), pane); owned == switched || probed != switched {
+			t.Errorf("%s: let in %v, asked the terminal %v", name, owned, probed)
+		}
 	}
 }

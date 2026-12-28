@@ -29,7 +29,7 @@ func (n *Node) rememberAgyPanes(panes map[string]string, now time.Time) map[stri
 	defer n.mu.Unlock()
 	var earlier map[string][]string
 	n.agyShown, earlier = panebind.RememberPanes(n.agyShown, panes, now, panebind.DefaultShownLimit, func(id, conversation string) bool {
-		for pane := range n.panes.AgyClearedIn(conversation) {
+		for pane := range n.panes.View().AgyClearedIn(conversation) {
 			if otherSession(host.Agent{Agent: agyAgent, PaneID: pane}) == id {
 				return true
 			}

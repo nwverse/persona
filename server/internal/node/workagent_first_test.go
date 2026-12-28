@@ -366,9 +366,7 @@ func TestWorkAgentFirstRecognizesDialogOpen(t *testing.T) {
 		hc.setTerminals(hcTerminal("t13", "antigravity", "idle", 5151, "agy", hcCwd, "", "", ""))
 		hc.setScreen("t13", agyIdleScreen)
 		hc.handle("terminal.send", func(map[string]any) any {
-			n.mu.Lock()
-			seedAgyReportLocked(n, "herdr-core:t13", panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now()))
-			n.mu.Unlock()
+			seedAgyReport(n, "herdr-core:t13", panes.NewAgyReport(agyTestID, "", "PreInvocation", time.Now()))
 			return hcFail{"blocked"}
 		})
 		if why := n.confirmWorkFirst(context.Background(), "herdr-core:t13", agyAgent, agyFirstMessage); why != "" {

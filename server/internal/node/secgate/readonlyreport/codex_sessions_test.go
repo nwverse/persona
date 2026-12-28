@@ -143,7 +143,7 @@ func TestRapidSweepOfResolvedRows(t *testing.T) {
 		presence := BuildPresenceWithWaiting(func(pane string) string { return bindings[pane] }, after,
 			func(pane string) bool { return starting[pane] }, func(pane string) string { return waits[pane] }, true).
 			WithHostReadiness(func(pane string) bool { return answered[pane] })
-		reg.Prune(presence.WithCodexSessions(resolved))
+		reg.Prune(presence.WithCodexSessions(resolved), nil)
 
 		for token, g := range grants {
 			ref := presence
@@ -199,7 +199,7 @@ func TestSweepOfAnUnresolvedRow(t *testing.T) {
 				return ResolveCodexSession(id, a, func(public, reported string) bool { return public == publicID && reported == otherUUID },
 					func(_, reported string) string { return reported })
 			})
-			reg.Prune(readyPresence(map[string]string{testPane: publicID}, tc.rows).WithCodexSessions(resolved))
+			reg.Prune(readyPresence(map[string]string{testPane: publicID}, tc.rows).WithCodexSessions(resolved), nil)
 			if reg.Has(token) != tc.kept {
 				t.Fatalf("grant kept: %v, want %v", reg.Has(token), tc.kept)
 			}

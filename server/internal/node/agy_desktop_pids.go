@@ -68,9 +68,7 @@ func (n *Node) applyAgyTurnEvidence(s *proto.Session, conversation string, turn 
 	if conversation == "" || n.agyConversation(s.SessionID, s.PaneID) != conversation {
 		return
 	}
-	n.mu.Lock()
-	r := n.panes.AgyReport(s.PaneID)
-	n.mu.Unlock()
+	r := n.panes.View().AgyReport(s.PaneID)
 	agytranscript.ApplyTurnEvidence(s, conversation, turn, n.live.agyOff.Load(), agytranscript.TurnReport{
 		Conversation:    r.Conversation(),
 		Event:           r.Event(),

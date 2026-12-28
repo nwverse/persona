@@ -3,7 +3,6 @@ package node
 import (
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -126,23 +125,21 @@ func (n *Node) agyCompanionAttributedPanes(conversation string) (attributed map[
 	return panes, agyCompanionAttribution{ambiguous: attribution.Ambiguous, freshHook: attribution.FreshHook}
 }
 
-// agyCompanionStopDeps binds the node maps, lock and runtime helpers the
+// agyCompanionStopDeps binds the pane book and the runtime helpers the
 // attribution/stop engine reads. The node keeps every field and global; the
 // library only runs the decision sequence.
 func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 	return agy.CompanionStopDeps{
 		Now:         time.Now,
 		ReportGrace: panes.AgyReportGrace,
-		Lock:        n.mu.Lock,
-		Unlock:      n.mu.Unlock,
-		Rows: func(conv string) []agy.CompanionAgentRow {
-			rows := make([]agy.CompanionAgentRow, 0)
-			for id, a := range n.panes.Agents() {
+		Look: func(conv string) (rows []agy.CompanionAgentRow, reports []agy.CompanionHookReport) {
+			v := n.panes.View()
+			for id, a := range v.Agents() {
 				if a.PaneID == "" {
 					continue
 				}
-				bound, reported := "", n.panes.AgyReported(a)
-				if b := n.panes.AgyBound(a.PaneID); b.Verified() && !n.panes.AgyCleared(a.PaneID, b.Conversation()) {
+				bound, reported := "", v.AgyReported(panebind.PaneRow(a))
+				if b := v.AgyBound(a.PaneID); b.Verified() && !v.AgyCleared(a.PaneID, b.Conversation()) {
 					bound = b.Conversation()
 				}
 				rows = append(rows, agy.CompanionAgentRow{
@@ -152,35 +149,29 @@ func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 					Hook:          reported.Hook(),
 					Bound:         bound,
 					BoundVerified: bound != "",
-					Cleared:       n.panes.AgyCleared(a.PaneID, conv),
+					Cleared:       v.AgyCleared(a.PaneID, conv),
 				})
 			}
-			for _, agents := range n.hostBook.AllAgents() {
-				for _, a := range agents {
-					if a.PaneID == "" {
-						continue
-					}
-					reported := n.panes.AgyReported(a)
-					rows = append(rows, agy.CompanionAgentRow{
-						PaneID:  a.PaneID,
-						Herdr:   reported.Herdr(),
-						Hook:    reported.Hook(),
-						Cleared: n.panes.AgyCleared(a.PaneID, conv),
-					})
+			for a := range v.HostAgents() {
+				if a.PaneID == "" {
+					continue
 				}
+				reported := v.AgyReported(panebind.PaneRow(a))
+				rows = append(rows, agy.CompanionAgentRow{
+					PaneID:  a.PaneID,
+					Herdr:   reported.Herdr(),
+					Hook:    reported.Hook(),
+					Cleared: v.AgyCleared(a.PaneID, conv),
+				})
 			}
-			return rows
-		},
-		Reports: func() []agy.CompanionHookReport {
-			var reports []agy.CompanionHookReport
-			for pane, rep := range n.panes.AgyReports() {
+			for pane, rep := range v.AgyReports() {
 				reports = append(reports, agy.CompanionHookReport{
 					Pane:         pane,
-					Conversation: n.panes.AgyReported(host.Agent{PaneID: pane}).Hook(),
+					Conversation: v.AgyReported(panes.NewAgyRow(pane, "")).Hook(),
 					At:           rep.At(),
 				})
 			}
-			return reports
+			return rows, reports
 		},
 		RootFor: n.agyRootFor,
 		ProbeConversation: func(dir, id string) panebind.TranscriptKind {

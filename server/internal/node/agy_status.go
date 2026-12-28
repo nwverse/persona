@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 )
 
 // Tests in agyoutside_test.go replace this read; production queries conversation_summaries.db.
@@ -23,9 +24,8 @@ func (n *Node) agyStatus(id string, a host.Agent, now time.Time) string {
 // A sticky OSC 7501 blocked is healed only when all three independent sources agree.
 func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string {
 	since := n.noteBlockedAt(id, true, now)
-	n.mu.Lock()
-	report, conversation := n.panes.AgyReport(a.PaneID), n.panes.AgyReported(a).Agreed()
-	n.mu.Unlock()
+	v := n.panes.View()
+	report, conversation := v.AgyReport(a.PaneID), v.AgyReported(panebind.PaneRow(a)).Agreed()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	return agy.SelfHealBlocked(
@@ -39,9 +39,8 @@ func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string
 		},
 		n.dialogScreen,
 		func() bool {
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			return n.panes.AgyReport(a.PaneID) == report && n.panes.AgyReported(a).Agreed() == conversation
+			view := n.panes.View()
+			return view.AgyReport(a.PaneID) == report && view.AgyReported(panebind.PaneRow(a)).Agreed() == conversation
 		},
 	)
 }
