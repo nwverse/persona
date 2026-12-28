@@ -257,6 +257,9 @@ func isOSC8Prefix(before string) bool {
 	if idx < 0 {
 		return false
 	}
+	if len(before) <= idx+len("\x1b]8;") {
+		return false
+	}
 	params := before[idx+len("\x1b]8;") : len(before)-1]
 	return !strings.ContainsAny(params, "\x1b\x07;") && strings.IndexFunc(params, unicode.IsSpace) < 0
 }
