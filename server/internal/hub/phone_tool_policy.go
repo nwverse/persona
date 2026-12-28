@@ -1,8 +1,6 @@
 package hub
 
 import (
-	"context"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
@@ -10,7 +8,7 @@ import (
 
 // phoneToolAccess reads the default manager's live hello once for the tool module gates.
 func (h *Hub) phoneToolAccess() taskcaps.ModuleState {
-	manager, online, _ := h.defaultManagerFeaturesState(h.defaultOwner(context.Background()))
+	_, manager, online, _ := h.defaultManagerFeaturesState()
 	return taskcaps.NewModuleState(online, manager.Capabilities, h.managerModuleFeatures(manager))
 }
 

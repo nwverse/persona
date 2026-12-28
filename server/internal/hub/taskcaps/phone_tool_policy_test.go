@@ -8,13 +8,14 @@ import (
 )
 
 func TestPhoneToolPolicyDeclaresHealthFamily(t *testing.T) {
-	for _, name := range []string{"phone_health_summary", "phone_health_samples", "phone_health_write_sample", "phone_workouts_list", "phone_workout_detail", "phone_medications"} {
+	for _, name := range []string{"phone_health_summary", "phone_health_samples", "phone_health_write_sample", "phone_health_request_access", "phone_workouts_list", "phone_workouts_recent", "phone_workout_detail", "phone_medications"} {
 		policy, ok := PhoneToolPolicyFor(name)
 		if !ok {
 			t.Fatalf("no declaration for %q", name)
 		}
-		if policy.Module() != "health" || policy.SwitchCapability() != "phone_health" || !policy.SkipIPad() {
-			t.Fatalf("%s policy = %+v, want health gate and iPad skip", name, policy)
+		if policy.Module() != "health" || policy.SwitchCapability() != "phone_health" || !policy.SkipIPad() ||
+			policy.IPadOnlyHintTemplate() != "tools/phone_health_no_ios_device" {
+			t.Fatalf("%s policy = %+v, want health gate, iPad skip and iPad hint", name, policy)
 		}
 	}
 	for _, name := range []string{"phone_calendar_events", "phone_device_info", "phone_location_current"} {

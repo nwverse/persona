@@ -271,7 +271,7 @@ func (h *Hub) features() []string {
 		out = append(out, assistantwire.UIPlacementCapabilities(capabilities)...)
 	}
 	out = h.appendDefaultManagerFeatures(out)
-	defaultManager, defaultOnline, _ := h.defaultManagerFeaturesState(h.defaultOwner(context.Background()))
+	_, defaultManager, defaultOnline, _ := h.defaultManagerFeaturesState()
 	out = append(out, assistantwire.ManagerFeatures(defaultOnline, defaultManager.Capabilities)...)
 	for _, capability := range []string{
 		assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1,
@@ -335,10 +335,7 @@ func replaceModuleFeatures(current, modules []string) []string {
 
 // appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
 func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	id := h.defaultOwner(ctx)
-	manager, online, held := h.defaultManagerFeaturesState(id)
+	id, manager, online, held := h.defaultManagerFeaturesState()
 	if !online {
 		if len(held) == 0 {
 			return out
