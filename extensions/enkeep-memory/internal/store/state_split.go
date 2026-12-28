@@ -3134,7 +3134,7 @@ func RehydrateSplitWithOptions(dir string, opts SplitRehydrateOptions) (*SplitRe
 		_ = os.Remove(pending)
 		return nil, fmt.Errorf("state rehydrate: write the merged state: %w", err)
 	}
-	single, err := loadHotReadOnly(pending, false)
+	single, err := loadHotReadOnly(pending, false, false)
 	if err != nil {
 		_ = os.Remove(pending)
 		return nil, fmt.Errorf("state rehydrate: read back: %w", err)

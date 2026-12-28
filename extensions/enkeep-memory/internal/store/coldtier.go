@@ -2259,7 +2259,7 @@ func jsonString(s string) string {
 // decodeStateForRead decodes a state.json for an offline reader, streamed rather than read whole and its strings
 // interned. A split state gets its sidecars (evidence hydrated into the entries, or with lazyEvidence read on demand
 // by State.EntryEvidence); a single-file state the dirty recordings kb.changed recorded beside it. It writes nothing.
-func decodeStateForRead(path string, lazyEvidence bool) (*State, error) {
+func decodeStateForRead(path string, lazyEvidence, lazyLedgers bool) (*State, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -2293,7 +2293,7 @@ func decodeStateForRead(path string, lazyEvidence bool) (*State, error) {
 // back (hot wins) so the reader sees every entry and digest body. It writes nothing and replays no events: the state
 // is the directory's.
 func Load(path string) (*State, error) {
-	st, err := decodeStateForRead(path, false)
+	st, err := decodeStateForRead(path, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -2337,7 +2337,7 @@ func LoadHotReadOnlyLazyEvidence(path string) (*State, error) {
 }
 
 func loadHotReadOnly(path string, lazyEvidence, lazyLedgers bool) (*State, error) {
-	st, err := decodeStateForRead(path, lazyEvidence)
+	st, err := decodeStateForRead(path, lazyEvidence, lazyLedgers)
 	if err != nil {
 		return nil, err
 	}
