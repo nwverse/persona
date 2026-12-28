@@ -75,7 +75,8 @@ func buildV06FixtureDir(t *testing.T) string {
 	ls.Rules["lr-prop-a"] = &ledger.LedgerRule{
 		ID: "lr-prop-a", Kind: ledger.KindRule, Scope: "global", Text: "Verify jar labels before stocking pantry shelves",
 		Status: ledger.StatusProposed, Origin: ledger.OriginExtracted, EvidenceIDs: []string{"i-a"}, EvidenceCount: 3,
-		DistinctDays: []string{"2026-10-05"}, FirstSeen: "2026-10-05", LastEvidenceAt: "2026-10-22",
+		PromotionBasis: &ledger.PromotionBasis{ISOWeeks: 3, SceneTypes: []string{entry.SceneAssistantChat, entry.SceneDecisionCard}, QuoteIDs: []string{"i-a"}, Method: ledger.PromotionMethod1107Strict},
+		DistinctDays:   []string{"2026-10-05"}, FirstSeen: "2026-10-05", LastEvidenceAt: "2026-10-22",
 	}
 	ls.Rules["lr-hard-a"] = &ledger.LedgerRule{
 		ID: "lr-hard-a", Kind: ledger.KindRule, Scope: "global", Text: "Never fake jam labels when the printer fails",
@@ -403,7 +404,8 @@ func TestStandingAutoPromoteSwitch(t *testing.T) {
 		s.Rules["lr-prop-a"] = &ledger.LedgerRule{
 			ID: "lr-prop-a", Kind: ledger.KindRule, Scope: "global", Text: "Verify jar labels before stocking pantry shelves",
 			Status: ledger.StatusProposed, Origin: ledger.OriginExtracted, EvidenceIDs: []string{"i-a"}, EvidenceCount: 3,
-			DistinctDays: []string{"2026-10-05"}, HydratedDays: []string{"2026-10-05", "2026-10-14", "2026-10-22"},
+			PromotionBasis: &ledger.PromotionBasis{ISOWeeks: 3, SceneTypes: []string{entry.SceneAssistantChat, entry.SceneDecisionCard}, QuoteIDs: []string{"i-a"}, Method: ledger.PromotionMethod1107Strict},
+			DistinctDays:   []string{"2026-10-05"}, HydratedDays: []string{"2026-10-05", "2026-10-14", "2026-10-22"},
 			HydratedWeeks:      []string{"2026-W41", "2026-W42", "2026-W43"},
 			HydratedSceneTypes: []string{entry.SceneAssistantChat, entry.SceneDecisionCard},
 			FirstSeen:          "2026-10-05", LastEvidenceAt: "2026-10-22",
