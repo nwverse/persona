@@ -349,3 +349,43 @@ test('seeded interleaving property: concurrent refreshes, reconnects, scope swit
     model.reset();
   }
 });
+
+test('OverviewModel surfaces errors across cached KB, 404 usage fallbacks, and Hub-local interactions when assistant is offline', async () => {
+  // 1. Successful refresh with KB stats followed by total HTTP 500 failure must still surface error='failed'.
+  let failAll = false;
+  const { client: cachedClient } = makeClient(async (path) => {
+    if (failAll) throw new HttpFailure(500, 'internal_error');
+    if (path === '/api/v1/kb/stats') return { entries: { docs: 5, total: 5 }, search_index: { ready: true } };
+    return defaultResponses(path, 1);
+  });
+  const model = new OverviewModel();
+  await model.refresh(cachedClient, true);
+  assert.equal(model.error, '');
+  assert.equal(model.knowledge?.total, 5);
+
+  failAll = true;
+  await model.refresh(cachedClient, true);
+  assert.equal(model.error, 'failed');
+  assert.equal(model.needsYouError, 'failed');
+  assert.equal(model.scheduleError, 'failed');
+
+  // 2. Cold refresh with 500 everywhere except usage 404 must still surface error='failed'.
+  const { client: coldClient } = makeClient(async (path) => {
+    if (path.startsWith('/api/v1/usage/')) throw new HttpFailure(404, 'not_found');
+    throw new HttpFailure(500, 'internal_error');
+  });
+  const coldModel = new OverviewModel();
+  await coldModel.refresh(coldClient, true);
+  assert.equal(coldModel.error, 'failed');
+
+  // 3. Hub-local /interactions succeeding must NOT suppress 503 assistant_offline from assistant endpoints.
+  const { client: assistantOfflineClient } = makeClient(async (path) => {
+    if (path === '/api/v1/interactions') return { interactions: [] };
+    throw new HttpFailure(503, 'assistant_offline');
+  });
+  const offlineModel = new OverviewModel();
+  await offlineModel.refresh(assistantOfflineClient, true);
+  assert.equal(offlineModel.error, 'assistant_offline');
+  assert.equal(offlineModel.needsYouError, 'assistant_offline');
+  assert.equal(offlineModel.scheduleError, 'assistant_offline');
+});

@@ -101,6 +101,8 @@ export class OverviewModel {
   @Trace digest: OverviewDigestData | null = null;
   @Trace attention: OverviewAttentionMetricsData | null = null;
   @Trace error: string = '';
+  @Trace needsYouError: string = '';
+  @Trace scheduleError: string = '';
   @Trace lastLoadedMs: number = 0;
 
   private loadRevision: number = 0;
@@ -126,6 +128,8 @@ export class OverviewModel {
     this.digest = null;
     this.attention = null;
     this.error = '';
+    this.needsYouError = '';
+    this.scheduleError = '';
     this.lastLoadedMs = 0;
   }
 
@@ -259,6 +263,8 @@ export class OverviewModel {
       this.attention = demo.attention;
       this.recentNotificationsCount = 2;
       this.error = '';
+      this.needsYouError = '';
+      this.scheduleError = '';
       this.loading = false;
       this.lastLoadedMs = Date.now();
       return;
@@ -284,6 +290,8 @@ export class OverviewModel {
       this.loadRevision++;
       this.loadingGeneration = -1;
       this.error = 'offline';
+      this.needsYouError = 'offline';
+      this.scheduleError = 'offline';
       this.loading = false;
       return;
     }
@@ -310,20 +318,26 @@ export class OverviewModel {
     let cpuTrend: number[] = this.computers.cpuTrend.slice();
     let hoursResp: UsageHoursResponse | null = null;
     let hoursOk = false;
+    let hoursFreshOk = false;
     let quotaAccounts: ResourcesQuotaAccountInput[] = [];
     let windowsOk = false;
+    let windowsFreshOk = false;
     let liveTodos: OverviewRawTodo[] = cachedTodos;
     let openCount: number | undefined;
     let todosOk = false;
+    let todosError = '';
     let liveInteractions: OverviewRawInteraction[] = cachedInteractions;
     let interactionsOk = false;
+    let interactionsError = '';
     let liveRoutines: OverviewRawRoutine[] = [];
     let routinesOk = false;
+    let routinesError = '';
     let liveMeetings: OverviewRawMeeting[] = [];
     let meetingsLoaded = false;
     let nextKnowledge: OverviewKnowledgeSummary | null = this.knowledge;
     let nextKnowledgeLoaded = this.knowledgeLoaded;
     let nextKnowledgeError = false;
+    let kbFreshOk = false;
     let nextDigest: OverviewDigestData | null = null;
     let digestSettledOk = false;
     let nextAttention: OverviewAttentionMetricsData | null = null;
@@ -331,12 +345,14 @@ export class OverviewModel {
     let nextNotifCount = this.recentNotificationsCount;
     let assistantOfflineError = false;
     let anyCoreRequestFailed = false;
-    const recordCoreFailure = (err: Object): void => {
-      if (isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err))) return;
+    const recordCoreFailure = (err: Object): string => {
+      if (isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err))) return '';
       anyCoreRequestFailed = true;
       if (this.isAssistantOfflineError(err)) {
         assistantOfflineError = true;
+        return 'assistant_offline';
       }
+      return 'failed';
     };
 
     const fleetTask = (async (): Promise<void> => {
@@ -392,6 +408,7 @@ export class OverviewModel {
         if (stillCurrent()) {
           hoursResp = parseUsageHoursResponse(raw);
           hoursOk = true;
+          hoursFreshOk = true;
         }
       } catch (err) {
         if (isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err as Object))) {
@@ -413,6 +430,7 @@ export class OverviewModel {
           quotaAccounts.push(acc);
         }
         windowsOk = true;
+        windowsFreshOk = true;
       } catch (err) {
         if (isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err as Object))) {
           windowsOk = true;
@@ -432,6 +450,7 @@ export class OverviewModel {
           nextKnowledge = parseKBStatsResponse(rawStats);
           nextKnowledgeLoaded = true;
           nextKnowledgeError = false;
+          kbFreshOk = true;
           return;
         } catch (err) {
           const status = this.extractHttpStatus(err as Object);
@@ -457,13 +476,16 @@ export class OverviewModel {
                 : [];
             counts[kind] = arr.length;
             anySuccess = true;
-          } catch (_) {}
+          } catch (err) {
+            recordCoreFailure(err as Object);
+          }
         }));
         if (!stillCurrent()) return;
         if (anySuccess) {
           nextKnowledge = buildFallbackKnowledgeSummary(counts);
           nextKnowledgeLoaded = true;
           nextKnowledgeError = false;
+          kbFreshOk = true;
           return;
         }
       }
@@ -508,7 +530,7 @@ export class OverviewModel {
           todosOk = true;
         }
       } catch (err) {
-        recordCoreFailure(err as Object);
+        todosError = recordCoreFailure(err as Object);
       }
     })();
 
@@ -520,7 +542,7 @@ export class OverviewModel {
           interactionsOk = true;
         }
       } catch (err) {
-        recordCoreFailure(err as Object);
+        interactionsError = recordCoreFailure(err as Object);
       }
     })();
 
@@ -532,7 +554,7 @@ export class OverviewModel {
           routinesOk = true;
         }
       } catch (err) {
-        recordCoreFailure(err as Object);
+        routinesError = recordCoreFailure(err as Object);
       }
     })();
 
@@ -686,9 +708,15 @@ export class OverviewModel {
     if (attentionSettledOk) {
       this.attention = nextAttention;
     }
-    const anyLiveSuccess = metricsAnyOk || hoursOk || windowsOk ||
-      (!nextKnowledgeError && nextKnowledge !== null) || todosOk || interactionsOk || routinesOk;
-    if (assistantOfflineError && (!anyLiveSuccess || (!todosOk && !interactionsOk && !routinesOk))) {
+    const anyLiveSuccess = metricsAnyOk || hoursFreshOk || windowsFreshOk ||
+      kbFreshOk || todosOk || interactionsOk || routinesOk;
+    this.needsYouError = (todosError === 'assistant_offline' || interactionsError === 'assistant_offline')
+      ? 'assistant_offline'
+      : (todosError || interactionsError);
+    this.scheduleError = (todosError === 'assistant_offline' || routinesError === 'assistant_offline')
+      ? 'assistant_offline'
+      : (todosError || routinesError);
+    if (assistantOfflineError && (!anyLiveSuccess || todosError === 'assistant_offline' || routinesError === 'assistant_offline')) {
       this.error = 'assistant_offline';
     } else if (anyCoreRequestFailed && !anyLiveSuccess) {
       this.error = 'failed';

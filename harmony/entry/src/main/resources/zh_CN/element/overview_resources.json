@@ -24,6 +24,7 @@
     { "name": "overview_kb_building", "value": "索引构建中…" },
     { "name": "overview_kb_unavailable", "value": "摘要暂不可用" },
     { "name": "overview_calendar_clear", "value": "今日无日程" },
+    { "name": "overview_calendar_unavailable", "value": "日程暂不可用" },
     { "name": "overview_calendar_ongoing", "value": "进行中" },
     { "name": "overview_calendar_more", "value": "今日还有 {count} 项" },
     { "name": "overview_needs_you_section", "value": "待你处理" },

@@ -122,6 +122,22 @@ export struct OverviewPage {
     return tr(this.overview.error || 'offline');
   }
 
+  private isNeedsYouUnavailable(): boolean {
+    return !this.model.demo && (!this.model.connected || !!this.overview.error || !!this.overview.needsYouError);
+  }
+
+  private needsYouStatusErrorText(): string {
+    return tr(this.overview.needsYouError || this.overview.error || 'offline');
+  }
+
+  private isScheduleUnavailable(): boolean {
+    return !this.model.demo && (!this.model.connected || !!this.overview.error || !!this.overview.scheduleError);
+  }
+
+  private scheduleStatusErrorText(): string {
+    return tr(this.overview.scheduleError || this.overview.error || 'offline');
+  }
+
   private greetingText(): string {
     if (this.overview.greetingPeriod === 'morning') return tr('overview_greeting_morning');
     if (this.overview.greetingPeriod === 'afternoon') return tr('overview_greeting_afternoon');
@@ -663,7 +679,7 @@ export struct OverviewPage {
             Blank().height(14)
           }
         } else {
-          Text(this.isOverviewUnavailable() ? tr('overview_kb_unavailable') : tr('overview_calendar_clear'))
+          Text(this.isScheduleUnavailable() ? tr('overview_calendar_unavailable') : tr('overview_calendar_clear'))
             .fontSize(Tokens.typeSize('secondary', this.isCompact))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -687,7 +703,7 @@ export struct OverviewPage {
     .accessibilityText(
       tr('overview_tile_calendar') + ': ' + (this.overview.calendar.nextEvent
         ? this.overview.calendar.nextEvent.title
-        : (this.isOverviewUnavailable() ? tr('overview_kb_unavailable') : tr('overview_calendar_clear')))
+        : (this.isScheduleUnavailable() ? tr('overview_calendar_unavailable') : tr('overview_calendar_clear')))
     )
     .onClick(() => {
       Haptics.selection();
@@ -917,7 +933,7 @@ export struct OverviewPage {
     Column({ space: Tokens.spaceS }) {
       PersonaSectionLabel({ text: tr('overview_needs_you_section') })
       if (this.overview.needsYou.length === 0) {
-        Text(this.isOverviewUnavailable() ? this.overviewStatusErrorText() : tr('overview_needs_you_empty'))
+        Text(this.isNeedsYouUnavailable() ? this.needsYouStatusErrorText() : tr('overview_needs_you_empty'))
           .fontSize(Tokens.typeSize('secondary', this.isCompact))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -1013,7 +1029,7 @@ export struct OverviewPage {
     Column({ space: Tokens.spaceS }) {
       PersonaSectionLabel({ text: tr('overview_today_section') })
       if (this.overview.calendar.timelineItems.length === 0) {
-        Text(this.isOverviewUnavailable() ? this.overviewStatusErrorText() : tr('overview_today_empty'))
+        Text(this.isScheduleUnavailable() ? this.scheduleStatusErrorText() : tr('overview_today_empty'))
           .fontSize(Tokens.typeSize('secondary', this.isCompact))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))

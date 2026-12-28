@@ -1708,3 +1708,28 @@ test('bulk actions over a thousand named items go in batches one after another; 
   await workspace.bulkAction('reopen', undefined, all.undoIds);
   assert.deepEqual(sent, [['done', 'filter'], ['reopen', 1000], ['reopen', 1000], ['reopen', 500]]);
 });
+
+test('retrying loadOlderDone clears the failed error and populates done history', async () => {
+  let failDone = true;
+  const archived = { id: 'done-1', title: 'Archived message', source: 'mail', account: 'a', done_at: '2026-11-11T06:00:00Z' };
+  const f = makeHarness({ rows: [], handle: async (req) => {
+    const path = pathOnly(req.path);
+    if (path === '/api/v1/inbox/done/days') return { days: [{ day: '2026-11-11', count: 1 }] };
+    if (path !== '/api/v1/inbox/done') return undefined;
+    if (failDone) throw new HttpFailure(500, 'internal_error');
+    return { items: [archived], next: {} };
+  } });
+  const workspace = createInboxWorkspace();
+  await workspace.open(f.client);
+  workspace.statusFilter = 'done';
+
+  await workspace.loadOlderDone();
+  assert.equal(workspace.error, 'internal_error');
+  assert.equal(workspace.doneItems.length, 0);
+
+  failDone = false;
+  await workspace.loadOlderDone();
+  assert.equal(workspace.error, '');
+  assert.deepEqual(workspace.doneItems.map((r) => r.id), ['done-1']);
+  await workspace.close();
+});

@@ -151,6 +151,21 @@ test('Wave 17 P1-01/02/08: OverviewPage drops to single-column at 1.4x+ and allo
   }
 });
 
+test('Wave 17 P2-6: Calendar tile uses dedicated 4-locale overview_calendar_unavailable copy instead of KB summary copy', () => {
+  for (const loc of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const doc = readJson(`${loc}/element/overview_resources.json`);
+    const entry = doc.string.find((s) => s.name === 'overview_calendar_unavailable');
+    assert.ok(entry && entry.value.trim().length > 0, `missing overview_calendar_unavailable in ${loc}`);
+  }
+  const overviewSrc = readEts('components/OverviewPage.ets');
+  const calendarTile = overviewSrc.slice(
+    overviewSrc.indexOf('@Builder calendarTile()'),
+    overviewSrc.indexOf('private digestUrgencyLevel(')
+  );
+  assert.match(calendarTile, /this\.isScheduleUnavailable\(\) \? tr\('overview_calendar_unavailable'\) : tr\('overview_calendar_clear'\)/);
+  assert.doesNotMatch(calendarTile, /overview_kb_unavailable/);
+});
+
 test('Wave 17 P1-06/P1-1/P1-10: Overview footer is time-of-day neutral across all 4 locales, high-contrast Colors.secondary, and KPI dashes are unified', () => {
   const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
   for (const loc of locales) {
@@ -193,21 +208,24 @@ test('Wave 17 P1-04/05/07: Todos & Inbox gate empty states on !error, Todos maps
     assert.ok(entry && entry.value.trim().length > 0, `missing assistant_offline in ${loc}/element/string.json`);
   }
 
-  // 3. TodoWorkspacePage & InboxWorkspacePage gate optimistic empty states behind !this.workspace.error
+  // 3. TodoWorkspacePage & InboxWorkspacePage gate optimistic empty states behind load/connection errors
   const todoPage = readEts('components/TodoWorkspacePage.ets');
+  assert.match(todoPage, /private hasListLoadError\(\): boolean \{\s*return !!this\.workspace\.error && !\(this\.workspace\.error === 'todo_gone' && this\.workspace\.targetGone\);\s*\}/);
   const todoEmptyBlock = todoPage.slice(todoPage.indexOf('if (!this.sectionBindings.length && !this.workspace.loading)'), todoPage.indexOf('.cachedCount(this.model.listCachedCount'));
-  assert.match(todoEmptyBlock, /title:\s*this\.workspace\.error\s*\?\s*tr\(this\.workspace\.error\)/);
-  assert.match(todoEmptyBlock, /message:\s*this\.workspace\.error\s*\?\s*''/);
-  assert.match(todoEmptyBlock, /identity:\s*this\.workspace\.error\s*\?\s*'todos\.error_state'\s*:\s*'todos\.empty'/);
-  assert.match(todoPage, /if \(this\.workspace\.error && \(this\.sectionBindings\.length > 0 \|\| this\.workspace\.loading\)\)/);
+  assert.match(todoEmptyBlock, /title:\s*this\.hasListLoadError\(\)\s*\?\s*tr\(this\.workspace\.error\)/);
+  assert.match(todoEmptyBlock, /message:\s*this\.hasListLoadError\(\)\s*\?\s*''/);
+  assert.match(todoEmptyBlock, /identity:\s*this\.hasListLoadError\(\)\s*\?\s*'todos\.error_state'\s*:\s*'todos\.empty'/);
+  assert.match(todoPage, /if \(this\.workspace\.error && \(this\.sectionBindings\.length > 0 \|\| this\.workspace\.loading \|\| !this\.hasListLoadError\(\)\)\)/);
   assert.match(todoPage, /\.placeholderColor\(Colors\.secondary\)/);
 
   const inboxPage = readEts('components/InboxWorkspacePage.ets');
-  const inboxEmptyBlock = inboxPage.slice(inboxPage.indexOf('if (!this.itemRowBindings.length && !this.workspace.loading)'), inboxPage.indexOf('.cachedCount(5).lanes(this.inboxColumns()'));
+  const inboxEmptyBlock = inboxPage.slice(inboxPage.indexOf('if (!this.itemRowBindings.length && !this.workspace.loading'), inboxPage.indexOf('.cachedCount(5).lanes(this.inboxColumns()'));
   assert.match(inboxEmptyBlock, /title:\s*this\.workspace\.error\s*\?\s*tr\(this\.workspace\.error\)/);
   assert.match(inboxEmptyBlock, /message:\s*this\.workspace\.error\s*\?\s*''/);
   assert.match(inboxEmptyBlock, /identity:\s*this\.workspace\.error\s*\?\s*'inbox\.error_state'\s*:\s*'inbox\.empty'/);
   assert.match(inboxPage, /if \(this\.workspace\.error && \(this\.itemRowBindings\.length > 0 \|\| this\.workspace\.loading\)\)/);
+  const refreshListBlock = inboxPage.slice(inboxPage.indexOf('private async refreshList()'), inboxPage.indexOf('private openHandoffForRow('));
+  assert.match(refreshListBlock, /this\.workspace\.statusFilter === 'done'[\s\S]{0,180}await this\.workspace\.loadOlderDone\(\)/);
 
   // 4. Behavioral: OverviewModel tracks disconnected & 503 assistant_offline state cleanly
   const makeMockClient = ({ connected, demo = false, call }) => {
@@ -248,31 +266,80 @@ test('Wave 17 P1-04/05/07: Todos & Inbox gate empty states on !error, Todos maps
     call: async (p) => {
       if (p.startsWith('/api/v1/tasks')) return { tasks: [], counts: { open: 0 } };
       if (p.startsWith('/api/v1/metrics')) return { machines: [] };
+      if (p.startsWith('/api/v1/kb/stats')) return { entries: { docs: 12, total: 12 }, search_index: { ready: true } };
       return {};
     }
   }), true);
   assert.equal(model.error, '');
+  assert.equal(model.needsYouError, '');
+  assert.equal(model.scheduleError, '');
+  assert.equal(model.knowledge?.total, 12);
+
+  // Wave 17 r2 P1 #2a: cached KB from earlier refresh must NOT mask a subsequent total HTTP 500 failure
+  await model.refresh(makeMockClient({
+    connected: true,
+    call: async () => { throw new HttpFailure(500, 'internal_error'); }
+  }), true);
+  assert.equal(model.error, 'failed');
+  assert.equal(model.needsYouError, 'failed');
+  assert.equal(model.scheduleError, 'failed');
+
+  // Wave 17 r2 P1 #2b: cold refresh with HTTP 500 everywhere except usage 404 must still set error='failed'
+  const coldModel = new OverviewModel();
+  await coldModel.refresh(makeMockClient({
+    connected: true,
+    call: async (p) => {
+      if (p.startsWith('/api/v1/usage/')) throw new HttpFailure(404, 'not_found');
+      throw new HttpFailure(500, 'internal_error');
+    }
+  }), true);
+  assert.equal(coldModel.error, 'failed');
+  assert.equal(coldModel.needsYouError, 'failed');
+  assert.equal(coldModel.scheduleError, 'failed');
+
+  // Wave 17 r2 P1 #3: Hub-local /interactions succeeding must NOT suppress 503 assistant_offline
+  const offlineAssistantModel = new OverviewModel();
+  await offlineAssistantModel.refresh(makeMockClient({
+    connected: true,
+    call: async (p) => {
+      if (p === '/api/v1/interactions') return { interactions: [] };
+      if (p === '/api/v1/metrics') return { machines: [] };
+      throw new HttpFailure(503, 'assistant_offline');
+    }
+  }), true);
+  assert.equal(offlineAssistantModel.error, 'assistant_offline');
+  assert.equal(offlineAssistantModel.needsYouError, 'assistant_offline');
+  assert.equal(offlineAssistantModel.scheduleError, 'assistant_offline');
 
   await model.refresh(makeMockClient({ connected: false, demo: true, call: async () => ({}) }), true);
   assert.equal(model.error, '');
+  assert.equal(model.needsYouError, '');
+  assert.equal(model.scheduleError, '');
 
   model.error = 'assistant_offline';
+  model.needsYouError = 'assistant_offline';
+  model.scheduleError = 'assistant_offline';
   model.reset();
   assert.equal(model.error, '');
+  assert.equal(model.needsYouError, '');
+  assert.equal(model.scheduleError, '');
 
   // 5. OverviewPage surfaces neutral offline banner without unplaced buttons and avoids false clear-day reassurance
   const overviewSrc = readEts('components/OverviewPage.ets');
   assert.match(overviewSrc, /private isOverviewUnavailable\(\):\s*boolean/);
+  assert.match(overviewSrc, /private isNeedsYouUnavailable\(\):\s*boolean/);
+  assert.match(overviewSrc, /private isScheduleUnavailable\(\):\s*boolean/);
   assert.match(overviewSrc, /\.id\('overview\.offline\.banner'\)/);
-  assert.match(overviewSrc, /this\.isOverviewUnavailable\(\) \? tr\('overview_kb_unavailable'\) : tr\('overview_calendar_clear'\)/);
-  assert.match(overviewSrc, /this\.isOverviewUnavailable\(\) \? this\.overviewStatusErrorText\(\) : tr\('overview_needs_you_empty'\)/);
-  assert.match(overviewSrc, /this\.isOverviewUnavailable\(\) \? this\.overviewStatusErrorText\(\) : tr\('overview_today_empty'\)/);
+  assert.match(overviewSrc, /this\.isScheduleUnavailable\(\) \? tr\('overview_calendar_unavailable'\) : tr\('overview_calendar_clear'\)/);
+  assert.match(overviewSrc, /this\.isNeedsYouUnavailable\(\) \? this\.needsYouStatusErrorText\(\) : tr\('overview_needs_you_empty'\)/);
+  assert.match(overviewSrc, /this\.isScheduleUnavailable\(\) \? this\.scheduleStatusErrorText\(\) : tr\('overview_today_empty'\)/);
 });
 
 test('Wave 17 P1-03/P1-6/P1-7: Inbox 1.45x filter never erases All under fade mask and search placeholders stay concise', () => {
   const inboxPage = readEts('components/InboxWorkspacePage.ets');
   const choiceBlock = inboxPage.slice(inboxPage.indexOf('private choiceEdgeMetrics()'), inboxPage.indexOf('private chipTouchRegion()'));
-  assert.match(choiceBlock, /if \(this\.choices\.length <= 2 \|\| this\.choiceContentW <= this\.choiceViewportW \+ 4\)/);
+  assert.match(choiceBlock, /if \(this\.choiceContentW <= this\.choiceViewportW \+ 4\)/);
+  assert.doesNotMatch(choiceBlock, /this\.choices\.length <= 2/);
   assert.match(choiceBlock, /computeHorizontalEdgeFade\(this\.choiceScrollX, this\.choiceContentW, this\.choiceViewportW, 14\)/);
   assert.match(choiceBlock, /\.constraintSize\(\{minWidth:44\}\)/);
   assert.match(choiceBlock, /\.padding\(\{left:4,right:4\}\)/);
@@ -304,14 +371,18 @@ test('Wave 17 P1-3/P1-9/P2-2: Settings Dark OLED & Light contrast tokens, distin
   assert.ok(meetsWcagAA(darkColors.get('persona_ink'), darkColors.get('persona_sheet_control'), false));
   assert.ok(meetsWcagAA(darkColors.get('persona_secondary'), darkColors.get('persona_sheet_control'), false));
 
-  // Light Settings search fill has visible separation against sheet backdrop (no longer #F3F3F8 on #F2F2F7 = 1.01:1)
-  assert.notEqual(lightColors.get('persona_sheet_control'), '#F3F3F8');
+  // Light Settings search fill has visible separation against sheet backdrop AND passes AA (>= 4.5:1) for all semantic foreground inks
+  assert.equal(lightColors.get('persona_sheet_control'), '#E6E6ED');
   assert.ok(
     contrastRatioHex(lightColors.get('persona_sheet_control'), lightColors.get('persona_sheet_background')) > 1.1,
     'Light persona_sheet_control must separate visibly from persona_sheet_background'
   );
-  assert.ok(meetsWcagAA(lightColors.get('persona_ink'), lightColors.get('persona_sheet_control'), false));
-  assert.ok(meetsWcagAA(lightColors.get('persona_secondary'), lightColors.get('persona_sheet_control'), false));
+  for (const fg of ['persona_ink', 'persona_secondary', 'persona_brand', 'persona_unread', 'persona_needs', 'persona_danger', 'persona_working', 'persona_positive']) {
+    assert.ok(
+      meetsWcagAA(lightColors.get(fg), lightColors.get('persona_sheet_control'), false),
+      `Light ${fg} must meet WCAG AA (>= 4.5:1) on persona_sheet_control`
+    );
+  }
 
   // Distinct Memory vs Knowledge icons in SettingsV2View and SettingsDirectory
   const settingsV2 = readEts('components/SettingsV2View.ets');

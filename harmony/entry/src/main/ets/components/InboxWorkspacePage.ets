@@ -813,7 +813,14 @@ export struct InboxWorkspacePage {
     const data = row.readData();
     return !this.workspace.isHandled(row) && (Wire.bool(data, 'urgent') || inboxTier(data) === 'action');
   }
-  private async refreshList(): Promise<void> { await this.workspace.refresh(); }
+  private async refreshList(): Promise<void> {
+    if (this.workspace.statusFilter === 'done' && this.workspace.haveDoneDays &&
+      !this.workspace.doneItems.length && !this.workspace.historyEnded) {
+      await this.workspace.loadOlderDone();
+      return;
+    }
+    await this.workspace.refresh();
+  }
   private openHandoffForRow(row: ResourceRow): void {
     if (row.kind !== 'inbox') { this.openRow(row); return; }
     const copy = ResourceRow.from(row.data(), row.kind);
@@ -1601,7 +1608,7 @@ export struct InboxWorkspacePage {
   private choiceScroller: Scroller = new Scroller();
 
   private choiceEdgeMetrics(): HorizontalEdgeFadeMetrics {
-    if (this.choices.length <= 2 || this.choiceContentW <= this.choiceViewportW + 4) {
+    if (this.choiceContentW <= this.choiceViewportW + 4) {
       return computeHorizontalEdgeFade(0, 0, this.choiceViewportW, 0);
     }
     return computeHorizontalEdgeFade(this.choiceScrollX, this.choiceContentW, this.choiceViewportW, 14);
@@ -2115,7 +2122,8 @@ export struct InboxWorkspacePage {
               .onClick(() => { Haptics.tap(); this.workspace.loadOlderDone(); }).id('inbox.history.more')
           }
         }
-        if (!this.itemRowBindings.length && !this.workspace.loading) ListItemGroup() {
+        if (!this.itemRowBindings.length && !this.workspace.loading &&
+          !(this.workspace.statusFilter === 'done' && this.workspace.historyBusy)) ListItemGroup() {
           ListItem() {
             PersonaEmptyState({
               symbol: this.workspace.error

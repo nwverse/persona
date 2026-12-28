@@ -924,7 +924,10 @@ export class InboxWorkspace {
   async loadOlderDone():Promise<void> {
     if (this.historyBusy || this.historyEnded || this.referenceMode) return;
     let owner:OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (_) { return; }
+    try { owner = this.capture(undefined); } catch (error) {
+      this.error = error instanceof Error ? error.message : 'offline';
+      return;
+    }
     const rev = this.historyRevision;
     const admit = ():boolean => this.owns(owner,false) && this.historyRevision === rev;
     const query = Wire.payload(['sources','limit'],['all','100']);
@@ -933,6 +936,7 @@ export class InboxWorkspace {
     else if (this.sourceFilter !== 'all' && this.sourceFilter !== 'connector') query['source'] = this.sourceFilter;
     if (this.historyBefore && this.historyBeforeID) { query['before']=this.historyBefore; query['before_id']=this.historyBeforeID; }
     this.historyBusy = true;
+    this.error = '';
     try {
       const result = await owner.repo.call('/api/v1/inbox/done' + managerQuery(owner.managerId,query));
       if (!admit()) return;

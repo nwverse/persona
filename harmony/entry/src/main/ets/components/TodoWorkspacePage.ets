@@ -1085,6 +1085,9 @@ export struct TodoWorkspacePage {
   private detailEmptyKey(): string {
     return this.workspace.loading ? 'loading' : this.workspace.error || 'todo_gone';
   }
+  private hasListLoadError(): boolean {
+    return !!this.workspace.error && !(this.workspace.error === 'todo_gone' && this.workspace.targetGone);
+  }
   private changeCompletion(): void {
     const todo = this.workspace.selected;
     if (!this.workspace.isSelected(todo)) return;
@@ -3555,7 +3558,7 @@ export struct TodoWorkspacePage {
       }
       }.width('100%')
       if (this.hubMode() && !this.workspace.hubCalm() && !this.workspace.search.trim()) this.hubChoiceBar()
-      if (this.workspace.error && (this.sectionBindings.length > 0 || this.workspace.loading)) Text(tr(this.workspace.error))
+      if (this.workspace.error && (this.sectionBindings.length > 0 || this.workspace.loading || !this.hasListLoadError())) Text(tr(this.workspace.error))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       Refresh({ refreshing: $$this.refreshing }) {
@@ -3600,23 +3603,23 @@ export struct TodoWorkspacePage {
         if (!this.sectionBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
             PersonaEmptyState({
-              symbol: this.workspace.error
+              symbol: this.hasListLoadError()
                 ? $r('sys.symbol.exclamationmark_circle')
                 : (this.workspace.search ? Symbols.search : $r('sys.symbol.list_checkmark')),
-              title: this.workspace.error
+              title: this.hasListLoadError()
                 ? tr(this.workspace.error)
                 : (this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_todos_title')),
-              message: this.workspace.error
+              message: this.hasListLoadError()
                 ? ''
                 : (this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_todos_hint')),
-              actionLabel: this.workspace.error
+              actionLabel: this.hasListLoadError()
                 ? tr('retry')
                 : (this.workspace.search
                   ? tr('craft_empty_clear_search')
                   : (this.workspace.scopeFilter !== 'all' && this.workspace.items.length > 0 ? tr('todo_scope_show_all') : tr('refresh'))),
-              identity: this.workspace.error ? 'todos.error_state' : 'todos.empty',
+              identity: this.hasListLoadError() ? 'todos.error_state' : 'todos.empty',
               onAction: () => {
-                if (this.workspace.error) {
+                if (this.hasListLoadError()) {
                   void this.workspace.refresh();
                 } else if (this.workspace.search) {
                   this.workspace.setSearch('');

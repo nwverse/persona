@@ -1756,6 +1756,12 @@ export class TodoWorkspace {
         if (selected) {
           this.selected = selected;
           this.targetGone = false;
+        } else if (this.listMode && !this.editorOpen) {
+          this.selected = new TodoWorkspaceItem();
+          this.titleDraft = '';
+          this.notesDraft = '';
+          this.draftReady = false;
+          this.targetGone = false;
         } else this.targetGone = true;
       }
       this.error = this.targetGone ? 'todo_gone' : '';
@@ -1914,7 +1920,18 @@ export class TodoWorkspace {
     this.openRow(todo).then(() => { if (this.isSelected(todo)) this.editorOpen = true; });
   }
 
-  closeEditor(): void { this.flushSelectedDraft().catch(() => undefined); this.editorOpen = false; }
+  closeEditor(): void {
+    this.flushSelectedDraft().catch(() => undefined);
+    this.editorOpen = false;
+    if (this.listMode && this.targetGone) {
+      this.selected = new TodoWorkspaceItem();
+      this.titleDraft = '';
+      this.notesDraft = '';
+      this.draftReady = false;
+      this.targetGone = false;
+      if (this.error === 'todo_gone') this.error = '';
+    }
+  }
 
   setTitleDraft(value: string): void { this.editVersion++; this.titleDraft = value; this.persistSelectedDraft(); }
   setNotesDraft(value: string): void { this.editVersion++; this.notesDraft = value; this.persistSelectedDraft(); }
