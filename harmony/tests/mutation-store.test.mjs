@@ -1225,6 +1225,8 @@ test('W2: old no-query widget journal blocks new ?manager=<scope> /tasks PATCH',
   assert.ok(other.id);
 });
 
+// Edited messages keep their client_msg_id across an explicit retry. Exercise
+// HubRepository.call through the durable journal, including a fresh store handle.
 async function rejectedEdit() {
   const config = {hubId: 'edit-hub', managerId: 'personal'};
   const index = 'mutations:' + JSON.stringify([config.hubId, config.managerId]);
@@ -1521,4 +1523,89 @@ test('P2 ownsReceipt escapes ! \' ( ) * and spaces to match Go url.QueryEscape',
   assert.equal(store.ownsReceipt('OP-1', '/api/v1/mail/send', {
     id: 'op-1', target: { path: '/api/v1/mail/send', query: 'manager=' + encodeURIComponent(manager).replace(/%20/g, '+') }
   }), false);
+});
+
+test('ownsReceipt matches exact manager-encoded query and rejects retired or mismatched targets', () => {
+  const local = new MemoryStore();
+  const scoped = MutationStore.shared(local, JSON.stringify(['hub-r', "team alpha!*'()"]));
+  const bare = MutationStore.shared(local, JSON.stringify(['hub-r', '']));
+  const good = { id: 'op-1', target: { path: '/api/v1/mail/reply', query: 'manager=team+alpha%21%2A%27%28%29' } };
+  assert.equal(scoped.ownsReceipt('OP-1', '/api/v1/mail/reply', good), true);
+  assert.equal(scoped.ownsReceipt('OP-1', '/api/v1/mail/reply', { id: 'op-1', target: { path: '/api/v1/mail/reply', query: "manager=team+alpha!*'()" } }), false);
+  assert.equal(scoped.ownsReceipt('', '/api/v1/mail/reply', good), false);
+  assert.equal(scoped.ownsReceipt('OP-1', '/api/v1/mail/other', good), false);
+  assert.equal(scoped.ownsReceipt('OP-1', '/api/v1/mail/reply', { id: 'op-1', target: { path: '/api/v1/mail/reply', query: 'manager=other' } }), false);
+  assert.equal(bare.ownsReceipt('op-2', '/api/v1/mail/reply', { id: 'op-2', target: { path: '/api/v1/mail/reply', query: '' } }), true);
+  MutationStore.forgetHub(local, 'hub-r');
+  assert.equal(scoped.ownsReceipt('OP-1', '/api/v1/mail/reply', good), false);
+});
+
+test('observeTerminal notifies once across peer handles and stays bound to one attempt across retries', async t => {
+  const f = await openMutationPeers(t);
+  const [a, b] = f.repos;
+  await Promise.all([a.mutations.load(), b.mutations.load()]);
+  const first = await a.mutations.begin('/api/v1/mail/reply', 'POST', '{}', 'reply-1');
+  const seenFirst = [], seenCancelled = [];
+  b.mutations.observeTerminal(first, row => seenFirst.push(row.state));
+  const stop = b.mutations.observeTerminal(first, row => seenCancelled.push(row.state));
+  stop();
+  await a.mutations.finish(first, 'failed');
+  assert.deepEqual(seenFirst, ['failed']);
+  assert.deepEqual(seenCancelled, []);
+
+  // Re-subscribing after terminal fires immediately; retrying the same ID does not re-notify old attempt.
+  const immediate = [];
+  b.mutations.observeTerminal(first, row => immediate.push(row.state));
+  assert.deepEqual(immediate, ['failed']);
+
+  const second = await a.mutations.begin('/api/v1/mail/reply', 'POST', '{}', 'reply-1');
+  const seenSecond = [];
+  b.mutations.observeTerminal(second, () => { throw new Error('observer boom'); });
+  b.mutations.observeTerminal(second, row => seenSecond.push(row.state));
+  // Observing superseded attempt is a no-op.
+  const stale = [];
+  b.mutations.observeTerminal(first, row => stale.push(row.state));
+  assert.deepEqual(stale, []);
+
+  await a.mutations.finish(second, 'unknown');
+  assert.deepEqual(seenSecond, []);
+  await b.mutations.acknowledge('reply-1');
+  assert.deepEqual(seenSecond, ['checked']);
+  assert.deepEqual(seenFirst, ['failed']);
+});
+
+test('P2 acknowledgeRemovedRename notifies and releases terminal observers across peer handles', async t => {
+  const f = await openMutationPeers(t);
+  const [a, b] = f.repos;
+  await Promise.all([a.mutations.load(), b.mutations.load()]);
+
+  const renamePath = '/api/v1/machines/m1/worktree/rename';
+  const record = await a.mutations.begin(renamePath, 'POST', '{}', 'rename-1');
+  await a.mutations.finish(record, 'unknown');
+  assert.equal(record.state, 'unknown');
+
+  const viewScope = f.scope;
+  const targetArr = [viewScope, 'm1', 'repo', 'wt', 'branch', 'old', 'sub', 'rename'];
+  const targetStr = JSON.stringify(targetArr);
+  const prefix = 'view:' + viewScope + ':worktree-request:';
+  const oldFormKey = prefix + targetStr;
+  const currentFormKey = prefix + JSON.stringify([viewScope, 'm1', 'repo', 'wt', 'branch', 'new', 'sub', 'rename']);
+  const snapshot = JSON.stringify({ id: record.id, action: 'rename', path: record.path, target: targetStr });
+  await f.locals[0].put(oldFormKey, snapshot);
+
+  const seen = [];
+  b.mutations.observeTerminal(record, () => { throw new Error('observer boom'); });
+  b.mutations.observeTerminal(record, row => seen.push(row.state));
+
+  // Rejected acknowledgeRemovedRename (admit=false) must NOT notify or drop observers.
+  assert.equal(await a.mutations.acknowledgeRemovedRename(record, viewScope, oldFormKey, snapshot, currentFormKey, () => false), false);
+  assert.equal(record.state, 'unknown');
+  assert.deepEqual(seen, []);
+  assert.equal(a.mutations.journal.terminalObservers.has(record), true);
+
+  // Successful acknowledgeRemovedRename transitions to checked, notifies all observers, and releases them.
+  assert.equal(await a.mutations.acknowledgeRemovedRename(record, viewScope, oldFormKey, snapshot, currentFormKey, () => true), true);
+  assert.equal(record.state, 'checked');
+  assert.deepEqual(seen, ['checked']);
+  assert.equal(a.mutations.journal.terminalObservers.has(record), false);
 });

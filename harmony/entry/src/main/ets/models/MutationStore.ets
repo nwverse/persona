@@ -233,9 +233,9 @@ export class MutationStore {
     for (const receive of Array.from(listeners)) {
       try {
         receive(record);
-      } catch (_) {
+      } catch (err) {
         // One listener failure must not block peer observers.
-        console.warn('mutation:terminal_observer_failed', record.state);
+        console.warn('mutation:terminal_observer_failed', record.state, err instanceof Error ? err.message : 'error');
       }
     }
   }
@@ -309,7 +309,7 @@ export class MutationStore {
   /** Record the local review without erasing its request, its saved form, or any terminal history. */
   async acknowledgeRemovedRename(record:MutationRecord, viewScope:string, oldFormKey:string, snapshot:string, currentFormKey:string,
     admit:()=>boolean):Promise<boolean> {
-    return this.transaction(async ():Promise<boolean>=>{
+    const acknowledged = await this.transaction(async ():Promise<boolean>=>{
       const prefix='view:'+viewScope+':worktree-request:';
       const allowed=():boolean=>this.record(record.id)===record && record.state==='unknown' && record.method==='POST' &&
         record.path.endsWith('/worktree/rename') && record.confirmedPending===false && record.requiresReceipt===false &&
@@ -337,6 +337,8 @@ export class MutationStore {
       await this.local.updateRecords(key,this.local.revision(key),values,[],allowed,expected,unique);
       record.state='checked';this.records=ordered;return true;
     });
+    if (acknowledged) this.notifyTerminal(record);
+    return acknowledged;
   }
   async acknowledge(id: string, admit?: () => boolean): Promise<void> {
     const record = this.record(id);
