@@ -244,10 +244,6 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	found, unknown := map[string]TodoOrphan{}, map[string]bool{}
 	listed := map[string][]orphanAgent{}
 	for _, t := range open {
-		if len(reachable) == 0 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.active() }) {
-			unknown[t.ID] = !orphanWaitsOnDecision(t)
-			continue
-		}
 		agents, known := s.orphanAgents(ctx, t, now, reachable, cache)
 		if !known {
 			unknown[t.ID] = !orphanWaitsOnDecision(t)

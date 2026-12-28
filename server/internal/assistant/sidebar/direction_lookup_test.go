@@ -121,3 +121,15 @@ func TestDirectionLookupConversationNamesResolvesAliases(t *testing.T) {
 		t.Fatalf("remaining wanted = %v, want %v", wanted, wantRemaining)
 	}
 }
+
+func TestStandingDoesNotInferDisconnectFromDeadline(t *testing.T) {
+	lookup := sidebar.NewDirectionLookup(nil, nil, func(context.Context, string) ([]proto.Session, error) {
+		return nil, context.DeadlineExceeded
+	}, nil, nil, errors.New("no device"))
+	for _, state := range []string{"", sidebar.ComputerOffline} {
+		got, _, _, _ := lookup.Standing(context.Background(), "box", "session", func(string) (string, bool) { return state, false })
+		if got != sidebar.ListUnknown && state == "" || state != "" && got != state {
+			t.Fatalf("computer state %q produced %q", state, got)
+		}
+	}
+}

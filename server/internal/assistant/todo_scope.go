@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
@@ -646,6 +647,8 @@ func (s *Service) takeComputer(ctx context.Context, mid string, getErr error) st
 	switch {
 	case errors.Is(getErr, ErrNoDevice):
 		return standingComputerRemoved
+	case apierr.NodeCode(getErr) == "timeout" || errors.Is(getErr, context.Canceled):
+		return standingListUnknown
 	case getErr != nil:
 		return standingComputerOffline
 	case s.fleetOn():
@@ -654,7 +657,7 @@ func (s *Service) takeComputer(ctx context.Context, mid string, getErr error) st
 	ctx, cancel := context.WithTimeout(ctx, agentStartListTimeout)
 	defer cancel()
 	for _, d := range s.devices(ctx) {
-		if d.ID == mid && !d.Online && !d.Reachable {
+		if d.ID == mid && !d.Online && !d.Reachable && !d.StatusTimedOut {
 			return standingComputerOffline
 		}
 	}

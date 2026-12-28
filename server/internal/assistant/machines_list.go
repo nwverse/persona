@@ -23,11 +23,8 @@ func known(v any) machineFact           { return placementrank.KnownFact(v) }
 func unknown(reason string) machineFact { return placementrank.UnknownFact(reason) }
 
 func (s *Service) silentNode(d Device, sample *proto.MetricSample, now time.Time) (bool, time.Duration) {
-	if !d.Reachable || sample == nil {
-		return false, 0
-	}
 	var connectedAt time.Time
-	if s.devs != nil {
+	if d.Reachable && sample != nil && s.devs != nil {
 		connectedAt = s.devs.ConnectedAt(d.ID)
 	}
 	return placementrank.SilentNode(d, sample, connectedAt, now)

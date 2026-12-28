@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -209,6 +210,8 @@ func (l *DirectionLookup) Standing(ctx context.Context, machine, session string,
 	switch err := l.failed[machine]; {
 	case errors.Is(err, l.noDevice):
 		return ComputerRemoved, row, found, false
+	case apierr.NodeCode(err) == "timeout" || errors.Is(err, context.Canceled):
+		return ListUnknown, row, found, false
 	case err != nil:
 		return ComputerOffline, row, found, false
 	case !found && !listed:

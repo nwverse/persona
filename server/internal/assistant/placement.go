@@ -385,7 +385,6 @@ func (s *Service) beginPlacementBind(ctx context.Context, machine string, raw js
 	}
 }
 
-
 func (s *Service) reportPlacement(ctx context.Context, p *placement, machine, launcher, resumeSession string) {
 	if s.devs == nil {
 		return

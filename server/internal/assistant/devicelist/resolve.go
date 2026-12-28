@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -109,7 +110,7 @@ func Lookup(
 		return localDev, localOK, nil
 	}
 	list, err := fetch(ctx)
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if apierr.NodeCode(err) == "timeout" || errors.Is(err, context.Canceled) {
 		return assistantwire.Device{}, false, fmt.Errorf("%w: %w", botcard.ErrDeviceInventoryUnavailable, err)
 	}
 	for _, d := range list {

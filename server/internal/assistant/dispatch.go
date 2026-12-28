@@ -376,6 +376,8 @@ func (s *Service) dispatchState(ctx context.Context, t dispatchTask, now time.Ti
 		return "computer removed"
 	case standingComputerOffline:
 		return "computer offline"
+	case standingListUnknown:
+		return "not read"
 	}
 	c, found, err := s.sessionNow(ctx, t.Machine, t.Session)
 	switch {

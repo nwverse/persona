@@ -1084,7 +1084,7 @@ func wireError(err error) error {
 	case errors.Is(err, rpc.ErrNotSent):
 		switch {
 		case apierr.NodeCode(err) == "timeout":
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
+			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error(), Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
 		case errors.Is(err, context.Canceled):
 			return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 		case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed), isTransportError(err):

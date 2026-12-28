@@ -294,6 +294,9 @@ func NodeCode(err error) string {
 		errors.As(err, &ne):
 		return "node_unreachable"
 	case errors.As(err, &re):
+		if re.Code == "deadline" || re.Code == "timeout" || re.Code == "node_rpc_timeout" {
+			return "timeout"
+		}
 		// RPC loses the Go error type; recognize canonical transport messages from older hops.
 		switch re.Message {
 		case context.DeadlineExceeded.Error():

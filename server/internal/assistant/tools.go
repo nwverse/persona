@@ -2486,7 +2486,7 @@ func (s *Service) findAgentFor(ctx context.Context, callerMachine, callerSession
 	if machine != "" {
 		wantMachine, hasWantMachine = s.machineByName(ctx, machine)
 	}
-	for _, m := range inventory.Devices {
+	for _, m := range s.devices(ctx) {
 		if ctx.Err() != nil {
 			return Device{}, proto.Session{}, ctx.Err()
 		}
