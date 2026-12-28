@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,28 +52,58 @@ func parseProxy(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// proxySecrets returns sensitive credential values embedded in the proxy URL for error redaction.
-func (n network) proxySecrets() []string {
-	if n.proxy == nil || n.proxy.User == nil {
+// proxyURLSecrets returns every decoded and URL-encoded form (query-escaped,
+// path/userinfo-escaped, and raw Userinfo encoding) of both username and
+// password embedded in u, longest first so shorter substrings do not partially
+// mask longer encoded values.
+func proxyURLSecrets(u *url.URL) []string {
+	if u == nil || u.User == nil {
 		return nil
 	}
+	seen := map[string]struct{}{}
 	var out []string
+	addVariant := func(v string) {
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; ok {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
 	add := func(s string) {
 		if s == "" {
 			return
 		}
-		out = append(out, s)
-		if esc := url.QueryEscape(s); esc != s {
-			out = append(out, esc)
-		}
+		addVariant(s)
+		addVariant(url.QueryEscape(s))
+		addVariant(url.PathEscape(s))
 	}
-	if pw, ok := n.proxy.User.Password(); ok {
+	if pw, ok := u.User.Password(); ok {
 		add(pw)
 	}
-	if user := n.proxy.User.Username(); user != "" {
+	if user := u.User.Username(); user != "" {
 		add(user)
 	}
+	if rawUser, rawPass, hasPass := strings.Cut(u.User.String(), ":"); hasPass {
+		addVariant(rawUser)
+		addVariant(rawPass)
+	} else {
+		addVariant(rawUser)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(a, b)
+	})
 	return out
+}
+
+// proxySecrets returns sensitive credential values embedded in the proxy URL for error redaction.
+func (n network) proxySecrets() []string {
+	return proxyURLSecrets(n.proxy)
 }
 
 // httpClient is the client for Discord's REST API. Every request also has the deadline of its call.

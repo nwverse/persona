@@ -102,6 +102,49 @@ func isHeaderValueStop(b byte) bool {
 	return b == '\n' || b == '\r' || b == '"' || b == '\'' || b == ')' || b == ']'
 }
 
+func skipAuthScheme(text string, k int) (int, bool) {
+	for _, scheme := range []string{"bearer", "basic", "bot", "token"} {
+		if asciiWordAt(text, k, scheme) {
+			p := k + len(scheme)
+			q := p
+			for q < len(text) && (text[q] == ' ' || text[q] == '\t') {
+				q++
+			}
+			if q > p {
+				return q, true
+			}
+		}
+	}
+	return k, false
+}
+
+func scanSecretSpan(text string, k int, headerValue bool) (valStart, end int) {
+	if k >= len(text) {
+		return k, k
+	}
+	if text[k] == '"' || text[k] == '\'' {
+		quote := text[k]
+		valStart = k + 1
+		end = valStart
+		for end < len(text) && text[end] != quote && text[end] != '\n' && text[end] != '\r' {
+			end++
+		}
+		return valStart, end
+	}
+	valStart = k
+	end = k
+	if headerValue {
+		for end < len(text) && !isHeaderValueStop(text[end]) {
+			end++
+		}
+	} else {
+		for end < len(text) && !isSecretStop(text[end]) {
+			end++
+		}
+	}
+	return valStart, end
+}
+
 func redactHeaderValue(text, keyword string) string {
 	var b strings.Builder
 	for i := 0; i < len(text); {
@@ -117,23 +160,18 @@ func redactHeaderValue(text, keyword string) string {
 				for k < len(text) && (text[k] == ' ' || text[k] == '\t') {
 					k++
 				}
-				end := k
-				for end < len(text) && !isHeaderValueStop(text[end]) {
-					end++
-				}
-				if end > k {
-					b.WriteString(text[i:k])
+				afterScheme, hasScheme := skipAuthScheme(text, k)
+				valStart, end := scanSecretSpan(text, afterScheme, !hasScheme)
+				if end > valStart {
+					b.WriteString(text[i:valStart])
 					b.WriteString("[REDACTED]")
 					i = end
 					continue
 				}
 			} else if k > j {
-				end := k
-				for end < len(text) && !isSecretStop(text[end]) {
-					end++
-				}
-				if end > k {
-					b.WriteString(text[i:k])
+				valStart, end := scanSecretSpan(text, k, false)
+				if end > valStart {
+					b.WriteString(text[i:valStart])
 					b.WriteString("[REDACTED]")
 					i = end
 					continue
@@ -188,14 +226,9 @@ func redactAmbientSecrets(s string) string {
 		if raw == "" {
 			continue
 		}
-		if u, err := url.Parse(raw); err == nil && u != nil && u.User != nil {
-			if pw, ok := u.User.Password(); ok && pw != "" {
-				s = strings.ReplaceAll(s, pw, "[REDACTED]")
-				if esc := url.QueryEscape(pw); esc != pw {
-					s = strings.ReplaceAll(s, esc, "[REDACTED]")
-				}
-			} else if user := u.User.Username(); user != "" {
-				s = strings.ReplaceAll(s, user, "[REDACTED]")
+		if u, err := url.Parse(raw); err == nil {
+			for _, sec := range proxyURLSecrets(u) {
+				s = strings.ReplaceAll(s, sec, "[REDACTED]")
 			}
 		}
 	}

@@ -13,7 +13,7 @@ import (
 )
 
 func TestAPIRedactsProxyUserinfoEnvAndAuthHeaders(t *testing.T) {
-	t.Setenv("HTTPS_PROXY", "http://envuser:EnvSecretPass88@proxy.internal:8080")
+	t.Setenv("HTTPS_PROXY", "http://envuser:p%20ss88@proxy.internal:8080")
 
 	proxyURL, err := parseProxy("http://TokenOnlyUser99@proxy.internal:8080")
 	if err != nil {
@@ -25,7 +25,7 @@ func TestAPIRedactsProxyUserinfoEnvAndAuthHeaders(t *testing.T) {
 			return nil, &url.Error{
 				Op:  "Get",
 				URL: r.URL.String(),
-				Err: errors.New("proxyconnect tcp: http://alice:p@ssword42@proxy.internal:8080 TokenOnlyUser99 EnvSecretPass88 Proxy-Authorization: Basic c2VjcmV0 Authorization: Bot MTIz.abc.xyz"),
+				Err: errors.New(`proxyconnect tcp: http://alice:p@ssword42@proxy.internal:8080 TokenOnlyUser99 envuser p%20ss88 Proxy-Authorization: Basic "YWxpY2U6cEBzcw==" Basic "cXVvdGVkU2VjcmV0" Authorization: Bot "MTIz.abc.xyz" Bearer 'singleQuotedTok'`),
 			}
 		}),
 	}
@@ -37,7 +37,11 @@ func TestAPIRedactsProxyUserinfoEnvAndAuthHeaders(t *testing.T) {
 		t.Fatal("get succeeded, want transport error")
 	}
 	msg := err.Error()
-	for _, secret := range []string{"alice", "p@ssword42", "ssword42", "TokenOnlyUser99", "EnvSecretPass88", "c2VjcmV0", "MTIz.abc.xyz", "bot-secret-tok"} {
+	for _, secret := range []string{
+		"alice", "p@ssword42", "ssword42", "TokenOnlyUser99",
+		"envuser", "p%20ss88", "p ss88",
+		"YWxpY2U6cEBzcw==", "cXVvdGVkU2VjcmV0", "MTIz.abc.xyz", "singleQuotedTok", "bot-secret-tok",
+	} {
 		if strings.Contains(msg, secret) {
 			t.Errorf("api.get error leaked %q in %q", secret, msg)
 		}
@@ -104,13 +108,17 @@ func TestRapidAPIRedactEliminatesAllEmbeddedCredentials(t *testing.T) {
 		user := rapid.StringMatching(`[A-Za-z][A-Za-z0-9]{5,12}`).Draw(rt, "user")
 		pass := rapid.StringMatching(`[A-Za-z0-9@]{8,16}`).Draw(rt, "pass")
 		token := rapid.StringMatching(`[A-Za-z0-9._-]{12,24}`).Draw(rt, "token")
-		hdrVal := rapid.StringMatching(`[A-Za-z0-9._-]{10,20}`).Draw(rt, "hdrVal")
+		hdrVal := rapid.StringMatching(`[A-Za-z0-9._=-]{10,20}`).Draw(rt, "hdrVal")
+		quotedVal := rapid.StringMatching(`[A-Za-z0-9._=-]{10,20}`).Draw(rt, "quotedVal")
+		quote := rapid.SampledFrom([]string{`"`, `'`}).Draw(rt, "quote")
 
 		a := newAPI("https://discord.example/api/v10", token, "0.1.2", &http.Client{})
 		raw := "Get failed via " + scheme + "://" + user + ":" + pass + "@proxy.internal:8080" +
-			" Authorization: Bot " + token + " Proxy-Authorization: Basic " + hdrVal
+			" Authorization: Bot " + token +
+			" Proxy-Authorization: Basic " + quote + quotedVal + quote +
+			" Basic " + quote + hdrVal + quote
 		scrubbed := a.redact(raw)
-		for _, secret := range []string{user, pass, token, hdrVal} {
+		for _, secret := range []string{user, pass, token, hdrVal, quotedVal} {
 			if strings.Contains(scrubbed, secret) {
 				rt.Fatalf("api.redact leaked %q in %q", secret, scrubbed)
 			}
