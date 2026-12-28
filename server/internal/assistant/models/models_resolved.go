@@ -71,6 +71,7 @@ type resolvedPermission struct {
 
 const (
 	localDefaultTTL          = 30 * time.Second
+	localDefaultNegativeTTL  = 15 * time.Second
 	localDefaultProbeTimeout = 1500 * time.Millisecond
 )
 
@@ -125,6 +126,69 @@ func (s *Component) cacheLauncherLocalDefault(ctx context.Context, machine, laun
 	}
 }
 
+func (s *Component) cacheLauncherLocalDefaultNegative(machine, launcher, agent string) {
+	if machine == "" {
+		return
+	}
+	now := time.Now()
+	c := &s.models
+	c.CacheMu.Lock()
+	defer c.CacheMu.Unlock()
+	if c.LocalDefaults == nil {
+		c.LocalDefaults, c.LocalDefaultsAt = map[string]*proto.LocalCLIDefault{}, map[string]time.Time{}
+	}
+	if len(c.LocalDefaults) > 128 {
+		c.LocalDefaults, c.LocalDefaultsAt = map[string]*proto.LocalCLIDefault{}, map[string]time.Time{}
+	}
+	if launcher != "" {
+		k := machine + "\x00" + launcher
+		c.LocalDefaults[k], c.LocalDefaultsAt[k] = nil, now
+	}
+	if agent != "" {
+		k := machine + "\x00agent:" + agent
+		c.LocalDefaults[k], c.LocalDefaultsAt[k] = nil, now
+	}
+}
+
+// InvalidateLocalDefault clears cached local CLI defaults (positive and negative) for machine and agent.
+// An empty agent clears all entries for machine; an empty machine clears the entire cache.
+func (s *Component) InvalidateLocalDefault(machine, agent string) {
+	c := &s.models
+	c.CacheMu.Lock()
+	defer c.CacheMu.Unlock()
+	if c.LocalDefaults == nil || c.LocalDefaultsAt == nil {
+		return
+	}
+	if machine == "" {
+		c.LocalDefaults, c.LocalDefaultsAt = nil, nil
+		return
+	}
+	if agent == "" {
+		prefix := machine + "\x00"
+		for k := range c.LocalDefaultsAt {
+			if strings.HasPrefix(k, prefix) {
+				delete(c.LocalDefaults, k)
+				delete(c.LocalDefaultsAt, k)
+			}
+		}
+		return
+	}
+	agentKey := machine + "\x00agent:" + agent
+	delete(c.LocalDefaults, agentKey)
+	delete(c.LocalDefaultsAt, agentKey)
+	prefix := machine + "\x00"
+	for k := range c.LocalDefaultsAt {
+		if !strings.HasPrefix(k, prefix) || strings.HasPrefix(k, prefix+"agent:") {
+			continue
+		}
+		launcher := strings.TrimPrefix(k, prefix)
+		if launcher == agent || InferAgentFromLauncherName(launcher) == agent {
+			delete(c.LocalDefaults, k)
+			delete(c.LocalDefaultsAt, k)
+		}
+	}
+}
+
 func (s *Component) cachedLocalDefault(machine, launcher, agent string) (*proto.LocalCLIDefault, bool) {
 	if machine == "" {
 		return nil, false
@@ -143,8 +207,15 @@ func (s *Component) cachedLocalDefault(machine, launcher, agent string) (*proto.
 		keys = append(keys, machine+"\x00agent:"+agent)
 	}
 	for _, k := range keys {
-		if at, ok := c.LocalDefaultsAt[k]; ok && time.Since(at) < localDefaultTTL {
-			return cloneLocalDefault(c.LocalDefaults[k]), true
+		if at, ok := c.LocalDefaultsAt[k]; ok {
+			val := c.LocalDefaults[k]
+			ttl := localDefaultTTL
+			if val == nil {
+				ttl = localDefaultNegativeTTL
+			}
+			if time.Since(at) < ttl {
+				return cloneLocalDefault(val), true
+			}
 		}
 	}
 	return nil, false
@@ -242,6 +313,8 @@ func (c *Component) launcherLocalDefault(ctx context.Context, machine, launcherN
 	memo.mu.Unlock()
 	if probed != nil {
 		c.cacheLauncherLocalDefault(ctx, machine, launcherName, agent, probed)
+	} else if ctx.Err() == nil {
+		c.cacheLauncherLocalDefaultNegative(machine, launcherName, agent)
 	}
 	return probed
 }

@@ -3,11 +3,15 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -367,4 +371,90 @@ func TestModelsResolvedCodexLocalEffortRespectsModelSupportedEfforts(t *testing.
 	if kb.EffectiveResolved == nil || kb.EffectiveResolved.Effort != "medium" {
 		t.Fatalf("expected codex kb (no xhigh support) to fall back to medium, got %+v", kb.EffectiveResolved)
 	}
+}
+
+func TestLauncherLocalDefaultNegativeCacheTTLAndInvalidation(t *testing.T) {
+	s, f, _ := modelService(t)
+	var probes atomic.Int64
+	var fail atomic.Bool
+	fail.Store(true)
+
+	f.answerNode("codex.settings", func(_ string, _ json.RawMessage) (any, error) {
+		probes.Add(1)
+		if fail.Load() {
+			return nil, errors.New("probe timeout")
+		}
+		return map[string]any{
+			"settings": []map[string]any{
+				{"key": "model", "value": "gpt-6.2-sol"},
+				{"key": "model_reasoning_effort", "value": "high", "default": "medium"},
+			},
+		}, nil
+	})
+
+	// Canceled caller context must NOT populate negative cache.
+	canceledCtx, cancel := context.WithCancel(withLocalDefaultProbe(context.Background()))
+	cancel()
+	if got := s.launcherLocalDefault(canceledCtx, "server", "codex", "codex", nil); got != nil {
+		t.Fatalf("canceled probe = %+v, want nil", got)
+	}
+	if _, hit := s.cachedLocalDefault("server", "codex", "codex"); hit {
+		t.Fatal("canceled context must not populate negative cache")
+	}
+	probes.Store(0)
+
+	// First real failure probes once and populates negative cache.
+	ctx1 := withLocalDefaultProbe(context.Background())
+	if got := s.launcherLocalDefault(ctx1, "server", "codex", "codex", nil); got != nil {
+		t.Fatalf("first failed probe = %+v, want nil", got)
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("probes after first miss = %d, want 1", probes.Load())
+	}
+
+	// Second independent request hits negative cache without re-probing.
+	ctx2 := withLocalDefaultProbe(context.Background())
+	if got := s.launcherLocalDefault(ctx2, "server", "codex", "codex", nil); got != nil {
+		t.Fatalf("negative cache hit = %+v, want nil", got)
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("probes after negative cache hit = %d, want 1", probes.Load())
+	}
+
+	// Expiring negative TTL allows re-probe and picks up healthy config.
+	fail.Store(false)
+	s.models.CacheMu.Lock()
+	for k := range s.models.LocalDefaultsAt {
+		s.models.LocalDefaultsAt[k] = time.Now().Add(-localDefaultNegativeTTL - time.Second)
+	}
+	s.models.CacheMu.Unlock()
+
+	ctx3 := withLocalDefaultProbe(context.Background())
+	got := s.launcherLocalDefault(ctx3, "server", "codex", "codex", nil)
+	if got == nil || got.Model != "gpt-6.2-sol" || got.Effort != "high" {
+		t.Fatalf("re-probe after negative TTL expiry = %+v", got)
+	}
+	if probes.Load() != 2 {
+		t.Fatalf("probes after negative TTL expiry = %d, want 2", probes.Load())
+	}
+
+	// Explicit invalidation clears cached positive entry immediately.
+	s.InvalidateLocalDefault("server", "codex")
+	if _, hit := s.cachedLocalDefault("server", "codex", "codex"); hit {
+		t.Fatal("expected cache miss immediately after InvalidateLocalDefault")
+	}
+
+	// Concurrent reads + invalidations must be race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				_ = s.launcherLocalDefault(withLocalDefaultProbe(context.Background()), "server", "codex", "codex", nil)
+				s.InvalidateLocalDefault("server", "codex")
+			}
+		}()
+	}
+	wg.Wait()
 }

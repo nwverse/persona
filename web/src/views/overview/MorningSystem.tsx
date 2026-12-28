@@ -4,7 +4,7 @@
 // routines, the extensions and the hub's update status. Nothing here changes anything.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
-import { api } from "../../lib/api";
+import { api, ApiError } from "../../lib/api";
 import { listExtensions, isProblem, type HubExtension } from "../../lib/extensions";
 import { hubUpdate, type HubUpdateStatus } from "../../lib/hub-update";
 import { LIST_KINDS, type KBEntry, type KBKind, type KBList } from "../../lib/kb";
@@ -283,8 +283,13 @@ export function Tokens() {
 const KB_ICON: Record<KBKind, IconName> = { projects: "layers", topics: "light", chats: "chat", people: "person", docs: "read", meetings: "video", events: "calendar", recordings: "mic" };
 
 /** The knowledge base's last day: how many entries changed and the newest three. Read once when Overview opens. */
+interface KBRecentResponse {
+  count: number;
+  items: Pick<KBEntry, "kind" | "id" | "name" | "updated">[];
+}
+
 export function Knowledge() {
-  const [recent, setRecent] = useState<KBEntry[] | null>(null);
+  const [recent, setRecent] = useState<{ count: number; items: Pick<KBEntry, "kind" | "id" | "name" | "updated">[] } | null>(null);
   const hasStats = useStore((st) => st.features.includes("kb_stats"));
   const [stats, setStats] = useState<KBStats | null>(null);
   useEffect(() => {
@@ -315,19 +320,50 @@ export function Knowledge() {
   useEffect(() => {
     const ctrl = new AbortController();
     const since = Date.now() - 86_400_000;
-    void Promise.all(LIST_KINDS.map((k) => api<KBList>(`/kb/${k}`, { signal: ctrl.signal }).then((r) => (r.items ?? []).map((e) => ({ ...e, kind: e.kind || k })), () => [] as KBEntry[]))).then((lists) => {
-      if (ctrl.signal.aborted) return;
-      setRecent(lists.flat().filter((e) => e.updated && Date.parse(e.updated) >= since).sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? "")));
+    const params = new URLSearchParams({
+      since: new Date(since).toISOString(),
+      limit: "3",
+      kinds: LIST_KINDS.join(","),
     });
+    const fallback = () =>
+      Promise.all(
+        LIST_KINDS.map((k) =>
+          api<KBList>(`/kb/${k}`, { signal: ctrl.signal }).then(
+            (r) => (r.items ?? []).map((e) => ({ ...e, kind: e.kind || k })),
+            () => [] as KBEntry[],
+          ),
+        ),
+      ).then((lists) => {
+        if (ctrl.signal.aborted) return;
+        const matched = lists
+          .flat()
+          .filter((e) => e.updated && Date.parse(e.updated) >= since)
+          .sort((a, b) => (b.updated ?? "").localeCompare(a.updated ?? ""));
+        setRecent({ count: matched.length, items: matched.slice(0, 3) });
+      });
+    void api<KBRecentResponse>(`/kb/recent?${params}`, { signal: ctrl.signal }).then(
+      (r) => {
+        if (ctrl.signal.aborted) return;
+        setRecent({ count: r.count ?? 0, items: r.items ?? [] });
+      },
+      (err) => {
+        if (ctrl.signal.aborted) return;
+        if (err instanceof ApiError && err.status === 404) {
+          void fallback();
+          return;
+        }
+        setRecent({ count: 0, items: [] });
+      },
+    );
     return () => ctrl.abort();
   }, []);
   return (
     <section>
       <Rule title={t("overview-morning.knowledge")} link={{ to: { name: "kb" }, label: t("overview-morning.open") }} />
-      {recent && (recent.length === 0 ? <Quiet>{t("overview-morning.kb_quiet")}</Quiet> : (
+      {recent && (recent.count === 0 ? <Quiet>{t("overview-morning.kb_quiet")}</Quiet> : (
         <>
-          <p className="mb-1 text-meta text-ink-2">{t("overview-morning.kb_changed", { count: recent.length })}</p>
-          {recent.slice(0, 3).map((e) => {
+          <p className="mb-1 text-meta text-ink-2">{t("overview-morning.kb_changed", { count: recent.count })}</p>
+          {recent.items.slice(0, 3).map((e) => {
             const to: Route = { name: "kb", kind: e.kind, id: e.id };
             return (
               <a key={`${e.kind}/${e.id}`} href={href(to)} onClick={(ev) => onLinkClick(ev, to)} className="flex items-center gap-2.5 py-1.5 hover:underline">

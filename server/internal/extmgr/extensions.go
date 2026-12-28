@@ -915,6 +915,10 @@ func (ps *extensions) changed(c extension.Change) {
 	// pair cannot leave a due unpaused row for this tick's runDue (#23098 round-3 finding B2). It is wake-only after
 	// the durable transition; the loop's reconcile does the rest.
 	if ps.h != nil {
+		ps.h.voiceModels.Invalidate(c.ID)
+		if c.Old != nil && c.Old.Record.ID != c.ID {
+			ps.h.voiceModels.Invalidate(c.Old.Record.ID)
+		}
 		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
 	}
 	ps.memoryHost().ConfigChanged(c)
@@ -1319,6 +1323,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	old := ps.byID[id]
 	delete(ps.byID, id)
 	ps.mu.Unlock()
+	if ps.h != nil {
+		ps.h.voiceModels.Invalidate(id)
+	}
 	why := tokenStopReason(ps.reg.SnapshotExact(id))
 	if ps.h != nil {
 		ps.h.widgetsDropExtension(id)
@@ -1496,6 +1503,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	ps.mu.Lock()
 	ps.byID[id] = hp
 	ps.mu.Unlock()
+	if ps.h != nil {
+		ps.h.voiceModels.Invalidate(id)
+	}
 	if hp.sandboxRetry != nil {
 		go ps.retrySandboxed(ctx, id, hp)
 	}
