@@ -117,13 +117,29 @@ func TestTaskHandoffLongInstructionsBoundQuery(t *testing.T) {
 }
 
 func TestTaskHandoffReportsTimeoutAndDenial(t *testing.T) {
-	c := NewWithSync(newHost(t), delayedFacts{delay: 3 * time.Second})
+	h := newHost(t)
+	c := NewWithSync(h, delayedFacts{delay: 3 * time.Second})
+	for _, tc := range []struct {
+		query, want string
+		outward     bool
+	}{{"<quoted>", "query_denied", false}, {"Water planning", "outward_reader", true}} {
+		h.outward = tc.outward
+		trace := BeginWorkerHandoff()
+		rows, check := c.prepareHandoff(t.Context(), tc.query, "", "en", func(context.Context) bool {
+			t.Fatal("authorization should not run")
+			return false
+		}, trace)
+		if len(rows) != 0 || check != nil || trace.outcome != tc.want {
+			t.Error(trace.outcome)
+		}
+	}
+	h.outward = false
 	for _, allowed := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		trace := BeginWorkerHandoff()
 		rows, check := c.PrepareTaskHandoff(ctx, trace, nil, "Water planning", "", "", "en", func(context.Context) bool { return allowed })
 		cancel()
-		if len(rows) != 0 || check != nil || allowed && trace.outcome != "timeout" || !allowed && trace.outcome != "access_denied" {
+		if len(rows) != 0 || check != nil || allowed && trace.outcome != "timeout" || !allowed && trace.outcome != "todo_denied" {
 			t.Error(trace.outcome)
 		}
 	}

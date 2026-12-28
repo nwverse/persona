@@ -244,10 +244,15 @@ func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang str
 }
 
 func (c *Component) prepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool, trace *handoffTrace) ([]proto.AssistantEntry, func(context.Context) bool) {
-	trace.outcome = "access_denied"
+	trace.outcome = "todo_denied"
 	ctx, cancel := context.WithTimeout(ctx, memoryapp.HandoffReadTimeout)
 	defer cancel()
 	if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) || !authorize(ctx) {
+		if !memoryQueryAllowed(query) {
+			trace.outcome = "query_denied"
+		} else if c.host.OutwardReader(ctx) {
+			trace.outcome = "outward_reader"
+		}
 		return nil, nil
 	}
 	e, err := c.host.Knowledge(ctx)
