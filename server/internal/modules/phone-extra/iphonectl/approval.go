@@ -297,7 +297,7 @@ func (r Rules) checkTyping(v *Verdict, step Step, t Touch, screen *Screen, app A
 		v.need(Password, "secure field "+describe(field.Element))
 	case field != nil:
 		// A placeholder is often the field's value until something is typed.
-		if r.matchesAny(append(names(field.Element), field.Value), Password) {
+		if r.matchesAny(append(names(field.Element), field.Value, field.Hint), Password) {
 			v.need(Password, "field "+describe(field.Element))
 		}
 	case screen != nil && hasSecureField(screen):
@@ -315,7 +315,7 @@ func (r Rules) checkTyping(v *Verdict, step Step, t Touch, screen *Screen, app A
 		switch {
 		case e.secure():
 			v.need(Password, "secure field "+describe(e.Element))
-		case !containers[e.Role] && !passive[e.Role] && r.matchesAny(append(names(e.Element), e.Value), Password):
+		case !containers[e.Role] && !passive[e.Role] && r.matchesAny(append(names(e.Element), e.Value, e.Hint), Password):
 			v.need(Password, "field "+describe(e.Element))
 		}
 	}
@@ -338,7 +338,7 @@ func (r Rules) hasPasswordField(s *Screen) bool {
 		if e.secure() {
 			return true
 		}
-		if !containers[e.Role] && !passive[e.Role] && r.matchesAny(append(names(e.Element), e.Value), Password) {
+		if !containers[e.Role] && !passive[e.Role] && r.matchesAny(append(names(e.Element), e.Value, e.Hint), Password) {
 			return true
 		}
 	}
