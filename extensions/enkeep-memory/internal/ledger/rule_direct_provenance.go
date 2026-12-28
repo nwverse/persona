@@ -13,13 +13,14 @@ import (
 // directRuleProvenance is computed only from per-message verified owner evidence. It deliberately does not read
 // HydratedWeeks/HydratedSceneTypes, EntryObservedProvenance, or member-summary aggregates.
 type directRuleProvenance struct {
-	quotes    int
-	weeks     []string
-	scenes    []string
+	quotes              int
+	weeks               []string
+	scenes              []string
 	quoteIDs            []string
 	latestDay           string
 	leaves              int
 	latestCorrectionDay string
+	highStart           bool
 }
 
 func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatchCtx) directRuleProvenance {
@@ -31,7 +32,7 @@ func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatch
 	visited := map[string]bool{}
 	seenQuotes := map[string]bool{}
 	scan := func(item *entry.Entry) {
-		if item == nil || visited[item.ID] {
+		if item == nil || visited[item.ID] || (UsesV07Provenance(r) && !item.Live()) {
 			return
 		}
 		visited[item.ID] = true
@@ -42,6 +43,9 @@ func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatch
 				continue
 			}
 			contributed = true
+			if ev.Authority == entry.AuthDirectSelfCorrection && strings.EqualFold(item.Type, "correction") {
+				out.highStart = true
+			}
 			if strings.EqualFold(item.Type, "correction") && !strings.EqualFold(strings.TrimSpace(ev.Era), entry.EraHistory) {
 				if d := dayPrefix(ev.Day); d > out.latestCorrectionDay {
 					out.latestCorrectionDay = d
@@ -76,9 +80,23 @@ func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatch
 			out.leaves++
 		}
 	}
-	for _, root := range batch.backingEntries(r, st) {
-		if root == nil || (root.Grain == entry.Class && !root.Live()) {
+	roots := batch.backingEntries(r, st)
+	for _, id := range r.BoundClasses {
+		b := BaseEntryID(id)
+		root := st.Entries[b]
+		if root == nil && st.ColdStore() != nil {
+			root, _, _ = st.ColdStore().LookupEntry(b)
+		}
+		if root != nil {
+			roots = append(roots, root)
+		}
+	}
+	for _, root := range roots {
+		if root == nil || (UsesV07Provenance(r) && root.Grain == entry.Abstract) || (root.Grain == entry.Class && !root.Live()) {
 			continue
+		}
+		if strings.EqualFold(root.Type, "correction") {
+			out.highStart = true
 		}
 		for _, item := range expandEntryForHydration(st, root) {
 			scan(item)
@@ -131,5 +149,8 @@ func decisionRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBat
 	d := directRuleProvenanceFor(r, st, batch)
 	p.UserWeeks, p.SceneTypes, p.QuoteIDs = d.weeks, d.scenes, d.quoteIDs
 	p.NonS6UserQuotes = d.quotes
+	if r != nil {
+		p.HighStart = r.ViolationCount > 0 || r.LastViolationAt != "" || entry.IsExplicitCorrectionText(r.Text) || d.highStart
+	}
 	return p
 }
