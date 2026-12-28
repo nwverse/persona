@@ -6,6 +6,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // Replaced reports that hooks of session id wait, and none of them on the question dialog d asks: d was answered and
@@ -38,13 +40,31 @@ func asks(d *dialogwire.Dialog, ix proto.Interaction) bool {
 	if len(ix.Questions) == 0 {
 		var fields map[string]json.RawMessage
 		_ = json.Unmarshal(ix.ToolInput, &fields)
-		return ix.ToolName == "Bash" && d.Command != "" && squash(d.Command) == squash(stringField(fields, "command"))
+		return ix.ToolName == "Bash" && d.Command != "" && sameCommand(d.Command, stringField(fields, "command"))
 	}
 	q := ix.Questions[0]
 	if d.Review { // the page before the answers go in lists the question
 		return len(ix.Questions) == 1 && strings.Contains(squash(d.Detail), squash(q.Question))
 	}
 	return len(ix.Questions) == 1 && asksQuestion(d, q)
+}
+
+// sameCommand proves that the displayed command and the hook's command are the same. Exact text also covers shell
+// syntax the parser does not follow; different text that either parse cannot prove fails closed.
+func sameCommand(shown, asked string) bool {
+	if shown == asked {
+		return true
+	}
+	shownTree, shownErr := shellcmd.ParseAST(shown)
+	askedTree, askedErr := shellcmd.ParseAST(asked)
+	if shownErr != nil || askedErr != nil {
+		return false
+	}
+	var shownText, askedText strings.Builder
+	if syntax.NewPrinter().Print(&shownText, shownTree) != nil || syntax.NewPrinter().Print(&askedText, askedTree) != nil {
+		return false
+	}
+	return shownText.String() == askedText.String()
 }
 
 // asksQuestion reports that d shows q and its choices. A narrow terminal wraps the question onto rows of which d keeps
