@@ -211,5 +211,55 @@ func TestAvatarStopAndFallbackHeardProperty(t *testing.T) {
 		if strings.Contains(buf3.String(), "cut after -") {
 			rt.Fatalf("negative played duration logged: %s", buf3.String())
 		}
+
+		// Property 4: when c.out can only accept a prefix of held chunks, dropped chunks are excluded from
+		// tt.sent, tt.playEnd, c.pace.playEnd, and tellHeardLocked.
+		acceptN := rapid.IntRange(0, nChunks).Draw(rt, "acceptChunks")
+		c4, up4, _ := heardConversation(t, pipelineWire{})
+		c4.version = 2
+		c4.av = &avatarStage{}
+		// 1 slot for reply{start} plus acceptN audio slots.
+		c4.out = make(chan outFrame, 1+acceptN)
+		tt4 := &ttsCallTurn{
+			gen:       1,
+			replyID:   "pipe-drop-prop",
+			startedAt: base,
+			avatar:    true,
+			pieces:    pieces,
+		}
+		var acceptedDur time.Duration
+		for i := range acceptN {
+			acceptedDur += time.Duration(chunkMs[i]) * time.Millisecond
+		}
+		c4.mu.Lock()
+		c4.ttsTurns = []*ttsCallTurn{tt4}
+		c4.avatarFallBack(base, &avatarTurn{tts: 1, held: held}, "voice instead")
+		sent4, playEnd4, paceEnd4 := tt4.sent, tt4.playEnd, c4.pace.playEnd
+		c4.tellHeardLocked(base.Add(time.Duration(cutMs) * time.Millisecond))
+		c4.mu.Unlock()
+
+		if sent4 != acceptedDur {
+			rt.Fatalf("acceptN=%d: tt.sent=%v, want %v", acceptN, sent4, acceptedDur)
+		}
+		if acceptN == 0 {
+			if !playEnd4.IsZero() || !paceEnd4.IsZero() {
+				rt.Fatalf("acceptN=0: playEnd=%v paceEnd=%v, want zero", playEnd4, paceEnd4)
+			}
+		} else if !playEnd4.Equal(paceEnd4) || !playEnd4.Equal(base.Add(acceptedDur)) {
+			rt.Fatalf("acceptN=%d: playEnd=%v paceEnd=%v, want %v", acceptN, playEnd4, paceEnd4, base.Add(acceptedDur))
+		}
+		played4 := min(acceptedDur, time.Duration(cutMs)*time.Millisecond)
+		var wantParts4 []string
+		for _, p := range pieces {
+			if p.end > played4 {
+				break
+			}
+			wantParts4 = append(wantParts4, p.text)
+		}
+		wantText4 := strings.Join(wantParts4, " ")
+		got4 := up4.ofType("pipeline.heard")
+		if len(got4) != 1 || got4[0]["text"] != wantText4 {
+			rt.Fatalf("acceptN=%d cutMs=%d: pipeline.heard=%v, want text=%q", acceptN, cutMs, got4, wantText4)
+		}
 	})
 }

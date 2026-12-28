@@ -129,11 +129,7 @@ func (c *conversation) onTTSStart(gen uint64) {
 	}
 	t.opened = true
 	c.ttsCutAt = time.Time{}
-	startedAt := t.startedAt
-	if startedAt.IsZero() {
-		startedAt = time.Now()
-	}
-	c.openReply(startedAt)
+	c.openReply(firstNonZero(t.startedAt, time.Now()))
 }
 
 // onTTSFrame delivers one 20 ms PCM16 frame from the TTS bridge along the same app audio path as evAudio.
@@ -207,11 +203,7 @@ func (c *conversation) onTTSFrame(gen uint64, pcm []byte) {
 		now := time.Now()
 		if !t.opened {
 			t.opened = true
-			startedAt := t.startedAt
-			if startedAt.IsZero() {
-				startedAt = now
-			}
-			c.openReply(startedAt)
+			c.openReply(firstNonZero(t.startedAt, now))
 		}
 		if t.holding && !t.voiced && t.holdingText != "" {
 			c.sendApp(map[string]any{"type": "transcript", "role": "assistant", "text": t.holdingText, "final": true})
@@ -262,11 +254,7 @@ func (c *conversation) onTTSDone(gen uint64, cancelled bool, _ error) {
 	if c.closed || cancelled || gen <= c.ttsCancelGen || t == nil {
 		return
 	}
-	now := time.Now()
-	c.ttsDone = slices.DeleteFunc(c.ttsDone, func(d *ttsCallTurn) bool { return !now.Before(d.playEnd) })
-	if now.Before(t.playEnd) {
-		c.ttsDone = append(c.ttsDone, t)
-	}
+	c.keepTTSDoneLocked(time.Now(), t)
 	if !t.voiced && t.replyID != "" {
 		c.markSilentLocked(t.replyID)
 	}
@@ -276,6 +264,13 @@ func (c *conversation) onTTSDone(gen uint64, cancelled bool, _ error) {
 	}
 	if t.opened {
 		c.closeReply(false)
+	}
+}
+
+func (c *conversation) keepTTSDoneLocked(now time.Time, t *ttsCallTurn) {
+	c.ttsDone = slices.DeleteFunc(c.ttsDone, func(d *ttsCallTurn) bool { return d == t || !now.Before(d.playEnd) })
+	if t != nil && now.Before(t.playEnd) {
+		c.ttsDone = append(c.ttsDone, t)
 	}
 }
 
@@ -340,9 +335,7 @@ func (c *conversation) feedTTSLocked(e event) {
 		if gen == 0 {
 			return
 		}
-		c.ttsLastGen = gen
-		c.ttsCurGen = gen
-		c.ttsReplyHadTurn = true
+		c.ttsLastGen, c.ttsCurGen, c.ttsReplyHadTurn = gen, gen, true
 		if c.meeting != nil && c.meeting.continuous && c.meeting.holdingTimer != nil {
 			c.cancelMeetingHoldingLocked()
 			c.meeting.holdingSpoke = true
@@ -350,12 +343,7 @@ func (c *conversation) feedTTSLocked(e event) {
 				c.meeting.turnKind = "holding"
 			}
 		}
-		startedAt := c.ttsCurStart
-		if startedAt.IsZero() {
-			startedAt = time.Now()
-		}
-		c.ttsTurns = append(c.ttsTurns, &ttsCallTurn{gen: gen, replyID: c.ttsCurReply, startedAt: startedAt, cancelCh: make(chan struct{}),
-			tag: e.tag})
+		c.ttsTurns = append(c.ttsTurns, &ttsCallTurn{gen: gen, replyID: c.ttsCurReply, startedAt: firstNonZero(c.ttsCurStart, time.Now()), cancelCh: make(chan struct{}), tag: e.tag})
 	}
 	if delta != "" {
 		c.tts.Feed(c.ttsCurGen, delta)
@@ -381,9 +369,7 @@ func (c *conversation) endTTSTextLocked() {
 		c.tts.EndText(c.ttsCurGen)
 		c.ttsCurGen = 0
 	}
-	c.ttsCurReply = ""
-	c.ttsCurStart = time.Time{}
-	c.ttsFedText = ""
+	c.ttsCurReply, c.ttsCurStart, c.ttsFedText = "", time.Time{}, ""
 }
 
 // cancelTTSLocked cancels the active and all queued TTS bridge turns (mu held), advancing the
@@ -404,7 +390,6 @@ func (c *conversation) cancelTTSLocked(sendClear bool) {
 	}
 	c.ttsTurns, c.ttsDone = nil, nil
 	if c.av != nil {
-		c.av.fallbackDone = nil
 		for _, at := range c.av.turns {
 			at.ttsTurn = nil
 		}
@@ -456,53 +441,16 @@ func (c *conversation) ttsCutLocked(now time.Time, sendClear bool) {
 // reply as generated, and the log says so.
 func (c *conversation) tellHeardLocked(now time.Time) {
 	hw, ok := c.w.(heardWire)
-	var done []*ttsCallTurn
-	seen := make(map[*ttsCallTurn]struct{})
-	addDone := func(t *ttsCallTurn) {
-		if t == nil {
-			return
-		}
-		if _, dup := seen[t]; dup {
-			return
-		}
-		seen[t] = struct{}{}
-		done = append(done, t)
-	}
-	if c.av != nil {
-		for _, d := range c.av.fallbackDone {
-			if d != nil && now.Before(d.playEnd) {
-				addDone(d)
-			}
-		}
-		c.av.fallbackDone = nil
-		for _, at := range c.av.turns {
-			if at.ttsTurn != nil {
-				addDone(at.ttsTurn)
-			}
-		}
-	}
-	for _, d := range c.ttsDone {
-		if d != nil && now.Before(d.playEnd) {
-			addDone(d)
-		}
-	}
+	turns := slices.DeleteFunc(c.ttsDone, func(d *ttsCallTurn) bool { return !now.Before(d.playEnd) })
 	c.ttsDone = nil
-	slices.SortStableFunc(done, func(a, b *ttsCallTurn) int {
-		if a.gen < b.gen {
-			return -1
-		}
-		if a.gen > b.gen {
-			return 1
-		}
-		return 0
-	})
-	turns := done
-	for _, t := range c.ttsTurns {
-		if _, dup := seen[t]; !dup {
-			seen[t] = struct{}{}
-			turns = append(turns, t)
+	if c.av != nil {
+		for _, at := range c.av.turns {
+			if at.ttsTurn != nil && !slices.Contains(turns, at.ttsTurn) && !slices.Contains(c.ttsTurns, at.ttsTurn) {
+				turns = append(turns, at.ttsTurn)
+			}
 		}
 	}
+	turns = append(turns, c.ttsTurns...)
 	for _, t := range turns {
 		switch {
 		case t.replyID == "":
@@ -530,7 +478,7 @@ func (c *conversation) tellHeardLocked(now time.Time) {
 
 func (c *conversation) ttsTurnLocked(gen uint64) *ttsCallTurn {
 	for _, t := range c.ttsTurns {
-		if t.gen == gen {
+		if gen != 0 && t.gen == gen {
 			return t
 		}
 	}
