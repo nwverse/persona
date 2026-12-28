@@ -112,6 +112,7 @@ func TestServedPublish25KMeasurements(t *testing.T) {
 	c.PublishBackground()
 	c.Publish()
 	c.St.Unlock()
+	a.servedChanged(false, "measurement")
 	select {
 	case <-entered:
 	case <-time.After(30 * time.Second):
