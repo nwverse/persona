@@ -131,7 +131,7 @@ func (rh *RuntimeHost) slotTransfer() resident.CompanionTransfer {
 }
 
 func (rh *RuntimeHost) releaseSlotAgy(c *agyCompanion) bool {
-	if rh.slotRelease == nil || rh.ctx == nil || rh.ctx.Err() == nil || c.pkgHash == "" || !runnerHandoverPossible() || !rh.slotRelease() {
+	if rh.slotRelease == nil || rh.agy().disabled.Load() || rh.ctx == nil || rh.ctx.Err() == nil || c.pkgHash == "" || !runnerHandoverPossible() || !rh.slotRelease() {
 		return false
 	}
 	r := c.runner
@@ -189,7 +189,7 @@ func recordCompanion(c *hostedCompanion) error {
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(companionRecord{Conv: r.conv, Runtime: r.runtime, RunnerPID: r.meta.PID, RunnerStart: r.meta.StartTime,
+	data, err := json.Marshal(companionRecord{Conv: r.conv, Runtime: r.runtime, RunnerPID: r.meta.PID, RunnerStart: r.meta.StartTime, ChildPID: r.meta.ChildPID, ChildStart: r.meta.ChildStartTime,
 		LastSeq: r.appliedCursor(), State: state})
 	if err != nil {
 		return err

@@ -50,6 +50,7 @@ type agyBridge struct {
 	// lifecycleMu serializes setAgyBridge start/stop transitions across unlocked waits (<-done,
 	// expectAgyCompanion, companion stop); always acquired before mu.
 	lifecycleMu sync.Mutex
+	disabled    atomic.Bool // fixed at cancellation, before the parent can also end
 	mu          sync.Mutex
 	cancel      context.CancelFunc
 	done        chan struct{}
@@ -239,6 +240,7 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 		return
 	}
 	if !on {
+		b.disabled.Store(rh.ctx == nil || rh.ctx.Err() == nil)
 		b.cancel()
 		b.cancel = nil
 		b.wakeCh = nil
@@ -258,8 +260,11 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 				if c.slotAdopted {
 					go io.Copy(io.Discard, c.runner.stdout)
 					go io.Copy(io.Discard, c.runner.stderr)
+					c.supervise(rh.dataDir, rh.dialPath())
 				}
-				c.stop(rh.dataDir)
+				if !rh.releaseSlotAgy(c) {
+					c.stop(rh.dataDir)
+				}
 				b.mu.Lock()
 			}
 		default:
@@ -267,6 +272,7 @@ func (rh *RuntimeHost) setAgyBridge(on bool) {
 		b.adopted, b.expected, b.childStart = nil, "", ""
 		return
 	}
+	b.disabled.Store(false)
 	ctx, cancel := rh.bridgeContext()
 	done := make(chan struct{})
 	wakeCh := make(chan struct{}, 1)
@@ -455,12 +461,8 @@ func (rh *RuntimeHost) replaceLeftAgy(ctx context.Context, began time.Time) (wai
 
 func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wake <-chan struct{}, recovery error) {
 	defer close(done)
-	for recovery != nil {
-		rh.logger.Printf("agy runtime: startup reclaim: %v", recovery)
-		if !sleepCtx(ctx, agyBridgeProbeEvery) {
-			return
-		}
-		recovery = rh.recoverSlotAgy(ctx)
+	if recovery != nil && !rh.slotTransfer().AwaitRecovery(ctx, recovery, rh.recoverSlotAgy) {
+		return
 	}
 	wait, began := agyBridgeRestartMin, time.Now()
 	loggedMissingJS := false
@@ -611,6 +613,13 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 	var proxyChange agyProxyChange
 	// idleRestart restarts the companion once no turn is at work on it and no call waits on it: admissions are
 	// suspended while it checks again, so no turn racing in is cut.
+	samePeer := func(peer *runtimeConn) bool {
+		if !c.slotAdopted {
+			return true
+		}
+		current, _ := rh.agyPeers(instance)
+		return current == peer && peer.listedSessions()
+	}
 	idleRestart := func(builtin *runtimeConn) bool {
 		if builtin == nil {
 			return true
@@ -619,7 +628,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			return false
 		}
 		builtin.peer.SuspendCalls()
-		if builtin.agyBusy() {
+		if !samePeer(builtin) || builtin.agyBusy() {
 			builtin.peer.ResumeCalls()
 			return false
 		}
@@ -642,17 +651,15 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			return false, err
 		case <-wake:
 		case <-probe.C:
-			// A reconnecting companion has no session inventory yet. In
-			// particular, a missing peer is not evidence that a turn finished.
-			if c.slotAdopted {
-				builtin, _ := rh.agyPeers(instance)
-				if !builtin.listedSessions() {
-					continue
-				}
+			builtin, _ := rh.agyPeers(instance)
+			if c.slotAdopted && !builtin.listedSessions() {
+				continue
 			}
 			now := statAgy(findAgyExecutable())
 			if change.See(bin, now) {
-				builtin, _ := rh.agyPeers(instance)
+				if !samePeer(builtin) {
+					continue
+				}
 				if builtin != nil && builtin.agyBusy() {
 					if now.Path != "" && builtin.supportsBinaryUpdate() {
 						cutCtx, cutCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -677,7 +684,7 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 					if change.DrainSince.IsZero() {
 						change.DrainSince = time.Now()
 					}
-					if agyBridgeDrainMax > 0 && time.Since(change.DrainSince) >= agyBridgeDrainMax {
+					if samePeer(builtin) && agyBridgeDrainMax > 0 && time.Since(change.DrainSince) >= agyBridgeDrainMax {
 						rh.logger.Printf("agy runtime: %s; drain limit (%s) reached while sessions remain active; restarting", change.Describe(bin), agyBridgeDrainMax)
 						stopChild()
 						return true, nil
@@ -690,7 +697,6 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 				return true, nil
 			}
 			if proxyChange.See(proxySig, agyProxySignature(ctx)) {
-				builtin, _ := rh.agyPeers(instance)
 				if !idleRestart(builtin) {
 					continue
 				}
@@ -701,7 +707,6 @@ func (rh *RuntimeHost) superviseAgyCompanion(ctx context.Context, c *agyCompanio
 			if hash := builtinAgyPackageHash(); c.pkgHash != "" && hash != "" && c.pkgHash != hash {
 				// Taken over from an image that carried another companion package: it runs on until it is idle, and
 				// is then replaced by this image's, without holding up the update that brought it (no drain).
-				builtin, _ := rh.agyPeers(instance)
 				if !idleRestart(builtin) {
 					continue
 				}

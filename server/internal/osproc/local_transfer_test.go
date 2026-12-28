@@ -15,7 +15,7 @@ func TestLocalTransferRequiresLiveStandbyAndSwitch(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	active := localProcess(os.Getppid())
-	offer := localOffer{Version: 1, Dir: dir, From: active, To: localProcess(os.Getpid()), At: now}
+	offer := localOffer{Version: 2, Dir: dir, From: active, To: localProcess(os.Getpid()), At: now}
 	status := active.PID
 	if !offer.valid(dir, active, status, now) {
 		t.Fatal("healthy standby refused")
@@ -75,5 +75,24 @@ func TestLocalTransferRevocation(t *testing.T) {
 	}
 	if !localWrite(dir, "slot-active", localProcess(os.Getpid())) || LocalSlotRelease(dir) != nil {
 		t.Fatal("unrelated node matched")
+	}
+}
+
+// A delayed withdrawal must never revoke a later publication, even if
+// the standby retried from the same process.
+func TestLocalTransferWithdrawsOnlyOwnOffer(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "run"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !localWrite(dir, "slot-active", localProcess(os.Getppid())) {
+		t.Fatal("active")
+	}
+	first := OfferLocalTransfer(dir)
+	defer OfferLocalTransfer(dir)()
+	first()
+	var current localOffer
+	if !publishedOffer(dir, &current) || !current.valid(dir, localProcess(os.Getppid()), os.Getppid(), time.Now()) {
+		t.Fatal("earlier withdrawal revoked successor")
 	}
 }

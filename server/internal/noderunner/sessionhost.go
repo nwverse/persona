@@ -168,6 +168,7 @@ func writePrivate(path string, data []byte) error {
 // runner can leave a live child. It never connects to unrelated sessions.
 func RuntimeInventory(dataDir, prefix, runtime string) ([]sessionhost.Hosted, error) {
 	var entries []sessionhost.Hosted
+	candidates := map[string]bool{}
 	seen := map[string]bool{}
 	for _, root := range runnerRoots(dataDir) {
 		if seen[root] {
@@ -183,6 +184,9 @@ func RuntimeInventory(dataDir, prefix, runtime string) ([]sessionhost.Hosted, er
 		}
 		for _, file := range files {
 			conv, ok := strings.CutSuffix(file.Name(), ".json")
+			if !ok {
+				conv, ok = strings.CutSuffix(file.Name(), ".sock")
+			}
 			if !ok || !strings.HasPrefix(conv, prefix) || !validID.MatchString(conv) {
 				continue
 			}
@@ -190,11 +194,13 @@ func RuntimeInventory(dataDir, prefix, runtime string) ([]sessionhost.Hosted, er
 			if err != nil {
 				return nil, err
 			}
-			if path != filepath.Join(root, file.Name()) {
+			if filepath.Dir(path) != root || candidates[conv] {
 				continue
 			}
+			candidates[conv] = true
 			m, err := ReadMetadata(path)
 			if errors.Is(err, os.ErrNotExist) {
+				entries = append(entries, sessionhost.Hosted{Conv: sessionhost.ConvID(conv)})
 				continue
 			}
 			if err != nil {

@@ -2,6 +2,7 @@ package osproc
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -32,7 +33,7 @@ type localOffer struct {
 }
 
 func (o localOffer) valid(dir string, active localIdentity, heldPID int, now time.Time) bool {
-	return o.Version == 1 && o.Dir == dir && o.From == active && o.From != o.To && active.live() && o.To.live() &&
+	return o.Version == 2 && o.Dir == dir && o.From == active && o.From != o.To && active.live() && o.To.live() &&
 		!now.Before(o.At) && now.Sub(o.At) < time.Minute && heldPID == active.PID
 }
 
@@ -60,16 +61,27 @@ func localWrite(dir, name string, v any) bool {
 func OfferLocalTransfer(dir string) func() {
 	var active localIdentity
 	self := localProcess(os.Getpid())
-	if !localRead(dir, "slot-active", &active) || !active.live() || !self.live() ||
-		!localWrite(dir, "slot-offer", localOffer{1, dir, active, self, time.Now()}) {
+	if !localRead(dir, "slot-active", &active) || !active.live() || !self.live() {
 		return func() {}
 	}
-	return func() {
-		var offer localOffer
-		if localRead(dir, "slot-offer", &offer) && offer.To == self {
-			_ = os.Remove(filepath.Join(dir, "run", "slot-offer"))
-		}
+	o := localOffer{2, dir, active, self, time.Now()}
+	// A candidate withdraws only its own proof. Never unlink the shared
+	// pointer after reading it: another standby may already have replaced it.
+	withdraw := func() { _ = os.Remove(filepath.Join(dir, "run", o.proof())) }
+	if !localWrite(dir, o.proof(), o) || !localWrite(dir, "slot-offer", o) {
+		withdraw()
+		return func() {}
 	}
+	return withdraw
+}
+
+func (o localOffer) proof() string {
+	return fmt.Sprintf("slot-offer-%d-%d", o.To.PID, o.At.UnixNano())
+}
+
+func publishedOffer(dir string, o *localOffer) bool {
+	var proof localOffer
+	return localRead(dir, "slot-offer", o) && localRead(dir, o.proof(), &proof) && proof == *o
 }
 
 // OwnLocalSlot identifies the process at the root of the slot -> built-in
@@ -89,7 +101,7 @@ func OwnLocalSlot(dir string) func() {
 // pipe, SIGTERM or release during edge shutdown must never authorize detach.
 func ConfirmLocalTransfer(dir string, heldPID int) {
 	var o localOffer
-	if localRead(dir, "slot-offer", &o) && o.valid(dir, localProcess(os.Getpid()), heldPID, time.Now()) {
+	if publishedOffer(dir, &o) && o.valid(dir, localProcess(os.Getpid()), heldPID, time.Now()) {
 		localWrite(dir, "slot-release", o)
 	}
 }
@@ -104,7 +116,7 @@ func LocalSlotRelease(dir string) func() bool {
 	}
 	return func() bool {
 		var offer, release localOffer
-		return localRead(dir, "slot-release", &release) && localRead(dir, "slot-offer", &offer) && offer == release &&
+		return localRead(dir, "slot-release", &release) && publishedOffer(dir, &offer) && offer == release &&
 			release.valid(dir, active, active.PID, time.Now())
 	}
 }

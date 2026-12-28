@@ -26,6 +26,8 @@ type companionRecord struct {
 	Slot        *SlotReceipt    `json:"slot,omitempty"`
 	Conv        string          `json:"conv"`
 	Runtime     string          `json:"runtime"`
+	ChildPID    int             `json:"child_pid,omitempty"`
+	ChildStart  string          `json:"child_start,omitempty"`
 	RunnerPID   int             `json:"runner_pid"`
 	RunnerStart string          `json:"runner_start"`
 	LastSeq     uint64          `json:"last_seq"`
@@ -95,7 +97,7 @@ type companionTransfer struct {
 type AttachCompanion func(sessionhost.Hosted, CompanionRecord, *noderunner.Client, runnerproto.Metadata) error
 
 func (t companionTransfer) Publish(meta runnerproto.Metadata, state []byte, cursor uint64, bin os.FileInfo, timeout time.Duration) bool {
-	rec := companionRecord{Conv: meta.Conv, Runtime: meta.Runtime, RunnerPID: meta.PID, RunnerStart: meta.StartTime, LastSeq: cursor, State: state, Slot: &SlotReceipt{Version: 1, At: time.Now(), Binary: BinaryStamp(bin)}}
+	rec := companionRecord{Conv: meta.Conv, Runtime: meta.Runtime, RunnerPID: meta.PID, ChildPID: meta.ChildPID, ChildStart: meta.ChildStartTime, RunnerStart: meta.StartTime, LastSeq: cursor, State: state, Slot: &SlotReceipt{Version: 1, At: time.Now(), Binary: BinaryStamp(bin)}}
 	data, err := json.Marshal(rec)
 	if err == nil {
 		err = t.Records.Write("companion:"+rec.Conv, filepath.Join(t.RecordDir, rec.Conv+".json"), data, nil)
@@ -121,28 +123,84 @@ func (t companionTransfer) Recover(ctx context.Context, possible bool, retire fu
 	if err != nil {
 		return err
 	}
+	// A receipt or bound socket can outlive the metadata. Include every
+	// rendezvous before deciding there is just one candidate to attach.
+	seen := make(map[string]bool)
+	for _, e := range live {
+		seen[string(e.Conv)] = true
+	}
+	for conv := range records {
+		if strings.HasPrefix(conv, t.Prefix) && !seen[conv] {
+			live = append(live, sessionhost.Hosted{Conv: sessionhost.ConvID(conv)})
+		}
+	}
 	for _, e := range live {
 		conv := string(e.Conv)
-		if len(live) == 1 && possible {
-			if err := t.adopt(ctx, e, records[conv], attach); err == nil {
+		rec := records[conv]
+		if len(live) == 1 && possible && e.Runtime == t.Runtime {
+			if err := t.adopt(ctx, e, rec, attach); err == nil {
 				return nil
 			} else {
 				t.Logf("companion: cannot take over %s: %v", conv, err)
 			}
 		}
-		if _, err := noderunner.Reclaim(ctx, t.DataDir, conv); err != nil {
-			return err
-		}
-		// Reclaim may have signalled a child whose runner had already
-		// died. Keep this identity even after its metadata disappears.
-		for (osproc.ProcIdentity{Start: e.ChildStart}).StillIs(e.ChildPID) || (osproc.ProcIdentity{Start: e.HostStart}).StillIs(e.HostPID) {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(50 * time.Millisecond):
-			}
+		if err := t.cleanup(ctx, e, rec); err != nil {
+			return fmt.Errorf("%s: %w", conv, err)
 		}
 		retire(t.DataDir, conv)
+	}
+	return nil
+}
+
+// A missing start mark does not prove exit. Only a conclusive absence
+// or a different, verified start mark makes the recorded PID safe to forget.
+func gone(pid int, start string) bool {
+	if pid <= 1 {
+		return true
+	}
+	id, known := osproc.IdentifyKnown(pid)
+	if !known {
+		return !osproc.Alive(pid)
+	}
+	want := (osproc.ProcIdentity{Start: start}).Canonical()
+	return id.Start == "" || (want.Start != "" && !want.Matches(id))
+}
+
+// pendingExit retains the evidence needed for passive checks after the
+// last active retry. No signal or record removal is safe in this state.
+type pendingExit struct {
+	error
+	exited func() bool
+}
+
+func (t companionTransfer) cleanup(ctx context.Context, e sessionhost.Hosted, rec CompanionRecord) error {
+	if e.Runtime == "" {
+		exited := func() bool { return gone(rec.RunnerPID, rec.RunnerStart) && gone(rec.ChildPID, rec.ChildStart) }
+		if !exited() {
+			return &pendingExit{errors.New("missing metadata with a potentially live companion"), exited}
+		}
+	} else {
+		// Reclaim removes metadata even when it cannot identify a child.
+		// Do not call it until any unidentifiable PID has actually exited.
+		for _, process := range []struct {
+			pid   int
+			start string
+		}{{e.HostPID, e.HostStart}, {e.ChildPID, e.ChildStart}} {
+			pid, start := process.pid, process.start
+			if (osproc.ProcIdentity{Start: start}).Canonical().Start == "" && !gone(pid, start) {
+				return &pendingExit{fmt.Errorf("still waiting for unverifiable pid %d", pid), func() bool { return gone(pid, start) }}
+			}
+		}
+	}
+	if _, err := noderunner.Reclaim(ctx, t.DataDir, string(e.Conv)); err != nil {
+		return err
+	}
+	for !gone(e.ChildPID, e.ChildStart) || !gone(e.HostPID, e.HostStart) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	return nil
 }
@@ -168,4 +226,29 @@ func (t companionTransfer) adopt(ctx context.Context, e sessionhost.Hosted, rec 
 	}
 	t.Logf("companion: took over %s (pid %d, seq %d)", rec.Conv, e.ChildPID, rec.LastSeq)
 	return nil
+}
+
+// AwaitRecovery limits rapid retries. Once exhausted, wait for evidence of
+// exit on a slower cadence instead of giving up or launching in parallel.
+func (t companionTransfer) AwaitRecovery(ctx context.Context, err error, recover func(context.Context) error) bool {
+	for attempt := 0; err != nil; attempt++ {
+		delay := 10 * time.Second
+		if attempt < 3 {
+			delay = time.Second << attempt
+		}
+		if attempt <= 3 {
+			t.Logf("companion startup blocked (next check in %s): %v", delay, err)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(delay):
+		}
+		var pending *pendingExit
+		if attempt >= 3 && errors.As(err, &pending) && !pending.exited() {
+			continue
+		}
+		err = recover(ctx)
+	}
+	return true
 }
