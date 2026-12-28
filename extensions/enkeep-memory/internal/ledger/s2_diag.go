@@ -54,12 +54,12 @@ func S2DiagnoseRule(s *State, st *store.State, r *LedgerRule, asOf string) S2Rul
 	ok, basis, reason := s.MeetsSchemeA(r, st, asOf)
 	d := S2RuleDiag{
 		RuleID: r.ID, Status: string(r.Status), Origin: r.Origin, ConfirmedBy: r.ConfirmedBy,
-		MemoryClass: mc, V07: UsesV07Provenance(r), OK: ok, Reason: reason,
+		MemoryClass: string(mc), V07: UsesV07Provenance(r), OK: ok, Reason: reason,
 		Blocked: blocked, BlockReason: blockReason,
 		NonS6Quotes: prov.NonS6UserQuotes, Weeks: len(prov.UserWeeks), Scenes: len(prov.SceneTypes),
 		HydratedWeeks: len(r.HydratedWeeks), HydratedScenes: len(r.HydratedSceneTypes),
 		MinWeeks: SchemeAMinISOWeeks + cb.ISOWeeksBoost, MinScenes: SchemeAMinSceneTypes + cb.SceneTypesBoost,
-		ViolationCount: r.ViolationCount, RecentViolations14: r.RecentViolations14d,
+		ViolationCount: r.ViolationCount, RecentViolations14: r.RecentViol14d,
 		CounterCount: r.CounterCount, LatestActivityDay: prov.LatestActivityDay,
 		UserWeeks: prov.UserWeeks, SceneTypes: prov.SceneTypes,
 	}
