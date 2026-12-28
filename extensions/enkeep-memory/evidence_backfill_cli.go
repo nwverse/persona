@@ -55,7 +55,7 @@ func evidenceBackfillCmd(args []string) error {
 	backupRoot := fs.String("backup-root", "", "backup directory (default: sibling of state)")
 	restorePath := fs.String("restore", "", "restore the exact state/ subdirectory from this backup root")
 	ruleCompare := fs.String("rule-compare", "", "write a content-free 964-rule before/after TSV to this path")
-	dryRun := fs.Bool("dry-run", false, "validate and report without writing")
+	apply := fs.Bool("apply", false, "write state (default is dry-run); with -restore, replace the live directory")
 	asJSON := fs.Bool("json", false, "emit content-free JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -66,7 +66,7 @@ func evidenceBackfillCmd(args []string) error {
 	_, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
 		StateDir: *stateDir, InputPath: *inputPath, BackupRoot: *backupRoot,
 		RestorePath: *restorePath, RuleCompare: *ruleCompare,
-		DryRun: *dryRun, JSON: *asJSON, Out: os.Stdout,
+		DryRun: !*apply, JSON: *asJSON, Out: os.Stdout,
 	})
 	return err
 }
