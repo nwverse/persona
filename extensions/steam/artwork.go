@@ -239,7 +239,7 @@ func (p *imageProxy) fetchArtwork(ctx context.Context, epoch uint64, flights map
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.syncLocked()
-	canceled := errors.Is(ctx.Err(), context.Canceled)
+	canceled := items == nil && errors.Is(ctx.Err(), context.Canceled)
 	for id, flight := range flights {
 		if epoch == p.epoch {
 			if item := items[id]; item.Success == 1 && !item.Restricted {
@@ -253,7 +253,7 @@ func (p *imageProxy) fetchArtwork(ctx context.Context, epoch uint64, flights map
 				p.putArtworkLocked(id, entry)
 			}
 			flight.art = entry.art
-			flight.canceled = entry.art == (appArtwork{}) && canceled
+			flight.canceled = canceled
 			if p.artworkInFlight[id] == flight {
 				delete(p.artworkInFlight, id)
 			}
