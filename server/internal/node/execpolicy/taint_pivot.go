@@ -1530,10 +1530,12 @@ var httpClientValueFlags = map[string]bool{
 	"--timeout": true, "--wait": true, "--limit-rate": true, "-O": true, "--output-document": true,
 }
 
-func isHTTPDataFlag(flag string) bool {
+func isHTTPDataFlag(prog, flag string) bool {
 	switch flag {
-	case "-d", "--data", "--data-ascii", "--data-raw", "--data-binary", "--data-urlencode",
-		"--json", "-F", "--form", "-T", "--upload-file", "-K", "--config",
+	case "-d", "-F", "-T", "-K":
+		return prog == "curl"
+	case "--data", "--data-ascii", "--data-raw", "--data-binary", "--data-urlencode",
+		"--json", "--form", "--upload-file", "--config",
 		"--post-data", "--post-file", "--body-data", "--body-file":
 		return true
 	}
@@ -1541,6 +1543,14 @@ func isHTTPDataFlag(flag string) bool {
 }
 
 func httpClientShortValueFlag(prog string, b byte) bool {
+	if prog == "wget" {
+		switch b {
+		case 'b', 'c', 'E', 'H', 'm', 'r', 'x':
+			return false
+		case 'T':
+			return true
+		}
+	}
 	if prog == "curl" && b == 'O' {
 		return false // curl -O (--remote-name) takes no value; wget -O (--output-document) does.
 	}
@@ -1569,21 +1579,20 @@ func (in *taintShellInspector) inspectHTTPClient(prog string, args []string) (re
 			hasUnixSocket = true
 			continue
 		}
-		if isHTTPDataFlag(a) {
+		if isHTTPDataFlag(prog, a) {
 			if i+1 < len(args) {
 				readsCred = readsCred || argReferencesCredential(args[i+1], in.home)
 				i++
 			}
 			continue
 		}
-		if k, v, ok := strings.Cut(a, "="); ok && isHTTPDataFlag(k) {
+		if k, v, ok := strings.Cut(a, "="); ok && isHTTPDataFlag(prog, k) {
 			readsCred = readsCred || argReferencesCredential(v, in.home)
 			continue
 		}
 		if len(a) > 1 && a[0] == '-' && a[1] != '-' {
 			for j := 1; j < len(a); j++ {
-				switch a[j] {
-				case 'd', 'F', 'T', 'K':
+				if prog == "curl" && (a[j] == 'd' || a[j] == 'F' || a[j] == 'T' || a[j] == 'K') {
 					val := a[j+1:]
 					if val == "" && i+1 < len(args) {
 						i++
@@ -1593,13 +1602,11 @@ func (in *taintShellInspector) inspectHTTPClient(prog string, args []string) (re
 						readsCred = readsCred || argReferencesCredential(val, in.home)
 					}
 					j = len(a)
-				default:
-					if httpClientShortValueFlag(prog, a[j]) {
-						if j+1 == len(a) && i+1 < len(args) {
-							i++
-						}
-						j = len(a)
+				} else if httpClientShortValueFlag(prog, a[j]) {
+					if j+1 == len(a) && i+1 < len(args) {
+						i++
 					}
+					j = len(a)
 				}
 			}
 			continue
