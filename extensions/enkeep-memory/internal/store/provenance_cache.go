@@ -19,6 +19,33 @@ type ProvenanceChange struct {
 	After  json.RawMessage `json:"after"`
 }
 
+func mergeUniqueSorted(dst, src []string) []string {
+	for _, s := range src {
+		if s != "" && !slices.Contains(dst, s) {
+			dst = append(dst, s)
+		}
+	}
+	sort.Strings(dst)
+	return dst
+}
+
+func countStateOwnerQuotes(st *State, lookup entry.SessionHintLookup) (defCounts, strictCounts entry.OwnerQuoteCounts) {
+	if st == nil {
+		return
+	}
+	st.ForEachEntryEvidence(
+		func(e *entry.Entry) bool { return e.Live() },
+		func(_ *entry.Entry, evs []entry.Evidence) {
+			for _, ev := range evs {
+				hint := entry.LookupSessionHint(lookup, ev.Ref)
+				defCounts.Add(entry.ClassifyOwnerQuote(ev, hint, entry.ProfileDefault))
+				strictCounts.Add(entry.ClassifyOwnerQuote(ev, hint, entry.ProfileStrict))
+			}
+		},
+	)
+	return
+}
+
 type ProvenanceCacheReport struct {
 	Skipped                  bool                   `json:"skipped,omitempty"`
 	VersionFrom              int                    `json:"version_from"`
@@ -35,12 +62,12 @@ type ProvenanceCacheReport struct {
 }
 
 func EnsureProvenanceCache(st *State) ProvenanceCacheReport {
-	rep, _, _ := ensureProvenanceCacheWithMutator(st, false, nil, nil)
+	rep, _, _ := ensureProvenanceCacheWithMutator(st, false, nil, nil, nil)
 	return rep
 }
 
 func RecomputeProvenanceCache(st *State) ProvenanceCacheReport {
-	rep, _, _ := ensureProvenanceCacheWithMutator(st, true, nil, nil)
+	rep, _, _ := ensureProvenanceCacheWithMutator(st, true, nil, nil, nil)
 	return rep
 }
 
@@ -59,7 +86,7 @@ func (s *Store) EnsureProvenanceCacheLocked() ProvenanceCacheReport {
 	if s == nil || s.S == nil {
 		return ProvenanceCacheReport{Skipped: true}
 	}
-	rep, _, _ := ensureProvenanceCacheWithMutator(s.S, false, func(id string) *entry.Entry { return s.MutateEntry(id) }, nil)
+	rep, _, _ := ensureProvenanceCacheWithMutator(s.S, false, func(id string) *entry.Entry { return s.MutateEntry(id) }, nil, nil)
 	return rep
 }
 

@@ -690,7 +690,7 @@ func (s *State) ReadProjection(now time.Time) *State {
 		ForgetEpoch:             s.ForgetEpoch,
 		ForgottenSources:        maps.Clone(s.ForgottenSources),
 		AuthoritativeReadEpochs: maps.Clone(s.AuthoritativeReadEpochs),
-		ProvenanceCacheVersion: s.ProvenanceCacheVersion,
+		ProvenanceCacheVersion:  s.ProvenanceCacheVersion,
 		DomainRelabelVersion:    s.DomainRelabelVersion,
 		privacyIdx:              s.privacyIdx,
 		Readings:                slices.Clone(s.Readings),

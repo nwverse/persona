@@ -36,30 +36,30 @@ type EvidenceAttribution struct {
 
 // EvidenceBackfillRow is one content-free row of the external classification input.
 type EvidenceBackfillRow struct {
-	EntryID   string              `json:"entry_id"`
-	QuoteRef  string              `json:"qr"`
-	Source    string              `json:"source"`
-	Ref       string              `json:"ref"`
-	Day       string              `json:"day"`
-	N         int                 `json:"n"`
-	Verdict   EvidenceVerdict     `json:"verdict"`
-	Reason    string              `json:"reason"`
-	Expect    *EvidenceAttribution `json:"expect"`
+	EntryID  string               `json:"entry_id"`
+	QuoteRef string               `json:"qr"`
+	Source   string               `json:"source"`
+	Ref      string               `json:"ref"`
+	Day      string               `json:"day"`
+	N        int                  `json:"n"`
+	Verdict  EvidenceVerdict      `json:"verdict"`
+	Reason   string               `json:"reason"`
+	Expect   *EvidenceAttribution `json:"expect"`
 }
 
 // EvidenceChange is one row mutation. Before is also the per-row restore manifest.
 type EvidenceChange struct {
-	EntryID   string              `json:"entry_id"`
-	Index     int                 `json:"index"`
-	QuoteRef  string              `json:"qr"`
-	Source    string              `json:"source"`
-	Ref       string              `json:"ref"`
-	Day       string              `json:"day"`
-	N         int                 `json:"n"`
-	Verdict   EvidenceVerdict     `json:"verdict"`
-	Reason    string              `json:"reason"`
-	Before    EvidenceAttribution `json:"before"`
-	After     EvidenceAttribution `json:"after"`
+	EntryID  string              `json:"entry_id"`
+	Index    int                 `json:"index"`
+	QuoteRef string              `json:"qr"`
+	Source   string              `json:"source"`
+	Ref      string              `json:"ref"`
+	Day      string              `json:"day"`
+	N        int                 `json:"n"`
+	Verdict  EvidenceVerdict     `json:"verdict"`
+	Reason   string              `json:"reason"`
+	Before   EvidenceAttribution `json:"before"`
+	After    EvidenceAttribution `json:"after"`
 }
 
 // EvidenceBackfillPlan is the validated whole-batch plan.

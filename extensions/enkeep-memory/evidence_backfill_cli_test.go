@@ -14,7 +14,7 @@ func TestEvidenceBackupWholeDirectoryRestoreAndIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string][]byte{
-		"state.json":              []byte(`{"version":5}`),
+		"state.json":               []byte(`{"version":5}`),
 		"ledger/ledger-state.json": []byte(`{"rules":{}}`),
 	}
 	for rel, body := range files {

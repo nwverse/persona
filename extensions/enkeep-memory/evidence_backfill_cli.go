@@ -19,33 +19,33 @@ import (
 )
 
 type EvidenceBackfillCLIOptions struct {
-	StateDir      string
-	InputPath     string
-	BackupRoot    string
-	RestorePath   string
-	RuleCompare   string
-	DryRun, JSON  bool
-	Out           io.Writer
+	StateDir     string
+	InputPath    string
+	BackupRoot   string
+	RestorePath  string
+	RuleCompare  string
+	DryRun, JSON bool
+	Out          io.Writer
 }
 
 type EvidenceBackfillCLIReport struct {
-	DryRun        bool                            `json:"dry_run"`
-	InputSHA256   string                          `json:"input_sha256,omitempty"`
-	InputRows     int                             `json:"input_rows,omitempty"`
-	Matched       int                             `json:"matched_evidence,omitempty"`
-	Owner         int                             `json:"owner_evidence,omitempty"`
-	Unverified    int                             `json:"unverified_evidence,omitempty"`
-	NonOwner      int                             `json:"non_owner_evidence,omitempty"`
-	S1Evidence    int                             `json:"s1_evidence,omitempty"`
-	S1Covered     int                             `json:"s1_covered,omitempty"`
-	Changed       int                             `json:"changed,omitempty"`
-	AlreadyTarget bool                            `json:"already_target,omitempty"`
-	BackupRoot    string                          `json:"backup_root,omitempty"`
-	ManifestPath  string                          `json:"pre_write_manifest,omitempty"`
-	Updated       int                             `json:"updated,omitempty"`
-	StoreCache    *store.ProvenanceCacheReport    `json:"store_cache,omitempty"`
-	LedgerCache   *ledger.ProvenanceCacheReport   `json:"ledger_cache,omitempty"`
-	RuleCompare   string                          `json:"rule_compare,omitempty"`
+	DryRun        bool                          `json:"dry_run"`
+	InputSHA256   string                        `json:"input_sha256,omitempty"`
+	InputRows     int                           `json:"input_rows,omitempty"`
+	Matched       int                           `json:"matched_evidence,omitempty"`
+	Owner         int                           `json:"owner_evidence,omitempty"`
+	Unverified    int                           `json:"unverified_evidence,omitempty"`
+	NonOwner      int                           `json:"non_owner_evidence,omitempty"`
+	S1Evidence    int                           `json:"s1_evidence,omitempty"`
+	S1Covered     int                           `json:"s1_covered,omitempty"`
+	Changed       int                           `json:"changed,omitempty"`
+	AlreadyTarget bool                          `json:"already_target,omitempty"`
+	BackupRoot    string                        `json:"backup_root,omitempty"`
+	ManifestPath  string                        `json:"pre_write_manifest,omitempty"`
+	Updated       int                           `json:"updated,omitempty"`
+	StoreCache    *store.ProvenanceCacheReport  `json:"store_cache,omitempty"`
+	LedgerCache   *ledger.ProvenanceCacheReport `json:"ledger_cache,omitempty"`
+	RuleCompare   string                        `json:"rule_compare,omitempty"`
 }
 
 func evidenceBackfillCmd(args []string) error {
