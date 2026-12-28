@@ -359,12 +359,13 @@ type LeaseWakeGuard struct {
 	lostOnce       sync.Once
 	logf           func(string, ...any)
 
-	stamp      atomic.Pointer[wakeClockStamp]
-	clocks     atomic.Pointer[wakeClockFuncs]
-	sf         singleflight.Group
-	lifeCtx    context.Context
-	lifeCancel context.CancelFunc
-	inflightWg sync.WaitGroup
+	stamp        atomic.Pointer[wakeClockStamp]
+	clocks       atomic.Pointer[wakeClockFuncs]
+	sf           singleflight.Group
+	lifeCtx      context.Context
+	lifeCancel   context.CancelFunc
+	inflightWg   sync.WaitGroup
+	verifyCancel context.CancelFunc
 
 	mu           sync.Mutex
 	closed       bool
@@ -601,6 +602,10 @@ func (g *LeaseWakeGuard) verifyOnceCoalescedDetailed(ctx context.Context, reason
 		g.mu.Unlock()
 		return false, g.lifeCtx.Err()
 	}
+	if p := g.paused; p != nil && p.Load() {
+		g.mu.Unlock()
+		return false, nil
+	}
 	g.inflightWg.Add(1)
 	g.mu.Unlock()
 
@@ -619,10 +624,26 @@ func (g *LeaseWakeGuard) verifyOnceCoalescedDetailed(ctx context.Context, reason
 				timeout = defaultWakeVerifyTimeout
 			}
 			callCtx, cancel := context.WithTimeout(db.WithRole(g.lifeCtx, db.PoolLease), timeout)
+			g.mu.Lock()
+			if g.closed {
+				g.mu.Unlock()
+				cancel()
+				return false, g.lifeCtx.Err()
+			}
+			if p := g.paused; p != nil && p.Load() {
+				g.mu.Unlock()
+				cancel()
+				return false, nil
+			}
+			g.verifyCancel = cancel
+			g.mu.Unlock()
 			startMono, startWall := g.readClocks()
 			start := time.Now()
 			err := g.reclaim(callCtx, lease, g.ttl)
 			cancel()
+			g.mu.Lock()
+			g.verifyCancel = nil
+			g.mu.Unlock()
 			if g.lifeCtx.Err() != nil {
 				return false, g.lifeCtx.Err()
 			}
@@ -703,6 +724,18 @@ func (g *LeaseWakeGuard) logTransientObserve(reason string, epoch int64, err err
 	g.lastLogAt = mono
 	g.mu.Unlock()
 	g.logf("writer lease wake re-verification [observe] transient failure (reason=%s, epoch=%d): %v", reason, epoch, err)
+}
+
+func (g *LeaseWakeGuard) pauseAndWait() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.verifyCancel != nil {
+		g.verifyCancel()
+	}
+	g.mu.Unlock()
+	g.inflightWg.Wait()
 }
 
 // Stats returns a point-in-time snapshot of wake guard counters.
@@ -1135,6 +1168,9 @@ func (s *WriterLeaseSession) PauseRenewal() {
 	}
 	s.renewMu.Lock()
 	s.renewMu.Unlock()
+	if s.guard != nil {
+		s.guard.pauseAndWait()
+	}
 }
 
 // ResumeRenewal re-enables background lease renewals after an aborted handover pre-fence.
