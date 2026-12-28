@@ -869,10 +869,10 @@ func TestDistBudget(t *testing.T) {
 	// Canonicalizing managed Antigravity profile brain paths across tool inputs and local file:// links while keeping
 	// off-limits `.persona/agy-profiles` secrets untouched (`integrations/antigravity/lib/{file-links,map}.js`, #45523, #45554)
 	// adds 210 B packed (491,972 B -> 492,182 B, exact measured size, zero extra slack).
-	// Main at 15831a6b980 after #44018 measures 492,446 B (+264 B). The Antigravity continuation
-	// shutdown receipt and completed-prompt guard in #45678 add 292 B to that archive.
-	// The combined measurement is 492,738 B, with no additional allowance.
-	const budget = 492_738
+	// Main at 727430c725a including #44018, #45723, #45728, #45743 and #45769 measures 492,540 B
+	// (+358 B). The Antigravity shutdown receipt and completed-prompt guard in #45678 add 245 B
+	// to that archive. The combined measurement is 492,785 B, with no additional allowance.
+	const budget = 492_785
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
