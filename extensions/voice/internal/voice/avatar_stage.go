@@ -766,8 +766,13 @@ func (c *conversation) avatarFallBack(now time.Time, t *avatarTurn, why string) 
 			active = true
 		} else if t.ttsTurn != nil {
 			tt = t.ttsTurn
-		} else if c.ttsDone != nil && c.ttsDone.gen == t.tts {
-			tt = c.ttsDone
+		} else {
+			for _, d := range c.ttsDone {
+				if d.gen == t.tts {
+					tt = d
+					break
+				}
+			}
 		}
 		t.ttsTurn = nil
 		if tt != nil {

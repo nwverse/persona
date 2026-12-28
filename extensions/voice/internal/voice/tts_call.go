@@ -262,7 +262,11 @@ func (c *conversation) onTTSDone(gen uint64, cancelled bool, _ error) {
 	if c.closed || cancelled || gen <= c.ttsCancelGen || t == nil {
 		return
 	}
-	c.ttsDone = t
+	now := time.Now()
+	c.ttsDone = slices.DeleteFunc(c.ttsDone, func(d *ttsCallTurn) bool { return !now.Before(d.playEnd) })
+	if now.Before(t.playEnd) {
+		c.ttsDone = append(c.ttsDone, t)
+	}
 	if !t.voiced && t.replyID != "" {
 		c.markSilentLocked(t.replyID)
 	}
@@ -391,12 +395,8 @@ func (c *conversation) cancelTTSLocked(sendClear bool) {
 	}
 	c.tts.Cancel()
 	c.bargeHeld = time.Time{} // the speech it was held for is gone (confirmCutIn)
-	c.ttsCancelGen = c.ttsLastGen
-	c.ttsCurGen = 0
-	c.ttsReplyHadTurn = false
-	c.ttsCurReply = ""
-	c.ttsCurStart = time.Time{}
-	c.ttsFedText = ""
+	c.ttsCancelGen, c.ttsCurGen, c.ttsReplyHadTurn = c.ttsLastGen, 0, false
+	c.ttsCurReply, c.ttsCurStart, c.ttsFedText = "", time.Time{}, ""
 	for _, t := range c.ttsTurns {
 		if t.cancelCh != nil {
 			close(t.cancelCh)
@@ -481,8 +481,10 @@ func (c *conversation) tellHeardLocked(now time.Time) {
 			}
 		}
 	}
-	if d := c.ttsDone; d != nil && now.Before(d.playEnd) {
-		addDone(d)
+	for _, d := range c.ttsDone {
+		if d != nil && now.Before(d.playEnd) {
+			addDone(d)
+		}
 	}
 	c.ttsDone = nil
 	slices.SortStableFunc(done, func(a, b *ttsCallTurn) int {

@@ -222,7 +222,7 @@ func TestAvatarFallbackAfterMultipleOnTTSDoneReportsAllTurns(t *testing.T) {
 		}
 		c.mu.Unlock()
 
-		// Both turns finish synthesis before fallback; c.ttsDone retains only turn 2.
+		// Both turns finish synthesis before fallback; onTTSDone pops both before fallback sets playEnd.
 		c.onTTSDone(1, false, nil)
 		c.onTTSDone(2, false, nil)
 
