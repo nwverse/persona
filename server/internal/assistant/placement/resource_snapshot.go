@@ -1,6 +1,7 @@
 package placement
 
 import (
+	"fmt"
 	"slices"
 	"time"
 
@@ -77,6 +78,77 @@ func IsHubMachine(d assistantwire.Device, m *proto.Machine, hubID string, canoni
 		return canonical(d.ID) == canonical(hubID)
 	}
 	return false
+}
+
+// UnavailableHit distinguishes reconnecting and unresponsive computers in placement reports.
+func UnavailableHit(online, timedOut bool) string {
+	if timedOut {
+		return "unresponsive"
+	}
+	if online {
+		return "pending"
+	}
+	return "offline"
+}
+
+// RecordConnection keeps freshness and availability distinct from a confirmed disconnection.
+// The compatibility bit still describes eligibility for work.
+func RecordConnection(row *MachineFacts, sum *assistantwire.MachineResourceSummary, d assistantwire.Device, m *proto.Machine, stale bool, silent time.Duration) {
+	switch {
+	case stale:
+		row.SetState("unresponsive", KnownFact(map[string]any{"category": "no_recent_report", "last_report_age_seconds": int64(silent.Seconds()),
+			"detail": fmt.Sprintf("the link is up but the node has reported nothing for %s", silent.Round(time.Second))}))
+	case d.Reachable:
+		row.SetState("online", UnknownFact("not_applicable"))
+	case d.StatusTimedOut || m != nil && (m.ErrorCode == "timeout" || proto.MachineStatusTimedOut(m.Error)):
+		row.SetState("unresponsive", KnownFact(map[string]string{"category": "timeout"}))
+	case m == nil:
+		row.SetState("pending", UnknownFact("manager_snapshot_unavailable"))
+	case d.Online || m.Online:
+		row.SetState("pending", UnknownFact("connection_pending"))
+	case m.Error != "":
+		row.SetState("offline", KnownFact(map[string]string{"category": ConnectionReason(m.Error), "detail": m.Error}))
+	default:
+		row.SetState("offline", UnknownFact("no_connection_error_reported"))
+	}
+	sum.State = assistantwire.MachineResourceState(row.State())
+	sum.Online = sum.State == assistantwire.MachineResourceStateOnline
+}
+
+// RecordPlatform copies the platform and version facts retained with the connection.
+func RecordPlatform(row *MachineFacts, sum *assistantwire.MachineResourceSummary, d assistantwire.Device, m *proto.Machine, outdated *bool) {
+	if m != nil {
+		if osName := PlatformOS(m); osName != "" {
+			sum.OS = &osName
+		}
+		if arch := PlatformArch(m); arch != "" {
+			sum.Arch = &arch
+		}
+		if m.System != nil {
+			os := m.System.Name
+			if os == "" {
+				os = m.System.OS
+			}
+			if os == "" {
+				os = m.OS
+			}
+			if os != "" {
+				row.SetOS(KnownFact(os))
+			}
+			if m.System.Cores > 0 {
+				cores := m.System.Cores
+				row.SetCores(KnownFact(cores))
+				sum.Cores = &cores
+			}
+		} else if m.OS != "" {
+			row.SetOS(KnownFact(m.OS))
+		}
+		if d.Reachable && outdated != nil {
+			row.SetNodeOutdated(KnownFact(*outdated))
+		} else if d.Reachable {
+			row.SetNodeOutdated(UnknownFact("target_version_not_confirmed"))
+		}
+	}
 }
 
 // RecordResourceSample copies one node sample into the detailed and summarized resource views. Unknown, stale and

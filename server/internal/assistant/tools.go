@@ -2486,7 +2486,7 @@ func (s *Service) findAgentFor(ctx context.Context, callerMachine, callerSession
 	if machine != "" {
 		wantMachine, hasWantMachine = s.machineByName(ctx, machine)
 	}
-	for _, m := range s.devices(ctx) {
+	for _, m := range inventory.Devices {
 		if ctx.Err() != nil {
 			return Device{}, proto.Session{}, ctx.Err()
 		}
@@ -2680,30 +2680,34 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var legacySessions []proto.Session
 	listedSet := map[[2]string]bool{}
 	var offline, unresponsive []string
-	want, wanted := Device{}, false
-	if machine != "" {
-		want, wanted = s.machineByName(ctx, machine)
+	inventory, inventoryErr := s.deviceInventoryWithErr(ctx)
+	if inventoryErr != nil {
+		return fmt.Sprintf("Computer status unavailable: %v", inventoryErr)
 	}
+	want, wanted := machineNamed(inventory.Devices, machine)
 	callerIsLead := callerSpace != "" && self != "" && !s.isMain(ctx, self) && s.canGovern(ctx, self, supervisionstore.NewTarget(callerSpace, "", ""))
 	var callerRecord custodyadapt.Record
 	if self != "" {
 		callerRecord = s.custodyCallerRecord(ctx, callerMachine, self)
 	}
-	for _, m := range s.devices(ctx) {
+	for _, m := range inventory.Devices {
 		if ctx.Err() != nil {
 			return ""
 		}
 		if machine != "" && (!wanted || want.ID != m.ID) {
 			continue
 		}
-		if !m.Online {
+		var card *proto.Machine
+		var sample *proto.MetricSample
+		if s.devs != nil {
+			card, sample, _ = s.devs.MachineResources(m.ID)
+		}
+		if stale, silent := s.silentNode(m, sample, now); stale {
+			unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
+		} else if !m.Reachable && (m.StatusTimedOut || card != nil && proto.MachineStatusTimedOut(card.Error)) {
+			unresponsive = append(unresponsive, m.Name+" (status timed out)")
+		} else if !m.Online && !m.Reachable {
 			offline = append(offline, m.Name)
-		} else if s.devs != nil {
-			if _, sample, _ := s.devs.MachineResources(m.ID); sample != nil {
-				if stale, silent := s.silentNode(m, sample, time.Now()); stale {
-					unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
-				}
-			}
 		}
 		list, muted, _ := s.sessionsMuted(ctx, m.ID)
 		for _, c := range list {

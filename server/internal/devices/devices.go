@@ -1083,7 +1083,7 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, rpc.ErrNotSent):
 		switch {
-		case errors.Is(err, context.DeadlineExceeded):
+		case apierr.NodeCode(err) == "timeout":
 			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
 		case errors.Is(err, context.Canceled):
 			return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
@@ -1094,13 +1094,9 @@ func wireError(err error) error {
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	case errors.Is(err, errOffline), errors.Is(err, rpc.ErrClosed): // closed before it went out
 		return &rpc.Error{Code: devicewire.CodeMachineOffline, Message: err.Error()}
-	case errors.Is(err, context.DeadlineExceeded):
+	case apierr.NodeCode(err) == "timeout":
 		return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
 	case isTransportError(err):
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return &rpc.Error{Code: devicewire.CodeDeadline, Message: err.Error()}
-		}
 		// Any raw transport write/stream failure not marked ErrNotSent may have partially reached the node.
 		return &rpc.Error{Code: devicewire.CodeNodeClosed, Message: err.Error()}
 	}
@@ -1176,6 +1172,7 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 	s := Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
 		Online:              m.online || m.warmLocked(time.Now()),
+		StatusTimedOut:      !m.online && proto.MachineStatusTimedOut(m.err),
 		RepoAdapters:        m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters),
 		TodoCreationID:      m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.TodoCreationID),
 		BoundaryConstraints: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.BoundaryConstraints),
@@ -1292,6 +1289,7 @@ type Summary struct {
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
 	Executable          string
 	Online, Reachable   bool
+	StatusTimedOut      bool
 	RepoAdapters        bool // the online node advertised a local repository adapter
 	TodoCreationID      bool
 	BoundaryConstraints bool

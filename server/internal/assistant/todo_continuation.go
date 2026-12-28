@@ -50,6 +50,9 @@ func (s *Service) prepareOwnerTodoHandoff(ctx context.Context, todo Todo, req to
 	if !ok {
 		return ownerTodoHandoffPlan{}, http.StatusBadRequest, "unknown_machine", fmt.Errorf("unknown machine %q", targetMachine)
 	}
+	if !m.Reachable && (m.StatusTimedOut || m.Online) {
+		return ownerTodoHandoffPlan{}, http.StatusServiceUnavailable, "node_unreachable", machineUnavailable(m)
+	}
 	if !m.Reachable {
 		return ownerTodoHandoffPlan{}, http.StatusConflict, "machine_offline", machineOffline(m.Name)
 	}

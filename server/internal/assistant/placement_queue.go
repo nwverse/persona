@@ -770,6 +770,9 @@ func (s *Service) assignPendingPlacement(
 		return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "unknown_machine",
 			err: fmt.Errorf("unknown machine %q", targetMachine)}
 	}
+	if !m.Reachable && (m.StatusTimedOut || m.Online) {
+		return nil, &placementHTTPError{status: http.StatusServiceUnavailable, code: "node_unreachable", err: machineUnavailable(m)}
+	}
 	if !m.Reachable {
 		return nil, &placementHTTPError{status: http.StatusUnprocessableEntity, code: "machine_offline",
 			err: machineOffline(firstNonEmpty(m.Name, m.ID))}

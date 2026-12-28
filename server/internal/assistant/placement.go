@@ -385,6 +385,7 @@ func (s *Service) beginPlacementBind(ctx context.Context, machine string, raw js
 	}
 }
 
+
 func (s *Service) reportPlacement(ctx context.Context, p *placement, machine, launcher, resumeSession string) {
 	if s.devs == nil {
 		return
@@ -399,7 +400,7 @@ func (s *Service) reportPlacement(ctx context.Context, p *placement, machine, la
 		p.hit(machine, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": h.Kind})
 	}
 	if m, ok := s.devs.Summary(machine); ok && !m.Reachable {
-		p.hit(machine, "offline", nil)
+		p.hit(machine, placementrank.UnavailableHit(m.Online, m.StatusTimedOut), nil)
 	}
 	task := PlanTask{TodoID: p.TaskID, Machine: machine, Launcher: launcher}
 	if todo, ok := s.todoNow(p.TaskID); ok {
@@ -666,8 +667,8 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.St
 		return Device{}, i18n.Err("rpc-errors.agent_assistant_workspace")
 	}
 	if !m.Reachable {
-		placementOf(ctx).hit(m.ID, "offline", nil)
-		return Device{}, machineOffline(m.Name)
+		placementOf(ctx).hit(m.ID, placementrank.UnavailableHit(m.Online, m.StatusTimedOut), nil)
+		return Device{}, machineUnavailable(m)
 	}
 	if !lookedUp && s.placementVerdictsHeld() { // a verdict table arrived after the first check
 		if d, ok := s.machineByName(ctx, requested); ok && d.Reachable {
@@ -707,7 +708,7 @@ func (s *Service) placePlanStart(ctx context.Context, t *PlanTask, own models.St
 			return Device{}, fmt.Errorf("unknown machine %q", t.Machine)
 		}
 		if !m.Reachable {
-			return Device{}, machineOffline(m.Name)
+			return Device{}, machineUnavailable(m)
 		}
 		t.schedulerForceAudited = false
 	}

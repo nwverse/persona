@@ -13,6 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type machineListResult struct {
+	Machines []machineFacts `json:"machines"`
+	Complete bool           `json:"complete"`
+	Excluded int            `json:"excluded_count"`
+}
+
 func TestMachinesListFacts(t *testing.T) {
 	// The root wrapper shares the assistantwire rules: empty queries and ambiguous names match nothing.
 	for _, q := range []string{"", "shared"} {
@@ -21,7 +27,7 @@ func TestMachinesListFacts(t *testing.T) {
 		}
 	}
 	f := newFakeHub()
-	f.devices = []Device{{ID: "active", Name: "Active", Online: true, Reachable: true}, {ID: "stale", Name: "Stale", Online: true, Reachable: true}, {ID: "offline", Name: "Offline"},
+	f.devices = []Device{{ID: "active", Name: "Active", Online: true, Reachable: true}, {ID: "stale", Name: "Stale", Online: true, Reachable: true}, {ID: "slow", Name: "Slow"},
 		{ID: "pending", Name: "Pending", Online: true},
 	}
 	f.devicesFull = true
@@ -30,7 +36,7 @@ func TestMachinesListFacts(t *testing.T) {
 	f.sessions["stale"] = nil
 	cpu, load, outdated := 0.0, 1.5, false
 	d := &resourceDevs{fleetDevs: newFleetDevs(), machines: map[string]*proto.Machine{"active": {System: &proto.System{Name: "Example OS", Cores: 8}},
-		"stale": {}, "offline": {Error: "connection timed out"}, "pending": {},
+		"stale": {}, "slow": {Error: "connection timed out"}, "pending": {},
 	}, samples: map[string]*proto.MetricSample{"active": {T: time.Now().Unix(), CPU: &cpu, Load: &load, MemTotal: 100, MemUsed: 40, SwapTotal: 50, SwapUsed: 10, DiskTotal: 200, DiskUsed: 150},
 		"stale": {T: time.Now().Add(-31 * time.Second).Unix(), CPU: &cpu, MemTotal: 100, MemUsed: 40},
 	}, versions: map[string]*bool{"active": &outdated}}
@@ -47,11 +53,7 @@ func TestMachinesListFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out struct {
-		Machines []machineFacts `json:"machines"`
-		Complete bool           `json:"complete"`
-		Excluded int            `json:"excluded_count"`
-	}
+	var out machineListResult
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -66,15 +68,15 @@ func TestMachinesListFacts(t *testing.T) {
 	if !ok || len(failed) != 1 {
 		t.Fatalf("launcher failures: %s", text)
 	}
-	if b.CPUBusyPercent().Value() != nil || b.CPUBusyPercent().Reason() != "sample_stale" || b.SampleAgeSeconds().Value() == nil {
+	if b.State() != "online" || b.CPUBusyPercent().Value() != nil || b.CPUBusyPercent().Reason() != "sample_stale" || b.SampleAgeSeconds().Value() == nil {
 		t.Fatalf("stale: %s", text)
 	}
-	if c.State() != "offline" || c.WorkingAgents().Value() != nil || c.NodeOutdated().Value() != nil {
-		t.Fatalf("offline: %s", text)
+	if c.State() != "unresponsive" || c.WorkingAgents().Value() != nil || c.NodeOutdated().Value() != nil {
+		t.Fatalf("unresponsive: %s", text)
 	}
 	reason, ok := c.StateReason().Value().(map[string]any)
 	if !ok || reason["category"] != "timeout" {
-		t.Fatalf("offline reason: %s", text)
+		t.Fatalf("timeout reason: %s", text)
 	}
 	if p.State() != "pending" || p.StateReason().Reason() != "connection_pending" {
 		t.Fatalf("pending: %s", text)
@@ -93,9 +95,7 @@ func TestMachinesListReconnectAndOSFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out struct {
-		Machines []machineFacts `json:"machines"`
-	}
+	var out machineListResult
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -117,14 +117,12 @@ func TestMachinesListAmbiguousAndMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out struct {
-		Machines []machineFacts `json:"machines"`
-	}
+	var out machineListResult
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatal(err)
 	}
 	m := out.Machines[0]
-	if m.CPUBusyPercent().Reason() != "metric_not_reported" || m.MemoryAvailableBytes().Reason() != "memory_measurement_missing_or_ambiguous" || m.Swap().Reason() != "swap_measurement_missing_or_ambiguous" || m.DiskFreeBytes().Reason() != "disk_measurement_missing_or_ambiguous" || m.WorkingAgents().Reason() != "sessions_unavailable" || m.NodeOutdated().Reason() != "target_version_not_confirmed" {
+	if m.State() != "online" || m.CPUBusyPercent().Reason() != "metric_not_reported" || m.MemoryAvailableBytes().Reason() != "memory_measurement_missing_or_ambiguous" || m.Swap().Reason() != "swap_measurement_missing_or_ambiguous" || m.DiskFreeBytes().Reason() != "disk_measurement_missing_or_ambiguous" || m.WorkingAgents().Reason() != "sessions_unavailable" || m.NodeOutdated().Reason() != "target_version_not_confirmed" {
 		t.Fatalf("unexpected facts: %s", text)
 	}
 	if m.BatteryPercent() != nil || m.BatteryCharging() != nil || m.TempC() != nil {
@@ -195,9 +193,7 @@ func TestMachinesListSilentNodeIsNotOnline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out struct {
-		Machines []machineFacts `json:"machines"`
-	}
+	var out machineListResult
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatal(err)
 	}
