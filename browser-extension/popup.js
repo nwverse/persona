@@ -25,10 +25,10 @@ import {
   saveHubUrl,
   savePairing,
   savePendingPairing,
-  saveShowSelectionButton,
-  saveAnnotateEnabled,
-  saveInPageHotkeys,
-  saveContextMenusEnabled,
+  saveShowSelectionButton as persistShowSelectionButton,
+  saveAnnotateEnabled as persistAnnotateEnabled,
+  saveInPageHotkeys as persistInPageHotkeys,
+  saveContextMenusEnabled as persistContextMenusEnabled,
   saveUrlRules as persistUrlRules,
 } from "./lib/storage.js";
 
@@ -165,6 +165,9 @@ function dispatchBackgroundWrite(message, directWrite) {
 }
 
 async function saveUrlRules(patch) {
+  if (patch.mode !== undefined && patch.rulesText === undefined && urlRulesSaveTimer) {
+    patch = { ...patch, rulesText: urlRulesList.value };
+  }
   const seq = connectedSeq;
   const writeSeq = ++urlRulesWriteSeq;
   const hasMode = patch.mode !== undefined;
@@ -222,9 +225,9 @@ async function saveUrlRules(patch) {
   return !popupUnloaded && seq === connectedSeq && !anyStillPending && !urlRulesBatchFailed && !urlRulesSaveTimer && writeSeq <= urlRulesWriteSeq;
 }
 
-async function saveTogglePreference(key, checkbox, persist, { onImmediate, onRollback } = {}) {
+async function saveTogglePreference(key, checkbox, persist, { onImmediate, onRollback, target: requestedTarget } = {}) {
   const seq = connectedSeq;
-  const target = Boolean(checkbox.checked);
+  const target = typeof requestedTarget === "boolean" ? requestedTarget : Boolean(checkbox.checked);
   const writeSeq = (toggleWriteSeqs.get(key) || 0) + 1;
   toggleWriteSeqs.set(key, writeSeq);
   onImmediate?.();
@@ -245,6 +248,43 @@ async function saveTogglePreference(key, checkbox, persist, { onImmediate, onRol
     persistedToggles.set(key, target);
   }
   return !popupUnloaded && seq === connectedSeq && toggleWriteSeqs.get(key) === writeSeq;
+}
+
+function saveShowSelectionButton(enabled) {
+  return saveTogglePreference("selection", toggleSelectionBtn, persistShowSelectionButton, { target: enabled });
+}
+
+function saveContextMenusEnabled(enabled) {
+  return saveTogglePreference("menus", toggleContextMenus, persistContextMenusEnabled, { target: enabled });
+}
+
+function saveAnnotateEnabled(enabled) {
+  annotateSyncPending = enabled;
+  const run = saveTogglePreference("annotate", toggleAnnotateBtn, persistAnnotateEnabled, {
+    target: enabled,
+    onImmediate: () => {
+      hidePickerStatus();
+      renderPageTools();
+    },
+    onRollback: () => {
+      annotateSyncPending = Boolean(toggleAnnotateBtn.checked);
+      hidePickerStatus();
+      renderPageTools();
+    },
+  });
+  pendingAnnotateWrite = run;
+  void run.finally(() => {
+    if (pendingAnnotateWrite === run) pendingAnnotateWrite = null;
+  });
+  return run;
+}
+
+function saveInPageHotkeys(enabled) {
+  return saveTogglePreference("hotkeys", toggleInPageHotkeys, persistInPageHotkeys, {
+    target: enabled,
+    onImmediate: renderPageTools,
+    onRollback: renderPageTools,
+  });
 }
 
 function clearUrlRulesTimers() {
@@ -350,11 +390,13 @@ function renderRuleChips(rulesText) {
     del.setAttribute("aria-label", `${msg("urlRulesRemoveRule")}: ${rule}`);
     del.textContent = "×";
     del.addEventListener("click", async () => {
+      const seq = connectedSeq;
       const next = removeRule(urlRulesList.value, rule);
       urlRulesList.value = next;
-      if (await saveUrlRules({ rulesText: next })) {
-        flashUrlRulesSaved();
-      }
+      await saveUrlRules({ rulesText: next });
+      if (seq !== connectedSeq) return;
+      renderRuleChips(urlRulesList.value);
+      flashUrlRulesSaved();
     });
     li.append(code, del);
     urlRulesChips.appendChild(li);
@@ -459,6 +501,7 @@ function refreshCurrentSiteButton() {
 }
 
 function renderPageTools() {
+  if (popupUnloaded || !state?.token) return;
   pickElementBtn.hidden = !toggleAnnotateBtn.checked;
   const enabled = toggleInPageHotkeys.checked;
   shortcutToggleKeys.closest(".shortcut-line").hidden = !enabled;
@@ -843,34 +886,17 @@ commentForm.addEventListener("submit", async (event) => {
 });
 
 toggleSelectionBtn.addEventListener("change", () =>
-  saveTogglePreference("selection", toggleSelectionBtn, saveShowSelectionButton));
+  saveShowSelectionButton(toggleSelectionBtn.checked));
 toggleContextMenus.addEventListener("change", () =>
-  saveTogglePreference("menus", toggleContextMenus, saveContextMenusEnabled));
-toggleAnnotateBtn.addEventListener("change", () => {
-  const enabled = Boolean(toggleAnnotateBtn.checked);
-  annotateSyncPending = enabled;
-  const run = saveTogglePreference("annotate", toggleAnnotateBtn, saveAnnotateEnabled, {
-    onImmediate: () => {
-      hidePickerStatus();
-      renderPageTools();
-    },
-    onRollback: () => {
-      annotateSyncPending = Boolean(toggleAnnotateBtn.checked);
-      hidePickerStatus();
-      renderPageTools();
-    },
-  });
-  pendingAnnotateWrite = run;
-  void run.finally(() => {
-    if (pendingAnnotateWrite === run) pendingAnnotateWrite = null;
-  });
-  return run;
+  saveContextMenusEnabled(toggleContextMenus.checked));
+toggleAnnotateBtn.addEventListener("change", async () => {
+  await saveAnnotateEnabled(toggleAnnotateBtn.checked);
+  renderPageTools();
 });
-toggleInPageHotkeys.addEventListener("change", () =>
-  saveTogglePreference("hotkeys", toggleInPageHotkeys, saveInPageHotkeys, {
-    onImmediate: renderPageTools,
-    onRollback: renderPageTools,
-  }));
+toggleInPageHotkeys.addEventListener("change", async () => {
+  await saveInPageHotkeys(toggleInPageHotkeys.checked);
+  renderPageTools();
+});
 
 let pickerTargetTabId = null;
 let pickerTimer = null;
@@ -1003,6 +1029,8 @@ if (pickElementRetry) {
 
 function flashUrlRulesSaved() {
   if (!urlRulesSaved || viewConnected.hidden) return;
+  if (popupUnloaded || urlRulesBatchFailed || urlRulesSaveTimer) return;
+  if ([...activeUrlRuleWrites].some((write) => write.seq === connectedSeq)) return;
   urlRulesSaved.hidden = false;
   clearTimeout(urlRulesSavedTimer);
   urlRulesSavedTimer = setTimeout(() => {
@@ -1012,12 +1040,10 @@ function flashUrlRulesSaved() {
 }
 
 urlRulesMode.addEventListener("change", async () => {
-  const patch = urlRulesSaveTimer
-    ? { mode: urlRulesMode.value, rulesText: urlRulesList.value }
-    : { mode: urlRulesMode.value };
-  if (await saveUrlRules(patch)) {
-    flashUrlRulesSaved();
-  }
+  const seq = connectedSeq;
+  await saveUrlRules({ mode: urlRulesMode.value });
+  if (seq !== connectedSeq) return;
+  flashUrlRulesSaved();
 });
 
 urlRulesList.addEventListener("input", () => {
@@ -1027,10 +1053,10 @@ urlRulesList.addEventListener("input", () => {
   const seq = connectedSeq;
   urlRulesSaveTimer = setTimeout(async () => {
     urlRulesSaveTimer = null;
-    if (popupUnloaded || seq !== connectedSeq) return;
-    if (await saveUrlRules({ rulesText: urlRulesList.value })) {
-      flashUrlRulesSaved();
-    }
+    if (seq !== connectedSeq) return;
+    await saveUrlRules({ rulesText: urlRulesList.value });
+    if (seq !== connectedSeq) return;
+    flashUrlRulesSaved();
   }, 350);
 });
 
@@ -1038,12 +1064,14 @@ if (urlRuleCurrentSiteBtn) {
   urlRuleCurrentSiteBtn.addEventListener("click", async () => {
     const host = urlRuleCurrentSiteBtn.dataset.host || "";
     if (!host) return;
+    const seq = connectedSeq;
     const next = appendRule(urlRulesList.value, host);
     urlRulesList.value = next;
     urlRulesMode.value = "blacklist";
-    if (await saveUrlRules({ mode: "blacklist", rulesText: next })) {
-      flashUrlRulesSaved();
-    }
+    await saveUrlRules({ mode: "blacklist", rulesText: next });
+    if (seq !== connectedSeq) return;
+    renderRuleChips(urlRulesList.value);
+    flashUrlRulesSaved();
   });
 }
 
