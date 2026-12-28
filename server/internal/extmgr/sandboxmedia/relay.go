@@ -62,13 +62,15 @@ var secretSuffixes = []string{
 
 var controlChar = regexp.MustCompile(`[\x00-\x1f\x7f]`)
 
-// ErrRefused is a host path that must never be relayed.
-type ErrRefused struct{ reason string }
+// ErrRefused is a host path that must never be relayed. Code is a stable
+// machine key the extmgr layer maps to localized copy; it never carries user
+// data.
+type ErrRefused struct{ code string }
 
-func (e *ErrRefused) Error() string { return e.reason }
+func (e *ErrRefused) Error() string { return "media relay refused: " + e.code }
 
-// Reason returns the user-facing refusal reason.
-func (e *ErrRefused) Reason() string { return e.reason }
+// Code returns the stable refusal code.
+func (e *ErrRefused) Code() string { return e.code }
 
 // Relay is one prepared call's rewritten arguments and per-file commitments.
 type Relay struct {
@@ -83,16 +85,59 @@ func (r *Relay) Args() json.RawMessage { return r.args }
 // Dir returns the per-call directory holding the copies.
 func (r *Relay) Dir() string { return r.dir }
 
+// Stable refusal codes; the extmgr layer maps each to localized copy. The
+// code is never derived from user input.
+const (
+	codeInvalidPath       = "invalid_path"
+	codeSystem            = "system_dir"
+	codeSecret            = "secret"
+	codeNotFound          = "not_found"
+	codeSymlink           = "symlink"
+	codeUnreadable        = "unreadable"
+	codeNotRegular        = "not_regular"
+	codeEmpty             = "empty"
+	codeTooLarge          = "too_large"
+	codeBadImage          = "bad_image"
+	codeRelayUnavailable  = "relay_unavailable"
+	codeCommitmentMissing = "commitment_missing"
+	codeFileChanged       = "file_changed"
+	codeStagedMissing     = "staged_missing"
+	codeStagedChanged     = "staged_changed"
+)
+
 // fileMeta is the hub-only commitment stored next to the rewritten args. The
 // extension ignores the unknown field; payload hashes and durable approval cover it.
 type fileMeta struct {
-	Source string `json:"source"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-	Kind   string `json:"kind"`
+	Source  string `json:"source"`
+	SHA256  string `json:"sha256"`
+	Size    int64  `json:"size"`
+	Kind    string `json:"kind"`
+	DataDir string `json:"data_dir"`
+	Dir     string `json:"dir"`
 }
 
 const metaKey = "__persona_media_relay"
+
+// StripCommitment removes a relay commitment the caller (model or extension)
+// may have forged. Only the hub creates this field, so every entry point that
+// later verifies or cleans up must start from stripped arguments.
+func StripCommitment(args json.RawMessage) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(args, &fields); err != nil {
+		return args
+	}
+	if _, ok := fields[metaKey]; !ok {
+		return args
+	}
+	delete(fields, metaKey)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return args
+	}
+	return out
+}
+
+func refused(code string) error { return &ErrRefused{code: code} }
 
 // Prepare validates every declared path arg on the host, copies each approved file
 // into a fresh directory under DataDir/RelayDir and rewrites those args. It returns
@@ -106,6 +151,8 @@ func Prepare(ctx context.Context, dataDir string, args json.RawMessage, declared
 	if err := json.Unmarshal(args, &fields); err != nil {
 		return nil, nil // the extension validates the shape; relay only handles strings
 	}
+	// Never trust a commitment supplied by the caller; Prepare issues a fresh one.
+	delete(fields, metaKey)
 	type plan struct {
 		arg  string
 		meta fileMeta
@@ -120,10 +167,7 @@ func Prepare(ctx context.Context, dataDir string, args json.RawMessage, declared
 		if err := json.Unmarshal(raw, &path); err != nil || strings.TrimSpace(path) == "" {
 			continue
 		}
-		kind := "file"
-		if arg == "image" {
-			kind = "image"
-		}
+		kind := kindForArg(arg)
 		meta, err := inspectHostFile(path, kind)
 		if err != nil {
 			return nil, err
@@ -133,14 +177,15 @@ func Prepare(ctx context.Context, dataDir string, args json.RawMessage, declared
 	if len(plans) == 0 {
 		return nil, nil
 	}
+	dataDir = filepath.Clean(dataDir)
 	relayRoot := filepath.Join(dataDir, RelayDir)
 	if err := os.MkdirAll(relayRoot, 0o700); err != nil {
-		return nil, &ErrRefused{reason: "media relay directory unavailable"}
+		return nil, refused(codeRelayUnavailable)
 	}
 	sweepOld(relayRoot, time.Now())
 	dir := filepath.Join(relayRoot, randomHex(12))
 	if err := os.Mkdir(dir, 0o700); err != nil {
-		return nil, &ErrRefused{reason: "media relay directory unavailable"}
+		return nil, refused(codeRelayUnavailable)
 	}
 	metas := map[string]fileMeta{}
 	usedNames := map[string]bool{}
@@ -158,6 +203,8 @@ func Prepare(ctx context.Context, dataDir string, args json.RawMessage, declared
 			return nil, err
 		}
 		fields[p.arg], _ = json.Marshal(target)
+		p.meta.DataDir = dataDir
+		p.meta.Dir = dir
 		metas[p.arg] = p.meta
 	}
 	metaRaw, _ := json.Marshal(metas)
@@ -168,6 +215,46 @@ func Prepare(ctx context.Context, dataDir string, args json.RawMessage, declared
 		return nil, err
 	}
 	return &Relay{dataDir: dataDir, args: out, dir: dir}, nil
+}
+
+// kindForArg maps the manifest's generic file arguments to the validation
+// class. Only the conventional "image" argument gets image magic/size rules;
+// every other declared argument is an ordinary file.
+func kindForArg(arg string) string {
+	if arg == "image" {
+		return "image"
+	}
+	return "file"
+}
+
+// validCommitmentDir reports whether m names exactly one hub-created per-call
+// directory directly under DataDir/.persona-media-relay. It prevents a forged
+// commitment from pointing verification or cleanup at an arbitrary host path.
+func validCommitmentDir(m fileMeta) bool {
+	if m.DataDir == "" || m.Dir == "" {
+		return false
+	}
+	root := filepath.Join(filepath.Clean(m.DataDir), RelayDir)
+	dir := filepath.Clean(m.Dir)
+	if filepath.Dir(dir) != root {
+		return false
+	}
+	id := filepath.Base(dir)
+	if len(id) != 24 { // randomHex(12)
+		return false
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// stagedInside reports whether p is a direct file inside m.Dir.
+func stagedInside(p string, m fileMeta) bool {
+	clean := filepath.Clean(p)
+	return filepath.Dir(clean) == filepath.Clean(m.Dir) && filepath.Base(clean) != "." && filepath.Base(clean) != ".."
 }
 
 // Verify re-checks the host files against the commitments frozen in the args and
@@ -183,18 +270,28 @@ func Verify(args json.RawMessage) error {
 	}
 	var metas map[string]fileMeta
 	if err := json.Unmarshal(raw, &metas); err != nil {
-		return &ErrRefused{reason: "media commitment missing"}
+		return refused(codeCommitmentMissing)
 	}
 	for arg, m := range metas {
-		got, err := inspectHostFile(m.Source, m.Kind)
+		if !validCommitmentDir(m) {
+			return refused(codeCommitmentMissing)
+		}
+		kind := m.Kind
+		if kind != "image" {
+			kind = "file"
+		}
+		got, err := inspectHostFile(m.Source, kind)
 		if err != nil {
 			return err
 		}
 		if got.SHA256 != m.SHA256 || got.Size != m.Size {
-			return &ErrRefused{reason: "the file changed after confirmation; ask for a new card"}
+			return refused(codeFileChanged)
 		}
 		var staged string
 		if rawPath, ok := fields[arg]; ok && json.Unmarshal(rawPath, &staged) == nil {
+			if !stagedInside(staged, m) {
+				return refused(codeCommitmentMissing)
+			}
 			if err := verifyCopy(staged, m); err != nil {
 				return err
 			}
@@ -203,38 +300,31 @@ func Verify(args json.RawMessage) error {
 	return nil
 }
 
-// Cleanup removes the single per-call relay directory named by the args. It is
-// safe after a send, decline or expiry and never removes the shared relay root.
+// Cleanup removes the single per-call relay directory recorded in the hub
+// commitment. It is safe after a send, decline or expiry and never removes the
+// shared relay root or a directory the commitment does not own.
 func Cleanup(args json.RawMessage) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(args, &fields); err != nil {
 		return
 	}
-	for _, arg := range []string{"image", "file"} {
-		var p string
-		if rawPath, ok := fields[arg]; ok && json.Unmarshal(rawPath, &p) == nil && p != "" {
-			if d, ok := relayDirOf(p); ok {
-				_ = os.RemoveAll(d)
-			}
-			return
+	raw, ok := fields[metaKey]
+	if !ok {
+		return
+	}
+	var metas map[string]fileMeta
+	if err := json.Unmarshal(raw, &metas); err != nil {
+		return
+	}
+	for _, m := range metas {
+		if validCommitmentDir(m) {
+			_ = os.RemoveAll(filepath.Clean(m.Dir))
 		}
 	}
 }
 
 // Sweep removes relay directories older than the TTL; call at manager start.
 func Sweep(dataDir string) { sweepOld(filepath.Join(dataDir, RelayDir), time.Now()) }
-
-func relayDirOf(p string) (string, bool) {
-	clean := filepath.Clean(p)
-	parts := strings.Split(filepath.ToSlash(clean), "/")
-	for i := 0; i+2 < len(parts); i++ {
-		if parts[i] == RelayDir {
-			// Rejoin the absolute prefix and the relay root + id components.
-			return "/" + filepath.Join(parts[1:i+2]...), true
-		}
-	}
-	return "", false
-}
 
 // inspectHostFile applies the extension's host-side rules to the real path and
 // returns its size and digest. O_NOFOLLOW ensures a symlink is never followed.
@@ -243,83 +333,84 @@ func inspectHostFile(path, kind string) (fileMeta, error) {
 	if err != nil {
 		return fileMeta{}, err
 	}
-	if reason := refuseSecret(full); reason != "" {
-		return fileMeta{}, &ErrRefused{reason: reason}
+	if code := refuseSecret(full); code != "" {
+		return fileMeta{}, refused(code)
 	}
 	fd, err := unix.Open(full, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errorsIsNotExist(err) {
-			return fileMeta{}, &ErrRefused{reason: "file not found on the hub machine"}
+			return fileMeta{}, refused(codeNotFound)
 		}
 		if errorsIsLink(err) {
-			return fileMeta{}, &ErrRefused{reason: "symbolic links are not allowed; give the file itself"}
+			return fileMeta{}, refused(codeSymlink)
 		}
-		return fileMeta{}, &ErrRefused{reason: "cannot read the file"}
+		return fileMeta{}, refused(codeUnreadable)
 	}
 	f := os.NewFile(uintptr(fd), full)
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return fileMeta{}, &ErrRefused{reason: "cannot stat the file"}
+		return fileMeta{}, refused(codeUnreadable)
 	}
 	if !st.Mode().IsRegular() {
-		return fileMeta{}, &ErrRefused{reason: "only regular files can be sent"}
+		return fileMeta{}, refused(codeNotRegular)
 	}
 	if st.Size() <= 0 {
-		return fileMeta{}, &ErrRefused{reason: "the file is empty"}
+		return fileMeta{}, refused(codeEmpty)
 	}
 	most := int64(fileMost)
 	if kind == "image" {
 		most = imageMost
 	}
 	if st.Size() > most {
-		return fileMeta{}, &ErrRefused{reason: "file is too large"}
+		return fileMeta{}, refused(codeTooLarge)
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return fileMeta{}, &ErrRefused{reason: "cannot read the file"}
+		return fileMeta{}, refused(codeUnreadable)
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if kind == "image" && !imageMagicAt(full) {
-		return fileMeta{}, &ErrRefused{reason: "unsupported image format; send it as a file"}
+		return fileMeta{}, refused(codeBadImage)
 	}
 	return fileMeta{Source: full, SHA256: sum, Size: st.Size(), Kind: kind}, nil
 }
 
 func checkedPath(path string) (string, error) {
 	if !strings.HasPrefix(path, "/") {
-		return "", &ErrRefused{reason: "an absolute path is required"}
+		return "", refused(codeInvalidPath)
 	}
 	if len(path) > 4096 || controlChar.MatchString(path) {
-		return "", &ErrRefused{reason: "invalid path"}
+		return "", refused(codeInvalidPath)
 	}
 	full := filepath.Clean(path)
 	name := filepath.Base(full)
 	if name == "" || len(name) > 255 {
-		return "", &ErrRefused{reason: "invalid file name"}
+		return "", refused(codeInvalidPath)
 	}
 	return full, nil
 }
 
+// refuseSecret returns a stable code, or "" when the path is allowed.
 func refuseSecret(full string) string {
 	low := strings.ToLower(filepath.ToSlash(full))
 	for _, root := range systemRoots {
 		if low == root || strings.HasPrefix(low, root+"/") {
-			return "system directories cannot be sent"
+			return codeSystem
 		}
 	}
 	parts := strings.Split(strings.Trim(low, "/"), "/")
 	name := parts[len(parts)-1]
 	for _, part := range parts[:len(parts)-1] {
 		if secretDirs[part] {
-			return "credential or private directories cannot be sent"
+			return codeSecret
 		}
 	}
 	if secretNames[name] || strings.HasPrefix(name, ".env") || strings.HasSuffix(name, ".env") ||
 		hasSecretSuffix(name) ||
 		strings.HasPrefix(name, "id_rsa.") || strings.HasPrefix(name, "id_dsa.") ||
 		strings.HasPrefix(name, "id_ecdsa.") || strings.HasPrefix(name, "id_ed25519.") {
-		return "credentials or key files cannot be sent"
+		return codeSecret
 	}
 	return ""
 }
@@ -358,19 +449,19 @@ func safeName(path string) string {
 func copyFile(src, dst string, size int64) error {
 	in, err := unix.Open(src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return &ErrRefused{reason: "cannot read the file"}
+		return refused(codeUnreadable)
 	}
 	inFile := os.NewFile(uintptr(in), src)
 	defer inFile.Close()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return &ErrRefused{reason: "cannot stage the file"}
+		return refused(codeRelayUnavailable)
 	}
 	defer out.Close()
 	n, err := io.Copy(out, io.LimitReader(inFile, size+1))
 	if err != nil || n != size {
 		_ = os.Remove(dst)
-		return &ErrRefused{reason: "file changed while copying"}
+		return refused(codeFileChanged)
 	}
 	if err := out.Chmod(0o600); err != nil {
 		_ = os.Remove(dst)
@@ -385,19 +476,19 @@ func verifyCopy(path string, m fileMeta) error {
 		// The copy may have been removed by a previous cleanup after an unknown
 		// outcome; do not silently recreate it: the do call would then read a
 		// path the card did not promise. Fail closed and ask for a new card.
-		return &ErrRefused{reason: "staged file is missing; ask for a new confirmation"}
+		return refused(codeStagedMissing)
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || st.Size() != m.Size {
-		return &ErrRefused{reason: "the staged file changed after confirmation"}
+		return refused(codeStagedChanged)
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return &ErrRefused{reason: "cannot verify the staged file"}
+		return refused(codeStagedChanged)
 	}
 	if hex.EncodeToString(h.Sum(nil)) != m.SHA256 {
-		return &ErrRefused{reason: "the staged file changed after confirmation"}
+		return refused(codeStagedChanged)
 	}
 	return nil
 }

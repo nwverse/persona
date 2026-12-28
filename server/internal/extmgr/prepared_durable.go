@@ -188,7 +188,7 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}
 	canonicalArgs := d.CanonicalArgs()
-	if err := verifyMediaRelay(canonicalArgs); err != nil {
+	if err := verifyMediaRelay(h.userLang(), canonicalArgs); err != nil {
 		return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 	}
 	sentPayloadHash := connector.PayloadHash(meta.ConnectorID, d.ToolName(), canonicalArgs)

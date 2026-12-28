@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -153,5 +154,25 @@ func TestCallConnectorGuardAllowsMediaAndOpensCard(t *testing.T) {
 	}
 	if sent.ReplyTo != "msg-1" || sent.Image != "/tmp/a.png" {
 		t.Fatalf("connector received %s", larkx.doArgs[0])
+	}
+}
+
+func TestMediaRelayTextIsLocalizedForEveryCode(t *testing.T) {
+	codes := []string{
+		"invalid_path", "system_dir", "secret", "not_found", "symlink", "unreadable",
+		"not_regular", "empty", "too_large", "bad_image", "relay_unavailable",
+		"commitment_missing", "file_changed", "staged_missing", "staged_changed",
+	}
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		for _, code := range codes {
+			text := mediaRelayText(lang, code)
+			if text == "connector-gate.media_"+code || text == "" {
+				t.Fatalf("%s: missing localized text for %s", lang, code)
+			}
+		}
+		if text := mediaRelayText(lang, "unknown-code"); text == "" ||
+			text == "connector-gate.media_unknown-code" {
+			t.Fatalf("%s: unknown code must fall back to generic text", lang)
+		}
 	}
 }

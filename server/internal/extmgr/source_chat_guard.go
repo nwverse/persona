@@ -3,12 +3,14 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"runtime"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcechat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,6 +49,10 @@ func (h *Manager) sourceChatSendRefusal(ctx context.Context, by asker, name stri
 // unchanged. A refusal for a declared file is returned as the tool result text
 // so the model can correct the path instead of opening a confirmation card.
 func (h *Manager) mediaRelayArgs(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+	// The commitment field is hub-issued only; drop any forged copy before the
+	// sandbox/declaration checks so a non-relayed call can never verify or clean
+	// a caller-chosen path.
+	args = sandboxmedia.StripCommitment(args)
 	if h.connectors == nil || runtime.GOOS != "linux" || h.extensions == nil || h.extensions.reg == nil {
 		return args, nil
 	}
@@ -69,8 +75,9 @@ func (h *Manager) mediaRelayArgs(ctx context.Context, name string, args json.Raw
 	dataDir := h.extensions.reg.DataDir(p.Record.ID)
 	relay, err := sandboxmedia.Prepare(ctx, dataDir, args, setOf(declared))
 	if err != nil {
-		if refused, ok := err.(*sandboxmedia.ErrRefused); ok {
-			return args, &mediaRelayError{reason: refused.Reason()}
+		var refused *sandboxmedia.ErrRefused
+		if errors.As(err, &refused) {
+			return args, &mediaRelayError{text: mediaRelayText(h.userLang(), refused.Code())}
 		}
 		// Infrastructure failure: leave the original args to the extension,
 		// which reports its own file error rather than blocking the tool.
@@ -82,10 +89,18 @@ func (h *Manager) mediaRelayArgs(ctx context.Context, name string, args json.Raw
 	return relay.Args(), nil
 }
 
-type mediaRelayError struct{ reason string }
+type mediaRelayError struct{ text string }
 
-func (e *mediaRelayError) Error() string {
-	return "cannot attach that file: " + e.reason
+func (e *mediaRelayError) Error() string { return e.text }
+
+// mediaRelayText maps a stable relay refusal code to localized, model-facing
+// copy. Unknown codes fall back to a generic localized message.
+func mediaRelayText(lang i18n.Lang, code string) string {
+	key := "connector-gate.media_" + code
+	if text := i18n.T(lang, key); text != key {
+		return text
+	}
+	return i18n.T(lang, "connector-gate.media_generic")
 }
 
 func (h *Manager) extensionProvidingConnector(connectorID string) *extension.Extension {
@@ -107,8 +122,15 @@ func (h *Manager) extensionProvidingConnector(connectorID string) *extension.Ext
 
 // verifyMediaRelay re-checks host files and staged copies immediately before
 // actions.do. Args without relay commitments pass through.
-func verifyMediaRelay(args json.RawMessage) error {
-	return sandboxmedia.Verify(args)
+func verifyMediaRelay(lang i18n.Lang, args json.RawMessage) error {
+	if err := sandboxmedia.Verify(args); err != nil {
+		var refused *sandboxmedia.ErrRefused
+		if errors.As(err, &refused) {
+			return errors.New(mediaRelayText(lang, refused.Code()))
+		}
+		return err
+	}
+	return nil
 }
 
 func cleanupMediaRelay(args json.RawMessage) {

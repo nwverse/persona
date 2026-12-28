@@ -179,9 +179,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	}
 	// A standing allow can execute the write inside PrepareCall, so verify the
 	// host files before that; a changed file never reaches the extension.
-	if err := verifyMediaRelay(args); err != nil {
+	if err := verifyMediaRelay(h.userLang(), args); err != nil {
 		cleanupMediaRelay(args)
-		return proto.TextResult("cannot attach that file: "+err.Error(), true)
+		return proto.TextResult(err.Error(), true)
 	}
 	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
 	if moveCall != nil {
@@ -274,7 +274,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				applyCtx = connector.ConfirmEach(applyCtx)
 			}
 			applyInput := prep.Input()
-			if err := verifyMediaRelay(applyInput); err != nil {
+			if err := verifyMediaRelay(h.userLang(), applyInput); err != nil {
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
 			sentPayloadHash := connector.PayloadHash(prep.ConnectorID(), name, applyInput)

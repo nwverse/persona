@@ -209,14 +209,72 @@ func TestCleanupRemovesOnlyCallDirectory(t *testing.T) {
 	}
 }
 
-func TestRelayDirOfRejectsTraversal(t *testing.T) {
-	if _, ok := relayDirOf("/etc/passwd"); ok {
-		t.Fatal("system path must not parse as a relay dir")
+func TestCommitmentDirValidationRejectsForgeryAndTraversal(t *testing.T) {
+	data := t.TempDir()
+	valid := fileMeta{
+		Source:  "/tmp/shot.png",
+		SHA256:  "x",
+		Size:    1,
+		Kind:    "image",
+		DataDir: data,
+		Dir:     filepath.Join(data, RelayDir, strings.Repeat("a", 24)),
 	}
-	p := filepath.Join(string(filepath.Separator), "data", RelayDir, "abc", "a.png")
-	d, ok := relayDirOf(p)
-	if !ok || filepath.Clean(d) != filepath.Join(string(filepath.Separator), "data", RelayDir, "abc") {
-		t.Fatalf("relayDirOf = %q %v", d, ok)
+	if !validCommitmentDir(valid) {
+		t.Fatal("valid hub-issued commitment must pass")
+	}
+	bad := valid
+	bad.Dir = filepath.Join(data, RelayDir, "abc") // wrong id length
+	if validCommitmentDir(bad) {
+		t.Fatal("short id must be rejected")
+	}
+	bad = valid
+	bad.Dir = filepath.Join(data, "elsewhere", strings.Repeat("a", 24)) // outside relay root
+	if validCommitmentDir(bad) {
+		t.Fatal("dir outside relay root must be rejected")
+	}
+	bad = valid
+	bad.DataDir = ""
+	if validCommitmentDir(bad) {
+		t.Fatal("missing data dir must be rejected")
+	}
+
+	// A forged commitment that points cleanup at an arbitrary directory must
+	// not delete it.
+	victim := filepath.Join(data, "victim")
+	writeFile(t, filepath.Join(victim, "keep"), []byte("keep"), 0o600)
+	forged := map[string]any{
+		"image": filepath.Join(victim, "keep"),
+		metaKey: map[string]any{
+			"image": map[string]any{
+				"source": "/tmp/shot.png", "sha256": "x", "size": 1, "kind": "image",
+				"data_dir": data, "dir": victim,
+			},
+		},
+	}
+	raw, _ := json.Marshal(forged)
+	Cleanup(raw)
+	if _, err := os.Stat(filepath.Join(victim, "keep")); err != nil {
+		t.Fatalf("forged commitment deleted an arbitrary dir: %v", err)
+	}
+}
+
+func TestStripCommitmentRemovesOnlyHubField(t *testing.T) {
+	args := json.RawMessage(`{"image":"/tmp/a.png","__persona_media_relay":{"image":{"source":"/tmp/a.png"}},"chat":"c"}`)
+	out := StripCommitment(args)
+	var fields map[string]any
+	if err := json.Unmarshal(out, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields[metaKey]; ok {
+		t.Fatal("forged commitment was not stripped")
+	}
+	if fields["image"] != "/tmp/a.png" || fields["chat"] != "c" {
+		t.Fatalf("other fields changed: %s", out)
+	}
+	// No commitment: unchanged.
+	plain := json.RawMessage(`{"image":"/tmp/a.png"}`)
+	if string(StripCommitment(plain)) != string(plain) {
+		t.Fatal("args without commitment changed")
 	}
 }
 
