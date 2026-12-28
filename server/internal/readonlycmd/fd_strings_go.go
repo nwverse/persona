@@ -392,12 +392,15 @@ func (policy scope) safeReadonlyGo(args []string, cwd string) bool {
 				}
 			}
 			if strings.HasPrefix(a, "/") || strings.HasPrefix(a, ".") {
-				target := strings.TrimSuffix(a, "/...")
-				if target == "" || target == "." {
-					target = "."
-				}
-				if !policy.readPath(target, cwd, false) {
+				target, recursive, ok := goListPathTarget(a)
+				if !ok || !policy.readPath(target, cwd, recursive) {
 					return false
+				}
+				if !recursive && policy.local() {
+					resolved, ok := policy.resolve(target, cwd)
+					if !ok || policy.protectedAncestor(resolved) {
+						return false
+					}
 				}
 			}
 		}
@@ -405,6 +408,24 @@ func (policy scope) safeReadonlyGo(args []string, cwd string) bool {
 	default:
 		return false
 	}
+}
+
+func goListPathTarget(pattern string) (target string, recursive bool, ok bool) {
+	if strings.Contains(pattern, "...") {
+		idx := strings.Index(pattern, "...")
+		if idx == 0 {
+			return "", false, false
+		}
+		slash := strings.LastIndexByte(pattern[:idx], '/')
+		if slash < 0 {
+			return "", false, false
+		}
+		if slash == 0 {
+			return "/", true, true
+		}
+		return pattern[:slash], true, true
+	}
+	return pattern, false, true
 }
 
 func isGoListJSONValue(val string) bool {
