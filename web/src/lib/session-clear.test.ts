@@ -152,7 +152,7 @@ describe("following the replacement after Clear Context", () => {
     );
 
     vi.clearAllMocks();
-    history.replaceState(null, "", "/t/box/space-a/slot-1?sid=old");
+    history.replaceState(null, "", "/t/box/space-a/slot-1/old");
     navigateClearedSession("box", "old", "fresh", undefined, {
       name: "messages",
       path: ["coding", "box", "old"],
