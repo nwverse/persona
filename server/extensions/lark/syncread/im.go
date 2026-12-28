@@ -249,25 +249,41 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 		}
 
 		// When a page contains threaded messages, check which roots are already in the dedup index so already-synced
-		// overlap roots do not consume the thread quota ahead of unseen threads on the same page.
+		// overlap roots do not consume the thread quota ahead of unseen threads, resuming threads, later pages, or
+		// newer messages on the same page.
 		var threadRootKeys []string
 		for _, am := range items {
 			if am.MessageID != "" && !am.Deleted && am.ThreadID != "" {
 				threadRootKeys = append(threadRootKeys, wire.KeyMessage+am.MessageID)
 			}
 		}
-		hasUnseenThreads := false
 		if len(threadRootKeys) > 0 && r.idx != nil {
 			if err := r.lookup(ctx, threadRootKeys...); err != nil {
 				return r.settle(ctx, resource, err)
 			}
-			for _, k := range threadRootKeys {
-				if !r.known[k].ok {
-					hasUnseenThreads = true
-					break
-				}
+		}
+		hasPendingThreads := more && next != ""
+		hasNewerMsg := false
+		pageThreads := map[string]bool{}
+		for _, am := range items {
+			if am.MessageID == "" || am.Deleted {
+				continue
+			}
+			if old > 0 && parseUnix(am.CreateTime) > old {
+				hasNewerMsg = true
+			}
+			if am.ThreadID == "" {
+				continue
+			}
+			if !seenThreads[am.ThreadID] {
+				pageThreads[am.ThreadID] = true
+			}
+			thCur := r.cursors[threadCursorStem+am.ThreadID]
+			if (thCur != "" && thCur != "done") || (r.idx != nil && !r.known[wire.KeyMessage+am.MessageID].ok) {
+				hasPendingThreads = true
 			}
 		}
+		skipKnownOverlap := hasPendingThreads || (maxThreads > 0 && hasNewerMsg && threadsRead+len(pageThreads) > maxThreads)
 
 		var pageMsgs []wire.Message
 		var pageThreadCursors []threadCursorMove
@@ -283,7 +299,7 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 				thCur := r.cursors[threadCursorStem+am.ThreadID]
 				resumingThread := thCur != "" && thCur != "done"
 				knownOverlap := !resumingThread && old > 0 && itemTime <= old && r.known[wire.KeyMessage+am.MessageID].ok
-				if knownOverlap && hasUnseenThreads {
+				if knownOverlap && skipKnownOverlap {
 					seenThreads[am.ThreadID] = true
 				} else {
 					if maxThreads > 0 && threadsRead >= maxThreads {
