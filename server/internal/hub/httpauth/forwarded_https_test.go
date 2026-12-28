@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestForwardedHTTPSUsesRightmostProxyEntry(t *testing.T) {
+func TestForwardedHTTPSBrowserFacingAndStrictQuotes(t *testing.T) {
 	cases := []struct {
 		name      string
 		xfp       []string
@@ -14,28 +14,38 @@ func TestForwardedHTTPSUsesRightmostProxyEntry(t *testing.T) {
 		want      bool
 	}{
 		{
-			name: "spoofed leftmost X-Forwarded-Proto rejected",
+			name: "single X-Forwarded-Proto https accepted",
+			xfp:  []string{"https"},
+			want: true,
+		},
+		{
+			name: "single X-Forwarded-Proto http rejected",
+			xfp:  []string{"http"},
+			want: false,
+		},
+		{
+			name: "chained proxy X-Forwarded-Proto https then http preserves browser HTTPS",
 			xfp:  []string{"https, http"},
-			want: false,
+			want: true,
 		},
 		{
-			name: "spoofed earlier X-Forwarded-Proto header rejected",
+			name: "chained proxy separate X-Forwarded-Proto headers https then http preserves browser HTTPS",
 			xfp:  []string{"https", "http"},
+			want: true,
+		},
+		{
+			name: "chained proxy browser HTTP then internal HTTPS rejected",
+			xfp:  []string{"http, https"},
 			want: false,
 		},
 		{
-			name: "rightmost comma X-Forwarded-Proto https accepted",
-			xfp:  []string{"http, https"},
-			want: true,
-		},
-		{
-			name: "rightmost X-Forwarded-Proto header https accepted",
+			name: "chained proxy separate headers browser HTTP then internal HTTPS rejected",
 			xfp:  []string{"http", "https"},
-			want: true,
+			want: false,
 		},
 		{
-			name: "trailing empty X-Forwarded-Proto entry rejected",
-			xfp:  []string{"https, "},
+			name: "leading empty X-Forwarded-Proto entry rejected",
+			xfp:  []string{", https"},
 			want: false,
 		},
 		{
@@ -45,41 +55,76 @@ func TestForwardedHTTPSUsesRightmostProxyEntry(t *testing.T) {
 			want:      true,
 		},
 		{
-			name:      "spoofed leftmost Forwarded element rejected",
-			forwarded: []string{"proto=https, proto=http"},
+			name:      "X-Forwarded-Proto http overrides Forwarded https",
+			xfp:       []string{"http"},
+			forwarded: []string{"proto=https"},
 			want:      false,
 		},
 		{
-			name:      "spoofed earlier Forwarded header rejected",
-			forwarded: []string{"proto=https", "proto=http"},
+			name:      "chained proxy Forwarded https then http preserves browser HTTPS",
+			forwarded: []string{"for=203.0.113.1;proto=https, for=198.51.100.2;proto=http"},
+			want:      true,
+		},
+		{
+			name:      "chained proxy separate Forwarded headers https then http preserves browser HTTPS",
+			forwarded: []string{"for=203.0.113.1;proto=https", "for=198.51.100.2;proto=http"},
+			want:      true,
+		},
+		{
+			name:      "chained proxy Forwarded browser HTTP then internal HTTPS rejected",
+			forwarded: []string{"proto=http, proto=https"},
 			want:      false,
 		},
 		{
-			name:      "rightmost Forwarded element without proto does not fall back",
-			forwarded: []string{"proto=https", "for=192.0.2.1"},
+			name:      "leftmost Forwarded element without proto does not fall back to later hop",
+			forwarded: []string{"for=203.0.113.1, proto=https"},
 			want:      false,
 		},
 		{
-			name:      "rightmost Forwarded element with quoted https accepted",
-			forwarded: []string{"proto=http", `for=192.0.2.1;proto="https"`},
+			name:      "quoted proto https accepted",
+			forwarded: []string{`for=203.0.113.1;proto="https"`},
 			want:      true,
 		},
 		{
 			name:      "quoted comma inside Forwarded parameter ignored when splitting hops",
-			forwarded: []string{`proto=http, by="edge,1";proto=https`},
+			forwarded: []string{`by="edge,1";proto=https, proto=http`},
 			want:      true,
 		},
 		{
-			name:      "rightmost X-Forwarded-Proto http overrides Forwarded https",
-			xfp:       []string{"https, http"},
-			forwarded: []string{"proto=https"},
+			name:      "quoted semicolon inside Forwarded parameter ignored when splitting params",
+			forwarded: []string{`by="edge;proto=http";proto=https`},
+			want:      true,
+		},
+		{
+			name:      "unterminated quote after proto fails closed",
+			forwarded: []string{`proto=https;by="unterminated`},
+			want:      false,
+		},
+		{
+			name:      "unterminated quote in proto value fails closed",
+			forwarded: []string{`for=203.0.113.1;proto="https`},
+			want:      false,
+		},
+		{
+			name:      "trailing backslash escape in quoted parameter fails closed",
+			forwarded: []string{`proto=https;by="abc\`},
+			want:      false,
+		},
+		{
+			name:      "unterminated quote in later Forwarded header fails closed",
+			forwarded: []string{"proto=https", `by="unterminated`},
+			want:      false,
+		},
+		{
+			name:      "stray trailing characters after quoted proto fail closed",
+			forwarded: []string{`proto="https"extra`},
 			want:      false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "http://hub.example/api/v1/auth/password/state", nil)
+			req := httptest.NewRequest(http.MethodGet, "http://hub.example/overview", nil)
 			if tc.xfp != nil {
 				req.Header["X-Forwarded-Proto"] = append([]string(nil), tc.xfp...)
 			}
