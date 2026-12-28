@@ -813,7 +813,7 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 
 	// Step 2: Finish initial build -> exactly one memory.changed emitted.
 	close(release)
-	a.waitRecallIndexBuild()
+	waitWarmMemoryPool(t, a)
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -877,9 +877,8 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 	}
 	c.Publish()
 	st.Unlock()
-	if done := a.triggerRecallIndexBuild(c.Live.Snapshot().State); done != nil {
-		<-done
-	}
+	a.triggerRecallIndexBuild(c.Live.Snapshot().State)
+	waitWarmMemoryPool(t, a)
 
 	flushCtx3, cancel3 := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel3()
@@ -1363,8 +1362,7 @@ func TestMemoryRecallAsyncWarmup_WarmPoolCompletesAfterRecallBuildOnStartupAndPu
 		t.Fatal("expected startup app.init to kick publish worker immediately (pubTimer must be nil)")
 	}
 
-	a.DrainPublish()
-	a.waitRecallIndexBuild()
+	waitWarmMemoryPool(t, a)
 
 	eventsMu.Lock()
 	startupEvents := append([]string(nil), events...)
@@ -1394,8 +1392,7 @@ func TestMemoryRecallAsyncWarmup_WarmPoolCompletesAfterRecallBuildOnStartupAndPu
 	a.c.Publish()
 	a.c.St.Unlock()
 
-	a.DrainPublish()
-	a.waitRecallIndexBuild()
+	waitWarmMemoryPool(t, a)
 
 	eventsMu.Lock()
 	allEvents := append([]string(nil), events...)

@@ -821,7 +821,6 @@ func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFu
 				a.recallBuildWarm = false
 				a.recallBuildMu.Unlock()
 				a.warmMemoryPoolAsync()
-				a.warmWG.Wait()
 				a.recallBuildMu.Lock()
 			}
 			if !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && a.recallBuildPending {

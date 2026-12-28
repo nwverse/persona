@@ -162,7 +162,7 @@ func TestServedPublishFourViewsStayReadableDuringRebuild(t *testing.T) {
 		t.Fatalf("foreground rebuilt the pool during background refresh: %d -> %d", baseBefore, baseAfter)
 	}
 	close(release)
-	a.warmWG.Wait()
+	a.waitWarmPool()
 	if got := a.served.Load(); got == nil || got.snap.State == nil || len(got.st.Entries) != 11 {
 		t.Fatalf("new served set was not installed: %+v", got)
 	}
@@ -193,7 +193,7 @@ func TestServedPublishInstallsBuiltSnapshotWhileBackgroundMoves(t *testing.T) {
 	<-entered
 	publishServedState(a, c, servedPublishState(7, "newer-without-worker"))
 	close(release)
-	a.warmWG.Wait()
+	a.waitWarmPool()
 	if got := a.served.Load(); got == nil || len(got.st.Entries) != 8 {
 		t.Fatalf("built background snapshot was not installed: %+v", got)
 	}
@@ -285,7 +285,7 @@ func TestServedPublishInvalidationDuringBackgroundBuildNotInstalled(t *testing.T
 	<-entered
 	a.invalidateMemoryCaches("mark_wrong")
 	close(release)
-	a.warmWG.Wait()
+	a.waitWarmPool()
 	if got := a.served.Load(); got != nil {
 		t.Fatal("invalidated background build installed its served inputs")
 	}
@@ -342,7 +342,7 @@ func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) 
 	if !firstInstalled.Load() {
 		t.Fatal("first built snapshot was not installed while changes were still arriving")
 	}
-	a.warmWG.Wait()
+	a.waitWarmPool()
 
 	s := a.served.Load()
 	if s == nil || len(s.st.Entries) != 8 {
@@ -403,7 +403,7 @@ func TestServedPublishDayRolloverAndColdStart(t *testing.T) {
 		t.Fatal("day rollover swapped before the background build completed")
 	}
 	releaseBuild()
-	a.warmWG.Wait()
+	a.waitWarmPool()
 	if got := a.served.Load(); got == nil || got.params.AsOfDay != "2026-12-26" {
 		t.Fatalf("day rollover did not publish the new day: %+v", got)
 	}
@@ -432,7 +432,7 @@ func TestServedPublishRetriesAfterBuildFailure(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		a.warmWG.Wait()
+		a.waitWarmPool()
 		close(done)
 	}()
 	select {
@@ -510,6 +510,54 @@ func TestServedPublishOldSetAnswersAfterColdSegmentsDeleted(t *testing.T) {
 	if a.served.Load() != old {
 		t.Fatal("cold deletion unexpectedly replaced the published set")
 	}
+}
+
+func TestRecallBuilderExitsWhileWarmIsBlockedAndNextBuildRuns(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 5)
+	warmEntered := make(chan struct{})
+	releaseWarm := make(chan struct{})
+	var warmCalls atomic.Int32
+	a.onWarmBuildError = func() error {
+		if warmCalls.Add(1) == 1 {
+			close(warmEntered)
+			<-releaseWarm
+		}
+		return nil
+	}
+	var builds atomic.Int32
+	a.onRecallIndexBuildStart = func() { builds.Add(1) }
+	a.scheduleRecallIndexBuild()
+	select {
+	case <-warmEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first warm did not start")
+	}
+	firstDone := make(chan struct{})
+	go func() {
+		a.waitRecallIndexBuild()
+		close(firstDone)
+	}()
+	select {
+	case <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recall builder stayed blocked behind warm")
+	}
+
+	publishServedState(a, c, servedPublishState(6, "recall-next-build"))
+	done := a.triggerRecallIndexBuild(c.Live.Snapshot().State, true)
+	if done == nil {
+		t.Fatal("second recall build was not scheduled")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("next recall build could not complete while first warm was blocked")
+	}
+	if got := builds.Load(); got < 2 {
+		t.Fatalf("recall build starts = %d, want at least 2", got)
+	}
+	close(releaseWarm)
+	a.waitWarmPool()
 }
 
 func TestWarmPoolHasSingleProductionCaller(t *testing.T) {
@@ -649,7 +697,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	storeVersion(2, 3)
 	a.warmMemoryPoolAsync()
 	close(release)
-	a.warmWG.Wait()
+	a.waitWarmPool()
 	latest := a.served.Load()
 	if latest == nil || latest.params.RecallCatalog == nil {
 		t.Fatal("latest catalog was not installed")
@@ -683,7 +731,7 @@ func TestServedPublishRecallCatalogChangesStayBackgroundAndNotifyAfterSwap(t *te
 	var warmDone atomic.Int32
 	a.onWarmMemoryPoolDone = func() { warmDone.Add(1) }
 	storeVersion(2, 4)
-	a.warmWG.Wait()
+	a.waitWarmPool()
 	if warmDone.Load() != 0 {
 		t.Fatal("unchanged catalog triggered another background rebuild")
 	}

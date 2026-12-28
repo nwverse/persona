@@ -167,7 +167,7 @@ type app struct {
 	warmRetryAt            time.Time             // scheduled first/next retry time
 	warmFirstFailure       time.Time             // start of the current failure stretch
 	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
-	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
+	warmDone               chan struct{}         // closed by the current standalone warm worker
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
 	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
 	onCfgPublishSnap       func()                // optional test observer invoked under pubMu before config refresh reads Live.Snapshot
@@ -791,7 +791,7 @@ func (a *app) Close() {
 			a.histWG.Wait()
 			a.pubWG.Wait()
 			a.waitRecallIndexBuild()
-			a.warmWG.Wait()
+			a.waitWarmPool()
 			a.fastWG.Wait()
 			a.forgetWG.Wait()
 			a.shownWG.Wait()

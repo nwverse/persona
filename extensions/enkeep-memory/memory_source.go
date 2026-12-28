@@ -1967,15 +1967,25 @@ func (a *app) warmMemoryPoolAsync() {
 		return
 	}
 	a.warmRunning = true
-	a.warmWG.Add(1)
+	done := make(chan struct{})
+	a.warmDone = done
 	a.drain.activeWarm.Add(1)
 	a.pubMu.Unlock()
-	go a.runWarmMemoryPoolWorker()
+	go a.runWarmMemoryPoolWorker(done)
 }
 
-func (a *app) runWarmMemoryPoolWorker() {
+func (a *app) waitWarmPool() {
+	a.pubMu.Lock()
+	done := a.warmDone
+	a.pubMu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+func (a *app) runWarmMemoryPoolWorker(done chan struct{}) {
+	defer close(done)
 	defer a.drain.activeWarm.Add(-1)
-	defer a.warmWG.Done()
 	for {
 		a.pubMu.Lock()
 		st := a.warmPending

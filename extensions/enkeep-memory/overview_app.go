@@ -397,7 +397,7 @@ func (a *app) DrainPublish() {
 		return
 	}
 	a.drainPublishContext(nil)
-	a.warmWG.Wait()
+	a.waitWarmPool()
 }
 
 // drainPublishContext flushes any debounced or in-flight async onPublish refresh and waits for
@@ -460,7 +460,7 @@ func (a *app) drainPublishContext(ctx context.Context) bool {
 	}
 	warmDone := make(chan struct{})
 	go func() {
-		a.warmWG.Wait()
+		a.waitWarmPool()
 		close(warmDone)
 	}()
 	select {
