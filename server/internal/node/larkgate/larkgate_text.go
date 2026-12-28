@@ -150,7 +150,7 @@ func SelfContainedCode(words []string) bool {
 			return false
 		}
 		for _, code := range scripts {
-			if LarkCodeRuns.MatchString(code) {
+			if LarkCodeRuns.MatchString(code) || interpreterCodeRuns(base, code) {
 				return false
 			}
 		}
@@ -416,10 +416,43 @@ func SelfContainedSegment(words, rawWords []string, rawText string) bool {
 
 // LarkCodeRuns: what in inline code starts a program, evaluates code or loads it from elsewhere: calls, not words in
 // its data (a message type "system" is no system()), and builtins only undotted (re.compile, json.load are fine).
-var LarkCodeRuns = lazyre.New("(?i)(?:^|[^.\\w])(?:eval|exec|compile|__import__|import|require)\\s*\\(" +
+var LarkCodeRuns = lazyre.New("(?i)(?:^|[^.\\w])(?:eval|exec|compile|__import__|import)\\s*\\(" +
+	"|\\brequire\\s*\\(" +
 	"|\\b(?:system|exec[a-z]+|popen[0-9]*|spawn[a-z]*|fork|getoutput|check_output)\\s*\\(" +
-	"|subprocess|importlib|runpy|child_process|ctypes|getattr|__builtins__|builtins|__dict__|globals\\s*\\(|\\bpty\\.|`|\\bqx\\W|%x[{(\\[]|open\\s*\\(\\s*[\"']\\s*\\|" +
-	"|\\b(?:posix_spawn\\w*|environ|putenv|unsetenv)\\b")
+	"|subprocess|importlib|runpy|child_process|ctypes|getattr|__builtins__|builtins|__dict__|globals\\s*\\(|\\bpty\\.|`|\\bqx\\W|%x\\W|open\\s*\\(\\s*[\"']\\s*\\|" +
+	"|\\b(?:posix_spawn\\w*|environ|putenv|unsetenv|getBuiltinModule|createRequire|spawn_sync)\\b")
+
+var (
+	// Ruby allows parentheseless calls (system "id", exec "id", IO.popen ["id"], open "|id"),
+	// reflection via Kernel/send, and %x with any non-word delimiter.
+	rubyCodeRunsRe = lazyre.New(`\b(?:system|exec|spawn|fork|eval|instance_eval|class_eval|module_eval|require|require_relative|load|open|popen|syscall|send|public_send|__send__)\s*(?:\(|["'\x60\[%|/:@\$])|\b(?:Open3|PTY|Kernel|Process)\b|\bIO\s*\.\s*popen\b`)
+	// Perl allows parentheseless calls (system "id", open my $fh, "|-", ..., do "/file", use Mod)
+	// and regex/subscript code evaluation.
+	perlCodeRunsRe = lazyre.New(`\b(?:system|exec|eval|open|sysopen|require|use|do|fork|syscall|readpipe)\s*(?:\(|["'\x60\$@%&\\\/]|my\b|q[qw]?\W|our\b|[A-Za-z_])|\(\?p?\{|\(\?\?\{`)
+	// Node/JS dynamic code evaluation and builtin/native module loaders.
+	nodeCodeRunsRe = lazyre.New(`\b(?:new\s+)?Function\s*\(|\b(?:getBuiltinModule|createRequire|dlopen|spawn_sync)\b|\bprocess\s*\.\s*(?:binding|mainModule|dlopen|getBuiltinModule)\b|\b(?:globalThis|global)\s*\[|\bnew\s+Worker\b|\bvm\s*\.`)
+	// Lua allows string/table calls without parens (os.execute "id", load "code"()) and file loaders.
+	luaCodeRunsRe = lazyre.New(`\b(?:os\s*\.\s*execute|io\s*\.\s*popen|dofile|loadfile|loadstring|package\s*\.\s*loadlib|debug)\b|\bload\s*(?:\(|["'\[]|\{)`)
+	// PHP execution and dynamic include primitives.
+	phpCodeRunsRe = lazyre.New(`(?i)\b(?:shell_exec|passthru|proc_open|popen|pcntl_exec|assert|create_function|call_user_func|include|include_once|require|require_once)\b`)
+)
+
+func interpreterCodeRuns(base, code string) bool {
+	switch {
+	case strings.HasPrefix(base, "ruby"):
+		return rubyCodeRunsRe.MatchString(code)
+	case strings.HasPrefix(base, "perl"):
+		return perlCodeRunsRe.MatchString(code) || perlSubHasInterpolatedSubscript(code)
+	case strings.HasPrefix(base, "node"):
+		return nodeCodeRunsRe.MatchString(code)
+	case strings.HasPrefix(base, "lua"):
+		return luaCodeRunsRe.MatchString(code)
+	case strings.HasPrefix(base, "php"):
+		return phpCodeRunsRe.MatchString(code)
+	default:
+		return false
+	}
+}
 
 // AwkScriptReadsOnly reports whether an inline awk/gawk script contains no output or pipe redirections
 // (print/printf > / >> / | / |&), no system() or getline calls, no gawk @ directives (@include, @load,
@@ -1151,11 +1184,57 @@ func SshRemoteCommand(args []string) (string, bool) {
 	return "", false // no host
 }
 
+// perlSubHasInterpolatedSubscript reports whether a Perl s/// expression contains an unescaped
+// interpolated array/hash subscript ($x[...], $x{...}, @x[...], @x{...}, $+{...}, $main::x[...])
+// or arrow subscript dereference (->[, ->{), which Perl evaluates as arbitrary Perl code inside both
+// double-quoted replacements and regex patterns.
+func perlSubHasInterpolatedSubscript(code string) bool {
+	if strings.Contains(code, "->[") || strings.Contains(code, "->{") {
+		return true
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] == '\\' {
+			i++
+			continue
+		}
+		if code[i] != '$' && code[i] != '@' {
+			continue
+		}
+		j := i + 1
+		if j >= len(code) {
+			continue
+		}
+		// Match Perl variable names (including package-qualified ::foo and special vars $+, $-, $^X)
+		// while leaving numeric capture groups ($1[ok]) unaffected because Perl does not subscript them.
+		switch {
+		case code[j] == '^':
+			j++
+			if j < len(code) && ((code[j] >= 'A' && code[j] <= 'Z') || (code[j] >= 'a' && code[j] <= 'z')) {
+				j++
+			}
+		case code[j] == '+' || code[j] == '-':
+			j++
+		case (code[j] >= 'A' && code[j] <= 'Z') || (code[j] >= 'a' && code[j] <= 'z') || code[j] == '_' || code[j] == ':':
+			for j < len(code) && ((code[j] >= 'A' && code[j] <= 'Z') || (code[j] >= 'a' && code[j] <= 'z') ||
+				(code[j] >= '0' && code[j] <= '9') || code[j] == '_' || code[j] == ':') {
+				j++
+			}
+		default:
+			continue
+		}
+		if j < len(code) && (code[j] == '[' || code[j] == '{') {
+			return true
+		}
+	}
+	return false
+}
+
 // PerlSubstitution: `perl [-0…] [-p|-n] [-i…] [-l] -e 's/A/B/flags' [files…]` with one substitution that evaluates no
-// code (no /e, no (?{…}), no @{[…]} or ${\…} in it) over plain file names: it rewrites text and runs nothing,
-// whatever its pattern says.
+// code (no /e, no (?{…}), no @{[…]}, ${\…}, or interpolated subscripts) over plain file names: it rewrites text and
+// runs nothing, whatever its pattern says.
 func PerlSubstitution(args []string) bool {
 	code := ""
+	seenFile := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -1164,6 +1243,11 @@ func PerlSubstitution(args []string) bool {
 			if code == "" || strings.ContainsAny(a, "|<>&") || strings.TrimSpace(a) != a {
 				return false // a program file, or a "file" that runs or redirects
 			}
+			seenFile = true
+		case seenFile:
+			// Perl stops option parsing at the first filename; any later "-..." token is an ARGV filename
+			// opened with two-argument open() (e.g. "-i;id|" or "-i>file").
+			return false
 		case code == "" && PerlSwitchesE.MatchString(a) && i+1 < len(args):
 			i++
 			code = args[i]
@@ -1174,7 +1258,8 @@ func PerlSubstitution(args []string) bool {
 	}
 	code = strings.TrimSuffix(strings.TrimSpace(code), ";")
 	if len(code) < 4 || code[0] != 's' || strings.Contains(code, "(?{") || strings.Contains(code, "(??{") ||
-		strings.Contains(code, "@{") || strings.Contains(code, "${") {
+		strings.Contains(code, "(?p{") || strings.Contains(code, "@{") || strings.Contains(code, "${") ||
+		perlSubHasInterpolatedSubscript(code) {
 		return false
 	}
 	d := code[1]
@@ -1194,6 +1279,6 @@ func PerlSubstitution(args []string) bool {
 }
 
 var (
-	PerlSwitches  = lazyre.New(`^-(?:0[0-7]*|[pnl])*(?:i\S*)?$`)
+	PerlSwitches  = lazyre.New(`^-(?:0[0-7]*|[pnl])*(?:i[^\s|<>&;]*)?$`)
 	PerlSwitchesE = lazyre.New(`^-(?:0[0-7]*|[pnl])*e$`)
 )
