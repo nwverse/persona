@@ -98,7 +98,11 @@ internal fun rememberHealthReadOnlyHistoryBindings(
     // user asked to export. A plain remember would be lost and the callback could otherwise export
     // the controller's reset default dataset (#41744).
     var pendingExportDatasetSlug by rememberSaveable { mutableStateOf<String?>(null) }
-    var exportStatus by remember(controller, hubScope, state.dataset) { mutableStateOf<String?>(null) }
+    // Do not key this on state.dataset: a restored SAF result re-selects the saved dataset in the
+    // same callback that later writes the saved banner, and re-creating the state there would make
+    // the async write land in an unobserved instance. Dataset switches clear it explicitly in
+    // onSelectDataset; scope/controller changes reset it via the keys below.
+    var exportStatus by remember(controller, hubScope) { mutableStateOf<String?>(null) }
 
     val saveDocument = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/x-ndjson"),
@@ -111,8 +115,12 @@ internal fun rememberHealthReadOnlyHistoryBindings(
             // export the controller's current (possibly reset) dataset.
             return@rememberLauncherForActivityResult
         }
-        // Recreation rebuilds the controller on its default dataset; restore the saved target so
-        // the stream matches exactly what the user chose before opening the picker.
+        // Recreation rebuilds the controller on its default dataset. The registry can redeliver
+        // the pending result while the launcher registers, before the post-restore LaunchedEffect
+        // binds scope. Bind synchronously here so that later effect sees the same identity and does
+        // not bump the export generation out from under this export; re-select the saved target so
+        // the stream matches exactly the dataset chosen before opening the picker.
+        controller.bindScope(hubScope, manager = manager, defaultManager = defaultManager)
         controller.selectDataset(expectedDataset)
         scope.launch {
             val result = controller.exportCurrent { writeTo ->
