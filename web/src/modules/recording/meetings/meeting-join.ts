@@ -8,7 +8,11 @@
 // and a waiting join across a reload (localStorage). What a failed join offers is the hub's to say (`retryable`,
 // `action`, kept as the view's `offer`): the page never reads it from the reason. No flow here depends on a provider:
 // providerName only maps a provider's id to its display label (an unknown one shows as its id).
-import { api, ApiError, credentialOwner, onCredentialChange, subscribeCredentialOwner } from "../../../lib/api";
+import { api, ApiError, credentialOwner, getToken, onCredentialChange, subscribeCredentialOwner } from "../../../lib/api";
+import { BASE } from "../../../lib/base";
+import { storedCredentials } from "../../../lib/compatibility";
+import { credentialEpoch } from "../../../lib/credential-epoch";
+import { fingerprint } from "../../../lib/feed-cache";
 import { formatDate, t } from "../../../i18n";
 import { safeWebURL } from "../../../lib/format";
 import { calendarGrantRedirect, parseManualGrant, readKeptJoin, refusalWords, writeKeptJoin, type ManualGrant } from "./meeting-parts";
@@ -94,6 +98,7 @@ export interface MeetingsState {
 // credentialOwner() publication never wipes a restored waiting join, while every subsequent owner
 // retirement (including forced same-token setPairedToken() when epoch storage is blocked) resets.
 credentialOwner();
+let persistedOwner = persistedJoinOwner();
 
 const fresh = (): MeetingsState => ({ off: false, upcoming: { state: "loading" }, bookings: null, bookingsFailed: false, join: restore(), busy: {}, manualGrants: {} });
 
@@ -113,13 +118,33 @@ function sameScope(epoch: number, owner: string): boolean {
   return epoch === ownerEpoch && credentialOwner() === owner;
 }
 
+function persistedJoinOwner(): string {
+  const token = getToken();
+  const epoch = credentialEpoch();
+  const hub = (globalThis.location?.origin ?? "") + BASE;
+  const deviceId = storedCredentials().tokenId;
+  return fingerprint(JSON.stringify([hub, token, deviceId, epoch]));
+}
+
 function resetOnCredentialChange() {
   ownerEpoch++;
   joinGen++;
   readGen++;
   bookingsGen++;
-  writeKeptJoin(KEPT_KEY, null);
-  state = { off: false, upcoming: { state: "loading" }, bookings: null, bookingsFailed: false, join: null, busy: {}, manualGrants: {} };
+  const nextPersistedOwner = persistedJoinOwner();
+  const samePersistedOwner = nextPersistedOwner === persistedOwner;
+  persistedOwner = nextPersistedOwner;
+  let restoredJoin: JoinView | null = null;
+  if (samePersistedOwner) {
+    // Forced same-token retirement when epoch storage is blocked: persistedJoinOwner() could not advance,
+    // so any record under this fingerprint belongs to the retired owner and must be purged.
+    writeKeptJoin(KEPT_KEY, null);
+  } else {
+    // Keep and hydrate a waiting join already persisted by the incoming owner (for example from another tab),
+    // while purging any stale, foreign, or unscoped record left behind by the outgoing owner.
+    restoredJoin = restore();
+  }
+  state = { off: false, upcoming: { state: "loading" }, bookings: null, bookingsFailed: false, join: restoredJoin, busy: {}, manualGrants: {} };
   listeners.forEach((l) => l());
 }
 
@@ -171,19 +196,58 @@ export const TYPED_KEY = "book:typed";
 /** The key a provider's calendar Allow goes busy under. */
 export const grantKey = (provider: string) => `grant:${provider}`;
 
+export interface KeptJoinRecord {
+  request: MeetingJoinRequest;
+  title: string;
+  provider: string;
+  join_id: string;
+  give_up_at?: string;
+}
+
+/** Persists a waiting-join record bound to a non-secret fingerprint of the active credential, or clears it when null. */
+export function storeKeptJoin(record: KeptJoinRecord | null): void {
+  if (!record) {
+    writeKeptJoin(KEPT_KEY, null);
+    return;
+  }
+  const { passcode: _passcode, ...request } = record.request;
+  writeKeptJoin(KEPT_KEY, {
+    owner: persistedJoinOwner(),
+    request,
+    title: record.title,
+    provider: record.provider,
+    join_id: record.join_id,
+    give_up_at: record.give_up_at,
+  });
+}
+
 /** A waiting join outlives a reload: until its meeting starts the hub lists no recording for it. */
 function keep(join: JoinView | null) {
   if (join?.phase === "waiting" && join.joinId) {
-    const { passcode: _passcode, ...request } = join.request;
-    writeKeptJoin(KEPT_KEY, { request, title: join.title, provider: join.provider, join_id: join.joinId, give_up_at: join.giveUpAt });
+    storeKeptJoin({
+      request: join.request,
+      title: join.title,
+      provider: join.provider,
+      join_id: join.joinId,
+      give_up_at: join.giveUpAt,
+    });
   } else {
-    writeKeptJoin(KEPT_KEY, null);
+    storeKeptJoin(null);
   }
 }
 
 function restore(): JoinView | null {
   const raw = readKeptJoin(KEPT_KEY);
-  if (!raw || typeof raw.join_id !== "string" || !raw.join_id || typeof raw.request !== "object" || !raw.request) return null;
+  if (!raw || typeof raw.join_id !== "string" || !raw.join_id || typeof raw.request !== "object" || !raw.request || Array.isArray(raw.request)) {
+    if (raw) writeKeptJoin(KEPT_KEY, null);
+    return null;
+  }
+  // Fail closed when ownership is missing or belongs to another credential so a lazy-loaded module never
+  // restores or polls a previous account's waiting join after sign-out or account switch.
+  if (typeof raw.owner !== "string" || raw.owner !== persistedJoinOwner()) {
+    writeKeptJoin(KEPT_KEY, null);
+    return null;
+  }
   return {
     phase: "waiting", request: raw.request as MeetingJoinRequest, title: typeof raw.title === "string" ? raw.title : "",
     provider: typeof raw.provider === "string" ? raw.provider : "", joinId: raw.join_id, message: "", retryable: false, offer: "none",
@@ -547,6 +611,9 @@ export async function joinNow(request: MeetingJoinRequest, title: string, provid
 
 /** Asks again, with the passcode the owner typed for a meeting that asks for one. */
 export function retryJoin(passcode?: string): Promise<"input" | "busy" | void> {
+  const beforeEpoch = ownerEpoch;
+  credentialOwner();
+  if (ownerEpoch !== beforeEpoch) return Promise.resolve();
   const cur = state.join;
   if (!cur) return Promise.resolve();
   const typed = passcode?.trim();
@@ -586,7 +653,9 @@ export async function pollJoin(): Promise<void> {
  *  the meeting had started first, and its notes) when it lost that race. False: the hub refused or could not be
  *  reached, or still waits, and the card stays. Null: a cancel of it is being asked for already, and nothing is sent. */
 export async function cancelJoin(): Promise<boolean | null> {
+  const beforeEpoch = ownerEpoch;
   const owner = credentialOwner();
+  if (ownerEpoch !== beforeEpoch) return true;
   const cur = state.join;
   if (!cur) return true;
   if (cur.cancelling) return null;
@@ -653,6 +722,9 @@ function joinMoved(request: MeetingJoinRequest) {
 
 /** The card goes; the meetings show again. */
 export function leaveJoin() {
+  const beforeEpoch = ownerEpoch;
+  credentialOwner();
+  if (ownerEpoch !== beforeEpoch) return;
   joinGen++;
   set({ join: null });
 }
@@ -735,6 +807,8 @@ export function resetMeetingsForTest() {
   joinGen++;
   readGen++;
   bookingsGen++;
+  credentialOwner();
+  persistedOwner = persistedJoinOwner();
   state = fresh();
   listeners.forEach((l) => l());
 }

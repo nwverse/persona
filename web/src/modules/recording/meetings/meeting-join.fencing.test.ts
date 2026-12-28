@@ -34,6 +34,7 @@ const {
   readUpcoming,
   resetMeetingsForTest,
   skipBooking,
+  storeKeptJoin,
 } = await import("./meeting-join");
 
 interface Deferred<T = unknown> {
@@ -271,20 +272,21 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
     expect(apiMock.mock.calls.length).toBe(callsAfterSwitch);
   });
 
-  it("preserves a persisted waiting join on initial owner publication in a fresh module realm", async () => {
+  it("preserves a persisted waiting join on initial owner publication in a fresh module realm without storing raw credentials", async () => {
+    localStorage.clear();
+    setToken("tok-fresh-reload");
+    storeKeptJoin({
+      request: { input: "123 456" },
+      title: "Reloaded Standup",
+      provider: "feishu",
+      join_id: "join-restored-1",
+    });
+    const rawStored = localStorage.getItem("persona.meetings.join");
+    expect(rawStored).toContain("join-restored-1");
+    expect(rawStored).not.toContain("tok-fresh-reload");
+
     vi.resetModules();
     vi.doUnmock("../../../lib/api");
-    localStorage.clear();
-    localStorage.setItem("persona.token", "tok-fresh-reload");
-    localStorage.setItem(
-      "persona.meetings.join",
-      JSON.stringify({
-        request: { input: "123 456" },
-        title: "Reloaded Standup",
-        provider: "feishu",
-        join_id: "join-restored-1",
-      }),
-    );
 
     const fetchMock = vi.fn(async (_input?: RequestInfo | URL) =>
       Response.json({
@@ -318,6 +320,113 @@ describe("meeting-join credential-owner isolation and busy-lock fencing", () => 
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("refuses to restore a prior account's or unscoped waiting join when lazy-loaded after sign-out, switch, or re-pair", async () => {
+    // 1. Account A persists a waiting join, then signs out and Account B signs in before the module loads.
+    localStorage.clear();
+    setToken("tok-lazy-account-a");
+    storeKeptJoin({
+      request: { input: "555 0100" },
+      title: "Account A Confidential Review",
+      provider: "feishu",
+      join_id: "join-secret-a",
+    });
+    expect(localStorage.getItem("persona.meetings.join")).toContain("join-secret-a");
+
+    vi.resetModules();
+    vi.doUnmock("../../../lib/api");
+    const fetchMock = vi.fn(async () => Response.json({ state: "waiting", join_id: "join-secret-a", provider: "feishu" }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const freshApi = await import("../../../lib/api");
+      freshApi.setToken("");
+      freshApi.setPairedToken("tok-lazy-account-b");
+
+      // Lazy-load meeting-join AFTER sign-out and sign-in as Account B.
+      const freshMod = await import("./meeting-join");
+      expect(freshMod.meetingsState().join).toBeNull();
+      expect(localStorage.getItem("persona.meetings.join")).toBeNull();
+      await freshMod.pollJoin();
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 2. Account B saves a waiting join, then re-pairs with the same token (new credentialEpoch) while unloaded.
+      freshMod.storeKeptJoin({
+        request: { input: "555 0200" },
+        title: "Account B Earlier Session",
+        provider: "feishu",
+        join_id: "join-secret-b",
+      });
+      expect(localStorage.getItem("persona.meetings.join")).toContain("join-secret-b");
+
+      vi.resetModules();
+      vi.doUnmock("../../../lib/api");
+      const freshApi2 = await import("../../../lib/api");
+      freshApi2.setPairedToken("tok-lazy-account-b");
+      const freshMod2 = await import("./meeting-join");
+      expect(freshMod2.meetingsState().join).toBeNull();
+      expect(localStorage.getItem("persona.meetings.join")).toBeNull();
+      await freshMod2.pollJoin();
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 3. Unscoped legacy record without an owner binding fails closed on load.
+      localStorage.setItem(
+        "persona.meetings.join",
+        JSON.stringify({
+          request: { input: "555 0300" },
+          title: "Unscoped Legacy Join",
+          provider: "feishu",
+          join_id: "join-legacy",
+        }),
+      );
+      vi.resetModules();
+      vi.doUnmock("../../../lib/api");
+      const freshMod3 = await import("./meeting-join");
+      expect(freshMod3.meetingsState().join).toBeNull();
+      expect(localStorage.getItem("persona.meetings.join")).toBeNull();
+      await freshMod3.pollJoin();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("preserves and hydrates an incoming owner's waiting join persisted by another tab during a cross-tab switch", async () => {
+    setToken("tok-cross-a");
+    resetMeetingsForTest();
+
+    apiMock.mockImplementation((path: string, init?: { method?: string }) => {
+      if (path === "/meetings/join" && init?.method === "POST") {
+        return Promise.resolve({ state: "waiting", join_id: "join-cross-a", provider: "feishu", message: "Waiting" });
+      }
+      return Promise.resolve({});
+    });
+
+    await joinNow({ input: "100 200" }, "Owner A Join", "feishu");
+    expect(meetingsState().join?.joinId).toBe("join-cross-a");
+
+    // Simulate another tab switching to Owner B and persisting Owner B's waiting join before this tab processes storage.
+    localStorage.setItem("persona.token", "tok-cross-b");
+    storeKeptJoin({
+      request: { input: "300 400" },
+      title: "Owner B Tab Join",
+      provider: "feishu",
+      join_id: "join-cross-b",
+    });
+
+    // A stale Cancel click from Owner A's card before the storage event must switch to Owner B without cancelling join-cross-b.
+    const callsBeforeCancel = apiMock.mock.calls.length;
+    expect(await cancelJoin()).toBe(true);
+    expect(apiMock.mock.calls.length).toBe(callsBeforeCancel);
+    expect(meetingsState().join?.joinId).toBe("join-cross-b");
+    expect(meetingsState().join?.title).toBe("Owner B Tab Join");
+    expect(localStorage.getItem("persona.meetings.join")).toContain("join-cross-b");
+
+    // Subsequent storage event for the same already-observed token preserves Owner B's waiting join.
+    window.dispatchEvent(new StorageEvent("storage", { key: "persona.token", newValue: "tok-cross-b", storageArea: localStorage }));
+    expect(meetingsState().join?.joinId).toBe("join-cross-b");
+    expect(meetingsState().join?.title).toBe("Owner B Tab Join");
+    expect(localStorage.getItem("persona.meetings.join")).toContain("join-cross-b");
   });
 
   it("resets waiting join and busy locks on forced same-token setPairedToken() when epoch storage is blocked", async () => {
