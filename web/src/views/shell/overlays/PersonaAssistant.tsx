@@ -1,5 +1,5 @@
 import { storeValue } from "../../../lib/compatibility";
-import { api, errorText } from "../../../lib/api";
+import { api, credentialOwner, errorText } from "../../../lib/api";
 // The Persona tab: the headless assistant on the hub's machine (docs/assistant/assistant.md). `/` (and the old `/persona`) is the main
 // conversation, `/persona/<id>` one of them, `/persona/new` a new one-off conversation. With no main conversation yet, the first
 // message on `/` starts it.
@@ -214,7 +214,10 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
     return page && (page.manager ?? "") === manager ? page : null;
   }, [scope, manager, sid, fresh, assistant]);
   const roster = useRoster();
-  const hinted = !sid && !fresh && !assistant && !cached ? rosterMain(roster, manager) : null;
+  const routeHint = useStore((s) => s.startupMain);
+  const hinted = !sid && !fresh && !assistant && !cached
+    ? roster ? rosterMain(roster, manager) : routeHint && routeHint.owner === credentialOwner() && (!manager || routeHint.manager === manager) ? routeHint : null
+    : null;
   const main = assistant?.main ?? cached?.sessionID ?? hinted?.sessionID;
   // this tab cleared the main conversation's context (/clear, lib/main-clear.ts): until the next one starts, its page
   // keeps the conversation's layout

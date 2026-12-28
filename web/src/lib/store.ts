@@ -164,6 +164,7 @@ export interface State {
   /** What the user changed a delegated answer to, by interaction id (interaction_reanswered or this page's own). */
   reanswered: Record<string, Reanswer>;
   assistant: AssistantInfo | null;
+  startupMain?: { sessionID: string; machineID: string; manager: string; owner: string };
   assistantError: string | null;
   /** Confirmed Labs receipts for the shown assistant. Null is an older hub, undefined is still loading. */
   labsSeen: string[] | null | undefined;
@@ -3520,7 +3521,7 @@ function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: 
     ? keepLabsSeen(mgr, shown.labs_seen)
     : fetched ? null : undefined;
   carryGroupPreview(state.assistant, shown);
-  set({ assistant: shown, assistantError: null, labsSeen });
+  set({ assistant: shown, startupMain: undefined, assistantError: null, labsSeen });
 }
 
 /** A different default owns every no-header answer still on its way. Retire those reads and ask once for the new one. */
@@ -3587,11 +3588,21 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
   // show only an older localStorage snapshot. It gets its read number now, so this relies on the post-hello
   // read in afterStartupRead to pick up changes since the early request.
   const early = !reconcile && takeEarlyAssistant({ owner, token, page: from, route });
-  const asked = assistantAsked.ask(() => {
+  const asked = assistantAsked.ask<AssistantInfo>(() => {
     if (!early) return read(coalesce, kept?.etag);
     return early.then((answer) => {
+      const hint = answer.body;
+      if (hint.startup_route) {
+        // A route can open the transcript, but has no authority over profile or sidebar state.
+        const manager = routedManager();
+        if (hint.main && hint.main_machine_id && hint.manager && (!manager || manager === hint.manager)
+            && fresh(false) && owner === credentialOwner()) {
+          set({ startupMain: { sessionID: hint.main, machineID: hint.main_machine_id, manager: hint.manager, owner } });
+        }
+        return read(true, kept?.etag);
+      }
       etag = answer.etag;
-      return answer.body;
+      return hint;
     }, () => read(coalesce, kept?.etag));
   });
   const fresh = (apply = true) => (!reconcile || (reconcile.current() && shownManager() === reconcile.manager))
@@ -3651,7 +3662,7 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
   } catch (err) {
     readBackoff.recordFailure("/assistant", err);
     if (fresh()) {
-      set({ assistantError: errorText(err) });
+      set({ assistantError: errorText(err), startupMain: undefined });
     }
     throw err;
   }
@@ -3968,6 +3979,7 @@ export function reset() {
     reanswered: {},
     assistant: null,
     assistantError: null,
+    startupMain: undefined,
     labsSeen: undefined,
     launches: {},
     outbox: {},
