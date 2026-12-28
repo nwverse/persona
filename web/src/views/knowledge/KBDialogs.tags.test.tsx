@@ -124,8 +124,8 @@ it("drops already-aborted stale responses in DayDialog and MomentDialog", async 
 
   // 2. MomentDialog: switch from m1 to m2 while m1's fetch is pending; rejecting m1 late with a non-abort error must not leak into m2.
   requests.length = 0;
-  const m1: KBMomentRef = { id: "m1", author: "Author 1", text: "Post 1", comments: 0, feed: "Feed 1" };
-  const m2: KBMomentRef = { id: "m2", author: "Author 2", text: "Post 2", comments: 0, feed: "Feed 2" };
+  const m1: KBMomentRef = { id: "m1", author: "Example author", text: "Example post", comments: 0, feed: "Feed 1" };
+  const m2: KBMomentRef = { id: "m2", author: "Example author", text: "Example post", comments: 0, feed: "Feed 2" };
   await act(async () => root.render(<MomentDialog moment={m1} onClose={() => {}} />));
   await flush();
   const m1Req = requests[0]!;
@@ -156,9 +156,9 @@ it("maintains single-flight TagEditor saves and stale-response isolation across 
   ];
   const days = ["2026-12-01", "2026-12-02", "2026-12-03"] as const;
   const moments: KBMomentRef[] = [
-    { id: "m1", author: "Author 1", text: "Post 1", comments: 0, feed: "Moments 1" },
-    { id: "m2", author: "Author 2", text: "Post 2", comments: 0, feed: "Moments 2" },
-    { id: "m3", author: "Author 3", text: "Post 3", comments: 0, feed: "Moments 3" },
+    { id: "m1", author: "Example author", text: "Example post", comments: 0, feed: "Moments 1" },
+    { id: "m2", author: "Example author", text: "Example post", comments: 0, feed: "Moments 2" },
+    { id: "m3", author: "Example author", text: "Example post", comments: 0, feed: "Moments 3" },
   ];
 
   const hits = {

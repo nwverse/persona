@@ -1019,6 +1019,8 @@ describe("bounded seeded model-based concurrency exploration", () => {
                   pushJoinMovedRead();
                 }
               }
+            } else {
+              throw new Error(`a join cancel cannot settle as ${action.outcome}`);
             }
           }
         }

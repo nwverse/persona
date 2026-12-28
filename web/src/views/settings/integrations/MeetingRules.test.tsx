@@ -469,6 +469,7 @@ describe("auto-join rules concurrency and cross-assistant fencing", () => {
     };
 
     const assistantIds = ["asst-a", "asst-b", "asst-c"] as const;
+    type AssistantId = (typeof assistantIds)[number];
 
     for (let seed = 1; seed <= 16; seed++) {
       const rng = mulberry32(seed * 2654435761);
@@ -489,9 +490,8 @@ describe("auto-join rules concurrency and cross-assistant fencing", () => {
 
       const pending: PendingReq[] = [];
       let nextId = 1;
-      type AssistantId = (typeof assistantIds)[number];
       let currentAsst: AssistantId = assistantIds[seed % assistantIds.length]!;
-      let prevAsst: AssistantId | null = null;
+      let prevAsst: AssistantId | "" = "";
       let currentEpoch = 1;
       let readSeqInEpoch = 0;
       let saveCountInEpoch = 0;
