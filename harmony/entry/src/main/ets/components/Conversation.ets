@@ -44,6 +44,7 @@ import { SessionRevision, SessionRevisionOutcome } from '../models/SessionRevisi
 import type { SessionRevisionRestore } from '../core/SessionRevision';
 import { blockReasonToStringKey } from '../core/RewindEdit';
 import type { BranchGroupMeta, RewindEligibility } from '../core/RewindEdit';
+import type { RewindPointChatSnapshot } from '../core/RewindPoints';
 import { ConversationRevisionLease } from '../core/ConversationRevisionLease';
 import type { MentionRowItem } from '../core/MentionMenu';
 import { MentionDraftChips } from './MentionReferences';
@@ -52,6 +53,7 @@ import { ContextUsagePill, contextLocations } from './ContextUsageGauge';
 import type { ContextLine } from './ContextUsageGauge';
 import { InPlaceEditBubble } from './InPlaceEditBubble';
 import { BranchHistorySheet, BranchSwitcherPill, HistoryBranchBanner, HistoryReadOnlyComposer } from './BranchHistoryViews';
+import { RewindPointModel, RewindPointSheetHost, createConversationRewindPointHub, runConversationRewindPointBranch } from '../models/RewindPointModel';
 import { ConversationPhotoViewer } from './ConversationPhotoViewer';
 import { ImageAnnotationEditor } from './ImageAnnotationEditor';
 import { buildDemoAnnotationSamplePng } from '../core/ImageAnnotation';
@@ -129,18 +131,11 @@ import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
 import { SessionReviewMenuState } from '../models/SessionReviewMenuState';
 import { SessionActionsChooserList, SessionActionsMenu, sessionActionsChooserHeights } from './SessionReviewMenu';
-import {
-  formatCrossPaneComposerSnippet,
-  formatCrossPaneDropChipLabel
-} from '../core/DragDropPayload';
+import { formatCrossPaneComposerSnippet, formatCrossPaneDropChipLabel } from '../core/DragDropPayload';
 import type { CrossPaneDropPayload } from '../core/DragDropPayload';
 import {
-  ConversationDictationButton,
-  ConversationTalkCapsuleStrip,
-  ConversationTalkModeControl,
-  ConversationVoiceCoordinator,
-  ConversationVoiceHost,
-  ConversationVoiceStartButton
+  ConversationDictationButton, ConversationTalkCapsuleStrip, ConversationTalkModeControl,
+  ConversationVoiceCoordinator, ConversationVoiceHost, ConversationVoiceStartButton
 } from './ConversationVoiceHost';
 import { CollapsedFieldHoldController, ComposerHoldHint } from './ComposerTalkCapsule';
 import type { ComposerFieldHoldCallbacks } from './ComposerTalkCapsule';
@@ -149,34 +144,17 @@ import { nativeHandPreference, NativeHandPreference } from '../platform/NativeHa
 import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeReadAloud';
 import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import {
-  ConversationClaudeTakeoverPanel,
-  ConversationHeldStatusRow,
-  ConversationItemsLoadErrorBanner,
-  ConversationOfflineQueueHost,
-  ConversationSuggestionChipsBar,
-  ConversationTurnReviewHost
+  ConversationClaudeTakeoverPanel, ConversationHeldStatusRow, ConversationItemsLoadErrorBanner,
+  ConversationOfflineQueueHost, ConversationSuggestionChipsBar, ConversationTurnReviewHost
 } from './ConversationInteractionHost';
 import {
-  conversationDropChipKey,
-  conversationDropChipSymbol,
-  presentConversationAnnotationDialog,
-  presentConversationPhotoDialog,
-  runConversationComposerDrop,
-  runConversationConfirmRewind,
-  runConversationCreateTodoFromSelection,
-  runConversationEditMessageAsNew,
-  runConversationForkClaudeFallback,
-  runConversationMutateQueued,
-  runConversationOcr,
-  runConversationQueueSendNow,
-  runConversationSlashSubmit,
-  runConversationSyncHarmonyShare,
-  runConversationTakeOver,
-  runConversationTakeOverClaude,
-  runConversationTakeOverContinue,
-  runConversationToggleMessageStar,
-  showConversationClaudeForkFallbackDialog,
-  stripConversationDroppedSnippet
+  conversationDropChipKey, conversationDropChipSymbol, presentConversationAnnotationDialog,
+  presentConversationPhotoDialog, runConversationComposerDrop, runConversationConfirmRewind,
+  runConversationCreateTodoFromSelection, runConversationEditMessageAsNew, runConversationForkClaudeFallback,
+  runConversationMutateQueued, runConversationOcr, runConversationQueueSendNow,
+  runConversationSlashSubmit, runConversationSyncHarmonyShare, runConversationTakeOver,
+  runConversationTakeOverClaude, runConversationTakeOverContinue, runConversationToggleMessageStar,
+  showConversationClaudeForkFallbackDialog, stripConversationDroppedSnippet
 } from './ConversationControllers';
 import { buildConversationSharePayload } from '../core/HarmonySharePayload';
 import { NativeVisionTools } from '../platform/NativeVisionTools';
@@ -302,6 +280,7 @@ export struct Conversation {
   @Local revisions: SessionRevision = new SessionRevision();
   @Local private branchPickerOpen: boolean = false;
   @Local private branchPickerGroup: BranchGroupMeta | undefined = undefined;
+  @Local private rewindPoint: RewindPointSheetHost = new RewindPointSheetHost();
   private mounted: boolean = false;
   @Local private messages: ConversationMessages = new ConversationMessages({
     model: (): ClientModel => this.model,
@@ -417,6 +396,7 @@ export struct Conversation {
     this.messages.timeMessageId = '';
     this.branchPickerOpen = false;
     this.branchPickerGroup = undefined;
+    this.rewindPoint?.close(true);
     this.dock.mentionMenu?.close();
     this.dock.restoreNextStep(epoch, key);
   }
@@ -1048,6 +1028,24 @@ export struct Conversation {
     const lease = this.messages.takeRevisionMenuLease(message);
     if (lease) this.confirmFork(message, lease);
   }
+  @Monitor('active', 'messages.viewingHistory', 'model', 'model.profile', 'model.connected', 'model.selected', 'model.sessions', 'model.conversations', 'model.revisionItemsVersion')
+  private syncRewindPoint(): void {
+    const key = JSON.stringify([this.model.connectionGeneration(), this.model.scope(), this.model.target()]);
+    this.rewindPoint.sync(key, this.active && this.model.connected && !this.viewingHistory && this.messages.supportsRewindAnyPoint());
+  }
+  private openRewindPointSheet(itemId: string): void {
+    if (!this.active || !this.model.connected || this.viewingHistory || !this.messages.supportsRewindAnyPoint() || !itemId ||
+      this.rewindPoint.model?.running || !this.revisions.rewindPointEligibility(itemId).canRewind) return;
+    const owner = this.model, key = JSON.stringify([owner.connectionGeneration(), owner.scope(), owner.target()]);
+    this.branchPickerOpen = false; this.branchPickerGroup = undefined;
+    this.rewindPoint.present(key, itemId, createConversationRewindPointHub({
+      uiContext: this.getUIContext(), model: owner, revisions: this.revisions,
+      snapshot: (): RewindPointChatSnapshot => this.messages.rewindPointChatSnapshot(),
+      visibilityRevision: (): number => this.messages.revisionVisibilityRevision,
+      onCacheError: (): void => { this.messages.revisionCacheError = 'cache_unavailable'; },
+      onReloadOriginal: (stillOriginal: () => boolean): void => { if (stillOriginal()) owner.loadChat(owner.selected).catch((): void => {}); }
+    }));
+  }
   private openRewindConfirmation(message: ChatMessage, restore: SessionRevisionRestore): void {
     const lease = this.messages.takeRevisionMenuLease(message);
     if (lease) this.confirmRewind(message, restore, lease);
@@ -1127,7 +1125,9 @@ export struct Conversation {
       !(this.revisions.editState === 'editing' && this.revisions.editItemId === message.itemId);
   }
   private canUseMessageRevision(message: ChatMessage): boolean {
-    return !this.viewingHistory && !message.historical && !!message.itemId && message.ownerTarget === this.model.target();
+    return !this.viewingHistory && !message.historical &&
+      !(typeof this.messages.isSubagentSession === 'function' && this.messages.isSubagentSession()) &&
+      !!message.itemId && message.ownerTarget === this.model.target();
   }
   private messageAction(message: ChatMessage, id: string): MessageActionChoice | undefined {
     switch (id) {
@@ -1169,8 +1169,12 @@ export struct Conversation {
           { id, label: tr('branch_chat'), enabled: true } : undefined;
       case 'core/message.rewind-conversation': {
         if (!this.canUseMessageRevision(message)) return undefined;
-        const enabled = this.revisions.canRewind(message.itemId);
-        const reason = this.messageEligibility(message).blockReason;
+        if (typeof this.messages.supportsRewindAnyPoint === 'function' && this.messages.supportsRewindAnyPoint()) {
+          const pt = this.revisions.rewindPointEligibility(message.itemId);
+          return pt.canRewind || pt.blockReason === 'before_compact' || pt.blockReason === 'retired_segment' ?
+            { id, label: tr('rewind_to_here'), enabled: pt.canRewind } : undefined;
+        }
+        const enabled = this.revisions.canRewind(message.itemId), reason = this.messageEligibility(message).blockReason;
         return enabled || reason === 'before_compact' || reason === 'retired_segment' ?
           { id, label: tr('rewind_to_here'), enabled } : undefined;
       }
@@ -1206,7 +1210,10 @@ export struct Conversation {
       case 'core/message.edit': this.startInPlaceEdit(message); break;
       case 'core/message.star': void this.toggleMessageStar(message); break;
       case 'core/message.fork': this.openForkConfirmation(message); break;
-      case 'core/message.rewind-conversation': this.openRewindConfirmation(message, 'conversation'); break;
+      case 'core/message.rewind-conversation':
+        if (typeof this.messages.supportsRewindAnyPoint === 'function' && this.messages.supportsRewindAnyPoint()) this.openRewindPointSheet(message.itemId);
+        else this.openRewindConfirmation(message, 'conversation');
+        break;
       case 'core/message.rewind-code': this.openRewindConfirmation(message, 'code_and_conversation'); break;
       case 'core/message.quote': this.dock.quoteSelectionFromMessage(message, this.messages.copyTextForMessage(message)); break;
       case 'core/message.select-text':
@@ -1320,7 +1327,7 @@ export struct Conversation {
     this.mounted = false; if (this.reading.resumeHistory) this.reading.releaseHistoryRendering();
     this.reading.inspectionRevision++; this.reading.inspectingWork = false;
     this.messages.retireWork();
-    this.closeOwnedLift();
+    this.closeOwnedLift(); this.rewindPoint?.close(true);
     this.dock.clearFocusTimer();
     this.reading.seekingHit = ''; this.reading.clearSearchHighlight();
     this.docScannerSheet = false;
@@ -1910,6 +1917,7 @@ export struct Conversation {
       revisions: this.revisions, tailDisclosure: this.messages.tailDisclosure,
       firstUnreadLineId: this.messages.firstUnreadLineId,
       sessionIssue: this.messages.sessionIssue, issueEchoId: this.messages.issueEchoId,
+      stuckRewindItemId: this.messages.stuckRewindTurnItemId(),
       handPref: this.handPref, edgeScrubMarks: this.edgeScrubMarks,
       readingHeader: this.readingHeader, headerOwner: this.headerOwner,
       onOpenCard: (itemId: string, kind: string): void => this.onOpenCard(itemId, kind),
@@ -1930,7 +1938,8 @@ export struct Conversation {
           this.highlightsStore.requestPreviewFor(this.model, (): boolean => this.active, (): boolean => this.mounted, mark.itemId, mark.seq);
         }
       },
-      onPickBranch: (): void => { this.branchPickerGroup = undefined; this.branchPickerOpen = true; },
+      onPickBranch: (): void => { if (this.rewindPoint.open) return; this.branchPickerGroup = undefined; this.branchPickerOpen = true; },
+      onRewindStuckTurn: (itemId: string): void => this.openRewindPointSheet(itemId),
       onReanswer: (answer: DelegatedAnswer): void => { this.reanswerTarget = new ReanswerSession(this.model, answer); this.reanswerOpen = true; },
       notice: this.transcriptNoticeSlot,
       welcome: this.transcriptWelcomeSlot,
@@ -1993,7 +2002,7 @@ export struct Conversation {
     BranchSwitcherPill({ itemId: entry.item.message!.itemId || entry.item.message!.id, switcher: this.messages.switcherForMessage(entry.item.message!)!, loading: this.revisions.branchLoading,
       showPicker: (this.revisions.branchGroupFor(entry.item.message!.itemId || entry.item.message!.id)?.versions.length ?? 0) > 1,
       onStep: (groupId: string, delta: -1 | 1): void => { void this.revisions.stepBranch(groupId, delta); },
-      onOpenPicker: (): void => { const g = this.revisions.branchGroupFor(entry.item.message!.itemId || entry.item.message!.id); if (g && g.versions.length > 1) { this.branchPickerGroup = g; this.branchPickerOpen = true; } } })
+      onOpenPicker: (): void => { const g = this.revisions.branchGroupFor(entry.item.message!.itemId || entry.item.message!.id); if (g && g.versions.length > 1 && !this.rewindPoint.open) { this.branchPickerGroup = g; this.branchPickerOpen = true; } } })
   }
   @Builder branchHistoryBanner() {
     HistoryBranchBanner({ viewingHistory: this.viewingHistory, banner: this.messages.branchBanner, branchLoading: this.revisions.branchLoading,
@@ -2006,7 +2015,10 @@ export struct Conversation {
   }
   @Builder branchHistorySheetContent() {
     BranchHistorySheet({ revisions: this.revisions, group: this.branchPickerGroup, tailBranches: this.model.tailBranches,
-      onClose: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
+      rewindPoint: this.rewindPoint.open ? this.rewindPoint.model : undefined, personaName: this.dock.composerAgentName() || tr('persona'),
+      onRewindDone: (finished: RewindPointModel): void => this.rewindPoint.closeIfSame(finished),
+      onRewindBranch: (replyId: string): void => { const owner = this.model, vis = this.messages.revisionVisibilityRevision; this.rewindPoint.close(true); runConversationRewindPointBranch(owner, this.revisions, replyId, (): boolean => this.mounted && this.active && this.model === owner && this.messages.revisionVisibilityRevision === vis, (r: ResourceRow): void => this.onOpenResource(r)); },
+      onClose: () => { if (this.rewindPoint.open) this.rewindPoint.close(); else { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } } })
   }
 
   @Builder messageBody(entry: RepeatItem<ConversationLine>) {
@@ -3313,41 +3325,15 @@ export struct Conversation {
           }
         }
       })
-      Column().width(0).height(0).bindSheet($$this.sideSheetOpen, this.sideSessionPageBuilder(), {
-        height: SheetSize.LARGE,
-        detents: ['60%', SheetSize.LARGE],
-        enableOutsideInteractive: true,
-        showClose: false,
-        dragBar: true,
-        backgroundColor: Colors.sheetBackground,
-        onDisappear: () => {
-          this.sideSheetOpen = false;
-          if (!this.usesSideSplitPane) { this.activeSideRow = undefined; this.activeSideTabId = ''; }
-        }
-      })
-      Column().width(0).height(0).bindSheet($$this.assistantModelSheetOpen, this.assistantModelPickerBuilder(), {
-        height: SheetSize.LARGE,
-        detents: ['60%', SheetSize.LARGE],
-        showClose: false,
-        dragBar: true,
-        backgroundColor: Colors.sheetBackground,
-        onDisappear: () => { this.assistantModelSheetOpen = false; }
-      })
+      Column().width(0).height(0).bindSheet($$this.sideSheetOpen, this.sideSessionPageBuilder(), { height: SheetSize.LARGE, detents: ['60%', SheetSize.LARGE], enableOutsideInteractive: true, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.sideSheetOpen = false; if (!this.usesSideSplitPane) { this.activeSideRow = undefined; this.activeSideTabId = ''; } } })
+      Column().width(0).height(0).bindSheet($$this.assistantModelSheetOpen, this.assistantModelPickerBuilder(), { height: SheetSize.LARGE, detents: ['60%', SheetSize.LARGE], showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.assistantModelSheetOpen = false; } })
       Column().width(0).height(0)
         .bindSheet($$this.attachmentSheet, this.attachmentContent(), { title: { title: tr(this.contextKind === 'knowledge' ? 'knowledge' : this.contextKind === 'todo' ? 'todos' : this.contextKind === 'inbox' ? 'inbox' : 'attach') }, height: SheetSize.LARGE, showClose: true, onAppear: () => { this.attachmentLayoutReady = true; this.measureAttachment(); }, onDisappear: () => this.attachmentLayoutReady = false })
-      Column().width(0).height(0)
-        .bindSheet($$this.reanswerOpen, this.reanswerSheetContent(), {
-          title: { title: tr('delegate_change_answer') },
-          height: SheetSize.LARGE,
-          showClose: true,
-          onDisappear: () => {
-            if (!this.reanswerOpen) this.reanswerTarget = undefined;
-          }
-        })
+      Column().width(0).height(0).bindSheet($$this.reanswerOpen, this.reanswerSheetContent(), { title: { title: tr('delegate_change_answer') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { if (!this.reanswerOpen) this.reanswerTarget = undefined; } })
       Column().width(0).height(0)
         .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
-      Column().width(0).height(0)
-        .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
+      Column().width(0).height(0).bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
+      Column().width(0).height(0).bindSheet($$this.rewindPoint.open, this.branchHistorySheetContent(), { height: SheetSize.LARGE, detents: [SheetSize.MEDIUM, SheetSize.LARGE], preferType: this.dock.availableWidth >= 600 ? SheetType.CENTER : SheetType.BOTTOM, dragBar: true, showClose: false, backgroundColor: Colors.sheetBackground, onWillDismiss: (action: DismissSheetAction): void => { if (!this.rewindPoint.model?.running) action.dismiss(); }, onDisappear: (): void => { if (!this.rewindPoint.model?.running) this.rewindPoint.close(true); } })
       Column().width(0).height(0).bindSheet($$this.importantTurnsOpen, this.importantTurnsSheetContent(), { height: SheetSize.LARGE, detents: [SheetSize.MEDIUM, SheetSize.LARGE], preferType: this.dock.availableWidth >= 600 ? SheetType.CENTER : SheetType.BOTTOM, dragBar: true, showClose: false, backgroundColor: Colors.sheetBackground, onDisappear: (): void => { this.importantTurnsOpen = false; } })
       Column().width(0).height(0).bindSheet($$this.replyCostSheetOpen, this.replyCostSheetBuilder(), {
         height: SheetSize.MEDIUM,
