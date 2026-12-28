@@ -671,7 +671,7 @@ func ApplyMessageSendEdit(
 	prepared outboundtext.Message,
 	baselineEditable string,
 	initialMentions []connectorwire.OutboundMention,
-	chosen *assistantwire.InboxOutboundOption,
+	inline bool,
 	editedText string,
 	remembered, plainAllowWithEdited bool,
 	errInvalidEdited error,
@@ -685,7 +685,7 @@ func ApplyMessageSendEdit(
 	if remembered || !plainAllowWithEdited {
 		return "", "", nil, false, errInvalidEdited
 	}
-	if chosen != nil && chosen.Connector != "larkcli" {
+	if !inline {
 		if !utf8.ValidString(editedText) {
 			return "", "", nil, false, outboundtext.ErrEditedUTF8
 		}
@@ -761,8 +761,7 @@ func ResolvePreparedMessageSendDelivery(
 	replyInThread bool,
 	identity, accountScope string,
 	chosen *assistantwire.InboxOutboundOption,
-	prepared outboundtext.Message,
-	baselineEditable, finalEditableText, finalWireText string,
+	baselineEditable, finalEditableText string,
 	survivingMentions []connectorwire.OutboundMention,
 	edited bool,
 	approvedOptions []FrozenOptionPayload,
@@ -779,11 +778,6 @@ func ResolvePreparedMessageSendDelivery(
 	auditText = finalEditableText
 	editedFrom = baselineEditable
 	sendMentions = survivingMentions
-	if chosen.Connector == "larkcli" {
-		sendText = finalWireText
-		auditText = finalWireText
-		editedFrom = prepared.WireText
-	}
 	dispatchTarget = chosen.DispatchTarget
 	if dispatchTarget == "" {
 		dispatchTarget = target
@@ -791,7 +785,7 @@ func ResolvePreparedMessageSendDelivery(
 	if !legacyNoHash {
 		resolvedText, resolvedMentions, rv, ah, eu, hErr := ResolveMessageSendApproval(
 			channel, target, sendReplyTo, sendReplyInThread, identity, accountScope,
-			chosen, finalEditableText, finalWireText, survivingMentions, edited, approvedOptions,
+			chosen, finalEditableText, "", survivingMentions, edited, approvedOptions,
 		)
 		if hErr != nil {
 			return "", false, "", "", "", "", nil, "", "", 0, hErr
@@ -834,7 +828,7 @@ func BuildMessageSendCardArtifacts(
 	targetDisplay := outboundtext.FormatTarget(lang, target, chatTitle)
 	scopeDisplay := ScopeDisplay(lang, prepOptions, defaultSender, chatTitle, outboundtext.SanitizeDisplay)
 	senderDisplay := SenderDisplay(lang, prepOptions, defaultSender, identity, outboundtext.SanitizeDisplay)
-	boundMentions, plainMentions := outboundtext.EffectivePreviewMentions(channel, prepOptions, defaultSender, prepared.Bindings)
+	boundMentions, plainMentions := outboundtext.EffectivePreviewMentions(PrimaryOption(prepOptions, defaultSender), prepared.Bindings)
 	summary = FormatOutboundSendSummary(lang, channel, targetDisplay, scopeDisplay, senderDisplay, replyTo, replyInThread, replyPreview, boundMentions, plainMentions, prepared)
 	if needsPrivacyReview {
 		summary = i18n.T(lang, "assistant-outbound.privacy_review") + "\n\n" + summary
