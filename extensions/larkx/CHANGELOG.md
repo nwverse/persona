@@ -1,8 +1,12 @@
 # larkx changelog
 
-## 0.13.2 - 2026-12-29
+## 0.13.3 - 2026-12-29
 
 - Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
+
+## 0.13.2 - 2026-12-28
+
+- Declare `image` and `file` in `local_file_args` so a sandboxed hub relays one approved host file into the extension data directory; the card still shows the original host path. Requires the hub build that supports `local_file_args`.
 
 ## 0.13.1 - 2026-12-28
 
