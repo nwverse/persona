@@ -2,6 +2,7 @@ package curate
 
 import (
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
@@ -72,5 +73,70 @@ func TestS1IngestionProvenanceGuards(t *testing.T) {
 	}
 	if len(evsSpawn) != 1 || evsSpawn[0].SessionClass != entry.SessionDispatchedTask || evsSpawn[0].Authority != entry.AuthAutomatedDispatch {
 		t.Fatalf("spawned S1 evidence = %+v, want dispatched_task + automated_dispatch", evsSpawn)
+	}
+}
+
+// M-1 (fast lane): buildFastStagingStore shares quoteHints from a LazyLedgers base store
+// with empty SeenSessions; recording one non-user persona-* session via entryEvidenceWith
+// must NOT hide historical managed sessions for subsequent units in the same fast pass.
+func TestFastStagingStorePreservesSharedQuoteHintsAfterNonUserWrite(t *testing.T) {
+	dir := t.TempDir()
+	baseStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	const histUID = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+	baseStore.S.SeenSessions = map[string]*store.SeenSession{
+		"host-a/" + histUID: {
+			SessionClass:       entry.SessionDispatchedTask,
+			ByPersona:          true,
+			SessionClassReason: "by_persona",
+		},
+	}
+	if err := baseStore.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if _, err := baseStore.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		t.Fatalf("MigrateToSplit: %v", err)
+	}
+	baseStore.Close()
+
+	serveStore, err := store.OpenWithOptions(dir, store.OpenOptions{
+		LazyEvidence: true, LazyLedgers: true, LazyMemberSummary: true, SlimServeEntries: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(LazyLedgers): %v", err)
+	}
+	defer serveStore.Close()
+
+	staging := buildFastStagingStore(serveStore.S, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
+	c := &Curator{St: staging}
+
+	// Unit 1: non-user assistant session triggers RecordNonUserAssistantSession on staging.S.
+	uSpawn := &Unit{
+		Ref:   "chats/persona-fast-spawn-1",
+		Day:   "2026-12-20",
+		Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:spawned"}},
+		Lines: []norm.Line{{N: 1, Speaker: norm.Me, Body: "Check CI status"}},
+	}
+	_ = c.entryEvidenceWith(uSpawn, nil, nil, true, []obsEvidence{
+		{Evidence: store.Evidence{N: 1, Speaker: norm.Me, Role: voice.RoleUser, Quote: "Check CI status"}, who: entry.WhoSelf},
+	}, nil)
+
+	// Unit 2: historical managed session in shared quoteHints MUST still resolve as managed.
+	if h := staging.S.QuoteHint("agents/host-a/" + histUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {
+		t.Fatalf("M-1 fast lane: QuoteHint(agents/hist) lost after non-user write: %+v", h)
+	}
+	if h := staging.S.QuoteHint("chats/persona-" + histUID); !h.ByPersona || h.SessionClass != entry.SessionDispatchedTask {
+		t.Fatalf("M-1 fast lane: QuoteHint(chats/persona-hist) lost after non-user write: %+v", h)
+	}
+	uHist := &Unit{
+		Ref:   "chats/persona-" + histUID,
+		Day:   "2026-12-20",
+		Meta:  kbsrc.Meta{Kind: "assistant", Source: "persona", Tags: []string{"hub_origin:user"}},
+		Lines: []norm.Line{{N: 1, Speaker: norm.Me, Body: "Always verify output"}},
+	}
+	if cls := UnitSessionClass(uHist, staging.S); cls != entry.SessionDispatchedTask {
+		t.Fatalf("M-1 fast lane: UnitSessionClass(historical managed UUID) = %q, want dispatched_task", cls)
 	}
 }

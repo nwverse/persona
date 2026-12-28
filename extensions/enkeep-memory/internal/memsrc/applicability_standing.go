@@ -2148,6 +2148,7 @@ func applicabilityResident(cands []Candidate, total int, asOfDay string, wantTra
 		if chosenIDs[c.ID] {
 			tr.Disposition = entry.ExitDispStanding
 			tr.Slot = ApplicabilitySlot
+			tr.ProvenanceStatus = c.ProvenanceStatus
 		} else {
 			disp, reason, covBy := resolveExclusion(c)
 			tr.Disposition = disp

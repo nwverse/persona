@@ -60,9 +60,6 @@
 //	enkeep-memory session-backfill -state DIR [-rules FILE] [-journal FILE] [-rollback FILE] [-dry-run] [-observations FILE] [-json]
 //	                                       idempotent SeenSessions classification backfill and provenance-cache recompute
 //	                                       (content-free output; never modifies Entry.Evidence)
-//	enkeep-memory s1-backfill -state DIR (-input FILE | -rollback JOURNAL) [-journal FILE] [-apply] [-dry-run] [-json]
-//	                                       input-driven, CAS-validated, byte-exact reversible S1 evidence provenance
-//	                                       backfill and rollback (dry-run by default; content-free output)
 //	enkeep-memory backfill-cold-claims -state DIR [-dry-run | -check] [-force] [-json]
 //	                                       idempotent backfill of MemberSummary.ColdClaims on hot containers without
 //	                                       altering cold-tier partitioning (atomic state.json write only on change)
@@ -234,13 +231,6 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "session-backfill" {
 		if err := sessionBackfillCmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory session-backfill:", err)
-			os.Exit(1)
-		}
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "s1-backfill" {
-		if err := s1BackfillCmd(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "enkeep-memory s1-backfill:", err)
 			os.Exit(1)
 		}
 		return

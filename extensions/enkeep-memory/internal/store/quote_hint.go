@@ -66,8 +66,23 @@ func mergeStrongerQuoteHint(prev, next entry.SessionQuoteHint) entry.SessionQuot
 	return out
 }
 
-// QuoteHint resolves session provenance for ref from SeenSessions or quoteHints,
-// also merging stronger same-UUID marks for chats/persona-<id>.
+// crossPrefixQuoteHint strips session-level SessionDirectHuman when merging across
+// distinct ref prefixes (e.g., agents/*/<uid> -> chats/persona-<uid>), so cross-prefix
+// lookups propagate managed/non-owner/relay signals without elevating another prefix
+// to direct_human.
+func crossPrefixQuoteHint(h entry.SessionQuoteHint) entry.SessionQuoteHint {
+	if h.SessionClass == entry.SessionDirectHuman {
+		h.SessionClass = ""
+		h.StickyBy = ""
+	}
+	return h
+}
+
+// QuoteHint resolves session provenance for ref by merging BOTH SeenSessions and
+// quoteHints (taking the stronger mark across both maps), so writing a new
+// SeenSessions record under LazyLedgers never shadows historical quoteHints.
+// For chats/persona-<id>, same-UUID records under other prefixes merge only
+// non-human / managed signals (never SessionDirectHuman).
 func (s *State) QuoteHint(ref string) entry.SessionQuoteHint {
 	if s == nil {
 		return entry.SessionQuoteHint{}
@@ -81,19 +96,24 @@ func (s *State) QuoteHint(ref string) entry.SessionQuoteHint {
 		uid = seenSessionUUID(key)
 	}
 	var out entry.SessionQuoteHint
-	if len(s.SeenSessions) > 0 {
-		out = sessionQuoteHintOf(s.SeenSessions[key])
-		for k, ss := range s.SeenSessions {
-			if uid != "" && k != key && ss != nil && seenSessionUUID(k) == uid {
-				out = mergeStrongerQuoteHint(out, sessionQuoteHintOf(ss))
+	if len(s.quoteHints) > 0 {
+		out = mergeStrongerQuoteHint(out, s.quoteHints[key])
+		if uid != "" {
+			for k, h := range s.quoteHints {
+				if k != key && seenSessionUUID(k) == uid {
+					out = mergeStrongerQuoteHint(out, crossPrefixQuoteHint(h))
+				}
 			}
 		}
-		return out
 	}
-	out = s.quoteHints[key]
-	for k, h := range s.quoteHints {
-		if uid != "" && k != key && seenSessionUUID(k) == uid {
-			out = mergeStrongerQuoteHint(out, h)
+	if len(s.SeenSessions) > 0 {
+		out = mergeStrongerQuoteHint(out, sessionQuoteHintOf(s.SeenSessions[key]))
+		if uid != "" {
+			for k, ss := range s.SeenSessions {
+				if k != key && ss != nil && seenSessionUUID(k) == uid {
+					out = mergeStrongerQuoteHint(out, crossPrefixQuoteHint(sessionQuoteHintOf(ss)))
+				}
+			}
 		}
 	}
 	return out

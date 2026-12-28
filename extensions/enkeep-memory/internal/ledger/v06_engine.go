@@ -455,6 +455,8 @@ func (s *State) RetireByLineage(ledgerRef string, evidenceIDs []string, text, ma
 				continue
 			}
 			r.Status = StatusRetired
+			r.StandingSince = ""
+			r.ProvenanceStatus = ""
 			retired = append(retired, r.ID)
 		}
 	}
@@ -475,6 +477,8 @@ func (s *State) RetireRuleWithTombstone(id, markedBy, at, reason string) bool {
 		return false
 	}
 	r.Status = StatusRetired
+	r.StandingSince = ""
+	r.ProvenanceStatus = ""
 	s.AddLineageTombstone(entry.LineageTombstone{
 		LedgerRef:       r.ID,
 		EvidenceIDs:     r.BaseEvidenceIDs(),

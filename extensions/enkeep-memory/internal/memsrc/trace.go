@@ -410,17 +410,23 @@ func ledgerEffectiveOriginSpace(r entry.ResidentLedgerItem) string {
 	return validSpace(r.OriginSpace)
 }
 
-// hasVerifiedDirectOwnerEvidenceDays reports whether backing entries (hot or cold,
-// including merged lineage entries unless deleted/wrong) carry >= minDays distinct
-// days of ProfileStrict direct owner self-corrections from S1/S2/S11 channels.
-func hasVerifiedDirectOwnerEvidenceDays(st *store.State, ids []string, lookup func(string) *entry.Entry, minDays int) bool {
-	if st == nil || len(ids) == 0 || minDays <= 0 {
-		return false
+// countDirectOwnerEvidenceDays counts distinct days of direct-self-correction owner evidence
+// across S1/S2/S11 channels (excluding hot/cold deleted or wrong-marked entries, agents/* refs,
+// non-user roles, managed/dispatched sessions, and weak automated signals):
+//   - verifiedDays: distinct days with confirmed direct human provenance.
+//   - combinedDays: deduplicated union of verifiedDays and unclear/unverified days
+//     (e.g., S1 sessions with empty session_class or revoked-unverified legacy hints).
+//
+// Proven non-owner evidence is excluded from both counts.
+func countDirectOwnerEvidenceDays(st *store.State, ids []string, lookup func(string) *entry.Entry) (verifiedDays, combinedDays int) {
+	if st == nil || len(ids) == 0 {
+		return 0, 0
 	}
 	if lookup == nil {
 		lookup = store.EntryLookup(st)
 	}
-	days := make(map[string]struct{}, minDays)
+	vDays := make(map[string]struct{})
+	cDays := make(map[string]struct{})
 	seen := make(map[string]bool, len(ids))
 	for _, rawID := range ids {
 		id := baseLineageID(rawID)
@@ -441,26 +447,68 @@ func hasVerifiedDirectOwnerEvidenceDays(st *store.State, ids []string, lookup fu
 			if r := strings.TrimSpace(ev.Role); r != "" && !strings.EqualFold(r, "user") {
 				continue
 			}
+			day := clipDay(ev.Day)
+			if day == "" {
+				continue
+			}
 			hint := st.QuoteHint(ev.Ref)
 			prov := entry.ResolveEvidenceSessionProvenance(ev, hint)
-			if prov.Managed || prov.Unverified {
+			if prov.Managed {
 				continue
 			}
-			if ev.Source == entry.SrcAssistant && ev.SessionClass != entry.SessionDirectHuman {
-				continue
-			}
-			if entry.ClassifyOwnerQuote(ev, hint, entry.ProfileStrict) != entry.OwnerQuoteDirect {
-				continue
-			}
-			if day := clipDay(ev.Day); day != "" {
-				days[day] = struct{}{}
-				if len(days) >= minDays {
-					return true
+			isVerified := !prov.Unverified && (ev.Source != entry.SrcAssistant || prov.Class == entry.SessionDirectHuman)
+			if isVerified {
+				if entry.ClassifyOwnerQuote(ev, hint, entry.ProfileStrict) != entry.OwnerQuoteDirect {
+					continue
 				}
+				vDays[day] = struct{}{}
+				cDays[day] = struct{}{}
+				continue
 			}
+			// Unclear/unverified provenance: still enforce strict non-owner and weak-automation
+			// checks while clearing only the unverified-legacy revocation marker.
+			checkHint := hint
+			if prov.Unverified {
+				checkHint.StickyBy = ""
+			}
+			if entry.ClassifyOwnerQuote(ev, checkHint, entry.ProfileStrict) != entry.OwnerQuoteDirect {
+				continue
+			}
+			cDays[day] = struct{}{}
 		}
 	}
-	return false
+	return len(vDays), len(cDays)
+}
+
+// hasVerifiedDirectOwnerEvidenceDays reports whether backing entries (hot or cold,
+// including merged lineage entries unless deleted/wrong) carry >= minDays distinct
+// days of ProfileStrict verified direct owner self-corrections from S1/S2/S11 channels.
+func hasVerifiedDirectOwnerEvidenceDays(st *store.State, ids []string, lookup func(string) *entry.Entry, minDays int) bool {
+	if minDays <= 0 {
+		return false
+	}
+	verified, _ := countDirectOwnerEvidenceDays(st, ids, lookup)
+	return verified >= minDays
+}
+
+// evalDirectOwnerStandingGate applies the uniform three-state provenance gate for
+// non-user/seed hard rules (no per-rule allowlist):
+//   - New entrants (!incumbent): require >= minDays verified owner days.
+//   - Incumbents (already in standing, or pre-upgrade bootstrap before first write):
+//     retain while deduplicated verified + unverified days >= minDays; when verified < minDays
+//     and combined >= minDays, return entry.ProvenanceStatusPending (diagnostic only).
+func evalDirectOwnerStandingGate(st *store.State, ids []string, lookup func(string) *entry.Entry, minDays int, incumbent bool) (ok bool, provenanceStatus string) {
+	if minDays <= 0 {
+		return false, ""
+	}
+	verified, combined := countDirectOwnerEvidenceDays(st, ids, lookup)
+	if verified >= minDays {
+		return true, ""
+	}
+	if incumbent && combined >= minDays {
+		return true, entry.ProvenanceStatusPending
+	}
+	return false, ""
 }
 
 func ledgerExceptionSuffix(ex string) string {
@@ -740,8 +788,10 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 		}
 		isConfirmedHard := r.IsConfirmedHard()
 		directEvOK := false
+		provenanceStatus := ""
 		if status == entry.LedgerStatusHard && !isConfirmedHard {
-			directEvOK = hasVerifiedDirectOwnerEvidenceDays(st, expandLineageIDs(st, r.CoveredIDs), lookup, 2)
+			isIncumbent := strings.TrimSpace(r.StandingSince) != "" || r.LegacyStandingBootstrap
+			directEvOK, provenanceStatus = evalDirectOwnerStandingGate(st, expandLineageIDs(st, r.CoveredIDs), lookup, 2, isIncumbent)
 			isConfirmedHard = directEvOK
 		}
 		isAutoHard := status == entry.LedgerStatusHard && !isConfirmedHard
@@ -929,6 +979,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			ConfirmedBy:             r.ConfirmedBy,
 			Origin:                  r.Origin,
 			DirectEvidenceConfirmed: directEvOK,
+			ProvenanceStatus:        provenanceStatus,
 			TraceKind:               traceKind,
 			LedgerRef:               id,
 			EvidenceIDs:             expandedCov,
@@ -947,6 +998,21 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 		// polarity, tombstone, and Hub rulebook dedup enforced inside residentWithinWithTrace).
 		disqReason := strings.TrimSpace(r.StandingDisqualifiedReason)
 		directStandingOK := directEvOK && disqReason != entry.ExitReasonLedgerTombstoned && disqReason != entry.ExitReasonAutoHardSafetyBlocked && disqReason != "inactive"
+		// In nucleus4k, non-user/seed hard rules with store backing must pass the three-state
+		// direct-owner standing gate (verified >=2d for new entrants; verified+unverified >=2d
+		// for incumbents). Failing rules never enter standing or Band 0 hot slot, even if legacy
+		// auto-hard heuristics left StandingDisqualified=false.
+		if effProfile == StandingProfileNucleus4K && status == entry.LedgerStatusHard && !r.IsConfirmedHard() && !directEvOK && st != nil && len(r.CoveredIDs) > 0 {
+			reason := disqReason
+			if reason == "" {
+				reason = entry.ExitReasonPendingUserConfirm
+			}
+			recordLedgerPre(entry.ExitTraceItem{
+				ID: id, Kind: traceKind, Text: tracePreview(rawText),
+				Disposition: entry.ExitDispRecallOnly, ExcludeReason: reason,
+			})
+			continue
+		}
 		if r.StandingDisqualified && !directStandingOK {
 			if r.HotSlotEligible && hotPermOK {
 				inCands[id] = true
