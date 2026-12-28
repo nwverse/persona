@@ -37,6 +37,7 @@ const (
 	lcuArchiveMost       = 80 << 20
 	lcuExtractedMost     = 256 << 20
 	lcuArchiveMaxEntries = 4096
+	lcuArchiveMaxDepth   = 64
 	lcuMaxRedirects      = 10
 )
 
@@ -274,6 +275,68 @@ type lcuArchiveLink struct {
 	name, target string
 }
 
+// lcuExtractBudget tracks tar headers, path depth, and unique filesystem entries
+// (explicit and implicit directories plus files and symlinks) created in staging.
+type lcuExtractBudget struct {
+	maxEntries  int
+	maxDepth    int
+	headers     int
+	inodes      int
+	createdDirs map[string]struct{}
+}
+
+func newLCUExtractBudget(maxEntries, maxDepth int) *lcuExtractBudget {
+	return &lcuExtractBudget{
+		maxEntries:  maxEntries,
+		maxDepth:    maxDepth,
+		createdDirs: make(map[string]struct{}),
+	}
+}
+
+func (b *lcuExtractBudget) acceptHeader() error {
+	b.headers++
+	if b.headers > b.maxEntries {
+		return errors.New("LCU archive exceeds the entry limit")
+	}
+	return nil
+}
+
+func (b *lcuExtractBudget) checkDepth(name string) error {
+	if strings.Count(name, "/")+1 > b.maxDepth {
+		return errors.New("LCU archive path exceeds the depth limit")
+	}
+	return nil
+}
+
+func (b *lcuExtractBudget) newDirs(dir string) []string {
+	if dir == "" || dir == "." {
+		return nil
+	}
+	var added []string
+	for cur := dir; cur != "." && cur != ""; cur = path.Dir(cur) {
+		if _, ok := b.createdDirs[cur]; ok {
+			break
+		}
+		added = append(added, cur)
+	}
+	return added
+}
+
+func (b *lcuExtractBudget) reserve(dir string, leafCount int) ([]string, error) {
+	added := b.newDirs(dir)
+	if b.inodes+len(added)+leafCount > b.maxEntries {
+		return nil, errors.New("LCU archive exceeds the entry limit")
+	}
+	return added, nil
+}
+
+func (b *lcuExtractBudget) commit(added []string, leafCount int) {
+	for _, d := range added {
+		b.createdDirs[d] = struct{}{}
+	}
+	b.inodes += len(added) + leafCount
+}
+
 // The public v0.13.6 wrapper forwards every argument to the adjacent Node installer. Pin its bytes so accepting
 // this form does not turn a marker in an arbitrary shell script into permission to run it. The release checksum is
 // delivered by the same source as the archive, not an independent signature.
@@ -327,28 +390,8 @@ func extractLCU(dir string, archive []byte) (string, error) {
 	var root string
 	var links []lcuArchiveLink
 	seen := make(map[string]bool)
-	countedDirs := make(map[string]bool)
-	entries := 0
+	budget := newLCUExtractBudget(lcuArchiveMaxEntries, lcuArchiveMaxDepth)
 	var totalBytes int64
-	countEntry := func() error {
-		entries++
-		if entries > lcuArchiveMaxEntries {
-			return errors.New("LCU archive exceeds the entry limit")
-		}
-		return nil
-	}
-	countParents := func(name string) error {
-		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
-			if countedDirs[parent] {
-				break
-			}
-			countedDirs[parent] = true
-			if err := countEntry(); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	for {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -357,14 +400,15 @@ func extractLCU(dir string, archive []byte) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if h.Typeflag != tar.TypeDir {
-			if err := countEntry(); err != nil {
-				return "", err
-			}
+		if err := budget.acceptHeader(); err != nil {
+			return "", err
 		}
 		name := pathClean(h.Name)
 		if name == "" || strings.HasPrefix(name, "..") || filepath.IsAbs(h.Name) || strings.Contains(h.Name, `\`) {
 			return "", errors.New("安装包里的路径不安全")
+		}
+		if err := budget.checkDepth(name); err != nil {
+			return "", err
 		}
 		if seen[name] {
 			return "", errors.New("LCU archive contains a duplicate path")
@@ -374,20 +418,16 @@ func extractLCU(dir string, archive []byte) (string, error) {
 			return "", errors.New("LCU archive contains privileged permission bits")
 		}
 		dest := filepath.FromSlash(name)
-		if err := countParents(name); err != nil {
-			return "", err
-		}
 		switch h.Typeflag {
 		case tar.TypeDir:
-			if !countedDirs[name] {
-				countedDirs[name] = true
-				if err := countEntry(); err != nil {
-					return "", err
-				}
+			newDirs, err := budget.reserve(name, 0)
+			if err != nil {
+				return "", err
 			}
 			if err := stage.MkdirAll(dest, 0o755); err != nil {
 				return "", err
 			}
+			budget.commit(newDirs, 0)
 		case tar.TypeReg, tar.TypeRegA:
 			if h.Mode&0o022 != 0 {
 				return "", errors.New("LCU archive file is writable by group or others")
@@ -398,13 +438,19 @@ func extractLCU(dir string, archive []byte) (string, error) {
 			if h.Size > lcuExtractedMost-totalBytes {
 				return "", errors.New("LCU archive exceeds the extracted size limit")
 			}
+			newDirs, err := budget.reserve(path.Dir(name), 1)
+			if err != nil {
+				return "", err
+			}
 			if err := stage.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 				return "", err
 			}
+			budget.commit(newDirs, 0)
 			f, err := stage.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 			if err != nil {
 				return "", err
 			}
+			budget.commit(nil, 1)
 			n, copyErr := io.Copy(f, io.LimitReader(tr, h.Size+1))
 			if copyErr == nil && n != h.Size {
 				copyErr = errors.New("LCU archive file size mismatch")
@@ -428,9 +474,14 @@ func extractLCU(dir string, archive []byte) (string, error) {
 				filepath.VolumeName(h.Linkname) != "" || strings.ContainsAny(h.Linkname, "\\\x00") {
 				return "", errors.New("LCU archive contains an unsafe symlink")
 			}
+			newDirs, err := budget.reserve(path.Dir(name), 1)
+			if err != nil {
+				return "", err
+			}
 			if err := stage.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 				return "", err
 			}
+			budget.commit(newDirs, 1)
 			links = append(links, lcuArchiveLink{name: name, target: h.Linkname})
 		default:
 			return "", errors.New("LCU archive contains an unsupported entry type")
