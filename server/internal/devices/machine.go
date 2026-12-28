@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/tunnel"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -263,8 +264,9 @@ type Machine struct {
 	// changes.
 	localNote string
 	// dialTailcat replaces dialing the node over tailcat, probeDirect checking that ssh works (tests).
-	dialTailcat func(context.Context) (net.Conn, error)
-	probeDirect func(context.Context) error
+	dialTailcat  func(context.Context) (net.Conn, error)
+	resetTailcat func()
+	probeDirect  func(context.Context) error
 	// dialNode replaces every way to the node with a connection to an in-process one (tests).
 	dialNode func(context.Context) (net.Conn, error)
 
@@ -570,7 +572,7 @@ type nodePipe struct {
 	lastErr func() string
 	close   func() // ends it and waits until it is gone
 	// activity is when bytes last moved either way (tailcat only: watchTailcat pings only an idle connection).
-	activity *activityConn
+	activity *tunnel.ActivityConn
 }
 
 // shutdownStepTimeout bounds draining a node's pipes once its process is gone.
@@ -596,14 +598,13 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 		return m.dialService(ctx)
 	}
 	if via == "tailcat" {
-		dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		c, err := m.tailcatDial(dctx)
 		if err != nil {
 			return nil, err
 		}
-		ac := &activityConn{Conn: c, now: m.timings.now}
-		ac.touch()
+		ac := tunnel.TrackActivity(c, m.timings.now)
 		return &nodePipe{r: ac, w: ac, lastErr: func() string { return "" }, close: func() { _ = c.Close() }, activity: ac}, nil
 	}
 	if via == "ssh" && m.nodeCmd == nil {
@@ -1714,6 +1715,22 @@ func (m *Machine) onRequest(ctx context.Context, method string, params json.RawM
 		slSnap, slErr := m.d.stopLossSnapshotForMachine(bgCtx, m.cfg.ID)
 		if slErr != nil {
 			return nil, slErr
+		}
+		if slSnap.FallbackSeq > 0 {
+			var peerInfo *proto.NodeInfo
+			if conn, ok := ctx.Value(stateLoadConnKey{}).(*nodeConn); ok && conn != nil {
+				peerInfo = conn.negotiatedInfo.Load()
+			} else {
+				m.mu.Lock()
+				if m.peer != nil && (m.info.Protocol > 0 || m.info.Version != "") {
+					infoCopy := m.info
+					peerInfo = &infoCopy
+				}
+				m.mu.Unlock()
+			}
+			if !allowStateLoadStopLossSnapshot(peerInfo, true) {
+				return nil, errors.New("authoritative stop-loss snapshot unavailable")
+			}
 		}
 		answer := map[string]any{"sessions": out, "stop_loss": slSnap, "keeps_rewinds": true}
 		var request struct {
