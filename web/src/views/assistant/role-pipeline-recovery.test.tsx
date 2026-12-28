@@ -271,6 +271,86 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
     expect(api).toHaveBeenCalledTimes(1);
   });
 
+  it("cancels skip_review when pipeline revision changes under the same task and manager, while allowing unchanged-revision confirms", async () => {
+    const staleConfirm = deferred<boolean>();
+    const controlConfirm = deferred<boolean>();
+    const onChanged = vi.fn();
+
+    api.mockResolvedValue({ pipeline: { todo_id: "todo_1" } });
+    askConfirm
+      .mockImplementationOnce(() => staleConfirm.promise)
+      .mockImplementationOnce(() => controlConfirm.promise);
+
+    // 1. Negative fail-closed boundary: same todoId and manager, revision moves 7 -> 8 while askConfirm is open.
+    act(() => root.render(
+      <PipelineRecoveryActions
+        todoId="todo_1"
+        manager="assistant"
+        summary={summary({ revision: 7, suggested_actions: ["skip_review"] })}
+        onChanged={onChanged}
+      />,
+    ));
+
+    const skipBtn = host.querySelector<HTMLButtonElement>('[data-recovery-action="skip_review"]')!;
+    await act(async () => {
+      clickSync(skipBtn);
+    });
+    expect(askConfirm).toHaveBeenCalledTimes(1);
+    expect(api).not.toHaveBeenCalled();
+
+    // Rerender with the exact same todoId and manager (scopeKey unchanged), advancing only summary.revision 7 -> 8.
+    act(() => root.render(
+      <PipelineRecoveryActions
+        todoId="todo_1"
+        manager="assistant"
+        summary={summary({ revision: 8, suggested_actions: ["skip_review"] })}
+        onChanged={onChanged}
+      />,
+    ));
+
+    await act(async () => staleConfirm.resolve(true));
+    await flush();
+    expect(api).not.toHaveBeenCalled();
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+
+    // 2. Unchanged-revision control: busy lock was released and confirming with same scope + unchanged revision 8 succeeds.
+    const skipBtnAfter = host.querySelector<HTMLButtonElement>('[data-recovery-action="skip_review"]')!;
+    await act(async () => {
+      clickSync(skipBtnAfter);
+    });
+    expect(askConfirm).toHaveBeenCalledTimes(2);
+    expect(api).not.toHaveBeenCalled();
+
+    // Same-scope rerender keeping revision 8 unchanged must NOT block confirmation.
+    act(() => root.render(
+      <PipelineRecoveryActions
+        todoId="todo_1"
+        manager="assistant"
+        summary={summary({
+          revision: 8,
+          human_reason: "Refreshed while confirmation dialog is open with identical revision.",
+          suggested_actions: ["skip_review"],
+        })}
+        onChanged={onChanged}
+      />,
+    ));
+
+    await act(async () => controlConfirm.resolve(true));
+    await flush();
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(api).toHaveBeenCalledWith("/tasks/todo_1/pipeline/recover", expect.objectContaining({
+      method: "POST",
+      json: expect.objectContaining({
+        action: "skip_review",
+        expected_revision: 8,
+        idempotency_key: expect.any(String),
+      }),
+    }));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith("已执行", "ok");
+  });
+
   it("maintains single-flight recovery, confirm fencing, and scope/unmount isolation across seeded interleavings", async () => {
     const clickSync = (el: HTMLElement) => {
       el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
@@ -285,6 +365,7 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
       duplicateActionBlocked: 0,
       confirmConcurrentBlocked: 0,
       staleConfirmDropped: 0,
+      sameScopeRevisionConfirmDropped: 0,
       confirmedSkipExecuted: 0,
       staleSettlementSuppressed: 0,
       currentSettlementSucceeded: 0,
@@ -299,6 +380,7 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
       interface PendingConfirm {
         scopeIdx: number;
         epoch: number;
+        pinnedRevision: number;
         resolve: (ok: boolean) => void;
       }
       interface PendingRecover {
@@ -311,6 +393,7 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
 
       const pendingConfirms: PendingConfirm[] = [];
       const pendingRecovers: PendingRecover[] = [];
+      const revisions = scopes.map((sc) => sc.revision);
       let mounted = true;
       let scopeIdx = 0;
       let prevScopeIdx = -1;
@@ -320,14 +403,19 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
 
       askConfirm.mockImplementation(() => {
         confirmsInEpoch++;
+        const pinnedRevision = revisions[scopeIdx]!;
         return new Promise<boolean>((resolve) => {
-          pendingConfirms.push({ scopeIdx, epoch, resolve });
+          pendingConfirms.push({ scopeIdx, epoch, pinnedRevision, resolve });
         });
       });
 
-      api.mockImplementation((path: string, init: { json?: { action?: string } }) => {
+      api.mockImplementation((path: string, init: { json?: { action?: string; expected_revision?: number } }) => {
         const expectedPath = `/tasks/${scopes[scopeIdx]!.todoId}/pipeline/recover`;
         expect(path, `seed=${seed}: recover posted to wrong task ${path} vs ${expectedPath}`).toBe(expectedPath);
+        expect(
+          init?.json?.expected_revision,
+          `seed=${seed}: recover posted stale revision ${init?.json?.expected_revision} vs ${revisions[scopeIdx]}`,
+        ).toBe(revisions[scopeIdx]);
         recoversInEpoch++;
         return new Promise((resolve, reject) => {
           pendingRecovers.push({ scopeIdx, epoch, action: init?.json?.action ?? "", resolve, reject });
@@ -340,7 +428,7 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
           <PipelineRecoveryActions
             todoId={sc.todoId}
             manager={sc.manager}
-            summary={summary({ revision: sc.revision, suggested_actions: ["retry_stage", "skip_review", "archive"] })}
+            summary={summary({ revision: revisions[scopeIdx]!, suggested_actions: ["retry_stage", "skip_review", "archive"] })}
             onChanged={onChanged}
           />,
         ));
@@ -351,15 +439,19 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
       const settleConfirm = async (idx: number) => {
         const [item] = pendingConfirms.splice(idx, 1);
         if (!item) return;
-        const stale = !mounted || item.epoch !== epoch;
-        const ok = rng.bool(0.75);
+        const scopeStale = !mounted || item.epoch !== epoch;
+        const revisionStale = !scopeStale && item.pinnedRevision !== revisions[scopeIdx];
+        const ok = revisionStale ? true : rng.bool(0.75);
         const before = recoversInEpoch;
         await act(async () => item.resolve(ok));
         await flush();
-        if (stale) {
+        if (scopeStale) {
           expect(recoversInEpoch, `seed=${seed}: stale skip_review confirm triggered recover`).toBe(before);
           if (!mounted) hits.unmountSettledSafely++;
           else hits.staleConfirmDropped++;
+        } else if (revisionStale) {
+          expect(recoversInEpoch, `seed=${seed}: same-scope revision-bumped confirm triggered recover`).toBe(before);
+          hits.sameScopeRevisionConfirmDropped++;
         } else if (ok) {
           expect(recoversInEpoch).toBe(before + 1);
           hits.confirmedSkipExecuted++;
@@ -420,6 +512,10 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
           expect(confirmsInEpoch).toBe(beforeConfirms + 1);
           expect(recoversInEpoch).toBe(beforeRecovers);
           hits.confirmConcurrentBlocked++;
+        } else if (hasCurrentConfirm && roll < 0.70) {
+          // Same-scope revision update while skip_review confirm is pending (todoId, manager, and epoch unchanged).
+          revisions[scopeIdx] = revisions[scopeIdx]! + 1;
+          renderScope();
         } else if (roll < 0.78) {
           const others = [0, 1, 2].filter((i) => i !== scopeIdx);
           const next = prevScopeIdx >= 0 && prevScopeIdx !== scopeIdx && rng.bool(0.5) ? prevScopeIdx : rng.pick(others);
@@ -454,6 +550,7 @@ describe("PipelineRecoveryActions concurrency and scope fencing", () => {
     expect(hits.duplicateActionBlocked).toBeGreaterThanOrEqual(6);
     expect(hits.confirmConcurrentBlocked).toBeGreaterThanOrEqual(4);
     expect(hits.staleConfirmDropped).toBeGreaterThanOrEqual(2);
+    expect(hits.sameScopeRevisionConfirmDropped).toBeGreaterThanOrEqual(2);
     expect(hits.confirmedSkipExecuted).toBeGreaterThanOrEqual(2);
     expect(hits.staleSettlementSuppressed).toBeGreaterThanOrEqual(2);
     expect(hits.currentSettlementSucceeded).toBeGreaterThanOrEqual(2);
