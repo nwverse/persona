@@ -83,9 +83,9 @@ type RelayMessage[Request, Reply any] struct {
 	ScanFrom     int `json:"scan_from,omitempty"`
 	ScanThrough  int `json:"scan_through,omitempty"`
 	ReadFailures int `json:"read_failures,omitempty"`
-	// WithdrawalCount records consecutive explicit withdrawal receipts, not ordinary cancellations.
-	WithdrawalCount int  `json:"withdrawal_count,omitempty"`
-	RetryStopped    bool `json:"retry_stopped,omitempty"` // sender notice saved, only retirement remains
+	// CancellationCount records consecutive explicit cancellation replies.
+	CancellationCount int  `json:"cancellation_count,omitempty"`
+	RetryStopped      bool `json:"retry_stopped,omitempty"` // sender notice saved, only retirement remains
 	// ReviewRefusal retains a terminal refusal while its task receipt cannot
 	// be written. A drain retries only the ledger write, never the send.
 	ReviewRefusal assistantwire.TaskResultState `json:"review_refusal,omitempty"`

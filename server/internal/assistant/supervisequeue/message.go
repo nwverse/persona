@@ -2,7 +2,6 @@ package supervisequeue
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -46,6 +45,7 @@ func DeferRelayScan[R, C any](m *db.RelayMessage[R, C], now time.Time, gap time.
 	if pending {
 		m.ReadFailures = 0
 	} else {
+		m.CancellationCount = 0
 		m.ReadFailures = min(m.ReadFailures+1, limit)
 		gap *= 1 << m.ReadFailures
 	}
@@ -61,8 +61,8 @@ func RecordRelayMiss[R, C any](m *db.RelayMessage[R, C], now time.Time, gap, max
 		return wait
 	}
 	wait, elapsed, done := AdvanceRelayLook(&m.DeliveryQueued, &m.Looks, &m.LookAfter, m.TriedAt, m.DoubtedAt, m.QueuedAt, m.At, now, gap, maxWait, limit)
-	if m.WithdrawalCount > 0 && m.Looks == 1 && !WithdrawalExpired(m, now) {
-		wait = min(time.Minute<<min(m.WithdrawalCount-1, 4), waitBackoffMax)
+	if m.CancellationCount > 0 && m.Looks == 1 && !CancellationExpired(m, now) {
+		wait = min(time.Minute<<min(m.CancellationCount-1, 4), waitBackoffMax)
 		m.LookAfter = now.Add(wait)
 	}
 	if done {
@@ -76,7 +76,7 @@ func ClearRelayAttempt[R, C any](m *db.RelayMessage[R, C]) {
 	m.TriedAt, m.DoubtedAt, m.LookAfter = time.Time{}, time.Time{}, time.Time{}
 	m.Looks, m.ConfirmFails, m.DeliveryQueued, m.ConfirmPending = 0, 0, false, false
 	m.ScanFrom, m.ScanThrough, m.ReadFailures = 0, 0, 0
-	m.WithdrawalCount, m.RetryStopped = 0, false
+	m.CancellationCount, m.RetryStopped = 0, false
 }
 
 // AttemptWaitKey describes why the queue is waiting for this attempt.
@@ -111,22 +111,21 @@ func ChangedDigestExhausted[R, C any](m *db.RelayMessage[R, C], previous, looks,
 	return m.ConfirmFails >= limit
 }
 
-// CountWithdrawal accepts only a journal-backed cancellation with an unknown outcome.
-func CountWithdrawal(err error, previous int) int {
-	var data struct {
-		Withdrawn bool
-		Delivered string
-	}
-	if e, ok := errors.AsType[*rpc.Error](err); ok && e.Code == "cancelled" && json.Unmarshal(e.Data, &data) == nil && data.Withdrawn && data.Delivered == "unknown" {
-		return min(previous+1, 5)
+const cancellationLimit = 5
+
+// CountCancellation counts explicit RPC replies only. A local timeout or
+// context cancellation says nothing about the receiver.
+func CountCancellation(err error, previous int) int {
+	if e, ok := errors.AsType[*rpc.Error](err); ok && e.Code == "cancelled" {
+		return min(previous+1, cancellationLimit)
 	}
 	return 0
 }
 
-// WithdrawalExpired is checked only after a complete negative transcript pass.
-func WithdrawalExpired[R, C any](m *db.RelayMessage[R, C], now time.Time) bool {
+// CancellationExpired is checked only after a complete negative transcript pass.
+func CancellationExpired[R, C any](m *db.RelayMessage[R, C], now time.Time) bool {
 	since := QueuedSince(m.QueuedAt, m.At)
-	return m.Tool == "conversation_send" && m.From != "" && m.WithdrawalCount >= 2 && !since.IsZero() && now.Sub(since) > waitEnd &&
+	return m.Tool == "conversation_send" && m.From != "" && m.CancellationCount >= cancellationLimit && !since.IsZero() && now.Sub(since) > waitEnd &&
 		!m.DeliveryQueued && m.ReadFailures == 0 && m.ScanFrom == 0
 }
 
@@ -136,7 +135,7 @@ func SaveCheck[R, C any](head, m *db.RelayMessage[R, C]) {
 	head.Looks, head.LookAfter, head.ConfirmFails = m.Looks, m.LookAfter, m.ConfirmFails
 	head.DeliveryQueued, head.ConfirmPending = m.DeliveryQueued, m.ConfirmPending
 	head.ScanFrom, head.ScanThrough, head.ReadFailures = m.ScanFrom, m.ScanThrough, m.ReadFailures
-	head.WithdrawalCount = m.WithdrawalCount
+	head.CancellationCount = m.CancellationCount
 }
 
 // NormalizeTimes compares attempts by instant after JSON round trips.

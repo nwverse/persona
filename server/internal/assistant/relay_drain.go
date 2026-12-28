@@ -707,9 +707,13 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				}
 				var lookWait time.Duration
 				landed, lookWait = s.lookForRelay(machine, id, &msg)
-				if !landed && msg.From != id && supervisequeue.WithdrawalExpired((*relayMessage)(&msg), b.clock()) {
+				if !landed && msg.From != id && supervisequeue.CancellationExpired((*relayMessage)(&msg), b.clock()) {
 					r := relay.NewReceiver(&b.mu, relayReceiver{s: s, to: msg.From, now: b.clock().UTC()})
-					stale = stopWithdrawnRelay(ctx, s, r, id, original)
+					stale = stopUnconfirmedRelay(ctx, s, r, id, original)
+					if stale {
+						msg = original
+						msg.RetryStopped = true
+					}
 					keep, retry = !stale, relayWriteBackoff
 				} else if !landed && supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit) {
 					confirmExhausted, stale = true, true
@@ -800,7 +804,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			var failure relayFailure
 			refused, stays := false, false
 			var then func(context.Context)
-			if stale && (msg.RetryStopped || msg.WithdrawalCount >= 2) {
+			if stale && msg.RetryStopped {
 				then = func(ctx context.Context) {
 					s.drainIfIdle(ctx, s.directionMachine(ctx, s.settings(ctx), msg.From), msg.From)
 				}
@@ -1000,7 +1004,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				_, wait := b.pickLocked(id, leads[id], now, cfg.UrgentRelay)
 				s.drainAfterLocked(machine, id, wait)
 			} else if retry > 0 {
-				if len(b.st.Queue[id]) > 1 && (msg.ReadFailures > 0 || msg.ScanFrom > 0 || msg.WithdrawalCount > 0) {
+				if len(b.st.Queue[id]) > 1 && (msg.ReadFailures > 0 || msg.ScanFrom > 0 || msg.CancellationCount > 0) {
 					if next, _ := b.pickLocked(id, leads[id], b.clock(), cfg.UrgentRelay); next > 0 {
 						retry = 0
 					}

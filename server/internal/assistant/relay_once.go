@@ -333,7 +333,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		return queued, relayRetryGap, err
 	}
 	previous := msg
-	msg.WithdrawalCount = 0
+	msg.CancellationCount = 0
 	if supervisequeue.PrepareRetryAttempt(&msg.TriedAt, &msg.DoubtedAt, s.relays.clock().UTC()) {
 		s.handovers.Retried(msg.Handover)
 	}
@@ -368,8 +368,10 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		return msg, 0, nil
 	}
 	res, round, err := s.sendRelay(ctx, machine, to, msg)
-	msg.WithdrawalCount = supervisequeue.CountWithdrawal(err, previous.WithdrawalCount)
-	previous.WithdrawalCount = msg.WithdrawalCount
+	if msg.Tool == "conversation_send" {
+		msg.CancellationCount = supervisequeue.CountCancellation(err, previous.CancellationCount)
+	}
+	previous.CancellationCount = msg.CancellationCount
 	if until := models.RelayWaitUntil(err); !until.IsZero() {
 		previous.LookAfter = until
 		return previous, max(time.Until(until), time.Millisecond), nil

@@ -430,7 +430,7 @@ func (s *Service) refusedDirectRelay(ctx context.Context, machine, to string, ms
 	return !stays
 }
 
-func stopWithdrawnRelay(ctx context.Context, s *Service, r relay.Receiver[relayMsg], to string, head relayMsg) bool {
+func stopUnconfirmedRelay(ctx context.Context, s *Service, r relay.Receiver[relayMsg], to string, head relayMsg) bool {
 	b := &s.relays
 	notice := relayMsg{From: to, Tool: relayRefusedTool, OnceID: "relay-unconfirmed-" + relayMsgID(to, head), At: b.clock().UTC(),
 		Text: i18n.T(s.lang(ctx), "assistant-conversations.relay_retry_stopped", i18n.Args{"excerpt": clip(oneLine(head.Text), 120)})}

@@ -128,12 +128,12 @@ func checkDigestBudget(t *testing.T, changed bool) {
 	})
 }
 
-func withdrawnError() error {
-	return &rpc.Error{Code: "cancelled", Message: "request cancelled", Data: json.RawMessage(`{"delivered":"unknown","withdrawn":true}`)}
+func cancelledError() error {
+	return &rpc.Error{Code: "cancelled", Message: "request cancelled", Data: json.RawMessage(`{"delivered":"unknown"}`)}
 }
 
-func TestRelayWithdrawalEnd(t *testing.T) {
-	for _, mode := range []string{"expired", "young", "single", "partial", "read error", "pending", "busy", "offline", "cancelled", "matched"} {
+func TestRelayCancellationEnd(t *testing.T) {
+	for _, mode := range []string{"expired", "young", "four", "partial", "read error", "pending", "busy", "offline", "timeout", "matched"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				at := time.Now().Add(-25 * time.Hour)
@@ -141,9 +141,12 @@ func TestRelayWithdrawalEnd(t *testing.T) {
 					at = time.Now().Add(-time.Hour)
 				}
 				m := scanMessage("sender", "first", at)
-				m["tried_at"], m["looks"], m["withdrawal_count"] = at, 2, 1
-				if mode == "single" {
-					delete(m, "withdrawal_count")
+				m["tried_at"], m["looks"], m["cancellation_count"] = at, 2, 4
+				if mode == "four" {
+					m["cancellation_count"] = 3
+				}
+				if mode == "read error" || mode == "partial" || mode == "pending" || mode == "matched" {
+					m["cancellation_count"] = 5
 				}
 				st := scanStore(m)
 				if mode == "expired" {
@@ -155,10 +158,10 @@ func TestRelayWithdrawalEnd(t *testing.T) {
 						return nil
 					}
 					switch mode {
-					case "busy", "offline", "cancelled":
+					case "busy", "offline", "timeout":
 						return &rpc.Error{Code: mode, Message: mode, Data: json.RawMessage(`{"delivered":"unknown"}`)}
 					}
-					return withdrawnError()
+					return cancelledError()
 				}
 				switch mode {
 				case "pending":
@@ -180,6 +183,16 @@ func TestRelayWithdrawalEnd(t *testing.T) {
 				}
 				svc.Close()
 				if mode != "expired" {
+					var state mixedDigestState
+					if err := json.Unmarshal(st.rawSetting(relaySettingKey), &state); err != nil {
+						t.Fatal(err)
+					}
+					if entries := state.Queue[scanTarget]; len(entries) != 0 {
+						expected := map[string]int{"young": 5, "four": 4, "pending": 5}
+						if entries[0].CancellationCount != expected[mode] {
+							t.Fatalf("saved streak = %d, want %d", entries[0].CancellationCount, expected[mode])
+						}
+					}
 					want := 1
 					if mode == "matched" {
 						want = 0
@@ -214,7 +227,36 @@ func TestRelayWithdrawalEnd(t *testing.T) {
 	}
 }
 
-func TestRelayWithdrawalBackoff(t *testing.T) {
+func TestRelayCancellationSequence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		at := time.Now().Add(-25 * time.Hour)
+		m := scanMessage("sender", "first", at)
+		m["tried_at"], m["looks"] = at, 2
+		st := scanStore(m)
+		svc, h := recheckService(st)
+		defer svc.Close()
+		h.sendError = func(id string) error {
+			if id == "relay-first" {
+				return cancelledError()
+			}
+			return nil
+		}
+		recheckTick(t, svc, h)
+		<-time.After(30 * time.Minute)
+		synctest.Wait()
+		sends := h.snapshotSends()
+		if len(sends) != 6 || sends[5].OnceID != "relay-unconfirmed-relay-first" || queueLenFor(st, scanTarget)+queueLenFor(st, "sender") != 0 {
+			t.Fatalf("expected five cancellations and one notice, got %d sends", len(sends))
+		}
+		for _, send := range sends[:5] {
+			if send.OnceID != "relay-first" {
+				t.Fatal("changed identity or sent a premature notice")
+			}
+		}
+	})
+}
+
+func TestRelayCancellationBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		at := time.Now().Add(-time.Hour)
 		m := scanMessage("sender", "first", at)
@@ -222,7 +264,7 @@ func TestRelayWithdrawalBackoff(t *testing.T) {
 		st := scanStore(m)
 		svc, h := recheckService(st)
 		defer svc.Close()
-		h.sendError = func(string) error { return withdrawnError() }
+		h.sendError = func(string) error { return cancelledError() }
 		recheckTick(t, svc, h)
 		<-time.After(10 * time.Minute)
 		synctest.Wait()
@@ -254,11 +296,11 @@ func (st *noticeCheckpointStore) CompareSettingRevision(ctx context.Context, key
 	return st.backlogStore.CompareSettingRevision(ctx, key, rev, v)
 }
 
-func TestRelayWithdrawalCheckpoint(t *testing.T) {
+func TestRelayCancellationCheckpoint(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		at := time.Now().Add(-25 * time.Hour)
 		m := scanMessage("sender", "first", at)
-		m["tried_at"], m["looks"], m["withdrawal_count"] = at, 2, 2
+		m["tried_at"], m["looks"], m["cancellation_count"] = at, 2, 5
 		st := &noticeCheckpointStore{backlogStore: scanStore(m), reject: true}
 		row := proto.Session{SessionID: scanTarget, MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 		svc, h := newBacklogService(st, row)
@@ -275,6 +317,14 @@ func TestRelayWithdrawalCheckpoint(t *testing.T) {
 		var snapshot mixedDigestState
 		if err := json.Unmarshal(st.saved, &snapshot); err != nil || len(snapshot.Queue[scanTarget]) != 1 || len(snapshot.Queue["sender"]) != 1 {
 			t.Fatalf("missing joint checkpoint: %s", st.saved)
+		}
+		// Restart while both the notice and the stopped original are still durable.
+		st.seedSetting(relaySettingKey, snapshot)
+		svc, h = recheckService(st.backlogStore)
+		recheckTick(t, svc, h)
+		svc.Close()
+		if sends := h.snapshotSends(); len(sends) != 1 || sends[0].OnceID != "relay-unconfirmed-relay-first" {
+			t.Fatalf("expected only the saved notice: %v", sends)
 		}
 		// Restart after the sender already consumed the notice but before the original retired.
 		delete(snapshot.Queue, "sender")
