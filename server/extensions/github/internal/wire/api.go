@@ -77,16 +77,16 @@ type issue struct {
 	User                  User                    `json:"user"`
 	PerformedViaGitHubApp *GitHubApp              `json:"performed_via_github_app,omitempty"`
 	Body                  string                  `json:"body"`
-	HTMLURL     string                  `json:"html_url"`
-	RepoURL     string                  `json:"repository_url"`
-	CreatedAt   time.Time               `json:"created_at"`
-	UpdatedAt   time.Time               `json:"updated_at"`
-	ClosedAt    *time.Time              `json:"closed_at"`
-	Comments    int                     `json:"comments"`
-	Draft       bool                    `json:"draft"`
-	Labels      []struct{ Name string } `json:"labels"`
-	Assignees   []User                  `json:"assignees"`
-	PullRequest *struct {
+	HTMLURL               string                  `json:"html_url"`
+	RepoURL               string                  `json:"repository_url"`
+	CreatedAt             time.Time               `json:"created_at"`
+	UpdatedAt             time.Time               `json:"updated_at"`
+	ClosedAt              *time.Time              `json:"closed_at"`
+	Comments              int                     `json:"comments"`
+	Draft                 bool                    `json:"draft"`
+	Labels                []struct{ Name string } `json:"labels"`
+	Assignees             []User                  `json:"assignees"`
+	PullRequest           *struct {
 		MergedAt *time.Time `json:"merged_at"`
 	} `json:"pull_request"`
 }
