@@ -176,7 +176,7 @@ func TestAIElsewhereReadsTheBotIDWhenStartUpDidNot(t *testing.T) {
 	w := newBotWorld(t)
 	w.pair(t)
 	w.h.bots.mu.Lock()
-	w.h.bots.info.OpenID = ""
+	w.h.bots.link.SetInfo(botcard.BotInfo{OpenID: ""})
 	w.h.bots.mu.Unlock()
 	w.send(t, askEvent("om_late", "ou_me", "@_user_1 /ai 查", atBot, nil))
 	eventually(t, 5*time.Second, "handed", func() bool { return len(w.handed()) == 1 })
@@ -407,7 +407,7 @@ func TestAIElsewhereAsksNothingForOrdinaryMessages(t *testing.T) {
 	w := newBotWorld(t)
 	w.pair(t)
 	w.h.bots.mu.Lock()
-	w.h.bots.info.OpenID = ""
+	w.h.bots.link.SetInfo(botcard.BotInfo{OpenID: ""})
 	w.h.bots.mu.Unlock()
 	time.Sleep(300 * time.Millisecond) // the bot's own start-up calls are done
 	total, infos := w.api.total(), w.api.count("/open-apis/bot/v3/info")
@@ -428,7 +428,7 @@ func TestBotRestartForgetsItsOwnID(t *testing.T) {
 	w := newBotWorld(t)
 	w.pair(t)
 	w.h.bots.mu.Lock()
-	w.h.bots.info.OpenID = "ou_stale"
+	w.h.bots.link.SetInfo(botcard.BotInfo{OpenID: "ou_stale", Name: "Old Bot"})
 	w.h.bots.mu.Unlock()
 	w.api.mu.Lock()
 	w.api.botInfoFail = true
@@ -437,7 +437,7 @@ func TestBotRestartForgetsItsOwnID(t *testing.T) {
 	w.h.restartBot()
 	eventually(t, 5*time.Second, "the id read again", func() bool { return w.api.count("/open-apis/bot/v3/info") > before })
 	w.h.bots.mu.Lock()
-	got := w.h.bots.info.OpenID
+	got := w.h.bots.link.Info().OpenID
 	w.h.bots.mu.Unlock()
 	if got != "" {
 		t.Fatalf("the bot's id after a restart: %q", got)
