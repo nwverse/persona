@@ -1567,6 +1567,7 @@ export class HeadlessHubService implements A2AReplayStore {
    * After the personal-todos route proved absent, refuse the legacy /todos retry when the target
    * manager's roster entry lists its modules without Personal To-dos: the module is switched off.
    * An unreadable roster or a missing entry cannot rule that out, so the create fails too.
+   * Every official server release, v0.1.0 included, serves this roster, so a legacy hub can always answer.
    */
   private async requireLegacyPersonalTodos(conn: ActiveHubConnection, absence: Error): Promise<void> {
     const roster = await this.requestJson(conn, '/api/v1/managers');
