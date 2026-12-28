@@ -97,26 +97,84 @@ actor HealthSampleStore: HealthSampleStoring {
 /// pass for all callers waiting on that query, and let each caller await its own pass's result.
 @MainActor
 final class HealthSampleRefreshQueue {
-    // Each registration has a unique generation. A stop followed by a new watch must not join the old work.
-    private var active: [UInt64: Task<Bool, Never>] = [:]
-    private var queued: [UInt64: Task<Bool, Never>] = [:]
+    /// Each caller owns one wait. Cancelling the caller ends its stream, just like expiring its lease.
+    @MainActor struct Waiter {
+        fileprivate let stream: AsyncStream<Bool>
+        fileprivate let withdraw: @MainActor () -> Void
 
-    func enqueue(_ generation: UInt64, work: @escaping @MainActor () async -> Bool) -> Task<Bool, Never> {
-        if let next = queued[generation] { return next }
-        let previous = active[generation]
-        let task = Task<Bool, Never> { @MainActor in
-            _ = await previous?.value
-            defer { self.active[generation] = self.queued.removeValue(forKey: generation) }
-            guard !Task.isCancelled else { return false }
-            return await work()
+        func cancel() { withdraw() }
+
+        var value: Bool {
+            get async {
+                defer { withdraw() }
+                guard !Task.isCancelled else { return false }
+                for await result in stream { return !Task.isCancelled && result }
+                return false
+            }
         }
-        if previous == nil { active[generation] = task } else { queued[generation] = task }
-        return task
+    }
+
+    @MainActor private final class Pass {
+        let work: @MainActor () async -> Bool
+        var waiters: [UUID: AsyncStream<Bool>.Continuation] = [:]
+        var task: Task<Void, Never>?
+
+        init(work: @escaping @MainActor () async -> Bool) { self.work = work }
+
+        func finish(_ result: Bool) {
+            for waiter in waiters.values {
+                waiter.yield(result)
+                waiter.finish()
+            }
+            waiters.removeAll()
+            task = nil
+        }
+    }
+
+    private var active: [UInt64: Pass] = [:]
+    private var queued: [UInt64: Pass] = [:]
+
+    func enqueue(_ generation: UInt64, work: @escaping @MainActor () async -> Bool) -> Waiter {
+        let pass = queued[generation] ?? Pass(work: work)
+        let id = UUID()
+        let pair = AsyncStream<Bool>.makeStream()
+        pass.waiters[id] = pair.continuation
+        if active[generation] == nil {
+            start(pass, generation: generation)
+        } else {
+            // No task exists until promotion. Dropping the last waiter removes the queued pass immediately.
+            queued[generation] = pass
+        }
+        return Waiter(stream: pair.stream) { [weak self, weak pass] in
+            guard let self, let pass, let waiter = pass.waiters.removeValue(forKey: id) else { return }
+            waiter.finish()
+            guard pass.waiters.isEmpty else { return }
+            if self.queued[generation] === pass { self.queued[generation] = nil }
+            // Keep an active pass in place until its query stops, so a new wake cannot race its writes.
+            pass.task?.cancel()
+        }
+    }
+
+    private func start(_ pass: Pass, generation: UInt64) {
+        active[generation] = pass
+        pass.task = Task { @MainActor in
+            var success = false
+            if !Task.isCancelled { success = await pass.work() }
+            guard self.active[generation] === pass else { return }
+            self.active[generation] = nil
+            pass.finish(success && !Task.isCancelled)
+            if let next = self.queued.removeValue(forKey: generation) {
+                self.start(next, generation: generation)
+            }
+        }
     }
 
     func cancel(_ generation: UInt64) {
-        active[generation]?.cancel()
-        queued[generation]?.cancel()
+        queued.removeValue(forKey: generation)?.finish(false)
+        if let pass = active.removeValue(forKey: generation) {
+            pass.task?.cancel()
+            pass.finish(false)
+        }
     }
 }
 
@@ -140,6 +198,9 @@ final class HealthSampleWatcher {
     private let store: any HealthSampleStoring
     private let defaults: UserDefaults
     private let isHealthDataAvailable: () -> Bool
+    private let isUnlocked: @MainActor () -> Bool
+    typealias PageReader = @MainActor (HealthCatalog.Entry, Date, Data?, Int, HKHealthStore) async throws -> HealthRecords.Page
+    private let readPage: PageReader
     private let deliveryCoordinator: HealthBackgroundDeliveryCoordinator
     private let pendingStore: HealthPendingRefreshStore
     private var observers: [String: HKObserverQuery] = [:]
@@ -169,7 +230,11 @@ final class HealthSampleWatcher {
         isLoaded: @escaping () -> Bool = { true },
         isHealthDataAvailable: @escaping () -> Bool = { HKHealthStore.isHealthDataAvailable() },
         deliveryCoordinator: HealthBackgroundDeliveryCoordinator = .shared,
-        pendingStore: HealthPendingRefreshStore = .shared
+        pendingStore: HealthPendingRefreshStore = .shared,
+        isUnlocked: @escaping @MainActor () -> Bool = { HealthDataLock.isProtectedDataAvailable() },
+        readPage: @escaping PageReader = { entry, start, anchor, limit, health in
+            try await HealthRecords.readPage(entry: entry, start: start, end: nil, anchor: anchor, limit: limit, store: health)
+        }
     ) {
         self.isLoaded = isLoaded
         self.store = store
@@ -178,6 +243,8 @@ final class HealthSampleWatcher {
         self.isHealthDataAvailable = isHealthDataAvailable
         self.deliveryCoordinator = deliveryCoordinator
         self.pendingStore = pendingStore
+        self.isUnlocked = isUnlocked
+        self.readPage = readPage
     }
 
     nonisolated static func subscriberID(for name: String) -> String {
@@ -209,32 +276,30 @@ final class HealthSampleWatcher {
         var list = watched
         if stop {
             list.removeAll(where: names.contains)
-            for name in names {
-                stopObserving(name)
-                await pendingStore.clear(sampleTypes: [name])
-                await store.remove(name)
-            }
+            // Publish the stop before suspending so a concurrent cold catch-up cannot register the type again.
+            defaults.set(list, forKey: Self.watchedKey)
+            for name in names { stopObserving(name) }
+            await pendingStore.clear(sampleTypes: names)
+            for name in names where !watched.contains(name) { await store.remove(name) }
         } else {
             for name in names where !list.contains(name) && list.count < Self.maximumTypes { list.append(name) }
-        }
-        defaults.set(list, forKey: Self.watchedKey)
-        if !stop {
-            for name in names where list.contains(name) {
+            defaults.set(list, forKey: Self.watchedKey)
+            for name in names where watched.contains(name) {
                 observe(name)
                 await catchUp(name)
             }
         }
-        return list
+        return watched
     }
 
     /// When Persona comes to the front: catch every watched type up (throttled).
     func foreground(now: Date = Date()) async {
-        guard isLoaded(), HealthDataLock.isProtectedDataAvailable() else { return }
+        guard isLoaded(), isUnlocked() else { return }
         if let lastForeground, now.timeIntervalSince(lastForeground) < Self.foregroundInterval { return }
         lastForeground = now
         var complete = true
         for name in watched {
-            guard !Task.isCancelled, isLoaded(), HealthDataLock.isProtectedDataAvailable() else {
+            guard !Task.isCancelled, isLoaded(), isUnlocked() else {
                 complete = false
                 break
             }
@@ -349,24 +414,25 @@ final class HealthSampleWatcher {
     /// cannot be read then, and the previous snapshot stays as it is.
     @discardableResult
     func catchUp(_ name: String, now: Date = Date()) async -> Bool {
-        guard !Task.isCancelled, isLoaded(), HealthDataLock.isProtectedDataAvailable(),
-              let generation = observerGenerations[name], let entry = HealthCatalog.entry(named: name) else { return false }
-        let task = refreshes.enqueue(generation) {
+        guard !Task.isCancelled, isLoaded(), isUnlocked() else { return false }
+        // A pending wake can restore eligibility from disk before launch calls start() a second time.
+        if observerGenerations[name] == nil {
+            guard watched.contains(name), isHealthDataAvailable() else { return false }
+            observe(name)
+        }
+        guard let generation = observerGenerations[name], let entry = HealthCatalog.entry(named: name) else { return false }
+        let waiter = refreshes.enqueue(generation) {
             await self.refresh(entry, generation: generation, now: now)
         }
-        let lease = BackgroundTaskLease.begin(named: "health-sample-refresh") { task.cancel() }
+        let lease = BackgroundTaskLease.begin(named: "health-sample-refresh") { waiter.cancel() }
         defer { lease.end() }
-        return await withTaskCancellationHandler {
-            await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        return await waiter.value
     }
 
     private func refresh(_ entry: HealthCatalog.Entry, generation: UInt64, now: Date) async -> Bool {
         let name = entry.name
         @MainActor func eligible() -> Bool {
-            !Task.isCancelled && isLoaded() && observerGenerations[name] == generation && HealthDataLock.isProtectedDataAvailable()
+            !Task.isCancelled && isLoaded() && observerGenerations[name] == generation && isUnlocked()
         }
         guard eligible() else { return false }
         let previous: HealthSampleSnapshot?
@@ -384,8 +450,7 @@ final class HealthSampleWatcher {
             guard eligible() else { return false }
             let page: HealthRecords.Page
             do {
-                page = try await HealthRecords.readPage(entry: entry, start: keepAfter, end: nil, anchor: anchor,
-                                                        limit: pageSize, store: health)
+                page = try await readPage(entry, keepAfter, anchor, pageSize, health)
             } catch is CancellationError {
                 return false
             } catch let failure as ToolFailure where failure.kind == .invalidArgument && anchor != nil && index == 0 {

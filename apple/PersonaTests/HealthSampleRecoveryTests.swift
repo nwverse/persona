@@ -5,7 +5,7 @@ import PersonaWire
 import Testing
 @testable import Persona
 
-/// Synthetic results only. No HealthKit store or authorization request is needed.
+/// Synthetic results only. No HealthKit queries or authorization requests run.
 @MainActor
 struct HealthSampleRecoveryTests {
     private let row = HealthStoredSample(id: "sample", end: Date(timeIntervalSince1970: 60), json: .object([:]))
@@ -88,6 +88,63 @@ struct HealthSampleRecoveryTests {
         #expect(await next.value)
     }
 
+    @Test func expiredQueuedWaiterLeavesRoomForANewWake() async {
+        let queue = HealthSampleRefreshQueue()
+        var passes: [Int] = []
+        let first = queue.enqueue(1) { passes.append(1); return true }
+        let expired = queue.enqueue(1) { passes.append(2); return true }
+        expired.cancel()
+        let replacement = queue.enqueue(1) { passes.append(3); return true }
+        expired.cancel() // A late lease callback must leave the replacement alone.
+        #expect(await expired.value == false)
+        #expect(await first.value)
+        #expect(await replacement.value)
+        #expect(passes == [1, 3])
+    }
+
+    @Test func cancellingOneCallerKeepsTheOtherQueuedWaiterAlive() async {
+        let queue = HealthSampleRefreshQueue()
+        let release = AsyncStream<Void>.makeStream()
+        let first = queue.enqueue(1) {
+            for await _ in release.stream {}
+            return true
+        }
+        var passes = 0
+        let short = queue.enqueue(1) { passes += 1; return true }
+        let foreground = queue.enqueue(1) { Issue.record("Expected a shared pass"); return false }
+        let waiting = AsyncStream<Void>.makeStream()
+        let caller = Task { @MainActor in
+            waiting.continuation.finish()
+            return await short.value
+        }
+        for await _ in waiting.stream {}
+        caller.cancel()
+        #expect(await caller.value == false)
+        release.continuation.finish()
+        #expect(await first.value)
+        #expect(await foreground.value)
+        #expect(passes == 1)
+    }
+
+    @Test func leaseExpiryAfterPromotionDoesNotCancelAnotherCaller() async {
+        let queue = HealthSampleRefreshQueue()
+        let started = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        let first = queue.enqueue(1) { true }
+        let short = queue.enqueue(1) {
+            started.continuation.finish()
+            for await _ in release.stream {}
+            return !Task.isCancelled
+        }
+        let survivor = queue.enqueue(1) { false }
+        #expect(await first.value)
+        for await _ in started.stream {}
+        short.cancel()
+        release.continuation.finish()
+        #expect(await short.value == false)
+        #expect(await survivor.value)
+    }
+
     @Test func stoppingCancelsBothPassesWithoutBlockingANewWatch() async {
         let queue = HealthSampleRefreshQueue()
         let first = queue.enqueue(1) { true }
@@ -109,6 +166,78 @@ struct HealthSampleRecoveryTests {
             _ = try await store.loadForRefresh("step_count")
         }
         #expect(await store.load("step_count") == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func coldCatchUpRequiresBothUnlockAndHealthAvailability(unlocked: Bool) async throws {
+        let suite = "HealthUnavailableWatch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["heart_rate"], forKey: "health.watchedTypes")
+        let watcher = HealthSampleWatcher(
+            store: HealthRecordsTests.FakeSampleStore(), defaults: defaults, registersObservers: false,
+            isHealthDataAvailable: { !unlocked }, isUnlocked: { unlocked },
+            readPage: { _, _, _, _, _ in
+                Issue.record("The watch must stay inactive")
+                throw CancellationError()
+            }
+        )
+        #expect(await watcher.catchUp("heart_rate") == false)
+        #expect(!watcher.isObserving)
+    }
+
+    @Test(arguments: [false, true])
+    func coldCatchUpRestoresAWatchedTypeBeforeTheSecondStart(foreground: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let suite = "HealthColdWatch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let prior = HealthBackgroundEligibility(directory: root, defaults: defaults, mirrorKey: "prior",
+                                                isLocalHealthEnabled: { true })
+        prior.recordHello(group: "", hubID: "hub-cold", features: ["modules", "module.health"], isActiveHub: true)
+        await prior.flushPersistence()
+        let cold = HealthBackgroundEligibility(directory: root, defaults: defaults, mirrorKey: "empty",
+                                               isLocalHealthEnabled: { true })
+        let pending = HealthPendingRefreshStore(directory: root)
+        let store = HealthSampleStore(directory: root)
+        let name = "step_count"
+        defaults.set([name], forKey: "health.watchedTypes")
+        var reads: [String] = []
+        let watcher = HealthSampleWatcher(
+            store: store, defaults: defaults, registersObservers: false,
+            isLoaded: { cold.isEligibleForActiveScope }, isHealthDataAvailable: { true },
+            pendingStore: pending, isUnlocked: { true },
+            readPage: { entry, _, _, _, _ in
+                reads.append(entry.name)
+                return HealthRecords.Page(samples: [], deleted: [], anchor: Data([1]))
+            }
+        )
+        watcher.start()
+        #expect(!watcher.isObserving)
+        #expect(await watcher.catchUp(name) == false)
+        if foreground {
+            await cold.loadFromDisk()
+            await watcher.foreground()
+        } else {
+            await pending.markPending(sampleTypes: [name])
+            let drained = await HealthBackgroundRefreshTask.drainPendingIfUnlocked(
+                store: pending, isDataAvailable: { true }, isEligible: { cold.isEligibleForActiveScope },
+                ensureEligibilityLoaded: { await cold.loadFromDisk() },
+                catchUpSample: { await watcher.catchUp($0) }, deliversInBackground: { false }
+            )
+            #expect(drained)
+            #expect(!(await pending.load().hasPendingWork))
+        }
+        #expect(watcher.activeTypes == [name])
+        #expect(await store.load(name)?.anchor == Data([1]))
+        #expect(await watcher.catchUp("heart_rate") == false)
+        await watcher.set([name], stop: true)
+        #expect(await watcher.catchUp(name) == false)
+        #expect(!watcher.isObserving)
+        #expect(reads == [name])
     }
 
     @Test func overlappingStagesAndDuplicateNightsCountOnceAcrossMidnight() throws {
