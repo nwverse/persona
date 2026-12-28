@@ -1639,8 +1639,12 @@ func recoverPrevSplitManifest(dir string, st *State) error {
 // attachSidecarsForRead completes a state decoded by an offline reader: a split core gets its sidecars (evidence
 // hydrated unless lazy), a single-file state gets the dirty recordings kb.changed recorded beside it.
 func attachSidecarsForRead(dir string, st *State, lazy bool) error {
+	return attachSidecarsForReadOptions(dir, st, lazy, false)
+}
+
+func attachSidecarsForReadOptions(dir string, st *State, lazy, lazyLedgers bool) error {
 	if isSplitState(st) {
-		_, err := loadSplitInto(dir, st, lazy)
+		_, err := loadSplitIntoWith(dir, st, splitLoadOptions{lazyEvidence: lazy, lazyLedgers: lazyLedgers})
 		return err
 	}
 	_, err := mergeDirtyRecordingsFile(dir, st)

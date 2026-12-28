@@ -115,12 +115,12 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 	var stStore *store.Store
 	var st *store.State
 	if opts.DryRun {
-		st, err = store.LoadHotReadOnly(filepath.Join(opts.StateDir, "state.json"))
+		st, err = store.LoadHotReadOnlyForEvidenceBackfill(filepath.Join(opts.StateDir, "state.json"))
 		if err != nil {
 			return rep, fmt.Errorf("open read-only state: %w", err)
 		}
 	} else {
-		if stStore, err = store.Open(opts.StateDir); err != nil {
+		if stStore, err = store.OpenWithOptions(opts.StateDir, store.OpenOptions{LazyLedgers: true}); err != nil {
 			return rep, fmt.Errorf("open state: %w", err)
 		}
 		defer stStore.Close()
