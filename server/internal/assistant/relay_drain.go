@@ -370,15 +370,7 @@ func sameRelayHeadContent(a, b relayMsg) bool {
 // sameRelayValue compares persisted values, independent of JSON-cloned pointers and time locations or monotonic clocks.
 func sameRelayValue(a, b relayMsg) bool {
 	normalize := func(m relayMsg) relayMsg {
-		m.At = m.At.Round(0).UTC()
-		m.QueuedAt = m.QueuedAt.Round(0).UTC()
-		m.DecisionAt = m.DecisionAt.Round(0).UTC()
-		m.Due = m.Due.Round(0).UTC()
-		m.WakeAt = m.WakeAt.Round(0).UTC()
-		m.LookBy = m.LookBy.Round(0).UTC()
-		m.TriedAt = m.TriedAt.Round(0).UTC()
-		m.LookAfter = m.LookAfter.Round(0).UTC()
-		m.DoubtedAt = m.DoubtedAt.Round(0).UTC()
+		supervisequeue.NormalizeTimes((*relayMessage)(&m))
 		if m.Quote != nil {
 			q := *m.Quote
 			q.At = q.At.Round(0).UTC()
@@ -678,7 +670,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			// A pending refusal owns only a receipt. Withdrawal and transcript
 			// reconciliation cannot retire or resend it before that write.
 			receiptOnly := msg.ReviewRefusal != assistantwire.TaskResultPending
-			stale, keep := !receiptOnly && (over || msg.Withdrawn || s.chatReplyStale(ctx, msg)), receiptOnly
+			stale, keep := !receiptOnly && (over || msg.RetryStopped || msg.Withdrawn || s.chatReplyStale(ctx, msg)), receiptOnly
 			if !stale && msg.Tool == noticeTool && msg.Signals != "" {
 				// A resolved association retires its notice even when a previous send is in doubt.
 				if signals, valid := decodeDigestSignals(msg.Signals); valid && len(signals) == 1 && signals[0].DeliveryAssociationPR != "" {
@@ -714,7 +706,10 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				}
 				var lookWait time.Duration
 				landed, lookWait = s.lookForRelay(machine, id, &msg)
-				if !landed && supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit) {
+				if !landed && msg.From != id && supervisequeue.WithdrawalExpired((*relayMessage)(&msg), b.clock()) {
+					stale = stopWithdrawnRelay(ctx, s, id, original)
+					keep, retry = !stale, relayWriteBackoff
+				} else if !landed && supervisequeue.FinishRetry((*relayMessage)(&msg), supervisionConfirmRetryLimit) {
 					confirmExhausted, stale = true, true
 				} else if !landed && (msg.DeliveryQueued || msg.Looks < relayLookLimit || msg.ScanFrom > 0 || msg.ReadFailures > 0) {
 					keep, retry = true, lookWait
@@ -803,7 +798,11 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			var failure relayFailure
 			refused, stays := false, false
 			var then func(context.Context)
-			if receiptOnly {
+			if stale && (msg.RetryStopped || msg.WithdrawalCount >= 2) {
+				then = func(ctx context.Context) {
+					s.drainIfIdle(ctx, s.directionMachine(ctx, s.settings(ctx), msg.From), msg.From)
+				}
+			} else if receiptOnly {
 				if s.saveReviewRefusal(context.Background(), id, msg, msg.ReviewRefusal) {
 					stale, keep, refused = true, false, true
 					if !msg.Withdrawn {
@@ -999,7 +998,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 				_, wait := b.pickLocked(id, leads[id], now, cfg.UrgentRelay)
 				s.drainAfterLocked(machine, id, wait)
 			} else if retry > 0 {
-				if len(b.st.Queue[id]) > 1 && (msg.ReadFailures > 0 || msg.ScanFrom > 0) {
+				if len(b.st.Queue[id]) > 1 && (msg.ReadFailures > 0 || msg.ScanFrom > 0 || msg.WithdrawalCount > 0) {
 					if next, _ := b.pickLocked(id, leads[id], b.clock(), cfg.UrgentRelay); next > 0 {
 						retry = 0
 					}

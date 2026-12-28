@@ -429,3 +429,14 @@ func (s *Service) refusedDirectRelay(ctx context.Context, machine, to string, ms
 	}
 	return !stays
 }
+
+func stopWithdrawnRelay(ctx context.Context, s *Service, to string, head relayMsg) bool {
+	b := &s.relays
+	r := relay.NewReceiver(&b.mu, relayReceiver{s: s, to: head.From, now: b.clock().UTC()})
+	queues := relayRecord[[]relayMsg]{&b.st, func(st *relayState) *map[string][]relayMsg { return &st.Queue }}
+	notice := relayMsg{From: to, Tool: relayRefusedTool, OnceID: "relay-unconfirmed-" + relayMsgID(to, head), At: b.clock().UTC(),
+		Text: i18n.T(s.lang(ctx), "assistant-conversations.relay_retry_stopped", i18n.Args{"excerpt": clip(oneLine(head.Text), 120)})}
+	stopped := head
+	stopped.RetryStopped = true
+	return relay.EnqueueWithStoppedHead(ctx, r, queues, to, func(m relayMsg) bool { return sameRelayValue(m, head) }, stopped, notice)
+}

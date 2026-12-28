@@ -384,6 +384,7 @@ type recordedSend struct {
 }
 
 type backlogHub struct {
+	sendError  func(string) error
 	readPage   func(json.RawMessage) (json.RawMessage, error)
 	mu         sync.Mutex
 	sessions   []proto.Session
@@ -452,6 +453,12 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 			Text:      in.Text,
 			Source:    srcKind,
 		})
+		if h.sendError != nil {
+			if err := h.sendError(in.OnceID); err != nil {
+				h.mu.Unlock()
+				return nil, err
+			}
+		}
 		h.transcript[in.SessionID] = append(h.transcript[in.SessionID], proto.Item{
 			Role: "user",
 			Kind: proto.KindText,

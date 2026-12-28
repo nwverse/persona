@@ -230,28 +230,15 @@ func (s *Service) confirmSupervisionRelay(ctx context.Context, machine, to strin
 func (s *Service) noteDoubt(to string, msg relayMsg, tried time.Time) {
 	b := &s.relays
 	b.mu.Lock()
-	if b.doubted == nil {
-		b.doubted = map[string]time.Time{}
-	}
-	id := relayMsgID(to, msg)
-	if _, ok := b.doubted[id]; !ok {
-		b.doubted[id] = tried
-	}
+	supervisequeue.FirstDoubt(&b.doubted, relayMsgID(to, msg), tried)
 	b.mu.Unlock()
 }
 
 func (s *Service) recordQueuedDoubt(to string, msg *relayMsg) {
 	b := &s.relays
 	b.mu.Lock()
-	if b.doubted == nil {
-		b.doubted = map[string]time.Time{}
-	}
 	id := relayMsgID(to, *msg)
-	triedAt, ok := b.doubted[id]
-	if !ok {
-		triedAt = cmp.Or(msg.DoubtedAt, msg.TriedAt)
-		b.doubted[id] = triedAt
-	}
+	triedAt := supervisequeue.FirstDoubt(&b.doubted, id, cmp.Or(msg.DoubtedAt, msg.TriedAt))
 	if msg.holdsSupervisionTurn() {
 		msg.DoubtedAt = triedAt
 		// Keep the doubt with the durable queue head too. A restart loses b.doubted, and a confirmation may rewrite
@@ -261,13 +248,7 @@ func (s *Service) recordQueuedDoubt(to string, msg *relayMsg) {
 			if relayMsgID(to, q[i]) != id {
 				continue
 			}
-			if q[i].DoubtedAt.IsZero() {
-				q[i].DoubtedAt = triedAt
-			}
-			q[i].Looks, q[i].LookAfter, q[i].ConfirmFails = msg.Looks, msg.LookAfter, msg.ConfirmFails
-			q[i].DeliveryQueued, q[i].ConfirmPending = msg.DeliveryQueued, msg.ConfirmPending
-			q[i].ScanFrom, q[i].ScanThrough, q[i].ReadFailures = msg.ScanFrom, msg.ScanThrough, msg.ReadFailures
-			b.st.Queue[to] = q
+			supervisequeue.SaveCheck((*relayMessage)(&q[i]), (*relayMessage)(msg))
 			s.saveRelayBestEffortLocked()
 			break
 		}
@@ -352,6 +333,7 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		return queued, relayRetryGap, err
 	}
 	previous := msg
+	msg.WithdrawalCount = 0
 	if supervisequeue.PrepareRetryAttempt(&msg.TriedAt, &msg.DoubtedAt, s.relays.clock().UTC()) {
 		s.handovers.Retried(msg.Handover)
 	}
@@ -386,6 +368,8 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		return msg, 0, nil
 	}
 	res, round, err := s.sendRelay(ctx, machine, to, msg)
+	msg.WithdrawalCount = supervisequeue.CountWithdrawal(err, previous.WithdrawalCount)
+	previous.WithdrawalCount = msg.WithdrawalCount
 	if until := models.RelayWaitUntil(err); !until.IsZero() {
 		previous.LookAfter = until
 		return previous, max(time.Until(until), time.Millisecond), nil

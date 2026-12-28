@@ -1,9 +1,13 @@
 package supervisequeue
 
 import (
+	"cmp"
+	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // RecheckExpiredReceipt makes the next transcript check due now once the
@@ -57,6 +61,10 @@ func RecordRelayMiss[R, C any](m *db.RelayMessage[R, C], now time.Time, gap, max
 		return wait
 	}
 	wait, elapsed, done := AdvanceRelayLook(&m.DeliveryQueued, &m.Looks, &m.LookAfter, m.TriedAt, m.DoubtedAt, m.QueuedAt, m.At, now, gap, maxWait, limit)
+	if m.WithdrawalCount > 0 && m.Looks == 1 && !WithdrawalExpired(m, now) {
+		wait = min(time.Minute<<min(m.WithdrawalCount-1, 4), waitBackoffMax)
+		m.LookAfter = now.Add(wait)
+	}
 	if done {
 		released(elapsed)
 	}
@@ -68,6 +76,7 @@ func ClearRelayAttempt[R, C any](m *db.RelayMessage[R, C]) {
 	m.TriedAt, m.DoubtedAt, m.LookAfter = time.Time{}, time.Time{}, time.Time{}
 	m.Looks, m.ConfirmFails, m.DeliveryQueued, m.ConfirmPending = 0, 0, false, false
 	m.ScanFrom, m.ScanThrough, m.ReadFailures = 0, 0, 0
+	m.WithdrawalCount, m.RetryStopped = 0, false
 }
 
 // AttemptWaitKey describes why the queue is waiting for this attempt.
@@ -100,4 +109,57 @@ func ChangedDigestExhausted[R, C any](m *db.RelayMessage[R, C], previous, looks,
 	}
 	m.ConfirmFails++
 	return m.ConfirmFails >= limit
+}
+
+// CountWithdrawal accepts only a journal-backed cancellation with an unknown outcome.
+func CountWithdrawal(err error, previous int) int {
+	var data struct {
+		Withdrawn bool
+		Delivered string
+	}
+	if e, ok := errors.AsType[*rpc.Error](err); ok && e.Code == "cancelled" && json.Unmarshal(e.Data, &data) == nil && data.Withdrawn && data.Delivered == "unknown" {
+		return min(previous+1, 5)
+	}
+	return 0
+}
+
+// WithdrawalExpired is checked only after a complete negative transcript pass.
+func WithdrawalExpired[R, C any](m *db.RelayMessage[R, C], now time.Time) bool {
+	since := QueuedSince(m.QueuedAt, m.At)
+	return m.Tool == "conversation_send" && m.From != "" && m.WithdrawalCount >= 2 && !since.IsZero() && now.Sub(since) > waitEnd &&
+		!m.DeliveryQueued && m.ReadFailures == 0 && m.ScanFrom == 0
+}
+
+// SaveCheck keeps the earliest doubt even if a concurrent digest update changed the head.
+func SaveCheck[R, C any](head, m *db.RelayMessage[R, C]) {
+	head.DoubtedAt = cmp.Or(head.DoubtedAt, m.DoubtedAt)
+	head.Looks, head.LookAfter, head.ConfirmFails = m.Looks, m.LookAfter, m.ConfirmFails
+	head.DeliveryQueued, head.ConfirmPending = m.DeliveryQueued, m.ConfirmPending
+	head.ScanFrom, head.ScanThrough, head.ReadFailures = m.ScanFrom, m.ScanThrough, m.ReadFailures
+	head.WithdrawalCount = m.WithdrawalCount
+}
+
+// NormalizeTimes compares attempts by instant after JSON round trips.
+func NormalizeTimes[R, C any](m *db.RelayMessage[R, C]) {
+	m.At = m.At.Round(0).UTC()
+	m.QueuedAt = m.QueuedAt.Round(0).UTC()
+	m.DecisionAt = m.DecisionAt.Round(0).UTC()
+	m.Due = m.Due.Round(0).UTC()
+	m.WakeAt = m.WakeAt.Round(0).UTC()
+	m.LookBy = m.LookBy.Round(0).UTC()
+	m.TriedAt = m.TriedAt.Round(0).UTC()
+	m.LookAfter = m.LookAfter.Round(0).UTC()
+	m.DoubtedAt = m.DoubtedAt.Round(0).UTC()
+}
+
+// FirstDoubt pins the start of the verification window across attempts.
+func FirstDoubt(times *map[string]time.Time, id string, at time.Time) time.Time {
+	if *times == nil {
+		*times = make(map[string]time.Time)
+	}
+	if first, ok := (*times)[id]; ok {
+		return first
+	}
+	(*times)[id] = at
+	return at
 }
