@@ -257,6 +257,7 @@ func TestServedPublishInvalidationBetweenVersionAndSnapshotAndBeforeSwap(t *test
 						a.invalidateMemoryCaches("mark_wrong")
 					}
 				}
+				a.noteServedChange(true, "test_setup")
 				_ = readServedPage(t, a, memsrc.Params{})
 				a.onServedCheckpoint = nil
 			} else {
