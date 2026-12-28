@@ -30,6 +30,9 @@ func parseDeliveryData(raw json.RawMessage) (delivered string, retryable *bool, 
 	if len(raw) == 0 {
 		return "", nil, false
 	}
+	if raw[0] != '{' {
+		return "", nil, true
+	}
 	var receipt proto.SessionSendReceipt
 	var meta struct {
 		Delivered json.RawMessage `json:"delivered"`
@@ -39,13 +42,12 @@ func parseDeliveryData(raw json.RawMessage) (delivered string, retryable *bool, 
 		return "", nil, true
 	}
 	if len(meta.Delivered) > 0 {
-		trimmed := bytes.TrimSpace(meta.Delivered)
-		if bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &delivered) != nil {
+		if !bytes.Equal(bytes.TrimSpace(meta.Delivered), []byte(`"none"`)) {
 			return "", nil, true
 		}
+		delivered = "none"
 	}
-	evidence := (delivered != "" && delivered != "none") ||
-		receipt.OK || receipt.Queued || receipt.Held || receipt.Waits || receipt.Compact || receipt.Compacted || receipt.Duplicate
+	evidence := receipt.OK || receipt.Queued || receipt.Held || receipt.Waits || receipt.Compact || receipt.Compacted || receipt.Duplicate
 	return delivered, meta.Retryable, evidence
 }
 
@@ -60,6 +62,22 @@ func HasWriteEvidence(err error) bool {
 	if errors.As(err, &re) {
 		_, _, evidence := parseDeliveryData(re.Data)
 		return evidence
+	}
+	return false
+}
+
+// HasInDoubtEvidence reports explicit write evidence or an explicit in-doubt RPC code.
+func HasInDoubtEvidence(err error) bool {
+	if HasWriteEvidence(err) {
+		return true
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		switch re.Code {
+		case assistantwire.CodeChannelSendInDoubt, assistantwire.CodeChannelStartEpoch, assistantwire.CodeDeliveryUnknown,
+			proto.CodeStartOutcomeUnknown, proto.CodeEchoUnconfirmed:
+			return true
+		}
 	}
 	return false
 }
@@ -90,7 +108,7 @@ func IsHeldNotWritten(err error) bool {
 // ClassifyDeliveryError is for failed writes. Only a proven temporary refusal
 // permits another attempt. An ambiguous receipt permits read-only lookup.
 func ClassifyDeliveryError(err error) DeliveryFailure {
-	if HasWriteEvidence(err) {
+	if HasInDoubtEvidence(err) {
 		return DeliveryInDoubt
 	}
 	if errors.Is(err, rpc.ErrMessageTooLarge) {
@@ -103,9 +121,6 @@ func ClassifyDeliveryError(err error) DeliveryFailure {
 	if errors.As(err, &re) {
 		delivered, retryable, _ := parseDeliveryData(re.Data)
 		switch re.Code {
-		case assistantwire.CodeChannelSendInDoubt, assistantwire.CodeChannelStartEpoch, assistantwire.CodeDeliveryUnknown,
-			proto.CodeStartOutcomeUnknown, proto.CodeEchoUnconfirmed:
-			return DeliveryInDoubt
 		case devicewire.CodeNodeClosed, devicewire.CodeDeadline:
 			if delivered != "none" {
 				return DeliveryInDoubt

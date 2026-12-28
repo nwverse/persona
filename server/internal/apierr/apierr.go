@@ -411,15 +411,19 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 		delete(body, "user_message")
 		attachCallUserMessage(l, machineOfWriter(w), status, code, src, body)
 	}
+	isReconnecting := errors.Is(err, ErrReconnecting) || errors.Is(err, rpc.ErrSuspended) ||
+		hasRPC && re.Code == "node_reconnecting" ||
+		hasRPC && re.Code == "" && (re.Message == ErrReconnecting.Error() || re.Message == rpc.ErrSuspended.Error())
+	isOffline := errors.Is(err, ErrOffline) || hasRPC && (re.Code == "machine_offline" || re.Code == "no_device") ||
+		hasRPC && re.Code == "" && re.Message == ErrOffline.Error() ||
+		(errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && NodeCode(err) == "node_unreachable"
 	switch {
-	case hasRPC && (re.Code == "node_reconnecting" || re.Code == "machine_offline" || re.Code == "no_device") && ClassifyDeliveryError(err) == DeliveryInDoubt:
+	case (isReconnecting || isOffline) && HasInDoubtEvidence(err):
 		status := callStatus(err)
 		body := CallStatusBody(w, status, err)
 		body["delivered"], body["retryable"] = "unknown", false
 		return status, body
-	case errors.Is(err, ErrReconnecting), errors.Is(err, rpc.ErrSuspended),
-		hasRPC && re.Code == "node_reconnecting",
-		hasRPC && re.Code == "" && (re.Message == ErrReconnecting.Error() || re.Message == rpc.ErrSuspended.Error()):
+	case isReconnecting:
 		status := http.StatusServiceUnavailable
 		body := CallStatusBody(w, status, err)
 		body["code"], body["delivered"], body["retryable"] = "node_reconnecting", "none", true
@@ -427,9 +431,7 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 		refreshUserMessage(status, "node_reconnecting", ErrReconnecting, body)
 		return status, body
 
-	case errors.Is(err, ErrOffline), hasRPC && (re.Code == "machine_offline" || re.Code == "no_device"),
-		hasRPC && re.Code == "" && re.Message == ErrOffline.Error(),
-		(errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && NodeCode(err) == "node_unreachable":
+	case isOffline:
 		status := http.StatusServiceUnavailable
 		body := CallStatusBody(w, status, err)
 		body["code"], body["delivered"], body["retryable"] = "node_unreachable", "none", true
@@ -440,7 +442,7 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	case hasRPC && IsNodeBusyRefusal(re.Code):
 		status := http.StatusConflict
 		body := CallStatusBody(w, status, err)
-		if ClassifyDeliveryError(err) == DeliveryInDoubt {
+		if HasInDoubtEvidence(err) {
 			body["delivered"], body["retryable"] = "unknown", false
 		} else {
 			body["delivered"], body["retryable"] = "none", true

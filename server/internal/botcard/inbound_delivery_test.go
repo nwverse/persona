@@ -565,6 +565,17 @@ func TestInboundNodeRefusalNeedsProofBeforeRetry(t *testing.T) {
 		t.Error("ErrDropped must not be treated as inbound transient")
 	}
 	for _, err := range []error{
+		&rpc.Error{Code: "busy", Data: []byte(`{"delivered":""}`)},
+		&rpc.Error{Code: "busy", Data: []byte("null")},
+		&rpc.Error{Code: "busy", Data: []byte("   ")},
+		&rpc.Error{Code: "busy", Data: []byte(`{"delivered":"no\u006ee"}`)},
+		&rpc.Error{Code: assistantwire.CodeDeliveryUnknown},
+	} {
+		if IsInboundTransient(err) || IsInboundNotDelivered(err) {
+			t.Errorf("in-doubt error %v allowed inbound retry", err)
+		}
+	}
+	for _, err := range []error{
 		fmt.Errorf("wrapped: %w", rpc.ErrNotWritten),
 		errors.New("send failed: NOT CONNECTED TO THE HUB"),
 		errors.New("relay: Hub Stopping during call"),

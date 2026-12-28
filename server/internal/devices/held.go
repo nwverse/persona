@@ -348,7 +348,7 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	return apierr.IsHeldNotWritten(err) || errors.Is(err, errLaneNotDispatched) && !apierr.HasWriteEvidence(err)
+	return apierr.IsHeldNotWritten(err) || errors.Is(err, errLaneNotDispatched) && !apierr.HasInDoubtEvidence(err)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -1171,12 +1171,14 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 	switch {
 	case re.Code == proto.CodeEchoUnconfirmed:
 		return heldEchoUnknown, ""
+	case apierr.HasInDoubtEvidence(err):
+		return heldUnclear, ""
 	case re.Code == devicewire.CodeDeadline && data.Delivered == "none":
 		if data.Retryable {
 			return heldNotSent, ""
 		}
 		return heldRefused, textfmt.Clip(textfmt.OneLine(cmp.Or(re.Message, re.Code)), 300)
-	case apierr.ClassifyDeliveryError(err) == apierr.DeliveryInDoubt, re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
+	case re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
 		return heldUnclear, ""
 	case re.Code == "" && (re.Message == rpc.ErrClosed.Error() || re.Message == context.DeadlineExceeded.Error() ||
 		re.Message == context.Canceled.Error()):

@@ -33,11 +33,12 @@ type channelDelivery struct {
 }
 
 type channelDeliveryCheckpoint struct {
-	CheckSince   time.Time            `json:"check_since,omitzero"`
-	RenewStart   bool                 `json:"renew_start,omitempty"`
-	RouteChanged bool                 `json:"route_changed,omitempty"`
-	SingleUse    bool                 `json:"single_use,omitempty"`
-	Turn         *preparedChannelTurn `json:"turn,omitempty"`
+	CheckSince    time.Time            `json:"check_since,omitzero"`
+	RenewStart    bool                 `json:"renew_start,omitempty"`
+	LeaseIssuedAt time.Time            `json:"lease_issued_at,omitzero"`
+	RouteChanged  bool                 `json:"route_changed,omitempty"`
+	SingleUse     bool                 `json:"single_use,omitempty"`
+	Turn          *preparedChannelTurn `json:"turn,omitempty"`
 }
 
 type channelDeliveryResult struct {
@@ -47,6 +48,8 @@ type channelDeliveryResult struct {
 }
 
 type channelDeliveryRetry struct{ error }
+
+const channelDispatchEchoSeen = proto.EchoSeen
 
 func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDelivery) error {
 	read, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -115,8 +118,7 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 		if retry, ok := errors.AsType[*channelpace.Retry](err); ok {
 			return retry.Cause()
 		}
-		var retry channelDeliveryRetry
-		if errors.As(err, &retry) {
+		if retry, ok := errors.AsType[channelDeliveryRetry](err); ok {
 			return retry.error
 		}
 		if errors.Is(err, errChannelAdmissionChanged) {
@@ -532,22 +534,15 @@ func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBinding
 	}
 	var state channelpace.DispatchState
 	if d != nil {
-		d.loop.Watch(run.MachineID)
-		state = channelpace.RestoreDispatch(d.checkpoint.CheckSince, d.checkpoint.RenewStart)
+		state = channelpace.WatchDispatch(d.loop, run.MachineID, d.checkpoint.CheckSince, d.checkpoint.RenewStart, d.checkpoint.LeaseIssuedAt)
 	}
-	save := func(state channelpace.DispatchState) error {
-		if d == nil {
-			return nil
-		}
-		sctx, cancel := context.WithTimeout(s.runCtx(), 10*time.Second)
-		defer cancel()
-		cp := d.checkpoint
-		cp.CheckSince, cp.RenewStart = state.Checkpoint()
-		return s.checkpointChannelDelivery(sctx, binding, d, cp)
-	}
+	save := func(st channelpace.DispatchState) error { return s.saveChannelDispatch(binding, d, st) }
 	if start := turn.Start; start != nil {
 		sess, err := state.DispatchStart(run.Started, start.Epoch != "", replay,
-			func() error { return s.prepareChannelFirstTurn(ctx, run.MachineID, start) },
+			func() (bool, error) {
+				err := s.prepareChannelFirstTurn(ctx, run.MachineID, start)
+				return start.Epoch != "", err
+			},
 			func() (proto.Session, error) {
 				return s.startChannelConversation(ctx, binding.channel, run.MachineID, start)
 			},
@@ -556,17 +551,23 @@ func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBinding
 			return nil, err
 		}
 		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text)
-	} else {
-		send := func() error { return s.sendOnce(ctx, run.MachineID, turn.Send) }
-		err := state.DispatchSend(run, replay, send, save, func(echo proto.SessionEchoParams) bool {
-			pctx, cancel := context.WithTimeout(s.runCtx(), 10*time.Second)
-			defer cancel()
+	} else if err := state.DispatchSend(run, replay, func() error { return s.sendOnce(ctx, run.MachineID, turn.Send) }, save,
+		channelpace.EchoProbe(s.runCtx(), func(pctx context.Context, echo proto.SessionEchoParams) bool {
 			var receipt proto.SessionEchoStatus
-			return s.call(pctx, run.MachineID, proto.MethodSessionEchoStatus, echo, &receipt) == nil && receipt.State == proto.EchoSeen
-		})
-		if err != nil {
-			return nil, err
-		}
+			return s.call(pctx, run.MachineID, proto.MethodSessionEchoStatus, echo, &receipt) == nil && receipt.State == channelDispatchEchoSeen
+		})); err != nil {
+		return nil, err
 	}
 	return &run, nil
+}
+
+func (s *Service) saveChannelDispatch(binding threadBindingRef, d *channelDelivery, state channelpace.DispatchState) error {
+	if d == nil {
+		return nil
+	}
+	return channelpace.WithTimeout(s.runCtx(), func(sctx context.Context) error {
+		cp := d.checkpoint
+		cp.CheckSince, cp.RenewStart, cp.LeaseIssuedAt = state.Checkpoint()
+		return s.checkpointChannelDelivery(sctx, binding, d, cp)
+	})
 }

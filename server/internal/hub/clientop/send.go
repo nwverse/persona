@@ -318,7 +318,7 @@ func SendOutcome(err error) string {
 			}
 			return ""
 		}
-		if apierr.HasWriteEvidence(err) {
+		if apierr.HasInDoubtEvidence(err) {
 			return db.SendStateUnknown
 		}
 		if (re.Code == devicewire.CodeDeadline || re.Code == rpc.CodeLimitExceeded) && !notSent && parseDeliveryMeta(re).Delivered != "none" {

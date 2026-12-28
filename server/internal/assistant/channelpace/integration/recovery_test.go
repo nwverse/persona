@@ -122,7 +122,7 @@ func (h *timeoutRecoveryHub) DeviceCall(ctx context.Context, call assistant.Devi
 			h.echoDeadlines = append(h.echoDeadlines, time.Until(dl))
 		}
 		h.mu.Unlock()
-		if n >= 2 {
+		if n >= 3 {
 			return json.Marshal(proto.SessionEchoStatus{State: proto.EchoSeen})
 		}
 		return json.Marshal(proto.SessionEchoStatus{State: proto.EchoUnknown})
@@ -187,8 +187,8 @@ func TestDispatchSendTimeoutCheckpointsWithFreshContextAndOnlyProbesEcho(t *test
 	h.mu.Lock()
 	sends, echoes, echoDeadlines := h.sendCalls, h.echoCalls, append([]time.Duration(nil), h.echoDeadlines...)
 	h.mu.Unlock()
-	if sends != 1 || echoes < 2 {
-		t.Fatalf("sends=%d echoes=%d, want sends=1 echoes>=2", sends, echoes)
+	if sends != 1 || echoes != 3 {
+		t.Fatalf("sends=%d echoes=%d, want sends=1 echoes=3", sends, echoes)
 	}
 	mu.Lock()
 	gotSaveDeadlines := append([]time.Duration(nil), saveCtxDeadlines...)
@@ -237,7 +237,10 @@ func (h *prepRestartHub) DeviceCall(ctx context.Context, call assistant.DeviceCa
 }
 
 func TestChannelReceivePreparationRestartQueuesAndDrainsOnReconnect(t *testing.T) {
-	store := &recoveryStore{settled: make(chan db.ChannelAdmission, 1)}
+	store := &recoveryStore{
+		settled:         make(chan db.ChannelAdmission, 1),
+		checkpointSaved: make(chan db.ChannelAdmission, 4),
+	}
 	// Set channel target to "new" so preparation exercises prepareChannelFirstTurn.
 	rawPrefs, _ := json.Marshal(map[string]any{"examplechat": map[string]any{"target": map[string]any{"kind": "new"}}})
 	store.SetRaw("channels", rawPrefs)
@@ -272,6 +275,17 @@ func TestChannelReceivePreparationRestartQueuesAndDrainsOnReconnect(t *testing.T
 		_, sent := h.seen()
 		if row.State != assistantwire.ChannelDelivered || h.sends.Load() != 1 || len(sent) != 0 {
 			t.Fatalf("state=%s sends=%d notices=%d", row.State, h.sends.Load(), len(sent))
+		}
+		select {
+		case cpRow := <-store.checkpointSaved:
+			var cp struct {
+				LeaseIssuedAt time.Time `json:"lease_issued_at"`
+			}
+			if err := json.Unmarshal(cpRow.Checkpoint, &cp); err != nil || cp.LeaseIssuedAt.IsZero() {
+				t.Fatalf("initial lease checkpoint missing lease_issued_at: %s err=%v", cpRow.Checkpoint, err)
+			}
+		default:
+			t.Fatal("expected initial lease checkpoint to be saved")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("NodeConnected did not wake preparation-queued admission")

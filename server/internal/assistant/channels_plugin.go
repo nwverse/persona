@@ -204,12 +204,12 @@ func (s *Service) forwardChannelMessage(ctx context.Context, binding threadBindi
 	}
 	if delivery != nil {
 		delivery.loop.Watch(turn.Run.MachineID)
+		checkpoint := delivery.checkpoint
 		if turn.Start != nil {
-			if err := s.prepareChannelFirstTurn(ctx, turn.Run.MachineID, turn.Start); err != nil {
+			if err := channelpace.AdoptLease(&checkpoint.LeaseIssuedAt, func() error { return s.prepareChannelFirstTurn(ctx, turn.Run.MachineID, turn.Start) }); err != nil {
 				return nil, err
 			}
 		}
-		checkpoint := delivery.checkpoint
 		checkpoint.Turn = turn
 		if err := s.checkpointChannelDelivery(ctx, binding, delivery, checkpoint); err != nil {
 			return nil, err

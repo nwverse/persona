@@ -75,7 +75,7 @@ func IsInboundTransient(err error) bool {
 	if errors.As(err, &safe) {
 		return false
 	}
-	if apierr.HasWriteEvidence(err) {
+	if apierr.HasInDoubtEvidence(err) {
 		return false
 	}
 	if apierr.ClassifyDeliveryError(err) == apierr.DeliveryNotReachedTransient ||
