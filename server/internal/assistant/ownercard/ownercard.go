@@ -319,6 +319,35 @@ func bashCommandFromInput(raw json.RawMessage) (string, bool) {
 	return cmd, true
 }
 
+// bashCommandValues decodes every top-level command or cmd string so rejected ambiguous payloads
+// cannot hide risk words inside JSON escapes when the original raw input is scanned.
+func bashCommandValues(raw json.RawMessage) []string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	var commands []string
+	for dec.More() {
+		token, err := dec.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return commands
+		}
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return commands
+		}
+		switch strings.ToLower(name) {
+		case "command", "cmd":
+			var command string
+			if json.Unmarshal(value, &command) == nil {
+				commands = append(commands, command)
+			}
+		}
+	}
+	return commands
+}
+
 // bashRiskTextOrFallback parses cmd with mvdan.cc/sh/v3/syntax to avoid scanning natural-language
 // payloads of ordinary local development commands (such as git commit -m messages or read-only
 // search/test arguments) while preserving all destructive/outward redlines. Any unparseable or
@@ -359,13 +388,16 @@ func structuredNonShellTool(toolName string) bool {
 // than fed into English inflected-word matching, keeping plural read-only tools such as list_comments and
 // get_comments with the supervisor while preserving non-ASCII tool-name matching.
 func permissionRiskTextContext(ix proto.Interaction) (text string, allowSourceFilename bool) {
+	var fallbackCommands []string
 	if ix.ToolName == "Bash" {
 		if cmd, ok := bashCommandFromInput(ix.ToolInput); ok {
 			return bashRiskTextOrFallback(cmd), false
 		}
+		fallbackCommands = bashCommandValues(ix.ToolInput)
 	}
 	parts := []string{stripLocalTerminalInputPrompt(ix.ToolTitle), stripLocalTerminalInputPrompt(ix.Summary),
 		stripLocalTerminalInputPrompt(ix.Reason), ix.Plan, ix.EditableText, stripLocalTerminalInputToolInput(ix.ToolInput)}
+	parts = append(parts, fallbackCommands...)
 	if nonASCII := nonASCIIOnly(ix.ToolName); nonASCII != "" {
 		parts = append([]string{nonASCII}, parts...)
 	}

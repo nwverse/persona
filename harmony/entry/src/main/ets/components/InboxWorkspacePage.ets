@@ -1,3 +1,4 @@
+import { regionActionVisibility } from '../core/ConversationPlacements';
 import { secondaryAction, secondaryActionKey, secondaryActions, secondaryPlacementLayout } from '../core/SecondaryPlacements';
 import type { SecondaryAction } from '../core/SecondaryPlacements';
 import type { NativePlacementActions, UIPlacementFormFactor } from '../core/UIPlacementProjection';
@@ -67,6 +68,10 @@ import type {
   InboxItemTarget
 } from '../core/InboxActions';
 import { canMergeCount, normalizeInboxBulkTier } from '../core/InboxActions';
+import {
+  formatInboxRetryToast,
+  needsInboxRetryConfirm
+} from '../core/InboxBulkRetry';
 import { InboxHandoffDestinationPicker } from './InboxHandoffDestinationPicker';
 import type { InboxFolderMoveMode, InboxFolderTreeNode } from '../core/InboxFolders';
 import {
@@ -394,6 +399,14 @@ export struct InboxWorkspacePage {
   @Local todoDueOpen: boolean = false;
   @Local todoDueTargets: InboxItemTarget[] = [];
   private todoDueCurrent: (() => boolean) | undefined;
+  private retryConfirmSeq: number = 0;
+  private retryableCacheItemsRef: readonly ResourceRow[] | undefined = undefined;
+  private retryableCacheVisibleRef: readonly ResourceRow[] | undefined = undefined;
+  private retryableCachePickRev: number = -1;
+  private retryableCacheHasSelected: boolean = false;
+  private retryableCacheProfileId: string = '';
+  private cachedRetryTargets: ResourceRow[] = [];
+  private retryProjectionScanCount: number = 0;
   @Local sameMatterOpen: boolean = false;
   @Local sameMatterItem: Record<string, Object> = {};
   @Local rulesOpen: boolean = false;
@@ -505,17 +518,19 @@ export struct InboxWorkspacePage {
     if (this.bgRefreshTimer !== -1) { clearTimeout(this.bgRefreshTimer); this.bgRefreshTimer = -1; }
     this.closeDraftReply();
     this.closeMoveFolder();
+    this.retryConfirmSeq++;
     this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close();
   }
 
   @Monitor('model.connected') connectionChanged(): void {
     if (!this.active) return;
-    if (!this.model.connected) { this.closeDraftReply(); this.workspace.onDisconnected(); }
+    if (!this.model.connected) { this.retryConfirmSeq++; this.closeDraftReply(); this.workspace.onDisconnected(); }
     else this.workspace.reconnect(this.row);
   }
 
   @Monitor('model.profile') profileChanged(): void {
     if (!this.active) return;
+    this.retryConfirmSeq++;
     this.closeDraftReply();
     this.closeMoveFolder();
     this.todoDueOpen = false;
@@ -1221,7 +1236,10 @@ export struct InboxWorkspacePage {
   private toggleSelection(): void {
     Haptics.selection();
     this.workspace.toggleSelecting();
-    if (!this.workspace.selecting) this.batchAnchorId = '';
+    if (!this.workspace.selecting) {
+      this.retryConfirmSeq++;
+      this.batchAnchorId = '';
+    }
   }
 
   private runInboxListControl(item: SecondaryAction): void {
@@ -1394,6 +1412,58 @@ export struct InboxWorkspacePage {
     return {};
   }
 
+  private retryFailedTargets(): ResourceRow[] {
+    if (!this.workspace.selecting) return [];
+    if (this.inboxListPlacement.visibility.get('core/inbox.selection-actions') === 'hidden') return [];
+    if (!this.workspace.canRetryFailedInView()) return [];
+    const hasSelected = this.workspace.selectedIds.length > 0;
+    const profileId = this.model.profile?.id || '';
+    const itemsRef = this.workspace.items;
+    const visibleRef = this.cachedVisibleInboxRows;
+    const pickRev = this.workspace.pickRevision;
+    if (this.retryableCacheItemsRef === itemsRef &&
+      this.retryableCacheHasSelected === hasSelected &&
+      this.retryableCacheProfileId === profileId &&
+      (hasSelected ? this.retryableCachePickRev === pickRev : this.retryableCacheVisibleRef === visibleRef)) {
+      return this.cachedRetryTargets;
+    }
+    this.retryProjectionScanCount++;
+    const seen = new Set<string>();
+    const out: ResourceRow[] = [];
+    if (hasSelected) {
+      const keys = this.workspace.selectedRowKeys();
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (seen.has(key)) continue;
+        // Resolve every selected key against the live workspace row (never stale pick snapshots).
+        const live = this.workspace.liveInboxRow(key);
+        if (!live || !this.workspace.isLiveRowRetryable(key)) continue;
+        if (live.group && profileId && live.group !== profileId) continue;
+        seen.add(key);
+        out.push(live);
+      }
+    } else {
+      for (let i = 0; i < visibleRef.length; i++) {
+        const row = visibleRef[i];
+        if (row.kind !== 'inbox' || !row.id) continue;
+        const key = row.key();
+        if (seen.has(key)) continue;
+        const live = this.workspace.liveInboxRow(key);
+        if (!live || !this.workspace.isLiveRowRetryable(key)) continue;
+        if (live.group && profileId && live.group !== profileId) continue;
+        seen.add(key);
+        out.push(live);
+      }
+    }
+    this.retryableCacheItemsRef = itemsRef;
+    this.retryableCacheVisibleRef = visibleRef;
+    this.retryableCachePickRev = pickRev;
+    this.retryableCacheHasSelected = hasSelected;
+    this.retryableCacheProfileId = profileId;
+    this.cachedRetryTargets = out;
+    return out;
+  }
+
   private inboxBatchActions(): BatchActionDescriptor[] {
     const meta: BatchDomainItemMeta[] = this.workspace.selectedInboxRows().map((r: ResourceRow): BatchDomainItemMeta => ({
       id: r.id,
@@ -1403,7 +1473,8 @@ export struct InboxWorkspacePage {
     const eligibility = computeBatchEligibility('inbox', this.workspace.selectedIds, meta);
     const hasSelected = this.workspace.selectedIds.length > 0;
     const canWrite = this.model.connected && this.workspace.canWrite();
-    return [
+    const retryTargets = this.retryFailedTargets();
+    const actions: BatchActionDescriptor[] = [
       {
         id: 'done',
         label: tr('batch_action_done'),
@@ -1442,6 +1513,15 @@ export struct InboxWorkspacePage {
         enabled: eligibility.canHandoff
       }
     ];
+    if (retryTargets.length > 0) {
+      actions.push({
+        id: 'retry_failed',
+        label: tr('inbox_retry_failed'),
+        symbol: $r('sys.symbol.arrow_clockwise'),
+        enabled: !this.workspace.retryingFailed && !this.workspace.actionBusy
+      });
+    }
+    return actions;
   }
 
   private handleInboxBatchAction(actionId: string): void {
@@ -1455,6 +1535,8 @@ export struct InboxWorkspacePage {
       this.openTodoDueFor(this.workspace.selectedItemTargets());
     } else if (actionId === 'merge') {
       void this.mergeSelected();
+    } else if (actionId === 'retry_failed') {
+      void this.retryFailedSelected();
     } else if (actionId === 'handoff') {
       const picked = this.workspace.selectedInboxRows();
       if (picked.length === 1) {
@@ -1510,6 +1592,7 @@ export struct InboxWorkspacePage {
     } else if (this.keyboardCommand === 'search') {
       try { this.getUIContext().getFocusController().requestFocus('inbox.search'); } catch (_) {}
     } else if (this.keyboardCommand === 'escape' && this.workspace.selecting) {
+      this.retryConfirmSeq++;
       this.workspace.exitSelecting();
       this.batchAnchorId = '';
       this.shiftHeld = false;
@@ -1536,6 +1619,7 @@ export struct InboxWorkspacePage {
       Haptics.selection();
       event.stopPropagation();
     } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.workspace.selecting) {
+      this.retryConfirmSeq++;
       this.workspace.exitSelecting();
       this.batchAnchorId = '';
       this.shiftHeld = false;
@@ -1682,6 +1766,54 @@ export struct InboxWorkspacePage {
         });
       } : undefined
     );
+  }
+
+  private async retryFailedSelected(): Promise<void> {
+    if (this.workspace.retryingFailed || this.workspace.actionBusy) return;
+    const targets = this.retryFailedTargets();
+    if (!targets.length) return;
+    const current = this.captureInboxAction();
+    const confirmedKeys = new Set<string>(targets.map((row: ResourceRow): string => row.key()));
+    const submit = async (recheck: boolean): Promise<void> => {
+      if (!current() || !this.workspace.selecting || this.workspace.retryingFailed || this.workspace.actionBusy) return;
+      const toSend = recheck
+        ? this.retryFailedTargets().filter((row: ResourceRow): boolean => confirmedKeys.has(row.key()))
+        : targets;
+      if (!toSend.length) return;
+      const summary = await this.workspace.retryFailedItems(toSend, this.workspace.selectedIds.length > 0);
+      if (!summary || !current()) return;
+      if (!this.workspace.selecting) {
+        this.batchAnchorId = '';
+        this.shiftHeld = false;
+      }
+      const toast = formatInboxRetryToast(summary, tr, trError);
+      if (toast.isError) {
+        Haptics.error();
+        toastCenter.error(toast.message);
+      } else {
+        Haptics.success();
+        toastCenter.success(toast.message);
+      }
+    };
+    if (!needsInboxRetryConfirm(targets.length)) {
+      await submit(false);
+      return;
+    }
+    const dialogSeq = ++this.retryConfirmSeq;
+    let pending = true;
+    this.getUIContext().showAlertDialog({
+      title: tr('inbox_retry_failed'),
+      message: tr('inbox_retry_failed_confirm').replace('{count}', String(targets.length)),
+      primaryButton: { value: tr('cancel'), action: () => { pending = false; } },
+      secondaryButton: {
+        value: tr('retry'),
+        action: () => {
+          if (!pending || dialogSeq !== this.retryConfirmSeq) return;
+          pending = false;
+          void submit(true);
+        }
+      }
+    });
   }
 
   private async bulkSelected(action: InboxBulkActionKind): Promise<void> {
@@ -2513,12 +2645,12 @@ export struct InboxWorkspacePage {
         BatchSelectionBar({
           selectedCount: this.workspace.selectedIds.length,
           totalCount: this.inboxSelectionCountScope(),
-          busy: this.workspace.actionBusy,
+          busy: this.workspace.actionBusy || this.workspace.retryingFailed,
           actions: this.inboxBatchActions(),
           barIdentity: 'inbox.batch.bar',
           onSelectAll: () => { this.selectAllVisibleInbox(); },
           onClearAll: () => { this.clearInboxSelection(); },
-          onCancel: () => { this.workspace.exitSelecting(); this.batchAnchorId = ''; this.shiftHeld = false; },
+          onCancel: () => { this.retryConfirmSeq++; this.workspace.exitSelecting(); this.batchAnchorId = ''; this.shiftHeld = false; },
           onAction: (actionId: string) => { this.handleInboxBatchAction(actionId); }
         })
       }
@@ -3012,7 +3144,7 @@ export struct InboxWorkspacePage {
           Text(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count')))
             .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontFeature(Tokens.tabularNumerals)
-        }.constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, Wire.text(reaction, 'key')))
+        }.constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, Wire.text(reaction, 'key'))).visibility(regionActionVisibility(this.model.publicPlacementRead, this.placementFormFactor, 'core/message.footer', 'core/message.react') !== 'hidden' ? Visibility.Visible : Visibility.None)
         else Text(Wire.text(reaction, 'key') + ' · ' + String(Wire.number(reaction, 'count')))
           .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontFeature(Tokens.tabularNumerals)
@@ -3044,7 +3176,7 @@ export struct InboxWorkspacePage {
           ForEach(this.workspace.quickReactions, (key: string) => {
             Button(key, { buttonStyle: ButtonStyleMode.TEXTUAL })
               .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, key))
+              .constraintSize({ minHeight: Tokens.touch }).onClick(() => this.workspace.react(message, key)).visibility(regionActionVisibility(this.model.publicPlacementRead, this.placementFormFactor, 'core/message.footer', 'core/message.react') !== 'hidden' ? Visibility.Visible : Visibility.None)
           }, (key: string) => key)
         }.width('100%')
       }
@@ -3289,7 +3421,7 @@ export struct InboxWorkspacePage {
               .backgroundColor(Colors.surface).borderRadius(20)
               .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: 20 })
               .enabled(this.workspace.draftReady && !this.workspace.draftLoading && !['sending', 'pending', 'unknown'].includes(this.workspace.writeState))
-              .onChange((value: string) => this.workspace.setReplyDraft(value)).id('inbox.reply')
+              .onChange((value: string) => this.workspace.setReplyDraft(value)).id('inbox.reply.generic')
             Button({ type: ButtonType.Circle }) { if (IconActions.busy(this.conversationSendKey())) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.onAction); else SymbolGlyph(IconActions.symbol(this.conversationSendKey())).fontSize(Tokens.symbolFont).fontColor([IconActions.color(this.conversationSendKey(), true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr(this.conversationSendKey())).bindTips(tr(this.conversationSendKey()))
               .enabled(this.replyNeedsReview() ? this.model.connected && !this.workspace.choosingReplyDraft :
                 this.workspace.replyDraft.trim().length > 0 && this.workspace.canSendGeneric() && this.workspace.outboundSenderState().canSend && !['sending', 'pending', 'unknown'].includes(this.workspace.writeState))
