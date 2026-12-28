@@ -105,8 +105,9 @@ func matches(label string, phrases []string) (string, bool) {
 	if l == "" {
 		return "", false
 	}
-	for _, p := range phrases {
-		if !strings.HasPrefix(l, p) {
+	for _, raw := range phrases {
+		p := strings.Join(strings.Fields(strings.ToLower(raw)), " ")
+		if p == "" || !strings.HasPrefix(l, p) {
 			continue
 		}
 		rest := l[len(p):]
@@ -139,15 +140,18 @@ func (r Rules) self(a App) bool {
 // listed compares ids and names as people write them: case and surrounding spaces aside.
 func listed(list []string, v string) bool {
 	v = strings.TrimSpace(v)
+	if v == "" {
+		return false
+	}
 	return slices.ContainsFunc(list, func(s string) bool { return strings.EqualFold(strings.TrimSpace(s), v) })
 }
 
 func (r Rules) messaging(a App) bool {
-	return slices.Contains(builtinMessaging, a.BundleID) || slices.Contains(r.MessagingApps, a.BundleID)
+	return listed(builtinMessaging, a.BundleID) || listed(r.MessagingApps, a.BundleID)
 }
 
 func (r Rules) payment(a App) bool {
-	return slices.Contains(builtinPayment, a.BundleID) || slices.Contains(r.PaymentApps, a.BundleID)
+	return listed(builtinPayment, a.BundleID) || listed(r.PaymentApps, a.BundleID)
 }
 
 // Touch is what a step's input lands on, on the read just before it.
@@ -299,6 +303,9 @@ func (r Rules) checkTyping(v *Verdict, step Step, t Touch, screen *Screen, app A
 	case screen != nil && hasSecureField(screen):
 		// Nothing says where the keyboard is, and a password field is on screen: it may be the one.
 		v.need(Password, "a secure field is on screen and none is known to have the keyboard")
+	case screen != nil && r.hasPasswordField(screen):
+		// Nothing says where the keyboard is, and a password/code input field is on screen: it may be the one.
+		v.need(Password, "a password field is on screen and none is known to have the keyboard")
 	}
 	// A tap on a child element inside a secure or password-labeled field focuses that enclosing field.
 	for _, e := range t.Under {
@@ -320,6 +327,18 @@ func (r Rules) checkTyping(v *Verdict, step Step, t Touch, screen *Screen, app A
 func hasSecureField(s *Screen) bool {
 	for _, e := range s.Elements {
 		if e.secure() {
+			return true
+		}
+	}
+	return false
+}
+
+func (r Rules) hasPasswordField(s *Screen) bool {
+	for _, e := range s.Elements {
+		if e.secure() {
+			return true
+		}
+		if !containers[e.Role] && !passive[e.Role] && r.matchesAny(append(names(e.Element), e.Value), Password) {
 			return true
 		}
 	}
