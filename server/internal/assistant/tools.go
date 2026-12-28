@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -53,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -120,9 +122,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		tools = append(tools, toolsNamed([]string{"memory_remember"})...)
 	}
 	tools = append(tools, toolsNamed(actionbatchhost.Tools())...)
-	// The history importer's tools are listed while its module is in the build and switched on. The importer's own
-	// readiness is not a listing gate: a module that is on but not started yet still owns these names, and a call
-	// before it starts answers its own module-state refusal.
+	// The owner controls reserve their names independently of the running importer.
 	tools = append(tools, toolsNamed(knowledgeuihost.Tools(s.moduleSwitch))...)
 	// A bare Service has no settings store and is used by registry tests. With no
 	// store the opt-in is false; do not call the nil store function just to hide it.
@@ -262,7 +262,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	if name == "memory_remember" && !s.knowledge.MemoryRetainConfigured() {
 		return "", errors.New("memory writer unavailable")
 	}
-	if name == "kb_update" || name == "memory_remember" || name == "kb_relations" || strings.HasPrefix(name, "kb_history_") && name != "kb_history_status" {
+	historyControl := slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name)
+	if name == "kb_update" || name == "memory_remember" || name == "kb_relations" || historyControl && name != "kb_history_status" {
 		if err := s.borrow().KBWrite(ctx, self); err != nil { // a turn that holds a private space's borrow (#29609)
 			return "", err
 		}
@@ -271,7 +272,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 	}
 	// The NoKBWrite guard above still refuses the three writes first.
-	if slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name) {
+	if historyControl {
 		return s.knowledge.HistoryTool(ctx, name, args)
 	}
 	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
@@ -1256,9 +1257,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Pool == "" && strings.TrimSpace(a.Machine) == "" {
 			return "", i18n.Err("assistant-execution.err_start_destination")
 		}
-		am, ok := s.machineByName(ctx, a.Machine)
+		inventory, readErr := s.deviceInventoryWithErr(ctx)
+		if readErr != nil {
+			return "", startfailure.BeforeDispatch(readErr)
+		}
+		am, ok := machineNamed(inventory.Devices, a.Machine)
 		if !ok {
-			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, s.machineIDs(ctx))
+			return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, assistantwire.MachineIDs(inventory.Devices))
 		}
 		if preview != nil {
 			req := models.LaunchResolveReq{Draft: assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Host: a.Host}, EntryPoint: "agent_start", Lang: s.lang(ctx)}
@@ -2681,32 +2686,38 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var legacySessions []proto.Session
 	listedSet := map[[2]string]bool{}
 	var offline, unresponsive []string
-	want, wanted := Device{}, false
-	if machine != "" {
-		want, wanted = s.machineByName(ctx, machine)
+	inventory, inventoryErr := s.deviceInventoryWithErr(ctx)
+	if inventoryErr != nil {
+		return "Computer status unavailable. Retry the check later."
 	}
+	want, wanted := machineNamed(inventory.Devices, machine)
 	callerIsLead := callerSpace != "" && self != "" && !s.isMain(ctx, self) && s.canGovern(ctx, self, supervisionstore.NewTarget(callerSpace, "", ""))
 	var callerRecord custodyadapt.Record
 	if self != "" {
 		callerRecord = s.custodyCallerRecord(ctx, callerMachine, self)
 	}
-	for _, m := range s.devices(ctx) {
+	for _, m := range inventory.Devices {
 		if ctx.Err() != nil {
 			return ""
 		}
 		if machine != "" && (!wanted || want.ID != m.ID) {
 			continue
 		}
-		if !m.Online {
-			offline = append(offline, m.Name)
-		} else if s.devs != nil {
-			if _, sample, _ := s.devs.MachineResources(m.ID); sample != nil {
-				if stale, silent := s.silentNode(m, sample, time.Now()); stale {
-					unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
-				}
-			}
+		var card *proto.Machine
+		var sample *proto.MetricSample
+		if s.devs != nil {
+			card, sample, _ = s.devs.MachineResources(m.ID)
 		}
-		list, muted, _ := s.sessionsMuted(ctx, m.ID)
+		list, muted, listErr := s.sessionsMuted(ctx, m.ID)
+		if stale, silent := s.silentNode(m, sample, now); stale {
+			unresponsive = append(unresponsive, fmt.Sprintf("%s (nothing reported for %s)", m.Name, silent.Round(time.Second)))
+		} else if placementrank.StatusTimedOut(m, card) {
+			unresponsive = append(unresponsive, m.Name+" (status timed out)")
+		} else if !m.Online && !m.Reachable {
+			offline = append(offline, m.Name)
+		} else if apierr.NodeCode(listErr) == "timeout" {
+			unresponsive = append(unresponsive, m.Name+" (session list timed out)")
+		}
 		for _, c := range list {
 			if ctx.Err() != nil {
 				return ""

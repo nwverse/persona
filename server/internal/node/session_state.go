@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -93,7 +95,7 @@ type sessionState struct {
 	ModelEffort       string `json:"model_effort,omitempty"`
 	CodexStartTier    string `json:"codex_start_tier,omitempty"`
 	ModelFromRecovery bool   `json:"model_from_recovery,omitempty"` // Model came from automatic recovery, not an explicit pick (#15622)
-	TaskExecution     bool   `json:"task_execution,omitempty"`      // the last Assistant input used strict scheduled execution
+	TaskExecution     bool   `json:"task_execution"`                // the last Assistant input used strict scheduled execution
 	RuntimeAssistant  bool   `json:"runtime_assistant,omitempty"`   // the node started or addressed it as an assistant conversation
 	Origin            string `json:"origin,omitempty"`              // manager-recorded conversation source, for model-call authorization
 	OriginKnown       bool   `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
@@ -107,7 +109,7 @@ type sessionState struct {
 	WorkspaceID    string                `json:"workspace_id,omitempty"`
 	WorkspaceHost  string                `json:"workspace_host,omitempty"`
 	WorkspaceLabel string                `json:"workspace_label,omitempty"`
-	IsMain         bool                  `json:"is_main,omitempty"`
+	IsMain         bool                  `json:"is_main"`
 	// IsLeader attests the conversation is a current direction lead (assistant.leaders) as the
 	// manager decides, symmetric with IsMain. It gates the manager's idle/turn-end compaction
 	// state on the node; a request that merely carries an idle_compaction policy cannot set it.
@@ -150,8 +152,8 @@ type sessionState struct {
 	// as a stopped Agent (#23004); cleared once it has run.
 	FreshFork bool `json:"fresh_fork,omitempty"`
 	// MainCompactWindow: the window the main conversation or a leader conversation last ran with
-	// (modelExecution.MainCompactWindow), kept like IsMain (the hub's copy keeps neither, so until the node restarts) for
-	// a start that carries no execution: a manual compaction with no process running (assistant_compact.go).
+	// (modelExecution.MainCompactWindow). The node keeps it in memory for a start that carries no execution,
+	// such as a manual compaction with no process running (assistant_compact.go).
 	MainCompactWindow int `json:"main_compact_window,omitempty"`
 	// AppMode / AppEffort: the permission mode and effort set on an assistant conversation (modes.go). AppMode
 	// also retains a terminal Codex start constraint and an agy start's permission mode for later resumes and restarts.
@@ -160,7 +162,7 @@ type sessionState struct {
 	// an explicit one outranks the manager's current default, while other agents always retain their legacy AppMode
 	// precedence.
 	// PlanThen: the mode this session, started in plan mode, goes on in once its plan is approved (planthen.go).
-	PlanThen                 string `json:"plan_then,omitempty"`
+	PlanThen                 string `json:"plan_then"`
 	PlanSelfEntered          bool   `json:"plan_self_entered,omitempty"`
 	DispatchReadonly         bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
 	EnforceReadonlyRuntime   string `json:"enforce_readonly_runtime,omitempty"`
@@ -171,7 +173,7 @@ type sessionState struct {
 	AutoDegraded             bool   `json:"auto_degraded,omitempty"`
 	AppEffort                string `json:"app_effort,omitempty"`
 	// DesktopImportPlan requires a plan-mode transcript before a pending Claude Desktop import.
-	DesktopImportPlan bool `json:"desktop_import_plan,omitempty"`
+	DesktopImportPlan bool `json:"desktop_import_plan"`
 	// DesktopPendingModel / DesktopPendingEffort: requested initial Codex App settings still awaiting the owning
 	// window's readback. They survive partial creation/restarts and must be confirmed before its first message.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
@@ -219,7 +221,7 @@ type sessionState struct {
 	// by setUltracode only, which never makes a record for a session that has none.
 	Ultracode *ultracodeRecord `json:"ultracode_process,omitempty"`
 	// PendingSwitch: a switch to another launcher waiting for the next message (launcher_switch.go), kept with the
-	// record so a node restart neither loses it nor carries it out without the message. Written by setPendingSwitch,
+	// record so a node restart neither loses it nor carries it out without the message. Written by queueSwitch,
 	// which never makes a record; cleared by the start that carries it out (which writes a new record).
 	PendingSwitch *proto.PendingSwitch    `json:"pending_switch,omitempty"`
 	PendingModel  *recordwire.QueuedModel `json:"pending_model,omitempty"`
@@ -413,6 +415,8 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	if !v.CompactProfile.Known() {
 		v.CompactProfile, v.CompactInstructions = previous.CompactProfile, previous.CompactInstructions
 	}
+	v.RetiredAtEpoch = max(v.RetiredAtEpoch, previous.RetiredAtEpoch)
+	v.MinSegmentEpoch = max(v.MinSegmentEpoch, previous.MinSegmentEpoch)
 	v.Cwd = cmp.Or(v.Cwd, previous.Cwd)
 	v.Launcher = cmp.Or(v.Launcher, previous.Launcher)
 	v.Visitor, v.VisitorProcess = v.Visitor || previous.Visitor, cmp.Or(v.VisitorProcess, previous.VisitorProcess)
@@ -434,20 +438,6 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	record.PreserveRouterState(&v.SessionProfile, &v.SystemPrompt, &v.RouterPreassignedID, &v.StartOpID, previous.SessionProfile, previous.SystemPrompt, previous.RouterPreassignedID, previous.StartOpID)
 }
 
-func (s *stateFile) mutateOrPend(id string, onMissing func(), onPresent func(*sessionState)) {
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-	s.mu.Lock()
-	v, ok := s.Sessions[id]
-	if !ok {
-		onMissing()
-		s.mu.Unlock()
-		return
-	}
-	onPresent(&v)
-	s.storeAndUnlock(id, v)
-}
-
 func (s *stateFile) boundaryConstraints(id string) *proto.BoundaryConstraints {
 	if s == nil || id == "" {
 		return nil
@@ -460,14 +450,23 @@ func (s *stateFile) boundaryConstraints(id string) *proto.BoundaryConstraints {
 	return s.pendingBoundary.Get(id)
 }
 
+// setBoundaryConstraints adds bc to what session id is held to: on its record, else pending until it has one.
 func (s *stateFile) setBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
 	if s == nil || id == "" || !bc.Active() {
 		return
 	}
-	s.mutateOrPend(id, func() { s.pendingBoundary.Record(id, bc) }, func(v *sessionState) {
-		s.pendingBoundary.Delete(id)
-		v.BoundaryConstraints = bc.Clone() // storeLocked adds the record's own
-	})
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		s.pendingBoundary.Record(id, bc)
+		s.mu.Unlock()
+		return
+	}
+	s.pendingBoundary.Delete(id)
+	v.BoundaryConstraints = bc.Clone() // storeLocked adds the record's own
+	s.storeAndUnlock(id, v)
 }
 
 func (s *stateFile) contentTaint(id string) *proto.ContentTaint {
@@ -482,17 +481,107 @@ func (s *stateFile) contentTaint(id string) *proto.ContentTaint {
 	return s.pendingTaint.Get(id)
 }
 
+// setContentTaint adds ct to session id's taint or, without one, clears it: on its record, else pending until it has one.
 func (s *stateFile) setContentTaint(id string, ct *proto.ContentTaint, clear bool) {
 	if s == nil || id == "" || (!ct.Active() && !clear) {
 		return
 	}
-	s.mutateOrPend(id, func() { s.pendingTaint.Record(id, ct, clear) }, func(v *sessionState) {
-		s.pendingTaint.Delete(id)
-		if ct.Active() {
-			v.ContentTaint, v.contentTaintCleared = proto.MergeContentTaint(v.ContentTaint, ct), false
-		} else if clear {
-			v.ContentTaint, v.contentTaintCleared = nil, true
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		s.pendingTaint.Record(id, ct, clear)
+		s.mu.Unlock()
+		return
+	}
+	s.pendingTaint.Delete(id)
+	if ct.Active() {
+		v.ContentTaint, v.contentTaintCleared = proto.MergeContentTaint(v.ContentTaint, ct), false
+	} else {
+		v.ContentTaint, v.contentTaintCleared = nil, true
+	}
+	s.storeAndUnlock(id, v)
+}
+
+// adoptPending makes s, which nothing uses yet, the newest connection's store, with what the one before still holds for
+// sessions without a record: no hub was sent it. s stays locked until it is filled: the next connection may ask at once.
+func (s *stateFile) adoptPending(newest *atomic.Pointer[stateFile]) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last := newest.Swap(s); last != nil {
+		last.mu.Lock()
+		defer last.mu.Unlock()
+		recorded := func(id string) bool { _, ok := last.Sessions[id]; return ok }
+		s.pendingTaint, s.pendingBoundary = last.pendingTaint.ForNext(recorded), last.pendingBoundary.ForNext(recorded)
+	}
+}
+
+// acceptedStart is what a runtime's accepted start says of its session; runtime is the one that enforces read-only, if any.
+type acceptedStart struct {
+	launcher, cwd, model, effort, runtime string
+	dispatch, sandbox, remote             bool
+}
+
+// admit tightens v by what an accepted start proves and fills in the launcher and directory v lacks. The accept
+// operations below run while the runtime registry is locked: no connection has the session before its record is limited.
+func (v *sessionState) admit(st acceptedStart) bool {
+	runtime, sandbox := v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox
+	record.MergeReadonlyBinding(&runtime, &sandbox, st.runtime, st.sandbox)
+	return cmp.Or(record.SetIf(&v.EnforceReadonlyRuntime, runtime, true), record.SetIf(&v.EnforceReadonlyOSSandbox, sandbox, true), record.SetIf(&v.DispatchReadonly, true, st.dispatch),
+		record.SetIf(&v.RemoteAgent, true, st.remote), record.SetIf(&v.Launcher, st.launcher, v.Launcher == ""), record.SetIf(&v.Cwd, st.cwd, v.Cwd == ""))
+}
+
+// acceptStart records a runtime's new session: the first transcript it names stays, and engine is for a record made here.
+func (s *stateFile) acceptStart(id string, st acceptedStart, transcript, engine string) {
+	if s.update(id, func(v *sessionState) bool {
+		first := v.LaunchTranscript == ""
+		if first {
+			s.indexStartAlias(id, transcript)
 		}
+		return cmp.Or(v.admit(st), record.SetIf(&v.Model, st.model, st.model != ""), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""), record.SetIf(&v.LaunchTranscript, transcript, first))
+	}) {
+		return
+	}
+	v := sessionState{StartedAt: time.Now().UTC(), Model: st.model, ModelEffort: st.effort, EngineRuntime: engine, LaunchTranscript: transcript}
+	v.admit(st)
+	s.put(id, v)
+}
+
+// acceptRemote marks a branch of a remote agent's session, which is one too.
+func (s *stateFile) acceptRemote(id string) {
+	s.update(id, func(v *sessionState) bool { return record.SetIf(&v.RemoteAgent, true, true) })
+}
+
+// acceptAgyStart records a new Antigravity session. A managed launcher replaces the record's unless a runtime is bound.
+func (s *stateFile) acceptAgyStart(id string, st acceptedStart, mode string, asked, degraded bool, src modelhttp.Source, managed bool) {
+	if s.update(id, func(v *sessionState) bool {
+		changed := v.admit(st)
+		return cmp.Or(changed, record.SetIf(&v.AppMode, mode, mode != ""), record.SetIf(&v.AutoDegraded, degraded, asked),
+			record.SetIf(&v.Launcher, st.launcher, managed && v.EnforceReadonlyRuntime == ""), record.SetIf(&v.ModelSource, src, src.Role != ""))
+	}) {
+		return
+	}
+	v := sessionState{ModelSource: src, Model: st.model, ModelEffort: st.effort, AppMode: mode, AutoDegraded: degraded, StartedAt: time.Now().UTC()}
+	v.admit(st)
+	s.put(id, v)
+}
+
+// acceptAgyResume records what a resumed Antigravity session proved; one that proved nothing gets no record.
+func (s *stateFile) acceptAgyResume(id string, st acceptedStart, src modelhttp.Source) {
+	now := time.Now().UTC()
+	s.updateOrCreate(id, sessionState{ModelSource: src, Launcher: st.launcher, Cwd: st.cwd, StartedAt: now}, func(v *sessionState) bool {
+		return cmp.Or(v.admit(st), record.SetIf(&v.ModelSource, src, src.Role != ""), record.SetIf(&v.StartedAt, now, v.StartedAt.IsZero()))
+	})
+}
+
+// acceptReadonlyAssistant records a read-only assistant's start. An origin the record knows stays.
+func (s *stateFile) acceptReadonlyAssistant(id string, st acceptedStart, main bool, origin string, originKnown bool) {
+	now := time.Now().UTC()
+	s.updateOrCreate(id, sessionState{Origin: origin}, func(v *sessionState) bool {
+		learned := originKnown && !v.OriginKnown
+		return cmp.Or(v.admit(st), record.SetIf(&v.RuntimeAssistant, true, true), record.SetIf(&v.IsMain, main, true), record.SetIf(&v.Origin, origin, learned),
+			record.SetIf(&v.OriginKnown, true, learned), record.SetIf(&v.StartedAt, now, v.StartedAt.IsZero()))
 	})
 }
 
@@ -581,35 +670,56 @@ func (s *stateFile) setUltracode(id string, rec ultracodeRecord) bool {
 	return true
 }
 
-// setPendingSwitch changes the pending launcher switch of a session Persona started (nil: none) and nothing else of its
-// record, under the lock, as setUltracode does; false when the session has no record (not Persona's, or not loaded
-// yet): nothing is written for it.
-func (s *stateFile) setPendingSwitch(id string, ps *proto.PendingSwitch) bool {
+// queueSwitch records a launcher switch pick (nil cancels it) in the same write; the mutex rule is record.QueueLauncherSwitch.
+func (s *stateFile) queueSwitch(id string, ps *proto.PendingSwitch) bool {
 	return s.update(id, func(v *sessionState) bool {
-		if v.PendingSwitch == nil && ps == nil {
-			return false
-		}
-		if ps != nil {
-			c := *ps
-			ps = &c
-			v.PendingModel = nil
-		}
-		v.PendingSwitch = ps
+		sw, model, changed := record.QueueLauncherSwitch(v.PendingSwitch, v.PendingModel, ps)
+		v.PendingSwitch, v.PendingModel = sw, model
+		return changed
+	})
+}
+
+// queueModel records a model queue pick (nil cancels it) in the same write; the mutex rule is record.QueueModel.
+func (s *stateFile) queueModel(id string, model *recordwire.QueuedModel) bool {
+	return s.update(id, func(v *sessionState) bool {
+		sw, queued, changed := record.QueueModel(v.PendingSwitch, v.PendingModel, model)
+		v.PendingSwitch, v.PendingModel = sw, queued
+		return changed
+	})
+}
+
+// confirmModelEffort writes a terminal-confirmed effort, syncing AppEffort only when it was set.
+func (s *stateFile) confirmModelEffort(id, effort string) {
+	s.update(id, func(st *sessionState) bool {
+		modelEffort, appEffort, changed := record.ConfirmModelEffort(st.ModelEffort, st.AppEffort, effort)
+		st.ModelEffort, st.AppEffort = modelEffort, appEffort
+		return changed
+	})
+}
+
+// retargetStoppedLauncher always persists the stopped-session launcher/model retarget, clearing its fingerprint and pending switch.
+func (s *stateFile) retargetStoppedLauncher(id, launcher, model string) {
+	s.update(id, func(v *sessionState) bool {
+		v.Launcher, v.Model, v.ModelFingerprint, v.PendingSwitch = launcher, model, "", nil
 		return true
 	})
 }
 
-// setQueuedModel writes the queue and clears a launcher pick in the same record update.
-func (s *stateFile) setQueuedModel(id string, model *recordwire.QueuedModel) bool {
+// claimTerminalModel stores the running terminal's confirmed model and clears its fingerprint.
+func (s *stateFile) claimTerminalModel(id, model string) bool {
 	return s.update(id, func(v *sessionState) bool {
-		if v.PendingModel == model {
-			return false
-		}
-		v.PendingModel = model
-		if model != nil && model.Error == "" {
-			v.PendingSwitch = nil
-		}
-		return true
+		nextModel, fingerprint, changed := record.ClaimTerminalModel(v.Model, v.ModelFingerprint, model)
+		v.Model, v.ModelFingerprint = nextModel, fingerprint
+		return changed
+	})
+}
+
+// recordCursorModelEffort applies a Cursor runtime model/effort readback: model-only clears effort, effort-only keeps model.
+func (s *stateFile) recordCursorModelEffort(id, model, effort string) bool {
+	return s.update(id, func(st *sessionState) bool {
+		nextModel, nextEffort, changed := runtimeextras.CursorModelEffortPatch(st.Model, st.ModelEffort, model, effort)
+		st.Model, st.ModelEffort = nextModel, nextEffort
+		return changed
 	})
 }
 
@@ -1372,8 +1482,6 @@ func (v *sessionState) mergeExisting(old sessionState) {
 	v.ExternalResume = old.ExternalResume
 	v.LaunchTranscript = cmp.Or(old.LaunchTranscript, v.LaunchTranscript)
 	v.SegmentRetired = old.SegmentRetired
-	v.RetiredAtEpoch = max(v.RetiredAtEpoch, old.RetiredAtEpoch)
-	v.MinSegmentEpoch = max(v.MinSegmentEpoch, old.MinSegmentEpoch)
 	v.SegmentOperation = cmp.Or(old.SegmentOperation, v.SegmentOperation)
 	if len(old.SegmentInputs) > 0 {
 		v.SegmentInputs = old.SegmentInputs
