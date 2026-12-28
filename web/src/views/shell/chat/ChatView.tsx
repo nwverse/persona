@@ -2404,20 +2404,21 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (!saved.readers && !saved.pages.size && earlierRead.current === saved) earlierRead.current = null;
     }
   }, []);
+  const loadShown = useCallback(async (stopped: () => boolean, options: Parameters<typeof tr.loadEarlier>[0]) => {
+    await loadWithScrollAnchor(() => trNow.current.loadEarlier(options));
+    // A large page can finish its request before the React transition has put its rows on screen.
+    const read = earlierRead.current;
+    const until = performance.now() + GIVE_UP_MS;
+    while (read?.pages.size && read === earlierRead.current && !stopped() && performance.now() < until) await nextFrame();
+  }, [loadWithScrollAnchor]);
   const pageToReadingLine = useCallback((line: string, stopped: () => boolean) => loadEarlierForSearch({
     get: () => trNow.current,
-    load: async () => {
-      await loadWithScrollAnchor(() => trNow.current.loadEarlier({ afterNewest: true }));
-      // A large page can finish its request before the React transition has put its rows on screen.
-      const read = earlierRead.current;
-      const until = performance.now() + GIVE_UP_MS;
-      while (read?.pages.size && read === earlierRead.current && !stopped() && performance.now() < until) await nextFrame();
-    },
+    load: () => loadShown(stopped, { afterNewest: true }),
     frame: nextFrame,
     stopped: () => stopped() || Boolean(chatLineRow(scroller.current, line)),
     onPage: () => {},
     joinEarlier: true,
-  }), [loadWithScrollAnchor]);
+  }), [loadShown]);
   const first = useRef(true);
   useEffect(() => {
     if (assistant && !embedded) dropChatPlace();
@@ -5029,11 +5030,18 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setSearch((x) => ({ ...x, open: false }));
     setPicked(true);
     const current = beginNavigation();
-    void import("../../chat/land-message").then(
-      ({ landSearchHit }) => landSearchHit(hit.itemId, fold, messageView, current),
-      () => { if (current()) toast(t("chat-chatview.search_not_found")); },
-    );
-  }, [beginNavigation, messageView]);
+    void import("../../chat/land-message").then(({ landChatHit }) => landChatHit(hit, fold, messageView, current, () => {
+      follow(false);
+      return loadShown(() => !current(), { waitForRetry: true });
+    }, closeWindow)).catch(() => { if (current()) toast(t("chat-chatview.search_not_found")); });
+  }, [beginNavigation, messageView, follow, loadShown, closeWindow]);
+  // Cmd/Ctrl+F opens Search in chat while this chat is the page's own (chat/search-shortcut.ts)
+  useEffect(() => {
+    if (embedded || search.open) return;
+    const ctl = new AbortController();
+    void import("../../chat/search-shortcut").then((m) => m.listenForSearch(() => scroller.current, openSearch, ctl.signal), () => {});
+    return () => ctl.abort();
+  }, [embedded, search.open, openSearch]);
   const backToOrigin = useCallback(() => {
     const o = origin.current;
     origin.current = null;
@@ -6932,6 +6940,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onQuery={(query) => setSearch((x) => ({ ...x, query }))}
         items={earlier.liveItems}
         foldSession={searchFoldSession}
+        whole={!assistant && (earlier.liveHasMore || hasLater)} // its computer searches the rest; it has no Assistant conversations
+        manager={session?.manager}
         rounds={rounds}
         hasMore={earlier.liveHasMore}
         onLoadEarlier={loadForSearch}

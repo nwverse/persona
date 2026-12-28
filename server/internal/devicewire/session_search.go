@@ -29,15 +29,19 @@ var SessionsSearchMethod = buswire.Method[SessionsSearchParams, SessionsSearchRe
 // activity is no older than that time (a zero Since, left out, narrows nothing). IncludeTools additionally indexes tool names and redacted tool input/output
 // (never raw, see proto.RedactArgs); without it only the user's and the assistant's words are searched
 // (searchtext.IndexText). Limit bounds how many sessions are returned (default 20, maximum 50) and BudgetMS bounds
-// how long the node spends scanning before it answers partial (default 2500, maximum 5000).
+// how long the node spends scanning before it answers partial (default 2500, maximum 5000). SessionID scopes the
+// search to that one session (search in chat over the whole session, not only the turns a client has loaded): no
+// other session is read and the reply holds up to 100 of its hits instead of 3. A node from before the field
+// ignores it and searches every session, so the caller keeps only the session it asked for.
 type SessionsSearchParams struct {
-	Query        string    `json:"query"`
-	Project      string    `json:"project,omitempty"`
-	Harness      string    `json:"harness,omitempty"`
-	Since        time.Time `json:"since,omitzero"`
-	IncludeTools bool      `json:"include_tools,omitempty"`
-	Limit        int       `json:"limit,omitempty"`
-	BudgetMS     int       `json:"budget_ms,omitempty"`
+	Query        string            `json:"query"`
+	SessionID    wireids.SessionID `json:"session_id,omitempty"`
+	Project      string            `json:"project,omitempty"`
+	Harness      string            `json:"harness,omitempty"`
+	Since        time.Time         `json:"since,omitzero"`
+	IncludeTools bool              `json:"include_tools,omitempty"`
+	Limit        int               `json:"limit,omitempty"`
+	BudgetMS     int               `json:"budget_ms,omitempty"`
 }
 
 // SessionsSearchReply is what the node found, bounded to 3 hits per session and 64 KiB in all (sessions_search.go
@@ -48,8 +52,14 @@ type SessionsSearchParams struct {
 // program ("codex_app" for Codex App chats the budget did not reach; other program names for sessions this node
 // reads only through another program's own API, not covered by this PR), sessions this search could not search at
 // all.
+//
+// Scoped is true when the node honored SessionsSearchParams.SessionID; a node from before that field never sets
+// it, which is how the caller tells an answer about one session from a cross-session one. A scoped search of a
+// session this node does not search (an assistant conversation, one it reads through another program) counts it
+// under Uncovered "session".
 type SessionsSearchReply struct {
 	Backend        string          `json:"backend"`
+	Scoped         bool            `json:"scoped,omitempty"`
 	Partial        bool            `json:"partial,omitempty"`
 	More           bool            `json:"more,omitempty"`
 	SearchedBackTo time.Time       `json:"searched_back_to,omitzero"`

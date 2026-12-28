@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionsearch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // searchClaudeCandidates lists every Claude transcript this node would ever consider its own Agent work
@@ -146,8 +145,8 @@ func (n *Node) searchCandidates(ctx context.Context) []sessionexec.SearchCandida
 // and hit reading to the sessionexec scan engine. The prefilter is built once
 // per scan, exactly as the old scan built it once for every candidate.
 type sessionSearchSource struct {
-	n  *Node
-	pf *sessionsearch.Prefilter
+	n    *Node
+	hits sessionexec.HitReader
 }
 
 func (s sessionSearchSource) Candidates(ctx context.Context) []sessionexec.SearchCandidate {
@@ -159,7 +158,7 @@ func (s sessionSearchSource) CodexAppFile(ctx context.Context, id string) (strin
 }
 
 func (s sessionSearchSource) Hits(ctx context.Context, c sessionexec.SearchCandidate, words []string, includeTools bool) (devicewire.SearchSession, int, bool, bool) {
-	return s.n.searchCandidateHits(ctx, c, words, s.pf, includeTools)
+	return s.hits.Search(ctx, c, words, includeTools)
 }
 
 // sessionsSearchScan is sessions.search's only backend today ("scan", docs/plans/plan-session-search.md section
@@ -167,62 +166,10 @@ func (s sessionSearchSource) Hits(ctx context.Context, c sessionexec.SearchCandi
 // the already-folded query (searchtext.Words). The bounded loop, filters and truncation live in sessionexec.Scan;
 // this node supplies discovery and transcript reads.
 func (n *Node) sessionsSearchScan(ctx context.Context, words []string, p devicewire.SessionsSearchParams, limit int) devicewire.SessionsSearchReply {
-	return sessionexec.Scan(ctx, sessionSearchSource{n: n, pf: sessionsearch.NewPrefilter(words)}, words, p, limit)
-}
-
-// searchCandidateHits searches one candidate's newest file, and (for a continued Codex thread) its older
-// segments, for words; ok is false when it has no hit to show at all. hitBytes is the total snippet length added
-// (the caller's own size cap, sessions_search.go), and partial is true when ctx ended before every older segment
-// of a continued Codex thread was searched.
-func (n *Node) searchCandidateHits(ctx context.Context, c sessionexec.SearchCandidate, words []string, pf *sessionsearch.Prefilter, includeTools bool) (sess devicewire.SearchSession, hitBytes int, partial bool, ok bool) {
-	sess = devicewire.SearchSession{SessionID: wireids.SessionID(c.ID), Harness: c.Harness, Cwd: c.Cwd, Title: c.Title, UpdatedAt: c.Mtime}
-	moreHits := 0
-	if c.Path != "" {
-		if sessionsearch.FileMayMatch(ctx, c.Path, pf) {
-			f, items, err := n.searchTranscript(c.ID, c.Path)
-			if err == nil {
-				hits, more, n := sessionexec.SearchItemsForHits(f, items, words, includeTools, sessionexec.SearchMaxHitsPerSession-len(sess.Hits))
-				sess.Hits = append(sess.Hits, hits...)
-				moreHits += more
-				hitBytes += n
-			}
-		} else if ctx.Err() != nil {
-			return devicewire.SearchSession{}, 0, true, false
-		}
-	}
-	for _, old := range c.OlderCodexSegments {
-		if err := ctx.Err(); err != nil {
-			partial = true
-			break
-		}
-		if len(sess.Hits) >= sessionexec.SearchMaxHitsPerSession {
-			break
-		}
-		if !sessionsearch.FileMayMatch(ctx, old, pf) {
-			if ctx.Err() != nil {
-				partial = true
-				break
-			}
-			continue
-		}
-		of := transcript.NewFile(old)
-		items, err := of.Refresh() // a file of its own, read once: every line it has
-		if err != nil {
-			continue
-		}
-		hits, more, n := sessionexec.SearchItemsForHits(of, items, words, includeTools, sessionexec.SearchMaxHitsPerSession-len(sess.Hits))
-		for i := range hits {
-			hits[i].ItemID, hits[i].Seq, hits[i].Segment = "", 0, "older"
-		}
-		sess.Hits = append(sess.Hits, hits...)
-		moreHits += more
-		hitBytes += n
-	}
-	sess.MoreHits = moreHits
-	if len(sess.Hits) == 0 {
-		return devicewire.SearchSession{}, 0, partial, false
-	}
-	return sess, hitBytes, partial, true
+	pf := sessionsearch.NewPrefilter(words)
+	mayMatch := func(ctx context.Context, path string) bool { return sessionsearch.FileMayMatch(ctx, path, pf) }
+	hits := sessionexec.NewHitReader(mayMatch, n.searchTranscript, p.SessionID != "")
+	return sessionexec.Scan(ctx, sessionSearchSource{n: n, hits: hits}, words, p, limit)
 }
 
 // searchTranscript opens path afresh for one search, never through the node's shared transcript.File

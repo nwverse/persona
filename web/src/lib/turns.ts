@@ -193,7 +193,7 @@ export function isBackgroundFoldItem(it: Item): boolean {
 }
 
 /** Fold bounds are seq + numeric block, not seq alone: a final answer can share the fold's last line. */
-export function insideFold(i: Item, f: Item) {
+export function insideFold(i: Pick<Item, "id" | "seq">, f: Item) {
   if (!f.fold || blockOrder(i, f) < 0 || i.seq > f.fold.through_seq) return false;
   return i.seq < f.fold.through_seq || !f.fold.through_id || blockPart(i.id) <= blockPart(f.fold.through_id);
 }

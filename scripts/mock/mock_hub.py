@@ -21767,6 +21767,21 @@ def mock_chat_search():
     ITEMS[ASK5] = folded
     FULL[narration["id"]] = narration
     ASSISTANT.append(assistant_sess(ASK5, "折叠回复示例", 1, "FinalAnswer 最终回答。"))
+    # An Agent session for the search over the whole session (#41062): its marker words sit in turns the first page
+    # leaves out, one in a message and one in a tool output that its page brings folded.
+    agent = [it("user", "text", 900, text="HarborNote: which pier does the early ferry leave from?"),
+             it("assistant", "text", 899, text="Pier 4, at 07:10.")]
+    agent += [it("user", "text", 890, text="Check the timetable file too.")]
+    agent += tool("Read", {"file_path": "/home/me/notes/ferry.md"}, "LanternKey: the winter timetable starts in November.", 889)
+    agent += tool("Bash", {"command": "ls ~/notes", "description": "List notes"}, "ferry.md", 888)
+    agent += [it("assistant", "text", 887, text="The file agrees with the timetable.")]
+    for n in range(3, 24):
+        agent += [it("user", "text", 880 - n * 10, text=f"Question {n}: is stop {n} still open?"),
+                  it("assistant", "text", 879 - n * 10, text="\n\n".join([f"Stop {n} is open."] + [f"Detail {k} of stop {n}." for k in range(1, 5)]))]
+    for seq, row in enumerate(agent, 1):
+        row["seq"] = seq
+    ITEMS[BLOG] = agent
+    next(s for s in SESSIONS if s["session_id"] == BLOG).update(title="Ferry timetable", last_text="Stop 23 is open.", total_items=len(agent))
     PAGING["on"] = True
 
 
@@ -28102,6 +28117,28 @@ class H(BaseHTTPRequestHandler):
                 step = max(1, int(os.environ["MOCK_PERF_METRIC_STEP"]))
             return self.send_json({"metrics": machine_metrics(p.split("/")[4], secs, step), "range": r, "step": step})
         if p == "/api/v1/sessions": return self.send_json(*paged_sessions(q))
+        if p == "/api/v1/sessions/content-search" and q.get("session_id", [""])[0]:
+            # Search in chat over the whole session (#41062): every word in one item's text, newest first, as the node's
+            # scoped sessions.search answers; the other forms of the route are not mocked.
+            sid, mid = q["session_id"][0], q.get("machine_id", [""])[0]
+            words = q.get("query", [""])[0].lower().split()
+            hits = []
+            kinds = ("text", "tool_result") if q.get("include_tools") == ["1"] else ("text",)
+            for x in reversed(find_items(sid)):
+                text = x.get("text") or ""
+                low = text.lower()
+                if not words or x.get("kind") not in kinds or not all(w in low for w in words):
+                    continue
+                at = low.find(words[0])
+                start = max(0, at - 40)
+                snippet = ("…" if start else "") + text[start:at + len(words[0]) + 80].replace("\n", " ")
+                lead = at - start + (1 if start else 0)
+                hits.append({"item_id": x["id"], "seq": x["seq"], "role": "tool" if x["kind"] == "tool_result" else x.get("role", "assistant"), "snippet": snippet,
+                             "ranges": [[lead, lead + len(words[0])]]})
+            results = [{"session_id": sid, "machine_id": mid, "harness": "claude", "hits": hits[:100],
+                        "more_hits": max(0, len(hits) - 100)}] if hits else []
+            return self.send_json({"results": results, "computers": [{"machine_id": mid, "status": "searched", "backend": "scan"}],
+                                   "scoped": True})
         if tasks_area(self, "GET", p, None): return
         if p == "/api/v1/todos": return self.send_json({"todos": sorted_todos()})
         if p.startswith("/api/v1/todos/") and p.endswith("/decisions") and p.count("/") == 5:

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item } from "../../lib/types";
-import { landComment, landSearchHit } from "./land-message";
+import { landChatHit, landComment, landSearchHit } from "./land-message";
 import type { Transcript } from "./useTranscript";
 
 const mocks = vi.hoisted(() => ({ fullItem: vi.fn(), loadFold: vi.fn(), toast: vi.fn() }));
@@ -92,6 +92,29 @@ describe("comment jumps through transcript history", () => {
     await landComment(h.options, undefined, anchor.exact, h.land, h.light, h.flash);
     expect(h.land).not.toHaveBeenCalled();
     expect(h.light).not.toHaveBeenCalled();
+  });
+
+  it("leaves a separate reading window for a hit newer than its end", async () => {
+    const h = harness([reply("window#0", 10, "An old window")]);
+    const target = reply("newer#0", 60, "Newer than the window");
+    const load = vi.fn(async () => {});
+    const closeWindow = vi.fn(() => { h.transcript.items = [target]; return true; });
+    const land = vi.fn();
+    h.row.dataset.items = target.id;
+    h.scroller.append(h.row);
+    await landChatHit({ itemId: target.id, seq: target.seq, category: "text", snippet: "", ranges: [] }, undefined, { ...h.options.view, land }, () => true, load, closeWindow);
+    expect(closeWindow).toHaveBeenCalledOnce();
+    expect(load).not.toHaveBeenCalled(); // the live history holds it already
+    expect(land).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the reading window alone once the reader has gone elsewhere", async () => {
+    const h = harness([]);
+    const closeWindow = vi.fn(() => true);
+    const load = vi.fn(async () => {});
+    await landChatHit({ itemId: "old#0", seq: 3, category: "text", snippet: "", ranges: [] }, undefined, h.options.view, () => false, load, closeWindow);
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
   });
 
   it("routes detached search hits to openDetached instead of falling back to a nearby timeline row (R17)", async () => {

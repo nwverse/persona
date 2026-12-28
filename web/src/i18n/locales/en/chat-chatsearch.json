@@ -7,6 +7,8 @@
   "no_hits": "No matches",
   "scope": "Searches messages, quoted context, thinking, tool names, tool input and output, and system events.",
   "footnote": "Only what's loaded is searched, folded steps included. Truncated full text isn't included.",
+  "footnote_whole": "Messages and tool output were searched in the whole chat, including turns that aren't loaded here. Quotes, thinking, system events and cut text are searched only as loaded.",
+  "searching_whole": "Searching the rest of the chat…",
   "category_text": "Messages",
   "category_quoted": "Quoted",
   "category_thinking": "Thinking",

@@ -10,6 +10,8 @@ export type SearchCategory = "text" | "quoted" | "thinking" | "tool_name" | "too
 /** One match: the item, what of it matched, the text around the first match. */
 export interface ChatSearchHit {
   itemId: string;
+  /** Where the item is in the session, when the hub found it in a turn that may not be loaded (chat-search-remote.ts). */
+  seq?: number;
   category: SearchCategory;
   snippet: string;
   /** [start, end) offsets of every match in the snippet (UTF-16, as the DOM counts). */

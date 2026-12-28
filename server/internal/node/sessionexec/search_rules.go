@@ -35,8 +35,11 @@ const (
 	searchDefaultBudget     = 2500 * time.Millisecond
 	SearchMaxBudget         = 5000 * time.Millisecond
 	SearchMaxHitsPerSession = 3
-	searchResultCap         = 64 << 10 // 64 KiB of snippet text, across every session
-	searchMaxQueryRunes     = 200
+	// searchMaxHitsScoped is the hit cap of a search scoped to one session
+	// (SessionsSearchParams.SessionID): the list search in chat shows.
+	searchMaxHitsScoped = 100
+	searchResultCap     = 64 << 10 // 64 KiB of snippet text, across every session
+	searchMaxQueryRunes = 200
 )
 
 // CodeSearchSuperseded is sessions.search's refusal when a newer search on the
@@ -196,16 +199,24 @@ type SearchSource interface {
 // applies the filter, the per-session hit cap (inside Hits), the result byte
 // cap and the session limit exactly as the node scan did.
 func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.SessionsSearchParams, limit int) devicewire.SessionsSearchReply {
-	reply := devicewire.SessionsSearchReply{Backend: "scan"}
+	reply := devicewire.SessionsSearchReply{Backend: "scan", Scoped: p.SessionID != ""}
 	if src == nil || limit <= 0 {
 		return reply
 	}
 	candidates := src.Candidates(ctx)
+	if reply.Scoped {
+		candidates = slices.DeleteFunc(candidates, func(c SearchCandidate) bool { return c.ID != string(p.SessionID) })
+		if len(candidates) == 0 {
+			// The session asked for is not one this node searches: say so, never "no hits".
+			reply.Uncovered = addUncovered(reply.Uncovered, "session")
+		}
+	}
 	sortCandidatesNewestFirst(candidates)
 	if ctx.Err() != nil {
 		reply.Partial = true // discovery ran out of budget before any candidate was searched
 	}
 	usedBytes := 0
+	read := false
 	for i := range candidates {
 		c := candidates[i]
 		if err := ctx.Err(); err != nil {
@@ -226,11 +237,15 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 			}
 			c.Path = path
 		}
+		read = true
 		sess, hitBytes, sessionPartial, ok := src.Hits(ctx, c, words, p.IncludeTools)
 		reply.Partial = reply.Partial || sessionPartial
 		reply.SearchedBackTo = c.Mtime
 		if !ok {
 			continue
+		}
+		if reply.Scoped {
+			hitBytes = trimHits(&sess, hitBytes, searchResultCap-usedBytes)
 		}
 		if usedBytes+hitBytes > searchResultCap {
 			reply.More = true
@@ -249,7 +264,23 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 			break
 		}
 	}
+	if reply.Scoped && !read && !reply.Partial && len(reply.Uncovered) == 0 {
+		// Listed, but left to a rollout pass that did not list it either: nothing was read.
+		reply.Uncovered = addUncovered(reply.Uncovered, "session")
+	}
 	return reply
+}
+
+// trimHits drops sess's last hits, counting them in MoreHits, until the snippets fit room; it returns what they
+// take. A search of one session has no other session to answer with, so its answer is cut, not dropped whole.
+func trimHits(sess *devicewire.SearchSession, hitBytes, room int) int {
+	for hitBytes > room && len(sess.Hits) > 0 {
+		last := len(sess.Hits) - 1
+		hitBytes -= len(sess.Hits[last].Snippet)
+		sess.Hits = sess.Hits[:last]
+		sess.MoreHits++
+	}
+	return hitBytes
 }
 
 // SupersededError is the wire error a replaced search returns.

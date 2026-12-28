@@ -1,6 +1,7 @@
 // Search hits, deep links and forwarded originals share the final seek after any paging or fold expansion.
 import { t } from "../../i18n";
-import { fetchFoldsForSearch, untilStill } from "../../lib/chat-search-history";
+import type { ChatSearchHit } from "../../lib/chat-search";
+import { fetchFoldsForSearch, loadEarlierForSearch, untilStill } from "../../lib/chat-search-history";
 import { ApiError, fullItem, READ_TIMEOUT_MS } from "../../lib/api";
 import { rangeInMessage, textOf, turnCommentReply } from "../../lib/comment-marks";
 import type { TextAnchor } from "../../lib/comments";
@@ -15,6 +16,7 @@ import type { Transcript } from "./useTranscript";
 import { loadFold } from "./useFoldSearch";
 
 const LANDING_WAIT_MS = 5000;
+const PAGE_BACK_MS = 120_000;
 const FIND_ROW_MS = 400;
 const SETTLE_ROW_MS = 2000;
 const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -100,6 +102,31 @@ export async function landSearchHit(item: string, fold: Item | undefined, view: 
     }
   }
   await seekItem(view, item, current, false, undefined, fold);
+}
+
+/** Goes to a hit of Search in chat. One the hub found in a turn that is not loaded (lib/chat-search-remote.ts) is paged
+ *  back to first, through `load`, which holds the view still as each page lands. A separate reading window (a jump to an
+ *  old question) has an end of its own: `closeWindow` goes back to the live history, which reaches every hit. */
+export async function landChatHit(hit: ChatSearchHit, fold: Item | undefined, view: MessageView, current: () => boolean, load: () => Promise<void>, closeWindow: () => boolean) {
+  const { itemId: id, seq } = hit;
+  const items = () => view.transcript().items;
+  const loaded = () => items().some((i) => i.id === id);
+  if (seq !== undefined && !fold && !loaded()) {
+    if (!current()) return; // the reader went elsewhere while this module loaded
+    if (closeWindow()) {
+      await nextFrame();
+      await nextFrame();
+    }
+    const deadline = Date.now() + PAGE_BACK_MS;
+    await loadEarlierForSearch({
+      get: view.transcript, load, frame: nextFrame,
+      stopped: () => !current() || Date.now() >= deadline || loaded() || (items()[0]?.seq ?? 0) <= seq,
+      onPage: () => {}, pages: Number.MAX_SAFE_INTEGER, joinEarlier: true,
+    });
+    // Older pages come with their work folded: the hit may be inside a step that is not on screen yet.
+    if (!loaded()) fold = items().find((f) => insideFold({ id, seq }, f));
+  }
+  await landSearchHit(id, fold, view, current);
 }
 
 interface Landing {
