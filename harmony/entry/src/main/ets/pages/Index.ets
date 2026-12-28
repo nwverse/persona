@@ -133,7 +133,7 @@ import type { CrossPaneDropPayload } from '../core/DragDropPayload';
 import { canPublishMainSelection, OverflowToastTracker } from '../core/DetachedWindowSync';
 import { ShellOverlayHost } from '../components/ShellOverlayHost';
 import { ShellHoverDeck } from '../components/ShellHoverDeck';
-import { compactHeaderUsesCanvas, computePhoneBottomBarRoomVp, hasAnyShellOverlayOpen, hasCompetingShellModalOverlay, isCompactPairingSheet, isPhoneHeaderVisible, isPhoneLargeTitle, isPhonePeerMode, isRailMode, resolveCompactPeerIndex, resolvePeerIndex, resolveSheetTitleKey, shouldShowNarrowSidebarFullscreen, topScrimUsesCanvas, usesCustomSheetHeader, type ShellOverlayFlags } from '../core/ShellRouteState';
+import { compactHeaderUsesCanvas, computePhoneBottomBarRoomVp, hasAnyShellOverlayOpen, hasCompetingShellModalOverlay, isCompactPairingSheet, isPhoneHeaderVisible, isPhoneLargeTitle, isPhonePeerMode, isRailMode, planWidePairingReconciliation, resolveCompactPeerIndex, resolvePeerIndex, resolveSheetTitleKey, shouldShowNarrowSidebarFullscreen, topScrimUsesCanvas, usesCustomSheetHeader, type ShellOverlayFlags } from '../core/ShellRouteState';
 import { filterSidebarConversationRows } from '../core/SidebarNavigation';
 import { isSidebarDerivedNavEnabled, parseSidebarDerivedNavEnabled, setSidebarDerivedNavEnabled, SIDEBAR_DERIVED_NAV_STORAGE_KEY, subscribeSidebarDerivedNav } from '../core/LabsSettings';
 import { QuickCommandEntry } from '../core/QuickCommandPalette';
@@ -1375,7 +1375,7 @@ struct Index {
       this.pairCode = '';
       this.model.error = '';
       this.pairManually = connectionStart === 'manual';
-      this.pairByPassword = connectionStart === 'password';
+      this.pairByPassword = !this.wide() && connectionStart === 'password';
       this.passwordAuthorizing = false;
       phonePasswordLogin.cancel();
     }
@@ -1443,6 +1443,7 @@ struct Index {
   @Monitor('environment.foldStatus', 'environment.foldDisplayMode', 'environment.windowWidthPx', 'environment.windowHeightPx')
   foldEnvironmentChanged(): void {
     this.workstation.updateBreakpoint();
+    this.reconcileWidePairingState();
   }
   private bindDeviceOwner(model: ClientModel): void {
     try {
@@ -1554,7 +1555,7 @@ struct Index {
     }
   }
   @Monitor('model.publicPlacementRead', 'model.legacySidebarDerivedNavServer', 'workstation.breakpoint')
-  sidebarLayoutVariantChanged(): void { this.syncDerivedSidebarState(); }
+  sidebarLayoutVariantChanged(): void { this.syncDerivedSidebarState(); this.reconcileWidePairingState(); }
   @Monitor('model.conversations', 'model.mainId', 'model.mainMachineId', 'model.sidebarConfig', 'model.conversationOrder', 'model.connected', 'routes.spacesShown', 'workstation.breakpoint', 'workstation.collapsed', 'sidebarTaskHistory.revision',
     'sidebarDirectionTree.directionTree', 'sidebarDirectionTree.directionTreeConversationHomes', 'model.assistantSettingsRevision', 'conversationGroupActions.groups', 'conversationGroupActions.busy', 'conversationGroupActions.editor', 'derivedSidebar', 'derivedFilter') conversationsChanged(): void { this.syncConversationRows(); }
   @Monitor('model.appearance') appearanceChanged(): void {
@@ -1712,6 +1713,21 @@ struct Index {
     this.pairSsh.clear(); this.editingPairSsh = false;
     this.pairAccessID = ''; this.pairAccessSecret = ''; this.pairAccessExpanded = false;
   }
+  private reconcileWidePairingState(): boolean {
+    const plan = planWidePairingReconciliation({
+      isWideConnect: this.showSheet && this.sheetKind === 'connect' && this.wide(),
+      pairByPassword: this.pairByPassword, passwordAuthorizing: this.passwordAuthorizing, editingPairSsh: this.editingPairSsh,
+      pairAccessID: this.pairAccessID, pairAccessSecret: this.pairAccessSecret, pairAccessExpanded: this.pairAccessExpanded,
+      pairSshConfigured: this.pairSsh.configured, verifyingTrust: this.verifyingTrust, confirmingScan: this.confirmingScan
+    });
+    if (!plan.reconcile) return false;
+    if (plan.bumpPairingRevision) this.pairingRevision++;
+    if (plan.cancelPasswordLogin) phonePasswordLogin.cancel();
+    this.pairByPassword = false; this.passwordAuthorizing = false;
+    if (plan.clearTransport) this.clearPairTransport();
+    else { this.editingPairSsh = false; this.pairAccessExpanded = false; }
+    return true;
+  }
 
   onPageShow(): void { this.dockHidden = false; this.resetDockViewport(); }
   onPageHide(): void {
@@ -1725,10 +1741,11 @@ struct Index {
   }
 
   private reportPairFailure(error: Error): void {
-    const resolved = classifyIndexPairFailure(error);
+    const hasAccess = this.compactPairing() && (!!this.pairAccessID.trim() || !!this.pairAccessSecret.trim());
+    const resolved = classifyIndexPairFailure(error, hasAccess);
     this.model.diagnosticCode = resolved.diagnosticCode;
     hilog.error(0x0000, 'PersonaPair', '%{public}s', this.model.diagnosticCode);
-    if (resolved.expandAccess) this.pairAccessExpanded = true;
+    if (resolved.expandAccess && this.compactPairing()) this.pairAccessExpanded = true;
     this.model.error = resolved.errorKey;
   }
 
@@ -1738,14 +1755,15 @@ struct Index {
     const sameSheet = (): boolean => this.model === model && this.showSheet && this.sheetKind === 'connect' && revision === this.pairingRevision;
     const sameScope = (): boolean => sameSheet() && model.scope() === scope;
     const sameAttempt = (): boolean => sameSheet() && model.owns(generation, scope);
+    const wideMode = !this.compactPairing();
     return {
       uiContext: this.windowUI(),
       model,
-      pairSsh: this.pairSsh,
+      pairSsh: wideMode ? undefined : this.pairSsh,
       address: this.address,
       pairCode: this.pairCode,
-      accessID: this.pairAccessID,
-      accessSecret: this.pairAccessSecret,
+      accessID: wideMode ? '' : this.pairAccessID,
+      accessSecret: wideMode ? '' : this.pairAccessSecret,
       getScanning: (): boolean => this.scanning,
       setScanning: (v: boolean): void => { this.scanning = v; },
       nextScanRevision: (): number => ++this.scanRevision,
@@ -1764,7 +1782,7 @@ struct Index {
       isPhotoActive: (rev: number): boolean =>
         sameScope() && rev === this.scanRevision && (!this.compactPairing() || !this.pairByPassword),
       isConnectCurrent: (addr: string, code: string, aid: string, asec: string): boolean =>
-        sameAttempt() && this.pairAccessID === aid && this.pairAccessSecret === asec &&
+        sameAttempt() && (wideMode ? !this.pairAccessID && !this.pairAccessSecret : this.pairAccessID === aid && this.pairAccessSecret === asec) &&
         this.address === addr && this.pairCode === code,
       stillSamePairingRevision: sameSheet,
       onPasswordSuccess: (): void => { this.showSheet = false; this.address = ''; this.pairCode = ''; },
@@ -1777,13 +1795,13 @@ struct Index {
     };
   }
 
-  private async passwordConnect(): Promise<void> { await runIndexPasswordConnect(this.pairingHost()); }
+  private async passwordConnect(): Promise<void> { if (this.reconcileWidePairingState() || !this.compactPairing()) return; await runIndexPasswordConnect(this.pairingHost()); }
 
   private confirmScannedPairing(value: string): void { runIndexConfirmScannedPairing(this.pairingHost(), value); }
 
   private async choosePairingPhoto(useSystemScan: boolean = false, allowWide: boolean = false): Promise<void> { await runIndexChoosePairingPhoto(this.pairingHost(), useSystemScan, allowWide); }
 
-  private async connect(): Promise<void> { await runIndexConnectPairing(this.pairingHost()); }
+  private async connect(): Promise<void> { this.reconcileWidePairingState(); await runIndexConnectPairing(this.pairingHost()); }
   private async redeem(pairing: Pairing, target: PairingTarget, admit: () => boolean): Promise<void> {
     const revision = this.pairingRevision, address = this.address, code = this.pairCode;
     try {
@@ -2931,15 +2949,20 @@ struct Index {
           .onChange((value: string) => this.address = value).id('pair.address').layoutWeight(1)
         if (canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.qrcode')).fontSize(Tokens.symbolFont).fontColor([Colors.link])
-        }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('scan_qr')).enabled(!this.scanning && !this.model.busy).onClick(() => this.scanPairing()).id('pair.scan')
+        }.attributeModifier(ButtonStyles.chrome).accessibilityText(tr('scan_qr')).enabled(!this.scanning && !this.confirmingScan && !this.verifyingTrust && !this.model.busy).onClick(() => this.scanPairing()).id('pair.scan')
       }.width('100%')
       TextInput({ text: this.pairCode, placeholder: tr('pair_code') }).type(InputType.Password)
         .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('bodyUi'))
         .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .onChange((value: string) => this.pairCode = value).id('pair.code')
-      if (this.model.error) Text(trError(this.model.error)).fontSize(Tokens.typeSize('secondary',this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor($r('app.color.persona_danger'))
-      Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('verify')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('verify', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('verify')).bindTips(tr('verify')).enabled(!!this.address.trim() && (!!this.pairCode.trim() || isPairingAddress(this.address.trim())) && !this.model.busy).onClick(() => this.connect()).id('pair.verify').alignSelf(ItemAlign.End)
+      if (this.model.error) {
+        Row({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_circle_fill')).fontSize('18vp').fontColor([Colors.danger]).accessibilityLevel('no')
+          Text(trError(this.model.error)).fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).layoutWeight(1)
+        }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 12 }).borderRadius(16).backgroundColor(Colors.dangerWash).alignItems(VerticalAlign.Center)
+      }
+      Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('verify')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('verify', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('verify')).bindTips(tr('verify')).enabled(!!this.address.trim() && (!!this.pairCode.trim() || isPairingAddress(this.address.trim())) && !this.scanning && !this.confirmingScan && !this.verifyingTrust && !this.model.busy).onClick(() => this.connect()).id('pair.verify').alignSelf(ItemAlign.End)
     }.padding(Tokens.page).width('100%')
   }
   private agentActionBottom(): number {

@@ -125,6 +125,51 @@ export function isCompactPairingSheet(sheetKind: string, isWide: boolean): boole
   return sheetKind === 'connect' && !isWide;
 }
 
+export interface WidePairingStateSnapshot {
+  readonly isWideConnect: boolean;
+  readonly pairByPassword: boolean;
+  readonly passwordAuthorizing: boolean;
+  readonly editingPairSsh: boolean;
+  readonly pairAccessID: string;
+  readonly pairAccessSecret: string;
+  readonly pairAccessExpanded: boolean;
+  readonly pairSshConfigured: boolean;
+  readonly verifyingTrust: boolean;
+  readonly confirmingScan: boolean;
+}
+
+export interface WidePairingReconciliationPlan {
+  readonly reconcile: boolean;
+  readonly bumpPairingRevision: boolean;
+  readonly clearTransport: boolean;
+  readonly cancelPasswordLogin: boolean;
+}
+
+/**
+ * Reconcile compact-only pairing state when the connect sheet runs in wide mode
+ * (`!isCompactPairingSheet`), where password login, Cloudflare Access, and SSH
+ * tunnel controls are not rendered and would otherwise leak invisibly into connects.
+ */
+export function planWidePairingReconciliation(state: WidePairingStateSnapshot): WidePairingReconciliationPlan {
+  if (!state.isWideConnect) {
+    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false };
+  }
+  const hasInvisibleAuth = state.pairByPassword || state.passwordAuthorizing || state.editingPairSsh ||
+    !!state.pairAccessID || !!state.pairAccessSecret || state.pairAccessExpanded || state.pairSshConfigured;
+  if (!hasInvisibleAuth) {
+    return { reconcile: false, bumpPairingRevision: false, clearTransport: false, cancelPasswordLogin: false };
+  }
+  const hasInFlightOrCreds = state.passwordAuthorizing || state.pairSshConfigured || state.editingPairSsh ||
+    !!state.pairAccessID || !!state.pairAccessSecret ||
+    (state.pairByPassword && (state.verifyingTrust || state.confirmingScan));
+  return {
+    reconcile: true,
+    bumpPairingRevision: hasInFlightOrCreds,
+    clearTransport: hasInFlightOrCreds,
+    cancelPasswordLogin: state.pairByPassword || state.passwordAuthorizing
+  };
+}
+
 export function usesCustomSheetHeader(sheetKind: string, isWide: boolean): boolean {
   return sheetKind === 'newagent' || sheetKind === 'tour' || isCompactPairingSheet(sheetKind, isWide);
 }
