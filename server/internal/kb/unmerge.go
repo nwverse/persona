@@ -62,6 +62,7 @@ type UserUpdate struct {
 	Create               *bool    `json:"create,omitempty"`
 	StableIdentity       []Handle `json:"stable_identity,omitempty"`
 	OpID                 string   `json:"op_id,omitempty"`
+	retainSummary        bool
 	projectTarget        *replayProjectTarget
 	replayReceipt        *opReplayEntry
 	replayTree           treeEdit
@@ -76,7 +77,7 @@ func (e *Engine) ApplyUser(kind, id string, u UserUpdate) (string, error) {
 // ApplyUserWithRetain also publishes a receipt for a directly edited archive summary. Only the owner's main-space
 // tool may call it, since the archive writer's grant is for that space.
 func (e *Engine) ApplyUserWithRetain(kind, id string, u UserUpdate) (string, error) {
-	return e.applyUser(kind, id, u, !u.NotOwner)
+	return e.applyUser(kind, id, u, !u.NotOwner && !u.LocalOnly)
 }
 
 func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, error) {
@@ -104,6 +105,7 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 	if u.AckTimelineThrough != nil || u.AckTimelineHash != "" {
 		return e.ackStandaloneLocked(kind, id, u)
 	}
+	u.retainSummary = retain
 	var saved string
 	var err error
 	if u.OpID != "" {
@@ -114,7 +116,7 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 		}
 		saved, err = e.applyUserLocked(kind, id, u)
 	}
-	if err == nil && retain && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
+	if err == nil && retain && (kind == KindChat || kind == KindProject) && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
 		if err := e.Store.publishSummary(kind, saved, u.Summary); err != nil {
 			return saved, fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, saved, err)
 		}

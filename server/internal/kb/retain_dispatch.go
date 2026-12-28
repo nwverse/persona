@@ -48,6 +48,10 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 		if !ok {
 			return nil, false, nil
 		}
+		if kind == KindPerson || kind == KindChat {
+			current, err := s.currentSummaryLocked(ref)
+			return current.Categories, current.Ref.Equal(ref) && current.Connector == material.Connector && current.ArchiveSource == material.ArchiveSource && !material.SharedWithWorkers, err
+		}
 		if kind == KindProject {
 			p, found, err := s.ProjectStrict(id)
 			if err != nil || !found || !p.Live() || p.Status == "ignored" || p.referenceOnly() {
@@ -60,9 +64,6 @@ func (s *Store) retainClassification(material kbwire.RetainMaterial) ([]string, 
 	chat, found, err := s.ChatStrict(string(ref.ChatID))
 	if err != nil || !found || chat.Source != material.ArchiveSource || chat.Connector != material.Connector {
 		return nil, false, err
-	}
-	if ref.Kind == kbwire.SourceSummary {
-		return chat.SensitiveCategories, chat.SourceEpoch == ref.SourceEpoch || (chat.SourceEpoch == "" && ref.SourceEpoch == "summary"), nil
 	}
 	return chat.SensitiveCategories, chat.SourceEpoch == ref.SourceEpoch && ChatRetainSourceID(chat) == ref.SourceID, nil
 }

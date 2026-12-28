@@ -368,11 +368,18 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 		pending.Connector = material.Connector
 		material.Context = pending.Context
 	}
-	if kind, slug, ok := kb.SummarySourceEntity(string(ref.SourceID)); ok && kind == kb.KindProject {
+	kind, slug, _ := kb.SummarySourceEntity(string(ref.SourceID))
+	if kind == kb.KindPerson && e.ArchiveHidden(kind, slug) {
+		c.retainStatus(position, "unavailable")
+		return nil, nil
+	}
+	if kind == kb.KindProject || kind == kb.KindPerson {
 		if kb.PrivateProfileLine(material.Content) || outboundtext.PrivacySignal(material.Content) {
 			c.retainStatus(position, "sensitive")
 			return nil, nil
 		}
+	}
+	if kind == kb.KindProject {
 		material.Project = slug
 		grant, ok := c.memoryRetainer.(interface{ WorkerMemoryWritable() bool })
 		material.SharedWithWorkers = ok && grant.WorkerMemoryWritable() && (pending == nil || pending.SharedWithWorkers)

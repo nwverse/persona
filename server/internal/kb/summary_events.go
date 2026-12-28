@@ -21,6 +21,8 @@ func SummarySourceEntity(source string) (kind, id string, ok bool) {
 	switch prefix {
 	case "project":
 		return KindProject, id, true
+	case "person":
+		return KindPerson, id, true
 	case "chat":
 		return KindChat, id, true
 	}
@@ -30,6 +32,13 @@ func SummarySourceEntity(source string) (kind, id string, ok bool) {
 // publishSummary runs under applyMu after the user edit commits. A retry can publish a missing receipt, but an old
 // op_id cannot publish a different summary that was written after it.
 func (s *Store) publishSummary(kind, id, summary string) error {
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	return s.publishSummaryLocked(kind, id, replaySummaryBody(kind, summary))
+}
+
+// Pin the committed bytes and classification under metaMu. The journal deduplicates retries of the same revision.
+func (s *Store) publishSummaryLocked(kind, id string, body []byte) error {
 	if !s.recordEvents() {
 		return nil
 	}
@@ -37,16 +46,18 @@ func (s *Store) publishSummary(kind, id, summary string) error {
 	switch kind {
 	case KindProject:
 		source = "project:" + SafeID(id)
+	case KindPerson:
+		source = "person:" + SafeID(id)
 	case KindChat:
 		source = "chat:" + SafeID(id)
 	default:
 		return nil
 	}
-	material, err := s.readSummarySource(source)
+	material, err := s.readSummaryLocked(source)
 	if err != nil || material.Ref.SourceID == "" {
 		return err
 	}
-	if !bytes.Equal([]byte(material.Content), replaySummaryBody(kind, summary)) {
+	if !bytes.Equal([]byte(material.Content), body) {
 		return nil
 	}
 	return s.publishSummaryRef(material.Ref)
@@ -80,12 +91,6 @@ func (s *Store) ReadSummaryRef(ref kbwire.DurableSourceRef) (kbwire.RetainMateri
 	return material, kbwire.SourceAvailable, nil
 }
 
-func (s *Store) readSummarySource(source string) (kbwire.RetainMaterial, error) {
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	return s.readSummaryLocked(source)
-}
-
 func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) {
 	kind, id, ok := SummarySourceEntity(source)
 	if !ok {
@@ -105,6 +110,15 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 		ref.SourceEpoch = kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano))
 		material.Context = kbwire.RetainContext("Project summary", p.Name)
 		material.Categories = p.SensitiveCategories
+	case KindPerson:
+		p, ok, err := s.PersonStrict(id)
+		if err != nil || !ok || p.ID != id || p.Status == "ignored" {
+			return kbwire.RetainMaterial{}, err
+		}
+		ref.ChatID = kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(source)))
+		material.Connector = p.Connector
+		material.Context = kbwire.RetainContext("Person summary", p.Name)
+		material.Categories = p.SensitiveCategories
 	case KindChat:
 		chat, ok, err := s.ChatStrict(id)
 		if err != nil || !ok || chat.ID != id {
@@ -122,6 +136,11 @@ func (s *Store) readSummaryLocked(source string) (kbwire.RetainMaterial, error) 
 	raw, ok, err := readRegularFileStrict(path)
 	if err != nil || !ok || len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || strings.TrimSpace(string(raw)) == "" {
 		return kbwire.RetainMaterial{}, err
+	}
+	// A profile may quote a private chat or name a restricted project. Never send a redacted
+	// substitute under the original digest. Recheck these links again at dispatch.
+	if kind == KindPerson && filterPersonSummary(string(raw), nil, s.hiddenSummaryLink) != string(raw) {
+		return kbwire.RetainMaterial{}, nil
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -325,4 +344,21 @@ func (s *Store) HasProjectEvidence(slug string) bool {
 		return nil
 	})
 	return err == nil && found
+}
+
+func (s *Store) hiddenSummaryLink(kind, id string) bool {
+	// Recording snapshots require recFilesMu before metaMu, which is already held.
+	if kind == KindRecording || SafeID(id) != id {
+		return true
+	}
+	if kind == KindProject {
+		p, ok, err := s.ProjectStrict(id)
+		return err != nil || !ok || p.Slug != id || p.LocalOnly || !p.Live() || p.Status == "ignored" || len(p.SensitiveCategories) != 0
+	}
+	if kind == KindChat {
+		c, ok, err := s.ChatStrict(id)
+		return err != nil || !ok || c.ID != id || len(c.SensitiveCategories) != 0
+	}
+	sensitive, category, exists, err := (&Engine{Store: s}).entitySensitivityStrict(kind, id)
+	return err != nil || !exists || DocSensitive(sensitive, category)
 }

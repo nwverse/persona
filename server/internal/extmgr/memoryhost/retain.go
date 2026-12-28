@@ -171,6 +171,11 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 		topic = slug
 	}
 	coordinate := retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position)
+	// Person profiles have one private document per source ID. Preserve the
+	// original unsegmented coordinate when replacing an imported profile.
+	if ref.Kind == kbwire.SourceSummary && strings.HasPrefix(source, "person:") {
+		coordinate.Segment = ""
+	}
 	// Each authorized timeline entry is independent of the replaceable summary.
 	if ref.Kind == kbwire.SourceSummary && (strings.HasPrefix(string(ref.SourceRevision), "log-") || strings.HasPrefix(string(ref.SourceRevision), "decision-")) {
 		coordinate.Segment = retainIdentity(coordinate.Segment, string(ref.SourceRevision))

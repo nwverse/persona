@@ -73,3 +73,16 @@ func TestSharedProjectSegmentsKeepDecisionsSeparate(t *testing.T) {
 		seen[segment] = true
 	}
 }
+
+func TestPersonSummaryReplacesPrivateDocument(t *testing.T) {
+	grant := retainGrant{consumer: "writer", binding: &Binding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
+	for _, pos := range []kbwire.EventPosition{4, 5} {
+		event, m := retainEvent(pos, fmt.Sprint(pos), "Profile")
+		m.Ref.Kind, m.Ref.SourceID, m.Ref.Day = kbwire.SourceSummary, "person:example", ""
+		params := retainParams(grant, event, m)
+		if params.SourceRef.ID != "person:example" || params.SourceRef.Segment != "" || params.SourceRef.Revision != uint64(pos) ||
+			params.Visibility != "private" || params.Scope.Kind != "global" || params.Scope.ID != "main" || params.Project != "" {
+			t.Fatal(params)
+		}
+	}
+}
