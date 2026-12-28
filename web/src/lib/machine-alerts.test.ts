@@ -150,7 +150,7 @@ describe("the cards' order", () => {
     machine({ id: "needs" }),
     machine({ id: "warn" }),
     machine({ id: "crit" }),
-    machine({ id: "off", online: false, error: "timed out" }),
+    machine({ id: "off", online: false, error: "connection refused" }),
     machine({ id: "pending", trust: "pending" }),
     machine({ id: "ok2" }),
   ];
