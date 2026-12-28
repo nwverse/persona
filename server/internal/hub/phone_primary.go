@@ -337,7 +337,7 @@ func withStandInNote(r proto.ToolResult, device, primary string) proto.ToolResul
 			}
 		}
 	}
-	// TextResult builds the block in the proto package (see compat.AnnotateHealthSnapshot).
+	// TextResult builds the block in the proto package (see compat.AnnotatePhoneToolResult).
 	r.Content = append(r.Content, proto.TextResult(note, false).Content...)
 	return r
 }

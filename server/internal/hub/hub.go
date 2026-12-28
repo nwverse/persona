@@ -887,7 +887,7 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 	}
 	select {
 	case r := <-ch:
-		r = compat.AnnotateHealthSnapshot(name, r)
+		r = compat.AnnotatePhoneToolResult(name, r)
 		if !r.IsError && (name == "phone_calendar_create_event" || name == "phone_reminders_create") {
 			h.mu.Lock()
 			r.SourceDeviceName = c.name
