@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -169,7 +170,9 @@ func (c *Component) readSharedFacts(ctx context.Context, e *kb.Engine, query, pr
 	if project != "" {
 		params.Projects = []string{project}
 	}
-	merged, ok := recallPrimaryFacts(ctx, reader, params, false)
+	// The handoff opening read owns an 800 ms budget without a named scope:
+	// its caller deadline is exempt from both shared and scope failure counts.
+	merged, ok := recallPrimaryFacts(ctx, reader, params, false, extwire.MemoryTimeoutScopeUnspecified)
 	if !ok {
 		return nil, false
 	}

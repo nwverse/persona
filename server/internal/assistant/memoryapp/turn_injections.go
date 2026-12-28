@@ -87,23 +87,29 @@ func SanitizeTurnMemorySummary(raw string) string {
 
 // MainFactsWithInjections renders policy-selected facts for the model prompt and
 // returns the matching sanitized, user-visible TurnMemoryInjection summaries.
-func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry, []proto.TurnMemoryInjection) {
+// An optional logger records the closed reason when nothing survives dedup or
+// the byte budget; it never receives entry text or source ids.
+func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string, logf ...func(string, ...any)) (string, []proto.AssistantEntry, []proto.TurnMemoryInjection) {
+	start := time.Now()
 	d := prompts.StandingMemory{Language: lang}
 	var sent []proto.AssistantEntry
 	var injected []proto.TurnMemoryInjection
 	seenUI := make(map[string]bool, FactCount)
 	var section string
+	skippedDedup, skippedBudget, skippedContent := 0, 0, 0
 	for _, e := range entries {
 		id, key := ExtensionEntryIDPrefix+e.ID(), norm(e.record.Text)
 		if key == "" || dedup.Has(id, key) {
+			skippedDedup++
 			continue
 		}
 		guarded := e.Guarded(lang)
-		line := FactLine(guarded)
+		line := FactLine(e.PromptText(lang))
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
 		next := prompts.RenderReferenceFacts(d)
 		if len(next) > HandoffFactMax {
 			d.Entries = d.Entries[:len(d.Entries)-1]
+			skippedBudget++
 			continue
 		}
 		section = next
@@ -119,10 +125,24 @@ func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.Turn
 					Source:  source,
 				})
 			}
+		} else {
+			skippedContent++
 		}
 		if len(sent) == FactCount {
 			break
 		}
+	}
+	if len(injected) == 0 && len(entries) > 0 && len(logf) > 0 && logf[0] != nil {
+		reason := "candidates_filtered"
+		switch {
+		case skippedBudget > 0:
+			reason = "byte_budget"
+		case skippedContent > 0 && skippedDedup == 0:
+			reason = "content_rejected"
+		case skippedDedup > 0:
+			reason = "already_injected"
+		}
+		logf[0]("memory auto_inject entries=0 reason=%s elapsed_ms=%d candidates=%d", reason, time.Since(start).Milliseconds(), len(entries))
 	}
 	return section, sent, injected
 }

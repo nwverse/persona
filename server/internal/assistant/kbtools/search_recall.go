@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -100,7 +101,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if readCtx.Err() != nil {
 		return nil
 	}
-	reads := reader.PrimaryMemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), params, includeAssistantOnly)
+	bounds := extmgr.DefaultMemoryReadBounds()
+	bounds.TimeoutScope = extwire.MemoryTimeoutScopeSearch
+	reads := reader.PrimaryMemorySceneReads(readCtx, bounds, params, includeAssistantOnly)
 	merged, ok := mergePrimaryRecall(readCtx, reads, false)
 	if !ok {
 		return nil

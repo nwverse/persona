@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"html"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -13,13 +15,45 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
+
+const narrowLocalKBEnv = "PERSONA_MEMORY_NARROW_LOCAL_KB"
+
+// NarrowLocalKBEnabled also opts in to local fallback without a primary reader.
+func NarrowLocalKBEnabled() bool {
+	return memorycontrols.RecallSwitchOn(os.Getenv(narrowLocalKBEnv))
+}
+
+const (
+	semanticUnavailable    = "unavailable"
+	semanticConfirmedEmpty = "confirmed_empty"
+	semanticHasResults     = "results"
+)
+
+// A timed-out branch publishes the zero value. Derive the state so a
+// completed empty read cannot be confused with an unavailable provider.
+type semanticFacts struct {
+	completed bool
+	entries   []memoryapp.Entry
+}
+
+func (r semanticFacts) state() string {
+	if !r.completed {
+		return semanticUnavailable
+	}
+	if len(r.entries) == 0 {
+		return semanticConfirmedEmpty
+	}
+	return semanticHasResults
+}
 
 const mainFactTimeout = memoryapp.MainReadTimeout
 
@@ -94,7 +128,11 @@ func skipFactTurn(query string) bool {
 }
 
 func memoryQueryAllowed(query string) bool {
-	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsAny(query, "<\x00") && !credentialText(query) && !privateFactText(query)
+	return !strings.Contains(query, "<") && safeMemoryText(query)
+}
+
+func safeMemoryText(query string) bool {
+	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsRune(query, 0) && !credentialText(query) && !privateFactText(query)
 }
 
 func privateFactText(text string) bool {
@@ -104,27 +142,55 @@ func privateFactText(text string) bool {
 // MainFacts is only for an authenticated owner turn in the main conversation.
 // Keep this read separate from shared scene reads and the standing cache.
 func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, recent ...func(context.Context) []string) []memoryapp.Entry {
-	return c.mainFacts(ctx, query, screen, localMainFacts, recent...)
+	ctx, finish := BeginAutoInject(ctx)
+	entries := c.mainFacts(ctx, query, screen, localMainFacts, recent...)
+	finish(c.logf, len(entries))
+	return entries
 }
 
 func (c *Component) mainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, search func(context.Context, *kb.Engine, string) []memoryapp.Entry, recent ...func(context.Context) []string) []memoryapp.Entry {
+	ctx = withInjectTrace(ctx)
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
-	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
+	narrow := NarrowLocalKBEnabled()
+	personal, _ := ctx.Value(memoryPersonalKey{}).(bool)
+	if !ok || !reader.PrimaryMemoryConfigured() {
+		if !narrow || !personal {
+			noteInjectReason(ctx, injectCallerDenied)
+			return nil
+		}
+		reader = nil
+	}
+	if c.host.OutwardReader(ctx) || ctx.Err() != nil {
+		noteInjectReason(ctx, injectCallerDenied)
 		return nil
 	}
 	caller := kbrel.CallerFromContext(ctx)
 	if !memoryPersonal(ctx) || requestrole.Outward(ctx) || meetingtools.IsRoomScope(ctx) || caller != nil && (!caller.Known || caller.Guest || caller.Space != "") {
+		noteInjectReason(ctx, injectCallerDenied)
 		return nil
 	}
-	if len(query) > 2048 || !memoryQueryAllowed(query) || skipFactTurn(query) || kb.AutomatedStatus(query) {
+	// Screen the original text before escaping markup for both readers.
+	// Keep internal context envelopes and stored evidence out of this exception.
+	if len(query) > 2048 || !safeMemoryText(query) || skipFactTurn(query) || kb.AutomatedStatus(query) {
+		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
+	}
+	if strings.Contains(query, "<") {
+		if strings.Contains(strings.ToLower(query), "<context>") {
+			return nil
+		}
+		query = html.EscapeString(query)
+		if len(query) > 2048 {
+			return nil
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
 	lookup := query
 	if needsRecentSubject(query) {
 		if !recentTurnAvailable(recent) {
+			noteInjectReason(ctx, injectRecentUnavailable)
 			return nil
 		}
 		historyCtx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -132,26 +198,31 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		valid := historyCtx.Err() == nil
 		stop()
 		if !valid {
+			noteInjectReason(ctx, injectTimeout)
 			return nil
 		}
 		subject := recentFactSubject(turns, query)
 		if subject == "" {
+			noteInjectReason(ctx, injectRecentUnavailable)
 			return nil
 		}
 		lookup = subject + " " + query
 	}
 	local, ok := reader.(interface{ LocalPrimaryMemory() bool })
 	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, query) || ctx.Err() != nil) {
+		noteInjectReason(ctx, injectScreenDenied)
 		return nil
 	}
 	e, err := c.host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil || ctx.Err() != nil {
+		noteInjectReason(ctx, injectKnowledgeDown)
 		return nil
 	}
 	// Conversation context stays on the hub. Never forward earlier turns.
 	version := e.Store.MutationVersion()
 	project, _ := ctx.Value(memoryProjectKey{}).(string)
 	if project != "" && (!workerProject(e, project) || e.ArchiveHidden(kb.KindProject, project)) {
+		noteInjectReason(ctx, injectProjectHidden)
 		return nil
 	}
 	deadline, _ := ctx.Deadline()
@@ -162,36 +233,52 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	archiveCtx, stopArchive := context.WithTimeout(semanticCtx, 525*time.Millisecond)
 	defer stopArchive()
 	var archive <-chan []memoryapp.Entry
-	personal, _ := ctx.Value(memoryPersonalKey{}).(bool)
 	if personal {
 		archive = readMainBranch(archiveCtx, func() []memoryapp.Entry { return search(archiveCtx, e, lookup) })
 	}
-	semantic := readMainBranch(semanticCtx, func() []memoryapp.Entry { return semanticMainFacts(semanticCtx, e, reader, query, lookup, personal) })
-	var rows, out []memoryapp.Entry
+	semantic := readMainBranch(semanticCtx, func() semanticFacts { return semanticMainFacts(semanticCtx, e, reader, query, lookup, personal) })
+	var rows []memoryapp.Entry
+	var result semanticFacts
 	for archive != nil || semantic != nil {
 		select {
 		case rows = <-archive:
 			archive = nil
-		case out = <-semantic:
+		case result = <-semantic:
 			semantic = nil
 		case <-ctx.Done():
+			noteInjectReason(ctx, injectTimeout)
 			return nil
 		}
 	}
+	out := result.entries
 	if personal {
+		if narrow && result.state() != semanticUnavailable {
+			rows = memoryapp.HighConfidenceLocalFacts(lookup, rows)
+		}
 		out = memoryapp.FuseMainFacts(lookup, rows, out, project)
 	}
-	if ctx.Err() != nil || version != e.Store.MutationVersion() {
+	if ctx.Err() != nil {
+		noteInjectReason(ctx, injectTimeout)
 		return nil
+	}
+	if version != e.Store.MutationVersion() {
+		// The knowledge base was written during the read; the whole round is
+		// discarded so stale facts never reach the prompt.
+		noteInjectReason(ctx, injectKBChanged)
+		return nil
+	}
+	if len(out) == 0 && len(rows) == 0 {
+		noteInjectReason(ctx, injectEmpty)
 	}
 	return out
 }
 
 // Publish either a completed batch or a timeout, exactly once. A completed
 // batch stays available even after its own deadline while the other read runs.
-func readMainBranch[T any](ctx context.Context, read func() []T) <-chan []T {
-	results := make(chan []T, 1)
-	timeout := context.AfterFunc(ctx, func() { results <- nil })
+func readMainBranch[T any](ctx context.Context, read func() T) <-chan T {
+	var zero T
+	results := make(chan T, 1)
+	timeout := context.AfterFunc(ctx, func() { results <- zero })
 	go func() {
 		if ctx.Err() != nil {
 			return
@@ -199,7 +286,7 @@ func readMainBranch[T any](ctx context.Context, read func() []T) <-chan []T {
 		rows := read()
 		if timeout() {
 			if ctx.Err() != nil {
-				rows = nil
+				rows = zero
 			}
 			results <- rows
 		}
@@ -207,7 +294,10 @@ func readMainBranch[T any](ctx context.Context, read func() []T) <-chan []T {
 	return results
 }
 
-func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string, personal bool) []memoryapp.Entry {
+func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query, lookup string, personal bool) semanticFacts {
+	if reader == nil {
+		return semanticFacts{}
+	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	if project, leader := ctx.Value(memoryProjectKey{}).(string); leader {
 		params.CallerScene = wire.MemoryCallerSceneOwnerLeader
@@ -215,16 +305,18 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 			params.Projects = []string{project}
 		}
 	}
-	merged, ok := recallPrimaryFacts(ctx, reader, params, personal)
+	merged, ok := recallPrimaryFacts(ctx, reader, params, personal, extwire.MemoryTimeoutScopeMain)
 	if !ok {
-		return nil
+		// recallPrimaryFacts already records the closed reason via classifyPrimaryReads.
+		return semanticFacts{}
 	}
 	checks := projectChecks{}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
 	for _, entry := range merged.MainRecall(lookup) {
 		if ctx.Err() != nil {
-			return nil
+			noteInjectReason(ctx, injectTimeout)
+			return semanticFacts{}
 		}
 		if !entry.AutoFact() {
 			continue
@@ -261,9 +353,17 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 		}
 	}
 	if ctx.Err() != nil {
-		return nil
+		noteInjectReason(ctx, injectTimeout)
+		return semanticFacts{}
 	}
-	return memoryapp.MainFactCandidates(lookup, out)
+	out = memoryapp.MainFactCandidates(lookup, out)
+	if len(out) == 0 {
+		// Diagnostic only: the provider may have returned candidates that
+		// Core relevance/visibility rules removed. The narrow fallback still
+		// treats a completed empty branch as confirmed empty for now.
+		noteInjectReason(ctx, injectCandidatesFiltered)
+	}
+	return semanticFacts{completed: true, entries: out}
 }
 
 // Match demonstrative follow-ups, never infer a topic from another session.

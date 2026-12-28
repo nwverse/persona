@@ -155,7 +155,7 @@ func SharedOpening(entries []Entry, lang string) []proto.AssistantEntry {
 	seen := map[string]bool{}
 	for _, e := range entries {
 		row := e.Assistant(lang)
-		row.Text = FactLine(row.Text)
+		row.Text = FactLine(e.PromptText(lang))
 		key := strings.ToLower(strings.Join(strings.Fields(row.Text), " "))
 		if seen[key] || len(RenderEntries(append(out, row), lang)) > HandoffFactMax {
 			continue
