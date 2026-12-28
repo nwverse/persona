@@ -68,6 +68,12 @@
   reconstruct the original text, including final whitespace. Intermediate
   approvals must not upload anything or store draft text in a receipt.
 
+- A Jellyfin entry can span several episode numbers (#45381). Keep the
+  file's runtime once and check the entire overlapping range before
+  proposing a sequence. An absent playback position is unknown. Test
+  a late resume point beside an earlier unfinished entry and keep both
+  account checks on the same connection.
+
 - Count recurring documents by the stored date, preserving the written
   calendar day of older offset timestamps (#45084). Rebuild every page
   request from the original filters and verify the returned fields.
