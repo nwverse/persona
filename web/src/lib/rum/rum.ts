@@ -389,11 +389,22 @@ export function startRum(deps: RumDeps): () => void {
     }, QUIET_MS);
   }
 
+  function markChatSwitch(step: "start" | "ready") {
+    try {
+      const name = `persona.chat.switch.${step}`;
+      performance.clearMarks(name);
+      performance.mark(name);
+    } catch {
+      // timing marks must never break RUM
+    }
+  }
+
   function end(op: Op, status: Status, at = now()) {
     if (op.ended) return;
     drop(op);
     op.endAt = at;
     if (!op.name) return; // never named: not an operation
+    if (op.name === "chat.switch" && status === "ok") markChatSwitch("ready");
     if (view) view.ops++;
     recent.push(op);
     const cutoff = at - RECENT_MS;
@@ -631,6 +642,7 @@ export function startRum(deps: RumDeps): () => void {
         op.chat = next.chat;
         op.waits.add("data");
         limit(op, SWITCH_MAX_MS);
+        markChatSwitch("start");
       }
       paintMark(op, "route_paint");
     }),

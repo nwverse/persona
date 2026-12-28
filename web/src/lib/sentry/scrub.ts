@@ -41,6 +41,15 @@ export function urlTemplate(raw: string, s: Scrubbers): string {
   return s.pathPattern(path);
 }
 
+/** Vite emits every built chunk under `/assets/<name>-<8-char-hash>.<ext>` (lib/rum/names.ts entryBuild). Strip the
+ *  content hash when naming `resource.*` spans so deploys aggregate under one low-cardinality asset name instead of
+ *  creating a new span name per build, while frameFile / url.full keep the hash for source-map resolution. */
+const HASHED_ASSET = /^(\/assets\/[A-Za-z0-9_.-]+?)-[A-Za-z0-9_-]{8}(\.[A-Za-z0-9]+)$/;
+
+export function assetTemplate(path: string): string {
+  return path.replace(HASHED_ASSET, "$1$2");
+}
+
 /** A stack frame's file as it may leave: the app's own scripts as `app:///assets/<file>` (the path the uploaded source
  *  maps are found by), anything else `other`. */
 export function frameFile(raw: string | undefined, s: Scrubbers): string | undefined {
@@ -187,7 +196,7 @@ export function scrubSpan(span: StreamedSpan, s: Scrubbers): StreamedSpan {
   if (op === "http.client") span.name = `${method} ${urlTemplate(url, s)}`;
   else if (op === "pageload" || op === "navigation") span.name = PAGE.test(span.name) ? span.name : s.page(span.name);
   else if (op.startsWith("ui.interaction") || op.startsWith("ui.action")) span.name = op;
-  else if (op.startsWith("resource.")) span.name = urlTemplate(url || span.name, s);
+  else if (op.startsWith("resource.")) span.name = assetTemplate(urlTemplate(url || span.name, s));
   else span.name = hostless(s.scrubText(span.name), s);
   // a segment is named as its root span now is (the SDK names a request's by its method and the server's host)
   if (span.is_segment && "sentry.segment.name" in attrs) attrs["sentry.segment.name"] = span.name;

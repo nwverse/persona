@@ -305,6 +305,11 @@ export class ScreenVideoLink {
     this.say(why === "busy" ? "busy" : "lost"); // busy: tried again as a lost stream is, and video comes once one leaves
     if (why === "undecodable" && !this.everShown) {
       this.decoderFailed = true; // no picture ever decoded here: not tried again on this page
+      try {
+        performance.mark("persona.health.vnc_fallback", { detail: { reason: "decoder_failed" } });
+      } catch {
+        try { performance.mark("persona.health.vnc_fallback"); } catch {}
+      }
       this.onChange();
       return;
     }
@@ -327,6 +332,13 @@ export class ScreenVideoLink {
   private say(f: Fallback | null) {
     if (f === this.fallback) return;
     this.fallback = f;
+    if (f !== null) {
+      try {
+        performance.mark("persona.health.vnc_fallback", { detail: { reason: f } });
+      } catch {
+        try { performance.mark("persona.health.vnc_fallback"); } catch {}
+      }
+    }
     this.onFallback(f);
     this.onChange();
   }

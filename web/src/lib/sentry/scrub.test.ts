@@ -126,6 +126,34 @@ describe("scrubSpan", () => {
     expect(out.attributes).toEqual({ "sentry.op": "http.client", "http.request.method": "GET", "url.full": "/api/v1/sessions/:id/:id/items", "http.response.status_code": 200 });
   });
 
+  it("aggregates hashed Vite asset filenames on resource spans while preserving static API routes", () => {
+    expect(scrubSpan(span("https://hub.example.com/assets/App-P3jYeJwi.js", { "sentry.op": "resource.script", "url.full": "https://hub.example.com/assets/App-P3jYeJwi.js" }), s).name).toBe("/assets/App.js");
+    expect(scrubSpan(span("https://hub.example.com/assets/Activity-D1YQdz-X.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/Activity.js");
+    expect(scrubSpan(span("https://hub.example.com/assets/AgentRow-BSbxXTI-.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/AgentRow.js");
+    expect(scrubSpan(span("https://hub.example.com/assets/client-rest-C54yDCMy.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/client-rest.js");
+    expect(scrubSpan(span("https://hub.example.com/assets/index-Ab12Cd34.css", { "sentry.op": "resource.css" }), s).name).toBe("/assets/index.css");
+    expect(scrubSpan(span("https://hub.example.com/assets/vendor.js", { "sentry.op": "resource.script" }), s).name).toBe("/assets/vendor.js");
+    // LoAF script source URLs keep the hash for source-map resolution
+    const loaf = scrubSpan(span("Long Animation Frame", {
+      "sentry.op": "ui.long-animation-frame",
+      "browser.script.source_url": "https://hub.example.com/assets/App-P3jYeJwi.js",
+    }), s);
+    expect(loaf.attributes["browser.script.source_url"]).toBe("/assets/App-P3jYeJwi.js");
+    // newly whitelisted static API routes stay readable instead of collapsing to :id
+    const board = scrubSpan(span("GET https://hub.example.com/api/v1/modules/task-workspace/board", {
+      "sentry.op": "http.client",
+      "http.request.method": "GET",
+      "url.full": "https://hub.example.com/api/v1/modules/task-workspace/board",
+    }), s);
+    expect(board.name).toBe("GET /api/v1/modules/task-workspace/board");
+    const tree = scrubSpan(span("GET https://hub.example.com/api/v1/assistant/directions/tree", {
+      "sentry.op": "http.client",
+      "http.request.method": "GET",
+      "url.full": "https://hub.example.com/api/v1/assistant/directions/tree",
+    }), s);
+    expect(tree.name).toBe("GET /api/v1/assistant/directions/tree");
+  });
+
   it("never names an interaction by its element, and keeps a page's type", () => {
     expect(scrubSpan(span('body > div > button[title="Reply to Alice"]', { "sentry.op": "ui.interaction.click" }), s).name).toBe("ui.interaction.click");
     expect(scrubSpan(span("session.chat", { "sentry.op": "navigation" }), s).name).toBe("session.chat");
@@ -133,7 +161,7 @@ describe("scrubSpan", () => {
   });
 
   it("names a resource by its file and a request's own segment by its scrubbed name, with no host or address left", () => {
-    expect(scrubSpan(span("main-P3jYeJwi.js", { "sentry.op": "resource.script", "url.full": "https://hub.example.com/assets/main-P3jYeJwi.js" }), s).name).toBe("/assets/main-P3jYeJwi.js");
+    expect(scrubSpan(span("main-P3jYeJwi.js", { "sentry.op": "resource.script", "url.full": "https://hub.example.com/assets/main-P3jYeJwi.js" }), s).name).toBe("/assets/main.js");
     const own = scrubSpan({ ...span("GET https://hub.example.com/api/v1/inbox", { "sentry.op": "http.client", "url.full": "https://hub.example.com/api/v1/inbox", "sentry.segment.name": "GET hub.example.com" }), is_segment: true }, s);
     expect(own.attributes["sentry.segment.name"]).toBe("GET /api/v1/inbox");
     const child = scrubSpan(span("Main UI thread blocked", { "sentry.op": "ui.long-animation-frame", "sentry.segment.name": "GET hub.example.com:8443 via 192.0.2.10:18660" }), s);

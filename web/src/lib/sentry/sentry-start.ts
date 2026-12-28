@@ -38,8 +38,10 @@ import {
   httpContextIntegration,
   init,
   linkedErrorsIntegration,
+  metrics,
   reportingObserverIntegration,
   spanStreamingIntegration,
+  spanToJSON,
   uiProfiler,
   userTimingIntegration,
   type BrowserOptions,
@@ -51,6 +53,7 @@ import { BASE, stripBase } from "../base";
 import { parse } from "../router";
 import { entryBuild, pageType, regionOf, testidOp } from "../rum/names";
 import { pageLife } from "../rum/page-life";
+import { newTraceId } from "../rum/trace";
 import { awayAttributes, connectionAttributes, loadAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
 import { FOREIGN_USER_TIMING, REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
 
@@ -102,6 +105,125 @@ async function prepared(body: string | Uint8Array, s: Scrubbers): Promise<{ body
  */
 export function spanStreaming() {
   return spanStreamingIntegration({ flushOnSegmentEnd: false });
+}
+
+/** Max duration (ms) a background trace bucket groups standalone requests after pageload/navigation ends. */
+export const BACKGROUND_TRACE_WINDOW_MS = 60_000;
+/** Max standalone spans grouped into a single background trace bucket before rolling to a new trace_id. */
+export const BACKGROUND_TRACE_MAX_SPANS = 50;
+
+/**
+ * After a pageload or navigation idle span ends, `@sentry/browser` keeps that route's `trace_id` on the current scope's
+ * propagation context until the next URL navigation. On a long-lived SPA tab, background polling and refreshes would all
+ * pile into that initial `trace_id` for hours. Rotating standalone root spans (those with no `parentSpan`, leaving late
+ * Web Vitals attached to their route span) into bounded background trace buckets stops mega-traces while keeping the 5 s
+ * `SpanBuffer` batching (#38015) intact. Must be registered before `browserTracingIntegration`.
+ */
+export function backgroundTraceRollover(opts?: {
+  windowMs?: number;
+  maxSpans?: number;
+  now?: () => number;
+  traceId?: () => string;
+  sampleRand?: () => number;
+}): { name: string; setup(client: NonNullable<ReturnType<typeof getClient>>): void } {
+  const windowMs = opts?.windowMs ?? BACKGROUND_TRACE_WINDOW_MS;
+  const maxSpans = opts?.maxSpans ?? BACKGROUND_TRACE_MAX_SPANS;
+  const now = opts?.now ?? (() => Date.now());
+  const traceId = opts?.traceId ?? newTraceId;
+  const sampleRand = opts?.sampleRand ?? Math.random;
+  let sealedTraceId: string | null = null;
+  let bucket: { id: string; startedAt: number; spans: number; sampleRand: number } | null = null;
+
+  return {
+    name: "PersonaBackgroundTraceRollover",
+    setup(client: NonNullable<ReturnType<typeof getClient>>) {
+      const clearRoute = () => {
+        sealedTraceId = null;
+        bucket = null;
+      };
+      client.on("startPageLoadSpan", clearRoute);
+      client.on("startNavigationSpan", clearRoute);
+      client.on("beforeIdleSpanEnd", (span) => {
+        sealedTraceId = spanToJSON(span).trace_id || null;
+        bucket = null;
+      });
+      client.on("prepareSpanScope", ({ scope, parentSpan }) => {
+        if (parentSpan || !sealedTraceId) return;
+        const ctx = scope.getPropagationContext();
+        // Leave explicit third-party or manual trace contexts alone.
+        if (ctx.traceId !== sealedTraceId && ctx.traceId !== bucket?.id) return;
+        const t = now();
+        if (!bucket || t - bucket.startedAt >= windowMs || bucket.spans >= maxSpans) {
+          bucket = { id: traceId(), startedAt: t, spans: 0, sampleRand: sampleRand() };
+        }
+        bucket.spans += 1;
+        scope.setPropagationContext({ traceId: bucket.id, sampleRand: bucket.sampleRand });
+      });
+    },
+  };
+}
+
+/** Prefix for runtime health anomaly marks bridged from local monitors (freeze-watch, worker, avatar, screen-share). */
+export const HEALTH_MARK_PREFIX = "persona.health.";
+const HEALTH_TOKEN = /^[a-z0-9_-]{1,32}$/i;
+const HEALTH_STRING_KEYS = new Set(["mechanism", "reason"]);
+const HEALTH_NUMBER_KEYS = new Set(["duration_ms", "stall_ms"]);
+
+/** Strict allowlist filter for `performance.mark("persona.health.*", { detail })` payloads: no paths, IDs, or free text. */
+export function safeHealthDetail(raw: unknown): Record<string, string | number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string | number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (HEALTH_STRING_KEYS.has(k) && typeof v === "string" && HEALTH_TOKEN.test(v)) out[k] = v;
+    else if (HEALTH_NUMBER_KEYS.has(k) && typeof v === "number" && Number.isFinite(v)) out[k] = Math.round(v);
+  }
+  return out;
+}
+
+/**
+ * Observes `performance.mark("persona.health.*")` entries (including buffered ones emitted before this chunk loaded)
+ * and bridges them to Luxray as breadcrumbs + trace_metric counters. Zero coupling from monitor modules back to Sentry.
+ */
+export function watchHealthMarks(opts?: {
+  Observer?: typeof PerformanceObserver;
+  onBreadcrumb?: (crumb: { category: string; message: string; level: SeverityLevel; data: Record<string, string | number> }) => void;
+  onMetric?: (name: string, attributes: Record<string, string | number>) => void;
+}): () => void {
+  const Obs = opts?.Observer ?? (typeof PerformanceObserver === "function" ? PerformanceObserver : undefined);
+  if (!Obs) return () => {};
+  const onBreadcrumb = opts?.onBreadcrumb ?? ((crumb) => addBreadcrumb(crumb));
+  const onMetric = opts?.onMetric ?? ((name, attributes) => metrics.count(name, 1, { attributes }));
+  let observer: PerformanceObserver | null = null;
+  try {
+    observer = new Obs((list) => {
+      for (const entry of list.getEntries()) {
+        if (!entry.name.startsWith(HEALTH_MARK_PREFIX)) continue;
+        const data = safeHealthDetail((entry as PerformanceMark).detail);
+        try {
+          onBreadcrumb({ category: "persona.health", message: entry.name, level: "warning", data });
+        } catch {
+          // health telemetry must never throw
+        }
+        try {
+          onMetric(entry.name, data);
+        } catch {
+          // health telemetry must never throw
+        }
+      }
+    });
+    observer.observe({ type: "mark", buffered: true });
+  } catch {
+    observer?.disconnect();
+    observer = null;
+  }
+  return () => {
+    try {
+      observer?.disconnect();
+    } catch {
+      // ignore
+    }
+    observer = null;
+  };
 }
 
 /** What the page hands the SDK: the error reporter's scrubbing (passed in so this chunk shares none of its code). */
@@ -184,6 +306,7 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
     const build = entryBuild(Array.from(document.querySelectorAll<HTMLScriptElement>('script[type="module"][src]'), (s) => s.src), location.href);
     let stopped = false;
     let stopReplay: (() => void) | null = null;
+    let stopHealth: (() => void) | null = null;
     let rotate: ReturnType<typeof setInterval> | undefined;
     const sizes = new ResourceSizes();
     // when each request started on the page's clock, for its awayAttributes
@@ -195,6 +318,7 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       // the profiler and the recorder outlive close(), and the recorder sends past it: both are stopped first
       clearInterval(rotate);
       uiProfiler.stopProfiler();
+      stopHealth?.();
       stopReplay?.();
       void close(2_000).catch(() => {});
     };
@@ -224,6 +348,8 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
         browserSessionIntegration(),
         // the JS Self-Profiling API, where the hub's Document-Policy allows it (Chromium); off by itself elsewhere
         browserProfilingIntegration(),
+        // keep background polling/refresh spans off the initial pageload trace_id while preserving 5 s batching
+        backgroundTraceRollover(),
         browserTracingIntegration({
           beforeStartSpan: (options) => ({ ...options, name: pageOf(location.href) }),
           shouldCreateSpanForRequest: (url) => !OWN_REPORTS.test(url),
@@ -280,6 +406,8 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
     });
     // the page's hidden, frozen and asleep stretches from now on, for the requests' awayAttributes
     pageLife();
+    // bridge local anomaly marks (freeze-watch, html-runtime, voice avatar, screen-share) to breadcrumbs + metrics
+    stopHealth = watchHealthMarks();
     // a trace's root span (a page load, a navigation, an interaction) carries the connection as it started
     getClient()?.on("spanStart", (span) => {
       if (getRootSpan(span) === span) span.setAttributes(connectionAttributes());
