@@ -1,6 +1,6 @@
 // The two places a session dragged over a single chat can be dropped to split the view with it (App.tsx
-// SingleChatSplitDropDock draws them for the drag): off the first screen, in the chunk fetched after the first paint
-// (after-paint.tsx).
+// SingleChatSplitDropDock draws them for the drag): off the first screen, in a chunk app-after-render.ts asks for right
+// after the first render (after-paint.tsx).
 import { useState } from "react";
 import { t } from "../i18n";
 import { navigate } from "../lib/router";

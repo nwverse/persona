@@ -95,15 +95,19 @@ describe("the rare parts prefetched after the first paint", () => {
     expect(drag.getActiveSplitDrag()).toBeNull();
   });
 
-  it("keep the shell up and draw nothing when their chunk cannot be had, and draw again on the next drag", async () => {
+  it("keep the shell up and draw nothing, saying nothing, when their chunk cannot be had, and draw again on the next drag", async () => {
     offline();
     const parts = await import("./after-paint");
+    const atoms = await import("../ui/atoms");
+    const toast = vi.spyOn(atoms, "toast").mockImplementation(() => {});
     await act(async () => { root.render(<Shell><div data-testid="chat" /><parts.SplitDropZones mid="m1" sid="s1" onClose={() => {}} /></Shell>); });
     await settle(() => failed.n > 0);
     expect(failed.n).toBeGreaterThan(0);
     expect(host.querySelector("[data-testid=shell-down]")).toBeNull();
     expect(host.querySelector("[data-testid=chat]")).not.toBeNull();
     expect(zone("right")).toBeNull();
+    // a drag is no request to open something: no notice (one at every drag would pile up)
+    expect(toast).not.toHaveBeenCalled();
 
     // the drag ends, the network comes back, the next drag draws them
     act(() => root.render(<Shell><div data-testid="chat" /></Shell>));
