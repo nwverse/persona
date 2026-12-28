@@ -771,13 +771,17 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     }
 
     private var overflowTools: some View {
-        let add = visibility(.openAttachments) == .more ? openAttach : nil
-        return moreTools(
-            model: visibility(.model) == .more && modesTitle != nil ? modes() : nil,
-            openAttach: add.map { open in { [plusFrame] in open(plusFrame.rect) } },
-            micTapped: visibility(.dictation) == .more ? micTapped : nil,
-            enlarge: visibility(.expand) == .more && canEnlarge ? enlarge : nil
-        ) {
+        var add: (() -> Void)?
+        if visibility(.openAttachments) == .more, let openAttach {
+            add = { [plusFrame] in openAttach(plusFrame.rect) }
+        }
+        var model: Modes?
+        if visibility(.model) == .more, modesTitle != nil { model = modes() }
+        var dictate: (() -> Void)?
+        if visibility(.dictation) == .more { dictate = { micTapped() } }
+        var expand: (() -> Void)?
+        if visibility(.expand) == .more, canEnlarge { expand = { enlarge() } }
+        return moreTools(model: model, openAttach: add, micTapped: dictate, enlarge: expand) {
             Label("Model and thinking effort", systemImage: Theme.Icon.effort)
         }
     }
