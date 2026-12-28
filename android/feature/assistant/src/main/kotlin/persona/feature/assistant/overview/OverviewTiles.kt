@@ -29,10 +29,10 @@ import persona.feature.assistant.proactive.rememberProactiveText
 import persona.feature.assistant.proactive.runPhaseVisual
 
 private enum class Tile(val title: Int, val icon: PhIcon, val hue: JHue) {
-    Computers(R.string.overview_computers, PersonaIcons.machine, JHue.Blue),
-    Tokens(R.string.overview_tokens, PersonaIcons.healthTrends, JHue.Indigo),
-    Knowledge(R.string.overview_knowledge, PersonaIcons.knowledge, JHue.Teal),
-    Calendar(R.string.overview_calendar, PersonaIcons.calendarView, JHue.Orange),
+    Computers(R.string.assistant_morning_computers, PersonaIcons.machine, JHue.Blue),
+    Tokens(R.string.assistant_morning_tokens, PersonaIcons.healthTrends, JHue.Indigo),
+    Knowledge(R.string.assistant_morning_knowledge, PersonaIcons.knowledge, JHue.Teal),
+    Calendar(R.string.assistant_morning_calendar, PersonaIcons.calendarView, JHue.Orange),
 }
 
 @Composable
@@ -105,29 +105,29 @@ private fun TileDetail(text: String) {
 @Composable
 private fun Computers(data: ComputerSummary) {
     if (data.total == 0) {
-        TileDetail(stringResource(R.string.overview_no_computers))
+        TileDetail(stringResource(R.string.assistant_morning_no_computers))
         return
     }
-    Metric(stringResource(R.string.overview_ratio, data.online, data.total), stringResource(R.string.overview_online))
+    Metric(stringResource(R.string.assistant_morning_ratio, data.online, data.total), stringResource(R.string.assistant_morning_online))
     if (data.cpu != null || data.memory != null) {
-        val unavailable = stringResource(R.string.overview_missing)
+        val unavailable = stringResource(R.string.assistant_morning_missing)
         val locale = currentLocale
         fun percent(n: Double?) = n?.let { LocalizedFormats.percent(it / 100.0, locale) } ?: unavailable
-        TileDetail(stringResource(R.string.overview_resources, percent(data.cpu), percent(data.memory)))
+        TileDetail(stringResource(R.string.assistant_morning_resources, percent(data.cpu), percent(data.memory)))
     }
-    data.offline?.let { TileDetail(stringResource(R.string.overview_offline, it.displayName)) }
+    data.offline?.let { TileDetail(stringResource(R.string.assistant_morning_offline, it.displayName)) }
 }
 
 @Composable
 private fun TokensToday(morning: OverviewMorning) {
     val days = morning.days
     val today = days?.lastOrNull()
-    Metric(today?.let { TokenFormat.count(it.total) } ?: stringResource(R.string.overview_missing))
+    Metric(today?.let { TokenFormat.count(it.total) } ?: stringResource(R.string.assistant_morning_missing))
     if (days != null && days.size > 1) {
         JSparkline(JSpark(days.map { it.total.toDouble() }, hue = Tile.Tokens.hue, fill = true),
             Modifier.fillMaxWidth().padding(top = Tokens.Space.xs).height(SparkSize.height))
     } else if (today != null) {
-        TileDetail(stringResource(R.string.overview_requests, today.requests))
+        TileDetail(stringResource(R.string.assistant_morning_requests, today.requests))
     }
 }
 
@@ -136,14 +136,14 @@ private fun Knowledge(morning: OverviewMorning) {
     val data = morning.knowledge
     val total = data?.total
     if (total == null) {
-        TileDetail(stringResource(if (data == null) R.string.overview_missing else R.string.overview_counting))
+        TileDetail(stringResource(if (data == null) R.string.assistant_morning_missing else R.string.assistant_morning_counting))
         return
     }
-    Metric(LocalizedFormats.number(total, currentLocale), stringResource(R.string.overview_entries))
+    Metric(LocalizedFormats.number(total, currentLocale), stringResource(R.string.assistant_morning_entries))
     val documents = data.documents
     val projects = data.projects
     if (documents != null && projects != null) {
-        TileDetail(stringResource(R.string.overview_knowledge_details, documents, projects))
+        TileDetail(stringResource(R.string.assistant_morning_knowledge_details, documents, projects))
     } else {
         data.bytes?.let { TileDetail(Formatter.formatShortFileSize(LocalContext.current, it)) }
     }
@@ -151,7 +151,7 @@ private fun Knowledge(morning: OverviewMorning) {
 
 @Composable
 private fun timeText(at: Instant?, now: ZonedDateTime): String =
-    if (at == null) stringResource(R.string.overview_all_day)
+    if (at == null) stringResource(R.string.assistant_morning_all_day)
     else DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(currentLocale).format(at.atZone(now.zone))
 
 @Composable
@@ -163,12 +163,12 @@ private fun Calendar(morning: OverviewMorning, now: ZonedDateTime) {
         ?: morning.agenda.firstOrNull { it.start == null }
     if (next == null) {
         TileDetail(stringResource(when {
-            morning.checkingDay -> R.string.overview_loading
-            morning.dayFailed -> R.string.overview_missing
-            else -> R.string.overview_nothing_upcoming
+            morning.checkingDay -> R.string.assistant_morning_loading
+            morning.dayFailed -> R.string.assistant_morning_missing
+            else -> R.string.assistant_morning_nothing_upcoming
         }))
     } else {
-        Metric(if (current != null) stringResource(R.string.overview_now) else timeText(next.start, now))
+        Metric(if (current != null) stringResource(R.string.assistant_morning_now) else timeText(next.start, now))
         TileDetail(next.title)
     }
 }
@@ -179,7 +179,7 @@ internal fun LazyListScope.overviewAgenda(
     val items = morning.agenda
     item("agenda-heading") {
         JSectionHeader(
-            stringResource(R.string.overview_agenda), count = items.size.takeIf { it > 0 },
+            stringResource(R.string.assistant_morning_agenda), count = items.size.takeIf { it > 0 },
             trailing = stringResource(R.string.assistant_info_schedule), onClick = actions.onOpenSchedule,
             modifier = Modifier.heightIn(min = Tokens.MinTouch.android),
         ) {
@@ -187,7 +187,7 @@ internal fun LazyListScope.overviewAgenda(
         }
     }
     if (items.isEmpty() && !morning.dayFailed) item("agenda-clear") {
-        Text(stringResource(if (morning.checkingDay) R.string.overview_loading else R.string.overview_free), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout,
+        Text(stringResource(if (morning.checkingDay) R.string.assistant_morning_loading else R.string.assistant_morning_free), color = PersonaTheme.palette.ink2, style = PersonaTheme.type.callout,
             modifier = Modifier.padding(horizontal = Tokens.Space.xs))
     }
     itemsIndexed(items, key = { _, event -> event.key }) { index, event ->
@@ -209,7 +209,7 @@ private fun AgendaRow(event: AgendaItem, now: ZonedDateTime, actions: OverviewAc
     }
     val status = when {
         event.phase != null -> phaseStatusWord(rememberProactiveText(), event.phase)
-        running -> stringResource(R.string.overview_now)
+        running -> stringResource(R.string.assistant_morning_now)
         event.end != null -> timeText(event.end, now)
         else -> null
     }

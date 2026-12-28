@@ -248,7 +248,7 @@ fun OverviewScreen(
             item("overview-morning") { OverviewTiles(morning, now, actions) }
             if (morning.failed) item("overview-refresh-error") {
                 JNotice(
-                    stringResource(R.string.overview_failed),
+                    stringResource(R.string.assistant_morning_failed),
                     modifier = Modifier.padding(top = Tokens.Space.s),
                     actionLabel = stringResource(persona.core.designsystem.R.string.designsystem_retry),
                     onAction = morning.refresh, inlineAction = true,
