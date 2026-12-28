@@ -3,8 +3,10 @@ import type { WidgetTodoToggleResult } from './ClientBootstrap';
 import { util } from '@kit.ArkTS';
 import { HttpFailure } from '../platform/HubTransport';
 import { type HubRepository, segment } from './HubRepository';
+import { PERSONAL_TODOS_MODULE_OFF, personalTodosRoute } from './TaskRouteCompat';
+import type { PersonalTodosRoute } from './TaskRouteCompat';
 import { Wire, ResourceRow } from './Wire';
-import { taskAckRow } from './TaskRouteCompat';
+import { domainDetailRow, taskAckRow } from './TaskRouteCompat';
 import type { ClientModel } from './ClientModel';
 
 export interface ClientResourceHost {
@@ -21,6 +23,11 @@ function managerHeaderFor(manager: string): Record<string, string> | undefined {
   const headers: Record<string, string> = {};
   headers['X-Persona-Manager'] = manager;
   return headers;
+}
+
+interface TodoAckRevision {
+  readonly version?: number;
+  readonly updatedAt?: string;
 }
 
 export class ClientResourceController {
@@ -79,21 +86,31 @@ export class ClientResourceController {
   private get repository(): HubRepository | undefined { return this.host.repository(); }
 
   /**
-   * Whether the target manager advertises the personal-todos module (#34745). The roster
-   * module_features list is authoritative when present; otherwise fall back to hub features for
-   * the default manager. Kept local so host test harnesses do not need another resolved module.
+   * The personal to-do route of the target manager (#34278). Its roster module_features list is
+   * authoritative when present; otherwise hub features speak for the default manager only. A roster
+   * entry that names no modules is an older manager, which the hub's own list cannot declare off.
    */
-  private personalTodosModuleEnabled(): boolean {
+  private personalTodosRoute(): PersonalTodosRoute {
     const manager = this.model.profile.manager || this.model.rosterDefaultId || '';
     const roster = this.model.managers || [];
-    if (roster.length > 0) {
-      const entry = roster.find((row: ResourceRow): boolean => row.id === manager);
-      const features = entry ? Wire.strings(entry.data(), 'module_features') : [];
-      if (features.includes('module.personal-todos')) return true;
-      if (features.includes('modules')) return false;
-    }
+    const entry = roster.find((row: ResourceRow): boolean => row.id === manager);
+    const own = personalTodosRoute(entry ? Wire.strings(entry.data(), 'module_features') : []);
+    if (own !== 'legacy') return own;
     const isDefault = !manager || manager === this.model.rosterDefaultId || roster.length === 0;
-    return isDefault && (this.model.features || []).includes('module.personal-todos');
+    const hub = isDefault ? personalTodosRoute(this.model.features || []) : 'legacy';
+    return entry && hub === 'disabled' ? 'legacy' : hub;
+  }
+
+  /**
+   * Create one owner personal reminder. The repository's strict pre-handler fallback retries the
+   * module POST once at /todos with the same op when the route is absent. A module that is switched
+   * off refuses before any request: /todos is retiring, and a task would be a different kind of item.
+   */
+  private async createPersonalTodo(repo: HubRepository, body: Record<string, Object>, admit: () => boolean): Promise<void> {
+    const route = this.personalTodosRoute();
+    if (route === 'disabled') throw new Error(PERSONAL_TODOS_MODULE_OFF);
+    const path = route === 'module' ? '/api/v1/modules/personal-todos/items' : '/api/v1/todos';
+    await repo.call(path, 'POST', body, '', admit, false, undefined, false, undefined, managerHeaderFor(this.model.profile.manager));
   }
 
   // A replacement repository may own the same profile and generation during a reconnect.
@@ -120,19 +137,23 @@ export class ClientResourceController {
 
   // Apply only the completion fields from a write receipt. A narrow TaskWritten
   // must not replace a richer directory row, or move an older revision forward.
-  private commitTodoCompletion(id: string, manager: string, requested: boolean, result: Record<string, Object>): void {
+  private commitTodoCompletion(id: string, manager: string, requested: boolean, result: Record<string, Object>): TodoAckRevision {
     const ack = taskAckRow(result);
     if (ack && (Wire.text(ack, 'id') !== id || Wire.text(ack, 'manager', manager) !== manager)) {
       throw new Error('request_updated');
     }
+    const rawRev = ack ? ack['state_revision'] : undefined;
+    const ackVersion = typeof rawRev === 'number' && Number.isSafeInteger(rawRev) && rawRev >= 0 ? rawRev : undefined;
+    const ackUpdatedAt = ack ? (Wire.text(ack, 'updated_at') || undefined) : undefined;
+    const ackRevision: TodoAckRevision = { version: ackVersion, updatedAt: ackUpdatedAt };
     const rows = this.model.todos;
     const index = rows.findIndex((row: ResourceRow): boolean => row.id === id &&
       (!row.group || row.group === this.model.profile.id) && (!row.manager || row.manager === manager));
-    if (index < 0) return;
+    if (index < 0) return ackRevision;
     const row = rows[index];
     const data = row.data();
     const revision = ack ? Wire.number(ack, 'state_revision') : 0;
-    if (revision > 0 && revision < Wire.number(data, 'state_revision')) return;
+    if (revision > 0 && revision < Wire.number(data, 'state_revision')) return ackRevision;
     // TaskWritten omits a cleared clock. Older, receipt-only replies confirm
     // the submitted boolean without supplying a timestamp.
     const doneAt = ack ? Wire.text(ack, 'done_at') : '';
@@ -140,6 +161,7 @@ export class ClientResourceController {
     data['done'] = done;
     data['done_at'] = doneAt;
     if (revision > 0) data['state_revision'] = revision;
+    if (ackUpdatedAt) data['updated_at'] = ackUpdatedAt;
     if (ack) data['reopened_at'] = Wire.text(ack, 'reopened_at');
     const completed = (state: string): boolean => ['done', 'completed'].includes(state.toLowerCase());
     for (const key of ['state', 'status', 'phase']) {
@@ -150,6 +172,7 @@ export class ClientResourceController {
     const next = rows.slice();
     next[index] = updated;
     this.commitPhoneTodos(next);
+    return ackRevision;
   }
 
   async refreshPhoneList(kind: string, repo: HubRepository, generation: number, scope: string, force: boolean): Promise<void> {
@@ -237,23 +260,16 @@ export class ClientResourceController {
     if (dueAt.trim()) body['due_at'] = dueAt.trim();
     else if (dueDate.trim()) body['due_date'] = dueDate.trim();
     try {
-      // H1 (#34745): free-text/share captures are owner personal reminders. When the manager
-      // advertises the personal-todos module, POST the item there; the repository's strict
-      // pre-handler fallback retries the legacy /todos collection once with the same op.
-      const personalModuleOn = this.personalTodosModuleEnabled();
-      if (personalModuleOn) {
-        const managerHeader = managerHeaderFor(this.model.profile.manager);
-        await repo.call('/api/v1/modules/personal-todos/items', 'POST', body, '',
-          (): boolean => this.owns(generation, scope, owner), false, undefined, false, undefined, managerHeader);
-      } else {
-        await repo.call('/api/v1/todos', 'POST', body, '', (): boolean => this.owns(generation, scope, owner));
-      }
+      // Free-text and share captures are owner personal reminders (#34745).
+      await this.createPersonalTodo(repo, body, (): boolean => this.owns(generation, scope, owner));
       if (this.owns(generation, scope, owner)) {
         this.todoRead.change++;
         this.refreshPhoneList('todo', repo, generation, scope, false).catch((): void => {});
       }
       return true;
-    } catch (_) {
+    } catch (error) {
+      // Callers only learn that the create failed; a switched-off module needs its reason shown.
+      if ((error as Error).message === PERSONAL_TODOS_MODULE_OFF && this.owns(generation, scope, owner)) this.host.failure(error as Error);
       return false;
     } finally {
       creating.delete(dedupKey);
@@ -262,7 +278,8 @@ export class ClientResourceController {
 
   async applyWidgetTodoToggle(todoId: string, done: boolean, manager: string = '',
     claim?: (proposed: string, replacing: string) => Promise<string>,
-    admit?: () => boolean): Promise<WidgetTodoToggleResult> {
+    admit?: () => boolean, expectedVersion: number = -1, expectedUpdatedAt?: string,
+    onApplied?: (version?: number, updatedAt?: string) => void): Promise<WidgetTodoToggleResult> {
     const cleanId = (todoId || '').trim();
     if (!cleanId) return 'drop';
     if (!this.model.connected && !this.model.demo) return 'retry';
@@ -277,6 +294,7 @@ export class ClientResourceController {
     const path = '/api/v1/tasks/' + segment(cleanId) + (cleanManager ? '?manager=' + segment(cleanManager) : '');
     if (!current() || this.model.operationBlocked(path)) return 'retry';
     let result: Record<string, Object>;
+    const body = Wire.payload(['done'], [done]);
     try {
       let operation = '';
       if (claim) {
@@ -296,9 +314,34 @@ export class ClientResourceController {
           if (operation !== proposed || !current()) return 'retry';
         }
       }
-      result = await repo.call(path, 'PATCH', Wire.payload(['done'], [done]), operation, current);
+      if (expectedVersion >= 0) {
+        body['expected_version'] = expectedVersion;
+      } else if (expectedUpdatedAt) {
+        // TaskSummary and the Core detail share updated_at but omit state_revision.
+        // Only the wide ledger can bind this rendered clock to the conditional PATCH.
+        const ledger = '/api/v1/todos/' + segment(cleanId) + (cleanManager ? '?manager=' + segment(cleanManager) : '');
+        const live = domainDetailRow(await repo.call(ledger, 'GET', {}, '', current));
+        if (!current()) return 'retry';
+        if (!live || Wire.text(live, 'id') !== cleanId || Wire.text(live, 'manager', cleanManager) !== cleanManager ||
+          Wire.text(live, 'updated_at') !== expectedUpdatedAt) return 'drop';
+        const status = Wire.text(live, 'state', Wire.text(live, 'status')).toLowerCase();
+        const completed = !!Wire.text(live, 'done_at') || Wire.bool(live, 'done') || status === 'done' || status === 'completed';
+        if (completed === done) return 'drop';
+        // The wide ledger omits zero. A malformed revision is never an unconditional write.
+        const version = Wire.has(live, 'state_revision') ? Wire.number(live, 'state_revision', -1) : 0;
+        if (!Number.isSafeInteger(version) || version < 0) return 'drop';
+        body['expected_version'] = version;
+        if (claim && (await claim(operation, '')) !== operation) return 'retry';
+        if (!current()) return 'retry';
+      }
+      result = await repo.call(path, 'PATCH', body, operation, current);
     } catch (error) {
       if (!current()) return 'retry';
+      if (Wire.has(body, 'expected_version') && error instanceof HttpFailure && error.status === 409 && error.code === 'version_conflict') {
+        // A stale card cannot authorize a write against a newer task revision.
+        this.todoRead.change++;
+        return 'drop';
+      }
       if (
         error instanceof HttpFailure &&
         (error.status === 400 || error.status === 403 || error.status === 404 || error.status === 410 || error.status === 422)
@@ -311,7 +354,8 @@ export class ClientResourceController {
     if (current()) {
       this.todoRead.change++;
       try {
-        this.commitTodoCompletion(cleanId, cleanManager, done, result);
+        const ack = this.commitTodoCompletion(cleanId, cleanManager, done, result);
+        if (onApplied) onApplied(ack.version, ack.updatedAt);
       } catch (error) {
         this.host.failure(error as Error);
       }
@@ -993,17 +1037,17 @@ export class ClientResourceController {
     const owner = this.repository;
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.model.target();
     if (row.manager !== this.model.profile.manager) return false;
+    // The editor stays open while the list is re-read, so a second tap must not create the item again.
+    const creating = this.todoCreatingKeys, createKey = row.kind === 'todo' && !row.id ? scope + '\0' + title.trim() : '';
+    if (createKey && creating.has(createKey)) return false;
+    if (createKey) creating.add(createKey);
     try {
       const repo = this.model.repo();
-      if (row.kind === 'todo' && !row.id && this.personalTodosModuleEnabled()) {
-        // A new owner todo edited from the generic resource page is a personal reminder: create
-        // through the module collection. The repository's strict route-absence fallback retries
-        // the wide /todos create once on an N-1 Hub.
+      if (createKey) {
+        // A new to-do from the generic resource page is an owner personal reminder.
         const body = Wire.payload(['title', 'notes'], [title, content]);
         if (done !== undefined) body['done'] = done;
-        const managerHeader = managerHeaderFor(this.model.profile.manager);
-        await repo.call('/api/v1/modules/personal-todos/items', 'POST', body, '',
-          (): boolean => this.owns(generation, scope, owner), false, undefined, false, undefined, managerHeader);
+        await this.createPersonalTodo(repo, body, (): boolean => this.owns(generation, scope, owner));
       } else {
         await repo.save(row, title, content, done);
       }
@@ -1011,6 +1055,7 @@ export class ClientResourceController {
       await this.reconcileAfterSave(row, generation, scope, target);
       return this.owns(generation, scope, owner) && this.model.target() === target;
     } catch (error) { if (this.owns(generation, scope, owner) && this.model.target() === target) this.host.failure(error as Error); return false; }
+    finally { if (createKey) creating.delete(createKey); }
   }
   async deleteResource(row: ResourceRow): Promise<boolean> {
     const owner = this.repository;
