@@ -1,8 +1,6 @@
 package conversationhistory
 
 import (
-	"strings"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,15 +21,9 @@ func StripUntrustedParams(params map[string]any) {
 // envelopes, Item.From, Item.Injected, Item.NativeLoopID, Item.Botmux, and Role="assistant").
 //
 // It never guesses from message body prose and never defaults an uncertain user item to human_direct or human.
+// Role="assistant" never emits a user-side origin, MessageSource.Origin only accepts automated origins, and explicit
+// Item.Origin/Item.SenderKind values are validated and cannot override conflicting structural provenance.
 func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assistantwire.AssistantMessageSenderKind) {
-	if it.Origin != "" || it.SenderKind != "" {
-		origin := assistantwire.AssistantMessageOrigin(it.Origin)
-		kind := assistantwire.AssistantMessageSenderKind(it.SenderKind)
-		if kind == "" {
-			kind = senderKindForOrigin(origin)
-		}
-		return origin, kind
-	}
 	if it.Role == "assistant" {
 		if it.RuntimePlaceholder {
 			return "", assistantwire.AssistantMessageSenderSystem
@@ -41,9 +33,9 @@ func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assist
 	if it.Role != "user" {
 		return "", ""
 	}
-	if src := prompts.StructuredItemSource(it); src != nil {
-		if src.Origin != "" {
-			origin := assistantwire.AssistantMessageOrigin(src.Origin)
+	src := prompts.StructuredItemSource(it)
+	if src != nil {
+		if origin, ok := automatedSourceOrigin(src.Origin); ok {
 			return origin, senderKindForOrigin(origin)
 		}
 		switch src.Kind {
@@ -56,8 +48,6 @@ func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assist
 		case proto.SourceSupervision, proto.SourceNotice, proto.SourceAutoContinue,
 			proto.SourceReaction, proto.SourceWeeklyReview, proto.SourceOwnerWordsProgress:
 			return assistantwire.AssistantMessageOriginSystemSnapshot, assistantwire.AssistantMessageSenderSystem
-		default:
-			return "", ""
 		}
 	}
 	if it.From != "" {
@@ -71,8 +61,6 @@ func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assist
 			return assistantwire.AssistantMessageOriginAssistantEvent, assistantwire.AssistantMessageSenderSystem
 		case proto.InjectedSystem, proto.InjectedTaskNotice:
 			return assistantwire.AssistantMessageOriginSystemSnapshot, assistantwire.AssistantMessageSenderSystem
-		default:
-			return "", ""
 		}
 	}
 	if it.NativeLoopID != "" {
@@ -83,6 +71,8 @@ func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assist
 		case proto.BotmuxMessage:
 			switch it.Botmux.SenderType {
 			case proto.BotmuxSenderUser:
+				// channel_human identifies a human sender on an external channel (which in a group chat may be
+				// someone other than the owner and must not be equated with human_direct).
 				return assistantwire.AssistantMessageOriginChannelHuman, assistantwire.AssistantMessageSenderHuman
 			case proto.BotmuxSenderBot:
 				return assistantwire.AssistantMessageOriginChannelBot, assistantwire.AssistantMessageSenderBot
@@ -95,7 +85,62 @@ func ClassifyOrigin(it proto.Item) (assistantwire.AssistantMessageOrigin, assist
 			return "", ""
 		}
 	}
-	return "", ""
+	if it.Origin == "" && it.SenderKind == "" {
+		return "", ""
+	}
+	if (it.Origin != "" && !it.Origin.Known()) || (it.SenderKind != "" && !it.SenderKind.Known()) {
+		return "", ""
+	}
+	hasAutomatedFact := src != nil || it.Injected != nil
+	origin := assistantwire.AssistantMessageOrigin(it.Origin)
+	kind := assistantwire.AssistantMessageSenderKind(it.SenderKind)
+	if origin != "" {
+		expectedKind := senderKindForOrigin(origin)
+		if kind != "" && kind != expectedKind {
+			return "", ""
+		}
+		if hasAutomatedFact && !isAutomatedOrigin(origin) {
+			return "", ""
+		}
+		return origin, expectedKind
+	}
+	if hasAutomatedFact && kind == assistantwire.AssistantMessageSenderHuman {
+		return "", ""
+	}
+	return "", kind
+}
+
+func automatedSourceOrigin(o proto.MessageOrigin) (assistantwire.AssistantMessageOrigin, bool) {
+	switch o {
+	case proto.MessageOriginAlert:
+		return assistantwire.AssistantMessageOriginAlert, true
+	case proto.MessageOriginAssistantEvent:
+		return assistantwire.AssistantMessageOriginAssistantEvent, true
+	case proto.MessageOriginA2ARelay:
+		return assistantwire.AssistantMessageOriginA2ARelay, true
+	case proto.MessageOriginSystemSnapshot:
+		return assistantwire.AssistantMessageOriginSystemSnapshot, true
+	case proto.MessageOriginCron:
+		return assistantwire.AssistantMessageOriginCron, true
+	case proto.MessageOriginChannelBot:
+		return assistantwire.AssistantMessageOriginChannelBot, true
+	default:
+		return "", false
+	}
+}
+
+func isAutomatedOrigin(origin assistantwire.AssistantMessageOrigin) bool {
+	switch origin {
+	case assistantwire.AssistantMessageOriginChannelBot,
+		assistantwire.AssistantMessageOriginAssistantEvent,
+		assistantwire.AssistantMessageOriginAlert,
+		assistantwire.AssistantMessageOriginA2ARelay,
+		assistantwire.AssistantMessageOriginSystemSnapshot,
+		assistantwire.AssistantMessageOriginCron:
+		return true
+	default:
+		return false
+	}
 }
 
 func senderKindForOrigin(origin assistantwire.AssistantMessageOrigin) assistantwire.AssistantMessageSenderKind {
@@ -114,18 +159,6 @@ func senderKindForOrigin(origin assistantwire.AssistantMessageOrigin) assistantw
 	default:
 		return ""
 	}
-}
-
-func itemLineID(id string) string {
-	line, _, _ := strings.Cut(id, "#")
-	return line
-}
-
-// MessageWithOrigin projects an item to an AssistantMessage including structured non-owner user origins
-// (a2a_relay, cron, alert, assistant_event, system_snapshot) while still keeping injected context blocks
-// separated from text. Uncertain items leave origin and sender_kind empty.
-func MessageWithOrigin(it proto.Item, sessionID string, humanSent func(session, id, text string, picture bool, line string) bool) (assistantwire.AssistantMessage, bool) {
-	return projectMessage(it, sessionID, humanSent, true)
 }
 
 func applyUserText(msg *assistantwire.AssistantMessage, it proto.Item) bool {

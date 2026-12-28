@@ -36,7 +36,11 @@ func TestArchiveThreadMessagesAuthorType(t *testing.T) {
 		{"id":104,"user":{"login":"deploy-app","type":"App"},"body":"Direct app type","created_at":%q,"updated_at":%q},
 		{"id":105,"user":{"login":"unknown-user"},"body":"Missing account type must stay omitted","created_at":%q,"updated_at":%q},
 		{"id":106,"user":{"login":"looks-like[bot]"},"body":"Missing account type with [bot] login suffix must not guess","created_at":%q,"updated_at":%q},
-		{"id":107,"user":{"login":"example-org","type":"Organization"},"body":"Organization account stays omitted","created_at":%q,"updated_at":%q}
+		{"id":107,"user":{"login":"example-org","type":"Organization"},"body":"Organization account stays omitted","created_at":%q,"updated_at":%q},
+		{"id":108,"user":{"login":"dependabot[bot]","type":"Bot"},"performed_via_github_app":{"id":29110,"slug":"dependabot","name":"Dependabot"},"body":"Bot via app stays bot","created_at":%q,"updated_at":%q},
+		{"id":109,"user":null,"body":"Deleted ghost user stays omitted","created_at":%q,"updated_at":%q},
+		{"id":110,"user":{"login":"   ","type":"User"},"body":"Whitespace-only login stays omitted","created_at":%q,"updated_at":%q},
+		{"id":111,"user":{"login":"alice","type":"User"},"body":"Edited human comment","created_at":%q,"updated_at":%q}
 	]`,
 		base.Add(time.Minute).Format(time.RFC3339), base.Add(time.Minute).Format(time.RFC3339),
 		base.Add(2*time.Minute).Format(time.RFC3339), base.Add(2*time.Minute).Format(time.RFC3339),
@@ -45,6 +49,10 @@ func TestArchiveThreadMessagesAuthorType(t *testing.T) {
 		base.Add(5*time.Minute).Format(time.RFC3339), base.Add(5*time.Minute).Format(time.RFC3339),
 		base.Add(6*time.Minute).Format(time.RFC3339), base.Add(6*time.Minute).Format(time.RFC3339),
 		base.Add(7*time.Minute).Format(time.RFC3339), base.Add(7*time.Minute).Format(time.RFC3339),
+		base.Add(8*time.Minute).Format(time.RFC3339), base.Add(8*time.Minute).Format(time.RFC3339),
+		base.Add(9*time.Minute).Format(time.RFC3339), base.Add(9*time.Minute).Format(time.RFC3339),
+		base.Add(10*time.Minute).Format(time.RFC3339), base.Add(10*time.Minute).Format(time.RFC3339),
+		base.Add(11*time.Minute).Format(time.RFC3339), base.Add(12*time.Minute).Format(time.RFC3339),
 	)
 
 	reviewsJSON := fmt.Sprintf(`[
@@ -102,6 +110,9 @@ func TestArchiveThreadMessagesAuthorType(t *testing.T) {
 		"c105": "",
 		"c106": "",
 		"c107": "",
+		"c108": wire.ArchiveAuthorBot,
+		"c109": "",
+		"c110": "",
 		"r201": wire.ArchiveAuthorHuman,
 		"r202": wire.ArchiveAuthorBot,
 		"r203": wire.ArchiveAuthorApp,
@@ -109,10 +120,36 @@ func TestArchiveThreadMessagesAuthorType(t *testing.T) {
 		"i301": wire.ArchiveAuthorHuman,
 		"i302": wire.ArchiveAuthorApp,
 	}
+	editedCommentID := wire.ArchiveMessageID(revisionID("c111", base.Add(12*time.Minute)))
+	want[editedCommentID] = wire.ArchiveAuthorHuman
 
 	for id, wantType := range want {
 		if got[id] != wantType {
 			t.Errorf("message %s author_type = %q, want %q", id, got[id], wantType)
 		}
+	}
+
+	// Issue description edit carries structured author_type (Bot wins over performed_via_github_app, empty user stays omitted).
+	marks := bodyMarks{}
+	botIssue := issuePayload
+	botIssue.User = User{Login: "release-bot[bot]", Type: "Bot"}
+	botIssue.PerformedViaGitHubApp = &wire.GitHubApp{ID: 1, Slug: "release-app"}
+	if _, changed := marks.changed(botIssue, "alice", base); changed {
+		t.Fatal("baseline observation must not emit edit")
+	}
+	botIssue.Body = "Updated checklist body."
+	botIssue.UpdatedAt = base.Add(20 * time.Minute)
+	editedBody, changed := marks.changed(botIssue, "alice", base)
+	if !changed || editedBody.AuthorType != wire.ArchiveAuthorBot {
+		t.Fatalf("edited bot issue = (%v, %+v), want changed with bot author_type", changed, editedBody)
+	}
+	ghostIssue := botIssue
+	ghostIssue.User = User{}
+	ghostIssue.PerformedViaGitHubApp = nil
+	ghostIssue.Body = "Edited by deleted user."
+	ghostIssue.UpdatedAt = base.Add(25 * time.Minute)
+	editedGhost, changed := marks.changed(ghostIssue, "alice", base)
+	if !changed || editedGhost.AuthorType != "" {
+		t.Fatalf("edited ghost issue = (%v, %+v), want changed with empty author_type", changed, editedGhost)
 	}
 }

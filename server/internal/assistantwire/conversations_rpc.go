@@ -120,7 +120,8 @@ type AssistantMessage struct {
 	OwnText string                `json:"own_text,omitempty"`
 	// Origin is where the message actually came from as recorded by the hub when accepted (human_direct,
 	// channel_human, channel_bot, assistant_event, alert, a2a_relay, system_snapshot, cron). Empty means unknown;
-	// readers must never default an empty value to human_direct.
+	// readers must never default an empty value to human_direct. channel_human marks a human sender on an external
+	// channel (in a group chat possibly someone other than the owner) and must not be equated with human_direct.
 	Origin AssistantMessageOrigin `json:"origin,omitempty"`
 	// SenderKind is who produced the message (human, bot, agent, system). Empty means unknown; readers must never
 	// default an empty value to human.

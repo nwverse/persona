@@ -184,11 +184,38 @@ type DayMessage = kbwire.DayMessage
 
 // Day returns a chat's messages of one day ("2006-01-02") and the days before and after it that have any.
 func (e *Engine) Day(chatID, day string) (msgs []DayMessage, prev, next string, err error) {
+	if _, perr := time.Parse("2006-01-02", day); perr != nil {
+		return nil, "", "", ErrNotFound
+	}
+	s := e.Store
+	s.lockArchive()
+	defer s.unlockArchive()
+	if err = s.pendingIngestLocked(chatID); err != nil {
+		return nil, "", "", err
+	}
+	if _, err = s.settleChatLocked(chatID); err != nil {
+		return nil, "", "", err
+	}
 	msgs, prev, next, err = e.readDayFiles(chatID, day)
 	if err != nil || len(msgs) == 0 {
 		return msgs, prev, next, err
 	}
-	e.attachDayAuthorTypes(chatID, day, msgs)
+	var c Chat
+	ok, err := readJSON(s.entityPath(KindChat, chatID), &c)
+	if err != nil || !ok {
+		return msgs, prev, next, nil
+	}
+	zone := s.zoneLocked()
+	if raw, rerr := os.ReadFile(s.path(KindChat, chatID, "messages", zoneFile)); rerr == nil {
+		if z, zerr := loadZone(strings.TrimSpace(string(raw))); zerr == nil {
+			zone = z
+		}
+	}
+	rv, rerr := s.receiptView(c.Source, c.SourceID, chatID)
+	if rerr != nil || !rv.hasLines() {
+		return msgs, prev, next, nil
+	}
+	applyDayReceiptView(msgs, day, zone, rv)
 	return msgs, prev, next, nil
 }
 
@@ -211,26 +238,4 @@ func (e *Engine) readDayFiles(chatID, day string) (msgs []DayMessage, prev, next
 		}
 	}
 	return msgs, prev, next, nil
-}
-
-func (e *Engine) attachDayAuthorTypes(chatID, day string, msgs []DayMessage) {
-	s := e.Store
-	s.lockArchive()
-	defer s.unlockArchive()
-	var c Chat
-	ok, err := readJSON(s.entityPath(KindChat, chatID), &c)
-	if err != nil || !ok {
-		return
-	}
-	zone := s.zoneLocked()
-	if raw, rerr := os.ReadFile(s.path(KindChat, chatID, "messages", zoneFile)); rerr == nil {
-		if z, zerr := loadZone(strings.TrimSpace(string(raw))); zerr == nil {
-			zone = z
-		}
-	}
-	r, err := s.receipts(c.Source, c.SourceID, chatID)
-	if err != nil || len(r.Lines) == 0 {
-		return
-	}
-	applyDayReceipts(msgs, day, zone, r)
 }

@@ -82,18 +82,20 @@ func revisionID(id string, at time.Time) string {
 }
 
 // archiveAuthorType derives author_type solely from GitHub's structured account/app fields
-// (performed_via_github_app and user.type). When uncertain, it returns "" rather than guessing from text or login.
+// (user.type and performed_via_github_app). Bot accounts remain bot even when GitHub also attaches
+// performed_via_github_app; when uncertain, it returns "" rather than guessing from text or login.
 func archiveAuthorType(u User, app *wire.GitHubApp) wire.ArchiveAuthorType {
+	if u.Type == "Bot" {
+		return wire.ArchiveAuthorBot
+	}
 	if app.Present() {
 		return wire.ArchiveAuthorApp
 	}
 	switch u.Type {
 	case "User":
-		if u.Login != "" {
+		if strings.TrimSpace(u.Login) != "" {
 			return wire.ArchiveAuthorHuman
 		}
-	case "Bot":
-		return wire.ArchiveAuthorBot
 	case "App":
 		return wire.ArchiveAuthorApp
 	}

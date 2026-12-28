@@ -73,17 +73,31 @@ func (e *Engine) DayWithIdentity(chatID, day string) (msgs []DayMessage, prev, n
 	if err != nil {
 		return
 	}
-	r, err := s.receipts(c.Source, c.SourceID, chatID)
+	rv, err := s.receiptView(c.Source, c.SourceID, chatID)
 	if err != nil {
 		return
 	}
-	identity = DayIdentity{Chat: &c, Zone: zone, Messages: applyDayReceipts(msgs, day, zone, r)}
+	identity = DayIdentity{Chat: &c, Zone: zone, Messages: applyDayReceiptView(msgs, day, zone, rv)}
 	return
 }
 
-// applyDayReceipts attaches uniquely matched receipt identities and verified author_type values onto msgs.
+// ClearUnreconciledOwnerHuman clears author_type="human" on owner-account messages (Mine=true)
+// when the platform sent-as-user ledger is unavailable, so callers cannot mistake an unreconciled
+// agent_on_behalf message for a verified human message. Non-owner human, bot, and app records stay intact.
+func ClearUnreconciledOwnerHuman(msgs []DayMessage, identity DayIdentity) {
+	for i := range msgs {
+		if msgs[i].AuthorType != kbwire.SourceAuthorHuman {
+			continue
+		}
+		if id, ok := identity.Messages[msgs[i].N]; ok && id.Mine {
+			msgs[i].AuthorType = ""
+		}
+	}
+}
+
+// applyDayReceiptView attaches uniquely matched receipt identities and verified author_type values onto msgs.
 // Ambiguous lines or receipts stay unmarked and never guess from message text.
-func applyDayReceipts(msgs []DayMessage, day string, zone *time.Location, r messageReceipts) map[int]MessageIdentity {
+func applyDayReceiptView(msgs []DayMessage, day string, zone *time.Location, rv receiptView) map[int]MessageIdentity {
 	matched := map[int]MessageIdentity{}
 	// The time remains separate from the body hash so re-zoning needs no receipt rewrite.
 	byLine := map[string][]int{}
@@ -97,10 +111,9 @@ func applyDayReceipts(msgs []DayMessage, day string, zone *time.Location, r mess
 		byLine[key] = append(byLine[key], m.N)
 	}
 	byReceipt := map[string][]MessageIdentity{}
-	for ref, line := range r.Lines {
-		at, exists := r.IDs[ref]
-		if !exists || line.Hash == "" || at.In(zone).Format("2006-01-02") != day {
-			continue
+	rv.eachLine(func(ref string, at time.Time, line messageReceiptLine) {
+		if line.Hash == "" || at.In(zone).Format("2006-01-02") != day {
+			return
 		}
 		key := at.In(zone).Format("15:04 ") + line.Hash
 		byReceipt[key] = append(byReceipt[key], MessageIdentity{
@@ -109,7 +122,7 @@ func applyDayReceipts(msgs []DayMessage, day string, zone *time.Location, r mess
 			Mine:       line.Mine,
 			AuthorType: sourceArchivedAuthorType(line.AuthorType),
 		})
-	}
+	})
 	for key, ns := range byLine {
 		refs := byReceipt[key]
 		if len(ns) > 1 || len(refs) > 1 {

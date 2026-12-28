@@ -256,10 +256,34 @@ func StructuredItemSource(it proto.Item) *proto.MessageSource {
 	}
 	if strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-") {
 		relayID := RelayMessageID(it.Text)
+		if source, _ := sourceMetadata(it.Text); source != nil {
+			if relayID == "" {
+				if source.Kind == proto.SourceSupervision {
+					return source
+				}
+				return nil
+			}
+			if it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
+				switch source.Kind {
+				case proto.SourceSupervision, proto.SourceConversation, proto.SourceExtension, proto.SourceNotice:
+					return source
+				case proto.SourceReaction:
+					if string(source.ReactionID) == relayID {
+						return source
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"sched-") {
+		relayID := RelayMessageID(it.Text)
 		if relayID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
-			if source, _ := sourceMetadata(it.Text); source != nil && (source.Kind == proto.SourceSupervision ||
-				relayID != "" && (source.Kind == proto.SourceNotice && source.OwnerSubscribed || source.Kind == proto.SourceReaction && string(source.ReactionID) == relayID)) {
-				return source
+			if source, _ := sourceMetadata(it.Text); source != nil {
+				switch source.Kind {
+				case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask:
+					return source
+				}
 			}
 		}
 		return nil

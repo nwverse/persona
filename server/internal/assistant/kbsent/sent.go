@@ -31,11 +31,12 @@ type kbSentStore interface {
 }
 
 type kbSentLine struct {
-	message  *kb.DayMessage
-	identity kb.MessageIdentity
-	minute   time.Time
-	body     string
-	mine     bool
+	message    *kb.DayMessage
+	identity   kb.MessageIdentity
+	minute     time.Time
+	body       string
+	reviewBody string
+	mine       bool
 }
 
 // DayStart is the start of the day that now is in, in now's zone.
@@ -66,10 +67,12 @@ func Day(ctx context.Context, st any, dayStart DayStart, e *kb.Engine, p assista
 	}
 	ledger, ok := st.(kbSentStore)
 	if !ok || identity.Chat == nil {
+		kb.ClearUnreconciledOwnerHuman(out.Messages, identity)
 		return out, nil
 	}
 	chat := newKBSentChat(identity.Chat, nil)
 	if chat.connector == "" {
+		kb.ClearUnreconciledOwnerHuman(out.Messages, identity)
 		return out, nil
 	}
 	// A Lark chat's sends are kept under each of Lark's connector ids, and the same chat may be archived twice, once
@@ -207,6 +210,7 @@ func kbSentLines(messages []kb.DayMessage, identity kb.DayIdentity, day string) 
 			mine = id.Mine && !id.Ambiguous
 		}
 		bodyKey := kbSentText(body)
+		reviewBodyKey := githubReviewFallbackBody(body)
 		var extras []time.Time
 		if !id.At.IsZero() {
 			at = id.At.Truncate(time.Minute)
@@ -214,9 +218,9 @@ func kbSentLines(messages []kb.DayMessage, identity kb.DayIdentity, day string) 
 			mine = false
 			id.Ambiguous = true
 		}
-		out = append(out, kbSentLine{message: m, identity: id, minute: at, body: bodyKey, mine: mine})
+		out = append(out, kbSentLine{message: m, identity: id, minute: at, body: bodyKey, reviewBody: reviewBodyKey, mine: mine})
 		for _, shifted := range extras {
-			out = append(out, kbSentLine{message: m, identity: kb.MessageIdentity{Ambiguous: true}, minute: shifted, body: bodyKey})
+			out = append(out, kbSentLine{message: m, identity: kb.MessageIdentity{Ambiguous: true}, minute: shifted, body: bodyKey, reviewBody: reviewBodyKey})
 		}
 	}
 	return out
@@ -234,18 +238,31 @@ func kbSentText(s string) string { return strings.Join(strings.Fields(s), "") }
 func (c kbSentChat) mark(lines []kbSentLine, rows []connectorwire.SentAsUser) {
 	byRef := map[string][]int{}
 	byText := map[string][]int{}
+	byReviewText := map[string][]int{}
+	var githubEditLines []int
 	for i, l := range lines {
 		if !l.mine && !l.identity.Ambiguous {
 			continue
 		}
 		if l.identity.Ref != "" {
 			byRef[l.identity.Ref] = append(byRef[l.identity.Ref], i)
+			if c.connector == "github" {
+				if _, isEdit := githubEditBaseRef(l.identity.Ref); isEdit {
+					githubEditLines = append(githubEditLines, i)
+				}
+			}
 		}
 		if l.body != "" {
 			byText[l.body] = append(byText[l.body], i)
 		}
+		if c.connector == "github" && l.reviewBody != "" {
+			byReviewText[l.reviewBody] = append(byReviewText[l.reviewBody], i)
+		}
 	}
 	for _, ids := range byText {
+		sort.Slice(ids, func(i, j int) bool { return lines[ids[i]].minute.Before(lines[ids[j]].minute) })
+	}
+	for _, ids := range byReviewText {
 		sort.Slice(ids, func(i, j int) bool { return lines[ids[i]].minute.Before(lines[ids[j]].minute) })
 	}
 	usedRows, usedLines := map[int]bool{}, map[int]bool{}
@@ -290,22 +307,100 @@ func (c kbSentChat) mark(lines []kbSentLine, rows []connectorwire.SentAsUser) {
 			continue
 		}
 		text := kbSentText(row.Text)
-		ids := byText[text]
-		start := sort.Search(len(ids), func(i int) bool { return lines[ids[i]].minute.Add(time.Minute + kbSentSlack).After(row.At) })
-		for _, i := range ids[start:] {
-			l := lines[i]
-			if l.minute.Add(-kbSentSlack).After(row.At) {
-				break
+		addFallback := func(ids []int, seen map[int]bool) {
+			start := sort.Search(len(ids), func(i int) bool { return lines[ids[i]].minute.Add(time.Minute + kbSentSlack).After(row.At) })
+			for _, i := range ids[start:] {
+				l := lines[i]
+				if l.minute.Add(-kbSentSlack).After(row.At) {
+					break
+				}
+				if seen[i] {
+					continue
+				}
+				// Two ids of one space that did not match name two messages; a Lark gateway id and an open-platform one
+				// say nothing about each other.
+				if l.identity.Ref != "" && row.MessageRef != "" && !usedLines[i] && (!c.lark || larkfamily.SameRefSpace(l.identity.Ref, row.MessageRef)) {
+					continue
+				}
+				seen[i] = true
+				fallback[r] = append(fallback[r], i)
 			}
-			// Two ids of one space that did not match name two messages; a Lark gateway id and an open-platform one
-			// say nothing about each other.
-			if l.identity.Ref != "" && row.MessageRef != "" && !usedLines[i] && (!c.lark || larkfamily.SameRefSpace(l.identity.Ref, row.MessageRef)) {
-				continue
-			}
-			fallback[r] = append(fallback[r], i)
+		}
+		seen := map[int]bool{}
+		addFallback(byText[text], seen)
+		if c.connector == "github" && row.Action == "github_review" && text != "" {
+			addFallback(byReviewText[text], seen)
 		}
 	}
 	match(fallback)
+	if c.connector == "github" && len(githubEditLines) > 0 {
+		c.reconcileGitHubEdits(lines, rows, githubEditLines)
+	}
+}
+
+// reconcileGitHubEdits resolves GitHub revision refs (c<id>-edit-..., i<id>-edit-..., body-edit-...) against
+// the sent-as-user ledger. Edits to a uniquely matched model-authored send are marked agent_on_behalf; any
+// other owner-account edit revision fails closed by clearing author_type="human" because GitHub does not report
+// who performed the edit and cross-day original sends may lie outside this day's ledger window.
+func (c kbSentChat) reconcileGitHubEdits(lines []kbSentLine, rows []connectorwire.SentAsUser, editIndices []int) {
+	ledgerByRef := map[string][]int{}
+	for r, row := range rows {
+		if !c.exactTarget(row) {
+			continue
+		}
+		if ref := kbSentRef(row); ref != "" {
+			ledgerByRef[ref] = append(ledgerByRef[ref], r)
+		}
+	}
+	for _, i := range editIndices {
+		l := lines[i]
+		m := l.message
+		if m == nil {
+			continue
+		}
+		if !l.mine || l.identity.Ambiguous {
+			if m.AuthorType == kbwire.SourceAuthorHuman {
+				m.AuthorType = ""
+			}
+			continue
+		}
+		baseRef, ok := githubEditBaseRef(l.identity.Ref)
+		if ok {
+			if matched := ledgerByRef[baseRef]; len(matched) == 1 {
+				row := rows[matched[0]]
+				if authored := outboundvoice.LedgerAuthored(row); authored.ByModel() && !outboundvoice.IsBotIdentitySend(row) {
+					m.SentBy, m.SentLedgerID, m.RecalledAt = "assistant", row.ID, row.RecalledAt
+					m.Authored, m.ToneCard, m.ToneCardVersion = authored, row.ToneCard, row.ToneCardVersion
+					m.AuthorType = kbwire.SourceAuthorAgentOnBehalf
+					continue
+				}
+			}
+		}
+		if m.AuthorType == kbwire.SourceAuthorHuman {
+			m.AuthorType = ""
+		}
+	}
+}
+
+func githubEditBaseRef(ref string) (string, bool) {
+	base, suffix, ok := strings.Cut(ref, "-edit-")
+	if !ok || base == "" || suffix == "" {
+		return "", false
+	}
+	return base, true
+}
+
+func githubReviewFallbackBody(body string) string {
+	for _, prefix := range []string{
+		"（review）批准了：",  // i18n-ignore: existing GitHub review archive format
+		"（review）要求修改：", // i18n-ignore: existing GitHub review archive format
+		"（review）评审了：",  // i18n-ignore: existing GitHub review archive format
+	} {
+		if rest, ok := strings.CutPrefix(body, prefix); ok {
+			return kbSentText(rest)
+		}
+	}
+	return ""
 }
 
 // target says whether row went to this chat. Generic destinations must equal the archive source ID, without lossy ID

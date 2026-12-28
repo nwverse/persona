@@ -10204,6 +10204,8 @@ export interface KBDayMessage {
   /**
    * Verified author class of the archived record (for example GitHub comments and reviews): "human", "bot", "app", or
    * "agent_on_behalf". "agent_on_behalf" is set only when the platform's own sent-as-user ledger recorded the action.
+   * When sent_origin is not "available", owner-account records cannot exclude "agent_on_behalf" and omit author_type
+   * rather than claiming "human" (callers needing verified owner-account author_type must read with sent.read).
    * Omitted when not known for certain; never default to "human".
    */
   author_type?: KBAuthorType;
@@ -11704,11 +11706,13 @@ export interface AssistantMessage {
   /** With pasted: the message without the pasted parts; absent when nothing else is left. */
   own_text?: string;
   /**
-   * Where the message actually came from as recorded by the hub when accepted: human_direct, channel_human,
-   * channel_bot, assistant_event, alert, a2a_relay, system_snapshot, or cron. Omitted when not known for certain;
-   * readers must treat an omitted value as unverified rather than defaulting to human_direct. When a human message
-   * carries an injected context block, origin describes the message itself while the injected block remains separated
-   * from text.
+   * Where the message actually came from as recorded by the hub when accepted: human_direct (owner-direct input
+   * verified by durable hub receipts, including hub-authenticated channel owner sends), channel_human (a human sender
+   * on an external chat channel, which in a group chat may be someone other than the owner and must not be equated
+   * with human_direct), channel_bot, assistant_event, alert, a2a_relay, system_snapshot, or cron. Omitted when not
+   * known for certain; readers must treat an omitted value as unverified rather than defaulting to human_direct. When
+   * a human message carries an injected context block, origin describes the message itself while the injected block
+   * remains separated from text.
    */
   origin?: AssistantMessageOrigin;
   /**

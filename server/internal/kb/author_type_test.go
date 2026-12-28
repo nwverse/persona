@@ -3,6 +3,8 @@ package kb
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,5 +107,176 @@ func TestAuthorTypePersistsThroughReceiptsAndFailsClosed(t *testing.T) {
 	}
 	if _, present := fields["author_type"]; present {
 		t.Fatalf("omitted author_type leaked into JSON: %s", raw)
+	}
+}
+
+func TestAuthorTypeReceiptsLogReplayReloadAndCache(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: st, Owner: "我", Logf: func(string, ...any) {}} // i18n-ignore: archive owner label
+	zone := st.Zone()
+	base := time.Date(2026, 5, 3, 10, 0, 0, 0, zone)
+	day := base.Format("2006-01-02")
+	sc := SourceChat{ID: "example-org/example-repo#77", Name: "Delta log test", Kind: "pr"}
+
+	// Batch 1 creates baseline .receipts.json.
+	if _, err := e.Ingest(context.Background(), authorTypeTestSource{}, sc, []SourceMessage{
+		{ID: "c1", SenderID: "alice", SenderName: "alice", AuthorType: kbwire.SourceAuthorHuman, Mine: true, Type: "TEXT", Text: "Baseline human", At: base},
+	}); err != nil {
+		t.Fatalf("Ingest batch 1: %v", err)
+	}
+	// Batch 2 appends to .receipts.log delta.
+	if _, err := e.Ingest(context.Background(), authorTypeTestSource{}, sc, []SourceMessage{
+		{ID: "c2", SenderID: "bot[bot]", SenderName: "bot[bot]", AuthorType: kbwire.SourceAuthorBot, Type: "TEXT", Text: "Delta bot", At: base.Add(time.Minute)},
+		{ID: "c3", SenderID: "alice", SenderName: "alice", AuthorType: kbwire.SourceAuthorApp, Mine: true, Type: "TEXT", Text: "Delta app", At: base.Add(2 * time.Minute)},
+	}); err != nil {
+		t.Fatalf("Ingest batch 2: %v", err)
+	}
+
+	// Reopen a fresh store & engine from disk to verify cold .receipts.log replay and receiptCache reuse.
+	reopenedSt, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened := &Engine{Store: reopenedSt, Owner: "我", Logf: func(string, ...any) {}} // i18n-ignore: archive owner label
+	chatID := ChatID("github", sc.ID)
+	want := []kbwire.SourceAuthorType{kbwire.SourceAuthorHuman, kbwire.SourceAuthorBot, kbwire.SourceAuthorApp}
+
+	msgs, _, _, err := reopened.Day(chatID, day)
+	if err != nil {
+		t.Fatalf("Day after reload: %v", err)
+	}
+	if len(msgs) != len(want) {
+		t.Fatalf("Day count = %d, want %d", len(msgs), len(want))
+	}
+	for i, w := range want {
+		if msgs[i].AuthorType != w {
+			t.Errorf("Day[%d] AuthorType = %q, want %q", i, msgs[i].AuthorType, w)
+		}
+	}
+	readsAfterFirst := reopenedSt.receiptsCache.baseReads.Load()
+
+	// Second Day and DayWithIdentity calls must hit receiptCache with zero additional base disk reads.
+	if _, _, _, err := reopened.Day(chatID, day); err != nil {
+		t.Fatalf("second Day: %v", err)
+	}
+	idMsgs, _, _, _, err := reopened.DayWithIdentity(chatID, day)
+	if err != nil {
+		t.Fatalf("DayWithIdentity after reload: %v", err)
+	}
+	if gotReads := reopenedSt.receiptsCache.baseReads.Load(); gotReads != readsAfterFirst {
+		t.Fatalf("receiptCache bypassed: baseReads grew from %d to %d", readsAfterFirst, gotReads)
+	}
+	for i, w := range want {
+		if idMsgs[i].AuthorType != w {
+			t.Errorf("DayWithIdentity[%d] AuthorType = %q, want %q", i, idMsgs[i].AuthorType, w)
+		}
+	}
+}
+
+func TestAuthorTypeConcurrentIngestAndDay(t *testing.T) {
+	e := testEngine(t, nil)
+	zone := e.Store.Zone()
+	base := time.Date(2026, 5, 4, 10, 0, 0, 0, zone)
+	day := base.Format("2006-01-02")
+	sc := SourceChat{ID: "example-org/example-repo#88", Name: "Race test", Kind: "pr"}
+	chatID := ChatID("github", sc.ID)
+
+	if _, err := e.Ingest(context.Background(), authorTypeTestSource{}, sc, []SourceMessage{
+		{ID: "c0", SenderID: "alice", SenderName: "alice", AuthorType: kbwire.SourceAuthorHuman, Type: "TEXT", Text: "Seed comment", At: base},
+	}); err != nil {
+		t.Fatalf("seed Ingest: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 1; i <= 10; i++ {
+			_, err := e.Ingest(context.Background(), authorTypeTestSource{}, sc, []SourceMessage{
+				{
+					ID:         fmt.Sprintf("c%d", i),
+					SenderID:   "ci[bot]",
+					SenderName: "ci[bot]",
+					AuthorType: kbwire.SourceAuthorBot,
+					Type:       "TEXT",
+					Text:       fmt.Sprintf("Bot check %d", i),
+					At:         base.Add(time.Duration(i) * time.Minute),
+				},
+			})
+			if err != nil {
+				t.Errorf("concurrent Ingest %d: %v", i, err)
+			}
+		}
+	})
+	for range 4 {
+		wg.Go(func() {
+			for range 20 {
+				msgs, _, _, err := e.Day(chatID, day)
+				if err != nil {
+					t.Errorf("concurrent Day: %v", err)
+					return
+				}
+				if len(msgs) == 0 || msgs[0].AuthorType != kbwire.SourceAuthorHuman {
+					t.Errorf("concurrent Day seed author_type lost: %+v", msgs)
+					return
+				}
+				idMsgs, _, _, _, err := e.DayWithIdentity(chatID, day)
+				if err != nil {
+					t.Errorf("concurrent DayWithIdentity: %v", err)
+					return
+				}
+				if len(idMsgs) == 0 || idMsgs[0].AuthorType != kbwire.SourceAuthorHuman {
+					t.Errorf("concurrent DayWithIdentity seed author_type lost: %+v", idMsgs)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+type larkSyncAuthorSource struct{}
+
+func (larkSyncAuthorSource) Name() string                                     { return "larksync" }
+func (larkSyncAuthorSource) Chats(context.Context, int) ([]SourceChat, error) { return nil, nil }
+func (larkSyncAuthorSource) Download(context.Context, string, string) error   { return nil }
+func (larkSyncAuthorSource) Messages(context.Context, SourceChat, string, int) ([]SourceMessage, string, bool, error) {
+	return nil, "", false, nil
+}
+
+func TestAlignGatewayRenamePreservesAuthorType(t *testing.T) {
+	e := testEngine(t, nil)
+	zone := e.Store.Zone()
+	base := time.Date(2026, 5, 5, 11, 0, 0, 0, zone)
+	day := base.Format("2006-01-02")
+	sc := SourceChat{ID: "oc_rename_author", Name: "Rename test", Kind: "group"}
+
+	if _, err := e.Ingest(context.Background(), larkSyncAuthorSource{}, sc, []SourceMessage{
+		{ID: "m1", SenderID: "u_bot", SenderName: "", AuthorType: kbwire.SourceAuthorBot, Type: "TEXT", Text: "Automated alert body", At: base},
+		{ID: "m2", SenderID: "u_bob", SenderName: "", AuthorType: kbwire.SourceAuthorHuman, Type: "TEXT", Text: "Human message body", At: base.Add(time.Minute)},
+	}); err != nil {
+		t.Fatalf("Ingest unknown senders: %v", err)
+	}
+
+	repairs := []SourceMessage{
+		{ID: "m1", SenderID: "u_bot", SenderName: "BuildBot", AuthorType: kbwire.SourceAuthorBot, Type: "TEXT", Text: "Automated alert body", At: base},
+		{ID: "m2", SenderID: "u_bob", SenderName: "Bob", AuthorType: kbwire.SourceAuthorHuman, Type: "TEXT", Text: "Human message body", At: base.Add(time.Minute)},
+	}
+	if err := e.repairLarkSyncSenders(larkSyncAuthorSource{}, sc, time.Time{}, repairs); err != nil {
+		t.Fatalf("repairLarkSyncSenders: %v", err)
+	}
+
+	chatID := ChatID("larksync", sc.ID)
+	msgs, _, _, err := e.Day(chatID, day)
+	if err != nil {
+		t.Fatalf("Day after rename: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("Day count = %d, want 2", len(msgs))
+	}
+	if msgs[0].AuthorType != kbwire.SourceAuthorBot || msgs[1].AuthorType != kbwire.SourceAuthorHuman {
+		t.Fatalf("rename dropped AuthorType: got [%q, %q], want [bot, human]", msgs[0].AuthorType, msgs[1].AuthorType)
 	}
 }
