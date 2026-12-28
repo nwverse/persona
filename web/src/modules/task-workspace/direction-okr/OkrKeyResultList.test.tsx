@@ -109,28 +109,22 @@ function boardWithKeyResults(): OkrBoard {
       key_results: KEY_RESULTS,
       metrics: [
         {
-          metric: {
-            id: "m_speed",
-            direction_id: "dir_okr",
-            title: "Dispatch latency",
-            unit: "ms",
-            direction: "lower_is_better",
-            baseline: 120,
-            target: 80,
-            definition_version: "v1",
-          },
-          series: [],
+          id: "m_speed",
+          direction_id: "dir_okr",
+          title: "Dispatch latency",
+          unit: "ms",
+          direction: "lower_is_better",
+          baseline: 120,
+          target: 80,
+          definition_version: "v1",
         },
         {
-          metric: {
-            id: "m_other",
-            direction_id: "dir_okr",
-            title: "Other number",
-            unit: "count",
-            direction: "higher_is_better",
-            definition_version: "v1",
-          },
-          series: [],
+          id: "m_other",
+          direction_id: "dir_okr",
+          title: "Other number",
+          unit: "count",
+          direction: "higher_is_better",
+          definition_version: "v1",
         },
       ],
       revision: 2,
@@ -323,7 +317,7 @@ describe("DirectionOkrSection key-result layout", () => {
     expect(host.querySelector('[data-testid="tw-okr-current-value"]')).toBeNull();
 
     await act(async () => {
-      toggle!.click();
+      (toggle as HTMLButtonElement).click();
     });
     await flush();
 
