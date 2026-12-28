@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"pgregory.net/rapid"
@@ -95,19 +94,9 @@ func TestInstallOpRenameMismatchFailsOperationAndUnblocksPreview(t *testing.T) {
 			t.Fatalf("async upgrade created new op %q instead of claiming %q", gotID, id)
 		}
 
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			v := h.snapshot(h.opByID(id))
-			if v.State == opFailed {
-				if v.EndedAt == nil || v.Error == "" {
-					t.Fatalf("failed async op missing EndedAt or Error: %+v", v)
-				}
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("async mismatched rename upgrade hung in state %q: %+v", v.State, v)
-			}
-			time.Sleep(10 * time.Millisecond)
+		v := waitOp(t, h, id, opFailed)
+		if v.EndedAt == nil || v.Error == "" {
+			t.Fatalf("failed async op missing EndedAt or Error: %+v", v)
 		}
 	})
 }
