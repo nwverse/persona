@@ -60,7 +60,7 @@ func TestReviewUsesOnlyTheBoundTicket(test *testing.T) {
 		`{"kind":"plan","plan_id":"   "}`,
 		`{"kind":"decision","todo_id":"   "}`,
 		`{"kind":"plan","plan_id":"plan\ninjected"}`,
-		`{"kind":"plan","plan_id":"` + strings.Repeat("a", maxReviewIDBytes+1) + `"}`,
+		`{"kind":"plan","plan_id":"` + strings.Repeat("a", maxReviewIDRunes+1) + `"}`,
 		`{"kind":"plan","plan_id":"plan","context_files":[""]}`,
 		`{"kind":"plan","plan_id":"plan","context_files":["../secret.txt"]}`,
 		`{"kind":"plan","plan_id":"plan","context_files":["."]}`,

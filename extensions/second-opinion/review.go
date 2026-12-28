@@ -157,6 +157,9 @@ func decodeModelReview(raw string) (rawModelReview, error) {
 }
 
 func parseReviewCandidate(candidate string) (rawModelReview, int, bool) {
+	if err := validateJSONStringTokens(candidate, maxReviewJSONTokens, nil); err != nil {
+		return rawModelReview{}, 0, false
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(candidate), &fields); err != nil || len(fields) == 0 {
 		return rawModelReview{}, 0, false
