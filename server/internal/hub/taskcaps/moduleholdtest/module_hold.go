@@ -78,18 +78,17 @@ func CheckReportedModule(
 
 // HubHarness binds the scenario runner to a real Hub HTTP/WebSocket server and bus.
 type HubHarness struct {
-	BaseURL              string
-	Client               *http.Client
-	Token                string
-	BusTokens            map[string]string
-	WaitOffline          func(t *testing.T, id string)
-	AdvanceClock         func(d time.Duration)
-	SeedUntrustedReport  func(id string, features []string)
-	HealthModuleState func() taskcaps.ModuleState
-	RevokeManager        func(ctx context.Context, id string) (bool, error)
-	ForgetManager        func(id string)
+	BaseURL             string
+	Client              *http.Client
+	Token               string
+	BusTokens           map[string]string
+	WaitOffline         func(t *testing.T, id string)
+	AdvanceClock        func(d time.Duration)
+	SeedUntrustedReport func(id string, features []string)
+	HealthModuleState   func() taskcaps.ModuleState
+	RevokeManager       func(ctx context.Context, id string) (bool, error)
+	ForgetManager       func(id string)
 }
-
 
 // healthDisabled evaluates the declared Health phone-tool gate through the hub's live module state.
 func (h HubHarness) healthDisabled() bool {
