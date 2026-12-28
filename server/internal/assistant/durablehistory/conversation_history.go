@@ -462,7 +462,12 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	fresh := true
 	offline := false
 	if h != nil {
-		offline = s.MachineOffline(ctx, machine)
+		// A retained device still advertises Online and Reachable. Its first RPC waits
+		// for a node which may not yet have the runtime. Only a latest display page
+		// can use this provisional answer. Never change live, strict or export reads.
+		reconnecting := !frozenCovered && p.Turns > 0 && p.LazyImages && newestHistoryRead(p) &&
+			s.reconnectGrace != nil && s.reconnectGrace(machine)
+		offline = reconnecting || s.MachineOffline(ctx, machine)
 		if listed {
 			fresh = c.Rev > 0 && h.Revision == c.Rev && !s.dirty(searchKey{machine, p.SessionID})
 		}
@@ -477,7 +482,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			copied.TailSeq = &end
 			pageHistory = &copied
 		}
-		if pageHistory.TailSeq != nil {
+		if pageHistory.TailSeq != nil || reconnecting {
 			if page, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
 				if offline && !frozenCovered {
 					page = partialHistoryPage(page)
@@ -1645,6 +1650,9 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 		machines = s.host.DeviceList(ctx)
 	}
 	for _, machine := range machines {
+		if ctx.Err() != nil || s.history.pressure.Holding(s.historyNow()) {
+			return
+		}
 		if !machine.Online && !machine.Reachable {
 			continue
 		}
@@ -1654,13 +1662,16 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 		}
 		aliases := strings.Join(s.host.PhysicalAliases(machine.ID), "\x00")
 		for _, c := range list {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || s.history.pressure.Holding(s.historyNow()) {
 				return
 			}
 			if !c.Assistant || c.PaneID != "" || c.IsDeleted() || shadowed(machine.ID, c.SessionID) {
 				continue
 			}
 			s.sweepConversation(ctx, st, machine.ID, aliases, c)
+		}
+		if ctx.Err() != nil || s.history.pressure.Holding(s.historyNow()) {
+			return
 		}
 		s.sweepQuiet(ctx, st, machine.ID, aliases, list, &quiet)
 	}
