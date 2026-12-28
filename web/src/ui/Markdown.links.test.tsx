@@ -455,6 +455,30 @@ describe("inline Markdown links", () => {
       expect(link.className).toBe("entity-link");
     });
 
+    it("keeps exact twin IDs unambiguous and preserves titles across managers", async () => {
+      const twinUuid = "11111111-2222-3333-4444-555555555555";
+      getState().assistant = {
+        machine_id: "computer",
+        conversations: [
+          session(twinUuid, "Claude chat", { assistant: true }),
+          session(`agy-${twinUuid}`, "Agy twin", { assistant: true }),
+        ],
+      };
+      const [schemeBare, pathBare] = await draw([
+        `[${twinUuid}](conversation://${twinUuid})`,
+        `[${twinUuid}](/persona/${twinUuid})`,
+      ].join(" "));
+      expect(schemeBare.textContent).toBe("Claude chat");
+      expect(pathBare.textContent).toBe("Claude chat");
+
+      // Default-manager conversation referenced while another manager is active stays resolvable with its title.
+      getState().assistant = { machine_id: "computer", manager: "work", conversations: [] };
+      getState().sessionSummaries = [session(agySid, "Default manager chat", { assistant: true })];
+      const [crossMgr] = await draw(`[${bareUuid}](conversation://${bareUuid})`);
+      expect(crossMgr.getAttribute("href")).toBe(`/persona/${agySid}?manager=assistant`);
+      expect(crossMgr.textContent).toBe("Default manager chat");
+    });
+
     it("strips conversation:// links in public share previews and keeps malformed links inert", async () => {
       const sharedLinks = await draw(`[Release pack](conversation://${agySid})`, { sharePreview: true });
       expect(sharedLinks).toHaveLength(0);

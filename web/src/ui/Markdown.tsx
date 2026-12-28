@@ -208,7 +208,7 @@ function cachedConversation({ sessions, assistant, sessionSummaries }: State, { 
     const fromProfile = rows === profile;
     for (const row of rows) {
       if (row.deleted || (!fromProfile && !row.assistant) || (mid && row.machine_id !== mid)) continue;
-      const rowExact = row.session_id === sid || (!sid.startsWith("agy-") && row.session_id === `agy-${sid}`);
+      const rowExact = row.session_id === sid;
       if (!rowExact && (exact || !conversationPrefix(sid, row.session_id))) continue;
       const rowOwner = row.manager ?? (fromProfile ? assistant?.manager : undefined);
       if (manager && !sameManager(rowOwner, manager)) continue;

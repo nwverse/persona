@@ -12,7 +12,7 @@ import {
   composers, CTRL, currentHubAddresses, isApiPath, linkRoute, matchHubPage, openLink, opensInApp, parse, safeSystemHref,
   waiting, WHOLE, type ComposerHandle, type ContextRef,
 } from "./links";
-import { sameManager } from "./manager-choice";
+import { defaultManager, otherManager, sameManager } from "./manager-choice";
 import type { PortLink } from "./port-links";
 import { getState, type State } from "./store";
 import type { Session } from "./types";
@@ -62,6 +62,8 @@ export type ConversationTarget =
   | { kind: "conversation"; sid: string; mid?: string; manager?: string }
   | { kind: "agent"; mid: string; sid: string };
 
+const CONVERSATION_HOST_RE = /^[^/?#@:]+$/;
+
 function safeSegment(segment: string): boolean {
   return Boolean(segment) && segment !== "." && segment !== ".." && !segment.includes("/") && !segment.includes("\\") && !CTRL.test(segment);
 }
@@ -70,32 +72,36 @@ function safeSegment(segment: string): boolean {
  *  `persona://conversation/<id>`) that Antigravity and other runtimes emit in Markdown replies. */
 export function parseConversationScheme(url: string): ConversationSchemeRef | null {
   const raw = url.trim();
-  if (!raw || CTRL.test(raw) || raw.includes("\\")) return null;
+  if (!raw || CTRL.test(raw) || raw.includes("\\") || raw.includes("?") || raw.includes("#")) return null;
+  const schemeSep = raw.indexOf("://");
+  if (schemeSep <= 0) return null;
+  const scheme = raw.slice(0, schemeSep).toLowerCase();
+  if (scheme !== "conversation" && !APP_SCHEMES.has(scheme)) return null;
+  const afterScheme = raw.slice(schemeSep + 3);
+  if (!afterScheme || afterScheme.startsWith("/") || afterScheme.includes("//")) return null;
+  if (/%(?:25)*5c/i.test(afterScheme) || /(?:^|\/|%2f)(?:\.|%(?:25)*2e){1,2}(?:$|\/|%2f)/i.test(afterScheme)) return null;
   const u = parse(raw);
-  if (!u || u.username || u.password || u.search || u.hash) return null;
-  const afterScheme = raw.slice(u.protocol.length).split(/[?#]/, 1)[0];
-  if (/(?:^|\/|%2f)(?:\.|%(?:25)*2e){1,2}(?:$|\/|%2f)/i.test(afterScheme)) return null;
-  const scheme = u.protocol.toLowerCase();
-  if (scheme === "conversation:") {
-    try {
-      const parts = `${u.host}${u.pathname}`.split("/").filter(Boolean).map(decodeURIComponent);
-      if (!parts.length || parts.length > 2 || !parts.every(safeSegment)) return null;
-      return parts.length === 1 ? { sid: parts[0] } : { mid: parts[0], sid: parts[1] };
-    } catch {
-      return null;
-    }
+  if (!u || u.username || u.password || u.port || u.search || u.hash || !u.host) return null;
+  const trimmed = afterScheme.endsWith("/") ? afterScheme.slice(0, -1) : afterScheme;
+  const rawParts = trimmed.split("/");
+  if (!CONVERSATION_HOST_RE.test(rawParts[0] ?? "")) return null;
+  let parts: string[];
+  try {
+    parts = rawParts.map(decodeURIComponent);
+  } catch {
+    return null;
   }
-  if (APP_SCHEMES.has(scheme.slice(0, -1))) {
-    try {
-      const parts = `${u.host}${u.pathname}`.split("/").filter(Boolean).map(decodeURIComponent);
-      if (parts[0] === "conversation" && (parts.length === 2 || parts.length === 3) && parts.slice(1).every(safeSegment)) {
-        return parts.length === 2 ? { sid: parts[1] } : { mid: parts[1], sid: parts[2] };
-      }
-    } catch {
-      return null;
-    }
+  if (!parts.every(safeSegment)) return null;
+  if (scheme === "conversation") {
+    if (parts.length !== 1 && parts.length !== 2) return null;
+    const sid = parts.length === 1 ? parts[0]! : parts[1]!;
+    if (sid === "new") return null;
+    return parts.length === 1 ? { sid } : { mid: parts[0]!, sid };
   }
-  return null;
+  if (parts[0]!.toLowerCase() !== "conversation" || (parts.length !== 2 && parts.length !== 3)) return null;
+  const sid = parts.length === 2 ? parts[1]! : parts[2]!;
+  if (sid === "new") return null;
+  return parts.length === 2 ? { sid } : { mid: parts[1]!, sid };
 }
 
 /** Resolves a conversation scheme link against cached sessions: exact session_id wins, then `agy-<id>` for bare
@@ -109,28 +115,51 @@ export function resolveConversationTarget(
   const wantManager = ref.manager ?? manager;
   const agy = ref.sid.startsWith("agy-") ? "" : `agy-${ref.sid}`;
   const profile = assistant?.conversations;
-  const lists = [profile, ...(ref.mid ? [sessions[ref.mid]] : Object.values(sessions)), sessionSummaries];
-  let best: { row: Session; assistant: boolean; owner?: string; exact: boolean; sameMgr: boolean } | undefined;
+  const machineLists = ref.mid ? (Object.hasOwn(sessions, ref.mid) ? [sessions[ref.mid]] : []) : Object.values(sessions);
+  const lists = [profile, ...machineLists, sessionSummaries];
+
+  const latest = new Map<string, { row: Session; assistant: boolean; owner?: string; exact: boolean }>();
   for (const rows of lists) {
     if (!rows) continue;
     const fromProfile = rows === profile;
     for (const row of rows) {
-      if (row.deleted || (ref.mid && row.machine_id !== ref.mid)) continue;
+      if (ref.mid && row.machine_id !== ref.mid) continue;
       const exact = row.session_id === ref.sid;
       if (!exact && (!agy || row.session_id !== agy)) continue;
+      const key = `${row.machine_id}\0${row.session_id}`;
       const isAsst = fromProfile || Boolean(row.assistant);
       const owner = row.manager ?? (fromProfile ? assistant?.manager : undefined);
-      const sameMgr = !wantManager || sameManager(owner, wantManager);
-      if (!best || (exact && !best.exact) || (exact === best.exact && sameMgr && !best.sameMgr) ||
-          (exact === best.exact && sameMgr === best.sameMgr && isAsst && !best.assistant)) {
-        best = { row, assistant: isAsst, owner, exact, sameMgr };
+      const prev = latest.get(key);
+      if (!prev || (row.rev ?? 0) > (prev.row.rev ?? 0)) {
+        latest.set(key, { row, assistant: isAsst || Boolean(prev?.assistant), owner: owner ?? prev?.owner, exact });
+      } else if ((row.rev ?? 0) === (prev.row.rev ?? 0)) {
+        latest.set(key, {
+          row: prev.row.deleted ? prev.row : row.deleted ? row : prev.row,
+          assistant: prev.assistant || isAsst,
+          owner: prev.owner ?? owner,
+          exact,
+        });
       }
     }
   }
-  if (!best) return { kind: "conversation", sid: ref.sid, ...(ref.mid ? { mid: ref.mid } : {}), ...(ref.manager ? { manager: ref.manager } : {}) };
+
+  let best: { row: Session; assistant: boolean; owner?: string; exact: boolean; sameMgr: boolean } | undefined;
+  for (const entry of latest.values()) {
+    if (entry.row.deleted) continue;
+    const sameMgr = !wantManager || sameManager(entry.owner, wantManager);
+    if (!best || (entry.exact && !best.exact) || (entry.exact === best.exact && sameMgr && !best.sameMgr) ||
+        (entry.exact === best.exact && sameMgr === best.sameMgr && entry.assistant && !best.assistant)) {
+      best = { ...entry, sameMgr };
+    }
+  }
+
+  if (!best) {
+    const fallbackOwner = ref.manager ?? (wantManager && (!sameManager(wantManager, assistant?.manager) || otherManager(wantManager)) ? wantManager : undefined);
+    return { kind: "conversation", sid: ref.sid, ...(ref.mid ? { mid: ref.mid } : {}), ...(fallbackOwner ? { manager: fallbackOwner } : {}) };
+  }
   if (!best.assistant && best.row.machine_id) return { kind: "agent", mid: best.row.machine_id, sid: best.row.session_id };
   const mid = ref.mid ?? (best.row.machine_id && best.row.machine_id !== assistant?.machine_id ? best.row.machine_id : undefined);
-  const owner = ref.manager ?? (best.owner && !sameManager(best.owner, assistant?.manager) ? best.owner : undefined);
+  const owner = ref.manager ?? (!sameManager(best.owner, assistant?.manager) ? (best.owner || defaultManager()) : otherManager(best.owner));
   return { kind: "conversation", sid: best.row.session_id, ...(mid ? { mid } : {}), ...(owner ? { manager: owner } : {}) };
 }
 
@@ -191,7 +220,7 @@ export function clickLink(e: React.MouseEvent, url: string | undefined, title?: 
   const convPath = conversationSchemePath(url, manager);
   if (convPath) {
     e.preventDefault();
-    openLink(convPath, title, manager);
+    openLink(`${BASE}${convPath}`, title, manager);
     return;
   }
   if (!opensInApp(url)) return;
