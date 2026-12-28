@@ -13,8 +13,9 @@ export function closeToTray(
   quitting: () => boolean,
   canActivate: () => boolean = () => true,
 ): void {
+  if (window.isDestroyed()) return;
   window.on("close", event => {
-    if (quitting()) return;
+    if (window.isDestroyed() || quitting()) return;
     event.preventDefault();
     window.hide();
   });
@@ -46,9 +47,14 @@ export function installTray(labels: TrayLabels, open: () => void, quit: () => vo
   tray.setToolTip("Persona");
   let updateItems: readonly UpdateMenuItem[] = [];
   let liveItems: readonly LiveMenuItem[] = [];
-  const draw = () => tray.setContextMenu(Menu.buildFromTemplate(trayTemplate(labels, updateItems, { open, quit, update, live }, liveItems)));
+  const draw = () => {
+    if (tray.isDestroyed()) return;
+    tray.setContextMenu(Menu.buildFromTemplate(trayTemplate(labels, updateItems, { open, quit, update, live }, liveItems)));
+  };
   draw();
-  tray.on("click", open);
+  tray.on("click", () => {
+    if (!tray.isDestroyed()) open();
+  });
   return {
     tray,
     setUpdate: items => { updateItems = items; draw(); },
