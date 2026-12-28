@@ -18,10 +18,21 @@ import (
 // prefixes are scoped to one direction storage scope; request ids are opaque
 // and never select a task, script or destination.
 const (
-	okrManualPrefix     = "m/"
-	okrManualIDMaxLen   = 128
-	okrManualBusyReason = "already_running"
+	okrManualPrefix       = "m/"
+	okrManualIDMaxLen     = 128
+	okrManualBusyReason   = "already_running"
+	okrTerminalizeTimeout = 5 * time.Second
 )
+
+// okrTerminalizeContext detaches caller cancellation while keeping a bounded
+// write deadline so an already-admitted collection request or merge event can
+// still persist its terminal state after client disconnect or timeout.
+func okrTerminalizeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), okrTerminalizeTimeout)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), okrTerminalizeTimeout)
+}
 
 type manualCollectionRequest struct {
 	DirectionID string    `json:"direction_id"`
@@ -69,7 +80,6 @@ func okrCollectorSpecFor(def okrwire.MeasurementDefinition, manifest string) mod
 		EveryMinutes: int(def.ExpectedCadence / time.Minute),
 		Manifest:     manifest,
 		AllowManual:  true,
-		EventSource:  mergeCollectionEvent,
 		Program: modapi.ScheduledScript{
 			Interpreter:    def.Script.Interpreter,
 			Source:         def.Script.Source,
@@ -249,49 +259,43 @@ func (s *okrStore) runCollection(ctx context.Context, direction, requestedTenure
 
 	run, runErr := s.owned.RunOwnedManual(ctx, key, requestID)
 	if runErr != nil {
+		var state, reason string
 		switch {
 		case errors.Is(runErr, modapi.ErrOwnedRunBusy):
 			// Another occurrence owns the task; close this admission as
 			// failed without claiming an execution or a measurement.
-			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
-				modapi.ManualStateFailed, okrManualBusyReason)
-			return okrwire.CollectionRunResult{
-				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateFailed, Reason: okrManualBusyReason,
-			}, nil
+			state, reason = modapi.ManualStateFailed, okrManualBusyReason
 		case run.Unknown || isUnknownRunError(runErr):
 			// The node outcome is unknown; the request stays closed as unknown
 			// and the same identity is never executed twice.
-			reason := manualFailureReason(runErr)
-			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
-				modapi.ManualStateUnknown, reason)
-			return okrwire.CollectionRunResult{
-				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateUnknown, Reason: reason,
-			}, nil
+			state, reason = modapi.ManualStateUnknown, manualFailureReason(runErr)
 		case errors.Is(runErr, modapi.ErrScheduleNotEligible) || errors.Is(runErr, errOKRForbidden):
 			// Stale view, revoked grant, unloaded slot or ended direction.
-			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
-				modapi.ManualStateFailed, "not_eligible")
-			return okrwire.CollectionRunResult{
-				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateFailed, Reason: "not_eligible",
-			}, nil
+			state, reason = modapi.ManualStateFailed, "not_eligible"
 		default:
-			reason := manualFailureReason(runErr)
-			_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID,
-				modapi.ManualStateFailed, reason)
-			return okrwire.CollectionRunResult{
-				RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateFailed, Reason: reason,
-			}, nil
+			state, reason = modapi.ManualStateFailed, manualFailureReason(runErr)
 		}
+		_ = s.terminalizeManualRequest(ctx, direction, scopeTenure, requestID, state, reason)
+		tctx, cancel := okrTerminalizeContext(ctx)
+		defer cancel()
+		if stored, loadErr := s.loadManualRequest(tctx, direction, scopeTenure, requestID); loadErr == nil && stored != nil && stored.State == modapi.ManualStateCommitted {
+			return s.manualRunResult(tctx, direction, scopeTenure, *stored), nil
+		}
+		return okrwire.CollectionRunResult{
+			RequestID: okrwire.ManualRequestID(requestID), State: state, Reason: reason,
+		}, nil
 	}
 
-	committed, err := s.loadManualRequest(ctx, direction, scopeTenure, requestID)
+	tctx, cancel := okrTerminalizeContext(ctx)
+	defer cancel()
+	committed, err := s.loadManualRequest(tctx, direction, scopeTenure, requestID)
 	if err != nil {
 		return okrwire.CollectionRunResult{}, err
 	}
 	if committed == nil {
 		return okrwire.CollectionRunResult{RequestID: okrwire.ManualRequestID(requestID), State: modapi.ManualStateUnknown}, nil
 	}
-	return s.manualRunResult(ctx, direction, scopeTenure, *committed), nil
+	return s.manualRunResult(tctx, direction, scopeTenure, *committed), nil
 }
 
 func manualFailureReason(err error) string {
@@ -305,11 +309,14 @@ func manualFailureReason(err error) string {
 	}
 }
 
-// isUnknownRunError reports a lost node acknowledgement without exposing
-// transport text. The request stays open as unknown and is never re-executed
-// under the same identity.
+// isUnknownRunError reports a lost node acknowledgement or caller cancellation
+// without exposing transport text. The request stays closed as unknown and is
+// never re-executed under the same identity.
 func isUnknownRunError(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "unknown") || errors.Is(err, modapi.ErrScheduleUnavailable))
+	return err != nil && (strings.Contains(err.Error(), "unknown") ||
+		errors.Is(err, modapi.ErrScheduleUnavailable) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded))
 }
 
 func (s *okrStore) manualRunResult(ctx context.Context, direction, tenure string, request manualCollectionRequest) okrwire.CollectionRunResult {
@@ -445,8 +452,10 @@ func (s *okrStore) markManualExecution(ctx context.Context, direction, scopeTenu
 // terminalizeManualRequest closes an admission only while it is still
 // accepted or execution. A committed request is never downgraded.
 func (s *okrStore) terminalizeManualRequest(ctx context.Context, direction, tenure, requestID, state, reason string) error {
+	tctx, cancel := okrTerminalizeContext(ctx)
+	defer cancel()
 	for attempt := 0; attempt < 3; attempt++ {
-		request, record, err := s.loadManualRequestRecord(ctx, direction, tenure, requestID)
+		request, record, err := s.loadManualRequestRecord(tctx, direction, tenure, requestID)
 		if err != nil || request == nil {
 			return err
 		}
@@ -465,7 +474,7 @@ func (s *okrStore) terminalizeManualRequest(ctx context.Context, direction, tenu
 		if err != nil {
 			return err
 		}
-		if err := s.commit(ctx, []modapi.RecordOperation{op}); err != nil {
+		if err := s.commit(tctx, []modapi.RecordOperation{op}); err != nil {
 			if errors.Is(err, errOKRConflict) {
 				continue
 			}
@@ -561,26 +570,6 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		admission, err = s.commitManualAdmission(*request, requestRecord)
 		if err != nil {
 			return err
-		}
-	} else if occurrence.EventKey != "" {
-		eventAdmission, eventRecord, loadErr := s.loadMergeEventRecord(ctx, binding.Direction, scopeTenure, occurrence.EventKey)
-		if loadErr != nil {
-			return loadErr
-		}
-		if eventAdmission != nil &&
-			eventAdmission.State == modapi.ManualStateCommitted &&
-			eventAdmission.RunID == string(occurrence.RunID) {
-			if eventAdmission.CycleID != ticket.cycle {
-				// The committed observation belongs to the original cycle; a
-				// replay after rollover must not be ingested into the active one.
-				return modapi.ErrScheduleNotEligible
-			}
-			// The receipt replay below is idempotent and writes no new evidence.
-		} else {
-			admission, err = s.commitMergeEvent(ctx, binding.Direction, scopeTenure, occurrence, ticket, eventAdmission, eventRecord)
-			if err != nil {
-				return err
-			}
 		}
 	}
 
