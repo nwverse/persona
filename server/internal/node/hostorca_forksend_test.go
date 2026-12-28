@@ -103,8 +103,8 @@ func TestOrcaSendTypesIntoTheDrivenPane(t *testing.T) {
 	// The list no longer has the session, and a refresh cannot learn it from the process table. The process file
 	// and the pane variable still name this terminal.
 	n.mu.Lock()
-	n.agents = map[string]host.Agent{}
-	n.hostAgents = nil
+	seedLiveAgentsLocked(n, map[string]host.Agent{})
+	n.hostBook.AcceptAnswer(host.Orca, 1, nil, nil)
 	n.processSessions = nil
 	n.panes.Bind(n.paneGrantsLocked(), pane, sidB)
 	n.panePIDs[pane] = panePID{pid: 0, checked: time.Now()}

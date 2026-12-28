@@ -2,10 +2,13 @@ package formats
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"pgregory.net/rapid"
 )
 
 func syntheticGB11643(prefix17 string) string {
@@ -350,5 +353,319 @@ func TestRedactCardJSONTableAndMailtoAndSchema10(t *testing.T) {
 	}
 	if !strings.Contains(redV1, `"tag":"note"`) {
 		t.Fatalf("v1 card missing note element: %s", redV1)
+	}
+}
+
+func TestRedactCardJSONPlainTextTableStructuralAndSkippedKeys(t *testing.T) {
+	validID := syntheticGB11643("11010519900101001")
+	validCard := syntheticLuhn("622202000000000")
+
+	// Card 2.0 table with only plain-text columns (no lark_md/markdown column) whose
+	// column keys collide with structural keys, skipped subtrees, config, and link keys.
+	tableCard := map[string]any{
+		"schema": "2.0",
+		"body": map[string]any{
+			"elements": []any{
+				map[string]any{
+					"tag": "table",
+					"columns": []any{
+						map[string]any{"name": "name", "display_name": "Contact", "data_type": "text"},
+						map[string]any{"name": "value", "display_name": "Value", "data_type": "text"},
+						map[string]any{"name": "type", "display_name": "Type", "data_type": "text"},
+						map[string]any{"name": "config", "display_name": "Config", "data_type": "text"},
+						map[string]any{"name": "url", "display_name": "Link", "data_type": "text"},
+					},
+					"rows": []any{
+						map[string]any{
+							"name":   "alice@example.com",
+							"value":  "13800138000",
+							"type":   validID,
+							"config": validCard,
+							"url":    "bob@example.org",
+						},
+					},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(tableCard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	red, _, hits := RedactCardJSON(string(raw), "", nil, "masked")
+	if hits != 5 {
+		t.Fatalf("plain-text table hits = %d, want 5; card=%s", hits, red)
+	}
+	for _, secret := range []string{"alice@example.com", "13800138000", validID, validCard, "bob@example.org"} {
+		if strings.Contains(red, secret) {
+			t.Fatalf("plain-text table leaked %q: %s", secret, red)
+		}
+	}
+	// Column schema names stay intact and plain-text cells use unescaped stars.
+	if !strings.Contains(red, `"name":"******example.com"`) {
+		t.Fatalf("expected plain-text masked email in name cell: %s", red)
+	}
+	if !strings.Contains(red, `"value":"***********"`) {
+		t.Fatalf("expected plain-text masked phone in value cell: %s", red)
+	}
+	if !strings.Contains(red, `"name":"name"`) || !strings.Contains(red, `"name":"value"`) {
+		t.Fatalf("column definitions should keep original column keys: %s", red)
+	}
+
+	// Second pass must remain strictly idempotent.
+	again, _, againHits := RedactCardJSON(red, "", nil, "masked")
+	if againHits != 0 || again != red {
+		t.Fatalf("second pass not idempotent: hits=%d eq=%v", againHits, again == red)
+	}
+}
+
+func TestRedactCardJSONTableProperty(t *testing.T) {
+	colKeyPool := []string{"name", "value", "type", "config", "url", "behaviors", "lines", "token", "details"}
+	dataTypes := []string{"text", "number", "lark_md", "markdown"}
+	secretValues := []string{
+		"alice@example.com",
+		"13800138000",
+		syntheticGB11643("11010519900101001"),
+		syntheticLuhn("622202000000000"),
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		numCols := rapid.IntRange(1, 4).Draw(rt, "numCols")
+		picked := make([]string, 0, numCols)
+		seen := make(map[string]bool, numCols)
+		for len(picked) < numCols {
+			k := rapid.SampledFrom(colKeyPool).Draw(rt, "colKey")
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			picked = append(picked, k)
+		}
+
+		cols := make([]any, 0, numCols)
+		row := make(map[string]any, numCols)
+		secrets := make(map[string]string, numCols)
+		isMD := make(map[string]bool, numCols)
+		for _, k := range picked {
+			dt := rapid.SampledFrom(dataTypes).Draw(rt, "dataType_"+k)
+			sec := rapid.SampledFrom(secretValues).Draw(rt, "secret_"+k)
+			cols = append(cols, map[string]any{
+				"name":         k,
+				"display_name": "Col " + k,
+				"data_type":    dt,
+			})
+			row[k] = sec
+			secrets[k] = sec
+			isMD[k] = dt == "lark_md" || dt == "markdown"
+		}
+
+		card := map[string]any{
+			"schema": "2.0",
+			"body": map[string]any{
+				"elements": []any{
+					map[string]any{
+						"tag":     "table",
+						"columns": cols,
+						"rows":    []any{row},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(card)
+		if err != nil {
+			rt.Fatal(err)
+		}
+
+		red, _, hits := RedactCardJSON(string(raw), "", nil, "masked")
+		if hits != numCols {
+			rt.Fatalf("hits = %d, want %d; raw=%s red=%s", hits, numCols, raw, red)
+		}
+		parsed, ok := decodeCardJSONObject(red)
+		if !ok {
+			rt.Fatalf("redacted card is invalid JSON: %s", red)
+		}
+		el := parsed["body"].(map[string]any)["elements"].([]any)[0].(map[string]any)
+		gotRow := el["rows"].([]any)[0].(map[string]any)
+		for k, sec := range secrets {
+			val, _ := gotRow[k].(string)
+			if strings.Contains(val, sec) {
+				rt.Fatalf("column %q still contains secret %q: got %q", k, sec, val)
+			}
+			hasEscaped := strings.Contains(val, `\*`)
+			if isMD[k] != hasEscaped {
+				rt.Fatalf("column %q markdown=%v but escaped stars=%v in %q", k, isMD[k], hasEscaped, val)
+			}
+		}
+
+		again, _, againHits := RedactCardJSON(red, "", nil, "masked")
+		if againHits != 0 || again != red {
+			rt.Fatalf("not idempotent: hits=%d", againHits)
+		}
+	})
+}
+
+func TestAuditDerivedKey(t *testing.T) {
+	feishuKeyRE := regexp.MustCompile(`^[A-Za-z0-9:_-]+$`)
+
+	if got := AuditDerivedKey("", "redacted"); got != "" {
+		t.Fatalf("AuditDerivedKey empty base = %q, want empty", got)
+	}
+	if got := AuditDerivedKey("", "sensitive"); got != "" {
+		t.Fatalf("AuditDerivedKey empty base = %q, want empty", got)
+	}
+
+	// 40+ byte occurrence_key with trailing multi-card indices 0 and 1 (matching push.go / postMirror).
+	longBase := "occ:task_digest:2026-12-28:1234567890abcdef1234:"
+	if len(longBase) < 40 {
+		t.Fatalf("test setup error: longBase len = %d, want >= 40", len(longBase))
+	}
+	keys := []string{
+		AuditDerivedKey(longBase+"0", "redacted"),
+		AuditDerivedKey(longBase+"1", "redacted"),
+		AuditDerivedKey(longBase+"0", "sensitive"),
+		AuditDerivedKey(longBase+"1", "sensitive"),
+	}
+	seenKeys := make(map[string]bool, len(keys))
+	seenUUIDs := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k == "" || len(k) > maxAuditDerivedKeyLen {
+			t.Fatalf("derived key %q has invalid len %d (want 1..%d)", k, len(k), maxAuditDerivedKeyLen)
+		}
+		if !feishuKeyRE.MatchString(k) {
+			t.Fatalf("derived key %q fails feishuKeyRE", k)
+		}
+		if seenKeys[k] {
+			t.Fatalf("duplicate derived key: %q in %v", k, keys)
+		}
+		seenKeys[k] = true
+
+		// PostCard wraps key as "k:<key>:<kind>" after capping key to 46 bytes.
+		uuid := "k:" + k + ":c"
+		if len(uuid) > 50 {
+			t.Fatalf("PostCard UUID %q exceeds 50 bytes (len=%d)", uuid, len(uuid))
+		}
+		if seenUUIDs[uuid] {
+			t.Fatalf("duplicate PostCard UUID: %q", uuid)
+		}
+		seenUUIDs[uuid] = true
+	}
+
+	// Arbitrary, long, punctuation-only, and NUL-byte boundary-shift tags must stay valid and distinct.
+	longTag := strings.Repeat("verylongtag_segment-", 4)
+	for _, tag := range []string{"", "!!!:::/\\", longTag, "tag\x00with\x00nul", "tag with spaces"} {
+		k := AuditDerivedKey(longBase+"0", tag)
+		if k == "" || len(k) > maxAuditDerivedKeyLen || !feishuKeyRE.MatchString(k) {
+			t.Fatalf("AuditDerivedKey(base, %q) = %q (len=%d), want valid <=%d", tag, k, len(k), maxAuditDerivedKeyLen)
+		}
+	}
+	if a, b := AuditDerivedKey("c", "a\x00b"), AuditDerivedKey("b\x00c", "a"); a == b {
+		t.Fatalf("domain separation failed on NUL boundary shift: both produced %q", a)
+	}
+}
+
+func TestRedactCardJSONPreservesFormInitialValues(t *testing.T) {
+	const (
+		draftEmail  = "recipient@example.com"
+		draftPhone  = "13800138000"
+		proseEmail  = "sender@example.org"
+		optEmail    = "option@example.net"
+		optPhone    = "13900139000"
+		initDate    = "2026-12-28"
+		initTime    = "09:30"
+		initDT      = "2026-12-28 09:30"
+		redactedTag = "Sensitive details were masked."
+	)
+
+	makeFormCard := func(prose string) string {
+		card := map[string]any{
+			"schema": "2.0",
+			"header": map[string]any{
+				"template": "orange",
+				"title":    map[string]any{"tag": "plain_text", "content": "Review draft"},
+			},
+			"body": map[string]any{
+				"elements": []any{
+					map[string]any{"tag": "markdown", "content": prose},
+					map[string]any{
+						"tag":  "form",
+						"name": "draft",
+						"elements": []any{
+							map[string]any{
+								"tag":           "input",
+								"name":          "edited_text",
+								"default_value": "Reply to " + draftEmail + " or call " + draftPhone,
+							},
+							map[string]any{
+								"tag":            "select_static",
+								"name":           "sender",
+								"initial_option": optEmail,
+							},
+							map[string]any{
+								"tag":             "multi_select_static",
+								"name":            "recipients",
+								"initial_options": []any{optEmail, optPhone},
+							},
+							map[string]any{
+								"tag":          "date_picker",
+								"name":         "due_date",
+								"initial_date": initDate,
+							},
+							map[string]any{
+								"tag":          "picker_time",
+								"name":         "due_time",
+								"initial_time": initTime,
+							},
+							map[string]any{
+								"tag":              "picker_datetime",
+								"name":             "scheduled_at",
+								"initial_datetime": initDT,
+							},
+						},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(card)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	// Case 1: Sensitive values exist only in form initial/default fields -> hits == 0, card untouched.
+	cleanProseCard := makeFormCard("Edit the draft below before sending.")
+	gotCard, gotFB, hits := RedactCardJSON(cleanProseCard, "Review draft", []string{AuditCategoryEmail, AuditCategoryPhone}, redactedTag)
+	if hits != 0 || gotCard != cleanProseCard || gotFB != "Review draft" {
+		t.Fatalf("form-default-only card should yield hits=0 and stay unchanged; got hits=%d changed=%v", hits, gotCard != cleanProseCard)
+	}
+
+	// Case 2: Sensitive value appears in display prose alongside form initial fields ->
+	// only display prose is redacted; all form default/initial fields stay intact.
+	mixedCard := makeFormCard("Original message from " + proseEmail)
+	redCard, redFB, hits2 := RedactCardJSON(mixedCard, "From "+proseEmail, []string{AuditCategoryEmail, AuditCategoryPhone}, redactedTag)
+	if hits2 != 1 {
+		t.Fatalf("mixed form card hits = %d, want 1", hits2)
+	}
+	if strings.Contains(redCard, proseEmail) || strings.Contains(redFB, proseEmail) {
+		t.Fatalf("prose email was not redacted: card=%s fb=%s", redCard, redFB)
+	}
+	for _, preserved := range []string{
+		`"default_value":"Reply to ` + draftEmail + ` or call ` + draftPhone + `"`,
+		`"initial_option":"` + optEmail + `"`,
+		`"initial_options":["` + optEmail + `","` + optPhone + `"]`,
+		`"initial_date":"` + initDate + `"`,
+		`"initial_time":"` + initTime + `"`,
+		`"initial_datetime":"` + initDT + `"`,
+	} {
+		if !strings.Contains(redCard, preserved) {
+			t.Fatalf("expected form initial field %s to stay intact in:\n%s", preserved, redCard)
+		}
+	}
+
+	// Second pass must remain strictly idempotent.
+	againCard, againFB, againHits := RedactCardJSON(redCard, redFB, nil, redactedTag)
+	if againHits != 0 || againCard != redCard || againFB != redFB {
+		t.Fatalf("second pass on mixed form card not idempotent: hits=%d", againHits)
 	}
 }

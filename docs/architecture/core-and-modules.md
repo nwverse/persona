@@ -660,6 +660,7 @@ extension package without its clients noticing. Only the host decides which: `mo
   row that changed meanwhile is refused. Anything else over an orphan (a local upload, a private market, a missing
   contribution, a module switched off) is refused with the identity error and writes nothing. Once adopted it is an
   ordinary installed package: it can be upgraded, rolled back to the built-in on a build that has it, or uninstalled.
+- **A server that skips the hand-off release** (#45504): orphan adoption only helps once a row exists. A server that jumps from a release before the hand-off work straight to a build without the built-in never saved a row, so nothing is set aside and nothing is offered. Before `Load` reads the plugins table, the registry restores one row per data entry the composition root provides (`server/internal/modules/all/retired_builtins.go`): the frozen last manifest of a default-on built-in this build no longer compiles. An entry is inert while that built-in is still registered, so a full build is unchanged. The row is written only when the database holds the `migrations.default_on_builtin.<id>` receipt the old default-on bootstrap claimed when it ran (the receipt exists in v0.26.0 and v0.27.0 for the default-on module-switch built-ins); a new server, or an upgrade from a release older than that receipt, has none and gets nothing. The step also writes nothing when the modules switch disables the id, the module is held off, the slot already has a row, public id or alias, retained settings of an uninstalled generation, or a `migrations.builtin_stop_shell.<id>` removal receipt. The receipt read, every guard and the insert run in one transaction: an unreadable receipt aborts the write and retries at the next start, and a later start finds the row and writes nothing again. The restored row is on and carries exactly the frozen manifest's permissions; `Load` then sets it aside as the orphan above and the existing automatic adoption applies its own permission rule. The list is data next to the composition root and Core names no id. A default-off built-in needs no entry because enabling it already saved a row. A default-on built-in that never wrote the receipt (the mail and GitHub connectors, for example) is not covered by this evidence and needs its own when its compiled copy retires.
 - **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
   package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
   package provides every contribution the built-in's own manifest names, under the same ids; a point the package adds
@@ -726,7 +727,10 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   code asks when it needs the answer and never keeps it. The package counts while it is on with its `api/recording`
   contribution (`moduleProviderOn`) and passes `approvedModuleProvider` and the recording contract
   (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer
-  selection, the directory check and readiness are the same for both, and there is still one writer.
+  selection, the directory check and readiness are the same for both, and there is still one writer. The official
+  signature is what lets the package run, not whether it took a built-in over: one installed on a build without the
+  built-in keeps its slot and works after a change to the full edition, and once it is uninstalled there the built-in is
+  back with the next restart.
 - **Installing it on a build without the built-in** (`moduleslot.InstallRefusal`): recording is off by default, so
   confirming the official package also turns the module on, through the same write as the switch in Settings. The module
   choice is read at startup: the package is installed at once and its program starts after the restart that Settings asks
