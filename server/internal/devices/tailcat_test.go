@@ -353,6 +353,9 @@ func TestTailcatRegistrationAfterLoss(t *testing.T) {
 						<-ctx.Done()
 						return nil, ctx.Err()
 					}
+					if resets.Load() != 0 {
+						return n.dial(ctx)
+					}
 					conn, err := n.dial(ctx)
 					return delay.Wrap(conn), err
 				}

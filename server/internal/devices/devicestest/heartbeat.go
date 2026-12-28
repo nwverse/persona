@@ -49,19 +49,33 @@ type DelayedWrites struct {
 	count   atomic.Int32
 }
 
-func (d *DelayedWrites) Enable()                  { d.enabled.Store(true) }
-func (d *DelayedWrites) Count() int32             { return d.count.Load() }
-func (d *DelayedWrites) Wrap(c net.Conn) net.Conn { return delayedConn{Conn: c, delay: d} }
+func (d *DelayedWrites) Enable()      { d.enabled.Store(true) }
+func (d *DelayedWrites) Count() int32 { return d.count.Load() }
+func (d *DelayedWrites) Wrap(c net.Conn) net.Conn {
+	ctx, cancel := context.WithCancel(context.Background())
+	return delayedConn{Conn: c, delay: d, closed: ctx.Done(), cancel: cancel}
+}
 
 type delayedConn struct {
 	net.Conn
-	delay *DelayedWrites
+	delay  *DelayedWrites
+	closed <-chan struct{}
+	cancel context.CancelFunc
+}
+
+func (c delayedConn) Close() error {
+	c.cancel()
+	return c.Conn.Close()
 }
 
 func (c delayedConn) Write(b []byte) (int, error) {
 	if c.delay.enabled.Load() {
-		<-time.After(time.Millisecond)
-		c.delay.count.Add(1)
+		select {
+		case <-c.closed:
+			return 0, net.ErrClosed
+		case <-time.After(time.Millisecond):
+			c.delay.count.Add(1)
+		}
 	}
 	return c.Conn.Write(b)
 }
