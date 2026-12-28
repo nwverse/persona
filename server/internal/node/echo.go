@@ -182,24 +182,14 @@ func (l *echoLog) expectKey(key string, r echoRecord) bool {
 			if o.Line == "" && r.Line != "" {
 				o.Line, o.In, o.Parts, o.Withdrawn, o.Consumed = r.Line, r.In, r.Parts, r.Withdrawn, time.Time{}
 			}
-			if o.Line == "" && !r.Consumed.IsZero() {
-				if o.Consumed.IsZero() {
-					o.Consumed = r.Consumed
-				}
-				o.Withdrawn = time.Time{}
-			}
-			if o.Withdrawn.IsZero() && o.Consumed.IsZero() && !r.Withdrawn.IsZero() && (o.Line == "" || r.Line != "") {
-				o.Withdrawn = r.Withdrawn
-			}
+			o.Withdrawn, o.Consumed = echomatch.MergeQueuedStatus(o.Line, o.Withdrawn, o.Consumed, r.Line, r.Withdrawn, r.Consumed)
 			if o.SentAt.Equal(r.SentAt) {
 				o.Accepted = o.Accepted || r.Accepted
 			}
 			return false
 		}
 	}
-	if r.Line == "" && !r.Consumed.IsZero() {
-		r.Withdrawn = time.Time{}
-	}
+	r.Withdrawn = echomatch.NormalizeQueuedWithdrawn(r.Line, r.Withdrawn, r.Consumed)
 	list = append(list, &r)
 	sort.SliceStable(list, func(i, j int) bool { return list[i].SentAt.Before(list[j].SentAt) })
 	now := time.Now()
@@ -299,53 +289,18 @@ func (l *echoLog) markWithdrawn(id, line string, at time.Time) (echoRecord, bool
 	return echoRecord{}, false
 }
 
-// markQueuedWithdrawn marks an unmatched queued send as withdrawn before entering the transcript (#32509).
-// Returns marked=true if newly withdrawn and matchedLine=true if the send already matched a transcript line.
-func (l *echoLog) markQueuedWithdrawn(id, clientMsgID string, at time.Time) (rec echoRecord, marked, matchedLine bool) {
+// markQueuedStatus transitions an unmatched queued send to withdrawn or Send-now consumed (#32509).
+func (l *echoLog) markQueuedStatus(id, clientMsgID string, consumed bool, at time.Time) (rec echoRecord, changed, matchedLine bool) {
 	if id == "" || clientMsgID == "" {
 		return echoRecord{}, false, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, r := range l.recs[id] {
-		if r.ClientMsgID != clientMsgID {
-			continue
+		if r.ClientMsgID == clientMsgID {
+			r.Withdrawn, r.Consumed, changed, matchedLine = echomatch.ApplyQueuedStatus(r.Line, r.Withdrawn, r.Consumed, consumed, at)
+			return *r, changed, matchedLine
 		}
-		if r.Line != "" {
-			return *r, false, true
-		}
-		if !r.Consumed.IsZero() || !r.Withdrawn.IsZero() {
-			return *r, false, false
-		}
-		r.Withdrawn = at
-		return *r, true, false
-	}
-	return echoRecord{}, false, false
-}
-
-// markQueuedConsumed records that Send-now steered an unmatched queued send into the active turn,
-// clearing any racing queued withdrawal so durable echo state never projects it as withdrawn.
-func (l *echoLog) markQueuedConsumed(id, clientMsgID string, at time.Time) (rec echoRecord, changed, matchedLine bool) {
-	if id == "" || clientMsgID == "" {
-		return echoRecord{}, false, false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, r := range l.recs[id] {
-		if r.ClientMsgID != clientMsgID {
-			continue
-		}
-		if r.Line != "" {
-			return *r, false, true
-		}
-		if r.Withdrawn.IsZero() && !r.Consumed.IsZero() {
-			return *r, false, false
-		}
-		if r.Consumed.IsZero() {
-			r.Consumed = at
-		}
-		r.Withdrawn = time.Time{}
-		return *r, true, false
 	}
 	return echoRecord{}, false, false
 }

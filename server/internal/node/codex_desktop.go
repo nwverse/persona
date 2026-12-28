@@ -1163,13 +1163,7 @@ func (a *cdxEchoLog) Record(sessionID, clientID string) (codexdesktop.EchoRecord
 }
 func (a *cdxEchoLog) Forget(sessionID, clientID string) { a.l.forget(sessionID, clientID) }
 func (a *cdxEchoLog) MarkQueuedStatus(sessionID, clientID string, consumed bool, now time.Time) (codexdesktop.EchoRecord, bool, bool) {
-	var r echoRecord
-	var changed, matched bool
-	if consumed {
-		r, changed, matched = a.l.markQueuedConsumed(sessionID, clientID, now)
-	} else {
-		r, changed, matched = a.l.markQueuedWithdrawn(sessionID, clientID, now)
-	}
+	r, changed, matched := a.l.markQueuedStatus(sessionID, clientID, consumed, now)
 	return codexdesktop.NewEchoRecord(r.Line, r.Withdrawn, r.Consumed), changed, matched
 }
 func (a *cdxEchoLog) HasExpected(sessionID, clientID string) bool {
