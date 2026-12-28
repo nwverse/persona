@@ -117,6 +117,8 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
 }));
 
 const { ChatView } = await import("../shell/chat/ChatView");
+// The title editor comes in the chunk app-after-render.ts fetches once the first screen is drawn (views/after-paint.tsx).
+await (await import("../after-paint")).preloadAfterPaint();
 const { toast } = await import("../../ui/atoms");
 const { t } = await import("../../i18n");
 const { applyCompleteSessions, getSession, getState, onHubEvent, send, setOutbox, subscribe } = await import("../../lib/store");

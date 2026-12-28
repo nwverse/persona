@@ -6,6 +6,7 @@ import { startBrowserTimezoneSync } from "./lib/user-timezone";
 import type { DevicePrefReady } from "./lib/settings/device-prefs-wire";
 import { appSocketReady, getState, onAppSocket, onHubEvent, send } from "./lib/store";
 import { toast } from "./ui/atoms";
+import { preloadAfterPaint } from "./views/after-paint";
 import { startWhatsNew } from "./views/settings/open-whats-new";
 
 const DEVICE_PREFS_FEATURE = "device_prefs_v1";
@@ -30,6 +31,8 @@ startLanguageSync();
 whenStartupSidebar(startBrowserTimezoneSync);
 // Show the what's-new card after a Hub/frontend upgrade (#26677).
 startWhatsNew();
+// The rare parts the page draws (views/after-paint.tsx), so they draw at once when their moment comes.
+void preloadAfterPaint().catch(() => {});
 // Start owner-scoped UI placement usage counting off the first screen (#40301).
 whenFirstMessages(() => {
   void import("./lib/ui-placement-usage").then((m) => m.startPlacementUsage()).catch(() => {});
