@@ -79,9 +79,12 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		return nil
 	}
 	query = strings.TrimSpace(query)
+	// Screen the original text: a quoted reply can carry credentials.
 	if !memoryQueryAllowed(query) {
 		return nil
 	}
+	// Search only the user's own words; an all-quote message keeps the original.
+	query = stripQuotedReply(query)
 	space := ""
 	if guest != "" {
 		space = guest

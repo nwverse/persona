@@ -170,18 +170,24 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		noteInjectReason(ctx, injectCallerDenied)
 		return nil
 	}
-	// Screen the original text before escaping markup for both readers.
-	// Keep internal context envelopes and stored evidence out of this exception.
-	if len(query) > 2048 || !safeMemoryText(query) || skipFactTurn(query) || kb.AutomatedStatus(query) {
+	// Credential/privacy screening and the internal-envelope rejection run
+	// on the ORIGINAL text before quote stripping: quoted replies can carry
+	// secrets or envelopes. Markup is escaped after stripping.
+	if len(query) > 2048 || !safeMemoryText(query) || strings.Contains(strings.ToLower(query), "<context>") || kb.AutomatedStatus(query) {
+		noteInjectReason(ctx, injectQueryFiltered)
+		return nil
+	}
+	// Retrieval uses only the user's own words; quoted replies are context,
+	// not the question. An all-quote message falls back to the original.
+	query = stripQuotedReply(query)
+	if len(query) > 2048 || skipFactTurn(query) {
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
 	if strings.Contains(query, "<") {
-		if strings.Contains(strings.ToLower(query), "<context>") {
-			return nil
-		}
 		query = html.EscapeString(query)
 		if len(query) > 2048 {
+			noteInjectReason(ctx, injectQueryFiltered)
 			return nil
 		}
 	}

@@ -227,9 +227,12 @@ func (c *Component) HandoffFacts(ctx context.Context, query, project, lang strin
 func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) ([]proto.AssistantEntry, func(context.Context) bool) {
 	ctx, cancel := context.WithTimeout(ctx, memoryapp.HandoffReadTimeout)
 	defer cancel()
+	// Screen the original text before stripping quoted replies; quotes may
+	// contain credentials, while only the user's new text is searched.
 	if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) || !authorize(ctx) {
 		return nil, nil
 	}
+	query = stripQuotedReply(query)
 	e, err := c.host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil || project != "" && !workerProject(e, project) {
 		return nil, nil
