@@ -12,6 +12,8 @@ package bot
 import (
 	"context"
 	"log"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -36,6 +38,7 @@ type Platform interface {
 // Host is the channel protocol side of the hub (*ext.Hub).
 type Host interface {
 	ChannelReceive(ctx context.Context, contribution string, message wire.ChannelMessage) error
+	ChannelPress(ctx context.Context, p wire.ChannelPressParams) (wire.ChannelPressResult, error)
 }
 
 // Identity is the host-projected current owner and group policy. The host is the authority on pairing and
@@ -63,6 +66,10 @@ type config struct {
 	receiveTimeout time.Duration
 	pingInterval   time.Duration
 	logf           func(format string, args ...any)
+
+	httpClient *http.Client
+	records    recordsClient
+	lang       string
 }
 
 // Option adjusts a connection for the future assembly and tests.
@@ -98,11 +105,28 @@ func WithLogf(logf func(format string, args ...any)) Option {
 	return func(c *config) { c.logf = logf }
 }
 
+// WithLanguage sets the language of plugin-generated toasts.
+func WithLanguage(lang string) Option {
+	return func(c *config) { c.lang = lang }
+}
+
 // Service owns the bot connection and the host receive calls.
 type Service struct {
 	cfg   config
 	conn  *connection
 	botID string
+
+	sendMu   sync.Mutex
+	inflight map[string]*sendCall
+
+	confirmMu sync.Mutex
+	confirm   map[string]struct{}
+}
+
+type sendCall struct {
+	done   chan struct{}
+	result wire.ChannelSendResult
+	err    error
 }
 
 // New builds the bot service for one app and its host seams.
@@ -134,7 +158,15 @@ func newService(cfg config) *Service {
 	if cfg.logf == nil {
 		cfg.logf = log.Printf
 	}
-	s := &Service{cfg: cfg}
+	if cfg.httpClient == nil {
+		cfg.httpClient = http.DefaultClient
+	}
+	if cfg.records == nil {
+		if rc, ok := cfg.host.(recordsClient); ok {
+			cfg.records = rc
+		}
+	}
+	s := &Service{cfg: cfg, inflight: map[string]*sendCall{}, confirm: map[string]struct{}{}}
 	s.conn = newConnection(cfg, s.handlePayload)
 	return s
 }
