@@ -143,8 +143,16 @@ func Prepare(ctx context.Context, dataDir string, args json.RawMessage, declared
 		return nil, &ErrRefused{reason: "media relay directory unavailable"}
 	}
 	metas := map[string]fileMeta{}
+	usedNames := map[string]bool{}
 	for _, p := range plans {
-		target := filepath.Join(dir, safeName(p.meta.Source))
+		name := safeName(p.meta.Source)
+		// image and file args may name different files with the same basename;
+		// keep both distinct inside the per-call directory.
+		if usedNames[name] {
+			name = p.arg + "-" + name
+		}
+		usedNames[name] = true
+		target := filepath.Join(dir, name)
 		if err := copyFile(p.meta.Source, target, p.meta.Size); err != nil {
 			_ = os.RemoveAll(dir)
 			return nil, err

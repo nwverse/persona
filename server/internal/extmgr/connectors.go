@@ -188,7 +188,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		moveCall.seal() // the gate has decided: a move from here on runs only as the approval path prepared it
 	}
 	if immediate != nil {
-		cleanupMediaRelay(args)
+		if !immediate.IsError {
+			cleanupMediaRelay(args)
+		}
 		return *immediate
 	}
 	summary := prep.Summary()
@@ -252,10 +254,10 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 			}
 			// The card may wait up to 15 minutes: re-check host files and the
-			// staged copies before the write, and remove the relay dir once the
-			// call has ended (including an unknown outcome, which must not leave
-			// a second copy around).
-			defer cleanupMediaRelay(args)
+			// staged copies before the write. The relay dir is removed only
+			// after a definite result; a failed or unknown send keeps the copy
+			// so the extension's idempotent retry can read it, and the TTL/startup
+			// sweep reclaims it later.
 			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!privacyReview && !confirmEach && !inSpace(ix.Cwd) && proto.AutonomousAllowed(ix, r, time.Now())) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
@@ -326,6 +328,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			applyResult = &res
 			appliedOK = true
 			applyMu.Unlock()
+			if !res.IsError {
+				cleanupMediaRelay(applyInput)
+			}
 			text, _ := toolText(res)
 			return text, nil
 		},

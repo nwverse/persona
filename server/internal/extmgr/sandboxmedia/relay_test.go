@@ -311,3 +311,31 @@ func TestRelayCopyVisibleInRealBwrap(t *testing.T) {
 		t.Fatal("host temp path must not be visible inside the sandbox")
 	}
 }
+
+func TestPrepareKeepsSameBasenameImageAndFileDistinct(t *testing.T) {
+	host := t.TempDir()
+	data := t.TempDir()
+	img := writePNG(t, host, "same.png")
+	bin := writeFile(t, filepath.Join(host, "same.png.bin"), []byte("different"), 0o600)
+	// Two different paths with the same basename is impossible in one directory;
+	// use separate directories.
+	imgDir := filepath.Join(host, "img")
+	binDir := filepath.Join(host, "bin")
+	img = writePNG(t, imgDir, "same.png")
+	bin = writeFile(t, filepath.Join(binDir, "same.png"), []byte("different"), 0o600)
+	args := json.RawMessage(`{"image":"` + img + `","file":"` + bin + `"}`)
+	r, err := Prepare(context.Background(), data, args, map[string]bool{"image": true, "file": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]string
+	_ = json.Unmarshal(r.args, &got)
+	if got["image"] == got["file"] {
+		t.Fatalf("same basename copies collided: %s", got["image"])
+	}
+	for _, p := range []string{got["image"], got["file"]} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("copy missing: %v", err)
+		}
+	}
+}

@@ -188,7 +188,6 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}
 	canonicalArgs := d.CanonicalArgs()
-	defer cleanupMediaRelay(canonicalArgs)
 	if err := verifyMediaRelay(canonicalArgs); err != nil {
 		return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, err)
 	}
@@ -261,6 +260,9 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 			return "", fmt.Errorf("%w: %v", approval.ErrNotApplied, applyErr)
 		}
 		return "", applyErr
+	}
+	if !res.IsError {
+		cleanupMediaRelay(canonicalArgs)
 	}
 	if picked {
 		h.grantAutoAllow(applyCtx, meta.ConnectorID, d.ToolName(), d.CanonicalArgs(), d.InteractionID(), cmp.Or(meta.CardSummary, meta.ThroughSummary), pick)
