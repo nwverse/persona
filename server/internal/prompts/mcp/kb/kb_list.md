@@ -1,4 +1,4 @@
-Local time. Topics by size, recordings newest first. group=domain groups topics by domain or root. Project sources via include_provenance. RFC3339 [since,until), connector source, project status.{{template "shared/mcp_language" .}}
+Local time. Topics by size or domain/root group. Recordings newest first. Retention recording_text_days/minutes_days (forever by default). RFC3339 [since,until), connector source, project status.{{template "shared/mcp_language" .}}
 
 ```json
 {

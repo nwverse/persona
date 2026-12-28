@@ -2326,7 +2326,7 @@
   },
   {
     "name": "kb_list",
-    "description": "Local time. Topics by size, recordings newest first. group=domain groups topics by domain or root. Project sources via include_provenance. RFC3339 [since,until), connector source, project status.",
+    "description": "Local time. Topics by size or domain/root group. Recordings newest first. Retention recording_text_days/minutes_days (forever by default). RFC3339 [since,until), connector source, project status.",
     "input_schema": {
       "type": "object",
       "required": [

@@ -2326,7 +2326,7 @@
   },
   {
     "name": "kb_list",
-    "description": "Local time. Topics by size, recordings newest first. group=domain groups topics by domain or root. Project sources via include_provenance. RFC3339 [since,until), connector source, project status.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Local time. Topics by size or domain/root group. Recordings newest first. Retention recording_text_days/minutes_days (forever by default). RFC3339 [since,until), connector source, project status.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [

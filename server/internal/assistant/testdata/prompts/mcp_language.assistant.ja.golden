@@ -2326,7 +2326,7 @@
   },
   {
     "name": "kb_list",
-    "description": "Local time. Topics by size, recordings newest first. group=domain groups topics by domain or root. Project sources via include_provenance. RFC3339 [since,until), connector source, project status.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Local time. Topics by size or domain/root group. Recordings newest first. Retention recording_text_days/minutes_days (forever by default). RFC3339 [since,until), connector source, project status.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
