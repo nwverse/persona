@@ -142,6 +142,8 @@ func TestServedPublish25KMeasurements(t *testing.T) {
 	peakRSS := servedStatusMiB("VmHWM")
 	withdrawn := servedPublishState(25000, "withdraw-first-read")
 	delete(withdrawn.Entries, "synth-garden-01")
+	publishServedState(a, c, withdrawn)
+	a.servedChanged(true, "measurement_withdrawal")
 	firstAfterStart := time.Now()
 	firstAfter := readServedPage(t, a, memsrc.Params{Limit: 200})
 	postInvalidationMS := time.Since(firstAfterStart).Milliseconds()
