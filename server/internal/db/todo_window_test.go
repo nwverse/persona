@@ -38,6 +38,48 @@ func TestTodoGraphLocalJIT(t *testing.T) {
 	}
 }
 
+// TestTodoWindowTerminalHeadersSelection covers the merged ListTodos query:
+// the terminal-header join from #45445 and the hashable selection predicate
+// must compose, including the empty selection.
+func TestTodoWindowTerminalHeadersSelection(t *testing.T) {
+	d, _ := stateChangesFixture(t)
+	ctx := t.Context()
+	at := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	prior := createTodoState(t, d, "closed-one", at)
+	if err := d.WriteTodoState(ctx, prior,
+		TodoStateRecord{Lifecycle: "closed", CloseReason: "accepted", ExecutionState: "idle"},
+		TodoStateProjection{Todo: TodoStateLegacy{DoneAt: &at, DoneBy: DoneByReview, DoneReason: "Reviewed", UpdatedAt: at}}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := d.ListTodos(WithTerminalHeaders(WithTodoSelection(ctx, []string{"closed-one", "missing"}, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].ID != "closed-one" {
+		t.Fatalf("selected terminal headers: got %+v, want only closed-one", rows)
+	}
+	if rows[0].Terminal == nil || rows[0].Terminal.Lifecycle != "closed" || rows[0].Terminal.CloseReason != "accepted" {
+		t.Fatalf("terminal header not projected: %+v", rows[0].Terminal)
+	}
+
+	none, err := d.ListTodos(WithTerminalHeaders(WithTodoSelection(ctx, nil, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(none) != 0 {
+		t.Fatalf("empty selection must stay empty, got %d rows", len(none))
+	}
+
+	all, err := d.ListTodos(WithTerminalHeaders(WithTodoSelection(ctx, []string{"one", "two", "three", "closed-one"}, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("full selection: got %d rows, want 4", len(all))
+	}
+}
+
 func TestTodoWindowGenericSelection(t *testing.T) {
 	d, _ := stateChangesFixture(t)
 	ctx := t.Context()
