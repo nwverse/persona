@@ -10,7 +10,7 @@ globalThis.__personaMutationTestUUID = randomUUID;
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier==='@kit.ArkData' || specifier==='@kit.AbilityKit') return {url:'persona-test:'+specifier,shortCircuit:true};
-    if (specifier.endsWith('/core/StorageOwnership') || specifier === '../core/ChatDiagnostics' || specifier === '../core/OutboundSenders' || specifier === '../core/DriverDescriptor' || specifier === '../core/SurfaceStream' || specifier === '../core/DecisionEvidenceState' || specifier === '../core/FeedCacheSync' || specifier === '../core/ViewExpr' || specifier === '../core/FeedTailProtocol' || specifier === '../core/ExecutionPermission') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+    if (specifier.endsWith('/core/StorageOwnership') || specifier === '../core/ChatDiagnostics' || specifier === '../core/OutboundSenders' || specifier === '../core/DriverDescriptor' || specifier === '../core/QuickApprovalGuard' || specifier === '../core/ScreenNotice' || specifier === '../core/SurfaceStream' || specifier === '../core/DecisionEvidenceState' || specifier === '../core/FeedCacheSync' || specifier === '../core/ViewExpr' || specifier === '../core/FeedTailProtocol' || specifier === '../core/ExecutionPermission') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if (specifier.endsWith('/core/ScheduleTemplates') || specifier.endsWith('/core/ScheduleEdit') || specifier.endsWith('/core/ScheduleTags') || specifier.endsWith('/core/ScheduledRunOutcomes')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if (specifier.endsWith('/core/PhoneSettingsPermissions') || specifier.endsWith('/core/IdleCloseSettings')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if (specifier.endsWith('/core/ModelSpeed') || specifier.endsWith('/core/QueuedModelChange')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
@@ -1530,6 +1530,49 @@ for (const closed of [0, 1]) {
     await assert.rejects(journal.begin('/stale', 'POST', '{}', 'stale'), e => e.code === 'scope_retired');
   });
 }
+
+test('P2 notifyTerminal isolates throwing listeners so peer observers still settle cleanly', async () => {
+  const local = new MemoryStore(), store = new MutationStore(local, JSON.stringify(['hub', 'work']));
+  const record = await store.begin('/api/v1/mail/send', 'POST', '{}', 'op-notify');
+  const seen = [];
+  store.observeTerminal(record, () => { throw new Error('listener_boom'); });
+  store.observeTerminal(record, row => seen.push(row.state));
+  await store.finish(record, 'done');
+  assert.deepEqual(seen, ['done']);
+});
+
+test('P2 shared journal settles an admitted record through a surviving open handle after the originating handle closes', async t => {
+  const f = await openMutationPeers(t);
+  const [a, b] = f.repos;
+  await Promise.all([a.mutations.load(), b.mutations.load()]);
+  const record = await a.mutations.begin('/api/v1/mail/send', 'POST', '{}', 'op-handoff');
+  const seen = [];
+  b.mutations.observeTerminal(record, row => seen.push([row.id, row.state]));
+  await f.locals[0].close();
+  await a.mutations.finish(record, 'done');
+  assert.equal(record.state, 'done');
+  assert.deepEqual(seen, [['op-handoff', 'done']]);
+  assert.equal(JSON.parse(await f.locals[1].get(f.key + ':op-handoff')).state, 'done');
+  await f.locals[1].close();
+  await f.locals[1].open({});
+  const cold = MutationStore.shared(f.locals[1], f.scope);
+  await cold.load();
+  assert.equal(cold.record('op-handoff').state, 'done');
+  assert.deepEqual(cold.blocked(), []);
+  await assert.rejects(a.mutations.finish(record, 'failed'), e => e.code === 'scope_retired');
+});
+
+test('P2 ownsReceipt escapes ! \' ( ) * and spaces to match Go url.QueryEscape', () => {
+  const manager = "a b!c'd(e)f*g~h-i_j.k";
+  const store = new MutationStore(new MemoryStore(), JSON.stringify(['hub', manager]));
+  const expectedQuery = 'manager=a+b%21c%27d%28e%29f%2Ag~h-i_j.k';
+  assert.equal(store.ownsReceipt('OP-1', '/api/v1/mail/send', {
+    id: 'op-1', target: { path: '/api/v1/mail/send', query: expectedQuery }
+  }), true);
+  assert.equal(store.ownsReceipt('OP-1', '/api/v1/mail/send', {
+    id: 'op-1', target: { path: '/api/v1/mail/send', query: 'manager=' + encodeURIComponent(manager).replace(/%20/g, '+') }
+  }), false);
+});
 
 test('ownsReceipt matches exact manager-encoded query and rejects retired or mismatched targets', () => {
   const local = new MemoryStore();
