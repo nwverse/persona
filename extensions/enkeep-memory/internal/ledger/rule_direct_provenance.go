@@ -11,11 +11,11 @@ import (
 // directRuleProvenance is computed only from per-message verified owner evidence. It deliberately does not read
 // HydratedWeeks/HydratedSceneTypes, EntryObservedProvenance, or member-summary aggregates.
 type directRuleProvenance struct {
-	quotes     int
-	weeks      []string
-	scenes     []string
-	quoteIDs   []string
-	latestDay  string
+	quotes    int
+	weeks     []string
+	scenes    []string
+	quoteIDs  []string
+	latestDay string
 }
 
 func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatchCtx) directRuleProvenance {
