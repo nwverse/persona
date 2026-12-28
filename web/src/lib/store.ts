@@ -11,7 +11,6 @@ import { noteSignInRecovered } from "./sign-in-preservation";
 import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
-import { setRecoveryFlag, todosRecoveryKey } from "./recovery-state";
 import { forgetScopedTaskMembership } from "./task-conversation-memberships";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
 import { clearAssistantSnapshot, filterOrdinaryPins, normalizeConversationPins, readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
@@ -30,7 +29,8 @@ import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
-import { api, ApiError, isRestartGapError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { RestartReadRetry } from "./restart-read-retry";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
@@ -196,6 +196,7 @@ export interface State {
   todoRead?: TodoReadMetadata & Pick<TodoBoardRead, "settings_revisions_by_manager" | "count_revision" | "count_revisions_by_manager">;
   todosSupported: boolean;
   todosLoaded: boolean;
+  todosRecovering?: boolean;
   /** Highest to-do write sequence of the list held; 0 from an older hub. */
   todoWriteSeq: number;
   /** A complete list read is under way, so a missing row is not proof of deletion yet. */
@@ -246,7 +247,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoFirstSeen: {},
     todoRefetchDone: {},
     todoGone: {},
-    todosError: null,
+    todosError: null, todosRecovering: false,
     spacesSupported: supported,
   cardRowVersion: 0,
   };
@@ -2898,32 +2899,7 @@ const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 export const assistantReadRevision = () => assistantAsked.revision;
 const readBackoff = new ListBackoff();
-// The retry timer/cap and the visible flag live in prefetched lazy modules; the store only calls them.
-const todosRecovery = () => import("./todos-recovery");
-function resetTodosRecovery() {
-  void todosRecovery().then((m) => m.resetTodosRecovery()).catch(() => {});
-}
-function noteTodosGap(reason: unknown) {
-  void todosRecovery()
-    .then((m) => {
-      // Register the retry callback on first load too (the idle prefetch may not have run in tests or a fresh tab).
-      m.attachTodosRefresh(() => {
-        if (state.todos.length > 0) void refreshTodos({ coalesce: true });
-      });
-      m.noteTodosGap(reason, state.todos.length > 0, (gapError) => {
-        setRecoveryFlag(todosRecoveryKey, false);
-        set({ todosError: errorText(gapError) });
-        todoReadsChanged();
-      });
-    })
-    .catch(() => {
-      // The recovery chunk itself could not load (old assets removed mid-switch): rows stay, and the ordinary error
-      // plus the existing hello/push and manual-refresh paths keep the list updating.
-      setRecoveryFlag(todosRecoveryKey, false);
-      set({ todosError: errorText(reason) });
-      todoReadsChanged();
-    });
-}
+const todosRecovery = new RestartReadRetry();
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
 const keptAssistants = new Map<string, KeptAssistant>();
@@ -3091,8 +3067,8 @@ function keepDecisionClears(previous: Todo | undefined, next: Todo): Todo {
 function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields }: TodosRead) {
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
-    resetTodosRecovery();
-    set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
+    todosRecovery.reset();
+    set({ todosLoaded: true, todosSupported: true, todosError: null, todosRecovering: false, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
   // Only the answer that may update the rows can replace their validators.
@@ -3119,7 +3095,7 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   }
   // A fresh row replaces its history copy. Rows outside the bounded window stay until an explicit write.
   const older = olderClosedTodos.filter(({ id }) => !listed.has(id));
-  resetTodosRecovery();
+  todosRecovery.reset();
   const rows = list.map((t) => keepDecisionClears(previousById.get(t.id), t));
   publishTodoCache({
     todos: [...rows, ...older],
@@ -3137,7 +3113,7 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
     todoWriteSeq: writeSeq || answer.todo_write_seq || 0,
     todoFirstSeen: firstSeen,
     todoRefetchDone: refetchDone,
-    todosError: null,
+    todosError: null, todosRecovering: false,
     spacesSupported: !list.length || isSpacesSupported(list),
   });
   keepTaskRows([]);
@@ -3346,7 +3322,7 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
-    resetTodosRecovery();
+    todosRecovery.reset();
   }
   // Push-triggered or explicit invalidating reads may follow writes to projections that do not move `updated_at`
   // (decision_later/decision_review); drop the enriched detail cache so the read refetches them (#38691 P2).
@@ -3367,15 +3343,14 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     readBackoff.recordFailure("/todos", reason);
     if (!asked.fresh()) return false;
     if (reason instanceof ApiError && reason.status === 404) {
+      todosRecovery.reset();
       keptTodos = null;
       publishTodoCache(emptyTodoRead(false, true));
-    } else if (isRestartGapError(reason) && state.todos.length > 0) {
-      // A restart gap keeps the last list on screen and retries with the same bounded backoff the push loop uses;
-      // the error is not published, so the dock and panels never replace known work with "couldn't load".
-      set({ todosLoaded: true, todosError: null });
-      noteTodosGap(reason);
+    } else if (todosRecovery.failed(reason, () => void refreshTodos({ coalesce: true }))) {
+      set({ todosError: null, todosRecovering: true });
     } else {
-      set({ todosLoaded: true, todosError: errorText(reason) });
+      todosRecovery.reset();
+      set({ todosLoaded: true, todosRecovering: false, todosError: errorText(reason) });
     }
     todoReadsChanged();
   } finally {
@@ -3977,7 +3952,7 @@ function resendSeen() {
 export function reset() {
   invalidateInFlightGets();
   clearMissingReadTimer();
-  resetTodosRecovery();
+  todosRecovery.reset();
   readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();

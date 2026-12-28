@@ -133,10 +133,10 @@ describe("the checker", () => {
       const [calm, reload] = gate.mock.calls[0];
       expect(calm).toMatchObject({ hidden: false, draft: false });
       expect(typeof reload).toBe("function");
-      expect(t.log).toEqual(["fetch"]);
+      expect(t.log).toEqual(["fetch", "notify"]);
     });
 
-    it("does not call the gate while busy and notifies once", async () => {
+    it("consults the gate while busy and notifies once", async () => {
       const gate = vi.fn();
       const t = setup({ served: shell("index-B.js"), calm: { draft: true }, gate });
       await t.c.check(true);

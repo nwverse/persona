@@ -1,50 +1,46 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { reloadCardChunk } from "./card-chunk-reload";
+import { newVersionChecker } from "./new-version";
+import { reloadForStaleChunk } from "./chunk-recovery";
 
-const h = vi.hoisted(() => ({ fail: true }));
-
-vi.mock("./restart-readiness", () => {
-  if (h.fail) throw new Error("Failed to fetch dynamically imported module: restart-readiness-OLD.js");
-  return { readinessGate: vi.fn() };
-});
-
-import { readinessGate } from "./new-version";
-import type { Calm } from "./new-version";
-
-const calm: Calm = { hidden: false, draft: false, overlay: false, quietMs: 60_000 };
-
-describe("lazy readiness gate loading failure", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-    h.fail = true;
-  });
-
-  it("does not reload immediately and records the reason; retries on later ticks", async () => {
+describe("rolling update", () => {
+  it("holds old chunks, rejects stale callbacks after failure or a newer shell, and reloads once", async () => {
+    let build = "B";
     const reload = vi.fn();
-    const { readReloadReasons } = await import("./chunk-recovery");
-
-    readinessGate(calm, reload);
-    await new Promise((r) => setTimeout(r, 0));
+    const gate = vi.fn();
+    const notify = vi.fn();
+    const checker = newVersionChecker({
+      running: () => "/assets/A.js",
+      fetchShell: async () => {
+        if (!build) throw new Error("offline");
+        return `<script type="module" src="/assets/${build}.js"></script>`;
+      },
+      gate, reload, notify, now: Date.now,
+      calm: () => ({ hidden: false, draft: false, overlay: false, quietMs: 90_000 }),
+    });
+    await checker.check(true);
+    const old = gate.mock.calls[0];
+    expect(reloadForStaleChunk(new Error("Failed to fetch dynamically imported module: old.js"), reload)).toBe(false);
+    reloadCardChunk("test-card");
+    expect(sessionStorage.getItem("test-card")).toBeNull();
+    build = "";
+    await checker.check(true);
+    old[1]();
     expect(reload).not.toHaveBeenCalled();
-
-    readinessGate(calm, reload);
-    await new Promise((r) => setTimeout(r, 0));
+    build = "B";
+    await checker.check(true);
+    const second = gate.mock.calls.at(-1)!;
+    expect(second[2]).not.toBe(old[2]);
+    build = "C";
+    await checker.check(true);
+    second[1]();
     expect(reload).not.toHaveBeenCalled();
-
-    const reasons = readReloadReasons();
-    expect(reasons.some((r) => (r as { entry?: string }).entry === "gate-module-unavailable")).toBe(true);
-  });
-
-  it("reloads through the calm-checked action after the module stays unavailable past the cap", async () => {
-    vi.useFakeTimers();
-    const reload = vi.fn();
-    readinessGate(calm, reload);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(reload).not.toHaveBeenCalled();
-
-    vi.setSystemTime(Date.now() + 61_000);
-    readinessGate(calm, reload);
-    await vi.advanceTimersByTimeAsync(0);
+    expect(notify).toHaveBeenCalledOnce();
+    const latest = gate.mock.calls.at(-1)!;
+    expect(latest[2]).not.toBe(second[2]);
+    latest[1]();
+    latest[1]();
     expect(reload).toHaveBeenCalledOnce();
   });
 });

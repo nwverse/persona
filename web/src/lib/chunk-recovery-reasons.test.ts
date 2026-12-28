@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
-import { readReloadReasons, recordReloadReason } from "./chunk-recovery";
+import { readReloadReasons, recordReloadReason } from "./reload-reasons";
 
 describe("reload reason ring", () => {
   beforeEach(() => sessionStorage.clear());

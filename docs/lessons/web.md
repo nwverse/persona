@@ -2745,6 +2745,12 @@ history from IndexedDB, or a reader without the hub has nothing to scroll throug
 - Tests of a feature that starts hidden place it themselves with `web/src/test/placed-entries.ts`, so a later change of the
   defaults does not break them.
 
-## A hub restart is a read gap, not an empty list (2026-12-28)
+## Keeping list state during a hub restart (#45541)
 
-During a slot switch the new hub answers `GET /sessions?since=…` with 409 `revision_expired` and `/tasks` with 409 `tasks_contracts_unavailable` for roughly ten seconds. `SessionList` used to call `clearBaseline()` on `revision_expired`, blanking `rows`/`loaded`, and the Tasks page treated the contract refusal as a permanent kernel-off page. Keep the last baseline on screen, drop only the bound checkpoint/cursor, and retry the fresh baseline with bounded jittered backoff; publish `recovering` while the held rows stay. First-load failures still show the error/Retry state, and a successful empty page is the only empty state. `ListBackoff`'s generic transient classification is deliberately separate from the coded restart-gap set so ordinary 503 keeps its existing push-loop path.
+A session delta can return 409 when its revision belongs to the previous index epoch. A task read can also return
+409 while the manager reconnects. Status logs alone cannot identify the response code. Drop stale cursors, retain
+the rows and retry with bounded backoff. Keep first reads pending until success or a recoverable failure.
+
+An early successful probe can precede the real page by many seconds. Check the same shell and all three reads
+over a stable interval before reloading. Load recovery with the reader so an expired asset cannot disable it.
+Measure visible conversation content and list rows separately from the sidebar.

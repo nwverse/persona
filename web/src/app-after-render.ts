@@ -4,7 +4,7 @@ import { startLanguageSync } from "./lib/language-sync";
 import { startCompatGuard, startNewVersion } from "./lib/new-version";
 import { startBrowserTimezoneSync } from "./lib/user-timezone";
 import type { DevicePrefReady } from "./lib/settings/device-prefs-wire";
-import { appSocketReady, getState, onAppSocket, onHubEvent, refreshTodos, send } from "./lib/store";
+import { appSocketReady, getState, onAppSocket, onHubEvent, send } from "./lib/store";
 import { toast } from "./ui/atoms";
 import { startWhatsNew } from "./views/settings/open-whats-new";
 
@@ -33,15 +33,6 @@ startWhatsNew();
 // Start owner-scoped UI placement usage counting off the first screen (#40301).
 whenFirstMessages(() => {
   void import("./lib/ui-placement-usage").then((m) => m.startPlacementUsage()).catch(() => {});
-  // Prefetch restart-recovery chunks before a slot switch: first loading them mid-switch can race removed assets.
-  void import("./lib/todos-recovery").then((m) => {
-    m.attachTodosRefresh(() => {
-      const state = getState();
-      if (state.todos.length > 0) void refreshTodos({ coalesce: true });
-    });
-  }).catch(() => {});
-  void import("./lib/restart-readiness").catch(() => {});
-  void import("./lib/session-recovery").catch(() => {});
 });
 
 // Load the device-prefs catalog and setters only when a live request arrives, keeping them off the first screen.

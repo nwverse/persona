@@ -1,20 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, errorText, HubTimeoutError, READ_TIMEOUT_MS } from "./api";
-const recoveryFailure = vi.hoisted(() => ({ fail: false }));
-vi.mock("./todos-recovery", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./todos-recovery")>();
-  return {
-    ...actual,
-    noteTodosGap: (...args: Parameters<typeof actual.noteTodosGap>) => {
-      if (recoveryFailure.fail) throw new Error("chunk load failed");
-      return actual.noteTodosGap(...args);
-    },
-  };
-});
 import { getState, refresh, refreshTodos, reset } from "./store";
-import { getRecoveryFlag, todosRecoveryKey } from "./recovery-state";
-import { attachTodosRefresh, resetTodosRecovery } from "./todos-recovery";
-
 const todo = { id: "todo-1", title: "Release checklist", created_at: "", updated_at: "", spaces: [] };
 const failure = (status = 503) => Response.json({ error: "Temporarily unavailable" }, { status });
 const failureText = (status = 503) => errorText(new ApiError(status, "Temporarily unavailable", {}));
@@ -166,7 +152,6 @@ describe("restart gap keeps the last to-do list and recovers with backoff", () =
 
   afterEach(() => {
     reset();
-    resetTodosRecovery();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -178,13 +163,12 @@ describe("restart gap keeps the last to-do list and recovers with backoff", () =
 
     answerTodos(() => gap());
     await refreshTodos();
-    await vi.advanceTimersByTimeAsync(0); // let the lazy recovery module's import resolve
     expect(getState()).toMatchObject({ todos: previous, todosError: null });
-    expect(getRecoveryFlag(todosRecoveryKey)).toBe(true);
+    expect(getState().todosRecovering).toBe(true);
 
     answerTodos(() => Response.json({ todos: [{ ...todo, title: "updated after restart" }] }));
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(getRecoveryFlag(todosRecoveryKey)).toBe(false);
+    expect(getState().todosRecovering).toBe(false);
     expect(getState().todosError).toBeNull();
     expect(getState().todos[0]?.title).toBe("updated after restart");
   });
@@ -196,55 +180,34 @@ describe("restart gap keeps the last to-do list and recovers with backoff", () =
 
     answerTodos(() => gap());
     await refreshTodos();
-    await vi.advanceTimersByTimeAsync(0); // let the lazy recovery module's import resolve
-    expect(getRecoveryFlag(todosRecoveryKey)).toBe(true);
+    expect(getState().todosRecovering).toBe(true);
 
     for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(30_000);
     expect(getState().todos).toBe(previous);
-    expect(getRecoveryFlag(todosRecoveryKey)).toBe(false);
+    expect(getState().todosRecovering).toBe(false);
     expect(getState().todosError).toBeTruthy();
   });
 
-  it("has the retry module ready when the gap arrives after idle prefetch", async () => {
-    // Simulate app-after-render prefetch: the module is loaded and its callback attached before any gap.
-    const mod = await import("./todos-recovery");
-    attachTodosRefresh(() => { void refreshTodos({ coalesce: true }); });
-    void mod;
-    answerTodos(() => Response.json({ todos: [todo] }));
+  it("cancels a pending retry on logout", async () => {
+    answerTodos(() => gap());
     await refreshTodos();
+    expect(getState().todosRecovering).toBe(true);
+    reset();
+    const calls = vi.mocked(fetch).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fetch).toHaveBeenCalledTimes(calls);
+    expect(getState().todosRecovering).toBe(false);
+  });
 
+  it("keeps the first restart read pending until a confirmed empty response", async () => {
     answerTodos(() => gap());
     await refreshTodos();
     await vi.advanceTimersByTimeAsync(0);
-    expect(getRecoveryFlag(todosRecoveryKey)).toBe(true);
-    // No first-time dynamic load is needed: the retry fires on the backoff timer.
-    answerTodos(() => Response.json({ todos: [{ ...todo, title: "recovered" }] }));
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(getState().todos[0]?.title).toBe("recovered");
-  });
-
-  it("keeps the rows and shows the error when the recovery module cannot run", async () => {
-    answerTodos(() => Response.json({ todos: [todo] }));
-    await refreshTodos();
-    const previous = getState().todos;
-    recoveryFailure.fail = true;
-    try {
-      answerTodos(() => gap());
-      await refreshTodos();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getState().todos).toBe(previous);
-      expect(getRecoveryFlag(todosRecoveryKey)).toBe(false);
-      expect(getState().todosError).toBeTruthy();
-    } finally {
-      recoveryFailure.fail = false;
-    }
-  });
-
-  it("does not auto-retry a first load that has no rows: the error state stays visible", async () => {
-    answerTodos(() => gap());
-    await refreshTodos();
-    expect(getState()).toMatchObject({ todos: [] });
-    expect(getRecoveryFlag(todosRecoveryKey)).toBe(false);
-    expect(getState().todosError).toBeTruthy();
+    expect(getState()).toMatchObject({ todos: [], todosLoaded: false, todosError: null });
+    expect(getState().todosRecovering).toBe(true);
+    answerTodos(() => Response.json({ todos: [] }));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getState()).toMatchObject({ todos: [], todosLoaded: true, todosError: null });
+    expect(getState().todosRecovering).toBe(false);
   });
 });

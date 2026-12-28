@@ -1,3 +1,4 @@
+import { RestartReadRetry } from "./restart-read-retry";
 import { api, ApiError, errorText, isRestartGapError } from "./api";
 import { t } from "../i18n";
 import { sameValue } from "./stable-lines";
@@ -182,6 +183,7 @@ export class SessionList<T> {
   protected snapshot: ListSnapshot<T> = this.empty();
   private listeners = new Set<() => void>();
   private filters: ListFilters = {};
+  private readonly recovery = new RestartReadRetry();
   private generation = 0;
   private abort?: AbortController;
   protected work: Work = { generation: 0, load: false, more: false, kind: null };
@@ -319,7 +321,7 @@ export class SessionList<T> {
 
   retry(): Promise<void> {
     this.publish({ recovering: false });
-    void import("./session-recovery").then((m) => m.cancelSessionRecovery(this)).catch(() => {});
+    this.recovery.reset();
     // A delta failure must not be mistaken for a next-page failure just because a frozen cursor still exists.
     return this.lastFailure === "more" && (this.snapshot.counts || !this.counted) ? this.more() : this.load();
   }
@@ -373,7 +375,7 @@ export class SessionList<T> {
   reset(): void {
     this.abort?.abort();
     this.abort = undefined;
-    void import("./session-recovery").then((m) => m.cancelSessionRecovery(this)).catch(() => {});
+    this.recovery.reset();
     this.lastFailure = "load";
     this.generation++;
     this.work = { generation: this.generation, load: false, more: false, kind: null };
@@ -444,23 +446,24 @@ export class SessionList<T> {
             if (this.invalidatedAt && this.current(work.generation)) this.invalidatedAt = Date.now();
           }
         }
-        this.publish({ recovering: false });
-        void import("./session-recovery").then((m) => m.cancelSessionRecovery(this)).catch(() => {});
+        if (this.current(work.generation)) {
+          this.recovery.reset();
+          this.publish({ recovering: false });
+        }
       } catch (error) {
         if (!this.current(work.generation)) return;
         this.lastFailure = work.kind ?? "load";
         work.load = work.more = false;
-        // A refresh after a hub restart keeps the last baseline and retries with backoff; only the first-ever read or
-        // a non-restart failure replaces the list with the error (never an empty list) (#restart-keep-lists).
-        const hadRows = this.snapshot.loaded && this.snapshot.rows.length > 0;
-        const gap = hadRows && work.kind !== "more" && (this.expired(error) || isRestartGapError(error));
+        // A first read is still pending until the retry succeeds or the bounded attempts run out.
+        const gap = work.kind !== "more" && isRestartGapError(error);
         if (gap) {
           this.dropCheckpointKeepRows();
-          this.recover(error, work.generation);
+          const recovering = this.recovery.failed(error, () => void this.load().catch(() => {}));
+          this.publish({ recovering, error: recovering ? null : errorText(error) });
           return;
         }
         this.publish({ recovering: false, error: errorText(error) });
-        void import("./session-recovery").then((m) => m.cancelSessionRecovery(this)).catch(() => {});
+        this.recovery.reset();
         throw error;
       } finally {
         work.kind = null;
@@ -493,23 +496,6 @@ export class SessionList<T> {
 
   private expired(error: unknown): boolean {
     return error instanceof ApiError && error.status === 409 && ["cursor_expired", "revision_expired"].includes(error.code ?? "");
-  }
-
-  /** Hold rows and schedule bounded retries in the prefetched lazy module; the cap/load failure shows the error. */
-  private recover(error: unknown, generation: number): void {
-    this.publish({ error: null, recovering: true });
-    const end = () => {
-      if (!this.current(generation)) return;
-      this.publish({ error: errorText(error), recovering: false });
-    };
-    void import("./session-recovery")
-      .then((m) => m.scheduleSessionRecovery(
-        this,
-        () => this.current(generation) && this.snapshot.recovering,
-        () => void this.load(),
-      ))
-      .then((ok) => { if (!ok) end(); })
-      .catch(end);
   }
 
   /** Drop the checkpoint/cursor so the next read is a fresh first page while the held rows stay on screen. */

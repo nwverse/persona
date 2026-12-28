@@ -1,49 +1,68 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from "vitest";
-import { createReadinessGate, listsRecovered, probeStillStarting, READY_MAX_MS } from "./restart-readiness";
+import { createReadinessGate, listsRecovered, probeStillStarting, reserveReload } from "./restart-readiness";
+import { clientCompatRefusal, resetClientCompatRefusal } from "./api";
 import type { Calm } from "./new-version";
 
 const calm: Calm = { hidden: false, draft: false, overlay: false, quietMs: 60_000 };
 
 describe("createReadinessGate", () => {
-  it("probes once and returns true when the lists recover", async () => {
-    const probe = vi.fn(async () => true);
-    const gate = createReadinessGate(() => 1_000, probe);
-    await expect(gate.gate(calm)).resolves.toBe(true);
-    expect(probe).toHaveBeenCalledOnce();
+  it.each([[true, 60_000], [false, 90_000]] as const)("requires continuous stability when hidden=%s", async (hidden, duration) => {
+    let now = 0;
+    let ready = true;
+    const gate = createReadinessGate(() => now, async () => ready);
+    const check = () => gate.gate({ ...calm, hidden });
+    for (; now < duration; now += 15_000) expect(await check()).toBe(false);
+    ready = false;
+    expect(await check()).toBe(false);
+    ready = true;
+    const end = now + 15_000 + duration;
+    for (now += 15_000; now < end; now += 15_000) expect(await check()).toBe(false);
+    expect(await check()).toBe(true);
   });
 
-  it("answers false while busy and restarts the window when quiet again", async () => {
-    let now = 1_000;
+  it("discards a late success from an older build and resets after a suspended tab", async () => {
+    let now = 0;
+    let finish!: (ok: boolean) => void;
+    const probe = vi.fn(async () => true).mockImplementationOnce(() => new Promise<boolean>(r => { finish = r; }));
+    const gate = createReadinessGate(() => now, probe);
+    const old = gate.gate(calm, 1);
+    expect(await gate.gate(calm, 2)).toBe(false);
+    finish(true);
+    expect(await old).toBe(false);
+    now += 180_000;
+    expect(await gate.gate(calm, 2)).toBe(false);
+  });
+
+  it("never releases a permanently unstable page and skips busy tabs", async () => {
+    let now = 0;
     const probe = vi.fn(async () => false);
     const gate = createReadinessGate(() => now, probe);
-    expect(await gate.gate(calm)).toBe(false);
-    expect(probe).toHaveBeenCalledTimes(1);
-    now += READY_MAX_MS + 1;
-    expect(await gate.gate({ ...calm, draft: true })).toBe(false);
-    expect(probe).toHaveBeenCalledTimes(1);
-    expect(await gate.gate(calm)).toBe(false);
-    expect(probe).toHaveBeenCalledTimes(2);
+    for (; now <= 300_000; now += 15_000) expect(await gate.gate(calm)).toBe(false);
+    await gate.gate({ ...calm, hidden: true, held: "Recording" });
+    expect(probe).toHaveBeenCalledTimes(21);
   });
 
-  it("keeps the page at the cap and opens another window instead of force-reloading", async () => {
-    let now = 1_000;
-    const probe = vi.fn(async () => false);
-    const gate = createReadinessGate(() => now, probe);
-    expect(await gate.gate(calm)).toBe(false);
-    now += READY_MAX_MS;
-    expect(await gate.gate(calm)).toBe(false); // cap: reset the window, no reload
-    expect(await gate.gate(calm)).toBe(false); // next tick opens a fresh window and probes
-    expect(probe).toHaveBeenCalledTimes(2);
-    expect(gate.windows()).toBe(2);
+  it("spaces simultaneous tab reservations and lets the second tab proceed later", async () => {
+    localStorage.clear();
+    const first = await reserveReload(100_000);
+    expect(first).toBe(true);
+    expect(await reserveReload(100_000)).toBe(false);
+    expect(await reserveReload(115_000)).toBe(true);
   });
 
-  it("treats an unknown 409 after the switch as still starting and 401/404 as a definite answer", () => {
-    expect(probeStillStarting({ status: 409 })).toBe(true);
-    expect(probeStillStarting({ status: 409, code: "history_changed" })).toBe(true);
-    expect(probeStillStarting({ status: 401 })).toBe(false);
-    expect(probeStillStarting({ status: 403 })).toBe(false);
-    expect(probeStillStarting({ status: 404 })).toBe(false);
+  it("fails closed on any refused probe and immediately forwards mandatory upgrades", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ code: "app_too_old" }, { status: 409 })));
+    try {
+      expect(await listsRecovered()).toBe(false);
+      expect(clientCompatRefusal()?.code).toBe("app_too_old");
+      for (const status of [400, 401, 403, 404, 409, 429, 500, 501]) {
+        expect(probeStillStarting({ status })).toBe(true);
+      }
+    } finally {
+      resetClientCompatRefusal();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("probes the exact first-screen list reads, including assistant tasks and the federated session query", async () => {
@@ -95,7 +114,8 @@ describe("createReadinessGate", () => {
   it("keeps waiting through repeated 409s and releases only after both lists recover", async () => {
     let status = 409;
     let calls = 0;
-    const gate = createReadinessGate(() => Date.now(), async () => {
+    let now = 0;
+    const gate = createReadinessGate(() => now, async () => {
       calls += 1;
       return status === 200;
     });
@@ -103,21 +123,8 @@ describe("createReadinessGate", () => {
     expect(await gate.gate(calm)).toBe(false);
     expect(calls).toBe(2); // each completed tick re-probes within the window
     status = 200;
+    for (; now < 90_000; now += 15_000) expect(await gate.gate(calm)).toBe(false);
     expect(await gate.gate(calm)).toBe(true);
-  });
-
-  it("gates two tabs independently through the same restart window", async () => {
-    // Two open tabs each run their own checker/gate instance; one must not reload while the other waits.
-    let ready = false;
-    const probe = vi.fn(async () => ready);
-    const tab1 = createReadinessGate(() => 1_000, probe);
-    const tab2 = createReadinessGate(() => 1_000, probe);
-    expect(await tab1.gate(calm)).toBe(false);
-    expect(await tab2.gate(calm)).toBe(false);
-    expect(probe).toHaveBeenCalledTimes(2);
-    ready = true;
-    expect(await tab1.gate(calm)).toBe(true);
-    expect(await tab2.gate(calm)).toBe(true);
   });
 
   it("does not start a second probe while one is in flight", async () => {
@@ -129,7 +136,7 @@ describe("createReadinessGate", () => {
     expect(await second).toBe(false);
     expect(probe).toHaveBeenCalledOnce();
     resolve(true);
-    expect(await first).toBe(true);
+    expect(await first).toBe(false);
   });
 
   it("swallows a rejecting probe and keeps waiting", async () => {
@@ -137,14 +144,13 @@ describe("createReadinessGate", () => {
     await expect(gate.gate(calm)).resolves.toBe(false);
   });
 
-  it("classifies restart-gap refusals as still starting and other answers as ready", () => {
+  it("classifies restart-gap refusals as still starting and a success as ready", () => {
     expect(probeStillStarting({ status: 409, code: "revision_expired" })).toBe(true);
     expect(probeStillStarting({ status: 409, code: "cursor_expired" })).toBe(true);
     expect(probeStillStarting({ status: 409, code: "tasks_contracts_unavailable" })).toBe(true);
     expect(probeStillStarting({ status: 409, code: "task_revision_unavailable" })).toBe(true);
     expect(probeStillStarting({ status: 503 })).toBe(true);
     expect(probeStillStarting(new Error("network"))).toBe(true);
-    expect(probeStillStarting({ status: 400, code: "invalid_query" })).toBe(false);
-    expect(probeStillStarting({ status: 401 })).toBe(false);
+    expect(probeStillStarting({ status: 200 })).toBe(false);
   });
 });

@@ -6,7 +6,7 @@
 // own version (hello `server_version`, /api/v1/health) unchanged.
 //
 // When a new build is found, the page asks the service worker to cache its shell and startup files. The page reloads
-// by itself once preparation finishes or 20 seconds pass, and when nothing would be lost. The page must be idle
+// after continuous list readiness and a staggered tab reservation. The page must be idle
 // (no key or pointer for a while, or hidden), with no draft or open dialog or menu. A busy page shows a toast right
 // away and keeps looking for a quiet moment. Its Reload button skips the preparation wait.
 //
@@ -16,7 +16,9 @@
 // and the page is quiet.
 import { BASE } from "./base";
 import { clientCompatRefusal, onClientCompatRefusal, type ClientCompatRefusal } from "./api";
-import { recordReloadReason, reloadClearingShell } from "./chunk-recovery";
+import { recordReloadReason } from "./reload-reasons";
+import { trackReloads, reloadClearingShell, setBuildWaiting } from "./chunk-recovery";
+import { readinessGate } from "./restart-readiness";
 import { reloadHeld } from "./reload-holds";
 import { onHello } from "./store";
 
@@ -165,58 +167,56 @@ export interface NewVersionDeps {
   /** Says a new build waits, with the reload at hand; `held`: what holds it (holdReload), in the holder's words. */
   notify: (reloadNow: () => void, held?: string) => void;
   now: () => number;
-  /**
-   * Readiness gate called on every tick with the current calm state and the reload action. It owns the async list
-   * probes: when the lists recover while calm it calls reload; a busy page restarts the deadline. A cap without
-   * readiness, or a lazy-module load failure, keeps the old page and the checker retries on the next tick; the manual
-   * Reload button never calls this. Omitted means no gate.
-   */
-  gate?: (calm: Calm, reload: () => void) => void;
+  gate?: (calm: Calm, reload: () => void, version: number) => void;
 }
 
-/** One page's checker: `check` asks for the shell, `tick` reloads once preparation is done and the page is calm. */
+/** Only an uninterrupted series of checks for the same shell may release its automatic reload. */
 export function newVersionChecker(deps: NewVersionDeps) {
   let last = -Infinity;
-  // the shell of this page's own build as the hub first served it: what a later shell is compared with in full
   let baseline = "";
-  let waiting = false;
-  let prepared = !deps.prepare;
+  let target = "";
+  let version = 0;
+  let request = 0;
+  let checking = false;
+  let prepared = false;
   let told = false;
   let gone = false;
   const reloadNow = () => {
     if (gone) return;
     gone = true;
+    setBuildWaiting(false);
     deps.reload();
   };
   const tick = () => {
-    if (!waiting || gone) return;
+    if (!target || target === "unavailable" || gone || checking || clientCompatRefusal()) return;
     const calm = deps.calm();
-    // The gate probes asynchronously (up to several seconds) and invokes this callback later. Re-check calm at that
-    // moment: the page may have started typing, recording or streaming after the probe began (#45541).
-    const gateReload = () => {
-      if (mayReload(deps.calm())) reloadNow();
-    };
-    if (mayReload(calm)) {
-      if (!prepared) return;
-      deps.gate ? deps.gate(calm, gateReload) : reloadNow();
-      return;
-    }
-    // Busy ticks hand calm to the gate so its deadline restarts; no reload is allowed while busy.
-    deps.gate?.(calm, gateReload);
-    if (!told) {
+    if (!told && (deps.gate || !mayReload(calm))) {
       told = true;
       deps.notify(reloadNow, calm.held);
     }
+    if (!prepared || gone) return;
+    if (!deps.gate) {
+      if (mayReload(calm)) reloadNow();
+      return;
+    }
+    const attempt = request;
+    deps.gate(calm, () => {
+      const current = deps.calm();
+      if (!clientCompatRefusal() && attempt === request && current.hidden === calm.hidden && mayReload(current)) reloadNow();
+    }, version);
   };
-  const startWaiting = () => {
-    if (waiting) return;
-    waiting = true;
+  const select = (print: string) => {
+    if (target === print) return;
+    target = print;
+    const generation = ++version;
+    setBuildWaiting(!!target);
     const { prepare } = deps;
-    if (!prepare) return;
+    prepared = !prepare;
+    if (!prepare || !target || target === "unavailable") return;
     const finish = () => {
-      if (prepared) return;
-      prepared = true;
       clearTimeout(timer);
+      if (generation !== version || prepared) return;
+      prepared = true;
       tick();
     };
     const timer = setTimeout(finish, PREPARE_MAX_MS);
@@ -224,24 +224,25 @@ export function newVersionChecker(deps: NewVersionDeps) {
   };
   const check = async (force = false) => {
     const now = deps.now();
-    if (waiting || gone || (!force && now - last < CHECK_GAP_MS)) return tick();
+    if (gone || (target && !deps.gate) || (!force && now - last < CHECK_GAP_MS)) return tick();
     last = now;
-    let html: string;
-    try {
-      html = await deps.fetchShell();
-    } catch {
-      return; // the hub out of reach: the next check asks again
-    }
+    const attempt = ++request;
+    checking = true;
+    const html = await deps.fetchShell().catch(() => "");
+    if (attempt !== request || gone) return;
+    checking = false;
     const entry = shellEntry(html);
     const print = shellFingerprint(html);
-    if (isNewBuild(deps.running(), entry)) startWaiting();
-    else if (entry && entry === deps.running()) {
-      if (!baseline) baseline = print;
-      else if (print !== baseline) startWaiting();
+    if (!print) {
+      // Keep the notice and chunk protection, but invalidate preparation and all prior probe successes.
+      if (target) select("unavailable");
+      return;
     }
+    if (entry === deps.running() && !baseline) baseline = print;
+    select(isNewBuild(deps.running(), entry) || (baseline && print !== baseline) ? print : "");
     tick();
   };
-  return { check, tick, waiting: () => waiting };
+  return { check, tick, waiting: () => !!target && !gone };
 }
 
 /** The entry script this page runs. */
@@ -280,39 +281,16 @@ export async function prepareShell(): Promise<void> {
   }
 }
 
-/** How long the checker retries the lazy gate module before giving up the old build and reloading anyway. Shorter
- *  than the probe cap? No: the new slot's list federation is cold for only a few seconds, so 60 s is enough for it to
- *  answer and keeps the page from staying on a dead build forever (#45541). */
-const GATE_MODULE_MAX_MS = 60_000;
-let gateModuleFailedAt: number | null = null;
-
-/** Lazy readiness gate: its probe closure and deadline state stay out of the first-screen bytes. The module is
- *  prefetched after the first screen. If its load fails mid-switch (old hashed chunk evicted and 404 on the new hub),
- *  the page must NOT reload immediately: that is exactly the restart window where a reload lands on the new slot before
- *  its lists answer. The checker keeps ticking and retrying the import; only after GATE_MODULE_MAX_MS does it reload
- *  through the calm-checked action, and the manual Reload button always bypasses everything (#45541). */
-export function readinessGate(calm: Calm, reload: () => void): void {
-  void import("./restart-readiness")
-    .then((m) => {
-      gateModuleFailedAt = null;
-      m.readinessGate(calm, reload);
-    })
-    .catch(() => {
-      if (gateModuleFailedAt === null) gateModuleFailedAt = Date.now();
-      recordReloadReason("gate-module-unavailable", `elapsed=${Date.now() - gateModuleFailedAt}`);
-      if (Date.now() - gateModuleFailedAt >= GATE_MODULE_MAX_MS) reload();
-    });
-}
-
 function begin(notify: (reloadNow: () => void, held?: string) => void) {
   if (!import.meta.env.PROD || typeof document === "undefined") return;
   const running = runningEntry(document);
   if (!running) return;
+  trackReloads(recordReloadReason);
   quietMs(); // the page's quiet counts from here
   const checker = newVersionChecker({
     running: () => running,
     fetchShell: async () => {
-      const r = await fetch(`${BASE}/`, { cache: "no-store", credentials: "same-origin", headers: { Accept: "text/html" } });
+      const r = await fetch(`${BASE}/`, { signal: AbortSignal.timeout(5_000), cache: "no-store", credentials: "same-origin", headers: { Accept: "text/html" } });
       if (!r.ok || r.redirected) throw new Error(String(r.status));
       return r.text();
     },
@@ -321,18 +299,15 @@ function begin(notify: (reloadNow: () => void, held?: string) => void) {
     calm: pageCalm,
     reload: () => {
       recordReloadReason("new-build-ready", `entry=${running}`);
-      // Give the browser up to three seconds to check for a newer service worker before navigating.
-      const sw = navigator.serviceWorker;
-      const update = sw ? sw.getRegistration().then((reg) => reg?.update()).catch(() => {}) : Promise.resolve();
-      void Promise.race([update, new Promise((r) => setTimeout(r, 3000))]).then(() => location.reload());
+      location.reload();
     },
     notify,
     now: () => Date.now(),
   });
-  document.addEventListener("visibilitychange", () => void (document.visibilityState === "hidden" ? checker.tick() : checker.check()));
+  document.addEventListener("visibilitychange", () => void checker.check(checker.waiting()));
   addEventListener("online", () => void checker.check());
   setInterval(() => void checker.check(), CHECK_EVERY_MS);
-  setInterval(() => checker.waiting() && checker.tick(), WAIT_TICK_MS);
+  setInterval(() => checker.waiting() && void checker.check(true), WAIT_TICK_MS);
   // at once too: a hello that came before this module loaded would otherwise leave the first check to the interval
   void checker.check(true);
   return checker;

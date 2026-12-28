@@ -8,34 +8,10 @@ export const SHELL_CACHE_NAME = "persona-shell-v2";
 const RELOADED = "persona.chunkReload";
 const RELOAD_WINDOW_MS = 60_000;
 
-/** Ring of automatic reload reasons (entry + running build only, no user content) so the restart live test can tell
- *  which navigation entry fired (#45541). Never throws: diagnostics must not block the reload itself. */
-const RELOAD_REASONS = "persona.reloadReasons";
-const RELOAD_REASONS_MAX = 8;
-
-export function recordReloadReason(entry: string, detail?: string): void {
-  try {
-    let build: string | null = null;
-    const src = document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.getAttribute("src") ?? "";
-    const m = /\/assets\/([^"?#]+)/.exec(src);
-    if (m) build = m[1];
-    const raw = sessionStorage.getItem(RELOAD_REASONS);
-    const list: Array<{ at: number; entry: string; build: string | null; detail?: string }> = raw
-      ? (JSON.parse(raw) as Array<{ at: number; entry: string; build: string | null; detail?: string }>)
-      : [];
-    list.push({ at: Date.now(), entry, build, ...(detail ? { detail } : {}) });
-    sessionStorage.setItem(RELOAD_REASONS, JSON.stringify(list.slice(-RELOAD_REASONS_MAX)));
-  } catch {
-    // storage unavailable: the reload path still proceeds
-  }
-}
-
-export function readReloadReasons(): unknown[] {
-  try {
-    return JSON.parse(sessionStorage.getItem(RELOAD_REASONS) ?? "[]") as unknown[];
-  } catch {
-    return [];
-  }
+// Diagnostics are installed by the post-render version checker.
+export let recordReloadReason: (entry: string, detail?: string) => void = () => {};
+export function trackReloads(record: typeof recordReloadReason) {
+  recordReloadReason = record;
 }
 
 /** Whether an error is a chunk that would not load (a dynamic import whose file is gone, a bad MIME type, or a network failure). */
@@ -82,12 +58,19 @@ export function reloadClearingShell(reload: () => void = reloadPage, reason = "m
   else reload();
 }
 
+// Shared by the Vite listener and route boundaries. Keep the import rejection available to local fallbacks.
+export let updating = false;
+export function setBuildWaiting(value: boolean) {
+  updating = value;
+}
+
 /** Reloads once when a hashed chunk fails to load (e.g. after a hub redeploy); returns true when a reload was started. */
 export function reloadForStaleChunk(
   error: unknown,
   reload: () => void = reloadPage,
   match: (error: unknown) => boolean = isChunkError,
 ): boolean {
+  if (updating) return false;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
   if (typeof location !== "undefined" && new URLSearchParams(location.search).getAll("no_boot_reload").includes("1")) return false;
   if (!reloadsFor(error, lastReload(), Date.now(), match)) return false;
@@ -104,7 +87,6 @@ export function reloadForStaleChunk(
       : undefined;
     if (nav?.type === "reload") return false;
   }
-  const detail = error instanceof Error ? `${error.name}:${error.message}`.slice(0, 120) : String(error).slice(0, 120);
-  reloadClearingShell(reload, `stale-chunk:${detail}`);
+  reloadClearingShell(reload, "stale-chunk");
   return true;
 }

@@ -1,5 +1,4 @@
-// Bounded retry for a list read that failed in a hub restart gap. Only the lazy Tasks page uses this; keeping it out of
-// read-backoff.ts means the first-screen store/inbox chunk does not carry the extra gap branch and constants (#45541).
+// One bounded timer per independent list. Keep it with the reader so recovery never depends on an old asset.
 import { isRestartGapError, jitteredDelay } from "./api";
 
 const BASE_MS = 1_000;
@@ -16,13 +15,13 @@ export class RestartReadRetry {
 
   failed(error: unknown, retry: () => void): boolean {
     if (!isRestartGapError(error)) return false;
+    if (this.waiting) return true;
     if (this.attempts >= MAX_ATTEMPTS) {
       this.reset();
       return false;
     }
     const delay = jitteredDelay(Math.min(MAX_MS, BASE_MS * 2 ** this.attempts));
     this.attempts += 1;
-    clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = undefined;
       retry();

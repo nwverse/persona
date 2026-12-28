@@ -699,12 +699,23 @@ describe("TasksBasicPage", () => {
     vi.useRealTimers();
   });
 
-  it("shows calm kernel-off state when backend returns 409 tasks_contracts_unavailable", async () => {
-    vi.stubGlobal("fetch", vi.fn(() => json({ code: "tasks_contracts_unavailable", error: "off" }, 409)));
-    act(() => root.render(<TasksBasicPage />));
-    await flush();
-    expect(host.querySelector('[data-testid="tasks-kernel-off"]')).not.toBeNull();
-    expect(host.textContent).toContain(t("tasks-core.kernel_off_title"));
+  it.each([true, false])("keeps the first task read loading until success or calm kernel-off state (recovers=%s)", async (recovers) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let calls = 0;
+      vi.stubGlobal("fetch", vi.fn((url: string) => {
+        if (!url.startsWith("/api/v1/tasks")) return json({});
+        if (++calls === 1 || !recovers) return json({ code: "tasks_contracts_unavailable", error: "off" }, 409);
+        return json({ tasks: [], counts: { open: 0, closed: 0, needs_you: 0 } });
+      }));
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+      expect(host.querySelector('[data-testid="tasks-kernel-off"],[data-testid="tasks-list-empty"]')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(45_000); });
+      expect(host.querySelector(recovers ? '[data-testid="tasks-list-empty"]' : '[data-testid="tasks-kernel-off"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the loaded tasks and shows recovery while a restart 409 retries, then updates after recovery", async () => {

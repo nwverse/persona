@@ -191,7 +191,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
   // untouched and a standalone status line above the list reports recovery (#restart-keep-lists).
   const recoveringWithRows = gapRetrying && Boolean(cachedList);
   const gapFailedWithRows = gapFailed && Boolean(cachedList);
-  const isInitialLoading = !cachedList && !listError && (loading || settledScope !== requestScope);
+  const isInitialLoading = !cachedList && !listError && (loading || gapRetrying || settledScope !== requestScope);
 
   const [quickTitle, setQuickTitle] = useState("");
   const [quickCreating, setQuickCreating] = useState(false);
@@ -350,12 +350,13 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         }
         const heldBeforeFailure = getCachedTaskList(listManager, filter, search, includeOwnerRows);
         const restartGap = isRestartGapError(err);
-        if (restartGap && heldBeforeFailure) {
+        if (restartGap) {
           // Keep the original list and its rendering unchanged: never publish this temporary refusal as an error while
           // rows are held; a standalone status line above the list reports recovery or the capped failure.
           const scheduled = gapRetry.failed(err, changed);
           setGapRetrying(scheduled);
           setGapFailed(!scheduled);
+          if (!scheduled && !heldBeforeFailure) setScopedListError({ scope: requestScope, error: err });
         } else {
           setScopedListError({ scope: requestScope, error: err });
           setGapRetrying(false);

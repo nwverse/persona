@@ -530,15 +530,16 @@ describe("retry, expiry and legacy capability handling", () => {
     }
   });
 
-  it("does not schedule recovery for a first load with no rows, and keeps the error visible", async () => {
+  it("keeps the first restart read pending until an empty success", async () => {
     vi.useFakeTimers();
     try {
       const list = make();
-      pages.mockRejectedValue(failure(503, "assistant_offline"));
-      await expect(list.load()).rejects.toBeInstanceOf(ApiError);
-      expect(list.getSnapshot()).toMatchObject({ loaded: false, recovering: false, error: expect.any(String) });
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(pages).toHaveBeenCalledTimes(1);
+      pages.mockRejectedValueOnce(failure(503, "assistant_offline"))
+        .mockResolvedValueOnce(page([], { revision: "empty", total: 0 }));
+      await list.load();
+      expect(list.getSnapshot()).toMatchObject({ loaded: false, recovering: true, error: null });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(list.getSnapshot()).toMatchObject({ loaded: true, rows: [], recovering: false, error: null });
     } finally {
       vi.useRealTimers();
     }
