@@ -499,6 +499,8 @@ class ManualWorkflowTests(unittest.TestCase):
                 'web/src/views/TodosSplitGate.tsx',
                 'web/src/views/DirectionMarks.tsx',
                 'web/src/views/Sidebar*.tsx',
+                # Computes the per-row subtask statuses (needs_you pill) both sidebar implementations render.
+                'web/src/views/use-conversation-subtask-status.ts',
             ]}},
         }
         for workflow in workflows:
