@@ -15,11 +15,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/webasset"
 )
@@ -90,7 +90,7 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 		}
 		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		file := name
-		asset, hidden := strings.HasPrefix(name, "assets/"), hasHiddenPathSegment(name)
+		asset, hidden := strings.HasPrefix(name, "assets/"), httpauth.HasHiddenPathSegment(name)
 		extensionZip := name == "browser-extension.zip"
 		kept := asset || name == webasset.Licenses // a file the build may keep gzipped (webasset.Precompressible)
 		// In the built-in copy an asset's .gz is how another asset is stored, never a file of its own (Vite makes none);
@@ -99,9 +99,9 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 		storedForm := builtIn && (asset && strings.HasSuffix(name, webasset.Suffix) || name == webasset.Licenses+webasset.Suffix) ||
 			asset && strings.HasSuffix(name, webasset.BrotliSuffix)
 		stored := false // file is kept as file + webasset.Suffix
-		if name == "" || hidden || storedForm || !isFile(site, name) {
+		if name == "" || hidden || storedForm || !httpauth.IsStaticFile(site, name) {
 			switch {
-			case builtIn && kept && !hidden && !storedForm && isFile(site, name+webasset.Suffix):
+			case builtIn && kept && !hidden && !storedForm && httpauth.IsStaticFile(site, name+webasset.Suffix):
 				stored = true
 			case asset || extensionZip: // missing downloads and hashed assets are not app routes
 				http.NotFound(w, r)
@@ -252,12 +252,6 @@ func setETag(w http.ResponseWriter, r *http.Request, tag string, size int64, nam
 		tag = "W/" + tag
 	}
 	w.Header().Set("ETag", tag)
-}
-
-// isFile: name is in site and not a directory.
-func isFile(site fs.FS, name string) bool {
-	st, err := fs.Stat(site, name)
-	return err == nil && !st.IsDir()
 }
 
 // serveStored serves the file name that site keeps as name + webasset.Suffix. A request gzipResponses would
@@ -450,8 +444,4 @@ func withBase(index []byte, prefix string) []byte {
 		return index
 	}
 	return bytes.Replace(index, baseTag, []byte(`<base href="`+prefix+`/" />`), 1)
-}
-
-func hasHiddenPathSegment(name string) bool {
-	return slices.ContainsFunc(strings.Split(name, "/"), func(seg string) bool { return strings.HasPrefix(seg, ".") })
 }

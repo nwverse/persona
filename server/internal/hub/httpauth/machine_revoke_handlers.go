@@ -232,7 +232,7 @@ func AdminPage(dir string, embedded fs.FS) http.Handler {
 		}
 		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		file := name
-		if hasHiddenPathSegment(name) || !isStaticFile(site, name) {
+		if HasHiddenPathSegment(name) || !IsStaticFile(site, name) {
 			if strings.HasPrefix(name, "admin/assets/") {
 				http.NotFound(w, r)
 				return
@@ -264,11 +264,14 @@ func AdminPage(dir string, embedded fs.FS) http.Handler {
 	})
 }
 
-func hasHiddenPathSegment(name string) bool {
+// HasHiddenPathSegment reports whether any slash-separated segment of a cleaned
+// static path starts with a leading dot (such as ".git" or ".hidden").
+func HasHiddenPathSegment(name string) bool {
 	return slices.ContainsFunc(strings.Split(name, "/"), func(seg string) bool { return strings.HasPrefix(seg, ".") })
 }
 
-func isStaticFile(site fs.FS, name string) bool {
+// IsStaticFile reports whether name exists in site and is not a directory.
+func IsStaticFile(site fs.FS, name string) bool {
 	st, err := fs.Stat(site, name)
 	return err == nil && !st.IsDir()
 }
