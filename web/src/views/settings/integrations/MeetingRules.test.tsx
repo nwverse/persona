@@ -489,8 +489,9 @@ describe("auto-join rules concurrency and cross-assistant fencing", () => {
 
       const pending: PendingReq[] = [];
       let nextId = 1;
-      let currentAsst: string = assistantIds[seed % assistantIds.length]!;
-      let prevAsst = "";
+      type AssistantId = (typeof assistantIds)[number];
+      let currentAsst: AssistantId = assistantIds[seed % assistantIds.length]!;
+      let prevAsst: AssistantId | null = null;
       let currentEpoch = 1;
       let readSeqInEpoch = 0;
       let saveCountInEpoch = 0;
