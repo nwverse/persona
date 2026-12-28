@@ -41,7 +41,6 @@ import persona.core.contracts.api.HighlightTier
 import persona.core.designsystem.JEmptyState
 import persona.core.designsystem.JNotice
 import persona.core.designsystem.JSectionHeader
-import persona.core.designsystem.JTextButton
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.sort.AgentGrouping
@@ -68,8 +67,6 @@ internal class HighlightsView(
     var request by mutableIntStateOf(0)
     val folds = mutableStateMapOf<HighlightTier, Boolean>()
     var expanded by mutableStateOf(false)
-
-    fun back() = select(false)
 
     fun refresh() {
         refreshing = true
@@ -267,9 +264,6 @@ internal fun LazyListScope.highlightStatus(ranked: HighlightsView, empty: Boolea
                     stringResource(R.string.agents_highlights_empty),
                     stringResource(R.string.agents_highlights_hint), icon = PersonaIcons.agentChat,
                 )
-            }
-            if (empty && (ranked.sections != null || ranked.failed)) {
-                JTextButton(stringResource(R.string.agents_highlights_view_all), onClick = ranked::back)
             }
         }
     }

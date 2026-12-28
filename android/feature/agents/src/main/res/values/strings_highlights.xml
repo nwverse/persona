@@ -9,6 +9,5 @@
     <string name="agents_highlights_failed">Couldn’t load highlights.</string>
     <string name="agents_highlights_stale">Couldn’t refresh. Showing the last highlights.</string>
     <string name="agents_highlights_empty">No highlights here yet</string>
-    <string name="agents_highlights_hint">Sessions you pin, open or work on will appear here.</string>
-    <string name="agents_highlights_view_all">Back to all Agents</string>
+    <string name="agents_highlights_hint">Pinned, active and recently viewed sessions appear here. Choose another grouping to see all sessions.</string>
 </resources>
