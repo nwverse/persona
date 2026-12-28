@@ -369,12 +369,12 @@ test('source/target normalization, draft keys, recipient labels, timestamps, tie
 
   assert.equal(inboxRowMatchesFilters({
     rowTitle: '你好', rowDetail: 'detail', rowData: { source: 'mail', account: 'a1', tier: 'noise', updated_at: new Date(nowMs - INBOX_NOISE_REVIEW_WINDOW_MS - 5000).toISOString() },
-    kindFilter: '', folderFilter: '', folderPath: '', matchesFolder: true,
+    kindFilter: '', folderFilter: '', matchesFolder: true,
     sourceFilter: 'all', accountFilter: 'all', query: '', mentionLabel: '', nowMs
   }), false);
   assert.equal(inboxRowMatchesFilters({
     rowTitle: '你好', rowDetail: 'detail', rowData: { source: 'mail', account: 'a1', tier: 'noise', updated_at: new Date(nowMs - INBOX_NOISE_REVIEW_WINDOW_MS - 5000).toISOString() },
-    kindFilter: '', folderFilter: '', folderPath: '', matchesFolder: true,
+    kindFilter: '', folderFilter: '', matchesFolder: true,
     sourceFilter: 'all', accountFilter: 'all', query: '你好', mentionLabel: '', nowMs
   }), true);
 
@@ -418,7 +418,14 @@ test('read flush plan, error mappers, handoff inputs, and roster entry', () => {
   assert.equal(resolveInboxTaskLinkErrorMessage({ ...baseErr, rawBody: '<html>502</html>', status: 503 }), 'inbox_linked_task_error_unavailable');
   assert.equal(resolveInboxTaskLinkErrorMessage({ ...baseErr, rawBody: 'Plain failure message' }), 'Plain failure message');
   assert.equal(resolveInboxTaskLinkErrorMessage({ ...baseErr, rawBody: 'x'.repeat(241), status: 409 }), 'inbox_linked_task_error_conflict');
-  assert.equal(resolveInboxTaskLinkErrorMessage({ ...baseErr, rawBody: '{' + ' '.repeat(4 * 1024 * 1024 + 5), status: 422 }), 'inbox_linked_task_error_invalid');
+  assert.equal(
+    resolveInboxTaskLinkErrorMessage({
+      ...baseErr,
+      rawBody: '{"user_message":"' + 'x'.repeat(4 * 1024 * 1024 + 64) + '"}',
+      status: 422
+    }),
+    'inbox_linked_task_error_invalid'
+  );
   assert.equal(resolveInboxTaskLinkErrorMessage({ ...baseErr, isHttpFailure: false, message: '  boom  ' }), 'boom');
 
   assert.equal(buildHandoffMachineInput('', '', '', 'online', {}), null);

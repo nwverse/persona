@@ -18,8 +18,6 @@ import type { TasksKernelManagerEntry } from './TasksKernel.ts';
 export const INBOX_MAX_MESSAGE_PAGE: number = 50;
 export const INBOX_MAX_UPLOAD_BYTES: number = 32 * 1024 * 1024;
 export const INBOX_MAX_MAIL_ATTACHMENT_BYTES: number = 25 * 1024 * 1024;
-export const INBOX_MAX_IMAGE_PIXELS: number = 40000000;
-export const INBOX_MAX_IMAGE_EDGE: number = 8192;
 export const INBOX_MAX_IMAGE_UPLOAD_BYTES: number = 7.5 * 1024 * 1024;
 const INBOX_WIRE_MAX_BYTES: number = 4 * 1024 * 1024;
 
@@ -132,7 +130,6 @@ export interface InboxRowFilterInput {
   readonly rowData: Record<string, Object>;
   readonly kindFilter: string;
   readonly folderFilter: string;
-  readonly folderPath: string;
   readonly matchesFolder: boolean;
   readonly sourceFilter: string;
   readonly accountFilter: string;

@@ -422,14 +422,17 @@ function handoffConversation(session: Record<string, Object>, managerId: string)
 }
 
 export function inboxLineKey(row: ResourceRow): string {
+  if (row.kind !== 'session') return row.key();
   return inboxLineKeyFromData(row.kind, row.key(), row.readData());
 }
 
 function inboxSourceGroup(row: ResourceRow): string {
+  if (row.kind === 'session') return 'agents';
   return inboxSourceGroupFromData(row.kind, row.readData());
 }
 
 function inboxTimeGroup(row: ResourceRow, now: Date): string {
+  if (row.kind === 'session') return 'agents';
   return inboxTimeGroupFromData(row.kind, row.readData(), now);
 }
 
@@ -660,15 +663,13 @@ export class InboxWorkspace {
 
   private matchesRowFilters(row: ResourceRow, query: string, mentionLabel: string, nowMs: number): boolean {
     const data = row.readData();
-    const folderPath = this.folderFilter ? itemFolderPath(data) : '';
     return inboxRowMatchesFilters({
       rowTitle: row.title,
       rowDetail: row.detail,
       rowData: data,
       kindFilter: this.kindFilter,
       folderFilter: this.folderFilter,
-      folderPath,
-      matchesFolder: this.folderFilter ? matchesInboxFolderFilter(folderPath, this.folderFilter) : true,
+      matchesFolder: this.folderFilter ? matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter) : true,
       sourceFilter: this.sourceFilter,
       accountFilter: this.accountFilter,
       query,
@@ -898,7 +899,14 @@ export class InboxWorkspace {
     return resolveInboxSourceName(value, this.sourceDefinitions, label ? this.labelDisplayName(label) : '');
   }
   accountName(value: string): string {
-    return resolveInboxAccountName(value, this.items.map((item: ResourceRow) => item.readData()));
+    if (value === 'all') return 'all';
+    for (let i = 0; i < this.items.length; i++) {
+      const data = this.items[i].readData();
+      if (Wire.text(data, 'account') === value) {
+        return resolveInboxAccountName(value, [data]);
+      }
+    }
+    return value;
   }
   isHandled(row: ResourceRow = this.selected): boolean {
     if (row.key() === this.selectedKey && Object.keys(this.detail).length > 0) {
@@ -1218,14 +1226,16 @@ export class InboxWorkspace {
     return resolveInboxReplyAccountLabel(this.currentIsGeneric, this.currentAccountName, this.detail, this.selected.data());
   }
   replyRecipient(): string {
+    if (this.isThreadReference()) return this.referenceThreadTitle || this.referenceThreadId;
+    if (itemSource(this.selected, this.detail) === 'mail') return this.mailRecipient();
     return resolveInboxReplyRecipient({
-      isThreadReference: this.isThreadReference(),
+      isThreadReference: false,
       referenceThreadTitle: this.referenceThreadTitle,
       referenceThreadId: this.referenceThreadId,
       rowTitle: this.selected.title,
-      rowData: this.selected.data(),
+      rowData: this.selected.readData(),
       detail: this.detail,
-      mailRecipient: this.mailRecipient()
+      mailRecipient: ''
     });
   }
   setPendingReplyChanges(changes: InboxDocChange[]): void {

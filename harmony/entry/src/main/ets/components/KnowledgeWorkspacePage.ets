@@ -662,7 +662,7 @@ export struct KnowledgeWorkspacePage {
       });
       return;
     }
-    void this.meetingsBooking.bookTyped(this.model, raw, normalizedStart, pass).then((created: MeetingBookingView | null) => {
+    void this.meetingsBooking.bookTyped(this.model, raw, check.normalizedStart, pass).then((created: MeetingBookingView | null) => {
       if (created && this.meetingComposeRevision === rev) {
         this.meetingLinkInput = '';
         this.meetingStartIsoInput = '';
