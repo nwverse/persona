@@ -116,6 +116,47 @@ func TestRefusesSymlinkIntoSecretDir(t *testing.T) {
 	}
 }
 
+func TestRefusesSymlinkedDirectoryIntoSecretDir(t *testing.T) {
+	host := t.TempDir()
+	data := t.TempDir()
+	secretDir := filepath.Join(host, ".ssh")
+	writeFile(t, filepath.Join(secretDir, "id_rsa"), []byte("secret"), 0o600)
+	// The written path has no credential segment; only an intermediate
+	// directory symlink reveals that the real parent is the secret dir.
+	alias := filepath.Join(host, "alias")
+	if err := os.Symlink(secretDir, alias); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	args := json.RawMessage(`{"image":"` + filepath.Join(alias, "shot.png") + `"}`)
+	if _, err := Prepare(context.Background(), data, args, map[string]bool{"image": true}); err == nil {
+		t.Fatal("path traversing a symlinked secret directory must be refused")
+	}
+
+	// A symlinked intermediate directory to an ordinary folder is allowed and
+	// the card source stays the written host path.
+	ordinary := filepath.Join(host, "ordinary")
+	src := writePNG(t, ordinary, "shot.png")
+	link := filepath.Join(host, "linked")
+	if err := os.Symlink(ordinary, link); err != nil {
+		t.Skip("symlinks unsupported")
+	}
+	r, err := Prepare(context.Background(), data,
+		json.RawMessage(`{"image":"`+filepath.Join(link, "shot.png")+`"}`),
+		map[string]bool{"image": true})
+	if err != nil {
+		t.Fatalf("ordinary symlinked parent must be allowed: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(r.args, &got); err != nil {
+		t.Fatal(err)
+	}
+	meta := got[metaKey].(map[string]any)["image"].(map[string]any)
+	if meta["source"] != filepath.Join(link, "shot.png") {
+		t.Fatalf("card source must be the written host path, got %v", meta["source"])
+	}
+	_ = src
+}
+
 func TestRefusesSystemDirAndOtherSecretNames(t *testing.T) {
 	data := t.TempDir()
 	for _, p := range []string{

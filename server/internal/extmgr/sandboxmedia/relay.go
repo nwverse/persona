@@ -336,6 +336,22 @@ func inspectHostFile(path, kind string) (fileMeta, error) {
 	if code := refuseSecret(full); code != "" {
 		return fileMeta{}, refused(code)
 	}
+	// Resolve intermediate directory symlinks before the credential check: a
+	// path like /tmp/alias/photo.png may traverse a link whose target is .ssh
+	// even though the written path names no credential directory. Only the
+	// parent is resolved; O_NOFOLLOW below rejects a linked final component.
+	parent := filepath.Dir(full)
+	realParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		if errorsIsNotExist(err) {
+			return fileMeta{}, refused(codeNotFound)
+		}
+		return fileMeta{}, refused(codeUnreadable)
+	}
+	real := filepath.Join(realParent, filepath.Base(full))
+	if code := refuseSecret(real); code != "" {
+		return fileMeta{}, refused(code)
+	}
 	fd, err := unix.Open(full, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errorsIsNotExist(err) {
