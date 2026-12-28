@@ -121,10 +121,11 @@ func TestWideningPreservesFirstReadAndApproval(t *testing.T) {
 		[]historyconsent.PlanChat{chat, missing}, historyconsent.NewPlanConsent([]historyconsent.Approval{
 			historyconsent.NewApproval(id, short), historyconsent.NewApproval(id, long),
 		}, opt.None[historyconsent.Read]())))
+	var unlisted historyconsent.Read
 	reads := historyconsent.NewCurrentReads([]historyconsent.ChatRead{
 		historyconsent.NewChatRead(other, short), historyconsent.NewChatRead(id, long),
 		historyconsent.NewChatRead(id, short),
-	}, historyconsent.Read{})
+	}, unlisted)
 	if got := historyconsentadapt.WideningView(plan, reads); !got.Changed || got.Count != 2 {
 		t.Fatalf("expected one wider read and one missing approval, got %+v", got)
 	}

@@ -3,9 +3,11 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -230,4 +232,32 @@ func TestTaskWorkspaceHistoryPostgres(t *testing.T) {
 	request[struct{}](t, svc, http.MethodGet, prefix+"/history", "read", nil, http.StatusForbidden)
 	off := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }, ModulesOff: []string{module}})
 	request[struct{}](t, off, http.MethodGet, prefix+"/history", "full", nil, http.StatusNotFound)
+}
+
+func TestWorkspaceBoardColdHeadersMatchFullRead(t *testing.T) {
+	st := newWindowStore(t)
+	ctx := t.Context()
+	mustSeedSetting(t, st.PutSetting(ctx, db.ModulesSettingKey, assistant.ModuleSwitch{Enabled: []string{"task-workspace"}}))
+	const cold = 64
+	for i := range cold {
+		st.closed(t, fmt.Sprintf("todo_closed_%03d", i))
+	}
+	now := time.Now().UTC()
+	mustSeedSetting(t, st.CreateTodo(ctx, db.TodoRow{ID: "todo_active", Title: "Active work", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
+	var details atomic.Int32
+	store := detailReads{st.Store, func(ids []string) { details.Add(int32(len(ids))) }}
+	svc := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store },
+		ModulesOff: assistant.ReadModuleSwitch(ctx, st, t.Logf), Logf: t.Logf})
+	start := time.Now()
+	board := request[modapi.WorkspaceBoard](t, svc, http.MethodGet, modapi.TaskWorkspacePath+"/board", "full", nil, 200)
+	elapsed, reads := time.Since(start), details.Swap(0)
+	full := request[w.TodoBoardRead](t, svc, http.MethodGet, "/api/v1/todos", "full", nil, 200)
+	t.Logf("board took %v, detail rows read: board=%d full=%d", elapsed, reads, details.Load())
+	if reads != 0 || details.Load() < cold || elapsed >= 3*time.Second {
+		t.Fatalf("unexpected board read cost for %d cold tasks", cold)
+	}
+	if full.Board == nil || board.Counts.Done != cold || board.Counts.OpenTotal != 1 ||
+		!reflect.DeepEqual(board.StatusGroups, full.Board.StatusGroups) || !reflect.DeepEqual(board.SidebarTree, full.Board.SidebarTree) {
+		t.Fatalf("header projection differs from the full board: %+v", board.Counts)
+	}
 }

@@ -135,16 +135,17 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		brief := b.briefs[id]
 		head, known := b.history.Header(id)
 		if h := row.historical; h != nil && id == "" {
-			brief, head, known = h.brief, h.head, h.link.BriefID != ""
-			p.tasks[i].historical = true
+			brief, head, known, p.tasks[i].historical = h.brief, h.head, h.link.BriefID != "", true
 		}
 		if brief != nil {
 			contract := brief.contract()
 			f.WorkModeNow, mode = contract.WorkMode, contract.CompletionMode
-			p.tasks[i].listed = p.tasks[i].listed || len(brief.rec.DoneWhen) > 0
+			head.HasCriteria = len(brief.rec.DoneWhen) > 0
 		} else if known {
 			f.WorkModeNow, mode = assistantwire.WorkMode(head.WorkMode), assistantwire.CompletionMode(head.CompletionMode)
-			p.tasks[i].listed = p.tasks[i].listed || head.HasCriteria
+		}
+		if head.HasCriteria {
+			p.tasks[i].listed, row.ItemType = true, cmp.Or(row.Todo.ItemType, db.ItemTypeTask)
 		}
 		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
 	}

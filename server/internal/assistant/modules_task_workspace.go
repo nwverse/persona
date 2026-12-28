@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -27,7 +28,7 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 	s := port.s
 	cfg := s.todoListSettings(ctx)
 	cfg.TasksKernel = labsPreference{state: labsOn}
-	rows, err := s.collectTodoReadRows(ctx, true, false, nil, zoneOf(cfg.Timezone))
+	rows, err := s.collectTodoReadRows(records.WithHeaderOnly(ctx), false, false, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return workspaceRead{}, err
 	}
@@ -48,11 +49,10 @@ func (port briefTodoPort) readWorkspaceRows(ctx context.Context) (workspaceRead,
 }
 
 func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTaskPhase) {
-	if terminal := assistantwire.TodoBoardSectionKey(phase); workspace.ClosedSection(terminal) {
-		// Keep the v2 sort order for rows already in the correct terminal bucket.
-		if section, _ := classifyBoardSection(*row); section != terminal {
-			row.stateSection = string(terminal)
-		}
+	terminal := assistantwire.TodoBoardSectionKey(phase)
+	// Keep the v2 sort order for rows already in the correct terminal bucket.
+	if section, _ := classifyBoardSection(*row); section != terminal && workspace.ClosedSection(terminal) {
+		row.stateSection = string(terminal)
 	}
 }
 
@@ -76,8 +76,7 @@ func (port briefTodoPort) buildWorkspaceBoard(ctx context.Context, query modapi.
 			continue
 		}
 		if query.StaleAfter != 0 {
-			section, _ := classifyBoardSection(row)
-			if !workspace.OpenSection(section) {
+			if section, _ := classifyBoardSection(row); !workspace.OpenSection(section) {
 				continue
 			}
 			var reported time.Time
