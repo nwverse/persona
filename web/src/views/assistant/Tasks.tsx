@@ -975,7 +975,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     );
   }
   const showCapsuleRow = hasDecisions || showNextOwn || entryKeys.length > 0 || Boolean(jump) || Boolean(pipelineCapsule);
-  if (!hasDecisions && !trayPanel && !pipelinePanel && !showCapsuleRow && !recovering) return null;
+  if (!hasDecisions && !trayPanel && !pipelinePanel && !showCapsuleRow) return null;
   return (
     // shrinks with the dock (ChatView's DOCK_MAX): an open tray or decision pager gives up its height and scrolls
     // inside, instead of standing taller than the dock and leaving its bottom (a card's answer row) and the entries
@@ -991,6 +991,11 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       )}
       {trayPanel}
       {pipelinePanel}
+      {recovering && (
+        <p role="status" data-testid="assistant-tray-recovering" className="px-1 text-[11px] leading-tight text-ink-3">
+          {t("assistant-tasks.recovering")}
+        </p>
+      )}
       {/* The entries are the dock's old "All" / task capsules (DOCK_CAPSULE), content-wide at the leading edge; the
           open tray is the selected capsule. The scroller pads by a capsule's touch area beyond it (6 px, #24551) and
           takes it back, as the dock's did for the focus ring, so a large font scrolls sideways instead of clipping
@@ -998,11 +1003,6 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
           as much at its bottom, or it scrolls by the difference (#31584); change the two together. Sideways it pads and
           takes back 4 px (-mx-1 px-1) so the first and last capsule's focus ring and shadow are not clipped; that fits
           inside the dock box's own -m-1 p-1, so the dock gains no horizontal overflow (#32047). */}
-      {recovering && (
-        <p role="status" data-testid="assistant-tray-recovering" className="px-1 text-[11px] leading-tight text-ink-3">
-          {t("assistant-tasks.recovering")}
-        </p>
-      )}
       {showCapsuleRow && (
         <div className="flex shrink-0 items-center gap-2">
           <div ref={entriesRow} className="scrollbar-none -mx-1 -my-1.5 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto overflow-y-hidden px-1 py-1.5">
