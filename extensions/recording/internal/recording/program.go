@@ -59,8 +59,8 @@ func ProgramWithManifest(manifestBytes []byte) ext.Program {
 					return nil, ext.UnknownMethod(method)
 				}
 				// Parse first: every knowledge-base kind (chat, doc, calendar, person, …) is delivered here now that
-				// the route is correct. Only recording changes can cancel audio or touch the room; waking the
-				// coordinators for any other kind would scan every recording on each chat message. Their own timers
+				// the route is correct. Only recording changes can cancel audio; waking the coordinators
+				// here would scan every recording on each chat message. Their own timers
 				// and the direct completion wakes still cover that work.
 				var ev wire.KBChangedEvent
 				if json.Unmarshal(params, &ev) != nil || ev.Kind != "recordings" || ev.ID == "" {
@@ -75,8 +75,8 @@ func ProgramWithManifest(manifestBytes []byte) ext.Program {
 					}
 					defer release()
 					// Privacy-critical and scoped to this one recording: re-read its state and stop its audio now.
-					// A plain metadata change only re-reads this id; it must not wake the whole-library scans.
-					app.kickRoom(ev.ID)
+					// Nothing else is woken. What changes a meeting's room looks at it directly (kickRoom), and a look
+					// per event would cut short the room's batching and the waits between its retries.
 					checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostEventWait)
 					app.stopIfGone(checkCtx, ev.ID) // first: the other waits for the frame a phone is sending
 					app.checkPhoneStopped(checkCtx, ev.ID)

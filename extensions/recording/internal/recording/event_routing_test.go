@@ -332,6 +332,13 @@ func TestMetadataEventReadsOnlyTheChangedRecording(t *testing.T) {
 	if got := store.listCount(); got != 0 {
 		t.Fatalf("one metadata event ran %d full listing scans, want 0", got)
 	}
+	// The room keeps its own pace: an event neither makes a look due nor wakes the loop that runs it.
+	app.looks.mu.Lock()
+	due := len(app.looks.due)
+	app.looks.mu.Unlock()
+	if due != 0 || len(app.maintenance.wake) != 0 {
+		t.Fatalf("one metadata event made %d room looks due and woke maintenance %d times, want 0", due, len(app.maintenance.wake))
+	}
 }
 
 func waitForSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg string) {
