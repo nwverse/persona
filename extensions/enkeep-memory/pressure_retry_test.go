@@ -107,6 +107,7 @@ func TestPressureHighSkipsSynthButAppliesRerunRequest(t *testing.T) {
 	seedValidCompletedDailyRun(a, day, time.Date(2026, 12, 5, 4, 0, 0, 0, time.UTC))
 	a.c.St.Lock()
 	a.c.St.S.Reruns = append(a.c.St.S.Reruns, day+"@"+schema.DailyPrompt)
+	a.c.St.S.RerunQueue = []string{day}
 	a.c.St.Unlock()
 	if _, err := a.queueRerun(day, day, now.Format("2006-01-02"), false); err != nil {
 		t.Fatalf("queue rerun: %v", err)
