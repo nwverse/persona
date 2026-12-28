@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPrng } from "../../test/mbt-engine";
 import { pathPattern, scrubText } from "../error-reports";
 import type { Scrubbers } from "./scrub";
 import type { ScrubWorkerReply, ScrubWorkerRequest } from "./scrub.worker";
@@ -31,6 +32,7 @@ class FakeWorker {
 
   onmessage: ((ev: MessageEvent<ScrubWorkerReply>) => void) | null = null;
   onerror: ((ev: Event) => void) | null = null;
+  onmessageerror: (() => void) | null = null;
   posted: ScrubWorkerRequest[] = [];
   terminated = false;
 
@@ -242,5 +244,290 @@ describe("sentry scrub-worker", () => {
     const timedOut = await prepareEnvelope(recordingEnvelope(), scrubbers);
     expect(timedOut).not.toBeNull();
     expect(timedOut!.size).toBeGreaterThan(0);
+  });
+
+  it("clears unloading state on startScrubWorker when page is visible after pagehide + stopScrubWorker", async () => {
+    (globalThis as { Worker: unknown }).Worker = FakeWorker;
+    FakeWorker.handler = (w, req) => {
+      w.reply({ kind: "done", id: req.id, body: new TextEncoder().encode("ok").buffer, gzip: false });
+    };
+    await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances).toHaveLength(1);
+
+    // pagehide sets unloading=true, then stopScrubWorker detaches pageshow listener.
+    window.dispatchEvent(new Event("pagehide"));
+    stopScrubWorker();
+    window.dispatchEvent(new Event("pageshow")); // missed because listener was detached
+
+    // Restarting on a visible page must not stay permanently stuck in unloading=true.
+    startScrubWorker();
+    const res = await prepareEnvelope(recordingEnvelope(), scrubbers);
+    expect(FakeWorker.instances).toHaveLength(2);
+    expect(res?.size).toBe(2);
+  });
+
+  it("preserves FSM invariants across deterministic bounded seeded interleavings", async () => {
+    vi.useFakeTimers();
+    try {
+      const SEEDS = 64;
+      const STEPS = 50;
+      const TIMEOUT_MS = 20;
+
+      for (let seed = 1; seed <= SEEDS; seed++) {
+        resetScrubWorkerForTests();
+        FakeWorker.instances = [];
+        FakeWorker.throwOnConstruct = false;
+        setScrubWorkerTimeoutForTests(TIMEOUT_MS);
+        (globalThis as { Worker: unknown }).Worker = FakeWorker;
+
+        const rng = createPrng(seed * 7919);
+        let visible = true;
+        const setVisibility = (v: boolean) => {
+          visible = v;
+          Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            get: () => (visible ? "visible" : "hidden"),
+          });
+        };
+        setVisibility(true);
+
+        let throwOnNextPost = false;
+        let syncCrashAndThrowOnNextPost = false;
+        let throwOnNextPage = false;
+
+        type TrackedWorker = {
+          worker: FakeWorker;
+          savedOnMessage: FakeWorker["onmessage"];
+          savedOnError: FakeWorker["onerror"];
+          savedOnMessageError: FakeWorker["onmessageerror"];
+          receivedIds: number[];
+        };
+        const trackedWorkers: TrackedWorker[] = [];
+        let activeWorker: FakeWorker | null = null;
+        let modelStopped = false;
+        let modelUnloading = false;
+        let modelUnloadListening = false;
+        let modelFailed = false;
+        let modelErrors = 0;
+
+        // Track every in-flight promise and verify zero hangs and valid outcomes.
+        type TrackedPromise = {
+          promise: Promise<Awaited<ReturnType<typeof prepareEnvelope>>>;
+          expectNull: boolean;
+          settled: boolean;
+          result?: Awaited<ReturnType<typeof prepareEnvelope>>;
+        };
+        const allPromises: TrackedPromise[] = [];
+
+        const dynamicScrubbers: Scrubbers = {
+          ...scrubbers,
+          page: (url) => {
+            if (throwOnNextPage) {
+              throwOnNextPage = false;
+              throw new Error("page lookup boom");
+            }
+            return url.includes("session") ? "session.chat" : "home";
+          },
+        };
+
+        FakeWorker.handler = (w, req) => {
+          let tw = trackedWorkers.find((t) => t.worker === w);
+          if (!tw) {
+            tw = {
+              worker: w,
+              savedOnMessage: w.onmessage,
+              savedOnError: w.onerror,
+              savedOnMessageError: w.onmessageerror,
+              receivedIds: [],
+            };
+            trackedWorkers.push(tw);
+            activeWorker = w;
+          }
+          tw.receivedIds.push(req.id);
+          if (syncCrashAndThrowOnNextPost) {
+            syncCrashAndThrowOnNextPost = false;
+            w.crash();
+            modelFailed = true;
+            modelUnloadListening = false;
+            activeWorker = null;
+            throw new Error("postMessage boom after sync crash");
+          }
+          if (throwOnNextPost) {
+            throwOnNextPost = false;
+            modelFailed = true;
+            modelUnloadListening = false;
+            activeWorker = null;
+            throw new Error("postMessage boom");
+          }
+        };
+
+        const canUseWorker = () => !modelStopped && !modelFailed && !modelUnloading && visible;
+
+        for (let step = 0; step < STEPS; step++) {
+          const op = rng.int(13);
+          const beforeInstances = FakeWorker.instances.length;
+
+          if (op <= 3) {
+            // Issue an overlapping prepareEnvelope call (recording, big text, tiny text, or binary recording)
+            const kind = rng.int(5);
+            let body: string | Uint8Array;
+            let expectNull = false;
+            if (kind === 0 || kind === 1) {
+              body = recordingEnvelope(`https://hub.example.com/s/m-${seed}/s-${step}`);
+            } else if (kind === 2) {
+              body = bigBody();
+            } else if (kind === 3) {
+              body = '{"type":"event"}\n{"message":"small"}';
+            } else {
+              body = new TextEncoder().encode(recordingEnvelope());
+              expectNull = true;
+            }
+            const couldUseBefore = canUseWorker();
+            const shouldAttemptWorker =
+              typeof body === "string" && (kind <= 2) && couldUseBefore;
+            if (shouldAttemptWorker && rng.next() < 0.08) throwOnNextPost = true;
+            else if (shouldAttemptWorker && rng.next() < 0.05) syncCrashAndThrowOnNextPost = true;
+            if (shouldAttemptWorker && kind <= 1 && rng.next() < 0.1) throwOnNextPage = true;
+
+            const promise = prepareEnvelope(body, dynamicScrubbers);
+            throwOnNextPage = false;
+            const tracked: TrackedPromise = {
+              promise,
+              expectNull,
+              settled: false,
+            };
+            tracked.promise.then((res) => {
+              tracked.settled = true;
+              tracked.result = res;
+            });
+            allPromises.push(tracked);
+
+            if (!couldUseBefore) {
+              expect(FakeWorker.instances.length).toBe(beforeInstances);
+            }
+            if (FakeWorker.instances.length > beforeInstances) {
+              const newest = FakeWorker.instances[FakeWorker.instances.length - 1]!;
+              if (!trackedWorkers.some((t) => t.worker === newest)) {
+                trackedWorkers.push({
+                  worker: newest,
+                  savedOnMessage: newest.onmessage,
+                  savedOnError: newest.onerror,
+                  savedOnMessageError: newest.onmessageerror,
+                  receivedIds: [],
+                });
+              }
+              if (!newest.terminated) {
+                activeWorker = newest;
+                modelUnloadListening = true;
+              }
+            }
+          } else if (op === 4 && activeWorker && !activeWorker.terminated) {
+            // Deliver a worker reply ("done", "need-pages", or "error") to a known id
+            const tw = trackedWorkers.find((t) => t.worker === activeWorker);
+            if (tw && tw.receivedIds.length > 0) {
+              const id = tw.receivedIds[rng.int(tw.receivedIds.length)]!;
+              const replyKind = rng.int(4);
+              if (replyKind === 0 || replyKind === 1) {
+                activeWorker.reply({ kind: "done", id, body: new TextEncoder().encode("scrubbed").buffer, gzip: false });
+                modelErrors = 0;
+              } else if (replyKind === 2) {
+                if (rng.next() < 0.2) throwOnNextPage = true;
+                activeWorker.reply({ kind: "need-pages", id, urls: [`https://hub.example.com/s/m/u-${step}`] });
+                throwOnNextPage = false;
+              } else {
+                activeWorker.reply({ kind: "error", id });
+                modelErrors++;
+                if (activeWorker.terminated) {
+                  modelFailed = true;
+                  modelUnloadListening = false;
+                  activeWorker = null;
+                }
+              }
+            }
+          } else if (op === 5) {
+            // Advance fake timers to exercise per-request timeouts
+            vi.advanceTimersByTime(TIMEOUT_MS + 1);
+            if (activeWorker?.terminated) {
+              modelFailed = true;
+              modelUnloadListening = false;
+              activeWorker = null;
+            }
+          } else if (op === 6 && activeWorker && !activeWorker.terminated) {
+            // Crash active worker via onerror or onmessageerror
+            if (rng.next() < 0.5) activeWorker.crash();
+            else activeWorker.onmessageerror?.();
+            modelFailed = true;
+            modelUnloadListening = false;
+            activeWorker = null;
+          } else if (op === 7) {
+            // Stop scrub worker (drains pending to main thread, terminates active worker)
+            stopScrubWorker();
+            modelStopped = true;
+            modelUnloadListening = false;
+            activeWorker = null;
+          } else if (op === 8) {
+            // Restart scrub worker
+            startScrubWorker();
+            modelStopped = false;
+            if (visible) modelUnloading = false;
+            if (!modelFailed) modelUnloadListening = true;
+          } else if (op === 9) {
+            // Fire pagehide / beforeunload (drains pending)
+            window.dispatchEvent(new Event(rng.next() < 0.5 ? "pagehide" : "beforeunload"));
+            if (modelUnloadListening) {
+              modelUnloading = true;
+            }
+          } else if (op === 10) {
+            // Fire pageshow
+            window.dispatchEvent(new Event("pageshow"));
+            if (modelUnloadListening) {
+              modelUnloading = false;
+            }
+          } else if (op === 11) {
+            // Toggle document visibilityState + visibilitychange
+            setVisibility(!visible);
+            document.dispatchEvent(new Event("visibilitychange"));
+          } else if (op === 12) {
+            // Deliver a stale callback from an already-terminated worker; must NEVER kill current activeWorker
+            const dead = trackedWorkers.find((t) => t.worker.terminated);
+            if (dead) {
+              const liveBefore = activeWorker;
+              const kind = rng.int(3);
+              if (kind === 0) dead.savedOnError?.(new Event("error"));
+              else if (kind === 1) dead.savedOnMessageError?.();
+              else dead.savedOnMessage?.({ data: { kind: "error", id: dead.receivedIds[0] ?? 999 } } as MessageEvent<ScrubWorkerReply>);
+              if (liveBefore) {
+                expect(liveBefore.terminated).toBe(false);
+              }
+            }
+          }
+
+          if (modelFailed) {
+            expect(activeWorker).toBeNull();
+          }
+          expect(modelErrors).toBeGreaterThanOrEqual(0);
+        }
+
+        // Drain any remaining in-flight worker requests
+        vi.advanceTimersByTime(TIMEOUT_MS * 4);
+        stopScrubWorker();
+        await Promise.all(allPromises.map((p) => p.promise));
+
+        for (const entry of allPromises) {
+          expect(entry.settled).toBe(true);
+          if (entry.expectNull) {
+            expect(entry.result).toBeNull();
+          } else {
+            expect(entry.result).not.toBeNull();
+            expect(entry.result!.size).toBeGreaterThan(0);
+          }
+        }
+        for (const w of FakeWorker.instances) {
+          expect(w.terminated).toBe(true);
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
