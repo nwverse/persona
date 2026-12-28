@@ -95,7 +95,7 @@ type askState struct {
 	confirmTarget   string // concise target description read back for medium-risk confirmation
 	// resolving: its answers are with the hub; answers handed over meanwhile wait in held for how that went.
 	resolving, autoResolve bool
-	held      []func()
+	held                   []func()
 }
 
 func newAsker(t *tracker, on bool) *asker {
