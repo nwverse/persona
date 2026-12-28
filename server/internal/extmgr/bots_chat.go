@@ -360,7 +360,8 @@ func (h *Manager) botRecalled(ev botcard.Recalled, api botport.Client, appID str
 				}
 				notify = true
 			}
-		}	}
+		}
+	}
 	b.mu.Unlock()
 	if !notify {
 		return

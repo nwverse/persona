@@ -32,8 +32,7 @@ func (h *Manager) groupBotSnapshot(chat string) (botport.Client, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	set, api := b.set, h.bots.link.Client()
-	conn := h.bots.link.Current()
-	if !b.loaded || !set.Enabled || api == nil || conn == nil || !conn.State().Connected ||
+	if !b.loaded || !set.Enabled || api == nil || !h.bots.link.Status().Connected() ||
 		b.base == nil || b.base.Err() != nil || set.Owner == nil || set.Owner.OpenID == "" || set.Owner.At.IsZero() ||
 		set.Owner.ChatID == chat || !botChatAllowed(set, chat) || set.groupChatBlocked(chat) {
 		return nil, ""

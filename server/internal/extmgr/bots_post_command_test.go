@@ -1,13 +1,13 @@
 package extmgr
 
 import (
-	"github.com/nwverse/persona/server/internal/botcard"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 )
 
 // The event content follows the documented received post shape, not the language-keyed send shape.

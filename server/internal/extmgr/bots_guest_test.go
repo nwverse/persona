@@ -1,7 +1,6 @@
 package extmgr
 
 import (
-	"github.com/nwverse/persona/server/internal/botcard"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 

@@ -79,8 +79,6 @@ type botLoadWorld struct {
 	cancel      context.CancelFunc
 }
 
-// newBotLoadWorld builds the load world; start=false builds it without
-// startBots so a test can read settings first and then start.
 func newBotLoadWorld(t *testing.T, outage bool, saved bool) *botLoadWorld {
 	t.Helper()
 	st := &botLoadStore{botStore: newBotStore(), unavailable: outage}

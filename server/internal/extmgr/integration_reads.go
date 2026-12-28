@@ -429,7 +429,6 @@ func (h *Manager) integrationBotAvailability(ctx context.Context) (assistantwire
 		return integrationReadFailed(), false
 	}
 	appID, _, _, fromConfig, err := h.botCredentialsLocked()
-	conn := h.bots.link.Current()
 	switch {
 	case err != nil:
 		return integrationReadFailed(), fromConfig
@@ -437,7 +436,7 @@ func (h *Manager) integrationBotAvailability(ctx context.Context) (assistantwire
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}, fromConfig
 	case !b.set.Enabled:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateDisabled}, fromConfig
-	case conn == nil || !conn.State().Connected:
+	case !h.bots.link.Status().Connected():
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateUnavailable, Reason: assistantwire.IntegrationReasonNotConnected}, fromConfig
 	default:
 		return assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateAvailable}, fromConfig
