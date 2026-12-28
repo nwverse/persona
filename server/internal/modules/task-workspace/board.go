@@ -8,13 +8,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 const (
 	defaultStaleAfter     = 72 * time.Hour
-	boardEncodeCacheLimit = 8
+	boardEncodeCacheLimit = 4
 )
 
 type cachedBoardEncoding struct {
@@ -24,8 +25,14 @@ type cachedBoardEncoding struct {
 	tag      string
 }
 
-// boardEncodingCache reuses the JSON bytes and weak ETag of immutable *WorkspaceBoard pointers
-// published by the core projection cache, avoiding repeat marshaling and SHA-256 on 304 polls.
+// boardEncodingCache reuses the JSON bytes and weak ETag of *modapi.WorkspaceBoard pointers
+// published by TodoPort.WorkspaceBoard, avoiding repeat marshaling and SHA-256 on 304 polls.
+//
+// Immutability contract: TodoPort.WorkspaceBoard producers publish immutable *WorkspaceBoard
+// snapshots (neither producers nor callers may mutate the struct or its backing slices in place
+// after publication; mutations must publish a new *WorkspaceBoard pointer). sameBoardHeader
+// additionally verifies scalar fields, slice lengths, and slice backing pointers as a cheap O(1)
+// guard against in-place test fixture reuse.
 type boardEncodingCache struct {
 	mu      sync.Mutex
 	entries []cachedBoardEncoding
@@ -37,10 +44,15 @@ func sameBoardHeader(a, b *modapi.WorkspaceBoard) bool {
 	return a.Counts == b.Counts &&
 		a.Due == b.Due &&
 		len(a.StatusGroups) == len(b.StatusGroups) &&
+		unsafe.SliceData(a.StatusGroups) == unsafe.SliceData(b.StatusGroups) &&
 		len(a.DirectionGroups) == len(b.DirectionGroups) &&
+		unsafe.SliceData(a.DirectionGroups) == unsafe.SliceData(b.DirectionGroups) &&
 		len(a.ProjectGroups) == len(b.ProjectGroups) &&
+		unsafe.SliceData(a.ProjectGroups) == unsafe.SliceData(b.ProjectGroups) &&
 		len(a.PendingDecisions) == len(b.PendingDecisions) &&
-		len(a.SidebarTree) == len(b.SidebarTree)
+		unsafe.SliceData(a.PendingDecisions) == unsafe.SliceData(b.PendingDecisions) &&
+		len(a.SidebarTree) == len(b.SidebarTree) &&
+		unsafe.SliceData(a.SidebarTree) == unsafe.SliceData(b.SidebarTree)
 }
 
 func (c *boardEncodingCache) encode(board *modapi.WorkspaceBoard) ([]byte, string, error) {

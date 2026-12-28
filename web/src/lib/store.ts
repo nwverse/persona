@@ -647,7 +647,7 @@ export function taskSessionLookup(s: Pick<State, "sessions" | "sessionSummaries"
   };
 }
 
-type TaskRowMiss = [tries: number, nextAt: number, linkedAt: string];
+type TaskRowMiss = [tries: number, nextAt: number, linkedAt: string, transient: boolean];
 const taskRowsInFlight = new Set<string>();
 const taskRowMisses = new Map<string, TaskRowMiss>();
 const TASK_LOOKUPS_AT_ONCE = 4;
@@ -662,11 +662,29 @@ function resetTaskLookupState() {
   scheduleTaskLookupRetry();
 }
 
+function wakeTaskLookupsForOnlineMachines(prev: readonly Machine[], next: readonly Machine[]) {
+  if (!taskRowMisses.size) return;
+  let woke = false;
+  for (const m of next) {
+    if (!m.online || prev.some((p) => p.id === m.id && p.online)) continue;
+    for (const id of taskRowMisses.keys()) if ((JSON.parse(id) as [string])[0] === m.id) { taskRowMisses.delete(id); woke = true; }
+  }
+  if (woke) void lookUpTaskAgents();
+}
+
+function setMachines(raw: Machine[] | null) {
+  machinesRev++;
+  const prev = state.machines;
+  const next = receivedMachines(raw);
+  set({ machines: next });
+  wakeTaskLookupsForOnlineMachines(prev, next);
+}
+
 function scheduleTaskLookupRetry() {
   clearTimeout(taskLookupTimer);
   taskLookupTimer = undefined;
   let earliest = Infinity;
-  for (const [tries, nextAt] of taskRowMisses.values()) if (tries < 4 && nextAt < earliest) earliest = nextAt;
+  for (const [tries, nextAt, , transient] of taskRowMisses.values()) if ((transient || tries <= 4) && nextAt < earliest) earliest = nextAt;
   if (!Number.isFinite(earliest)) return;
   const gen = taskLookupGeneration;
   taskLookupTimer = setTimeout(() => {
@@ -677,7 +695,8 @@ function scheduleTaskLookupRetry() {
 
 /** An open task's agent that no list row or chat detail has (outside the Agents window and quiet since it loaded):
  *  exact lookups (`sessions_lookup`), bounded in concurrency and applied as a single batch, then list deltas keep them (#3274).
- *  Empty/failed lookups back off exponentially (max 4 tries) and wake on WS upsert, machine online, non-resumed hello, or re-link. */
+ *  Authoritative empty answers back off through 2s/5s/15s/60s (4 retries, 82s window) before capping; transient errors
+ *  keep retrying at the 60s floor and wake on any hello. */
 async function lookUpTaskAgents() {
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE)) return;
   const agents = openTaskAgents();
@@ -693,10 +712,9 @@ async function lookUpTaskAgents() {
     }
     if (taskRowsInFlight.has(id)) continue;
     const miss = taskRowMisses.get(id);
-    if (miss && miss[2] === linkedAt) {
-      if (miss[0] >= 4 || now < miss[1]) continue;
-    } else if (miss) {
-      taskRowMisses.delete(id);
+    if (miss) {
+      if (miss[2] === linkedAt) { if ((!miss[3] && miss[0] > 4) || now < miss[1]) continue; }
+      else taskRowMisses.delete(id);
     }
     missing.push([id, linkedAt]);
     if (missing.length >= 20) break;
@@ -709,11 +727,11 @@ async function lookUpTaskAgents() {
   for (const [id] of missing) taskRowsInFlight.add(id);
   const found: Session[] = [];
   let cursor = 0;
-  const recordMiss = (id: string, linkedAt: string) => {
+  const recordMiss = (id: string, linkedAt: string, transient: boolean) => {
     if (gen !== taskLookupGeneration || id in state.taskRows) return;
     const prev = taskRowMisses.get(id);
-    const tries = (prev && prev[2] === linkedAt ? prev[0] : 0) + 1;
-    taskRowMisses.set(id, [tries, Date.now() + TASK_LOOKUP_BACKOFF_MS[Math.min(tries - 1, 3)], linkedAt]);
+    const tries = (prev && prev[2] === linkedAt && prev[3] === transient ? prev[0] : 0) + 1;
+    taskRowMisses.set(id, [tries, Date.now() + TASK_LOOKUP_BACKOFF_MS[Math.min(tries - 1, 3)], linkedAt, transient]);
   };
   const worker = async () => {
     while (cursor < missing.length) {
@@ -726,10 +744,10 @@ async function lookUpTaskAgents() {
         if (row && runtimeIdentity(row) === id) {
           if (gen === taskLookupGeneration) { taskRowMisses.delete(id); found.push(row); }
         } else {
-          recordMiss(id, linkedAt);
+          recordMiss(id, linkedAt, false);
         }
       } catch {
-        recordMiss(id, linkedAt);
+        recordMiss(id, linkedAt, true);
       } finally {
         if (gen === taskLookupGeneration) taskRowsInFlight.delete(id);
       }
@@ -1765,6 +1783,10 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       if (!isResumed(msg)) {
         resetTaskLookupState();
         void lookUpTaskAgents();
+      } else {
+        let woke = false;
+        for (const [id, miss] of taskRowMisses) if (miss[3]) { taskRowMisses.delete(id); woke = true; }
+        if (woke) void lookUpTaskAgents();
       }
       forgetCardRows(true); // asked again on this connection; the answers stand until then
       // subscriptions are per connection: chats resubscribe from what they have either way
@@ -1830,19 +1852,9 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       break;
     case "pong": // an app_ping answer: arriving at all is the point (lastMessage)
       break;
-    case "machines": {
-      machinesRev++;
-      const prevOnline = new Set(state.machines.filter((m) => m.online).map((m) => m.id));
-      const next = receivedMachines((msg.machines as Machine[] | null) ?? null);
-      set({ machines: next });
-      if (taskRowMisses.size) {
-        const online = new Set(next.filter((m) => m.online && !prevOnline.has(m.id)).map((m) => m.id));
-        let woke = false;
-        if (online.size) for (const id of taskRowMisses.keys()) if (online.has((JSON.parse(id) as [string])[0])) { taskRowMisses.delete(id); woke = true; }
-        if (woke) void lookUpTaskAgents();
-      }
+    case "machines":
+      setMachines((msg.machines as Machine[] | null) ?? null);
       break;
-    }
     case "counts": {
       if (typeof msg.manager !== "string" || !msg.manager) break;
       const hub = currentCountsHub();
@@ -2009,8 +2021,7 @@ async function refreshPins() {
  * push says the same, this only does not wait for it (iOS AppModel.applyMachine). */
 export function applyMachine(m: Machine) {
   if (!state.machines.some((x) => x.id === m.id)) return;
-  machinesRev++;
-  set({ machines: receivedMachines(state.machines.map((x) => (x.id === m.id ? { ...x, ...m } : x))) });
+  setMachines(state.machines.map((x) => (x.id === m.id ? { ...x, ...m } : x)));
 }
 
 function receivedMachines(next: Machine[] | null): Machine[] {
@@ -2687,8 +2698,10 @@ type KeptClosedEntry = [etag: string, window: ClosedWindow];
 type KeptDomainReads = [owner: string, active: KeptDomainActive | undefined, closed: Map<string, KeptClosedEntry>, board: [etag: string, value: TodoBoardProjection] | undefined];
 let keptDomainReads: KeptDomainReads | null = null;
 let domainCacheEpoch = 0;
+const pendingDomainCaches = new WeakMap<TodosRead, [number, KeptDomainReads]>();
 const clearKeptDomainReads = () => { domainCacheEpoch++; keptDomainReads = null; };
 const condHeaders = (etag?: string, base?: Record<string, string>) => etag ? { ...base, "If-None-Match": etag } : base;
+const readEtag = (h: Headers | undefined, notMod: boolean, prior?: string) => h?.get("ETag") || (notMod && prior ? prior : "");
 
 // The managers whose closed windows fitted the open list in the last read, and the roster at the time. While that roster
 // stands, the next read asks for them together with the open list instead of after it. null: they did not, or there was
@@ -2722,7 +2735,7 @@ async function readClosedWindows(
         headers: condHeaders(prior?.[0], stampedHeaders(manager)),
         onResponse: (h, status) => {
           notMod = status === 304;
-          etag = h?.get("ETag") || (notMod ? prior?.[0] ?? "" : "");
+          etag = readEtag(h, notMod, prior?.[0]);
           if (!notMod) closeGuard = h?.get(TASK_CLOSE_GUARD_HEADER) === "1";
         },
       });
@@ -2758,8 +2771,8 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   const keptDomain = keptDomainReads?.[0] === owner ? keptDomainReads : null;
   const keptActive = keptDomain?.[1];
   let tasksRevision = "", tasksEtag = "";
-  const activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
-  const cards: WaitingCard[] = [];
+  let activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
+  let cards: WaitingCard[] = [];
   let counts: DomainTasksPage["counts"];
   const last = lastClosedWindows;
   lastClosedWindows = null; // until this read has gone well too
@@ -2787,7 +2800,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
         onResponse: (headers, status) => {
           if (page === 0) {
             activeNotMod = status === 304 && !!keptActive;
-            tasksEtag = headers?.get("ETag") || (activeNotMod ? keptActive![0] : "");
+            tasksEtag = readEtag(headers, activeNotMod, keptActive?.[0]);
             tasksRevision = headers?.get("X-Persona-Tasks-Revision") || (activeNotMod ? keptActive![1] : "");
             if (activeNotMod) return;
           }
@@ -2801,12 +2814,9 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
       if (page === 0) throw error;
       break;
     }
-    if (page === 0 && activeNotMod && keptActive) {
+    if (activeNotMod) {
       activePages = 1;
-      activeTasks.push(...keptActive[2]);
-      cards.push(...keptActive[3]);
-      counts = keptActive[4];
-      activeCloseGuardHonored = keptActive[5];
+      [, , activeTasks, cards, counts, activeCloseGuardHonored] = keptActive!;
       break;
     }
     // A marker-less 200 is an N-1 peer that ignored include=owner_rows: the strict projection omits standalone
@@ -2868,10 +2878,10 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
         headers: condHeaders(keptBoard?.[0]),
         onResponse: (h, status) => {
           boardNotMod = status === 304;
-          boardEtag = h?.get("ETag") || (boardNotMod ? keptBoard?.[0] ?? "" : "");
+          boardEtag = readEtag(h, boardNotMod, keptBoard?.[0]);
         },
       })
-        .then((next) => (boardNotMod && keptBoard ? keptBoard[1] : next))
+        .then((next) => (boardNotMod && keptBoard ? { ...keptBoard[1] } : next))
         .catch((error) => {
           if (isPreHandlerRouteAbsent(error)) return undefined;
           throw error;
@@ -2894,23 +2904,14 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   // The lazy board-read chunk still powers scoped per-manager board refresh.
   const boardReady = !board
     || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
-  if (cacheEpoch === domainCacheEpoch) {
-    keptDomainReads = [
-      owner,
-      activePages === 1 && !cursor && tasksEtag ? [tasksEtag, tasksRevision, activeTasks, cards, counts, activeCloseGuardHonored] : undefined,
-      nextKeptClosed,
-      boardReady && board && boardEtag ? [boardEtag, board] : undefined,
-    ];
-  }
-  return {
-    answer,
+  const read: TodosRead = { answer, owner, etag: tasksEtag, revision: tasksRevision, writeSeq: 0, notModified: false, boardReady };
+  pendingDomainCaches.set(read, [cacheEpoch, [
     owner,
-    etag: tasksEtag,
-    revision: tasksRevision,
-    writeSeq: 0,
-    notModified: false,
-    boardReady,
-  };
+    activePages === 1 && !cursor && tasksEtag ? [tasksEtag, tasksRevision, activeTasks, cards, counts, activeCloseGuardHonored] : undefined,
+    nextKeptClosed,
+    boardReady && board && boardEtag ? [boardEtag, board] : undefined,
+  ]]);
+  return read;
 }
 
 // Messages can paint before both hello and the assistant profile. Sidebar reconciliation,
@@ -3031,6 +3032,7 @@ function clearAssistantReads() {
   clearMissingReadTimer();
   readBackoff.reset("/assistant");
   keptAssistants.clear();
+  clearKeptDomainReads();
   sidebarUpdates.clear();
   shownAssistantRead = undefined;
 }
@@ -3107,10 +3109,12 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
     patch.sessions = by;
   }
   if (interactions.status === "fulfilled") patch.interactions = mergeInteractions(interactions.value.interactions ?? [], before);
+  const prevMachines = state.machines;
   if (machines.status === "fulfilled" && machinesAt === machinesRev) patch.machines = receivedMachines(machines.value.machines ?? null);
   if (mutes.status === "fulfilled" && mutesAt === mutesSaves.rev) patch.mutes = { spaces: mutes.value.spaces ?? [], sessions: mutes.value.sessions ?? [], allowed: mutes.value.allowed ?? [] };
   if (pins.status === "fulfilled" && pinsAt === pinsSaves.rev) patch.pins = pinsOf(pins.value);
   set(patch);
+  if (patch.machines) wakeTaskLookupsForOnlineMachines(prevMachines, patch.machines);
   await Promise.all([todosDone, assistantDone]);
 }
 
@@ -3135,7 +3139,8 @@ function keepDecisionClears(previous: Todo | undefined, next: Todo): Todo {
   return row;
 }
 
-function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields }: TodosRead) {
+function applyTodos(read: TodosRead) {
+  const { answer, owner, etag, revision, writeSeq, notModified, boardReady, completeConversationFields } = read;
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
     set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
@@ -3143,6 +3148,8 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   }
   // Only the answer that may update the rows can replace their validators.
   keptTodos = boardReady && (etag || revision) ? { owner, etag, revision } : null;
+  const cached = pendingDomainCaches.get(read);
+  keptDomainReads = cached && cached[0] === domainCacheEpoch ? cached[1] : null;
   const list = answer.todos ?? [];
   const { board = null, boards_by_manager: boardsByManager } = boardReady ? answer : {};
   const { olderClosedTodos, scopedTodoBoard } = state;

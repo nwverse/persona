@@ -2,11 +2,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { conversationID, todoID } from "./ids-wire";
 import {
+  applyMachine,
   connect,
   getState,
+  refresh,
   refreshTodos,
   reset,
 } from "./store";
+import { refreshScopedTodoBoard } from "../features/tasks/board-reads";
+import { chooseManager, resetManagerChoice } from "./manager-choice";
+import type { Machine } from "./types";
 import { runtimeSessions } from "./runtime-list";
 import { setTodoSeen } from "./todo-seen";
 import {
@@ -181,25 +186,32 @@ describe("lookUpTaskAgents terminal filtering, bounded backoff, and wakeups", ()
     await flushMicrotasks();
     expect(sessionCalls).toBe(3);
 
-    // Try 4 fires at +15s and then caps completely.
+    // Try 4 fires at +15s.
     await vi.advanceTimersByTimeAsync(14_999);
     expect(sessionCalls).toBe(3);
     await vi.advanceTimersByTimeAsync(1);
     await flushMicrotasks();
     expect(sessionCalls).toBe(4);
 
+    // Try 5 fires at +60s (full 82s window across 2s/5s/15s/60s) and then caps completely.
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(sessionCalls).toBe(4);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(sessionCalls).toBe(5);
+
     // Even after 5 minutes and repeated todos refreshes, no more polling happens.
     await vi.advanceTimersByTimeAsync(300_000);
     await refreshTodos();
     await flushMicrotasks();
-    expect(sessionCalls).toBe(4);
+    expect(sessionCalls).toBe(5);
 
     // Re-linking the agent (new linked_at) immediately wakes lookup and populates taskRows.
     linkedAt = "2026-12-28T00:10:00Z";
     returnRow = true;
     await refreshTodos();
     await flushMicrotasks();
-    expect(sessionCalls).toBe(5);
+    expect(sessionCalls).toBe(6);
     expect(Object.values(getState().taskRows).map((r) => r.session_id)).toEqual(["ag-ghost"]);
 
     // Verify reset() cancels any pending backoff timer cleanly.
@@ -331,16 +343,14 @@ describe("lookUpTaskAgents terminal filtering, bounded backoff, and wakeups", ()
     await refreshTodos();
     await flushMicrotasks();
 
-    // Exhaust all 4 tries.
-    await vi.advanceTimersByTimeAsync(2_000);
-    await flushMicrotasks();
-    await vi.advanceTimersByTimeAsync(5_000);
-    await flushMicrotasks();
-    await vi.advanceTimersByTimeAsync(15_000);
-    await flushMicrotasks();
-    expect(sessionCalls).toBe(4);
+    // Exhaust all 4 backoff delays (2s, 5s, 15s, 60s -> 5 total attempts).
+    for (const ms of [2_000, 5_000, 15_000, 60_000]) {
+      await vi.advanceTimersByTimeAsync(ms);
+      await flushMicrotasks();
+    }
+    expect(sessionCalls).toBe(5);
 
-    // A resumed hello keeps the backoff cap and triggers zero lookups.
+    // A resumed hello keeps the authoritative empty backoff cap and triggers zero lookups.
     MockSocket.last.push({
       type: "hello",
       server_version: "v1",
@@ -350,15 +360,154 @@ describe("lookUpTaskAgents terminal filtering, bounded backoff, and wakeups", ()
       features: ["sessions_list", "sessions_lookup"],
     });
     await flushMicrotasks();
-    expect(sessionCalls).toBe(4);
+    expect(sessionCalls).toBe(5);
 
-    // Machine transitioning from offline -> online wakes lookup immediately.
+    // Machine transitioning from offline -> online via WS push wakes lookup immediately.
     returnRow = true;
     MockSocket.last.push({ type: "machines", machines: [{ id: "m-box", name: "Box", online: true }] });
     await vi.advanceTimersByTimeAsync(0);
     await flushMicrotasks();
-    expect(sessionCalls).toBe(5);
+    expect(sessionCalls).toBe(6);
     expect(Object.values(getState().taskRows).map((r) => r.session_id)).toEqual(["ag-1"]);
+  });
+
+  it("never permanently caps transient HTTP/network lookup errors and wakes them on resumed hello", async () => {
+    vi.useFakeTimers();
+    let sessionCalls = 0;
+    let mode: "error" | "ok" = "error";
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      const parsed = new URL(url, "http://hub");
+      if (parsed.pathname === "/api/v1/todos") {
+        return Promise.resolve(Response.json({
+          todos: [{
+            id: "td-err",
+            title: "Transient Error Task",
+            created_at: "2026-12-28T00:00:00Z",
+            updated_at: "2026-12-28T00:00:00Z",
+            agents: [{ machine_id: "m1", session_id: "ag-err", linked_at: "2026-12-28T00:00:00Z" }],
+          }],
+        }));
+      }
+      if (parsed.pathname === "/api/v1/sessions" && parsed.searchParams.get("session_id") === "ag-err") {
+        sessionCalls += 1;
+        if (mode === "error") return Promise.resolve(new Response("upstream unavailable", { status: 503 }));
+        return Promise.resolve(Response.json({
+          sessions: [{ machine_id: "m1", session_id: "ag-err", title: "Recovered", status: "working", state: "working", cwd: "" }],
+        }));
+      }
+      return Promise.resolve(Response.json({ sessions: [], machines: [] }));
+    }));
+
+    connect();
+    MockSocket.last.push({
+      type: "hello",
+      server_version: "v1",
+      event_stream: "stream-err",
+      event_seq: 1,
+      features: ["sessions_list", "sessions_lookup"],
+    });
+    await flushMicrotasks();
+    await refreshTodos();
+    await flushMicrotasks();
+    expect(sessionCalls).toBe(1);
+
+    // Exhaust 2s, 5s, 15s, 60s -> 5 tries, then verify a 6th try still fires at the 60s floor.
+    for (const ms of [2_000, 5_000, 15_000, 60_000, 60_000]) {
+      await vi.advanceTimersByTimeAsync(ms);
+      await flushMicrotasks();
+    }
+    expect(sessionCalls).toBe(6);
+
+    // A resumed hello immediately wakes transient error misses without waiting for the next 60s tick.
+    mode = "ok";
+    MockSocket.last.push({
+      type: "hello",
+      server_version: "v1",
+      event_stream: "stream-err",
+      event_seq: 2,
+      resumed: true,
+      features: ["sessions_list", "sessions_lookup"],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await flushMicrotasks();
+    expect(sessionCalls).toBe(7);
+    expect(Object.values(getState().taskRows).map((r) => r.session_id)).toEqual(["ag-err"]);
+  });
+
+  it("wakes capped task lookups when a machine transitions online via applyMachine or refresh()", async () => {
+    vi.useFakeTimers();
+    let sessionCalls = 0;
+    let returnRow = false;
+    let machineOnline = false;
+
+    vi.stubGlobal("fetch", vi.fn((url: string) => {
+      const parsed = new URL(url, "http://hub");
+      if (parsed.pathname === "/api/v1/todos") {
+        return Promise.resolve(Response.json({
+          todos: [{
+            id: "td-m",
+            title: "Machine Task",
+            created_at: "2026-12-28T00:00:00Z",
+            updated_at: "2026-12-28T00:00:00Z",
+            agents: [{ machine_id: "m-node", session_id: "ag-node", linked_at: "2026-12-28T00:00:00Z" }],
+          }],
+        }));
+      }
+      if (parsed.pathname === "/api/v1/machines") {
+        return Promise.resolve(Response.json({
+          machines: [{ id: "m-node", name: "Node", online: machineOnline }],
+        }));
+      }
+      if (parsed.pathname === "/api/v1/sessions" && parsed.searchParams.get("session_id") === "ag-node") {
+        sessionCalls += 1;
+        return Promise.resolve(Response.json({
+          sessions: returnRow
+            ? [{ machine_id: "m-node", session_id: "ag-node", title: "Online", status: "idle", state: "idle", cwd: "" }]
+            : [],
+        }));
+      }
+      return Promise.resolve(Response.json({ sessions: [], interactions: [], machines: [] }));
+    }));
+
+    // Seed offline machine via refresh(), then exhaust authoritative empty misses.
+    getState().features = ["sessions_list", "sessions_lookup"];
+    await refresh();
+    await flushMicrotasks();
+    for (const ms of [2_000, 5_000, 15_000, 60_000]) {
+      await vi.advanceTimersByTimeAsync(ms);
+      await flushMicrotasks();
+    }
+    expect(sessionCalls).toBe(5);
+
+    // 1. applyMachine offline -> online wakes lookup immediately.
+    returnRow = true;
+    applyMachine({ id: "m-node", name: "Node", online: true } as Machine);
+    await vi.advanceTimersByTimeAsync(0);
+    await flushMicrotasks();
+    expect(sessionCalls).toBe(6);
+    expect(Object.values(getState().taskRows).map((r) => r.session_id)).toEqual(["ag-node"]);
+
+    // 2. Reset, exhaust authoritative empty misses again, and wake via GET /machines inside refresh().
+    reset();
+    sessionCalls = 0;
+    returnRow = false;
+    machineOnline = false;
+    getState().features = ["sessions_list", "sessions_lookup"];
+    await refresh();
+    await flushMicrotasks();
+    for (const ms of [2_000, 5_000, 15_000, 60_000]) {
+      await vi.advanceTimersByTimeAsync(ms);
+      await flushMicrotasks();
+    }
+    expect(sessionCalls).toBe(5);
+
+    machineOnline = true;
+    returnRow = true;
+    await refresh();
+    await flushMicrotasks();
+    expect(sessionCalls).toBe(6);
+    expect(Object.values(getState().taskRows).map((r) => r.session_id)).toEqual(["ag-node"]);
   });
 });
 
@@ -515,5 +664,114 @@ describe("readTodosByDomains conditional If-None-Match and 304 handling", () => 
     await refreshTodos();
     expect(activeInm).toEqual([null, null]);
     expect(getState().todos.map((t) => t.id)).toEqual(["t-p0", "t-p1"]);
+  });
+
+  it("returns a fresh todoBoard object reference on 304 so multi-manager scopedTodoBoard refreshes cleanly", async () => {
+    let scopedNeedsYou = 1;
+    let scopedBoardCalls = 0;
+    const defaultBoardTag = 'W/"def-brd-1"';
+
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      const parsed = new URL(url, "http://hub");
+      const headers = new Headers(init?.headers);
+      const inm = headers.get("If-None-Match");
+      const manager = headers.get("X-Persona-Manager");
+      if (parsed.pathname === "/api/v1/tasks" && parsed.searchParams.get("filter") === "active") {
+        return Promise.resolve(Response.json({
+          tasks: [{ id: "t-1", manager: "assistant", title: "Task 1", phase: "todo", created_at: "", updated_at: "" }],
+          counts: { open: 1, closed: 0 },
+        }, { headers: { ETag: 'W/"act-1"', [TASK_OWNER_ROWS_HEADER]: "1", [TASK_CLOSE_GUARD_HEADER]: "1" } }));
+      }
+      if (parsed.pathname === "/api/v1/tasks" && parsed.searchParams.get("filter") === "closed") {
+        return Promise.resolve(Response.json({ tasks: [], counts: { open: 1, closed: 0 } }, { headers: { [TASK_CLOSE_GUARD_HEADER]: "1" } }));
+      }
+      if (parsed.pathname === "/api/v1/modules/task-workspace/board") {
+        if (manager === "mgr-b") {
+          scopedBoardCalls += 1;
+          return Promise.resolve(Response.json(makeBoard(["t-b"], scopedNeedsYou)));
+        }
+        if (inm === defaultBoardTag) {
+          return Promise.resolve(new Response(null, { status: 304, headers: { ETag: defaultBoardTag } }));
+        }
+        return Promise.resolve(Response.json(makeBoard(["t-1"], 1), { headers: { ETag: defaultBoardTag } }));
+      }
+      return Promise.resolve(Response.json({ items: [] }));
+    }));
+
+    chooseManager("mgr-b");
+    getState().features = [TASK_CONTRACTS_FEATURE, TASK_WORKSPACE_MODULE_FEATURE];
+
+    await refreshTodos();
+    const board1 = getState().todoBoard;
+    expect(board1).not.toBeNull();
+    await refreshScopedTodoBoard("mgr-b", board1!);
+    expect(scopedBoardCalls).toBe(1);
+    expect(getState().scopedTodoBoard?.board?.counts.needs_you).toBe(1);
+
+    // Secondary manager's board changes while default board returns 304.
+    scopedNeedsYou = 4;
+    await refreshTodos();
+    const board2 = getState().todoBoard;
+    expect(board2).not.toBeNull();
+    expect(board2).not.toBe(board1);
+    expect(board2).toEqual(board1);
+
+    await refreshScopedTodoBoard("mgr-b", board2!);
+    expect(scopedBoardCalls).toBe(2);
+    expect(getState().scopedTodoBoard?.board?.counts.needs_you).toBe(4);
+    resetManagerChoice();
+  });
+
+  it("does not let an older overlapping readTodosByDomains overwrite newer ETag validators", async () => {
+    let activeCalls = 0;
+    let releaseFirstActive!: () => void;
+    const firstActiveGate = new Promise<void>((resolve) => { releaseFirstActive = resolve; });
+    const seenActiveInm: Array<string | null> = [];
+
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      const parsed = new URL(url, "http://hub");
+      const inm = new Headers(init?.headers).get("If-None-Match");
+      if (parsed.pathname === "/api/v1/tasks" && parsed.searchParams.get("filter") === "active") {
+        activeCalls += 1;
+        const call = activeCalls;
+        seenActiveInm.push(inm);
+        if (call === 1) {
+          return firstActiveGate.then(() => Response.json({
+            tasks: [{ id: "t-old", manager: "assistant", title: "Older Snapshot", phase: "todo", created_at: "", updated_at: "" }],
+            counts: { open: 1, closed: 0 },
+          }, { headers: { ETag: 'W/"old-1"', [TASK_OWNER_ROWS_HEADER]: "1", [TASK_CLOSE_GUARD_HEADER]: "1" } }));
+        }
+        if (inm === 'W/"new-2"') {
+          return Promise.resolve(new Response(null, { status: 304, headers: { ETag: 'W/"new-2"' } }));
+        }
+        return Promise.resolve(Response.json({
+          tasks: [{ id: "t-new", manager: "assistant", title: "Newer Snapshot", phase: "todo", created_at: "", updated_at: "" }],
+          counts: { open: 1, closed: 0 },
+        }, { headers: { ETag: 'W/"new-2"', [TASK_OWNER_ROWS_HEADER]: "1", [TASK_CLOSE_GUARD_HEADER]: "1" } }));
+      }
+      if (parsed.pathname === "/api/v1/tasks" && parsed.searchParams.get("filter") === "closed") {
+        return Promise.resolve(Response.json({ tasks: [], counts: { open: 1, closed: 0 } }, { headers: { [TASK_CLOSE_GUARD_HEADER]: "1" } }));
+      }
+      return Promise.resolve(Response.json({ items: [] }));
+    }));
+
+    getState().features = [TASK_CONTRACTS_FEATURE];
+
+    // Start Read 1 (slow), then start Read 2 (fast) which resolves first.
+    const read1 = refreshTodos();
+    await flushMicrotasks(4);
+    const read2 = refreshTodos();
+    await read2;
+    expect(getState().todos.map((t) => t.id)).toEqual(["t-new"]);
+
+    // Now release stale Read 1: it must neither replace todos nor clobber keptDomainReads with W/"old-1".
+    releaseFirstActive();
+    await read1;
+    expect(getState().todos.map((t) => t.id)).toEqual(["t-new"]);
+
+    // Next refresh must send Read 2's newer validator W/"new-2".
+    await refreshTodos();
+    expect(seenActiveInm.at(-1)).toBe('W/"new-2"');
+    expect(getState().todos.map((t) => t.id)).toEqual(["t-new"]);
   });
 });

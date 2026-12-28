@@ -175,4 +175,25 @@ func TestBoardEncodingCacheZeroReencodeOn304(t *testing.T) {
 	if gotEntries != boardEncodeCacheLimit {
 		t.Fatalf("cache entries = %d, want bounded %d", gotEntries, boardEncodeCacheLimit)
 	}
+
+	// 7. Replacing a slice with a different same-length backing array on the same pointer invalidates the slot.
+	var reused, replacement modapi.WorkspaceBoard
+	if err := json.Unmarshal([]byte(`{"status_groups":[{"key":"working"}]}`), &reused); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"status_groups":[{"key":"done"}]}`), &replacement); err != nil {
+		t.Fatal(err)
+	}
+	current.Store(&reused)
+	w1 := get("")
+	reusedTag1 := w1.Header().Get("ETag")
+	if w1.Code != http.StatusOK || reusedTag1 == "" {
+		t.Fatalf("reused initial = (%d, tag=%q)", w1.Code, reusedTag1)
+	}
+	reused.StatusGroups = replacement.StatusGroups
+	w2 := get(reusedTag1)
+	reusedTag2 := w2.Header().Get("ETag")
+	if w2.Code != http.StatusOK || reusedTag2 == "" || reusedTag2 == reusedTag1 {
+		t.Fatalf("same-len slice swap = (%d, tag2=%q, tag1=%q)", w2.Code, reusedTag2, reusedTag1)
+	}
 }
