@@ -616,7 +616,7 @@ func (e *Engine) Get(kind, id string, recentChars int) (detail *Detail, err erro
 			}
 			d.Recent = clip(string(raw), recentChars)
 		}
-		if e.recordings == nil { // without the recording module: what waits for it is said, never rewritten
+		if !e.recordingSupplied() { // without the recording module: what waits for it is said, never rewritten
 			if r, ok := e.Store.Recording(id); ok {
 				d.Paused = e.recordingPaused(r)
 			}
@@ -878,6 +878,12 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			p.Mode = *uu.ProjectMode
 			if p.Mode == "full" {
 				p.Mode = ""
+			}
+		}
+		if uu.SummaryPolicy != nil {
+			p.SummaryPolicy = *uu.SummaryPolicy
+			if p.SummaryPolicy == "auto" {
+				p.SummaryPolicy = ""
 			}
 		}
 		if uu.SourceURLs != nil {

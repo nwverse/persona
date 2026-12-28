@@ -266,16 +266,11 @@ type NodeRuntime struct {
 }
 
 // NodePermissions: what the program on computers asks for there: hosts it reaches, files outside its data directory,
-// macOS's privacy permissions, or to register agents through the computer's runtime socket.
+// or macOS's privacy permissions.
 type NodePermissions struct {
 	Network      []string `json:"network,omitempty"`
 	Files        bool     `json:"files,omitempty"`
 	MacosPrivacy bool     `json:"macos_privacy,omitempty"`
-	// Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-	// socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-	// runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-	// extension-namespaced runtime id and cannot claim a built-in family.
-	AgentRuntimes bool `json:"agent_runtimes,omitempty"`
 }
 
 type SecretSpec struct {
@@ -13721,7 +13716,8 @@ type MemoryWhere struct {
 // entry explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or
 // supervisor conversation), worker (an agent dispatched on a task), background (background processing). With the
 // opt-in applicability assembly switch on, the hub maps the receiving conversation and dispatch path to these roles
-// and applies a limited list; unknown roles fail open. Off or absent, the block never filters.
+// and applies a limited list; when the list names roles, an empty or unknown receiving role fails closed, while an
+// empty list still fails open. Off or absent, the block never filters.
 type MemoryWho struct {
 	Mode string `json:"mode"`
 	// The roles the entry is for; only meaningful with mode limited.
