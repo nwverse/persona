@@ -121,11 +121,14 @@ type Manager struct {
 	joiningByMeeting   map[string]string         // meetingNo or meetingID -> botID currently executing join RPC
 	joiningByBot       map[string]string         // botID -> lockKey currently executing join RPC
 	joiningSummaryChat map[string]string         // lockKey -> pending summary_chat_id while join RPC is in flight
-	seenEvents         map[string]time.Time      // calendar eventID -> joined at
 	seenExternalEvts   map[string]time.Time      // external event_key -> processed at
 	inFlightExtEvents  map[string]struct{}       // external event_key currently being processed
 	botIdentities      map[string]botIdentity    // botID -> Feishu open_id & app_name
 	lastScanByBot      map[string]BotScanStatus  // botID -> most recent ScanAutoJoin status
+
+	recoveryMu        sync.Mutex
+	recoveryRunning   bool
+	recoveryStartedAt time.Time
 }
 
 type botIdentity struct {
@@ -330,12 +333,41 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		joiningByMeeting:   map[string]string{},
 		joiningByBot:       map[string]string{},
 		joiningSummaryChat: map[string]string{},
-		seenEvents:         map[string]time.Time{},
 		seenExternalEvts:   map[string]time.Time{},
 		inFlightExtEvents:  map[string]struct{}{},
 		botIdentities:      map[string]botIdentity{},
 		lastScanByBot:      map[string]BotScanStatus{},
 	}
+}
+
+func (m *Manager) beginRecovery() {
+	m.recoveryMu.Lock()
+	m.recoveryRunning = true
+	m.recoveryStartedAt = m.now().UTC()
+	m.recoveryMu.Unlock()
+}
+
+func (m *Manager) endRecovery() {
+	m.recoveryMu.Lock()
+	m.recoveryRunning = false
+	m.recoveryMu.Unlock()
+}
+
+// recoveryBlocksAutoJoin reports whether calendar scanning must wait for the
+// in-flight recovery pass. A stale running flag older than the bound is ignored
+// so a crashed recovery callback can never block scanning forever. Manual joins
+// and external triggers do not call this.
+func (m *Manager) recoveryBlocksAutoJoin() bool {
+	m.recoveryMu.Lock()
+	defer m.recoveryMu.Unlock()
+	if !m.recoveryRunning {
+		return false
+	}
+	if !m.recoveryStartedAt.IsZero() && m.now().UTC().Sub(m.recoveryStartedAt) > calendarRecoveryMaxWait {
+		m.recoveryRunning = false
+		return false
+	}
+	return true
 }
 
 // SetShutdownContext binds the plugin/host lifecycle context to the Manager.
@@ -446,6 +478,8 @@ type JoinOptions struct {
 	// same instance apart from the next occurrence of a recurring meeting. Manual
 	// joins leave it empty and are never blocked by calendar dedup.
 	CalendarEventID string
+	// CalendarStartAt is the calendar instance start time (occurrence identity).
+	CalendarStartAt time.Time
 }
 
 // JoinByInvite handles vc.bot.meeting_invited_v1 for one bot (owner-only when OwnerOpenID is set).
@@ -456,7 +490,7 @@ func (m *Manager) JoinByInvite(ctx context.Context, bot store.BotConfig, client 
 	if owner := strings.TrimSpace(bot.OwnerOpenID); owner != "" && strings.TrimSpace(ev.Inviter.OpenID) != owner {
 		return store.MeetingRecord{}, fmt.Errorf("meeting invite ignored: inviter %q is not owner", ev.Inviter.OpenID)
 	}
-	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID, ev.InviterName, ev.Inviter.OpenID, "", "")
+	return m.join(ctx, bot, client, ev.CallID, feishu.ExtractMeetingNo(ev.MeetingNo), "", ev.Topic, ev.MeetingID, ev.InviterName, ev.Inviter.OpenID, "", "", time.Time{})
 }
 
 // JoinByNumber joins a live meeting by 9-digit meeting number (manual MCP tool or calendar auto-join).
@@ -474,10 +508,10 @@ func (m *Manager) JoinByNumberWithOptions(ctx context.Context, bot store.BotConf
 	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
 		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", opts.SummaryChatID)
 	}
-	return m.join(ctx, bot, client, "", no, password, topic, "", "", "", summaryChatID, strings.TrimSpace(opts.CalendarEventID))
+	return m.join(ctx, bot, client, "", no, password, topic, "", "", "", summaryChatID, strings.TrimSpace(opts.CalendarEventID), opts.CalendarStartAt)
 }
 
-func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID, summaryChatID, calendarEventID string) (store.MeetingRecord, error) {
+func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.Client, callID, meetingNo, password, topic, hintMeetingID, inviterName, inviterOpenID, summaryChatID, calendarEventID string, calendarStartAt time.Time) (store.MeetingRecord, error) {
 	summaryChatID = strings.TrimSpace(summaryChatID)
 	if summaryChatID != "" && !feishu.ValidChatID(summaryChatID) {
 		return store.MeetingRecord{}, fmt.Errorf("invalid Feishu summary_chat_id %q (expected oc_...)", summaryChatID)
@@ -549,6 +583,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		MeetingID:       meetingID,
 		MeetingNo:       meetingNo,
 		CalendarEventID: calendarEventID,
+		CalendarStartAt: calendarStartAt,
 		Topic:           topic,
 		SummaryChatID:   summaryChatID,
 		JoinedAt:        m.now().UTC(),
@@ -709,6 +744,9 @@ func (m *Manager) RecoverActiveMeetings(
 	if ctx.Err() != nil {
 		return 0
 	}
+
+	m.beginRecovery()
+	defer m.endRecovery()
 
 	botByID := make(map[string]store.BotConfig, len(bots))
 	for _, b := range bots {
@@ -1038,6 +1076,10 @@ func (m *Manager) OnMeetingEnded(meetingID string) {
 	sess := m.activeByMeeting[meetingID]
 	m.mu.Unlock()
 	if sess != nil {
+		occ := occurrenceFromRecord(sess.record)
+		if strings.TrimSpace(sess.record.CalendarEventID) != "" || !sess.record.CalendarStartAt.IsZero() {
+			m.markHostEnd(occ)
+		}
 		sess.setEndReason("event:vc.bot.meeting_ended_v1")
 		sess.cancel()
 	}
@@ -1061,6 +1103,16 @@ func (m *Manager) Leave(ctx context.Context, botID, meetingID string) error {
 	m.mu.Unlock()
 	if sess == nil {
 		return nil
+	}
+	// Persist the leave intent BEFORE calling Feishu so a crash or failed final
+	// record write cannot make a restarted scan undo the user's explicit leave.
+	// A persistence failure is returned to the caller and the leave API is not
+	// called, avoiding a false "left" report.
+	occ := occurrenceFromRecord(sess.record)
+	if strings.TrimSpace(sess.record.CalendarEventID) != "" || !sess.record.CalendarStartAt.IsZero() {
+		if err := m.markLeftIntent(occ); err != nil {
+			return fmt.Errorf("persist leave intent for meeting %s failed: %w", meetingID, err)
+		}
 	}
 	sess.setEndReason("manual_leave")
 	sess.cancel()
@@ -1180,13 +1232,16 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 			continue
 		}
 
-		// Persisted attendance dedup survives hub/extension restarts. Build it once
-		// per bot scan from the meeting records already on disk; no separate store.
-		var attendance *calendarAttendanceIndex
-		if m.store != nil {
-			attendance = newCalendarAttendanceIndex(m.store.ListMeetings(bot.ID))
-		} else {
-			attendance = newCalendarAttendanceIndex(nil)
+		// While startup recovery is registering persisted active sessions,
+		// calendar scans must not race them into the same meeting. This never
+		// blocks manual joins and is bounded by recoveryBlocksAutoJoin's timeout.
+		if m.recoveryBlocksAutoJoin() {
+			m.recordBotScan(bot.ID, BotScanStatus{
+				LastScanAt: now,
+				Status:     "recovery_in_progress",
+				Detail:     "会议恢复进行中，本次跳过自动加入",
+			})
+			continue
 		}
 
 		botJoined := 0
@@ -1198,27 +1253,29 @@ func (m *Manager) ScanAutoJoinWithSummary(ctx context.Context, bots []store.BotC
 			if mt.StartAt.After(now.Add(2*time.Minute)) || mt.EndAt.Before(now) {
 				continue
 			}
-			m.mu.Lock()
-			_, already := m.seenEvents[mt.EventID]
-			m.mu.Unlock()
-			if already || attendance.contains(mt) {
+			occ := occurrenceFromCalendar(bot.ID, mt)
+			if blocked, why := m.autoJoinBlocked(occ); blocked {
+				m.logf("feishu-bots [%s]: auto-join skipped for instance %s (%s): %s", bot.ID, mt.EventID, mt.MeetingNo, why)
 				continue
 			}
-			rec, err := m.JoinByNumberWithOptions(ctx, bot, client, mt.MeetingNo, "", mt.Summary, JoinOptions{
+			// Durably consume the attempt BEFORE calling Feishu so a crash between
+			// success and meeting-record save cannot trigger an unbounded rejoin.
+			if err := m.noteJoinAttempt(occ); err != nil {
+				m.logf("feishu-bots [%s]: persist auto-join attempt failed, skipping: %v", bot.ID, err)
+				continue
+			}
+			_, err = m.JoinByNumberWithOptions(ctx, bot, client, mt.MeetingNo, "", mt.Summary, JoinOptions{
 				CalendarEventID: mt.EventID,
+				CalendarStartAt: mt.StartAt,
 			})
 			if err != nil {
-				// A failed join (e.g. "meeting not started yet", code 121014) must
-				// stay retryable: failed records are excluded from attendance dedup.
+				// A structured rejection (e.g. 121014 "not started") is known not
+				// to have joined: refund the attempt so later scans can retry.
+				m.rollbackJoinAttempt(occ)
 				m.logf("feishu-bots [%s]: auto-join meeting %s (%s) skipped: %v", bot.ID, mt.MeetingNo, mt.Summary, err)
 				continue
 			}
-			m.mu.Lock()
-			m.seenEvents[mt.EventID] = now
-			m.mu.Unlock()
-			// The join record already carries CalendarEventID; update the local
-			// index too so later iterations/scans in this process dedup immediately.
-			attendance.add(rec)
+			m.markJoinOutcome(occ, "active")
 			botJoined++
 			summary.Joined++
 			break // one meeting per bot at a time
@@ -2385,6 +2442,11 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 		sess.persistMu.Unlock()
 		if err != nil {
 			m.logf("feishu-bots [%s]: save finalized meeting %s failed: %v", sess.bot.ID, rec.ID, err)
+		}
+		// Mirror the end classification into the independent auto-join ledger so
+		// MeetingRecord eviction cannot reopen the instance.
+		if strings.TrimSpace(rec.CalendarEventID) != "" || !rec.CalendarStartAt.IsZero() {
+			m.markFinalEnd(occurrenceFromRecord(rec), effectiveReason)
 		}
 	}
 }

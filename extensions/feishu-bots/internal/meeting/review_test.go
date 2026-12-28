@@ -1,0 +1,639 @@
+package meeting
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
+	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const no = "123456789"
+
+type probe struct {
+	t             *testing.T
+	dir           string
+	at            time.Time
+	event         string
+	bot           store.BotConfig
+	c             *feishu.Client
+	m             *Manager
+	stop          context.CancelFunc
+	count, polls  atomic.Int32
+	refuse, ended atomic.Bool
+	gate, resume  chan struct{}
+}
+
+func setupProbe(t *testing.T) *probe {
+	p := &probe{t: t, dir: t.TempDir(), at: time.Date(2026, 12, 1, 23, 50, 0, 0, time.UTC), event: "e1", bot: store.BotConfig{ID: "a", Enabled: true, Meeting: store.MeetingConfig{AutoJoin: true, CalendarUserToken: "fixture"}}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		switch {
+		case strings.HasSuffix(path, "/internal"):
+			fmt.Fprint(w, `{"code":0,"tenant_access_token":"fixture","expire":7200}`)
+		case strings.HasSuffix(path, "/primary"):
+			fmt.Fprint(w, `{"code":0,"data":{"calendars":[{"calendar":{"calendar_id":"cal"}}]}}`)
+		case strings.HasSuffix(path, "/instance_view"):
+			fmt.Fprintf(w, `{"code":0,"data":{"items":[{"event_id":%q,"summary":"fixture","start_time":{"timestamp":"%d"},"end_time":{"timestamp":"%d"},"vchat":{"meeting_url":"123456789"}}]}}`, p.event, p.at.Unix(), p.at.Unix()+600)
+		case strings.HasSuffix(path, "/join"):
+			n := p.count.Add(1)
+			if p.gate != nil && n == 1 {
+				close(p.gate)
+				<-p.resume
+			}
+			if p.refuse.Load() {
+				fmt.Fprint(w, `{"code":121014,"msg":"not started"}`)
+				return
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"meeting_id":"9876543210"}}`)
+		case strings.HasSuffix(path, "/events"):
+			p.polls.Add(1)
+			if p.ended.Load() {
+				fmt.Fprint(w, `{"code":0,"data":{"status":3}}`)
+				return
+			}
+			fmt.Fprint(w, `{"code":0,"data":{}}`)
+		case strings.HasSuffix(path, "/leave"):
+			fmt.Fprint(w, `{"code":0,"data":{}}`)
+		default:
+			t.Errorf("unexpected path %s", path)
+			http.Error(w, "unexpected", 400)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	p.c = feishu.NewClient("fixture", "fixture", "").WithBaseURL(srv.URL)
+	p.boot()
+	t.Cleanup(func() { p.shutdown() })
+	return p
+}
+func (p *probe) idle() {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		p.m.mu.Lock()
+		n := len(p.m.activeByBot)
+		p.m.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p.t.Fatal("watch still running")
+}
+func (p *probe) shutdown() {
+	if p.stop != nil {
+		p.stop()
+		p.idle()
+	}
+}
+func (p *probe) boot() {
+	p.shutdown()
+	st, err := store.Open(p.dir)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.m = NewManager(st, nil, nil)
+	p.m.now = func() time.Time { return p.at }
+	p.m.pollInterval = time.Hour
+	p.m.pollEndConfirmDelay = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	p.stop = cancel
+	p.m.SetShutdownContext(ctx)
+}
+func (p *probe) client(store.BotConfig) *feishu.Client { return p.c }
+func (p *probe) scan(b ...store.BotConfig) int {
+	if len(b) == 0 {
+		b = []store.BotConfig{p.bot}
+	}
+	s := p.m.ScanAutoJoinWithSummary(context.Background(), b, p.client)
+	if s.ScannedBots != len(b) || len(s.AuthErrorBots) > 0 {
+		p.t.Errorf("scan %+v", s)
+	}
+	return s.Joined
+}
+func (p *probe) check(got, want int) {
+	p.t.Helper()
+	if got != want {
+		p.t.Errorf("got %d want %d (join calls=%d)", got, want, p.count.Load())
+	}
+}
+func (p *probe) push() {
+	p.m.OnMeetingEnded("9876543210")
+	p.idle()
+	p.reason("event:vc.bot.meeting_ended_v1")
+}
+func (p *probe) reason(s string) {
+	r := p.m.store.ListMeetings("a")
+	if len(r) == 0 || r[0].Status != "ended" || r[0].EndReason != s {
+		p.t.Fatalf("expected ended %q, records=%+v", s, r)
+	}
+}
+func (p *probe) save(r store.MeetingRecord) {
+	if err := p.m.store.SaveMeeting(r); err != nil {
+		p.t.Fatal(err)
+	}
+}
+func (p *probe) old(id, event, why string) {
+	p.save(store.MeetingRecord{ID: id, BotID: "a", MeetingID: "9876543210", MeetingNo: no, JoinedAt: p.at, EndedAt: p.at.Add(time.Minute), Status: "ended", CalendarEventID: event, EndReason: why})
+}
+func (p *probe) recover() int {
+	return p.m.RecoverActiveMeetings(p.m.currentShutdownContext(), []store.BotConfig{p.bot}, p.client)
+}
+
+// TestReviewCrash verifies the new write-ahead attempt ledger: when the process
+// dies after the join RPC but before the MeetingRecord is saved, the persisted
+// "unknown outcome" attempt blocks a restart re-join. The attempt is counted once.
+func TestReviewCrash(t *testing.T) {
+	p := setupProbe(t)
+	func() {
+		defer func() {
+			if recover() != "cut" {
+				t.Fatal("missed cut")
+			}
+		}()
+		p.m.now = func() time.Time {
+			if p.count.Load() == 1 {
+				panic("cut")
+			}
+			return p.at
+		}
+		p.scan()
+	}()
+	// One join request happened; the ledger consumed exactly one attempt.
+	p.check(int(p.count.Load()), 1)
+	p.boot()
+	p.check(len(p.m.store.ListMeetings("")), 0)
+	p.check(p.recover(), 0)
+	// Unknown outcome after restart: no second automatic request.
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
+}
+func TestReviewSaveError(t *testing.T) {
+	p := setupProbe(t)
+	tmp := filepath.Join(p.dir, "state.json.tmp")
+	if err := os.Mkdir(tmp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// While state.json cannot be written, the write-ahead ledger blocks the
+	// auto-join attempt: no Feishu join request may be issued.
+	for i := 0; i < 2; i++ {
+		p.check(p.scan(), 0)
+		p.check(int(p.count.Load()), 0)
+		p.boot()
+		p.check(len(p.m.store.ListMeetings("")), 0)
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	// Once persistence works, the first scan joins exactly once.
+	p.check(p.scan(), 1)
+	p.check(int(p.count.Load()), 1)
+}
+func TestReviewCloseOccurrence(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.push()
+	p.at = p.at.Add(20 * time.Minute)
+	p.event = "e2"
+	p.boot()
+	p.check(p.scan(), 1)
+}
+func TestReviewWeekly(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.push()
+	// A week later the recurring series reuses the event id but is a new
+	// occurrence: the scan must join it despite the process-local seen set.
+	p.at = p.at.Add(7 * 24 * time.Hour)
+	p.check(p.scan(), 1)
+	// After restart the active occurrence is recovered from the persisted
+	// MeetingRecord/ledger; the scan must not issue another join request.
+	p.boot()
+	p.check(p.recover(), 1)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 2)
+}
+func TestReviewLeave(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	if err := p.m.Leave(context.Background(), "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	p.idle()
+	p.reason("manual_leave")
+	p.boot()
+	p.check(p.scan(), 0)
+	if _, err := p.m.JoinByNumber(context.Background(), p.bot, p.c, no, "", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	p.check(int(p.count.Load()), 2)
+}
+func TestReviewRetry(t *testing.T) {
+	p := setupProbe(t)
+	p.refuse.Store(true)
+	p.check(p.scan(), 0)
+	p.boot()
+	if r := p.m.store.ListMeetings(""); len(r) != 1 || r[0].Status != "failed" {
+		t.Fatal(r)
+	}
+	p.refuse.Store(false)
+	p.check(p.scan(), 1)
+	p.push()
+	p.boot()
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 2)
+}
+func TestReviewCap(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	for i := 0; i < 2; i++ {
+		p.ended.Store(true)
+		p.boot()
+		p.check(p.recover(), 1)
+		p.idle()
+		p.reason("poll:meeting_status_ended")
+		p.ended.Store(false)
+		p.boot()
+		p.check(p.scan(), 1-i)
+	}
+	p.check(int(p.count.Load()), 2)
+	p.check(int(p.polls.Load()), 6)
+	if _, err := p.m.JoinByNumber(context.Background(), p.bot, p.c, no, "", "manual"); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestReviewEmptyID(t *testing.T) {
+	p := setupProbe(t)
+	p.event = ""
+	for i := 0; i < 2; i++ {
+		p.check(p.scan(), 1)
+		p.ended.Store(true)
+		p.boot()
+		p.check(p.recover(), 1)
+		p.idle()
+		p.reason("poll:meeting_status_ended")
+		p.boot()
+	}
+	p.check(p.scan(), 0)
+}
+func TestReviewLegacy(t *testing.T) {
+	p := setupProbe(t)
+	raw := `{"meetings":[{"id":"mt_abc123","bot_id":"a","meeting_id":"9876543210","meeting_no":"123456789","joined_at":"2026-12-01T23:47:00Z","ended_at":"2026-12-01T23:48:00Z","status":"ended"},{"id":"mt_abc124","bot_id":"a","meeting_id":"9876543210","meeting_no":"123456789","joined_at":"2026-12-01T23:48:00Z","ended_at":"2026-12-01T23:49:00Z","status":"ended"}]}`
+	if err := os.WriteFile(filepath.Join(p.dir, "state.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.at = p.at.Add(-3 * time.Minute)
+	p.boot()
+	p.m.now = func() time.Time { return p.at.Add(4 * time.Minute) }
+	p.check(len(p.m.store.ListMeetings("")), 2)
+	p.check(p.scan(), 1)
+	p.ended.Store(true)
+	p.boot()
+	p.m.now = func() time.Time { return p.at.Add(5 * time.Minute) }
+	p.check(p.recover(), 1)
+	p.idle()
+	p.reason("poll:meeting_status_ended")
+	p.boot()
+	p.m.now = func() time.Time { return p.at.Add(6 * time.Minute) }
+	p.check(p.scan(), 0)
+}
+func TestReviewEvict(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.push()
+	for i := 0; i < 99; i++ {
+		p.save(store.MeetingRecord{ID: store.NewID("mt"), BotID: "b", Status: "failed", JoinedAt: p.at})
+	}
+	p.boot()
+	p.check(p.scan(), 0)
+	p.save(store.MeetingRecord{ID: store.NewID("mt"), BotID: "b", Status: "failed", JoinedAt: p.at})
+	p.boot()
+	p.check(len(p.m.store.ListMeetings("")), 100)
+	p.check(len(p.m.store.ListMeetings("a")), 0)
+	p.check(p.scan(), 0)
+}
+func TestReviewParallel(t *testing.T) {
+	p := setupProbe(t)
+	p.gate = make(chan struct{})
+	p.resume = make(chan struct{})
+	done := make(chan int, 1)
+	go func() { done <- p.scan() }()
+	select {
+	case <-p.gate:
+	case <-time.After(2 * time.Second):
+		close(p.resume)
+		t.Fatal("join not reached")
+	}
+	b := p.bot
+	b.ID = "b"
+	p.check(p.scan(p.bot, b), 0)
+	close(p.resume)
+	p.check(<-done, 1)
+	p.check(int(p.count.Load()), 1)
+}
+func TestReviewRecover(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.boot()
+	start := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		done <- p.m.RecoverActiveMeetings(p.m.currentShutdownContext(), []store.BotConfig{p.bot}, func(store.BotConfig) *feishu.Client { close(start); <-release; return p.c })
+	}()
+	select {
+	case <-start:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery not reached")
+	}
+	p.check(p.scan(), 0)
+	close(release)
+	p.check(<-done, 1)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
+}
+func TestReviewOtherBot(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.boot()
+	b := p.bot
+	b.ID = "b"
+	start := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		done <- p.m.RecoverActiveMeetings(p.m.currentShutdownContext(), []store.BotConfig{p.bot, b}, func(store.BotConfig) *feishu.Client { close(start); <-release; return p.c })
+	}()
+	select {
+	case <-start:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery not reached")
+	}
+	got := p.scan(p.bot, b)
+	close(release)
+	n := <-done
+	r := p.m.store.ListMeetings("a")[0]
+	t.Logf("a=%s reason=%s", r.Status, r.EndReason)
+	p.check(got, 0)
+	p.check(n, 1)
+	p.check(int(p.count.Load()), 1)
+}
+func TestReviewReschedule(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	if err := p.m.Leave(context.Background(), "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	p.idle()
+	p.reason("manual_leave")
+	p.at = p.at.Add(31 * time.Minute)
+	p.boot()
+	t.Logf("moved join=%d", p.scan())
+}
+func TestReviewPollOnly(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.ended.Store(true)
+	p.boot()
+	p.check(p.recover(), 1)
+	p.idle()
+	p.reason("poll:meeting_status_ended")
+	p.refuse.Store(true)
+	p.boot()
+	p.check(p.scan(), 0)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 3)
+}
+
+// TestReviewLeaveLoss verifies leave intent is persisted before the leave API
+// and lives in the independent ledger, so losing/evicting MeetingRecords cannot
+// make a restarted scan undo an explicit leave.
+func TestReviewLeaveLoss(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	tmp := filepath.Join(p.dir, "state.json.tmp")
+	if err := os.Mkdir(tmp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Persistence broken: Leave reports failure instead of pretending success and
+	// must not have called the leave API.
+	if err := p.m.Leave(context.Background(), "a", ""); err == nil {
+		t.Fatal("expected Leave error when leave intent cannot be persisted")
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	// Storage recovered: explicit leave persists the intent and completes.
+	if err := p.m.Leave(context.Background(), "a", ""); err != nil {
+		t.Fatal(err)
+	}
+	p.idle()
+	p.reason("manual_leave")
+
+	// Simulate MeetingRecord loss/eviction while the compact ledger survives.
+	statePath := filepath.Join(p.dir, "state.json")
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	state["meetings"] = []any{}
+	out, _ := json.Marshal(state)
+	if err := os.WriteFile(statePath, out, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	p.boot()
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
+}
+func TestReviewLeaveCut(t *testing.T) {
+	p := setupProbe(t)
+	cut := make(chan struct{})
+	resume := make(chan struct{})
+	var armed atomic.Bool
+	p.m.now = func() time.Time {
+		if armed.CompareAndSwap(true, false) {
+			close(cut)
+			<-resume
+		}
+		return p.at
+	}
+	p.check(p.scan(), 1)
+	armed.Store(true)
+	err := p.m.Leave(context.Background(), "a", "")
+	if err != nil {
+		close(resume)
+		t.Fatal(err)
+	}
+	select {
+	case <-cut:
+	case <-time.After(2 * time.Second):
+		close(resume)
+		t.Fatal("cut not reached")
+	}
+	raw, err := os.ReadFile(filepath.Join(p.dir, "state.json"))
+	close(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.idle()
+	p.reason("manual_leave")
+	p.dir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(p.dir, "state.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p.boot()
+	r := p.m.store.ListMeetings("a")[0]
+	if r.Status != "active" || r.EndReason != "" {
+		t.Fatal(r)
+	}
+	p.ended.Store(true)
+	p.check(p.recover(), 1)
+	p.idle()
+	p.reason("poll:meeting_status_ended")
+	p.boot()
+	p.check(p.scan(), 0)
+}
+func TestReviewSameBotNewMeeting(t *testing.T) {
+	p := setupProbe(t)
+	p.save(store.MeetingRecord{ID: store.NewID("mt"), BotID: "a", MeetingID: "9999999999", MeetingNo: "222333444", JoinedAt: p.at.Add(-time.Hour), Status: "active", CalendarEventID: "old"})
+	p.boot()
+	start := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan int, 1)
+	go func() {
+		done <- p.m.RecoverActiveMeetings(p.m.currentShutdownContext(), []store.BotConfig{p.bot}, func(store.BotConfig) *feishu.Client { close(start); <-release; return p.c })
+	}()
+	select {
+	case <-start:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery not reached")
+	}
+	// While recovery is registering the older active meeting, the scan must not
+	// join the new calendar occurrence; the old session stays active and is not
+	// converged as a duplicate.
+	got := p.scan()
+	close(release)
+	n := <-done
+	recs := p.m.store.ListMeetings("a")
+	if len(recs) != 1 {
+		t.Fatalf("expected only the recovered meeting record, got %d: %+v", len(recs), recs)
+	}
+	r := recs[0]
+	t.Logf("old=%s reason=%s", r.Status, r.EndReason)
+	if r.Status != "active" || r.EndReason == "recover_stale:duplicate" {
+		t.Fatalf("old meeting must stay active after blocked scan, got %s/%s", r.Status, r.EndReason)
+	}
+	p.check(got, 0)
+	p.check(n, 1)
+}
+func TestReviewFar(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.push()
+	p.at = p.at.Add(31 * time.Minute)
+	p.event = "e2"
+	p.boot()
+	p.check(p.scan(), 1)
+}
+func TestReviewBudgetEvicted(t *testing.T) {
+	p := setupProbe(t)
+	for i := 0; i < 2; i++ {
+		p.check(p.scan(), 1)
+		p.ended.Store(true)
+		p.boot()
+		p.check(p.recover(), 1)
+		p.idle()
+		p.reason("poll:meeting_status_ended")
+		p.boot()
+	}
+	p.check(p.scan(), 0)
+	for i := 0; i < 99; i++ {
+		p.save(store.MeetingRecord{ID: store.NewID("mt"), BotID: "b", Status: "failed", JoinedAt: p.at})
+	}
+	p.boot()
+	p.check(len(p.m.store.ListMeetings("a")), 1)
+	p.check(p.scan(), 0)
+}
+func TestReviewActiveEvict(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	for i := 0; i < 101; i++ {
+		p.save(store.MeetingRecord{ID: store.NewID("mt"), BotID: "b", Status: "failed", JoinedAt: p.at})
+	}
+	p.boot()
+	p.check(len(p.m.store.ListMeetings("a")), 1)
+	p.check(p.recover(), 1)
+	p.check(p.scan(), 0)
+}
+func TestReviewLostRejoin(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.ended.Store(true)
+	p.boot()
+	p.check(p.recover(), 1)
+	p.idle()
+	p.reason("poll:meeting_status_ended")
+	p.ended.Store(false)
+	p.boot()
+	func() {
+		defer func() {
+			if recover() != "cut" {
+				t.Fatal("cut missed")
+			}
+		}()
+		p.m.now = func() time.Time {
+			if p.count.Load() == 2 {
+				panic("cut")
+			}
+			return p.at
+		}
+		p.scan()
+	}()
+	p.boot()
+	p.check(len(p.m.store.ListMeetings("a")), 1)
+	p.check(p.recover(), 0)
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 2)
+}
+func TestReviewReusedOnRestart(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	p.push()
+	p.at = p.at.Add(7 * 24 * time.Hour)
+	p.boot()
+	p.check(p.scan(), 1)
+}
+
+// TestReviewActiveLedgerBlocksRepeatScan verifies a successful join leaves the
+// ledger in an active state that blocks the next scan even before the in-memory
+// session map is consulted, keeping attempts=1 rather than churning to failed.
+func TestReviewActiveLedgerBlocksRepeatScan(t *testing.T) {
+	p := setupProbe(t)
+	p.check(p.scan(), 1)
+	rec, ok := p.m.store.GetAutoJoinRecord(autoJoinKey("a", p.event, "", p.at))
+	if !ok {
+		t.Fatal("ledger entry missing after join")
+	}
+	if rec.LastStatus != "active" || rec.Attempts != 1 {
+		t.Fatalf("after join ledger=%+v", rec)
+	}
+	// Same-process repeat scan must not touch the join API or mutate the ledger.
+	p.check(p.scan(), 0)
+	p.check(int(p.count.Load()), 1)
+	rec, _ = p.m.store.GetAutoJoinRecord(autoJoinKey("a", p.event, "", p.at))
+	if rec.LastStatus != "active" || rec.Attempts != 1 {
+		t.Fatalf("repeat scan mutated ledger=%+v", rec)
+	}
+}

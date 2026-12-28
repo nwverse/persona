@@ -1,6 +1,7 @@
 package meeting
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
@@ -8,124 +9,282 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
 )
 
-// calendarDedupLookback covers the earliest possible join for an instance:
-// auto-join only accepts events starting within 2 minutes, but old records and
-// calendar/clock skew get a wider margin. A join later than this before StartAt
-// cannot belong to this instance and is ignored for meeting-number matching.
-const calendarDedupLookback = 30 * time.Minute
-
-// calendarDedupGrace extends the instance window past its scheduled end so a
-// long-running meeting whose calendar event already ended is still recognized
-// as the same instance when its persisted record is loaded.
-const calendarDedupGrace = 30 * time.Minute
-
-// maxCalendarAutoAttempts bounds automatic re-joins for one calendar instance.
-// The first join plus at most one recovery re-join after a possibly false end.
-// Manual joins and explicit user re-joins are not counted here.
-const maxCalendarAutoAttempts = 2
-
-// calendarAttendanceIndex answers whether this bot already attended a calendar
-// instance according to records persisted before the current process started.
-// It never invents storage: it only reads MeetingRecords already in state.json.
-type calendarAttendanceIndex struct {
-	byEventID   map[string][]store.MeetingRecord
-	byMeetingNo map[string][]store.MeetingRecord
+// calendarOccurrence is the identity of one calendar instance for auto-join.
+type calendarOccurrence struct {
+	botID     string
+	eventID   string
+	meetingNo string
+	startAt   time.Time
 }
 
-func newCalendarAttendanceIndex(records []store.MeetingRecord) *calendarAttendanceIndex {
-	idx := &calendarAttendanceIndex{
-		byEventID:   map[string][]store.MeetingRecord{},
-		byMeetingNo: map[string][]store.MeetingRecord{},
+// calendarAutoAttemptLimit bounds automatic join requests for one instance,
+// including the first successful/unknown outcome and one recovery re-join.
+const calendarAutoAttemptLimit = 2
+
+// calendarLegacyWindow matches MeetingRecords written by 0.1.10 and earlier,
+// which carried neither calendar_event_id nor end_reason.
+const calendarLegacyWindow = 30 * time.Minute
+
+// calendarRecoveryMaxWait caps how long calendar scanning waits for an
+// in-flight RecoverActiveMeetings pass. Recovery normally finishes quickly;
+// this only guards against a stuck client callback blocking scans forever.
+const calendarRecoveryMaxWait = 90 * time.Second
+
+// autoJoinKey builds the durable ledger key. Event-id instances are keyed by
+// event id + start time so a recurring series that reuses one event id still
+// gets distinct entries; empty event ids fall back to meeting number + start.
+func autoJoinKey(botID, eventID, meetingNo string, startAt time.Time) string {
+	botID = strings.TrimSpace(botID)
+	eventID = strings.TrimSpace(eventID)
+	meetingNo = feishu.ExtractMeetingNo(meetingNo)
+	startUnix := strconv.FormatInt(startAt.UTC().Unix(), 10)
+	if eventID != "" {
+		return botID + "|ev|" + eventID + "|" + startUnix
 	}
-	for _, rec := range records {
-		// Failed join attempts (e.g. meeting not started yet) must stay retryable.
-		if rec.Status == "failed" {
-			continue
-		}
-		if id := strings.TrimSpace(rec.CalendarEventID); id != "" {
-			idx.byEventID[id] = append(idx.byEventID[id], rec)
-		}
-		if no := feishu.ExtractMeetingNo(rec.MeetingNo); no != "" {
-			idx.byMeetingNo[no] = append(idx.byMeetingNo[no], rec)
-		}
-	}
-	return idx
+	return botID + "|no|" + meetingNo + "|" + startUnix
 }
 
-// add records an in-process successful join so later iterations in the same
-// scan and subsequent scans in this process dedup without waiting for a reload.
-func (idx *calendarAttendanceIndex) add(rec store.MeetingRecord) {
-	if rec.Status == "failed" {
-		return
-	}
-	if id := strings.TrimSpace(rec.CalendarEventID); id != "" {
-		idx.byEventID[id] = append(idx.byEventID[id], rec)
-	}
-	if no := feishu.ExtractMeetingNo(rec.MeetingNo); no != "" {
-		idx.byMeetingNo[no] = append(idx.byMeetingNo[no], rec)
+func occurrenceFromCalendar(botID string, mt feishu.CalendarMeeting) calendarOccurrence {
+	return calendarOccurrence{
+		botID:     strings.TrimSpace(botID),
+		eventID:   strings.TrimSpace(mt.EventID),
+		meetingNo: feishu.ExtractMeetingNo(mt.MeetingNo),
+		startAt:   mt.StartAt.UTC(),
 	}
 }
 
-// contains reports whether the calendar instance already has a successful join
-// attempt for this bot. Matching always requires the persisted join time to fall
-// inside the candidate instance's window, so a recurring series' next occurrence
-// (same meeting number, later start) is never blocked by last week's record even
-// when the calendar provider reuses one event_id across instances.
-func (idx *calendarAttendanceIndex) contains(mt feishu.CalendarMeeting) bool {
-	if idx == nil {
-		return false
+func occurrenceFromRecord(rec store.MeetingRecord) calendarOccurrence {
+	start := rec.CalendarStartAt
+	if start.IsZero() {
+		start = rec.JoinedAt
 	}
-	windowStart := mt.StartAt.Add(-calendarDedupLookback)
-	windowEnd := mt.EndAt.Add(calendarDedupGrace)
+	return calendarOccurrence{
+		botID:     strings.TrimSpace(rec.BotID),
+		eventID:   strings.TrimSpace(rec.CalendarEventID),
+		meetingNo: feishu.ExtractMeetingNo(rec.MeetingNo),
+		startAt:   start.UTC(),
+	}
+}
 
-	records := idx.byMeetingNo[feishu.ExtractMeetingNo(mt.MeetingNo)]
-	if id := strings.TrimSpace(mt.EventID); id != "" {
-		records = append(records, idx.byEventID[id]...)
+// lookupAutoJoinRecord reads the ledger entry for an occurrence. When the
+// calendar provider omits event_id but an earlier attempt stored one (or vice
+// versa), the meeting-number + start-time identity is the fallback.
+func (m *Manager) lookupAutoJoinRecord(occ calendarOccurrence) (store.AutoJoinRecord, bool) {
+	if m.store == nil {
+		return store.AutoJoinRecord{}, false
 	}
+	if rec, ok := m.store.GetAutoJoinRecord(autoJoinKey(occ.botID, occ.eventID, occ.meetingNo, occ.startAt)); ok {
+		return rec, true
+	}
+	// Cross-identity fallback: same bot + meeting number + same start time.
+	for _, rec := range m.store.ListAutoJoinRecords() {
+		if rec.BotID != occ.botID || rec.MeetingNo != occ.meetingNo {
+			continue
+		}
+		if rec.StartAt.Equal(occ.startAt) {
+			return rec, true
+		}
+	}
+	return store.AutoJoinRecord{}, false
+}
 
-	seenIDs := map[string]struct{}{}
-	attempts := 0
-	legacyAmbiguous := false
-	for _, rec := range records {
-		// The same record can be indexed under both event_id and meeting number.
-		if rec.ID != "" {
-			if _, dup := seenIDs[rec.ID]; dup {
-				continue
-			}
-			seenIDs[rec.ID] = struct{}{}
-		}
-		if rec.Status == "active" || rec.Status == "joining" {
-			// Recovery owns the live session; never auto-join a second time. This
-			// also holds for a long-running meeting whose calendar window expired.
-			return true
-		}
-		if !rec.JoinedAt.IsZero() && (rec.JoinedAt.Before(windowStart) || rec.JoinedAt.After(windowEnd)) {
-			continue
-		}
-		if rec.Status != "ended" {
-			continue
-		}
-		if isDefinitiveEndReason(rec.EndReason) {
-			// Explicit user leave, host-ended push, or a definitive API refusal
-			// (bot removed / meeting gone): do not undo that outcome automatically.
-			return true
-		}
-		if strings.TrimSpace(rec.CalendarEventID) == "" {
-			// Records written by 0.1.10 and earlier carry no event_id and may be
-			// several duplicate false-end records from one incident. Fold them into
-			// a single legacy signal so the first fixed process still gets one
-			// recovery join instead of being blocked by the old loop's history.
-			legacyAmbiguous = true
-			continue
-		}
-		// Newer records with an ambiguous end reason each count as one automatic
-		// attempt; the cap prevents restart/version churn from rejoining forever.
-		attempts++
+// updateAutoJoinRecord applies mutate to the ledger entry for occ, creating a
+// minimal entry when absent, and persists it. The returned error means the
+// intent could not be durably recorded and callers must not perform the external
+// action they were about to take.
+func (m *Manager) updateAutoJoinRecord(occ calendarOccurrence, mutate func(*store.AutoJoinRecord)) error {
+	if m.store == nil {
+		return nil
 	}
-	if legacyAmbiguous {
-		attempts++
+	key := autoJoinKey(occ.botID, occ.eventID, occ.meetingNo, occ.startAt)
+	rec, ok := m.store.GetAutoJoinRecord(key)
+	if !ok {
+		// Reuse an entry found via the meeting-number/start-time fallback so a
+		// provider changing event_id between scans does not fork the ledger.
+		if existing, found := m.lookupAutoJoinRecord(occ); found {
+			rec = existing
+			key = existing.Key
+		}
 	}
-	return attempts >= maxCalendarAutoAttempts
+	if rec.Key == "" {
+		rec = store.AutoJoinRecord{
+			Key:       key,
+			BotID:     occ.botID,
+			EventID:   occ.eventID,
+			MeetingNo: occ.meetingNo,
+			StartAt:   occ.startAt,
+		}
+	} else if strings.TrimSpace(rec.EventID) == "" && occ.eventID != "" {
+		rec.EventID = occ.eventID
+	}
+	if mutate != nil {
+		mutate(&rec)
+	}
+	// UpdatedAt is assigned by the store with the real clock. Avoid calling the
+	// injected m.now here: a crash-point clock panic must not fire before the
+	// intent record is durably written (the leave-before-API ordering).
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = time.Time{}
+	}
+	return m.store.UpsertAutoJoinRecord(rec)
+}
+
+// autoJoinBlocked reports whether scanning must skip this calendar occurrence
+// based on the durable ledger. It also folds legacy 0.1.10 MeetingRecords into
+// one recovery attempt when no ledger entry exists.
+func (m *Manager) autoJoinBlocked(occ calendarOccurrence) (bool, string) {
+	if rec, ok := m.lookupAutoJoinRecord(occ); ok {
+		if rec.Left {
+			return true, "user_left"
+		}
+		if rec.DefinitiveEnd {
+			return true, "definitive_end"
+		}
+		if rec.LastStatus == "active" {
+			// The join already succeeded and the session map / recovery owns it.
+			// Do not let a repeat scan consume another attempt or rewrite the
+			// outcome as failed when the in-memory arbitration rejects it.
+			return true, "already_active"
+		}
+		if rec.Attempts >= calendarAutoAttemptLimit {
+			return true, "attempt_limit"
+		}
+		// A pending/unknown attempt without any end evidence means the bot may
+		// already be in the meeting: do not re-issue a join after restart.
+		if rec.Attempts > 0 && rec.LastStatus == "pending" {
+			return true, "attempt_unknown"
+		}
+		return false, ""
+	}
+	// No ledger entry yet (e.g. first upgrade from 0.1.19 or earlier that had
+	// MeetingRecord-based dedup). Reconstruct the durable decision from
+	// MeetingRecords, then mirror it into the ledger so history eviction can no
+	// longer reopen the instance.
+	if rec, ok := m.meetingRecordFallback(occ); ok {
+		switch {
+		case rec.Status == "active" || rec.Status == "joining":
+			_ = m.updateAutoJoinRecord(occ, func(l *store.AutoJoinRecord) {
+				l.LastStatus = "active"
+				l.Attempts = 1
+			})
+			return true, "active"
+		case isDefinitiveEndReason(rec.EndReason):
+			_ = m.updateAutoJoinRecord(occ, func(l *store.AutoJoinRecord) {
+				l.DefinitiveEnd = true
+				l.Left = rec.EndReason == "manual_leave"
+				l.LastStatus = "ended"
+				l.Attempts = 1
+			})
+			return true, "definitive_end"
+		}
+		// Ambiguous ended record: allow the single bounded recovery join, which
+		// is also the legacy 0.1.10 behavior.
+		_ = m.updateAutoJoinRecord(occ, func(l *store.AutoJoinRecord) {
+			l.Attempts = 1
+			l.LastStatus = "legacy_ended"
+		})
+		return false, ""
+	}
+	return false, ""
+}
+
+// meetingRecordFallback finds the MeetingRecord for this occurrence when the
+// independent ledger has no entry. Event ids must match when both are present
+// (different ids = a different occurrence, even with the same meeting number).
+// When neither side has an event id, the join/start time must lie within the
+// instance window; records far away belong to another occurrence.
+func (m *Manager) meetingRecordFallback(occ calendarOccurrence) (store.MeetingRecord, bool) {
+	if m.store == nil {
+		return store.MeetingRecord{}, false
+	}
+	windowStart := occ.startAt.Add(-calendarLegacyWindow)
+	windowEnd := occ.startAt.Add(calendarLegacyWindow)
+	var best store.MeetingRecord
+	found := false
+	for _, rec := range m.store.ListMeetings(occ.botID) {
+		if feishu.ExtractMeetingNo(rec.MeetingNo) != occ.meetingNo {
+			continue
+		}
+		eid := strings.TrimSpace(rec.CalendarEventID)
+		if eid != "" && occ.eventID != "" && eid != occ.eventID {
+			continue
+		}
+		start := rec.CalendarStartAt
+		if start.IsZero() {
+			start = rec.JoinedAt
+		}
+		// Even when event ids match, a recurring series may reuse one id across
+		// occurrences: the time window distinguishes them.
+		if !start.IsZero() && (start.Before(windowStart) || start.After(windowEnd)) {
+			continue
+		}
+		if !found || rec.JoinedAt.After(best.JoinedAt) {
+			best = rec
+			found = true
+		}
+	}
+	return best, found
+}
+
+// noteJoinAttempt durably consumes one automatic join attempt before calling
+// Feishu. Returns an error when the ledger cannot be persisted; callers must
+// not issue the external request in that case.
+func (m *Manager) noteJoinAttempt(occ calendarOccurrence) error {
+	return m.updateAutoJoinRecord(occ, func(rec *store.AutoJoinRecord) {
+		rec.Attempts++
+		rec.LastStatus = "pending"
+	})
+}
+
+// rollbackJoinAttempt reverses the consumed attempt for an explicitly rejected
+// request (a structured Feishu API error), which is known not to have joined.
+func (m *Manager) rollbackJoinAttempt(occ calendarOccurrence) {
+	_ = m.updateAutoJoinRecord(occ, func(rec *store.AutoJoinRecord) {
+		if rec.Attempts > 0 {
+			rec.Attempts--
+		}
+		rec.LastStatus = "failed"
+	})
+}
+
+// markJoinOutcome records the known result of an automatic join.
+func (m *Manager) markJoinOutcome(occ calendarOccurrence, status string) {
+	_ = m.updateAutoJoinRecord(occ, func(rec *store.AutoJoinRecord) {
+		rec.LastStatus = status
+	})
+}
+
+// markLeftIntent durably records a user leave before the leave API call.
+func (m *Manager) markLeftIntent(occ calendarOccurrence) error {
+	return m.updateAutoJoinRecord(occ, func(rec *store.AutoJoinRecord) {
+		rec.Left = true
+		rec.DefinitiveEnd = true
+		rec.LastStatus = "left"
+	})
+}
+
+// markHostEnd records a host-ended push for the session's occurrence.
+func (m *Manager) markHostEnd(occ calendarOccurrence) {
+	_ = m.updateAutoJoinRecord(occ, func(rec *store.AutoJoinRecord) {
+		rec.DefinitiveEnd = true
+		rec.LastStatus = "ended"
+	})
+}
+
+// markFinalEnd records the end classification after a session finalizes.
+func (m *Manager) markFinalEnd(occ calendarOccurrence, reason string) {
+	definitive := isDefinitiveEndReason(reason) || reason == "manual_leave"
+	_ = m.updateAutoJoinRecord(occ, func(rec *store.AutoJoinRecord) {
+		if reason == "manual_leave" {
+			rec.Left = true
+		}
+		rec.DefinitiveEnd = definitive
+		if rec.Left {
+			rec.LastStatus = "left"
+		} else {
+			rec.LastStatus = "ended"
+		}
+	})
 }
 
 // isDefinitiveEndReason reports whether an ended record reflects an explicit or
@@ -145,8 +304,6 @@ func isDefinitiveEndReason(reason string) bool {
 		strings.Contains(r, "ended_text"):
 		return true
 	}
-	// Codes classified as definitive in classifyMeetingEndedError (non-strict):
-	// meeting/bot-not-in-meeting failures. Strict codes 20001/122001 stay ambiguous.
 	for _, code := range []string{"121001", "121002", "121004", "121005", "121006", "121008", "131006"} {
 		if strings.Contains(r, code) {
 			return true
