@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -164,5 +165,48 @@ func TestWhitespaceNullAndBadShapeDoNotPoisonCache(t *testing.T) {
 	l, err := a.stories(context.Background(), "top", 5, false)
 	if err != nil || len(l.stories) != 1 || l.stories[0].ID != 77 {
 		t.Fatalf("second stories call failed due to poisoned cache: l=%+v err=%v", l, err)
+	}
+}
+
+type staticErrTransport struct{ err error }
+
+func (tr staticErrTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, tr.err
+}
+
+func TestTransportErrorRedactsProxyCredentialsAcrossLogsStatusAndUI(t *testing.T) {
+	const proxyPass = "hn_proxy_secret_98765"
+	var logged []string
+	a := newApp()
+	a.logf = func(format string, args ...any) {
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}
+	a.site = newSite("https://hacker-news.firebaseio.com/v0")
+	a.site.http.Transport = staticErrTransport{
+		err: fmt.Errorf(`proxyconnect tcp: dial tcp: proxy http://proxyuser:%s@proxy.example.com:8080: connection refused`, proxyPass),
+	}
+
+	_, toolErr := a.callTool(t.Context(), "hn_stories", json.RawMessage(`{"list":"top"}`))
+	if toolErr == nil {
+		t.Fatal("expected tool error on proxy failure")
+	}
+	v, renderErr := a.render(t.Context(), req("en", 3, nil, "", nil))
+	if renderErr != nil {
+		t.Fatalf("render failed: %v", renderErr)
+	}
+	st := a.status()
+
+	surfaces := []string{
+		toolErr.Error(),
+		st.Error,
+		joined(v),
+		strings.Join(logged, "\n"),
+	}
+	for _, s := range surfaces {
+		for _, leaked := range []string{proxyPass, "proxyuser:"} {
+			if strings.Contains(s, leaked) {
+				t.Fatalf("leaked proxy credential %q in %q", leaked, s)
+			}
+		}
 	}
 }
