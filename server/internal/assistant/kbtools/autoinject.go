@@ -89,18 +89,39 @@ func BeginAutoInject(ctx context.Context) (context.Context, func(func(string, ..
 // NoteAutoInjectReason records a closed reason code on the round trace.
 func NoteAutoInjectReason(ctx context.Context, reason string) { noteInjectReason(ctx, reason) }
 
+// LocalPrimaryMemory reports whether the configured primary memory engine is
+// a loopback-only provider. Nil, missing or unknown owners fail closed.
+func LocalPrimaryMemory(owner any) bool {
+	type localPrimaryReader interface {
+		LocalPrimaryMemory() bool
+	}
+	reader, ok := owner.(localPrimaryReader)
+	return ok && reader.LocalPrimaryMemory()
+}
+
+// LeaderRecallAllowed reports whether an owner-leader direction with a
+// non-empty history category may recall. Sensitive directions stay blocked
+// unless the primary engine is confirmed loopback-only; per-entry filtering
+// still applies downstream.
+func LeaderRecallAllowed(topicEmpty, local bool) bool {
+	return topicEmpty || local
+}
+
 // AssemblyGateReason classifies the pre-provider assembly gates without
 // evaluating the provider read. The order mirrors mainFactsSection.
 // pendingClear lets a leader follow-up whose single history row was confirmed
 // clear proceed while classification is still pending; a post-read recheck
 // still discards the section if tagging settles on a sensitive category.
-func AssemblyGateReason(meeting, spaceBlocked, topicKnown, main, leader, inSpace, pendingClear bool) string {
+// localLoopback lets a direction whose history carries sensitive categories
+// proceed when the primary engine is loopback-only; entries are filtered per
+// entry downstream.
+func AssemblyGateReason(meeting, spaceBlocked, topicKnown, main, leader, inSpace, pendingClear, localLoopback bool) string {
 	switch {
 	case meeting:
 		return InjectMeetingRoom
 	case spaceBlocked:
 		return InjectSpacePolicyBlocked
-	case !topicKnown && !(leader && pendingClear):
+	case !topicKnown && !(leader && (pendingClear || localLoopback)):
 		return InjectTopicUnclassified
 	case inSpace:
 		return InjectSpaceScoped

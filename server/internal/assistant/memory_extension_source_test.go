@@ -799,15 +799,17 @@ func TestLeaderPendingClassificationRecall(t *testing.T) {
 	for _, tc := range []struct {
 		name, space, query string
 		cats               []string
+		local              bool
 		want               bool
 	}{
-		{"confirmed", "", query, []string{infoNoneTagged}, true},
-		{"unconfigured fallback", "", query, []string{infoNoneTagged}, true},
-		{"never classified", "", query, nil, false},
-		{"sensitive history", "", query, []string{infoNoneTagged, categoryFinance}, false},
-		{"private space", "qa-space", query, []string{infoNoneTagged}, false},
-		{"sensitive query", "", "orchard irrigation medical diagnosis", []string{infoNoneTagged}, false},
-		{"credential", "", "orchard irrigation access token", []string{infoNoneTagged}, false},
+		{"confirmed", "", query, []string{infoNoneTagged}, false, true},
+		{"unconfigured fallback", "", query, []string{infoNoneTagged}, false, true},
+		{"never classified", "", query, nil, false, false},
+		{"sensitive history", "", query, []string{infoNoneTagged, categoryFinance}, false, false},
+		{"sensitive history loopback", "", query, []string{infoNoneTagged, categoryFinance}, true, true},
+		{"private space", "qa-space", query, []string{infoNoneTagged}, false, false},
+		{"sensitive query", "", "orchard irrigation medical diagnosis", []string{infoNoneTagged}, false, false},
+		{"credential", "", "orchard irrigation access token", []string{infoNoneTagged}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -827,6 +829,7 @@ func TestLeaderPendingClassificationRecall(t *testing.T) {
 			s.infoTagWaiting.Set(sid, true)
 			r := &kbtoolstest.TurnReader{}
 			r.Configured = true
+			r.Local = tc.local
 			s.ext = r
 			s.setMemorySources(r)
 			kbtoolstest.SeedLeaderRecall(t, kbEng(t, s))
