@@ -388,7 +388,8 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 		return previous, max(time.Until(until), time.Millisecond), nil
 	}
 	if !previous.TriedAt.IsZero() && !supervisequeue.OriginUnavailable(err) {
-		s.logf("relay to %s: message %s sent again: no receipt for the earlier try and no match after %d transcript checks", short(to), relayMsgID(to, msg), relayLookLimit)
+		code, _ := supervisequeue.ErrorCode(err)
+		s.logf("relay to %s: message %s retry attempted: failed=%t code=%q queued=%t", short(to), relayMsgID(to, msg), err != nil, code, res.Queued)
 	}
 	if err != nil && !relayInDoubt(err) {
 		if relayFailureOf(err) == relayFailedSetup && sendNotTaken(err) {
