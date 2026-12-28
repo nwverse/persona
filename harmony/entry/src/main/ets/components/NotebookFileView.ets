@@ -162,19 +162,19 @@ struct NotebookHtmlOutput {
     } catch (_) {}
   }
 
-  private toggleDisplayMode(): void {
-    if (this.disposed) return;
-    if (!this.showText) {
-      this.enterTextMode();
+  private loadSnippet(toggleDisplay: boolean = false): void {
+    if (toggleDisplay) {
+      if (this.disposed) return;
+      if (!this.showText) {
+        this.enterTextMode();
+        return;
+      }
+      this.attached = false;
+      this.docPending = false;
+      this.allowBlankLoad = true;
+      this.showText = false;
       return;
     }
-    this.attached = false;
-    this.docPending = false;
-    this.allowBlankLoad = true;
-    this.showText = false;
-  }
-
-  private loadSnippet(): void {
     if (this.disposed || !this.attached || this.showText) return;
     this.allowBlankLoad = true;
     this.docPending = true;
@@ -253,7 +253,7 @@ struct NotebookHtmlOutput {
         .minFontScale(Tokens.typeMinScale('caption'))
         .maxFontScale(Tokens.typeMaxScale('caption'))
         .onClick((): void => {
-          this.toggleDisplayMode();
+          this.loadSnippet(true);
         })
         .id('file.notebook.html.toggle.' + String(this.outputKey))
     }
