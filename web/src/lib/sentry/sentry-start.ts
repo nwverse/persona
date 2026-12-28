@@ -194,7 +194,7 @@ export function resetHealthWatermarkForTest(): void {
 
 /**
  * Observes `performance.mark("persona.health.*")` entries (including buffered ones emitted before this chunk loaded)
- * and bridges them to Luxray as breadcrumbs + low-cardinality counter/distribution metrics. Zero coupling from monitor
+ * and bridges them to Sentry as breadcrumbs + low-cardinality counter/distribution metrics. Zero coupling from monitor
  * modules back to Sentry.
  */
 export function watchHealthMarks(opts?: {
