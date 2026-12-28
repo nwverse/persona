@@ -55,14 +55,23 @@ func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installa
 	if err != nil {
 		return nil, stepNotice(ctx, h, err)
 	}
+	r := &stepRound{slot: slot, host: h, assets: a, id: rand.Text(), revision: a.HistoryRevision(), chats: map[string]*boundChat{}}
+	if err := r.offerSources(ctx, slot.BindMessaging); err != nil {
+		return nil, err
+	}
+	r.restorePending(pending, revision)
+	return r, nil
+}
+
+func (r *stepRound) offerSources(ctx context.Context, bind func(context.Context, string) (string, func(func() error) error, error)) error {
+	h, a := r.host, r.assets
 	cfg := h.History(ctx)
 	if _, stop := a.ReadStop(); stop || !cfg.On() || a.ReadOnly() {
-		return nil, history.ErrHistoryNotApproved
+		return history.ErrHistoryNotApproved
 	}
-	r := &stepRound{slot: slot, host: h, assets: a, id: rand.Text(), revision: a.HistoryRevision(), chats: map[string]*boundChat{}}
 	list, err := h.Archives(ctx)
 	if err != nil {
-		return nil, stepNotice(ctx, h, err)
+		return stepNotice(ctx, h, err)
 	}
 	for _, archive := range list {
 		s, ok := cfg.Source(archive.ID)
@@ -71,24 +80,27 @@ func openSteps(ctx context.Context, h knowledgeuihost.Host, slot extmgr.Installa
 		}
 		p, found, err := a.LoadPlan(s.Name)
 		if err != nil {
-			return nil, stepNotice(ctx, h, history.ErrHistoryNotApproved)
+			h.Logf("history source %q skipped: cannot read plan: %v", s.Name, err)
+			continue
 		}
 		if !found || p.ApprovedAt() == nil {
 			continue
 		}
-		owner, fence, err := slot.BindMessaging(ctx, s.Name)
+		owner, fence, err := bind(ctx, s.Name)
 		if err == nil {
 			err = r.offer(ctx, archive, s, p, owner, fence)
 		}
+		if errors.Is(err, history.ErrHistorySelectionUnavailable) {
+			return stepNotice(ctx, h, err)
+		}
 		if err != nil {
-			return nil, stepNotice(ctx, h, err)
+			h.Logf("history source %q skipped: %v", s.Name, err)
 		}
 	}
 	if len(r.sources) == 0 {
-		return nil, history.ErrHistoryNotApproved
+		return stepNotice(ctx, h, history.ErrHistoryNotApproved)
 	}
-	r.restorePending(pending, revision)
-	return r, nil
+	return nil
 }
 
 // Retire the previous round before attempting to authorize its replacement.
@@ -176,15 +188,15 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 	}
 	s := &boundSource{zone: location, fill: archive.HistoryFill, personal: make(map[string]*boundChat), config: cfg, owner: owner, media: archive.Media && cfg.Media.Allows(), fence: fence,
 		view: stepSource{Zone: location.String(), Ref: rand.Text(), ApprovedAt: p.ApprovedAt().UTC(), Limit: limit, Anchors: archive.HistoryAnchors, Local: archive.HistoryLocalAnchors, Settings: cfg}}
+	rules := r.assets.Selection()
+	if rules.Stopgap() {
+		return history.ErrHistorySelectionUnavailable
+	}
 	if err := r.current(ctx, s); err != nil {
 		return err
 	}
 	if err := s.loadPause(r.assets.DataDir()); err != nil {
 		return err
-	}
-	rules := r.assets.Selection()
-	if rules.Stopgap() {
-		return history.ErrHistorySelectionUnavailable
 	}
 	refs := map[string]string{}
 	for chat := range p.Chats() {
@@ -207,7 +219,6 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 		}
 
 		refs[chat.ID] = c.view.Ref
-		r.chats[c.view.Ref] = c
 		s.chats = append(s.chats, c)
 		if need.Personal && !c.previous.Finished() {
 			s.personal[chat.ID] = c
@@ -216,10 +227,11 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 	s.view.Settings.Name = ""
 	s.view.Settings.RunLast = chatRefs(cfg.RunLast, refs)
 	s.view.Settings.DeferChats = chatRefs(cfg.DeferChats, refs)
-	for _, ref := range s.view.Settings.DeferChats {
-		delete(s.personal, r.chats[ref].read.Chat.ID)
-	}
-	for _, c := range s.personal {
+	for id, c := range s.personal {
+		if slices.Contains(s.view.Settings.DeferChats, c.view.Ref) {
+			delete(s.personal, id)
+			continue
+		}
 		if s.cutoff.IsZero() || c.view.Cutoff.Before(s.cutoff) {
 			s.cutoff = c.view.Cutoff
 		}
@@ -228,6 +240,10 @@ func (r *stepRound) offer(ctx context.Context, archive history.ArchiveSource, cf
 		if err := s.loadSearch(r.assets.DataDir()); err != nil {
 			return err
 		}
+	}
+	// Publish chat references only after the entire source has been checked.
+	for _, c := range s.chats {
+		r.chats[c.view.Ref] = c
 	}
 	r.sources = append(r.sources, s)
 	return nil

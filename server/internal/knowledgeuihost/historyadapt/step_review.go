@@ -84,20 +84,26 @@ func (s *stepReview) review(ctx context.Context, h knowledgeuihost.Host, tools k
 			continue
 		}
 		p, found, err := a.LoadPlan(src.ID)
-		if err != nil || !found {
+		if err == nil && !found {
+			continue
+		}
+		var owner string
+		var fence func(func() error) error
+		if err == nil {
+			owner, fence, err = bind(ctx, src.ID)
+		}
+		key := disclosure{owner: owner, media: settings.Media.Allows() && src.Media, revision: a.HistoryRevision()}
+		var allowed bool
+		if err == nil && owner != "" {
+			key.generated = p.GeneratedAt()
+			allowed, err = a.Handoff(ctx, src.ID, owner, key.media, nil)
+		}
+		if err != nil || owner == "" || fence(nil) != nil || key.revision != a.HistoryRevision() {
 			if resume {
 				return blocked, nil
 			}
+			text += "\n" + i18n.T(lang, "assistant-kb_history.step_source_unavailable", i18n.Args{"source": src.ID})
 			continue
-		}
-		owner, fence, err := bind(ctx, src.ID)
-		if err != nil || owner == "" {
-			return blocked, nil
-		}
-		key := disclosure{owner: owner, media: settings.Media.Allows() && src.Media, generated: p.GeneratedAt(), revision: a.HistoryRevision()}
-		allowed, err := a.Handoff(ctx, src.ID, owner, key.media, nil)
-		if err != nil || fence(nil) != nil || key.revision != a.HistoryRevision() {
-			return blocked, nil
 		}
 		if allowed {
 			if resume {
