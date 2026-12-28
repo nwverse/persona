@@ -32,10 +32,27 @@ type stepSource struct {
 	Limit       int                     `json:"limit"`
 	Settings    history.KBHistorySource `json:"settings"` // RunLast and DeferChats contain chat refs only
 	Chats       []stepChat              `json:"chats"`
+	Search      []stepSearch            `json:"search,omitempty"`
+}
+
+// Each search boundary belongs to one source, time range and fill mode.
+// A resumed round issues new references for the stored cursors.
+type stepSearch struct {
+	Since   time.Time `json:"since,omitzero"`
+	Until   time.Time `json:"until,omitzero"`
+	Local   bool      `json:"local,omitempty"`
+	Next    string    `json:"next,omitempty"`
+	Done    bool      `json:"done,omitempty"`
+	Partial bool      `json:"partial,omitempty"`
+	Order   string    `json:"order,omitempty"`
 }
 
 type stepChat struct {
 	Ref          string                 `json:"ref"`
+	Kind         string                 `json:"kind"`
+	Estimate     int                    `json:"estimate"` // zero when unknown
+	Read         int                    `json:"read"`
+	Interrupted  bool                   `json:"interrupted,omitempty"` // paused by stopped or source_stop
 	Plan         history.ReadPlan       `json:"plan"`
 	Cutoff       time.Time              `json:"cutoff,omitzero"`
 	State        string                 `json:"state,omitempty"`
@@ -53,15 +70,18 @@ type stepChat struct {
 
 type stepMessage struct {
 	Ref      string    `json:"ref"`
+	Chat     string    `json:"chat,omitempty"`     // approved chat reference for a source search hit
 	Position *int64    `json:"position,omitempty"` // absent for an opaque position
 	At       time.Time `json:"at"`
 	Mine     bool      `json:"mine,omitempty"`
 	Mention  bool      `json:"mention,omitempty"` // effective after exclusions
+	Reacted  bool      `json:"reacted,omitempty"` // owner reaction under a mine plan, never a window seed
 }
 
 type stepPage struct {
 	Ref          string        `json:"ref"`
-	Chat         string        `json:"chat"`
+	Chat         string        `json:"chat,omitempty"`   // read
+	Source       string        `json:"source,omitempty"` // anchors
 	Op           string        `json:"op"`
 	Messages     []stepMessage `json:"messages,omitempty"` // oldest first for read, connector order for anchors
 	More         bool          `json:"more,omitempty"`
@@ -85,14 +105,16 @@ type stepResponse struct {
 	Round   string `json:"round"`
 	Op      string `json:"op"`
 
-	// read and anchors require no pending page, an approved chat and
-	// 0 <= limit <= source limit. read uses the chat's exact Before
+	// read and anchors require no pending page and an allowed limit,
+	// 0 <= limit <= source limit. read uses an approved chat's exact Before
 	// reference (empty on first read), OR a positional query with direction
 	// before/after/around and a position within an authorized anchor window
 	// or its adjacent exclusive boundary. A positional read cannot advance
-	// the backward cursor. anchors requires search support, an in-scope
+	// the backward cursor. anchors uses source instead of chat, an in-scope
 	// [since,until] and optional local support. Continue only with the last
-	// search Next in that same window (as before). No raw cursor input.
+	// search Next in that source, window and mode (as before). Only
+	// approved hits appear on the page, each with its own chat reference.
+	Source    string    `json:"source,omitempty"`
 	Chat      string    `json:"chat,omitempty"`
 	Limit     int       `json:"limit,omitempty"`
 	Before    string    `json:"before,omitempty"`
@@ -105,8 +127,11 @@ type stepResponse struct {
 	// commit consumes exactly the pending page. For read, partition every
 	// message and prior ring ref exactly once. Keep direct matches, prove
 	// context from real anchors, buffer only the unresolved edge and drop
-	// only exclusions. For anchors, omit all four lists to record actual
-	// hits only. Cover is an optional inclusive positional interval proved
+	// only exclusions. A reacted message can be kept on its own.
+	// For anchors send only page and optionally partial. The host merges
+	// actual hits by chat and position and advances the search boundary.
+	// Partial abandons that range for backward reading. Cover is an
+	// optional inclusive positional interval proved
 	// by this read. Finish requires complete coverage or a terminal backward
 	// page, never a search result, stall, wait or retry. Only the host
 	// derives cursors, counts, identity and body from the original page.
@@ -117,6 +142,7 @@ type stepResponse struct {
 	Drop    []string  `json:"drop,omitempty"`
 	Cover   *[2]int64 `json:"cover,omitempty"`
 	Finish  bool      `json:"finish,omitempty"`
+	Partial bool      `json:"partial,omitempty"`
 
 	// wait ends the round without advancing. wake_at must be in the future.
 	// Echo Page if pending (retry that checkpoint), otherwise omit Page.
@@ -126,7 +152,7 @@ type stepResponse struct {
 
 // One page (sources shortened to the fields needed for this example):
 //
-//	{"version":1,"round":"r","now":"2026-01-01T00:00:00Z","sources":[{"ref":"s","limit":20,"settings":{},"chats":[{"ref":"c","plan":{"read":true,"whole":true}}]}]}
+//	{"version":1,"round":"r","now":"2026-01-01T00:00:00Z","sources":[{"ref":"s","limit":20,"settings":{},"chats":[{"ref":"c","kind":"dm","estimate":0,"read":0,"plan":{"read":true,"whole":true}}]}]}
 //	{"version":1,"round":"r","op":"read","chat":"c","limit":20}
 //
 // The next request carries the same facts plus this page:
@@ -135,3 +161,14 @@ type stepResponse struct {
 //	{"version":1,"round":"r","op":"commit","page":"p","keep":["m"],"finish":true}
 //
 // On success the next request has no page and c.state is "done".
+
+// A source search, its page, and the commit that saves both chats' hits:
+//
+//  {"version":1,"round":"r","op":"anchors","source":"s","since":"2025-12-01T00:00:00Z","until":"2026-01-01T00:00:00Z","local":false,"limit":20}
+//  {"ref":"p","source":"s","op":"anchors","more":true,"next":"n","order":"desc","messages":[{"ref":"m1","chat":"a","position":7,"at":"2025-12-31T12:00:00Z","mine":true},{"ref":"m2","chat":"b","position":3,"at":"2025-12-30T12:00:00Z","mention":true}]}
+//  {"version":1,"round":"r","op":"commit","page":"p"}
+//
+// The source now includes this search entry. Continue with before="n"
+// and the same range, or commit a search page with partial=true to stop.
+//
+//  {"since":"2025-12-01T00:00:00Z","until":"2026-01-01T00:00:00Z","next":"n","order":"desc"}
