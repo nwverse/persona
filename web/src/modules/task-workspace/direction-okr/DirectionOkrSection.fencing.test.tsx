@@ -113,7 +113,7 @@ function makeBoard(overrides: Partial<OkrBoard> = {}): OkrBoard {
             target_status: "not_achieved",
             budget_status: "not_configured",
             change_significance: "no_change",
-            attribution_status: "self",
+            attribution_status: "verified_self",
             baseline_observation_id: "obs_0",
             current_observation_id: "obs_1",
             noise: { state: "no_change", exceeds_band: false, consecutive_windows: 0, required_windows: 0 },
@@ -136,6 +136,21 @@ function makeGuidance(board: OkrBoard, overrides: Partial<OkrGuidanceStatus> = {
     muted: false,
     can_propose: true,
     can_decide: true,
+    readiness: {
+      ready: true,
+      delivery_evidence: true,
+      baseline_evidence: true,
+      missing: [],
+      checked_at: NOW_ISO,
+    },
+    review: {
+      cycle_id: board.cycle?.cycle.id,
+      ready: false,
+      achieved: false,
+      metrics: [],
+      checked_at: NOW_ISO,
+    },
+    summary: { ...board, generated_at: NOW_ISO },
     ...overrides,
   };
 }
@@ -205,15 +220,16 @@ describe("DirectionOkrSection synchronous double-submit guards and tenure fencin
     const guidance = makeGuidance(board, {
       proposal: {
         id: "prop_1",
-        direction_id: "dir_alpha",
-        tenure_id: "tenure_1",
         kind: "calibration",
         status: "proposed",
-        title: "Tighten target",
-        summary: "Lower P95 target to 90ms",
         revision: 2,
+        evidence_fingerprint: "fp_1",
+        evidence_summary: "Lower P95 target to 90ms",
+        expires_at: NOW_ISO,
+        draft: { ...board.cycle!.cycle, title: "Tighten target" },
+        created_at: NOW_ISO,
+        updated_at: NOW_ISO,
         proposed_at: NOW_ISO,
-        metrics: [],
         evidence_refs: [],
       },
     });
