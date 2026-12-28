@@ -4,13 +4,13 @@ Field names, enums and paging follow the live read-only probe of lite.trae.cn (2
 settle is marked "needs HAR" and kept behind one function each, so a capture changes one place.
 """
 import datetime
-import json
 import re
 import string
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from . import attachments as att
+from . import json_depth
 from . import redact
 
 # conversation.kind: 1 Agent 1v1, 2 project group, 3 video project, 4 code project (live probe + route table).
@@ -525,9 +525,10 @@ def parse_html(s):
 _NORMAL_STOP = re.compile(r"[)\s]")
 _ANGLE_STOP = re.compile(r"[>\n]")
 _TITLE_STOP = re.compile(r"[)\n]")
+_RB_OR_WS = re.compile(r"[\]\s]")
+_RB_OR_NL = re.compile(r"[\]\n]")
 _BARE_START = re.compile(r"(?i)\bhttps?://")
 _BARE_STOP = re.compile(r"[\s<>()\[\]\"']")
-_BARE_TAIL_STOP = re.compile(r"[\s<>()\"']")
 _UNSAFE_SCHEME = re.compile(r"(?i)\b(?:javascript|data|file|vbscript):[^\s<>]*")
 _LINK_REMOVED = "[链接已移除]"
 
@@ -544,8 +545,14 @@ def _iter_markdown_targets(s, image=False):
     if not s or "](" not in s or ")" not in s:
         return
     rb = None
-    normal_stop_cache = None
-    angle_stop_cache = None
+    rb_or_ws_cache = None
+    rb_or_nl_cache = None
+    normal_scan_cache = None
+    angle_scan_cache = None
+    paren_scan_upto = 0
+    paren_last = -1
+    gt_scan_upto = 0
+    gt_last = -1
     title_stop_cache = {"normal": None, "angle": None}
     ns_cache = {"paren": None, "dest_normal": None, "dest_angle": None,
                 "title_normal": None, "title_angle": None}
@@ -559,6 +566,22 @@ def _iter_markdown_targets(s, image=False):
         rb = idx if idx >= 0 else n
         return rb
 
+    def first_rb_or_ws(start):
+        nonlocal rb_or_ws_cache
+        if rb_or_ws_cache is not None and start <= rb_or_ws_cache:
+            return rb_or_ws_cache
+        m = _RB_OR_WS.search(s, start)
+        rb_or_ws_cache = m.start() if m else n
+        return rb_or_ws_cache
+
+    def first_rb_or_nl(start):
+        nonlocal rb_or_nl_cache
+        if rb_or_nl_cache is not None and start <= rb_or_nl_cache:
+            return rb_or_nl_cache
+        m = _RB_OR_NL.search(s, start)
+        rb_or_nl_cache = m.start() if m else n
+        return rb_or_nl_cache
+
     def first_nonspace(start, slot):
         cached = ns_cache[slot]
         if cached is not None and start <= cached:
@@ -569,21 +592,79 @@ def _iter_markdown_targets(s, image=False):
         ns_cache[slot] = p
         return p
 
+    def last_paren_in(start, stop):
+        """Position of the last ')' in s[start:stop], scanning forward once (start/stop never decrease)."""
+        nonlocal paren_scan_upto, paren_last
+        if stop <= start:
+            return -1
+        p = paren_scan_upto if paren_scan_upto > start else start
+        while p < stop:
+            if s[p] == ")":
+                paren_last = p
+            p += 1
+        if stop > paren_scan_upto:
+            paren_scan_upto = stop
+        return paren_last if paren_last >= start else -1
+
+    def last_gt_in(start, stop):
+        """Position of the last '>' in s[start:stop], scanning forward once (start/stop never decrease)."""
+        nonlocal gt_scan_upto, gt_last
+        if stop <= start:
+            return -1
+        p = gt_scan_upto if gt_scan_upto > start else start
+        while p < stop:
+            if s[p] == ">":
+                gt_last = p
+            p += 1
+        if stop > gt_scan_upto:
+            gt_scan_upto = stop
+        return gt_last if gt_last >= start else -1
+
     def first_normal_stop(start):
-        nonlocal normal_stop_cache
-        if normal_stop_cache is not None and start <= normal_stop_cache:
-            return normal_stop_cache
-        m = _NORMAL_STOP.search(s, start)
-        normal_stop_cache = m.start() if m else n
-        return normal_stop_cache
+        nonlocal normal_scan_cache
+        if normal_scan_cache is not None and start <= normal_scan_cache:
+            return normal_scan_cache
+        i = start
+        while i < n:
+            c = s[i]
+            if c == "[":
+                j = first_rb_or_ws(i + 1)
+                if j < n and s[j] == "]":
+                    i = j + 1
+                    continue
+                # An unclosed bracket still ends the destination at the last ')' before the stop, so
+                # non-http destinations with sensitive parameters are scrubbed instead of leaking.
+                paren = last_paren_in(i, j)
+                normal_scan_cache = paren if paren >= 0 else j
+                return normal_scan_cache
+            if c == ")" or c.isspace():
+                normal_scan_cache = i
+                return i
+            i += 1
+        normal_scan_cache = n
+        return n
 
     def first_angle_stop(start):
-        nonlocal angle_stop_cache
-        if angle_stop_cache is not None and start <= angle_stop_cache:
-            return angle_stop_cache
-        m = _ANGLE_STOP.search(s, start)
-        angle_stop_cache = m.start() if m else n
-        return angle_stop_cache
+        nonlocal angle_scan_cache
+        if angle_scan_cache is not None and start <= angle_scan_cache:
+            return angle_scan_cache
+        i = start
+        while i < n:
+            c = s[i]
+            if c == "[":
+                j = first_rb_or_nl(i + 1)
+                if j < n and s[j] == "]":
+                    i = j + 1
+                    continue
+                gt = last_gt_in(i, j)
+                angle_scan_cache = gt if gt >= 0 else j
+                return angle_scan_cache
+            if c == ">" or c == "\n":
+                angle_scan_cache = i
+                return i
+            i += 1
+        angle_scan_cache = n
+        return n
 
     def first_title_stop(start, mode):
         cached = title_stop_cache[mode]
@@ -691,6 +772,7 @@ def _sub_bare_urls(s, repl):
     pos = 0
     base_stop_cache = None
     tail_stop_cache = None
+    tail_rbws_cache = None
     eq_cache = None
     no_eq_until = -1
     clean_until = -1
@@ -703,13 +785,34 @@ def _sub_bare_urls(s, repl):
         base_stop_cache = m.start() if m else n
         return base_stop_cache
 
+    def first_tail_rb_or_ws(start):
+        nonlocal tail_rbws_cache
+        if tail_rbws_cache is not None and start <= tail_rbws_cache:
+            return tail_rbws_cache
+        m = _RB_OR_WS.search(s, start)
+        tail_rbws_cache = m.start() if m else n
+        return tail_rbws_cache
+
     def first_tail_stop(start):
         nonlocal tail_stop_cache
         if tail_stop_cache is not None and start <= tail_stop_cache:
             return tail_stop_cache
-        m = _BARE_TAIL_STOP.search(s, start)
-        tail_stop_cache = m.start() if m else n
-        return tail_stop_cache
+        i = start
+        while i < n:
+            c = s[i]
+            if c == "[":
+                j = first_tail_rb_or_ws(i + 1)
+                if j < n and s[j] == "]":
+                    i = j + 1
+                    continue
+                tail_stop_cache = j
+                return j
+            if c in "()<>\"'" or c.isspace():
+                tail_stop_cache = i
+                return i
+            i += 1
+        tail_stop_cache = n
+        return n
 
     def tail_has_eq(start, stop):
         nonlocal eq_cache, no_eq_until
@@ -742,7 +845,7 @@ def _sub_bare_urls(s, repl):
                     clean_until = tail_end
             if sensitive_tail:
                 raw_end = tail_end
-            elif (s[end] == "[" and tail_has_eq(end, tail_end)
+            elif (end > scheme_end and s[end] == "[" and tail_has_eq(end, tail_end)
                   and _prefix_is_sensitive(s[start:end])):
                 raw_end = tail_end
                 force_remove = True
@@ -996,7 +1099,7 @@ def _json(v):
         return v
     if isinstance(v, str) and v[:1] in ("{", "["):
         try:
-            return json.loads(v)
+            return json_depth.loads(v)
         except (ValueError, RecursionError):
             return None
     return None
