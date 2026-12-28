@@ -49,7 +49,7 @@ func (r recordingInstances) InstanceScopeGranted(id, scope string) bool {
 // newRecordingRuntime builds the single module-owned runtime registration for
 // the extension manager. It contains no per-id branch: the service decides
 // whether it serves the extension id the manager calls.
-func newRecordingRuntime(opts extmgr.Options, host func() *extmgr.Manager) extmgr.RuntimeSeams {
+func NewRecordingRuntime(opts extmgr.Options, host func() *extmgr.Manager) extmgr.RuntimeSeams {
 	var owner recordinghost.OwnerActions
 	if store, ok := opts.Store.(recordinghost.OwnerActions); ok {
 		owner = store

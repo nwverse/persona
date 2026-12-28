@@ -137,7 +137,7 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	// is the single composition registration the extension manager reaches
 	// through the generic Runtime seam.
 	var currentManager *extmgr.Manager
-	opts.Runtime = newRecordingRuntime(opts, func() *extmgr.Manager { return currentManager })
+	opts.Runtime = NewRecordingRuntime(opts, func() *extmgr.Manager { return currentManager })
 	healthManager = extmgr.New(opts)
 	currentManager = healthManager
 	host := healthManager

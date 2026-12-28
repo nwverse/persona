@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"sync"
 
 	"github.com/coder/websocket"
@@ -247,7 +248,8 @@ func (s *Service) Start() (admission func() (func(), bool)) {
 	} else {
 		s.transcription = b
 	}
-	if b, err := startAudioBridge("", &audioDispatcher{provider: provider}, s.Logf, s.deps.ID); err != nil {
+	audioPath := filepath.Join(s.DataDir(), "audio-bridge.sock")
+	if b, err := startAudioBridge(audioPath, &audioDispatcher{provider: provider}, s.Logf, s.deps.ID); err != nil {
 		s.Logf("recording audio bridge: %v", err)
 	} else {
 		s.audio = b
@@ -258,7 +260,8 @@ func (s *Service) Start() (admission func() (func(), bool)) {
 		s.Logf("recording session bridge: Assistant returned no compatible session port")
 		return admission
 	}
-	session, err := startSessionBridge("", port, s.Logf, s.deps.ID)
+	sessionPath := filepath.Join(s.DataDir(), "session-bridge.sock")
+	session, err := startSessionBridge(sessionPath, port, s.Logf, s.deps.ID)
 	if err != nil {
 		s.Logf("recording session bridge: %v", err)
 		return admission
@@ -375,3 +378,4 @@ func (s *Service) WaitActive(ctx context.Context, want int) error {
 	}
 	return s.transcription.waitActive(ctx, want)
 }
+
