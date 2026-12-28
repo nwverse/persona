@@ -87,6 +87,26 @@ struct SSHTunnelRouteTests {
         #expect(restored.ssh == nil && restored.sshEndpoints.isEmpty)
     }
 
+    @Test func editingTheOrderKeepsPinsAndDoesNotMutateTheSavedList() {
+        var paired = PairedHub(config: ServerConfig(url: hub, token: "test"))
+        let a = SSHRoute(host: "a.example.test", user: "one", hostKey: "SHA256:first")
+        let b = SSHRoute(host: "b.example.test", user: "two", hostKey: "SHA256:second")
+        let c = SSHRoute(host: "c.example.test", user: "three", hostKey: "SHA256:third")
+        #expect(paired.editingSSH(nil, replacement: a, position: 1) == [a])
+        paired.setSSHEndpoints([a, b], always: false)
+        #expect(paired.editingSSH(nil, replacement: c, position: 2) == [a, c, b])
+        #expect(paired.editingSSH(b, replacement: b, position: 1) == [b, a])
+        #expect(paired.editingSSH(a, replacement: a, position: 2) == [b, a])
+        #expect(paired.editingSSH(a, replacement: c, position: 2) == [b, c])
+        #expect(paired.editingSSH(a, replacement: nil, position: 1) == [b])
+        #expect(paired.editingSSH(b, replacement: a, position: 2) == nil)
+        #expect(paired.editingSSH(c, replacement: nil, position: 1) == nil)
+        #expect(paired.editingSSH(nil, replacement: c, position: 0) == nil)
+        #expect(paired.editingSSH(b, replacement: b, position: 3) == nil)
+        #expect(paired.editingSSH(nil, replacement: SSHRoute(host: "x.example.test", user: "x"), position: 1) == nil)
+        #expect(paired.sshEndpoints == [a, b])
+    }
+
     @Test func duplicateAndUnconfirmedServersAreNotDialled() {
         var paired = PairedHub(config: ServerConfig(url: hub, token: "test"))
         let a = SSHRoute(host: "a.example.test", user: "one", hostKey: "SHA256:first")

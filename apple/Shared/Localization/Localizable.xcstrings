@@ -139986,24 +139986,24 @@
         }
       }
     },
-    "Reorder SSH Servers": {
+    "Save Order": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reorder SSH Servers"
+            "value": "Save Order"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "SSHサーバの順序を変更"
+            "value": "順序を保存"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "调整 SSH 服务器顺序"
+            "value": "保存顺序"
           }
         }
       },

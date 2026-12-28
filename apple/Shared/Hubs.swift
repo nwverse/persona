@@ -128,6 +128,21 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
         sshEndpoints.filter { $0.isUsable && (!$0.viaInAppTunnel || hasCarrier) }
     }
 
+    /// Apply one confirmed form edit. Positions are one-based in the editor. Never replace a stale selection,
+    /// duplicate a host and port or insert an unverified server. Reordering moves the whole verified record.
+    func editingSSH(_ original: SSHRoute?, replacement: SSHRoute?, position: Int) -> [SSHRoute]? {
+        var next = sshEndpoints
+        if let original {
+            guard let index = next.firstIndex(of: original) else { return nil }
+            next.remove(at: index)
+        }
+        guard let replacement else { return original == nil ? nil : next }
+        guard replacement.isUsable, (1...(next.count + 1)).contains(position),
+              !next.contains(where: { $0.server.lowercased() == replacement.server.lowercased() }) else { return nil }
+        next.insert(replacement, at: position - 1)
+        return next
+    }
+
     /// Its in-app tunnel, when the hub has one (docs/operations/network.md「Connecting to hub through an in-app tunnel」).
     var inAppTunnel: InAppTunnelRoute?
     /// Its local SOCKS5 proxy, when the user set one up (docs/operations/network.md "Connecting to hub through a local
