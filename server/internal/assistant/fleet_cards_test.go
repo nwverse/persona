@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -169,6 +170,71 @@ func TestScreenCardAfterHookExpires(t *testing.T) {
 					}
 				} else if len(cards) != 0 || len(reads) != 0 {
 					t.Fatalf("after hook expiry, cards %v and %d screen reads, want neither", cards, len(reads))
+				}
+			})
+		})
+	}
+}
+
+// A hook card dismissed as answered in the terminal, while the session stays blocked on a dialog: the terminal is read
+// again at once, with no session-list change to start it. The rest of the asking message does not end the card.
+func TestScreenCardAfterATerminalEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, status  string
+		round         string // of the call written after the card
+		nodeDismisses bool   // the node says it, instead of the transcript
+		wantHook      bool
+		wantScreen    bool
+	}{
+		{"a later message, dialog open", proto.StatusBlocked, "round-2", false, false, true},
+		{"a later message, working again", proto.StatusWorking, "round-2", false, false, false},
+		{"a parallel call of the same message", proto.StatusBlocked, "round-1", false, true, false},
+		{"dismissed by the node, dialog open", proto.StatusBlocked, "round-1", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ft, node := bubbleCardFleet(t)
+				node.setScreen(dialogScreen)
+				at := time.Now()
+				input := json.RawMessage(`{"command":"printf example"}`)
+				items := append(terminalPermissionItems(at, input)[:1], proto.Item{ID: "call#1", Seq: 11, TS: at.Add(time.Second),
+					Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "read-call", AssistantRound: tc.round})
+				items[0].AssistantRound = "round-1"
+				ft.d.mu.Lock()
+				call := ft.d.machines["mac"].call
+				ft.d.machines["mac"].call = func(method string, params json.RawMessage) (any, error) {
+					if method == "session.items" {
+						return map[string]any{"items": items}, nil
+					}
+					return call(method, params)
+				}
+				ft.d.mu.Unlock()
+				ix := proto.Interaction{ID: "ix_hook", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash",
+					ToolInput: input, CreatedAt: at, ExpiresAt: at.Add(time.Hour), Resumable: true}
+				p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
+				putPending(ft.s, p)
+				sess := proto.Session{SessionID: ix.SessionID, Agent: "claude", StartedByPersona: true}
+				blockSession(ft, sess)
+				sess.Status = tc.status
+				ft.d.setSessions(ix.MachineID, []proto.Session{sess})
+				elapse(2 * time.Second)
+
+				if tc.nodeDismisses {
+					ft.event("mac", "interaction.dismiss", map[string]any{"id": ix.ID, "created_at": ix.CreatedAt})
+				} else {
+					ft.s.checkPlanInteraction("mac", p)
+				}
+				elapse(2 * time.Second)
+
+				want := map[string]string{}
+				if tc.wantHook {
+					want[ix.ID] = proto.IxPermission
+				}
+				if tc.wantScreen {
+					want["scr_mac_s1_"+screen.ParseDialog(dialogScreen).Rev] = proto.IxScreen
+				}
+				if cards := pendingIDs(ft.s); !maps.Equal(cards, want) {
+					t.Fatalf("cards %v, want %v", cards, want)
 				}
 			})
 		})
@@ -1428,15 +1494,15 @@ func TestTerminalPermissionWithoutIDClearsBuiltInDenial(t *testing.T) {
 
 func TestPermissionContinuedPastCallClearsCard(t *testing.T) {
 	for _, later := range []proto.Item{
-		{ID: "text#0", Seq: 11, Role: "assistant", Kind: proto.KindText, Text: "Continuing without that removal."},
-		{ID: "thinking#0", Seq: 11, Role: "assistant", Kind: proto.KindThinking, Text: "Trying another read-only approach."},
-		{ID: "call#1", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "read-call"},
+		{ID: "text#0", Seq: 11, Role: "assistant", Kind: proto.KindText, Text: "Continuing without that removal.", AssistantRound: "round-2"},
+		{ID: "call#1", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read", ToolUseID: "read-call", AssistantRound: "round-2"},
 	} {
 		t.Run(later.Kind, func(t *testing.T) {
 			at := time.Now()
 			input := json.RawMessage(`{"command":"rm -f /tmp/persona-stale-permission-test/*"}`)
 			later.TS = at.Add(2 * time.Minute)
 			items := append(terminalPermissionItems(at, input)[:1], later)
+			items[0].AssistantRound = "round-1"
 			if !turnread.PlanCallFinished(proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash", ToolInput: input, CreatedAt: at}, items) {
 				t.Fatal("later session activity did not finish the obsolete permission call")
 			}

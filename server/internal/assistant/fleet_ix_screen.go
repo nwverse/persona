@@ -47,8 +47,8 @@ func (s *Service) taskScreenStale(ctx context.Context, machine string, row proto
 		s.sessionActivityReason(ctx, machine, row.SessionID, now.Round(0)) == ""
 }
 
-// syncScreenAfterHookExpiry checks the session the expired card covered. It can stay blocked without a new status
-// event. The screen read and the checks for a newer card or user handback are shared with the session-list path.
+// syncScreenAfterHookExpiry checks the session whose hook card expired, or was dismissed as answered in the terminal.
+// It can stay blocked without a new status event. The screen read and the checks for a newer card or user handback are shared with the session-list path.
 func (s *Service) syncScreenAfterHookExpiry(machine, session string) {
 	if sess, ok := s.nodeSession(machine, session); ok && screencard.Readable(sess) && !screencard.Ended(sess) && !s.agentArchives.snapshot.Archived(machine, sess) {
 		s.fleet.screenProbes.Schedule(machine, sess, s.createScreenInteraction)

@@ -177,6 +177,41 @@ func TestInteractionSnapshotResyncScreen(t *testing.T) {
 	}
 }
 
+// A card dismissed as answered in the terminal has the screen read again: its dialog, or the next one, can be open.
+func TestInteractionSnapshotResyncScreenAfterTerminalEnd(t *testing.T) {
+	at := time.Unix(1_700_000_004, 0).UTC()
+	cases := []struct {
+		name       string
+		kind       string
+		tool       string
+		hasLocal   bool
+		noHandBack bool
+		answeredBy string
+		want       bool
+	}{
+		{"permission", proto.IxPermission, "Edit", false, false, "", true},
+		{"plan", proto.IxPlan, "ExitPlanMode", false, false, "", true},
+		{"AskUserQuestion", proto.IxQuestion, "AskUserQuestion", false, false, "", true},
+		{"ordinary question tool", proto.IxQuestion, "ask_user", false, false, "", false},
+		{"permission with a local resolver", proto.IxPermission, "Edit", true, false, "", false},
+		{"permission without a hand-back", proto.IxPermission, "Edit", false, true, "", false},
+		{"permission answered on its card meanwhile", proto.IxPermission, "Edit", false, false, "owner", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := testInteraction("ix-terminal", at)
+			ix.Kind, ix.ToolName, ix.NoHandBack = tc.kind, tc.tool, tc.noHandBack
+			got := NewInteractionSnapshot(ix, finishWith(false, false, tc.hasLocal, tc.answeredBy, "", nil, "").EndedInTerminal(true)).Complete()
+			if got.ResyncScreen() != tc.want {
+				t.Fatalf("ResyncScreen = %v, want %v", got.ResyncScreen(), tc.want)
+			}
+			if got.Expired() || got.AnsweredBy() != tc.answeredBy {
+				t.Fatalf("a terminal end changed who answered: expired=%v by=%q", got.Expired(), got.AnsweredBy())
+			}
+		})
+	}
+}
+
 // A queued delivery code is corrected to codex_answer_gone only for the queued
 // phase; other legacy wire codes pass through unchanged.
 func TestInteractionSnapshotDeliveryCodeProjection(t *testing.T) {

@@ -94,6 +94,8 @@ type pending struct {
 	graceEnded bool
 	// expired: it ended because its time ran out, unanswered (await); finished() reads it.
 	expired bool
+	// inTerminal: it was dismissed as answered in the terminal; finished() reads the screen again. Guarded by fleet.mu.
+	inTerminal bool
 	// endedBy is who gave the answer claimed on it, for the history (interactions.ended_by, recordEndBy): a device,
 	// the assistant, a kept "Always"… "" while none is claimed, or when the way it came does not say.
 	endedBy string
@@ -351,7 +353,7 @@ func (f *fleetBook) completeSnapshot(p *pending) (proto.Interaction, fleetstate.
 		snap = fleetstate.NewInteractionSnapshot(ix, fleetstate.NewInteractionFinish(
 			p.expired, p.claimed, p.local != nil,
 			p.answeredBy, p.answeredReason, p.answeredWith, p.answerDelivery.Code(),
-		))
+		).EndedInTerminal(p.inTerminal))
 	})
 	return ix, snap
 }
@@ -2108,14 +2110,18 @@ func (s *Service) finished(p *pending) {
 	s.publishSessions(ix.MachineID)
 	s.cardStateChanged(ix)
 	if resyncScreen {
-		s.fleet.mu.Lock() // the owner had it: so has its terminal dialog's card (#38697)
-		if c, ok := s.askUp.escalated[ix.ID]; ok && time.Since(c.at) <= escalatedKeep {
-			if s.askUp.fingerprints == nil { // an escalation recorded in the app only (card_wake.go) made none yet
-				s.askUp.fingerprints = map[string]time.Time{}
+		// Only an expired card surely leaves its own dialog. After a terminal answer the screen can show a new one, which
+		// must ring and be routed like any other.
+		if completion.Expired() {
+			s.fleet.mu.Lock() // the owner had it: so has its terminal dialog's card (#38697)
+			if c, ok := s.askUp.escalated[ix.ID]; ok && time.Since(c.at) <= escalatedKeep {
+				if s.askUp.fingerprints == nil { // an escalation recorded in the app only (card_wake.go) made none yet
+					s.askUp.fingerprints = map[string]time.Time{}
+				}
+				s.askUp.fingerprints[hookOwnerKey(ix.MachineID, ix.SessionID)] = time.Now()
 			}
-			s.askUp.fingerprints[hookOwnerKey(ix.MachineID, ix.SessionID)] = time.Now()
+			s.fleet.mu.Unlock()
 		}
-		s.fleet.mu.Unlock()
 		s.syncScreenAfterHookExpiry(ix.MachineID, ix.SessionID)
 	}
 }
