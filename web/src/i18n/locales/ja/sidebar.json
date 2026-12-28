@@ -148,7 +148,6 @@
   "loading": "読み込み中…",
   "personal_failed": "個人エージェントを読み込めませんでした：{reason}",
   "agents_read_failed": "エージェントの一覧を読み込めませんでした。",
-  "agents_recovering": "再接続中です。再起動前の一覧を表示しています。",
   "todos_read_failed": "ToDoを読み込めませんでした。状態順に表示します。",
   "agents_offline": "Persona サーバーに接続できず、エージェント一覧を表示できません。",
   "snapshot_loading": "{time} 時点の一覧、更新中…",

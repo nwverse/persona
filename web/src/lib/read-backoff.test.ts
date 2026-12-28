@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, HubTimeoutError, setToken } from "./api";
-import { isBackoffFailure, isRestartGapError, jitteredDelay, ListBackoff } from "./read-backoff";
+import { ApiError, HubTimeoutError, isRestartGapError, setToken } from "./api";
+import { isBackoffFailure, jitteredDelay, ListBackoff } from "./read-backoff";
 import {
   refreshDirectionTree,
   resetDirectionTree,

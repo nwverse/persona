@@ -5,12 +5,13 @@
 import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { useTasksSlotSurface } from "../../core/tasks-slot-surface";
 import { formatDate, t } from "../../i18n";
-import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { credentialOwner, errorText, isRestartGapError, subscribeCredentialOwner } from "../../lib/api";
 import { currentCountsHub, todosNeedsYouCount } from "../../lib/counts-view";
 import { ago } from "../../lib/format";
 import { defaultManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { multiManager, useRoster } from "../../lib/managers";
-import { isRestartGapError, ListReadRetry } from "../../lib/read-backoff";
+import { ListReadRetry } from "../../lib/read-backoff";
+import { RestartReadRetry } from "../../lib/restart-read-retry";
 import { navigate } from "../../lib/router";
 import { composing } from "../../lib/send-history";
 import { useStore } from "../../lib/store";
@@ -268,9 +269,10 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
     // An active page slot also shows the owner list's Requests total.
     const followChanges = showBasic || includeOwnerRows;
     const retry = new ListReadRetry();
+    const gapRetry = new RestartReadRetry();
     let dirty = false;
     const flush = () => {
-      if (!dirty || readingList.current || loadingMoreRef.current || retry.waiting ||
+      if (!dirty || readingList.current || loadingMoreRef.current || retry.waiting || gapRetry.waiting ||
         document.visibilityState === "hidden" || ac.signal.aborted || credentialOwner() !== owner) return;
       void load();
     };
@@ -335,6 +337,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
           );
         }
         retry.reset();
+        gapRetry.reset();
         setGapRetrying(false);
         setScopedListError(null);
         setSettledScope(requestScope);
@@ -347,16 +350,17 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
         }
         const heldBeforeFailure = getCachedTaskList(listManager, filter, search, includeOwnerRows);
         const restartGap = isRestartGapError(err);
-        const scheduled = followChanges ? retry.failed(err, changed) : false;
         if (restartGap && heldBeforeFailure) {
           // Keep the original list and its rendering unchanged: never publish this temporary refusal as an error while
           // rows are held; a standalone status line above the list reports recovery or the capped failure.
+          const scheduled = gapRetry.failed(err, changed);
           setGapRetrying(scheduled);
           setGapFailed(!scheduled);
         } else {
           setScopedListError({ scope: requestScope, error: err });
           setGapRetrying(false);
           setGapFailed(false);
+          if (followChanges) retry.failed(err, changed);
         }
         // A failed read did not cover this hint. Revalidate once on return, even for a non-retryable response.
         if (coveringHint && document.visibilityState === "hidden") dirty = true;
@@ -381,6 +385,7 @@ export function TasksBasicPage({ selectedId, manager: routeManager, standalone, 
       refreshPending.current = undefined;
       readingList.current = false;
       retry.reset();
+      gapRetry.reset();
       ac.abort();
       loadMoreAbortRef.current?.abort();
       loadMoreAbortRef.current = null;

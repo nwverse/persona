@@ -96,9 +96,8 @@ export function createReadinessGate(now: () => number, probeFn: () => Promise<bo
 let gate: ((calm: Calm) => Promise<boolean>) | undefined;
 
 /**
- * Production gate loaded lazily by the version checker. The checker passes the reload action; once the probe
- * succeeds (or the bounded cap elapses) the gate re-checks calm itself before calling it, so a page that became busy
- * during the up-to-5 s probe is never reloaded underneath the user.
+ * Production gate loaded lazily by the version checker. The checker passes its reload action, which re-checks calm at
+ * callback time, so a page that became busy during the up-to-5 s probe is never reloaded underneath the user.
  */
 export function readinessGate(calm: Calm, reload: () => void): void {
   gate ??= createReadinessGate(() => Date.now());

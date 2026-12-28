@@ -11,6 +11,7 @@ import { noteSignInRecovered } from "./sign-in-preservation";
 import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
+import { setRecoveryFlag, todosRecoveryKey } from "./recovery-state";
 import { forgetScopedTaskMembership } from "./task-conversation-memberships";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
 import { clearAssistantSnapshot, filterOrdinaryPins, normalizeConversationPins, readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
@@ -29,8 +30,8 @@ import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
-import { isRestartGapError, ListBackoff } from "./read-backoff";
+import { api, ApiError, isRestartGapError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
@@ -195,8 +196,6 @@ export interface State {
   todoRead?: TodoReadMetadata & Pick<TodoBoardRead, "settings_revisions_by_manager" | "count_revision" | "count_revisions_by_manager">;
   todosSupported: boolean;
   todosLoaded: boolean;
-  /** The last to-do list is still shown while a restart-gap read fails; auto-retry is scheduled with backoff. */
-  todosRecovering: boolean;
   /** Highest to-do write sequence of the list held; 0 from an older hub. */
   todoWriteSeq: number;
   /** A complete list read is under way, so a missing row is not proof of deletion yet. */
@@ -242,7 +241,6 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoRead: undefined,
     todosSupported: supported,
     todosLoaded: loaded,
-    todosRecovering: false,
     todoWriteSeq: 0,
     todoRefreshing: false,
     todoFirstSeen: {},
@@ -2900,28 +2898,31 @@ const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 export const assistantReadRevision = () => assistantAsked.revision;
 const readBackoff = new ListBackoff();
-/** Timer/cap lives in a lazy module so the scheduler stays out of the first screen's code. */
+// The retry timer/cap and the visible flag live in prefetched lazy modules; the store only calls them.
 const todosRecovery = () => import("./todos-recovery");
-// Bumped synchronously on every reset so a timer whose lazy module has not loaded yet cannot fire after a success,
-// invalidation or logout. The lazy module keeps its own timer/cap; the epoch guards the callback.
-let todosRecoveryEpoch = 0;
 function resetTodosRecovery() {
-  todosRecoveryEpoch += 1;
-  void todosRecovery().then((m) => m.resetTodosRecovery());
+  void todosRecovery().then((m) => m.resetTodosRecovery()).catch(() => {});
 }
-function scheduleTodosRecovery(reason: unknown) {
-  const epoch = todosRecoveryEpoch;
-  void todosRecovery().then((m) => m.scheduleTodosRecovery({
-    retry: () => {
-      if (epoch !== todosRecoveryEpoch) return;
-      if (state.todos.length > 0) void refreshTodos({ coalesce: true });
-    },
-    onCap: () => {
-      if (epoch !== todosRecoveryEpoch) return;
-      set({ todosRecovering: false, todosError: errorText(reason) });
+function noteTodosGap(reason: unknown) {
+  void todosRecovery()
+    .then((m) => {
+      // Register the retry callback on first load too (the idle prefetch may not have run in tests or a fresh tab).
+      m.attachTodosRefresh(() => {
+        if (state.todos.length > 0) void refreshTodos({ coalesce: true });
+      });
+      m.noteTodosGap(reason, state.todos.length > 0, (gapError) => {
+        setRecoveryFlag(todosRecoveryKey, false);
+        set({ todosError: errorText(gapError) });
+        todoReadsChanged();
+      });
+    })
+    .catch(() => {
+      // The recovery chunk itself could not load (old assets removed mid-switch): rows stay, and the ordinary error
+      // plus the existing hello/push and manual-refresh paths keep the list updating.
+      setRecoveryFlag(todosRecoveryKey, false);
+      set({ todosError: errorText(reason) });
       todoReadsChanged();
-    },
-  }));
+    });
 }
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
@@ -3091,7 +3092,7 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   if (notModified) {
     if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
     resetTodosRecovery();
-    set({ todosLoaded: true, todosSupported: true, todosRecovering: false, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
+    set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
   // Only the answer that may update the rows can replace their validators.
@@ -3123,7 +3124,6 @@ function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boar
   publishTodoCache({
     todos: [...rows, ...older],
     olderClosedTodos: older,
-    todosRecovering: false,
     sharedBlockers: answer.shared_blockers ?? [],
     todoBoard: board,
     boardsByManager,
@@ -3372,10 +3372,10 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
     } else if (isRestartGapError(reason) && state.todos.length > 0) {
       // A restart gap keeps the last list on screen and retries with the same bounded backoff the push loop uses;
       // the error is not published, so the dock and panels never replace known work with "couldn't load".
-      set({ todosLoaded: true, todosRecovering: true, todosError: null });
-      scheduleTodosRecovery(reason);
+      set({ todosLoaded: true, todosError: null });
+      noteTodosGap(reason);
     } else {
-      set({ todosLoaded: true, todosRecovering: false, todosError: errorText(reason) });
+      set({ todosLoaded: true, todosError: errorText(reason) });
     }
     todoReadsChanged();
   } finally {

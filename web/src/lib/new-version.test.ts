@@ -156,6 +156,29 @@ describe("the checker", () => {
       expect(gate.mock.calls.length).toBe(callsBeforeClick);
     });
 
+    it("re-checks calm when the gate's async callback fires after the page became busy", async () => {
+      const heldCallbacks: Array<() => void> = [];
+      const gate = vi.fn((_calm: Calm, reload: () => void) => {
+        heldCallbacks.push(reload);
+      });
+      const t = setup({ served: shell("index-B.js"), gate });
+      await t.c.check(true);
+      expect(gate).toHaveBeenCalledTimes(1);
+      // The probe is still in flight when the user starts typing.
+      t.setCalm({ draft: true });
+      t.c.tick();
+      expect(t.log).toEqual(["fetch", "notify"]);
+      // The probe resolves ready while the page is busy: the callback must re-check calm and not reload.
+      heldCallbacks[0]();
+      expect(t.log).toEqual(["fetch", "notify"]);
+      // Idle again: the next tick consults the gate with a fresh callback, which then reloads.
+      t.setCalm({ draft: false });
+      t.c.tick();
+      expect(gate).toHaveBeenCalledTimes(3);
+      heldCallbacks[2]();
+      expect(t.log).toEqual(["fetch", "notify", "reload"]);
+    });
+
     it("reloads directly when no gate is supplied", async () => {
       const t = setup({ served: shell("index-B.js") });
       await t.c.check(true);

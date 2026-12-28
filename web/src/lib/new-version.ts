@@ -32,9 +32,6 @@ export const CHECK_GAP_MS = 20_000;
 export const WAIT_TICK_MS = 15_000;
 /** How long automatic reload waits for the worker to prepare the new shell. */
 export const PREPARE_MAX_MS = 20_000;
-/** How long automatic reload waits for the new slot's list contracts to answer before reloading anyway; the
- *  deadline itself lives in the lazily loaded readiness gate. The manual Reload button skips it. */
-export const READY_MAX_MS = 60_000;
 /** A copy of sw-shell.ts KEEP_SHELL_MESSAGE. A shared import would create a chunk the classic worker can't load. */
 export const KEEP_SHELL_MESSAGE = "persona.keep-shell";
 
@@ -193,14 +190,18 @@ export function newVersionChecker(deps: NewVersionDeps) {
   const tick = () => {
     if (!waiting || gone) return;
     const calm = deps.calm();
+    // The gate probes asynchronously (up to several seconds) and invokes this callback later. Re-check calm at that
+    // moment: the page may have started typing, recording or streaming after the probe began (#45541).
+    const gateReload = () => {
+      if (mayReload(deps.calm())) reloadNow();
+    };
     if (mayReload(calm)) {
       if (!prepared) return;
-      // The gate probes asynchronously and calls reload itself once ready, re-checking calm after the probe.
-      deps.gate ? deps.gate(calm, reloadNow) : reloadNow();
+      deps.gate ? deps.gate(calm, gateReload) : reloadNow();
       return;
     }
     // Busy ticks hand calm to the gate so its deadline restarts; no reload is allowed while busy.
-    deps.gate?.(calm, reloadNow);
+    deps.gate?.(calm, gateReload);
     if (!told) {
       told = true;
       deps.notify(reloadNow, calm.held);
@@ -278,9 +279,13 @@ export async function prepareShell(): Promise<void> {
   }
 }
 
-/** Lazy readiness gate: its probe closure and deadline state stay out of the first-screen bytes. */
+/** Lazy readiness gate: its probe closure and deadline state stay out of the first-screen bytes. The module is
+ *  prefetched after the first screen; if even that load fails (the old build's assets are gone mid-switch), do not
+ *  wait: reload through the calm-checked action exactly as before the gate existed. */
 function readinessGate(calm: Calm, reload: () => void): void {
-  void import("./restart-readiness").then((m) => m.readinessGate(calm, reload));
+  void import("./restart-readiness")
+    .then((m) => m.readinessGate(calm, reload))
+    .catch(() => reload());
 }
 
 function begin(notify: (reloadNow: () => void, held?: string) => void) {

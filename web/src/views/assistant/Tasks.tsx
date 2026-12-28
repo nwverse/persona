@@ -48,6 +48,7 @@ import { onSummaryTrayRequest, openedSummary, requestSummaryTray, summaryCard, s
 import { pinnedInk } from "../extensions/pinned-look";
 import type { AssistantView } from "../../lib/extension-wire";
 import { getState, taskSessionLookup, useStore, type State } from "../../lib/store";
+import { getRecoveryFlag, subscribeRecoveryFlag, todosRecoveryKey } from "../../lib/recovery-state";
 import type { AgentState, Interaction, Item, Machine, Session } from "../../lib/types";
 import { Button, Collapse, cx, Loading } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
@@ -729,8 +730,16 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     return { ...ran, ...withTrayFinished(ran.entries, hubTray) };
   }, [own, hubTray]);
   const listReady = useStore((s) => s.todosLoaded);
-  const todosRecovering = useStore((s) => s.todosRecovering);
-  const sessionsRecovering = useSyncExternalStore(runtimeSessions.subscribe, () => runtimeSessions.getSnapshot().recovering, () => false);
+  const todosRecovering = useSyncExternalStore(
+    (l) => subscribeRecoveryFlag(todosRecoveryKey, l),
+    () => getRecoveryFlag(todosRecoveryKey),
+    () => false,
+  );
+  const sessionsRecovering = useSyncExternalStore(
+    runtimeSessions.subscribe,
+    () => runtimeSessions.getSnapshot().recovering,
+    () => false,
+  );
   const recovering = todosRecovering || sessionsRecovering;
   const finishedOpen = !plain && tray === "finished" && trayAllowed("finished");
   const pendingFinished = useMemo(() => {
@@ -994,7 +1003,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
       {pipelinePanel}
       {recovering && (
         <p role="status" data-testid="assistant-tray-recovering" className="px-1 text-[11px] leading-tight text-ink-3">
-          {t("assistant-tasks.recovering")}
+          {t("app.reconnecting")}
         </p>
       )}
       {/* The entries are the dock's old "All" / task capsules (DOCK_CAPSULE), content-wide at the leading edge; the

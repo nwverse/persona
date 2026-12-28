@@ -1,7 +1,6 @@
 {
   "plan_permission_native": "エージェントに従う",
   "retry_permission_changed": "確認済みの権限で再試行できるか検証できなかったため、一時停止しました。起動設定を確認してから再試行してください。",
-  "recovering": "再接続中。再起動前のタスクを表示中。",
   "plan_permission_apply": "変更を適用",
   "plan_permission_edit_hint": "このタスクの権限を選ぶか、デバイスを変更してください。",
   "plan_permission_remaining_other": "確認が必要なタスクが {count} 件あります",

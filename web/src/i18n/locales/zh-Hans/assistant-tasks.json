@@ -1,7 +1,6 @@
 {
   "plan_permission_native": "由 Agent 管理",
   "retry_permission_changed": "暂时无法确认重试仍会使用原先确认的权限，任务已暂停。请核对启动设置后再试。",
-  "recovering": "正在恢复，保留重启前任务。",
   "plan_permission_apply": "应用修改",
   "plan_permission_edit_hint": "可以换一台设备，或为这项任务选择权限。",
   "plan_permission_remaining_other": "还有 {count} 项任务待处理",

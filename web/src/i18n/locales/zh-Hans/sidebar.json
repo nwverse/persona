@@ -148,7 +148,6 @@
   "loading": "加载中…",
   "personal_failed": "个人 Agent 加载失败：{reason}",
   "agents_read_failed": "无法读取 Agent 列表。",
-  "agents_recovering": "正在恢复连接，先显示重启前的列表。",
   "todos_read_failed": "无法加载待办，暂按状态显示 Agent。",
   "agents_offline": "无法连接 Persona 服务器，暂无法加载 Agent 列表。",
   "snapshot_loading": "{time} 的列表，正在更新…",
