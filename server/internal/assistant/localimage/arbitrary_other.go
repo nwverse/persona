@@ -8,3 +8,7 @@ import "os"
 func openArbitraryFile(p string) (*os.File, error) {
 	return os.Open(p)
 }
+
+func isSymlinkOpenError(error) bool {
+	return false
+}

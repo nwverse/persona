@@ -32,12 +32,17 @@ func SensitivePath(cleanAbs, home string, allowedPrefixes ...string) bool {
 		return true
 	}
 	folded := foldPath(p)
+	inAllowedPrefix := false
 	for _, root := range allowedPrefixes {
 		if root != "" && withinFolded(folded, foldPath(filepath.Clean(root))) {
-			return false
+			inAllowedPrefix = true
+			break
 		}
 	}
 	parts := splitFolded(folded)
+	if len(parts) == 0 {
+		return true
+	}
 	base := parts[len(parts)-1]
 	// Credential directories by name at any depth. The home may be a symlink alias
 	// (/home/<u> -> /data00/home/<u>), so a home-relative prefix alone is not reliable.
@@ -52,10 +57,21 @@ func SensitivePath(cleanAbs, home string, allowedPrefixes ...string) bool {
 			return true
 		}
 	}
-	// Credential directories under the home, matched relative to home like the node path guard.
+	// Credential directories and files under the home, matched against both home and its
+	// resolved physical path so symlinked home aliases cannot bypass home-relative checks.
 	if home != "" {
-		rel, ok := homeRelativeFolded(folded, foldPath(filepath.Clean(home)))
-		if ok {
+		homes := []string{filepath.Clean(home)}
+		if realHome, err := filepath.EvalSymlinks(home); err == nil && realHome != "" {
+			realClean := filepath.Clean(realHome)
+			if realClean != homes[0] {
+				homes = append(homes, realClean)
+			}
+		}
+		for _, h := range homes {
+			rel, ok := homeRelativeFolded(folded, foldPath(h))
+			if !ok {
+				continue
+			}
 			relParts := splitFolded(rel)
 			for _, dir := range sensitiveHomeDirs {
 				d := strings.Split(dir, "/")
@@ -71,16 +87,13 @@ func SensitivePath(cleanAbs, home string, allowedPrefixes ...string) bool {
 		}
 	}
 	// The hub/manager state directory itself holds credentials; every entry under it is denied
-	// unless an allowed prefix above already exempted it (the assistant scratch tree).
-	for i, part := range parts {
-		if compat.IsStateDir(part) {
-			rest := strings.Join(parts[i+1:], "/")
-			if rest == "" {
+	// unless an allowed prefix exempted the state-dir check (for example assistant scratch or
+	// artifact roots). Explicit credential directories and basenames are still checked.
+	if !inAllowedPrefix {
+		for _, part := range parts {
+			if compat.IsStateDir(part) {
 				return true
 			}
-			// The assistant scratch root is the one historical allowance; callers pass it as an
-			// allowed prefix, so reaching here means no exemption matched.
-			return true
 		}
 	}
 	if sensitiveBasename(base) {
@@ -184,12 +197,18 @@ func ReadArbitrary(abs string, home string, allowedPrefixes []string) (string, [
 	}
 	f, err := openArbitraryFile(clean)
 	if err != nil {
+		if isSymlinkOpenError(err) {
+			return "", nil, CodeInvalidPath, errors.New("symbolic links are not allowed for arbitrary image paths")
+		}
 		return "", nil, localReadCode(err), err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
 		return "", nil, localReadCode(err), err
+	}
+	if !os.SameFile(lst, fi) {
+		return "", nil, CodeInvalidPath, errors.New("image path changed while opening")
 	}
 	if !fi.Mode().IsRegular() {
 		return "", nil, CodeInvalidPath, errors.New("image path is not a regular file")
@@ -221,9 +240,15 @@ func ReadArbitrary(abs string, home string, allowedPrefixes []string) (string, [
 // The returned name is sanitized to a bare file name.
 func ReadArbitraryHub(cleanPath, scratchRoot, artifactRoot string) (string, []byte, string, error) {
 	home, _ := os.UserHomeDir()
-	allowed := []string{strings.TrimSpace(scratchRoot), strings.TrimSpace(artifactRoot)}
-	if real, err := filepath.EvalSymlinks(strings.TrimSpace(scratchRoot)); err == nil {
-		allowed = append(allowed, real)
+	allowed := make([]string, 0, 4)
+	for _, root := range []string{strings.TrimSpace(scratchRoot), strings.TrimSpace(artifactRoot)} {
+		if root == "" {
+			continue
+		}
+		allowed = append(allowed, root)
+		if real, err := filepath.EvalSymlinks(root); err == nil && real != "" && real != root {
+			allowed = append(allowed, real)
+		}
 	}
 	name, data, code, err := ReadArbitrary(cleanPath, home, allowed)
 	if err != nil {
