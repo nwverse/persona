@@ -720,9 +720,14 @@ test('P1 #1: multipart image-first target (m#0 -> m#1) canonicalizes cleanly and
   assert.equal(await tm.confirm(), true);
   assert.deepEqual(thinkWorld.state.sent, [{ id: '90b77456#0', stop: undefined, expectedHistory: 'h1', expectedBoundary: 'd8d5dc22' }]);
 
-  // Folded thinking-only item fetched via hub.item() is also accepted.
+  // Folded thinking-only item fetched via hub.item() WITH a real `kind: 'fold'` placeholder at the
+  // folded sequence in `items` is also accepted cleanly.
   const foldedWorld = makeWorld('d8d5dc22#0', {
-    items: [thinkingTranscript[0], thinkingTranscript[2]],
+    items: [
+      thinkingTranscript[0],
+      { id: 'fold-20', seq: 20, role: 'assistant', kind: 'fold', text: '1 step' },
+      thinkingTranscript[2],
+    ],
     preview: { targetItemId: '90b77456#0', midTurn: true, moved: false, turns: 1, boundary: 'd8d5dc22' },
   });
   let fetchedIds = [];
@@ -732,7 +737,7 @@ test('P1 #1: multipart image-first target (m#0 -> m#1) canonicalizes cleanly and
   };
   const fm = new RewindPointModel('d8d5dc22#0', foldedWorld.hub);
   await fm.runCheck();
-  assert.equal(fm.ready, true, 'folded thinking-only item fetched via hub.item must be accepted');
+  assert.equal(fm.ready, true, 'folded thinking-only item with fold placeholder at same seq must be accepted');
   assert.deepEqual(fetchedIds, ['90b77456#0'], 'must reuse prefetched item without duplicate hub.item call');
 
   // Non-thinking cross-line item with midTurn=true and moved=false MUST still be rejected.
@@ -890,6 +895,59 @@ test('P1 #2, P1 #3, P2 #1, P2 #3: RewindPointSheet.syncContent() dedupes in-flig
   await new Promise((r) => setImmediate(r));
   assert.equal(cm.pages, 2);
   assert.equal(pendingRefreshes.length, 0);
+
+  // 5) R3 P1 #2: 4 consecutive loadOlder() steps with concurrent same-history queue-bump refreshes
+  //    MUST let each in-flight loadOlder() commit first and preserve older rows (`old#0`) across trailing refreshes.
+  const conv = sampleConversation();
+  const pagedSlices = [
+    { before: undefined, page: { items: conv.slice(7), hasMore: true, history: 'h1' } },   // supA#0, ask#0, askA#0 (seq 31..41)
+    { before: 31, page: { items: conv.slice(5, 7), hasMore: true, history: 'h1' } },       // relay#0, sup#0 (seq 20..30)
+    { before: 20, page: { items: conv.slice(3, 5), hasMore: true, history: 'h1' } },       // news#0, newsA#0 (seq 10..11)
+    { before: 10, page: { items: conv.slice(2, 3), hasMore: true, history: 'h1' } },       // old#0 (seq 3)
+    { before: 3, page: { items: conv.slice(0, 2), hasMore: false, history: 'h1' } },       // trip#0, tripA#0 (seq 1..2)
+  ];
+  let queuedCount = 0;
+  const inflightPages = [];
+  const loadOlderHub = {
+    chat: () => ({ history: 'h1', running: false, queuedCount, items: conv.slice(7) }),
+    evaluate: (id, item) => makeWorld(id, { items: conv }).hub.evaluate(id, item),
+    page: (beforeSeq) => new Promise((resolve) => inflightPages.push({ beforeSeq, resolve })),
+    pageError: () => 'offline',
+    item: async () => undefined,
+    preview: async (id) => ({ preview: { targetItemId: id, turns: 1, boundary: 'b1' } }),
+    rewind: async () => ({ done: true, prompt: '' }),
+    compose: () => {},
+  };
+  const lm = new RewindPointModel('ask#0', loadOlderHub);
+  lm.choose(null);
+  void lm.refresh();
+  assert.equal(inflightPages.length, 1);
+  inflightPages.shift().resolve(pagedSlices[0].page);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(lm.rows.map((r) => r.id), ['ask#0']);
+
+  for (let step = 1; step <= 4; step++) {
+    void lm.loadOlder();
+    assert.equal(inflightPages.length, 1, `step ${step}: loadOlder should dispatch`);
+    assert.equal(inflightPages[0].beforeSeq, pagedSlices[step].before);
+    // Concurrent same-history queue bump triggers refresh() while loadOlder() is in flight!
+    queuedCount++;
+    lm.noteChatChanged();
+    void lm.refresh();
+    assert.equal(inflightPages.length, 1, `step ${step}: same-history refresh must coalesce instead of preempting loadOlder`);
+    // Resolve loadOlder() -> older rows commit, then exactly one trailing refresh dispatches.
+    inflightPages.shift().resolve(pagedSlices[step].page);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(inflightPages.length, 1, `step ${step}: trailing refresh must dispatch after loadOlder commits`);
+    assert.equal(inflightPages[0].beforeSeq, undefined);
+    // Resolve trailing newest-page refresh -> must merge with and preserve older rows!
+    inflightPages.shift().resolve(pagedSlices[0].page);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(inflightPages.length, 0);
+  }
+  assert.equal(lm.more, false);
+  assert.ok(lm.rows.some((r) => r.id === 'old#0'), 'old#0 must land and stay preserved across concurrent same-history refreshes');
+  assert.deepEqual(lm.rows.map((r) => r.id), ['ask#0', 'sup#0', 'relay#0', 'news#0', 'old#0', 'trip#0']);
 });
 
 test('P1 #4 & P1 #5: RewindStuckTurn.recover(), openRewindPointSheet() double-tap & guards, stale onDisappear, and history transition revocation', async () => {
@@ -1014,7 +1072,7 @@ test('P1 #4 & P1 #5: RewindStuckTurn.recover(), openRewindPointSheet() double-ta
   host.endPresentation(); // B's onDisappear finishes -> C must NOT open!
   assert.equal(host.open, false, 'cancelled pending replacement must not open after retiring sheet finishes');
   assert.equal(host.model, undefined);
-  // Running sheet dismissal protection:
+  // Running sheet dismissal protection & R3 P1 #4 interactive canDismiss() -> present(B) -> endPresentation():
   host.present('owner-b', 'news#0', makeWorld('news#0').hub);
   const sheetC = host.model;
   host.beginPresentation();
@@ -1023,9 +1081,29 @@ test('P1 #4 & P1 #5: RewindStuckTurn.recover(), openRewindPointSheet() double-ta
   host.endPresentation();
   assert.equal(host.open, true);
   sheetC.running = false;
+  // Interactive dismissal (onWillDismiss -> canDismiss() -> action.dismiss()):
   assert.equal(host.canDismiss(), true);
+  assert.equal(host.open, false, 'interactive canDismiss must mark sheet retiring immediately');
+  assert.equal(host.model, undefined);
+  // Replacement presented BEFORE interactive exit's onDisappear arrives:
+  host.present('owner-b', 'ask#0', makeWorld('ask#0').hub);
+  assert.equal(host.open, false, 'replacement after interactive canDismiss must wait for retiring onDisappear');
+  assert.equal(host.model, undefined);
+  assert.equal(host.isShowing('owner-b', 'ask#0'), true);
+  // Retiring sheet C's onDisappear finishes -> promotes replacement D and keeps it alive!
+  host.endPresentation();
+  assert.equal(host.open, true, 'retiring interactive sheet onDisappear must promote queued replacement');
+  const sheetD = host.model;
+  assert.equal(sheetD?.point, 'ask#0');
+  host.beginPresentation();
+  assert.equal(host.open, true);
+  assert.equal(host.model, sheetD);
+  // Closing D interactively with no replacement ends cleanly closed:
+  assert.equal(host.canDismiss(), true);
+  host.close(true); // extra close before onDisappear must NOT double-increment retiringCount
   host.endPresentation();
   assert.equal(host.open, false);
+  assert.equal(host.model, undefined);
 
   // 4) R2 P1 #3: Production Conversation.syncRewindPoint() + ConversationMessages.syncHistoryRevisionVisibility()
   //    advance revisionVisibilityRevision on branchLoading=true and viewingHistory=true, revoking in-flight rewind ACKs.

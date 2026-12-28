@@ -142,7 +142,7 @@ function isThinkingOnlyCanonicalization(
     if (it.seq < resItem.seq) continue;
     if (reqItem && it.seq >= reqItem.seq) continue;
     if (rewindTurnLine(it.id) === reqLine) continue;
-    if (it.kind !== 'thinking') return false;
+    if (it.kind !== 'thinking' && it.kind !== 'fold') return false;
   }
   return true;
 }
@@ -174,8 +174,8 @@ export class RewindPointModel {
   @Trace private retryStopKey: string = '';
   private checkingKey: string = '';
   private failedOlder: boolean = false;
-  private refreshInFlight: boolean = false;
-  private refreshHistoryAtStart: string = '';
+  private readInFlight: boolean = false;
+  private readHistoryAtStart: string = '';
   private pendingRefresh: boolean = false;
   private history: string = '';
   private heldMark: string = '';
@@ -213,8 +213,8 @@ export class RewindPointModel {
     this.loading = false;
     this.listError = '';
     this.failedOlder = false;
-    this.refreshInFlight = false;
-    this.refreshHistoryAtStart = '';
+    this.readInFlight = false;
+    this.readHistoryAtStart = '';
     this.pendingRefresh = false;
   }
 
@@ -534,8 +534,8 @@ export class RewindPointModel {
 
   async refresh(): Promise<void> {
     const liveHistory = this.hub.chat().history;
-    if (this.refreshInFlight) {
-      if (liveHistory.length === 0 || this.refreshHistoryAtStart.length === 0 || liveHistory === this.refreshHistoryAtStart) {
+    if (this.readInFlight) {
+      if (liveHistory.length === 0 || this.readHistoryAtStart.length === 0 || liveHistory === this.readHistoryAtStart) {
         this.pendingRefresh = true;
         return;
       }
@@ -566,14 +566,8 @@ export class RewindPointModel {
     this.loading = true;
     this.listError = '';
     this.failedOlder = false;
-    if (!older) {
-      this.refreshInFlight = true;
-      this.refreshHistoryAtStart = liveBefore;
-    } else {
-      this.refreshInFlight = false;
-      this.refreshHistoryAtStart = '';
-      this.pendingRefresh = false;
-    }
+    this.readInFlight = true;
+    this.readHistoryAtStart = liveBefore;
     let triggerPendingRefresh = false;
     try {
       const page = await this.hub.page(older ? this.beforeSeq : undefined);
@@ -583,7 +577,7 @@ export class RewindPointModel {
         this.loading = false;
         this.failedOlder = older;
         this.listError = this.hub.pageError() || 'session_revision_failed';
-        triggerPendingRefresh = !older && this.pendingRefresh;
+        triggerPendingRefresh = this.pendingRefresh;
         return;
       }
       // Discard any page whose transcript history disagrees with the live conversation.
@@ -592,7 +586,7 @@ export class RewindPointModel {
           this.resetPagination();
         } else {
           this.loading = false;
-          triggerPendingRefresh = !older && this.pendingRefresh;
+          triggerPendingRefresh = this.pendingRefresh;
         }
         return;
       }
@@ -647,11 +641,11 @@ export class RewindPointModel {
           : '';
         return { id: turn.id, turn, point, branch, blockedKey };
       });
-      triggerPendingRefresh = !older && this.pendingRefresh;
+      triggerPendingRefresh = this.pendingRefresh;
     } finally {
-      if (!older && mine === this.reads) {
-        this.refreshInFlight = false;
-        this.refreshHistoryAtStart = '';
+      if (mine === this.reads) {
+        this.readInFlight = false;
+        this.readHistoryAtStart = '';
         if (triggerPendingRefresh) {
           this.pendingRefresh = false;
           void this.refresh();
@@ -717,7 +711,18 @@ export class RewindPointSheetHost {
   canDismiss(captured?: RewindPointModel): boolean {
     const target = captured ?? this.model;
     if (!target || this.model !== target) return true;
-    return !target.running;
+    if (target.running) return false;
+    // Interactive dismissal (onWillDismiss -> action.dismiss()) starts ArkUI's async exit
+    // animation without calling close(); mark the sheet retiring now so any replacement
+    // present() before onDisappear queues pendingModel instead of racing the exit animation.
+    if (this.presented !== undefined && this.open) {
+      this.presented = undefined;
+      this.retiringCount++;
+    }
+    this.open = false;
+    this.model = undefined;
+    this.ownerKey = '';
+    return true;
   }
 
   endPresentation(captured?: RewindPointModel): void {
