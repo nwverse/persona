@@ -840,6 +840,7 @@ func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Rea
 	n.prepareAgentFiles()
 	rh := NewRuntimeHost(n.Version, config.DataDir, config.RuntimePath)
 	rh.autoCompanions = n.autoCompanions
+	rh.slotRelease = osproc.LocalSlotRelease(config.DataDir)
 	services, stopLocal := owner.startLocal(ctx, config, rh, nil, n.logf)
 	defer stopLocal()
 	// A hub that pings and then falls silent is gone (a half-open link, #30255): the connection ends so that this
@@ -1166,7 +1167,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	forgetOfflineScan()
 	n.flushSegmentInputs()
 	n.switches().receive(n)
-	n.clearKeptStopTaskInventories()
+	n.clearStoppedTasks()
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.panes()
 	n.mu.Lock()

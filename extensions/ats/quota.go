@@ -211,6 +211,11 @@ func ParseGatewayAccounts(ga GenericGatewayAccounts, now time.Time) QuotaStatus 
 			}
 		}
 	}
+	for _, rem := range tierRem {
+		if rem > 0 && rem < overallRem {
+			overallRem = rem
+		}
+	}
 
 	// Account-level cooldown only affects activeAccounts and RemainingPct when other schedulable accounts
 	// are still active; only set global CooldownUntil when all schedulable accounts are inactive/cooling.
