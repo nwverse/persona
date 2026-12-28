@@ -46,7 +46,7 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   const markedSeenRef = useRef(new Set<string>());
   const [preferPlainByKey, setPreferPlainByKey] = useState<Record<string, boolean>>({});
   // "Reply" open: its template & draft key captured on open so incoming thread updates never discard or reassign it (#4563).
-  const [replying, setReplying] = useState<{ scope: string; draftKey: string; initial: ComposeDraft } | null>(null);
+  const [replying, setReplying] = useState<{ owner: string; item: string; draftKey: string; initial: ComposeDraft } | null>(null);
   const accounts = useMailAccounts();
   const prefs = useTranslatePrefs();
   const [translation, setTranslation] = useState<{ key: string; value: MailTranslation } | null>(null);
@@ -76,7 +76,7 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
     setTranslateError(null);
     setPreferPlainByKey({});
     setShowOriginalByKey({});
-    setReplying(null);
+    setReplying((current) => (current?.owner === owner ? current : null));
   }, [owner]);
 
   useEffect(() => {
@@ -133,10 +133,9 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   }, [msg, wants, prefs.target, m.account_id, uid, mailbox, manager, owner, translationKey]);
 
   const replyItem = itemKey({ id: item.id, manager: item.manager || defaultManager() });
-  const replyScope = `${owner}\u0000${replyItem}`;
-  const dialog = replying?.scope === replyScope && (
+  const dialog = replying?.owner === owner && replying.item === replyItem && (
     <ComposeDialog
-      key={replying.draftKey}
+      key={`${owner}:${replying.draftKey}`}
       draftKey={replying.draftKey}
       initial={replying.initial}
       accounts={accounts}
@@ -253,10 +252,12 @@ export function FullMailBody({ item, onLatest }: { item: InboxItem; onLatest?: (
   };
 
   const openReply = (mode: "reply" | "reply-all", initial: ComposeDraft) => {
+    const activeOwner = credentialOwner();
+    if (activeOwner !== owner) return;
     const draftKey = selectedUid !== null
-      ? `${owner}\u0000${mode}:${replyItem}:${m.account_id}:${mailbox}:${uid}`
-      : `${owner}\u0000${mode}:${replyItem}`;
-    setReplying({ scope: replyScope, draftKey, initial });
+      ? `${mode}:${replyItem}:${m.account_id}:${mailbox}:${uid}`
+      : `${mode}:${replyItem}`;
+    setReplying({ owner: activeOwner, item: replyItem, draftKey, initial });
   };
 
   const copySubject = async () => {
