@@ -78,11 +78,12 @@ describe("addressed reads", () => {
     ]);
   });
 
-  it("confirms legacy only once the roster entry explicitly omits the contract", async () => {
+  it("confirms legacy once the roster knows the manager and its contract flag is omitted", async () => {
     answer.mockRejectedValueOnce(refused());
     const readError = await probeTodosTarget("work", signal);
+    // The real server omits the flag for older managers and the roster entry is present.
     expect(resolveTargetTasksCapability({
-      roster: { default: "work", managers: [{ id: "work", name: "work", online: true, tasks_contracts_v1: false }] },
+      roster: { default: "work", managers: [{ id: "work", name: "work", online: true }] },
       linkManager: "work",
       readError,
     }).status).toBe("confirmed_legacy");

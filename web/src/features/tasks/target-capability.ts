@@ -1,6 +1,6 @@
 import { ApiError } from "../../lib/api";
 import type { ManagerList } from "../../lib/managers";
-import { isTaskManagerOfflineError } from "./errors";
+import { isTaskManagerOfflineError, isTasksContractsUnavailableError } from "./errors";
 
 export type TargetTasksCapability =
   | { status: "supported"; manager: string; canWrite: boolean }
@@ -34,10 +34,10 @@ export function resolveTargetTasksCapability({ roster, linkManager, selectedMana
   if (entry?.tasks_contracts_v1 === true) {
     return { status: "supported", manager: entry.id, canWrite: entry.tasks_write_routes_v1 === true };
   }
-  // Only an explicit roster `false` definitively forecloses the contract. A missing entry (manager not registered
-  // yet) or an entry whose flag is omitted (pre-snapshot window, or the hub omits `false` on the wire) stays
-  // retryable even after a scoped 409; the roster must observe the manager before we show the read-only legacy page.
-  if (entry?.tasks_contracts_v1 === false && manager) {
+  // Protocol: older/opted-out managers omit the flag and the hub never serializes an explicit `false`; a scoped 409 is
+  // therefore legacy evidence only once the roster knows this manager. A missing entry means the manager registration
+  // snapshot has not arrived yet, so the same 409 stays retryable instead of foreclosing the transient window.
+  if (entry && (entry.tasks_contracts_v1 === false || isTasksContractsUnavailableError(readError))) {
     return { status: "confirmed_legacy", manager, canWrite: false };
   }
   // The hub can omit flags before a new connection's first snapshot.

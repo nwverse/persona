@@ -2860,9 +2860,9 @@ let discoveredRead: { answer: Promise<boolean>; invalidate?: boolean; invalidate
 let finishTaskDiscovery: ((current: boolean) => void) | undefined;
 function beginTaskDiscovery() {
   taskDiscovery = new Promise((resolve) => {
-    // An older hub without a working socket must still get its HTTP fallback.
-    // Allow one extra interval only for a live socket whose default manager's contract status is still pending:
-    // the roster entry has not arrived yet, or an online manager has not published its capability snapshot.
+    // Allow one extra interval only while the default manager's roster entry has not arrived yet (the hello's
+    // aggregate feature can precede the managers snapshot). Once the entry exists, an omitted contract flag is
+    // the authoritative "no contract" projection, so a legacy hub releases after the first interval.
     const release = () => finishTaskDiscovery?.(true);
     // The extension is granted at most once, so an unadvertising legacy hub still releases after the first interval
     // when its roster entry is already known, and after one bounded extra interval while registration is pending.
