@@ -161,8 +161,11 @@ export class TimelineHighlightsStore {
     const reqScopeKey = this.scopeKey;
     const reqEpoch = this.fetchEpoch;
     const path = timelineHighlightsIndexPath(machine, sid);
+    const admit = (): boolean => !this.disposed && this.scopeKey === reqScopeKey && this.fetchEpoch === reqEpoch &&
+      seq === this.fetchSeq && model.owns(generation, scope) && model.target() === target &&
+      model.connected && model.timelineHighlights === true;
 
-    model.repo().call(path, 'GET', {}, '', () => model.owns(generation, scope)).then((result: Record<string, Object>) => {
+    model.repo().call(path, 'GET', {}, '', admit).then((result: Record<string, Object>) => {
       if (this.disposed || !isMounted() || !isActive() || this.scopeKey !== reqScopeKey || this.fetchEpoch !== reqEpoch ||
         !model.owns(generation, scope) || model.target() !== target || model.timelineHighlights !== true || seq !== this.fetchSeq) {
         return;
@@ -206,6 +209,8 @@ export class TimelineHighlightsStore {
     const machine = model.selected.machine;
     const sid = model.selected.session || model.selected.id;
     if (!machine || !sid) return;
+    const currentScopeKey = JSON.stringify([model.scope(), model.connectionGeneration(), model.target()]);
+    if (this.scopeKey && this.scopeKey !== currentScopeKey) return;
 
     const indexAt = this.serverInputs.findIndex((pos: UserInputPosition) => pos.id === itemId);
     const positions: UserInputRef[] = [];
@@ -235,7 +240,7 @@ export class TimelineHighlightsStore {
     const sameScope = (): boolean => !this.disposed && this.scopeKey === reqScopeKey && this.fetchEpoch === reqEpoch &&
       model.owns(generation, scope) && model.target() === target;
 
-    model.repo().call(path, 'GET', {}, '', () => model.owns(generation, scope)).then((result: Record<string, Object>) => {
+    model.repo().call(path, 'GET', {}, '', () => sameScope() && model.connected && model.timelineHighlights === true).then((result: Record<string, Object>) => {
       if (!sameScope() || !isMounted() || !isActive() || model.timelineHighlights !== true) {
         return;
       }
@@ -254,7 +259,9 @@ export class TimelineHighlightsStore {
       this.previewRevision++;
     }).catch(() => {
       if (!sameScope()) return;
-      for (const pos of positions) this.previewFailed.add(pos.id);
+      if (model.connected) {
+        for (const pos of positions) this.previewFailed.add(pos.id);
+      }
     }).finally(() => {
       if (!sameScope()) return;
       for (const pos of positions) this.previewPending.delete(pos.id);
