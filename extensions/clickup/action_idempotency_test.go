@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"pgregory.net/rapid"
 )
 
 type countingHub struct {
@@ -220,4 +223,129 @@ func TestDoActionPreflightLeaderCancellationLetsWaiterSucceed(t *testing.T) {
 	if got := createHits.Load(); got != 1 {
 		t.Fatalf("create hits = %d, want 1", got)
 	}
+}
+
+func TestWriteStorePreflightStateMachineRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		dir := t.TempDir()
+		s, err := openWriteStore(dir)
+		if err != nil {
+			rt.Fatal(err)
+		}
+
+		type modelEntry struct {
+			key    string
+			status string
+			text   string
+		}
+		model := map[string]modelEntry{}
+		ids := []string{"req-0", "req-1", "req-2", "req-3"}
+		keys := []string{"key-a", "key-b"}
+
+		steps := rapid.IntRange(4, 24).Draw(rt, "steps")
+		for step := range steps {
+			id := ids[rapid.IntRange(0, len(ids)-1).Draw(rt, fmt.Sprintf("id_%d", step))]
+			key := keys[rapid.IntRange(0, len(keys)-1).Draw(rt, fmt.Sprintf("key_%d", step))]
+			mode := rapid.IntRange(0, 4).Draw(rt, fmt.Sprintf("mode_%d", step))
+
+			var preflightCalls, writeCalls int
+			var preflight func(context.Context) error
+			switch mode {
+			case 0: // preflight succeeds, write succeeds
+				preflight = func(context.Context) error {
+					preflightCalls++
+					return nil
+				}
+			case 1: // preflight fails (business/API error)
+				preflight = func(context.Context) error {
+					preflightCalls++
+					return errors.New("preflight rejected")
+				}
+			case 2: // preflight panics
+				preflight = func(context.Context) error {
+					preflightCalls++
+					panic("preflight panic")
+				}
+			case 3: // preflight succeeds, write fails
+				preflight = func(context.Context) error {
+					preflightCalls++
+					return nil
+				}
+			case 4: // nil preflight, write succeeds
+				preflight = nil
+			}
+
+			wantText := fmt.Sprintf("ok-%s-%s-%d", id, key, step)
+			fn := func() (string, error) {
+				writeCalls++
+				if mode == 3 {
+					return "", errors.New("remote write failed")
+				}
+				return wantText, nil
+			}
+
+			gotText, replayed, gotErr := s.commitWithPreflight(t.Context(), id, key, preflight, fn)
+
+			if existing, ok := model[id]; ok {
+				if preflightCalls != 0 || writeCalls != 0 {
+					rt.Fatalf("step %d: existing receipt (%s) triggered preflight=%d write=%d", step, existing.status, preflightCalls, writeCalls)
+				}
+				switch {
+				case existing.key != key:
+					if !errors.Is(gotErr, errReceiptMismatch) || replayed {
+						rt.Fatalf("step %d: mismatch got=(%q,%v,%v)", step, gotText, replayed, gotErr)
+					}
+				case existing.status == "done":
+					if gotErr != nil || !replayed || gotText != existing.text {
+						rt.Fatalf("step %d: done replay got=(%q,%v,%v), want (%q,true,nil)", step, gotText, replayed, gotErr, existing.text)
+					}
+				default:
+					if !errors.Is(gotErr, errUnknownOutcome) || replayed {
+						rt.Fatalf("step %d: pending replay got=(%q,%v,%v), want errUnknownOutcome", step, gotText, replayed, gotErr)
+					}
+				}
+			} else {
+				switch mode {
+				case 0, 4:
+					if gotErr != nil || replayed || gotText != wantText || writeCalls != 1 {
+						rt.Fatalf("step %d: fresh success got=(%q,%v,%v) writes=%d", step, gotText, replayed, gotErr, writeCalls)
+					}
+					if mode == 0 && preflightCalls != 1 {
+						rt.Fatalf("step %d: preflight calls = %d, want 1", step, preflightCalls)
+					}
+					model[id] = modelEntry{key: key, status: "done", text: wantText}
+				case 1:
+					if gotErr == nil || replayed || writeCalls != 0 || preflightCalls != 1 {
+						rt.Fatalf("step %d: preflight fail got=(%q,%v,%v) pre=%d write=%d", step, gotText, replayed, gotErr, preflightCalls, writeCalls)
+					}
+				case 2:
+					if !errors.Is(gotErr, errInflightAborted) || replayed || writeCalls != 0 || preflightCalls != 1 {
+						rt.Fatalf("step %d: preflight panic got=(%q,%v,%v) pre=%d write=%d", step, gotText, replayed, gotErr, preflightCalls, writeCalls)
+					}
+				case 3:
+					if gotErr == nil || replayed || writeCalls != 1 || preflightCalls != 1 {
+						rt.Fatalf("step %d: write fail got=(%q,%v,%v) pre=%d write=%d", step, gotText, replayed, gotErr, preflightCalls, writeCalls)
+					}
+					model[id] = modelEntry{key: key, status: "pending"}
+				}
+			}
+
+			if len(s.inflight) != 0 {
+				rt.Fatalf("step %d: leaked inflight entries: %d", step, len(s.inflight))
+			}
+			reloaded, err := openWriteStore(dir)
+			if err != nil {
+				rt.Fatalf("step %d: reopen store: %v", step, err)
+			}
+			if len(reloaded.entries) != len(model) {
+				rt.Fatalf("step %d: disk entries = %d, want %d", step, len(reloaded.entries), len(model))
+			}
+			for mid, want := range model {
+				got := reloaded.entries[mid]
+				if got.Key != want.key || got.Status != want.status || got.Text != want.text {
+					rt.Fatalf("step %d id %s: disk=%+v want=%+v", step, mid, got, want)
+				}
+			}
+		}
+	})
 }
