@@ -14,10 +14,10 @@ func TestDeriveManagerFeaturesDependencies(t *testing.T) {
 		{Feature: "photos", Capabilities: []string{"meeting_photos", "meeting_conversation"}, RequiresFeatures: []string{"conversation"}},
 	}
 	for _, tc := range []struct {
-		name       string
-		connected  bool
-		caps       []string
-		want       []string
+		name      string
+		connected bool
+		caps      []string
+		want      []string
 	}{
 		{"offline", false, []string{"meeting_attendance", "meeting_conversation", "meeting_photos"}, nil},
 		{"nothing", true, nil, nil},
