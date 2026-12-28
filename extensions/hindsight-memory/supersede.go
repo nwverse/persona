@@ -17,7 +17,7 @@ func (e *engine) supersedeSummary(ctx context.Context, p ext.MemoryRetainParams)
 	if !ok || !validCoordinate(id) || !src.valid() || !validCoordinate(p.OperationID) ||
 		!private && !shared || p.Space != "main" || p.SpaceID != p.Space || p.DatasetID != e.cfg.DatasetID ||
 		p.Content != "" || p.Context != "" || len(p.Categories) != 0 ||
-		(kind == "topic" && p.Topic != id) || (kind != "topic" && p.Topic != "") ||
+		(p.Topic != "" && (kind != "topic" || p.Topic != id)) ||
 		!supportedSummaryKind(kind) ||
 		(kind == "project" && p.Project != id) || (kind != "project" && p.Project != "") ||
 		(kind == "person") != (src.Segment == "") {

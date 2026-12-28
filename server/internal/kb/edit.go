@@ -287,6 +287,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			entityHasStyle = entity.CommunicationStyle != ""
 		}
 		t.Persisted = true
+		if changed && exists && len(t.SensitiveCategories) > 0 && !bytes.Equal(current["sensitive_categories"], incoming["sensitive_categories"]) {
+			err = s.withdrawSummaryLocked(kind, id, "classified")
+		}
 	}
 	return changed && err == nil, err
 }
@@ -454,6 +457,10 @@ func protectedEntity(v any, t *Tagging, current map[string]json.RawMessage, manu
 }
 
 func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string) error {
+	return s.saveSummary(kind, id, text, manual, !manual, writer...)
+}
+
+func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer ...string) error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
@@ -541,12 +548,19 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 			metaChanged = err == nil
 		}
 	}
+	var eventErr error
+	if err == nil && changed && retain {
+		eventErr = s.publishSummaryLocked(kind, id, next)
+	}
 	unlock()
 	if err == nil && changed {
 		s.notify(kind, id, "summary")
 	}
 	if metaChanged {
 		s.notify(kind, id, "metadata")
+	}
+	if eventErr != nil {
+		return fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, id, eventErr)
 	}
 	return err
 }

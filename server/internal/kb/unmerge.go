@@ -62,6 +62,7 @@ type UserUpdate struct {
 	Create               *bool    `json:"create,omitempty"`
 	StableIdentity       []Handle `json:"stable_identity,omitempty"`
 	OpID                 string   `json:"op_id,omitempty"`
+	retainSummary        bool
 	projectTarget        *replayProjectTarget
 	replayReceipt        *opReplayEntry
 	replayTree           treeEdit
@@ -79,7 +80,7 @@ func (e *Engine) ApplyUserWithRetain(kind, id string, u UserUpdate) (string, err
 	return e.applyUser(kind, id, u, !u.NotOwner)
 }
 
-func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, error) {
+func (e *Engine) applyUser(kind, id string, u UserUpdate, ownerRetain bool) (string, error) {
 	if len(u.RetireMemory) > 0 {
 		// RetireMemory is a memory.jsonl tombstone operation handled by the kb_update tool before ApplyUser. The HTTP
 		// entity update must not silently drop it; the owner DELETE route follows in a later PR (#33599).
@@ -104,6 +105,9 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 	if u.AckTimelineThrough != nil || u.AckTimelineHash != "" {
 		return e.ackStandaloneLocked(kind, id, u)
 	}
+	// A local-only owner edit may retire a prior private revision, but must never publish its text.
+	retain := ownerRetain && !u.LocalOnly
+	u.retainSummary = retain
 	var saved string
 	var err error
 	if u.OpID != "" {
@@ -114,7 +118,7 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 		}
 		saved, err = e.applyUserLocked(kind, id, u)
 	}
-	if err == nil && retain && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
+	if err == nil && retain && (kind == KindChat || kind == KindProject) && u.Summary != "" && !u.Unmerge && u.MergeInto == "" {
 		if err := e.Store.publishSummary(kind, saved, u.Summary); err != nil {
 			return saved, fmt.Errorf("saved %s/%s but its durable memory event failed: %w", kind, saved, err)
 		}
@@ -124,7 +128,7 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, retain bool) (string, 
 			return saved, fmt.Errorf("saved project log but its durable memory event failed: %w", err)
 		}
 	}
-	if err == nil && retain && (u.Note != "" || (kind == KindTopic && u.Name != "")) {
+	if err == nil && ownerRetain && (u.Note != "" || (kind == KindTopic && u.Name != "")) {
 		switch kind {
 		case KindTopic, KindDoc, KindMeeting, KindEvent:
 			if err := e.Store.publishPrivateEdit(kind, saved, u); err != nil {
