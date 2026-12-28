@@ -636,12 +636,3 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 		return (&assistantProc{inputJournal: n.tuiInputPath(id), stdin: w}).writeInput(in)
 	})
 }
-
-func TestTUICompactTimeoutResult(t *testing.T) {
-	if got := compactFailure("en", false, true, "compaction timed out"); got != "Compaction timed out." {
-		t.Fatalf("unexpected timeout result %q", got)
-	}
-	if !compactSpinner.MatchString("✻ Compacting conversation…") || compactSpinner.MatchString("✻ Reading…") {
-		t.Fatal("only a visible compact spinner can be interrupted")
-	}
-}

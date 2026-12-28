@@ -10,9 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
-	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // run starts the interactive Claude Code and serves the node until stdin ends, the node stops it, or Claude Code
@@ -96,11 +94,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	submitted := make(chan struct{})
 	go func() {
 		defer close(submitted)
-		b.submitter().OnCompactTimeout(func(ctx context.Context) {
-			if !b.resumeAfterCompact(ctx) {
-				cancel() // leave untyped owner inputs in the journal for a fresh pane
-			}
-		}).Loop(ctx, b.replayInputs, inputs)
+		b.submitter().WithCompactRecovery(b.tm, tuiPane, b.screens, cancel).Loop(ctx, b.replayInputs, inputs)
 	}()
 	for _, l := range pending {
 		inputs <- l
@@ -179,37 +173,6 @@ func (b *tuiBridge) control(ctx context.Context, l []byte, started bool) bool {
 	return true
 }
 
-var compactSpinner = lazyre.New(`(?mi)^\s*[·✢✳✶✻✽*]\s+compacting[^\n]*…`)
-
-// resumeAfterCompact interrupts only a visible compaction spinner. Never
-// type into a pane still running the command or holding another draft.
-func (b *tuiBridge) resumeAfterCompact(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	interrupted := false
-	for {
-		plain, ansi, err := b.screens(ctx)
-		if err != nil {
-			return false
-		}
-		if !screen.ClaudeSpinnerRunning.MatchString(plain) {
-			code, in := screenCheck(ansi)
-			return code == "" && in.Box
-		}
-		if !interrupted {
-			if !compactSpinner.MatchString(plain) || b.tm.Keys(ctx, tuiPane, "escape") != nil {
-				return false
-			}
-			interrupted = true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-}
-
 // submitter types what the node writes into Claude Code, replays first (tuisubmit.Submitter).
 func (b *tuiBridge) submitter() *tuisubmit.Submitter {
 	transcript := func() string {
@@ -260,15 +223,7 @@ func (b *tuiBridge) submit(ctx context.Context, text string) error {
 	strict := b.spec.SubmitConfirm == nil || *b.spec.SubmitConfirm
 	return tuisubmit.Submit(ctx, b.tm, tuiPane, text,
 		tuisubmit.WithStrict(strict),
-		tuisubmit.WithRead(b.screens),
-		tuisubmit.WithRefusal(func(ctx context.Context) (string, error) {
-			_, ansi, err := b.screens(ctx)
-			if err != nil {
-				return "", err
-			}
-			code, _ := screenCheck(ansi)
-			return code, nil
-		}),
+		tuisubmit.WithClaudeScreen(b.screens),
 		tuisubmit.WithAnchor(b.transcriptAnchor),
 		tuisubmit.WithOwn(func(box string) bool { return pendingPrompt(box, text) }),
 		tuisubmit.WithWarn(func(format string, args ...any) { fmt.Fprintf(b.stderr, format+"\n", args...) }),

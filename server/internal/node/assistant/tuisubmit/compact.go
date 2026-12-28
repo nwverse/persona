@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // CompactWait bounds a local command, including submission and upstream retries.
@@ -25,9 +28,14 @@ func (t *Translator) finishCompact(boundary bool) {
 	}
 }
 
-// OnCompactTimeout lets the bridge interrupt a stuck command before typing again.
-func (s *Submitter) OnCompactTimeout(expire func(context.Context)) *Submitter {
-	s.expire = expire
+// WithCompactRecovery retires an unsafe pane so the journal can replay
+// untyped owner inputs on a fresh process.
+func (s *Submitter) WithCompactRecovery(pane Pane, target string, read screenReader, retire context.CancelFunc) *Submitter {
+	s.expire = func(ctx context.Context) {
+		if !resumeAfterCompact(ctx, pane, target, read) {
+			retire()
+		}
+	}
 	return s
 }
 
@@ -81,4 +89,35 @@ func (s *Submitter) compactFailed(ctx context.Context, err error) error {
 	}
 	s.undelivered(err, 1)
 	return nil
+}
+
+var compactSpinner = lazyre.New(`(?mi)^\s*[·✢✳✶✻✽*]\s+compacting[^\n]*…`)
+
+// resumeAfterCompact interrupts only a visible compaction spinner. Never
+// type into a pane still running the command or holding another draft.
+func resumeAfterCompact(ctx context.Context, pane Pane, target string, read screenReader) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	interrupted := false
+	for {
+		plain, ansi, err := read(ctx)
+		if err != nil {
+			return false
+		}
+		if !screen.ClaudeSpinnerRunning.MatchString(plain) {
+			code, in := screen.CheckClaude(ansi)
+			return code == "" && in.Box
+		}
+		if !interrupted {
+			if !compactSpinner.MatchString(plain) || pane.Keys(ctx, target, "escape") != nil {
+				return false
+			}
+			interrupted = true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }

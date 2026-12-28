@@ -28,7 +28,7 @@ const CompactTimeout = 10 * time.Minute
 // Give the interactive writer time to report its timeout and release inputs
 // before the node steps in for a bridge that stopped responding.
 func compactDeadline(p Proc, fallback time.Duration) time.Duration {
-	if p.W122InteractiveCompact() {
+	if _, interactive := p.W122Compacting(); interactive {
 		return tuisubmit.CompactWait + time.Minute
 	}
 	return fallback
@@ -57,7 +57,7 @@ func ReapableWith(p Proc, now time.Time, subagentActive bool, idleTimeout, taskM
 	if !p.W122Attributable() {
 		return true // exited but still in the table (its exit found another owner): nothing there to keep, busy or not
 	}
-	if p.W122Compacting() {
+	if running, _ := p.W122Compacting(); running {
 		return now.Sub(p.W122LastActive()) > compactDeadline(p, CompactTimeout)
 	}
 	if p.W122Busy() || p.W122Manual() || p.W122ControlsLen() > 0 || writtenActive(p, now, inputKeep) {
@@ -91,7 +91,8 @@ func writtenActive(p Proc, now time.Time, inputKeep time.Duration) bool {
 // replaces the window default.
 func IdleCompactable(p Proc, defaultThreshold int) bool {
 	threshold := compactbeforeinput.IdleThreshold(p.W122CompactIdleAt(), p.W122ReleaseCompactAt(), defaultThreshold)
-	return compactbeforeinput.IdleCompactEligible(p.W122Agent(), p.W122Round(), p.W122Compacting(), p.W122Compacted(), p.W122ContextTokens(), threshold)
+	running, _ := p.W122Compacting()
+	return compactbeforeinput.IdleCompactEligible(p.W122Agent(), p.W122Round(), running, p.W122Compacted(), p.W122ContextTokens(), threshold)
 }
 
 // IdleReleaseCompactionSuppressed applies the main/lead-only policy switch to

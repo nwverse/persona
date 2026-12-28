@@ -33,6 +33,21 @@ func WithStrict(strict bool) Option {
 // WithRead supplies the pane screen reader.
 func WithRead(read screenReader) Option { return func(o *options) { o.read = read } }
 
+// WithClaudeScreen uses the same screen for both readiness and confirmation.
+func WithClaudeScreen(read screenReader) Option {
+	return func(o *options) {
+		o.read = read
+		o.refusal = func(ctx context.Context) (string, error) {
+			_, ansi, err := read(ctx)
+			if err != nil {
+				return "", err
+			}
+			code, _ := screen.CheckClaude(ansi)
+			return code, nil
+		}
+	}
+}
+
 // WithRefusal supplies screen.CheckClaude's code for the pre-paste wait.
 func WithRefusal(refusal refusalFn) Option { return func(o *options) { o.refusal = refusal } }
 

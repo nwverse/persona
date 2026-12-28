@@ -76,7 +76,6 @@ type idleReleaseProc struct {
 
 func (p *idleReleaseProc) W122Agent() string               { return p.agent }
 func (p *idleReleaseProc) W122Attributable() bool          { return true }
-func (p *idleReleaseProc) W122Compacting() bool            { return p.compacting }
 func (p *idleReleaseProc) W122Busy() bool                  { return false }
 func (p *idleReleaseProc) W122Manual() bool                { return false }
 func (p *idleReleaseProc) W122ControlsLen() int            { return 0 }
@@ -149,7 +148,7 @@ func TestIdleReleaseTimeAndThreshold(t *testing.T) {
 
 type interactiveCompactProc struct{ *idleReleaseProc }
 
-func (*interactiveCompactProc) W122InteractiveCompact() bool { return true }
+func (p *interactiveCompactProc) W122Compacting() (bool, bool) { return p.compacting, true }
 
 func TestInteractiveCompactionReapWindow(t *testing.T) {
 	now := time.Now()
@@ -163,4 +162,4 @@ func TestInteractiveCompactionReapWindow(t *testing.T) {
 	}
 }
 
-func (p *idleReleaseProc) W122InteractiveCompact() bool { return false }
+func (p *idleReleaseProc) W122Compacting() (bool, bool) { return p.compacting, false }

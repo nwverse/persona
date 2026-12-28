@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -92,4 +93,70 @@ func TestSubmitOrdinaryPromptStillRequiresTranscriptRow(t *testing.T) {
 	if pane.enters != 1 {
 		t.Fatalf("ordinary mismatch must not re-Enter, got %d", pane.enters)
 	}
+}
+
+func TestTUICompactTimeoutRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, first string
+		keys        int
+		retire      bool
+	}{
+		{"stuck", "✻ Compacting conversation…", 1, false},
+		{"other_work", "✻ Reading…", 0, true},
+		{"draft", typedCompactScreen, 0, true},
+		{"unreadable", "", 0, true},
+		{"idle", emptyBoxScreen, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pane := &submitPane{}
+			retired := false
+			s := new(Submitter).WithCompactRecovery(pane, "pane", func(context.Context) (string, string, error) {
+				if pane.enters != 0 {
+					return emptyBoxScreen, emptyBoxScreen, nil
+				}
+				return tc.first, tc.first, nil
+			}, func() { retired = true })
+			s.expire(t.Context())
+			if retired != tc.retire || pane.enters != tc.keys {
+				t.Fatalf("retired=%v keys=%d", retired, pane.enters)
+			}
+		})
+	}
+}
+
+func TestCompactOtherDraftWaitsForBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := NewTranslator()
+		pane := &submitPane{}
+		read := func(context.Context) (string, string, error) {
+			box := emptyBoxScreen
+			if pane.pastes > 0 {
+				box = typedCompactScreen
+			}
+			if pane.enters > 0 {
+				box = "────────────\n❯ another draft\n────────────\n"
+			}
+			return box, box, nil
+		}
+		s := NewSubmitter(nil, "", InputPane{}).Following(tr).Typing("", func(ctx context.Context, text string) error {
+			return Submit(ctx, pane, "pane", text, WithClaudeScreen(read),
+				WithOwn(func(box string) bool { return strings.Contains(box, "/compact") }),
+				WithAnchor(func() (string, int64) { return "absent.jsonl", 0 }))
+		}, nil)
+		done := make(chan error, 1)
+		go func() {
+			done <- s.Submit(t.Context(), []byte(`{"type":"user","message":{"content":"/compact focus on auth tests"}}`), 1, false)
+		}()
+		time.Sleep(13 * time.Minute)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("settled before command evidence: %v", err)
+		default:
+		}
+		tr.Row([]byte(`{"type":"system","subtype":"compact_boundary"}`))
+		if err := <-done; err != nil || pane.pastes != 1 || pane.enters != 1 {
+			t.Fatalf("submit=%v, pastes=%d enters=%d", err, pane.pastes, pane.enters)
+		}
+	})
 }
