@@ -90,21 +90,8 @@ export function PipelineTechnicalDetails({ summary, className }: { summary?: Rol
   );
 }
 
-/** Buttons for the server's suggested_actions only. skip_review asks for a second confirmation before calling. */
-export function PipelineRecoveryActions({
-  todoId, manager, summary, revision, className, compact = false, onChanged,
-}: {
-  todoId: string;
-  manager?: string;
-  summary?: RolePipelineSummary;
-  revision?: number;
-  className?: string;
-  compact?: boolean;
-  onChanged?: () => void | Promise<void>;
-}) {
+function useRecoveryScopeFence(scopeKey: string, expectedRevision: number | undefined) {
   const [busy, setBusy] = useState<RolePipelineRecoveryKind | null>(null);
-  const scopeKey = `${todoId}\0${manager ?? ""}`;
-  const expectedRevision = revision ?? summary?.revision;
   const mountedRef = useRef(true);
   const busyRef = useRef(false);
   const scopeEpochRef = useRef(0);
@@ -123,6 +110,27 @@ export function PipelineRecoveryActions({
       busyRef.current = false;
     };
   }, [scopeKey]);
+  return { busy, setBusy, mountedRef, busyRef, scopeEpochRef, expectedRevisionRef };
+}
+
+/** Buttons for the server's suggested_actions only. skip_review asks for a second confirmation before calling. */
+export function PipelineRecoveryActions({
+  todoId, manager, summary, revision, className, compact = false, onChanged,
+}: {
+  todoId: string;
+  manager?: string;
+  summary?: RolePipelineSummary;
+  revision?: number;
+  className?: string;
+  compact?: boolean;
+  onChanged?: () => void | Promise<void>;
+}) {
+  const scopeKey = `${todoId}\0${manager ?? ""}`;
+  const expectedRevision = revision ?? summary?.revision;
+  const { busy, setBusy, mountedRef, busyRef, scopeEpochRef, expectedRevisionRef } = useRecoveryScopeFence(
+    scopeKey,
+    expectedRevision,
+  );
   const actions = (summary?.suggested_actions ?? []).filter((action): action is RolePipelineRecoveryKind =>
     (ROLE_PIPELINE_RECOVERY_KINDS as readonly string[]).includes(action));
   const recover = useCallback(async (action: RolePipelineRecoveryKind) => {
