@@ -296,7 +296,7 @@ func (e *Engine) SharedMemoryPath(rawPath, baseCwd string, sessionCwds ...string
 			}
 		}
 		for _, probe := range []string{uncleaned, clean} {
-			if real, err := e.resolve(probe); err == nil && real != "" && !slices.Contains(candidates, real) {
+			if real, _ := e.resolve(probe); real != "" && !slices.Contains(candidates, real) {
 				candidates = append(candidates, real)
 			}
 		}
@@ -329,12 +329,17 @@ func (e *Engine) RuntimePermissionMemoryDenied(toolName string, toolInput json.R
 		return false
 	}
 	var paths, cwds, patterns []string
-	if CollectToolPaths(v, 0, &paths, &cwds, &patterns, false, IsTextEditTool(toolName)) {
+	if CollectToolPaths(v, 0, &paths, &cwds, &patterns, IsContentSearchTool(toolName), IsTextEditTool(toolName)) {
 		return false
 	}
 	bases := []string{}
+	addBase := func(dst *[]string, cand string) {
+		if cand != "" && !slices.Contains(*dst, cand) {
+			*dst = append(*dst, cand)
+		}
+	}
 	if baseCwd != "" {
-		bases = append(bases, baseCwd)
+		addBase(&bases, baseCwd)
 	}
 	for _, c := range cwds {
 		if e.SharedMemoryPath(c, baseCwd, sessionCwd) {
@@ -342,19 +347,38 @@ func (e *Engine) RuntimePermissionMemoryDenied(toolName string, toolInput json.R
 		}
 		if resolved, bad := e.ResolveBaseDir(c, baseCwd); !bad {
 			for _, r := range resolved {
-				if r != "" && !slices.Contains(bases, r) {
-					bases = append(bases, r)
-				}
+				addBase(&bases, r)
 			}
 		}
 	}
 	if len(bases) == 0 {
 		bases = []string{""}
 	}
+	patternBases := cloneStrings(bases)
 	for _, p := range paths {
 		for _, b := range bases {
 			if e.SharedMemoryPath(p, b, sessionCwd) {
 				return true
+			}
+			if resolved, bad := e.ResolveBaseDir(p, b); !bad {
+				for _, r := range resolved {
+					addBase(&patternBases, r)
+				}
+			}
+		}
+	}
+	if len(paths) == 0 && len(cwds) == 0 && baseCwd != "" && IsFileOrSearchTool(toolName) {
+		if e.SharedMemoryPath(baseCwd, baseCwd, sessionCwd) {
+			return true
+		}
+	}
+	for _, pat := range patterns {
+		prefix, _ := PatternCheck(pat)
+		if prefix != "" {
+			for _, b := range patternBases {
+				if e.SharedMemoryPath(prefix, b, sessionCwd) {
+					return true
+				}
 			}
 		}
 	}
