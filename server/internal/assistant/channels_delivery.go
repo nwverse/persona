@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -403,6 +404,7 @@ type channelFirstTurn struct {
 	Images      []proto.Image         `json:"images,omitempty"`
 	Main        bool                  `json:"main,omitempty"`
 	Public      bool                  `json:"public,omitempty"`
+	Owner       bool                  `json:"owner,omitempty"`
 	Purpose     string                `json:"purpose,omitempty"`
 	DefaultTags []string              `json:"default_tags,omitempty"`
 	Pick        *models.TierCandidate `json:"pick,omitempty"`
@@ -501,6 +503,9 @@ func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBinding
 		}
 		if sess.SessionID == "" {
 			return nil, errChannelExecutionUnconfirmed
+		}
+		if start.Owner {
+			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, "", start.Text)
 		}
 		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text)
 	} else {

@@ -40,6 +40,27 @@ func NewArchive(request Request, ratesLow, searchQuotaLow func() bool, pages int
 	return &Archive{request: request, ratesLow: ratesLow, searchQuotaLow: searchQuotaLow, listPages: pages, forget: forget}
 }
 
+// archiveAuthorType derives author_type solely from GitHub's structured account/app fields
+// (user.type and performed_via_github_app). Bot accounts remain bot even when GitHub also attaches
+// performed_via_github_app; when uncertain, it returns "" rather than guessing from text or login.
+func archiveAuthorType(u User, app *wire.GitHubApp) wire.ArchiveAuthorType {
+	if u.Type == "Bot" {
+		return wire.ArchiveAuthorBot
+	}
+	if app.Present() {
+		return wire.ArchiveAuthorApp
+	}
+	switch u.Type {
+	case "User":
+		if strings.TrimSpace(u.Login) != "" {
+			return wire.ArchiveAuthorHuman
+		}
+	case "App":
+		return wire.ArchiveAuthorApp
+	}
+	return ""
+}
+
 // Changes returns unarchived messages oldest first. The caller discards any
 // prefix on error and retries from the input cursor. A quota pause can return
 // a successful page with a resumable checkpoint.
@@ -345,7 +366,7 @@ func encode(cur ArchiveCursor) string {
 // no further.
 func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time, me string) (out []wire.ArchiveMessage, upTo time.Time, whole bool, err error) {
 	repo, n := it.Repo(), it.Number
-	add := func(id string, u User, at time.Time, text string) {
+	add := func(id string, u User, app *wire.GitHubApp, at time.Time, text string) {
 		text = strings.TrimSpace(text)
 		if !at.After(after) || text == "" {
 			return
@@ -353,7 +374,7 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 		if r := []rune(text); len(r) > archiveText {
 			text = string(r[:archiveText]) + "…"
 		}
-		out = append(out, wire.ArchiveMessage{ID: wire.ArchiveMessageID(id), SenderID: wire.SenderID(u.Login), SenderName: u.DisplayName(), Mine: Mine(u.Login, me),
+		out = append(out, wire.ArchiveMessage{ID: wire.ArchiveMessageID(id), SenderID: wire.SenderID(u.Login), SenderName: u.DisplayName(), AuthorType: archiveAuthorType(u, app), Mine: Mine(u.Login, me),
 			Type: wire.ArchiveText, Text: text, At: at})
 	}
 	var cut time.Time // the earliest end of a list read in part, among those past after
@@ -362,7 +383,7 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 			cut = last
 		}
 	}
-	add("body", it.User, it.CreatedAt, "【"+it.Title+"】\n"+it.Body)
+	add("body", it.User, it.PerformedViaGitHubApp, it.CreatedAt, "【"+it.Title+"】\n"+it.Body)
 
 	since := ""
 	if !after.IsZero() {
@@ -373,7 +394,7 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 		return nil, after, false, err
 	}
 	for _, cm := range cs {
-		add(fmt.Sprint("c", cm.ID), cm.User, cm.CreatedAt, cm.Body)
+		add(fmt.Sprint("c", cm.ID), cm.User, cm.PerformedViaGitHubApp, cm.CreatedAt, cm.Body)
 	}
 	if more {
 		end(cs[len(cs)-1].CreatedAt)
@@ -392,18 +413,19 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 			if b := strings.TrimSpace(r.Body); b != "" {
 				text += "：" + b
 			}
-			add(fmt.Sprint("r", r.ID), r.User, r.SubmittedAt, text)
+			add(fmt.Sprint("r", r.ID), r.User, r.PerformedViaGitHubApp, r.SubmittedAt, text)
 		}
 		if more {
 			end(rs[len(rs)-1].SubmittedAt)
 		}
 		type inline struct {
-			ID        int64     `json:"id"`
-			User      User      `json:"user"`
-			Body      string    `json:"body"`
-			Path      string    `json:"path"`
-			Line      *int      `json:"line"`
-			CreatedAt time.Time `json:"created_at"`
+			ID                    int64           `json:"id"`
+			User                  User            `json:"user"`
+			PerformedViaGitHubApp *wire.GitHubApp `json:"performed_via_github_app,omitempty"`
+			Body                  string          `json:"body"`
+			Path                  string          `json:"path"`
+			Line                  *int            `json:"line"`
+			CreatedAt             time.Time       `json:"created_at"`
 		}
 		ics, more, err := archivePages[inline](c, ctx, fmt.Sprintf("/repos/%s/pulls/%d/comments?per_page=100%s", repo, n, since))
 		if err != nil {
@@ -414,7 +436,7 @@ func (c *Archive) threadMessages(ctx context.Context, it Issue, after time.Time,
 			if ic.Line != nil {
 				where += fmt.Sprintf(":%d", *ic.Line)
 			}
-			add(fmt.Sprint("i", ic.ID), ic.User, ic.CreatedAt, "（"+where+"）"+ic.Body)
+			add(fmt.Sprint("i", ic.ID), ic.User, ic.PerformedViaGitHubApp, ic.CreatedAt, "（"+where+"）"+ic.Body)
 		}
 		if more {
 			end(ics[len(ics)-1].CreatedAt)

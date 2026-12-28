@@ -108,6 +108,26 @@ func (v receiptView) lookupLine(mid string) (messageReceiptLine, bool) {
 	return lr, ok
 }
 
+func (v receiptView) hasLines() bool {
+	return len(v.baseLines) > 0 || len(v.overlayLines) > 0
+}
+
+func (v receiptView) eachLine(fn func(ref string, at time.Time, line messageReceiptLine)) {
+	for ref, line := range v.overlayLines {
+		if at, ok := v.lookupID(ref); ok {
+			fn(ref, at, line)
+		}
+	}
+	for ref, line := range v.baseLines {
+		if _, overridden := v.overlayLines[ref]; overridden {
+			continue
+		}
+		if at, ok := v.lookupID(ref); ok {
+			fn(ref, at, line)
+		}
+	}
+}
+
 type receiptCacheEntry struct {
 	baseStamp archiveFileStamp
 	logStamp  archiveFileStamp

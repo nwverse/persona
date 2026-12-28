@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,4 +62,9 @@ func (h *trackAPIHost) TrackMessageItems(ctx context.Context, c proto.Session, l
 
 func (h *trackAPIHost) SendTrackMessage(ctx context.Context, c proto.Session, text, op string) error {
 	return h.s.SendTrackMessage(ctx, c, text, op)
+}
+
+// TrackOwnerReceipts loads durable owner-direct send receipts for a space conversation read.
+func (s *Service) TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts {
+	return s.conversationHistoryOptions(ctx, true).LoadOwnerReceipts(ctx, s.store(), c.MachineID, c.SessionID)
 }
