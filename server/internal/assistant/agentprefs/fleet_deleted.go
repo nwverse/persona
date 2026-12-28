@@ -111,7 +111,13 @@ func (c *Component) AssistantConversation(ctx context.Context, machine, id strin
 	if err == nil && !found {
 		row, found, err = archive(ctx, machine, id)
 	}
-	if err != nil || !found || row.SessionID != id || c.SessionHiddenByHubDeletion(machine, row) {
+	return err == nil && found && c.VisibleAssistant(ctx, machine, id, row, deletions)
+}
+
+// VisibleAssistant applies the same manager visibility rules to local and hub-provided rows.
+func (c *Component) VisibleAssistant(ctx context.Context, machine, id string, row proto.Session,
+	deletions func(context.Context, string, []proto.Session, bool) []proto.Session) bool {
+	if id == "" || row.SessionID != id || c.SessionHiddenByHubDeletion(machine, row) {
 		return false
 	}
 	rows := deletions(ctx, machine, []proto.Session{row}, false)

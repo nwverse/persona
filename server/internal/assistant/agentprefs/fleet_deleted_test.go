@@ -114,6 +114,9 @@ func TestAssistantConversationPointLookup(t *testing.T) {
 		}
 		return rows
 	}
+	if c.VisibleAssistant(ctx, "hidden", "target", row, visible) || c.VisibleAssistant(ctx, "box", "other", row, visible) {
+		t.Fatal("hidden or mismatched hub row accepted")
+	}
 	check := func(machine string, live proto.Session, found bool, err error) bool {
 		return c.AssistantConversation(ctx, machine, "target", func() (proto.Session, bool, error) {
 			return live, found, err

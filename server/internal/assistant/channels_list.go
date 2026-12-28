@@ -257,7 +257,7 @@ func (r channelRead) targetOverride() *channel.TargetOverride {
 func (s *Service) isAssistantConversation(ctx context.Context, machine, session string) bool {
 	if !s.fleetOn() {
 		row, ok := s.session(ctx, machine, session)
-		return ok && row.SessionID == session && row.Assistant
+		return ok && s.agentPrefs().VisibleAssistant(ctx, machine, session, row, s.deletionRows)
 	}
 	m, ok := s.fleetMachine(machine)
 	if !ok || session == "" {
