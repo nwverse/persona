@@ -105,7 +105,7 @@ export struct PhonePairPreview {
     }
   }
 
-  private async openCameraPermissionSettings(): Promise<void> {
+  private async openSettings(): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     if (!context) return;
     const lifetime = this.lifetime;
@@ -251,7 +251,7 @@ export struct PhonePairPreview {
               .constraintSize({ minHeight: 32 })
               .padding({ left: 12, right: 12, top: 6, bottom: 6 })
               .flexShrink(0)
-              .onClick(() => { void this.openCameraPermissionSettings(); })
+              .onClick(() => { void this.openSettings(); })
               .id('pair.camera.settings')
           }
         }
