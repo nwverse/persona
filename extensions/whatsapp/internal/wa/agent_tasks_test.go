@@ -191,6 +191,8 @@ func TestOpenTodoSessionsTasksDomain(t *testing.T) {
 				taskRow("todo_6", "ses_done", "ses_done_sup", true, false),
 				taskRow("todo_7", "ses_cancel", "ses_cancel_sup", false, true),
 				taskRow("todo_8", "", "ses_s8", false, false),
+				// Its review timed out, so the session that started it settles although its supervisor is not involved.
+				taskRow("todo_9", "ses_o9", "ses_other", false, false),
 			},
 			"next_cursor": "",
 		},
@@ -199,13 +201,15 @@ func TestOpenTodoSessionsTasksDomain(t *testing.T) {
 		"todo_1": supervisionDetail(""),
 		"todo_2": supervisionDetail("accepted"),
 		"todo_3": supervisionDetail("timed_out"),
+		"todo_4": supervisionDetail(""),
 		"todo_8": supervisionDetail(""),
+		"todo_9": supervisionDetail("timed_out"),
 	}
 	a := testRunner(t, f)
 
 	involved := map[string]bool{
 		"ses_o1": true, "ses_s1": true, "ses_s2": true, "ses_s3": true,
-		"ses_o4": true, "ses_s8": true,
+		"ses_o4": true, "ses_s8": true, "ses_o9": true,
 	}
 	open, complete := a.openTodoSessions(context.Background(), involved)
 	if !complete {
@@ -227,10 +231,10 @@ func TestOpenTodoSessionsTasksDomain(t *testing.T) {
 	}
 
 	details := f.detailPaths()
-	if len(details) != 4 {
-		t.Fatalf("detail paths = %v, want only the four involved supervisors", details)
+	if len(details) != 6 {
+		t.Fatalf("detail paths = %v, want only the six supervised tasks of the involved sessions", details)
 	}
-	for _, id := range []string{"todo_1", "todo_2", "todo_3", "todo_8"} {
+	for _, id := range []string{"todo_1", "todo_2", "todo_3", "todo_4", "todo_8", "todo_9"} {
 		found := false
 		for _, p := range details {
 			if strings.HasSuffix(p, id) {

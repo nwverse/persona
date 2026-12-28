@@ -1277,10 +1277,10 @@ func (a *agentRunner) openTodoSessions(ctx context.Context, involved map[string]
 		if !originIn && !supervisorIn {
 			continue
 		}
-		// The origin mapping is unconditional on the list row, as on the legacy ledger. The
-		// supervisor mapping needs the review state the list projection omits.
-		state := ""
-		if supervisorIn {
+		// A supervised task whose review has ended holds neither session, as on the legacy ledger.
+		// The list projection omits that state.
+		if supervisor != "" {
+			state := ""
 			var detail hubTaskDetail
 			if _, err := a.hub.callWithStatus(cctx, http.MethodGet, "/api/v1/tasks/"+url.PathEscape(t.ID), nil, &detail); err != nil {
 				var he *hubError
@@ -1295,7 +1295,7 @@ func (a *agentRunner) openTodoSessions(ctx context.Context, involved map[string]
 			}
 			switch state {
 			case "accepted", "cancelled", "timed_out":
-				supervisorIn = false
+				continue
 			}
 		}
 		if originIn {
