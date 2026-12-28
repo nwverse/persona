@@ -620,6 +620,7 @@ public enum UIPlacementsReleasedGen {
                 entries: [
                     UIPlacementReleasedEntry(id: "core/tasks.board-find", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.open-detail", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/tasks.create", visibility: .pinned),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -629,6 +630,7 @@ public enum UIPlacementsReleasedGen {
                 entries: [
                     UIPlacementReleasedEntry(id: "core/tasks.board-find", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.open-detail", visibility: .pinned),
+                    UIPlacementReleasedEntry(id: "core/tasks.create", visibility: .pinned),
                 ]
             ),
         ],
@@ -638,7 +640,6 @@ public enum UIPlacementsReleasedGen {
                 scope: "ios:compact",
                 countRule: .overflow,
                 entries: [
-                    UIPlacementReleasedEntry(id: "core/tasks.new-task", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.list-complete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.list-delete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.list-open", visibility: .more),
@@ -649,7 +650,6 @@ public enum UIPlacementsReleasedGen {
                 scope: "ios:regular",
                 countRule: .overflow,
                 entries: [
-                    UIPlacementReleasedEntry(id: "core/tasks.new-task", visibility: .pinned),
                     UIPlacementReleasedEntry(id: "core/tasks.list-complete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.list-delete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.list-open", visibility: .more),
@@ -667,7 +667,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/tasks.delete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.edit", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.mark-seen", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/tasks.add-blocker", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.add-gate", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.link-agent", visibility: .more),
                 ]
@@ -682,7 +682,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/tasks.delete", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.edit", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.mark-seen", visibility: .more),
-                    UIPlacementReleasedEntry(id: "core/tasks.add-blocker", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/tasks.add-gate", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.link-agent", visibility: .more),
                 ]

@@ -246,7 +246,7 @@ struct CoreTaskDetailView: View {
                 .accessibilityIdentifier("tasksKernel.core.detail.menu.seen")
             }
 
-            if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addBlocker) {
+            if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addGate) {
                 Button {
                     showAddBlocker = true
                 } label: {
@@ -284,7 +284,7 @@ struct CoreTaskDetailView: View {
         if regular, layout.isVisible(.rename) { return true }
         if regular, layout.isVisible(.linkAgent) { return true }
         if layout.isVisible(.markSeen) { return true }
-        if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addBlocker) { return true }
+        if !TasksKernelFormat.isTerminal(detail.task.summary.phase), layout.isVisible(.addGate) { return true }
         if layout.shows(.quiet, at: .more, native: .more) { return true }
         if layout.choice(.handoff) == .more, offersHandOff(detail) { return true }
         if layout.shows(.delete, at: .more, native: .more) { return true }

@@ -27,6 +27,48 @@ DIRECT_ROWS = {
     "core/model.agy-manage-accounts": ("apple/Persona/Views/NewChat/AgyAccountPicker.swift", "AgyManageAccounts"),
 }
 
+# A placement id can have several host surfaces. Every surface that is not explicitly an
+# intentional separate mount must read the same placement case. Each tuple is
+# (file path substring, enum token, case token).
+REQUIRED_CASE_READS = {
+    "core/tasks.create": [
+        ("apple/Persona/Features/TasksKernel/TasksKernelPlaceView.swift", "TaskBoardPlacement", ".create"),
+        ("apple/Persona/Features/TasksKernel/CoreTasksListView.swift", "TaskBoardPlacement", ".create"),
+    ],
+    "core/tasks.add-gate": [
+        ("apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift", "TaskDetailPlacement", ".addGate"),
+    ],
+    "core/tasks.list-complete": [
+        ("apple/Persona/Features/TasksKernel/CoreTasksListView.swift", "TaskListPlacement", ".complete"),
+    ],
+    "core/tasks.list-delete": [
+        ("apple/Persona/Features/TasksKernel/CoreTasksListView.swift", "TaskListPlacement", ".delete"),
+    ],
+    "core/tasks.list-open": [
+        ("apple/Persona/Features/TasksKernel/CoreTasksListView.swift", "TaskListPlacement", ".open"),
+    ],
+    "core/tasks.mark-seen": [
+        ("apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift", "TaskDetailPlacement", ".markSeen"),
+    ],
+    "core/tasks.edit": [
+        ("apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift", "TaskDetailPlacement", ".edit"),
+    ],
+    "core/tasks.rename": [
+        ("apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift", "TaskDetailPlacement", ".rename"),
+    ],
+    "core/tasks.link-agent": [
+        ("apple/Persona/Features/TasksKernel/CoreTaskDetailView.swift", "TaskDetailPlacement", ".linkAgent"),
+    ],
+}
+
+# Surfaces deliberately not bound to the registered placement (reported in the PR body).
+INTENTIONAL_UNBOUND_SURFACES = {
+    "CoreTaskBlockers.swift": "web keeps the prerequisite section's own Add entry when add-gate is hidden",
+    "TaskWorkspaceBoardView.swift": "empty-board New Task guide stays visible, like web empty-state guidance",
+    "AssistantTopBar.swift": "top-bar conversation menu is a separate mount from the sidebar row menu",
+    "ChatWorkspaceSplit.swift": "the invisible Cmd+F keyboard shortcut is not a visible header entry",
+}
+
 
 def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
@@ -66,6 +108,41 @@ def production_corpus() -> str:
             continue
         chunks.append(read(path))
     return "\n".join(chunks)
+
+
+def production_files() -> list[Path]:
+    return [p for p in PROD.rglob("*.swift") if "/Views/Settings/" not in str(p)]
+
+
+def check_entry_points() -> list[str]:
+    """Check the explicit multi-surface inventory for ids with more than one host entry.
+
+    A generic "same localized title means the same action" scan is not possible: shared strings are
+    reused by confirmations, personal todos, board cards and unrelated rows, so the inventory below
+    is maintained per placement id instead.
+    """
+    failures: list[str] = []
+    files = production_files()
+
+    for basename in INTENTIONAL_UNBOUND_SURFACES:
+        if not any(p.name == basename for p in files):
+            failures.append(
+                f"intentional unbound surface {basename} no longer exists; update the inventory"
+            )
+
+    for entry_id, required in REQUIRED_CASE_READS.items():
+        for path_part, enum_token, case_token in required:
+            matches = [p for p in files if path_part in str(p)]
+            if not matches:
+                failures.append(f"{entry_id}: required surface missing {path_part}")
+                continue
+            text = read(matches[0])
+            if enum_token not in text or case_token not in text:
+                failures.append(
+                    f"{entry_id}: {path_part} must read {enum_token}{case_token} "
+                    "so every visible entry is gated"
+                )
+    return failures
 
 
 def row_regions(settings_text: str) -> dict[str, bool]:
@@ -122,7 +199,14 @@ def main() -> int:
             print(f"  - {item}")
         return 1
 
-    print(f"Apple settings wiring: {checked} listed entries each have a production read; all row regions reachable")
+    entry_point_failures = check_entry_points()
+    if entry_point_failures:
+        print("Apple settings second-entry failures:")
+        for item in entry_point_failures:
+            print(f"  - {item}")
+        return 1
+
+    print(f"Apple settings wiring: {checked} listed entries each have a production read; all row regions reachable; every listed entry point reads its placement")
     return 0
 
 

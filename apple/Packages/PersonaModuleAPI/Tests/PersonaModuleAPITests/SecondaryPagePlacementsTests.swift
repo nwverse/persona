@@ -13,7 +13,7 @@ struct SecondaryPagePlacementsTests {
         let regular = SecondaryPlacementRegion.registrations(on: .iPad)
         #expect(compact.map(\.id) == regular.map(\.id))
         #expect(compact.map(\.entries) == regular.map(\.entries))
-        #expect(compact.map { $0.entries.count } == [1, 7, 6, 5, 2, 4, 8, 9, 13, 8, 1, 8, 10, 6, 6, 2])
+        #expect(compact.map { $0.entries.count } == [1, 7, 6, 5, 3, 3, 8, 9, 13, 8, 1, 8, 10, 6, 6, 2])
         #expect(Set(compact.flatMap(\.entries)).count == 96)
 
         let mac = SecondaryPlacementRegion.registrations(on: .mac)
@@ -61,6 +61,11 @@ struct SecondaryPagePlacementsTests {
             #expect(action.nativeVisibility == action.fixedPosition)
             #expect(action.visibility(in: nil, native: action.nativeVisibility) != .hidden)
         }
+        for action in TaskBoardPlacement.allCases where action.defaultVisibility == .hidden {
+            #expect(action.id == TaskBoardPlacement.create.id)
+            #expect(action.nativeVisibility == .pinned)
+            #expect(action.visibility(in: nil, native: action.nativeVisibility) != .hidden)
+        }
     }
 
     @Test func webChoiceDoesNotAffectIOSMenu() throws {
@@ -93,6 +98,7 @@ struct SecondaryPagePlacementsTests {
 
     @Test func taskPlacementsHideRestoreAndIgnoreWebChoice() throws {
         let groups: [(region: SecondaryPlacementRegion, actions: [(any SecondaryPlacementAction, UIPlacementVisibility)])] = [
+            (.taskBoard, TaskBoardPlacement.allCases.map { ($0, $0.fixedPosition ?? .pinned) }),
             (.taskDetail, TaskDetailPlacement.allCases.map { ($0, $0.fixedPosition ?? .more) }),
             (.taskList, TaskListPlacement.allCases.map { ($0, $0.fixedPosition) }),
         ]

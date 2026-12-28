@@ -212,6 +212,7 @@ private extension TaskBoardPlacement {
         switch self {
         case .find: "Find Tasks"
         case .openDetail: "Open Task Details"
+        case .create: "New Task [Tasks Kernel]"
         }
     }
 }
@@ -226,7 +227,7 @@ private extension TaskDetailPlacement {
         case .rename: "Rename Title…"
         case .linkAgent: "Link Existing Agent…"
         case .markSeen: "Mark Seen [Tasks Kernel]"
-        case .addBlocker: "Add Blocker [Task Blockers]"
+        case .addGate: "Add Blocker [Task Blockers]"
         }
     }
 }
@@ -234,7 +235,6 @@ private extension TaskDetailPlacement {
 private extension TaskListPlacement {
     var title: LocalizedStringResource {
         switch self {
-        case .newTask: "New Task [Tasks Kernel]"
         case .complete: "Complete"
         case .delete: "Delete"
         case .open: "Open Task [Tasks Kernel]"

@@ -116,7 +116,7 @@ struct CoreTasksListView: View {
                             }
                         }
                         if session.canWriteCore,
-                           listLayout.shows(.newTask, at: .pinned, native: .pinned) {
+                           layout.shows(.create, at: .pinned, native: .pinned) {
                             DuoGlassCircleButton(
                                 symbol: Theme.Icon.add,
                                 label: String(localized: "New Task [Tasks Kernel]"),

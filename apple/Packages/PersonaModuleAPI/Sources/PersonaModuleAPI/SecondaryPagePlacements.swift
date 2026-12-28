@@ -157,13 +157,22 @@ public enum InboxDetailPlacement: String, CaseIterable, SecondaryPlacementAction
 public enum TaskBoardPlacement: String, CaseIterable, SecondaryPlacementAction {
     case find = "core/tasks.board-find"
     case openDetail = "core/tasks.open-detail"
+    case create = "core/tasks.create"
 
     public static let region = SecondaryPlacementRegion.taskBoard
-    public var defaultVisibility: UIPlacementVisibility { .pinned }
+    public var defaultVisibility: UIPlacementVisibility {
+        switch self {
+        case .find, .openDetail: .pinned
+        case .create: .hidden
+        }
+    }
+
+    /// New Task ships in the board header; its released mount is pinned before adoption (#45619).
+    public var fixedPosition: UIPlacementVisibility? { self == .create ? .pinned : nil }
+    public var nativeVisibility: UIPlacementVisibility { fixedPosition ?? defaultVisibility }
 }
 
 public enum TaskListPlacement: String, CaseIterable, SecondaryPlacementAction {
-    case newTask = "core/tasks.new-task"
     case complete = "core/tasks.list-complete"
     case delete = "core/tasks.list-delete"
     case open = "core/tasks.list-open"
@@ -171,12 +180,7 @@ public enum TaskListPlacement: String, CaseIterable, SecondaryPlacementAction {
     public static let region = SecondaryPlacementRegion.taskList
     public var defaultVisibility: UIPlacementVisibility { .hidden }
 
-    public var fixedPosition: UIPlacementVisibility {
-        switch self {
-        case .newTask: .pinned
-        case .complete, .delete, .open: .more
-        }
-    }
+    public var fixedPosition: UIPlacementVisibility { .more }
 
     public var nativeVisibility: UIPlacementVisibility { fixedPosition }
 }
@@ -189,21 +193,21 @@ public enum TaskDetailPlacement: String, CaseIterable, SecondaryPlacementAction 
     case rename = "core/tasks.rename"
     case linkAgent = "core/tasks.link-agent"
     case markSeen = "core/tasks.mark-seen"
-    case addBlocker = "core/tasks.add-blocker"
+    case addGate = "core/tasks.add-gate"
 
     public static let region = SecondaryPlacementRegion.taskDetail
     public var defaultVisibility: UIPlacementVisibility {
         switch self {
         case .quiet, .delete: .more
         case .handoff: .pinned
-        case .edit, .rename, .linkAgent, .markSeen, .addBlocker: .hidden
+        case .edit, .rename, .linkAgent, .markSeen, .addGate: .hidden
         }
     }
 
     /// Native menu position before adoption (#45619).
     public var fixedPosition: UIPlacementVisibility? {
         switch self {
-        case .edit, .rename, .linkAgent, .markSeen, .addBlocker: .more
+        case .edit, .rename, .linkAgent, .markSeen, .addGate: .more
         default: nil
         }
     }
