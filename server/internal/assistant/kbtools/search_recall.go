@@ -78,6 +78,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if !ok || !reader.PrimaryMemoryConfigured() || limit <= 0 {
 		return nil
 	}
+	query = memoryapp.TurnEntityQuery(query)
 	query = strings.TrimSpace(query)
 	// Screen the original text: a quoted reply can carry credentials.
 	if !memoryQueryAllowed(query) {
