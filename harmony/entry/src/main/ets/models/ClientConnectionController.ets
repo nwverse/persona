@@ -1129,20 +1129,21 @@ export class ClientConnectionController {
     try {
       await this.model.ssh.bind(this.model, (): boolean => this.foreground && !this.host.retired() && !this.host.forgettingProfiles().has(profile.id));
       if (!current()) return;
-      const candidates = this.routeCandidates(profile);
-      const allowAutomatic = !profile.manualAddressOrder && candidates.length > 1;
       const direct = async (required: boolean, admit: () => boolean, bearer: HubRouteTransport): Promise<MeshRouteCandidate> => {
-        if (candidates.length === 1 && !required) return candidates[0];
-        const ordered = allowAutomatic ? this.routePreferences.order(bearer, candidates) : candidates;
-        const eligible = allowAutomatic ? ordered.filter((route: MeshRouteCandidate): boolean =>
+        const activeProfile = this.model.profile.id === profile.id ? this.model.profile : profile;
+        const currentCandidates = this.routeCandidates(activeProfile);
+        const autoOrder = !activeProfile.manualAddressOrder && currentCandidates.length > 1;
+        if (currentCandidates.length === 1 && !required) return currentCandidates[0];
+        const ordered = autoOrder ? this.routePreferences.order(bearer, currentCandidates) : currentCandidates;
+        const eligible = autoOrder ? ordered.filter((route: MeshRouteCandidate): boolean =>
           !this.routePreferences.isDeferred(bearer, canonicalUrlKey(route.url))) : ordered;
-        const result = await Pairing.selectRoutes(eligible.length ? eligible : ordered, profile.hubId,
-          profile.manualAddressOrder, admit, access).catch(async (error: Error): Promise<RouteSelection<PairingTarget>> => {
+        const result = await Pairing.selectRoutes(eligible.length ? eligible : ordered, activeProfile.hubId,
+          activeProfile.manualAddressOrder, admit, access).catch(async (error: Error): Promise<RouteSelection<PairingTarget>> => {
           if (!admit() || !eligible.length || eligible.length === ordered.length) throw error;
           const deferred = ordered.filter((route: MeshRouteCandidate): boolean => !eligible.includes(route));
-          return Pairing.selectRoutes(deferred, profile.hubId, false, admit, access);
+          return Pairing.selectRoutes(deferred, activeProfile.hubId, false, admit, access);
         });
-        if (allowAutomatic && admit()) this.routePreferences.observe(bearer, this.routeSamples(result.attempts));
+        if (autoOrder && admit()) this.routePreferences.observe(bearer, this.routeSamples(result.attempts));
         if (!result.winner) throw new Error('hub_unavailable');
         return result.winner;
       };
@@ -1180,7 +1181,8 @@ export class ClientConnectionController {
       if (!proxy && (policy === 'always' || policy === 'fallback')) this.model.ssh.usingDirectAddress();
       if (chosen) {
         activeAddress = chosen.url; activePin = chosen.pin; activePinNext = chosen.pinNext || ''; activeIsVia = chosen.isVia;
-        automaticRoute = allowAutomatic;
+        const latestProfile = this.model.profile.id === profile.id ? this.model.profile : profile;
+        automaticRoute = !latestProfile.manualAddressOrder && this.routeCandidates(latestProfile).length > 1;
       } else if (proxy) {
         const proxyPins = normalizePinSet(profile.pin, profile.pinNext || '');
         activePin = proxyPins.primary;
@@ -1193,8 +1195,10 @@ export class ClientConnectionController {
     if (!current()) return;
     const routeKey = canonicalUrlKey(activeAddress);
     const dialFailure = (error: Error): void => {
-      const compatCode = error instanceof HttpFailure ? hubCompatFromErrorCode(error.code) : hubCompatFromErrorCode(error.message);
+      const code = error instanceof HttpFailure ? error.code : error.message;
+      const compatCode = hubCompatFromErrorCode(code);
       if (compatCode || this.model.hubCompat === 'appTooOld' ||
+        code === 'credentials_require_https' ||
         (error instanceof HttpFailure && (error.status === 401 || error.status === 403 ||
           error.code === 'cloudflare_access_required' || error.code === 'cloudflare_access_rejected'))) {
         this.host.connectionFailure(error);

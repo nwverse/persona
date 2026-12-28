@@ -101,6 +101,8 @@ const PIN_B = makePin('rot-B');
 const PIN_C = makePin('rot-C');
 const VIA_PIN_1 = makePin('via-1');
 const VIA_PIN_1_NEXT = makePin('via-1-next');
+const VIA_PIN_2 = makePin('via-2');
+const VIA_PIN_3 = makePin('via-3');
 const HUB_ID = 'b1a33139-db23-4902-b637-76dca6abd714';
 
 function createModel(t, local) {
@@ -210,7 +212,9 @@ test('hello pin rotation stages, refuses MITM/malformed, promotes fp_next -> fp,
   assert.equal(stored.profiles[0].pinNext, '');
   assert.equal(stored.profiles[0].viaPinNexts['https://relay-1.example.com:18662/'], VIA_PIN_1_NEXT);
 
-  // 6. Real reload via ClientModel.initialize() normalizes self-equal pinNext and drops orphan/malformed viaPinNexts
+  // 6. Real reload via ClientModel.initialize() normalizes self-equal pinNext and drops malformed (under valid primary relay key), self-equal, and orphan viaPinNexts
+  const relay2Url = 'https://relay-2.example.com:18662/';
+  const relay3Url = 'https://relay-3.example.com:18662/';
   const reloaded = new ClientModel(model.local);
   t.after(() => stopClientTimers(reloaded));
   reloaded.local.open = async () => {};
@@ -220,10 +224,17 @@ test('hello pin rotation stages, refuses MITM/malformed, promotes fp_next -> fp,
     profiles: [{
       ...stored.profiles[0],
       pinNext: PIN_B, // duplicate of pin -> initialize() must clear to ''
+      viaAddresses: ['https://relay-1.example.com:18662/', relay2Url, relay3Url],
+      viaPins: {
+        'https://relay-1.example.com:18662/': VIA_PIN_1,
+        [relay2Url]: VIA_PIN_2, // valid primary relay pin paired with malformed staged pin below
+        [relay3Url]: VIA_PIN_3  // valid primary relay pin paired with self-equal staged pin below
+      },
       viaPinNexts: {
         'https://relay-1.example.com:18662/': VIA_PIN_1_NEXT,
-        'https://orphan.example.com/': PIN_C,
-        'https://malformed.example.com/': 'B'.repeat(43)
+        [relay2Url]: 'B'.repeat(43), // malformed non-canonical trailing bits under VALID primary key
+        [relay3Url]: VIA_PIN_3,      // self-equal under VALID primary key
+        'https://orphan.example.com/': PIN_C
       }
     }]
   }));
@@ -231,7 +242,11 @@ test('hello pin rotation stages, refuses MITM/malformed, promotes fp_next -> fp,
   assert.equal(reloaded.profiles.length, 1);
   assert.equal(reloaded.profile.pin, PIN_B);
   assert.equal(reloaded.profile.pinNext, '');
-  assert.deepEqual(reloaded.profile.viaPins, { 'https://relay-1.example.com:18662/': VIA_PIN_1 });
+  assert.deepEqual(reloaded.profile.viaPins, {
+    'https://relay-1.example.com:18662/': VIA_PIN_1,
+    [relay2Url]: VIA_PIN_2,
+    [relay3Url]: VIA_PIN_3
+  });
   assert.deepEqual(reloaded.profile.viaPinNexts, { 'https://relay-1.example.com:18662/': VIA_PIN_1_NEXT });
 
   // 7. Via relay route: hello refuses primary pin mutation and never clobbers relay transport or viaPins/viaPinNexts
@@ -354,6 +369,83 @@ test('P1 #2: SSH lease owner pin adopts hello pin promotion cleanly, and falls b
   assert.equal(model2.profile.pin, PIN_B);
   assert.deepEqual(reconnectReasons, ['route']);
   assert.equal(brokenHelloSent, 0);
+
+  // Case C: SSH watchDirect recovery probes MUST rebuild route candidates from rotated profile (B/C), never stale pre-rotation A/B.
+  const { model: sshModel } = createModel(t);
+  const sshProfile = new HubProfile(HUB_ID, 'SshFallback', 'https://192.0.2.10:18662/');
+  sshProfile.hubId = HUB_ID;
+  sshProfile.manager = 'work';
+  sshProfile.pin = PIN_A;
+  sshProfile.pinNext = PIN_B;
+  sshProfile.tlsPort = 18662;
+  sshProfile.addresses = ['https://192.0.2.11:18662/'];
+  sshModel.profile = sshProfile;
+  sshModel.profiles = [sshProfile];
+  sshModel.vault = { get: async () => 'ssh-tok' };
+
+  let watchProbe = null;
+  const lease3 = { id: 'lease-3', host: '127.0.0.1', port: 4444, username: 'u', password: 'p', isCurrent: () => true };
+  sshModel.ssh = {
+    configuration: { enabled: true, routePolicy: 'fallback' },
+    async bind() {},
+    async acquire() { return lease3; },
+    watchDirect(check) { watchProbe = check; },
+    adoptRotatedPin() { return true; },
+    stop() {}
+  };
+  const prevPairingAddr = globalThis.clientPairingAddress;
+  const prevReq = globalThis.clientTestRequest;
+  let probeRound = 0;
+  globalThis.clientPairingAddress = async (primary) => {
+    if (probeRound++ === 0) throw new Error('offline');
+    return primary;
+  };
+  globalThis.clientTestRequest = async () => JSON.stringify({ default: 'work', managers: [{ id: 'work' }] });
+  const origConnectSocket = sshModel.connection.host.connectHubSocket;
+  sshModel.connection.host.connectHubSocket = async (transport) => {
+    sshModel.connection.liveSocket = transport;
+    return true;
+  };
+  const { Pairing: HostPairing } = await import('client-boundary:../platform/Pairing');
+  const origSelectRoutes = HostPairing.selectRoutes;
+  const observedCandidatePins = [];
+  HostPairing.selectRoutes = async (candidates, hubId, manual, admit) => {
+    observedCandidatePins.push(candidates.map(c => ({ url: c.url, pin: c.pin, pinNext: c.pinNext })));
+    return origSelectRoutes(candidates, hubId, manual, admit);
+  };
+  t.after(() => {
+    globalThis.clientPairingAddress = prevPairingAddr;
+    globalThis.clientTestRequest = prevReq;
+    sshModel.connection.host.connectHubSocket = origConnectSocket;
+    HostPairing.selectRoutes = origSelectRoutes;
+  });
+
+  await sshModel.selectProfile(sshProfile, true);
+  assert.ok(watchProbe, 'fallback SSH lease must register watchDirect probe');
+  // Keep the real repository/routeSocket created by selectProfile so ownsRoute() stays true across hello rotation.
+  sshModel.repository.transport.hello = () => true;
+  sshModel.repository.transport.updatePinSet = () => {};
+  sshModel.connection.liveSocket = sshModel.repository.transport;
+
+  // Initial direct attempt (before SSH fallback) saw pre-rotation A/B.
+  assert.deepEqual(observedCandidatePins[0], [
+    { url: 'https://192.0.2.10:18662/', pin: PIN_A, pinNext: PIN_B },
+    { url: 'https://192.0.2.11:18662/', pin: PIN_A, pinNext: PIN_B }
+  ]);
+
+  // Authenticated hello over active SSH route promotes A/B -> B/C.
+  sshModel.event(JSON.stringify({ type: 'hello', hub_id: HUB_ID, fp: PIN_B, fp_next: PIN_C }));
+  await new Promise(r => setImmediate(r));
+  assert.equal(sshModel.profile.pin, PIN_B);
+  assert.equal(sshModel.profile.pinNext, PIN_C);
+
+  // Subsequent SSH watchDirect recovery probe MUST rebuild candidates with fresh B/C (never stale A/B).
+  const recoveredUrl = await watchProbe();
+  assert.equal(recoveredUrl, 'https://192.0.2.10:18662/');
+  assert.deepEqual(observedCandidatePins.at(-1), [
+    { url: 'https://192.0.2.10:18662/', pin: PIN_B, pinNext: PIN_C },
+    { url: 'https://192.0.2.11:18662/', pin: PIN_B, pinNext: PIN_C }
+  ]);
 });
 
 test('P1 #3: credentials_require_https pauses reconnect cleanly including synchronous roster transport construction and failure()', async t => {
@@ -381,30 +473,44 @@ test('P1 #3: credentials_require_https pauses reconnect cleanly including synchr
   assert.equal(model.reconnectTimer, -1);
 
   // Synchronous throw during roster HubTransport construction inside selectProfile/connectProfile must be caught & paused
-  const { model: dialModel } = createModel(t);
-  const httpProfile = new HubProfile(HUB_ID, 'PublicHTTP', 'http://hub.example.com/');
-  httpProfile.hubId = HUB_ID;
-  httpProfile.manager = 'work';
-  dialModel.profile = httpProfile;
-  dialModel.profiles = [httpProfile];
-  dialModel.vault = { get: async () => 'tok-non-lan' };
-  const prevTransports = globalThis.clientTestTransports;
-  globalThis.clientTestTransports = {
-    push(cfg) {
-      if (cfg.baseUrl.startsWith('http://') && cfg.token) throw new Error('credentials_require_https');
+  // on BOTH single-candidate AND automatic multi-candidate routes (must never defer to 'offline' + scheduleReconnect).
+  for (const alternates of [[], ['https://alt.example.com:18662/']]) {
+    const { model: dialModel } = createModel(t);
+    const httpProfile = new HubProfile(HUB_ID, 'PublicHTTP', 'http://hub.example.com/');
+    httpProfile.hubId = HUB_ID;
+    httpProfile.manager = 'work';
+    httpProfile.pin = PIN_A;
+    httpProfile.addresses = alternates;
+    httpProfile.manualAddressOrder = false;
+    dialModel.profile = httpProfile;
+    dialModel.profiles = [httpProfile];
+    dialModel.vault = { get: async () => 'tok-non-lan' };
+    const prevTransports = globalThis.clientTestTransports;
+    const prevPairingAddr = globalThis.clientPairingAddress;
+    globalThis.clientPairingAddress = async () => 'http://hub.example.com/';
+    globalThis.clientTestTransports = {
+      push(cfg) {
+        if (cfg.baseUrl.startsWith('http://') && cfg.token) throw new Error('credentials_require_https');
+      }
+    };
+    try {
+      await dialModel.selectProfile(httpProfile, true);
+    } finally {
+      globalThis.clientTestTransports = prevTransports;
+      globalThis.clientPairingAddress = prevPairingAddr;
     }
-  };
-  t.after(() => { globalThis.clientTestTransports = prevTransports; });
-  await dialModel.selectProfile(httpProfile, true);
-  assert.equal(dialModel.error, 'credentials_require_https');
-  assert.equal(dialModel.reconnectPaused, true);
-  assert.equal(dialModel.reconnectTimer, -1);
+    assert.equal(dialModel.error, 'credentials_require_https', `alternates=${alternates.length}`);
+    assert.equal(dialModel.reconnectPaused, true, `alternates=${alternates.length}`);
+    assert.equal(dialModel.reconnectTimer, -1, `alternates=${alternates.length}`);
+  }
 });
 
 test('P1 #5 & #6: HeadlessHubService normalizes reloaded pins, propagates relay pin/pinNext, and aborts roster probe on lost ownership', async () => {
   const { fixture, HeadlessHubService, HubTransport, Pairing } = await import('./xiaoyi-runtime-fixture.mjs');
   const { hub, store } = fixture();
   const relayUrl = 'https://relay-1.example.com:18662/';
+  const relayMalformedUrl = 'https://relay-2.example.com:18662/';
+  const relaySelfEqUrl = 'https://relay-3.example.com:18662/';
 
   store.set('profiles', JSON.stringify({
     active: HUB_ID,
@@ -417,12 +523,17 @@ test('P1 #5 & #6: HeadlessHubService normalizes reloaded pins, propagates relay 
       pin: PIN_A,
       pinNext: PIN_A, // duplicate -> parseProfiles must normalize to ''
       tlsPort: 18662,
-      viaAddresses: [relayUrl],
-      viaPins: { [relayUrl]: VIA_PIN_1 },
+      viaAddresses: [relayUrl, relayMalformedUrl, relaySelfEqUrl],
+      viaPins: {
+        [relayUrl]: VIA_PIN_1,
+        [relayMalformedUrl]: VIA_PIN_2, // valid primary relay key with malformed staged pin below
+        [relaySelfEqUrl]: VIA_PIN_3     // valid primary relay key with self-equal staged pin below
+      },
       viaPinNexts: {
         [relayUrl]: VIA_PIN_1_NEXT,
-        'https://orphan.example.com/': PIN_C,
-        'https://bad.example.com/': 'B'.repeat(43)
+        [relayMalformedUrl]: 'B'.repeat(43), // malformed non-canonical staged pin under VALID primary key
+        [relaySelfEqUrl]: VIA_PIN_3,         // self-equal staged pin under VALID primary key
+        'https://orphan.example.com/': PIN_C
       }
     }]
   }));
@@ -442,6 +553,11 @@ test('P1 #5 & #6: HeadlessHubService normalizes reloaded pins, propagates relay 
     const conn = await HeadlessHubService.prototype.openConnection.call(hub, HUB_ID);
     assert.equal(conn.profile.pin, PIN_A);
     assert.equal(conn.profile.pinNext, '');
+    assert.deepEqual(conn.profile.viaPins, {
+      [relayUrl]: VIA_PIN_1,
+      [relayMalformedUrl]: VIA_PIN_2,
+      [relaySelfEqUrl]: VIA_PIN_3
+    });
     assert.deepEqual(conn.profile.viaPinNexts, { [relayUrl]: VIA_PIN_1_NEXT });
     assert.equal(routeCalls.length, 1);
     assert.equal(routeCalls[0].admitted, true);
