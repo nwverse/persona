@@ -166,7 +166,7 @@ func init() {
 		}
 		if !h.cardAllowed(c.managerID(), p.Interaction) { // its machine moved meanwhile (dropCard)
 			h.dropCard(c.managerID(), p.Interaction.ID)
-		} else if h.isMember() && p.Interaction.Kind == proto.IxQuestion && p.Interaction.ToolName == assistantwire.ArtifactToolName {
+		} else if h.peerComponent().IsMember() && p.Interaction.Kind == proto.IxQuestion && p.Interaction.ToolName == assistantwire.ArtifactToolName {
 			h.relayMemberArtifactCardRaise(c.managerID(), p.Interaction)
 		}
 	})
@@ -214,7 +214,7 @@ func init() {
 			h.broadcastInteractionResolved(ix, event)
 		}
 		if exists && current.Kind == proto.IxQuestion && current.ToolName == assistantwire.ArtifactToolName {
-			if h.isMember() {
+			if h.peerComponent().IsMember() {
 				h.relayMemberArtifactCardResolve(c.managerID(), id, p.CreatedAt)
 			} else {
 				h.cancelPendingArtifactStateByInteraction(c.managerID(), id)
@@ -1312,6 +1312,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		o := h.notifyDecideFor(from, n.ID, n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, *n.Todo, n.RelatedKey)
 		out = &o
 	case assistantwire.NotifyHealthWater:
+		// Legacy manager notification (built-in Health through v0.27.0; producer removed in #42426): keep until the first stable containing #42426 plus the next N-1 stable (docs/operations/n1-compatibility.md).
 		return h.notifyHealthWater(from, n)
 	default:
 		return nil, fmt.Errorf("unknown notification kind %q", n.Kind)

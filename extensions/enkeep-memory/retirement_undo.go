@@ -23,9 +23,11 @@ func toLedgerClaimOps(ops []portrait.ClaimOp) []ledger.ClaimOpRecord {
 	out := make([]ledger.ClaimOpRecord, 0, len(ops))
 	for _, op := range ops {
 		out = append(out, ledger.ClaimOpRecord{
-			ClaimID:   op.ClaimID,
-			Dimension: op.Dimension,
-			LedgerRef: op.LedgerRef,
+			ClaimID:           op.ClaimID,
+			Dimension:         op.Dimension,
+			LedgerRef:         op.LedgerRef,
+			MatchedLedgerRefs: slices.Clone(op.MatchedLedgerRefs),
+			EvidenceIDs:       slices.Clone(op.EvidenceIDs),
 			Before: ledger.ClaimStateSnapshot{
 				Revision:     op.Before.Revision,
 				Status:       op.Before.Status,
@@ -58,9 +60,11 @@ func toPortraitClaimOps(recs []ledger.ClaimOpRecord) []portrait.ClaimOp {
 	out := make([]portrait.ClaimOp, 0, len(recs))
 	for _, rec := range recs {
 		out = append(out, portrait.ClaimOp{
-			ClaimID:   rec.ClaimID,
-			Dimension: rec.Dimension,
-			LedgerRef: rec.LedgerRef,
+			ClaimID:           rec.ClaimID,
+			Dimension:         rec.Dimension,
+			LedgerRef:         rec.LedgerRef,
+			MatchedLedgerRefs: slices.Clone(rec.MatchedLedgerRefs),
+			EvidenceIDs:       slices.Clone(rec.EvidenceIDs),
 			Before: portrait.ClaimSnapshot{
 				Revision:     rec.Before.Revision,
 				Status:       rec.Before.Status,
@@ -106,6 +110,23 @@ func clonePortraitJSON(pt *portrait.Portrait) ([]byte, error) {
 		return nil, nil
 	}
 	return json.Marshal(pt)
+}
+
+// localNow returns the current time in the curator's configured clock and time zone, matching localDay().
+func (a *app) localNow() time.Time {
+	now := time.Now
+	loc := time.Local
+	if a != nil && a.c != nil {
+		if a.c.Now != nil {
+			now = a.c.Now
+		}
+		if override := a.readLoc.Load(); override != nil {
+			loc = override
+		} else if a.c.Loc != nil {
+			loc = a.c.Loc
+		}
+	}
+	return now().In(loc)
 }
 
 // retireLedgerRuleOp retires a single ledger rule under a persisted unique local operation ID,
@@ -477,6 +498,28 @@ func (a *app) undoRetirementOperation(_ context.Context, opID string) (ledger.Un
 		phase, uerr = ls.BeginLedgerUndo(opID, now)
 		if uerr != nil {
 			return false, uerr
+		}
+		if phase.LedgerMutated && phase.Op.Kind == ledger.RetireOpConflictRetire && len(phase.RestoredLiveRules) > 0 {
+			for _, rec := range phase.Op.Rules {
+				if rec.Before.SupersedesRuleID == rec.After.SupersedesRuleID {
+					continue
+				}
+				r := ls.Rules[rec.RuleID]
+				if r == nil || len(r.SupersedesRuleIDs) == 0 || r.SupersedesRuleID != rec.Before.SupersedesRuleID {
+					continue
+				}
+				kept := make([]string, 0, len(r.SupersedesRuleIDs))
+				for _, tid := range r.SupersedesRuleIDs {
+					if phase.RestoredLiveRules[tid] {
+						continue
+					}
+					kept = append(kept, tid)
+				}
+				if rec.Before.SupersedesRuleID != "" && !slices.Contains(kept, rec.Before.SupersedesRuleID) {
+					kept = append(kept, rec.Before.SupersedesRuleID)
+				}
+				r.SetSupersededRuleIDs(kept)
+			}
 		}
 		return phase.LedgerMutated, nil
 	}); err != nil {

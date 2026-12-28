@@ -755,6 +755,8 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 			if !v.PinnedDirectionsMigrated && settings.Conditional(write.Store()) && edit.sideRowOnly == nil {
 				if err := convpins.Migrate(ctx, write, &v.PinnedConversations, v.Leaders, s.sameMachine, func(id string) string {
 					return s.directionMachine(ctx, s.effective(ctx, *v), id)
+				}, func() (func(string) bool, error) {
+					return convtags.ReadGroupedChecker(ctx, write, v.ConversationGroups, v.ConversationTagFilters)
 				}); err != nil {
 					return err
 				}
@@ -2068,7 +2070,6 @@ func (s *Service) profileRoutes() {
 	s.handle(assistantwire.RoutePatchAssistantSettings, s.putSettings)
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
-	settings.ModelLedBundleRoutes(s.handle)
 	settings.TemplateRoutes(s.handle, settingsHost{s, s})
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()

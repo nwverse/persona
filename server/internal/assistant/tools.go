@@ -120,9 +120,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		tools = append(tools, toolsNamed([]string{"memory_remember"})...)
 	}
 	tools = append(tools, toolsNamed(actionbatchhost.Tools())...)
-	// The history importer's tools are listed while its module is in the build and switched on. The importer's own
-	// readiness is not a listing gate: a module that is on but not started yet still owns these names, and a call
-	// before it starts answers its own module-state refusal.
+	// The owner controls reserve their names independently of the running importer.
 	tools = append(tools, toolsNamed(knowledgeuihost.Tools(s.moduleSwitch))...)
 	// A bare Service has no settings store and is used by registry tests. With no
 	// store the opt-in is false; do not call the nil store function just to hide it.
@@ -262,7 +260,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	if name == "memory_remember" && !s.knowledge.MemoryRetainConfigured() {
 		return "", errors.New("memory writer unavailable")
 	}
-	if name == "kb_update" || name == "memory_remember" || name == "kb_relations" || strings.HasPrefix(name, "kb_history_") && name != "kb_history_status" {
+	historyControl := slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name)
+	if name == "kb_update" || name == "memory_remember" || name == "kb_relations" || historyControl && name != "kb_history_status" {
 		if err := s.borrow().KBWrite(ctx, self); err != nil { // a turn that holds a private space's borrow (#29609)
 			return "", err
 		}
@@ -271,7 +270,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 	}
 	// The NoKBWrite guard above still refuses the three writes first.
-	if slices.Contains(knowledgeuihost.Tools(s.moduleSwitch), name) {
+	if historyControl {
 		return s.knowledge.HistoryTool(ctx, name, args)
 	}
 	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
@@ -1039,9 +1038,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if err != nil {
 				return receipt, err
 			}
-			out, observed := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, agentwait.FixedTarget(am.ID, c.SessionID), questionSummary)
+			out, observed := agentwait.Wait(ctx, s, receipt, inputID, wait, agentwait.PollInterval, agentwait.FixedTarget(am.ID, c.SessionID), questionSummary)
 			if handoff == nil && self != "" && agentwait.ShouldTrackReplyWake(exitText(a.Text), len(atts), observed) {
-				s.trackAgentSendReplyWaitWithPolicy(sendCtx, self, am.ID, c, sentAt, replyWake, inputID)
+				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt, replyWake, inputID)
 				if note := agentwait.ReceiptNote(replyWake, replyWakeOmitted); note != "" {
 					out += "\n" + note
 				}
@@ -1739,7 +1738,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			note += " Note: " + said + "." // the engine ran another of the same kind, its default model, a lower effort (#8140)
 		}
 		finish := func(receipt string) string {
-			return s.waitAgentReply(ctx, receipt, inputID, wait, agentwait.FixedTarget(am.ID, res.Session.SessionID))
+			text, _ := agentwait.Wait(ctx, s, receipt, inputID, wait, agentwait.PollInterval, agentwait.FixedTarget(am.ID, res.Session.SessionID), questionSummary)
+			return text
 		}
 		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt, task.ID) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)

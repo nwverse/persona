@@ -671,10 +671,11 @@ func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error 
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if _, running := n.agents[id]; running {
+	if _, running := n.panes.AgentOK(id); running {
 		return orca.TerminalChangedRefusal()
 	}
-	for _, p := range n.layouts[h.Kind()].panes {
+	l, _ := n.hostBook.LayoutOf(h.Kind())
+	for p := range l.Panes() {
 		if p.PaneID == pane {
 			return orca.TerminalChangedRefusal()
 		}

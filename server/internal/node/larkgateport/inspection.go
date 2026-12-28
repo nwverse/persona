@@ -75,6 +75,9 @@ func ReadFormattingPipeline(cmd string, gates []proto.CommandGate, validTimeout 
 			if words[j], dynamic, _ = shellcmd.DecodeWord(arg, nil); dynamic {
 				return false
 			}
+			if i > 0 && hasUnquotedGlob(arg) {
+				return false
+			}
 		}
 		if i > 0 {
 			// Do not inherit larkFilters: sort/uniq have output paths, and this exception never includes interpreters or
@@ -111,6 +114,15 @@ func ReadFormattingPipeline(cmd string, gates []proto.CommandGate, validTimeout 
 		}
 	}
 	return true
+}
+
+func hasUnquotedGlob(word *syntax.Word) bool {
+	for _, part := range word.Parts {
+		if lit, ok := part.(*syntax.Lit); ok && strings.ContainsAny(lit.Value, "*?[") {
+			return true
+		}
+	}
+	return false
 }
 
 // stdinCut accepts cut invocations that read strictly from stdin with no file operands.

@@ -110,13 +110,13 @@ const mockFileIoState = {
 };
 globalThis.__w29dFileIo = {
   OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4, READ_ONLY: 8, READ_WRITE: 16, APPEND: 32 },
-  statSync(path) {
+  async stat(path) {
     if (mockFileIoState.dirs.has(path)) return { size: 0 };
     if (mockFileIoState.files.has(path)) return { size: mockFileIoState.files.get(path) };
     throw new Error('ENOENT');
   },
-  mkdirSync(path) { mockFileIoState.dirs.add(path); },
-  openSync(path, flags) {
+  async mkdir(path) { mockFileIoState.dirs.add(path); },
+  async open(path, flags) {
     const fd = mockFileIoState.nextFd++;
     mockFileIoState.opened.push({ path, flags, fd });
     if ((flags & 4) !== 0 || !mockFileIoState.files.has(path)) {
@@ -129,16 +129,14 @@ globalThis.__w29dFileIo = {
     return buf.byteLength;
   },
   async fsync(fd) { mockFileIoState.synced.push(fd); },
-  fsyncSync(fd) { mockFileIoState.synced.push(fd); },
   async close(fd) { mockFileIoState.closed.push(fd); },
-  closeSync(fd) { mockFileIoState.closed.push(fd); },
-  unlinkSync(path) {
+  async unlink(path) {
     mockFileIoState.unlinked.push(path);
     mockFileIoState.files.delete(path);
   },
-  get truncateSync() {
+  get truncate() {
     if (!mockFileIoState.truncateAvailable) return undefined;
-    return (path, len) => {
+    return async (path, len) => {
       if (mockFileIoState.truncateShouldThrow) throw new Error('EIO');
       mockFileIoState.truncated.push({ path, len });
       mockFileIoState.files.set(path, len);
@@ -301,6 +299,7 @@ test('CronSchedule enforces strict 5-field server rules, rejects forbidden synta
   });
   assert.equal(payload.repeat, 'cron');
   assert.equal(payload.cron, '*/15 9-17 * * 1-5');
+  assert.equal('id' in payload, false, 'the Hub selects an edited task from the URL');
   assert.equal('schedule_kind' in payload, false, 'MUST NEVER emit schedule_kind');
   assert.equal('tz' in payload, false, 'MUST NEVER emit tz');
 });
@@ -1391,8 +1390,8 @@ test('Blocking #6, #7, #8, #9 & Polish #2–#6: phone board tab, Kanban ForEach 
   // Polish #2 & #3: ManagementModel.setScheduleEnabled preserves cron; CronScheduleEditor removes dead branch; CronSchedule rejects impossible calendar dates
   const mgmtSrc = readEts('models/ManagementModel.ets');
   const setEnBlock = mgmtSrc.slice(mgmtSrc.indexOf('async setScheduleEnabled('), mgmtSrc.indexOf('beginSchedule('));
-  assert.match(setEnBlock, /buildScheduleTaskPayload\(/);
-  assert.match(setEnBlock, /cron:\s*draft\.cron/);
+  assert.match(setEnBlock, /Wire\.payload\(\['enabled'\], \[enabled\]\)/);
+  assert.doesNotMatch(setEnBlock, /buildScheduleTaskPayload\(|draft\.cron/);
   const cronEditorSrc = readEts('components/CronScheduleEditor.ets');
   assert.doesNotMatch(cronEditorSrc, /parseVisualCron\(this\.cron\) === null\)\s*\{[\s\S]{0,160}const parsed = parseVisualCron\(this\.cron\)/);
   assert.equal(validateCronExpression('0 9 31 2 *').errorCode, 'cron_err_never');
