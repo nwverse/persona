@@ -276,15 +276,21 @@ func (h *Manager) feishuChannelFromBotView(ctx context.Context, v feishuBotView)
 	return out
 }
 
-// The registry admits at most one active owner. A disabled channel
-// remains visible for setup when there is no active owner.
+// The registry admits at most one active owner. Without one, an enabled channel
+// that cannot run stays visible with its error, else a disabled one for setup.
 func (ps *extensions) voiceProvider() *extension.Extension {
 	if ps == nil {
 		return nil
 	}
 	var provider *extension.Extension
 	for _, p := range ps.reg.Snapshots() {
-		if p.Problem == "" && len(p.Manifest.Items("voice")) > 0 && (provider == nil || p.Record.Enabled) {
+		if len(p.Manifest.Items("voice")) == 0 {
+			continue
+		}
+		if p.Record.Enabled && p.Problem == "" {
+			return p
+		}
+		if provider == nil || p.Record.Enabled && !provider.Record.Enabled {
 			provider = p
 		}
 	}

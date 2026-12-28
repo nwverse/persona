@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -726,6 +727,16 @@ func TestVoiceInstalledPackageKeepsItsSlotOnModuleBuild(t *testing.T) {
 	}
 	if h.IsTranscriptionContribution("") || !h.installedModuleProvider(t.Context(), p).Official {
 		t.Fatal("the fresh package took the default transcription, or lost the key's guarantee")
+	}
+	// Its files gone, the enabled channel is listed with the error rather than hidden.
+	row := officialVoiceRow(mid, false, `{}`)
+	row.Enabled = true
+	if err := errors.Join(os.RemoveAll(p.Dir), h.store.(extension.Store).PutExtension(t.Context(), row)); err != nil {
+		t.Fatal(err)
+	}
+	restartExtensions(h)
+	if v, ok := h.voiceChannel(t.Context()); !ok || !v.Enabled || v.State != channel.StateError || v.Error == "" {
+		t.Fatalf("broken voice package: %+v, listed %t", v, ok)
 	}
 }
 
