@@ -279,8 +279,10 @@ func TestPublicIPRejectsNonGlobalAndScopedAddresses(t *testing.T) {
 		netip.AddrFrom4([4]byte{239, 255, 255, 250}),
 		netip.AddrFrom4([4]byte{255, 255, 255, 255}),
 		netip.MustParseAddr("ff02::1"),
+		netip.MustParseAddr("ff02::1%eth0"),
 		netip.MustParseAddr("ff0e::1"),
-		netip.MustParseAddr("2001:db8::1%eth0"),
+		netip.MustParseAddr("fe80::1%eth0"),
+		netip.MustParseAddr("fd00::1%eth0"),
 		netip.MustParseAddr("::ffff:0.1.2.3"),
 		netip.MustParseAddr("::ffff:224.0.0.1"),
 	}
@@ -291,14 +293,22 @@ func TestPublicIPRejectsNonGlobalAndScopedAddresses(t *testing.T) {
 	}
 
 	thisNetOrigin := "http://" + netip.AddrFrom4([4]byte{0, 1, 2, 3}).String() + ":18660"
-	if IsPublicOrigin(thisNetOrigin) {
-		t.Fatalf("IsPublicOrigin(%q) = true, want false", thisNetOrigin)
+	for _, raw := range []string{
+		thisNetOrigin,
+		"https://[2001:db8::1%25eth0]",
+		"https://[2001:db8::1%2525eth0]",
+		"http://[2001:db8::1%25en0]:18660",
+	} {
+		if IsPublicOrigin(raw) {
+			t.Fatalf("IsPublicOrigin(%q) = true, want false", raw)
+		}
 	}
 
 	for _, ip := range []netip.Addr{
 		netip.MustParseAddr("203.0.113.7"),
 		netip.MustParseAddr("::ffff:203.0.113.7"),
 		netip.MustParseAddr("2001:db8::1"),
+		netip.MustParseAddr("2001:db8::1%eth0"),
 	} {
 		got, ok := PublicIP(ip)
 		if !ok || got.Is4In6() || got.Zone() != "" {
@@ -310,7 +320,8 @@ func TestPublicIPRejectsNonGlobalAndScopedAddresses(t *testing.T) {
 func TestRapidPublicIPInvariants(t *testing.T) {
 	thisNet := netip.MustParsePrefix("0.0.0.0/8")
 	rapid.Check(t, func(rt *rapid.T) {
-		// Explicitly test non-global families (this-network, multicast, broadcast, zoned IPv6).
+		// Explicitly test non-global families (this-network, multicast, broadcast)
+		// and zoned IPv6 classification across PublicIP vs IsPublicOrigin.
 		b1 := byte(rapid.IntRange(0, 255).Draw(rt, "b1"))
 		b2 := byte(rapid.IntRange(0, 255).Draw(rt, "b2"))
 		b3 := byte(rapid.IntRange(0, 255).Draw(rt, "b3"))
@@ -324,9 +335,24 @@ func TestRapidPublicIPInvariants(t *testing.T) {
 		if got, ok := PublicIP(netip.AddrFrom4([4]byte{255, 255, 255, 255})); ok {
 			rt.Fatalf("limited broadcast accepted: %s", got)
 		}
-		zoned := netip.MustParseAddr("2001:db8::1").WithZone("eth0")
-		if got, ok := PublicIP(zoned); ok {
-			rt.Fatalf("zoned IPv6 accepted: %s", got)
+		zone := rapid.StringMatching(`[a-z][a-z0-9]{1,5}`).Draw(rt, "zone")
+		zonedGlobal := netip.MustParseAddr("2001:db8::1").WithZone(zone)
+		if got, ok := PublicIP(zonedGlobal); !ok || got != netip.MustParseAddr("2001:db8::1") || got.Zone() != "" {
+			rt.Fatalf("PublicIP(%s) = (%s, %t), want zoneless 2001:db8::1 true", zonedGlobal, got, ok)
+		}
+		for _, rawOrigin := range []string{
+			"https://[2001:db8::1%25" + zone + "]",
+			"https://[2001:db8::1%2525" + zone + "]",
+		} {
+			if IsPublicOrigin(rawOrigin) {
+				rt.Fatalf("zoned IPv6 origin accepted by IsPublicOrigin: %q", rawOrigin)
+			}
+		}
+		for _, nonGlobal := range []string{"fe80::1", "ff02::1", "fd00::1"} {
+			zonedNonGlobal := netip.MustParseAddr(nonGlobal).WithZone(zone)
+			if got, ok := PublicIP(zonedNonGlobal); ok {
+				rt.Fatalf("zoned non-global IPv6 accepted: PublicIP(%s) = %s", zonedNonGlobal, got)
+			}
 		}
 
 		// Arbitrary IPv4 address: any accepted address must satisfy all global-unicast public invariants.

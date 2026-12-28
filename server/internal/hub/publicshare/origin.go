@@ -58,13 +58,14 @@ func MatchesOriginHost(r *http.Request, origin string) bool {
 }
 
 // PublicIP classifies a literal IP address as reachable on the public internet:
-// it rejects invalid, interface-zoned, non-global-unicast (loopback, link-local,
-// multicast, limited broadcast, unspecified), RFC1918/ULA private, CGNAT
-// (RFC 6598), and this-network (RFC 1122/6890) addresses. The returned address
-// is unmapped.
+// it rejects invalid, non-global-unicast (loopback, link-local, multicast,
+// limited broadcast, unspecified), RFC1918/ULA private, CGNAT (RFC 6598), and
+// this-network (RFC 1122/6890) addresses. Interface zones are stripped before
+// classification so zoned global unicast IPv6 endpoints still classify as
+// public; the returned address is unmapped and zoneless.
 func PublicIP(ip netip.Addr) (netip.Addr, bool) {
-	ip = ip.Unmap()
-	if !ip.IsValid() || ip.Zone() != "" || !ip.IsGlobalUnicast() ||
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsValid() || !ip.IsGlobalUnicast() ||
 		ip.IsPrivate() || sharedCarrier.Contains(ip) || thisNetwork.Contains(ip) {
 		return netip.Addr{}, false
 	}
@@ -114,12 +115,11 @@ func IsPublicOrigin(raw string) bool {
 		return false
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
 		if ip.Zone() != "" {
 			return false
 		}
 		_, ok := PublicIP(ip)
-		return ok && ip.IsGlobalUnicast()
+		return ok
 	}
 	if isAmbiguousIPv4Literal(host) {
 		return false
