@@ -781,7 +781,7 @@ func (s *Service) removeTodoIn(ctx context.Context, personal db.PersonalTodoStor
 		if err == nil {
 			err = s.investigationParentDeleteError(ctx, current)
 		}
-		if err == nil && current.Supervision != nil && current.Supervision.Investigation != nil && current.Supervision.Investigation.Version != 0 {
+		if err == nil && current.Supervision != nil && current.Supervision.Investigation != nil && (current.Supervision.Investigation.Version != 0 || current.Supervision.Investigation.Stale) {
 			err = s.investigationTransitionErrorWithProbe(ctx, current, current.Supervision, nil, staleChecked, staleGone)
 		}
 		if err == nil && lockedSupervise {
@@ -1251,19 +1251,20 @@ func (b *todoBook) read(ctx context.Context, ids map[string]bool, keep func(*Tod
 
 // todoNow is the in-memory projection for state and linkage checks. Use todo for full details.
 func (s *Service) todoNow(id string) (Todo, bool) {
-	if s == nil {
+	if s == nil || s.todos.window.Ensure(context.Background(), id) != nil {
 		return Todo{}, false
 	}
-	if s.todos.window.Ensure(context.Background(), id) != nil {
-		return Todo{}, false
+	return s.todos.resident(id)
+}
+
+// resident is todoNow for a to-do already in memory. It never reads the store, so a transaction may call it.
+func (b *todoBook) resident(id string) (Todo, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if t, ok := b.todos[id]; ok {
+		return copyTodoLocked(t), true
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t, ok := s.todos.todos[id]
-	if !ok {
-		return Todo{}, false
-	}
-	return copyTodoLocked(t), true
+	return Todo{}, false
 }
 
 // todosOf are the todos opened from conversation ("*": from any) as tasks; none when they can't be read. A question's

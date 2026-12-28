@@ -56,13 +56,7 @@ func (n *Node) codexPublicForPane(pane, raw string) string {
 
 func (n *Node) readonlyPresenceLocked() readonlyreport.Presence {
 	waiting, starting := n.panes.Counts()
-	return readonlyreport.BuildPresenceWithWaiting(n.panes.Session, n.agents, n.panes.Starting, func(pane string) string {
-		w := n.panes.Wait(pane)
-		if w == nil {
-			return ""
-		}
-		return w.ID()
-	}, false).WithNodeReadiness(n.state != nil && n.state.isLoading(), n.stateReady, n.agentsCommitted,
+	return readonlyreport.BuildPresenceWithWaiting(n.panes.Session, n.agents, n.panes.Starting, func(pane string) string { return n.panes.Wait(pane).ID() }, false).WithNodeReadiness(n.state != nil && n.state.isLoading(), n.stateReady, n.agentsCommitted,
 		waiting, starting, n.hostAgents, n.hosts)
 }
 
@@ -83,10 +77,14 @@ func (n *Node) resolveCodexRows(rows map[string]host.Agent) readonlyreport.Codex
 	return reg.ResolveCodex(rows, n.codexSessionOf)
 }
 
+// issueReadonlyReports sweeps, then issues a grant with n.mu released: that identifies and opens the node's binary.
 func (n *Node) issueReadonlyReports() (string, error) {
+	resolved := n.resolveCodexRows(nil)
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.readonlyRegistryLocked().Issue(n.bin, n.readonlyPresenceLocked().WithCodexIdentity(n.codexSessionOf))
+	n.revokeExitedReadonlyReportsLocked(resolved)
+	reg, bin := n.readonlyRegistryLocked(), n.bin
+	n.mu.Unlock()
+	return reg.Issue(bin)
 }
 
 func (n *Node) bindReadonlyReports(token, pane, session string) {
@@ -124,8 +122,11 @@ func (n *Node) releaseReadonlyReports() {
 	reg.RevokeAllOwned()
 }
 
+// A connection that has ended sweeps nothing: its view is old, and its successor shares the grants (carry.go).
 func (n *Node) revokeExitedReadonlyReportsLocked(resolved readonlyreport.CodexSessions) {
-	n.readonlyReports.Prune(n.readonlyPresenceLocked().WithCodexSessions(resolved))
+	if n.serveCtx == nil || n.serveCtx.Err() == nil {
+		n.readonlyReports.Prune(n.readonlyPresenceLocked().WithCodexSessions(resolved))
+	}
 }
 
 func (n *Node) readonlyReportSocketRPC(ctx context.Context, req sockRequest, peerPID int) any {

@@ -4183,26 +4183,34 @@ nonisolated struct APIClient: Sendable {
     }
     /// Every computer's tokens on each of the last `days` days (1–371) in the user's zone, oldest first, the last today
     /// (`GET /api/v1/usage/days`, docs/server/machines.md "Token usage history"): the assistant's on the Persona page.
-    /// 404 from a hub before it.
+    /// 404 from a hub before it. Decoded off the main actor so large histories do not stall tab switches.
     func usageDays(_ days: Int) async throws -> UsageDays {
-        struct Body: Decodable { var usage: UsageDays }
-        return try await currentAssistantSettings().get("/api/v1/usage/days", query: ["days": String(days)], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageDays }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/days", query: ["days": String(days)], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// The last `days` days (1–7) by the hour, each computer's share and the total (`GET /api/v1/usage/hours`).
     func usageHours(_ days: Int = 7) async throws -> UsageHours {
-        struct Body: Decodable { var usage: UsageHours }
-        return try await currentAssistantSettings().get("/api/v1/usage/hours", query: ["days": String(days)], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageHours }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/hours", query: ["days": String(days)], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// Today's, the last 3 and the last 7 days' tokens by project across computers (`GET /api/v1/usage/projects`, #16530,
     /// docs/server/machines.md "Token usage by project"). 404 from a hub before it.
     func usageProjects() async throws -> UsageProjects {
-        struct Body: Decodable { var usage: UsageProjects }
-        return try await currentAssistantSettings().get("/api/v1/usage/projects", as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageProjects }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/projects", as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// One project's breakdown for the same ranges (`GET /api/v1/usage/projects/detail`).
     func usageProjectDetail(_ key: String) async throws -> UsageProjectDetail {
-        struct Body: Decodable { var usage: UsageProjectDetail }
-        return try await currentAssistantSettings().get("/api/v1/usage/projects/detail", query: ["key": key], as: Body.self).usage
+        nonisolated struct Body: Decodable, Sendable { var usage: UsageProjectDetail }
+        let response = try await currentAssistantSettings().getDecodedOffMain("/api/v1/usage/projects/detail", query: ["key": key], as: Body.self)
+        try Task.checkCancellation()
+        return response.usage
     }
     /// Whether this device has the Home Screen widgets, alone: while its app is not open, the hub wakes it to write them
     /// again when the agents' counts change (#5721). An older hub keeps the field and does nothing with it.
@@ -4278,6 +4286,18 @@ extension Error {
 
     /// The message to show, or nil for a cancellation, a timeout or no network.
     nonisolated var shown: String? { isQuiet ? nil : localizedDescription }
+
+    /// Plain-language text for a Settings read or write failure. The hub's own `APIError` wording is kept when it
+    /// has one; any other error (a lost connection, a decode failure) gets one short generic sentence, because its
+    /// `localizedDescription` names technical domains such as `NSURLErrorDomain`. Callers that must stay silent on
+    /// cancellation check `isCancellation` first.
+    nonisolated var settingsFailureText: String {
+        if let api = self as? APIError,
+           let text = api.shown?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            return text
+        }
+        return String(localized: "Can't reach the hub")
+    }
 }
 
 /// Spaces ("machine/space name") and agents ("machine/session") kept at the top of Develop.
