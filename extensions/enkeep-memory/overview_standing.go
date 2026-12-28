@@ -248,7 +248,7 @@ func (a *app) syncOverviewSingleSource(st *store.State, background ...bool) {
 			mig.Stats.RulesNew, mig.Stats.ClaimsNew, n, mig.Stats.ReviewItems)
 	}
 	if bg {
-		a.markServedRefresh("overview_sync")
+		a.servedChanged(false, "overview_sync")
 	} else {
 		a.invalidateMemoryCaches("overview_sync")
 	}

@@ -375,21 +375,13 @@ func (a *app) logLedgerChangedEvent(statusClass string, rulebookEmpty bool) {
 	)
 }
 
-// invalidateLocalMemoryCaches drops every process-local projection of memory.entries without sending a hub
-// notification. Internal write steps that run before the primary state save/publish use this while holding the
-// store lock; the outer committed operation then calls invalidateMemoryCaches after the durable commit.
-func (a *app) invalidateLocalMemoryCaches() {
-	if a == nil {
-		return
-	}
-	a.servedChanged(true, "local")
-	a.logMemoryInvalidation("local", "local")
-}
-
-// changed is the only entry for served-input revisions. Immediate invalidation
+// servedChanged is the only entry for served-input revisions. Immediate invalidation
 // clears every projection before dropping the published set; a background
 // refresh keeps that set readable until a newer candidate is installed.
 func (a *app) servedChanged(invalidate bool, reason string) uint64 {
+	if a == nil {
+		return 0
+	}
 	a.memCacheMu.Lock()
 	a.memCache.gen++
 	a.memCache.lastReason = normalizeInvalidationReason(reason)
@@ -425,6 +417,11 @@ func (a *app) servedChanged(invalidate bool, reason string) uint64 {
 		a.clearWireApplicabilityAudit()
 	}
 	version := a.noteServedChange(invalidate, reason)
+	logChannel := "memory"
+	if reason == "local" {
+		logChannel = "local"
+	}
+	a.logMemoryInvalidation(logChannel, reason)
 	a.resumeServedWorker()
 	return version
 }
@@ -443,7 +440,6 @@ func (a *app) invalidateMemoryCaches(reason ...string) {
 		why = reason[0]
 	}
 	version := a.servedChanged(true, why)
-	a.logMemoryInvalidation("memory", why)
 	// All local caches are invalidated before the hub event is queued. The notifier never calls
 	// Hub.Notify synchronously and never propagates a delivery failure.
 	a.notifyMemoryChanged(why)
@@ -1638,7 +1634,6 @@ func (a *app) memoryPage(p memsrc.Params) (memsrc.Result, memsrc.Counts, error) 
 // servedInputs is the immutable input set shared by reads and background builds.
 type servedInputs struct {
 	version uint64
-	day     string
 	snap    *curate.Snapshot
 	st      *store.State
 	sum     *profile.Summary
@@ -1738,13 +1733,15 @@ func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedIn
 		}
 	}
 	return &servedInputs{
-		day:  asOfDay,
 		snap: snap, st: eff, sum: a.c.ProfileForSnapshot(snap),
 		claims: claimsIn, extras: extras, params: wp,
 	}
 }
 
-func (a *app) loadServedForRead(requestedDay string) (*servedInputs, error) {
+func (a *app) loadServedForRead(ctx context.Context, requestedDay string) (*servedInputs, error) {
+	a.pubMu.Lock()
+	readFloor := a.servedPub.floor
+	a.pubMu.Unlock()
 	if s := a.publishedServed(requestedDay); s != nil {
 		return s, nil
 	}
@@ -1770,9 +1767,22 @@ func (a *app) loadServedForRead(requestedDay string) (*servedInputs, error) {
 			return s, nil
 		}
 		b := a.ensureServedBuild(a.serviceAsOfDay())
-		<-b.done
-		if b.err != nil {
-			return nil, b.err
+		var canceled <-chan struct{}
+		if ctx != nil {
+			canceled = ctx.Done()
+		}
+		select {
+		case <-b.inputs:
+		case <-canceled:
+			return nil, ctx.Err()
+		}
+		if b.inputErr != nil && b.version >= readFloor {
+			return nil, b.inputErr
+		}
+		if b.s != nil && b.version >= readFloor {
+			// Later invalidations do not retroactively invalidate this read's
+			// floor. The candidate's own ViewSet merges the requested view build.
+			return b.s, nil
 		}
 	}
 }
@@ -1833,7 +1843,7 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	auditEpoch := a.wireAuditEpoch.Load()
 	requestedDay := p.AsOfDay
 	cached := a.publishedServed(requestedDay) != nil
-	s, err := a.loadServedForRead(requestedDay)
+	s, err := a.loadServedForRead(ctx, requestedDay)
 	if err != nil {
 		return memsrc.Result{}, memsrc.Counts{}, err
 	}
@@ -1862,7 +1872,7 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	return res, counts, err
 }
 
-func (a *app) warmServedViews(s *servedInputs) (memsrc.Counts, string, error) {
+func (a *app) warmServedViews(s *servedInputs, b *servedBuild) (memsrc.Counts, string, error) {
 	var first memsrc.Counts
 	var firstKey string
 	a.viewMu.Lock()
@@ -1872,6 +1882,12 @@ func (a *app) warmServedViews(s *servedInputs) (memsrc.Counts, string, error) {
 		views = []servedView{{room: s.params.ResidentBytes}}
 	}
 	for i, v := range views {
+		a.pubMu.Lock()
+		stale := b.version < a.servedPub.floor
+		a.pubMu.Unlock()
+		if stale {
+			return counts, "", errServedStale
+		}
 		claimsIn := s.claims
 		cleanup := attachScopedClaimsCachesForMode(s.st, &claimsIn, s.params.UnifiedLine || s.params.WireApplicability)
 		wp := a.servedParams(s, memsrc.Params{
@@ -2695,14 +2711,6 @@ func (a *app) memCacheGeneration() uint64 {
 	a.memCacheMu.RLock()
 	defer a.memCacheMu.RUnlock()
 	return a.memCache.gen
-}
-
-func (a *app) markServedRefresh(reason string) {
-	if a == nil {
-		return
-	}
-	a.logMemoryInvalidation("memory", reason)
-	a.servedChanged(false, reason)
 }
 
 // frozenSelfCardSurface compiles the self-card/atlas surface for the current state and applies the

@@ -60,7 +60,7 @@ func TestServedPublish25KMeasurements(t *testing.T) {
 	var inputTotal time.Duration
 	for i := 0; i < 50; i++ {
 		start := time.Now()
-		s, err := a.loadServedForRead("")
+		s, err := a.loadServedForRead(nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}

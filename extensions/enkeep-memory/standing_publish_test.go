@@ -323,6 +323,62 @@ func TestServedPublishInvalidationDuringBackgroundBuildNotInstalled(t *testing.T
 	}
 }
 
+func TestServedPublishFiveInvalidationsDuringOneReadKeepAtMostTwoBuilds(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 6)
+	readServedPage(t, a, memsrc.Params{})
+	next := servedPublishState(6, "five-withdrawals")
+	delete(next.Entries, "synth-garden-01")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	var active, peak atomic.Int32
+	a.onServedCheckpoint = func(stage string) {
+		if stage != "snapshot" {
+			return
+		}
+		cur := active.Add(1)
+		for {
+			old := peak.Load()
+			if cur <= old || peak.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	a.onWarmMemoryPoolDone = func() { active.Add(-1) }
+	publishServedState(a, c, next)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("initial invalidation build did not start")
+	}
+	readDone := make(chan map[string]bool, 1)
+	go func() {
+		res := readServedPage(t, a, memsrc.Params{})
+		readDone <- resultIDs(res)
+	}()
+	for i := 0; i < 5; i++ {
+		a.servedChanged(true, fmt.Sprintf("withdraw-%d", i))
+	}
+	close(release)
+	var ids map[string]bool
+	select {
+	case ids = <-readDone:
+	case <-time.After(15 * time.Second):
+		t.Fatal("read restarted indefinitely after repeated invalidations")
+	}
+	if ids["synth-garden-01"] {
+		t.Fatal("read returned the withdrawn entry from the new snapshot")
+	}
+	a.waitWarmPool()
+	if got := peak.Load(); got > 2 {
+		t.Fatalf("concurrent served builds = %d, want at most 2", got)
+	}
+}
+
 func TestServedPublishContinuousChangesInstallLatestAndNotifyOnce(t *testing.T) {
 	a, c, _ := newServedPublishApp(t, 4)
 	readServedPage(t, a, memsrc.Params{})
@@ -455,6 +511,47 @@ func TestServedPublishDrainResumeRebuildsPendingWant(t *testing.T) {
 	a.pubMu.Unlock()
 	if s == nil || s.version != want || len(s.st.Entries) != 11 {
 		t.Fatalf("resume did not build pending want: served=%+v want=%d", s, want)
+	}
+}
+
+func TestServedPublishChangeAtExitIsNotLost(t *testing.T) {
+	a, _, _ := newServedPublishApp(t, 5)
+	readServedPage(t, a, memsrc.Params{})
+	a.DrainPublish()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	a.onPublisherExit = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	a.servedChanged(false, "before-exit")
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("publisher did not reach its exit decision")
+	}
+	secondStarted := make(chan struct{})
+	go func() {
+		close(secondStarted)
+		a.servedChanged(false, "at-exit")
+	}()
+	<-secondStarted
+	close(release)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		a.pubMu.Lock()
+		s, want, running := a.servedPub.published, a.servedPub.want, a.servedPub.running
+		a.pubMu.Unlock()
+		if s != nil && s.version == want && !running {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("change at exit was lost: served=%+v want=%d running=%v", s, want, running)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -714,47 +811,26 @@ func TestServedPublishEightColdReadsCoalesceIntoOneBuild(t *testing.T) {
 	a.servedPub.published = nil
 	a.pubMu.Unlock()
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
 	var builds atomic.Int32
 	a.onServedCheckpoint = func(stage string) {
-		if stage == "snapshot" && builds.Add(1) == 1 {
-			close(entered)
-			<-release
+		if stage == "snapshot" {
+			builds.Add(1)
 		}
 	}
 	start := make(chan struct{})
+	ready := sync.WaitGroup{}
+	ready.Add(8)
 	errs := make(chan error, 8)
 	for i := 0; i < 8; i++ {
 		go func() {
+			ready.Done()
 			<-start
 			_, _, err := a.memoryPageCtx(context.Background(), memsrc.Params{Limit: 20})
 			errs <- err
 		}()
 	}
+	ready.Wait()
 	close(start)
-	select {
-	case <-entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("cold build did not start")
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		a.pubMu.Lock()
-		waiters := 0
-		if a.servedPub.build != nil {
-			waiters = a.servedPub.build.waiters
-		}
-		a.pubMu.Unlock()
-		if waiters == 8 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("only %d readers joined the cold build", waiters)
-		}
-		time.Sleep(time.Millisecond)
-	}
-	close(release)
 	for i := 0; i < 8; i++ {
 		select {
 		case err := <-errs:

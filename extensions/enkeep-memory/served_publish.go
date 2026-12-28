@@ -10,11 +10,12 @@ import (
 )
 
 type servedBuild struct {
-	version uint64
-	day     string
-	done    chan struct{}
-	err     error
-	waiters int
+	version  uint64
+	day      string
+	inputs   chan struct{}
+	done     chan struct{}
+	s        *servedInputs
+	inputErr error
 }
 
 type servedPublisher struct {
@@ -68,10 +69,10 @@ func (a *app) publishedServed(requestedDay string) *servedInputs {
 	if s != nil && s.version < p.floor {
 		s = nil
 	}
-	if s != nil && requestedDay != "" && s.day != requestedDay {
+	if s != nil && requestedDay != "" && s.params.AsOfDay != requestedDay {
 		s = nil
 	}
-	staleDay := s != nil && requestedDay == "" && s.day != a.serviceAsOfDay()
+	staleDay := s != nil && requestedDay == "" && s.params.AsOfDay != a.serviceAsOfDay()
 	a.pubMu.Unlock()
 	if staleDay {
 		// The old day remains readable. Its stale date only makes a rebuild due.
@@ -100,32 +101,30 @@ func (a *app) resumeServedWorker() {
 	}
 }
 
+func (a *app) stopServedWorkerLocked(done chan struct{}) {
+	p := &a.servedPub
+	if p.done == done {
+		p.running = false
+		p.done = nil
+	}
+	close(done)
+}
+
 func (a *app) runServedPublisher(done chan struct{}) {
-	defer func() {
-		a.pubMu.Lock()
-		p := &a.servedPub
-		if p.done == done {
-			p.running = false
-			p.done = nil
-		}
-		close(done)
-		a.pubMu.Unlock()
-		a.drain.activeWarm.Add(-1)
-	}()
+	defer a.drain.activeWarm.Add(-1)
 	for {
 		a.pubMu.Lock()
 		p := &a.servedPub
-		if a.pubClosed || a.isDraining() {
-			a.pubMu.Unlock()
-			return
-		}
 		today := a.serviceAsOfDay()
 		s := p.published
-		if s != nil && s.version >= p.want && s.day == today {
-			a.pubMu.Unlock()
-			return
-		}
-		if p.retryAt.After(time.Now()) {
+		stop := a.pubClosed || a.isDraining() ||
+			s != nil && s.version >= p.want && s.params.AsOfDay == today ||
+			p.retryAt.After(time.Now())
+		if stop {
+			if hook := a.onPublisherExit; hook != nil {
+				hook()
+			}
+			a.stopServedWorkerLocked(done)
 			a.pubMu.Unlock()
 			return
 		}
@@ -140,7 +139,7 @@ func (a *app) ensureServedBuild(day string) *servedBuild {
 	p := &a.servedPub
 	created := false
 	if p.build == nil || p.build.day != day || p.build.version < p.floor {
-		b := &servedBuild{version: p.want, day: day, done: make(chan struct{})}
+		b := &servedBuild{version: p.want, day: day, inputs: make(chan struct{}), done: make(chan struct{})}
 		p.build = b
 		if p.builds == nil {
 			p.builds = make(map[*servedBuild]struct{})
@@ -149,7 +148,6 @@ func (a *app) ensureServedBuild(day string) *servedBuild {
 		created = true
 	}
 	b := p.build
-	b.waiters++
 	a.pubMu.Unlock()
 	if created {
 		go a.runServedBuild(b)
@@ -165,23 +163,26 @@ func (a *app) runServedBuild(b *servedBuild) {
 		hook("snapshot")
 	}
 	snap := a.c.Live.Snapshot()
-	var err error
+	var inputErr error
 	var s *servedInputs
 	if snap == nil || snap.State == nil {
-		err = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+		inputErr = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	} else {
 		s = a.buildServedInputs(snap, b.day)
 		if s == nil {
-			err = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+			inputErr = &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 		}
 	}
+	b.s, b.inputErr = s, inputErr
+	close(b.inputs)
+	err := inputErr
 	if err == nil && a.onWarmBuildError != nil {
 		err = a.onWarmBuildError()
 	}
 	var counts memsrc.Counts
 	var auditKey string
 	if err == nil {
-		counts, auditKey, err = a.warmServedViews(s)
+		counts, auditKey, err = a.warmServedViews(s, b)
 		if err != nil {
 			log.Printf("enkeep-memory: background memory build failed; keeping the published set: %v", err)
 		}
@@ -195,11 +196,11 @@ func (a *app) runServedBuild(b *servedBuild) {
 	p := &a.servedPub
 	if err == nil {
 		s.version = b.version
-		if b.version >= p.floor && (p.published == nil || servedNewer(s.version, s.day, p.published.version, p.published.day)) {
+		if b.version >= p.floor && (p.published == nil || servedNewer(s.version, s.params.AsOfDay, p.published.version, p.published.params.AsOfDay)) {
 			p.published = s
-			if s.version == p.want && s.day == a.serviceAsOfDay() &&
-				servedNewer(s.version, s.day, p.notifiedVersion, p.notifiedDay) {
-				p.notifiedVersion, p.notifiedDay = s.version, s.day
+			if s.version == p.want && s.params.AsOfDay == a.serviceAsOfDay() &&
+				servedNewer(s.version, s.params.AsOfDay, p.notifiedVersion, p.notifiedDay) {
+				p.notifiedVersion, p.notifiedDay = s.version, s.params.AsOfDay
 				notify, reason = true, p.reason
 			}
 		}
@@ -214,7 +215,6 @@ func (a *app) runServedBuild(b *servedBuild) {
 		p.retryAt = now.Add(delay)
 		time.AfterFunc(delay, a.resumeServedWorker)
 	}
-	b.err = err
 	if p.build == b {
 		p.build = nil
 	}

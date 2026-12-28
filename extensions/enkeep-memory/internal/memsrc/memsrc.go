@@ -3954,13 +3954,6 @@ func ClearPagePoolCache() {
 	recall.ClearSkeletonCache()
 }
 
-// PagePoolGeneration is advanced by immediate invalidation, not background swaps.
-func PagePoolGeneration() uint64 {
-	pagePoolCache.mu.RLock()
-	defer pagePoolCache.mu.RUnlock()
-	return pagePoolCache.gen
-}
-
 // CacheRetained reports whether any package-level snapshot cache currently retains a state or graph pointer.
 func CacheRetained() (poolState, standingState, skeletonGraph bool) {
 	pagePoolCache.mu.RLock()

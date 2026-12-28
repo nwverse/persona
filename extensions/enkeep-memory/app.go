@@ -167,6 +167,7 @@ type app struct {
 	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	onWarmBuildError       func() error          // optional test hook simulating a background build failure
 	onServedCheckpoint     func(stage string)    // optional test hook before the served snapshot read
+	onPublisherExit        func()                // optional test hook while the publisher holds its exit decision lock
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
@@ -3448,11 +3449,11 @@ func (a *app) saveAndSetPortrait(dir string, pt *portrait.Portrait, notify bool,
 
 func (a *app) notePortraitMemoryChange(notify, background bool) {
 	if background {
-		a.markServedRefresh("portrait")
+		a.servedChanged(false, "portrait")
 	} else if notify {
 		a.invalidateMemoryCaches("portrait")
 	} else {
-		a.invalidateLocalMemoryCaches()
+		a.servedChanged(true, "local")
 	}
 }
 
@@ -3685,7 +3686,7 @@ func (a *app) setPortraitLocal(pt *portrait.Portrait) {
 	a.portraitIOMu.Lock()
 	a.swapPortraitLocked(pt, "", store.FileFingerprint{}, false)
 	a.portraitIOMu.Unlock()
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 }
 
 func (a *app) swapPortraitLocked(pt *portrait.Portrait, dir string, fp store.FileFingerprint, hasFP bool) {
@@ -3904,7 +3905,7 @@ func (a *app) portraitRefreshLightCore(st *store.State, checkDisk bool) {
 	notify := reloaded
 	notifyMemory := func() {
 		if !reloaded && !checkDisk {
-			a.markServedRefresh("portrait")
+			a.servedChanged(false, "portrait")
 		} else {
 			a.invalidateMemoryCaches("portrait")
 		}
@@ -4220,7 +4221,7 @@ func (a *app) syncLedgerRejection(ledgerRef string, evidenceIDs []string, text, 
 	}); err != nil {
 		a.logf("enkeep-memory: sync ledger rejection: %v", err)
 	}
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	return retired
 }
 
@@ -4422,7 +4423,7 @@ func (a *app) markWrongAndSyncLineageLocked(ids []string, markedBy, reason strin
 	// is off still protect replays once shadow/on is enabled.
 	a.syncCorrectionTombstonesForEntries(tombEntries)
 	if len(specs) > 0 || l0Changed {
-		a.invalidateLocalMemoryCaches()
+		a.servedChanged(true, "local")
 	}
 	return markedLabels, missing, l0Changed
 }

@@ -962,7 +962,7 @@ func TestMemoryRecallAsyncWarmup_ConcurrentBuildWaitPublishStress(t *testing.T) 
 				st.Lock()
 				c.Publish()
 				st.Unlock()
-				a.invalidateLocalMemoryCaches()
+				a.servedChanged(true, "local")
 				if done := a.triggerRecallIndexBuild(c.Live.Snapshot().State); done != nil {
 					<-done
 				}

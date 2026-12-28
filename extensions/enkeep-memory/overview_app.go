@@ -113,7 +113,7 @@ func (a *app) onPublish(st *store.State) {
 		background = snap.Background
 	}
 	if background {
-		a.markServedRefresh("curate")
+		a.servedChanged(false, "curate")
 	} else {
 		a.invalidateMemoryCaches("curate")
 	}
@@ -529,7 +529,7 @@ func (a *app) overviewRefreshCore(st *store.State, checkDisk bool, background ..
 		a.ovRefreshValid = false
 		a.ovRefreshMu.Unlock()
 		if bg {
-			a.markServedRefresh("curate")
+			a.servedChanged(false, "curate")
 		} else {
 			a.invalidateMemoryCaches("curate")
 		}
@@ -662,7 +662,7 @@ func (a *app) commit(ctx context.Context, n *overview.State) error {
 	// below reports "unchanged" or skips, because the explicit patterns themselves feed memory.entries.
 	background := isBackgroundCuration(ctx)
 	if background {
-		a.markServedRefresh("curate")
+		a.servedChanged(false, "curate")
 	} else {
 		a.invalidateMemoryCaches("curate")
 	}

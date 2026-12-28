@@ -144,7 +144,7 @@ func (a *app) onLiveDeltaTombstoneLocked(ev store.LiveDeltaEvent) {
 		if err != nil {
 			a.logf("enkeep-memory: stage ledger rejection: %v", err)
 		}
-		a.invalidateLocalMemoryCaches()
+		a.servedChanged(true, "local")
 	} else {
 		a.syncLedgerRejection(ledgerRef, evIDs, textFP, by, day, ev.Reason, "")
 	}
@@ -221,7 +221,7 @@ func (a *app) onLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 	})
 	// Runs inside the primary drain transaction: drop local projections only. The outer caller notifies after
 	// state.json has been saved and published successfully.
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 }
 
 // buildLiveDeltaTombstoneEvents resolves target lineages strictly lock-free (never acquiring c.runMu or c.St.Lock())

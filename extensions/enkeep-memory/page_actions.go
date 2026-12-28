@@ -1028,6 +1028,6 @@ func (a *app) mutatePortraitLocked(fn func(st *store.State, pt *portrait.Portrai
 	}
 	a.swapPortraitLocked(pt, dir, fp, fp.Exists)
 	a.portraitIOMu.Unlock()
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	return nil
 }
