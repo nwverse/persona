@@ -35,5 +35,9 @@
   "list_hint": "Send /list <number> to chat with that conversation.",
   "agents_hint": "Send /agents <number> to chat with that Agent.",
   "start_usage": "Usage: /start <what it should do>. Pick a machine with /start <machine> <task>. Online machines:",
-  "list_switched": "Messages now go to “{name}”."
+  "list_switched": "Messages now go to “{name}”.",
+  "progress_took": "Working · {took} so far",
+  "progress_earlier_one": "{count} earlier step",
+  "progress_earlier_other": "{count} earlier steps",
+  "progress_done": "Finished · {took}"
 }

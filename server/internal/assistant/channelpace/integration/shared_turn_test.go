@@ -149,12 +149,17 @@ func waitingOn(t *testing.T, h *conversationHub, messages ...string) *assistant.
 // following starts a service that takes runs up again.
 func following(t *testing.T, h *conversationHub, runs []*channel.Run) *assistant.Service {
 	t.Helper()
+	return followingOn(t, h, runs)
+}
+
+func followingOn(t *testing.T, h assistant.Hub, runs []*channel.Run) *assistant.Service {
+	t.Helper()
 	anchors := channelroute.Anchors{}.With(machine, session, assistantwire.ChannelAnchor{Contribution: "examplechat", ReplyTo: runs[0].ReplyTo, Sequence: 1})
 	raw, err := json.Marshal(map[string]any{"runs": runs, "channel_anchor": anchors})
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &platformtest.MemStore{}
+	store := &platformtest.ChannelStore{}
 	store.SetRaw("channels.state", raw)
 	s := assistant.New(assistant.Options{Hub: h, Store: func() assistant.Store { return store }, Logf: func(string, ...any) {}})
 	t.Cleanup(s.Close)

@@ -35,5 +35,9 @@
   "list_hint": "发 /list <序号> 切到该对话。",
   "agents_hint": "发 /agents <序号> 切到该 Agent。",
   "start_usage": "用法：/start <要做什么>；指定电脑：/start <电脑名> <任务>。在线电脑：",
-  "list_switched": "之后的消息发给“{name}”。"
+  "list_switched": "之后的消息发给“{name}”。",
+  "progress_took": "处理中 · 已用 {took}",
+  "progress_earlier_one": "前面还有 {count} 步",
+  "progress_earlier_other": "前面还有 {count} 步",
+  "progress_done": "这一轮已结束 · 用时 {took}"
 }

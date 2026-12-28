@@ -35,5 +35,9 @@
   "list_hint": "/list <番号> を送るとそのチャットに切り替わります。",
   "agents_hint": "/agents <番号> を送るとそのエージェントに切り替わります。",
   "start_usage": "使い方: /start <やること>。PCを指定: /start <PC名> <タスク>。オンラインのPC:",
-  "list_switched": "以降のメッセージは「{name}」に送ります。"
+  "list_switched": "以降のメッセージは「{name}」に送ります。",
+  "progress_took": "対応中 · {took} 経過",
+  "progress_earlier_one": "以前の手順が {count} 件",
+  "progress_earlier_other": "以前の手順が {count} 件",
+  "progress_done": "このやり取りは終了しました · {took}"
 }

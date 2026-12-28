@@ -105,6 +105,7 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 	f.s.larkModule().TurnProgress(ctx, r, took, steps, live)
 }
 
+func (feishuSink) draws(context.Context, *channel.Run) bool { return true }
 func (f feishuSink) folded(ctx context.Context, o *channel.Run, owner *chanLive) {
 	var st any
 	if owner != nil {
