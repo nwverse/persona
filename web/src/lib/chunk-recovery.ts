@@ -51,7 +51,26 @@ export function reloadClearingShell(reload: () => void = reloadPage): void {
   else reload();
 }
 
-/** Reloads once when a hashed chunk fails to load (e.g. after a hub redeploy); returns true when a reload was started. */
+/** Whether clearing the cached shell and reloading can help: only when this page's build is gone from the server (a
+ *  redeploy: the file the error names, else the page's entry script, answers 404 or 410). A file that cannot be had at
+ *  all (the server out of reach while the browser reports itself online) is not a new build, and clearing then would
+ *  take away the service worker's offline copy. index.html's boot guard decides the same way (mayClear). */
+export async function mayClearShell(error: unknown): Promise<boolean> {
+  const msg = error instanceof Error ? error.message : String(error);
+  const named = /(?:https?:\/\/[^\s'")]+)?\/assets\/[^\s'"?#)]+/.exec(msg)?.[0];
+  const page = typeof document === "undefined" ? undefined : document;
+  const target = named ?? page?.querySelector<HTMLScriptElement>('script[type="module"][src*="assets/"]')?.src;
+  if (!target || typeof fetch !== "function") return false;
+  try {
+    const r = await fetch(new URL(target, page?.baseURI), { method: "HEAD", cache: "no-store", credentials: "same-origin" });
+    return r.status === 404 || r.status === 410;
+  } catch {
+    return false;
+  }
+}
+
+/** Reloads once when a hashed chunk fails to load after a hub redeploy; returns true when it takes the error. The reload
+ *  follows only once the server confirms the build is gone (mayClearShell), never otherwise. */
 export function reloadForStaleChunk(
   error: unknown,
   reload: () => void = reloadPage,
@@ -73,6 +92,8 @@ export function reloadForStaleChunk(
       : undefined;
     if (nav?.type === "reload") return false;
   }
-  reloadClearingShell(reload);
+  void mayClearShell(error).then((stale) => {
+    if (stale) reloadClearingShell(reload);
+  });
   return true;
 }

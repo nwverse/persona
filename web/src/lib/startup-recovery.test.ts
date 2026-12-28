@@ -28,6 +28,10 @@ describe("startup and stale-chunk recovery", () => {
   it("clears the cached shell and reloads once on the first startup chunk failure, then renders a recovery UI instead of looping", async () => {
     const deleted: string[] = [];
     vi.stubGlobal("caches", { delete: async (name: string) => { deleted.push(name); return true; } });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 }))); // a redeploy: the old build is gone
+    // WebKit names no file: what is asked is the page's entry script
+    const entry = Object.assign(document.createElement("script"), { type: "module", src: "/assets/main-old.js" });
+    document.body.appendChild(entry);
     const consoleErr = vi.spyOn(console, "error").mockImplementation(() => {});
     const reload = vi.fn();
     const mount = document.createElement("div");
@@ -38,6 +42,7 @@ describe("startup and stale-chunk recovery", () => {
     expect(recoverStartup(mount, err, reload)).toBe(true);
     await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
     expect(deleted).toEqual([SHELL_CACHE]);
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toEqual(new URL("http://localhost:3000/assets/main-old.js"));
 
     // Second failure inside the 60s reload window must not loop; it renders an interactive recovery UI.
     expect(recoverStartup(mount, err, reload)).toBe(false);
@@ -50,6 +55,32 @@ describe("startup and stale-chunk recovery", () => {
     await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(2));
     expect(deleted).toEqual([SHELL_CACHE, SHELL_CACHE]);
     expect(consoleErr).toHaveBeenCalled();
+  });
+
+  it("asks the server before it clears anything, and keeps the cached shell unless the build is gone", async () => {
+    const deleted: string[] = [];
+    vi.stubGlobal("caches", { delete: async (name: string) => { deleted.push(name); return true; } });
+    const err = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/App-abc.js");
+    // the server out of reach while the browser reports itself online, the file there, a server error: no reload
+    for (const answer of [() => Promise.reject(new TypeError("Failed to fetch")), async () => new Response(null), async () => new Response(null, { status: 502 })]) {
+      sessionStorage.clear();
+      const fetcher = vi.fn(answer);
+      vi.stubGlobal("fetch", fetcher);
+      const reload = vi.fn();
+      expect(reloadForStaleChunk(err, reload)).toBe(true);
+      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fetcher.mock.calls[0]).toEqual([new URL("https://hub.example.com/assets/App-abc.js"), { method: "HEAD", cache: "no-store", credentials: "same-origin" }]);
+      expect(reload).not.toHaveBeenCalled();
+    }
+    expect(deleted).toEqual([]);
+    // a new build (the file is gone): clears and reloads as before
+    sessionStorage.clear();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 410 })));
+    const reload = vi.fn();
+    expect(reloadForStaleChunk(err, reload)).toBe(true);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(deleted).toEqual([SHELL_CACHE]);
   });
 
   it("does not loop-reload when sessionStorage is blocked and the current navigation is already a reload", () => {

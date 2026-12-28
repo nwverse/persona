@@ -134,6 +134,8 @@
         ];
         var mounted = false;
         var recovering = false;
+        var checking = false; // asking the server whether the build is gone (mayClear)
+        var notStale = false; // it answered that it is not
         var fallbackShown = false;
         var reportsSent = 0;
         var lastRejectionMsg = "";
@@ -303,13 +305,12 @@
           Promise.all(tasks).then(finish, finish);
         }
 
-        function canAutoReload() {
+        // Whether the one automatic reload a minute is still free (it is taken by markAutoReload once a reload starts).
+        function mayAutoReload() {
           var now = Date.now();
           try {
             var prev = Number(sessionStorage.getItem(RELOAD_KEY));
-            if (Number.isFinite(prev) && prev > 0 && now - prev <= RELOAD_WINDOW_MS) return false;
-            sessionStorage.setItem(RELOAD_KEY, String(now));
-            return true;
+            return !(Number.isFinite(prev) && prev > 0 && now - prev <= RELOAD_WINDOW_MS);
           } catch (_) {
             try {
               if (new URLSearchParams(location.search).has("_boot_r")) return false;
@@ -317,6 +318,30 @@
               if (nav && nav.type === "reload") return false;
             } catch (_) {}
             return true;
+          }
+        }
+
+        function markAutoReload() {
+          try {
+            sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
+          } catch (_) {}
+        }
+
+        // Whether clearing the caches and reloading can help: only when this page's build is gone from the server (a
+        // redeploy: the failed file, else the page's entry script, answers 404 or 410). A file that cannot be had at all
+        // (the server out of reach while the browser reports itself online) is not a new build, and clearing then would
+        // take away the service worker's offline copy.
+        function mayClear(url, answer) {
+          var entry = document.querySelector('script[type="module"][src*="assets/"]');
+          var target = url || (entry && entry.src) || "";
+          if (!target || typeof fetch !== "function") { answer(false); return; }
+          try {
+            fetch(new URL(target, document.baseURI).toString(), { method: "HEAD", cache: "no-store", credentials: "same-origin" }).then(
+              function (r) { answer(r.status === 404 || r.status === 410); },
+              function () { answer(false); }
+            );
+          } catch (_) {
+            answer(false);
           }
         }
 
@@ -453,14 +478,24 @@
           attachPanel(wrap);
         }
 
-        function handleFailure(reason, message, assetPath, isChunk) {
+        function handleFailure(reason, message, assetPath, isChunk, assetUrl) {
           if (mounted || recovering) return;
           var online = typeof navigator === "undefined" || navigator.onLine !== false;
-          if (isChunk && online && !noBootReload() && canAutoReload()) {
-            recovering = true;
-            if (timer !== null) { clearTimeout(timer); timer = null; }
-            sendReport("chunk_error", message, assetPath, true);
-            clearShellAndCaches(false, navigateReload);
+          if (isChunk && online && !noBootReload() && (checking || notStale || mayAutoReload())) {
+            // Otherwise the failure is left to the watchdog, and so are later ones before mount (an optional preload, the
+            // server out of reach).
+            if (checking || notStale) return;
+            checking = true;
+            mayClear(assetUrl || assetPath, function (stale) {
+              checking = false;
+              if (!stale) { notStale = true; return; }
+              if (mounted || recovering) return;
+              recovering = true;
+              markAutoReload();
+              if (timer !== null) { clearTimeout(timer); timer = null; }
+              sendReport("chunk_error", message, assetPath, true);
+              clearShellAndCaches(false, function () { if (!mounted) navigateReload(); });
+            });
             return;
           }
           sendReport(reason, message, assetPath, false);
@@ -477,7 +512,7 @@
               var rawUrl = target.src || target.href || "";
               var assetPath = scrubPath(rawUrl);
               var isChunk = assetPath.indexOf("/assets/") !== -1;
-              handleFailure(isChunk ? "chunk_error" : "resource_error", "Failed to load " + tag.toLowerCase() + (assetPath ? " " + assetPath : ""), assetPath, isChunk);
+              handleFailure(isChunk ? "chunk_error" : "resource_error", "Failed to load " + tag.toLowerCase() + (assetPath ? " " + assetPath : ""), assetPath, isChunk, rawUrl);
             }
             return;
           }
