@@ -3457,16 +3457,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			_ = n.refreshForPage(p.SessionID, f) // not behind a catch-up's pushes (#13677)
 		}
 		if p.UserInputs {
-			if p.Highlights {
-				if p.MetaOnly {
-					return f.CompactUserInputsWithHighlights(ctx, p.BeforeSeq, p.PendingToolUseIDs, p.StarredItemIDs)
-				}
-				return f.UserInputsWithHighlights(ctx, p.BeforeSeq, p.PendingToolUseIDs, p.StarredItemIDs)
-			}
-			if p.MetaOnly {
-				return f.CompactUserInputs(ctx, p.BeforeSeq)
-			}
-			return f.UserInputs(ctx, p.BeforeSeq)
+			return f.SessionUserInputs(ctx, p.BeforeSeq, p.MetaOnly, p.Highlights, p.PendingToolUseIDs, p.StarredItemIDs)
 		}
 		// Items are kept without their image data; a caller that did not ask for lazy images (an older hub) gets it.
 		// Finished subagents' results carry what they used (agent_usage.go).
@@ -3510,7 +3501,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			page, more, span := f.PageTurns(p.BeforeSeq, min(p.Turns, 10), transcript.TurnPageRawLimit(params))
 			reply := withSpan(map[string]any{"items": items(fold(page)), "has_more": more}, span, false)
 			if p.BeforeSeq == 0 {
-				if origin := n.tagTurnOrigin(ctx, p.SessionID, f, f.LatestTurnOrigin()); origin != nil {
+				if origin := f.LatestTurnOrigin().MapItems(func(its []proto.Item) []proto.Item {
+					return n.echoes.tag(p.SessionID, echoInTranscript, n.applyBotmuxTurns(ctx, p.SessionID, f, its, false))
+				}); origin != nil {
 					reply["turn_origin"] = origin
 				}
 			}
@@ -3627,7 +3620,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &chunk); err != nil {
 			return nil, err
 		}
-		return n.readFileChunk(chunk)
+		res, err := n.readFileChunk(chunk)
+		return res, readBoundary(err)
 	case proto.MethodMachineFilesRoots, proto.MethodMachineFilesList, proto.MethodMachineFilesPreview,
 		proto.MethodMachineFilesTail, proto.MethodMachineFilesChunk,
 		proto.MethodMachineFilesWrite, proto.MethodMachineFilesCreate,
@@ -3646,20 +3640,22 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
 		}
-		return n.convertFile(ctx, c)
+		res, err := n.convertFile(ctx, c)
+		return res, readBoundary(err)
 	case methodFileThumb:
 		var t proto.FileThumbRequest
 		if err := json.Unmarshal(params, &t); err != nil {
 			return nil, err
 		}
-		return n.fileThumb(ctx, t)
+		res, err := n.fileThumb(ctx, t)
+		return res, readBoundary(err)
 	case methodFileRead:
 		var in fileReadParams
 		if err := json.Unmarshal(params, &in); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 		fc, err := n.readFile(in.Path, in.Cwd, in.Offset, in.Stream)
-		return fc, readMissing(err)
+		return fc, readBoundary(readMissing(err))
 	case "port.dial":
 		return n.portDial(ctx, params)
 	case "screen.dial", "screen.phone": // the screen-share module's per-node methods (screenport.ScreenMethod)

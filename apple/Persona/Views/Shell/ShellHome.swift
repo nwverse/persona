@@ -88,7 +88,8 @@ struct ShellHome: View {
     }
 
     @inline(never) private func homeScroll() -> AnyView {
-        ScrollView {
+        let layout = ChatLayout(on: true, reading: shell?.phoneChats == true)
+        return ScrollView {
             if let pending {
                 FirstMessagePending(pending: pending, name: model.assistantShownName, shell: true, resendable: !starting, resend: resend, delete: delete)
                     // The page's height inside its margins, the message at its bottom (a long one runs up out of it, as the
@@ -113,7 +114,7 @@ struct ShellHome: View {
         .dismissesKeyboardOnTap()
         .contentMargins(.top, topRoom, for: .scrollContent)
         // Room to scroll the last things to ask clear of the fade.
-        .contentMargins(.bottom, pending == nil ? Self.fade : ChatView.newestGap, for: .scrollContent)
+        .contentMargins(.bottom, pending == nil ? Self.fade : ChatView.newestGap(for: layout), for: .scrollContent)
         .onPreferenceChange(WelcomeFold.self) { room.fold = $0 }
         .background(Theme.pageBackground.ignoresSafeArea())
         .stackSegment()
