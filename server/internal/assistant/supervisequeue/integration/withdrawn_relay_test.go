@@ -5,6 +5,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os/exec"
 	"strings"
 	"testing"
@@ -74,6 +75,13 @@ func TestWithdrawnRelayReceipt(t *testing.T) {
 				}
 			} else if receipt.Code != "cancelled" || !sessionexec.MaybeDelivered(failure) {
 				t.Fatalf("uncertain receipt = %s", out)
+			}
+			if scenario != "waiting" {
+				var coded *rpc.Error
+				var data struct{ Withdrawn bool }
+				if !errors.As(failure, &coded) || json.Unmarshal(coded.Data, &data) != nil || !data.Withdrawn {
+					t.Fatalf("withdrawal not identifiable after node classification: %s", out)
+				}
 			}
 			synctest.Test(t, func(t *testing.T) {
 				st := newSetupTestStore()

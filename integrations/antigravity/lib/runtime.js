@@ -5860,11 +5860,12 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     case "waiting": return queuedReceipt();
     case "uncertain": throw queueRejected(pid, "send", "pending_dispatch", unconfirmedQueue());
     case "confirmed": return {};
-    case "withdrawn":
+    case "withdrawn": {
       // A legacy withdrawal can also mean cancellation after handoff.
-      if (params.once_id && queuedInputs.state(rawId).receipts.find(r => r.onceId === params.once_id)?.delivered === "none")
-        throw new RpcError("request cancelled", "input_dismissed", { delivered: "none" });
-      throw new RpcError("request cancelled", "cancelled");
+      const receipt = params.once_id && queuedInputs.state(rawId).receipts.find(r => r.onceId === params.once_id);
+      if (receipt?.delivered === "none") throw new RpcError("request cancelled", "input_dismissed", { delivered: "none" });
+      throw new RpcError("request cancelled", "cancelled", receipt ? { withdrawn: true } : undefined);
+    }
   }
   const onlyRunning = params.compaction_generation || params.require_idle || params.require_compaction_generation;
   if (!onlyRunning && detectStuckIdleSession(rawId)) await recoverStuckIdleSession(rawId, "send");
