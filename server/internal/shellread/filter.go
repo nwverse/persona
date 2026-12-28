@@ -289,7 +289,7 @@ func isSafeAwkProgram(prog string) bool {
 
 // scanAwkRegexBracket scans a POSIX ERE bracket expression `[...]` inside an
 // awk regex literal, failing closed on sequences where BSD awk, gawk, and mawk
-// disagree on class/regex termination (`\]`, `\/`, unescaped `/`, `[.`, `[=`).
+// disagree on class/regex termination (`\]`, `\/`, `\[`, unescaped `/`, `[.`, `[=`).
 func scanAwkRegexBracket(s string, start int) (int, bool) {
 	j := start + 1
 	if j < len(s) && s[j] == '^' {
@@ -301,7 +301,7 @@ func scanAwkRegexBracket(s string, start int) (int, bool) {
 	for j < len(s) {
 		switch s[j] {
 		case '\\':
-			if j+1 >= len(s) || s[j+1] == ']' || s[j+1] == '/' || s[j+1] == '\n' {
+			if j+1 >= len(s) || s[j+1] == ']' || s[j+1] == '/' || s[j+1] == '[' || s[j+1] == '\n' {
 				return len(s), false
 			}
 			j += 2

@@ -3098,7 +3098,7 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | GET | `/api/v1/modules/personal-todos/items` | Personal To-dos module checklist items in newest-first order as `{"items": [...], "due"?: {...}}`; an explicitly switched-off module answers 404 to direct calls and is shown as an empty list by clients. |
 | POST | `/api/v1/modules/personal-todos/items` | Create a personal item with a title and optional notes, plan fields, section and checklist; returns 201 `{"item": ...}`. |
 | GET | `/api/v1/modules/personal-todos/items/{id}` | One personal item by its original to-do ID, or 404 when it is not a personal item. |
-| PATCH | `/api/v1/modules/personal-todos/items/{id}` | Edit supported personal-item fields (including `done`); omitted fields keep their values and `null` clears a due time or reminder. |
+| PATCH | `/api/v1/modules/personal-todos/items/{id}` | Edit supported personal-item fields (including `done`). Omitted fields keep their values and `null` clears a due time or reminder. Send optional `expected_version` only when the item carried `state_revision`, including zero. A malformed or negative version returns 400. A mismatch returns 409 without changing the item. |
 | DELETE | `/api/v1/modules/personal-todos/items/{id}` | Delete a personal item and return 204. |
 | GET | `/api/v1/assistant/collaboration-roles` | Collaboration role catalog for the selected Assistant: `{"roles":[CollaborationRole],"personal_agents"?:[RolePersonalAgent]}`; `?personal_agents=1` includes personal agents. Read-only projection of `GET /api/v1/model-roles` ([collaboration-roles.md](../assistant/collaboration-roles.md)). |
 | PUT | `/api/v1/assistant/collaboration-roles` | Retired collaboration role configuration route kept for compatibility: request `{"roles":[CollaborationRoleConfig]}` ([collaboration-roles.md](../assistant/collaboration-roles.md)). |
@@ -3541,6 +3541,11 @@ the list. The module computes it in the owner's time zone (`server/internal/moda
 board's buckets and the module's pass the same cases (`spec/fixtures/due-groups/cases.json`). The module has no list
 cache, so a read at `next_boundary` sees the moved buckets. A module from before it omits `due`, and clients keep the
 plain list.
+
+Personal items expose the shared ledger's monotonic `state_revision` in list and detail reads. The field also appears
+on the item returned by an edit. A client preserving an in-progress edit or undo sends the reviewed item's revision
+as `expected_version`. The ledger compares it under the same lock as the write. On conflict, fetch the item again
+and reconcile the user's draft before retrying. Older modules omit `state_revision` and reject unknown PATCH fields.
 
 ### Moving work between computers (#18021)
 
@@ -5909,7 +5914,7 @@ Typing into someone else's terminal is the riskiest thing this App does. Before 
 | `code` | When | Other fields |
 | --- | --- | --- |
 | `dialog_open` | A dialog holds the keyboard: permission prompt, trust folder, model picker, rewind, Claude Code's own notices… (`Esc to cancel` / `Enter to confirm` at the bottom, or numbered options with a cursor under the input box) | `delivered: "none"`, `dialog` (the dialog's first line), `notice` (true when it's just a notice closed by pressing Enter) |
-| `input_draft` | Claude's input box has unsent text from the computer, bash mode (`!`), a paste placeholder, or a long draft cut off by the pane | `delivered: "none"`, `draft` (the text in the input box), `clearable` (only when it's a single line; on Orca, one row of the box; left out when a `clear_draft` has just failed to empty it, #46483) |
+| `input_draft` | Claude's input box has unsent text from the computer, bash mode (`!`), a paste placeholder, or a long draft cut off by the pane | `delivered: "none"`, `draft` (the text in the input box), `clearable` (only when it's a single line; on Orca, one row of the box; left out when a `clear_draft` has just failed to empty it, #46483). Without it the text can only be dealt with on the computer; that does not mean it has several lines, so a client gives no such reason |
 | `open_elsewhere` | The Claude session to resume is open somewhere else: a live claude has it open in `sessions/<pid>.json` (Claude desktop, a terminal Persona doesn't drive). Another `claude --resume` would have two processes writing the session at once | `delivered: "none"`, `pid`, `where` (`desktop`, `terminal`, `program`, `other`, or `agents_list` for a parked session's pane on Claude Code's agents list): the hub words the refusal by it in the app's language (`rpc-errors.open_elsewhere_*`); one without it keeps the node's words |
 | `engine_missing` | A session is to be started or resumed, but this computer's engine (herdr) isn't running or isn't installed | `delivered: "none"`, `detail` (the engine's own error); a refusal about one engine also has `engine` (its id) and `reason` (`not_running`, `not_installed` or `incompatible`), which the hub words in the reader's language naming that engine (`rpc-errors.engine_<reason>`; Orca's starts, #17037); a start whose engine is `unavailable` or `start_failed` on a computer that has other engines also has `available` (their ids), and the words name them and where to switch (`rpc-errors.engine_<reason>_switch`, #31300) |
 | `agent_not_in_front` | A message to a session that isn't live, on an engine that can't resume it from a message (Orca, one that starts no sessions), while the terminal it was last seen in is still open: its agent may be suspended there | `delivered: "none"`; the hub words it in the request's language (`rpc-errors.agent_not_in_front`, #17044) |
