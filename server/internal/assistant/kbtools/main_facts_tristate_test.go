@@ -27,6 +27,9 @@ func TestSemanticMainFactsStates(t *testing.T) {
 	const query = "orchard irrigation schedule"
 	empty := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}
 	result := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}}
+	// A healthy, tagged provider answer whose candidate fails Core relevance
+	// filtering is not a confirmed empty source.
+	filtered := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "offtopic", Text: "Unrelated meteorology note about rainfall forecasts.", SourceRef: ref, Layer: "fact", Status: "active"}}}}}
 	for _, tc := range []struct {
 		name   string
 		reader memorySearchReader
@@ -34,6 +37,7 @@ func TestSemanticMainFactsStates(t *testing.T) {
 	}{
 		{"results", factRead{result}, semanticHasResults},
 		{"confirmed_empty", factRead{empty}, semanticConfirmedEmpty},
+		{"candidates_filtered", factRead{filtered}, semanticCandidatesFiltered},
 		{"disabled", nil, semanticUnavailable},
 		{"missing", factRead{}, semanticUnavailable},
 		{"untagged", factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{}}}}, semanticUnavailable},
@@ -45,6 +49,9 @@ func TestSemanticMainFactsStates(t *testing.T) {
 			got := semanticMainFacts(t.Context(), h.e, tc.reader, query, query, true)
 			if got.state() != tc.want || (len(got.entries) > 0) != (tc.want == semanticHasResults) {
 				t.Fatalf("state=%v entries=%d", got.state(), len(got.entries))
+			}
+			if got.narrowsLocal() != (tc.want == semanticConfirmedEmpty || tc.want == semanticHasResults) {
+				t.Fatalf("narrowsLocal=%v for state %v", got.narrowsLocal(), tc.want)
 			}
 		})
 	}
@@ -61,6 +68,9 @@ func TestMainFactsNarrowFallback(t *testing.T) {
 	result := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
 	})
+	filtered := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "offtopic", Text: "Unrelated meteorology note about rainfall forecasts.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
+	})
 	for _, tc := range []struct {
 		name, flag    string
 		reader        memorySearchReader
@@ -68,6 +78,7 @@ func TestMainFactsNarrowFallback(t *testing.T) {
 	}{
 		{"default", "", result, true, true}, {"off", "false", empty, true, false}, {"legacy disabled", "", nil, false, false},
 		{"empty", "true", empty, false, false}, {"results", "1", result, false, true},
+		{"filtered", "1", filtered, true, false},
 		{"disabled", "on", nil, true, false}, {"timeout", "1", delayedFacts{delay: 3 * time.Second}, true, false},
 		{"backoff", "true", factRead{{Err: memoryhost.ErrSourceBackoff}}, true, false},
 		{"error", "1", factRead{{Err: errors.New("offline")}}, true, false},

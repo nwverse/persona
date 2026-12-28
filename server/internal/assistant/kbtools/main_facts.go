@@ -33,26 +33,41 @@ func NarrowLocalKBEnabled() bool {
 }
 
 const (
-	semanticUnavailable    = "unavailable"
-	semanticConfirmedEmpty = "confirmed_empty"
-	semanticHasResults     = "results"
+	semanticUnavailable        = "unavailable"
+	semanticConfirmedEmpty     = "confirmed_empty"
+	semanticCandidatesFiltered = "candidates_filtered"
+	semanticHasResults         = "results"
 )
 
 // A timed-out branch publishes the zero value. Derive the state so a
 // completed empty read cannot be confused with an unavailable provider.
 type semanticFacts struct {
 	completed bool
-	entries   []memoryapp.Entry
+	// filtered marks a provider answer that carried candidates but every one
+	// was removed by Core relevance, sensitivity or visibility checks.
+	filtered bool
+	entries  []memoryapp.Entry
 }
 
 func (r semanticFacts) state() string {
 	if !r.completed {
 		return semanticUnavailable
 	}
+	if r.filtered {
+		return semanticCandidatesFiltered
+	}
 	if len(r.entries) == 0 {
 		return semanticConfirmedEmpty
 	}
 	return semanticHasResults
+}
+
+// narrowsLocal allows the high-confidence local KB narrowing only when the
+// provider source was genuinely empty or returned accepted facts. A batch
+// that Core filtered down to nothing is not evidence that the local KB is
+// the only trustworthy source.
+func (r semanticFacts) narrowsLocal() bool {
+	return r.completed && !r.filtered
 }
 
 const mainFactTimeout = memoryapp.MainReadTimeout
@@ -258,7 +273,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	}
 	out := result.entries
 	if personal {
-		if narrow && result.state() != semanticUnavailable {
+		if narrow && result.narrowsLocal() {
 			rows = memoryapp.HighConfidenceLocalFacts(lookup, rows)
 		}
 		out = memoryapp.FuseMainFacts(lookup, rows, out, project)
@@ -319,6 +334,10 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 	checks := projectChecks{}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
+	// Any provider-accepted entry means the source was not empty even if
+	// Core relevance, sensitivity or visibility rules remove every candidate.
+	// That case must not justify narrowing the local KB to exact IDs.
+	sourceHadEntries := len(merged.Entries()) > 0
 	for _, entry := range merged.MainRecall(lookup) {
 		if ctx.Err() != nil {
 			noteInjectReason(ctx, injectTimeout)
@@ -363,13 +382,14 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 		return semanticFacts{}
 	}
 	out = memoryapp.MainFactCandidates(lookup, out)
+	filtered := len(out) == 0 && sourceHadEntries
 	if len(out) == 0 {
 		// Diagnostic only: the provider may have returned candidates that
-		// Core relevance/visibility rules removed. The narrow fallback still
-		// treats a completed empty branch as confirmed empty for now.
+		// Core relevance/visibility rules removed. Such a branch does not
+		// confirm an empty source and must not narrow the local KB.
 		noteInjectReason(ctx, injectCandidatesFiltered)
 	}
-	return semanticFacts{completed: true, entries: out}
+	return semanticFacts{completed: true, filtered: filtered, entries: out}
 }
 
 // Match demonstrative follow-ups, never infer a topic from another session.
