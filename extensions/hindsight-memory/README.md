@@ -53,6 +53,7 @@ Lifecycle calls require `contribution: "hindsight-memory"` and `contract_version
 
 | RPC | Behavior |
 | --- | --- |
+| `memory.experimental_supersede` | Opt-in, coordinate-only notification for an unavailable or restricted summary. Under the bank lock, hide matching documents and pending writes through the specified revision using the existing superseded flag. No remote deletion, replacement text or history replay. Older writers without this manifest method keep the previous behavior. |
 | `memory.retain` | Upsert a source segment with a positive monotonic `source_revision`. The document ID is derived from `source_id` and optional `segment`, independent of revision. The adapter persists a provider UUID for each attempt before submitting an asynchronous replacement, polls it, and verifies the document hash and metadata before committing a receipt. Retrying an unresolved submission reuses its UUID. A confirmed failure lets a retry submit a new attempt. A conflicting or older revision is rejected. |
 | `memory.recall` | Apply strict compound scope and visibility filters and verify returned document metadata and observation parents against the local authorization/lineage ledger. When all of an observation's source facts are also authorized results, return their full text once at the first linked rank. Return provenance and a version for each candidate. An unavailable provider yields an empty degraded response. |
 | `memory.forget` | Delete a source by its portable coordinate and report the remaining count after verification. |
