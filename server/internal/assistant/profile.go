@@ -408,7 +408,7 @@ type Settings struct {
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into
 	// dreaming.md (memory_dream.go). nil falls back to manager.json's assistant.memory_dreaming (default off).
 	MemoryDreaming *bool `json:"memory_dreaming,omitempty"`
-	// MemoryTurnDisplay shows per-turn automatically injected reference memories above assistant replies (default true).
+	// MemoryTurnDisplay shows per-turn automatically injected reference memories above assistant replies (default false).
 	MemoryTurnDisplay *bool `json:"memory_turn_display,omitempty"`
 	// OutboundVoiceGate selects the opt-in outbound voice gate mode (off, advisory, strict).
 	// nil falls back to manager.json's assistant.outbound_voice_gate (default off).
@@ -1320,7 +1320,7 @@ func keptSessions(v Settings, tasks []TaskView, links []TodoLink, leads, convs, 
 
 // Resolve leaders without a recorded machine after releasing the directions lock.
 func (s *Service) leadSessions(ctx context.Context, v Settings) []SessionRef {
-	spaces, _ := s.supervisorsWith(v).Spaces(ctx)
+	spaces, _ := s.supervisors(ctx).Spaces(ctx)
 	if len(v.Leaders)+len(spaces) == 0 {
 		return nil
 	}
@@ -1556,7 +1556,7 @@ type assistantView struct {
 	HandoffRequiresStructure       bool `json:"handoff_requires_structure"`
 	// MemoryDreaming is in effect (saved setting, else manager.json's assistant.memory_dreaming; default false).
 	MemoryDreaming bool `json:"memory_dreaming"`
-	// MemoryTurnDisplay is in effect (true by default).
+	// MemoryTurnDisplay is in effect (false by default).
 	MemoryTurnDisplay bool `json:"memory_turn_display"`
 	// OutboundVoiceGate is in effect (saved setting, else manager.json's assistant.outbound_voice_gate; default off).
 	OutboundVoiceGate    proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
@@ -1772,7 +1772,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AcceptUnlandedFollowupRequired: v.AcceptUnlandedFollowupRequired != nil && *v.AcceptUnlandedFollowupRequired,
 		HandoffRequiresStructure:       v.HandoffRequiresStructure != nil && *v.HandoffRequiresStructure,
 		MemoryDreaming:                 s.memoryDreamingOn(ctx, v),
-		MemoryTurnDisplay:              settings.DefaultOn(v.MemoryTurnDisplay),
+		MemoryTurnDisplay:              settings.BoolOn(v.MemoryTurnDisplay),
 		OutboundVoiceGate:              outboundvoice.ResolveGateMode(v.OutboundVoiceGate, s.hello(ctx).Assistant.OutboundVoiceGate),
 		OutboundComposeMode:            outboundcompose.ResolveMode(v.OutboundComposeMode, s.hello(ctx).Assistant.OutboundComposeMode).String(),
 		OutboundDocBriefMode:           outboundcompose.ResolveMode(v.OutboundDocBriefMode, s.hello(ctx).Assistant.OutboundDocBriefMode).String(),
@@ -1970,25 +1970,23 @@ func (s *Service) profileRoutes() {
 			apierr.WriteJSON(w, s.mainConversation().Execution(r.Context()))
 			return
 		}
-		archived := r.URL.Query().Get("archived")
-		space := r.URL.Query().Get("space")
+		archived, space := r.URL.Query().Get("archived"), r.URL.Query().Get("space")
 		if !s.trackKnown(r.Context(), space) {
 			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("space %q: not a registered space", space))
 			return
 		}
 		isExt := r.Header.Get(RoleHeader) == roleExtension
 		topicsFilter := strings.TrimSpace(r.URL.Query().Get("topics"))
-		if topicsFilter != "" {
-			if isExt {
-				apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
-				return
-			}
-			if topicsFilter != topics.FilterNeedsAction {
-				topics.WriteError(w, errors.New("invalid conversation topics filter"))
+		if !topics.ValidProfileFilter(w, topicsFilter, isExt) {
+			return
+		}
+		tag := strings.TrimSpace(r.URL.Query().Get("tag"))
+		if settings.WantsMainRoute(r, fullRole(r)) {
+			if v, ok := s.savedSettings(r.Context()); ok && v.Main != "" && v.MainMachineID != "" {
+				settings.WriteMainRoute(w, s.managerIdentity(), v.Main, s.confirmedMainMachine(r.Context(), v), s.resolvedMainBackgroundFolded(r.Context(), quietOn(v.MainBackgroundFolded)), v.mainBackgroundToNotifications())
 				return
 			}
 		}
-		tag := strings.TrimSpace(r.URL.Query().Get("tag"))
 		serve := func(w http.ResponseWriter, r *http.Request) {
 			cfg, membership, ok := s.settingsAndMembership(r.Context())
 			caps := convpins.Capabilities(r, space == "" && settings.Conditional(s.store()))

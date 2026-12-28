@@ -828,23 +828,30 @@ func (c *Component) Seen(d assistantwire.DeviceSessions) {
 	}
 }
 
-// WakeRestarted releases only confirmed restart refusals when a node returns,
-// even if its initial list failed or omitted the target conversation.
-func (c *Component) WakeRestarted(ctx context.Context, machine string) {
+// WakeForMachine handles a new connection even when both lists were idle.
+// Leave account, busy and compaction waits to their own readiness signals.
+// An uncertain write remains a lookup, never a new send.
+func (c *Component) WakeForMachine(ctx context.Context, machines ...string) {
 	b := &c.undelivered
 	b.mu.Lock()
-	if !c.LoadLocked(db.Send(ctx)) {
-		b.mu.Unlock()
-		return
-	}
-	now := time.Now().UTC()
 	woke := false
-	for _, q := range b.st {
-		for i := range q {
-			k := &q[i]
-			if k.WaitRestart && k.Machine == machine && k.State == proto.UndeliveredWaiting && k.TriedAt.IsZero() {
-				k.WaitRestart, k.NextAt = false, now
-				woke = true
+	hasMachine := slices.ContainsFunc(machines, func(m string) bool { return m != "" })
+	if hasMachine && c.LoadLocked(ctx) {
+		now := time.Now().UTC()
+		for _, q := range b.st {
+			for i := range q {
+				k := &q[i]
+				if k.State != proto.UndeliveredWaiting {
+					continue
+				}
+				if k.Machine != "" && slices.Contains(machines, k.Machine) {
+					idle := b.sessions[k.Machine+"\x00"+k.Session].status == proto.StatusIdle
+					if !k.WaitAvailable && (!k.WaitIdle || idle) && !k.WaitCompaction && !k.WaitBackground {
+						k.NextAt = now
+						woke = true
+					}
+				}
+				break // each conversation drains from its head
 			}
 		}
 	}
@@ -1319,9 +1326,7 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 		c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationDelivered)
 		return false, resolvedLauncher, nil
 	}
-	re, _ := errors.AsType[*rpc.Error](err)
-	conflictingRestart := re != nil && re.Code == nodeproto.CodeRestarting && !apierr.RestartNotSent(re)
-	if !conflictingRestart && !supervisequeue.RelayInDoubt(err) && sctx.Err() == nil {
+	if apierr.ClassifyDeliveryError(err) != apierr.DeliveryInDoubt && !supervisequeue.RelayInDoubt(err) && sctx.Err() == nil {
 		if k.TriedAt.IsZero() {
 			c.settleReaction(context.WithoutCancel(ctx), k.Machine, k.Session, k.ID, assistantwire.ConversationFailed)
 		}

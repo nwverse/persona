@@ -35,6 +35,8 @@ func CheckSendWithUnknownOutcomeIsKeptForLandedCheck(t *testing.T, open OpenRefu
 		{"unsent restart", `{"delivered":"none"}`, nodeproto.CodeRestarting},
 		{"uncertain restart", `{"delivered":"unknown"}`, assistantwire.CodeDeliveryUnknown},
 		{"conflicting restart", `{"delivered":"yes"}`, assistantwire.CodeDeliveryUnknown},
+		{"null restart", `{"delivered":null}`, assistantwire.CodeDeliveryUnknown},
+		{"numeric restart", `{"delivered":1}`, assistantwire.CodeDeliveryUnknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			send, keeps := open(t, &rpc.Error{Code: nodeproto.CodeRestarting, Message: "restarting", Data: json.RawMessage(tc.data)})

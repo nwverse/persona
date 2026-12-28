@@ -807,11 +807,14 @@ struct AssistantSidebar: View {
     @Environment(\.shell) private var shell
     #if os(iOS)
     @Environment(\.duoRegularWindow) private var duoRegularWindow
+    @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
     /// True only when rendered as a regular-width sidebar column (unfolded Duo / iPad); strictly false on compact
     /// phone drawers and Duo outer folded cover screens so compact keeps `origin/main` verbatim.
     private var isDuoRegularSidebar: Bool { duoRegularWindow && drawer == nil }
+    private var duoLandscapeSafeBottom: CGFloat? { isDuoRegularSidebar ? duoExpandedSafeBottom : nil }
     #else
     private var isDuoRegularSidebar: Bool { false }
+    private var duoLandscapeSafeBottom: CGFloat? { nil }
     #endif
     var current: SessionKey?
     var open: (SessionKey) -> Void
@@ -1226,7 +1229,7 @@ struct AssistantSidebar: View {
                 duoGridMoreMenu(knowledgeInGrid: showsKnowledgeInGrid)
             }
             .padding(.horizontal, Theme.Space.xxs)
-            .padding(.top, Theme.Space.xxs)
+            .padding(.top, Theme.Space.xs)
             .padding(.bottom, Theme.Space.s)
             Divider()
                 .padding(.horizontal, Theme.Space.s)
@@ -1246,28 +1249,21 @@ struct AssistantSidebar: View {
             action()
         } label: {
             VStack(spacing: Theme.Space.xxs) {
-                ZStack(alignment: .topTrailing) {
-                    Theme.Icon.image(symbol)
-                        .resizable()
-                        .scaledToFit()
-                        .fontWeight(.regular)
-                        .foregroundStyle(selected ? Color.primary : Color.secondary)
-                        .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
-                        .padding(.horizontal, Theme.Space.xs)
-                        .padding(.top, Theme.Space.xxs)
-                    if let badge, badge > 0 {
-                        Text("\(badge)")
-                            .font(Theme.Font.labelStrong)
-                            .monospacedDigit()
-                            .foregroundStyle(Theme.accent)
-                            .padding(.horizontal, Theme.Space.xs)
-                            .padding(.vertical, Theme.Space.xxs)
-                            .scaledFrame(minWidth: Theme.Size.badge)
-                            .background(Theme.accentTint, in: Capsule())
-                            .overlay(Capsule().stroke(UnifiedSidebar.columnColor, lineWidth: Theme.Size.lineMedium))
-                            .offset(x: Theme.Space.s, y: -Theme.Space.xs)
+                Theme.Icon.image(symbol)
+                    .resizable()
+                    .scaledToFit()
+                    .fontWeight(.regular)
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                    .scaledFrame(width: Theme.Size.iconXS, height: Theme.Size.iconXS)
+                    .scaledFrame(width: Theme.Size.well, height: Theme.Size.iconL, alignment: .bottom)
+                    .overlay(alignment: .topTrailing) {
+                        if let badge, badge > 0 {
+                            TabBarCount(count: badge, ring: UnifiedSidebar.columnColor)
+                                .tabBarBadgeSpot()
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
                     }
-                }
                 Text(title)
                     .font(selected ? Theme.Font.labelMedium : Theme.Font.label)
                     .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.75))
@@ -1275,7 +1271,8 @@ struct AssistantSidebar: View {
                     .minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, Theme.Space.xs)
+            .padding(.top, Theme.Space.s)
+            .padding(.bottom, Theme.Space.xs)
             .scaledFrame(minHeight: Theme.Sidebar.row)
             .background {
                 if selected {
@@ -1522,8 +1519,6 @@ enum AssistantSidebarPart {
     var pickedSettings = false
     /// Whether the inline folded More pages section is expanded in the sidebar.
     var morePagesOpen = false
-    /// Conversation tag groups collapsed by the user in the sidebar.
-    var foldedTagGroups: Set<ExactText> = []
     /// Where the Sidebar layout's list rows start in its column (the list's own margin and the rows' inset), measured on
     /// the Pages heading: its head and the main conversation start there too, so the marks of the head, the main row and
     /// the places stand on one line (#4206). nil until the list is laid out. Written only through `placeRows(at:)`.
@@ -1549,6 +1544,9 @@ enum AssistantSidebarPart {
     #endif
     var ending: Session?
     var renaming: Session?
+    var creatingGroupFor: Session?
+    /// Conversation tag groups collapsed by the user in the sidebar (shared across iOS and visionOS).
+    var foldedTagGroups: Set<ExactText> = []
     var showArchived = false
     /// The conversation picked in Archived, Auto conversations or Search: opened when its sheet has gone.
     var picked: SessionKey?
@@ -1692,6 +1690,7 @@ struct AssistantSidebarPresenters: ViewModifier {
         .confirmClose(Bindable(ui).ending)
         .confirmPermanentDelete(ui.deleting)
         .renameSessionAlert(Bindable(ui).renaming)
+        .newConversationGroupAlert(Bindable(ui).creatingGroupFor)
         // Tasks over the drawer: a conversation picked in one opens once its sheet is gone, so the sheet's dismissal and
         // the drawer's closing never run together (docs/design/sidebar-navigation.md).
         .sheet(item: Bindable(ui).autoList, onDismiss: openPicked) { route in
@@ -2604,7 +2603,7 @@ extension AssistantSidebar {
         let filed = shownFilings
         let chats = AssistantSidebarGroups.chats(all, model: model, tasks: taskChats.known(on: model.api), open: attentionOpen,
                                                  filedChats: filed.chats, keeps: filed.moving.union(current.map { [$0] } ?? []),
-                                                 includeGroups: isDuoRegularSidebar)
+                                                 includeGroups: true)
         let directions = chats.directions
         if !directions.isEmpty {
             let directionIDs = directions.map(\.id)
@@ -2668,9 +2667,9 @@ extension AssistantSidebar {
         }
         // Pinned conversations sit directly after Main (orthogonal mode) or after Directions (legacy mode), hidden when empty (#31269, #32533).
         pinnedSection(chats.pinned, outside: chats.pinnedOutside, tree: tree).stackSegment()
-        // Colored conversation tag groups (aligned with Web `SidebarTagGroups.tsx`), expanded regular width only.
-        if isDuoRegularSidebar, !chats.groups.isEmpty {
-            tagGroupsSection(chats.groups).stackSegment()
+        // Colored conversation tag groups (`ConversationGroups`, aligned with Web `SidebarTagGroups.tsx`, #45539).
+        if !chats.groups.isEmpty {
+            tagGroupsSection(chats.groups, tree: tree).stackSegment()
         }
         let sections = chats.sections
         // A segment of its own (#28975): unoptimized, every slot of the list's chain above holds a copy of what is here,
@@ -2695,7 +2694,7 @@ extension AssistantSidebar {
     }
 
     /// Renders colored collapsible conversation tag groups (`ConversationGroups`, aligned with Web `SidebarTagGroups.tsx`).
-    @ViewBuilder private func tagGroupsSection(_ groups: [ConversationGroups.Section]) -> some View {
+    @ViewBuilder private func tagGroupsSection(_ groups: [ConversationGroups.Section], tree: DirectionTree?) -> some View {
         ForEach(groups) { section in
             let folded = ui.foldedTagGroups.contains(section.id)
             let tint = Self.tagGroupColor(section.group.color)
@@ -2731,7 +2730,7 @@ extension AssistantSidebar {
             .accessibilityIdentifier("sidebar-tag-group-\(section.group.tag)")
             if !folded {
                 ForEach(section.sessions) { session in
-                    row(session, named: nil, drawsShade: true)
+                    conversationRow(session, tree: tree)
                 }
             }
         }
@@ -3183,6 +3182,9 @@ extension AssistantSidebar {
             if isMain { MainConversationMenu(key: s.key) } // Compact context, New Main Chat… (#1762)
             if !kept {
                 ConversationRoleMenuItems(session: s)
+                ConversationGroupMenuItems(session: s, tasks: taskChats.known(on: model.api)) { target in
+                    ui.creatingGroupFor = target
+                }
             }
             if !isMain {
                 Button { ui.renaming = s } label: { Label("Rename… [Assistant Sidebar ec4cd0]", systemImage: Theme.Icon.edit) }
@@ -3379,7 +3381,7 @@ extension AssistantSidebar {
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, isDuoRegularSidebar ? Theme.Space.l : Theme.Space.xl)
-            .scaledFrame(height: isDuoRegularSidebar ? Theme.Size.avatar : Theme.Size.avatarL)
+            .scaledFrame(height: isDuoRegularSidebar ? Theme.Size.tapTarget : Theme.Size.avatarL)
             .background(Theme.accent, in: .capsule)
             .contentShape(.capsule)
     }
@@ -3390,7 +3392,7 @@ extension AssistantSidebar {
             ThemedIcon(symbol)
                 .font(Theme.Font.heading)
                 .foregroundStyle(ink)
-                .tapTargetFrame(drawn: Theme.Size.avatarL)
+                .tapTargetFrame(drawn: isDuoRegularSidebar ? Theme.Size.tapTarget : Theme.Size.avatarL)
                 .contentShape(.circle)
         }
         .buttonStyle(.plain)
@@ -3450,7 +3452,11 @@ extension AssistantSidebar {
             }
         }
         .padding(.horizontal, isDuoRegularSidebar ? Theme.Space.m : Theme.Space.xl)
-        .padding(.vertical, isDuoRegularSidebar ? Theme.Space.s : Theme.Space.m)
+        .padding(.top, isDuoRegularSidebar ? Theme.Space.s : Theme.Space.m)
+        .padding(.bottom, DuoExpandedBottomLayout.sidebarFooterBottomPadding(
+            duoLandscapeSafeBottom: duoLandscapeSafeBottom,
+            isDuoRegularSidebar: isDuoRegularSidebar
+        ))
     }
 }
 
@@ -3881,7 +3887,7 @@ nonisolated enum AssistantSidebarGroups {
                       assistantMachine: model.assistantConfig?.machineID, open: open)
         f.recentLimit = recentLimit(placement: model.hub?.sidebarShellPlacements.sidebar?.limit)
         if includeGroups {
-            f.groups = model.assistantConfig?.sidebarGroups ?? []
+            f.groups = model.sidebarConversationGroups
         }
         f.running = Set(homes.lazy.filter(\.running).map(\.id))
         if f.orthogonal, let treeLeaders = model.directionTree?.leaders {

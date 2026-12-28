@@ -117,7 +117,8 @@ func (s *Service) nodeOfflineSince(machine string) (time.Time, bool) {
 // After a reboot or a long outage it also sweeps affected tasks.
 func (s *Service) NodeConnected(ctx context.Context, machine string) {
 	if machine != "" {
-		s.keptMessages().WakeRestarted(ctx, machine)
+		s.chans.recovery.NodeRecovered(machine, s.canonical(machine))
+		s.keptMessages().WakeForMachine(ctx, machine, s.canonical(machine))
 		s.models().InvalidateLauncherListCache(machine)
 		s.models().HealthMachineConnected(ctx, machine)
 		s.startNodeReachable(ctx, machine)
@@ -149,7 +150,9 @@ func (s *Service) nodeConnectedAt(ctx context.Context, machine string, now time.
 	b.mu.Unlock()
 	if hook != nil {
 		if n, h, bt, ca, ok := hook(id); ok {
-			machineName = cmp.Or(n, machineName)
+			if n != "" {
+				machineName = n
+			}
 			hostname = h
 			bootTime = bt
 			connectedAt = ca

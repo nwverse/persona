@@ -85,14 +85,14 @@ func TestKeptRestartConflictReconcilesWithoutResending(t *testing.T) {
 				}
 				return nil, nil
 			})
-			c.WakeRestarted(t.Context(), "server")
+			c.WakeForMachine(t.Context(), "server")
 			c.RunKeptPass(t.Context(), time.Now())
 			views, _ := c.Views(t.Context())
 			if q := views["conv1"]; len(q) != 1 || !q[0].inDoubt() || q[0].TriedAt.IsZero() {
 				t.Fatalf("missing reconciliation marker: %+v", q)
 			}
 			restored := New(h, nil)
-			restored.WakeRestarted(t.Context(), "server")
+			restored.WakeForMachine(t.Context(), "server")
 			restored.RunKeptPass(t.Context(), time.Now().Add(time.Minute))
 			if sends != 1 || looks < 2 {
 				t.Fatalf("sends=%d transcript checks=%d", sends, looks)
@@ -132,7 +132,7 @@ func TestKeptRestartWakesImmediately(t *testing.T) {
 				c.Seen(list)
 				synctest.Wait()
 				c.Seen(list)
-				c.WakeRestarted(ctx, "other")
+				c.WakeForMachine(ctx, "other")
 				synctest.Wait()
 				if attempts != 1 || delivered != 0 {
 					t.Fatalf("stale list or unrelated reconnect triggered a retry: %d attempts", attempts)
@@ -142,10 +142,10 @@ func TestKeptRestartWakesImmediately(t *testing.T) {
 					list.Connected = time.Now()
 					c.Seen(list)
 				} else {
-					c.WakeRestarted(ctx, "server")
+					c.WakeForMachine(ctx, "server")
 				}
 				synctest.Wait()
-				c.WakeRestarted(ctx, "server")
+				c.WakeForMachine(ctx, "server")
 				synctest.Wait()
 				if time.Since(start) != 2*time.Second || delivered != 1 || attempts != 2 || c.KeptCountOf("conv1") != 0 {
 					t.Fatalf("elapsed=%s attempts=%d delivered=%d waiting=%d", time.Since(start), attempts, delivered, c.KeptCountOf("conv1"))

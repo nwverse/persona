@@ -38,7 +38,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -349,17 +348,7 @@ func (d *Devices) heldCallOf(ctx context.Context, m *Machine, p devicewire.NodeC
 // lost ErrDropped's identity would make a possible delivery look unwritten), and rpc.ErrNotWritten alone, which a
 // writer's own context error after part of a frame went out (websocket.NetConn) also yields.
 func heldNotWritten(err error) bool {
-	if errors.Is(err, rpc.ErrDropped) {
-		return false
-	}
-	re, _ := errors.AsType[*rpc.Error](err)
-	if re != nil && re.Code == nodeproto.CodeRestarting {
-		return apierr.RestartNotSent(re)
-	}
-	if errors.Is(err, errOffline) || errors.Is(err, errLaneNotDispatched) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrSuspended) {
-		return true
-	}
-	return re != nil && (re.Code == devicewire.CodeMachineOffline || re.Code == devicewire.CodeNodeReconnecting)
+	return apierr.IsHeldNotWritten(err) || errors.Is(err, errLaneNotDispatched) && !apierr.HasInDoubtEvidence(err)
 }
 
 // heldMayHold: a call that failed with err is held. Not when its caller went away (cancelled): nobody waits for the
@@ -1171,7 +1160,7 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 		return heldEchoUnknown, ""
 	}
 	var re *rpc.Error
-	if errors.Is(err, rpc.ErrDropped) || !errors.As(err, &re) {
+	if !errors.As(err, &re) {
 		return heldUnclear, "" // the connection dropped with it out, its time ran out, the manager stopped during it
 	}
 	var data struct {
@@ -1182,12 +1171,14 @@ func heldOutcomeOf(err error) (heldOutcome, string) {
 	switch {
 	case re.Code == proto.CodeEchoUnconfirmed:
 		return heldEchoUnknown, ""
+	case apierr.HasInDoubtEvidence(err):
+		return heldUnclear, ""
 	case re.Code == devicewire.CodeDeadline && data.Delivered == "none":
 		if data.Retryable {
 			return heldNotSent, ""
 		}
 		return heldRefused, textfmt.Clip(textfmt.OneLine(cmp.Or(re.Message, re.Code)), 300)
-	case data.Delivered == "unknown", re.Code == nodeproto.CodeRestarting, re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
+	case re.Code == devicewire.CodeNodeClosed, re.Code == devicewire.CodeDeadline:
 		return heldUnclear, ""
 	case re.Code == "" && (re.Message == rpc.ErrClosed.Error() || re.Message == context.DeadlineExceeded.Error() ||
 		re.Message == context.Canceled.Error()):

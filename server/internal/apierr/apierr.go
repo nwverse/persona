@@ -223,7 +223,7 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case "conversation_deleted", "conversation_protected", "conversation_busy":
 		body["retryable"], body["delivered"] = false, "none"
-	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone":
+	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone", proto.CodeMachineFileBoundary:
 		body["retryable"] = false
 	case "approval_stale", "approval_not_applied", "approval_cancelled", "terminal_unreadable":
 		body["retryable"], body["delivered"] = false, "none"
@@ -327,6 +327,8 @@ func callStatus(err error) int {
 				status = http.StatusGone
 			case proto.CodeNotFound: // no such session or file there: the client asked for something that is not (#9551)
 				status = http.StatusNotFound
+			case proto.CodeMachineFileBoundary:
+				status = http.StatusForbidden
 			case "conversation_protected", proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable:
 				status = http.StatusBadRequest
 			case "internal", "node_unreachable", "node_closed", "timeout", "delivery_unknown":
@@ -350,26 +352,6 @@ func callStatus(err error) int {
 // anything else 502.
 func Call(w http.ResponseWriter, err error) {
 	CallStatus(w, callStatus(err), err)
-}
-
-// RestartNotSent accepts legacy bare refusals and explicit non-delivery. Conflicting
-// receipts must go through reconciliation before another write is safe.
-func RestartNotSent(re *rpc.Error) bool {
-	if re == nil || re.Code != nodeproto.CodeRestarting {
-		return false
-	}
-	if len(re.Data) == 0 {
-		return true
-	}
-	var receipt *struct {
-		proto.SessionSendReceipt
-		Delivered json.RawMessage `json:"delivered"`
-	}
-	if json.Unmarshal(re.Data, &receipt) != nil || receipt == nil {
-		return false
-	}
-	return (len(receipt.Delivered) == 0 || string(receipt.Delivered) == `"none"`) &&
-		!receipt.OK && !receipt.Queued && !receipt.Held && !receipt.Waits && !receipt.Compact && !receipt.Compacted && !receipt.Duplicate
 }
 
 // IsNodeBusyRefusal reports whether code is one of the 7 transient node/runtime busy refusal codes
@@ -431,10 +413,19 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 		delete(body, "user_message")
 		attachCallUserMessage(l, machineOfWriter(w), status, code, src, body)
 	}
+	isReconnecting := errors.Is(err, ErrReconnecting) || errors.Is(err, rpc.ErrSuspended) ||
+		hasRPC && re.Code == "node_reconnecting" ||
+		hasRPC && re.Code == "" && (re.Message == ErrReconnecting.Error() || re.Message == rpc.ErrSuspended.Error())
+	isOffline := errors.Is(err, ErrOffline) || hasRPC && (re.Code == "machine_offline" || re.Code == "no_device") ||
+		hasRPC && re.Code == "" && re.Message == ErrOffline.Error() ||
+		(errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && NodeCode(err) == "node_unreachable"
 	switch {
-	case errors.Is(err, ErrReconnecting), errors.Is(err, rpc.ErrSuspended),
-		hasRPC && re.Code == "node_reconnecting",
-		hasRPC && re.Code == "" && (re.Message == ErrReconnecting.Error() || re.Message == rpc.ErrSuspended.Error()):
+	case (isReconnecting || isOffline) && HasInDoubtEvidence(err):
+		status := callStatus(err)
+		body := CallStatusBody(w, status, err)
+		body["delivered"], body["retryable"] = "unknown", false
+		return status, body
+	case isReconnecting:
 		status := http.StatusServiceUnavailable
 		body := CallStatusBody(w, status, err)
 		body["code"], body["delivered"], body["retryable"] = "node_reconnecting", "none", true
@@ -442,9 +433,7 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 		refreshUserMessage(status, "node_reconnecting", ErrReconnecting, body)
 		return status, body
 
-	case errors.Is(err, ErrOffline), hasRPC && (re.Code == "machine_offline" || re.Code == "no_device"),
-		hasRPC && re.Code == "" && re.Message == ErrOffline.Error(),
-		(errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) && NodeCode(err) == "node_unreachable":
+	case isOffline:
 		status := http.StatusServiceUnavailable
 		body := CallStatusBody(w, status, err)
 		body["code"], body["delivered"], body["retryable"] = "node_unreachable", "none", true
@@ -455,15 +444,13 @@ func NodeSendError(w http.ResponseWriter, err error) (int, map[string]any) {
 	case hasRPC && IsNodeBusyRefusal(re.Code):
 		status := http.StatusConflict
 		body := CallStatusBody(w, status, err)
-		if re.Code == nodeproto.CodeRestarting && !RestartNotSent(re) {
+		if HasInDoubtEvidence(err) {
 			body["delivered"], body["retryable"] = "unknown", false
-		} else if r, ok := data["retryable"].(bool); ok {
-			body["retryable"] = r
 		} else {
-			body["retryable"] = body["delivered"] != "unknown"
-		}
-		if body["delivered"] != "unknown" {
-			body["delivered"] = "none"
+			body["delivered"], body["retryable"] = "none", true
+			if r, ok := data["retryable"].(bool); ok {
+				body["retryable"] = r
+			}
 		}
 		if reason, _ := body["reason"].(string); bridgeReasonKeys[reason] != "" {
 			detail, _ := body["detail"].(string)

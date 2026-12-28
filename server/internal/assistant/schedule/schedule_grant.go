@@ -457,6 +457,22 @@ func (c *Component) scheduledRoundFor(ctx context.Context, machine, session stri
 	if !ok {
 		return Task{}, false
 	}
+	t, ok := c.taskForRound(ctx, r, verifyBasis)
+	if !ok {
+		return Task{}, false
+	}
+	items, read := c.host.LastTurnItems(ctx, machine, session)
+	if !read {
+		return Task{}, false
+	}
+	_, turn := splitLastTurn(items)
+	if !RoundTurn(turn, r.at, t.Label()) {
+		return Task{}, false
+	}
+	return t, true
+}
+
+func (c *Component) taskForRound(ctx context.Context, r schedRound, verifyBasis bool) (Task, bool) {
 	t, ok := c.ScheduledTask(ctx, r.Task)
 	if !ok {
 		return Task{}, false
@@ -467,14 +483,6 @@ func (c *Component) scheduledRoundFor(ctx context.Context, machine, session stri
 			return Task{}, false
 		}
 		t.RunGrantBasis = r.basis
-	}
-	items, read := c.host.LastTurnItems(ctx, machine, session)
-	if !read {
-		return Task{}, false
-	}
-	_, turn := splitLastTurn(items)
-	if !RoundTurn(turn, r.at, t.Label()) {
-		return Task{}, false
 	}
 	return t, true
 }
@@ -696,20 +704,19 @@ func (c *Component) TurnProvenance(ctx context.Context, machine, session string)
 	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
 		return TurnScheduled
 	}
-	var res struct {
-		Items    []proto.Item `json:"items"`
-		Partial  bool         `json:"partial"`
-		Fallback bool         `json:"fallback"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{
-		"session_id": session, "turns": 1, "lazy_images": true,
-	}, &res); err != nil {
+	res, ok := c.readTurnOriginPage(ctx, machine, session)
+	if !ok {
 		return TurnUnknown
 	}
 	if len(res.Items) == 0 {
 		return TurnUnknown
+	}
+	// When the source supplied an authoritative, complete TurnOrigin on a non-partial/non-fallback read, classify
+	// directly from the full turn's opening item and every non-tool-result user item through the tail — even when
+	// the single turn exceeded the 2,000-item session.items page cap (#45430). Older nodes omit TurnOrigin and keep
+	// the existing fail-closed page-cap path below.
+	if !res.Partial && !res.Fallback && res.TurnOrigin != nil {
+		return classifyTurnOrigin(res.TurnOrigin)
 	}
 	_, turn := splitLastTurn(res.Items)
 	if len(turn) == 0 {
@@ -723,17 +730,55 @@ func (c *Component) TurnProvenance(ctx context.Context, machine, session string)
 	if res.Partial || res.Fallback || len(res.Items) >= sharedelegation.HandoffTurnMost {
 		return TurnUnknown
 	}
+	return classifyTurnItems(first, turn)
+}
+
+func (c *Component) readTurnOriginPage(ctx context.Context, machine, session string) (proto.TurnOriginPage, bool) {
+	var res proto.TurnOriginPage
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{
+		"session_id": session, "turns": 1, "lazy_images": true,
+	}, &res); err != nil {
+		return res, false
+	}
+	return res, true
+}
+
+func classifyTurnOrigin(origin *proto.TurnOrigin) TurnProvenance {
+	if origin == nil || !origin.Complete || origin.Opening == nil || len(origin.UserItems) == 0 {
+		return TurnUnknown
+	}
+	return classifyTurnItems(*origin.Opening, origin.UserItems)
+}
+
+func classifyTurnItems(first proto.Item, turn []proto.Item) TurnProvenance {
+	if isScheduledTurnFirstItem(first) {
+		return TurnScheduled
+	}
 	if first.Role != "user" || first.Queued || (first.Kind != proto.KindText && first.Kind != proto.KindImage) {
 		return TurnUnknown
 	}
 	if first.Kind == proto.KindText && strings.TrimSpace(first.Text) == "" {
 		return TurnUnknown
 	}
-	if isScheduledTurnFirstItem(first) {
-		return TurnScheduled
-	}
 	if first.Source != nil || first.Injected != nil || first.From != "" || first.Task != nil || prompts.ItemSource(first) != nil {
 		return TurnUnknown
+	}
+	// Verify no non-owner/injected/wake/peer item entered mid-turn (e.g. a supervision or wake absorbed mid-turn).
+	for _, it := range turn {
+		if it.Wake {
+			return TurnScheduled
+		}
+		if it.Role != "user" || it.Kind == proto.KindToolResult || it.ToolUseID != "" {
+			continue
+		}
+		if isScheduledTurnFirstItem(it) {
+			return TurnScheduled
+		}
+		if it.Source != nil || it.Injected != nil || it.From != "" || it.Task != nil || prompts.ItemSource(it) != nil {
+			return TurnUnknown
+		}
 	}
 	return TurnInteractive
 }
