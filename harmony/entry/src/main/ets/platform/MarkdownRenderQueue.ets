@@ -429,9 +429,17 @@ export class MarkdownRenderQueue {
     const disk = await this.readDiskCache(key, kind);
     if (handle?.cancelled) throw new Error('render_cancelled');
     if (disk) return disk;
+    const cachedAfterDisk = this.cache.getCached(key);
+    if (cachedAfterDisk) return cachedAfterDisk;
+    const failedAfterDisk = this.cache.getFailure(key);
+    if (failedAfterDisk) throw new Error(failedAfterDisk);
 
     const ready = await this.waitForHost(3500, handle);
     if (handle?.cancelled) throw new Error('render_cancelled');
+    const cachedAfterHost = this.cache.getCached(key);
+    if (cachedAfterHost) return cachedAfterHost;
+    const failedAfterHost = this.cache.getFailure(key);
+    if (failedAfterHost) throw new Error(failedAfterHost);
     if (!ready || !this.executor) {
       throw new Error('renderer_unavailable');
     }

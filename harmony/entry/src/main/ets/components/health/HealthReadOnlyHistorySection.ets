@@ -156,14 +156,18 @@ export struct HealthReadOnlyHistorySection {
       if (!uris || uris.length === 0 || !uris[0]) return;
       const bytes = new util.TextEncoder().encodeInto(exported.ndjson);
       const file = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      let wrote = false;
       try {
+        if (!this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
         await fileIo.write(file.fd, bytes.buffer as ArrayBuffer);
+        wrote = true;
       } finally {
         try { await fileIo.close(file.fd); } catch (err) {
           const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
           console.warn('cleanup:health_export_close', typeof code === 'number' ? code : 0);
         }
       }
+      if (!wrote || !this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
       Haptics.success();
       this.showToast(tr('health_history_exported').replace('{name}', exported.filename));
     } catch (_) {

@@ -148,7 +148,9 @@ export struct AudioFileView {
       openedFd = readFile.fd;
 
       if (ticket !== this.generation) {
-        try { await fileIo.close(openedFd); } catch (err) {
+        const closingFd = openedFd;
+        openedFd = -1;
+        try { await fileIo.close(closingFd); } catch (err) {
           const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
           console.warn('cleanup:audio_open_close', typeof code === 'number' ? code : 0);
         }
@@ -160,8 +162,10 @@ export struct AudioFileView {
       avPlayer = boundPlayer;
       if (ticket !== this.generation) {
         avPlayer = undefined;
+        const closingFd = openedFd;
+        openedFd = -1;
         try { await boundPlayer.release(); } catch (_) {}
-        try { await fileIo.close(openedFd); } catch (err) {
+        try { await fileIo.close(closingFd); } catch (err) {
           const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
           console.warn('cleanup:audio_player_close', typeof code === 'number' ? code : 0);
         }
@@ -230,7 +234,9 @@ export struct AudioFileView {
         try { await avPlayer.release(); } catch (_e0) {}
       }
       if (openedFd >= 0) {
-        try { await fileIo.close(openedFd); } catch (err) {
+        const closingFd = openedFd;
+        openedFd = -1;
+        try { await fileIo.close(closingFd); } catch (err) {
           const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
           console.warn('cleanup:audio_err_close', typeof code === 'number' ? code : 0);
         }

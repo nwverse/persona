@@ -260,9 +260,11 @@ export class DeviceLook {
     const option = this.avatars.find((item: DeviceLookAvatar) => item.optionKey() === id && !item.isBuiltin());
     if (!option || !option.packageInfo || !option.file || !option.profileId || !option.hubId) return false;
     const startRevision = this.bindRevision;
+    const ownerKey = JSON.stringify([option.profileId, option.hubId]);
+    const startForgetEpoch = this.forgetEpochs.get(ownerKey) || 0;
     let path = option.imagePath;
     if (await this.cachedSize(path) < 0) {
-      if (!this.ready || this.busy || this.bindRevision !== startRevision) return false;
+      if (!this.ready || this.busy || this.bindRevision !== startRevision || (this.forgetEpochs.get(ownerKey) || 0) !== startForgetEpoch) return false;
       const client = this.boundClient;
       if (!client || !client.connected || client.demo || client.profile.id !== option.profileId || client.profile.hubId !== option.hubId) {
         this.error = 'device_look_connect_to_hub'; this.changed(); return false;
@@ -286,15 +288,15 @@ export class DeviceLook {
       }
       this.endBusy(busyToken);
     }
-    if (this.bindRevision !== startRevision) return false;
+    if (this.bindRevision !== startRevision || (this.forgetEpochs.get(ownerKey) || 0) !== startForgetEpoch) return false;
     if (await this.cachedSize(path) < 0) {
       if (this.bindRevision === startRevision) { this.error = 'device_look_download_failed'; this.changed(); }
       return false;
     }
-    if (this.bindRevision !== startRevision || !this.ready) return false;
+    if (this.bindRevision !== startRevision || (this.forgetEpochs.get(ownerKey) || 0) !== startForgetEpoch || !this.ready) return false;
     const selected = new DeviceLookAvatar(option.id, option.name, option.subtitle, path, option.rev,
       option.profileId, option.hubId, option.file, option.infoJSON, option.packageInfo, option.ownerName);
-    return this.commitSelection(selected, undefined, undefined);
+    return this.commitSelection(selected, undefined, undefined, undefined, undefined, startForgetEpoch);
   }
 
   /** Accent selection is independent of the current avatar and interface style. */
@@ -543,15 +545,24 @@ export class DeviceLook {
     if (!this.admits(client, repository, generation, scope, revision)) throw new Error('request_updated');
     const temporary = destination + '.part-' + String(++this.fileSequence);
     const output = await fileIo.open(temporary, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-    let open = true;
+    let openFd: number = output.fd;
     try {
-      if (await fileIo.write(output.fd, response.data) !== bytes.length) throw new Error('device_look_cache_failed');
-      await fileIo.fsync(output.fd);
-      await fileIo.close(output.fd); open = false;
+      if (await fileIo.write(openFd, response.data) !== bytes.length) throw new Error('device_look_cache_failed');
+      await fileIo.fsync(openFd);
+      const closingFd = openFd;
+      openFd = -1;
+      await fileIo.close(closingFd);
       if (!this.admits(client, repository, generation, scope, revision)) throw new Error('request_updated');
       await fileIo.rename(temporary, destination);
     } catch (error) {
-      if (open) { try { await fileIo.close(output.fd); } catch (_) { } }
+      if (openFd >= 0) {
+        const closingFd = openFd;
+        openFd = -1;
+        try { await fileIo.close(closingFd); } catch (closeErr) {
+          const code = closeErr ? (closeErr as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:device_look_close', typeof code === 'number' ? code : 0);
+        }
+      }
       try { await fileIo.unlink(temporary); } catch (_) { }
       throw error as Error;
     }
@@ -598,10 +609,10 @@ export class DeviceLook {
     return JSON.stringify(data);
   }
 
-  private async commitSelection(avatar: DeviceLookAvatar | undefined, accent: string | undefined, density: string | undefined, navigation?:string,display?:string): Promise<boolean> {
+  private async commitSelection(avatar: DeviceLookAvatar | undefined, accent: string | undefined, density: string | undefined, navigation?:string,display?:string, expectedForgetEpoch?: number): Promise<boolean> {
     if (!this.ready) return false;
     const ownerKey = avatar && !avatar.isBuiltin() ? JSON.stringify([avatar.profileId, avatar.hubId]) : '';
-    const epoch = this.forgetEpochs.get(ownerKey) || 0;
+    const epoch = expectedForgetEpoch !== undefined ? expectedForgetEpoch : (this.forgetEpochs.get(ownerKey) || 0);
     let committed = false;
     const task = this.commitTail.then(async (): Promise<void> => {
       const store = this.storage;
@@ -611,7 +622,12 @@ export class DeviceLook {
       const nextNavigation = navigation || this.phoneNavigation;
       const nextRowStyle=!display||display==='list'?this.agentRowStyle:display;
       const nextList=display===undefined?this.agentCompactList:display==='list';
-      const current = async (): Promise<boolean> => !avatar || avatar.isBuiltin() || (this.forgetEpochs.get(ownerKey) || 0) === epoch && await this.cachedSize(avatar.imagePath) > 0;
+      const current = async (): Promise<boolean> => {
+        if (!avatar || avatar.isBuiltin()) return true;
+        if ((this.forgetEpochs.get(ownerKey) || 0) !== epoch) return false;
+        const size = await this.cachedSize(avatar.imagePath);
+        return size > 0 && (this.forgetEpochs.get(ownerKey) || 0) === epoch;
+      };
       if (!(await current())) return;
       if (next.optionKey() === this.avatarKey && color === this.accentId && nextDensity === this.density && nextNavigation === this.phoneNavigation && nextRowStyle===this.agentRowStyle && nextList===this.agentCompactList) { committed = true; return; }
       if (color === 'avatar' && !next.packageInfo?.colors && this.accentId !== 'avatar') return;

@@ -126,15 +126,28 @@ export struct ChatExportSheet {
   private async captureCardPngUri(): Promise<string> {
     let pixelMap: image.PixelMap | undefined = undefined;
     let packer: image.ImagePacker | undefined = undefined;
+    let filePath = '';
+    let completed = false;
+    const owner = this.model;
+    const target = owner.target();
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const snapshotTitle = this.chatTitle;
+    const current = (): boolean =>
+      this.mounted && this.model === owner && owner.owns(generation, scope) && owner.target() === target;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-      if (!context || !context.cacheDir) return '';
+      if (!context || !context.cacheDir || !current()) return '';
       pixelMap = await this.getUIContext().getComponentSnapshot().get('chat.export.card.canvas');
+      if (!current()) return '';
       packer = image.createImagePacker();
       const pngBuffer = await packer.packToData(pixelMap, { format: 'image/png', quality: 100 });
-      const filePath = await this.prepareExportDir(context, '.png');
+      if (!current()) return '';
+      filePath = await this.prepareExportDir(context, '.png', snapshotTitle);
+      if (!current()) return '';
       const file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
       try {
+        if (!current()) return '';
         await fileIo.write(file.fd, pngBuffer);
       } finally {
         try { await fileIo.close(file); } catch (err) {
@@ -142,10 +155,18 @@ export struct ChatExportSheet {
           console.warn('cleanup:export_preview_close', typeof code === 'number' ? code : 0);
         }
       }
+      if (!current()) return '';
+      completed = true;
       return fileUri.getUriFromPath(filePath);
     } catch (_) {
       return '';
     } finally {
+      if (filePath && !completed) {
+        try { await fileIo.unlink(filePath); } catch (err) {
+          const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:export_preview_unlink', typeof code === 'number' ? code : 0);
+        }
+      }
       try { await packer?.release(); } catch (_) {}
       try { await pixelMap?.release(); } catch (_) {}
     }
@@ -281,10 +302,11 @@ export struct ChatExportSheet {
       .accessibilityLevel('no')
   }
 
-  private copyMarkdown(toastKey: string = 'export_copied_toast'): void {
+  private copyMarkdown(toastKey: string = 'export_copied_toast', markdownOverride?: string): void {
     try {
+      const text = markdownOverride !== undefined ? markdownOverride : this.exported.markdown;
       pasteboard.getSystemPasteboard().setDataSync(
-        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.exported.markdown)
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
       );
       Haptics.success();
       toastCenter.success(tr(toastKey));
@@ -314,7 +336,7 @@ export struct ChatExportSheet {
     if (this.traceCurrent()) chatTrace.setEnabled(this.capturedTraceKey, enabled);
   }
 
-  private async prepareExportDir(context: common.UIAbilityContext, extension: string): Promise<string> {
+  private async prepareExportDir(context: common.UIAbilityContext, extension: string, title: string = this.chatTitle): Promise<string> {
     const dir = context.cacheDir + '/chat-export';
     let names: string[];
     try {
@@ -330,22 +352,33 @@ export struct ChatExportSheet {
         if (Date.now() - (await fileIo.stat(oldPath)).mtime * 1000 > 86400000) await fileIo.unlink(oldPath);
       } catch (_) {}
     }
-    const safeBase = (this.chatTitle.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/^-+|-+$/g, '') || 'chat-export').slice(0, 48);
+    const safeBase = (title.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/^-+|-+$/g, '') || 'chat-export').slice(0, 48);
     return dir + '/' + safeBase + '-' + util.generateRandomUUID().slice(0, 8) + extension;
   }
 
   private async shareMarkdown(): Promise<void> {
-    if (!this.mounted || this.sharing || !this.exported.markdown) return;
+    if (!this.mounted || this.sharing) return;
+    const owner = this.model;
+    const target = owner.target();
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const snapshotMarkdown = this.exported.markdown;
+    const snapshotTitle = this.chatTitle;
+    if (!snapshotMarkdown) return;
+    const current = (): boolean =>
+      this.mounted && this.model === owner && owner.owns(generation, scope) && owner.target() === target;
     this.sharing = true;
     let filePath = '';
     let shared = false;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       if (context && context.cacheDir) {
-        filePath = await this.prepareExportDir(context, '.md');
-        const encoded = new util.TextEncoder().encodeInto(this.exported.markdown);
+        filePath = await this.prepareExportDir(context, '.md', snapshotTitle);
+        if (!current()) return;
+        const encoded = new util.TextEncoder().encodeInto(snapshotMarkdown);
         const file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
+          if (!current()) return;
           await fileIo.write(file.fd, encoded.buffer as ArrayBuffer);
         } finally {
           try { await fileIo.close(file); } catch (err) {
@@ -353,48 +386,64 @@ export struct ChatExportSheet {
             console.warn('cleanup:export_md_close', typeof code === 'number' ? code : 0);
           }
         }
+        if (!current()) return;
         const record: systemShare.SharedRecord = {
           utd: uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
           uri: fileUri.getUriFromPath(filePath),
-          title: this.chatTitle
+          title: snapshotTitle
         };
         await new systemShare.ShareController(new systemShare.SharedData(record)).show(context, {});
-        if (!this.mounted) return;
+        if (!current()) return;
         shared = true;
         Haptics.success();
       }
     } catch (_) {
-      if (filePath && !shared) {
-        try { await fileIo.unlink(filePath); } catch (_) {}
-      }
+      // Cleanup and fallback handled below.
     } finally {
+      if (filePath && !shared) {
+        try { await fileIo.unlink(filePath); } catch (err) {
+          const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:export_md_unlink', typeof code === 'number' ? code : 0);
+        }
+      }
       if (this.mounted) this.sharing = false;
     }
-    if (!this.mounted) return;
+    if (!current()) return;
     if (!shared) {
-      this.copyMarkdown();
+      this.copyMarkdown('export_copied_toast', snapshotMarkdown);
     }
   }
 
   private async shareCardImage(): Promise<void> {
     if (!this.mounted || this.sharing || this.cardModel.messages.length === 0) return;
+    const owner = this.model;
+    const target = owner.target();
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const snapshotTitle = this.chatTitle;
+    const snapshotMarkdown = this.exported.markdown;
+    const current = (): boolean =>
+      this.mounted && this.model === owner && owner.owns(generation, scope) && owner.target() === target;
     this.sharing = true;
     let pixelMap: image.PixelMap | undefined = undefined;
     let packer: image.ImagePacker | undefined = undefined;
     let filePath = '';
     let fileWritten = false;
     let shared = false;
+    let shareError = false;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       pixelMap = await this.getUIContext().getComponentSnapshot().get('chat.export.card.canvas');
-      if (!this.mounted) return;
+      if (!current()) return;
       packer = image.createImagePacker();
       const pngBuffer = await packer.packToData(pixelMap, { format: 'image/png', quality: 100 });
-      if (!this.mounted) return;
+      if (!current()) return;
       if (context && context.cacheDir) {
-        filePath = await this.prepareExportDir(context, '.png');
+        filePath = await this.prepareExportDir(context, '.png', snapshotTitle);
+        if (!current()) return;
         const file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
         try {
+          if (!current()) return;
           await fileIo.write(file.fd, pngBuffer);
           fileWritten = true;
         } finally {
@@ -403,28 +452,36 @@ export struct ChatExportSheet {
             console.warn('cleanup:export_png_close', typeof code === 'number' ? code : 0);
           }
         }
+        if (!current()) return;
         const record: systemShare.SharedRecord = {
           utd: uniformTypeDescriptor.UniformDataType.PNG,
           uri: fileUri.getUriFromPath(filePath),
-          title: this.chatTitle
+          title: snapshotTitle
         };
         await new systemShare.ShareController(new systemShare.SharedData(record)).show(context, {});
-        if (!this.mounted) return;
+        if (!current()) return;
         shared = true;
         Haptics.success();
       }
     } catch (_) {
-      if (this.mounted && fileWritten && !shared) {
+      shareError = true;
+      if (current() && fileWritten && !shared) {
         toastCenter.show(tr('export_card_saved_fallback'));
       }
     } finally {
+      if (filePath && !shared && (!shareError || !fileWritten)) {
+        try { await fileIo.unlink(filePath); } catch (err) {
+          const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:export_png_unlink', typeof code === 'number' ? code : 0);
+        }
+      }
       try { await packer?.release(); } catch (_) {}
       try { await pixelMap?.release(); } catch (_) {}
       if (this.mounted) this.sharing = false;
     }
-    if (!this.mounted) return;
+    if (!current()) return;
     if (!shared && !fileWritten) {
-      this.copyMarkdown('export_card_snapshot_fallback');
+      this.copyMarkdown('export_card_snapshot_fallback', snapshotMarkdown);
     }
   }
 

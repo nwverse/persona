@@ -105,14 +105,17 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         offset += written;
       }
       await fileIo.fsync(file.fd);
-      await fileIo.close(file);
+      const closingFile = file;
       file = undefined;
+      await fileIo.close(closingFile);
       await fileIo.rename(tmpPath, targetPath);
       await this.unlinkQuietly(tmpPath);
     } catch (_) {
       if (file !== undefined) {
+        const closingFile = file;
+        file = undefined;
         try {
-          await fileIo.close(file);
+          await fileIo.close(closingFile);
         } catch (closeErr) {
           const code = closeErr ? (closeErr as Object as Record<string, Object>)['code'] : undefined;
           hilog.warn(DOMAIN, TAG, 'write close failed code=%{public}d', typeof code === 'number' ? code : 0);

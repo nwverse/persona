@@ -448,6 +448,7 @@ export class NativeRecording {
   private writeQueue: AudioWriteQueue | undefined;
   private onSamplesCallback: ((samples: number) => void) | undefined;
   private truncating: boolean = false;
+  private truncatingPromise: Promise<void> | undefined;
   private stopping: Promise<NativeRecordingStop> | undefined;
   private asr: speechRecognizer.SpeechRecognitionEngine | undefined;
   private asrSession: string = '';
@@ -476,7 +477,7 @@ export class NativeRecording {
   async ensureMicrophonePermission(context: Object): Promise<void> { await requestRecordingMicrophone(context); }
 
   async start(context: Object, id: string, onLimit: (reason: string) => void,participant:boolean=false,onSamples?:((samples:number)=>void),inputId:number=-1): Promise<string> {
-    if (this.capturer || this.fileDescriptor >= 0 || !this.directory) throw new Error('recording_busy');
+    if (this.capturer || this.fileDescriptor >= 0 || this.truncating || this.stopping || !this.directory) throw new Error('recording_busy');
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) throw new Error('invalid_recording_id');
     const generation = ++this.generation;
     this.readFailed = false;
@@ -544,6 +545,34 @@ export class NativeRecording {
   async stop(): Promise<NativeRecordingStop> {
     this.stopRoomVoice();
     if (this.stopping) return this.stopping;
+    if (this.truncatingPromise) {
+      this.stopping = (async (): Promise<NativeRecordingStop> => {
+        while (this.truncatingPromise) {
+          await this.truncatingPromise;
+        }
+        const path = this.activePath, fd = this.fileDescriptor, bytes = this.activeBytes, activeId = this.activeId;
+        const capturer = this.capturer, listener = this.readListener, speech = this.roomSpeech, writeQueue = this.writeQueue;
+        const sourceChange = this.changingSource; this.echoActive = false; this.onCaptureFailure = undefined;
+        this.onSamplesCallback = undefined; this.truncating = false;
+        this.roomSpeech = undefined; this.speechFailed = undefined; this.writeQueue = undefined;
+        this.generation++;
+        this.capturer = undefined; this.readListener = undefined; this.fileDescriptor = -1;
+        this.activeId = ''; this.activePath = ''; this.activeBytes = 0;
+        try {
+          if (capturer) await this.releaseCapturer(capturer, listener);
+          if (sourceChange) await sourceChange.catch(() => false);
+          if (speech) await speech.finish();
+          const finalBytes = writeQueue ? await writeQueue.drain() : bytes;
+          if (fd >= 0) {
+            await this.syncAndCloseFd(fd);
+          }
+          return { path, bytes: finalBytes, duration: finalBytes / BYTES_PER_SECOND };
+        } finally {
+          try { NativeRecording.onCaptureLifecycle?.(false, activeId, false); } catch (_) {}
+        }
+      })();
+      try { return await this.stopping; } finally { this.stopping = undefined; }
+    }
     const path = this.activePath, fd = this.fileDescriptor, bytes = this.activeBytes, activeId = this.activeId;
     const capturer = this.capturer, listener = this.readListener, speech = this.roomSpeech, writeQueue = this.writeQueue;
     const sourceChange = this.changingSource; this.echoActive = false; this.onCaptureFailure = undefined;
@@ -867,12 +896,15 @@ export class NativeRecording {
       if (!segPath) continue;
       if (!this.isSafeOwnedSegmentPath(segPath)) return -1;
     }
+    if (id && !this.validId(id)) return -1;
+    if (this.stopping) {
+      await this.stopping.catch(() => undefined);
+    }
     for (const segPath of segmentFiles) {
       if (!segPath) continue;
       try { await fileIo.unlink(segPath); } catch (_) {}
     }
     if (!id) return 0;
-    if (!this.validId(id)) return -1;
     const path = this.audioPath(id);
     const alignedDrop = Math.max(0, Math.trunc(dropBytes) - (Math.trunc(dropBytes) % 2));
 
@@ -880,6 +912,9 @@ export class NativeRecording {
     if (isActive) {
       if (this.truncating || this.stopping) return -1;
       this.truncating = true;
+      let finishTruncate: () => void = (): void => {};
+      const activeTruncate = new Promise<void>((resolve) => { finishTruncate = resolve; });
+      this.truncatingPromise = activeTruncate;
       const generation = this.generation;
       const capturer = this.capturer;
       const oldFd = this.fileDescriptor;
@@ -893,7 +928,7 @@ export class NativeRecording {
           pausedCapturer = true;
         }
         if (oldQueue) {
-          await oldQueue.drain();
+          this.activeBytes = await oldQueue.drain();
         }
         this.fileDescriptor = -1;
         this.writeQueue = undefined;
@@ -919,14 +954,19 @@ export class NativeRecording {
             await fileIo.truncate(path, alignedKeep);
           }
         }
+        this.activeBytes = alignedKeep;
         if (generation !== this.generation) return -1;
+        if (this.stopping) {
+          // stop() is awaiting this truncation: leave file closed and capturer stopped so stop() reports alignedKeep.
+          return alignedKeep;
+        }
         const reopenFlags = alignedKeep === 0
           ? (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC)
           : (fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND);
         const reopened = await fileIo.open(path, reopenFlags);
-        if (generation !== this.generation) {
+        if (generation !== this.generation || this.stopping) {
           await this.syncAndCloseFd(reopened.fd);
-          return -1;
+          return this.stopping ? alignedKeep : -1;
         }
         this.fileDescriptor = reopened.fd;
         this.activeBytes = alignedKeep;
@@ -937,17 +977,24 @@ export class NativeRecording {
         }
         return alignedKeep;
       } catch (_) {
+        if (this.stopping) {
+          try { this.activeBytes = (await fileIo.stat(path)).size; } catch (statErr) {
+            const code = statErr ? (statErr as Object as Record<string, Object>)['code'] : undefined;
+            console.warn('cleanup:recording_stop_stat', typeof code === 'number' ? code : 0);
+          }
+          return -1;
+        }
         // Recover active capture handle best-effort without reporting false erase success.
         if (generation === this.generation && this.fileDescriptor < 0) {
           try {
             const recovered = await fileIo.open(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.APPEND);
-            if (generation !== this.generation) {
+            if (generation !== this.generation || this.stopping) {
               await this.syncAndCloseFd(recovered.fd);
               return -1;
             }
             let recoveredSize = this.activeBytes;
             try { recoveredSize = (await fileIo.stat(path)).size; } catch (_statErr) {}
-            if (generation !== this.generation) {
+            if (generation !== this.generation || this.stopping) {
               await this.syncAndCloseFd(recovered.fd);
               return -1;
             }
@@ -956,36 +1003,50 @@ export class NativeRecording {
             this.writeQueue = this.createWriteQueue(recovered.fd, generation, onLimit, onSamples, recoveredSize);
           } catch (_reopenErr) {}
         }
-        if (generation === this.generation && capturer && pausedCapturer && this.fileDescriptor >= 0) {
+        if (generation === this.generation && !this.stopping && capturer && pausedCapturer && this.fileDescriptor >= 0) {
           try { await capturer.start(); } catch (_startErr) {}
         }
         return -1;
       } finally {
         this.truncating = false;
+        if (this.truncatingPromise === activeTruncate) this.truncatingPromise = undefined;
+        finishTruncate();
       }
     }
 
-    let currentSize = 0;
-    try { currentSize = (await fileIo.stat(path)).size; } catch (_) { return -1; }
-    const keepBytes = Math.max(0, currentSize - alignedDrop);
-    const alignedKeep = keepBytes - (keepBytes % 2);
-    if (alignedKeep >= currentSize) return currentSize;
+    while (this.truncatingPromise || this.stopping) {
+      if (this.truncatingPromise) await this.truncatingPromise;
+      if (this.stopping) await this.stopping.catch(() => undefined);
+    }
+    let finishInactiveTruncate: () => void = (): void => {};
+    const inactiveTruncate = new Promise<void>((resolve) => { finishInactiveTruncate = resolve; });
+    this.truncatingPromise = inactiveTruncate;
     try {
-      if (alignedKeep === 0) {
-        if (typeof fileIo.truncate === 'function') {
-          await fileIo.truncate(path, 0);
-        } else {
-          await fileIo.unlink(path);
+      let currentSize = 0;
+      try { currentSize = (await fileIo.stat(path)).size; } catch (_) { return -1; }
+      const keepBytes = Math.max(0, currentSize - alignedDrop);
+      const alignedKeep = keepBytes - (keepBytes % 2);
+      if (alignedKeep >= currentSize) return currentSize;
+      try {
+        if (alignedKeep === 0) {
+          if (typeof fileIo.truncate === 'function') {
+            await fileIo.truncate(path, 0);
+          } else {
+            await fileIo.unlink(path);
+          }
+          return 0;
         }
-        return 0;
-      }
-      if (typeof fileIo.truncate !== 'function') {
+        if (typeof fileIo.truncate !== 'function') {
+          return -1;
+        }
+        await fileIo.truncate(path, alignedKeep);
+        return alignedKeep;
+      } catch (_) {
         return -1;
       }
-      await fileIo.truncate(path, alignedKeep);
-      return alignedKeep;
-    } catch (_) {
-      return -1;
+    } finally {
+      if (this.truncatingPromise === inactiveTruncate) this.truncatingPromise = undefined;
+      finishInactiveTruncate();
     }
   }
 
@@ -1078,6 +1139,7 @@ export class NativeRecording {
           const read = await fileIo.read(input.fd, source, { length: length });
           if (this.cancelAsr) throw new Error('transcription_cancelled');
           if (failed) throw failed as Error;
+          if (finished) throw new Error('knowledge_recording_transcribe_failed');
           if (read !== length) throw new Error('recording_file_read_failed');
           let send = new Uint8Array(source);
           if (send.length < 640) { const padded = new Uint8Array(640); padded.set(send); send = padded; }

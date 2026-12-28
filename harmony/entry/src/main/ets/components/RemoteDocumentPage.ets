@@ -297,6 +297,7 @@ export struct RemoteDocumentPage {
       if (!valid()) throw new Error('request_updated');
       const output = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE);
       try {
+        if (!valid()) throw new Error('request_updated');
         const written = await fileIo.write(output.fd, bytes);
         if (written !== bytes.byteLength) throw new Error('file_write_failed');
       } finally {
