@@ -112,15 +112,22 @@ export function useFirstMessageDraft(preset: NewAgentPreset | null | undefined) 
   const revision = useRef(0);
   const activeOwner = useRef(owner);
 
+  const recoverOwnerDraft = (asAside: boolean) => {
+    clearStaleStoredDraft();
+    const saved = kept();
+    aside.current = asAside ? saved : null;
+    return saved;
+  };
+
   const prompt = draftState.owner === owner ? draftState.prompt : "";
 
   useEffect(() => {
     if (activeOwner.current === owner) return;
+    const forwarding = aside.current !== null;
     activeOwner.current = owner;
     revision.current++;
-    aside.current = null;
-    clearStaleStoredDraft();
-    setDraftState({ owner, prompt: "", persist: false });
+    const saved = recoverOwnerDraft(forwarding);
+    setDraftState({ owner, prompt: forwarding ? "" : saved, persist: false });
   }, [owner]);
 
   useEffect(() => {
@@ -135,8 +142,7 @@ export function useFirstMessageDraft(preset: NewAgentPreset | null | undefined) 
     if (credentialOwner() !== owner) return;
     if (activeOwner.current !== owner) {
       activeOwner.current = owner;
-      aside.current = null;
-      clearStaleStoredDraft();
+      recoverOwnerDraft(true);
     }
     if (next?.forwards?.length) {
       revision.current++;
@@ -159,8 +165,7 @@ export function useFirstMessageDraft(preset: NewAgentPreset | null | undefined) 
     if (credentialOwner() !== owner) return;
     if (activeOwner.current !== owner) {
       activeOwner.current = owner;
-      aside.current = null;
-      clearStaleStoredDraft();
+      recoverOwnerDraft(true);
     }
     revision.current++;
     setDraftState({ owner, prompt: text, persist: true });
