@@ -50,6 +50,39 @@ func TestHeaderAliasesAndConflicts(t *testing.T) {
 		t.Fatal("alias survived sanitization")
 	}
 }
+func TestCleanHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		current, legacy string
+		ok              bool
+	}{
+		{"", "", true}, {"same", "", true}, {"same", "same", true}, {"", "old", true}, {"new", "old", false},
+	} {
+		h := http.Header{}
+		if tc.current != "" {
+			h.Set("X-Persona-Op-Id", tc.current)
+		}
+		if tc.legacy != "" {
+			h.Set("X-Jarvis-Op-Id", tc.legacy)
+		}
+		if ok := CleanHeaders(h, []string{"X-Persona-Client", "X-Persona-Op-Id"}); ok != tc.ok {
+			t.Fatalf("%+v: CleanHeaders = %v", tc, ok)
+		}
+		if tc.ok && (h.Get("X-Persona-Op-Id") != tc.current || h.Get("X-Jarvis-Op-Id") != "") {
+			t.Fatalf("%+v: kept %v", tc, h)
+		}
+	}
+	// The optional source hint never rejects a request: a conflict only loses the attribution.
+	for _, tc := range []struct{ current, legacy, want string }{
+		{"app", "", "app"}, {"app", "app", "app"}, {"", "app", ""}, {"app", "widget", ""},
+	} {
+		old := HeaderName("X-Persona-Source")
+		h := http.Header{"X-Persona-Source": {tc.current}, old: {tc.legacy}}
+		if !CleanHeaders(h, nil) || h.Get("X-Persona-Source") != tc.want || h.Get(old) != "" {
+			t.Fatalf("%+v: kept %v", tc, h)
+		}
+	}
+}
+
 func TestOnlyExactContextTagsAreProjected(t *testing.T) {
 	in := `<persona-context kind="context">Persona project</persona-context><persona-file path="x"/><persona-contextual>Keep</persona-contextual>`
 	expected := `<jarvis-context kind="context">Persona project</jarvis-context><jarvis-file path="x"/><persona-contextual>Keep</persona-contextual>`

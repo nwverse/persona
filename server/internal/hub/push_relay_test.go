@@ -170,8 +170,7 @@ func TestRelayDoneAndWake(t *testing.T) {
 	if bg.Priority != "5" || bytes.Contains(bg.Body, []byte("tool_call")) {
 		t.Fatalf("wake %+v %s", bg, bg.Body)
 	}
-	p := opened(t, priv, bg)
-	if _, old := p["jarvis_wake"]; old || p["persona_wake"] != "tool_call" || p["aps"].(map[string]any)["content-available"] != float64(1) {
+	if p := opened(t, priv, bg); p["jarvis_wake"] != nil || p["persona_wake"] != "tool_call" || p["aps"].(map[string]any)["content-available"] != float64(1) {
 		t.Fatalf("wake %v", p)
 	}
 }

@@ -217,9 +217,8 @@ func TestPeerHistory(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "https://member.example.test/api/v1/example", nil)
 			r.RemoteAddr = net.JoinHostPort(host, "12345")
 			r.Header.Set("Authorization", "Bearer example")
-			for _, hdr := range []string{hdrPeerNode, hdrPeerFrom, hdrPeerSource} {
+			for _, hdr := range []string{hdrPeerNode, hdrPeerFrom, hdrPeerSource, compat.HeaderName(hdrPeerNode), compat.HeaderName(hdrPeerFrom), compat.HeaderName(hdrPeerSource)} {
 				r.Header.Set(hdr, "caller value")
-				r.Header.Set(compat.HeaderName(hdr), "caller value")
 			}
 			before := r.Header.Clone()
 			w := httptest.NewRecorder()

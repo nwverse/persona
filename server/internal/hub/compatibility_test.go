@@ -9,58 +9,24 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 )
 
+// compat.TestCleanHeaders covers the values; this covers that both entry points clean every contract header.
 func TestContractHeaderAdmissionAndConflict(t *testing.T) {
 	for _, name := range contractHeaders {
-		t.Run(name, func(t *testing.T) {
-			old := compat.HeaderName(name)
-			for _, tc := range []struct {
-				current, legacy string
-				status          int
-			}{
-				{"same", "", http.StatusNoContent},
-				{"same", "same", http.StatusNoContent},
-				{"", "old", http.StatusNoContent},
-				{"new", "old", http.StatusBadRequest},
-			} {
-				calls := 0
-				h := compatibilityRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					calls++
-					if r.Header.Get(name) != tc.current || r.Header.Get(old) != "" {
-						t.Fatalf("unexpected forwarded headers %v", r.Header)
-					}
-					w.WriteHeader(http.StatusNoContent)
-				}))
-				r := httptest.NewRequest("POST", "/api/v1/sessions", nil)
-				if tc.current != "" {
-					r.Header.Set(name, tc.current)
+		for current, want := range map[string][2]int{"": {http.StatusNoContent, http.StatusLoopDetected}, "new": {http.StatusBadRequest, http.StatusBadRequest}} {
+			r := httptest.NewRequest("POST", "/api/v1/sessions", nil)
+			r.Header = http.Header{http.CanonicalHeaderKey(name): {current}, compat.HeaderName(name): {"1"}}
+			w, peer := httptest.NewRecorder(), httptest.NewRecorder()
+			(&Hub{}).servePeerHTTP(peer, r.Clone(r.Context())) // A TTL under its old name counts as no TTL.
+			compatibilityRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get(name) != "" || r.Header.Get(compat.HeaderName(name)) != "" {
+					t.Errorf("%s reached the handler: %v", name, r.Header)
 				}
-				if tc.legacy != "" {
-					r.Header.Set(old, tc.legacy)
-				}
-				w := httptest.NewRecorder()
-				h.ServeHTTP(w, r)
-				if w.Code != tc.status || (tc.status == http.StatusNoContent && calls != 1) || (tc.status == http.StatusBadRequest && calls != 0) {
-					t.Fatalf("%+v: status %d, calls %d", tc, w.Code, calls)
-				}
-				if tc.status == http.StatusBadRequest {
-					w = httptest.NewRecorder()
-					(&Hub{}).servePeerHTTP(w, r)
-					if w.Code != http.StatusBadRequest {
-						t.Fatalf("peer accepted conflicting %s: %d", name, w.Code)
-					}
-				}
+				w.WriteHeader(http.StatusNoContent)
+			})).ServeHTTP(w, r)
+			if got := [2]int{w.Code, peer.Code}; got != want {
+				t.Errorf("%s %q with the old name set: request and peer status %v, want %v", name, current, got, want)
 			}
-		})
-	}
-}
-
-func TestPeerRejectsLegacyTTL(t *testing.T) {
-	r := httptest.NewRequest("GET", "/api/v1/example", nil)
-	r.Header.Set(compat.HeaderName(hdrPeerTTL), "1")
-	w := httptest.NewRecorder()
-	(&Hub{}).servePeerHTTP(w, r)
-	if w.Code != http.StatusLoopDetected {
-		t.Fatalf("legacy TTL accepted: %d", w.Code)
+		}
 	}
 }
 

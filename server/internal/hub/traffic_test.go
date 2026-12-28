@@ -123,8 +123,7 @@ func TestTrafficAttribution(t *testing.T) {
 
 func TestTrafficAttributionAliasesAndFallback(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/v1/todos", nil)
-	r.Header.Set(compat.HeaderName("X-Persona-Client"), "android-widget/1")
-	r.Header.Set(compat.HeaderName("X-Persona-Source"), "app")
+	r.Header = http.Header{compat.HeaderName("X-Persona-Client"): {"android-widget/1"}, compat.HeaderName("X-Persona-Source"): {"app"}}
 	a := (&Hub{}).requestTrafficAttribution(r, principal{})
 	if a.platform != "unknown" || a.source != "unknown" || headerClient(r).Platform != "" {
 		t.Fatal("retired hints were trusted", a)
