@@ -28,6 +28,22 @@ import type { Recording } from "./recorder";
 
 /** The main chat's newest turns read for an answer (used only in main_chat mode). */
 const TURNS = "turns=20&fold_work=1&lazy_images=1";
+const askOwners = new Map<string, string>();
+let askOwnerRecording = "";
+
+function noteAskOwners(owner: string): void {
+  const recording = justMeRecording();
+  if (recording !== askOwnerRecording) {
+    askOwners.clear();
+    askOwnerRecording = recording;
+  }
+  for (const ask of justMeAsks()) {
+    if (!askOwners.has(ask.id)) askOwners.set(ask.id, owner);
+  }
+}
+
+subscribeJustMe(() => noteAskOwners(credentialOwner()));
+noteAskOwners(credentialOwner());
 
 /** Just me goes with the meeting conversation (`meeting_conversation`, phase 1): a hub without it has no `…/just-me`. */
 export function useJustMeOn(): boolean {
@@ -73,7 +89,8 @@ export function LiveAsk({
     setTextState((prev) => (prev.scope === recScope ? prev : { scope: recScope, value: "" }));
   }, [recScope]);
 
-  const mine = justMeRecording() === rec.id ? asks : [];
+  noteAskOwners(owner);
+  const mine = justMeRecording() === rec.id ? asks.filter((ask) => askOwners.get(ask.id) === owner) : [];
 
   useEffect(() => {
     if (followUp && enabled) {
