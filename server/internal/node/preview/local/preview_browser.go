@@ -31,6 +31,9 @@ const previewBrowserEnv = "PERSONA_CHROME"
 // previewIdle is how long the browser stays after its last tab closed (a reopened preview starts at once).
 var previewIdle = 10 * time.Minute
 
+// startPreviewBrowserFn launches a headless browser for Host.acquire; tests swap it for deterministic lifecycle checks.
+var startPreviewBrowserFn = startPreviewBrowser
+
 // previewTabsMax: previews open at once on one computer.
 const previewTabsMax = 6
 
@@ -224,7 +227,15 @@ func (h *Host) acquire(ctx context.Context, logf func(string, ...any)) (*preview
 		if stale != nil && stale.stop != nil {
 			stale.stop()
 		}
-		b, err := startPreviewBrowser(ctx)
+		h.mu.Lock()
+		if h.closed {
+			h.starting = nil
+			close(done)
+			h.mu.Unlock()
+			return nil, context.Canceled
+		}
+		h.mu.Unlock()
+		b, err := startPreviewBrowserFn(ctx)
 		h.mu.Lock()
 		h.starting = nil
 		close(done)
