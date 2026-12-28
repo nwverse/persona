@@ -1642,7 +1642,6 @@ type servedInputs struct {
 	snap    *curate.Snapshot
 	st      *store.State
 	sum     *profile.Summary
-	snaps   carrierSnapshots
 	claims  sharedClaimsInput
 	extras  []memsrc.Extra
 	params  memsrc.Params
@@ -1741,7 +1740,7 @@ func (a *app) buildServedInputs(snap *curate.Snapshot, asOfDay string) *servedIn
 	return &servedInputs{
 		day:  asOfDay,
 		snap: snap, st: eff, sum: a.c.ProfileForSnapshot(snap),
-		snaps: snaps, claims: claimsIn, extras: extras, params: wp,
+		claims: claimsIn, extras: extras, params: wp,
 	}
 }
 

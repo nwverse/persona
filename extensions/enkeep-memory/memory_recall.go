@@ -390,9 +390,8 @@ func (a *app) storeRecallDerived(d *recallSnapshotDerived, memGen uint64) {
 	a.memCacheMu.Unlock()
 }
 
-// storeRecallIndex installs an immutable bundle only when its snapshot, delta
-// and recall-input revisions are not older than the stored bundle. Withdrawal
-// safety is independently enforced by per-request live validation.
+// storeRecallIndex installs a bundle only when its snapshot, delta and input revisions are not older.
+// Withdrawal safety is enforced by per-request live validation.
 func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, buildGen uint64) bool {
 	if a == nil || idx == nil || liveIdx == nil {
 		return false

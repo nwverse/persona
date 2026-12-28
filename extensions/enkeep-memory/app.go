@@ -1918,7 +1918,10 @@ func (a *app) tick(ctx context.Context) {
 		return
 	}
 	for _, day := range days {
-		if a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+		if a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
+			continue
+		}
+		if a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
