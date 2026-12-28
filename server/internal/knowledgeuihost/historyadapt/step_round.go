@@ -382,10 +382,10 @@ func (r *stepRound) request(ctx context.Context, now time.Time) (stepRequest, er
 	return req, nil
 }
 
-// The program already supplied each deadline. Manual stops and expired
-// pauses have no future wake to return to the caller.
-func (r *stepRound) sourceWake(now time.Time) time.Time {
-	var wake time.Time
+// A round-wide wait cannot delay a source with an earlier deadline.
+// Manual stops and expired pauses have no future wake.
+func (r *stepRound) endRound(now, wake time.Time) time.Time {
+	r.closed = true
 	for _, s := range r.sources {
 		if s.view.State == history.HistoryPaused && s.until.After(now) && (wake.IsZero() || s.until.Before(wake)) {
 			wake = s.until
@@ -410,8 +410,7 @@ func (r *stepRound) exchange(ctx context.Context, now time.Time) (wake time.Time
 		return wake, nil
 	}
 	if !slices.ContainsFunc(req.Sources, func(s stepSource) bool { return s.State != history.HistoryPaused }) {
-		r.closed = true
-		return r.sourceWake(now), nil
+		return r.endRound(now, wake), nil
 	}
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -441,8 +440,7 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 		if r.pending != nil {
 			return wake, errStep
 		}
-		r.closed = true
-		return r.sourceWake(now), nil
+		return r.endRound(now, wake), nil
 	case "anchors":
 		if r.pending != nil || op.Source == "" {
 			return wake, errStep
@@ -489,8 +487,7 @@ func (r *stepRound) accept(ctx context.Context, raw json.RawMessage, now time.Ti
 			if op.Page != "" || op.UntilWait.IsZero() {
 				return wake, errStep
 			}
-			r.closed = true
-			return op.UntilWait, nil
+			return r.endRound(now, op.UntilWait), nil
 		}
 	}
 	p := r.pending

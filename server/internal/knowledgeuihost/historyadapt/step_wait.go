@@ -97,14 +97,17 @@ func (r *stepRound) wait(ctx context.Context, p *issuedPage, wake, now time.Time
 		st.DeferredReason, st.DeferredFill = code, c.source.fill
 	case v.Stuck:
 		clearStepRetry(st)
-		st.State, st.LastError = history.HistoryError, "history_cursor_unknown"
+		st.State, st.LastError = history.HistoryError, "cursor_stuck"
 	case v.Position != nil:
 		proof := p.inspectPositions()
 		if proof.changed || proof.advance {
 			return errStep
 		}
 		clearStepRetry(st)
-		st.State, st.LastError = history.HistoryError, "history_around_incomplete"
+		st.State, st.LastError = history.HistoryError, "history_cursor_unknown"
+		if v.Direction == "around" {
+			st.LastError = "history_around_incomplete"
+		}
 	default:
 		return errStep
 	}

@@ -200,3 +200,69 @@ func TestStepCrossPageBuffer(t *testing.T) {
 		t.Fatal("lost cross-page context", err)
 	}
 }
+
+// A narrower owner window can be known before the gap on its newer side.
+// Once the wider mention span has passed, the window must be emitted even
+// if the older edge is still open.
+func TestStepBufferedGap(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		span := rapid.IntRange(0, 6).Draw(rt, "owner width")
+		width := span + rapid.IntRange(1, 6).Draw(rt, "extra mention width")
+		end := width + rapid.IntRange(1, 10).Draw(rt, "dropped")
+		plan := history.ReadPlan{Read: true, Personal: true, Mine: true, Mentions: true, Context: span, MentionContext: width}
+		c := &boundChat{view: stepChat{Plan: plan}}
+		at := func(i int) time.Time { return time.Unix(int64(100+i), 0) }
+		var written []history.SourceMessage
+		for _, bounds := range [][2]int{{0, end}, {-width, 0}} {
+			lo, hi := bounds[0], bounds[1]
+			p := issuedPage{chat: c, older: fmt.Sprint(lo), view: stepPage{Ref: "p", More: true}}
+			op := stepResponse{Page: "p"}
+			for i := lo; i < hi; i++ {
+				id := fmt.Sprint(i)
+				p.body = append(p.body, history.SourceMessage{ID: id, At: at(i), Mine: i == 0})
+				p.view.Messages = append(p.view.Messages, stepMessage{Ref: id, At: at(i), Mine: i == 0})
+			}
+			for _, m := range append(p.view.Messages, c.view.Ring...) {
+				switch {
+				case m.Mine:
+					op.Keep = append(op.Keep, m.Ref)
+				case !m.At.Before(at(-span)) && !m.At.After(at(span)):
+					op.Context = append(op.Context, m.Ref)
+				case m.At.Before(at(lo + width)):
+					op.Buffer = append(op.Buffer, m.Ref)
+				default:
+					op.Drop = append(op.Drop, m.Ref)
+				}
+			}
+			page, err := p.prove(op)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if lo == 0 && (len(page.Messages) == 0) != (width > span+1) {
+				rt.Fatal("hold the window only while a newer row is unresolved")
+			}
+			written = append(page.Messages, written...)
+			f := page.Next.Filter
+			if len(f.Ring) > width || f.Read != end-lo {
+				rt.Fatal("unbounded buffer or counted a row twice", f)
+			}
+			c.previous, c.view.Older, c.view.Ring = page.Next, f.Older, nil
+			for _, m := range f.Ring {
+				c.view.Ring = append(c.view.Ring, stepMessage{Ref: m.ID, At: m.At, Mine: m.Mine})
+			}
+		}
+		if len(written) != 2*span+2 {
+			rt.Fatal("expected the owner window and one closed gap", len(written))
+		}
+		for i, m := range written[:2*span+1] {
+			if m.ID != fmt.Sprint(i-span) {
+				rt.Fatal("wrong message", m.ID)
+			}
+		}
+		line := written[len(written)-1]
+		want := history.OmissionLine(at(span+1), end-span-1)
+		if line.Text != want.Text || !line.At.Equal(want.At) {
+			rt.Fatal("wrong gap", line.Text, line.At, want.Text, want.At)
+		}
+	})
+}

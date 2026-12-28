@@ -201,6 +201,9 @@ func TestStepResultExamples(t *testing.T) {
 				if f.c.previous.State != tc.After.State || !f.c.previous.RetryAt.Equal(op.UntilWait) {
 					t.Fatalf("wrong checkpoint %+v", f.c.previous)
 				}
+				if v.Stuck && f.c.previous.LastError != "cursor_stuck" {
+					t.Fatal("wrong backward cursor error", f.c.previous.LastError)
+				}
 				if len(s.chats) > 1 {
 					if f.send(ctx, q) == nil {
 						t.Fatal("dispatched blocked chat")
@@ -384,14 +387,27 @@ func TestStepPositionOmissions(t *testing.T) {
 }
 
 func TestStepNoProgress(t *testing.T) {
-	f := mentionStep(t, "40")
-	f.cover(t, f.positionRead(t, "around", 40, history.HistoryPage{}, 40), 40, 40, false)
-	again := f.positionRead(t, "around", 40, history.HistoryPage{}, 40)
-	if f.send(t.Context(), again) == nil {
-		t.Fatal("committed an unchanged page")
-	}
-	if err := f.send(t.Context(), stepResponse{Op: "wait", Page: again.Page}); err != nil || f.c.previous.State != history.HistoryError || f.c.previous.LastError != "history_around_incomplete" || f.c.previous.Read != 1 {
-		t.Fatal("lost no-progress outcome", err)
+	for _, tc := range []struct {
+		dir    string
+		center int64
+		want   string
+	}{
+		{"around", 40, "history_around_incomplete"},
+		{"before", 41, "history_cursor_unknown"},
+		{"after", 39, "history_cursor_unknown"},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
+			f := mentionStep(t, "40")
+			f.cover(t, f.positionRead(t, "around", 40, history.HistoryPage{}, 40), 40, 40, false)
+			again := f.positionRead(t, tc.dir, tc.center, history.HistoryPage{More: true, Older: "40", Newer: "40"}, 40)
+			again.Cover = &[2]int64{40, 40}
+			if f.send(t.Context(), again) == nil {
+				t.Fatal("committed an unchanged page")
+			}
+			if err := f.send(t.Context(), stepResponse{Op: "wait", Page: again.Page}); err != nil || f.c.previous.State != history.HistoryError || f.c.previous.LastError != tc.want || f.c.previous.Read != 1 {
+				t.Fatal("wrong no-progress outcome", f.c.previous.LastError, err)
+			}
+		})
 	}
 }
 

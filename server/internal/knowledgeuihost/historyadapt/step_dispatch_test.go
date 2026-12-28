@@ -358,12 +358,12 @@ func TestStepPausedSourceOperations(t *testing.T) {
 	}
 }
 
-// Compare done with the minimum outstanding, non-manual pause.
+// Both done and a wait without a page must honor the earliest deadline.
 // No real timer or installed process is involved.
 func TestStepSourceWakeTimes(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		now := time.Unix(1000, 0).UTC()
-		r := stepRound{id: "r"}
+		var sources []*boundSource
 		var future []int
 		for _, n := range rapid.SliceOfN(rapid.IntRange(-3, 10), 0, 12).Draw(rt, "deadlines") {
 			s := &boundSource{view: stepSource{State: history.HistoryPaused}}
@@ -373,15 +373,29 @@ func TestStepSourceWakeTimes(t *testing.T) {
 			if n > 0 {
 				future = append(future, n)
 			}
-			r.sources = append(r.sources, s)
+			sources = append(sources, s)
 		}
-		var want time.Time
-		if len(future) > 0 {
-			want = now.Add(time.Duration(slices.Min(future)) * time.Minute)
-		}
-		wake, err := r.accept(t.Context(), json.RawMessage(`{"version":1,"round":"r","op":"done"}`), now)
-		if err != nil || !r.closed || !wake.Equal(want) {
-			rt.Fatal("incorrect wake", wake, want, err)
+		for _, op := range []string{"done", "wait"} {
+			r := stepRound{id: "r", sources: sources}
+			reply := stepResponse{Version: stepVersion, Round: r.id, Op: op}
+			deadlines := future
+			if op == "wait" {
+				n := rapid.IntRange(1, 60).Draw(rt, "wait")
+				reply.UntilWait = now.Add(time.Duration(n) * time.Minute)
+				deadlines = append(deadlines, n)
+			}
+			var want time.Time
+			if len(deadlines) > 0 {
+				want = now.Add(time.Duration(slices.Min(deadlines)) * time.Minute)
+			}
+			raw, err := json.Marshal(reply)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			wake, err := r.accept(t.Context(), raw, now)
+			if err != nil || !r.closed || !wake.Equal(want) {
+				rt.Fatal(op, "incorrect wake", wake, want, err)
+			}
 		}
 	})
 }

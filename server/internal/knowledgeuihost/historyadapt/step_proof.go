@@ -195,6 +195,12 @@ func (p *issuedPage) prove(op stepResponse) (assistantwire.KBHistoryCommit, erro
 				return page, errStep
 			}
 			if gaps {
+				// A newer buffered row can still extend this gap. Keep the
+				// remaining suffix in order until that row leaves the window.
+				if len(filter.Ring) > 0 {
+					filter.Ring = append(filter.Ring, body[i])
+					continue
+				}
 				closeGap(true)
 				filter.Kept++
 			}
