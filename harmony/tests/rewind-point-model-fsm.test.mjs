@@ -434,6 +434,9 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
           beforeSeq: undefined,
           more: true,
           loading: true,
+          refreshInFlight: false,
+          refreshHistoryAtStart: '',
+          pendingRefresh: false,
           activeConfirm: null,
         };
       };
@@ -776,6 +779,9 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
             ref.beforeSeq = undefined;
             ref.more = true;
             ref.loading = false;
+            ref.refreshInFlight = false;
+            ref.refreshHistoryAtStart = '';
+            ref.pendingRefresh = false;
             assert.deepEqual(m.rows, [], `${label}: history change must reset stale cached rows`);
           }
           const afterView = deriveRefView(ref, world);
@@ -785,10 +791,21 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
         } else if (action === 'paginate') {
           world.canFork = rng() < 0.7;
           if (rng() < 0.55) {
+            const liveHist = `h${world.historyNum}`;
             m.refresh().catch(() => {});
-            ref.loading = true;
+            if (ref.refreshInFlight && (!liveHist || !ref.refreshHistoryAtStart || liveHist === ref.refreshHistoryAtStart)) {
+              ref.pendingRefresh = true;
+            } else {
+              ref.pendingRefresh = false;
+              ref.refreshInFlight = true;
+              ref.refreshHistoryAtStart = liveHist;
+              ref.loading = true;
+            }
           } else if (ref.more && !ref.loading) {
             m.loadOlder().catch(() => {});
+            ref.refreshInFlight = false;
+            ref.refreshHistoryAtStart = '';
+            ref.pendingRefresh = false;
             ref.loading = true;
           }
           await Promise.resolve();
@@ -819,6 +836,7 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
             pageFlight.resolve(payload);
             await new Promise((r) => setImmediate(r));
 
+            let triggerTrailing = false;
             if (!isCurrentModel || !isLatestRead) {
               coverage.stalePagesIgnored++;
               if (isCurrentModel) {
@@ -828,8 +846,11 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
               }
             } else if (!payload) {
               ref.loading = false;
-              assert.equal(m.loading, false);
-              assert.ok(m.listError.length > 0);
+              triggerTrailing = !pageFlight.older && ref.pendingRefresh;
+              if (!triggerTrailing) {
+                assert.equal(m.loading, false);
+                assert.ok(m.listError.length > 0);
+              }
             } else {
               const liveHist = `h${world.historyNum}`;
               const incompatible =
@@ -850,13 +871,18 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
                   ref.beforeSeq = undefined;
                   ref.more = true;
                   ref.loading = false;
+                  ref.refreshInFlight = false;
+                  ref.refreshHistoryAtStart = '';
+                  ref.pendingRefresh = false;
                   assert.deepEqual(m.rows, [], `${label}: cross-history page must reset stale rows`);
                   assert.equal(m.more, true);
+                  assert.equal(m.loading, false);
                 } else {
                   ref.loading = false;
+                  triggerTrailing = !pageFlight.older && ref.pendingRefresh;
                   assert.deepEqual(m.rows.map((r) => r.id), rowsBefore, `${label}: stale page must not overwrite current rows`);
+                  if (!triggerTrailing) assert.equal(m.loading, false);
                 }
-                assert.equal(m.loading, false);
               } else {
                 const firstSeq = payload.items.length > 0 ? payload.items[0].seq : undefined;
                 if (pageFlight.older) {
@@ -877,11 +903,23 @@ function runBoundedSeededFsmSuite(ModelCtor, HostCtor, opts = {}) {
                     ref.beforeSeq = firstSeq;
                     ref.more = payload.hasMore && firstSeq !== undefined;
                   }
-                  ref.listHistory = payload.history;
+                  ref.listHistory = pageFlight.history ?? payload.history;
                 }
                 ref.loading = false;
+                triggerTrailing = !pageFlight.older && ref.pendingRefresh;
                 coverage.pagesLoaded++;
                 if (m.rows.some((r) => r.branch !== undefined)) coverage.branchFallbacksObserved++;
+              }
+            }
+            if (isCurrentModel && isLatestRead && !pageFlight.older) {
+              ref.refreshInFlight = false;
+              ref.refreshHistoryAtStart = '';
+              if (triggerTrailing) {
+                ref.pendingRefresh = false;
+                ref.refreshInFlight = true;
+                ref.refreshHistoryAtStart = `h${world.historyNum}`;
+                ref.loading = true;
+                await Promise.resolve();
               }
             }
           }

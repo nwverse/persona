@@ -764,7 +764,7 @@ export struct Conversation {
     }
     this.syncTimeline(); this.reading.timelinePositionChanged();
   }
-  @Monitor('revisions.branchRevision', 'revisions.editState', 'revisions.editItemId', 'revisions.editOptimisticText')
+  @Monitor('revisions.branchRevision', 'revisions.branchLoading', 'revisions.editState', 'revisions.editItemId', 'revisions.editOptimisticText')
   revisionViewChanged(): void {
     this.syncTimeline();
   }
@@ -1029,8 +1029,11 @@ export struct Conversation {
     const lease = this.messages.takeRevisionMenuLease(message);
     if (lease) this.confirmFork(message, lease);
   }
-  @Monitor('active', 'messages.viewingHistory', 'model', 'model.profile', 'model.connected', 'model.selected', 'model.sessions', 'model.conversations', 'model.decision', 'model.revisionItemsVersion', 'revisions.branchRevision', 'revisions.branchLoading', 'revisions.editState')
+  @Monitor('active', 'messages.viewingHistory', 'model', 'model.profile', 'model.connected', 'model.selected', 'model.sessions', 'model.conversations', 'model.decision', 'model.viewerRole', 'model.revisionItemsVersion', 'revisions.branchRevision', 'revisions.branchLoading', 'revisions.editState')
   private syncRewindPoint(): void {
+    if (typeof this.messages.syncHistoryRevisionVisibility === 'function') {
+      this.messages.syncHistoryRevisionVisibility(this.viewingHistory, this.revisions.branchLoading);
+    }
     const key = JSON.stringify([this.model.connectionGeneration(), this.model.scope(), this.model.target()]);
     this.rewindPoint.sync(key, this.active && this.model.connected && !this.viewingHistory && !this.revisions.branchLoading && this.messages.supportsRewindAnyPoint());
   }
@@ -1179,8 +1182,9 @@ export struct Conversation {
         if (!this.canUseMessageRevision(message)) return undefined;
         if (typeof this.messages.supportsRewindAnyPoint === 'function' && this.messages.supportsRewindAnyPoint()) {
           const pt = this.revisions.rewindPointEligibility(message.itemId);
+          const ready = pt.canRewind && !this.revisions.branchLoading && (!this.revisions.editState || this.revisions.editState === 'idle');
           return pt.canRewind || pt.blockReason === 'before_compact' || pt.blockReason === 'retired_segment' ?
-            { id, label: tr('rewind_to_here'), enabled: pt.canRewind } : undefined;
+            { id, label: tr('rewind_to_here'), enabled: ready } : undefined;
         }
         const enabled = this.revisions.canRewind(message.itemId), reason = this.messageEligibility(message).blockReason;
         return enabled || reason === 'before_compact' || reason === 'retired_segment' ?

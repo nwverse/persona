@@ -233,6 +233,8 @@ export class SessionRevision {
   private ownerMachine: string = '';
   private ownerSession: string = '';
   private items: TranscriptItem[] = [];
+  private itemIndexSnapshot: readonly TranscriptItem[] | undefined = undefined;
+  private itemById: Map<string, TranscriptItem> = new Map<string, TranscriptItem>();
   private promptIndexSnapshot: readonly TranscriptItem[] | undefined = undefined;
   private promptByEntry: Map<string, SessionRevisionPrompt> = new Map<string, SessionRevisionPrompt>();
   private currentHistory: string = '';
@@ -286,6 +288,8 @@ export class SessionRevision {
     this.ownerMachine = row.machine;
     this.ownerSession = sessionId(row);
     this.items = sessionRevisionSnapshot(items);
+    this.itemIndexSnapshot = undefined;
+    this.itemById.clear();
     this.promptIndexSnapshot = undefined;
     this.promptByEntry.clear();
     this.currentHistory = history;
@@ -312,6 +316,8 @@ export class SessionRevision {
   ): void {
     if (!this.visible) return;
     this.items = sessionRevisionSnapshot(items);
+    this.itemIndexSnapshot = undefined;
+    this.itemById.clear();
     this.promptIndexSnapshot = undefined;
     this.promptByEntry.clear();
     if (history !== undefined) this.currentHistory = history;
@@ -332,6 +338,8 @@ export class SessionRevision {
     this.visible = false;
     this.epoch++;
     this.items = [];
+    this.itemIndexSnapshot = undefined;
+    this.itemById.clear();
     this.promptIndexSnapshot = undefined;
     this.promptByEntry.clear();
     this.currentHistory = '';
@@ -407,7 +415,9 @@ export class SessionRevision {
   /** The native confirmation can retain this value and pass it back to fork/rewind. */
   fingerprint(itemId: string): string {
     if (!this.isCurrent()) return '';
-    return sessionRevisionFingerprint(this.items, itemId, undefined, '', this.currentHistory);
+    const selected = this.findItemById(itemId);
+    if (!selected) return '';
+    return sessionRevisionFingerprint(this.items, itemId, undefined, '', this.currentHistory, selected);
   }
 
   /** Evaluates the shared cross-platform edit/rewind eligibility contract for one item. */
@@ -425,7 +435,7 @@ export class SessionRevision {
     const model = this.model;
     const row = model?.selected;
     if (!model || !row || !isConversation(row)) return empty;
-    const item = this.items.find((candidate: TranscriptItem) => candidate.id === itemId);
+    const item = this.findItemById(itemId);
     if (!item) {
       return {
         showEditAction: false,
@@ -503,7 +513,7 @@ export class SessionRevision {
     const model = this.model;
     const row = model?.selected;
     if (!model || !row || !isConversation(row)) return refused;
-    const item = pickerItem ?? this.items.find((candidate: TranscriptItem) => candidate.id === itemId);
+    const item = pickerItem ?? this.findItemById(itemId);
     if (!item) {
       return {
         canRewind: false,
@@ -907,7 +917,7 @@ export class SessionRevision {
     const model = this.model, row = model?.selected;
     if (!model || !row) return false;
     const prompt = this.promptForItem(itemId);
-    const item = this.items.find((candidate: TranscriptItem) => candidate.id === itemId);
+    const item = this.findItemById(itemId);
     if (!prompt || !item) return false;
     const rawText = prompt.raw;
     const shown = displayedText !== undefined ? displayedText : rawText;
@@ -1374,6 +1384,21 @@ export class SessionRevision {
     };
   }
 
+  private findItemById(itemId: string): TranscriptItem | undefined {
+    if (!itemId) return undefined;
+    if (this.itemIndexSnapshot !== this.items) {
+      this.itemIndexSnapshot = this.items;
+      const next = new Map<string, TranscriptItem>();
+      for (let i = 0; i < this.items.length; i++) {
+        if (!next.has(this.items[i].id)) {
+          next.set(this.items[i].id, this.items[i]);
+        }
+      }
+      this.itemById = next;
+    }
+    return this.itemById.get(itemId);
+  }
+
   private promptForItem(itemId: string): SessionRevisionPrompt | undefined {
     const entry = sessionRevisionEntry(itemId);
     if (entry === undefined) return undefined;
@@ -1444,7 +1469,7 @@ export class SessionRevision {
       if (model.operationBlocked(this.path(FORK_PATH))) return 'pending_action';
     }
     if (itemId !== undefined) {
-      const item = this.items.find((candidate: TranscriptItem) => candidate.id === itemId);
+      const item = this.findItemById(itemId);
       if (!item || item.role !== 'assistant' || sessionRevisionEntry(itemId) === undefined) return 'session_revision_target_invalid';
     }
     return '';

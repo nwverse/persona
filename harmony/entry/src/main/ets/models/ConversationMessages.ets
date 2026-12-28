@@ -745,7 +745,7 @@ export class ConversationMessages {
     this.revisions.hide();
     this.revisionKey = '';
   }
-  private syncHistoryRevisionVisibility(nextViewingHistory: boolean, loadingBranch: boolean): void {
+  syncHistoryRevisionVisibility(nextViewingHistory: boolean, loadingBranch: boolean): void {
     const wasViewingHistory = this.viewingHistory;
     this.viewingHistory = nextViewingHistory;
     if ((!wasViewingHistory && this.viewingHistory) || (!this.wasBranchLoading && loadingBranch)) {
@@ -854,7 +854,10 @@ export class ConversationMessages {
       : Array.isArray(convData['queued'])
         ? (convData['queued'] as Object[]).length
         : 0;
-    const switching = Wire.bool(sessData, 'switching') || Wire.bool(convData, 'switching');
+    const pendingSwitch =
+      Object.keys(Wire.object(sessData, 'pending_switch')).length > 0 ||
+      Object.keys(Wire.object(convData, 'pending_switch')).length > 0;
+    const switching = Wire.bool(sessData, 'switching') || Wire.bool(convData, 'switching') || pendingSwitch;
     const canFork = Wire.bool(selected.data(), 'can_fork') === true;
     const history = this.model.transcriptHistory();
     const listSignature = [
@@ -864,10 +867,11 @@ export class ConversationMessages {
       String(pendingInteractions),
       hasOpenDecision ? '1' : '0',
       switching ? '1' : '0',
+      pendingSwitch ? '1' : '0',
       canFork ? '1' : '0',
       this.model.viewerRole || 'full',
       String(this.revisions.branchRevision),
-      String(this.model.revisionItemsVersion),
+      running ? '' : String(this.model.revisionItemsVersion),
     ].join('|');
     return { history, running, queuedCount, items: this.model.transcriptItems(), listSignature };
   }
