@@ -1450,7 +1450,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
         </p>
       )}
     >
-      {toRead ? (
+      {toRead || ix.kind === "permission" ? (
         <Suspense fallback={<Loading />}><CardToReadBody ix={ix} fallback={detail && detail !== title ? detail : undefined} /></Suspense>
       ) : (
         detail && detail !== title && <p className="text-meta leading-snug break-words whitespace-pre-wrap text-ink-2">{detail}</p>

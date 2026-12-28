@@ -84,6 +84,18 @@ describe("a card the task's supervisor holds", () => {
     expect(offers(t("chat-interactions.deny"))).toBe(false);
   });
 
+  it("shows the command a held permission would run, beside its description", async () => {
+    const held = { ...permission, tool_input: { command: "rm -rf build", description: "Clear the build output" }, delegating: true };
+    getState().interactions = [held];
+    render(held);
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(host.querySelector("[data-card]")?.textContent).toContain("rm -rf build");
+    });
+    expect(host.querySelector("[data-permission-action]")).toBeNull();
+    expect(offers(t("chat-interactions.allow"))).toBe(false);
+  });
+
   it("says what a held permission asks, not the owner's question (#38758)", () => {
     const held = { ...permission, delegating: true };
     getState().interactions = [held];
