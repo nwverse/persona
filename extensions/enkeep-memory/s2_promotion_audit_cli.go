@@ -15,6 +15,7 @@ func s2PromotionAuditCmd(args []string) error {
 	dir := fs.String("state", "", "state directory")
 	asOf := fs.String("as-of", "2026-12-26", "as-of day")
 	promote := fs.Bool("promote", false, "run capped active promotion")
+	hydrate := fs.Bool("hydrate", false, "run deterministic hydrateAlreadyMappedEntries first")
 	maxTotal := fs.Int("max-total", ledger.AutoPromoteMaxTotalPerPass, "per-pass total cap")
 	maxHard := fs.Int("max-hard", ledger.AutoPromoteMaxHardPerPass, "per-pass hard cap")
 	if err := fs.Parse(args); err != nil {
@@ -34,6 +35,9 @@ func s2PromotionAuditCmd(args []string) error {
 		return err
 	}
 	out := map[string]any{}
+	if *hydrate {
+		out["hydrated_rules"] = ledger.S2HydrateAlreadyMapped(stStore.S, ls)
+	}
 	if *promote {
 		before := map[string]string{}
 		for id, r := range ls.Rules {
