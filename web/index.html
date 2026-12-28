@@ -134,7 +134,7 @@
         ];
         var mounted = false;
         var recovering = false;
-        var checking = false; // asking the server whether the build is gone (mayClear)
+        var checking = false; // asking the server what became of the build (askServer)
         var notStale = false; // it answered that it is not
         var fallbackShown = false;
         var reportsSent = 0;
@@ -327,21 +327,24 @@
           } catch (_) {}
         }
 
-        // Whether clearing the caches and reloading can help: only when this page's build is gone from the server (a
-        // redeploy: the failed file, else the page's entry script, answers 404 or 410). A file that cannot be had at all
-        // (the server out of reach while the browser reports itself online) is not a new build, and clearing then would
-        // take away the service worker's offline copy. (src/lib/chunk-recovery.ts staleBuild asks the same way.)
-        function mayClear(url, answer) {
+        // What the server says of the failed file (else the page's entry script), so that only a build gone from it clears
+        // the caches: "gone" (404 / 410, a redeploy: clear and reload), "signin" (a redirect, 401 / 403: a sign-in layer in
+        // front of the hub, so reload once without clearing and let it take the browser to its page), or "" (no answer or
+        // anything else: the server out of reach while the browser reports itself online, where clearing would take
+        // away the service worker's offline copy). src/lib/chunk-recovery.ts staleBuild asks the same way.
+        function askServer(url, answer) {
           var entry = document.querySelector('script[type="module"][src*="assets/"]');
           var target = url || (entry && entry.src) || "";
-          if (!target || typeof fetch !== "function") { answer(false); return; }
+          if (!target || typeof fetch !== "function") { answer(""); return; }
           try {
             fetch(new URL(target, document.baseURI).toString(), { method: "HEAD", cache: "no-store", credentials: "same-origin" }).then(
-              function (r) { answer(r.status === 404 || r.status === 410); },
-              function () { answer(false); }
+              function (r) {
+                answer(r.status === 404 || r.status === 410 ? "gone" : r.redirected || r.type === "opaqueredirect" || r.status === 401 || r.status === 403 ? "signin" : "");
+              },
+              function () { answer(""); }
             );
           } catch (_) {
-            answer(false);
+            answer("");
           }
         }
 
@@ -486,15 +489,16 @@
             // server out of reach).
             if (checking || notStale) return;
             checking = true;
-            mayClear(assetUrl || assetPath, function (stale) {
+            askServer(assetUrl || assetPath, function (said) {
               checking = false;
-              if (!stale) { notStale = true; return; }
+              if (!said) { notStale = true; return; }
               if (mounted || recovering) return;
               recovering = true;
               markAutoReload();
               if (timer !== null) { clearTimeout(timer); timer = null; }
               sendReport("chunk_error", message, assetPath, true);
-              clearShellAndCaches(false, function () { if (!mounted) navigateReload(); });
+              if (said === "signin") navigateReload();
+              else clearShellAndCaches(false, function () { if (!mounted) navigateReload(); });
             });
             return;
           }

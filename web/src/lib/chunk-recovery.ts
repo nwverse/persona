@@ -57,7 +57,7 @@ const ASK_MS = 4000;
 /** Whether to drop the cached shell before the reload: only when this page's build is gone from the server (a redeploy:
  *  the file the error names, else the page's entry script, answers 404 or 410). When the file cannot be had at all (the
  *  server out of reach while the browser reports itself online) the reload must find the service worker's copy, so the
- *  shell stays. index.html's boot guard asks the same way (mayClear). */
+ *  shell stays. index.html's boot guard asks the same way (askServer). */
 export async function staleBuild(error: unknown): Promise<boolean> {
   const msg = error instanceof Error ? error.message : String(error);
   const named = /(?:https?:\/\/[^\s'")]+)?\/assets\/[^\s'"?#)]+/.exec(msg)?.[0];

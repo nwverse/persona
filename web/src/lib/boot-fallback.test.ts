@@ -233,6 +233,36 @@ describe("index.html zero-dependency boot guard", () => {
     }
   });
 
+  it("reloads once without clearing anything when a sign-in layer answers, and not again within a minute", async () => {
+    for (const status of [401, 403]) {
+      sessionStorage.clear();
+      // an expired sign-in in front of the hub: the reload takes the browser to the sign-in page, the offline copy stays
+      const first = installBootGuard({ lang: "en-US", entrySrc: "./assets/main-1.js", controller: true, server: status });
+      const script = document.createElement("script");
+      script.type = "module";
+      script.src = "http://localhost:3000/assets/main-1.js";
+      document.head.appendChild(script);
+      script.dispatchEvent(new Event("error", { bubbles: false }));
+      await vi.waitFor(() => expect(first.navigated).toHaveLength(1));
+      expect(first.navigated[0]).toContain("_boot_r=");
+      await new Promise((r) => setTimeout(r, 50));
+      expect({ unregistered: first.unregistered, deleted: first.deletedCaches }).toEqual({ unregistered: [], deleted: [] });
+      first.w.__personaBootOk?.();
+
+      // the same answer again within the minute: no second reload, nothing cleared, the fallback instead
+      const second = installBootGuard({ lang: "en-US", entrySrc: "./assets/main-1.js", controller: true, server: status });
+      const again = document.createElement("script");
+      again.type = "module";
+      again.src = "http://localhost:3000/assets/main-1.js";
+      document.head.appendChild(again);
+      again.dispatchEvent(new Event("error", { bubbles: false }));
+      await vi.waitFor(() => expect(document.getElementById("persona-boot-fallback")).not.toBeNull());
+      await new Promise((r) => setTimeout(r, 50));
+      expect({ navigated: second.navigated, unregistered: second.unregistered, deleted: second.deletedCaches }).toEqual({ navigated: [], unregistered: [], deleted: [] });
+      second.w.__personaBootOk?.();
+    }
+  });
+
   it("does not leave a page that mounted while the server was asked, even for a new build", async () => {
     let answer: (r: Response) => void = () => {};
     const env = installBootGuard({ lang: "en-US", entrySrc: "./assets/main-1.js", controller: true });
