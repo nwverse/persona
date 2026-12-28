@@ -41,13 +41,12 @@ export function useTodoCompletion(owner: string, setReportingConcern?: (todo: To
     }
   }, [owner]);
   const toggleDone = useCallback(async function toggle(todo: Todo, open = !todo.done_at, offerUndo = true) {
-    if (owner !== credentialOwner()) return;
     if (open && todo.kind === "concern") {
-      if (mounted.current) setReportingConcern?.(todo);
+      if (owner === credentialOwner() && mounted.current) setReportingConcern?.(todo);
       return;
     }
     const key = `${JSON.stringify(owner)}\u0000${JSON.stringify([todo.manager, todo.id])}`;
-    if (completing.current.has(key)) return;
+    if (completing.current.has(key) || owner !== credentialOwner()) return;
     const lockToken = Symbol("todo-completion");
     completing.current.set(key, lockToken);
     let saved: Todo;
