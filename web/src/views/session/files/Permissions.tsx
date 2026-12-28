@@ -68,10 +68,11 @@ export function PermissionsDialog({ mid, cwd, path, mode, onClose, onChanged }: 
       setBusy(false);
       setError("");
     }
+    const epoch = epochRef.current;
     const ac = new AbortController();
     api<{ stats: FileInfo[] }>(`/machines/${enc(mid)}/stat?path=${enc(path)}&cwd=${enc(cwd)}&detail=1`, { signal: ac.signal })
       .then((r) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || !mountedRef.current || epochRef.current !== epoch) return;
         const info = r.stats[0];
         setNames({ owner: info?.owner, group: info?.group });
         if (initialMode === null && info?.mode !== undefined) {
@@ -80,7 +81,11 @@ export function PermissionsDialog({ mid, cwd, path, mode, onClose, onChanged }: 
         }
       })
       // An abort is this effect cleaning up (a closed dialog, or React mounting it twice in development): not an error.
-      .catch((e) => !ac.signal.aborted && !isAbort(e) && initialMode === null && setError(errorText(e)));
+      .catch((e) => {
+        if (!ac.signal.aborted && !isAbort(e) && mountedRef.current && epochRef.current === epoch && initialMode === null) {
+          setError(errorText(e));
+        }
+      });
     return () => ac.abort();
     // read once per target path
     // eslint-disable-next-line react-hooks/exhaustive-deps
