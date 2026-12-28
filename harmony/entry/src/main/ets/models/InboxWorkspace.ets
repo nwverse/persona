@@ -808,6 +808,14 @@ export class InboxWorkspace {
     return (!row.manager || row.manager === profile.manager) && (!row.group || row.group === profile.id);
   }
 
+  isLocalInboxItem(item: Record<string, Object>): boolean {
+    const profile = this.client?.profile;
+    if (!profile) return true;
+    const manager = Wire.text(item, 'manager') || Wire.text(item, 'manager_id');
+    const group = Wire.text(item, 'group');
+    return (!manager || manager === profile.manager) && (!group || group === profile.id);
+  }
+
   clearableTargetsForTier(tier: string, mentionLabel: string = '', now: Date = new Date(),
     presented?: readonly ResourceRow[]): InboxItemTarget[] {
     const query = this.search.trim().toLocaleLowerCase();
@@ -2255,8 +2263,8 @@ export class InboxWorkspace {
       this.detailTargetRevision = nextTargetRevision;
       this.items = updateResourceList(this.items, updated);
       this.error = '';
-      if (!this.itemTree || this.itemTree.node.id !== row.id || this.itemTree.node.kind !== 'inbox') {
-        void this.loadTree('inbox', row.id);
+      if (this.isLocalInboxRow(updated) && (!this.itemTree || this.itemTree.node.id !== row.id || this.itemTree.node.kind !== 'inbox')) {
+        void this.loadTree('inbox', row.id, updated);
       }
       const source = itemSource(updated, data);
       const conversation = genericConversation(data, updated);
@@ -4285,8 +4293,13 @@ export class InboxWorkspace {
       });
   }
 
-  async loadTree(kind: string, id: string): Promise<InboxTreeData | null> {
+  async loadTree(kind: string, id: string, row?: ResourceRow): Promise<InboxTreeData | null> {
     if (!kind || !id) return null;
+    if ((row && !this.isLocalInboxRow(row)) ||
+      (!row && kind === 'inbox' && this.selected.kind === 'inbox' && this.selected.id === id && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return null;
+    }
     let owner: OwnerSnapshot;
     try { owner = this.capture(undefined); } catch (_) { return null; }
     const ticket = this.treeSlot.begin();
@@ -4306,9 +4319,15 @@ export class InboxWorkspace {
     }
   }
 
-  async setParent(itemId: string, parent: InboxParentRef | null): Promise<InboxParentUpdateResult> {
+  async setParent(itemId: string, parent: InboxParentRef | null, row?: ResourceRow,
+    item?: Record<string, Object>): Promise<InboxParentUpdateResult> {
     if (!itemId) return { ok: false, conflict: false, error: 'invalid_item' };
     const declined: InboxParentUpdateResult = { ok: false, conflict: false, error: 'request_updated' };
+    if ((row && !this.isLocalInboxRow(row)) || (item && !this.isLocalInboxItem(item)) ||
+      (!row && (!item || item === this.detail) && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return declined;
+    }
     return this.runInboxAction<InboxParentUpdateResult>('inbox', declined,
       async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxParentUpdateResult> => {
         const raw = await owner.repo.call(inboxParentPath(itemId, owner.managerId), 'PUT', buildInboxParentBody(parent), util.generateRandomUUID(), current);
@@ -4350,8 +4369,14 @@ export class InboxWorkspace {
     }
   }
 
-  async createPolicy(itemId: string, tag: string, tier: InboxPolicyTier, twin: InboxPolicyTwin): Promise<InboxPolicy | null> {
+  async createPolicy(itemId: string, tag: string, tier: InboxPolicyTier, twin: InboxPolicyTwin,
+    item?: Record<string, Object>): Promise<InboxPolicy | null> {
     if (!itemId || !tag) return null;
+    if ((item && !this.isLocalInboxItem(item)) ||
+      ((!item || item === this.detail) && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return null;
+    }
     return this.runInboxAction<InboxPolicy | null>('policies', null,
       async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxPolicy | null> => {
         const raw = await owner.repo.call(inboxPoliciesPath(owner.managerId), 'POST', buildCreateInboxPolicyBody(itemId, tag, tier, twin), util.generateRandomUUID(), current);
@@ -4411,8 +4436,13 @@ export class InboxWorkspace {
     }
   }
 
-  async muteItem(itemId: string, tag: string): Promise<InboxMute | null> {
+  async muteItem(itemId: string, tag: string, item?: Record<string, Object>): Promise<InboxMute | null> {
     if (!itemId || !tag) return null;
+    if ((item && !this.isLocalInboxItem(item)) ||
+      ((!item || item === this.detail) && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return null;
+    }
     return this.runInboxAction<InboxMute | null>('mutes', null,
       async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxMute | null> => {
         const raw = await owner.repo.call(inboxMutesPath(owner.managerId), 'POST', buildCreateInboxMuteBody(itemId, tag), util.generateRandomUUID(), current);
@@ -4465,6 +4495,7 @@ export class InboxWorkspace {
 
   async fetchDraftReply(itemId: string, instruction: string = ''): Promise<InboxReplyPreview | null> {
     if (!itemId || itemId !== this.selected.id || !this.draftReady) return null;
+    if (!this.isLocalInboxRow(this.selected)) { this.error = 'request_updated'; return null; }
     const owner = this.capture(), current = this.replyPreviewCurrent(owner, itemId);
     try {
       const body: Record<string, Object> = instruction.trim() ? Wire.payload(['instruction'], [instruction.trim()]) : {};
@@ -4577,8 +4608,13 @@ export class InboxWorkspace {
     }
   }
 
-  async moveItemToFolder(itemId: string, mode: InboxFolderMoveMode, folderPath: string = ''): Promise<boolean> {
+  async moveItemToFolder(itemId: string, mode: InboxFolderMoveMode, folderPath: string = '', row?: ResourceRow): Promise<boolean> {
     if (!itemId) return false;
+    if ((row && !this.isLocalInboxRow(row)) ||
+      (!row && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return false;
+    }
     let owner: OwnerSnapshot;
     try { owner = this.capture(undefined); } catch (error) {
       this.foldersError = error instanceof Error ? error.message : 'offline';

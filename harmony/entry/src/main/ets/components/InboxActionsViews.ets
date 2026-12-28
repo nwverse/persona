@@ -183,6 +183,10 @@ export struct InboxThreadTreeCard {
 
   private async detach(detachId: string): Promise<void> {
     if (!detachId) return;
+    if (!this.workspace.isLocalInboxRow(this.workspace.selected)) {
+      toastCenter.error(trError('request_updated'));
+      return;
+    }
     const res = await this.workspace.setParent(detachId, null);
     if (res.ok) {
       Haptics.success();
@@ -252,7 +256,7 @@ export struct InboxSameMatterSheet {
   @Local private env: NativeEnvironment = nativeEnvironment;
 
   @Computed get candidates(): Record<string, Object>[] {
-    const all = this.workspace.items.filter((r: ResourceRow) => r.kind === 'inbox').map((r: ResourceRow) => r.data());
+    const all = this.workspace.items.filter((r: ResourceRow) => this.workspace.isLocalInboxRow(r)).map((r: ResourceRow) => r.data());
     const children = this.workspace.itemTree ? this.workspace.itemTree.children : [];
     return sameMatterCandidates(all, this.item, children, this.query);
   }
@@ -262,7 +266,7 @@ export struct InboxSameMatterSheet {
     const targetId = Wire.text(cand, 'id');
     if (!itemId || !targetId) return;
     this.conflictError = '';
-    const res = await this.workspace.setParent(itemId, { kind: 'inbox', id: targetId });
+    const res = await this.workspace.setParent(itemId, { kind: 'inbox', id: targetId }, undefined, this.item);
     if (res.ok) {
       Haptics.success();
       this.onLinked();
@@ -369,7 +373,9 @@ export struct InboxRulesSheet {
   @Local private draftTwin: InboxPolicyTwin = '';
 
   @Computed get seedMuteOptions(): InboxMuteOption[] {
-    return this.seedItem ? parseInboxMuteOptions(this.seedItem) : [];
+    if (!this.seedItem || !this.workspace.isLocalInboxItem(this.seedItem)) return [];
+    if (this.seedItem === this.workspace.detail && !this.workspace.isLocalInboxRow(this.workspace.selected)) return [];
+    return parseInboxMuteOptions(this.seedItem);
   }
 
   aboutToAppear(): void {
@@ -399,7 +405,7 @@ export struct InboxRulesSheet {
     if (this.editingPolicy) {
       ok = await this.workspace.patchPolicy(this.editingPolicy.id, this.draftTier, this.draftTwin);
     } else if (this.seedItem) {
-      const created = await this.workspace.createPolicy(Wire.text(this.seedItem, 'id'), this.createTag, this.draftTier, this.draftTwin);
+      const created = await this.workspace.createPolicy(Wire.text(this.seedItem, 'id'), this.createTag, this.draftTier, this.draftTwin, this.seedItem);
       ok = !!created;
     }
     if (ok) {
@@ -485,7 +491,7 @@ export struct InboxRulesSheet {
                 .id('inbox.policy.create.' + opt.tag)
             } else {
               Button(tr('inbox_mute_by').replace('{tag}', opt.name)).attributeModifier(ButtonStyles.secondary)
-                .onClick(() => { if (this.seedItem) void this.workspace.muteItem(Wire.text(this.seedItem, 'id'), opt.tag); })
+                .onClick(() => { if (this.seedItem) void this.workspace.muteItem(Wire.text(this.seedItem, 'id'), opt.tag, this.seedItem); })
                 .id('inbox.mute.create.' + opt.tag)
             }
           }, (opt: InboxMuteOption) => opt.tag + ':' + opt.value)

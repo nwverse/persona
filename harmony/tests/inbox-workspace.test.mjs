@@ -3797,3 +3797,108 @@ test('P2 superseded initial restore cannot seed a stale baseline before the newe
   assert.equal(ws.replyDraft, 'Fresh baseline after detail response');
   assert.equal(ws.error, '');
 });
+
+test('P1 second editor opened while ACK waits behind a pending edit clears submitted text and cannot duplicate-send', async () => {
+  const data = mailDetail('ack-second-editor-1'), row = rowFor(data);
+  let replyCalls = 0;
+  const f = makeHarness({ rows: [data], handle: async call => {
+    if (pathOnly(call.path).endsWith('/reply')) {
+      replyCalls++;
+      return { item: data };
+    }
+  } });
+  const editGate = Promise.withResolvers(), editStarted = Promise.withResolvers();
+  let capturedKey = '';
+  const capture = f.client.captureView.bind(f.client);
+  f.client.captureView = key => {
+    const lease = capture(key);
+    capturedKey = lease.storageKey;
+    return {
+      ...lease,
+      compareAndWrite: async (expected, value) => {
+        if (JSON.parse(value).text === 'Submit once') {
+          editStarted.resolve();
+          await editGate.promise;
+        }
+        await lease.compareAndWrite(expected, value);
+      }
+    };
+  };
+
+  // Editor 1 types 'Submit once' (W1 suspended) and sends; POST returns 200 OK while W1 is still suspended.
+  const ws1 = createInboxWorkspace();
+  await ws1.open(f.client, row);
+  ws1.setReplyDraft('Submit once');
+  await editStarted.promise;
+  const sending = ws1.replyInbox('Submit once', ws1.replyConfirmationSnapshot('Submit once'));
+  await waitFor(() => replyCalls === 1);
+  // Let finishReplyDelivery enqueue ACK clear W2 behind W1.
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Editor 2 opens on the SAME shared InboxDraftStore while ACK clear W2 is waiting behind W1!
+  const ws2 = createInboxWorkspace();
+  await ws2.open(f.client, row);
+  const staleConfirmation = ws2.replyConfirmationSnapshot(ws2.replyDraft);
+
+  // Release W1 so both W1 and ACK clear W2 settle.
+  editGate.resolve();
+  assert.equal(await sending, true);
+  await ws1.draftWrite;
+  await ws2.draftWrite;
+  await drainInboxTasks();
+
+  assert.equal(JSON.parse(f.state.views.get(capturedKey)).text, '');
+  assert.equal(ws1.replyDraft, '');
+  assert.equal(ws2.replyDraft, '', 'second editor opened while ACK waited must clear submitted text');
+  assert.equal(await ws2.replyInbox('Submit once', staleConfirmation), false);
+  assert.equal(replyCalls, 1, 'second editor must never duplicate-submit an already acknowledged reply');
+});
+
+test('P1 foreign-manager Same Matter, Draft Reply, Policy, and Folder actions never target the local manager', async () => {
+  const foreign = item('same-id', { manager: 'other', version: 'v1', title: 'Foreign colliding item' });
+  const local = item('same-id', { manager: 'work', version: 'v1', title: 'Local colliding item' });
+  const parentItem = item('parent-1', { manager: 'work', version: 'v1', title: 'Local parent' });
+  const f = await inboxListFixture([foreign, local, parentItem], async call => {
+    const path = pathOnly(call.path);
+    if (path.startsWith('/api/v1/inbox/tree/')) return { node: { kind: 'inbox', id: 'same-id', title: 'Local colliding item' }, ancestors: [], children: [] };
+    if (path.endsWith('/parent')) return { item: local };
+  });
+  const [foreignRow, localRow] = f.page.visibleInboxRows();
+  assert.equal(foreignRow.manager, 'other');
+  assert.equal(localRow.manager, 'work');
+  const callsBefore = f.calls.length;
+
+  // Same Matter on foreign row (with row AND with raw item data alone) must fail closed with zero network calls.
+  f.page.openSameMatterFor(foreignRow.data(), foreignRow);
+  assert.equal(Boolean(f.page.sameMatterOpen), false);
+  assert.equal(f.workspace.error, 'request_updated');
+  f.workspace.error = '';
+  f.page.openSameMatterFor(foreignRow.data());
+  assert.equal(Boolean(f.page.sameMatterOpen), false);
+  assert.equal(f.workspace.error, 'request_updated');
+
+  assert.equal(await f.workspace.loadTree('inbox', 'same-id', foreignRow), null);
+  assert.equal((await f.workspace.setParent('same-id', { kind: 'inbox', id: 'parent-1' }, foreignRow)).ok, false);
+  assert.equal((await f.workspace.setParent('same-id', { kind: 'inbox', id: 'parent-1' }, undefined, foreignRow.data())).ok, false);
+
+  // Draft reply, policy creation, mute, and folder move on foreign row also make zero network calls.
+  f.page.openDraftReplyFor(foreignRow);
+  assert.equal(Boolean(f.page.draftReplyOpen), false);
+  assert.equal(await f.workspace.createPolicy('same-id', 'sender', 'fyi', 'never', foreignRow.data()), null);
+  assert.equal(await f.workspace.muteItem('same-id', 'sender', foreignRow.data()), null);
+  assert.equal(await f.workspace.moveItemToFolder('same-id', 'move', 'Work', foreignRow), false);
+  // Even if detail omits manager while selected row is foreign, setParent/createPolicy/muteItem fail closed.
+  f.workspace.selected = foreignRow;
+  f.workspace.detail = { id: 'same-id', title: 'Detail without manager' };
+  assert.equal((await f.workspace.setParent('same-id', { kind: 'inbox', id: 'parent-1' }, undefined, f.workspace.detail)).ok, false);
+  assert.equal(await f.workspace.createPolicy('same-id', 'sender', 'fyi', 'never', f.workspace.detail), null);
+  assert.equal(await f.workspace.muteItem('same-id', 'sender', f.workspace.detail), null);
+  assert.equal(f.calls.length, callsBefore, 'foreign-manager row actions must never dispatch network requests to local manager');
+
+  // Local row with the same ID still succeeds cleanly.
+  f.workspace.error = '';
+  const tree = await f.workspace.loadTree('inbox', 'same-id', localRow);
+  assert.equal(tree?.node.id, 'same-id');
+  const linked = await f.workspace.setParent('same-id', { kind: 'inbox', id: 'parent-1' }, localRow);
+  assert.equal(linked.ok, true);
+});

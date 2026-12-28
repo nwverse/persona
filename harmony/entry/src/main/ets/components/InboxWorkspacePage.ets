@@ -1534,6 +1534,10 @@ export struct InboxWorkspacePage {
   private openDraftReplyFor(row: ResourceRow): void {
     Haptics.tap();
     if (!row.id) return;
+    if (!this.workspace.isLocalInboxRow(row)) {
+      this.workspace.error = 'request_updated';
+      return;
+    }
     this.closeDraftReply();
     this.draftReplyItemId = row.id;
     this.draftReplyRow = row;
@@ -1579,12 +1583,16 @@ export struct InboxWorkspacePage {
     };
   }
 
-  private openSameMatterFor(item: Record<string, Object>): void {
+  private openSameMatterFor(item: Record<string, Object>, row?: ResourceRow): void {
+    if ((row && !this.workspace.isLocalInboxRow(row)) || !this.workspace.isLocalInboxItem(item)) {
+      this.workspace.error = 'request_updated';
+      return;
+    }
     Haptics.tap();
     this.sameMatterItem = item;
     const id = Wire.text(item, 'id');
     if (id && this.workspace.selected.id !== id) {
-      void this.workspace.loadTree('inbox', id);
+      void this.workspace.loadTree('inbox', id, row);
     }
     this.sameMatterOpen = true;
   }
@@ -1799,6 +1807,7 @@ export struct InboxWorkspacePage {
     Menu() {
       if (row.kind === 'inbox') {
         MenuItem({ content: tr('inbox_ai_draft_reply') })
+          .enabled(this.workspace.isLocalInboxRow(row))
           .onClick(() => { this.openDraftReplyFor(row); })
           .id('inbox.ctx.draft')
         if (this.inboxDetailPlacement.visibility.get('core/inbox.create-todo') !== 'hidden') MenuItem({ content: tr('inbox_add_to_todos') })
@@ -1806,20 +1815,29 @@ export struct InboxWorkspacePage {
           .onClick(() => { this.openTodoDueFor([this.workspace.itemTargetFor(row)]); })
           .id('inbox.ctx.todo')
         MenuItem({ content: tr('inbox_same_matter') })
-          .onClick(() => { this.openSameMatterFor(row.data()); })
+          .enabled(this.workspace.isLocalInboxRow(row))
+          .onClick(() => { this.openSameMatterFor(row.data(), row); })
           .id('inbox.ctx.same_matter')
         MenuItem({ content: tr('inbox_folder_move_action') })
           .enabled(this.workspace.isLocalInboxRow(row))
           .onClick(() => {
-            if (this.workspace.isLocalInboxRow(row)) this.openMoveFolderFor(row.id, row.data());
+            if (this.workspace.isLocalInboxRow(row)) this.openMoveFolderFor(row.id, row.data(), row);
             else this.workspace.error = 'request_updated';
           })
           .id('inbox.ctx.move_folder')
         MenuItem({ content: tr('inbox_rules_title') })
-          .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = row.data(); this.rulesOpen = true; })
+          .enabled(this.workspace.isLocalInboxRow(row))
+          .onClick(() => {
+            if (!this.workspace.isLocalInboxRow(row)) { this.workspace.error = 'request_updated'; return; }
+            Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = row.data(); this.rulesOpen = true;
+          })
           .id('inbox.ctx.rules')
         MenuItem({ content: tr('inbox_mutes_title') })
-          .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'mutes'; this.rulesSeedItem = row.data(); this.rulesOpen = true; })
+          .enabled(this.workspace.isLocalInboxRow(row))
+          .onClick(() => {
+            if (!this.workspace.isLocalInboxRow(row)) { this.workspace.error = 'request_updated'; return; }
+            Haptics.tap(); this.rulesInitialTab = 'mutes'; this.rulesSeedItem = row.data(); this.rulesOpen = true;
+          })
           .id('inbox.ctx.mutes')
         MenuItem({ content: tr(this.workspace.isHandled(row) ? 'inbox_bulk_reopen' : 'inbox_bulk_done') })
           .enabled(this.workspace.isLocalInboxRow(row))
@@ -3392,7 +3410,7 @@ export struct InboxWorkspacePage {
                   this.openRow(row);
                 },
                 onPickSameMatter: () => {
-                  this.openSameMatterFor(this.workspace.detail);
+                  this.openSameMatterFor(this.workspace.detail, this.workspace.selected);
                 }
               })
             }
@@ -3451,7 +3469,9 @@ export struct InboxWorkspacePage {
     InboxRulesSheet({
       workspace: this.workspace,
       initialTab: this.rulesInitialTab,
-      seedItem: this.rulesSeedItem,
+      seedItem: this.rulesSeedItem && this.workspace.isLocalInboxItem(this.rulesSeedItem) &&
+        (this.rulesSeedItem !== this.workspace.detail || this.workspace.isLocalInboxRow(this.workspace.selected))
+        ? this.rulesSeedItem : null,
       onClose: () => { this.rulesOpen = false; }
     })
   }

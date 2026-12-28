@@ -226,7 +226,9 @@ export class InboxDraftStore {
         // Preserve the compare-and-write predecessor even if an earlier local
         // save discovers an external edit while the receipt waits in the queue.
         try {
-          await this.saveReplyState(JSON.stringify(Wire.payload(['text', 'reply_to', 'thread'], ['', '', false])));
+          const clearRaw = JSON.stringify(Wire.payload(['text', 'reply_to', 'thread'], ['', '', false]));
+          await this.saveReplyState(clearRaw);
+          if (this.latest === clearRaw) clearedRevision = this.edits.capture();
         } catch (error) {
           if ((error as Error).message !== 'request_updated') state = 'draft_save_failed';
         }
@@ -436,7 +438,10 @@ export class InboxDraftStore {
         await this.write(expected, raw);
         this.saved = raw;
         if (this.pendingEdits === 0 && this.edits.current(writeRevision)) {
-          this.latest = raw;
+          if (this.latest !== raw) {
+            this.latest = raw;
+            this.edits.edit();
+          }
           this.unsaved = false;
           this.pendingEdit = undefined;
         }
@@ -472,7 +477,10 @@ export class InboxDraftStore {
           if (this.pendingEdits === 0) this.publishConflict();
         } else {
           if (this.pendingEdits === 0 && this.edits.current(writeRevision)) {
-            this.latest = raw;
+            if (this.latest !== raw) {
+              this.latest = raw;
+              this.edits.edit();
+            }
             this.pendingEdit = undefined;
           }
           this.unsaved = (this.saved !== undefined || this.pendingEdits > 0) && this.valid();

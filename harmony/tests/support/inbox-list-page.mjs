@@ -23,7 +23,7 @@ const pageClass = stripTypeScriptTypes([
   block('  private syncItemRows(', "  @Monitor('sheetOpen')"),
   block('  private confirmReply(', '  private confirmConversationSend('),
   block('  private visibleInboxRows(', '  private clearInboxSelection('),
-  block('  private openDraftReplyFor(', '  private openSameMatterFor('),
+  block('  private openDraftReplyFor(', '  private openTodoDueFor('),
   block('  private async bulkSelected(', '  private async runDoneBatchForRow('),
   block('  private resolvedClearTier(', '  @Builder rowContextMenu('),
   block('  private groupOpen(', '  private isSectionTappable('),
