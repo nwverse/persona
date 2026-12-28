@@ -156,3 +156,11 @@ func TestPermissionWithoutIDIgnoresItsOwnMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestPermissionCallIsNeverGuessed(t *testing.T) {
+	at := time.Now()
+	// A plan's call and result right before and after the card: a plan without an id takes them, a permission does not.
+	if PlanCallFinished(proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true, ToolName: "Bash", CreatedAt: at}, planItems(at)) {
+		t.Fatal("a permission card without its tool call's id was ended by another call's result")
+	}
+}
