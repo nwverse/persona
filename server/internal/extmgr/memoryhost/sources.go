@@ -418,50 +418,50 @@ func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene
 		releaseScopeProbe()
 		return
 	}
-	if lease.order <= st.settled {
-		// A late older read must not overwrite the shared result; it can
-		// still release its own probe slot if it still owns it.
-		releaseSharedProbe()
-		releaseScopeProbe()
-		return
-	}
-	st.settled = lease.order
 	deadline := errors.Is(parentErr, context.DeadlineExceeded)
 	canceled := errors.Is(parentErr, context.Canceled)
-	switch {
-	case !tried || canceled:
-		// Cancellation is not a source failure; probes are released below.
-	case deadline && lease.scope == MemoryTimeoutScopeUnspecified:
-		// A caller budget without an attributed scope (the handoff opening
-		// read, pool refresh) is a local scheduling timeout, never a failure.
-	case deadline && lease.scopeState != nil:
-		// Main/search budgets time out independently of the shared breaker:
-		// a stuck source backs off that scope only, so other scenes keep
-		// reading and the shared state is untouched. A deadline means the
-		// budget expired regardless of the error shape the reader reported.
-		ss := lease.scopeState
-		if lease.order > ss.settled {
+	// A caller deadline in a named scope belongs to that scope's breaker only.
+	scopeTimeout := deadline && lease.scope != MemoryTimeoutScopeUnspecified
+	accounted := tried && !canceled
+
+	// Scope ordering is independent of the shared watermark: a handoff timeout
+	// or a later read in another scope must never make this scope's outcome
+	// look stale. Each scope only accepts a newer order than its own settled.
+	if ss := lease.scopeState; ss != nil && lease.order > ss.settled {
+		switch {
+		case scopeTimeout:
 			ss.settled = lease.order
 			ss.failures++
 			if ss.failures >= memoryFailuresBeforeBackoff {
 				ss.retryAt = now.Add(timeoutBackoffDelay(ss.failures))
 			}
+		case accounted && read.Err == nil:
+			ss.settled = lease.order
+			ss.failures, ss.retryAt = 0, time.Time{}
+		case accounted && !deadline && read.Err != nil:
+			// A real error closes this scope's order without adding a timeout
+			// count; the shared breaker below owns the failure.
+			ss.settled = lease.order
 		}
-	case read.Err == nil:
-		st.failures, st.retryAt = 0, time.Time{}
-		if lease.scopeState != nil && lease.order > lease.scopeState.settled {
-			lease.scopeState.settled = lease.order
-			lease.scopeState.failures, lease.scopeState.retryAt = 0, time.Time{}
-		}
-	default:
-		// A real connection/protocol error trips the shared breaker for
-		// every scene. The scope probe ends without its own timeout count.
-		st.failures++
-		if st.failures >= memoryFailuresBeforeBackoff {
-			st.retryAt = now.Add(timeoutBackoffDelay(st.failures))
-		}
-		if lease.scopeState != nil && lease.order > lease.scopeState.settled {
-			lease.scopeState.settled = lease.order
+	}
+
+	// The shared settled watermark advances only on outcomes the shared
+	// breaker counts (success or a real connection/protocol error). Exempt
+	// handoff deadlines, canceled reads and reads that never ran leave it
+	// untouched, so a later-finishing earlier read is not shadowed.
+	if accounted && !scopeTimeout && lease.order > st.settled {
+		switch {
+		case deadline:
+			// An unattributed caller budget (handoff/pool read) is exempt.
+		case read.Err == nil:
+			st.settled = lease.order
+			st.failures, st.retryAt = 0, time.Time{}
+		default:
+			st.settled = lease.order
+			st.failures++
+			if st.failures >= memoryFailuresBeforeBackoff {
+				st.retryAt = now.Add(timeoutBackoffDelay(st.failures))
+			}
 		}
 	}
 	releaseSharedProbe()

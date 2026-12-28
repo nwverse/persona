@@ -237,6 +237,107 @@ func TestOutOfOrderScopeFinishKeepsNewerResult(t *testing.T) {
 	}
 }
 
+// A later handoff read (order 2) timing out must not advance the shared
+// settled watermark, so the earlier main read (order 1) still counts its
+// own timeout in the main scope when it finishes afterwards.
+func TestHandoffTimeoutDoesNotShadowEarlierMainTimeout(t *testing.T) {
+	tr := &Tracker{engines: &Config{}}
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+	hp := &testRuntime{id: "qa-memory"}
+	mainLease := scopeLease(tr, key, hp, MemoryTimeoutScopeMain, 1)
+	handoffLease := scopeLease(tr, key, hp, MemoryTimeoutScopeUnspecified, 2)
+
+	tr.finishRead(handoffLease, MemorySourceRead{Err: context.DeadlineExceeded}, true, true, context.DeadlineExceeded)
+	tr.finishRead(mainLease, MemorySourceRead{Err: context.DeadlineExceeded}, true, true, context.DeadlineExceeded)
+
+	ss := scopeBackoffState(tr, key, MemoryTimeoutScopeMain)
+	if ss == nil || ss.failures != 1 {
+		t.Fatalf("earlier main timeout was shadowed by handoff: %+v", ss)
+	}
+	tr.mu.Lock()
+	st := tr.entries[key]
+	sharedSettled, sharedFailures := st.settled, st.failures
+	tr.mu.Unlock()
+	if sharedSettled != 0 || sharedFailures != 0 {
+		t.Fatalf("handoff timeout advanced shared state: settled=%d failures=%d", sharedSettled, sharedFailures)
+	}
+}
+
+// Same ordering, but the earlier main read succeeds after the handoff
+// timeout: its success must clear the main scope and reset shared state.
+func TestHandoffTimeoutDoesNotShadowEarlierMainSuccess(t *testing.T) {
+	tr := &Tracker{engines: &Config{}}
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+	hp := &testRuntime{id: "qa-memory"}
+	mainLease := scopeLease(tr, key, hp, MemoryTimeoutScopeMain, 1)
+	handoffLease := scopeLease(tr, key, hp, MemoryTimeoutScopeUnspecified, 2)
+
+	tr.finishRead(handoffLease, MemorySourceRead{Err: context.DeadlineExceeded}, true, true, context.DeadlineExceeded)
+	tr.finishRead(mainLease, MemorySourceRead{}, true, true, nil)
+
+	ss := scopeBackoffState(tr, key, MemoryTimeoutScopeMain)
+	if ss == nil || ss.failures != 0 || !ss.retryAt.IsZero() || ss.settled != 1 {
+		t.Fatalf("earlier main success did not clear its scope: %+v", ss)
+	}
+	tr.mu.Lock()
+	st := tr.entries[key]
+	sharedSettled, sharedFailures := st.settled, st.failures
+	tr.mu.Unlock()
+	if sharedSettled != 1 || sharedFailures != 0 {
+		t.Fatalf("main success did not advance shared settled: settled=%d failures=%d", sharedSettled, sharedFailures)
+	}
+}
+
+// A later read canceled before the provider answered must not advance either
+// watermark; the earlier read's outcome is still accounted.
+func TestCanceledLaterReadDoesNotShadowEarlierResult(t *testing.T) {
+	tr := &Tracker{engines: &Config{}}
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+	hp := &testRuntime{id: "qa-memory"}
+	earlier := scopeLease(tr, key, hp, MemoryTimeoutScopeSearch, 1)
+	later := scopeLease(tr, key, hp, MemoryTimeoutScopeSearch, 2)
+
+	tr.finishRead(later, MemorySourceRead{Err: context.Canceled}, true, true, context.Canceled)
+	tr.finishRead(earlier, MemorySourceRead{Err: errors.New("connection reset")}, true, true, nil)
+
+	tr.mu.Lock()
+	st := tr.entries[key]
+	settled, failures := st.settled, st.failures
+	tr.mu.Unlock()
+	if settled != 1 || failures != 1 {
+		t.Fatalf("canceled later read shadowed earlier real error: settled=%d failures=%d", settled, failures)
+	}
+}
+
+// A later main timeout must not shadow the earlier search read's real error:
+// scopes have independent watermarks, and the shared breaker still counts.
+func TestMainTimeoutDoesNotShadowEarlierSearchError(t *testing.T) {
+	tr := &Tracker{engines: &Config{}}
+	key := memorySourceKey{extension: "qa-memory", contribution: "memory"}
+	hp := &testRuntime{id: "qa-memory"}
+	searchLease := scopeLease(tr, key, hp, MemoryTimeoutScopeSearch, 1)
+	mainLease := scopeLease(tr, key, hp, MemoryTimeoutScopeMain, 2)
+
+	tr.finishRead(mainLease, MemorySourceRead{Err: context.DeadlineExceeded}, true, true, context.DeadlineExceeded)
+	tr.finishRead(searchLease, MemorySourceRead{Err: errors.New("bad protocol")}, true, true, nil)
+
+	tr.mu.Lock()
+	st := tr.entries[key]
+	sharedFailures := st.failures
+	tr.mu.Unlock()
+	if sharedFailures != 1 {
+		t.Fatalf("earlier search error was shadowed by main timeout: shared failures=%d", sharedFailures)
+	}
+	search := scopeBackoffState(tr, key, MemoryTimeoutScopeSearch)
+	if search == nil || search.failures != 0 || search.settled != 1 {
+		t.Fatalf("search scope should only settle a real error without timeout count: %+v", search)
+	}
+	main := scopeBackoffState(tr, key, MemoryTimeoutScopeMain)
+	if main == nil || main.failures != 1 || main.settled != 2 {
+		t.Fatalf("main timeout state wrong: %+v", main)
+	}
+}
+
 // A backoff skip must be visible in logs with extension/contribution only,
 // never the query, entry text or provider error body.
 func TestMemoryReadsBackoffSkipLogsReasonWithoutContent(t *testing.T) {
