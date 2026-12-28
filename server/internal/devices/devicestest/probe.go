@@ -102,7 +102,10 @@ func (p *updateProbe) serve(ctx context.Context, conn net.Conn) {
 		}
 		return map[string]bool{"ok": true}, nil
 	}
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	stop := context.AfterFunc(ctx, func() {
+		peer.Close(ctx.Err())
+		conn.Close()
+	})
 	defer stop()
 	_ = peer.Serve(ctx, conn)
 }

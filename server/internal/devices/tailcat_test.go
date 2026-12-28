@@ -406,6 +406,7 @@ func TestTailcatRegistrationAfterLoss(t *testing.T) {
 					return n.dial(ctx)
 				}
 				d.addEntry(m)
+				t.Cleanup(func() { n.peer.Close(net.ErrClosed) })
 				runMachine(t, m)
 				<-connected
 				synctest.Wait()
@@ -415,14 +416,11 @@ func TestTailcatRegistrationAfterLoss(t *testing.T) {
 					ready, limit = connected, 5*time.Second
 					watch := newNodeDeployWatch("", "")
 					defer m.setDeployWatch(watch)()
-					n.mu.Lock()
-					peer := n.peer
-					n.mu.Unlock()
-					if err := peer.Notify(nodeproto.EventRestarting, nil); err != nil {
+					if err := n.peer.Notify(nodeproto.EventRestarting, nil); err != nil {
 						t.Fatal(err)
 					}
 					<-watch.handover
-					peer.Close(net.ErrClosed)
+					n.peer.Close(net.ErrClosed)
 					n.cut()
 				} else {
 					n.die()
