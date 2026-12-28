@@ -151,7 +151,7 @@ func RunEvidenceBackfillCLI(opts EvidenceBackfillCLIOptions) (EvidenceBackfillCL
 		beforeRules = collectRuleComparison(st, ls, privIdx.Lookup)
 	}
 
-	plan, err := store.PlanEvidenceBackfill(st, rows, true)
+	plan, err := store.PlanEvidenceBackfill(st, rows)
 	if err != nil {
 		return rep, err
 	}

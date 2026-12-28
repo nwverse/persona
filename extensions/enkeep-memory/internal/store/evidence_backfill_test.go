@@ -40,7 +40,7 @@ func TestEvidenceBackfillApplyIdempotentAndOwnerUntouched(t *testing.T) {
 		backfillRowFor(meta, "e-1", EvidenceUnverified),
 		backfillRowFor(nonOwner, "e-1", EvidenceNonOwner),
 	}
-	plan, err := PlanEvidenceBackfill(st, rows, true)
+	plan, err := PlanEvidenceBackfill(st, rows)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestEvidenceBackfillApplyIdempotentAndOwnerUntouched(t *testing.T) {
 	}
 
 	// Same input and same expected old values: whole batch is already at target, so rerun is a no-op.
-	plan2, err := PlanEvidenceBackfill(st, rows, true)
+	plan2, err := PlanEvidenceBackfill(st, rows)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,20 +103,20 @@ func TestEvidenceBackfillRejectsDriftAndMixedBatch(t *testing.T) {
 			backfillRowFor(ev, "e-1", EvidenceUnverified),
 			backfillRowFor(ev2, "e-1", EvidenceUnverified),
 		}
-		if _, err := PlanEvidenceBackfill(st, rows, false); err != nil {
+		if _, err := PlanEvidenceBackfill(st, rows); err != nil {
 			t.Fatal(err)
 		}
 		// Move only the first row to target, then require the whole batch to be either old or target.
 		st.Entries["e-1"].Evidence[0].Speaker = norm.UnverifiedSpeaker
 		st.Entries["e-1"].Evidence[0].Who, st.Entries["e-1"].Evidence[0].Role = "", ""
 		st.Entries["e-1"].Evidence[0].Authority, st.Entries["e-1"].Evidence[0].SessionClass = "", ""
-		if _, err := PlanEvidenceBackfill(st, rows, false); err == nil || !strings.Contains(err.Error(), "mixed old/target") {
+		if _, err := PlanEvidenceBackfill(st, rows); err == nil || !strings.Contains(err.Error(), "mixed old/target") {
 			t.Fatalf("expected mixed-batch rejection, got %v", err)
 		}
 	})
 }
 
-func TestEvidenceBackfillCoverageAndInputValidation(t *testing.T) {
+func TestEvidenceBackfillMissingRowAndInputValidation(t *testing.T) {
 	ev := entry.Evidence{
 		Source: entry.SrcAssistant, Ref: "chats/persona-synthetic", Day: "2026-12-20", N: 1, QuoteRef: "qr-1",
 		Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection,
@@ -124,18 +124,15 @@ func TestEvidenceBackfillCoverageAndInputValidation(t *testing.T) {
 	st := &State{Entries: map[string]*entry.Entry{"e-1": {ID: "e-1", Evidence: []entry.Evidence{ev}}}}
 	row := backfillRowFor(ev, "e-1", EvidenceOwner)
 	row.QuoteRef = "qr-missing"
-	if _, err := PlanEvidenceBackfill(st, []EvidenceBackfillRow{row}, true); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, err := PlanEvidenceBackfill(st, []EvidenceBackfillRow{row}); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("missing row must reject, got %v", err)
 	}
 
 	ev2 := ev
 	ev2.N, ev2.QuoteRef = 2, "qr-2"
 	st.Entries["e-1"].Evidence = []entry.Evidence{ev, ev2}
-	if _, err := PlanEvidenceBackfill(st, []EvidenceBackfillRow{backfillRowFor(ev, "e-1", EvidenceOwner)}, true); err == nil || !strings.Contains(err.Error(), "only 1 covered") {
-		t.Fatalf("incomplete S1 coverage must reject, got %v", err)
-	}
-	if _, err := PlanEvidenceBackfill(st, []EvidenceBackfillRow{backfillRowFor(ev, "e-1", EvidenceOwner)}, false); err != nil {
-		t.Fatalf("coverage disabled: %v", err)
+	if _, err := PlanEvidenceBackfill(st, []EvidenceBackfillRow{backfillRowFor(ev, "e-1", EvidenceOwner)}); err != nil {
+		t.Fatalf("unselected S1 rows must remain untouched and need no input row: %v", err)
 	}
 
 	raw := []byte(`{"entry_id":"e-1","verdict":"owner"}` + "\n")

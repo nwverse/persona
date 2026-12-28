@@ -195,7 +195,7 @@ type evidenceMatch struct {
 
 // PlanEvidenceBackfill validates every row with whole-batch CAS semantics. Either every matched row is at its
 // expected old value (first apply), or every matched row is already at its target (idempotent rerun).
-func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow, requireS1Coverage bool) (*EvidenceBackfillPlan, error) {
+func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow) (*EvidenceBackfillPlan, error) {
 	if st == nil {
 		return nil, errors.New("nil state")
 	}
@@ -288,9 +288,6 @@ func PlanEvidenceBackfill(st *State, rows []EvidenceBackfillRow, requireS1Covera
 		return nil, fmt.Errorf("evidence-backfill rejected: %d input row(s) not found; first: %s", len(missing), strings.Join(missing[:min(5, len(missing))], ", "))
 	}
 	plan.S1Covered = len(coveredS1)
-	if requireS1Coverage && plan.S1Covered != plan.S1Evidence {
-		return nil, fmt.Errorf("evidence-backfill rejected: %d live S1 evidence rows, only %d covered by input", plan.S1Evidence, plan.S1Covered)
-	}
 	if !plan.AllExpected && !plan.AllTarget {
 		return nil, fmt.Errorf("evidence-backfill rejected: mixed old/target state or drift; first: %s", strings.Join(mismatches, "; "))
 	}
