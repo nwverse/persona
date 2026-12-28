@@ -159,8 +159,13 @@ test("the strict Core Tasks needs_you decision is consistent across all four sur
   await page.goto(`${h.origin}/`);
   const directionRow = page.locator(`aside [data-direction="${h.leaderId}"]`).first();
   await expect(directionRow).toBeVisible({ timeout: 20_000 });
+  // The per-direction row's own badge stays visible under the default layout: #44829 hides only the Persona-chats
+  // section-header aggregate (core/navigation.conversation-status-counts), not this row pill. Assert the visible
+  // badge itself — toContainText alone would also match text left in a hidden placement.
+  const directionBadge = directionRow.locator('[data-subtask-badge="needs_you"]').first();
+  await expect(directionBadge).toBeVisible();
   // The badge is the server direction tree's needs_you count, exactly what the hub returned.
-  await expect(directionRow).toContainText(new RegExp(`${h.treeNeedsYou}\\s+need you`));
+  await expect(directionBadge).toHaveText(new RegExp(`^${h.treeNeedsYou}\\s+need you$`));
   const expand = directionRow.getByRole("button", { name: /^Expand the open tasks of / }).first();
   await expand.click();
   const sidebarTaskLink = directionRow.locator(`a[href^="/todos?id=${SMOKE_ID}"]`).first();
